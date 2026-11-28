@@ -1,0 +1,74 @@
+# Nuvio Native
+
+**A native Nuvio client for LG webOS TVs.** Addon catalogs, torrent playback and TMDB
+enrichment — one app, no separate server.
+
+[LG webOS (compatibility)](../compatibility.md) · `GPL-3.0-or-later` · `Stable build` · `Fork of PlxNative`
+
+Nuvio Native browses and plays streams from Nuvio or Stremio-compatible addons. It keeps
+PlxNative's GPU-rendered UI and native Starfish/ACB video pipeline, but the Plex REST
+vocabulary behind it is an internal compatibility boundary, not a product surface.
+
+## What you get
+
+- **Addon-powered library** — Movies, Shows, catalogs and search from the addons you install.
+- **Native torrent playback** — an in-process C engine with a bounded 32 MiB window; no Node
+  server and no companion service.
+- **Rich detail pages** — cast & crew, trailers, collections and person pages from TMDB, with
+  artwork from BetterPosters.
+- **Streams picker** — choose the addon, then the stream, with resolution, codec, HDR, size and
+  bitrate shown up front.
+- **Account features** — Watchlist sync, watch progress across profiles, resume and Up Next.
+- **Real diagnostics** — live peers, delivery rate, buffer and engine statistics in one panel.
+
+## Screenshots
+
+Captured from the running stable install on an LG webOS TV.
+
+![Nuvio Native home page](screenshot/home-page.png)
+
+| | | |
+|:---:|:---:|:---:|
+| <img src="screenshot/detail-page.png" width="280" alt="Detail page"><br>**Detail page** | <img src="screenshot/detail-enrichment.png" width="280" alt="TMDB enrichment"><br>**Cast & extras** | <img src="screenshot/person.png" width="280" alt="Person page"><br>**Person page** |
+| <img src="screenshot/search.png" width="280" alt="Search"><br>**Search** | <img src="screenshot/catalogs.png" width="280" alt="Catalogs"><br>**Catalogs** | <img src="screenshot/watchlist.png" width="280" alt="Watchlist"><br>**Watchlist** |
+| <img src="screenshot/settings.png" width="280" alt="Settings"><br>**Settings** | <img src="screenshot/whos-watching.png" width="280" alt="Profile picker"><br>**Profiles** | <img src="screenshot/diagnostic-panel.png" width="280" alt="Diagnostics panel"><br>**Diagnostics** |
+
+## Get started
+
+1. Enable **Developer Mode** on the TV and install the `.ipk` from Releases with webOS Dev
+   Manager or Homebrew Channel. Root access is not required; keep the Developer Mode session
+   renewed, or the apps installed through it will be removed.
+2. Sign in with your Nuvio account to import your addons and profiles.
+3. Open **Settings → Addons** to enable addons, then pick a stream from any title's **Streams**
+   button.
+
+Everything runs inside the app: catalogs, the loopback shim, the engine and the single local
+`nuvio.redb` store. No separate server or Node process is required.
+
+## Documentation
+
+- [Architecture](ARCHITECTURE.md) — components, storage and identity.
+- [Playback](PLAYBACK.md) — probe, route and shim playback contract.
+- [Torrent engine](TORRENT-ENGINE.md) — engine layers, budgets and stream resolution.
+- [TMDB](TMDB.md) — the metadata contract and where enrichment is used.
+- [Watch progress](WATCH-PROGRESS.md) — account mirror and Home refresh.
+- [Viewer-facing features](FEATURE.md) — the full feature inventory.
+
+## Attribution
+
+**Nuvio Native** — a fork of PlxNative (GPL-3.0-or-later); upstream © Gleb Linnik and
+contributors.
+
+This product uses the TMDB API but is not endorsed or certified by TMDB. · www.themoviedb.org
+
+Posters by BetterPosters (btttr.cc); Rotten Tomatoes scores come from that addon.
+
+Torrent playback is powered by [Nuvio Engine](https://github.com/NuvioMedia/nuvio-engine)
+(GPL-3.0-or-later), built on libtorrent; its third-party notices ship with each release.
+
+Independent and unofficial; not affiliated with Plex, Inc., LG Electronics Inc., The Movie
+Database, Stremio or the Nuvio web app and account service. Nuvio Native is an independent fork
+that uses Nuvio or Stremio-compatible addons and the Nuvio account; their owners do not endorse
+or sponsor it.
+
+Upstream project: [PlxNative README](https://github.com/plxnative/plx-native/blob/main/README.md).

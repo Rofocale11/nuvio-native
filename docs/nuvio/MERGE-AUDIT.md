@@ -16,6 +16,17 @@ When rotating this audit into history, keep the heading
 **Status: conflicts resolved, gates in progress, not committed.** All 24 conflicts
 are resolved and staged. Host verification is running; no device claim is made here.
 
+## Root README kept as the fork README (2026-11-29)
+
+The repository landing page is now the Nuvio Native README, not upstream's Plex README. This is a
+**permanent fork surface**: at every upstream merge, root `README.md` is kept from
+`docs/nuvio/README.md` (regenerated with `docs/`-relative links) instead of taking upstream's
+version. Upstream's 272-line README remains in git history, and the docs it linked to are still in
+the tree.
+
+Upstream file touched: `README.md` — full replacement, marked inline with `Fork Rofocale11:`.
+Source of truth is `docs/nuvio/README.md`; both files must be edited together.
+
 ## Fork Rofocale11: real credits boundaries for Up Next (2026-11-28)
 
 The Up Next trigger used a synthesized 30-second tail because Nuvio's addons carry no intro/credits

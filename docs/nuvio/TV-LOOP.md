@@ -187,6 +187,25 @@ as `<name>.jpg`. No screenshot is written to the television. The app stream is t
 it cannot show the hardware video overlay, so playback must still be judged from a panel capture or
 the video-plane tools.
 
+**Panel capture on webOS 10.3.1 (verified 2026-11-29).** This firmware *does* have a panel service,
+but it is named `com.webos.service.capture`, not `com.webos.service.tv.capture`; that is why
+`tools/capture-screen.sh` and `tv-session.sh shot` fail here with "Service does not exist". Call
+`executeOneShot` directly over a **pseudo-TTY** (`tools/tv-ssh ssh -tt tv ...` — plain ssh makes
+`luna-send` return silently), under a TV lock, and copy the file back:
+
+```sh
+tools/tv-ssh ssh -tt tv 'mkdir -p /tmp/capture; luna-send -n 1 \
+  luna://com.webos.service.capture/executeOneShot \
+  "{\"path\":\"/tmp/capture/panel.png\",\"method\":\"DISPLAY\",\"width\":1920,\"height\":1080,\"format\":\"PNG\"}"'
+tools/tv-ssh scp tv:/tmp/capture/panel.png ./panel.png
+tools/tv-ssh ssh tv 'rm -f /tmp/capture/panel.png'
+```
+
+`DISPLAY` captures the composited panel, including the hardware video plane and the app's UI, on
+the running install — no reboot and no app relaunch. `getCapability` answers `{"returnValue":true}`
+with the same TTY requirement. The raw `/dev/fb0` bytes are not usable: that framebuffer is 1920×1080
+over a 3240-line virtual surface in a non-linear layout, and a direct `dd` decodes to noise.
+
 ## Lock and handback
 
 One lease covers one interactive session. `start` refuses a fresh `IN USE:` pre-flight unless the
