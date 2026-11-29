@@ -78,7 +78,9 @@ does not validate the token** (`shim_core.rs:26-27`).
 Construction opens the key table, watch state and caches and builds the account
 (`shim_pms.rs:2840-2904`), self-binds and sets the account origin (`shim_pms.rs:2906-2908`;
 `shim_core.rs:82-84`). Unless this is a synthetic boot, Continue Watching is merged from the Nuvio
-account at boot and again on profile switch (`shim_core.rs:85-98`; `shim_account.rs:675-703`).
+account at boot and again on profile switch (`shim_core.rs:85-98`; `shim_account.rs:675-703`). The pull is bounded to one per 15 minutes per
+profile: a relaunch inside that window reuses the durable watch rows instead of asking the account
+again (`WATCH_PULL_TTL` in `shim_pms.rs`).
 
 There is **no shutdown or join path** in the shim crate: the listener thread serves for the process
 lifetime, connections end on close or a 30 s idle timeout, and background workers are detached
@@ -165,7 +167,11 @@ Continue Watching and My List now paint from durable per-profile rows too. `cont
 the target profile's `WatchState` (`Table::Watch`, key `state:<id>`) through
 `WatchState::in_progress_for` while the hold is up, and My List reads a `profile_library:<id>` mirror
 in `InstallPrefs`, marked stale when served so the post-hold read revalidates from the account. A
-missing row stays empty rather than showing another profile's data or a stale copy.
+missing row stays empty rather than showing another profile's data or a stale copy. A normal boot
+uses the same row: `saved_library(false)` seeds the in-memory cache from the durable mirror with a
+stale stamp and revalidates on a worker, so neither `warm()` nor the Watchlist's `/hubs/nuvio/list`
+read blocks Home on the account RPC. A confirmed add/remove bumps a revision that keeps an older
+in-flight revalidation from overwriting the new list.
 
 `/api/v2/user` always answers a local `Nuvio Native` user carrying the seated profile's `id` and
 `uuid` and the shim token, which is what makes upstream's preference-identity check resolve

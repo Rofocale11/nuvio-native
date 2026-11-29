@@ -90,7 +90,10 @@ the pull to treat zero as authoritative. A scrobble is not pushed: the RPC pair 
 
 `pull_account_watch` runs on its own `pmsshim-watch` thread from two places: at boot, right after the
 sink is installed (`shim_core::start_on`), and whenever a profile is selected (a profile's history
-is its own).
+is its own). The RPC has no "changed since" parameter, so a successful pull stamps
+`account_watch_pulled_at:<profile>` in `InstallPrefs`; a relaunch inside the 15-minute window paints
+the already-durable watch rows and skips the pull, while a longer gap re-pulls as before. A failed
+pull leaves the stamp alone so the next launch retries.
 
 **The profile's addons are installed before that pull fires** (`Account::load_profile`). The pull
 builds each resume point's row through the addon backend (`Shim::row`), and `WatchState::in_progress`

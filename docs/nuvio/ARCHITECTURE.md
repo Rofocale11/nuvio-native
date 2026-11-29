@@ -90,6 +90,8 @@ conflict surface is in `MERGE-AUDIT-HISTORY.md`.
   `sync_delete_library_items` RPCs. Writes contain one title and the active profile,
   never a whole-list replacement. The account context serializes profile changes and
   mutations, caches reads for 60 seconds and confirms each write with a fresh pull.
+  A relaunch paints the profile's durable `profile_library:<id>` mirror first and revalidates on a
+  worker, so Home does not wait on the account RPC; a missing mirror still pulls inline.
   The selected profile is retained with the backend session. The UI uses
   `/nuvio/library`, runs requests on a worker and refreshes Home after a confirmed
   reply; the shelf pages through `/hubs/nuvio/list`.

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Receives a profile's addon set when the user picks it in the who's-watching picker. The app
 /// persists it and swaps it into the running backend.
@@ -65,11 +65,21 @@ pub struct Account {
     synthetic: bool,
 }
 
+/// A durable row stays paintable this long before a reader asks the account again. Same contract as
+/// the catalog cache: a launch paints from redb and revalidates in the background.
+const LIBRARY_TTL: Duration = Duration::from_secs(15 * 60);
+
 #[derive(Default)]
 struct LibraryContext {
     profile: Option<String>,
     generation: u64,
     cached: Option<(std::time::Instant, Vec<plx_stremio::model::MetaPreview>)>,
+    /// A background revalidation is in flight for `profile`. A stale durable seed must keep
+    /// answering from memory until that worker lands, instead of each reader starting its own pull.
+    refreshing: bool,
+    /// A confirmed add/remove moves this on. A revalidation that started before the write must not
+    /// publish its older answer over the confirmed one when it lands.
+    revision: u64,
 }
 
 struct PendingPin {
@@ -106,14 +116,18 @@ pub(crate) fn store_durable_library(pid: &str, rows: &[plx_stremio::model::MetaP
     let _ = store.put(plx_nuvio_store::Table::InstallPrefs, &durable_library_key(pid), &bytes);
 }
 
-/// Read one profile's durable My List. A missing or corrupt row is a cache miss, never an error:
-/// when there is no row the switch answers empty and the normal read pulls fresh after the hold.
-pub(crate) fn load_durable_library(pid: &str) -> Vec<plx_stremio::model::MetaPreview> {
+/// Read one profile's durable My List envelope, including its real pull time. The boot path needs
+/// the stamp to seed a stale in-memory entry; the switch hold only needs the rows.
+fn load_durable_library_row(pid: &str) -> Option<DurableLibrary> {
     plx_nuvio_store::get()
         .and_then(|s| s.get(plx_nuvio_store::Table::InstallPrefs, &durable_library_key(pid)))
         .and_then(|b| serde_json::from_slice::<DurableLibrary>(&b).ok())
-        .map(|d| d.rows)
-        .unwrap_or_default()
+}
+
+/// Read one profile's durable My List. A missing or corrupt row is a cache miss, never an error:
+/// when there is no row the switch answers empty and the normal read pulls fresh after the hold.
+pub(crate) fn load_durable_library(pid: &str) -> Vec<plx_stremio::model::MetaPreview> {
+    load_durable_library_row(pid).map(|d| d.rows).unwrap_or_default()
 }
 
 /// Mark a durable row stale after serving it during a switch hold. The rows stay paintable, but the
@@ -388,6 +402,7 @@ impl Account {
             context.generation = context.generation.wrapping_add(1);
             context.profile = None;
             context.cached = None;
+            context.refreshing = false;
             *self.pin_reset.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         // Recovery for a forgotten TV PIN: signing out clears every local verifier. Re-signing
@@ -416,20 +431,62 @@ impl Account {
         }
         if !refresh {
             if let Some((at, rows)) = &context.cached {
-                if at.elapsed() < std::time::Duration::from_secs(60) { return Ok(rows.clone()); }
+                // A durable seed is deliberately stamped old, but it must keep answering until
+                // its background revalidation lands: every reader starting its own pull is the
+                // slow launch this replaces.
+                if at.elapsed() < Duration::from_secs(60) || context.refreshing {
+                    return Ok(rows.clone());
+                }
             }
         }
         let pid = match &context.profile {
             Some(pid) => pid.clone(),
             None => plx_stremio::nuvio::profiles(&session)?.first().map(|p| p.id.clone()).unwrap_or_else(|| "1".into()),
         };
+        // A fresh process has no in-memory cache. Paint the profile's durable mirror first and
+        // revalidate off-thread, the same stale-while-revalidate contract the catalog cache uses.
+        // A missing row still pulls inline — that is a first sign-in, not a relaunch.
+        if !refresh && !context.refreshing {
+            if let Some(durable) = load_durable_library_row(&pid) {
+                let stale = Instant::now()
+                    .checked_sub(LIBRARY_TTL + Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now);
+                context.profile = Some(pid.clone());
+                context.cached = Some((stale, durable.rows.clone()));
+                context.refreshing = true;
+                let generation = context.generation;
+                let revision = context.revision;
+                drop(context);
+                self.spawn_library_refresh(session, pid, generation, revision, "nuvio: My List revalidated");
+                return Ok(durable.rows);
+            }
+        }
         let rows = plx_stremio::nuvio::saved_library(&session, &pid)?;
         // mirror the successful pull under the profile's key so a later switch can
         // paint this list during the hold, without seeding the in-memory cache with another viewer.
         store_durable_library(&pid, &rows);
         context.profile = Some(pid);
-        context.cached = Some((std::time::Instant::now(), rows.clone()));
+        context.cached = Some((Instant::now(), rows.clone()));
+        context.refreshing = false;
         Ok(rows)
+    }
+
+    /// Revalidate a durable My List seed off the caller's thread. A profile load can supersede this
+    /// pull while it is in flight; the generation/profile check keeps that viewer's rows from being
+    /// published on another person's Home.
+    // A relaunch used to block Home on the account's saved-library RPC even with a fresh redb row.
+    fn spawn_library_refresh(
+        &self,
+        session: plx_stremio::nuvio::Session,
+        pid: String,
+        generation: u64,
+        revision: u64,
+        label: &'static str,
+    ) {
+        let library = Arc::clone(&self.library);
+        let _ = plx_base::task::spawn("nuvio-library-revalidate", move || {
+            refresh_library_from_account(session, pid, library, generation, revision, label);
+        });
     }
 
     /// Explicit save/remove; confirm with a fresh pull before publishing the new state to the UI.
@@ -454,6 +511,8 @@ impl Account {
         store_durable_library(&pid, &rows);
         context.profile = Some(pid);
         context.cached = Some((std::time::Instant::now(), rows));
+        context.revision = context.revision.wrapping_add(1);
+        context.refreshing = false;
         plx_stremio::nuvio::log_account_event(if saved { "nuvio: My List add confirmed" } else { "nuvio: My List remove confirmed" });
         Ok(())
     }
@@ -840,6 +899,7 @@ impl Account {
             context.generation = context.generation.wrapping_add(1);
             context.profile = profile.clone();
             context.cached = None;
+            context.refreshing = false;
             context.generation
         };
         let explicit = profile.is_some();
@@ -878,30 +938,59 @@ impl Account {
     /// themselves — after the picker, in the user's path.
     fn prime_saved_library(&self) {
         let Some(session) = self.fresh_session() else { return };
+        let (pid, generation, revision) = {
+            let c = self.library.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                c.profile.clone()
+                    .or_else(|| {
+                        plx_stremio::nuvio::profiles(&session)
+                            .ok()
+                            .and_then(|p| p.first().map(|p| p.id.clone()))
+                    })
+                    .unwrap_or_else(|| "1".into()),
+                c.generation,
+                c.revision,
+            )
+        };
         let library = Arc::clone(&self.library);
         let _ = plx_base::task::spawn("nuvio-signin-library", move || {
-            let pid = {
-                let c = library.lock().unwrap_or_else(|e| e.into_inner());
-                c.profile.clone()
-            }
-            .or_else(|| {
-                plx_stremio::nuvio::profiles(&session)
-                    .ok()
-                    .and_then(|p| p.first().map(|p| p.id.clone()))
-            })
-            .unwrap_or_else(|| "1".into());
-            match plx_stremio::nuvio::saved_library(&session, &pid) {
-                Ok(rows) => {
-                    // persist the sign-in pull as this profile's switch-hold mirror.
-                    store_durable_library(&pid, &rows);
-                    let mut c = library.lock().unwrap_or_else(|e| e.into_inner());
-                    c.profile = Some(pid);
-                    c.cached = Some((Instant::now(), rows));
-                    plx_stremio::nuvio::log_account_event("nuvio: sign-in — My List pulled");
-                }
-                Err(e) => log_failure("sign-in My List", &e),
-            }
+            refresh_library_from_account(session, pid, library, generation, revision, "nuvio: sign-in — My List pulled");
         });
+    }
+}
+
+/// The shared body of a My List account pull. Writes the durable mirror on success and publishes
+/// the rows to the in-memory cache only while the profile load that asked for them is still the
+/// current one. `label` is logged on success; faults go through the account's failure logger.
+fn refresh_library_from_account(
+    session: plx_stremio::nuvio::Session,
+    pid: String,
+    library: Arc<Mutex<LibraryContext>>,
+    generation: u64,
+    revision: u64,
+    label: &'static str,
+) {
+    match plx_stremio::nuvio::saved_library(&session, &pid) {
+        Ok(rows) => {
+            // Persist first: this is the mirror a later boot or switch paints from.
+            store_durable_library(&pid, &rows);
+            let mut c = library.lock().unwrap_or_else(|e| e.into_inner());
+            if c.generation != generation || c.revision != revision
+                || c.profile.as_deref() != Some(pid.as_str())
+            {
+                return;
+            }
+            c.cached = Some((Instant::now(), rows));
+            c.refreshing = false;
+            plx_stremio::nuvio::log_account_event(label);
+        }
+        Err(e) => {
+            let mut c = library.lock().unwrap_or_else(|e| e.into_inner());
+            if c.generation == generation && c.revision == revision {
+                c.refreshing = false;
+            }
+            log_failure("My List revalidation", &e);
+        }
     }
 }
 
@@ -1388,7 +1477,7 @@ mod tests {
     #[test]
     fn a_profile_load_installs_its_addons_before_it_pulls_watch() {
         let order = Arc::new(Mutex::new(Vec::new()));
-        let library = Mutex::new(LibraryContext { profile: Some("1".into()), generation: 7, cached: None });
+        let library = Mutex::new(LibraryContext { profile: Some("1".into()), generation: 7, cached: None, ..Default::default() });
         let prefs = Mutex::new(serde_json::Map::new());
         let sink_order = Arc::clone(&order);
         let sink: AddonSink = Arc::new(move |_set| sink_order.lock().unwrap().push("addons"));
@@ -1405,7 +1494,7 @@ mod tests {
     #[test]
     fn an_empty_addon_answer_still_pulls_watch() {
         let order = Arc::new(Mutex::new(Vec::new()));
-        let library = Mutex::new(LibraryContext { profile: None, generation: 7, cached: None });
+        let library = Mutex::new(LibraryContext { profile: None, generation: 7, cached: None, ..Default::default() });
         let prefs = Mutex::new(serde_json::Map::new());
         let sink_order = Arc::clone(&order);
         let sink: AddonSink = Arc::new(move |_set| sink_order.lock().unwrap().push("addons"));
@@ -1421,7 +1510,7 @@ mod tests {
     #[test]
     fn a_superseded_profile_load_fetches_nothing() {
         let order = Arc::new(Mutex::new(Vec::new()));
-        let library = Mutex::new(LibraryContext { profile: None, generation: 8, cached: None });
+        let library = Mutex::new(LibraryContext { profile: None, generation: 8, cached: None, ..Default::default() });
         let prefs = Mutex::new(serde_json::Map::new());
         let sink_order = Arc::clone(&order);
         let sink: AddonSink = Arc::new(move |_set| sink_order.lock().unwrap().push("addons"));
@@ -1441,7 +1530,7 @@ mod tests {
     #[test]
     fn a_profile_superseded_while_fetching_installs_and_pulls_nothing() {
         let order = Arc::new(Mutex::new(Vec::new()));
-        let library = Arc::new(Mutex::new(LibraryContext { profile: Some("1".into()), generation: 7, cached: None }));
+        let library = Arc::new(Mutex::new(LibraryContext { profile: Some("1".into()), generation: 7, cached: None, ..Default::default() }));
         let prefs = Mutex::new(serde_json::Map::new());
         let sink_order = Arc::clone(&order);
         let sink: AddonSink = Arc::new(move |_set| sink_order.lock().unwrap().push("addons"));
@@ -1477,6 +1566,43 @@ mod tests {
             backend.snapshot().addons[1].disabled,
             "the override saved at the last Settings visit must be applied when the shim boots"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A relaunch paints My List from the durable redb row. With no Nuvio backend configured in
+    /// this test, an account read would fail: before the durable-first path this assertion could
+    /// not pass. The background revalidation is fire-and-forget and faults silently.
+    #[test]
+    fn a_relaunch_paints_my_list_from_the_durable_row_without_an_account_read() {
+        let _serial = serial();
+        install_test_store();
+        let store = plx_nuvio_store::get().unwrap();
+        let key = durable_library_key("1");
+        let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &key);
+        let dir = temp_dir();
+        let account = super::Account::new(Some(&dir), "tok");
+        let session = plx_stremio::nuvio::Session {
+            access_token: "tok".into(), refresh_token: "refresh".into(), user_id: "u".into(),
+            expires_at_unix: (crate::shim_store::now_secs() + 3600) as u64,
+        };
+        account.save(Some(&session));
+        *account.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+        account.library.lock().unwrap_or_else(|e| e.into_inner()).profile = Some("1".into());
+        store_durable_library("1", &[plx_stremio::model::MetaPreview {
+            id: "tt-durable".into(), type_: "movie".into(), name: "Durable".into(),
+            ..Default::default()
+        }]);
+
+        let rows = account.saved_library(false).expect("the durable row must answer without the account");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "tt-durable");
+        // The seed is stamped old on purpose, but the in-flight revalidation keeps answering from
+        // it instead of making the Watchlist page pull again.
+        assert!(account.library.lock().unwrap_or_else(|e| e.into_inner()).refreshing);
+        let again = account.saved_library(false).expect("a second read joins the same revalidation");
+        assert_eq!(again[0].id, "tt-durable");
+
+        let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &key);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

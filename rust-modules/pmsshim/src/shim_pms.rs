@@ -28,6 +28,10 @@ use std::time::{Duration, Instant};
 /// real change and goes at once; the app reports every few seconds, and one API call per report
 /// would be a call per ten seconds for the length of a film.
 const WATCH_PUSH_INTERVAL: Duration = Duration::from_secs(60);
+/// How long a successful account watch-progress pull stays useful on disk. The pull has no
+/// "changed since" signal in the API, so a relaunch inside this window paints from the local redb
+/// rows and skips the RPC; a longer gap re-pulls before merging, as before.
+const WATCH_PULL_TTL: Duration = Duration::from_secs(15 * 60);
 
 /// The `video_id` Nuvio's own clients write for an episode whose addon id they did not have.
 /// The real episode is identified by the row's season/episode, not by this string.
@@ -3206,6 +3210,16 @@ impl Shim {
         }
     }
 
+    /// Whether a profile's account pull is due. Pure so the boot window policy can be pinned
+    /// without a live account: a missing or corrupt stamp is always due; a future stamp is not.
+    fn watch_pull_due(now: i64, last: Option<i64>, ttl_secs: i64) -> bool {
+        last.is_none_or(|at| now.saturating_sub(at) >= ttl_secs)
+    }
+
+    fn watch_pull_stamp_key(profile: u32) -> String {
+        format!("account_watch_pulled_at:{profile}")
+    }
+
     /// Pull the account's resume points and merge them into the local watch state, so Continue
     /// Watching draws what another device played. Runs off the caller's thread.
     pub fn pull_account_watch(&self) {
@@ -3217,12 +3231,31 @@ impl Shim {
         let Some(me) = self.me.get().and_then(|w| w.upgrade()) else {
             return;
         };
+        // The local watch rows are already durable; a relaunch inside the pull window paints them
+        // without another account RPC. A fault leaves the stamp untouched so the next launch
+        // retries rather than treating a failed pull as a successful one.
+        let profile = self.account.active_index();
+        let stamp_key = Self::watch_pull_stamp_key(profile);
+        let last = plx_nuvio_store::get()
+            .and_then(|s| s.get(plx_nuvio_store::Table::InstallPrefs, &stamp_key))
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|s| s.parse::<i64>().ok());
+        if !Self::watch_pull_due(now_secs(), last, WATCH_PULL_TTL.as_secs() as i64) {
+            return;
+        }
         let _ = std::thread::Builder::new()
             .name("pmsshim-watch".into())
             .spawn(move || {
                 let Ok(entries) = me.account.pull_watch_progress() else {
                     return;
                 };
+                if let Some(store) = plx_nuvio_store::get() {
+                    let _ = store.put(
+                        plx_nuvio_store::Table::InstallPrefs,
+                        &stamp_key,
+                        now_secs().to_string().as_bytes(),
+                    );
+                }
                 let mut merged = 0;
                 for e in entries {
                     // Cheap rejection first: the row snapshot is a meta fetch, so never pay for an
@@ -8116,7 +8149,10 @@ impl Shim {
                         json!({"Metadata": rows, "totalSize": items.len(), "offset": start}),
                     ));
                 }
-                match self.account.saved_library(true) {
+                // A read only paints the list; it must not re-pull the account before Home can
+                // paint. `saved_library(false)` serves the durable mirror and revalidates on a
+                // worker, and a confirmed add/remove has already refreshed the in-memory rows.
+                match self.account.saved_library(false) {
                     Ok(items) => {
                         let rows: Vec<_> = items
                             .iter()
@@ -14208,5 +14244,21 @@ mod compatibility_surface_tests {
             id: "tt1000001".into(),
         });
         assert_eq!(mc["Metadata"][0]["ratingKey"], other_rk.to_string());
+    }
+}
+
+#[cfg(test)]
+mod watch_pull_window_tests {
+    use super::Shim;
+
+    /// A relaunch shortly after a successful pull skips the account RPC; a longer gap re-pulls.
+    #[test]
+    fn the_account_watch_pull_has_a_bounded_relaunch_window() {
+        let ttl = super::WATCH_PULL_TTL.as_secs() as i64;
+        assert!(Shim::watch_pull_due(1000, None, ttl), "a missing stamp is always due");
+        assert!(!Shim::watch_pull_due(1000 + ttl - 1, Some(1000), ttl));
+        assert!(Shim::watch_pull_due(1000 + ttl, Some(1000), ttl));
+        assert!(!Shim::watch_pull_due(1000, Some(1000 + ttl), ttl), "a future stamp is not due");
+        assert_eq!(Shim::watch_pull_stamp_key(3), "account_watch_pulled_at:3");
     }
 }
