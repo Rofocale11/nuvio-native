@@ -19,8 +19,8 @@ lock-taking command. Its
 `bench --scene NAME` lane is the graded device counterpart of this host loop; debug install only,
 never stable, and no agent deploy without the owner's approval.
 To confirm or reproduce a regression
-in a fork-specific behavior, use the scenarios in `docs/nuvio/SCENARIO.md` (exact command, pass
-evidence and failure signature for each).
+in a fork-specific behavior, use the scenes in `tests/nuvio-fork-scenes.json` (exact keys, pass
+evidence and failure signature in each scene's `note`/`doc`).
 
 ## First time
 

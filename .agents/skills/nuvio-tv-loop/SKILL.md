@@ -20,7 +20,8 @@ device claim, and a TV run needs the one television and one app instance.
 ## When to load this skill
 
 - A bug only reproduces on the cross-compiled ARM install, not in `nuviolive` on the host.
-- A device-only behavior needs evidence (see the unpinned list in `docs/nuvio/SCENARIO.md`).
+- A device-only behavior needs evidence (see `doc.behaviors_with_no_host_scenario` in
+  `tests/nuvio-fork-scenes.json`).
 - A benchmark needs the app's own `loop=`/`fps=` heartbeat from the set, not the simulator.
 - You already hold a session from `tools/nuvio-tv.py start` and need to drive, assert or capture it.
 
@@ -82,7 +83,8 @@ Do not hold a lease while reading captures, editing code or building.
 Same run: LIVE boot proof lines, expected log lines or a11y ids, a shot you actually opened, and —
 for timing — a `bench` PASS from a release-profile binary with at least five post-warmup heartbeats.
 `expect` and `bench` fail closed; `log` retains the full event log locally. Record any new TV-only
-check's command, pass evidence and regression signature in `TV-LOOP.md` or `SCENARIO.md`.
+check's command, pass evidence and regression signature in `TV-LOOP.md` or in the `doc` block of
+`tests/nuvio-fork-scenes.json`.
 
 This lane grades UI heartbeat only. It proves nothing about LG decoding, the video plane, visible
 text rasterization or profiler-instrumented pacing; those need `profile-tv`, and playback stays

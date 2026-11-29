@@ -259,10 +259,10 @@ CI gate.
 A device check is confirmed only when the **same run** has (a) the LIVE boot proof lines, (b) the
 expected log lines or a11y ids, (c) a shot you actually opened, and — for timing — (d) a `bench`
 PASS from a release-profile binary with enough heartbeat samples. `expect` and `bench` fail closed;
-`log` retains the full event log locally instead of trusting a tail. `SCENARIO.md` pins the host
-behaviors and says which ones have no device result; when you add a TV-only check, record its exact
-command, pass evidence and regression signature there or in this file instead of leaving it to
-memory.
+`log` retains the full event log locally instead of trusting a tail.
+`tests/nuvio-fork-scenes.json` pins the host behaviors and says which ones have no device result;
+when you add a TV-only check, record its exact command, pass evidence and regression signature in
+this file or in that file's `doc` block instead of leaving it to memory.
 
 ## Limits and troubleshooting
 

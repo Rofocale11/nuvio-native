@@ -64,8 +64,9 @@ def build(data: dict, results: dict[str, tuple[str, str]], fork: dict | None = N
     if fork_scenes:
         fork_verdicts = Counter(results.get(s["name"], ("NOT RUN", ""))[0] for s in fork_scenes)
         lines += [
-            f"- Fork behavior scenes — all 16 `docs/nuvio/SCENARIO.md` pins plus the source "
-            f"picker, episode click, subtitle drill and catalog-shape checks: "
+            f"- Fork behavior scenes — all 16 S-pins plus the source picker, episode click, "
+            f"subtitle drill, catalog-shape and streams-retry checks, all in "
+            f"`tests/nuvio-fork-scenes.json`: "
             f"**{len(fork_scenes)}** — "
             f"{fork_verdicts['PASS']} PASS / {fork_verdicts['FAIL']} FAIL / "
             f"**{fork_verdicts['NOT RUN']} not run**",

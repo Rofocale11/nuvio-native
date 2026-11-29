@@ -12,9 +12,10 @@ real backend with an account-free identity — `plxnative-nuviolive` is that mod
 `plxnative-nuviofake` still exists for deterministic fixed-content tests; it is not the default.
 
 To confirm a regression in a fork-specific behavior (sealed boot, person enrichment, the Streams
-picker, privacy erase, playback), use the ready-made scenarios in `SCENARIO.md`: each names the
-command, the pass evidence and the failure signature. Generated coverage scenes in
-`tests/nuvio-fork-scenes.json` and `tests/nuvio-upstream-scenes.json` are driven by
+picker, privacy erase, playback), use the ready-made scenes in `tests/nuvio-fork-scenes.json`: each
+carries the exact keys and the pass/failure evidence in its `note`/`doc` fields. That file also holds
+the fork inventory and the list of behaviors with no host pin under `doc`, so prose and executable
+scenes live in one place. It and `tests/nuvio-upstream-scenes.json` are driven by
 `tools/nuvio-sim-scenes.py` (host-only, no TV). This document stays the "how to drive" guide.
 
 ## One-time setup
@@ -231,7 +232,7 @@ plane or device frame rate.
 - `tools/nuvio-sim.py` — the one-command agent driver.
 - `tools/nuvio-sim-scenes.py` — host-first runner for the generated fork and upstream scene sets.
 - `tools/nuvio-fixture-addon.py` — loopback Stremio addon for checks that need a real ratingKey
-  (subtitles drill-down, clear logo, resume, trailers); see `SCENARIO.md`. `--link-fault
+  (subtitles drill-down, clear logo, resume, trailers); see `tests/nuvio-fork-scenes.json`. `--link-fault
   '^/stream/@attempts=1,kind=503,min_start=0'` fails the first stream fan-out per item so the
   detail picker's Retry row can be driven end to end (`fork-streams-retry` in the fork scenes).
   Stremio paths have no page start, so `min_start` must be 0.

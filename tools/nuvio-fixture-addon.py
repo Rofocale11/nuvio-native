@@ -3,7 +3,7 @@
 
 Two shapes, one mechanism:
 
-    # Legacy single-title fixture (docs/nuvio/SCENARIO.md S12-S15):
+    # Legacy single-title fixture (the S12-S15 write-ups live in tests/nuvio-fork-scenes.json):
     python3 tools/nuvio-fixture-addon.py PORT tt33764258 /path/to/local.mp4
 
     # Full deterministic catalog mock (the fork's answer to upstream's mock_pms.py):

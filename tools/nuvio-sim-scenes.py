@@ -39,8 +39,8 @@ TMDB_FIXTURE = REPO / "tools" / "nuvio-tmdb-fixture.py"
 BENCH_ADDONS = REPO / "tests" / "nuvio-tv-benchmark-addons.json"
 DEFAULT_SCENES = REPO / "tests" / "nuvio-upstream-scenes.json"
 MEDIA_PLACEHOLDER = "@FIXTURE_MEDIA@"
-# S5/S13 of docs/nuvio/SCENARIO.md use this H.264 sample: the smaller stand-in is MPEG-4 Part 2,
-# which the host framing path refuses. Override with NUVIOTV_FIXTURE_MEDIA if it moves.
+# sc-s5-playback-pipeline / fork-subtitle-drill use this H.264 sample: the smaller stand-in is
+# MPEG-4 Part 2, which the host framing path refuses. Override with NUVIOTV_FIXTURE_MEDIA if it moves.
 DEFAULT_MEDIA = Path.home() / ".cache/plxnative-demo/src/sintel-film.mp4"
 
 
