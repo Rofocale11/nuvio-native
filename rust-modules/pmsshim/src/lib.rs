@@ -43,6 +43,7 @@ pub mod shim_catalog_cache;
 // chapter atoms. Kept in its own file so the merge surface is this one line plus a field and a
 // routing branch in shim_pms.rs.
 pub mod shim_credits;
+pub mod shim_introdb;
 // permanent IMDb -> TMDB id lookups (DETAIL-LATENCY Stage 2C). A new fork-owned
 // file keeps the only upstream edit in shim_pms.rs to visibility and four routed call sites.
 pub mod shim_tmdb_ids;

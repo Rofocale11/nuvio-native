@@ -499,7 +499,7 @@ impl Account {
             (_, ["pins", id]) => self.poll_pin(id.parse().unwrap_or(-1)),
             (_, ["user"]) => self.user(),
             (_, ["user", "profile"]) => self.user_profile(req),
-            // The shim really publishes intro/credits markers (chapter names and SkipDB), but
+            // The shim really publishes intro/credits markers (chapter names, IntroDB and SkipDB), but
             // upstream gates both automatic offers and the Settings rows on this plex.tv feature
             // list. Answer only the two grants we honour; never claim a Plex Pass the shim has.
             (_, ["features"]) => Response::json(&json!([
@@ -1324,7 +1324,7 @@ mod tests {
     }
 
     /// The marker grants are the ONLY feature list the shim can truthfully answer: it publishes
-    /// those markers from chapters/SkipDB, but it has no Plex Pass and must not claim one.
+    /// those markers from chapters/IntroDB/SkipDB, but it has no Plex Pass and must not claim one.
     #[test]
     fn the_features_route_grants_only_the_two_markers_we_publish() {
         let _serial = serial();

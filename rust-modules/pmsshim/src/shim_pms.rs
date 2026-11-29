@@ -764,6 +764,9 @@ pub struct Shim {
     /// SkipDB outro timestamps, warmed off the metadata path and cached for the
     /// process. A chapter from the file always wins; this is the fallback for chapter-less rips.
     skipdb: crate::shim_credits::CreditsCache,
+    /// IntroDB intro/recap/outro segments, warmed off the metadata path and cached for the
+    /// process. It supplies the kinds a file's chapter names did not; a named chapter still wins.
+    introdb: crate::shim_introdb::SegmentsCache,
     torrent_server: std::sync::RwLock<Option<String>>,
     /// Whether peer-to-peer streams may be offered at all (see [`Config::p2p_enabled`]). Read by
     /// [`Shim::torrent_server`], so every stream list, pick and resolve that goes through a
@@ -3064,6 +3067,7 @@ impl Shim {
             resolved: Mutex::new(HashMap::new()),
             imdb_ids: Mutex::new(HashMap::new()),
             skipdb: crate::shim_credits::CreditsCache::default(),
+            introdb: crate::shim_introdb::SegmentsCache::default(),
             torrent_server: std::sync::RwLock::new(cfg_ts),
             p2p_enabled: AtomicBool::new(cfg_p2p),
             audio_codecs: std::sync::RwLock::new(Vec::new()),
@@ -4223,9 +4227,17 @@ impl Shim {
                 let ep = parts.next()?.parse::<u32>().ok()?;
                 let se = parts.next()?.parse::<u32>().ok()?;
                 let tail = parts.next().unwrap_or("");
-                let imdb = is_imdb_id(tail)
-                    .then(|| tail.to_string())
-                    .or_else(|| self.imdb_base("series", series))?;
+                // Stremio conventionally writes `tt<series>:S:E`, but prefer an IMDb id on the
+                // series row when there is one: an addon that puts an EPISODE's own IMDb id in
+                // the video prefix would otherwise key every lookup on an id IntroDB never
+                // uses for TV.
+                let imdb = if is_imdb_id(series) {
+                    Some(series.to_string())
+                } else if is_imdb_id(tail) {
+                    Some(tail.to_string())
+                } else {
+                    self.imdb_base("series", series)
+                }?;
                 Some((imdb, Some(se), Some(ep)))
             }
             Ident::Season { .. } => None,
@@ -4246,6 +4258,37 @@ impl Shim {
         }
         let url = crate::shim_credits::url(&imdb, season, episode, duration_ms);
         self.skipdb.warm(key, url, duration_ms);
+        None
+    }
+
+    /// IntroDB answer from cache, or start ONE off-path lookup for the kinds the file's chapters
+    /// did not supply. `skipdb_key` is the shared IMDb join key: a title without one is simply not
+    /// looked up, because guessing an IMDb id would be worse than no answer. The first read warms
+    /// and publishes nothing; a later read of the same item sees the cached hit or settled miss.
+    fn introdb_segments(&self, ident: &Ident, duration_ms: i64) -> Option<crate::shim_introdb::Segments> {
+        if duration_ms <= 0 {
+            return None;
+        }
+        // A show row is not playable and carries no markers; only its episodes (and films) do.
+        // Without this, a show detail would burn a movie-mode lookup on the series' IMDb id.
+        if matches!(ident, Ident::Title { type_, .. } if is_series(type_)) {
+            return None;
+        }
+        let (imdb, season, episode) = match self.skipdb_key(ident) {
+            Some(k) => k,
+            None => {
+                plx_base::eventlog::log(&format!("introdb: no IMDb key for {ident:?}"));
+                return None;
+            }
+        };
+        let key = format!("{imdb}|{season:?}|{episode:?}");
+        if let Some(hit) = self.introdb.get(&key) {
+            plx_base::eventlog::log(&format!("introdb: {key} cached -> {hit:?}"));
+            return hit;
+        }
+        let url = crate::shim_introdb::url(&imdb, season, episode);
+        plx_base::eventlog::log(&format!("introdb: {key} warming {url}"));
+        self.introdb.warm(key, url, duration_ms);
         None
     }
 
@@ -6793,6 +6836,11 @@ impl Shim {
             );
             streams_wait = ranked_at.elapsed();
             let mut media = Vec::with_capacity(ranked.len().max(1));
+            // One item can carry both a front boundary and an ending. The file's named chapters
+            // are filled first; the crowd-sourced readers only supply what is left.
+            let mut markers: Vec<Value> = Vec::new();
+            let mut has_intro = false;
+            let mut has_credits = false;
             // Pre-probe the leading stream once the list is complete, off this request: the play that
             // usually follows a detail page then finds real fields (and a warmed source) waiting.
             if probe_index.is_none() && done && self.probes.has_prober() {
@@ -6848,17 +6896,13 @@ impl Shim {
                     // intro and final-credits chapters are published as ordinary PMS Markers so
                     // the app's Skip Intro / Up Next / Skip Credits chain needs no fork-specific
                     // branch. This is per ITEM, so episodes get them exactly as movies do.
-                    if row.get("Marker").is_none() {
-                        let mut markers = Vec::new();
-                        if let Some(m) = crate::shim_probe::credits_marker(p) {
-                            markers.push(m);
-                        }
-                        if let Some(m) = crate::shim_probe::intro_marker(p) {
-                            markers.push(m);
-                        }
-                        if !markers.is_empty() {
-                            row["Marker"] = json!(markers);
-                        }
+                    if let Some(m) = crate::shim_probe::credits_marker(p) {
+                        has_credits = true;
+                        markers.push(m);
+                    }
+                    if let Some(m) = crate::shim_probe::intro_marker(p) {
+                        has_intro = true;
+                        markers.push(m);
                     }
                     // publish the whole chapter list too. The app already parses
                     // PMS `Chapter[]` into its Chapters strip; the shim simply never had any rows
@@ -6892,18 +6936,53 @@ impl Shim {
                 row["duration"] = json!(d);
             }
             row["Media"] = Value::Array(media);
-            // no chapter credits in the file? Try the crowd-sourced fallback.
-            // The first read only WARMS it (never blocks); a later re-read of the same item gets
-            // the answer from cache and publishes the same PMS Marker shape as a real chapter.
-            if row.get("Marker").is_none() {
-                if let Some((start, end)) = self.skipdb_credits(&ident, row["duration"].as_i64().unwrap_or(0)) {
-                    row["Marker"] = json!([{
+            // Fill whatever the file did not name. Both readers warm off the metadata path: the
+            // first read starts ONE bounded GET and publishes nothing, a later read of the same
+            // item gets the cached answer. They publish the same PMS Marker shape as a chapter.
+            let duration = row["duration"].as_i64().unwrap_or(0);
+            if !has_intro || !has_credits {
+                if let Some(seg) = self.introdb_segments(&ident, duration) {
+                    plx_base::eventlog::log(&format!(
+                        "introdb: rk={rk} intro={:?} recap={:?} outro={:?}",
+                        seg.intro, seg.recap, seg.outro
+                    ));
+                    if !has_intro {
+                        if let Some((start, end)) = seg.intro.or(seg.recap) {
+                            markers.push(json!({
+                                "type": "intro",
+                                "startTimeOffset": start,
+                                "endTimeOffset": end,
+                                "final": false
+                            }));
+                        }
+                    }
+                    if !has_credits {
+                        if let Some((start, end)) = seg.outro {
+                            has_credits = true;
+                            markers.push(json!({
+                                "type": "credits",
+                                "startTimeOffset": start,
+                                "endTimeOffset": end,
+                                "final": true
+                            }));
+                        }
+                    }
+                }
+            }
+            // SkipDB's outro is the last crowd-sourced fallback (it can grade a cut that differs
+            // in duration, which IntroDB cannot). It only fills a still-missing ending.
+            if !has_credits {
+                if let Some((start, end)) = self.skipdb_credits(&ident, duration) {
+                    markers.push(json!({
                         "type": "credits",
                         "startTimeOffset": start,
                         "endTimeOffset": end,
                         "final": true
-                    }]);
+                    }));
                 }
+            }
+            if !markers.is_empty() {
+                row["Marker"] = json!(markers);
             }
         }
         Some((row, verdict, streams_wait))
@@ -9721,6 +9800,68 @@ mod playback_regressions {
         let markers = row["Marker"].as_array().expect("a credits marker");
         assert_eq!(markers[0]["type"], "credits");
         assert_eq!(markers[0]["startTimeOffset"], 1_200_000);
+    }
+
+    /// A generic-chapter title gets BOTH boundaries from a warmed IntroDB answer. Neither
+    /// chapter is named, so without the crowd-sourced answer there would be no markers at all.
+    #[test]
+    fn warmed_introdb_segments_reach_the_item_as_pms_markers() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1254207".into(),
+        });
+        shim.introdb.put_for_test(
+            "tt1254207|None|None".into(),
+            Some(crate::shim_introdb::Segments {
+                intro: Some((2_500, 58_000)),
+                recap: None,
+                outro: Some((1_200_000, 1_260_000)),
+            }),
+        );
+        shim.probes.set_prober(Arc::new(|_, _| {
+            Ok(crate::shim_probe::ProbeInfo {
+                container: "mkv".into(),
+                duration_ms: 1_260_000,
+                video_decodable: true,
+                chapters: vec![
+                    crate::shim_probe::Chapter { title: "Chapter 1".into(), start_ms: 0, end_ms: 120_000 },
+                    crate::shim_probe::Chapter { title: "Chapter 2".into(), start_ms: 120_000, end_ms: 1_260_000 },
+                ],
+                ..Default::default()
+            })
+        }));
+        let (row, _, _) = shim.item_probed(rk, Some(0)).expect("a probed item");
+        let markers = row["Marker"].as_array().expect("markers on the item");
+        assert_eq!(markers.len(), 2, "a front boundary and an ending");
+        let intro = markers.iter().find(|m| m["type"] == "intro").expect("intro");
+        assert_eq!(intro["startTimeOffset"], 2_500);
+        assert_eq!(intro["endTimeOffset"], 58_000);
+        let credits = markers.iter().find(|m| m["type"] == "credits").expect("credits");
+        assert_eq!(credits["startTimeOffset"], 1_200_000);
+        assert_eq!(credits["final"], true);
+    }
+
+    /// IntroDB keys TV by the SERIES IMDb id + S/E, not by an episode's own IMDb id. Prefer the
+    /// series row when it carries one, even if an addon wrote an episode id into the video prefix.
+    #[test]
+    fn an_episode_lookup_uses_the_series_imdb_id_not_an_episode_id() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let rk = shim.episode_key("tt0944947", "tt0600225:1:2");
+        let ident = shim.keys.ident(rk).expect("an episode ident");
+        assert_eq!(
+            shim.skipdb_key(&ident),
+            Some(("tt0944947".into(), Some(1), Some(2)))
+        );
+        // A show row is not playable and must not burn a movie-mode lookup.
+        let show = Ident::Title { type_: "series".into(), id: "tt0944947".into() };
+        assert_eq!(shim.introdb_segments(&show, 1_000_000), None);
     }
 
     #[test]

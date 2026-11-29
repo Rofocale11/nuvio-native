@@ -71,11 +71,14 @@ decode — are named in the last section and are not counted as fork additions.
   name, size and height for a direct/debrid stream; an explicit picker choice wins, and a source
   the addons no longer offer is ignored. A season pack is addressed by `(hash, file_idx)`, so Next
   opens the following file rather than a stale URL.
-- Up Next resolves its boundary in three layers: a named credits chapter in the container, then a
-  SkipDB `outro` for chapter-less files, then the original 30-second tail. A short named opening
-  chapter — starting in the first tenth and ending within the first quarter, or ten minutes — is
-  published as an `intro` marker for Skip Intro. Both answers travel as ordinary PMS markers, so
-  the app's existing chain handles them.
+- Up Next resolves its boundary in four layers: a named credits chapter in the container, then an
+  IntroDB `outro` keyed by IMDb id and aired-order season/episode, then a SkipDB `outro`, then the
+  original 30-second tail. A short named opening chapter — starting in the first tenth and ending
+  within the first quarter, or ten minutes — is published as an `intro` marker for Skip Intro;
+  IntroDB's `intro`/`recap` fills the same slot when the file has no named opening. Generic
+  `Chapter N` titles are not boundaries. Both crowd-sourced readers warm off the metadata path and
+  cache the answer, and every answer travels as an ordinary PMS marker, so the app's existing chain
+  handles them.
 - Torrent payload is bounded: a 32 MiB streaming window plus an 8 MiB verified-piece cache, held
   in RAM-backed tmpfs as a sparse file. Fetching is limited, upload is capped, and inactive or
   warm torrents have no timeout — the app decides when a stream ends.
