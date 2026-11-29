@@ -1,14 +1,15 @@
 # Nuvio Native architecture
 
-Nuvio Native is a fork of PlxNative (GPL-3.0-or-later, upstream GLinnik21/plx-native@4e454ea) that
-browses and plays content from Stremio addons — the same addons a user configured in Nuvio — with
-PlxNative's GPU-rendered UI and native Starfish/ACB video pipeline.
+Nuvio Native is a fork of PlxNative (GPL-3.0-or-later, upstream GLinnik21/plx-native; the fixed
+import point is recorded in `MERGE-AUDIT-HISTORY.md`) that browses and plays content from Stremio
+addons — the same addons a user configured in Nuvio — with PlxNative's GPU-rendered UI and native
+Starfish/ACB video pipeline.
 
-Current state (audited 2026-11-29): the product branch is `nuvio-native`; the deployed 0.10.0
-stable build runs the v0.1.5 engine after the reverted v0.1.7 migration, and the upstream merge
-landed at `e618494cc`. The sections below are snapshots, not claims about a future commit. Dated
-delivery history lives in `HANDOFF.md` and `VALIDATION.md`; the upstream conflict surface is in
-`MERGE-AUDIT-HISTORY.md`.
+Current state: the product branch is `nuvio-native`; the deployed 0.10.0 stable build runs the
+v0.1.5 engine after the reverted v0.1.7 migration. The current upstream merge point and its gate
+results are recorded in `MERGE-AUDIT.md`. The sections below are snapshots, not claims about a
+future commit. Dated delivery history lives in `HANDOFF.md` and `VALIDATION.md`; the upstream
+conflict surface is in `MERGE-AUDIT-HISTORY.md`.
 
 ## Findings that drive the design
 

@@ -246,17 +246,15 @@ loaded account addons. English audio default behavior was host-tested then; the 
 both it and the P7 fallback on the 7500PSC on 2026-11-25 (see Current tree below).
 See `VALIDATION.md` for the stable install's final checks.
 
-## Current tree (snapshot audited 2026-11-29)
+## Current tree
 
-The contracts above still describe the shipped path; the gate counts in this snapshot are dated,
-and the merge tree's 151-step `make check` result is recorded in `MERGE-AUDIT.md`. The 0.10.0 stable build from `84a00aa68`
-(Addons page, P2P switch default ON, three hidden Playback rows) was deployed with
-`make FLAVOR=stable RELEASE=1 deploy` — `verify-deploy: 50 files match` — and the owner
-confirmed it works. Full `make check` runs on this tree and the two after it reported
-**146 steps — all ok** (app 1491, `plx_media` 2501, `plx_screens` 2347, `plx_data` 1667,
-`plx_plex` 839; Python harness 753 tests). The three `transcoder.rs` lossy-gate failures
-mentioned in older validation notes were fixed by an earlier `make check` alignment pass.
-`1db875cc8` is documentation only.
+The contracts above still describe the shipped path. The current upstream merge point and its gate
+results are recorded in `MERGE-AUDIT.md`; earlier gate counts are dated snapshots in
+`VALIDATION.md` and `HANDOFF.md`. The deployed 0.10.0 stable build (Addons page, P2P switch
+default ON, three hidden Playback rows) was deployed with `make FLAVOR=stable RELEASE=1 deploy`
+— `verify-deploy: 50 files match` — and the owner confirmed it works. The three `transcoder.rs`
+lossy-gate failures mentioned in older validation notes were fixed by an earlier `make check`
+alignment pass. Re-run the gates before treating any older count as current.
 
 Owner device verification (2026-11-25, 7500PSC): the P7 HDR10 fallback, the dedicated
 `plx_nuvio_probe` sim-probe comparison, the English audio default on a newly started stream,

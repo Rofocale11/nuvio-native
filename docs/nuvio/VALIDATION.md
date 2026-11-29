@@ -1,16 +1,15 @@
 # Nuvio Native validation
 
-## Current status (audited 2026-11-29)
+## Current status
 
-The dated sections below are historical snapshots; this section describes the branch as audited,
-not a future commit. The product branch is `nuvio-native`; the upstream merge landed at
-`e618494cc`, and its `make check` recorded **151 steps — all ok** in `MERGE-AUDIT.md`. The older
-trees behind `84a00aa68`, `e0b584c0c` and `9e215acce` each passed their own **146-step** gate
-(app 1491, `plx_media` 2501, `plx_screens` 2347, `plx_data` 1667 and `plx_plex` 839; Python harness
-753 tests). The first `e0b584c0c` attempt flaked `ci/test_disk_budget.py` on git
-auto-maintenance and was rerun clean; `9e215acce` removes that flake. `1db875cc8` was
-documentation only. The deployed 0.10.0 stable build runs the v0.1.5 engine after the reverted
-v0.1.7 migration. A count in a dated section below is evidence for that tree, not for today's.
+The dated sections below are historical snapshots; this section is maintained against the tree
+recorded in `MERGE-AUDIT.md`, not against a future commit. The product branch is `nuvio-native`.
+The current upstream merge point, its landing commit and its gate results live in `MERGE-AUDIT.md`.
+The earlier 146-step gates — all ok (app 1491, `plx_media` 2501, `plx_screens` 2347, `plx_data`
+1667 and `plx_plex` 839; Python harness 753 tests) — and the `ci/test_disk_budget.py` flake an
+earlier run hit and a later pass removed are recorded in the dated sections below. The deployed
+0.10.0 stable build runs the v0.1.5 engine after the reverted v0.1.7 migration. A count in a dated
+section is evidence for that tree, not for today's — rerun `make check` before claiming a pass.
 
 ### Agent host loop (2026-11-26, uncommitted)
 
@@ -259,8 +258,8 @@ Three known limits, not claimed as verified:
   is `/tmp`.
 - `plx_plex` had three pre-existing `transcoder.rs` failures at that time (the fork had added
   `opus` to the codec list without updating those expectations). The later `make check` alignment
-  pass fixed the expectations; `plx_plex` was 826/0 at `eef501647` and is 839/0 in the current
-  tree.
+  pass fixed the expectations: `plx_plex` was 826/0 at `eef501647`, and a later gate recorded
+  839/0. The hash names that tree, not today's.
 
 At that time the owner still needed to check relaunch persistence of a Settings pick, and that
 addons, My List and watch state load after the switch. Later (2026-11-25) the owner confirmed
@@ -277,7 +276,7 @@ from this snapshot has been replaced by the in-process C engine with a Settings 
 was not configured or tested here.
 
 
-## BetterPosters and My List follow-up
+## BetterPosters and My List follow-up (historical snapshot)
 
 The public BetterPosters configure page generates the IMDb poster URL pattern and
 advertises uppercase `RT` as its Rotten Tomatoes source. A live Matrix poster fetch

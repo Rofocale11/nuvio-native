@@ -1,12 +1,13 @@
 # Nuvio Native handoff
 
-## Current status (audited 2026-11-29)
+## Current status
 
 Everything from "Build and TV" below is the original 2026-10-10 snapshot, kept as history. The
 product branch is `nuvio-native` in https://github.com/Rofocale11/nuvio-native; the authoritative
-old fork is https://github.com/Rofocale11/nuvio-native-old (branch `nuvio-native`) at
-`83339172d`. The upstream merge landed at `e618494cc` and the deployed 0.10.0 stable build runs
-the v0.1.5 engine after the reverted v0.1.7 migration. Facts that supersede the snapshot:
+old fork is https://github.com/Rofocale11/nuvio-native-old (branch `nuvio-native`), pinned in
+`MERGE-AUDIT-HISTORY.md`. The current upstream merge point is recorded in `MERGE-AUDIT.md`, and the
+deployed 0.10.0 stable build runs the v0.1.5 engine after the reverted v0.1.7 migration. Facts that
+supersede the snapshot:
 
 - Version **0.10.0**, app id `com.nuvionative.app` (debug `.debug`); all packaging witnesses
   agree and `requiredPermissions` is empty. IPKs: `pkg/com.nuvionative.app_0.10.0_arm.ipk` and
@@ -19,13 +20,13 @@ the v0.1.5 engine after the reverted v0.1.7 migration. Facts that supersede the 
   and Settings > Addons lists/flips installed addons; Default quality, Direct Play and Playback
   engine rows are hidden, not deleted. A torrent/debrid diagnostics panel replaced the inert
   playback-controller placeholders.
-- At the 2026-11-25 snapshot, four commits after the last documented tree (`eef501647`): `84a00aa68` (Catalogs selector in
-  the Movies/TV Shows header), `e0b584c0c` (explicit addon failures, catalog/subtitle warm
-  caches), `9e215acce` (GC fixture flake fix) and `1db875cc8` (documentation only). The full
-  `make check` gate passed on each of the first three trees: **146 steps — all ok** (app 1491,
+- A 2026-11-25 snapshot added the Catalogs selector in the Movies/TV Shows header, explicit addon
+  failures with warm catalog/subtitle caches, a GC fixture flake fix and a documentation-only pass.
+  The full `make check` gate passed on each of the first three: **146 steps — all ok** (app 1491,
   `plx_media` 2501, `plx_screens` 2347, `plx_data` 1667, `plx_plex` 839; Python harness 753
-  tests). The local stable IPK and deployed set predate `e0b584c0c`.
-- The stable 0.10.0 build from `84a00aa68` was deployed with `make FLAVOR=stable RELEASE=1 deploy`
+  tests). The local stable IPK and deployed set predate that snapshot. The named changes remain in
+  `git log`; their hashes are deliberately not repeated here because they drift.
+- The deployed 0.10.0 stable build was deployed with `make FLAVOR=stable RELEASE=1 deploy`
   (`verify-deploy: 50 files match`) and the owner confirmed it works.
 - On 2026-11-25 the owner confirmed on the `45UR7500PSC` all previously open device items:
   DTS/TrueHD/Opus in-app stereo PCM decode in Auto (no native path on this set), the Catalogs
