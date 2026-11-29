@@ -101,6 +101,15 @@ pub fn start_on(backend: Arc<dyn Backend>, cfg: Config, host: &str, port: u16) -
             s3.watch.set_profile(index);
             s3.pull_account_watch();
         }));
+        // Fork Rofocale11: a QR approval must hold Home until the account's addons, deck and list
+        // have landed. Reuse the profile-switch hold instead of blocking the PIN response, which
+        // made the client time out. Weak keeps the gate from pinning the shim it holds open.
+        let weak = Arc::downgrade(&shim);
+        shim.account.set_sign_in_gate(Arc::new(move |profile| {
+            if let Some(shim) = weak.upgrade() {
+                shim.begin_sign_in_hold(profile);
+            }
+        }));
         shim.pull_account_watch();
     }
     let s2 = shim.clone();

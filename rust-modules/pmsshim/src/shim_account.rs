@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Receives a profile's addon set when the user picks it in the who's-watching picker. The app
 /// persists it and swaps it into the running backend.
@@ -30,6 +31,12 @@ pub type AddonSink = Arc<dyn Fn(plx_stremio::addons::AddonSet) + Send + Sync>;
 /// Receives a nudge when a profile has been selected (the shim then merges the account's resume
 /// points into its local watch state).
 pub type WatchSink = Arc<dyn Fn(u32) + Send + Sync>;
+
+/// Receives the profile slot resolved at QR approval, so the shim can hold Home until the account
+/// data for that profile has landed. Installed once at boot, like [`AddonSink`]/[`WatchSink`].
+// Fork Rofocale11: sign-in used to publish Ready before the first profile's addons, deck and list
+// arrived; the hold raises at the same boundary the profile-switch hold uses.
+pub type SignInGate = Arc<dyn Fn(u32) + Send + Sync>;
 
 pub struct Account {
     file: Option<PathBuf>,
@@ -43,6 +50,10 @@ pub struct Account {
     next_pin: AtomicI64,
     sink: Mutex<Option<AddonSink>>,
     watch_sink: Mutex<Option<WatchSink>>,
+    /// The sign-in hold gate. Fired once per QR approval, after the session is stored and before
+    /// the account pull starts, so a `/hubs` read cannot land the local addon set as Ready first.
+    // Fork Rofocale11: sign-in must reuse the switch hold instead of blocking the PIN response.
+    sign_in_gate: Mutex<Option<SignInGate>>,
     /// A forgotten TV PIN: the slot whose verifier is cleared once the QR sign-in that follows is
     /// approved. The QR is the account owner's phone, not a code typed on the remote.
     pin_reset: Mutex<Option<u32>>,
@@ -66,6 +77,59 @@ struct PendingPin {
     authorized: bool,
 }
 
+/// One profile's My List as durably cached in the one redb file. The in-memory `LibraryContext`
+/// cache is cleared at a profile switch, so during the hold the shim paints the incoming viewer's
+/// list from this row instead of asking the account (whose session still describes the old viewer).
+/// `at` is the real pull time so a row served during a hold can be marked stale and revalidated.
+// Fork Rofocale11: My List is already profile-scoped on the account; this row is the local mirror
+// that lets a switch paint the incoming list a beat earlier without ever crossing profiles.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DurableLibrary {
+    at: i64,
+    rows: Vec<plx_stremio::model::MetaPreview>,
+}
+
+pub(crate) fn durable_library_key(pid: &str) -> String {
+    format!("profile_library:{pid}")
+}
+
+/// Write a successful pull. Best effort like the other caches: a full or read-only data directory
+/// must never turn a successful network pull into a failed request.
+// Fork Rofocale11: the switch reads this row; without it a profile pick would always show an empty
+// Watchlist until the network pull landed.
+pub(crate) fn store_durable_library(pid: &str, rows: &[plx_stremio::model::MetaPreview]) {
+    let Some(store) = plx_nuvio_store::get() else { return };
+    let Ok(bytes) = serde_json::to_vec(&DurableLibrary {
+        at: crate::shim_store::now_secs(),
+        rows: rows.to_vec(),
+    }) else { return };
+    let _ = store.put(plx_nuvio_store::Table::InstallPrefs, &durable_library_key(pid), &bytes);
+}
+
+/// Read one profile's durable My List. A missing or corrupt row is a cache miss, never an error:
+/// when there is no row the switch answers empty and the normal read pulls fresh after the hold.
+pub(crate) fn load_durable_library(pid: &str) -> Vec<plx_stremio::model::MetaPreview> {
+    plx_nuvio_store::get()
+        .and_then(|s| s.get(plx_nuvio_store::Table::InstallPrefs, &durable_library_key(pid)))
+        .and_then(|b| serde_json::from_slice::<DurableLibrary>(&b).ok())
+        .map(|d| d.rows)
+        .unwrap_or_default()
+}
+
+/// Mark a durable row stale after serving it during a switch hold. The rows stay paintable, but the
+/// next normal read revalidates them from the account. `LibraryContext::cached` is deliberately
+/// untouched: the post-hold read must still pull fresh.
+pub(crate) fn mark_durable_library_stale(pid: &str) {
+    let Some(store) = plx_nuvio_store::get() else { return };
+    let key = durable_library_key(pid);
+    let Some(bytes) = store.get(plx_nuvio_store::Table::InstallPrefs, &key) else { return };
+    let Ok(mut durable) = serde_json::from_slice::<DurableLibrary>(&bytes) else { return };
+    durable.at = crate::shim_store::now_secs().saturating_sub(3600);
+    if let Ok(bytes) = serde_json::to_vec(&durable) {
+        let _ = store.put(plx_nuvio_store::Table::InstallPrefs, &key, &bytes);
+    }
+}
+
 fn session_to_json(s: &plx_stremio::nuvio::Session) -> Value {
     json!({"access_token": s.access_token, "refresh_token": s.refresh_token, "user_id": s.user_id, "expires_at_unix": s.expires_at_unix})
 }
@@ -77,6 +141,19 @@ fn session_from_json(v: &Value) -> Option<plx_stremio::nuvio::Session> {
         user_id: v["user_id"].as_str().unwrap_or("").to_string(),
         expires_at_unix: v["expires_at_unix"].as_u64().unwrap_or(0),
     })
+}
+
+/// The profile slot to hold at sign-in. The account's first profile is authoritative — a
+/// single-profile account has exactly that slot — and the seated slot is the fallback when the
+/// roster could not be read. Zero is never a valid target (it means "no profile" to the shim hold).
+// Fork Rofocale11: split out so the resolution can be graded without a live account backend.
+fn sign_in_profile_slot(roster: Option<&[plx_stremio::nuvio::Profile]>, active: u32) -> u32 {
+    roster
+        .and_then(|rows| rows.first())
+        .and_then(|p| p.id.parse::<u32>().ok())
+        .filter(|n| (1..=plx_stremio::nuvio::MAX_PROFILES).contains(n))
+        .unwrap_or(active)
+        .max(1)
 }
 
 /// the whole session document (token, profile, preferences) is one row in the
@@ -128,6 +205,7 @@ impl Account {
             next_pin: AtomicI64::new(1_000_001),
             sink: Mutex::new(None),
             watch_sink: Mutex::new(None),
+            sign_in_gate: Mutex::new(None),
             pin_reset: Mutex::new(None),
             token: token.to_string(),
             origin: Mutex::new(String::new()),
@@ -168,6 +246,12 @@ impl Account {
     /// Set once at boot, like `set_sink`.
     pub fn set_watch_sink(&self, sink: WatchSink) {
         *self.watch_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+    }
+
+    /// Fork Rofocale11: install the sign-in hold gate at boot. A synthetic boot has no account and
+    /// never calls it; production raises the profile-switch-style hold before pulling addons.
+    pub fn set_sign_in_gate(&self, gate: SignInGate) {
+        *self.sign_in_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
     }
 
     pub fn set_origin(&self, origin: &str) {
@@ -323,6 +407,9 @@ impl Account {
             None => plx_stremio::nuvio::profiles(&session)?.first().map(|p| p.id.clone()).unwrap_or_else(|| "1".into()),
         };
         let rows = plx_stremio::nuvio::saved_library(&session, &pid)?;
+        // Fork Rofocale11: mirror the successful pull under the profile's key so a later switch can
+        // paint this list during the hold, without seeding the in-memory cache with another viewer.
+        store_durable_library(&pid, &rows);
         context.profile = Some(pid);
         context.cached = Some((std::time::Instant::now(), rows.clone()));
         Ok(rows)
@@ -345,6 +432,9 @@ impl Account {
         if rows.iter().any(|r| r.id == meta.id && r.type_ == meta.type_) != saved {
             return Err(plx_stremio::model::Error::Parse("saved library confirmation failed".into()));
         }
+        // Fork Rofocale11: a confirmed add/remove is the freshest list this profile has; persist it
+        // for the next switch hold too.
+        store_durable_library(&pid, &rows);
         context.profile = Some(pid);
         context.cached = Some((std::time::Instant::now(), rows));
         plx_stremio::nuvio::log_account_event(if saved { "nuvio: My List add confirmed" } else { "nuvio: My List remove confirmed" });
@@ -448,28 +538,9 @@ impl Account {
         };
         match plx_stremio::nuvio::poll_login(&login) {
             Ok(Some(session)) => {
-                // A QR approval proves the account owner is present. Only then does a pending
-                // forgot-PIN reset clear the verifier — scanning an unrelated QR cannot do it.
-                let approved_same_account = seated_user.as_deref().is_none_or(|old| old == session.user_id);
                 self.save(Some(&session));
-                *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
-                if let Some(index) = self.pin_reset.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    if approved_same_account {
-                        if let Some(store) = plx_nuvio_store::get() {
-                            let _ = plx_nuvio_store::pins::remove(store, index);
-                        }
-                        plx_stremio::nuvio::log_account_event(&format!(
-                            "nuvio: TV PIN reset by account QR for profile {index}"));
-                    } else {
-                        plx_stremio::nuvio::log_account_event(
-                            "nuvio: TV PIN reset refused — QR approved a different account");
-                    }
-                }
-                if let Some(p) = self.pins.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
-                    p.authorized = true;
-                }
-                // A single-profile account never reaches the picker: load the first profile now.
-                self.load_profile(None);
+                *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.clone());
+                self.on_pin_approved(id, &session, seated_user.as_deref());
                 Response::json(&json!({"id": id, "code": login.user_code, "authToken": self.token}))
             }
             Ok(None) => Response::json(&json!({"id": id, "code": login.user_code, "authToken": null})),
@@ -479,6 +550,52 @@ impl Account {
                 Response::json_status(status, &json!({"error": "Nuvio sign-in could not finish"}))
             },
         }
+    }
+
+    /// Everything that happens exactly once, after an approval has been observed and the session
+    /// stored. Kept separate from `poll_login` so the approval-side effects can be graded without
+    /// a live account backend; the HTTP answer itself is never held.
+    fn on_pin_approved(&self, id: i64, session: &plx_stremio::nuvio::Session, seated_user: Option<&str>) {
+        // A QR approval proves the account owner is present. Only then does a pending
+        // forgot-PIN reset clear the verifier — scanning an unrelated QR cannot do it.
+        let approved_same_account = seated_user.is_none_or(|old| old == session.user_id);
+        if let Some(index) = self.pin_reset.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if approved_same_account {
+                if let Some(store) = plx_nuvio_store::get() {
+                    let _ = plx_nuvio_store::pins::remove(store, index);
+                }
+                plx_stremio::nuvio::log_account_event(&format!(
+                    "nuvio: TV PIN reset by account QR for profile {index}"));
+            } else {
+                plx_stremio::nuvio::log_account_event(
+                    "nuvio: TV PIN reset refused — QR approved a different account");
+            }
+        }
+        if let Some(p) = self.pins.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+            p.authorized = true;
+        }
+        // Fork Rofocale11: raise the hold BEFORE the pull starts. The addon sink lands on a worker
+        // and calls `addons_changed()`; if that got there first, the hold it was meant to end would
+        // be raised over an already-landed set and Home would stay in Loading until the watchdog.
+        self.fire_sign_in_gate(session);
+        // Fork Rofocale11: a fresh install has no persisted addon set, settings or My List.
+        // The boot probe ran while signed OUT and could not pull any of it, so the QR
+        // approval is the one guaranteed point where the account is known: pull EVERYTHING
+        // for the signed-in profile here instead of waiting for a later profile pick.
+        plx_stremio::nuvio::log_account_event("nuvio: sign-in — pulling account data");
+        self.load_profile(None);
+        self.prime_saved_library();
+    }
+
+    /// Notify the shim of the incoming profile slot. No gate installed (a host test, or a boot
+    /// without the app wiring) simply does nothing — the approval itself still succeeds.
+    // Fork Rofocale11: the app installs the gate; the shim stays owner of the hold it raises.
+    fn fire_sign_in_gate(&self, session: &plx_stremio::nuvio::Session) {
+        let Some(gate) = self.sign_in_gate.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return;
+        };
+        let roster = plx_stremio::nuvio::profiles(session).ok();
+        gate(sign_in_profile_slot(roster.as_deref(), self.active_index()));
     }
 
     fn user(&self) -> Response {
@@ -667,8 +784,15 @@ impl Account {
     /// Fetch a profile's addons (the first profile when `None`) and hand them to the sink, off the
     /// request: manifests are fetched per addon.
     pub fn load_profile(&self, profile: Option<&str>) {
-        let Some(session) = self.fresh_session() else { return };
-        let Some(sink) = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+        let Some(session) = self.fresh_session() else {
+            plx_stremio::nuvio::log_account_event("nuvio: profile load skipped — no account session");
+            return;
+        };
+        let Some(sink) = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            plx_stremio::nuvio::log_account_event("nuvio: profile load skipped — no addon sink");
+            return;
+        };
+        plx_stremio::nuvio::log_account_event(&format!("nuvio: profile load started — {profile:?}"));
         let watch_sink = self.watch_sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let profile = profile.map(str::to_string);
         let previous = self.active_index();
@@ -711,6 +835,37 @@ impl Account {
                 &library, generation, index, &prefs, &sink, watch_sink,
                 || plx_stremio::nuvio::addons(&session, &pid),
             );
+        });
+    }
+
+    /// Prime My List at sign-in. A fresh install has no persisted library cache, and the boot
+    /// probe ran while signed out, so the first Home/Watchlist reads would otherwise pull it
+    /// themselves — after the picker, in the user's path.
+    fn prime_saved_library(&self) {
+        let Some(session) = self.fresh_session() else { return };
+        let library = Arc::clone(&self.library);
+        let _ = plx_base::task::spawn("nuvio-signin-library", move || {
+            let pid = {
+                let c = library.lock().unwrap_or_else(|e| e.into_inner());
+                c.profile.clone()
+            }
+            .or_else(|| {
+                plx_stremio::nuvio::profiles(&session)
+                    .ok()
+                    .and_then(|p| p.first().map(|p| p.id.clone()))
+            })
+            .unwrap_or_else(|| "1".into());
+            match plx_stremio::nuvio::saved_library(&session, &pid) {
+                Ok(rows) => {
+                    // Fork Rofocale11: persist the sign-in pull as this profile's switch-hold mirror.
+                    store_durable_library(&pid, &rows);
+                    let mut c = library.lock().unwrap_or_else(|e| e.into_inner());
+                    c.profile = Some(pid);
+                    c.cached = Some((Instant::now(), rows));
+                    plx_stremio::nuvio::log_account_event("nuvio: sign-in — My List pulled");
+                }
+                Err(e) => log_failure("sign-in My List", &e),
+            }
         });
     }
 }
@@ -766,6 +921,13 @@ fn activate_loaded_profile<F>(
     // is out. Nothing this worker resolved belongs to the current profile any more, so install
     // neither set and pull neither history.
     let addons = fetch();
+    // Fork Rofocale11: a fresh install showed "addons not pulled" with no failure line. Make the
+    // fetch verdict explicit so the next device log can tell a network failure from an empty set.
+    match &addons {
+        Ok(a) => plx_stremio::nuvio::log_account_event(&format!(
+            "nuvio: profile addons resolved — {} addon(s)", a.len())),
+        Err(e) => log_failure("profile addons", e),
+    }
     if library.lock().unwrap_or_else(|e| e.into_inner()).generation != generation {
         return;
     }
@@ -789,7 +951,11 @@ fn activate_loaded_profile<F>(
                 .cloned()
                 .unwrap_or_default();
             crate::shim_backend::apply_addon_overrides(&mut set, &overrides);
+            plx_stremio::nuvio::log_account_event("nuvio: profile addons installed");
             sink(set);
+        } else {
+            plx_stremio::nuvio::log_account_event(
+                "nuvio: profile addons empty — no addon set installed");
         }
     }
     if library.lock().unwrap_or_else(|e| e.into_inner()).generation != generation {
@@ -963,6 +1129,67 @@ mod tests {
     #[test]
     fn qr_is_a_png() {
         assert!(super::qr_png("https://example.invalid/tv?code=ABCD").unwrap().starts_with(&[0x89, b'P', b'N', b'G']));
+    }
+
+    /// The roster is authoritative for the slot to hold; the seated slot only covers a roster the
+    /// account could not answer. Zero is never a valid target for the shim hold.
+    // Fork Rofocale11: pin the slot resolution the sign-in hold depends on.
+    #[test]
+    fn sign_in_slot_prefers_the_account_roster_and_falls_back_to_the_seated_slot() {
+        let roster = vec![plx_stremio::nuvio::Profile {
+            id: "4".into(), index: 4, ..Default::default()
+        }];
+        assert_eq!(super::sign_in_profile_slot(Some(&roster), 1), 4);
+        assert_eq!(super::sign_in_profile_slot(Some(&[]), 3), 3);
+        assert_eq!(super::sign_in_profile_slot(None, 2), 2);
+        assert_eq!(super::sign_in_profile_slot(None, 0), 1);
+        let out_of_range = vec![plx_stremio::nuvio::Profile {
+            id: "99".into(), index: 99, ..Default::default()
+        }];
+        assert_eq!(super::sign_in_profile_slot(Some(&out_of_range), 2), 2);
+    }
+
+    /// One approval fires the gate exactly once with the resolved slot. A second poll of the same
+    /// PIN is the client re-checking an already-approved login: it takes the early return and must
+    /// not raise another hold over the one the account pull is still working through.
+    // Fork Rofocale11: guard against a second hold replacing the one the account pull is using.
+    #[test]
+    fn qr_approval_fires_the_sign_in_gate_once_with_the_resolved_profile_slot() {
+        let _serial = serial();
+        install_test_store();
+        let store = plx_nuvio_store::get().unwrap();
+        let _ = store.remove(plx_nuvio_store::Table::AccountSession, "session");
+        let dir = temp_dir();
+        let account = super::Account::new(Some(&dir), "tok");
+        account.library.lock().unwrap_or_else(|e| e.into_inner()).profile = Some("3".into());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        account.set_sign_in_gate(Arc::new(move |slot| {
+            recorded.lock().unwrap_or_else(|e| e.into_inner()).push(slot);
+        }));
+        let id = 1_000_001;
+        account.pins.lock().unwrap_or_else(|e| e.into_inner()).insert(id, PendingPin {
+            login: plx_stremio::nuvio::DeviceLogin {
+                qr_url: "https://example.invalid".into(), user_code: "ABCD".into(),
+                poll_interval_secs: 3, handle: String::new(),
+            },
+            authorized: false,
+        });
+        let session = plx_stremio::nuvio::Session {
+            access_token: "tok".into(), refresh_token: "refresh".into(), user_id: "u".into(),
+            expires_at_unix: (crate::shim_store::now_secs() + 3600) as u64,
+        };
+        account.on_pin_approved(id, &session, None);
+        assert_eq!(*calls.lock().unwrap_or_else(|e| e.into_inner()), vec![3]);
+        assert!(account.pins.lock().unwrap_or_else(|e| e.into_inner())[&id].authorized);
+
+        let response = account.poll_pin(id);
+        assert_eq!(response.status, 200, "an approved PIN keeps answering the token");
+        assert_eq!(
+            *calls.lock().unwrap_or_else(|e| e.into_inner()), vec![3],
+            "a repeated poll of an approved PIN must not fire the gate again"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

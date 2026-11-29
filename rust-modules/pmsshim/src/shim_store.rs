@@ -364,6 +364,32 @@ impl WatchState {
         v.sort_by_key(|(_, w, _)| -w.last_viewed_at);
         v
     }
+
+    /// The same resume rows for a profile OTHER than the active one, read straight from that
+    /// profile's durable redb row. At a switch boundary `set_profile` has not run yet (it waits for
+    /// the watch sink, after the addon fetch), so `inner` still describes the outgoing viewer while
+    /// the incoming Home is already being painted. This reads the incoming profile's own key
+    /// without touching `self.profile` or `self.inner`, so no person's progress can leak into
+    /// another's. A missing or corrupt row is an ordinary cache miss — an empty Vec, never an error.
+    // Fork Rofocale11: watch state is already durable per profile; the switch hold can paint the
+    // incoming viewer's Continue Watching from it instead of waiting for the watch sink.
+    pub fn in_progress_for(&self, profile: u32) -> Vec<(i64, Watch, serde_json::Value)> {
+        let file = plx_nuvio_store::get()
+            .and_then(|s| {
+                s.get(plx_nuvio_store::Table::Watch, &watch_key(profile))
+                    .or_else(|| (profile == 1).then(|| s.get(plx_nuvio_store::Table::Watch, "state")).flatten())
+            })
+            .and_then(|b| serde_json::from_slice::<WatchFile>(&b).ok())
+            .unwrap_or_default();
+        let mut v: Vec<_> = file
+            .items
+            .iter()
+            .filter(|(_, w)| w.offset_ms > 0)
+            .filter_map(|(k, w)| Some((k.parse().ok()?, w.clone(), file.rows.get(k)?.clone())))
+            .collect();
+        v.sort_by_key(|(_, w, _)| -w.last_viewed_at);
+        v
+    }
 }
 
 /// How long a series' meta stays usable — in memory and in the persisted log. Its `videos` array

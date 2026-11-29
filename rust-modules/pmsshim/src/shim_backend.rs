@@ -9,7 +9,9 @@ use std::time::Duration;
 pub use plx_stremio::model::Fetch;
 
 /// One catalog the shim shows as a Home shelf and/or a library listing.
-#[derive(Clone, Debug, PartialEq)]
+// Fork Rofocale11: the shim persists each profile's installed catalog declarations in the one
+// redb store, so this wire-facing row has to round-trip through JSON without losing a field.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CatalogInfo {
     /// Stable key (`addon-id/type/catalog-id`); the shim maps it to a small hub index.
     pub key: String,

@@ -20,7 +20,7 @@ use plx_stremio::model::{Meta, MetaPreview, Stream, Video};
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,14 @@ const CATALOG_TTL: Duration = Duration::from_secs(15 * 60);
 /// A failed catalog fill is not retried before this. A dead addon host must not be asked again on
 /// every page read that follows the failure.
 const CATALOG_RETRY: Duration = Duration::from_secs(30);
+/// How long a profile-switch hold may outlive a refused switch or a failed manifest fetch. Without
+/// this the addon sink would never run and Home would stay empty for the rest of the session.
+const PROFILE_SWITCH_HOLD_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a `/hubs` read stays in flight while a switch holds and the incoming profile has no
+/// cached shelves to paint. The app shows Loading until the answer lands; a successful empty
+/// answer instead lands as `HubState::Ready` and shows "Nothing on this server yet". Well inside
+/// the app's PMS read budget — the switch RESPONSE is never held, only this hub read.
+const HUBS_SWITCH_WAIT: Duration = Duration::from_secs(8);
 /// How long `/hubs` waits for catalogs that are not cached yet; late ones land in the cache for the
 /// next fetch rather than holding Home up.
 const HUBS_BUDGET: Duration = Duration::from_secs(4);
@@ -612,6 +620,19 @@ struct StreamSlot {
     cv: Condvar,
 }
 
+/// The catalog declarations and namespace installed for one Nuvio profile. Written to the one redb
+/// store when a profile's addon set lands, so a later switch can paint that profile's durable rows
+/// without asking the still-live backend (which describes the outgoing profile until the new set
+/// lands). `home` is the shelf list; `browse` is the full numbered list `/hubs/nuvio/{i}` indexes.
+// Fork Rofocale11: reused from the durable store instead of wiping every profile's catalog rows on
+// an addon change — the old fork re-fetched every shelf after each profile pick.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ProfileCatalogs {
+    namespace: String,
+    home: Vec<CatalogInfo>,
+    browse: Vec<CatalogInfo>,
+}
+
 pub struct Shim {
     backend: Arc<dyn Backend>,
     cfg: Config,
@@ -747,6 +768,25 @@ pub struct Shim {
     /// for the library must not repaint every Home shelf. The app re-lists a holed section when
     /// this moves ([`Shim::catalog_generation`]).
     catalog_gen: AtomicU64,
+    /// Raised at a profile-switch request and cleared only when the incoming addon set lands.
+    /// While set, catalog/hub reads may only use the incoming profile's cached data — the live
+    /// backend still describes the outgoing profile.
+    profile_switch_in_flight: AtomicBool,
+    /// The target profile's catalog view, captured from redb at the switch request. `None` means
+    /// nothing cached for that profile: hub reads then wait for the hold to clear (see
+    /// [`Shim::await_switch_hold_for_hubs`]) instead of answering a successful empty page.
+    switch_override: Mutex<Option<ProfileCatalogs>>,
+    /// The slot resolved from the switch uuid. `WatchState::set_profile` runs only in the watch
+    /// sink, after the addon fetch, so until then the active watch state and library cache still
+    /// describe the outgoing viewer. Profile-scoped reads during the hold use this target instead:
+    /// resume rows come from `WatchState::in_progress_for`, My List from the profile's durable row.
+    /// Zero means "no target" and keeps every hold read empty. Cleared with the hold itself.
+    // Fork Rofocale11: serve the incoming profile's durable rows during the switch, never the
+    // outgoing profile's in-memory state.
+    switch_profile: AtomicU32,
+    /// Paired with `profile_switch_in_flight` so a `/hubs` reader can sleep until the hold clears
+    /// without polling. [`Shim::release_switch_hold`] is the one place that signals it.
+    switch_hold_gate: (Mutex<()>, Condvar),
     /// Set by [`Shim::bind_self`]: background work started from a `&self` method.
     me: std::sync::OnceLock<std::sync::Weak<Shim>>,
     /// plex.tv's account surface, answered by the Nuvio account (`account.rs`).
@@ -2889,6 +2929,76 @@ fn catalog_namespace(backend: &dyn Backend) -> String {
     format!("{:?}|{:?}", addons_fingerprint(backend), decls)
 }
 
+// Fork Rofocale11: per-profile catalog snapshots go in the one redb file's `InstallPrefs` table.
+// A missing key is an ordinary cache miss — an older install simply has no snapshot for that
+// profile until its addon set lands again. The cfg(test) seam mirrors the one the catalog page
+// cache uses, so tests can seed the durable path without touching the install's real store.
+fn profile_ns_key(profile: u32) -> String {
+    format!("profile_ns:{profile}")
+}
+
+fn profile_catalogs_key(profile: u32) -> String {
+    format!("profile_catalogs:{profile}")
+}
+
+fn profile_pref_get(key: &str) -> Option<Vec<u8>> {
+    #[cfg(test)]
+    {
+        return crate::shim_catalog_cache::test_store::STORE.with(|s| {
+            s.borrow().as_ref().and_then(|store| {
+                store.get(plx_nuvio_store::Table::InstallPrefs, key)
+            })
+        });
+    }
+    #[cfg(not(test))]
+    {
+        plx_nuvio_store::get()?.get(plx_nuvio_store::Table::InstallPrefs, key)
+    }
+}
+
+fn profile_pref_put(key: &str, value: &[u8]) {
+    #[cfg(test)]
+    {
+        crate::shim_catalog_cache::test_store::STORE.with(|s| {
+            if let Some(store) = s.borrow().as_ref() {
+                let _ = store.put(plx_nuvio_store::Table::InstallPrefs, key, value);
+            }
+        });
+        return;
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(store) = plx_nuvio_store::get() {
+            let _ = store.put(plx_nuvio_store::Table::InstallPrefs, key, value);
+        }
+    }
+}
+
+/// Record what this profile's addon set installed. Both keys are written on every real addon-set
+/// change, so the namespace and the declarations can never come from different installs.
+fn store_profile_catalogs(profile: u32, snapshot: &ProfileCatalogs) {
+    profile_pref_put(&profile_ns_key(profile), snapshot.namespace.as_bytes());
+    if let Ok(bytes) = serde_json::to_vec(snapshot) {
+        profile_pref_put(&profile_catalogs_key(profile), &bytes);
+    }
+}
+
+/// The target profile's cached view at a switch. An install that only has the namespace key (or
+/// neither) still reads as a miss for declarations, never as an error.
+fn load_profile_catalogs(profile: u32) -> Option<ProfileCatalogs> {
+    if let Some(bytes) = profile_pref_get(&profile_catalogs_key(profile)) {
+        if let Some(snapshot) = serde_json::from_slice::<ProfileCatalogs>(&bytes).ok() {
+            return Some(snapshot);
+        }
+    }
+    let namespace = String::from_utf8(profile_pref_get(&profile_ns_key(profile))?).ok()?;
+    Some(ProfileCatalogs {
+        namespace,
+        home: Vec::new(),
+        browse: Vec::new(),
+    })
+}
+
 impl Shim {
     pub fn new(backend: Arc<dyn Backend>, cfg: Config) -> Shim {
         let dir = cfg.data_dir.clone();
@@ -2945,6 +3055,10 @@ impl Shim {
             audio_codecs: std::sync::RwLock::new(Vec::new()),
             content_gen: AtomicU64::new(0),
             catalog_gen: AtomicU64::new(0),
+            profile_switch_in_flight: AtomicBool::new(false),
+            switch_override: Mutex::new(None),
+            switch_profile: AtomicU32::new(0),
+            switch_hold_gate: (Mutex::new(()), Condvar::new()),
             me: std::sync::OnceLock::new(),
             // Fork Rofocale11: synthetic boots must not load a stored account session from redb;
             // they have no account at all. `new_synthetic` keeps the same routes but starts signed out.
@@ -3269,7 +3383,93 @@ impl Shim {
         self.catalog_gen.load(Ordering::Relaxed)
     }
 
-    /// Drop every cache that depends on the addon set (after Settings changed it).
+    /// True between a profile-switch request and the incoming addon set landing. Catalog and hub
+    /// reads may only use the incoming profile's cached data in that window: the backend still
+    /// describes the outgoing profile.
+    fn switching_profiles(&self) -> bool {
+        self.profile_switch_in_flight.load(Ordering::Relaxed)
+    }
+
+    /// The one place a switch hold ends. Both the addon sink and the watchdog call it, so they can
+    /// never diverge on what "hold cleared" means: drop the target-profile override, clear the
+    /// flag, and wake every `/hubs` reader that went to sleep waiting for the switch. The gate
+    /// serialises the flag change with a waiter's check, so no wakeup is lost.
+    fn release_switch_hold(&self) {
+        let (gate, cv) = &self.switch_hold_gate;
+        let guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+        *self.switch_override.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Clear the flag first, then the target: a reader that saw the hold while the target was
+        // set goes through the profile-scoped path, and one that sees the flag cleared uses the
+        // live state. Clearing the target first would briefly answer an in-flight hold with empty
+        // rows even though durable rows existed.
+        self.profile_switch_in_flight.store(false, Ordering::Relaxed);
+        self.switch_profile.store(0, Ordering::Relaxed);
+        drop(guard);
+        cv.notify_all();
+    }
+
+    /// Release the switch hold only if it is still the one raised for `expected_gen`. Both the
+    /// timeout watchdog and the test use this: a newer switch bumps the generation, so a watchdog
+    /// armed for an older one can never release the newer switch's hold. Returns whether it fired.
+    fn clear_switch_hold_if_current(&self, expected_gen: u64) -> bool {
+        if !self.profile_switch_in_flight.load(Ordering::Relaxed)
+            || self.catalog_gen.load(Ordering::Relaxed) != expected_gen
+        {
+            return false;
+        }
+        // Re-check the generation immediately before the release: a switch can land between the
+        // two loads, and its hold must not be released by this older watchdog.
+        if self.catalog_gen.load(Ordering::Relaxed) != expected_gen {
+            return false;
+        }
+        self.release_switch_hold();
+        true
+    }
+
+    /// Whether the incoming profile has at least one cached shelf that can actually paint rows.
+    /// Declarations alone are not enough: a hub with no rows is dropped, so answering here would
+    /// still show the empty state. The read is from durable rows only — no backend is consulted.
+    fn hold_has_paintable_shelves(&self) -> bool {
+        let override_ = self
+            .switch_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(snapshot) = override_.as_ref() else { return false };
+        snapshot.home.iter().any(|c| {
+            let key =
+                crate::shim_catalog_cache::CatalogCache::key(&snapshot.namespace, &c.key, None);
+            self.catalog_cache
+                .get(&key)
+                .is_some_and(|answer| !answer.rows.is_empty())
+        })
+    }
+
+    /// Keep a `/hubs` request in flight while a switch holds and the incoming profile has no
+    /// shelves to paint. A successful empty answer would land as `HubState::Ready` and show
+    /// "Nothing on this server yet"; an unanswered request leaves the app in `Loading`. The
+    /// switch RESPONSE itself is never delayed — only this read waits, and only up to
+    /// [`HUBS_SWITCH_WAIT`]. If the bound expires the route answers normally (empty).
+    fn await_switch_hold_for_hubs(&self) {
+        if !self.switching_profiles() || self.hold_has_paintable_shelves() {
+            return;
+        }
+        let (gate, cv) = &self.switch_hold_gate;
+        let deadline = Instant::now() + HUBS_SWITCH_WAIT;
+        let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+        while self.switching_profiles() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (next, _) = cv.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
+
+    /// Drop every in-memory cache that depends on the addon set (after Settings changed it).
+    /// Durable catalog pages are deliberately NOT cleared: they are keyed by the installed
+    /// namespace, so another profile's rows stay reusable and this profile's old rows are simply
+    /// missed until its namespace comes round again (then served stale and revalidated).
     pub fn addons_changed(&self) {
         // the boot path applies the session's addon set and calls this before the
         // first request. With an unchanged fingerprint that call must NOT clear the meta rows just
@@ -3278,6 +3478,11 @@ impl Shim {
         {
             let mut seen = self.addons_fp.lock().unwrap_or_else(|e| e.into_inner());
             if seen.as_ref() == Some(&fp) {
+                // A switch to a profile with the SAME addon set still has to end, and that profile
+                // still needs its own snapshot for the next switch away from it.
+                let ns = self.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
+                self.record_active_profile_catalogs(ns);
+                self.release_switch_hold();
                 return;
             }
             *seen = Some(fp);
@@ -3295,11 +3500,12 @@ impl Shim {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        // a new addon set (Settings OR the Nuvio account) gets a new catalog
-        // namespace, so no durable row from the old set can be read. Dropping them also keeps the
-        // 50 MiB budget from being spent on rows that can never be hit.
-        *self.catalog_ns.write().unwrap_or_else(|e| e.into_inner()) = catalog_namespace(self.backend.as_ref());
-        self.catalog_cache.clear();
+        // a new addon set (Settings OR the Nuvio account) gets a new catalog namespace. The durable
+        // rows are keyed by it, so no row from the old configuration can be read — but every other
+        // profile's rows stay in the one store instead of being wiped on every addon change.
+        let ns = catalog_namespace(self.backend.as_ref());
+        *self.catalog_ns.write().unwrap_or_else(|e| e.into_inner()) = ns.clone();
+        self.record_active_profile_catalogs(ns);
         *self.catalog_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.browse_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.streams
@@ -3309,11 +3515,114 @@ impl Shim {
         // LAST, not first: a client that sees the new generation must never read a cache this
         // call has not cleared yet.
         self.bump_content();
+        // The new set is fully applied: only now may catalog/hub reads touch the backend again.
+        self.release_switch_hold();
+    }
+
+    /// Persist the catalog view the just-installed addon set gave the ACTIVE profile. The account
+    /// worker seats that profile before it calls the addon sink, so `active_index()` is already the
+    /// incoming one here. Reads from the backend are safe: the hold is still up until the caller
+    /// releases it, and this is the set that has just landed.
+    fn record_active_profile_catalogs(&self, namespace: String) {
+        let profile = self.account.active_index();
+        store_profile_catalogs(profile, &ProfileCatalogs {
+            namespace,
+            home: self.backend.catalogs(),
+            browse: self.backend.all_catalogs(),
+        });
+    }
+
+    /// The shared half of a hold: drop every in-memory, profile-scoped catalog row before the
+    /// incoming profile's addon manifests land, install its durable view as the hold override,
+    /// raise the hold, and move the generation LAST so a client polling it cannot re-read the
+    /// still-old backend into the freshly emptied caches. [`Shim::addons_changed`] is the normal
+    /// release; the watchdog from [`Shim::arm_switch_hold_watchdog`] is the bound.
+    // Fork Rofocale11: factored out so sign-in and a profile pick cannot drift on hold semantics.
+    fn raise_switch_hold(&self, profile: u32, snapshot: Option<ProfileCatalogs>, log_line: &str) -> u64 {
+        self.catalogs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self.catalog_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.browse_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        // Install the override and the target slot BEFORE raising the hold: a client must never see
+        // the hold with its cached declarations or its profile-scoped rows missing.
+        *self.switch_override.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        self.switch_profile.store(profile, Ordering::Relaxed);
+        // Raise the hold BEFORE the generation moves: a client that sees the new generation must
+        // never get a window in which it can re-read the still-old backend into the empty caches.
+        self.profile_switch_in_flight.store(true, Ordering::Relaxed);
+        let gen = self.catalog_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        plx_stremio::nuvio::log_account_event(log_line);
+        gen
+    }
+
+    /// A refused switch, a missing sink or a failed manifest fetch never fires `addons_changed`.
+    /// Bound the hold so Home cannot stay empty forever. The captured generation keeps an older
+    /// watchdog from releasing a hold raised after it was armed.
+    // Fork Rofocale11: the sign-in hold and the switch hold share this one generation-stamped bound.
+    fn arm_switch_hold_watchdog(self: &Arc<Self>, gen: u64) {
+        let me = Arc::clone(self);
+        let _ = plx_base::task::spawn("pmsshim-switch-hold", move || {
+            std::thread::sleep(PROFILE_SWITCH_HOLD_TIMEOUT);
+            if me.clear_switch_hold_if_current(gen) {
+                plx_stremio::nuvio::log_account_event(
+                    "nuvio: profile switch hold timed out — releasing catalogs",
+                );
+            }
+        });
+    }
+
+    /// Drop the in-memory, profile-scoped catalog rows at the profile-switch boundary, before the
+    /// account worker has fetched the incoming profile's addon manifests. Capture its durable
+    /// catalog view as a switch-time override so the hold can paint that profile's own shelves
+    /// instead of the outgoing profile's (or an empty page). The durable table and the live
+    /// namespace are deliberately left alone; [`Shim::addons_changed`] owns those when the new set
+    /// lands.
+    pub fn invalidate_for_profile_switch(self: &Arc<Self>, uuid: &str) {
+        let profile = shim_profiles::index_of(uuid).or_else(|| (uuid == "nuvio").then_some(1));
+        let snapshot = profile.and_then(load_profile_catalogs);
+        let gen = self.raise_switch_hold(
+            profile.unwrap_or(0), snapshot, "nuvio: profile switch — stale catalogs dropped");
+        self.arm_switch_hold_watchdog(gen);
+    }
+
+    /// The sign-in twin of [`Shim::invalidate_for_profile_switch`], raised by the account's gate
+    /// on QR approval. The slot comes from the account, not a switch uuid: for a fresh account the
+    /// target has no durable rows, so `/hubs` stays in flight (Loading) until the addon sink lands
+    /// and `addons_changed()` releases this hold. The existing release path is reused verbatim.
+    // Fork Rofocale11: sign-in must not paint the local addon set before the account data lands.
+    pub(crate) fn begin_sign_in_hold(&self, profile: u32) {
+        let gen = self.raise_switch_hold(
+            profile,
+            load_profile_catalogs(profile),
+            "nuvio: sign-in — holding Home until account data lands");
+        // `start_on` binds the Arc before the gate can fire. A unit shim that never bound itself
+        // simply skips the watchdog — there is no HTTP client waiting on Home in that case.
+        if let Some(me) = self.me.get().and_then(|w| w.upgrade()) {
+            me.arm_switch_hold_watchdog(gen);
+        }
     }
 
     // ---- data access ------------------------------------------------------------------------
 
     fn catalog_list(&self) -> Vec<CatalogInfo> {
+        // A profile switch reseated identity but the backend still lists the OLD profile's
+        // catalogs. Serve the INCOMING profile's cached declarations instead; only when it has none
+        // do we answer empty (and let `/hubs` hold the request so Home shows Loading).
+        if self.switching_profiles() {
+            return self
+                .switch_override
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|s| s.home.clone())
+                .unwrap_or_default();
+        }
         let mut g = self.catalog_list.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, v)) = g.as_ref() {
             if at.elapsed() < CATALOG_TTL {
@@ -3352,6 +3661,15 @@ impl Shim {
     /// The full browse list, cached like [`Self::catalog_list`]. `/hubs/nuvio/{i}` indexes THIS
     /// list, so every row builder (Home and Recommended) must hand it to [`Self::catalog_hubs`].
     fn all_catalogs(&self) -> Vec<CatalogInfo> {
+        if self.switching_profiles() {
+            return self
+                .switch_override
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|s| s.browse.clone())
+                .unwrap_or_default();
+        }
         let mut g = self.browse_list.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, v)) = g.as_ref() {
             if at.elapsed() < CATALOG_TTL {
@@ -3393,6 +3711,18 @@ impl Shim {
         size: usize,
         wait: Duration,
     ) -> (Vec<MetaPreview>, i64) {
+        if self.switching_profiles() {
+            // Only the incoming profile's durable namespace may be read here. The live backend
+            // still describes the outgoing profile, so no fill may start from it.
+            let snapshot = self
+                .switch_override
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            return snapshot
+                .map(|s| self.catalog_range_from_durable(key, &s.namespace, match_genre.or(fetch_genre), sort, start, size))
+                .unwrap_or((Vec::new(), 0));
+        }
         let k = (key.to_string(), match_genre.or(fetch_genre).map(genre_key));
         let ns = self.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
         let durable_key = crate::shim_catalog_cache::CatalogCache::key(&ns, &k.0, k.1.as_deref());
@@ -3478,6 +3808,44 @@ impl Shim {
             .cloned()
             .collect();
         let total = c.rows.len() as i64 + if c.exhausted { 0 } else { MORE_HINT };
+        (rows, total)
+    }
+
+    /// Serve one window straight from the INCOMING profile's durable rows while the switch hold is
+    /// up. [`Self::ensure_catalog_fill`] is deliberately not called: the live backend still
+    /// describes the outgoing profile, so filling from it would repaint stale shelves. The durable
+    /// row is marked stale rather than dropped, so the first normal read after the hold clears
+    /// seeds it and revalidates in the background (stale-while-revalidate). No in-memory entry is
+    /// created here either — that keeps a concurrent fill from ever claiming this key.
+    fn catalog_range_from_durable(
+        &self,
+        key: &str,
+        namespace: &str,
+        genre: Option<&str>,
+        sort: Option<(CatalogSort, bool)>,
+        start: usize,
+        size: usize,
+    ) -> (Vec<MetaPreview>, i64) {
+        let genre = genre.map(genre_key);
+        let durable_key =
+            crate::shim_catalog_cache::CatalogCache::key(namespace, key, genre.as_deref());
+        let Some(answer) = self.catalog_cache.get(&durable_key) else {
+            return (Vec::new(), 0);
+        };
+        self.catalog_cache.mark_stale(&durable_key);
+        let mut ordered: Vec<&MetaPreview> = answer.rows.iter().collect();
+        if let Some((kind, desc)) = sort.filter(|(kind, _)| *kind != CatalogSort::Popularity) {
+            let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ordered.sort_by(|a, b| compare_catalog(a, b, kind));
+            }));
+            if sorted.is_err() {
+                ordered = answer.rows.iter().collect();
+            } else if desc {
+                ordered.reverse();
+            }
+        }
+        let rows = ordered.into_iter().skip(start).take(size).cloned().collect();
+        let total = answer.rows.len() as i64 + if answer.exhausted { 0 } else { MORE_HINT };
         (rows, total)
     }
 
@@ -6602,8 +6970,18 @@ impl Shim {
     }
 
     fn continue_rows(&self, section: Option<i64>) -> Vec<Value> {
-        self.watch
-            .in_progress()
+        // Fork Rofocale11: `WatchState::set_profile` only runs in the watch sink, after the new
+        // addon set has landed. Until then the active state is still the OUTGOING profile's, so
+        // neither the preview hub nor the paged listing may paint its resume rows on the incoming
+        // Home. Watch state is already durable per profile, so read the INCOMING slot's own row
+        // straight from redb — never the outgoing state. With no durable row, answer empty and let
+        // the normal watch sink fill it after the hold.
+        let in_progress = if self.switching_profiles() {
+            self.watch.in_progress_for(self.switch_profile.load(Ordering::Relaxed))
+        } else {
+            self.watch.in_progress()
+        };
+        in_progress
             .into_iter()
             .filter_map(|(rk, w, mut row)| {
                 if section.is_some_and(|s| row["librarySectionID"].as_i64() != Some(s)) {
@@ -6657,24 +7035,39 @@ impl Shim {
     /// This is the one read the Nuvio Watchlist is built from. Upstream's page asks
     /// `discover.provider.plex.tv` for a plex.tv Watchlist, which this fork has no credential for;
     /// the fork's list is the account's saved library, and the shim is where that boundary lives.
-    pub fn my_list_entries(&self, refresh: bool) -> plx_stremio::model::Result<Vec<MyListEntry>> {
-        let items = self.account.saved_library(refresh)?;
-        Ok(items
-            .into_iter()
-            .map(|p| MyListEntry {
-                rating_key: self.keys.key_of(&Ident::Title {
-                    type_: p.type_.clone(),
-                    id: p.id.clone(),
-                }),
-                type_: p.type_.to_string(),
+    /// One account row to a Watchlist entry: the same mapping for the live pull and for the
+    /// profile's durable mirror, so a switch hold paints exactly the rows the normal read would.
+    fn my_list_entry(&self, p: &MetaPreview) -> MyListEntry {
+        MyListEntry {
+            rating_key: self.keys.key_of(&Ident::Title {
+                type_: p.type_.clone(),
                 id: p.id.clone(),
-                title: p.name.clone(),
-                year: year_of(p.release_info.as_deref()).and_then(|y| i32::try_from(y).ok()),
-                release: p.release_info.clone(),
-                rating: rating_of(p.imdb_rating.as_deref()).map(|r| r as f32),
-                thumb: self.poster_url(&p.id, p.poster.as_deref()),
-            })
-            .collect())
+            }),
+            type_: p.type_.to_string(),
+            id: p.id.clone(),
+            title: p.name.clone(),
+            year: year_of(p.release_info.as_deref()).and_then(|y| i32::try_from(y).ok()),
+            release: p.release_info.clone(),
+            rating: rating_of(p.imdb_rating.as_deref()).map(|r| r as f32),
+            thumb: self.poster_url(&p.id, p.poster.as_deref()),
+        }
+    }
+
+    pub fn my_list_entries(&self, refresh: bool) -> plx_stremio::model::Result<Vec<MyListEntry>> {
+        // Fork Rofocale11: the account's saved library is profile-scoped and its in-memory cache was
+        // cleared at the switch boundary. Returning the outgoing profile's keys here made the
+        // Watchlist ask `/library/metadata/{id}` for rows the new addon set no longer serves. Read
+        // only the INCOMING profile's durable mirror; with none stored, answer empty and let the
+        // normal read pull fresh after the hold. The durable row is marked stale as it is served so
+        // that next read revalidates; `library.cached` is deliberately left alone.
+        if self.switching_profiles() {
+            let pid = self.switch_profile.load(Ordering::Relaxed).to_string();
+            let rows = crate::shim_account::load_durable_library(&pid);
+            crate::shim_account::mark_durable_library_stale(&pid);
+            return Ok(rows.iter().map(|p| self.my_list_entry(p)).collect());
+        }
+        let items = self.account.saved_library(refresh)?;
+        Ok(items.iter().map(|p| self.my_list_entry(p)).collect())
     }
 
     /// Set one title's My List membership by the shim's numeric key (the Write half of
@@ -6800,6 +7193,10 @@ impl Shim {
 
     #[allow(dead_code)]
     fn saved_hub(&self, count: usize) -> Option<Value> {
+        // Fork Rofocale11: My List is profile-scoped; keep it empty until the switch hold clears.
+        if self.switching_profiles() {
+            return None;
+        }
         let items = self.account.saved_library(false).ok()?;
         let rows: Vec<_> = items
             .iter()
@@ -6941,6 +7338,17 @@ impl Shim {
         budget: Duration,
         window: Option<(usize, usize)>,
     ) -> (Vec<Value>, usize) {
+        if self.switching_profiles()
+            && self
+                .switch_override
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+        {
+            // Nothing cached for the incoming profile: building shelves here would either touch
+            // the outgoing backend or draw empty headings. `/hubs` holds the request in this case.
+            return (Vec::new(), 0);
+        }
         let all: Vec<(usize, CatalogInfo)> = list
             .iter()
             .cloned()
@@ -7212,7 +7620,15 @@ impl Shim {
                 "platform": "webOS", "myPlex": false, "myPlexSubscription": false,
             }))),
             // plex.tv: the app's plex.tv base points here; sign-in maps onto the Nuvio account.
-            (_, ["api", "v2", rest @ ..]) => self.account.handle(req, rest),
+            (_, ["api", "v2", rest @ ..]) => {
+                // A switch reseats identity before the new addon manifests land. Drop the
+                // outgoing profile's cached catalog rows here so Home cannot repaint them in
+                // the fetch window; `addons_changed()` still does the full invalidation later.
+                if req.method == "POST" && matches!(rest, ["home", "users", _, "switch"]) {
+                    self.invalidate_for_profile_switch(rest[2]);
+                }
+                self.account.handle(req, rest)
+            },
             (_, ["api", ..]) => Response::json_status(404, &json!({"error": "no plex.tv here"})),
 
             (_, ["library", "sections"]) => Response::json(&container(json!({"Directory": [
@@ -7439,6 +7855,10 @@ impl Shim {
             }
 
             (_, ["hubs"]) | (_, ["hubs", "promoted"]) => {
+                // Fork Rofocale11: with no cached shelves for the incoming profile, staying in
+                // flight keeps Home in Loading instead of landing a successful empty answer as
+                // "Nothing on this server yet". The switch response itself is already sent.
+                self.await_switch_hold_for_hubs();
                 let count = req
                     .q("count")
                     .and_then(|v| v.parse().ok())
@@ -7530,6 +7950,24 @@ impl Shim {
             }
             (_, ["hubs", "nuvio", "list"]) => {
                 let (start, size) = page_params(req);
+                // Fork Rofocale11: this is the paged My List route the Watchlist reads directly, so
+                // it needs the same profile-switch gate as `my_list_entries()`. Paint the incoming
+                // profile's durable rows only; with none stored, answer empty so the normal read
+                // pulls fresh after the hold. The row is marked stale as it is served.
+                if self.switching_profiles() {
+                    let pid = self.switch_profile.load(Ordering::Relaxed).to_string();
+                    let items = crate::shim_account::load_durable_library(&pid);
+                    crate::shim_account::mark_durable_library_stale(&pid);
+                    let rows: Vec<_> = items
+                        .iter()
+                        .skip(start)
+                        .take(size.unwrap_or(50))
+                        .map(|p| self.preview_row(p))
+                        .collect();
+                    return Response::json(&container(
+                        json!({"Metadata": rows, "totalSize": items.len(), "offset": start}),
+                    ));
+                }
                 match self.account.saved_library(true) {
                     Ok(items) => {
                         let rows: Vec<_> = items
@@ -9700,6 +10138,52 @@ mod poster_provider_tests {
 }
 
 #[cfg(test)]
+// Fork Rofocale11: resume rows live in the process-wide redb store, so tests that count
+// `in_progress()` rows must not overlap with the one that seeds an outgoing profile's row.
+static WATCH_ROWS_SERIAL: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+fn watch_rows_serial() -> std::sync::MutexGuard<'static, ()> {
+    WATCH_ROWS_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The one process-wide redb store the switch tests seed with another profile's durable rows. All
+/// store-opening tests share the same path; whoever installs first wins, so take whichever store is
+/// already published (and install one only if nobody has).
+#[cfg(test)]
+fn test_global_store() -> &'static plx_nuvio_store::Store {
+    if plx_nuvio_store::get().is_none() {
+        let dir = std::env::temp_dir().join(format!("nuvio-shim-test-store-{}", std::process::id()));
+        let _ = plx_nuvio_store::install(
+            plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap(),
+        );
+    }
+    plx_nuvio_store::get().unwrap()
+}
+
+/// Seed one profile's durable watch row (`state:<profile>`), the exact shape `WatchFile` reads.
+#[cfg(test)]
+fn seed_watch_rows(profile: u32, key: &str, offset_ms: i64, title: &str) {
+    let file = json!({
+        "items": {
+            key: {
+                "offset_ms": offset_ms, "duration_ms": 600_000,
+                "last_viewed_at": 1_700_000_100, "view_count": 0, "last_stream": null
+            }
+        },
+        "rows": { key: { "ratingKey": key, "title": title, "type": "movie", "librarySectionID": 1 } },
+        "account_keys": {}
+    });
+    test_global_store()
+        .put(
+            plx_nuvio_store::Table::Watch,
+            &format!("state:{profile}"),
+            &serde_json::to_vec(&file).unwrap(),
+        )
+        .unwrap();
+}
+
+#[cfg(test)]
 mod catalog_selector_tests {
     use super::*;
 
@@ -10203,6 +10687,738 @@ mod catalog_selector_tests {
             "an unlanded row must not latch as a missing poster"
         );
     }
+
+    /// A profile switch reseats identity before the incoming profile's addon manifests land. The
+    /// outgoing profile's cached catalog rows must be gone at that boundary, not later when
+    /// `addons_changed()` runs, or Home repaints a stale shelf in the fetch window. A hold keeps
+    /// the emptied catalogs empty until the new addon set is applied.
+    #[test]
+    fn profile_switch_invalidation_drops_cached_catalogs_and_advances_generation() {
+        let _watch_rows = watch_rows_serial();
+        // A backend whose catalog set can change, like the account sink's `replace`.
+        struct SwitchBackend {
+            catalogs: Mutex<Vec<CatalogInfo>>,
+        }
+        impl Backend for SwitchBackend {
+            fn catalogs(&self) -> Vec<CatalogInfo> {
+                self.catalogs.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            }
+            fn catalog_page(
+                &self,
+                _key: &str,
+                _skip: u32,
+                _genre: Option<&str>,
+            ) -> Result<Vec<MetaPreview>, ()> {
+                Ok(vec![meta("Fresh row", Some("8.0"), Some("2021-01-01"), &[])])
+            }
+            fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
+                Vec::new()
+            }
+            fn meta(&self, _type_: &str, _id: &str) -> Option<Meta> { None }
+            fn streams(
+                &self,
+                _: &str,
+                _: &str,
+                _: Duration,
+                _: &mut dyn FnMut(&[Stream]),
+            ) -> Vec<Stream> {
+                Vec::new()
+            }
+            fn subtitles(&self, _: &str, _: &str) -> Vec<plx_stremio::model::Subtitle> {
+                Vec::new()
+            }
+        }
+
+        let backend = Arc::new(SwitchBackend {
+            catalogs: Mutex::new(vec![CatalogInfo {
+                key: "old/movie/all".into(),
+                title: "Old shelf".into(),
+                type_: "movie".into(),
+                genres: Vec::new(),
+            }]),
+        });
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        let before = shim.catalog_generation();
+
+        // Seed every in-memory, profile-scoped cache the switch drops with a stale row.
+        shim.catalogs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                ("old/movie/all".into(), None),
+                Arc::new(Mutex::new(CatalogCache {
+                    at: Instant::now(),
+                    rows: vec![meta("Stale row", Some("7.0"), Some("2020-01-01"), &[])],
+                    exhausted: true,
+                    filling: false,
+                    refreshing: false,
+                    retry_at: None,
+                    cv: Arc::new(Condvar::new()),
+                })),
+            );
+        let stale_list = vec![CatalogInfo {
+            key: "old/movie/all".into(),
+            title: "Old shelf".into(),
+            type_: "movie".into(),
+            genres: Vec::new(),
+        }];
+        *shim.catalog_list.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), stale_list.clone()));
+        *shim.browse_list.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), stale_list));
+        shim.streams.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            1,
+            Arc::new(StreamSlot {
+                started: Instant::now(),
+                state: Mutex::new(SlotState::default()),
+                cv: Condvar::new(),
+            }),
+        );
+        // The outgoing profile's resume point. `set_profile` runs only in the watch sink, long
+        // after this boundary, so the row is still here while the new addon set is fetched.
+        let stale_rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0111161".into(),
+        });
+        shim.watch.progress(
+            stale_rk,
+            60_000,
+            7_200_000,
+            Some(json!({
+                "ratingKey": stale_rk.to_string(), "type": "movie",
+                "title": "Stale resume", "librarySectionID": 1,
+            })),
+        );
+        // Fork Rofocale11: the store is process-wide; put the row back to zero on every exit so
+        // the deck paging tests that count rows cannot inherit this test's resume point.
+        struct ClearStaleRow(Arc<Shim>, i64);
+        impl Drop for ClearStaleRow {
+            fn drop(&mut self) { self.0.watch.clear_progress(self.1); }
+        }
+        let _clear_stale = ClearStaleRow(Arc::clone(&shim), stale_rk);
+        assert_eq!(shim.continue_hub(5, None)["Metadata"].as_array().unwrap().len(), 1);
+
+        shim.invalidate_for_profile_switch("nuvio-profile-2");
+
+        assert_eq!(
+            shim.catalog_generation(),
+            before + 1,
+            "a client polling the generation must see the invalidation"
+        );
+        assert!(
+            shim.catalogs.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "the outgoing profile's cached rows are still present"
+        );
+        assert!(
+            shim.catalog_list.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "the outgoing profile's catalog list is still cached"
+        );
+        assert!(
+            shim.browse_list.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "the outgoing profile's browse list is still cached"
+        );
+        assert!(
+            shim.streams.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "the outgoing profile's stream slots are still cached"
+        );
+
+        // The hold is up: no catalog or hub read may repopulate from the still-old backend.
+        assert!(shim.switching_profiles(), "the hold must be raised before the generation moves");
+        assert!(
+            shim.catalog_list().is_empty() && shim.all_catalogs().is_empty(),
+            "the outgoing profile's catalogs were fetched back during the switch window"
+        );
+        let hub: Value = serde_json::from_slice(&shim.handle(&get("/hubs/nuvio/0", &[])).body).unwrap();
+        assert_eq!(
+            hub["MediaContainer"]["Metadata"].as_array().unwrap().len(),
+            0,
+            "a hub read returned rows from the outgoing profile's backend: {hub:?}"
+        );
+        assert!(
+            shim.catalog_range("old/movie/all", None, None, None, 0, 10, Duration::from_millis(200)).0.is_empty(),
+            "a catalog read seeded rows from the old addon set"
+        );
+
+        // Continue Watching and My List are profile-scoped too. The watch sink has not called
+        // `set_profile` yet, so every one of these must answer empty while the hold is up.
+        let cw_hub = shim.continue_hub(5, None);
+        assert_eq!(
+            cw_hub["Metadata"].as_array().unwrap().len(),
+            0,
+            "the preview hub painted the outgoing profile's resume rows: {cw_hub:?}"
+        );
+        assert_eq!(cw_hub["totalSize"], 0);
+        let cw_page: Value = serde_json::from_slice(&shim.continue_watching_items(0, 5).body).unwrap();
+        assert_eq!(
+            cw_page["MediaContainer"]["Metadata"].as_array().unwrap().len(),
+            0,
+            "the paged listing painted the outgoing profile's resume rows: {cw_page:?}"
+        );
+        assert_eq!(cw_page["MediaContainer"]["totalSize"], 0);
+        assert!(
+            shim.my_list_entries(false).expect("the hold answers My List as an empty success").is_empty(),
+            "My List leaked the outgoing profile's keys"
+        );
+        let list_route: Value = serde_json::from_slice(
+            &shim.handle(&get("/hubs/nuvio/list", &[("X-Plex-Container-Start", "0")])).body,
+        ).unwrap();
+        assert_eq!(
+            list_route["MediaContainer"]["Metadata"].as_array().unwrap().len(),
+            0,
+            "the paged My List route painted outgoing keys: {list_route:?}"
+        );
+
+        // The new addon set lands: the full invalidation runs and drops the hold last.
+        *backend.catalogs.lock().unwrap_or_else(|e| e.into_inner()) = vec![CatalogInfo {
+            key: "new/movie/all".into(),
+            title: "New shelf".into(),
+            type_: "movie".into(),
+            genres: Vec::new(),
+        }];
+        shim.addons_changed();
+        assert!(!shim.switching_profiles(), "the hold must not survive the new addon set");
+        assert_eq!(
+            shim.all_catalogs()[0].key,
+            "new/movie/all",
+            "reads must use the incoming addon set again"
+        );
+        let rows = shim.catalog_range("new/movie/all", None, None, None, 0, 10, Duration::from_secs(2)).0;
+        assert_eq!(rows.len(), 1, "catalog reads must proceed once the set has landed");
+
+        // The hold is gone: both Continue Watching reads can return the row again.
+        assert_eq!(
+            shim.continue_hub(5, None)["Metadata"].as_array().unwrap().len(),
+            1,
+            "the resume row must be readable again once the set has landed"
+        );
+        let cw_after: Value = serde_json::from_slice(&shim.continue_watching_items(0, 5).body).unwrap();
+        assert_eq!(
+            cw_after["MediaContainer"]["Metadata"].as_array().unwrap().len(),
+            1,
+            "the paged listing must be readable again once the set has landed"
+        );
+        // This unit shim is signed out, so the real account read now reports 401 instead of the
+        // hold's forced empty success: the My List gate is gone and real rows can flow again.
+        assert!(
+            !matches!(shim.my_list_entries(false), Ok(entries) if entries.is_empty()),
+            "My List must reach the account again once the set has landed"
+        );
+
+        // A switch to a profile with the SAME addon set takes the unchanged-fingerprint path;
+        // it must still drop the hold or Home would stay empty forever.
+        shim.invalidate_for_profile_switch("nuvio-profile-2");
+        assert!(shim.switching_profiles());
+        shim.addons_changed();
+        assert!(!shim.switching_profiles(), "an unchanged addon set must also end the hold");
+
+        // The bounded watchdog's helper: a watchdog armed for an older switch must not release
+        // the hold raised by a newer one, but one holding the current generation may.
+        shim.invalidate_for_profile_switch("nuvio-profile-2");
+        let first_gen = shim.catalog_generation();
+        shim.invalidate_for_profile_switch("nuvio-profile-2");
+        let second_gen = shim.catalog_generation();
+        assert_ne!(first_gen, second_gen, "a second switch must move the generation");
+        assert!(
+            !shim.clear_switch_hold_if_current(first_gen),
+            "an older watchdog must not fire"
+        );
+        assert!(shim.switching_profiles(), "the newer switch's hold must survive");
+        assert!(
+            shim.clear_switch_hold_if_current(second_gen),
+            "a watchdog for the current generation releases the hold"
+        );
+        assert!(!shim.switching_profiles(), "the watchdog must actually clear the hold");
+    }
+}
+
+#[cfg(test)]
+// Fork Rofocale11: per-profile catalog reuse is durable, so these tests need an isolated redb.
+// The thread-local keeps them off the install's real store, like the catalog-cache restart test.
+mod profile_switch_cache_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AOrdering};
+
+    static STORE_NO: AtomicUsize = AtomicUsize::new(0);
+
+    struct TestStore {
+        dir: std::path::PathBuf,
+    }
+
+    impl TestStore {
+        fn open() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "nuvio-switch-cache-{}-{}",
+                std::process::id(),
+                STORE_NO.fetch_add(1, AOrdering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let store = plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap();
+            crate::shim_catalog_cache::test_store::STORE
+                .with(|s| *s.borrow_mut() = Some(store));
+            TestStore { dir }
+        }
+    }
+
+    impl Drop for TestStore {
+        fn drop(&mut self) {
+            crate::shim_catalog_cache::test_store::STORE.with(|s| *s.borrow_mut() = None);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn cat(key: &str) -> CatalogInfo {
+        CatalogInfo {
+            key: key.into(),
+            title: key.into(),
+            type_: "movie".into(),
+            genres: Vec::new(),
+        }
+    }
+
+    fn preview(id: &str) -> MetaPreview {
+        MetaPreview { id: id.into(), type_: "movie".into(), name: id.into(), ..Default::default() }
+    }
+
+    fn get() -> Request {
+        Request {
+            method: "GET".into(),
+            path: "/hubs".into(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    /// Counts every backend read so the hold can be proven not to touch a backend that still
+    /// describes the outgoing profile.
+    struct CountingBackend {
+        home: Mutex<Vec<CatalogInfo>>,
+        browse: Mutex<Vec<CatalogInfo>>,
+        decl_calls: AtomicUsize,
+        page_calls: AtomicUsize,
+    }
+
+    impl CountingBackend {
+        fn new(home: Vec<CatalogInfo>, browse: Vec<CatalogInfo>) -> Self {
+            CountingBackend {
+                home: Mutex::new(home),
+                browse: Mutex::new(browse),
+                decl_calls: AtomicUsize::new(0),
+                page_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Backend for CountingBackend {
+        fn catalogs(&self) -> Vec<CatalogInfo> {
+            self.decl_calls.fetch_add(1, AOrdering::SeqCst);
+            self.home.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+        fn all_catalogs(&self) -> Vec<CatalogInfo> {
+            self.decl_calls.fetch_add(1, AOrdering::SeqCst);
+            self.browse.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+        fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+            self.page_calls.fetch_add(1, AOrdering::SeqCst);
+            Ok(Vec::new())
+        }
+        fn search(&self, _: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
+        fn meta(&self, _: &str, _: &str) -> Option<Meta> { None }
+        fn streams(&self, _: &str, _: &str, _: Duration, _: &mut dyn FnMut(&[Stream])) -> Vec<Stream> {
+            Vec::new()
+        }
+        fn subtitles(&self, _: &str, _: &str) -> Vec<plx_stremio::model::Subtitle> { Vec::new() }
+    }
+
+    /// A real addon-set change for the active profile must not wipe another profile's durable
+    /// catalog pages or its recorded namespace/declarations. Both are reused on a later switch.
+    #[test]
+    fn another_profiles_durable_rows_survive_an_addon_change() {
+        let _store = TestStore::open();
+        let backend = Arc::new(CountingBackend::new(vec![cat("a/movie/top")], vec![cat("a/movie/top")]));
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        shim.addons_changed(); // records the active profile's first snapshot
+
+        let other_key = crate::shim_catalog_cache::CatalogCache::key("ns-other", "b/movie/top", None);
+        shim.catalog_cache.put(&other_key, vec![preview("tt-other")], true);
+        store_profile_catalogs(2, &ProfileCatalogs {
+            namespace: "ns-other".into(),
+            home: vec![cat("b/movie/top")],
+            browse: vec![cat("b/movie/top")],
+        });
+
+        *backend.home.lock().unwrap_or_else(|e| e.into_inner()) = vec![cat("a/movie/new")];
+        *backend.browse.lock().unwrap_or_else(|e| e.into_inner()) = vec![cat("a/movie/new")];
+        shim.addons_changed();
+
+        let kept = shim.catalog_cache.get(&other_key).expect("another profile's rows were wiped");
+        assert_eq!(kept.rows[0].id, "tt-other");
+        let other = load_profile_catalogs(2).expect("another profile's snapshot was wiped");
+        assert_eq!(other.namespace, "ns-other");
+        assert_eq!(other.home[0].key, "b/movie/top");
+        let active = load_profile_catalogs(1).expect("the active profile was not recorded");
+        assert_eq!(
+            active.namespace,
+            shim.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            "the active profile's namespace must follow the set that just landed"
+        );
+    }
+
+    /// During the hold, declarations and rows come from the target profile's cached namespace, and
+    /// NOTHING is read from the backend that still describes the outgoing profile.
+    #[test]
+    fn the_hold_serves_the_target_profiles_cached_catalogs_without_touching_the_backend() {
+        let _store = TestStore::open();
+        let backend = Arc::new(CountingBackend::new(
+            vec![cat("out/movie/top")],
+            vec![cat("out/movie/top")],
+        ));
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        store_profile_catalogs(2, &ProfileCatalogs {
+            namespace: "ns-target".into(),
+            home: vec![cat("in/movie/top")],
+            browse: vec![cat("in/movie/top")],
+        });
+        let key = crate::shim_catalog_cache::CatalogCache::key("ns-target", "in/movie/top", None);
+        shim.catalog_cache.put(&key, vec![preview("tt-target")], true);
+        let decls_before = backend.decl_calls.load(AOrdering::SeqCst);
+        let pages_before = backend.page_calls.load(AOrdering::SeqCst);
+
+        shim.invalidate_for_profile_switch("nuvio-profile-2");
+        assert!(shim.switching_profiles());
+        assert_eq!(shim.catalog_list()[0].key, "in/movie/top");
+        assert_eq!(shim.all_catalogs()[0].key, "in/movie/top");
+        let (rows, total) = shim.catalog_range("in/movie/top", None, None, None, 0, 10, Duration::from_millis(100));
+        assert_eq!(rows.len(), 1, "the target profile's durable row was not served");
+        assert_eq!(rows[0].id, "tt-target");
+        assert_eq!(total, 1);
+        assert_eq!(backend.decl_calls.load(AOrdering::SeqCst), decls_before,
+            "a declaration read hit the outgoing backend");
+        assert_eq!(backend.page_calls.load(AOrdering::SeqCst), pages_before,
+            "a fill fetched from the outgoing backend during the hold");
+        assert!(
+            now_secs().saturating_sub(shim.catalog_cache.get(&key).unwrap().at)
+                >= CATALOG_TTL.as_secs() as i64,
+            "the seeded durable row must be stale so it revalidates after the hold"
+        );
+
+        shim.addons_changed();
+        assert!(!shim.switching_profiles());
+        assert!(shim.switch_override.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "the switch override survived the addon set landing");
+    }
+
+    /// QR approval takes the same hold as a profile pick, with the account-resolved slot as the
+    /// target. A fresh profile has no durable shelves, so `/hubs` stays in flight until the addon
+    /// set lands. `addons_changed()` — the existing release — clears both the hold and the target;
+    /// no new release path is introduced for sign-in.
+    // Fork Rofocale11: pin that sign-in reuses the switch hold and its addon-sink release.
+    #[test]
+    fn sign_in_hold_is_raised_for_the_resolved_profile_and_cleared_by_addons_changed() {
+        let _store = TestStore::open();
+        let backend = Arc::new(CountingBackend::new(
+            vec![cat("out/movie/top")], vec![cat("out/movie/top")],
+        ));
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        let before = shim.catalog_generation();
+        shim.catalogs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                ("out/movie/top".into(), None),
+                Arc::new(Mutex::new(CatalogCache {
+                    at: Instant::now(),
+                    rows: vec![preview("tt-stale")],
+                    exhausted: true,
+                    filling: false,
+                    refreshing: false,
+                    retry_at: None,
+                    cv: Arc::new(Condvar::new()),
+                })),
+            );
+        *shim.catalog_list.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), vec![cat("out/movie/top")]));
+        *shim.browse_list.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), vec![cat("out/movie/top")]));
+
+        shim.begin_sign_in_hold(2);
+
+        assert!(shim.switching_profiles(), "QR approval must raise the hold");
+        assert_eq!(shim.switch_profile.load(AOrdering::Relaxed), 2,
+            "hold reads must target the account's resolved slot");
+        assert_eq!(shim.catalog_generation(), before + 1,
+            "the hold must move the generation clients poll");
+        assert!(shim.catalogs.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(shim.catalog_list.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(shim.browse_list.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(shim.switch_override.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "a fresh account has no durable shelves to paint during the hold");
+        assert!(!shim.hold_has_paintable_shelves());
+
+        shim.addons_changed(); // the account addon set landed
+
+        assert!(!shim.switching_profiles(), "addons_changed must release the sign-in hold");
+        assert_eq!(shim.switch_profile.load(AOrdering::Relaxed), 0,
+            "the target profile must be cleared with the hold");
+        assert!(shim.switch_override.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    }
+
+    /// Cached declarations alone are not shelves: a hub with no rows is dropped, so `/hubs` must
+    /// still wait rather than landing the empty state.
+    #[test]
+    fn declarations_without_durable_rows_are_not_paintable() {
+        let _store = TestStore::open();
+        let shim = Arc::new(Shim::new(
+            Arc::new(CountingBackend::new(Vec::new(), Vec::new())),
+            Config::default(),
+        ));
+        store_profile_catalogs(2, &ProfileCatalogs {
+            namespace: "ns-empty".into(),
+            home: vec![cat("in/movie/top")],
+            browse: vec![cat("in/movie/top")],
+        });
+        shim.invalidate_for_profile_switch("nuvio-profile-2");
+        assert!(!shim.hold_has_paintable_shelves());
+        let key = crate::shim_catalog_cache::CatalogCache::key("ns-empty", "in/movie/top", None);
+        shim.catalog_cache.put(&key, vec![preview("tt-now")], true);
+        assert!(shim.hold_has_paintable_shelves());
+    }
+
+    /// A `/hubs` read with nothing to paint stays in flight until the hold clears, rather than
+    /// landing a successful empty answer that the app would show as "Nothing on this server yet".
+    #[test]
+    fn a_hubs_read_waits_for_the_hold_and_is_released_when_it_clears() {
+        let _store = TestStore::open();
+        let shim = Arc::new(Shim::new(
+            Arc::new(CountingBackend::new(Vec::new(), Vec::new())),
+            Config::default(),
+        ));
+        shim.invalidate_for_profile_switch("nuvio-profile-2");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&shim);
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let response = reader.handle(&get());
+            let _ = tx.send((response, started.elapsed()));
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "the hub read answered before the hold cleared"
+        );
+        shim.addons_changed(); // the addon set landed: one helper releases the hold and wakes the reader
+        let (response, elapsed) = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the hub read was not released when the hold cleared");
+        assert!(elapsed < Duration::from_secs(3));
+        let hubs: Value = serde_json::from_slice(&response.body).unwrap();
+        let shelves = hubs["MediaContainer"]["Hub"].as_array().unwrap();
+        assert!(
+            shelves.iter().all(|h| h["hubIdentifier"].as_str() == Some("home.continue")),
+            "a catalog shelf was painted during the hold: {shelves:?}"
+        );
+    }
+
+    /// The same wait is bounded: a refused switch or a failed manifest fetch must still let Home
+    /// answer, and the timeout does not release the switch hold itself.
+    #[test]
+    fn a_hubs_read_gives_up_at_the_bounded_switch_deadline() {
+        let _store = TestStore::open();
+        let shim = Arc::new(Shim::new(
+            Arc::new(CountingBackend::new(Vec::new(), Vec::new())),
+            Config::default(),
+        ));
+        shim.invalidate_for_profile_switch("nuvio-profile-2");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&shim);
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let response = reader.handle(&get());
+            let _ = tx.send((response, started.elapsed()));
+        });
+        let (response, elapsed) = rx
+            .recv_timeout(HUBS_SWITCH_WAIT + Duration::from_secs(4))
+            .expect("the hub read never answered at its bound");
+        assert!(
+            elapsed >= HUBS_SWITCH_WAIT.saturating_sub(Duration::from_millis(500)),
+            "the hub read answered early: {elapsed:?}"
+        );
+        assert!(shim.switching_profiles(), "the hub deadline must not end the switch hold");
+        let hubs: Value = serde_json::from_slice(&response.body).unwrap();
+        let shelves = hubs["MediaContainer"]["Hub"].as_array().unwrap();
+        assert!(
+            shelves.iter().all(|h| h["hubIdentifier"].as_str() == Some("home.continue")),
+            "a catalog shelf was painted at the bound: {shelves:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+// Fork Rofocale11: the switch hold now paints the incoming profile's durable watch and My List
+// rows. These tests seed those rows under the target profile's redb keys and prove no other
+// profile's rows and no backend fetch are involved.
+mod switch_durable_rows_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn request(path: &str, start: usize) -> Request {
+        let mut query = HashMap::new();
+        query.insert("X-Plex-Container-Start".to_string(), start.to_string());
+        Request {
+            method: "GET".into(),
+            path: path.into(),
+            query,
+            headers: HashMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    /// Counts every backend read so a hold that fetched rows from the still-live (outgoing)
+    /// backend is caught, not just one that returned the wrong rows.
+    struct CountingBackend {
+        pages: AtomicUsize,
+        decls: AtomicUsize,
+    }
+
+    impl Backend for CountingBackend {
+        fn catalogs(&self) -> Vec<CatalogInfo> {
+            self.decls.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        }
+        fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+            self.pages.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+        fn search(&self, _: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
+        fn meta(&self, _: &str, _: &str) -> Option<Meta> { None }
+        fn streams(&self, _: &str, _: &str, _: Duration, _: &mut dyn FnMut(&[Stream])) -> Vec<Stream> {
+            Vec::new()
+        }
+        fn subtitles(&self, _: &str, _: &str) -> Vec<plx_stremio::model::Subtitle> { Vec::new() }
+    }
+
+    fn backend() -> Arc<CountingBackend> {
+        Arc::new(CountingBackend {
+            pages: AtomicUsize::new(0),
+            decls: AtomicUsize::new(0),
+        })
+    }
+
+    /// `in_progress_for(2)` reads profile 2's durable resume row and leaves the active profile's
+    /// state completely untouched — the two must never mix at a switch boundary.
+    #[test]
+    fn in_progress_for_reads_another_profiles_rows_without_switching_the_active_one() {
+        let _watch_rows = watch_rows_serial();
+        let store = test_global_store();
+        let _ = store.remove(plx_nuvio_store::Table::Watch, "state:2");
+        seed_watch_rows(2, "77", 120_000, "Profile 2 resume");
+        let w = WatchState::open(None);
+        let before = (w.get(77).offset_ms, w.in_progress().len());
+
+        let rows = w.in_progress_for(2);
+        assert_eq!(rows.len(), 1, "profile 2's durable row was not read");
+        assert_eq!(rows[0].0, 77);
+        assert_eq!(rows[0].1.offset_ms, 120_000);
+        assert_eq!(rows[0].2["title"], "Profile 2 resume");
+        assert_eq!(
+            (w.get(77).offset_ms, w.in_progress().len()),
+            before,
+            "in_progress_for must not change the active profile's state"
+        );
+        assert!(w.in_progress_for(3).is_empty(), "a missing profile is an empty answer, not an error");
+        let _ = store.remove(plx_nuvio_store::Table::Watch, "state:2");
+    }
+
+    /// During a switch, both Continue Watching reads serve the target profile's durable rows and
+    /// fetch nothing from the backend that still describes the outgoing profile.
+    #[test]
+    fn the_hold_serves_the_target_profiles_resume_rows_without_a_backend_fetch() {
+        let _watch_rows = watch_rows_serial();
+        let store = test_global_store();
+        let _ = store.remove(plx_nuvio_store::Table::Watch, "state:2");
+        seed_watch_rows(2, "77", 120_000, "Profile 2 resume");
+        let backend = backend();
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        shim.invalidate_for_profile_switch("nuvio-profile-2");
+        assert!(shim.switching_profiles());
+        let pages_before = backend.pages.load(Ordering::SeqCst);
+        let decls_before = backend.decls.load(Ordering::SeqCst);
+
+        let rows = shim.continue_rows(None);
+        assert_eq!(rows.len(), 1, "the target profile's durable resume row was not served");
+        assert_eq!(rows[0]["title"], "Profile 2 resume");
+        assert_eq!(rows[0]["viewOffset"], 120_000);
+        let cw: Value = serde_json::from_slice(&shim.continue_watching_items(0, 5).body).unwrap();
+        assert_eq!(cw["MediaContainer"]["Metadata"].as_array().unwrap().len(), 1);
+        assert_eq!(cw["MediaContainer"]["totalSize"], 1);
+        assert_eq!(backend.pages.load(Ordering::SeqCst), pages_before, "a resume read fetched a page");
+        assert_eq!(
+            backend.decls.load(Ordering::SeqCst), decls_before,
+            "a resume read fetched catalog declarations"
+        );
+        let _ = store.remove(plx_nuvio_store::Table::Watch, "state:2");
+    }
+
+    /// During a switch, My List serves ONLY the target profile's durable rows, is empty when none
+    /// are stored, and marks the row stale so the normal read revalidates after the hold.
+    #[test]
+    fn the_hold_serves_only_the_target_profiles_durable_my_list() {
+        let _watch_rows = watch_rows_serial();
+        let store = test_global_store();
+        let key2 = crate::shim_account::durable_library_key("2");
+        let key1 = crate::shim_account::durable_library_key("1");
+        let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &key2);
+        let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &key1);
+        let shim = Arc::new(Shim::new(backend(), Config::default()));
+        shim.invalidate_for_profile_switch("nuvio-profile-2");
+
+        // Nothing durable for profile 2: the hold answers empty so the network pull can happen.
+        assert!(shim.my_list_entries(false).unwrap().is_empty());
+        let empty: Value = serde_json::from_slice(
+            &shim.handle(&request("/hubs/nuvio/list", 0)).body,
+        ).unwrap();
+        assert_eq!(empty["MediaContainer"]["Metadata"].as_array().unwrap().len(), 0);
+
+        // Seed only profile 2's list. Profile 1's row must never leak into the switch answer.
+        let other = MetaPreview {
+            id: "tt-other".into(), type_: "movie".into(), name: "Other profile".into(),
+            ..Default::default()
+        };
+        crate::shim_account::store_durable_library("1", &[other]);
+        let matrix = MetaPreview {
+            id: "tt0133093".into(),
+            type_: "movie".into(),
+            name: "The Matrix".into(),
+            poster: Some("https://poster/matrix.jpg".into()),
+            release_info: Some("1999".into()),
+            imdb_rating: Some("8.7".into()),
+            ..Default::default()
+        };
+        crate::shim_account::store_durable_library("2", &[matrix]);
+
+        let entries = shim.my_list_entries(false).unwrap();
+        assert_eq!(entries.len(), 1, "only the target profile's row may be served");
+        assert_eq!(entries[0].title, "The Matrix");
+        assert_eq!(entries[0].year, Some(1999));
+        assert_eq!(entries[0].thumb, "https://poster/matrix.jpg");
+        let page: Value = serde_json::from_slice(
+            &shim.handle(&request("/hubs/nuvio/list", 0)).body,
+        ).unwrap();
+        let rows = page["MediaContainer"]["Metadata"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], "The Matrix");
+        assert_eq!(page["MediaContainer"]["totalSize"], 1);
+
+        // Serving marks the durable row stale so the read after the hold revalidates.
+        let bytes = store.get(plx_nuvio_store::Table::InstallPrefs, &key2).unwrap();
+        let durable: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            durable["at"].as_i64().unwrap() < now_secs() - 60,
+            "the served durable My List row must be stale"
+        );
+        let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &key2);
+        let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &key1);
+    }
 }
 
 #[cfg(test)]
@@ -10290,6 +11506,7 @@ mod continue_watching_paging_tests {
     /// so every paged read fell through to the unhandled route and the deck never read past it.
     #[test]
     fn the_deck_listing_pages_contiguously_and_states_its_total() {
+        let _watch_rows = watch_rows_serial();
         let shim = Arc::new(Shim::new(
             Arc::new(crate::shim_fake::FakeBackend),
             Config::default(),
@@ -10346,6 +11563,7 @@ mod continue_watching_paging_tests {
     /// `data`'s `project_deck` uses `more`/`totalSize` to decide whether the deck has more to read.
     #[test]
     fn the_preview_hub_states_the_whole_listing_and_its_more_flag() {
+        let _watch_rows = watch_rows_serial();
         let shim = Arc::new(Shim::new(
             Arc::new(crate::shim_fake::FakeBackend),
             Config::default(),

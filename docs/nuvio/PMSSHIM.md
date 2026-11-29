@@ -131,6 +131,39 @@ origin, the upstream account client's `create_pin`, `poll_pin`, `resources`, `ho
 `:646-655`, `:669-676`). The QR PNG is generated locally and the screen caption names Nuvio's link
 URL (`shim_account.rs:417-423`, `:788-812`; `screens/src/login.rs:1807-1814`).
 
+At a switch request the shim drops the outgoing profile's in-memory catalog rows and holds
+catalog/hub reads until the incoming addon set lands (`Shim::invalidate_for_profile_switch`), so
+Home cannot repaint the old profile's shelves during the manifest-fetch window. A 30-second,
+generation-stamped watchdog releases the hold if the addon sink never fires.
+
+On QR approval the shim pulls the signed-in account immediately — settings, addons and resume
+points through `load_profile(None)`, plus My List through `prime_saved_library()`. A fresh install
+has no persisted addon set or library cache and its boot probe ran while signed out, so this is
+the one point where the whole account is known and can be pulled before the profile picker. The
+approval also fires a shim gate (`SignInGate`) that raises the same Home hold as a profile switch,
+so `/hubs` stays in Loading until the account addons land. The PIN response itself is never held —
+blocking it made the client time out.
+
+The switch answer stays immediate: a bounded wait on the switch request was tried and reverted
+after the client's own switch POST timed out when the account pull was slow. The hold also covers
+Continue Watching and My List (`continue_rows`, `my_list_entries`), which are profile-scoped but
+were still served from the outgoing profile's state during the fetch window.
+
+Each profile's catalog declarations and durable namespace are snapshotted in the one redb
+(`InstallPrefs` keys `profile_ns:<id>` and `profile_catalogs:<id>`) when its addon set lands. A
+switch installs the incoming profile's snapshot as an override: `catalog_list()`/`all_catalogs()`
+answer its declarations and `catalog_range()` serves its durable rows (marked stale for
+background revalidation) without ever touching the still-live outgoing backend. `addons_changed()`
+no longer clears the whole durable catalog cache, so another profile's rows survive an addon
+change. When no cached shelves exist, `/hubs` itself stays in flight for at most 8 s so Home shows
+Loading instead of `browse.home.empty`; the app's own switch request is never delayed.
+
+Continue Watching and My List now paint from durable per-profile rows too. `continue_rows()` reads
+the target profile's `WatchState` (`Table::Watch`, key `state:<id>`) through
+`WatchState::in_progress_for` while the hold is up, and My List reads a `profile_library:<id>` mirror
+in `InstallPrefs`, marked stale when served so the post-hold read revalidates from the account. A
+missing row stays empty rather than showing another profile's data or a stale copy.
+
 `/api/v2/user` always answers a local `Nuvio Native` user carrying the seated profile's `id` and
 `uuid` and the shim token, which is what makes upstream's preference-identity check resolve
 (`shim_account.rs:472-482`; `plex/account/preferences.rs:13-17`). `/api/v2/resources` advertises
