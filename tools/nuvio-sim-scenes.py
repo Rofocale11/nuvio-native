@@ -205,6 +205,12 @@ def grade_behavior(scene: dict, lines: list[str], snapshot: dict | None) -> tupl
                 hit = want in ids
                 ok = ok and hit
                 details.append(f"a11y id {want}: {'FOUND' if hit else 'MISSING'}")
+            for id_, subject in check.get("subject_of", []):
+                row = next((e for e in elements if isinstance(e, dict) and e.get("id") == id_), None)
+                got = str(row.get("subject")) if row else "<no element>"
+                hit = got == str(subject)
+                ok = ok and hit
+                details.append(f"a11y {id_} subject {got} == {subject}: {'PASS' if hit else 'FAIL'}")
             for unwanted in check.get("absent_ids", []):
                 hit = unwanted in ids
                 ok = ok and not hit
@@ -237,8 +243,12 @@ DEFAULT_MOCK_ARGS = ["--movies", "300", "--shows", "12", "--home-hubs", "41",
 def run_scene(tv, scene: dict, scenes_path: Path, addons: Path | None, *,
               timeout: int, max_run_s: float, pms_port: int = 32400,
               fast: float = 1.0, local: bool = True) -> tuple[bool, str, str | None]:
-    if scene.get("fake_mode"):
+    if scene.get("fake_mode") or scene.get("public_addons"):
         local = False
+    if scene.get("public_addons"):
+        # A live-catalog pin: the local addon has no /search support, so typed search paging
+        # must use the tracked public addon list. Content drifts; assert growth, not counts.
+        addons = REPO / "tests" / "nuvio-public-addons.json"
     if local:
         if not scene.get("mock_addon_args"):
             scene = dict(scene)

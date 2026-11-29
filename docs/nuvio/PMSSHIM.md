@@ -292,9 +292,11 @@ The remaining PMS-shaped fields the client reads are answered from shim-owned st
   versions.
 - `season_row` emits `parentGuid` and `episode_row` emits `grandparentGuid` as
   `nuvio://show/<addon id>`. Upstream's fork-patched `catalog_hex_of_item` already turns that plus a
-  ratingKey into the same 12 bytes a `plex://show/<hex>` id would occupy, which restores Continue
-  Watching's per-show grouping, the show cover key and the episode's Watchlist "Show" face. No
-  fabricated `plex://` id is written on the wire.
+  ratingKey into the same 12 bytes a `plex://show/<hex>` id would occupy, which gives an episode the
+  show cover key and the Watchlist "Show" face. No fabricated `plex://` id is written on the wire.
+  The client's `stores::deck_group` only groups across servers (it returns early with one server),
+  so `continue_rows` itself keeps one card per show — the most recently viewed episode — as a real
+  PMS hub does.
 - `/hubs/search` remains the search page's preview. Its paged "see more" tail uses
   `/library/search`, which echoes the requested `X-Plex-Container-*` window as `offset`; an answer
   without that echo makes `data/search/tail.rs` retry forever.

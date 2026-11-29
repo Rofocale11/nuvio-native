@@ -7100,18 +7100,30 @@ impl Shim {
         } else {
             self.watch.in_progress()
         };
+        // A real PMS hub lists ONE episode per show. The client's cross-server grouping
+        // (`stores::deck_group`) is a no-op with the shim's single server, so collapse here instead:
+        // `in_progress()` is already sorted newest-first, so the first episode of a show wins and
+        // a movie is never grouped. Without this, two half-watched episodes of one series take two
+        // Continue Watching cards, which is what a viewer sees on Home.
+        let mut shows = HashSet::new();
         in_progress
             .into_iter()
             .filter_map(|(rk, w, mut row)| {
                 if section.is_some_and(|s| row["librarySectionID"].as_i64() != Some(s)) {
                     return None;
                 }
+                let ident = self.keys.ident(rk);
+                if let Some(Ident::Episode { series, .. }) = ident.as_ref() {
+                    if !shows.insert(series.clone()) {
+                        return None;
+                    }
+                }
                 row["viewOffset"] = json!(w.offset_ms);
                 row["lastViewedAt"] = json!(w.last_viewed_at);
                 if w.duration_ms > 0 {
                     row["duration"] = json!(w.duration_ms);
                 }
-                if let Some(ident) = self.keys.ident(rk) {
+                if let Some(ident) = &ident {
                     let id = match ident {
                         Ident::Title { id, .. } => id,
                         Ident::Season { series, .. } | Ident::Episode { series, .. } => series,
@@ -11996,6 +12008,49 @@ mod continue_watching_paging_tests {
         assert_eq!(hub["size"], 2);
         assert_eq!(hub["totalSize"], 5);
         assert_eq!(hub["more"], true);
+    }
+
+    /// A real PMS hub lists one episode per show, and the client's cross-server grouping is a no-op
+    /// with the shim's one server. Two half-watched episodes of one series must therefore collapse
+    /// to one card on Home, keeping the most recently viewed one; a movie never groups.
+    #[test]
+    fn one_show_keeps_only_its_newest_episode() {
+        let _watch_rows = watch_rows_serial();
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let series = "tt0640658";
+        let older = shim.episode_key(series, "tt0640658:1:3");
+        let newer = shim.episode_key(series, "tt0640658:1:4");
+        let movie = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0371746".into(),
+        });
+        let stamp = now_secs();
+        shim.watch.merge_remote(older, 900_000, 3_000_000, stamp, Some(json!({
+            "ratingKey": older.to_string(), "type": "episode", "title": "S1 E3",
+            "grandparentGuid": format!("nuvio://show/{series}"), "librarySectionID": 2,
+        })));
+        shim.watch.merge_remote(newer, 600_000, 3_000_000, stamp + 10, Some(json!({
+            "ratingKey": newer.to_string(), "type": "episode", "title": "S1 E4",
+            "grandparentGuid": format!("nuvio://show/{series}"), "librarySectionID": 2,
+        })));
+        shim.watch.merge_remote(movie, 1_200_000, 7_200_000, stamp + 20, Some(json!({
+            "ratingKey": movie.to_string(), "type": "movie", "title": "Iron Man",
+            "librarySectionID": 1,
+        })));
+        let _clean = ClearSeeded(Arc::clone(&shim), vec![older, newer, movie]);
+
+        let rows = shim.continue_rows(None);
+        assert_eq!(rows.len(), 2, "one card per show plus the movie");
+        assert_eq!(rows[0]["ratingKey"], movie.to_string(), "most recently viewed first");
+        assert_eq!(rows[1]["ratingKey"], newer.to_string(), "the show keeps its newest episode");
+        assert_eq!(rows[1]["grandparentGuid"], format!("nuvio://show/{series}"));
+        assert_eq!(rows[1]["viewOffset"], 600_000);
+
+        let hub = shim.continue_hub(5, None);
+        assert_eq!(hub["totalSize"], 2, "the preview and the paged listing agree");
     }
 }
 
