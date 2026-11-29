@@ -56,6 +56,17 @@ pub struct Audio {
     pub decodable: bool,
 }
 
+/// What the viewer chose at Settings > Audio > Language. Only a NAMED language overrides the
+/// default; everything else — an explicit "Original" (an empty language with
+/// `autoSelectAudio=true`) and a viewer who never touched the setting — keeps the container's own
+/// default track, which is the original-language one on the multi-audio releases the probe sees.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AudioLanguage {
+    #[default]
+    Original,
+    Named(String),
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Sub {
     pub codec: String,
@@ -512,6 +523,13 @@ fn res_class(w: i32, h: i32) -> &'static str {
 /// Overwrite a guessed `Media` block with what the probe found. Sidecar (addon) subtitle rows
 /// already on the part are kept after the embedded ones.
 pub fn apply(media: &mut Value, p: &ProbeInfo) {
+    apply_with(media, p, &AudioLanguage::Original)
+}
+
+/// `apply` with the seated viewer's Audio > Language choice. The chosen track is published as the
+/// PMS `selected` stream; upstream's route ranks a selected non-default track ABOVE every language
+/// preference, so this is the one place the shim must get the viewer's intent right.
+pub fn apply_with(media: &mut Value, p: &ProbeInfo, pref: &AudioLanguage) {
     let part_id = media["Part"][0]["id"].as_i64().unwrap_or(0);
     let sidecars: Vec<Value> = media["Part"][0]["Stream"]
         .as_array()
@@ -559,14 +577,30 @@ pub fn apply(media: &mut Value, p: &ProbeInfo) {
         streams.push(s);
         index += 1;
     }
-    // Nuvio has no Plex account language preference. Prefer a decodable English track over
-    // a release group's foreign-language default. Session track choices still outrank this
-    // initial selection in the route. If English is absent, retain the file's usual order.
-    let english = |a: &Audio| matches!(a.language.to_ascii_lowercase().as_str(), "en" | "eng" | "en-us" | "en-gb");
-    let pick = p.audio.iter().position(|a| english(a) && a.default && a.decodable && !a.title.to_ascii_lowercase().contains("commentary"))
-        .or_else(|| p.audio.iter().position(|a| english(a) && a.decodable && !a.title.to_ascii_lowercase().contains("commentary")))
-        .or_else(|| p.audio.iter().position(|a| a.default && a.decodable))
-        .or_else(|| p.audio.iter().position(|a| a.decodable)).unwrap_or(0);
+    // Original is the DEFAULT for every viewer: the container's own default track is the
+    // original-language one on the multi-audio releases the probe sees. Only a named language
+    // overrides it. A session track choice still outranks both in the route.
+    let commentary = |a: &Audio| a.title.to_ascii_lowercase().contains("commentary");
+    let default_or_first = || {
+        // A release that flags a commentary track as the container default still means the
+        // original-language DIALOGUE, not the commentary: skip it when another track can serve.
+        p.audio.iter().position(|a| a.default && a.decodable && !commentary(a))
+            .or_else(|| p.audio.iter().position(|a| a.decodable && !commentary(a)))
+            .or_else(|| p.audio.iter().position(|a| a.default && a.decodable))
+            .or_else(|| p.audio.iter().position(|a| a.decodable))
+            .unwrap_or(0)
+    };
+    let pick = match pref {
+        AudioLanguage::Original => default_or_first(),
+        AudioLanguage::Named(want) => {
+            let code = crate::shim_media::lang_key(want);
+            p.audio.iter().position(|a| {
+                !code.is_empty() && a.decodable && !commentary(a)
+                    && crate::shim_media::lang_key(&a.language) == code
+            })
+            .unwrap_or_else(default_or_first)
+        }
+    };
     for (n, a) in p.audio.iter().enumerate() {
         let atmos = a.profile == 30 && matches!(a.codec.as_str(), "eac3" | "truehd");
         let name = if atmos { format!("{} Atmos", audio_name(a)) } else { audio_name(a) };
@@ -872,8 +906,9 @@ mod tests {
         assert!(cache.cached_for(&newest, Some(0), "http://127.0.0.1:1/stream/aa").is_some());
     }
 
+    /// With no named language the original track wins even when an English dub is present.
     #[test]
-    fn english_audio_beats_a_decodable_foreign_default() {
+    fn the_default_pick_keeps_the_original_track_over_an_english_dub() {
         let mut p = p7(6);
         p.audio = vec![
             Audio { codec: "ac3".into(), language: "rus".into(), default: true, decodable: true, ..Default::default() },
@@ -881,6 +916,55 @@ mod tests {
         ];
         let mut m = json!({"Part": [{"id": 5}]});
         apply(&mut m, &p);
+        let s = &m["Part"][0]["Stream"];
+        assert_eq!(s[1]["selected"], true);
+        assert_eq!(s[2]["selected"], false);
+    }
+
+    /// A viewer who explicitly picks English still gets it: the named language overrides the
+    /// default. The fold is deliberately the same one the addon subtitle filter uses.
+    #[test]
+    fn a_named_english_preference_still_selects_the_english_track() {
+        let mut p = p7(6);
+        p.audio = vec![
+            Audio { codec: "ac3".into(), language: "rus".into(), default: true, decodable: true, ..Default::default() },
+            Audio { codec: "eac3".into(), language: "eng".into(), decodable: true, ..Default::default() },
+        ];
+        let mut m = json!({"Part": [{"id": 5}]});
+        apply_with(&mut m, &p, &AudioLanguage::Named("en".into()));
+        let s = &m["Part"][0]["Stream"];
+        assert_eq!(s[1]["selected"], false);
+        assert_eq!(s[2]["selected"], true);
+    }
+
+    /// Settings > Audio > Language = Original is an explicit empty-string choice. It must keep
+    /// the file's original track even when a decodable English dub is also present.
+    #[test]
+    fn an_original_preference_keeps_the_containers_default_track() {
+        let mut p = p7(6);
+        p.audio = vec![
+            Audio { codec: "ac3".into(), language: "spa".into(), default: true, decodable: true, ..Default::default() },
+            Audio { codec: "eac3".into(), language: "eng".into(), decodable: true, ..Default::default() },
+        ];
+        let mut m = json!({"Part": [{"id": 5}]});
+        apply_with(&mut m, &p, &AudioLanguage::Original);
+        let s = &m["Part"][0]["Stream"];
+        assert_eq!(s[1]["selected"], true, "the Spanish original must stay selected");
+        assert_eq!(s[2]["selected"], false);
+        assert_eq!(m["audioCodec"], "ac3");
+    }
+
+    /// A stated language still wins over the container default, and is matched by folded code
+    /// (`es` against a probe's `spa`) the same way the addon subtitle filter works.
+    #[test]
+    fn a_named_preference_selects_that_language_over_the_default() {
+        let mut p = p7(6);
+        p.audio = vec![
+            Audio { codec: "ac3".into(), language: "eng".into(), default: true, decodable: true, ..Default::default() },
+            Audio { codec: "eac3".into(), language: "spa".into(), decodable: true, ..Default::default() },
+        ];
+        let mut m = json!({"Part": [{"id": 5}]});
+        apply_with(&mut m, &p, &AudioLanguage::Named("es".into()));
         let s = &m["Part"][0]["Stream"];
         assert_eq!(s[1]["selected"], false);
         assert_eq!(s[2]["selected"], true);

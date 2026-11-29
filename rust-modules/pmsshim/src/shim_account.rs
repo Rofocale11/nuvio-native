@@ -292,6 +292,23 @@ impl Account {
             .map(str::to_string)
     }
 
+    /// The viewer's Audio > Language choice, in the shape the probe needs. "Original" arrives as
+    /// An empty `defaultAudioLanguage` is the default, whether the viewer explicitly chose
+    /// Original (`autoSelectAudio=true`) or never touched the setting at all: both keep the
+    /// container's original track. Only a non-empty code overrides it.
+    pub fn audio_language(&self) -> crate::shim_probe::AudioLanguage {
+        let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        match prefs
+            .get("defaultAudioLanguage")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(lang) => crate::shim_probe::AudioLanguage::Named(lang.to_string()),
+            None => crate::shim_probe::AudioLanguage::Original,
+        }
+    }
+
     /// The Subtitles mode at Settings (`autoSelectSubtitle`: 0=Manual, 1=When Needed, 2=Always;
     /// missing → `0`). Manual clears any auto pick; 1 and 2 both rank language candidates,
     /// release-matched first. There is no per-stream audio-lane test in the shim, so 1 and 2
@@ -482,6 +499,12 @@ impl Account {
             (_, ["pins", id]) => self.poll_pin(id.parse().unwrap_or(-1)),
             (_, ["user"]) => self.user(),
             (_, ["user", "profile"]) => self.user_profile(req),
+            // The shim really publishes intro/credits markers (chapter names and SkipDB), but
+            // upstream gates both automatic offers and the Settings rows on this plex.tv feature
+            // list. Answer only the two grants we honour; never claim a Plex Pass the shim has.
+            (_, ["features"]) => Response::json(&json!([
+                {"id": "intro-markers"}, {"id": "credits-markers"}
+            ])),
             (_, ["resources"]) => self.resources(),
             (_, ["home", "users"]) => self.home_users(),
             ("POST", ["home", "users", uuid, "switch"]) =>
@@ -603,10 +626,22 @@ impl Account {
         // the seated profile. A constant "nuvio" stopped matching once profiles got real uuids,
         // so Settings > Audio & subtitles answered "not authorized". Answer the CURRENT slot.
         let index = self.active_index();
+        let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
         Response::json(&json!({
             "id": index, "uuid": shim_profiles::uuid(index), "title": "Nuvio Native", "name": "Nuvio Native", "email": "",
             "thumb": "", "authToken": self.token, "plex_tv_token": self.token,
-            "subscription": {"active": true, "features": []}
+            "subscription": {"active": true, "features": []},
+            // Upstream's playback plan reads the audio/subtitle defaults from `/api/v2/user`,
+            // while Settings reads `/api/v2/user/profile`. Answering only the latter left the
+            // plan with no language at all, so Subtitles > Search defaulted to English even when
+            // the seated profile had saved Spanish. Mirror the same five fields here.
+            "profile": {
+                "autoSelectAudio":         prefs.get("autoSelectAudio").and_then(|v| v.as_bool()).unwrap_or(false),
+                "defaultAudioLanguage":    prefs.get("defaultAudioLanguage").and_then(|v| v.as_str()).unwrap_or(""),
+                "defaultSubtitleLanguage": prefs.get("defaultSubtitleLanguage").and_then(|v| v.as_str()).unwrap_or(""),
+                "autoSelectSubtitle":      prefs.get("autoSelectSubtitle").and_then(|v| v.as_i64()).unwrap_or(0),
+                "defaultSubtitleForced":   prefs.get("defaultSubtitleForced").and_then(|v| v.as_i64()).unwrap_or(0),
+            }
         }))
     }
 
@@ -1232,6 +1267,87 @@ mod tests {
         let dto: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(dto["id"], 3);
         assert_eq!(dto["uuid"], "nuvio-profile-3");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Playback reads the viewer's subtitle language from `/api/v2/user.profile`; Settings reads
+    /// the same value from `/api/v2/user/profile`. Without the mirror the player's Subtitles >
+    /// Search page fell back to English no matter what the viewer saved.
+    #[test]
+    fn the_account_user_mirrors_the_subtitle_language_into_the_playback_profile() {
+        let _serial = serial();
+        install_test_store();
+        let dir = temp_dir();
+        let account = super::Account::new(Some(&dir), "tok");
+        account
+            .prefs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("defaultSubtitleLanguage".into(), serde_json::json!("es"));
+        let req = Request {
+            method: "GET".into(),
+            path: "/api/v2/user".into(),
+            query: std::collections::HashMap::new(),
+            headers: std::collections::HashMap::new(),
+            body: Vec::new(),
+        };
+        let dto: serde_json::Value =
+            serde_json::from_slice(&account.handle(&req, &["user"]).body).unwrap();
+        assert_eq!(dto["profile"]["defaultSubtitleLanguage"], "es");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Original is the default for everybody: no stored language and an explicit empty language
+    /// both keep the container's track. Only a non-empty code is an override.
+    #[test]
+    fn no_named_audio_language_means_original() {
+        let _serial = serial();
+        install_test_store();
+        let dir = temp_dir();
+        let account = super::Account::new(Some(&dir), "tok");
+        assert_eq!(account.audio_language(), crate::shim_probe::AudioLanguage::Original);
+        {
+            let mut prefs = account.prefs.lock().unwrap_or_else(|e| e.into_inner());
+            prefs.insert("autoSelectAudio".into(), serde_json::json!(true));
+            prefs.insert("defaultAudioLanguage".into(), serde_json::json!(""));
+        }
+        assert_eq!(account.audio_language(), crate::shim_probe::AudioLanguage::Original);
+        {
+            let mut prefs = account.prefs.lock().unwrap_or_else(|e| e.into_inner());
+            prefs.insert("defaultAudioLanguage".into(), serde_json::json!("es"));
+        }
+        assert_eq!(
+            account.audio_language(),
+            crate::shim_probe::AudioLanguage::Named("es".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The marker grants are the ONLY feature list the shim can truthfully answer: it publishes
+    /// those markers from chapters/SkipDB, but it has no Plex Pass and must not claim one.
+    #[test]
+    fn the_features_route_grants_only_the_two_markers_we_publish() {
+        let _serial = serial();
+        install_test_store();
+        let dir = temp_dir();
+        let account = super::Account::new(Some(&dir), "tok");
+        let req = Request {
+            method: "GET".into(),
+            path: "/api/v2/features".into(),
+            query: std::collections::HashMap::new(),
+            headers: std::collections::HashMap::new(),
+            body: Vec::new(),
+        };
+        let response = account.handle(&req, &["features"]);
+        assert_eq!(response.status, 200);
+        let dto: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        let ids: Vec<&str> = dto
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["intro-markers", "credits-markers"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

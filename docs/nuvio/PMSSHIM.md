@@ -105,16 +105,18 @@ path into segments and matches on `(method, segments)` (`shim_pms.rs:6811-6827`,
 | Family | Where |
 | --- | --- |
 | `/`, `/identity` | `shim_pms.rs:6968-6975` |
-| `/api/v2/*` (pins, QR, user, resources, home users, switch, ping) | `shim_pms.rs:6977`; `shim_account.rs:377-389`, `:484-553` |
-| `/library/sections`, `…/{k}/all` and the sorts/genres/filters directories | `shim_pms.rs:6980-6986`, `:7576-7728` |
-| `/library/metadata/{rk}` (single or CSV), `…/children`, `…/allLeaves`, `…/related`, `…/extras`, `…/trailer`, `…/subtitles` | `shim_pms.rs:6987-7154` |
+| `/api/v2/*` (pins, QR, user, resources, home users, switch, ping, **features**) | `shim_pms.rs:6977`; `Account::handle` in `shim_account.rs` — `/features` grants `intro-markers`/`credits-markers` only, never a Plex Pass |
+| `/library/sections`, `…/{k}/all` and the sorts/genres/filters directories | `Shim::section` in `shim_pms.rs`; the advertised `unwatched` filter and `firstCharacter` directory are now answered from watch state and handed-out cards |
+| `/library/metadata/{rk}` (single or CSV), `…/children`, `…/allLeaves`, `…/related`, `…/extras`, `…/trailer`, `…/subtitles` | `shim_pms.rs`; a single show detail also carries `OnDeck.Metadata` (`shim_on_deck::pick`) |
 | `/library/parts` PUT, `/library/parts/{pid}/…`, `/library/streams/{sid}` | `shim_pms.rs:7155-7159` |
 | `/library/people/…`, `/library/collections/…` | `shim_pms.rs:7160-7201` |
 | `/hubs`, `/hubs/sections/{k}`, `/hubs/search`, `/hubs/nuvio/{i}`, `/hubs/nuvio/list`, Continue Watching | `shim_pms.rs:7203-7333` |
 | `/nuvio/library`, `/nuvio/streams`, `/nuvio/select`, `/nuvio/warm`, `/nuvio/profiles`, `/nuvio/avatars`, `/nuvio/profile-pin` | `shim_pms.rs:7313-7471`, `:6832-6943` |
 | `/photo/:/transcode` | `shim_pms.rs:7335`, handler `:8126-8352` |
 | `/:/timeline`, `/:/progress`, `/:/scrobble`, `/:/unscrobble`, remove-from-CW | `shim_pms.rs:7337-7399` |
-| `/playQueues`, `/video/:/transcode/universal/decision`, `start.*` (404), generic `/video/*` (200) | `shim_pms.rs:7400-7409` |
+| `/playQueues` (POST), `/playQueues/{id}` (windowed GET), `/video/:/transcode/universal/decision`, `start.*` (404), generic `/video/*` (200) | `Shim::play_queue`, `Shim::play_queue_window` — the show-keyed POST selects the requested episode with its predecessors; the GET echoes the same queue id |
+| `/library/search` (the typed, paged sibling of `/hubs/search`) | `Shim::typed_search` — `SearchResult[]` with the echoed `offset` the tail reader checks |
+| `/:/eventsource/notifications` | `Shim::route` answers **404**, so the client parks the SSE feed instead of reconnecting forever against an empty 200; there is no streaming transport or live session table |
 
 PMS payloads are wrapped by `container()` into `{"MediaContainer": …}` with a computed `size`
 (`shim_pms.rs:766-786`). An unmatched path is logged and answered with **200 and an empty
@@ -167,7 +169,10 @@ missing row stays empty rather than showing another profile's data or a stale co
 
 `/api/v2/user` always answers a local `Nuvio Native` user carrying the seated profile's `id` and
 `uuid` and the shim token, which is what makes upstream's preference-identity check resolve
-(`shim_account.rs:472-482`; `plex/account/preferences.rs:13-17`). `/api/v2/resources` advertises
+(`shim_account.rs:472-482`; `plex/account/preferences.rs:13-17`). It also mirrors the five
+audio/subtitle preference fields under `profile`, because upstream's playback plan reads them from
+this route while Settings reads `/api/v2/user/profile`; answering only the latter left the player's
+Subtitles > Search page with no language and it defaulted to English. `/api/v2/resources` advertises
 exactly one owned server with the loopback connection (`shim_account.rs:532-542`), with a local
 roster fallback when signed out (`:544-553`). The real Nuvio roster is projected into Plex-shaped
 tiles by pure helpers (`shim_account.rs:558-574`; `shim_profiles.rs:50-72`); `shim_profiles` is the
@@ -277,6 +282,23 @@ This is the actual artwork behavior in the shipped code, which is narrower than 
 - A missing TMDB logo omits `clearLogo` on a synthetic row instead of substituting the poster
   (`shim_pms.rs:952-967`).
 
+The remaining PMS-shaped fields the client reads are answered from shim-owned state, not invented:
+
+- A show's detail row carries `OnDeck.Metadata` (a single object, as `de_on_deck` accepts).
+  `shim_on_deck::pick` prefers the most recent resume point of one of that show's episodes, else the
+  first unwatched episode after the last watched one; a show never started has no on-deck row and
+  the client's "open season 1" fallback stands. The row is built with `episode_row`, so it costs no
+  addon or TMDB fetch on the detail path; the client re-reads the episode later for its `Media` and
+  versions.
+- `season_row` emits `parentGuid` and `episode_row` emits `grandparentGuid` as
+  `nuvio://show/<addon id>`. Upstream's fork-patched `catalog_hex_of_item` already turns that plus a
+  ratingKey into the same 12 bytes a `plex://show/<hex>` id would occupy, which restores Continue
+  Watching's per-show grouping, the show cover key and the episode's Watchlist "Show" face. No
+  fabricated `plex://` id is written on the wire.
+- `/hubs/search` remains the search page's preview. Its paged "see more" tail uses
+  `/library/search`, which echoes the requested `X-Plex-Container-*` window as `offset`; an answer
+  without that echo makes `data/search/tail.rs` retry forever.
+
 ## 8. `/photo` — how image bytes are actually served
 
 `GET /photo/:/transcode` accepts a `url` that may itself be a local metadata path such as
@@ -316,10 +338,14 @@ pass through unchanged
    markers and no `protocol` field in those rows. Fork Rofocale11: a stream whose CONTAINER has a named opening or final credits chapter (common in BluRay REMUXes) now contributes a PMS `Marker` row (Skip Intro / Up Next), and a chapter-less title can get a crowd-sourced SkipDB `outro` boundary (see `shim_probe::credits_marker` and `shim_credits.rs`). The whole chapter list is also published as PMS `Chapter[]` rows, so the player's Chapters strip works for files that carry them. The 30-second synthesized tail remains the last fallback.
 4. **Real probe.** The app installs `prober()` (`app/nuvio.rs:303-329`, `:485-546`) backed by
    `plx_nuvio_probe::probe_url`, which opens a private curl transfer at byte 0, wraps it in AVIO and
-   calls libavformat (`nuvio-probe/src/lib.rs:291-354`). There is no HEAD request. `shim_probe::apply`
-   replaces the guesses with container, duration, size, frame rate, color primaries/space/transfer,
-   all DOVI keys together, audio tracks in file order and embedded subtitles in file order
-   (`shim_probe.rs:414-518`). `ProbeCache` keys by scheme+host+path with query stripped (torrents by
+   calls libavformat (`nuvio-probe/src/lib.rs:291-354`). There is no HEAD request.
+   `shim_probe::apply_with` replaces the guesses with container, duration, size, frame rate, color
+   primaries/space/transfer, all DOVI keys together, audio tracks in file order and embedded
+   subtitles in file order. It also marks the audio track the viewer asked for as `selected`: a named
+   language folds to the probe's code, while everything else — explicit Original **and a viewer who
+   never set a language** — keeps the container's default (original) track instead of stamping an
+   English dub (`Account::audio_language`, `shim_probe::AudioLanguage`).
+   `ProbeCache` keys by scheme+host+path with query stripped (torrents by
    content+file): URL-keyed verdicts expire after 30 min, content-keyed ones never expire, and a
    failure is cached under a URL key (except googlevideo) but never under a content key
    (`:92-103`, `:241-248`, `:300-311`). A detail read pre-probes the leading stream in the
@@ -348,7 +374,14 @@ pass through unchanged
 8. **Progress.** `GET /:/timeline`, scrobble/unscrobble and remove-from-CW are answered and fed to
    the same redb watch table (`shim_pms.rs:7337-7399`, `:7832-7873`); when signed in they are also
    mirrored to the Nuvio account (`WATCH-PROGRESS.md`).
-9. **Subtitles.** External sidecars are type-3 rows with `key:/library/streams/<id>.srt`
+9. **PlayQueue.** `Shim::play_queue` answers both forms. The episode-only `continuous=1` POST
+   returns the chosen episode plus up to 20 successors; the show-keyed POST (`uri` names the show,
+   `key` the episode) returns the show's episodes in order with `playQueueSelectedItemID` on the
+   requested one and `playQueueSelectedItemOffset` counting its predecessors — otherwise upstream's
+   `PlayQueueResult::selects` rejects the answer and Previous has no rows. A `GET /playQueues/{id}`
+   reads the queue the POST just stored, so the windowed predecessor read sees the same id and
+   selected row. Queue ids are stable at 1 for the one active play.
+10. **Subtitles.** External sidecars are type-3 rows with `key:/library/streams/<id>.srt`
    (`shim_media.rs:386-393`). The shim fetches the addon URL itself (4 MiB limit) and answers 200
    `text/plain; charset=utf-8` after gunzip/BOM/cp1252 handling (`shim_pms.rs:8097-8124`;
    `shim_subs.rs:6-39`). Search/install use

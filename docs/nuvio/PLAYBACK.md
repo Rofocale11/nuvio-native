@@ -128,16 +128,20 @@ with duty `1 - delivered/required` — nothing here makes a slow source fast.
 
 ### Audio
 
-Initial selection prefers a decodable English dialogue track (`en`, `eng`, including
-regional tags) over a foreign-language file default. A default English dialogue
-track leads other English dialogue tracks; commentary is excluded from the English
-preference. Without English dialogue, the compatible file default is retained.
-An explicit user audio choice takes precedence over this initial selection.
+Initial selection is decided in the fork-owned shim when it publishes the probe's tracks
+(`shim_probe::apply_with`). **Original is the default for every viewer**, not an opt-in:
 
-With the account's audio language left at **Original**, the route deliberately logs
-`route: account audio language — automatic audio selection not reported (language not set)`.
-That line is expected and says nothing about the probe-side English preference above; to exercise
-the account-language path itself, the preference must be set to a language.
+- With no named language — whether the viewer explicitly chose Original (`autoSelectAudio=true`
+  with an empty `defaultAudioLanguage`) or never touched Settings > Audio > Language at all — the
+  shim selects the container's `default` decodable track, which is the original-language one in a
+  multi-audio release. An English dub is no longer stamped `selected` just for being English.
+- A named language selects a decodable track whose probed language folds to that code (`es` against
+  a probe's `spa`), falling back to the container default when no such track is offered.
+
+An explicit track choice in the player still outranks both. Because Original is an empty
+string on the wire, the route still logs
+`route: account audio language — automatic audio selection not reported (language not set)`;
+that line is expected and no longer implies an English pick.
 
 
 <!-- Fork Rofocale11: this section previously said DTS/TrueHD conversion was NOT implemented.

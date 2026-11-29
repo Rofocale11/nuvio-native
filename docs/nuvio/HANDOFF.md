@@ -37,6 +37,14 @@ supersede the snapshot:
   and the in-app reset. The cold detail open now meets ≤800 ms and the `plx_nuvio_probe`
   sim-probe comparison is done. **Not verified:** replay fixtures need `tools/plxnative-rec
   rerecord` on a macOS simulator before `make check-replay` is trusted.
+- Remaining PMS gaps that cannot be closed in this tree: Live TV has no source in Nuvio, so DVRs,
+  EPG lineups, airings and tuning stay unanswered. A real SSE push feed needs a streaming HTTP
+  response and a live session table the shim does not have — the route is parked with a 404 so the
+  client stops reconnecting rather than retrying an empty 200 forever. Transcoding and relay need a
+  server that does not exist: parts play direct. A portable `plex://` guid join across servers has
+  no meaning for addon content, and the Library's date-band rail is absent because addons supply no
+  real `addedAt`. The work done on the closable gaps was verified by host tests only; an owner TV
+  pass is still required for on-device behavior.
 
 Repo / current fork: https://github.com/Rofocale11/nuvio-native. Commit as
 `Rofocale11 <131918567+Rofocale11@users.noreply.github.com>` with no AI

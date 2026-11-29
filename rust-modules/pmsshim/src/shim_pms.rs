@@ -19,7 +19,7 @@ use plx_stremio::addons_tmdb::{
 use plx_stremio::model::{Meta, MetaPreview, Stream, Video};
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -633,6 +633,16 @@ struct ProfileCatalogs {
     browse: Vec<CatalogInfo>,
 }
 
+/// A PlayQueue the shim handed out, kept so `GET /playQueues/{id}` can answer the windowed
+/// predecessor read the player makes when a queue starts at the selected row. Rows already carry
+/// their `playQueueItemID`; the selected id is kept beside them so the GET can echo the same queue
+/// identity the POST published.
+#[derive(Clone)]
+struct StoredPlayQueue {
+    rows: Vec<Value>,
+    selected_item_id: i64,
+}
+
 pub struct Shim {
     backend: Arc<dyn Backend>,
     cfg: Config,
@@ -676,6 +686,9 @@ pub struct Shim {
     /// ~0.7 s a card, which is what made a Recommended page fill in one row a minute. A detail
     /// read (one key) never uses this.
     cards: Mutex<HashMap<i64, Value>>,
+    /// The last queues this process created, by `playQueueID`. Only one play is active at a time,
+    /// but a bounded map keeps a long session from growing without limit.
+    play_queues: Mutex<HashMap<i64, StoredPlayQueue>>,
     streams: Mutex<HashMap<i64, Arc<StreamSlot>>>,
     sub_urls: Mutex<HashMap<i64, String>>,
     /// The candidates the Search page has handed out, by the id their key names ([`SearchSub`]).
@@ -3026,6 +3039,7 @@ impl Shim {
             catalog_list: Mutex::new(None),
             browse_list: Mutex::new(None),
             cards: Mutex::new(HashMap::new()),
+            play_queues: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             sub_urls: Mutex::new(HashMap::new()),
             search_subs: Mutex::new(HashMap::new()),
@@ -6562,6 +6576,11 @@ impl Shim {
             "guid": format!("nuvio://season/{}/{n}", m.id),
             "type": "season", "title": season_title(n), "titleSort": season_title(n), "index": n,
             "parentRatingKey": show_rk.to_string(), "parentKey": format!("/library/metadata/{show_rk}"),
+            // The fork's `catalog_hex_of_item` encodes a `nuvio://show/…` guid plus the show's
+            // ratingKey into the same 12 bytes a Plex `plex://show/<hex>` id would occupy. Without
+            // this field the show identity is None, so episodes stop grouping in Continue Watching
+            // and lose their show cover key.
+            "parentGuid": format!("nuvio://show/{}", m.id),
             "parentTitle": m.name, "parentThumb": m.poster.clone().unwrap_or_default(),
             "thumb": m.poster.clone().unwrap_or_default(), "art": m.background.clone().unwrap_or_default(),
             "UltraBlurColors": blur_colors(&m.poster.clone().unwrap_or_default()),
@@ -6592,6 +6611,10 @@ impl Shim {
             "parentRatingKey": season_rk.to_string(), "parentKey": format!("/library/metadata/{season_rk}"),
             "parentTitle": season_title(season),
             "grandparentRatingKey": show_rk.to_string(), "grandparentKey": format!("/library/metadata/{show_rk}"),
+            // See `season_row`: this is the show identity the client reads for deck grouping,
+            // episode cover art and the Watchlist's "Show" face. It is an internal `nuvio://`
+            // guid, never a fabricated `plex://` id.
+            "grandparentGuid": format!("nuvio://show/{}", m.id),
             "grandparentTitle": m.name, "grandparentThumb": m.poster.clone().unwrap_or_default(),
             "grandparentArt": m.background.clone().unwrap_or_default(),
             "thumb": v.thumbnail.clone().or_else(|| m.background.clone()).unwrap_or_default(),
@@ -6609,6 +6632,23 @@ impl Shim {
         }
         self.watch_fields(&mut row, rk);
         row
+    }
+
+    /// The `OnDeck.Metadata` row for a show detail read. The episode list and the watch table are
+    /// already in memory, so this never waits on addons or TMDB; the client re-reads the chosen
+    /// episode later for its `Media`/versions, so no stream slot is touched here either.
+    fn on_deck_row(&self, show_rk: i64, m: &Meta) -> Option<Value> {
+        let candidates: Vec<crate::shim_on_deck::Candidate<'_>> = episodes_of(m)
+            .into_iter()
+            .map(|(season, episode, video)| crate::shim_on_deck::Candidate {
+                season,
+                episode,
+                rating_key: self.episode_key(&m.id, &video.id),
+                video,
+            })
+            .collect();
+        let (season, ep, video) = crate::shim_on_deck::pick(&candidates, &self.watch)?;
+        Some(self.episode_row(show_rk, m, season, ep, video))
     }
 
     /// The series meta behind a season/episode ident, with the show's ratingKey.
@@ -6803,7 +6843,7 @@ impl Shim {
                         .and_then(|u| self.probes.cached_for(&c.url, c.stream.file_idx, &u))
                 };
                 if let Some(Ok(p)) = &probed {
-                    crate::shim_probe::apply(&mut m, p);
+                    crate::shim_probe::apply_with(&mut m, p, &self.account.audio_language());
                     // a Nuvio addon has no marker API, but the FILE may. Named
                     // intro and final-credits chapters are published as ordinary PMS Markers so
                     // the app's Skip Intro / Up Next / Skip Credits chain needs no fork-specific
@@ -7761,6 +7801,23 @@ impl Shim {
                     }
                 }
                 let tmdb_elapsed = enrich_at.elapsed();
+                // A show's detail GET asks `includeOnDeck=1`. Publish the episode the watch table
+                // says is next, so the page opens on its season instead of always season 1. Only a
+                // single-key read of a known show: a CSV is a listing and a synthetic TMDB show has
+                // no addon episodes to nominate.
+                if !listing && rows.len() == 1 {
+                    if let Ok(key) = rk.parse::<i64>() {
+                        if let Some(Ident::Title { type_, id }) = self.keys.ident(key) {
+                            if is_series(&type_) {
+                                if let Some(m) = self.meta(&type_, &id) {
+                                    if let Some(deck) = self.on_deck_row(key, &m) {
+                                        rows[0]["OnDeck"] = json!({"Metadata": deck});
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // Stage 0's split, on the shim's side of the loopback: the app's own `detail:`
                 // line times the whole GET it made, which cannot say whether the shim spent it
                 // fetching addon meta, waiting on a stream slot, or enriching from TMDB. One key
@@ -8007,8 +8064,18 @@ impl Shim {
                 req.q("query").unwrap_or(""),
                 req.q("limit").and_then(|v| v.parse().ok()).unwrap_or(10),
             ),
+            // Search's "see more" tail pages THIS route because a hub's window pages hubs, not
+            // rows. It checks the echoed offset, so an empty container without one fails forever.
+            (_, ["library", "search"]) => self.typed_search(req),
 
             (_, ["photo", ":", "transcode"]) => self.photo(req),
+            // A real PMS pushes library/playback changes over SSE. The shim has no live session
+            // table or streaming transport; a 4xx lets the client park the feed instead of
+            // reconnecting forever against an empty 200.
+            (_, [":", "eventsource", "notifications"]) => Response::json_status(
+                404,
+                &json!({"error": "notifications are not available on this server"}),
+            ),
 
             (_, [":", "timeline"]) | (_, [":", "progress"]) => {
                 let rk = req
@@ -8074,7 +8141,9 @@ impl Shim {
                 ok_empty()
             }
             (_, ["playQueues"]) => self.play_queue(req),
-            (_, ["playQueues", ..]) => ok_empty(),
+            // The player reads this window only when the created queue opened ON the selected row:
+            // answering it from the queue the POST just built is what gives Previous its rows.
+            (_, ["playQueues", id]) => self.play_queue_window(req, id),
             (_, ["video", ":", "transcode", "universal", "decision"]) => self.decision(req),
             (_, ["video", ":", "transcode", "universal", "start", ..])
             | (_, ["video", ":", "transcode", "universal", "start.m3u8"]) => Response::bytes(
@@ -8304,8 +8373,18 @@ impl Shim {
                     (Some((k, _)), Some((_, desc))) => Some((k, desc)),
                     (other, _) => other,
                 };
+                let unwatched = req.q("unwatched").as_deref() == Some("1")
+                    || req.q("unwatchedLeaves").as_deref() == Some("1");
+                // The filter the shim itself advertises must actually narrow the grid. Fetch a
+                // wider window from the start, drop watched rows, then hand back the requested page
+                // with a total that describes what is left.
+                let (fetch_start, fetch_size) = if unwatched {
+                    (0usize, (start + size.unwrap_or(60)).min(200))
+                } else {
+                    (start, size.unwrap_or(60))
+                };
                 let mut resp =
-                    self.catalog_listing(cat.clone(), genre, sort, start, size.unwrap_or(60));
+                    self.catalog_listing(cat.clone(), genre, sort, fetch_start, fetch_size);
                 if req.q("includeMeta") == Some("1") {
                     if let Ok(mut v) = serde_json::from_slice::<Value>(&resp.body) {
                         let catalogs = self.section_catalogs(k);
@@ -8336,6 +8415,33 @@ impl Shim {
                         };
                         v["MediaContainer"]["Meta"] = json!({"Type": types});
                         resp = Response::json(&v);
+                    }
+                }
+                if unwatched {
+                    if let Ok(mut v) = serde_json::from_slice::<Value>(&resp.body) {
+                        let filtered = v["MediaContainer"]["Metadata"].as_array_mut().map(|rows| {
+                            rows.retain(|row| {
+                                row["ratingKey"]
+                                    .as_str()
+                                    .and_then(|key| key.parse::<i64>().ok())
+                                    .map(|key| self.watch.get(key).view_count == 0)
+                                    .unwrap_or(true)
+                            });
+                            let total = rows.len();
+                            let page: Vec<Value> = rows
+                                .iter()
+                                .skip(start)
+                                .take(size.unwrap_or(60))
+                                .cloned()
+                                .collect();
+                            (total, page)
+                        });
+                        if let Some((total, page)) = filtered {
+                            v["MediaContainer"]["Metadata"] = json!(page);
+                            v["MediaContainer"]["totalSize"] = json!(total);
+                            v["MediaContainer"]["offset"] = json!(start);
+                            resp = Response::json(&v);
+                        }
                     }
                 }
                 resp
@@ -8376,7 +8482,37 @@ impl Shim {
                  "key": format!("/library/sections/{k}/all?unwatched=1"), "title": "Unwatched"}
             ]}))),
             ["firstCharacter"] => {
-                Response::json(&container(json!({"Directory": [], "Metadata": []})))
+                // The A-Z rail counts the cards the shim has actually handed out for this section.
+                // There is no library scan to enumerate, so a title the viewer has never landed on
+                // cannot have a letter yet; every row the rail does show is a real title in the grid.
+                let kind = if k == SECTION_SHOWS { "show" } else { "movie" };
+                let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+                for row in self.cards.lock().unwrap_or_else(|e| e.into_inner()).values() {
+                    if row["type"].as_str() != Some(kind) {
+                        continue;
+                    }
+                    let Some(letter) = row["title"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .find(|c| c.is_alphabetic())
+                        .map(|c| c.to_ascii_uppercase().to_string())
+                    else {
+                        continue;
+                    };
+                    *counts.entry(letter).or_default() += 1;
+                }
+                let dirs: Vec<Value> = counts
+                    .into_iter()
+                    .map(|(letter, size)| {
+                        let key = format!(
+                            "/library/sections/{k}/all?firstCharacter={}",
+                            pct_encode(&letter)
+                        );
+                        json!({"key": key, "title": letter, "size": size})
+                    })
+                    .collect();
+                Response::json(&container(json!({"Directory": dirs})))
             }
             // The section's collection listing: what a member's `collection.related` hub (a TMDB
             // franchise shelf) resolves its `tagId` against. Only the franchises this shim has
@@ -8508,12 +8644,144 @@ impl Shim {
         ))
     }
 
+    /// `/library/search` — the flat, paged sibling of `/hubs/search`. It answers `SearchResult[]`
+    /// (one wrapped card per hit) and MUST echo the requested offset; the client's tail reader
+    /// rejects an answer whose offset differs and otherwise retries it forever. Addons are the only
+    /// source: people have no addon catalog here, so that kind answers an empty page with an honest
+    /// offset, which the reader treats as "unsupported kind" rather than "end of results".
+    fn typed_search(&self, req: &Request) -> Response {
+        let q = req.q("query").unwrap_or("").trim().to_owned();
+        let kind = req.q("searchTypes").unwrap_or("movies");
+        let (start, size) = page_params(req);
+        let limit = req
+            .q("limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(500)
+            .min(500);
+        let mut rows: Vec<Value> = Vec::new();
+        if !q.is_empty() {
+            let mut seen = HashSet::new();
+            for (_, previews) in self.backend.search(&q) {
+                for p in previews {
+                    if !seen.insert((p.type_.clone(), p.id.clone())) {
+                        continue;
+                    }
+                    let wanted = match kind {
+                        "tv" => is_series(&p.type_),
+                        "people" => false,
+                        _ => !is_series(&p.type_),
+                    };
+                    if wanted {
+                        rows.push(json!({"Metadata": self.preview_row(&p)}));
+                    }
+                }
+            }
+        }
+        rows.truncate(limit);
+        let total = rows.len();
+        let page: Vec<Value> = rows
+            .into_iter()
+            .skip(start)
+            .take(size.unwrap_or(50).min(200))
+            .collect();
+        Response::json(&container(json!({
+            "SearchResult": page, "offset": start, "totalSize": total,
+        })))
+    }
+
+    fn remember_play_queue(&self, rows: Vec<Value>, selected_item_id: i64) {
+        let mut queues = self.play_queues.lock().unwrap_or_else(|e| e.into_inner());
+        if queues.len() > 16 {
+            queues.clear();
+        }
+        queues.insert(1, StoredPlayQueue { rows, selected_item_id });
+    }
+
+    /// `GET /playQueues/{id}?center=<item>&window=<n>` — the predecessor window. The rows are the
+    /// ones the POST built, so the id and the selected row the client checks always agree.
+    fn play_queue_window(&self, req: &Request, id: &str) -> Response {
+        let Ok(id) = id.parse::<i64>() else { return ok_empty() };
+        let Some(queue) = self
+            .play_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned()
+        else {
+            return ok_empty();
+        };
+        let center = req
+            .q("center")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(queue.selected_item_id);
+        let window = req
+            .q("window")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(50)
+            .clamp(1, 200);
+        let at = queue
+            .rows
+            .iter()
+            .position(|r| r["playQueueItemID"].as_i64() == Some(center))
+            .unwrap_or(0);
+        let start = at.saturating_sub(window / 2);
+        let rows: Vec<Value> = queue.rows.iter().skip(start).take(window).cloned().collect();
+        Response::json(&container(json!({
+            "Metadata": rows, "playQueueID": id,
+            "playQueueSelectedItemID": queue.selected_item_id,
+            "playQueueSelectedItemOffset": at, "playQueueTotalCount": queue.rows.len(),
+        })))
+    }
+
     fn play_queue(&self, req: &Request) -> Response {
-        let rk = req
-            .q("uri")
-            .and_then(trailing_key)
-            .or_else(|| req.q("key").and_then(trailing_key))
-            .unwrap_or(-1);
+        let uri_key = req.q("uri").and_then(trailing_key);
+        let key_key = req.q("key").and_then(trailing_key);
+        // A show-keyed queue carries BOTH: `uri` names the show and `key` names the episode to
+        // start at. Upstream only trusts the answer when the selected row really is that episode,
+        // so honour `key` instead of the old `uri`-first reading that returned the show itself.
+        let show = uri_key.and_then(|k| self.keys.ident(k)).filter(|i| {
+            matches!(i, Ident::Title { type_, .. } if is_series(type_))
+        });
+        let episode = key_key.and_then(|k| self.keys.ident(k));
+        if let (Some(Ident::Title { id: show_id, .. }), Some(Ident::Episode { series, video })) =
+            (show, episode)
+        {
+            if series == show_id {
+                if let Some((show_rk, m)) = self.series_of(&series) {
+                    let eps = episodes_of(&m);
+                    if let Some(at) = eps.iter().position(|(_, _, v)| v.id == video) {
+                        let selected = (at + 1) as i64;
+                        let mut rows: Vec<Value> = eps
+                            .iter()
+                            .enumerate()
+                            .map(|(n, (s, e, v))| {
+                                let mut row = self.episode_row(show_rk, &m, *s, *e, v);
+                                row["playQueueItemID"] = json!(n + 1);
+                                row
+                            })
+                            .collect();
+                        // Only the selected row is about to play: it gets the probed Media/Part,
+                        // so playback starts without a second resolve. The others are Up Next
+                        // cards and are re-read when they are actually played.
+                        if let Some((mut probed, _, _)) =
+                            self.item_probed(self.episode_key(&series, &video), Some(0))
+                        {
+                            probed["playQueueItemID"] = json!(selected);
+                            rows[at] = probed;
+                        }
+                        self.remember_play_queue(rows.clone(), selected);
+                        return Response::json(&container(json!({
+                            "Metadata": rows, "playQueueID": 1,
+                            "playQueueSelectedItemID": selected,
+                            "playQueueSelectedItemOffset": at,
+                            "playQueueTotalCount": rows.len(), "playQueueVersion": 1,
+                        })));
+                    }
+                }
+            }
+        }
+
+        let rk = uri_key.or(key_key).unwrap_or(-1);
         // The play is about to start: wait for the streams and probe the lead, so the queue's row
         // carries the real fields rather than the detail page's early guesses.
         let Some((first, _, _)) = self.item_probed(rk, Some(0)) else {
@@ -8545,6 +8813,7 @@ impl Shim {
             })
             .collect();
         let total = rows.len();
+        self.remember_play_queue(rows.clone(), 1);
         Response::json(&container(
             json!({"Metadata": rows, "playQueueID": 1, "playQueueSelectedItemID": 1,
             "playQueueSelectedItemOffset": 0, "playQueueTotalCount": total, "playQueueVersion": 1}),
@@ -11478,6 +11747,16 @@ mod continue_watching_paging_tests {
 
     /// Five in-progress rows, most recent first by insertion order (same second is fine: the
     /// assertion below compares sets, not order).
+    /// The store is process-wide: leave no resume row behind for the next test that counts them.
+    struct ClearSeeded(Arc<Shim>, Vec<i64>);
+    impl Drop for ClearSeeded {
+        fn drop(&mut self) {
+            for rk in &self.1 {
+                self.0.watch.scrobble(*rk, false);
+            }
+        }
+    }
+
     fn seeded(shim: &Arc<Shim>) -> Vec<i64> {
         (0..5)
             .map(|i| {
@@ -11512,6 +11791,7 @@ mod continue_watching_paging_tests {
             Config::default(),
         ));
         let mut want = seeded(&shim);
+        let _clean = ClearSeeded(Arc::clone(&shim), want.clone());
 
         let first = json_of(shim.handle(&request(
             "/hubs/continueWatching/items",
@@ -11568,7 +11848,8 @@ mod continue_watching_paging_tests {
             Arc::new(crate::shim_fake::FakeBackend),
             Config::default(),
         ));
-        seeded(&shim);
+        let rows = seeded(&shim);
+        let _clean = ClearSeeded(Arc::clone(&shim), rows);
         let body = json_of(shim.handle(&request("/hubs/continueWatching", &[("count", "2")])));
         let hub = &body["MediaContainer"]["Hub"][0];
         assert_eq!(hub["size"], 2);
@@ -13455,5 +13736,281 @@ mod host_c_engine {
             "first decision directplayed in {decision_wait:?}; {} bytes from the engine match the seeded file",
             served.body.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod compatibility_surface_tests {
+    use super::*;
+
+    /// A small catalog with one series and two movies. No streams: every route under test here
+    /// answers from meta/watch state and must not wait on an addon fan-out.
+    struct CatalogBackend;
+
+    impl Backend for CatalogBackend {
+        fn catalogs(&self) -> Vec<CatalogInfo> {
+            vec![CatalogInfo {
+                key: "test/movie/top".into(),
+                title: "Top".into(),
+                type_: "movie".into(),
+                genres: Vec::new(),
+            }]
+        }
+        fn catalog_page(
+            &self,
+            _key: &str,
+            skip: u32,
+            _genre: Option<&str>,
+        ) -> Result<Vec<MetaPreview>, ()> {
+            let all = ["Watched One", "Unwatched Two"]
+                .into_iter()
+                .enumerate()
+                .map(|(n, name)| MetaPreview {
+                    id: format!("tt100000{n}"),
+                    type_: "movie".into(),
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>();
+            Ok(all.into_iter().skip(skip as usize).collect())
+        }
+        fn search(&self, query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
+            if query != "film" {
+                return Vec::new();
+            }
+            let rows = ["Film A", "Film B", "Film C"]
+                .into_iter()
+                .enumerate()
+                .map(|(n, name)| MetaPreview {
+                    id: format!("tt200000{n}"),
+                    type_: "movie".into(),
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .collect();
+            vec![(self.catalogs().remove(0), rows)]
+        }
+        fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
+            if type_ == "series" && id == "show-1" {
+                let videos = (1..=3)
+                    .map(|n| Video {
+                        id: format!("show-1:1:{n}"),
+                        title: Some(format!("Episode {n}")),
+                        season: Some(1),
+                        episode: Some(n),
+                        ..Default::default()
+                    })
+                    .collect();
+                return Some(Meta {
+                    id: id.into(),
+                    type_: type_.into(),
+                    name: "Test Show".into(),
+                    videos,
+                    runtime: Some("45 min".into()),
+                    ..Default::default()
+                });
+            }
+            None
+        }
+        fn streams(
+            &self,
+            _type_: &str,
+            _id: &str,
+            _deadline: Duration,
+            _on_batch: &mut dyn FnMut(&[Stream]),
+        ) -> Vec<Stream> {
+            Vec::new()
+        }
+        fn subtitles(&self, _type_: &str, _id: &str) -> Vec<plx_stremio::model::Subtitle> {
+            Vec::new()
+        }
+    }
+
+    fn shim() -> Arc<Shim> {
+        Arc::new(Shim::new(Arc::new(CatalogBackend), Config::default()))
+    }
+
+    /// The watch table is process-wide in tests. Undo what a test seeds so the Continue Watching
+    /// tests that count rows cannot inherit it.
+    struct ClearResume(Arc<Shim>, i64);
+    impl Drop for ClearResume {
+        fn drop(&mut self) {
+            self.0.watch.clear_progress(self.1);
+        }
+    }
+    struct Unwatch(Arc<Shim>, i64);
+    impl Drop for Unwatch {
+        fn drop(&mut self) {
+            self.0.watch.scrobble(self.1, false);
+        }
+    }
+
+    /// Build the same split `Request` the HTTP server hands `Shim::route`: a path WITHOUT its
+    /// query, with the query parsed into the map `q()` reads.
+    fn request(method: &str, target: &str, headers: Vec<(&str, &str)>) -> Request {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        Request {
+            method: method.into(),
+            path: path.into(),
+            query: query
+                .split('&')
+                .filter(|part| !part.is_empty())
+                .filter_map(|part| {
+                    let (key, value) = part.split_once('=')?;
+                    Some((key.into(), value.into()))
+                })
+                .collect(),
+            // The real server lower-cases header names; mirror that here or `q_or_header` cannot
+            // see a paging header.
+            headers: headers
+                .into_iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.into()))
+                .collect(),
+            body: Vec::new(),
+        }
+    }
+
+    fn get(shim: &Arc<Shim>, target: &str, headers: Vec<(&str, &str)>) -> Value {
+        let response = shim.handle(&request("GET", target, headers));
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        body["MediaContainer"].clone()
+    }
+
+    #[test]
+    fn a_show_detail_publishes_the_resumed_episode_as_on_deck() {
+        let _watch_rows = watch_rows_serial();
+        let shim = shim();
+        let show_rk = shim.keys.key_of(&Ident::Title {
+            type_: "series".into(),
+            id: "show-1".into(),
+        });
+        let ep_rk = shim.episode_key("show-1", "show-1:1:2");
+        shim.watch.progress(
+            ep_rk,
+            120_000,
+            2_700_000,
+            Some(json!({"ratingKey": ep_rk.to_string()})),
+        );
+        let _clean = ClearResume(Arc::clone(&shim), ep_rk);
+        let mc = get(&shim, &format!("/library/metadata/{show_rk}"), Vec::new());
+        assert_eq!(
+            mc["Metadata"][0]["OnDeck"]["Metadata"]["ratingKey"],
+            ep_rk.to_string(),
+            "a resumed show must open on that episode"
+        );
+        assert_eq!(mc["Metadata"][0]["OnDeck"]["Metadata"]["parentIndex"], 1);
+        assert_eq!(mc["Metadata"][0]["OnDeck"]["Metadata"]["index"], 2);
+    }
+
+    #[test]
+    fn a_show_keyed_queue_selects_the_requested_episode_with_its_predecessors() {
+        let _watch_rows = watch_rows_serial();
+        let shim = shim();
+        let show_rk = shim.keys.key_of(&Ident::Title {
+            type_: "series".into(),
+            id: "show-1".into(),
+        });
+        let ep_rk = shim.episode_key("show-1", "show-1:1:2");
+        let response = shim.handle(&request(
+            "POST",
+            &format!(
+                "/playQueues?type=video&uri=server://nuvionative-pmsshim-0001/library/metadata/{show_rk}&key=/library/metadata/{ep_rk}&shuffle=0&repeat=0"
+            ),
+            Vec::new(),
+        ));
+        let mc: Value = serde_json::from_slice(&response.body).unwrap();
+        let mc = mc["MediaContainer"].clone();
+        assert_eq!(mc["playQueueTotalCount"], 3);
+        assert_eq!(mc["playQueueSelectedItemID"], 2);
+        assert_eq!(mc["playQueueSelectedItemOffset"], 1);
+        assert_eq!(mc["Metadata"][0]["playQueueItemID"], 1);
+        assert_eq!(mc["Metadata"][1]["ratingKey"], ep_rk.to_string());
+        assert_eq!(
+            mc["Metadata"][1]["grandparentGuid"],
+            "nuvio://show/show-1"
+        );
+
+        let window = get(&shim, "/playQueues/1?center=2&window=50&includeBefore=1", Vec::new());
+        assert_eq!(window["playQueueID"], 1);
+        assert!(window["Metadata"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["playQueueItemID"] == 1), "the window must carry the predecessor");
+    }
+
+    #[test]
+    fn a_typed_search_page_echoes_the_offset_the_tail_reader_checks() {
+        let _watch_rows = watch_rows_serial();
+        let shim = shim();
+        let mc = get(
+            &shim,
+            // The client sends `limit = start + size` (plex/hubs.rs::typed_search_path).
+            "/library/search?query=film&searchTypes=movies&limit=4",
+            vec![
+                ("X-Plex-Container-Start", "2"),
+                ("X-Plex-Container-Size", "2"),
+            ],
+        );
+        assert_eq!(mc["offset"], 2, "a missing offset makes the client retry forever");
+        assert_eq!(mc["totalSize"], 3);
+        assert_eq!(mc["SearchResult"].as_array().unwrap().len(), 1);
+        assert_eq!(mc["SearchResult"][0]["Metadata"]["title"], "Film C");
+    }
+
+    #[test]
+    fn the_a_z_rail_counts_cards_the_section_actually_handed_out() {
+        let _watch_rows = watch_rows_serial();
+        let shim = shim();
+        for name in ["Alpha", "Beta", "Another"] {
+            shim.preview_row(&MetaPreview {
+                id: format!("tt-{name}"),
+                type_: "movie".into(),
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        let mc = get(&shim, "/library/sections/1/firstCharacter", Vec::new());
+        let dirs = mc["Directory"].as_array().unwrap();
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(dirs[0]["title"], "A");
+        assert_eq!(dirs[0]["size"], 2);
+        assert_eq!(dirs[1]["title"], "B");
+        assert_eq!(dirs[1]["size"], 1);
+    }
+
+    #[test]
+    fn the_notifications_feed_is_parked_with_a_4xx_not_an_empty_200() {
+        let _watch_rows = watch_rows_serial();
+        let shim = shim();
+        let response = shim.handle(&request(
+            "GET",
+            "/:/eventsource/notifications?filters=playing%2Ctimeline",
+            Vec::new(),
+        ));
+        assert_eq!(
+            response.status, 404,
+            "an empty 200 makes the client reconnect with backoff forever; a 4xx parks it"
+        );
+    }
+
+    #[test]
+    fn the_advertised_unwatched_filter_actually_narrows_the_grid() {
+        let _watch_rows = watch_rows_serial();
+        let shim = shim();
+        let watched_rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1000000".into(),
+        });
+        shim.watch.scrobble(watched_rk, true);
+        let _clean = Unwatch(Arc::clone(&shim), watched_rk);
+        let mc = get(&shim, "/library/sections/1/all?unwatched=1", Vec::new());
+        assert_eq!(mc["totalSize"], 1);
+        assert_eq!(mc["Metadata"].as_array().unwrap().len(), 1);
+        let other_rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1000001".into(),
+        });
+        assert_eq!(mc["Metadata"][0]["ratingKey"], other_rk.to_string());
     }
 }
