@@ -241,6 +241,45 @@
       "local_tmdb": true
     },
     {
+      "name": "fork-streams-retry",
+      "behavior": true,
+      "screen": "home",
+      "route": "detail",
+      "settle_s": 8,
+      "run_s": 3,
+      "key_gap": 3.0,
+      "keys": [
+        "press:home.shelf.0.card.0",
+        "press:detail.hero.alt",
+        "ok"
+      ],
+      "triggers": [],
+      "mock_addon_args": [
+        "--movies",
+        "20",
+        "--home-hubs",
+        "2",
+        "--sources",
+        "8",
+        "--link-fault",
+        "^/stream/@attempts=1,kind=503,min_start=0"
+      ],
+      "shot": "fork-streams-retry",
+      "expect_lines": [
+        "nuvio: streams Retry pressed — re-arming the addon fan-out"
+      ],
+      "a11y_checks": [
+        {
+          "route": "detail",
+          "has_ids": [
+            "alt.row.0"
+          ]
+        }
+      ],
+      "note": "Fork Rofocale11: fault the fixture's /stream endpoint once so the picker offers Retry; pressing it must re-arm the fan-out and land the addon row without closing the panel.",
+      "local_tmdb": true
+    },
+    {
       "name": "fork-privacy-erase",
       "behavior": true,
       "screen": "settings",

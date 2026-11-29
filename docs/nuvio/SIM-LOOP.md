@@ -231,6 +231,9 @@ plane or device frame rate.
 - `tools/nuvio-sim.py` — the one-command agent driver.
 - `tools/nuvio-sim-scenes.py` — host-first runner for the generated fork and upstream scene sets.
 - `tools/nuvio-fixture-addon.py` — loopback Stremio addon for checks that need a real ratingKey
-  (subtitles drill-down, clear logo, resume, trailers); see `SCENARIO.md`.
+  (subtitles drill-down, clear logo, resume, trailers); see `SCENARIO.md`. `--link-fault
+  '^/stream/@attempts=1,kind=503,min_start=0'` fails the first stream fan-out per item so the
+  detail picker's Retry row can be driven end to end (`fork-streams-retry` in the fork scenes).
+  Stremio paths have no page start, so `min_start` must be 0.
 - `Makefile` — `sim-nuvio` / `sim-nuvio-linux` targets (fork-marked).
 - `docs/nuvio/MERGE-AUDIT.md` — exact upstream surface for this feature.

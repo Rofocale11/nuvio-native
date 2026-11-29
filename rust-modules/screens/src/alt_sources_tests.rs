@@ -1148,6 +1148,63 @@ fn streams_menu_keeps_polling_while_addons_are_still_answering() {
     assert!(p.stream_choices.is_empty(), "premise: nothing to show yet");
 }
 
+/// Fork Rofocale11: the shim answers a dead provider with `failed: true` — a fault is NOT an empty
+/// catalog. The picker must put the shared Retry label on a real focusable row, not an inert note
+/// that tells the viewer to close the panel and start over.
+#[test]
+fn a_failed_stream_fetch_offers_a_focusable_retry_row() {
+    let _guard = plx_base::testlock::serial();
+    let mut p = AltSourcesScreen::new(
+        EntryId(7),
+        AltSourcesArg {
+            host: InstanceId(1), sid: sid(1), rk: "10013".into(),
+            anchor: [0.0f32, 0.0, 100.0, 40.0].map(f32::to_bits), nuvio: true,
+        },
+        test_store().view(),
+    );
+    p.stream_mode = true;
+    let cx = fixture_cx(None);
+    let mut present = plx_machine::present::Present::default();
+    let mut fx = Vec::new();
+    {
+        let mut e = plx_machine::machine::Effects::new(&mut fx, plx_machine::machine::MachineId::Input, &mut present);
+        assert_eq!(Machine::step(&mut p, &ScreenEvent::Mount, &cx, &mut e), Handled::Yes);
+        let answer = NuvioResult::Streams(Some(plx_plex::plex::nuvio::StreamList {
+            complete: true, failed: true, ..Default::default()
+        }));
+        assert_eq!(Machine::step(&mut p,
+            &ScreenEvent::Async(RequestId(1), AppMsg::Nuvio(answer)), &cx, &mut e), Handled::Yes);
+    }
+    assert!(p.stream_error, "the fault is not read as an empty answer");
+    assert!(p.stream_choices.is_empty(), "a failed slot paints no stale rows");
+    assert!(ids(&p).contains(&AltId::retry()), "Retry is a row, not just a status note");
+    assert_eq!(p.form.focusable_len(), 1, "the faulted panel has one thing to focus and press");
+}
+
+/// Fork Rofocale11: pressing that row re-arms the SAME typed fetch with the shim's `retry` flag,
+/// without dismissing the panel. The player's Streams menu uses the same effect flag.
+#[test]
+fn the_retry_row_rearms_the_fetch_with_the_shim_bypass() {
+    let _guard = plx_base::testlock::serial();
+    let mut p = picker(None);
+    p.stream_error = true;
+    p.stream_choices.clear();
+    p.form.set(p.stream_form(), None);
+    let mut present = plx_machine::present::Present::default();
+    let mut buf = Vec::new();
+    {
+        let mut fx: plx_machine::machine::Effects<'_, focus_and_hit::HostFixture> =
+            plx_machine::machine::Effects::new(&mut buf, plx_machine::machine::MachineId::Input, &mut present);
+        p.commit(RETRY_KEY.0, &mut fx);
+    }
+    assert!(!p.stream_error, "the fault clears while the retry is in flight");
+    assert!(p.stream_pending, "the loading caption returns");
+    assert!(p.stream_mode, "the panel stays open");
+    assert!(buf.iter().any(|s| matches!(&s.fx, plx_machine::machine::Fx::App(
+        AppFx::Nuvio(crate::registry::NuvioReq::Streams { retry: true, .. })))),
+        "Retry emits the shim bypass, not a plain poll");
+}
+
 /// Fork Rofocale11: the panel opens before the shim answers, so its one focus group is empty at
 /// `Enter` and the engine refuses to seat a cursor. When the answer first fills the addon list the
 /// panel must ask the engine to seat focus on the opening row — otherwise the first DOWN is spent

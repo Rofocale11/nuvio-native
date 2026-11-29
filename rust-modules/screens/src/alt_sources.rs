@@ -297,6 +297,10 @@ pub enum Action {
     Addon(usize),
     /// Second level: select this stream (the shim's ranked index) through the shim worker.
     Stream(usize),
+    // Fork Rofocale11: a faulted fan-out is not an empty catalog. The row that carries this
+    // re-arms the SAME typed effect with the shim's `retry` flag, the way the player's Streams
+    // menu does, so the viewer never has to close the panel to try again.
+    Retry,
 }
 
 /// What one row's OK means, decided once when the row is declared, so the "the row you are on is
@@ -338,7 +342,16 @@ impl AltId {
     fn stream(index: usize) -> Self {
         AltId { sid: ServerId::default(), rk: format!("stream|{index}"), nth: 0 }
     }
+    // Fork Rofocale11: a fixed identity for the failure row; it is not a source and must never
+    // collide with an addon (`addon|…`) or a ranked stream (`stream|…`) key.
+    fn retry() -> Self {
+        AltId { sid: ServerId::default(), rk: "retry|streams".into(), nth: 0 }
+    }
 }
+
+/// Fork Rofocale11: the failure row's focus key — above any ranked stream index but below the
+/// form's key ceiling.
+const RETRY_KEY: RowKey = RowKey(1_073_741_823);
 
 /// The panel's one section, declared from the resolved rows alone (pure, so the text-fit suite
 /// drives it): every row carries its own destination ([`action_for`]). The dynamic rows' focus key
@@ -429,7 +442,7 @@ impl AltSourcesScreen {
     /// Fork Rofocale11: ask the application to fetch the stream list on a worker. No spawn, no
     /// registry read here — the correlation and every captured fact leave in a typed effect, and
     /// the answer returns as an addressed `AppMsg::Nuvio` (`Streams`) event.
-    fn request_streams<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
+    fn request_streams<H: AppLike>(&mut self, fx: &mut Effects<'_, H>, retry: bool) {
         self.stream_attempts += 1;
         self.stream_pending = true;
         let req = self.next_req();
@@ -439,9 +452,9 @@ impl AltSourcesScreen {
             rk: self.arg.rk.clone(),
             delay_ms,
             reply: crate::registry::NuvioReply { to: fx.from(), request: req },
-            // Fork Rofocale11: the Detail picker's ordinary polls never bypass the shim's
-            // fault backoff; only the player menu's explicit Retry sets this.
-            retry: false,
+            // Fork Rofocale11: ordinary polls respect the shim's fault backoff; the Retry row
+            // (and the player menu's Retry) ask it to drop the slot and fan out again now.
+            retry,
         })));
     }
 
@@ -472,9 +485,20 @@ impl AltSourcesScreen {
             sec.item_keyed(AltId::addon(group, &g.name), RowKey(group as u32),
                 RowKind::Nav(Action::Addon(group)), Action::Addon(group), row)
         });
-        if self.stream_choices.is_empty() || self.stream_error {
-            section = section.note(if self.stream_error { plx_os::i18n::msg::browse_streams_failed() }
-                else if self.stream_pending { plx_os::i18n::msg::browse_streams_loading() } else { plx_os::i18n::msg::browse_streams_empty() });
+        if self.stream_error {
+            // Fork Rofocale11: the player's Streams drill-in already puts the shared "Retry"
+            // label on a real row for exactly this case. Reuse it here instead of an inert note
+            // that told the viewer to close the panel — a fault is not an empty menu.
+            section = section
+                .note(plx_os::i18n::msg::browse_streams_failed())
+                .item_keyed(AltId::retry(), RETRY_KEY, RowKind::Choice, Action::Retry,
+                    Row::new(plx_os::i18n::msg::settings_audio_retry()));
+        } else if self.stream_choices.is_empty() {
+            section = section.note(if self.stream_pending {
+                plx_os::i18n::msg::browse_streams_loading()
+            } else {
+                plx_os::i18n::msg::browse_streams_empty()
+            });
         }
         Form::new().section(section)
     }
@@ -615,11 +639,20 @@ impl AltSourcesScreen {
             // First level: drill into an addon. This is a page change in this machine, not a
             // choice the Detail page has to act on, so it reports nothing outside the panel.
             if self.stream_page.is_none() {
-                if let Some(plx_ui::form::Activation::Push(Action::Addon(group))) =
-                    self.form.index_of_key(RowKey(elem)).and_then(|i| self.form.activate(i))
-                {
-                    self.push_stream_page(group);
-                    fx.invalidate(plx_machine::present::Provenance::Input);
+                match self.form.index_of_key(RowKey(elem)).and_then(|i| self.form.activate(i)) {
+                    // Fork Rofocale11: Retry re-arms the fetch with the shim's bypass flag, in the
+                    // open panel. No dismiss, no page change — the viewer stays where the fault was.
+                    Some(plx_ui::form::Activation::Action(Action::Retry)) => {
+                        plx_base::eventlog::log("nuvio: streams Retry pressed — re-arming the addon fan-out");
+                        self.stream_error = false;
+                        self.request_streams(fx, true);
+                        fx.invalidate(plx_machine::present::Provenance::Input);
+                    }
+                    Some(plx_ui::form::Activation::Push(Action::Addon(group))) => {
+                        self.push_stream_page(group);
+                        fx.invalidate(plx_machine::present::Provenance::Input);
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -664,7 +697,7 @@ impl<H: AppLike<Memory = PageMemory> + crate::registry::MetadataLike> Machine<H>
             ScreenEvent::Mount => {
                 // Fork Rofocale11: the first stream fetch is an effect emitted here, where the
                 // machine has an `Effects` to push it onto. `new()` cannot start work.
-                if self.stream_mode && !self.stream_pending { self.request_streams(fx); }
+                if self.stream_mode && !self.stream_pending { self.request_streams(fx, false); }
                 self.refresh(H::metadata(cx));
                 Handled::Yes
             }
@@ -686,14 +719,18 @@ impl<H: AppLike<Memory = PageMemory> + crate::registry::MetadataLike> Machine<H>
             {
                 self.stream_pending = false;
                 self.stream_req = 0;
-                self.stream_error = list.is_none();
+                // Fork Rofocale11: `failed` is the shim's "faulted with no rows at all" verdict —
+                // the provider failed, the title was not proven to have no streams. Show the Retry
+                // row for that and for a refused answer, never an empty menu. A partial fault with
+                // rows still shows those rows and keeps polling.
+                self.stream_error = list.as_ref().map_or(true, |l| l.failed);
                 if let Some(list) = list {
-                    self.stream_choices = list.streams.clone();
+                    self.stream_choices = if self.stream_error { Vec::new() } else { list.streams.clone() };
                     // Fork Rofocale11: the shim's addon fan-out can run to its 60 s deadline. A
                     // finite retry budget used to expire first and leave the menu stuck on
                     // "No playable streams found" while addons were still answering. Poll until
-                    // the shim says `complete`; `request_streams` re-arms the pending caption.
-                    if !list.complete { self.request_streams(fx); }
+                    // the shim says `complete`; a failed slot waits for the viewer's Retry instead.
+                    if !list.complete && !self.stream_error { self.request_streams(fx, false); }
                 }
                 // Fork Rofocale11: the panel opens BEFORE the shim answers, so its one focus group
                 // was empty at `Enter` and the engine refused to seat a cursor (`resolve_group`

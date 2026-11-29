@@ -413,6 +413,17 @@ impl<'a> Svg<'a> {
 thread_local! {
     static CACHE: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
 }
+// Fork Rofocale11: `draw_svg` rasterizes a SQUARE mask (every icon is square), uniformly fits the
+// SVG inside it, then maps that square onto the caller's rect. A wide attribution mark such as
+// `assets/nuvio/tmdb_logo.svg` (2.33:1) comes out roughly twice as flat as it should. This second
+// cache and the rectangular path below rasterize at the mark's own width and height; square icons
+// keep the cache and clamp they have today.
+thread_local! {
+    static WIDE_CACHE: RefCell<Vec<(u64, i32, i32, c_uint)>> = const { RefCell::new(Vec::new()) };
+}
+/// Fork Rofocale11: bounds raster work and texture memory for wide marks. A larger mark is
+/// downscaled to this raster, never hidden or cut off — no content is unreachable.
+const WIDE_RASTER_LIMIT: i32 = 512;
 
 // Antialias the way text does — rasterise the vector at the *exact* draw size and keep nanosvg's own
 // coverage-AA edge (SS = 1: no supersample). The old path rasterised SS× larger and let GL minify it
@@ -465,7 +476,7 @@ fn tex_for(key: Key, svg: &str, px: i32) -> c_uint {
     let tex = match plx_gfx::svg::rasterize(svg, hi, hi) {
         Some(rgba) => {
             let small = downsample_alpha(&rgba, hi, SS);
-            upload(target, &small)
+            upload(target, target, &small)
         }
         None => 0,
     };
@@ -481,10 +492,10 @@ fn tex_for(key: Key, svg: &str, px: i32) -> c_uint {
 /// reaches this through the page header's icons; it is handed a stand-in name per cache entry,
 /// specced in `gfx::tex_ledger` as the real upload would be, so the paint the icon declares still
 /// carries a texture and the cache keeps its one-entry-per-size shape.
-fn upload(side: i32, px: &[u8]) -> c_uint {
+fn upload(w: i32, h: i32, px: &[u8]) -> c_uint {
     #[cfg(not(any(test, feature = "test-support")))]
     {
-        plx_gfx::gfx::upload_rgba(0, side, side, px.as_ptr())
+        plx_gfx::gfx::upload_rgba(0, w, h, px.as_ptr())
     }
     #[cfg(any(test, feature = "test-support"))]
     {
@@ -494,7 +505,7 @@ fn upload(side: i32, px: &[u8]) -> c_uint {
         const STAND_IN_BASE: u32 = 0x4943_0000;
         static NEXT: AtomicU32 = AtomicU32::new(STAND_IN_BASE);
         let tex = NEXT.fetch_add(1, Ordering::Relaxed);
-        plx_gfx::gfx::tex_ledger::specified(tex, side, side);
+        plx_gfx::gfx::tex_ledger::specified(tex, w, h);
         tex
     }
 }
@@ -563,6 +574,66 @@ pub fn draw_svg_raster(p: Painter, svg: Svg<'_>, r: Rect, raster_px: i32, tint: 
         return;
     }
     blit(p, tex_for(Key::Package(svg.key), svg.src, raster_px), r, tint);
+}
+
+/// Fork Rofocale11: draw a package SVG into `r` at `r`'s OWN aspect. Unlike [`draw_svg`], the
+/// raster is rectangular, so a wide mark is not squashed by being mapped from a square mask.
+/// No-op if rasterization failed or `r` is empty.
+pub fn draw_svg_exact(p: Painter, svg: Svg<'_>, r: Rect, tint: [f32; 4]) {
+    if r.w <= 0.0 || r.h <= 0.0 {
+        return;
+    }
+    if p.is_recording() {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::draw_census::note_svg(svg.key, p.place(r));
+        return;
+    }
+    let (w, h) = wide_dims(r.w.round() as i32, r.h.round() as i32);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let tex = wide_tex(svg.key, svg.src, w, h);
+    if tex != 0 {
+        blit(p, tex, r, tint);
+    }
+}
+
+/// Fork Rofocale11: the raster size for a rectangular draw — exact at the surface's render scale,
+/// downscaled proportionally only when it would exceed the mark's work bound.
+fn wide_dims(w: i32, h: i32) -> (i32, i32) {
+    let scale = plx_base::surface::render_scale().max(1);
+    let mut w = w.max(1).saturating_mul(scale);
+    let mut h = h.max(1).saturating_mul(scale);
+    if w.max(h) > WIDE_RASTER_LIMIT {
+        let k = WIDE_RASTER_LIMIT as f32 / w.max(h) as f32;
+        w = (w as f32 * k).round().max(1.0) as i32;
+        h = (h as f32 * k).round().max(1.0) as i32;
+    }
+    (w, h)
+}
+
+/// Fork Rofocale11: the rectangular counterpart of `tex_for`, keyed on `(asset, w, h)` so a
+/// distinct size or aspect never serves a stretched cached mask.
+fn wide_tex(key: u64, src: &str, w: i32, h: i32) -> c_uint {
+    if let Some(tex) = WIDE_CACHE.with(|c| {
+        c.borrow().iter().find(|e| e.0 == key && e.1 == w && e.2 == h).map(|e| e.3)
+    }) {
+        return tex;
+    }
+    let tex = match plx_gfx::svg::rasterize(src, w, h) {
+        Some(rgba) => {
+            // The same white-mask normalisation `downsample_alpha` does at SS = 1, for a
+            // rectangle: rgb forced to 255 so the draw tint is the mark's only colour.
+            let mut white = vec![255u8; (w * h * 4) as usize];
+            for i in 0..(w * h) as usize {
+                white[i * 4 + 3] = rgba[i * 4 + 3];
+            }
+            upload(w, h, &white)
+        }
+        None => 0,
+    };
+    WIDE_CACHE.with(|c| c.borrow_mut().push((key, w, h, tex)));
+    tex
 }
 
 fn blit(p: Painter, tex: c_uint, r: Rect, tint: [f32; 4]) {

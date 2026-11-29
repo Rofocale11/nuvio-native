@@ -27,6 +27,26 @@ the tree.
 Upstream file touched: `README.md` — full replacement, marked inline with `Fork Rofocale11:`.
 Source of truth is `docs/nuvio/README.md`; both files must be edited together.
 
+## Fork Rofocale11: streams-picker retry and About mark geometry (2026-11-29)
+
+Two viewer-facing fixes layered on the current merge, recorded here because one touches an
+upstream file and the other changes a fork-owned asset's paint contract:
+
+- `rust-modules/ui/src/icons.rs` (upstream, three inline `Fork Rofocale11:` markers): added
+  `draw_svg_exact`, a rectangular raster/cache path beside `draw_svg`. The square icon path is
+  untouched. Wide marks such as the TMDB wordmark were being drawn from a square mask onto a
+  wide rect, squashing a 2.33:1 mark to about 5.5:1. A new `wide_tex` cache is keyed on
+  `(asset, w, h)`; `upload` now takes both dimensions so non-square textures can be uploaded.
+  If upstream moves the icon cache or `upload`, re-apply the rectangular path as a sibling rather
+  than changing the square path's clamp.
+- `rust-modules/screens/src/legal/legal_tmdb.rs` (fork-owned): the About-page mark now draws at a
+  modest 300 px on the narrative column's left edge at the TOP of the shared picture slot, via
+  `draw_svg_exact`, instead of slot-wide and vertically centred.
+- `rust-modules/screens/src/alt_sources.rs` (upstream, marked): the streams picker puts the shared
+  Retry label on a real focusable row when the shim reports `failed`, and re-arms the existing
+  typed `NuvioReq::Streams` with `retry: true`. The fault note in `nuvio-locales/brand.json`
+  (fork-owned, JSON) no longer tells the viewer to close the panel.
+
 ## Fork Rofocale11: real credits boundaries for Up Next (2026-11-28)
 
 The Up Next trigger used a synthesized 30-second tail because Nuvio's addons carry no intro/credits

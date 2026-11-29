@@ -385,6 +385,9 @@ def parse_args(argv: list[str]):
     p.add_argument("--lead-series", action="store_true",
                    help="put one series first on Home, so by-id scenes have a known show card")
     p.add_argument("--link", default="none", help="link_conditioner profile, e.g. 3g or remote-wan")
+    p.add_argument("--link-fault", action="append", default=[], metavar="SPEC",
+                   help="targeted link fault, e.g. '^/stream/@attempts=1,kind=503,min_start=0' "
+                        "(repeatable); min_start must be 0 for Stremio paths, which have no page start")
     p.add_argument("--art-w", type=int, default=250)
     p.add_argument("--art-h", type=int, default=375)
     p.add_argument("--token-len", type=int, default=220)
@@ -402,7 +405,12 @@ def make_conditioner(args) -> link_conditioner.Conditioner:
         c in args.link for c in ("=", ":")) else (link_conditioner.ALL, args.link)
     profile = link_conditioner.make_profile(spec)
     # Stremio paths have no PMS-style image/listing split: condition both classes alike.
-    return link_conditioner.Conditioner(seed=args.seed, profiles={"listing": profile, "image": profile})
+    conditioner = link_conditioner.Conditioner(
+        seed=args.seed, profiles={"listing": profile, "image": profile})
+    faults = getattr(args, "link_fault", ())
+    if faults:
+        conditioner.set_faults([link_conditioner.parse_fault(f) for f in faults])
+    return conditioner
 
 
 def main(argv: list[str] | None = None) -> None:
