@@ -1,4 +1,4 @@
-//! Fork Rofocale11: every on-device path Nuvio Native owns, for Settings ▸ Privacy & data's
+//! every on-device path Nuvio Native owns, for Settings ▸ Privacy & data's
 //! one destructive sweep.
 //!
 //! Upstream's erase path names session and telemetry candidates. The fork keeps a single redb
@@ -11,7 +11,7 @@
 use super::{app_id, hud_candidates, image_cache_candidates, in_runtime_dir, p2p_state_candidates, persistent_state_root, runtime_dir};
 use std::path::{Path, PathBuf};
 
-/// Fork Rofocale11: all three roots `nuvio_data_dir()` chooses between, not just the winner.
+/// all three roots `nuvio_data_dir()` chooses between, not just the winner.
 /// A jail or firmware change can leave an older rung behind; an erase that only visits the
 /// currently writable one would leave the household's records on the set.
 pub fn data_dir_candidates() -> Vec<PathBuf> {
@@ -22,7 +22,7 @@ pub fn data_dir_candidates() -> Vec<PathBuf> {
     ]
 }
 
-/// Fork Rofocale11: every path the Nuvio half of "Delete all local data" must visit.
+/// every path the Nuvio half of "Delete all local data" must visit.
 ///
 /// Directories are listed before their files' parent so a failed child removal is still reported
 /// on its own. `plx_nuvio_store::erase` clears the tables first, so a read-only rung that cannot
@@ -61,7 +61,7 @@ pub fn all_data_paths() -> Vec<PathBuf> {
     paths
 }
 
-/// Fork Rofocale11: refuse to erase anything that is not this install's own data root. The
+/// refuse to erase anything that is not this install's own data root. The
 /// sweep never calls this on a path it did not enumerate, but the check is cheap and keeps a
 /// future edit from turning an app-id-keyed sweep into a prefix wildcard.
 pub fn is_owned(path: &Path) -> bool {

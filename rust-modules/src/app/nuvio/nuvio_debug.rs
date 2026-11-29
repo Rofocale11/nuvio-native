@@ -1,4 +1,4 @@
-//! Fork Rofocale11: the TWO synthetic debug modes shared by the simulator and the TV.
+//! the TWO synthetic debug modes shared by the simulator and the TV.
 //!
 //! `plx_pmsshim::shim_fake::FakeBackend` is a fixed, network-free library (four Blender films, one
 //! synthetic series, two streams each). `plxnative-nuviofake` makes it a boot-time choice, behind
@@ -26,7 +26,7 @@ const ADDONS_TRIGGER: &str = "nuvioaddons";
 /// Built-in public addon set for the live loop. No debrid key, no account, no household config.
 const DEFAULT_LIVE_ADDONS: &[&str] = &[
     "https://v3-cinemeta.strem.io",
-    // Fork Rofocale11: the configured Torrentio endpoint caps each provider at 2; the bare
+    // the configured Torrentio endpoint caps each provider at 2; the bare
     // endpoint returned hundreds of streams per detail open and got rate-limited on repeated
     // agent loops. The configured path must stay here and in the tracked addon list.
     "https://torrentio.strem.fun/qualityfilter=unknown,cam,other,scr,threed,480p,720p|limit=2/manifest.json",

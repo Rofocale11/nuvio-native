@@ -1,4 +1,4 @@
-//! Fork Rofocale11: Settings ▸ Addons must not perform IO on the frame thread.
+//! Settings ▸ Addons must not perform IO on the frame thread.
 //!
 //! The upstream `AddonControl` seam is synchronous (`installed()` -> `bool`, `set_enabled()` ->
 //! `bool`). The old fork used it directly from the screen's key handler, which put a full
@@ -59,7 +59,7 @@ struct Ctl {
 
 impl plx_plex::plex::nuvio::AddonControl for Ctl {
     fn installed(&self) -> Vec<Row> {
-        // Fork Rofocale11: a short lock over a small cached vector. The old implementation read the
+        // a short lock over a small cached vector. The old implementation read the
         // shim's global RwLock and cloned every manifest here, on the frame thread.
         self.view.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -119,7 +119,7 @@ impl plx_plex::plex::nuvio::AddonControl for Ctl {
     }
 
     fn sync(&self) -> bool {
-        // Fork Rofocale11: the documented Nuvio API reads addons with a table GET; the RPC form is
+        // the documented Nuvio API reads addons with a table GET; the RPC form is
         // a full-replace PUSH that deletes omitted addons and must never be used from this action.
         // One cheap fingerprint read decides whether to re-pull manifests or just refresh shelves.
         let shim = Arc::clone(&self.shim);

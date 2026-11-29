@@ -1,6 +1,6 @@
 //! Perform a pick from the player's Streams (`…` → Streams → addon → stream).
 //!
-//! Fork Rofocale11: the shim write is HTTP and MUST NOT run on the frame thread. The Detail
+//! the shim write is HTTP and MUST NOT run on the frame thread. The Detail
 //! picker already sends `NuvioReq::Select` as a typed effect; the player's `…` menu used to call
 //! `client.nuvio_select()` inline in `apply_more_action`, blocking up to 25 s (`net::API`) with
 //! the HUD frozen. The call now runs on an application worker and its answer returns through a

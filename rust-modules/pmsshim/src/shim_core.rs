@@ -30,7 +30,7 @@ pub struct Config {
     /// loopback read deadline is 15 s, so this wait is what keeps a slow catalog from being
     /// reported as a dead server; the rest arrives in the background and the library re-reads.
     pub catalog_wait: Duration,
-    /// Fork Rofocale11: a synthetic debug boot serves the fixed `FakeBackend` and must NEVER read
+    /// a synthetic debug boot serves the fixed `FakeBackend` and must NEVER read
     /// or write the Nuvio account (watch progress included), even when a household session is
     /// stored on the same TV. Off by default; set only by the app's devtrig-gated boot path.
     pub synthetic: bool,
@@ -77,19 +77,19 @@ pub fn start_on(backend: Arc<dyn Backend>, cfg: Config, host: &str, port: u16) -
     let listener = TcpListener::bind((host, port))?;
     let port = listener.local_addr()?.port();
     let token = cfg.token.clone();
-    // Fork Rofocale11: the synthetic decision is captured before `cfg` moves into the Shim.
+    // the synthetic decision is captured before `cfg` moves into the Shim.
     let synthetic = cfg.synthetic;
     let shim = Arc::new(crate::shim_pms::Shim::new(backend.clone(), cfg));
     shim.bind_self();
     shim.account.set_origin(&format!("http://127.0.0.1:{port}"));
-    // Fork Rofocale11: the durable addon set is installed here without the Settings > Addons
+    // the durable addon set is installed here without the Settings > Addons
     // toggles, which live only in the account prefs. Apply them before the first warm and before
     // anything can cache catalogs from an addon the viewer turned off. A synthetic boot has no
     // household prefs and must not read them.
     if !synthetic && backend.apply_enabled_overrides(&shim.account.addon_enabled_overrides()) {
         shim.addons_changed();
     }
-    // Fork Rofocale11: Continue Watching is account-backed. In synthetic mode it stays local —
+    // Continue Watching is account-backed. In synthetic mode it stays local —
     // a headless run on a signed-in TV must not merge (or later write) the household's history.
     if !synthetic {
         // Continue Watching is account-backed: merge the account's resume points at boot, and again
@@ -101,7 +101,7 @@ pub fn start_on(backend: Arc<dyn Backend>, cfg: Config, host: &str, port: u16) -
             s3.watch.set_profile(index);
             s3.pull_account_watch();
         }));
-        // Fork Rofocale11: a QR approval must hold Home until the account's addons, deck and list
+        // a QR approval must hold Home until the account's addons, deck and list
         // have landed. Reuse the profile-switch hold instead of blocking the PIN response, which
         // made the client time out. Weak keeps the gate from pinning the shim it holds open.
         let weak = Arc::downgrade(&shim);

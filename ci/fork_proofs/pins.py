@@ -1,4 +1,4 @@
-"""Fork Rofocale11: fork-owned certificate pins for the two readonly proofs.
+"""fork-owned certificate pins for the two readonly proofs.
 
 Upstream's proof scripts and their `ci/proofs/*.json` certificates stay
 byte-for-byte upstream so an upstream merge never conflicts on them. They

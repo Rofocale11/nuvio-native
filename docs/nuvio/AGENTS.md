@@ -21,7 +21,15 @@ mark and the BetterPosters credit, and state that this is a fork of PlxNative un
 with upstream's © Gleb Linnik attribution intact. Wire identifiers (`X-Plex-*`, `ratingKey`, PMS
 routes, `plx_plex::identity::PRODUCT`) stay upstream's: rebranding must not change a byte on the wire.
 
-## Mark every upstream file you touch
+## Mark upstream files you touch — and only those
+
+**Ownership is decided by the live upstream tree, not by a directory, an audit label, or who wrote
+the code.** A path is upstream-owned exactly when it exists on `upstream/main`; check with
+`python3 tools/fork-file-owner.py <path>`, and use `--audit` to find misplaced markers. Only those
+paths can conflict on an upstream merge. **Never put `Fork Rofocale11:` in a fork-only file** —
+`pmsshim/`, `stremio/`, `nuvio-probe/`, `nuvio-store/` and the other fork-only paths never meet
+upstream in a merge. Use a plain why-comment there instead; the marker means "a future upstream
+merge must re-apply this edit here", and on a fork-only file that message is false.
 
 For any file owned upstream that this fork edits, put the literal string `Fork Rofocale11:` in a
 comment beside the edit, with a sentence explaining *why*, not just *what*. Examples:
@@ -83,7 +91,7 @@ fork's rules. `MERGE-AUDIT.md` records the API adaptations made in the wholesale
 
 ## Verification and device work
 
-- **Before answering anything about upstream state, read the live remote, not the local tracking ref.** `upstream` is `main` at https://github.com/plxnative/plx-native, and `upstream/main` here is only a snapshot that goes stale between fetches; reading it has produced confident but wrong "nothing to merge" answers. Run `git ls-remote upstream refs/heads/main` for the current head (or `git fetch upstream main` to refresh the ref), take the last-merged upstream point from `docs/nuvio/MERGE-AUDIT.md`, measure the real delta with `git rev-list --count <last-merged-point>..upstream/main`, and cross-reference the changed paths against `rg -l 'Fork Rofocale11:'` before characterising a merge. Never put a commit hash or a dated snapshot into a standing rule — it is stale the next day.
+- **Before answering anything about upstream state, read the live remote, not the local tracking ref.** `upstream` is `main` at https://github.com/plxnative/plx-native, and `upstream/main` here is only a snapshot that goes stale between fetches; reading it has produced confident but wrong "nothing to merge" answers. Run `git ls-remote upstream refs/heads/main` for the current head (or `git fetch upstream main` to refresh the ref), take the last-merged upstream point from `docs/nuvio/MERGE-AUDIT.md`, measure the real delta with `git rev-list --count <last-merged-point>..upstream/main`, and classify the changed paths with `python3 tools/fork-file-owner.py <paths>` before characterising a merge. Never put a commit hash or a dated snapshot into a standing rule — it is stale the next day.
 - Prefer focused host gates over repeated full `make check` loops. After Rust edits also run
   `make check-nodef`; an ARM cross-build is required before claiming the target still builds.
 - **The default agent host loop is `nuviolive`, not upstream's mock and not the TV.** Load the

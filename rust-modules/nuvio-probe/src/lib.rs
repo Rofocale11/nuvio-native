@@ -50,7 +50,7 @@ const AV_DISPOSITION_ATTACHED_PIC: c_int = 1 << 10;
 // AVSEEK_SIZE is FFmpeg's own. Kept local for the same reason as the two offsets above.
 const AVSEEK_SIZE: c_int = 0x10000;
 
-// Fork Rofocale11: a container chapter is the only credits signal that can come from the media
+// a container chapter is the only credits signal that can come from the media
 // itself (addons and debrid links carry no segment metadata). These offsets are derived from the
 // bundled FFmpeg 9.1 headers — host `nb_chapters` 72 / `chapters` 80, ARM 40 / 44 (the 32-bit
 // numbers follow from AAPCS and are cross-checked against the known start_time 56 / duration 64).
@@ -145,7 +145,7 @@ pub struct ProbedSubtitle {
 }
 
 /// One container chapter, in file order. `title` is the atom's `title` tag when it has one.
-/// Fork Rofocale11: read from the file we are already probing, so a release with named chapters
+/// read from the file we are already probing, so a release with named chapters
 /// can tell us where its credits start without a network dependency or a server we do not have.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProbedChapter {
@@ -164,7 +164,7 @@ pub struct MediaProbe {
     pub video: Option<ProbedVideo>,
     pub audio: Vec<ProbedAudio>,
     pub subtitles: Vec<ProbedSubtitle>,
-    /// Fork Rofocale11: container chapters, including a named "Credits"/"End Credits" atom when
+    /// container chapters, including a named "Credits"/"End Credits" atom when
     /// the release author put one there. Empty for the common torrent/debrid rip.
     pub chapters: Vec<ProbedChapter>,
 }
@@ -485,7 +485,7 @@ pub fn probe_url(url: &str, deadline: std::time::Duration) -> Result<MediaProbe,
                 _ => {}
             }
         }
-        // Fork Rofocale11: collect the file's own chapters. Most torrent/debrid rips have none;
+        // collect the file's own chapters. Most torrent/debrid rips have none;
         // when they do, a "Credits" title is the only real credits boundary available to a client
         // whose addons carry no segment metadata. Bounded so a hostile container cannot allocate
         // without limit.
@@ -572,7 +572,7 @@ mod tests {
         assert_eq!(preferred_audio(&[], no_dts), None);
     }
 
-    /// Fork Rofocale11: chapter atoms use their own time base, which is not always milliseconds.
+    /// chapter atoms use their own time base, which is not always milliseconds.
     #[test]
     fn chapter_timestamps_convert_from_the_atoms_time_base() {
         let ms = AVRational { num: 1, den: 1000 };

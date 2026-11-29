@@ -65,7 +65,7 @@ pub struct Sub {
     pub forced: bool,
 }
 
-/// Fork Rofocale11: one container chapter, copied from `plx_nuvio_probe::ProbedChapter`. A real
+/// one container chapter, copied from `plx_nuvio_probe::ProbedChapter`. A real
 /// BluRay REMUX carries named chapters, the last of which is often "End Credits" — the only exact
 /// credits boundary a Nuvio source can provide. Kept here so the shim (which must not depend on the
 /// media layer) still owns the shape it puts in its own probe cache.
@@ -87,13 +87,13 @@ pub struct ProbeInfo {
     pub video_decodable: bool,
     pub audio: Vec<Audio>,
     pub subtitles: Vec<Sub>,
-    /// Fork Rofocale11: container chapters in file order. Empty for most torrents and every
+    /// container chapters in file order. Empty for most torrents and every
     /// debrid HTTP URL; present for author-made MKVs and BluRay remuxes.
     #[serde(default)]
     pub chapters: Vec<Chapter>,
 }
 
-/// Fork Rofocale11: the file's own chapters as PMS `Chapter[]` rows. The app already parses these
+/// the file's own chapters as PMS `Chapter[]` rows. The app already parses these
 /// (`convert_chapters`) to draw the Chapters strip; the shim simply never published them before.
 /// Index is 1-based over the rows we keep, so a malformed atom cannot leave a hole in the list.
 pub fn chapters_json(info: &ProbeInfo) -> Option<Value> {
@@ -118,7 +118,7 @@ pub fn chapters_json(info: &ProbeInfo) -> Option<Value> {
     (!rows.is_empty()).then(|| Value::Array(rows))
 }
 
-/// Fork Rofocale11: the PMS `Marker` a named final credits chapter makes. Emitted as a normal
+/// the PMS `Marker` a named final credits chapter makes. Emitted as a normal
 /// server marker so the existing Up Next / Skip Credits chain needs no second path: the app's
 /// `convert_markers` already reads `Marker[]` off a leaf item. A chapter only qualifies when its
 /// NAME says credits and it runs to the end of the file — a mid-file credits chapter followed by a
@@ -147,7 +147,7 @@ pub fn credits_marker(info: &ProbeInfo) -> Option<Value> {
     }))
 }
 
-/// Fork Rofocale11: the PMS `intro` marker a named opening chapter makes, which drives the app's
+/// the PMS `intro` marker a named opening chapter makes, which drives the app's
 /// existing Skip Intro pill. Much narrower than the credits rule: the chapter must be near the
 /// start AND short, because a chapter merely called "Introduction" in the middle of a film is not a
 /// title sequence, and offering to skip it would jump the viewer into the story.
@@ -617,7 +617,7 @@ pub fn apply(media: &mut Value, p: &ProbeInfo) {
 
 #[cfg(test)]
 mod tests {
-    /// Fork Rofocale11: a real 2160p BluRay REMUX has `Chapter 01` … `Chapter 23` then
+    /// a real 2160p BluRay REMUX has `Chapter 01` … `Chapter 23` then
     /// `End Credits` ending at the container duration. That atom is the credits start.
     #[test]
     fn a_named_end_credits_chapter_becomes_a_final_marker() {
@@ -635,7 +635,7 @@ mod tests {
         assert_eq!(m["final"], true);
     }
 
-    /// Fork Rofocale11: the same probe also feeds the player's Chapters strip. The shim must use
+    /// the same probe also feeds the player's Chapters strip. The shim must use
     /// the PMS field names the app's `convert_chapters` reads, with a 1-based index.
     #[test]
     fn container_chapters_become_pms_chapter_rows() {
@@ -658,7 +658,7 @@ mod tests {
         assert!(chapters_json(&ProbeInfo::default()).is_none());
     }
 
-    /// Fork Rofocale11: an opening chapter becomes the PMS intro marker the Skip Intro pill reads.
+    /// an opening chapter becomes the PMS intro marker the Skip Intro pill reads.
     #[test]
     fn a_named_opening_chapter_becomes_a_non_final_intro_marker() {
         let p = ProbeInfo {

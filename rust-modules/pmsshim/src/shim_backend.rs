@@ -9,7 +9,7 @@ use std::time::Duration;
 pub use plx_stremio::model::Fetch;
 
 /// One catalog the shim shows as a Home shelf and/or a library listing.
-// Fork Rofocale11: the shim persists each profile's installed catalog declarations in the one
+// the shim persists each profile's installed catalog declarations in the one
 // redb store, so this wire-facing row has to round-trip through JSON without losing a field.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CatalogInfo {
@@ -41,7 +41,7 @@ pub trait Backend: Send + Sync {
         fp
     }
 
-    /// Fork Rofocale11: Settings > Addons persists its toggle in the account's `addonEnabled`
+    /// Settings > Addons persists its toggle in the account's `addonEnabled`
     /// prefs, not in the addon set loaded from the durable store. Every install of a set must
     /// apply those overrides or a disabled addon comes back on after a restart. Pseudo backends
     /// have no addon set and answer false.
@@ -95,7 +95,7 @@ pub trait Backend: Send + Sync {
     }
 }
 
-/// Fork Rofocale11: apply the account's saved `addonEnabled` overrides to a set before it is
+/// apply the account's saved `addonEnabled` overrides to a set before it is
 /// installed. Shared by the boot install (`shim_core::start_on`) and the account reload
 /// (`shim_account::activate_loaded_profile`) so the two paths cannot drift. Returns whether a
 /// flag actually changed, which is what tells the shim whether its warm caches are now stale.

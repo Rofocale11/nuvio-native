@@ -10,7 +10,7 @@ use crate::shim_store::{
     WatchState,
 };
 use crate::shim_profiles;
-// Fork Rofocale11: name the image-origin helper through the registered `addons_tmdb` module;
+// name the image-origin helper through the registered `addons_tmdb` module;
 // the layer gate classifies a bare `plx_stremio::` root item as [app], which [pmsshim] may not use.
 use plx_stremio::addons_tmdb::{
     tmdb_image_base, TmdbCast, TmdbClient, TmdbCollection, TmdbCredit, TmdbImages, TmdbMovie,
@@ -547,7 +547,7 @@ struct CatalogCache {
     exhausted: bool,
     /// One fill at a time; waiters sleep on `cv` and are woken when it ends.
     filling: bool,
-    /// Fork Rofocale11: a revalidation replaces the rows from page 0 instead of appending to
+    /// a revalidation replaces the rows from page 0 instead of appending to
     /// them. The old rows stay visible until the new ones land, so a stale shelf never blanks
     /// while it refreshes.
     refreshing: bool,
@@ -624,7 +624,7 @@ struct StreamSlot {
 /// store when a profile's addon set lands, so a later switch can paint that profile's durable rows
 /// without asking the still-live backend (which describes the outgoing profile until the new set
 /// lands). `home` is the shelf list; `browse` is the full numbered list `/hubs/nuvio/{i}` indexes.
-// Fork Rofocale11: reused from the durable store instead of wiping every profile's catalog rows on
+// reused from the durable store instead of wiping every profile's catalog rows on
 // an addon change — the old fork re-fetched every shelf after each profile pick.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct ProfileCatalogs {
@@ -748,7 +748,7 @@ pub struct Shim {
     /// `tmdb:` content ids already asked of TMDB's `/external_ids`, by `(type, content id)`.
     /// `None` is a settled miss: addons get the catalog's own id, exactly as before.
     imdb_ids: Mutex<HashMap<(String, String), Option<String>>>,
-    /// Fork Rofocale11: SkipDB outro timestamps, warmed off the metadata path and cached for the
+    /// SkipDB outro timestamps, warmed off the metadata path and cached for the
     /// process. A chapter from the file always wins; this is the fallback for chapter-less rips.
     skipdb: crate::shim_credits::CreditsCache,
     torrent_server: std::sync::RwLock<Option<String>>,
@@ -781,7 +781,7 @@ pub struct Shim {
     /// describe the outgoing viewer. Profile-scoped reads during the hold use this target instead:
     /// resume rows come from `WatchState::in_progress_for`, My List from the profile's durable row.
     /// Zero means "no target" and keeps every hold read empty. Cleared with the hold itself.
-    // Fork Rofocale11: serve the incoming profile's durable rows during the switch, never the
+    // serve the incoming profile's durable rows during the switch, never the
     // outgoing profile's in-memory state.
     switch_profile: AtomicU32,
     /// Paired with `profile_switch_in_flight` so a `/hubs` reader can sleep until the hold clears
@@ -993,7 +993,7 @@ fn page_params(req: &Request) -> (usize, Option<usize>) {
     (start, size)
 }
 
-// Fork Rofocale11: TMDB image URLs follow TMDB_IMAGE_BASE so sealed host runs never
+// TMDB image URLs follow TMDB_IMAGE_BASE so sealed host runs never
 // dial the real image CDN; the default stays byte-identical to upstream's ladder.
 fn tmdb_image(path: Option<&str>) -> Option<String> {
     path.filter(|path| path.starts_with('/'))
@@ -2653,7 +2653,7 @@ mod tmdb_metadata_tests {
             "a fresh durable window must not touch the addon");
     }
 
-    /// Fork Rofocale11: a stale shelf is served from local rows but revalidated in the background,
+    /// a stale shelf is served from local rows but revalidated in the background,
     /// replacing those rows from page 0 rather than appending to them. The caller never waits on
     /// the addon, so a long gap between launches cannot make Home slow.
     #[test]
@@ -2929,7 +2929,7 @@ fn catalog_namespace(backend: &dyn Backend) -> String {
     format!("{:?}|{:?}", addons_fingerprint(backend), decls)
 }
 
-// Fork Rofocale11: per-profile catalog snapshots go in the one redb file's `InstallPrefs` table.
+// per-profile catalog snapshots go in the one redb file's `InstallPrefs` table.
 // A missing key is an ordinary cache miss — an older install simply has no snapshot for that
 // profile until its addon set lands again. The cfg(test) seam mirrors the one the catalog page
 // cache uses, so tests can seed the durable path without touching the install's real store.
@@ -3005,7 +3005,7 @@ impl Shim {
         let cfg_ts = cfg.torrent_server.clone();
         let cfg_p2p = cfg.p2p_enabled;
         let cfg_token = cfg.token.clone();
-        // Fork Rofocale11: captured with the other Config fields before `cfg` moves into the Shim.
+        // captured with the other Config fields before `cfg` moves into the Shim.
         let cfg_synthetic = cfg.synthetic;
         let initial_fp = addons_fingerprint(backend.as_ref());
         let initial_ns = catalog_namespace(backend.as_ref());
@@ -3060,7 +3060,7 @@ impl Shim {
             switch_profile: AtomicU32::new(0),
             switch_hold_gate: (Mutex::new(()), Condvar::new()),
             me: std::sync::OnceLock::new(),
-            // Fork Rofocale11: synthetic boots must not load a stored account session from redb;
+            // synthetic boots must not load a stored account session from redb;
             // they have no account at all. `new_synthetic` keeps the same routes but starts signed out.
             account: if cfg_synthetic {
                 crate::shim_account::Account::new_synthetic(dir.as_deref(), &cfg_token)
@@ -3144,7 +3144,7 @@ impl Shim {
     /// Mirror one item's resume point to the account. A paused or stopped report is a real change
     /// and goes at once; a playing one at most once per [`WATCH_PUSH_INTERVAL`].
     fn push_watch_progress(&self, rk: i64, offset_ms: i64, duration_ms: i64, state: &str) {
-        // Fork Rofocale11: a synthetic boot never writes the household's viewing record, even if
+        // a synthetic boot never writes the household's viewing record, even if
         // an account session was left in the one store by an earlier real sign-in.
         if self.cfg.synthetic || !self.account.signed_in() {
             return;
@@ -3191,7 +3191,7 @@ impl Shim {
     /// Pull the account's resume points and merge them into the local watch state, so Continue
     /// Watching draws what another device played. Runs off the caller's thread.
     pub fn pull_account_watch(&self) {
-        // Fork Rofocale11: defense in depth for the synthetic mode — the boot path already skips
+        // defense in depth for the synthetic mode — the boot path already skips
         // the watch sink, but a profile route must not be able to start a pull either.
         if self.cfg.synthetic {
             return;
@@ -3537,7 +3537,7 @@ impl Shim {
     /// raise the hold, and move the generation LAST so a client polling it cannot re-read the
     /// still-old backend into the freshly emptied caches. [`Shim::addons_changed`] is the normal
     /// release; the watchdog from [`Shim::arm_switch_hold_watchdog`] is the bound.
-    // Fork Rofocale11: factored out so sign-in and a profile pick cannot drift on hold semantics.
+    // factored out so sign-in and a profile pick cannot drift on hold semantics.
     fn raise_switch_hold(&self, profile: u32, snapshot: Option<ProfileCatalogs>, log_line: &str) -> u64 {
         self.catalogs
             .lock()
@@ -3564,7 +3564,7 @@ impl Shim {
     /// A refused switch, a missing sink or a failed manifest fetch never fires `addons_changed`.
     /// Bound the hold so Home cannot stay empty forever. The captured generation keeps an older
     /// watchdog from releasing a hold raised after it was armed.
-    // Fork Rofocale11: the sign-in hold and the switch hold share this one generation-stamped bound.
+    // the sign-in hold and the switch hold share this one generation-stamped bound.
     fn arm_switch_hold_watchdog(self: &Arc<Self>, gen: u64) {
         let me = Arc::clone(self);
         let _ = plx_base::task::spawn("pmsshim-switch-hold", move || {
@@ -3595,7 +3595,7 @@ impl Shim {
     /// on QR approval. The slot comes from the account, not a switch uuid: for a fresh account the
     /// target has no durable rows, so `/hubs` stays in flight (Loading) until the addon sink lands
     /// and `addons_changed()` releases this hold. The existing release path is reused verbatim.
-    // Fork Rofocale11: sign-in must not paint the local addon set before the account data lands.
+    // sign-in must not paint the local addon set before the account data lands.
     pub(crate) fn begin_sign_in_hold(&self, profile: u32) {
         let gen = self.raise_switch_hold(
             profile,
@@ -3869,7 +3869,7 @@ impl Shim {
             {
                 return;
             }
-            // Fork Rofocale11: a stale entry with rows is REVALIDATED — they were served to the
+            // a stale entry with rows is REVALIDATED — they were served to the
             // reader already, now refresh them from page 0 in the background. `at` moves to now
             // so only one fill is started, and `refreshing` tells it to replace, not append.
             c.refreshing = stale && !c.rows.is_empty();
@@ -3937,7 +3937,7 @@ impl Shim {
         want: usize,
     ) {
         self.acquire();
-        // Fork Rofocale11: a revalidation fetches from page 0 into a separate vector and publishes
+        // a revalidation fetches from page 0 into a separate vector and publishes
         // each page to the entry, so the old rows stay visible until the fresh ones replace them.
         let refreshing = entry.lock().unwrap_or_else(|e| e.into_inner()).refreshing;
         let mut fresh_rows: Vec<MetaPreview> = Vec::new();
@@ -4195,7 +4195,7 @@ impl Shim {
         imdb
     }
 
-    /// Fork Rofocale11: the SkipDB key for a title, when it has one. A Stremio episode id is
+    /// the SkipDB key for a title, when it has one. A Stremio episode id is
     /// `tt…:season:episode`; a movie is keyed by its IMDb id alone. A title without an IMDb id is
     /// simply not looked up — there is no reliable join key and guessing one would be worse.
     fn skipdb_key(&self, ident: &Ident) -> Option<(String, Option<u32>, Option<u32>)> {
@@ -4218,7 +4218,7 @@ impl Shim {
         }
     }
 
-    /// Fork Rofocale11: answer from the cache, or start ONE off-path lookup for a chapter-less
+    /// answer from the cache, or start ONE off-path lookup for a chapter-less
     /// title. The first metadata read therefore never waits on SkipDB; a later one (the reader
     /// re-asks when the shim's content generation moves) sees the answer.
     fn skipdb_credits(&self, ident: &Ident, duration_ms: i64) -> Option<(i64, i64)> {
@@ -4515,7 +4515,7 @@ impl Shim {
         if selected.is_none() {
             let last = self.watch.get(rk).last_stream;
             Self::promote_last_stream(&mut out, last.as_ref(), false);
-            // Fork Rofocale11: a Next handoff lands on a NEW ratingKey, so the per-item memory
+            // a Next handoff lands on a NEW ratingKey, so the per-item memory
             // above cannot help. Promote the source played for another episode of this series,
             // matching by release hash / binge group / addon instead of the expiring URL.
             if let Ident::Episode { series, .. } = ident {
@@ -6507,7 +6507,7 @@ impl Shim {
         // engine picks the largest file when `preferred_idx` is None, which
         // matches that heuristic for season packs.
         let _ = (season, episode);
-        // Fork Rofocale11: a consecutive season-pack file switch can hit a transient engine
+        // a consecutive season-pack file switch can hit a transient engine
         // EAGAIN while the previous file's stream is still winding down. Re-opening the torrent
         // resets the wrapper's error entry and re-activates the handle; one bounded retry has
         // resolved it on the stable set. Explicit engine resets before/inside the switch did not.
@@ -6789,7 +6789,7 @@ impl Shim {
                     // resume re-selects it while it is still offered.
                     if let Some(Ok(_)) = r.clone() {
                         self.watch.set_last_stream(rk, Self::last_stream_of(c));
-                        // Fork Rofocale11: remember this source for the SERIES too, so the next
+                        // remember this source for the SERIES too, so the next
                         // episode keeps the season-pack torrent instead of re-ranking into a
                         // direct/debrid URL that may already be expired.
                         if let Ident::Episode { series, .. } = &ident {
@@ -6804,7 +6804,7 @@ impl Shim {
                 };
                 if let Some(Ok(p)) = &probed {
                     crate::shim_probe::apply(&mut m, p);
-                    // Fork Rofocale11: a Nuvio addon has no marker API, but the FILE may. Named
+                    // a Nuvio addon has no marker API, but the FILE may. Named
                     // intro and final-credits chapters are published as ordinary PMS Markers so
                     // the app's Skip Intro / Up Next / Skip Credits chain needs no fork-specific
                     // branch. This is per ITEM, so episodes get them exactly as movies do.
@@ -6820,7 +6820,7 @@ impl Shim {
                             row["Marker"] = json!(markers);
                         }
                     }
-                    // Fork Rofocale11: publish the whole chapter list too. The app already parses
+                    // publish the whole chapter list too. The app already parses
                     // PMS `Chapter[]` into its Chapters strip; the shim simply never had any rows
                     // to give it before the probe started reading them.
                     if row.get("Chapter").is_none() {
@@ -6852,7 +6852,7 @@ impl Shim {
                 row["duration"] = json!(d);
             }
             row["Media"] = Value::Array(media);
-            // Fork Rofocale11: no chapter credits in the file? Try the crowd-sourced fallback.
+            // no chapter credits in the file? Try the crowd-sourced fallback.
             // The first read only WARMS it (never blocks); a later re-read of the same item gets
             // the answer from cache and publishes the same PMS Marker shape as a real chapter.
             if row.get("Marker").is_none() {
@@ -6970,7 +6970,7 @@ impl Shim {
     }
 
     fn continue_rows(&self, section: Option<i64>) -> Vec<Value> {
-        // Fork Rofocale11: `WatchState::set_profile` only runs in the watch sink, after the new
+        // `WatchState::set_profile` only runs in the watch sink, after the new
         // addon set has landed. Until then the active state is still the OUTGOING profile's, so
         // neither the preview hub nor the paged listing may paint its resume rows on the incoming
         // Home. Watch state is already durable per profile, so read the INCOMING slot's own row
@@ -7054,7 +7054,7 @@ impl Shim {
     }
 
     pub fn my_list_entries(&self, refresh: bool) -> plx_stremio::model::Result<Vec<MyListEntry>> {
-        // Fork Rofocale11: the account's saved library is profile-scoped and its in-memory cache was
+        // the account's saved library is profile-scoped and its in-memory cache was
         // cleared at the switch boundary. Returning the outgoing profile's keys here made the
         // Watchlist ask `/library/metadata/{id}` for rows the new addon set no longer serves. Read
         // only the INCOMING profile's durable mirror; with none stored, answer empty and let the
@@ -7193,7 +7193,7 @@ impl Shim {
 
     #[allow(dead_code)]
     fn saved_hub(&self, count: usize) -> Option<Value> {
-        // Fork Rofocale11: My List is profile-scoped; keep it empty until the switch hold clears.
+        // My List is profile-scoped; keep it empty until the switch hold clears.
         if self.switching_profiles() {
             return None;
         }
@@ -7407,7 +7407,7 @@ impl Shim {
         let _ = std::thread::Builder::new()
             .name("pmsshim-warm".into())
             .spawn(move || {
-                // Fork Rofocale11: speculative addon fan-out. Let the frame thread win the cores
+                // speculative addon fan-out. Let the frame thread win the cores
                 // whenever they contend — this runs at boot and after every addon toggle.
                 plx_base::task::yield_to_frame_thread();
                 let _ = me.account.saved_library(false);
@@ -7420,7 +7420,7 @@ impl Shim {
             });
     }
 
-    /// Fork Rofocale11: explicit refresh (Settings ▸ Addons ▸ Sync Addons, unchanged-account path).
+    /// explicit refresh (Settings ▸ Addons ▸ Sync Addons, unchanged-account path).
     /// Revalidate every catalog from the addons without an addon-set change or a cache wipe of
     /// detail/enrich rows.
     /// The rows the viewer can currently see are put back with an old `at`, so shelves stay painted
@@ -7855,7 +7855,7 @@ impl Shim {
             }
 
             (_, ["hubs"]) | (_, ["hubs", "promoted"]) => {
-                // Fork Rofocale11: with no cached shelves for the incoming profile, staying in
+                // with no cached shelves for the incoming profile, staying in
                 // flight keeps Home in Loading instead of landing a successful empty answer as
                 // "Nothing on this server yet". The switch response itself is already sent.
                 self.await_switch_hold_for_hubs();
@@ -7950,7 +7950,7 @@ impl Shim {
             }
             (_, ["hubs", "nuvio", "list"]) => {
                 let (start, size) = page_params(req);
-                // Fork Rofocale11: this is the paged My List route the Watchlist reads directly, so
+                // this is the paged My List route the Watchlist reads directly, so
                 // it needs the same profile-switch gate as `my_list_entries()`. Paint the incoming
                 // profile's durable rows only; with none stored, answer empty so the normal read
                 // pulls fresh after the hold. The row is marked stale as it is served.
@@ -8194,7 +8194,7 @@ impl Shim {
         std::thread::Builder::new()
             .name("p2p-warm".into())
             .spawn(move || {
-                // Fork Rofocale11: speculative swarm warm has no deadline; the presenting frame
+                // speculative swarm warm has no deadline; the presenting frame
                 // does. Same policy as the shim's request and poster workers.
                 plx_base::task::yield_to_frame_thread();
                 let ok = plx_stremio::sbengine::warm(&ih);
@@ -8555,7 +8555,7 @@ impl Shim {
     /// index`, so the path already names the file the viewer chose: commit the same slot selection
     /// `/nuvio/select` records instead of answering 200 and forgetting it. Without this the next
     /// episode's fresh ranking reverted a pick that had been made through the standard PMS route.
-    // Fork Rofocale11: Nuvio's shim keeps the selection in a stream slot; upstream's no-op 200
+    // Nuvio's shim keeps the selection in a stream slot; upstream's no-op 200
     // could not express it, and the fork-owned /nuvio/select was the only route that did.
     fn select_part(&self, pid: i64) -> Response {
         // Trailer Parts are separate CDN targets, not entries in a stream slot; keep their
@@ -9373,7 +9373,7 @@ mod playback_regressions {
         panic!("the background stream fetch never reached the detail row");
     }
 
-    /// Fork Rofocale11: the whole fork path in one test — the probe finds a named final credits
+    /// the whole fork path in one test — the probe finds a named final credits
     /// chapter, the shim publishes it as a PMS Marker on the item, and the app's existing
     /// `convert_markers` can therefore arm Up Next without a new screen or machine.
     #[test]
@@ -9423,7 +9423,7 @@ mod playback_regressions {
         assert_eq!(chapters[1]["tag"], "End Credits");
     }
 
-    /// Fork Rofocale11: a chapter-less file still gets a credits boundary from a warmed SkipDB
+    /// a chapter-less file still gets a credits boundary from a warmed SkipDB
     /// answer. The answer is injected as the SAME PMS Marker shape, so the app never learns which
     /// source supplied it.
     #[test]
@@ -9486,7 +9486,7 @@ mod playback_regressions {
         assert_eq!(body["MediaContainer"]["generalDecisionCode"], 2000);
     }
 
-    // Fork Rofocale11: the standard PMS track write-back must land in the same slot the
+    // the standard PMS track write-back must land in the same slot the
     // fork-owned picker uses, or a pick made through the player silently reverts.
     #[test]
     fn a_put_to_a_part_commits_the_same_pick_as_nuvio_select() {
@@ -10138,7 +10138,7 @@ mod poster_provider_tests {
 }
 
 #[cfg(test)]
-// Fork Rofocale11: resume rows live in the process-wide redb store, so tests that count
+// resume rows live in the process-wide redb store, so tests that count
 // `in_progress()` rows must not overlap with the one that seeds an outgoing profile's row.
 static WATCH_ROWS_SERIAL: Mutex<()> = Mutex::new(());
 
@@ -10789,7 +10789,7 @@ mod catalog_selector_tests {
                 "title": "Stale resume", "librarySectionID": 1,
             })),
         );
-        // Fork Rofocale11: the store is process-wide; put the row back to zero on every exit so
+        // the store is process-wide; put the row back to zero on every exit so
         // the deck paging tests that count rows cannot inherit this test's resume point.
         struct ClearStaleRow(Arc<Shim>, i64);
         impl Drop for ClearStaleRow {
@@ -10932,7 +10932,7 @@ mod catalog_selector_tests {
 }
 
 #[cfg(test)]
-// Fork Rofocale11: per-profile catalog reuse is durable, so these tests need an isolated redb.
+// per-profile catalog reuse is durable, so these tests need an isolated redb.
 // The thread-local keeps them off the install's real store, like the catalog-cache restart test.
 mod profile_switch_cache_tests {
     use super::*;
@@ -11112,7 +11112,7 @@ mod profile_switch_cache_tests {
     /// target. A fresh profile has no durable shelves, so `/hubs` stays in flight until the addon
     /// set lands. `addons_changed()` — the existing release — clears both the hold and the target;
     /// no new release path is introduced for sign-in.
-    // Fork Rofocale11: pin that sign-in reuses the switch hold and its addon-sink release.
+    // pin that sign-in reuses the switch hold and its addon-sink release.
     #[test]
     fn sign_in_hold_is_raised_for_the_resolved_profile_and_cleared_by_addons_changed() {
         let _store = TestStore::open();
@@ -11254,7 +11254,7 @@ mod profile_switch_cache_tests {
 }
 
 #[cfg(test)]
-// Fork Rofocale11: the switch hold now paints the incoming profile's durable watch and My List
+// the switch hold now paints the incoming profile's durable watch and My List
 // rows. These tests seed those rows under the target profile's redb keys and prove no other
 // profile's rows and no backend fetch are involved.
 mod switch_durable_rows_tests {

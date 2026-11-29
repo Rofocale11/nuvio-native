@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-// Fork Rofocale11: the synthetic debug mode is a fork-owned child module; the upstream file
+// the synthetic debug mode is a fork-owned child module; the upstream file
 // only gains this declaration and the small routed branches below.
 mod nuvio_debug;
 
@@ -35,11 +35,11 @@ static BACKEND: OnceLock<Arc<dyn plx_pmsshim::Backend>> = OnceLock::new();
 /// Latched by `boot()` so the boot gate can ask ONCE without a second trigger read.
 static SYNTHETIC: AtomicBool = AtomicBool::new(false);
 
-/// Fork Rofocale11: a sealed boot (`nuviofake` OR `nuviolive`) takes the dev-PMS identity path
+/// a sealed boot (`nuviofake` OR `nuviolive`) takes the dev-PMS identity path
 /// instead of the Nuvio account sign-in, so an agent reaches Home with no account in the way.
 pub(crate) fn synthetic_boot() -> bool { SYNTHETIC.load(Ordering::Relaxed) }
 
-/// Fork Rofocale11: called in `app::boot` BEFORE `session::load`, so even the canonical session
+/// called in `app::boot` BEFORE `session::load`, so even the canonical session
 /// reads the private empty store instead of the household's. `nuvio::boot()` then reuses it.
 /// Both debug modes are sealed; the live one serves real addons/TMDB into that private store.
 pub(crate) fn prepare_store() {
@@ -206,9 +206,9 @@ fn load_addons(path: &Path) -> Option<plx_stremio::AddonSet> {
 /// reads its token/origin. A failure leaves the app as upstream (it will ask for a Plex sign-in),
 /// which is loud enough to notice and never worse than not starting.
 pub(crate) fn boot() {
-    // Fork Rofocale11: `prepare_store` latched this before the session was read. The second read
+    // `prepare_store` latched this before the session was read. The second read
     // keeps direct callers (host rigs) correct without touching the trigger a second time on TV.
-    // Fork Rofocale11: one mode decision drives identity, addons and shim config. `Live` is sealed
+    // one mode decision drives identity, addons and shim config. `Live` is sealed
     // like `Fake` but uses the real addon backend; `Normal` keeps the stored Nuvio sign-in.
     let mode = nuvio_debug::mode();
     let synthetic = mode.sealed();
@@ -225,7 +225,7 @@ pub(crate) fn boot() {
     };
     let mut fresh_import = false;
     let mut imported = None;
-    // Fork Rofocale11: neither debug boot reads the household's imported addon set. Fake ignores
+    // neither debug boot reads the household's imported addon set. Fake ignores
     // it entirely; Live installs its own PUBLIC addon list below. The log must never name the
     // viewer's addons on either path.
     if mode == nuvio_debug::Mode::Normal && import_path.is_file() {
@@ -256,7 +256,7 @@ pub(crate) fn boot() {
     // one store for the whole app. Published before the shim starts so the
     // shim's key table, watch state and account session land in the SAME file as the canonical
     // session record (the storage backend opens it lazily on its first call).
-    // Fork Rofocale11: a synthetic boot already has a private empty store; never open the real one.
+    // a synthetic boot already has a private empty store; never open the real one.
     if synthetic {
         log("nuvio: synthetic store in use — no household records opened");
     } else {
@@ -270,7 +270,7 @@ pub(crate) fn boot() {
         .and_then(|s| s.get(plx_nuvio_store::Table::LocalSettings, "settings"))
         .and_then(|b| serde_json::from_slice(&b).ok())
         .or_else(|| {
-            // Fork Rofocale11: a synthetic boot takes defaults, never the install's P2P/torrent
+            // a synthetic boot takes defaults, never the install's P2P/torrent
             // settings file. `config()` below forces P2P off regardless.
             if synthetic { return None; }
             let from_file = std::fs::read(&settings_path).ok().and_then(|b| serde_json::from_slice(&b).ok());
@@ -291,7 +291,7 @@ pub(crate) fn boot() {
         p2p_enabled: settings.p2p_enabled && plx_stremio::sbengine::available(),
         ..Default::default()
     };
-    // Fork Rofocale11: the devtrig choice was latched before the session was read. Fake gets a
+    // the devtrig choice was latched before the session was read. Fake gets a
     // private empty store; Live keeps the shim's real cache path inside that private store.
     let cfg = nuvio_debug::config(cfg, mode);
     // the same decision is the frame-thread fallback until the shim is published.
@@ -338,7 +338,7 @@ pub(crate) fn boot() {
     log(&format!("nuvio: shim serving on {}", handle.origin()));
     let shim = handle.shim.clone();
     // A Nuvio sign-in (the QR screen) or a profile pick hands its addons over here.
-    // Fork Rofocale11: no account sink under fake content — a profile pick must not replace the
+    // no account sink under fake content — a profile pick must not replace the
     // fixed catalog with the household's addon set.
     if let Some(addons) = addons.clone() {
         let (backend, shim, path) = (addons, shim.clone(), addons_path.clone());
@@ -347,7 +347,7 @@ pub(crate) fn boot() {
             if !save_addons(&set, &path) {
                 log("nuvio: could not persist account addons");
             }
-            // Fork Rofocale11: keep the frame-safe Settings view in step with an off-frame
+            // keep the frame-safe Settings view in step with an off-frame
             // replacement. The view lives in the fork-owned nuvio_addons child module; refresh
             // before `replace` takes ownership of the set.
             crate::app::nuvio_addons::refresh(&set);
@@ -360,15 +360,15 @@ pub(crate) fn boot() {
     // and `plx_pmsshim` backend. Settings cannot name pmsshim itself, so it reaches the installed
     // addon set through this registered control; a flip replaces the live backend set, records the
     // override in the shim's account prefs, and drops the caches that depended on the old set.
-    // Fork Rofocale11: Settings > Addons is inert under fake content; there is no addon set to
+    // Settings > Addons is inert under fake content; there is no addon set to
     // flip and no account preference to record.
     if let Some(addons) = addons.clone() {
-        // Fork Rofocale11: the whole control moved into a fork-owned child module. Reads now come
+        // the whole control moved into a fork-owned child module. Reads now come
         // from a small cached view and the durable writes run on a worker — the former inline
         // implementation put five redb clear+commit cycles on the frame thread on every toggle.
         crate::app::nuvio_addons::register(addons, handle.shim.clone());
     }
-    // Fork Rofocale11: Settings > Profiles reaches the shim through this seam, the same way
+    // Settings > Profiles reaches the shim through this seam, the same way
     // Settings > Addons reaches it. No screen may name `pmsshim` itself. A synthetic boot has no
     // account profile to read or write, so the whole control stays unregistered.
     if !synthetic {
@@ -400,7 +400,7 @@ pub(crate) fn boot() {
     let _ = BACKEND.set(backend.clone());
     let _ = HANDLE.set(handle);
     shim.warm();
-    // Fork Rofocale11: the refresh/fingerprint/torrent worker is account work. A synthetic boot
+    // the refresh/fingerprint/torrent worker is account work. A synthetic boot
     // has neither an addon set nor an account session, so it never starts.
     if let Some(addons) = addons {
         // Off the boot path: manifests an import could not carry, and a streaming server on this TV.
@@ -522,7 +522,7 @@ fn prober() -> plx_pmsshim::shim_probe::Prober {
                 .iter()
                 .map(|s| p::Sub { codec: s.codec.clone(), language: s.language.clone(), title: s.title.clone(), default: s.default, forced: s.forced })
                 .collect(),
-            // Fork Rofocale11: carry the container's named chapters through to the shim. A real
+            // carry the container's named chapters through to the shim. A real
             // BluRay REMUX names its last one "End Credits", which is the only exact credits
             // boundary a Nuvio stream can give us; addons and debrid links carry no markers.
             chapters: m

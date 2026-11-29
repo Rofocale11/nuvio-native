@@ -26,7 +26,7 @@ use super::super::family::{form_activate, form_focus, form_right_target, InnerHo
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum AddonId {
-    /// Fork Rofocale11: the pull-cloud action sits above the per-addon switches.
+    /// the pull-cloud action sits above the per-addon switches.
     Sync,
     Row(usize),
 }
@@ -53,7 +53,7 @@ fn addons_form(
     syncing: bool,
 ) -> Form<AddonId, AddonAction, SettingsPage> {
     let mut section = FormSection::new("");
-    // Fork Rofocale11: an action row, not a toggle — there is no persistent on/off state to store.
+    // an action row, not a toggle — there is no persistent on/off state to store.
     // The label is app-owned copy from the fork's own catalog, so it is localized like any other.
     section = section.item(
         AddonId::Sync,
@@ -80,7 +80,7 @@ fn addons_form(
 struct AddonsState {
     sel: RowKey,
     addons: Vec<(String, String, bool)>,
-    /// Fork Rofocale11: transient label state for the Sync action. Never persisted.
+    /// transient label state for the Sync action. Never persisted.
     syncing: bool,
 }
 
@@ -104,7 +104,7 @@ pub struct AddonsPage {
     entry: EntryId,
     form: FormTable<AddonId, AddonAction, SettingsPage>,
     state: AddonsState,
-    /// Fork Rofocale11: remaining frame time for the transient "Syncing…" label. No wall clock,
+    /// remaining frame time for the transient "Syncing…" label. No wall clock,
     /// no IO — the screen only counts the `dt` the frame pump already gives it.
     sync_left: Option<Duration>,
 }
@@ -139,7 +139,7 @@ impl AddonsPage {
     fn activate(&mut self, key: u32, fx: &mut Effects<'_, InnerHost>) {
         match form_activate(&self.form, key, fx) {
             Some(AddonAction::Sync) => {
-                // Fork Rofocale11: the worker does the account read; the screen only flips a
+                // the worker does the account read; the screen only flips a
                 // transient label and never performs IO in `step`.
                 if !self.state.syncing && plx_plex::plex::nuvio::sync_addons() {
                     self.state.syncing = true;
@@ -253,7 +253,7 @@ mod tests {
         let form = addons_form(&addons, false);
         let mut table: FormTable<AddonId, AddonAction, SettingsPage> = FormTable::page(crate::registry::BAND);
         table.set(form, None);
-        // Fork Rofocale11: row 0 is the Sync action, the addon toggles follow it.
+        // row 0 is the Sync action, the addon toggles follow it.
         assert_eq!(table.table.n_rows(), 3);
         assert_eq!(table.key_at(0).unwrap().0, 0);
         assert_eq!(table.key_at(1).unwrap().0, 1);

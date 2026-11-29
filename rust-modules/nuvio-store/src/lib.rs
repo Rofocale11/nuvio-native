@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// is locked on this TV only when the viewer created a verifier here.
 pub mod pins;
 
-/// Fork Rofocale11: the Nuvio half of Settings ▸ Privacy & data's "Delete all local data".
+/// the Nuvio half of Settings ▸ Privacy & data's "Delete all local data".
 /// Upstream's sweep cannot see this file, so without this module an erase signed out but left
 /// the watch state, addon config, key table and caches on the television.
 pub mod erase;
@@ -364,7 +364,7 @@ fn maintain_with_budget(path: &Path, budget: u64) -> Result<Maintenance, String>
     Ok(Maintenance { before, after, expired, shed, compacted })
 }
 
-/// Fork Rofocale11: the privacy sweep clears every table before unlinking the file, so a
+/// the privacy sweep clears every table before unlinking the file, so a
 /// read-only rung that cannot be removed still holds no record. Factored out of `clear_table`
 /// so both callers answer the same question about a row and a failed clear is reportable.
 pub fn clear_table_in(store: &Store, table: Table) -> Result<(), String> {
@@ -394,7 +394,7 @@ pub fn clear_table(table: Table) {
 /// The process-wide handle, installed once before any persistence call. Host tests that do not
 /// boot the app use `open_at` directly and leave this empty.
 static STORE: OnceLock<Arc<Store>> = OnceLock::new();
-/// Fork Rofocale11: a synthetic debug boot overrides ALL reads and writes with a private empty
+/// a synthetic debug boot overrides ALL reads and writes with a private empty
 /// store, even if the shipping file was installed earlier in boot (the platform's storage seams
 /// can do that before the app's boot gate runs). `get`/`get_arc` consult this first.
 static EPHEMERAL: OnceLock<Arc<Store>> = OnceLock::new();
@@ -423,7 +423,7 @@ pub fn install_default() -> Result<Arc<Store>, String> {
     Ok(store)
 }
 
-/// Fork Rofocale11: a synthetic debug boot installs a PRIVATE, empty store before anything reads
+/// a synthetic debug boot installs a PRIVATE, empty store before anything reads
 /// the session. It is a separate redb file in this install's runtime root, deleted at every
 /// synthetic boot; the shipping `nuvio.redb` is never opened, so no household watch history,
 /// account session, key table, PIN or cache can be read or written by a headless run.
@@ -452,7 +452,7 @@ mod tests {
         }).clone()
     }
 
-    /// Fork Rofocale11: the synthetic store must be empty even when this machine's shipping
+    /// the synthetic store must be empty even when this machine's shipping
     /// `nuvio.redb` holds a real account, and must never be that file.
     #[test]
     fn synthetic_store_starts_empty_and_is_not_the_shipping_file() {

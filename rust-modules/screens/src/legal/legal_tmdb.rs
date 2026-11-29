@@ -34,7 +34,7 @@ impl PictureSlot for TmdbMark {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        // Fork Rofocale11: `draw_svg` rasterizes a square mask, which squashes this 2.33:1
+        // `draw_svg` rasterizes a square mask, which squashes this 2.33:1
         // wordmark when mapped onto a wide rect. The shared rectangular path rasterizes at the
         // mark's own size, so the official proportions survive.
         draw_svg_exact(p, Svg::new(TMDB_MARK), Rect::new(slot.x, slot.y, w, h), theme::TEXT_SECONDARY);

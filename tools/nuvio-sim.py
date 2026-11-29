@@ -213,7 +213,7 @@ def run(args: argparse.Namespace) -> None:
     # Seal the boot and point it at the tracked public addon list. Nothing here reads the
     # household's addon config, account or redb.
     if args.fake:
-        # Fork Rofocale11: S16's control boot — fixed catalog, no public addons, no TMDB.
+        # S16's control boot — fixed catalog, no public addons, no TMDB.
         arm(runtime, "nuviofake")
         expected = []
         args.no_final_proof = True
@@ -277,11 +277,11 @@ def run(args: argparse.Namespace) -> None:
                 text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else text
                 shot = wait_for_shot(log, text, args.timeout, proc)
                 say(f"nuvio-sim: shot {shot}")
-        # Fork Rofocale11: upstream fps scenes specify a measured run window (often 18-340 s).
+        # upstream fps scenes specify a measured run window (often 18-340 s).
         # The host loop used to stop after the last key, leaving too few heartbeat samples to
         # grade. Dwell here so a scene's `run_s` means the same thing it means on the TV.
         if args.a11y_state:
-            # Fork Rofocale11: a behavioral scene needs the LIVE accessibility snapshot, not just
+            # a behavioral scene needs the LIVE accessibility snapshot, not just
             # the event log (the log does not record which subtitle row a press selected). Ask the
             # app for one snapshot while it is still running, before teardown.
             import a11y
@@ -294,9 +294,9 @@ def run(args: argparse.Namespace) -> None:
                 fail(f"no a11y snapshot: {exc}", 1)
         if args.run_s > 0:
             time.sleep(args.run_s)
-        # A key can change the screen; re-check expectations against the final log. Fork Rofocale11:
-        # a deliberate privacy erase unlinks the runtime, so that scene opts out of this SECOND
-        # check; the boot-time proof above has already run and is still authoritative.
+        # A key can change the screen; re-check expectations against the final log. A deliberate
+        # privacy erase unlinks the runtime, so that scene opts out of this SECOND check; the
+        # boot-time proof above has already run and is still authoritative.
         final = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else text
         missing = [n for n in expected if n not in final]
         if missing and not args.no_final_proof:

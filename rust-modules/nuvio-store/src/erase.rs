@@ -1,4 +1,4 @@
-//! Fork Rofocale11: the Nuvio half of Settings ▸ Privacy & data's "Delete all local data".
+//! the Nuvio half of Settings ▸ Privacy & data's "Delete all local data".
 //!
 //! Upstream's `delete_all_local_data` sweeps session, telemetry and runtime files and clears its
 //! metadata store. Nuvio's one redb file sits outside every one of those candidate sets, so before
@@ -12,7 +12,7 @@ use super::{clear_table_in, get, EPHEMERAL, Store, Table};
 use plx_base::eventlog::log;
 use std::path::Path;
 
-/// Fork Rofocale11: every table in the one file. A new durable record must be added here as well
+/// every table in the one file. A new durable record must be added here as well
 /// as to `Table`, or a privacy erase would silently leave it behind.
 pub const ALL_TABLES: [Table; 16] = [
     Table::HelperObjects,
@@ -33,14 +33,14 @@ pub const ALL_TABLES: [Table; 16] = [
     Table::CatalogCache,
 ];
 
-/// Fork Rofocale11: clear every row in this store, reporting a table whose transaction failed.
+/// clear every row in this store, reporting a table whose transaction failed.
 pub fn clear_all_in(store: &Store) -> Vec<String> {
     ALL_TABLES.iter().filter_map(|table| {
         clear_table_in(store, *table).err().map(|e| format!("{table:?}: {e}"))
     }).collect()
 }
 
-/// Fork Rofocale11: remove a file or a directory without following a symlink. A dangling symlink
+/// remove a file or a directory without following a symlink. A dangling symlink
 /// is an owned artefact too; `symlink_metadata` sees it where `metadata` would not.
 fn remove_owned(path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
@@ -51,7 +51,7 @@ fn remove_owned(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Fork Rofocale11: erase every Nuvio record for THIS install, returning paths/tables that could
+/// erase every Nuvio record for THIS install, returning paths/tables that could
 /// not be removed. Called from the loop's confirmed `DeleteAllLocalData` branch only; an ordinary
 /// sign-out keeps its language and does not reach here.
 pub fn erase() -> Vec<String> {

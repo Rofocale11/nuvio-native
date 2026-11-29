@@ -1,4 +1,4 @@
-//! Fork Rofocale11: crowd-sourced credits boundaries for sources whose FILE has no chapter atoms.
+//! crowd-sourced credits boundaries for sources whose FILE has no chapter atoms.
 //!
 //! Addons and debrid links carry no intro/credits markers, and most scene rips have no named
 //! chapters. SkipDB publishes crowd-sourced `outro` segments by IMDb id with a confidence and a

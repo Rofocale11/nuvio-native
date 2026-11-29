@@ -108,7 +108,7 @@ use std::sync::{Arc, OnceLock};
 pub trait AddonControl: Send + Sync {
     fn installed(&self) -> Vec<(String, String, bool)>;
     fn set_enabled(&self, key: String, enabled: bool) -> bool;
-    /// Fork Rofocale11: Settings ▸ Addons ▸ Sync Addons. Pull the account's addon rows and
+    /// Settings ▸ Addons ▸ Sync Addons. Pull the account's addon rows and
     /// reconcile locally; returns whether the work was queued. A pull only — never a cloud push.
     fn sync(&self) -> bool;
 }
@@ -127,7 +127,7 @@ pub fn set_addon_enabled(key: String, enabled: bool) -> bool {
     ADDON_CONTROL.get().map(|c| c.set_enabled(key, enabled)).unwrap_or(false)
 }
 
-/// Fork Rofocale11: the Settings row's Sync action. No-op (false) before the app registers a
+/// the Settings row's Sync action. No-op (false) before the app registers a
 /// control, so unit tests and pre-boot screens never invent account work.
 pub fn sync_addons() -> bool {
     ADDON_CONTROL.get().map(|c| c.sync()).unwrap_or(false)

@@ -81,7 +81,7 @@ LIVE_PROOFS = (
 )
 SESSION_FILE = Path(tempfile.gettempdir()) / "nuvio-tv-session.json"
 SCENES_FILE = REPO / "tests/nuvio-tv-scenes.json"
-# Fork Rofocale11: allow the generated upstream-coverage scene set to be selected without
+# allow the generated upstream-coverage scene set to be selected without
 # clobbering the hand-written Nuvio scenes. The default path is unchanged.
 SCENES_OVERRIDE = None
 MODES = ("run", "selftest", "start", "shot", "key", "state", "press", "detail", "log",
@@ -225,7 +225,7 @@ def require_deployed_binary(flavor: str) -> None:
 
 
 def load_scenes() -> dict[str, dict]:
-    # Fork Rofocale11: the generated upstream-coverage set is selected with --scenes.
+    # the generated upstream-coverage set is selected with --scenes.
     path = SCENES_OVERRIDE or SCENES_FILE
     if not path.is_file():
         fail(f"missing bench scene file: {path}", 2)
@@ -343,7 +343,7 @@ def capture_shot(flavor: str, rundir: str, runtime: Path, name: str) -> Path | N
 def pick_detail(flavor: str, runtime: Path) -> tuple[str, str]:
     """Open a title by id that actually LOADED, so a detail scene has a page to grade.
 
-    Fork Rofocale11: the live benchmark catalog can hand us a shelf card whose metadata fetch
+    the live benchmark catalog can hand us a shelf card whose metadata fetch
     failed. The page still opens (`route=detail`) but logs only `detail: rk=N … no metadata`, never
     the `rk=N show=` line this harness waits for. Picking the first subject-bearing card made
     `detail-idle` wait 90 s for a line that could not arrive. Try further cards until one loads.

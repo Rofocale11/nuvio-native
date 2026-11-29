@@ -615,7 +615,7 @@ pub fn addon_rows(rows: &Value) -> Vec<AddonRow> {
 /// rows (cheap boot probe) and the installed `AddonSet` (written when the set is applied). A
 /// mismatch would either re-fetch on every boot or miss a real account change.
 ///
-/// Fork Rofocale11: the position is part of the fingerprint. The old helper sorted the tuples,
+/// the position is part of the fingerprint. The old helper sorted the tuples,
 /// which made a cloud REORDER (`sort_order` in the documented API) invisible to both the boot
 /// probe and the Settings > Addons Sync action. Both inputs arrive in `sort_order` sequence, so
 /// indexing them yields the same value on either side.
@@ -654,7 +654,7 @@ pub fn addons_fingerprint(session: &Session, profile_id: &str) -> Result<String>
 }
 
 fn fetch_rows(c: &Config, s: &Session, profile_index: u32) -> Result<Value> {
-    // Fork Rofocale11: the documented Nuvio Server API reads addons with a plain table GET —
+    // the documented Nuvio Server API reads addons with a plain table GET —
     // `GET /rest/v1/addons?select=*&profile_id=eq.<n>&order=sort_order` (Bearer + apikey, both
     // added by `call`). RLS scopes rows to the signed-in user, so no `user_id` filter (and no
     // extra `get_sync_owner` RPC) is needed. Pushes are the RPC side (`sync_push_addons`), which
@@ -753,7 +753,7 @@ mod tests {
             "an addon deleted in the account must change the fingerprint");
     }
 
-    /// Fork Rofocale11: a reorder in the Nuvio cloud is a real config change. The old helper
+    /// a reorder in the Nuvio cloud is a real config change. The old helper
     /// sorted the fingerprint tuples, so a viewer reordering addons on nuvio.tv saw nothing happen
     /// on the TV until some other field changed.
     #[test]

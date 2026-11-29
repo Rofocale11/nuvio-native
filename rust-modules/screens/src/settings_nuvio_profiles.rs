@@ -1,4 +1,4 @@
-//! Fork Rofocale11: Settings > Profiles — manage the Nuvio account's profile slots 1–6.
+//! Settings > Profiles — manage the Nuvio account's profile slots 1–6.
 //!
 //! Ported from the `settings_addons.rs` pattern: a `FormTable` page over the shared family
 //! plumbing, with the pure builder separated from the registered control so a fit test can drive

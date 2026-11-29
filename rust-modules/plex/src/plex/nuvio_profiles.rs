@@ -1,4 +1,4 @@
-//! Fork Rofocale11: Nuvio profile management for Settings, over the in-process shim.
+//! Nuvio profile management for Settings, over the in-process shim.
 //!
 //! The screens crate may not name `pmsshim` (it is a lower layer), so this module owns the DTOs
 //! and the registered control exactly the way `super::nuvio::AddonControl` owns addon flips. The

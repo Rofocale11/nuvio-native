@@ -390,13 +390,12 @@ surfaces touch file-owned code:
 
 - `rust-modules/stremio/src/addons_tmdb.rs` (fork-owned): `TMDB_API_BASE` overrides
   the API origin; new public `tmdb_image_base()` reads `TMDB_IMAGE_BASE`.
-- `rust-modules/pmsshim/src/shim_pms.rs` (upstream-owned): five production image
-  URL builders now format through `plx_stremio::tmdb_image_base()` instead of the
-  hardcoded `https://image.tmdb.org/t/p` string, each marked `Fork Rofocale11:`.
-  With neither env var set, the emitted URLs are byte-identical to upstream's.
-
-Merge rule: if upstream moves those five builders, re-apply the env-origin indirection
-at the new sites; do not let the hardcoded CDN string return.
+- `rust-modules/pmsshim/src/shim_pms.rs` (fork-only — `pmsshim` has no upstream path):
+  five production image URL builders now format through `plx_stremio::tmdb_image_base()`
+  instead of the hardcoded `https://image.tmdb.org/t/p` string. With neither env var
+  set, the emitted URLs are byte-identical to upstream's. No `Fork Rofocale11:`
+  marker belongs here: this file cannot meet an upstream merge. Keep the env-origin
+  indirection when porting shim behavior, and do not let the hardcoded CDN string return.
 
 ### Upstream-discipline jank fixes
 

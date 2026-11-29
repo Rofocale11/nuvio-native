@@ -26,7 +26,7 @@ use plx_stremio::model::MetaPreview;
 
 /// A test-owned store: the ordinary tests must not touch the install's real redb, but a restart
 /// test has to exercise the real durable path. A thread-local keeps that one case isolated.
-// Fork Rofocale11: the shim's per-profile catalog snapshots live in `InstallPrefs` beside these
+// the shim's per-profile catalog snapshots live in `InstallPrefs` beside these
 // rows, and the switch tests have to seed both in the same isolated store.
 #[cfg(test)]
 pub(crate) mod test_store {

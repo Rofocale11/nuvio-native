@@ -18,7 +18,7 @@ use plx_ui::widgets::Field;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Fork Rofocale11: the two fork-specific samples are IO (a C++ mutex-guarded FFI call and a
+/// the two fork-specific samples are IO (a C++ mutex-guarded FFI call and a
 /// `/proc/meminfo` read). The diagnostics panel re-samples at 2 Hz ON THE FRAME THREAD, so both
 /// are taken by a worker and read back from here. A short mutex over a copy of plain values is
 /// all the frame pays.
@@ -64,7 +64,7 @@ fn fork_sample() -> ForkSample {
 /// the only boundary change is the `now` argument the parent already has on its sampling clock.
 pub(super) fn model_rows(ps: &PlaybackSession, d: &Diag, now: u32) -> Vec<Field> {
     let mut v = Vec::with_capacity(super::RIGHT_ROWS);
-    // Fork Rofocale11: read the worker-taken sample; never call the engine FFI on a frame.
+    // read the worker-taken sample; never call the engine FFI on a frame.
     let sampled = fork_sample();
     match (plx_media::route::is_p2p(ps), sampled.stats) {
         // **A torrent.** File identity, then the swarm. The name and the size get a row each: a
@@ -250,7 +250,7 @@ fn mem_usage() -> Option<(u64, u64)> {
 /// The RAM row's value, in whole megabytes. `—` where the set does not answer, rather than a zero
 /// that would read as an empty machine.
 fn ram_value() -> String {
-    // Fork Rofocale11: `/proc/meminfo` is read by the fork sampler worker, not here.
+    // `/proc/meminfo` is read by the fork sampler worker, not here.
     match fork_sample().mem {
         Some((used, total)) => {
             const MIB: u64 = 1024 * 1024;

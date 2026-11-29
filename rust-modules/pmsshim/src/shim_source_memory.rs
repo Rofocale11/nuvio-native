@@ -1,4 +1,4 @@
-//! Fork Rofocale11: carry the played source across episodes of one series.
+//! carry the played source across episodes of one series.
 //!
 //! The shim remembers the played `LastStream` per ratingKey for resume, but an Up Next / Next
 //! handoff is a DIFFERENT ratingKey. Ranking then runs from scratch and `shim_media::rank` floats

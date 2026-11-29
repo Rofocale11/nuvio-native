@@ -118,7 +118,7 @@ class Fixture:
             self.catalogs.append(("movie", "nuvio.continue", "Continue Watching",
                                   self.movies[:min(20, len(self.movies))]))
         if args.lead_series and self.shows:
-            # Fork Rofocale11: by-id scenes need a known show at a fixed position on Home,
+            # by-id scenes need a known show at a fixed position on Home,
             # without guessing a synthetic ratingKey that is rebuilt on every boot.
             series_shelf = [("series", "nuvio.lead", "Featured Series", self.shows[:1])]
             self.catalogs = series_shelf + self.catalogs
@@ -281,7 +281,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             rows = next((items for t, cid, _, items in fx.catalogs
                          if t == type_ and cid == catalog_id), [])
             page = rows[skip:skip + fx.args.per_page]
-            # Fork Rofocale11: the Home hero reads `background` from a catalog meta; without it
+            # the Home hero reads `background` from a catalog meta; without it
             # the carousel has no art to slide/fade, which made heroosc stall on the fixture.
             return self.json_reply({"metas": [{"id": i["id"], "type": i["type"],
                                                "name": i["name"],

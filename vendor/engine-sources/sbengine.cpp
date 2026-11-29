@@ -155,7 +155,7 @@ int restored(const char *ih) {
   auto it = torrents.find(lower(ih));
   return it != torrents.end() && it->second.restored ? 1 : 0;
 }
-// Fork Rofocale11: a season pack is ONE torrent with many episode files. Preparing the next
+// a season pack is ONE torrent with many episode files. Preparing the next
 // episode's fileIdx leaves the previous file's route, demands and window payload alive under the
 // same info hash; the resident bytes then climb past the configured window (measured: 160 MB
 // against 32 MB on the stable set, followed by the app dying at the next handoff). The vendored

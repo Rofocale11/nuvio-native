@@ -20,7 +20,7 @@
 //! process: `torrent_server()` returns `None` and `shim_media::rank` drops every
 //! torrent and magnet stream. There is no Node fallback on that install.
 //!
-//! Fork Rofocale11: API 5 appends `stop_stream`. It is available for a future in-place file
+//! API 5 appends `stop_stream`. It is available for a future in-place file
 //! switch, but the shipping path lets the engine replace the old file's stream itself: both
 //! `stop_stream` and remove + re-open broke the Next handoff on the stable set.
 //!
@@ -51,7 +51,7 @@ use std::sync::OnceLock;
 /// The engine's own compatibility gate (`SBE_API_VERSION` in sbengine.h). 4 appended the playing
 /// stream's counters (`scheduled_pieces`, `active_demands`, `delivered`) to `sbe_stats`, which is
 /// what lets the transfer log tell "downloading for the player" from "downloading for itself".
-/// Fork Rofocale11: 5 appends `stop_stream` so a season pack's next file can kill the previous
+/// 5 appends `stop_stream` so a season pack's next file can kill the previous
 /// stream without dropping the shared torrent.
 pub const API_VERSION: c_int = 5;
 
@@ -160,7 +160,7 @@ struct EngineApi {
     setting: unsafe extern "C" fn(*const c_char, c_int) -> c_int,
     relocate: unsafe extern "C" fn(*const c_char, u64) -> c_int,
     restored: unsafe extern "C" fn(*const c_char) -> c_int,
-    // Fork Rofocale11: API 5. Stop one prepared file stream without removing the torrent.
+    // API 5. Stop one prepared file stream without removing the torrent.
     stop_stream: unsafe extern "C" fn(*const c_char, u32) -> c_int,
 }
 
@@ -356,7 +356,7 @@ pub fn url_trim(buf: &[u8]) -> String {
 /// heuristic — callers with `(season, episode)` should pre-pick via `torrent.rs`);
 /// else the first file.
 pub fn resolve_stream(magnet: &str, ih: &str, preferred_idx: Option<u32>, timeout_ms: u64) -> Result<String, String> {
-    // Fork Rofocale11: do NOT reset the engine here. Letting the vendored engine replace the old
+    // do NOT reset the engine here. Letting the vendored engine replace the old
     // file's stream is the only path that reliably resolves; an explicit reset before the switch
     // failed on the very first handoff with an empty resolve error. The transient EAGAIN on a
     // second consecutive switch is retried in `shim_pms::resolve_with_sbengine` instead.
@@ -371,7 +371,7 @@ pub fn resolve_stream(magnet: &str, ih: &str, preferred_idx: Option<u32>, timeou
 /// The file stream the shim last resolved. The engine keeps every opened torrent alive, still
 /// downloading and still holding its own window, until `remove`; without this a source change
 /// left the old torrent competing with the new one for the same bandwidth and RAM.
-/// Fork Rofocale11: the file index is part of the identity because a season pack is one torrent
+/// the file index is part of the identity because a season pack is one torrent
 /// whose episodes are different `fileIdx` values. Same hash + new index is a FILE switch, not a
 /// retry: the old stream's window payload has to go before the next episode opens.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -407,7 +407,7 @@ pub fn active_hash() -> Option<String> {
 }
 
 /// Pure decision for a new resolve against the last active stream.
-/// Fork Rofocale11: split the old "same hash is a no-op" rule. A retry of the SAME file must not
+/// split the old "same hash is a no-op" rule. A retry of the SAME file must not
 /// tear its own stream down; a season pack's next episode is the same hash with a DIFFERENT file
 /// index, which the engine replaces in place (a transient EAGAIN is retried by the shim).
 #[derive(Debug, PartialEq, Eq)]
@@ -430,7 +430,7 @@ fn switch_from(active: Option<&ActiveStream>, ih: &str, idx: u32) -> Switch {
 /// Remember the resolved file and release whatever it replaced. Returns `true` when this is a
 /// retry of the SAME hash and file (caller skips the prebuffer gate; the stream is already open).
 ///
-/// Fork Rofocale11: a season pack is one hash with many files. Stopping just the old file's
+/// a season pack is one hash with many files. Stopping just the old file's
 /// stream leaves the torrent with NO active stream, and the engine's cache policy then unloads
 /// it on its own (`TORRENT_REMOVED`) while the next file's resolve races that unload — the stable
 /// set got `EAGAIN` and the handoff failed. So a file switch now REMOVES the torrent explicitly,
@@ -451,7 +451,7 @@ fn remember(ih: &str, idx: u32) -> bool {
             ));
         }
         Switch::File(_) => {
-            // Fork Rofocale11: do NOT clean up explicitly. The engine's own `register_stream`
+            // do NOT clean up explicitly. The engine's own `register_stream`
             // stops the previous stream for this torrent when a new file is prepared
             // (`libtorrent_stream_bridge.cpp:465-477`), and two attempts to out-do it both broke
             // the handoff on the stable set: `stop_stream` left the streamless torrent to be
@@ -496,7 +496,7 @@ fn resolve_open(ih: &str, preferred_idx: Option<u32>, timeout_ms: u64) -> Result
     let deadline = started + std::time::Duration::from_millis(timeout_ms);
     // Wait for metadata first: the resolved file index is what distinguishes a retry of the
     // current stream from the next episode of a season pack (same hash, different fileIdx).
-    // Fork Rofocale11: remember() used to run here, before the index was known, which made a
+    // remember() used to run here, before the index was known, which made a
     // same-hash file switch indistinguishable from a retry and left the old episode's payload
     // resident under the shared info hash.
     let files = loop {
@@ -697,7 +697,7 @@ pub fn remove(ih: &str) {
     }
 }
 
-/// Fork Rofocale11: stop ONE prepared file stream on a torrent, leaving the torrent and its
+/// stop ONE prepared file stream on a torrent, leaving the torrent and its
 /// swarm alive. Available for a future in-place switch; the shipping season-pack path lets the
 /// engine's own `register_stream` replace the old file's stream. Stopping the last stream made
 /// the engine unload the torrent (`EAGAIN`), and remove + re-open failed with an empty resolve
@@ -793,7 +793,7 @@ fn _assert_c_void(_: *mut c_void) {}
 mod budget_tests {
     use super::{switch_from, ActiveStream, Switch, DEFAULT_MEM_CACHE_BYTES, DEFAULT_WINDOW_BYTES};
 
-    /// Fork Rofocale11: a season pack's next episode is the same hash with a new file index. That
+    /// a season pack's next episode is the same hash with a new file index. That
     /// is a FILE switch, not a retry — retrying the same file is the only case that may keep its
     /// stream and skip the window flush.
     #[test]

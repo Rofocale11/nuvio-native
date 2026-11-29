@@ -34,7 +34,7 @@ pub type WatchSink = Arc<dyn Fn(u32) + Send + Sync>;
 
 /// Receives the profile slot resolved at QR approval, so the shim can hold Home until the account
 /// data for that profile has landed. Installed once at boot, like [`AddonSink`]/[`WatchSink`].
-// Fork Rofocale11: sign-in used to publish Ready before the first profile's addons, deck and list
+// sign-in used to publish Ready before the first profile's addons, deck and list
 // arrived; the hold raises at the same boundary the profile-switch hold uses.
 pub type SignInGate = Arc<dyn Fn(u32) + Send + Sync>;
 
@@ -52,7 +52,7 @@ pub struct Account {
     watch_sink: Mutex<Option<WatchSink>>,
     /// The sign-in hold gate. Fired once per QR approval, after the session is stored and before
     /// the account pull starts, so a `/hubs` read cannot land the local addon set as Ready first.
-    // Fork Rofocale11: sign-in must reuse the switch hold instead of blocking the PIN response.
+    // sign-in must reuse the switch hold instead of blocking the PIN response.
     sign_in_gate: Mutex<Option<SignInGate>>,
     /// A forgotten TV PIN: the slot whose verifier is cleared once the QR sign-in that follows is
     /// approved. The QR is the account owner's phone, not a code typed on the remote.
@@ -60,7 +60,7 @@ pub struct Account {
     /// The token handed to the app in place of a plex.tv account token.
     token: String,
     origin: Mutex<String>,
-    /// Fork Rofocale11: synthetic boots have no account. They start signed out, and the routes
+    /// synthetic boots have no account. They start signed out, and the routes
     /// that would write account state (sign-out, sign-in) refuse instead.
     synthetic: bool,
 }
@@ -81,7 +81,7 @@ struct PendingPin {
 /// cache is cleared at a profile switch, so during the hold the shim paints the incoming viewer's
 /// list from this row instead of asking the account (whose session still describes the old viewer).
 /// `at` is the real pull time so a row served during a hold can be marked stale and revalidated.
-// Fork Rofocale11: My List is already profile-scoped on the account; this row is the local mirror
+// My List is already profile-scoped on the account; this row is the local mirror
 // that lets a switch paint the incoming list a beat earlier without ever crossing profiles.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DurableLibrary {
@@ -95,7 +95,7 @@ pub(crate) fn durable_library_key(pid: &str) -> String {
 
 /// Write a successful pull. Best effort like the other caches: a full or read-only data directory
 /// must never turn a successful network pull into a failed request.
-// Fork Rofocale11: the switch reads this row; without it a profile pick would always show an empty
+// the switch reads this row; without it a profile pick would always show an empty
 // Watchlist until the network pull landed.
 pub(crate) fn store_durable_library(pid: &str, rows: &[plx_stremio::model::MetaPreview]) {
     let Some(store) = plx_nuvio_store::get() else { return };
@@ -146,7 +146,7 @@ fn session_from_json(v: &Value) -> Option<plx_stremio::nuvio::Session> {
 /// The profile slot to hold at sign-in. The account's first profile is authoritative — a
 /// single-profile account has exactly that slot — and the seated slot is the fallback when the
 /// roster could not be read. Zero is never a valid target (it means "no profile" to the shim hold).
-// Fork Rofocale11: split out so the resolution can be graded without a live account backend.
+// split out so the resolution can be graded without a live account backend.
 fn sign_in_profile_slot(roster: Option<&[plx_stremio::nuvio::Profile]>, active: u32) -> u32 {
     roster
         .and_then(|rows| rows.first())
@@ -183,7 +183,7 @@ impl Account {
         Self::from_stored(dir, token, stored, false)
     }
 
-    /// Fork Rofocale11: a synthetic boot must start signed out even when this TV has a real
+    /// a synthetic boot must start signed out even when this TV has a real
     /// household session in the single store. It answers the same local routes but never reads
     /// that session, never writes the prefs/PIN tables and never starts a Nuvio login.
     pub fn new_synthetic(dir: Option<&std::path::Path>, token: &str) -> Account {
@@ -248,7 +248,7 @@ impl Account {
         *self.watch_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
     }
 
-    /// Fork Rofocale11: install the sign-in hold gate at boot. A synthetic boot has no account and
+    /// install the sign-in hold gate at boot. A synthetic boot has no account and
     /// never calls it; production raises the profile-switch-style hold before pulling addons.
     pub fn set_sign_in_gate(&self, gate: SignInGate) {
         *self.sign_in_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
@@ -308,7 +308,7 @@ impl Account {
         prefs.get("addonEnabled").and_then(Value::as_object).and_then(|m| m.get(key)).and_then(Value::as_bool)
     }
 
-    /// Fork Rofocale11: the whole map for the boot install. The durable addon set carries no
+    /// the whole map for the boot install. The durable addon set carries no
     /// record of a Settings toggle, so the shim applies these prefs to the set it starts with.
     pub fn addon_enabled_overrides(&self) -> serde_json::Map<String, Value> {
         self.prefs
@@ -359,7 +359,7 @@ impl Account {
     }
 
     pub fn sign_out(&self) {
-        // Fork Rofocale11: a synthetic boot has no account to sign out. Without this guard a
+        // a synthetic boot has no account to sign out. Without this guard a
         // screen's Sign out row would clear the REAL install's preferences and TV PINs.
         if self.synthetic {
             return;
@@ -407,7 +407,7 @@ impl Account {
             None => plx_stremio::nuvio::profiles(&session)?.first().map(|p| p.id.clone()).unwrap_or_else(|| "1".into()),
         };
         let rows = plx_stremio::nuvio::saved_library(&session, &pid)?;
-        // Fork Rofocale11: mirror the successful pull under the profile's key so a later switch can
+        // mirror the successful pull under the profile's key so a later switch can
         // paint this list during the hold, without seeding the in-memory cache with another viewer.
         store_durable_library(&pid, &rows);
         context.profile = Some(pid);
@@ -432,7 +432,7 @@ impl Account {
         if rows.iter().any(|r| r.id == meta.id && r.type_ == meta.type_) != saved {
             return Err(plx_stremio::model::Error::Parse("saved library confirmation failed".into()));
         }
-        // Fork Rofocale11: a confirmed add/remove is the freshest list this profile has; persist it
+        // a confirmed add/remove is the freshest list this profile has; persist it
         // for the next switch hold too.
         store_durable_library(&pid, &rows);
         context.profile = Some(pid);
@@ -492,7 +492,7 @@ impl Account {
     }
 
     fn create_pin(&self) -> Response {
-        // Fork Rofocale11: no Supabase login from a synthetic boot. The QR screen is not part of
+        // no Supabase login from a synthetic boot. The QR screen is not part of
         // this mode and a headless run must not start a sign-in on the owner's behalf.
         if self.synthetic {
             return Response::json_status(501, &json!({"error": "sign-in unavailable in synthetic mode"}));
@@ -574,11 +574,11 @@ impl Account {
         if let Some(p) = self.pins.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
             p.authorized = true;
         }
-        // Fork Rofocale11: raise the hold BEFORE the pull starts. The addon sink lands on a worker
+        // raise the hold BEFORE the pull starts. The addon sink lands on a worker
         // and calls `addons_changed()`; if that got there first, the hold it was meant to end would
         // be raised over an already-landed set and Home would stay in Loading until the watchdog.
         self.fire_sign_in_gate(session);
-        // Fork Rofocale11: a fresh install has no persisted addon set, settings or My List.
+        // a fresh install has no persisted addon set, settings or My List.
         // The boot probe ran while signed OUT and could not pull any of it, so the QR
         // approval is the one guaranteed point where the account is known: pull EVERYTHING
         // for the signed-in profile here instead of waiting for a later profile pick.
@@ -589,7 +589,7 @@ impl Account {
 
     /// Notify the shim of the incoming profile slot. No gate installed (a host test, or a boot
     /// without the app wiring) simply does nothing — the approval itself still succeeds.
-    // Fork Rofocale11: the app installs the gate; the shim stays owner of the hold it raises.
+    // the app installs the gate; the shim stays owner of the hold it raises.
     fn fire_sign_in_gate(&self, session: &plx_stremio::nuvio::Session) {
         let Some(gate) = self.sign_in_gate.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
             return;
@@ -857,7 +857,7 @@ impl Account {
             .unwrap_or_else(|| "1".into());
             match plx_stremio::nuvio::saved_library(&session, &pid) {
                 Ok(rows) => {
-                    // Fork Rofocale11: persist the sign-in pull as this profile's switch-hold mirror.
+                    // persist the sign-in pull as this profile's switch-hold mirror.
                     store_durable_library(&pid, &rows);
                     let mut c = library.lock().unwrap_or_else(|e| e.into_inner());
                     c.profile = Some(pid);
@@ -921,7 +921,7 @@ fn activate_loaded_profile<F>(
     // is out. Nothing this worker resolved belongs to the current profile any more, so install
     // neither set and pull neither history.
     let addons = fetch();
-    // Fork Rofocale11: a fresh install showed "addons not pulled" with no failure line. Make the
+    // a fresh install showed "addons not pulled" with no failure line. Make the
     // fetch verdict explicit so the next device log can tell a network failure from an empty set.
     match &addons {
         Ok(a) => plx_stremio::nuvio::log_account_event(&format!(
@@ -1030,7 +1030,7 @@ mod tests {
         dir
     }
 
-    /// Fork Rofocale11: a synthetic boot on a TV with a signed-in household account must not
+    /// a synthetic boot on a TV with a signed-in household account must not
     /// inherit that identity, start a login, or push progress to it.
     #[test]
     fn synthetic_account_is_signed_out_and_cannot_write_account_state() {
@@ -1133,7 +1133,7 @@ mod tests {
 
     /// The roster is authoritative for the slot to hold; the seated slot only covers a roster the
     /// account could not answer. Zero is never a valid target for the shim hold.
-    // Fork Rofocale11: pin the slot resolution the sign-in hold depends on.
+    // pin the slot resolution the sign-in hold depends on.
     #[test]
     fn sign_in_slot_prefers_the_account_roster_and_falls_back_to_the_seated_slot() {
         let roster = vec![plx_stremio::nuvio::Profile {
@@ -1152,7 +1152,7 @@ mod tests {
     /// One approval fires the gate exactly once with the resolved slot. A second poll of the same
     /// PIN is the client re-checking an already-approved login: it takes the early return and must
     /// not raise another hold over the one the account pull is still working through.
-    // Fork Rofocale11: guard against a second hold replacing the one the account pull is using.
+    // guard against a second hold replacing the one the account pull is using.
     #[test]
     fn qr_approval_fires_the_sign_in_gate_once_with_the_resolved_profile_slot() {
         let _serial = serial();

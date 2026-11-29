@@ -371,7 +371,7 @@ impl WatchState {
     /// the incoming Home is already being painted. This reads the incoming profile's own key
     /// without touching `self.profile` or `self.inner`, so no person's progress can leak into
     /// another's. A missing or corrupt row is an ordinary cache miss — an empty Vec, never an error.
-    // Fork Rofocale11: watch state is already durable per profile; the switch hold can paint the
+    // watch state is already durable per profile; the switch hold can paint the
     // incoming viewer's Continue Watching from it instead of waiting for the watch sink.
     pub fn in_progress_for(&self, profile: u32) -> Vec<(i64, Watch, serde_json::Value)> {
         let file = plx_nuvio_store::get()
@@ -442,7 +442,7 @@ fn cache_key(type_: &str, id: &str) -> String {
 /// Decode a row written by this cache. Rows written before the store's TTL envelope was adopted
 /// are plain JSON; new rows are `[8-byte big-endian expiry][JSON]` (`cache_put`). Both must reload,
 /// or the first boot after the switch would lose the warm start.
-// Fork Rofocale11: the fork owns both caches and the store; this reads the fork's own two on-disk
+// the fork owns both caches and the store; this reads the fork's own two on-disk
 // formats so the TTL envelope switch needs no data migration and cannot drop a still-live title.
 fn decode_cached<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
     serde_json::from_slice(bytes).ok().or_else(|| serde_json::from_slice(bytes.get(8..)?).ok())
@@ -475,7 +475,7 @@ impl MetaCache {
             .filter_map(|(key, bytes)| decode_cached::<MetaRow>(bytes).map(|row| (key.clone(), row)))
             .chain(legacy.into_iter().map(|row| (cache_key(&row.type_, &row.id), row)))
             .collect::<Vec<_>>();
-        // Fork Rofocale11: only rows still in the OLD plain-JSON format need a write transaction
+        // only rows still in the OLD plain-JSON format need a write transaction
         // at boot. Rewriting every live row on every launch put O(N) redb commits on the boot path;
         // after this one-time migration the 8-byte TTL envelope is already on disk.
         let needs_envelope: std::collections::HashSet<String> = stored
@@ -486,7 +486,7 @@ impl MetaCache {
             .collect();
         for (key, row) in parsed {
             if now.saturating_sub(row.at) >= meta_ttl(&row.type_) {
-                // Fork Rofocale11: expired rows used to be skipped in memory but left in the store,
+                // expired rows used to be skipped in memory but left in the store,
                 // so a title never reopened kept its (large) JSON row forever and the 50 MiB
                 // cleanup mistook it for a far-future row. Delete it here instead.
                 if let Some(store) = plx_nuvio_store::get() {
@@ -503,7 +503,7 @@ impl MetaCache {
                 }
                 let row = MetaRow { type_: type_.clone(), id: id.clone(), at: *at, meta: (**meta).clone() };
                 if let Ok(bytes) = serde_json::to_vec(&row) {
-                    // Fork Rofocale11: use the store's TTL envelope so purge/shed can see these
+                    // use the store's TTL envelope so purge/shed can see these
                     // heavy rows; the row's own `at` stays authoritative for in-memory freshness.
                     let _ = store.cache_put(
                         plx_nuvio_store::NuvioCache::Meta,
@@ -657,7 +657,7 @@ impl EnrichCache {
             .filter_map(|(key, bytes)| decode_cached::<EnrichRow>(bytes).map(|row| (key.clone(), row)))
             .chain(legacy.into_iter().map(|row| (cache_key(&row.type_, &row.id), row)))
             .collect::<Vec<_>>();
-        // Fork Rofocale11: one-time envelope migration, as in MetaCache::open — no per-launch
+        // one-time envelope migration, as in MetaCache::open — no per-launch
         // write transaction for rows that already carry their TTL envelope.
         let needs_envelope: std::collections::HashSet<String> = stored
             .iter()
@@ -667,7 +667,7 @@ impl EnrichCache {
             .collect();
         for (key, row) in parsed {
             if now.saturating_sub(row.at) >= ENRICH_TTL.as_secs() as i64 {
-                // Fork Rofocale11: same cleanup as the meta cache — an enrichment row that is
+                // same cleanup as the meta cache — an enrichment row that is
                 // never reopened must not occupy the 50 MiB budget forever.
                 if let Some(store) = plx_nuvio_store::get() {
                     let _ = store.remove(plx_nuvio_store::Table::EnrichCache, &key);
@@ -683,7 +683,7 @@ impl EnrichCache {
                 }
                 let row = EnrichRow { type_: type_.clone(), id: id.clone(), at: *at, enrich: (**enrich).clone() };
                 if let Ok(bytes) = serde_json::to_vec(&row) {
-                    // Fork Rofocale11: the store's TTL envelope lets purge/shed see this row.
+                    // the store's TTL envelope lets purge/shed see this row.
                     let _ = store.cache_put(
                         plx_nuvio_store::NuvioCache::Enrich,
                         &cache_key(type_, id),

@@ -1,4 +1,4 @@
-//! Fork Rofocale11: off-frame teardown for hero trailer previews.
+//! off-frame teardown for hero trailer previews.
 //!
 //! A trailer autoplay is stopped by an ordinary key press (focus leaving the hero). Upstream's
 //! `NativeStop::unblock_join_close` joins the demux reader on that frame. The reader is parked in a
@@ -41,7 +41,7 @@ impl ParkedDemux {
         hs: Box<HttpStream>,
         hs_ptr: *mut HttpStream,
     ) -> Self {
-        // Fork Rofocale11: pin the wake-up that makes parking safe. `unblock_join_close` calls
+        // pin the wake-up that makes parking safe. `unblock_join_close` calls
         // `aq_abort` on both lanes before it parks, so a reader held in `aq_push_with_drain` has a
         // condvar broadcast and will unwind without the frame waiting for it.
         debug_assert!(

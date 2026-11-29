@@ -1,4 +1,4 @@
-//! Fork Rofocale11: the Nuvio half of a session sign-out.
+//! the Nuvio half of a session sign-out.
 //!
 //! Upstream's `clear_for_erase` revokes the Plex credentials and sweeps their files. Nuvio also
 //! keeps TV-side profile PIN verifiers in the one redb file, and the documented recovery for a
