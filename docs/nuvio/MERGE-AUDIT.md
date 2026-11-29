@@ -226,9 +226,35 @@ fork-owned copies, with no conflict to resolve.
   `com.nuvionative.app.nightly` manifest id is kept — upstream's id names a
   different install the TV would refuse — while upstream's Samsung constants
   are retained and its Tizen assets are not published by this webOS-only fork.
-- `THIRD-PARTY-NOTICES.md`: the fork's FFmpeg 9.0.2 row (including
-  `libswresample-plx.so.7`) and Mozilla-CA / embedded-header attributions are
-  kept; upstream's 9.1 row cannot describe libraries this fork ships.
+- `THIRD-PARTY-NOTICES.md`: the opening now names Nuvio Native and
+  `com.nuvionative.app` instead of upstream's Plex product and id. The FFmpeg
+  row follows the actual pin in `ci/dependencies.json` (9.1) and keeps
+  `libswresample-plx.so.7`; Mozilla-CA and embedded-header attributions stay.
+  A new §2.9 covers the shipped `libsbengine.so` (libtorrent 2.0.12, Boost
+  1.86, OpenSSL 1.1.1w from `ci/build-openssl.sh`, statically linked NDK
+  runtime); the vendored engine notice describes other platforms and pins a
+  different OpenSSL, so it cannot describe this build. `licenses/BSD-3-Clause.txt`,
+  `BSL-1.0.txt`, `OpenSSL.txt` and `MPL-2.0.txt` were added for those inputs
+  and for the shipped `public-roots.pem`. The generated §2.4 is untouched.
+- `ci/build-budgets.json`: three budgets raised from the 2026-11-08/11-05 baselines to numbers
+  measured on the v0.1.0 tagged build: `binary_bytes` 20,000,000 → 22,000,000 (measured 21,508,480),
+  and both package counts 93 → 105 (measured 102). The old baselines predate the fork's in-process
+  shim, Stremio/TMDB clients, Nuvio probe/store/dash crates, multi-profile and TV-PIN support,
+  keymanager and engine bindings. JSON cannot carry a comment, so the justification is recorded
+  here and in the release commit message.
+- `Makefile` (`RUST_ENV`): `Fork Rofocale11:` marker added because the fork's in-process keymanager
+  pulls in `ring` 0.17.14, whose C sources are built by the `cc` crate with its own `-g3`. The first
+  tagged build failed `ci/check-elf.sh` with `/home/runner/.cargo/.../ring-0.17.14` strings that
+  rustc's `--remap-path-prefix` cannot touch. Target-specific `CFLAGS_<triple>` and `TARGET_CFLAGS`
+  now carry the same prefix maps to that C build; `ci/check-elf.sh` passes locally after the change.
+- Release preparation is fork-owned: `tools/cut-release-nuvio.sh`,
+  `docs/nuvio/RELEASE.md` and `ci/test_nuvio_release_docs.py` add no upstream
+  conflict. The canonical note and audit stay under `docs/nuvio/`; the script
+  copies them to `docs/release-notes/vX.Y.Z.md` and
+  `docs/release-audits/vX.Y.Z.md` because `check-package.py` reads those paths
+  and `source_bundle.py` forbids symlinks. For v0.1.0 those two paths held
+  upstream's first Plex note and audit; they are replaced by the fork's copies
+  and the originals remain recoverable from upstream's history.
 - `ci/list-caps.ini`: fork ledger preserved, upstream's Tizen classifications
   appended because that platform crate is now in the workspace.
 - `tests/fixtures/replay/ALPHABET.json`: `livetv` added to the fork's source

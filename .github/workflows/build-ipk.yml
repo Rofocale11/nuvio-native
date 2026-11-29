@@ -235,8 +235,9 @@ jobs:
             echo '```'
             ./tools/fwcompat.py --db /usr/share/webosbrew/compat-checker/data \
               --min-release 4.4.2 pkg/plxnative
-            ./tools/fwcompat.py --db /usr/share/webosbrew/compat-checker/data \
-              --min-release 4.4.2 pkg/plxnative-storage
+            # Fork Rofocale11: Nuvio Native ships no storage helper — one redb in the app process,
+            # no LS2 service — so probing pkg/plxnative-storage fails every tagged build for a file
+            # this fork deliberately does not produce. The main binary matrix above still runs.
             for lib in pkg/lib*-plx.so.*; do
               case "$lib" in *.link.*) continue ;; esac
               ./tools/fwcompat.py --db /usr/share/webosbrew/compat-checker/data \
@@ -284,6 +285,24 @@ jobs:
             pkg/ipk.sha256
           if-no-files-found: error
 
+      - name: Render the release body from the committed note
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          tag='${{ github.ref_name }}'
+          note="docs/release-notes/$tag.md"
+          [ -f "$note" ] || { echo "::error::$note is missing — the release would publish with no notes"; exit 1; }
+          sha=$(sha256sum "$(ls pkg/*.ipk)" | cut -d' ' -f1)
+          mkdir -p dist
+          python3 - "$note" "$sha" <<'PY'
+          import pathlib, sys
+          note, sha = sys.argv[1:]
+          lines = pathlib.Path(note).read_text().replace("__IPK_SHA256__", sha).splitlines()
+          if lines and lines[0].startswith("# "):
+              lines = lines[1:]
+          pathlib.Path("dist/body.md").write_text("\n".join(lines).lstrip() + "\n")
+          PY
+
       - name: Attach IPK to release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -291,4 +310,5 @@ jobs:
           files: |
             pkg/*.ipk
             pkg/ipk.sha256
+          body_path: dist/body.md
           generate_release_notes: true

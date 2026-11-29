@@ -3,7 +3,7 @@
 **A native Nuvio client for LG webOS TVs.** Addon catalogs, torrent playback and TMDB
 enrichment — one app, no separate server.
 
-[LG webOS (compatibility)](../compatibility.md) · `GPL-3.0-or-later` · `Stable build` · `Fork of PlxNative`
+[LG webOS (compatibility)](COMPATIBILITY.md) · `GPL-3.0-or-later` · [Stable build](https://github.com/Rofocale11/nuvio-native/releases) · `Fork of PlxNative`
 
 Nuvio Native browses and plays streams from Nuvio or Stremio-compatible addons. It keeps
 PlxNative's GPU-rendered UI and native Starfish/ACB video pipeline, but the Plex REST
@@ -24,27 +24,31 @@ vocabulary behind it is an internal compatibility boundary, not a product surfac
 
 ## Screenshots
 
-Captured from the running stable install on an LG webOS TV.
+From the stable install on an LG webOS TV, shown with real addon data. Posters and film frames remain the property of their owners; metadata and plot text come from TMDB, Rotten Tomatoes posters from BetterPosters, and catalog and stream entries from the installed addons.
 
 ![Nuvio Native home page](screenshot/home-page.png)
 
-| | | |
-|:---:|:---:|:---:|
-| <img src="screenshot/detail-page.png" width="280" alt="Detail page"><br>**Detail page** | <img src="screenshot/detail-enrichment.png" width="280" alt="TMDB enrichment"><br>**Cast & extras** | <img src="screenshot/person.png" width="280" alt="Person page"><br>**Person page** |
-| <img src="screenshot/search.png" width="280" alt="Search"><br>**Search** | <img src="screenshot/catalogs.png" width="280" alt="Catalogs"><br>**Catalogs** | <img src="screenshot/watchlist.png" width="280" alt="Watchlist"><br>**Watchlist** |
-| <img src="screenshot/settings.png" width="280" alt="Settings"><br>**Settings** | <img src="screenshot/whos-watching.png" width="280" alt="Profile picker"><br>**Profiles** | <img src="screenshot/diagnostic-panel.png" width="280" alt="Diagnostics panel"><br>**Diagnostics** |
+| | |
+|:---:|:---:|
+| <img src="screenshot/detail-page.png" width="280" alt="Detail page"><br>**Detail page** | <img src="screenshot/detail-enrichment.png" width="280" alt="TMDB enrichment"><br>**Cast & extras** |
+| <img src="screenshot/person.png" width="280" alt="Person page"><br>**Person page** | <img src="screenshot/search.png" width="280" alt="Search"><br>**Search** |
+| <img src="screenshot/catalogs.png" width="280" alt="Catalogs"><br>**Catalogs** | <img src="screenshot/watchlist.png" width="280" alt="Watchlist"><br>**Watchlist** |
+| <img src="screenshot/settings.png" width="280" alt="Settings"><br>**Settings** | <img src="screenshot/whos-watching.png" width="280" alt="Profile picker"><br>**Profiles** |
 
 ## Get started
 
-1. Enable **Developer Mode** on the TV and install the `.ipk` from Releases with webOS Dev
-   Manager or Homebrew Channel. Root access is not required; keep the Developer Mode session
-   renewed, or the apps installed through it will be removed.
+1. Enable **Developer Mode** on the TV and download the `.ipk` from
+   [Releases](https://github.com/Rofocale11/nuvio-native/releases). Install it with
+   [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop). This fork is not in the
+   Homebrew Channel. Root access is not required; keep the Developer Mode session renewed, or the
+   apps installed through it will be removed.
 2. Sign in with your Nuvio account to import your addons and profiles.
 3. Open **Settings → Addons** to enable addons, then pick a stream from any title's **Streams**
    button.
 
-Everything runs inside the app: catalogs, the loopback shim, the engine and the single local
-`nuvio.redb` store. No separate server or Node process is required.
+Everything runs inside the app: catalogs, the loopback shim, the playback engine and the single
+local `nuvio.redb` store. There is no separate server or companion service; a short-lived Node
+helper is used only to resolve trailer URLs.
 
 ## Documentation
 

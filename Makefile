@@ -456,7 +456,12 @@ RUST_CODEGEN = -C target-cpu=cortex-a9 -C target-feature=-neon,-soft-float -C fo
 # Fork Rofocale11: `ring` (the in-process keymanager's AES-256-GCM) is a C build and needs the
 # NDK compiler under the target-qualified name; the common `LINKER` assignment only covers rustc's
 # link step. On host builds this variable is inert.
-RUST_ENV = RUSTFLAGS="$(RUST_CODEGEN) $(RUST_DEBUGINFO) $(RUST_CAPLINTS) $(RUST_REMAP)" CC_armv7_unknown_linux_gnueabi="$(CC)"
+# Fork Rofocale11: the in-process keymanager's `ring` (0.17.14) builds C with the cc crate and adds
+# -g3 itself. RUSTFLAGS' --remap-path-prefix is rustc-only, so its registry source paths still landed
+# in the release binary and ci/check-elf.sh failed the first tagged build. Give the cc crate the same
+# prefix maps through its target-specific CFLAGS; target_envs() reads CFLAGS_<target with -/. as _>
+# and TARGET_CFLAGS on a cross build.
+RUST_ENV = RUSTFLAGS="$(RUST_CODEGEN) $(RUST_DEBUGINFO) $(RUST_CAPLINTS) $(RUST_REMAP)" CC_armv7_unknown_linux_gnueabi="$(CC)" CFLAGS_armv7_unknown_linux_gnueabi="$(CFLAGS_REMAP)" TARGET_CFLAGS="$(CFLAGS_REMAP)"
 # No C translation unit includes an SDL, GLES or KHR header (the Rust layers declare their own
 # `extern` signatures and read SDL structs by raw offset), so no copy of those headers is kept
 # in the repository and CFLAGS has no -Iinclude.

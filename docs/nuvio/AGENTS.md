@@ -129,6 +129,15 @@ fork's rules. `MERGE-AUDIT.md` records the API adaptations made in the wholesale
 - `docs/nuvio/WATCH-PROGRESS.md` — account mirror: IMDb identity, push/pull RPCs and Home refresh.
 - `docs/nuvio/VALIDATION.md` — what has and has not been verified. Its early sections are dated
   snapshots; the current status is at the top.
+- `docs/nuvio/COMPATIBILITY.md` — the fork's verified television record. Upstream's
+  `docs/compatibility.md` is Plex sign-in/PMS evidence and must not be linked from fork docs.
+- `docs/nuvio/RELEASE.md` — fork-owned release runbook: where the version and evidence live, the
+  mirrored copies at CI's hardcoded note/audit paths, the gates, and the honest-scope boundary.
+  An owner saying "release vX.Y.Z" means: follow this file, including its prompt contract; the
+  TV deploy is deliberately not part of that instruction.
+- `docs/nuvio/release-notes/` and `docs/nuvio/release-audits/` — the fork's note/audit standards,
+  templates and published documents. Upstream's `docs/release-notes/` and `docs/release-audits/`
+  remain upstream's; do not write fork claims into them.
 - `tests/nuvio-fork-scenes.json` — reproducible host-loop scenes for fork-specific behaviors, with
   the pass evidence and regression signature of each in `note`/`doc`, plus the fork inventory and the
   honest-scope list of behaviors with no host pin under `doc`. An agent confirming a regression
