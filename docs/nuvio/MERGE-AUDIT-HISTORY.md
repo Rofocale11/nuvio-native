@@ -2,12 +2,13 @@
 
 Reference only: the merges recorded below are complete. The merge in progress is recorded in `MERGE-AUDIT.md`. Each entry is headed with the exact upstream commit range it covers, from the previous merge point to the new upstream head, and names the product-branch landing commit where known.
 
-## `a296450aa`..`0a1edc61f` — 2026-10-10..2026-11-21
+## a296450aa..0a1edc61f — 2026-10-10..2026-11-21 — landing commit 06e15f824a38e1633f7cb06958d0c4a854cba780
 
 Range marker: the fork root `a296450aa` imported upstream tree at `4e454ea03`
 (2026-10-11); this audit covers upstream commits through `0a1edc61f`
-(2026-11-21), the point merged into `integrate/upstream-latest`. The original
-audit did not record its product-branch landing commit.
+(2026-11-21), the point merged into `integrate/upstream-latest`. The product-branch
+landing commit was recorded after the original audit was rotated and is named in
+the heading above.
 
 Merge of `upstream/main` (`plxnative/plx-native@0a1edc61`) into the fork on
 `integrate/upstream-latest`, using the shared import base `4e454ea` (the fork root

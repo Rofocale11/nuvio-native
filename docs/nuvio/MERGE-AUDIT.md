@@ -2,8 +2,8 @@
 
 A fresh `MERGE-AUDIT.md` is written for every upstream merge. The previous audit
 is appended to `MERGE-AUDIT-HISTORY.md` under a heading naming its exact commit
-range and kept there for reference only. This file records only the merge
-currently in progress.
+range and kept there for reference only. This file records the current merge and
+the fork work layered on it until the next audit rotation.
 
 **Audit range:** `0a1edc61f` (previous upstream merge point, 2026-11-21) →
 `efc05f025` (upstream head, 2026-11-26): 39 upstream commits, 455 files changed,
@@ -13,8 +13,8 @@ Product-branch landing commit: `e618494cc72818e0de23f7700e2ce4d712646a6c`.
 When rotating this audit into history, keep the heading
 `## 0a1edc61f..efc05f025 — 2026-11-21..2026-11-26` and add the landing commit.
 
-**Status: conflicts resolved, gates in progress, not committed.** All 24 conflicts
-are resolved and staged. Host verification is running; no device claim is made here.
+**Status: merge landed at `e618494cc72818e0de23f7700e2ce4d712646a6c`.** Gate results
+are recorded below; device claims appear only in the dated post-merge sections.
 
 ## Root README kept as the fork README (2026-11-29)
 
@@ -319,7 +319,7 @@ The device twin of the host loop is a later fork feature, not part of the merge 
   `.agents/skills/nuvio-tv-loop/SKILL.md`. `SIM-LOOP.md` stays host-only; the pointer in
   `.agents/skills/nuvio-sim-loop/SKILL.md` is fork-owned.
 
-## Gate results on merged tree (uncommitted)
+## Gate results on merged tree
 
 - `make check`: **151 steps — all ok** (`753` harness tests not shown in this line;
   cargo suites all green after the fixes above).
@@ -336,7 +336,7 @@ Static `Fork Rofocale11:` marker audit on the diff; host gates and
 Replay fingerprints changed by this merge need `tools/plxnative-rec rerecord`
 on a macOS simulator before `make check-replay` is trusted.
 
-## Hermetic scene harness — new upstream-file surface (uncommitted)
+## Hermetic scene harness — new upstream-file surface
 
 `tools/nuvio-sim-scenes.py` now starts a local Stremio addon and a loopback TMDB
 API/image fixture per scene, so routine coverage never dials a CDN. Two edit
@@ -352,7 +352,7 @@ surfaces touch file-owned code:
 Merge rule: if upstream moves those five builders, re-apply the env-origin indirection
 at the new sites; do not let the hardcoded CDN string return.
 
-### Upstream-discipline jank fixes (uncommitted)
+### Upstream-discipline jank fixes
 
 - `rust-modules/pmsshim/src/shim_pms.rs`: `tmdb_image_base` is imported through
   the `addons_tmdb` module, not the crate root — the layer gate classifies a bare

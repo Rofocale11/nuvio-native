@@ -138,7 +138,10 @@ record** — a stable identity of the stream each resume point last played:
   it must serve the file the viewer saw in the picker.
 - `merge_remote` does not touch it: a position pulled from the account says where a viewer stopped,
   not which file this TV should prefer. A finished title, a scrobble or a Continue Watching removal
-  clears it. Each episode is its own ratingKey, so an episode's pick cannot bleed into another.
+  clears it. Each episode is its own ratingKey, so an episode's *position* cannot bleed into
+  another; the remembered **source** is deliberately per-series (`shim_source_memory.rs`), so a
+  still-offered pick carries to the next episode of that series unless the viewer chooses a
+  different source in the current slot.
 
 ## What is not covered
 

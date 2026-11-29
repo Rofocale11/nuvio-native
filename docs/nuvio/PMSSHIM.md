@@ -2,9 +2,10 @@
 
 This document explains how Nuvio Native's shim works end to end: what it is, how it starts, how a
 remote is key press turns into a Stremio addon call, and how the answer comes back as something
-PlxNative's unchanged UI and player can consume. It is written against the source in this checkout
-(HEAD `872617531`, branch `nuvio-native`) and every behavioural claim below is cited to a file and
-line. The owner's device results are identified as such; a source reading is not a device proof.
+PlxNative's unchanged UI and player can consume. It was audited against this checkout on
+2026-11-29 (branch `nuvio-native`). Claims cite a file and symbol; the `:NN` line anchors were
+accurate when written and drift as source moves, so prefer the symbol when an anchor misses. The
+owner's device results are identified as such; a source reading is not a device proof.
 
 Related documents: `ARCHITECTURE.md` (system shape), `ID-MANAGEMENT.md` (ratingKeys), `TMDB.md`
 (enrichment), `PLAYBACK.md` (decoder contract), `TRAILERS.md`, `WATCH-PROGRESS.md`,
@@ -304,7 +305,10 @@ pass through unchanged
 2. **Discovery and rank.** `ranked()` waits up to `stream_deadline` (60 s) and `stream_grace`
    (2.5 s) after the first playable stream (`shim_core.rs:43-50`), then ranks by
    `playable_url`, direct-first, resolution, audio-bad, seeders, HDR and size, capped at 200
-   (`shim_media.rs:9-13`, `:25-49`, `:72-97`, `:3873-4038`). A detail read does not block on this.
+   (`shim_media.rs:9-13`, `:25-49`, `:72-97`, `:3873-4038`). `ranked()` also promotes a
+   still-offered source remembered from the last played position, including per-series carry for
+   episode picks (`shim_source_memory.rs`); the decision endpoint records that identity. A detail
+   read does not block on this.
 3. **Media/Part/Stream rows.** Each ranked stream becomes one `Media` with
    `id = ratingKey*1000 + index` and a `Part` whose `key` is `/library/parts/<pid>/…` and whose
    `file` is the release filename (not a filesystem path) (`shim_media.rs:334-416`, `:411`).
@@ -385,7 +389,7 @@ owns the encoding, keys and TTL policy (`nuvio-store/src/lib.rs:1-9`, `:213-247`
 | `EnrichCache` | `shim_store.rs` | `"{type}\t{id}"`, TTL envelope + JSON `EnrichRow { …at, enrich }` (`:512-660`) |
 | `AccountSession`, `InstallPrefs`, `ProfilePins` | `shim_account.rs` | session JSON, addon fingerprint, PBKDF2 verifiers (`:84-94`, `:765-766`; `pins.rs:51-68`) |
 | `ImdbTmdb` | `shim_tmdb_ids.rs` | `movie:{tt…}`/`show:{tt…}` → plain 8-byte BE `u64`, no TTL (`:9-10`, `:24-43`) |
-| `CatalogCache` | `shim_catalog_cache.rs` | TTL envelope + `CachedCatalog`, 15 min, namespaced by addon set and manifests (`:21-31`, `:57-117`) |
+| `CatalogCache` | `shim_catalog_cache.rs` | stale-while-revalidate envelope + `CachedCatalog`: 15 min freshness hint, 30-day durable window, served at any age, namespaced by addon set and manifests |
 | `SubtitleCache` | `shim_subtitle_cache.rs` | TTL envelope + candidates, 6 h / real empty 10 min, never a fault (`:61-186`) |
 
 **Privacy erase.** Settings ▸ Privacy & data ▸ *Delete all local data* revokes the account first
@@ -421,7 +425,7 @@ Two precise caveats the older prose glosses over:
   the redb and prove a shelf survives (`a_relaunch_reopens_the_store_and_reads_the_catalog_page`,
   `:178-214`). The older test named `a_relaunch_reads_catalog_pages_from_the_durable_window`
   (`shim_pms.rs:2588`) still exercises only the in-memory map. Real relaunch warmth was also
-  confirmed on device by the owner (`VALIDATION.md:26-28`).
+  confirmed on device by the owner (`VALIDATION.md:122-124`).
 
 ## 12. Synthetic and fake modes
 
@@ -453,7 +457,7 @@ per-key `inflight` map (`shim_probe.rs:194-202`, `:289-318`).
 
 ## 13. Tests and evidence
 
-`plx_pmsshim` has 181 `#[test]` functions in this tree, two of them ignored. The modules pin:
+`plx_pmsshim` has 201 `#[test]` functions as of the 2026-11-29 audit, two of them ignored. The modules pin:
 
 - storage and migration (`shim_store.rs:696-911`), account/profile/PIN (`shim_account.rs:855-1083`,
   `shim_profiles.rs:112-182`), id persistence (`shim_tmdb_ids.rs:117-145`);

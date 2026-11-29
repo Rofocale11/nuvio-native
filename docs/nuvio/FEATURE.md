@@ -1,15 +1,18 @@
 # Nuvio Native features (since the fork)
 
-Nuvio Native is a fork of PlxNative (GPL-3.0-or-later) that browses and plays content from
-Stremio addons — Cinemeta, Torrentio, AIOStreams and others — while keeping PlxNative's GPU-rendered
-UI and native Starfish/ACB video pipeline on LG webOS TVs. It is not a Plex client: the PMS REST
-vocabulary in the app is an internal compatibility boundary, not a product surface.
+Nuvio Native is a fork of PlxNative (GPL-3.0-or-later) that browses and plays streams from the
+addons in a viewer's Nuvio account and from other Stremio-compatible addons, while keeping
+PlxNative's GPU-rendered UI and native Starfish/ACB video pipeline on LG webOS TVs. It is not a
+Plex client: the PMS REST vocabulary in the app is an internal compatibility boundary, not a
+product surface.
 
 This file catalogues **viewer-facing** additions. Tests, simulators, deploy scripts and merge
 audits are listed separately at the end — they are developer tooling, not features. The design
 detail lives in `ARCHITECTURE.md`, `PMSSHIM.md`, `TMDB.md`, `PLAYBACK.md`, `TORRENT-ENGINE.md`,
-`WATCH-PROGRESS.md` and `TRAILERS.md`. Claims here describe the shipping `nuvio-native` tree;
-the dated documents remain the authority for verification evidence.
+`WATCH-PROGRESS.md` and `TRAILERS.md`. Claims here describe the shipping `nuvio-native` tree and
+were checked against it on 2026-11-29; the dated documents remain the authority for verification
+evidence. Features inherited from upstream — including playback speed and app-side FLAC/ALAC/LPCM
+decode — are named in the last section and are not counted as fork additions.
 
 ## Addon backend (Stremio → Plex dialect, in-process)
 
@@ -47,8 +50,8 @@ the dated documents remain the authority for verification evidence.
   a missing key disables enrichment gracefully.
 - Synthetic numeric rating keys are allocated for TMDB-only items (related titles, people,
   collections) through a key table, so the UI and the shim can address them like library items.
-- Infinite related-title drill-down with the single-request optimization; ClearArt margins are
-  auto-cropped so the OSD logo is not offset.
+- Related detail pages reuse the same cached TMDB response instead of issuing a new request per
+  linked title; that keeps drill-down off the critical path.
 - BetterPosters Rotten Tomatoes posters, WebP poster decode, and an RT/IMDb rating-source
   preference. The ambient background wash follows the focused poster.
 
@@ -59,28 +62,38 @@ the dated documents remain the authority for verification evidence.
   Credentials never cross origin.
 - TLS roots-mode fallback: addon/debrid hosts are verified against the TV store first and retried
   once against bundled Mozilla roots on a missing-issuer failure.
-- Cold media streams get a first-byte grace period; torrent resolves wait for a short prebuffer
-  before handing back the loopback URL. Startup priming and a progressive hold smooth the first
-  frames; the shim's decision request has a fixed deadline.
-- Resume plays immediately from the saved position, and the shim re-selects the source that the
-  position last played. A season pack remembers the played file index per series, so Next reaches
-  the following episode instead of a stale URL.
-- Up Next and Skip Intro use **real boundaries**: a named credits chapter in the container, a
-  SkipDB `outro`, then the original 30-second tail as a fallback. Both are published as ordinary
-  PMS markers, so the app's existing chain handles them.
+- Cold media streams get a first-byte grace period; a torrent resolve waits for metadata and a
+  bounded prebuffer before handing back the loopback URL. Startup priming and a progressive hold
+  smooth the first frames, and the Nuvio `/decision` uses a 30-second deadline with no silence
+  watchdog so a cold engine has the full window to answer.
+- Resume plays from the saved position and promotes the still-offered source last played at that
+  position. The local identity is addon plus `info_hash`/`file_idx` for a torrent, or addon, file
+  name, size and height for a direct/debrid stream; an explicit picker choice wins, and a source
+  the addons no longer offer is ignored. A season pack is addressed by `(hash, file_idx)`, so Next
+  opens the following file rather than a stale URL.
+- Up Next resolves its boundary in three layers: a named credits chapter in the container, then a
+  SkipDB `outro` for chapter-less files, then the original 30-second tail. A short named opening
+  chapter — starting in the first tenth and ending within the first quarter, or ten minutes — is
+  published as an `intro` marker for Skip Intro. Both answers travel as ordinary PMS markers, so
+  the app's existing chain handles them.
 - Torrent payload is bounded: a 32 MiB streaming window plus an 8 MiB verified-piece cache, held
   in RAM-backed tmpfs as a sparse file. Fetching is limited, upload is capped, and inactive or
   warm torrents have no timeout — the app decides when a stream ends.
 - Subtitle search is answered from the builtin OpenSubtitles v3 addon and the account's own
-  subtitle addons, filtered to the chosen language. Subtitles render at video resolution with
-  thicker outlines.
+  subtitle addons, filtered to the chosen language. Subtitles are drawn by the app on its logical
+  1920×1080 canvas, with viewer size, tone and position preferences.
 - Audio and subtitle language preferences, auto-selection and forced-subtitle choices are stored
   in the fork's single durable store and applied at the first launch of the day without a network
   round trip. `nuvio-session.json` remains only for local per-install overrides.
-- Codec handling: DTS and TrueHD route through in-app lanes, Opus decodes natively, lossless PCM
-  has an app lane, and DTS-HD cores above the ceiling are handled in-app. Dolby Vision P8 and P5
-  direct play; a P7 file with an HDR10-compatible base layer falls back to that base layer.
-  Playback speed from 0.5× to 2× is done in the app with time-stretched PCM.
+- Codec handling: where the TV has no native path, the app converts DTS, TrueHD and Opus to
+  stereo 48 kHz PCM in Auto. The Nuvio probe marks those tracks decodable so the shim does not
+  refuse them; a TV that can decode a codec natively keeps using its own decoder. Dolby Vision
+  P8 and P5 direct play **when the TV reports DV support**; on a set that reports DV unsupported,
+  playback falls back to the HDR10 base layer automatically — confirmed on the owner's set in the
+  2026-11-29 stable log (`dv: capability=unsupported presentation=base-layer`). For a P7 remux
+  with an HDR10-compatible base (`bl_compat` 6 or 1) the shim omits the DOVI keys; the same log
+  also shows FFmpeg arming a `P7 -> P8.1` conversion with the enhancement layer dropped. This was
+  confirmed on the 7500PSC, not on the CX.
 
 ## Trailers
 
@@ -103,8 +116,25 @@ the dated documents remain the authority for verification evidence.
   switch after that profile's addons are installed. Home refreshes when the merge lands.
 - TMDB↔IMDb id translation covers My List sync, related items and addon-facing subtitle/stream
   requests for TMDB-only titles.
-- Multiple profiles are managed on the TV with PIN protection. Rating source and audio defaults
-  are per profile.
+- **Up to six profiles per Nuvio account (the API's 1–6 range).** Everything account-backed is
+  keyed by `profile_id`, and local watch state and preferences are keyed by profile slot in the
+  same `nuvio.redb` (older flat rows migrate as profile 1). Content caches and the ratingKey table
+  stay shared.
+- **Who's watching?** is both the boot picker and a fork-owned Settings page. The picker shows the
+  account's circular avatars; a known, unlocked previous profile can skip it even with Auto Sign
+  In off, while a TV-locked profile or an unloaded snapshot always opens it. Settings > Who's
+  watching? adds, renames and deletes slots, picks an avatar, shares profile 1's main addons with
+  a child profile, and sets or clears a TV PIN. Slot 1 cannot be deleted. Writes send the complete
+  roster with `p_client_max_profiles: 6`; a refresh keeps the row under the cursor and an affected
+  row shows a spinner until the new snapshot lands.
+- **TV PINs lock this television, not the account.** The account's `pin_enabled` flag is read-only
+  and advisory; a tile is locked only when a PBKDF2 verifier exists locally. The first PIN is set
+  without a gate, and changing or clearing one requires the current PIN. **Forgot PIN? Scan QR**
+  arms a one-shot reset that completes only when the same account approves the existing QR
+  sign-in; signing out also clears the verifiers. Auto Sign In never skips a locked profile.
+- The shim's `/api/v2/user` answers the seated profile's `id`/`uuid`, so upstream's account-preference
+  identity check resolves. Rating source and audio defaults are per profile, and Settings > Audio &
+  subtitles reads the seated profile's own values.
 
 ## Settings and UI polish
 
@@ -114,8 +144,9 @@ the dated documents remain the authority for verification evidence.
 - Focus-engine dispatch corrections keep focus on the table and the More menu cursor on its row.
 - Hold and selection menus, detail-page latency work, plot text on Home, a clear player logo and a
   dissolve flip are part of the fork's UI refinements.
-- Movie collection and franchise shelves remain on Home, with a Collections fallback in the
-  library header's menu.
+- Movie collection and franchise shelves remain on Home. The Collections page itself still works
+  when opened by command, restored view or script; the library header now hosts the Catalogs
+  selector in place of upstream's fabricated Collections count and ellipsis menu.
 
 ## Developer tooling — not viewer features
 
@@ -136,8 +167,11 @@ permissions); a P2P webOS service or Node streaming server (both retired, in-pro
 only); trailer demuxing by upstream's demuxer (now fork-owned Rust, though the Node resolver for
 the YouTube pair remains); runtime knobs from `/media/developer/plxnative-fork.conf` (no longer
 referenced); 50 MiB video / 4 MiB audio decode buffers (current engine budgets are 32 MiB window
-plus 8 MiB cache); and a deleted Collections button (the header now has a Catalogs control with a
-Collections fallback).
+plus 8 MiB cache); and a Collections count with an ellipsis menu in the library header (the header
+now has a Catalogs selector, while the Collections page remains openable by command, restored view
+or script).
 
 Upstream PlxNative features — 60 fps GPU UI, QR sign-in, direct play, resume/seek/chapters,
-Skip Intro/Credits and Up Next — are inherited and are not listed as fork additions.
+Skip Intro/Credits and Up Next, playback speed at 0.5×–2× with time-stretched PCM, and app-side
+FLAC/ALAC/LPCM decode — are inherited and are not listed as fork additions. The fork adds the
+Nuvio-specific boundaries and source selection described above.

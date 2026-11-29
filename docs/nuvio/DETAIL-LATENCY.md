@@ -111,10 +111,11 @@ before the `videos` field existed. **Owner follow-up (2026-11-25, 7500PSC):** th
 meets ≤800 ms; leave/re-enter, playback through the placeholder Part and cast/trailer/logo/
 collection shelf survival across a restart were also confirmed. **Owner confirmation
 (2026-11-26):** fresh cold-detail phase figures were captured and verified; the figures themselves
-are not pasted into this document. To re-run: acquire the TV lock, boot with a guest profile and
-read the identity line, press OK immediately after focus for the cold case and after >1 s of rest
-for the warm case. Opening a detail page is a read — never press Play or change a real account's
-state during this check.
+are not pasted into this document. To re-run: acquire the TV lock and boot a sealed `nuviolive`
+session through `tools/nuvio-tv.py`, read the identity line, then press OK immediately after focus
+for the cold case and after >1 s of rest for the warm case. Upstream's `--guest`/mock boot cannot
+reach this fork's Home (`AGENTS.md`, `TV-LOOP.md`), so do not use it here. Opening a detail page is
+a read — never press Play or change a real account's state during this check.
 
 ## Non-goals
 

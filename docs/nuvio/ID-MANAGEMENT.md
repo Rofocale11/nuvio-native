@@ -88,8 +88,10 @@ mirroring and addon id translation. Tests pin both rules:
 `better_posters_apply_to_titles_from_other_catalogs` (`shim_backend.rs:192`) and
 `the_items_own_id_is_the_poster_lookup_identity` (`shim_pms.rs:9285`).
 
-No TMDB image is used for a hub row. Real rows publish the addon's `background` and `logo` as `art`
-and `clearLogo` (`shim_pms.rs:4077`, `:4082-4085`); TMDB backdrop/logo are written only on synthetic
-TMDB detail rows (`:5580-5585`, `:5639-5644`). The `/photo` proxy tries the sized URL, then the
+No TMDB image is used for a real catalog or Home hub row. Real rows publish the addon's
+`background` and `logo` as `art` and `clearLogo` (`shim_pms.rs:4077`, `:4082-4085`); TMDB
+backdrop/logo are written on synthetic TMDB detail rows (`:5580-5585`, `:5639-5644`) and on the
+related/collection fallback row (`tmdb_fallback_row`), which belongs to a detail-page child shelf
+rather than an addon catalog. The `/photo` proxy tries the sized URL, then the
 original registered by `poster_url`, on **any** non-ok or empty response (`shim_pms.rs:8170-8209`).
 See `PMSSHIM.md` §7–8 and `TMDB.md`.

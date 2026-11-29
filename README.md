@@ -20,7 +20,8 @@ vocabulary behind it is an internal compatibility boundary, not a product surfac
   artwork from BetterPosters.
 - **Streams picker** — choose the addon, then the stream, with resolution, codec, HDR, size and
   bitrate shown up front.
-- **Account features** — Watchlist sync, watch progress across profiles, resume and Up Next.
+- **Account features** — Watchlist sync, watch progress, up to six profiles with local TV PINs,
+  resume and Up Next.
 - **Real diagnostics** — live peers, delivery rate, buffer and engine statistics in one panel.
 
 ## Screenshots

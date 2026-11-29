@@ -13,7 +13,9 @@ real backend with an account-free identity — `plxnative-nuviolive` is that mod
 
 To confirm a regression in a fork-specific behavior (sealed boot, person enrichment, the Streams
 picker, privacy erase, playback), use the ready-made scenarios in `SCENARIO.md`: each names the
-command, the pass evidence and the failure signature. This document stays the "how to drive" guide.
+command, the pass evidence and the failure signature. Generated coverage scenes in
+`tests/nuvio-fork-scenes.json` and `tests/nuvio-upstream-scenes.json` are driven by
+`tools/nuvio-sim-scenes.py` (host-only, no TV). This document stays the "how to drive" guide.
 
 ## One-time setup
 
@@ -57,7 +59,9 @@ shot nobody looks at has verified nothing.
 Flags: `--keys` (whitespace/comma tokens: `up down left right ok back play pause stop`, `ck:X,Y`,
 `okdown`/`okup`, `shot`), `--key-gap`, `--settle`, `--shot`, `--trigger NAME[=VALUE]`, `--expect`
 (repeatable substring), `--addons PATH`, `--bin PATH`, `--runtime DIR`, `--timeout`, `--keep`
-(leave the app running and print its pid for a11y inspection). Exit 0 means every expected line
+(leave the app running and print its pid for a11y inspection), `--port`, `--run-s`,
+`--a11y-state`, `--fake`, `--no-final-proof`, `--media`, `--host-engine`, `--acodec` and
+`--vcodec`. Exit 0 means every expected line
 appeared and the shot landed; 1 is a failed assertion, 2 a setup error.
 
 `tools/a11y.py` is available for id-based driving. Prefer it over key walks to reach an element:
@@ -108,7 +112,7 @@ nuvio: shim serving on http://127.0.0.1:…
 The boot line may still say `discover: base=real reads=open`. In this fork it is **not** a verdict
 about where person reads go: `account::discover()` prefers `local_discover()` on every call, and the
 shim is installed as that local server, so a person page's biography and filmography are served by
-the shim from TMDB (`shim_pms.rs:5659`, `:5695`). Do not arm `plxnative-discover` to a hard-coded
+the shim from TMDB (`shim_pms.rs:5804`, `:5838`). Do not arm `plxnative-discover` to a hard-coded
 port to "fix" that line — it would break when the shim falls back to a free port.
 
 `nuvio: SYNTHETIC private redb store — household records untouched` appears by design. The
@@ -225,6 +229,7 @@ plane or device frame rate.
 - `rust-modules/pmsshim/src/shim_fake.rs` — unchanged fixed fake backend, now only for `nuviofake`.
 - `tests/nuvio-public-addons.json` — tracked public addon URLs.
 - `tools/nuvio-sim.py` — the one-command agent driver.
+- `tools/nuvio-sim-scenes.py` — host-first runner for the generated fork and upstream scene sets.
 - `tools/nuvio-fixture-addon.py` — loopback Stremio addon for checks that need a real ratingKey
   (subtitles drill-down, clear logo, resume, trailers); see `SCENARIO.md`.
 - `Makefile` — `sim-nuvio` / `sim-nuvio-linux` targets (fork-marked).

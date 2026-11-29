@@ -51,8 +51,10 @@ duration, size, the video track (codec, WxH, fps, bit depth, profile, `color_trc
 one. The shim runs it when the player asks `/video/:/transcode/universal/decision`
 for an item (a detail read also pre-probes the leading stream in the background), and emits the PMS
 fields from it. `ProbeCache` keys by scheme+host+path with the query stripped — torrents by content
-and file index — for 30 min, so a re-signed CDN URL for the same file reuses the verdict; content
-verdicts survive a relaunch and failures are never cached (`shim_probe.rs:92-191`, `:193-351`):
+and file index — for 30 min, so a re-signed CDN URL for the same file reuses the verdict. Content
+verdicts survive a relaunch; a plain-URL failure is cached for that window, while a content-keyed
+failure and a googlevideo failure are never cached so a slow swarm or a throttled trailer edge can
+recover. Line anchors below are snapshots — prefer the symbol when one drifts:
 
 | PMS field | from |
 |---|---|
@@ -63,6 +65,7 @@ verdicts survive a relaunch and failures are never cached (`shim_probe.rs:92-191
 | `Stream(type 2)` per audio track, in order: `codec`, `channels`, `languageCode`, `title`, `default`/`selected` | `p.audio` (`profile` 60 → `DTS-HD MA`, 30 on eac3/truehd → Atmos `title`/`displayTitle`) |
 | `Stream(type 3)` per embedded sub, in order: `codec`, `languageCode`, `title`, `forced`, `default` | `p.subtitles` |
 | `Part.size`, `Part.duration`, `Media.duration` | `p.size`, `p.duration_ms` |
+| `Chapter[]` and credits `Marker[]` | `p.chapters` (named chapters read during the same probe) and `credits_marker`: a named credits chapter first, then a SkipDB `outro`, then the 30-second tail |
 
 Until the probe answers, label guesses are acceptable for the **detail page** only; a play must
 not start on guessed fields. The Nuvio route fetches this decision BEFORE queueing or
@@ -131,6 +134,11 @@ track leads other English dialogue tracks; commentary is excluded from the Engli
 preference. Without English dialogue, the compatible file default is retained.
 An explicit user audio choice takes precedence over this initial selection.
 
+With the account's audio language left at **Original**, the route deliberately logs
+`route: account audio language — automatic audio selection not reported (language not set)`.
+That line is expected and says nothing about the probe-side English preference above; to exercise
+the account-language path itself, the preference must be set to a language.
+
 
 <!-- Fork Rofocale11: this section previously said DTS/TrueHD conversion was NOT implemented.
      The upstream merge brought the bundled `dca`/`truehd`/`opus` decoders and the app's PCM
@@ -191,7 +199,9 @@ All on the shim origin with the token; JSON shapes per `tests/mock_pms.py`.
 4. `PUT /library/parts/<id>?allParts=1&subtitleStreamID=&audioStreamID=` — 200 `ok_empty()` **and a
    committed pick** (`shim_pms.rs:7155`, `:7881-7897`): the Part id is `ratingKey*1000 + arrival
    index`, so the route sets that slot's selected stream, exactly as `/nuvio/select` does
-   (`:7447-7469`). A successful decision probe can also remember a source (`:6262-6264`).
+   (`:7447-7469`). A successful decision probe also remembers the played source
+   (`shim_source_memory.rs`): an episode pick carries across the series when that source is still
+   offered, and an explicit picker choice wins.
 5. `GET /:/timeline?ratingKey=&key=&state=playing|paused|stopped&time=&duration=&…` (~10 s) — 200,
    store resume offset / watched (≥90%).
 6. `GET /:/scrobble?key=<rk>&identifier=com.plexapp.plugins.library`, `/:/unscrobble` — 200.
@@ -236,9 +246,10 @@ loaded account addons. English audio default behavior was host-tested then; the 
 both it and the P7 fallback on the 7500PSC on 2026-11-25 (see Current tree below).
 See `VALIDATION.md` for the stable install's final checks.
 
-## Current tree (2026-11-25, HEAD `1db875cc8`)
+## Current tree (snapshot audited 2026-11-29)
 
-The contracts above still describe the shipped path. The 0.10.0 stable build from `84a00aa68`
+The contracts above still describe the shipped path; the gate counts in this snapshot are dated,
+and the merge tree's 151-step `make check` result is recorded in `MERGE-AUDIT.md`. The 0.10.0 stable build from `84a00aa68`
 (Addons page, P2P switch default ON, three hidden Playback rows) was deployed with
 `make FLAVOR=stable RELEASE=1 deploy` — `verify-deploy: 50 files match` — and the owner
 confirmed it works. Full `make check` runs on this tree and the two after it reported

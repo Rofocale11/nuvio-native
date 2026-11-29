@@ -1,7 +1,8 @@
 # The torrent engine: sbengine and Nuvio Engine
 
 What actually downloads a Stremio torrent on the TV, how the app talks to it, and where the
-bytes and the resume state live. Written against `564b011cb` from the sources named below.
+bytes and the resume state live. Audited against the shipped tree on 2026-11-29 (the engine pin
+and sources are named below).
 
 **Source of truth.** The engine is vendored at `vendor/engine-sources/nuvio-engine` (the
 [Nuvio Engine](https://github.com/NuvioMedia/nuvio-engine) project, GPL-3.0-or-later). This app
@@ -43,7 +44,7 @@ treat the vendored source as authoritative.
 `make ipk` / `make deploy` stage the `.so` beside the binary as `libsbengine.so`; a missing
 artifact is a packaging note, not a build error. `plx_stremio::sbengine::api()` uses the repo's
 `dynlib!` seam to open exactly that app-dir file, call `sbe_get()`, and check `api() ==
-API_VERSION (4)`. The handle is deliberately **never** `dlclose`d: engine threads live inside
+API_VERSION (5)`. The handle is deliberately **never** `dlclose`d: engine threads live inside
 the library. A missing library, incomplete symbol table or version mismatch latches `None` for
 the process; `available()` is then false and **torrents are unavailable on that install**.
 
@@ -232,8 +233,10 @@ is downloading **for the player** or for itself.
 - Device: the owner's 0.10.0 stable run after the resume fixes (2026-11-25) confirmed the
   resume behavior; `sbengine: … via engine` in the event log is the on-TV evidence of which
   engine served a stream.
-- **Owner-confirmed (2026-11-26):** multi-hour stability under load, a filmed measurement of
+- **Owner-confirmed:** multi-hour torrent and debrid playback on the owner's set without OOM
+  (reaffirmed 2026-11-29). OOM on other sets remains hard to reproduce and appears device/firmware
+  specific, so this is evidence for that set, not a universal guarantee. A filmed measurement of
   prebuffer versus peer discovery on a cold swarm, the ARM comparison at different window sizes,
-  and the firmware/vendor unit matrix are verified. No command or log for them was attached to
-  this document. The engine's own unit suite in `vendor/engine-sources/nuvio-engine/tests` remains
-  outside this repo's gates.
+  and the firmware/vendor unit matrix were reported earlier (2026-11-26) without attached logs.
+  The engine's own unit suite in `vendor/engine-sources/nuvio-engine/tests` remains outside this
+  repo's gates.

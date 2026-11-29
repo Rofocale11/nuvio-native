@@ -4,9 +4,11 @@ Nuvio Native is a fork of PlxNative (GPL-3.0-or-later, upstream GLinnik21/plx-na
 browses and plays content from Stremio addons — the same addons a user configured in Nuvio — with
 PlxNative's GPU-rendered UI and native Starfish/ACB video pipeline.
 
-Current state: branch `nuvio-native` at `1db875cc8` (2026-11-25); the deployed 0.10.0 stable
-build is from `84a00aa68`. Dated delivery history lives in `HANDOFF.md` and `VALIDATION.md`;
-the upstream conflict surface is in `MERGE-AUDIT-HISTORY.md`.
+Current state (audited 2026-11-29): the product branch is `nuvio-native`; the deployed 0.10.0
+stable build runs the v0.1.5 engine after the reverted v0.1.7 migration, and the upstream merge
+landed at `e618494cc`. The sections below are snapshots, not claims about a future commit. Dated
+delivery history lives in `HANDOFF.md` and `VALIDATION.md`; the upstream conflict surface is in
+`MERGE-AUDIT-HISTORY.md`.
 
 ## Findings that drive the design
 
@@ -17,8 +19,8 @@ the upstream conflict surface is in `MERGE-AUDIT-HISTORY.md`.
   from another app in Developer Mode) and is synced to the user's **Nuvio account** (Supabase).
   So "reusing Nuvio's backend" means: speak the same Stremio addon protocol, and import the same
   account-synced addon list.
-- **PlxNative's Plex coupling is deep but sits behind one HTTP boundary.** ~54k lines of
-  `plex/` + `session/` + `data/` speak the PMS REST dialect; the UI, player, media pipeline and
+- **PlxNative's Plex coupling is deep but sits behind one HTTP boundary.** ~52k lines of `plex/`
+  (~173k across `plex/`, `session/` and `data/`) speak the PMS REST dialect; the UI, player, media pipeline and
   stores consume the typed results. `tests/mock_pms.py` documents exactly the endpoints and fields
   the app needs, and the app already has a dev boot that connects straight to a PMS host/port
   with a token.
@@ -139,7 +141,9 @@ the upstream conflict surface is in `MERGE-AUDIT-HISTORY.md`.
   seated profile's `id`/`uuid`, so upstream's account-preference identity check resolves and
   Settings > Audio & subtitles reads the profile's own values.
 - Settings: Addons lists the installed addons and flips one through the boot-registered
-  `nuvio::AddonControl` (the screens layer may not name `pmsshim`). Playback's P2P switch is
+  `nuvio::AddonControl` (the screens layer may not name `pmsshim`); a pull-only **Sync Addons** row
+  re-reads the account's addon list. Account addon changes are fingerprinted in declaration order,
+  so a reorder is a change too. Playback's P2P switch is
   persisted in the one redb `LocalSettings` value (absent key means ON) and applied live through
   `shim.set_p2p`; screens read the published `ScreenInputs.p2p_enabled`. Default quality, Direct
   Play and Playback engine rows are hidden, not deleted — the shim has no transcoder and forces
@@ -150,7 +154,7 @@ the upstream conflict surface is in `MERGE-AUDIT-HISTORY.md`.
 The fork-owned crates are separate workspace members so an upstream rewrite of a shared file
 cannot drag fork code through a merge. `plx_os`, `plx_plex` and the application crate have small
 marked seams into `plx_nuvio_store`; `plx_stremio`, `plx_pmsshim`, `plx_nuvio_probe`,
-`plx_nuvio_store` and `plx_nuvio_dash` are entirely fork-owned.
+`plx_nuvio_store`, `plx_nuvio_dash` and `plx_nuvio_ffmpeg` are entirely fork-owned.
 
 | crate | owner | depends on |
 |---|---|---|
@@ -159,6 +163,7 @@ marked seams into `plx_nuvio_store`; `plx_stremio`, `plx_pmsshim`, `plx_nuvio_pr
 | `rust-modules/nuvio-probe` (`plx_nuvio_probe`) | fork-owned probe | `plx_base`, `plx_net`, `plx_plex`, `plx_media_codecs` |
 | `rust-modules/nuvio-store` (`plx_nuvio_store`) | fork-owned single store | `redb`, `plx_base` |
 | `rust-modules/nuvio-dash` (`plx_nuvio_dash`) | fork-owned trailer MPD parser | pure Rust, no dependencies |
+| `rust-modules/nuvio-ffmpeg` (`plx_nuvio_ffmpeg`) | fork-owned low-level FFmpeg ABI, dev encoder and probe | `plx_base`, `plx_media_codecs` |
 | `rust-modules/os` (`plx_os`) | upstream, fork-marked | `plx_nuvio_store`, `ring` — runs the canonical storage backend in process |
 | `rust-modules/plex` (`plx_plex`) | upstream, fork-marked | `plx_nuvio_store` — Nuvio account preferences |
 | `rust-modules/src/app` (`plxnative-modules`) | upstream, fork-marked | all of the above — boot, appinfo, settings |
@@ -184,12 +189,14 @@ sidecar:
   `shim_tmdb_ids::PersistentIdLookup` so a `/find` answer is paid for once per title. Negatives and
   non-IMDb ids are not stored.
 - `CATALOG_CACHE` — the first pages of Home/Library catalogs, written by
-  `pmsshim/src/shim_catalog_cache.rs` with the same 15-minute TTL the in-memory catalog rows had.
-  A relaunch with unchanged addons answers Home from redb instead of re-fetching every catalog.
-  The key is namespaced by the addon set **and** the installed manifests' catalog declarations, so
-  adding/removing an addon, switching profile, or a manifest that changes its catalogs misses the
-  old rows. Catalog *content* has no change signal in the Stremio protocol, so the 15-minute TTL
-  is the freshness bound; a failed fill is never cached. Its durable helpers no-op by default under
+  `pmsshim/src/shim_catalog_cache.rs` with **stale-while-revalidate**: a relaunch with unchanged
+  addons paints Home from redb at any row age and revalidates in the background. The 15-minute
+  `CATALOG_TTL` is a freshness hint that triggers that revalidation, not an expiry; the redb
+  envelope's 30-day durable window keeps a still-useful row from being purged, and each row carries
+  its own fetch time. The key is namespaced by the addon set **and** the installed manifests'
+  catalog declarations, so adding/removing an addon, switching profile, or a manifest that changes
+  its catalogs misses the old rows. Catalog *content* has no change signal in the Stremio protocol;
+  a failed fill is never cached. Its durable helpers no-op by default under
   `#[cfg(test)]`, but a thread-local test store lets one test close and reopen the real redb
   (`shim_catalog_cache.rs:178-214`); the older shim test named "relaunch" still covers in-memory
   only. Device relaunch warmth is the owner's separate evidence.

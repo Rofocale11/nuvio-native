@@ -50,8 +50,10 @@ fails a whole response. The fields are exactly:
 - `TmdbCredits { cast: Vec<TmdbCast>, crew: Vec<TmdbCredit> }` — cast rows carry the character,
   crew rows carry department/job for the filmography's tabs.
 - `TmdbLogo { file_path, iso_639_1 }`, `TmdbImages { logos }`, `TmdbRecommendations { results }`, `TmdbShowRecommendations { results }`.
-- `TmdbMovieDetails { id, title, release_date, runtime, backdrop_path, belongs_to_collection, credits, recommendations, images, videos }` — `images`/`videos` are `Option<…>`.
-- `TmdbShowDetails { id, name, first_air_date, backdrop_path, credits, recommendations, images, videos }` — same, with show-shaped recommendations.
+- `TmdbMovieDetails` and `TmdbShowDetails` — the wire fields are `id`, title/name, release/first-air
+  date, `backdrop_path`, `belongs_to_collection`, `credits`, `recommendations`, `images`, `videos`
+  (`images`/`videos` optional). In Rust the extra fields are held through `#[serde(flatten)] movie:
+  TmdbMovie` / `show: TmdbShow`, so the JSON stays flat while the structs stay factored.
 - `TmdbCombinedCredits { cast: Vec<TmdbCredit>, crew: Vec<TmdbCredit> }`.
 
 ## One request per title
@@ -85,7 +87,10 @@ and keep it only when it starts with `tt`.
 TMDB is **only** for the detail page and its children: cast, title logo (`clearLogo`), landscape
 `art`, trailers, More Like This, and franchise collections. It is never used while building a hub.
 
-No TMDB image is ever used for a hub row. The poster is chosen by the item's **own** id, not by a
+No TMDB image is used for a **real catalog or Home** hub row. The one exception is the synthetic
+related/collection fallback row (`tmdb_fallback_row`), which may publish a TMDB `thumb`/`art` for a
+detail-page child shelf; it is not an addon catalog row. For real rows the poster is chosen by the
+item's **own** id, not by a
 resolved IMDb id: `poster_url(id, original)` calls `Backend::poster(id, original)`, and
 `AddonBackend::poster` rewrites only a literal `tt…` id of at least seven digits to the
 BetterPosters `?rs=RT` URL; every other id — including Recommended's `tmdb:<n>` catalogs — keeps the
@@ -120,7 +125,8 @@ simultaneous misses.
 ## Build wiring
 
 `TMDB_API_KEY` is injected at compile time (`option_env!("TMDB_API_KEY")`) with a runtime
-`std::env` fallback. The Makefile reads it from the gitignored
+`std::env` fallback. `TMDB_API_BASE` and `TMDB_IMAGE_BASE` are also honored as overrides for the
+hermetic fixtures; production leaves them at the TMDB defaults. The Makefile reads the key from the gitignored
 `rust-modules/stremio/nuvio.local.env`, passes it to cargo via `NUVIO_ENV_VARS`/`TELEMETRY_ENV`,
 and folds its **hash** into `TELEMETRY_CFG` (never writing the value to a tracked file). When the
 key is unset the hash contribution is empty, so the build stamp — and the binary's behavior — is

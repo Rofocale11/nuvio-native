@@ -1,8 +1,8 @@
 # Trailers in Nuvio Native
 
 How a YouTube trailer becomes a playable clip, how the detail page previews it, and how the
-one-shot "Play Trailer" press differs from autoplay. Written against `564b011cb` from the code
-that owns each step; when a constant below changes, change the code first and then this file.
+one-shot "Play Trailer" press differs from autoplay. Audited against the shipped tree on
+2026-11-29; when a constant below changes, change the code first and then this file.
 
 This document describes **fork behaviour**. The PMS-shaped `ratingKey`, `Media`/`Part`, `/extras`
 and `/library/parts` vocabulary is a compatibility boundary, not a Plex feature. Companion
@@ -187,7 +187,9 @@ and the item is neither blocked nor already played. At `DWELL_S = 2.0` it emits
 spends one of the 14 process-lifetime admitted Loads; 0 would spend one on every browsed-past hero
 and exhaust the budget for the run. A 1 s trial was reverted: the device log showed `preview: start`
 while the prefetch's Node decipher was still in flight, so the shorter gate only moved the wait
-into `dwell_ms` and spent the Loads sooner.
+into `dwell_ms` and spent the Loads sooner. A later fix parks the demux on teardown instead of
+joining it on the key frame (`play-feed/src/preview_teardown.rs`, `ParkedDemux`); a reaper drains
+one parked demux per frame so a late preview cannot stall the next key press.
 
 A preview shares the engine but **not** the session services: no PlayQueue, no timeline reporter,
 no scrobble, no watch-state write. `/decision` still creates Activity, which is a server write but

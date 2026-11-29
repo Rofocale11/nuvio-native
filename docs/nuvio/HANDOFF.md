@@ -1,12 +1,12 @@
 # Nuvio Native handoff
 
-## Current status (HEAD `1db875cc8`, 2026-11-25)
+## Current status (audited 2026-11-29)
 
 Everything from "Build and TV" below is the original 2026-10-10 snapshot, kept as history. The
-current tree is `nuvio-native` at `1db875cc8` in https://github.com/Rofocale11/nuvio-native; the
-authoritative old fork is https://github.com/Rofocale11/nuvio-native-old (branch `nuvio-native`)
-at `83339172d`. This was not pushed, tagged, PR'd or released. Current facts that supersede the
-snapshot:
+product branch is `nuvio-native` in https://github.com/Rofocale11/nuvio-native; the authoritative
+old fork is https://github.com/Rofocale11/nuvio-native-old (branch `nuvio-native`) at
+`83339172d`. The upstream merge landed at `e618494cc` and the deployed 0.10.0 stable build runs
+the v0.1.5 engine after the reverted v0.1.7 migration. Facts that supersede the snapshot:
 
 - Version **0.10.0**, app id `com.nuvionative.app` (debug `.debug`); all packaging witnesses
   agree and `requiredPermissions` is empty. IPKs: `pkg/com.nuvionative.app_0.10.0_arm.ipk` and
@@ -19,7 +19,7 @@ snapshot:
   and Settings > Addons lists/flips installed addons; Default quality, Direct Play and Playback
   engine rows are hidden, not deleted. A torrent/debrid diagnostics panel replaced the inert
   playback-controller placeholders.
-- Four commits after the last documented tree (`eef501647`): `84a00aa68` (Catalogs selector in
+- At the 2026-11-25 snapshot, four commits after the last documented tree (`eef501647`): `84a00aa68` (Catalogs selector in
   the Movies/TV Shows header), `e0b584c0c` (explicit addon failures, catalog/subtitle warm
   caches), `9e215acce` (GC fixture flake fix) and `1db875cc8` (documentation only). The full
   `make check` gate passed on each of the first three trees: **146 steps — all ok** (app 1491,

@@ -1,15 +1,16 @@
 # Nuvio Native validation
 
-## Current status (HEAD `1db875cc8`, 2026-11-25)
+## Current status (audited 2026-11-29)
 
-The dated sections below are historical snapshots; this section describes the current tree.
-The branch is `nuvio-native` and nothing is pushed. The full `make check` gate passed on each of
-the trees behind `84a00aa68`, `e0b584c0c` and `9e215acce` — **146 steps — all ok**: app 1491,
-`plx_media` 2501, `plx_screens` 2347, `plx_data` 1667 and `plx_plex` 839 passed, with the Python
-harness at 753 tests (`OK (skipped=4)`). The first `e0b584c0c` attempt flaked
-`ci/test_disk_budget.py` on git auto-maintenance and was rerun clean; `9e215acce` removes that
-flake. `1db875cc8` is documentation only. The local stable IPK and the deployed set still predate
-`e0b584c0c`.
+The dated sections below are historical snapshots; this section describes the branch as audited,
+not a future commit. The product branch is `nuvio-native`; the upstream merge landed at
+`e618494cc`, and its `make check` recorded **151 steps — all ok** in `MERGE-AUDIT.md`. The older
+trees behind `84a00aa68`, `e0b584c0c` and `9e215acce` each passed their own **146-step** gate
+(app 1491, `plx_media` 2501, `plx_screens` 2347, `plx_data` 1667 and `plx_plex` 839; Python harness
+753 tests). The first `e0b584c0c` attempt flaked `ci/test_disk_budget.py` on git
+auto-maintenance and was rerun clean; `9e215acce` removes that flake. `1db875cc8` was
+documentation only. The deployed 0.10.0 stable build runs the v0.1.5 engine after the reverted
+v0.1.7 migration. A count in a dated section below is evidence for that tree, not for today's.
 
 ### Agent host loop (2026-11-26, uncommitted)
 
@@ -31,6 +32,8 @@ the live Streams pill showed **Torrentio · 8** for a 2026 movie, and an episode
 same picker carrying that episode's ratingKey (the plain host build correctly drops every torrent
 source when p2p is off). The recipe is
 `docs/nuvio/SIM-LOOP.md`. This is host evidence only — no decoder, no video plane, no device claim.
+The counts are a **dated live snapshot** of public addons, not a gate: re-running them today can
+return different numbers, so treat them as an illustration of the picker, not a release check.
 
 Every durable record now lives in one `nuvio.redb` (no DB8 helper, no permission grant), with
 self-heal for unreadable canonical records and a 50 MiB cache-only soft budget. The 0.10.0
@@ -83,9 +86,9 @@ The old 220/300 ms ceilings were too loose to answer "is scrolling smooth". The 
 only the window from the first key: **at most 5 frames over 22 ms and none over 33 ms across the
 30-click walk**; the first-mount stall is reported as `boot max=… (informational)`. Re-running the
 gate with that contract: **0/2 FAIL** (`/tmp/nuvio-tv-gate-9uqwztww/gate-home-nav-deep.json`) —
-cold 28 frames over 22 ms with a 46.1 ms max, warm 87 with a 37.2 ms max. So the build is not smooth
-enough by the only verdict that answers the owner's question. The old PASS figures above are
-gross-regression evidence only.
+cold 28 frames over 22 ms with a 46.1 ms max, warm 87 with a 37.2 ms max. So the build was not smooth
+enough by that contract at the time. The old PASS figures above are gross-regression evidence
+only; this 5/33 verdict was later superseded by the calibrated 15/40 contract below.
 
 A draw-class A/B on the same walk with the same warm cache isolates where the scroll jank comes
 from (one run per mask, walk window only, boot excluded):
@@ -172,7 +175,7 @@ cover image passthrough, actual HEVC/DV/track metadata and decision refusal.
 Fresh synthetic UI anchors pass Targets and Resolve (six replays, zero differences).
 The shipping Rust feature set passes `cargo +nightly check --lib --no-default-features`.
 The complete `make check` gate passed: all 79 auxiliary steps and the 443-test Python
-harness at this snapshot (in the current tree: 146 steps and a 753-test harness), plus the
+harness at this snapshot (146 steps and a 753-test harness at that time), plus the
 default and hostsim Rust suites and lint checks. Representative
 unit-test result lines (the gate retains every crate's result):
 
@@ -319,8 +322,8 @@ costs, two of which were missing from this tree: the per-slot identity hash and 
 pixel copy off the render thread onto the worker. Both are now ported into
 `rust-modules/src/app/adapters/poster.rs` with a hash regression test. The oversized-art cap from
 that commit was already present, and the 750 ms focus dwell from the companion `41cf768f` is
-present as `WARM_DWELL_MS` (the companion's shelf cull was also lost but is currently stashed, not
-in this tree).
+present as `WARM_DWELL_MS`; the companion's off-band shelf cull was restored separately in
+`1dbb472aa` and is in `ui/src/cards/shelf.rs`.
 
 Simulator, uncapped mode (the only mode where late frames are rare enough to resolve), same
 15-down/15-up walk with the 41-catalog addon: `frame_gt16` totals **61 baseline vs 4 on two fixed
@@ -332,9 +335,12 @@ the ported fix graded **2/2 PASS**
 (`/tmp/nuvio-tv-gate-dow45l6n/gate-home-nav-deep.json`: cold 12 frames over 22 ms, max 35.6 ms;
 warm 11, max 32.3 ms, against the calibrated 15/40 contract). The first gate after the port graded
 1/2 on one 47.8 ms cold spike with a second run at 38.7 ms, so the max is variable by ~10 ms on
-this set; the repeat above is the clean result. The earlier stricter committed contract (5/33,
-restored by the stash of the calibrated scene file) does not pass — that contract was calibrated
-as unattainable on this set.
+this set; the repeat above is the clean result. The earlier stricter 5/33 contract does not pass
+— it was calibrated as unattainable on this set. The owner reports a later run that did not pass
+the graded gate, with a small hitch most viewers would not notice; no JSON for that run was
+attached. Frame pacing is TV- and firmware-specific, so the same build grades differently across
+sets: the 2/2 PASS above is the last recorded artifact for the set it ran on, not a claim that
+every run or every TV passes.
 
 ### 2026-11-28: the gate's blanked panel is a 48 Hz measurement, not a jank regression
 

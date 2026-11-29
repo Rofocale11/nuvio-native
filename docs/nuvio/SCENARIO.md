@@ -25,7 +25,9 @@ To regenerate the list exactly:
 git log --first-parent --reverse --format='%h|%ad|%s' --date=short a296450aa..nuvio-native
 ```
 
-That is **104 first-parent commits** (99 non-merge, 5 merges). Three early merges are internal
+At the 2026-11-26 snapshot this was **104 first-parent commits** (99 non-merge, 5 merges); later
+commits have grown the count, so regenerate it with the command above instead of trusting the
+snapshot. Three early merges are internal
 branch joins; two bring upstream in (`06e15f824` ← `0a1edc61`, `e618494cc` ← `efc05f025`) and are
 not fork features. The tables below group the **73 commits that changed shipped behavior or its
 build/docs contract** by behavior. The other 31 are merge-compatibility compile/test repairs,
