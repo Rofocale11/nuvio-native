@@ -13,18 +13,18 @@ conflict surface is in `MERGE-AUDIT-HISTORY.md`.
 
 ## Findings that drive the design
 
-- **Nuvio has no reusable backend service.** NuvioTVSmart (the code behind the webOS app
-  `space.nuvio.webos`) is a browser app: addon management, catalogs, metadata, stream discovery and
-  playback all run as JS inside the WebView. Its webOS JS services (`services/webos`) only proxy
-  media/images/subtitles for the WebView. Addon config lives in WebView localStorage (unreadable
-  from another app in Developer Mode) and is synced to the user's **Nuvio account** (Supabase).
-  So "reusing Nuvio's backend" means: speak the same Stremio addon protocol, and import the same
-  account-synced addon list.
+- **Nuvio has no backend that speaks PMS or plex.tv.** Content comes from Stremio addons over
+  HTTPS; the Nuvio account supplies the signed-in addon list and watch state. The shim therefore
+  translates PlxNative's PMS REST calls into addon requests and account RPCs — there is no server
+  to point the client at (`PMSSHIM.md` §1).
 - **PlxNative's Plex coupling is deep but sits behind one HTTP boundary.** ~52k lines of `plex/`
-  (~173k across `plex/`, `session/` and `data/`) speak the PMS REST dialect; the UI, player, media pipeline and
-  stores consume the typed results. `tests/mock_pms.py` documents exactly the endpoints and fields
-  the app needs, and the app already has a dev boot that connects straight to a PMS host/port
-  with a token.
+  (~173k across `plex/`, `session/` and `data/`) speak the PMS REST dialect; the UI, player, media
+  pipeline and stores consume the typed results. The endpoints and fields the app actually uses
+  are catalogued and live-verified in `docs/pms-api.md` (`docs/plex-openapi.json` is the full spec);
+  `tests/mock_pms.py` is the test double that models those rules for the host suites, not the
+  contract itself. Upstream's dev boot can point at an external PMS host/port with a token; in this
+  fork that path is only for synthetic boots — a normal boot resumes the stored Nuvio sign-in and
+  the in-process shim answers the PMS surface on loopback (`PMSSHIM.md` §4).
 
 ## Shape
 

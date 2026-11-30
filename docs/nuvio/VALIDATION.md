@@ -147,16 +147,18 @@ attached to this document.
 ## Debug TV
 
 On the LG CX (`tv`, webOS 5 Developer Mode), the debug app installed and launched,
-loaded Home and real metadata/images, and used all four imported Nuvio addons.
+loaded Home with real metadata, posters and backdrops, and used all four imported Nuvio
+addons: Nuvio Catalog, OpenSubtitles v3, AIOStreams SELection and BetterPosters.
 
-An AIOStreams 4K HEVC/Dolby Vision P8 source played through Starfish with its decoder
-reporting DolbyVision. Displayed frames and play position advanced; pause held the
-position, resume advanced it, and multiple seeks succeeded. Audio switched from AC3
-to EAC3. The Streams overlay selected another 4K Dolby Vision source, which played
-and sought. Embedded subtitle selection succeeded and nonempty timed cues arrived.
-An external addon subtitle also fetched successfully (2,047 parsed cues ready).
-These are native event-log observations. UI-plane screenshots cannot prove video-plane
-appearance or visible subtitle compositing.
+An AIOStreams 86.4 GB HEVC 3840×2160 source at 23.976 fps, Dolby Vision P8 with AC3,
+played through Starfish with its decoder reporting `hdrType: DolbyVision`. Displayed
+frames and play position advanced; pause held the position, resume advanced it, and
+multiple seeks succeeded, resuming through CDN range reopens. Audio switched from AC3
+to EAC3. The Streams overlay selected another 4K Dolby Vision source (3832×1600), which
+played and sought. Selected embedded subtitles returned HTTP 200 and emitted nonempty
+timed cues (dialogue is never logged); an external addon subtitle also fetched
+successfully (2,047 parsed cues ready). These are native event-log observations. UI-plane
+screenshots cannot prove video-plane appearance or visible subtitle compositing.
 
 Addon configuration restored from DB8 after reinstall/relaunch (DB8 at this snapshot; the
 single redb replaced it on 2026-11-22). Stable import testing
@@ -228,7 +230,7 @@ The previous `discovery_insecure_only` failure no longer occurred. A newly selec
 source probed as HEVC 3840×1604, 23.976 fps, Dolby Vision, two audio tracks and three
 embedded subtitles. That probe alone does not establish playback or English audio. Later (2026-11-25) the owner
 confirmed the new audio default and rating setting, playback and English audio on the 7500PSC;
-see Current status.
+see the device verification section above.
 
 ## Single redb store, no DB8 helper (2026-11-22)
 
@@ -249,7 +251,8 @@ Evidence on this tree:
   no errors.
 - Debug build deployed to `com.nuvionative.app.debug` on the set with the owner's HDMI override;
   `verify-deploy` matched 47 files. **Not launched or driven after that deploy** — later debug
-  and stable builds were launched and driven; the 2026-11-25 confirmation is in Current status.
+  and stable builds were launched and driven; the 2026-11-25 confirmation is in the device
+  verification section above.
 
 Three known limits, not claimed as verified:
 
@@ -263,17 +266,17 @@ Three known limits, not claimed as verified:
 
 At that time the owner still needed to check relaunch persistence of a Settings pick, and that
 addons, My List and watch state load after the switch. Later (2026-11-25) the owner confirmed
-all four on the 7500PSC; see Current status.
+all four on the 7500PSC; see the device verification section above.
 
 ## Limitations
 
 <!-- Fork Rofocale11: DTS/TrueHD conversion was listed here as follow-up work; it is now
      implemented for Auto (in-app stereo PCM) and must be re-checked on every merge. -->
 Watch state/key table and account backend session persistence across TV reboot and the P7 HDR10
-fallback were confirmed on the 7500PSC on 2026-11-25 (see Current status). The configured torrent service
-from this snapshot has been replaced by the in-process C engine with a Settings P2P switch
-(default ON). RT scores require metadata supplied by an addon; MDBList
-was not configured or tested here.
+fallback were confirmed on the 7500PSC on 2026-11-25 (see the device verification section above).
+The configured torrent service from this snapshot has been replaced by the in-process C engine with
+a Settings P2P switch (default ON). RT scores require metadata supplied by an addon; MDBList was not
+configured or tested here.
 
 
 ## BetterPosters and My List follow-up (historical snapshot)
@@ -312,7 +315,7 @@ Its package/ELF assertions passed, installation payload hash matched, launch log
 The stable library endpoint reported the original one saved title. No fresh physical
 playback/subtitle check was run on that artwork/list follow-up at the time; the earlier stable
 viewer confirmation and login observations above remained the playback evidence until the
-owner's 7500PSC confirmation on 2026-11-25 (see Current status).
+owner's 7500PSC confirmation on 2026-11-25 (see the device verification section above).
 
 ## Home scroll smoothness — recovered old-fork poster path (2026-11-27, local only)
 
