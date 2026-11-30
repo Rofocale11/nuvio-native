@@ -30,12 +30,24 @@ From the stable install on an LG webOS TV, shown with real addon data. Posters a
 
 ![Nuvio Native home page](docs/nuvio/screenshot/home-page.png)
 
-| | |
-|:---:|:---:|
-| <img src="docs/nuvio/screenshot/detail-page.png" width="280" alt="Detail page"><br>**Detail page** | <img src="docs/nuvio/screenshot/detail-enrichment.png" width="280" alt="TMDB enrichment"><br>**Cast & extras** |
-| <img src="docs/nuvio/screenshot/person.png" width="280" alt="Person page"><br>**Person page** | <img src="docs/nuvio/screenshot/search.png" width="280" alt="Search"><br>**Search** |
-| <img src="docs/nuvio/screenshot/catalogs.png" width="280" alt="Catalogs"><br>**Catalogs** | <img src="docs/nuvio/screenshot/watchlist.png" width="280" alt="Watchlist"><br>**Watchlist** |
-| <img src="docs/nuvio/screenshot/settings.png" width="280" alt="Settings"><br>**Settings** | <img src="docs/nuvio/screenshot/whos-watching.png" width="280" alt="Profile picker"><br>**Profiles** |
+<table align="center" cellpadding="8" style="width: 1152px; margin: 0 auto;">
+<tr>
+<td align="center" width="560" style="width: 560px;"><img src="docs/nuvio/screenshot/detail-page.png" width="560" style="width: 560px;" alt="Detail page"><br><strong>Detail page</strong></td>
+<td align="center" width="560" style="width: 560px;"><img src="docs/nuvio/screenshot/detail-enrichment.png" width="560" style="width: 560px;" alt="TMDB enrichment"><br><strong>Cast &amp; extras</strong></td>
+</tr>
+<tr>
+<td align="center" width="560" style="width: 560px;"><img src="docs/nuvio/screenshot/person.png" width="560" style="width: 560px;" alt="Person page"><br><strong>Person page</strong></td>
+<td align="center" width="560" style="width: 560px;"><img src="docs/nuvio/screenshot/search.png" width="560" style="width: 560px;" alt="Search"><br><strong>Search</strong></td>
+</tr>
+<tr>
+<td align="center" width="560" style="width: 560px;"><img src="docs/nuvio/screenshot/catalogs.png" width="560" style="width: 560px;" alt="Catalogs"><br><strong>Catalogs</strong></td>
+<td align="center" width="560" style="width: 560px;"><img src="docs/nuvio/screenshot/watchlist.png" width="560" style="width: 560px;" alt="Watchlist"><br><strong>Watchlist</strong></td>
+</tr>
+<tr>
+<td align="center" width="560" style="width: 560px;"><img src="docs/nuvio/screenshot/settings.png" width="560" style="width: 560px;" alt="Settings"><br><strong>Settings</strong></td>
+<td align="center" width="560" style="width: 560px;"><img src="docs/nuvio/screenshot/whos-watching.png" width="560" style="width: 560px;" alt="Profile picker"><br><strong>Profiles</strong></td>
+</tr>
+</table>
 
 ## Get started
 
@@ -59,7 +71,6 @@ helper is used only to resolve trailer URLs.
 - [Torrent engine](docs/nuvio/TORRENT-ENGINE.md) — engine layers, budgets and stream resolution.
 - [TMDB](docs/nuvio/TMDB.md) — the metadata contract and where enrichment is used.
 - [Watch progress](docs/nuvio/WATCH-PROGRESS.md) — account mirror and Home refresh.
-- [Viewer-facing features](docs/nuvio/FEATURE.md) — the full feature inventory.
 
 ## Attribution
 
