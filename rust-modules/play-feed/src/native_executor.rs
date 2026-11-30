@@ -1441,6 +1441,8 @@ pub fn try_prime(mt: &MainThread, eng: &mut Engine, transport: &Transport, hooks
         crate::prime_profile::PrimeFacts {
             video_ns: playable_vbuf,
             audio_ns: playable_abuf,
+            accepted_video_ns: accepted_vbuf,
+            accepted_audio_ns: accepted_abuf,
             rate_millis_per_s: eng.prime_rate.millis_per_s(),
             wall_ms: prime_now_ms,
             since_ms: eng.prime_since_ms,

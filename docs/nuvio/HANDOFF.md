@@ -37,6 +37,12 @@ supersede the snapshot:
   and the in-app reset. The cold detail open now meets ≤800 ms and the `plx_nuvio_probe`
   sim-probe comparison is done. **Not verified:** replay fixtures need `tools/plxnative-rec
   rerecord` on a macOS simulator before `make check-replay` is trusted.
+- Idea, not implemented: the torrent engine's 1 MiB prebuffer only keeps a cold probe from seeing
+  a zero-byte URL; it does nothing for playback now that the player holds Play until Starfish has
+  three seconds. The safe way to reclaim its ~3.8 s is to skip the wait when the durable probe cache
+  already has a content-keyed entry for this torrent+file (`probe-cache.json` in `shim_probe.rs`) —
+  on a replay the probe never reads the swarm, so the head start buys nothing. That needs a hint
+  from the shim into `sbengine::resolve_stream`.
 - Remaining PMS gaps that cannot be closed in this tree: Live TV has no source in Nuvio, so DVRs,
   EPG lineups, airings and tuning stay unanswered. A real SSE push feed needs a streaming HTTP
   response and a live session table the shim does not have — the route is parked with a 404 so the

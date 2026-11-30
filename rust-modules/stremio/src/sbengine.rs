@@ -592,15 +592,16 @@ pub fn error(ih: &str) -> String {
 
 /// How much the engine must have downloaded before a stream URL is handed to
 /// the player: enough for the container header plus the first units the probe
-/// reads. It was 8 MiB — a 3-5 s head start at 20-30 Mbit/s, sized when the
-/// shim's decision was cut off at 15 s and a zero-byte URL made the probe fail
-/// before any data landed. Neither holds now: the decision waits 120 s, and the
-/// engine's HTTP reads block until the requested pieces are verified, so the
-/// player's own buffering can begin far earlier. 1 MiB covers the header and a
-/// keyframe; the engine's piece schedule (8 MiB critical, 32 MiB playback, up
-/// to 256 MiB readahead) keeps fetching ahead of the playhead while the player
-/// reads. The exact byte count is driven by [`EngineStats::downloaded`], which
-/// the engine already reports.
+/// reads, and no more. The URL must get to the player promptly — the player then
+/// holds Play until the sink is holding three seconds of media, which is the one
+/// startup gate. Making this wait larger only adds latency before that gate can
+/// even begin, and made both the wait and the stutter worse on the set.
+///
+/// 1 MiB covers the header and a keyframe; the engine's piece schedule (8 MiB
+/// critical, 32 MiB playback, up to 256 MiB readahead) keeps fetching ahead of
+/// the playhead while the player reads. A same-hash retry or restored swarm skips
+/// the wait entirely. The exact byte count is driven by [`EngineStats::downloaded`],
+/// which the engine already reports.
 ///
 /// The number is read as a DELTA from a baseline taken after the previous torrent
 /// has been evicted (`remember`) — see [`wait_for_prebuffer`] — because
@@ -832,5 +833,20 @@ mod budget_tests {
         let bytes_per_second = 25_000_000 / 8;
         let seconds = DEFAULT_WINDOW_BYTES / bytes_per_second;
         assert!(seconds >= 8, "window holds only {seconds} s at 25 Mbit/s");
+    }
+
+    /// Hand the URL to the player promptly. The hold-until-3-s gate lives in the player, so a
+    /// bigger torrent prebuffer only delays when that gate can start.
+    #[test]
+    fn the_prebuffer_only_covers_the_header_and_first_units() {
+        assert_eq!(
+            super::PREBUFFER_BYTES,
+            1024 * 1024,
+            "the URL must reach the player before the sink's 3 s gate begins"
+        );
+        assert!(
+            super::PREBUFFER_MAX_WAIT.as_secs() <= 10,
+            "the prebuffer wait must stay advisory inside the resolve deadline"
+        );
     }
 }

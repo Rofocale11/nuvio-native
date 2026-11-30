@@ -101,7 +101,7 @@ in `play-feed/src/prime_profile.rs`; the only upstream player edit is one marked
 | profile | when | playable floor | pipe must fill | ceiling |
 |---|---|---|---|---|
 | `Initial` | fresh foreground Load | 3 s video / 2 s audio | ≥ 1.2× realtime | 12 s |
-| `Resume` | cold resume at a saved offset | 2 s / 1 s | ≥ 1.2× | 8 s |
+| `Resume` | cold resume at a saved offset | 3 s / 1 s | ≥ 1.2× | 8 s |
 | `Seek` | seek, reload, in-place rebase | 0.7 s / 0.3 s | ≥ 1.2× | 3 s |
 | `Preview` | hero trailer | one accepted AU | none | none |
 
@@ -116,6 +116,15 @@ runway certificate, and rigs with no demux tail — the deeper floors are not ap
 gate. A landed seek restarts both the ceiling and the rate baseline at its keyframe. The
 `primed: … rate=<n>ms/s profile=<…> -> Play` event-log line records what released the gate;
 `-9223372036854775808` means no rate sample (not a fast pipe).
+
+**Play and Resume share the 3 s video floor so startup is one gate, not two.** The URL is handed
+to the player promptly after the torrent engine's 1 MiB prebuffer (see `TORRENT-ENGINE.md`); the
+player then holds Play until **Starfish itself is holding three seconds of media**. AUs still
+queued in our demuxer do not count, and there is no rate proof — a short opening burst used to
+release Play with only ~0.7 s actually in the pipeline, which played briefly and then took the
+progressive hold as a second buffer. The wall ceiling is the only escape, so a source that never
+stages the floor still shows a picture. The hold remains a safety net for a genuine mid-play
+stall; it is no longer the startup ramp's second gate.
 
 A mid-play stall on a progressive stream is a separate, older mechanism: the clock-debt/dead-link
 watch pauses the sink and holds until it has a certificate. Fork Rofocale11 adds a second

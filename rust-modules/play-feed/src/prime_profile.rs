@@ -19,8 +19,11 @@ use std::sync::atomic::Ordering;
 /// Fresh foreground Load. Depth alone is not enough: the pipe must also outrun the file.
 pub const INITIAL_PRIME_NS: i64 = 3_000_000_000;
 pub const INITIAL_PRIME_AUDIO_NS: i64 = 2_000_000_000;
-/// Cold resume at a saved offset: the swarm is warm but the pieces around the offset are not.
-pub const RESUME_PRIME_NS: i64 = 2_000_000_000;
+/// Cold resume at a saved offset: ONE gate, the same 3 s video depth as a fresh Play. The depth
+/// is measured in what Starfish has ACCEPTED, not in AUs still queued in our demuxer, and there is
+/// no rate proof: a short opening burst used to release Play with only ~0.7 s actually in the
+/// pipeline, which played briefly and then took the progressive hold as a SECOND buffer.
+pub const RESUME_PRIME_NS: i64 = 3_000_000_000;
 pub const RESUME_PRIME_AUDIO_NS: i64 = 1_000_000_000;
 /// How long each profile may hold before Play. At the ceiling the floors drop to the seek floors
 /// so a source that never ramps still puts a picture on the panel instead of a black screen.
@@ -48,7 +51,7 @@ pub enum PrimeProfile {
     Seek,
     /// A fresh foreground Load: 3 s video / 2 s audio, a rate proof, and a 12 s ceiling.
     Initial,
-    /// A cold resume: 2 s / 1 s, a rate proof, and an 8 s ceiling.
+    /// A cold resume: 3 s / 1 s, a rate proof, and an 8 s ceiling.
     Resume,
     /// A hero trailer: the first accepted video AU (and an audio AU when the stream has one).
     Preview,
@@ -103,6 +106,10 @@ pub struct PrimeFacts {
     pub video_ns: i64,
     /// Playable audio depth.
     pub audio_ns: i64,
+    /// Depth Starfish has actually ACCEPTED. The one-gate profiles wait on these, not on AUs
+    /// still sitting in our app queues — queued AUs are not yet playable by the sink.
+    pub accepted_video_ns: i64,
+    pub accepted_audio_ns: i64,
     /// Smoothed fill rate, media ms per wall second. `i64::MIN` means there is no reading yet.
     pub rate_millis_per_s: i64,
     /// Wall milliseconds since this session's prime began.
@@ -118,9 +125,13 @@ pub struct PrimeFacts {
 
 /// The one startup decision: may Play be released?
 ///
-/// Two escapes keep the gate honest: a buffer deep enough to be proof on its own, and the wall
-/// ceiling (a source that never ramps must not hold a black screen forever). Both lanes are
-/// required unless the demuxer proved the file audioless.
+/// A normal Play or Resume on a progressive stream is ONE gate: Starfish itself must hold the
+/// profile's depth. Nothing else releases it — not a fast demux reading, not AUs still queued in
+/// our app queues. The wall ceiling is the only escape, so a source that never stages the floor
+/// still puts a picture on the panel instead of a black screen.
+///
+/// A seek stays rate-gated and shallow so scrubbing is responsive; segmented HLS keeps its own
+/// runway controller and the accepted 700/300 ms floors, as before this port.
 pub(crate) fn prime_gate_ready(profile: PrimeProfile, f: PrimeFacts) -> bool {
     let (floor_v, floor_a, ceiling_ms, rate_gated) = profile.policy();
 
@@ -129,20 +140,31 @@ pub(crate) fn prime_gate_ready(profile: PrimeProfile, f: PrimeFacts) -> bool {
         return f.video_ns > 0;
     }
 
-    // the deeper floors are justified by the rate proof. Where there is no rate
-    // controller — segmented HLS keeps its own runway certificate, and rigs have no demux tail —
-    // the accepted-data floors are the start decision, exactly as before this port. Applying a
-    // film's 3 s floor to a reload whose seek target was already consumed stalls the scrub.
+    // Wrapping, not saturating: the process clock can be behind a stamped `since_ms` when a test
+    // backdates it, and on a long-running TV the u32 itself wraps.
+    let expired = f.wall_ms.wrapping_sub(f.since_ms) >= ceiling_ms;
+
+    if matches!(profile, PrimeProfile::Initial | PrimeProfile::Resume) && f.rate_gate_enabled {
+        let (target_v, target_a) = if expired {
+            use crate::native_executor::{PRIME_AUDIO_NS, PRIME_NS};
+            (PRIME_NS, PRIME_AUDIO_NS)
+        } else {
+            (floor_v, floor_a)
+        };
+        return f.accepted_video_ns >= target_v
+            && (!f.audio_expected || f.accepted_audio_ns >= target_a);
+    }
+
+    // Where there is no rate controller — segmented HLS keeps its own runway certificate, and
+    // rigs have no demux tail — the accepted-data floors are the start decision, exactly as before
+    // this port. Applying a film's 3 s floor to a reload whose seek target was already consumed
+    // stalls the scrub.
     let (floor_v, floor_a) = if f.rate_gate_enabled {
         (floor_v, floor_a)
     } else {
         use crate::native_executor::{PRIME_AUDIO_NS, PRIME_NS};
         (PRIME_NS, PRIME_AUDIO_NS)
     };
-
-    // Wrapping, not saturating: the process clock can be behind a stamped `since_ms` when a test
-    // backdates it, and on a long-running TV the u32 itself wraps.
-    let expired = f.wall_ms.wrapping_sub(f.since_ms) >= ceiling_ms;
     let (video_target, audio_target) = if expired {
         use crate::native_executor::{PRIME_AUDIO_NS, PRIME_NS};
         (PRIME_NS, PRIME_AUDIO_NS)
@@ -263,6 +285,8 @@ mod tests {
         PrimeFacts {
             video_ns: video_s * 1_000_000_000,
             audio_ns: audio_s * 1_000_000_000,
+            accepted_video_ns: video_s * 1_000_000_000,
+            accepted_audio_ns: audio_s * 1_000_000_000,
             rate_millis_per_s: rate,
             wall_ms,
             since_ms: wall_ms.saturating_sub(ceiling / 2),
@@ -292,28 +316,27 @@ mod tests {
     }
 
     #[test]
-    fn initial_needs_three_seconds_and_a_fast_pipe() {
+    fn initial_waits_for_three_seconds_in_the_sink() {
         let p = PrimeProfile::Initial;
-        assert!(!prime_gate_ready(p, facts(p, 3, 2, i64::MIN, 6_000)), "no rate reading yet");
-        let mut f = facts(p, 3, 2, 1_200, 6_000);
-        f.rate_millis_per_s = 1_199;
-        assert!(!prime_gate_ready(p, f));
-        let mut f = facts(p, 3, 2, 1_200, 6_000);
-        f.rate_millis_per_s = 1_200;
-        assert!(prime_gate_ready(p, f));
+        assert!(prime_gate_ready(p, facts(p, 3, 2, 0, 6_000)), "3 s held releases with no rate proof");
         assert!(!prime_gate_ready(p, facts(p, 2, 2, 2_000, 6_000)), "2 s is not the initial floor");
+        // AUs in our app queue are not credit: only what Starfish accepted counts.
+        let mut f = facts(p, 2, 2, 2_000, 6_000);
+        f.video_ns = 9_000_000_000;
+        f.audio_ns = 9_000_000_000;
+        assert!(!prime_gate_ready(p, f), "queued AUs do not release Play");
     }
 
     #[test]
     fn resume_and_seek_have_their_own_floors_and_ceilings() {
         assert!(prime_gate_ready(
             PrimeProfile::Resume,
-            facts(PrimeProfile::Resume, 2, 1, 1_200, 4_000)
+            facts(PrimeProfile::Resume, 3, 1, 1_200, 4_000)
         ));
         assert!(!prime_gate_ready(
             PrimeProfile::Resume,
-            facts(PrimeProfile::Resume, 1, 1, 1_200, 4_000)
-        ), "1 s of video is below the resume floor");
+            facts(PrimeProfile::Resume, 2, 1, 1_200, 4_000)
+        ), "2 s is below the one-gate resume floor");
         assert!(prime_gate_ready(
             PrimeProfile::Seek,
             facts(PrimeProfile::Seek, 1, 1, 1_200, 1_500)
@@ -333,8 +356,8 @@ mod tests {
         let p = PrimeProfile::Initial;
         let mut f = facts(p, 9, 9, 200, 6_000);
         assert!(prime_gate_ready(p, f), "8 s of playable media is blind to the rate counter");
-        f.video_ns = 9 * 1_000_000_000;
-        f.audio_ns = 0;
+        f.accepted_video_ns = 9 * 1_000_000_000;
+        f.accepted_audio_ns = 0;
         assert!(!prime_gate_ready(p, f), "an A/V file cannot start on an empty audio lane");
         f.audio_expected = false;
         assert!(prime_gate_ready(p, f));
