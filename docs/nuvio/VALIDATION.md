@@ -10,6 +10,8 @@ The earlier 146-step gates — all ok (app 1491, `plx_media` 2501, `plx_screens`
 earlier run hit and a later pass removed are recorded in the dated sections below. The current
 stable release is v0.1.1 and the shipping engine is v0.1.5 after the reverted v0.1.7 migration. A count in a dated
 section is evidence for that tree, not for today's — rerun `make check` before claiming a pass.
+The stable-install high-bitrate playback and RAM measurements, and the buffer-sizing comparison
+that came out of them, are recorded in a dated section below.
 
 ### Agent host loop (2026-11-26, uncommitted)
 
@@ -231,6 +233,171 @@ source probed as HEVC 3840×1604, 23.976 fps, Dolby Vision, two audio tracks and
 embedded subtitles. That probe alone does not establish playback or English audio. Later (2026-11-25) the owner
 confirmed the new audio default and rating setting, playback and English audio on the 7500PSC;
 see the device verification section above.
+
+## High-bitrate direct play, buffer sizing and app RAM (2026-11-30, 7500PSC, stable)
+
+A viewer on an LG BX reported that this build plays most Stremio/debrid remuxes but stutters on a
+few well-known high-bitrate files, and separately asked for a "Bottom" subtitle position. The
+subtitle request was set aside by the owner: it applies to text `.srt` captions only, and no
+subtitle code was changed. This section records the buffer investigation. **No code, manifest,
+constant, package or deploy was changed by it; no gate was run.** All device evidence below is
+read-only (`tools/tv-session.sh --flavor stable log` and `/proc` reads over `tools/tv-ssh`), while
+the owner was playing; no device command drove or rebooted the set and no TV lock was taken.
+
+### Why the question was worth checking
+
+For a debrid HTTP(S) link the byte-capped hand-off queue is `AQ_VIDEO_BYTES` = 10 MiB and
+`AQ_AUDIO_BYTES` = 1 MiB (`rust-modules/playback-contract/src/feed.rs`), paired with Starfish's
+`srcBufferLevelVideo.maximum` = 8 MiB in the Load payload (`rust-modules/play-feed/src/lib.rs`)
+and a 1.6 s feed-ahead throttle (`MAX_FEED_AHEAD_NS`). The 32 MiB torrent window and 1 MiB
+prebuffer are on the P2P path only and do not carry a debrid link. At 90 Mbit/s, 10 MiB holds
+about 0.9 s of video, so the reserve is roughly 2.5 s including the feed lead; a dip longer than
+that drains it and the progressive rebuffer hold fires. The original 8 MiB was copied from
+`srcBufferLevelVideo`, and the 8→10 MiB bump was an ABR plant decision, not a sizing for network
+dips (`docs/measurements/p0-plant-sizing.md`): the full ladder was unclimbable at 8 MiB, and
+10 MiB was the smallest queue that cleared the guard over a 167 ms noise floor.
+
+### The other fork's change, examined but not adopted
+
+`RichiL10/plx-native` branch `feature/v0.9-route` carries two relevant commits:
+
+- `f828cea3` "96 MiB video / 8 MiB audio AU queues for high-bitrate direct play" (a port of
+  `b56c9d45`, itself `8978f73c` on the older fork line): queue caps 10→96 MiB and 1→8 MiB,
+  `pkg/appinfo.json requiredMemory` 160→280 MB, with the ABR plant constants, lane-ceiling and
+  pre-audio-headroom tests re-derived. Its evidence is one measurement: 2026-09-22, LG B4 /
+  webOS 10.3.1, an 89.6 Mbit/s Dolby Vision remux over 5 GHz Wi-Fi with constant rebuffering.
+- `a8e59e98` "a full native video sink counts as a primed decoder": Starfish's 8 MiB holds only
+  0.5–0.75 s at 90–130 Mbit/s, below `PRIME_NS` (700 ms); with the clock held a Resume could
+  wait forever for accepted video. The fix releases Play when the video lane is parked on
+  `BufferFull` with something accepted, keeping the audio floor.
+
+Upstream `main` still ships 10 MiB / 1 MiB at 160 MB and has not merged these commits. Neither
+was ported here. The second fix is relevant to this tree too (`try_prime` at
+`rust-modules/play-feed/src/native_executor.rs:1454-1465` still demands accepted video with no
+sink-full escape), but porting it would let Play go while Starfish holds less than the old fork's
+three-second accepted floor; that is an owner decision, not an unmarked change.
+
+### Stable-install playback evidence, film A
+
+The log's own identity is `install: id=com.nuvionative.app … features=release`; boot `devcaps`
+reports `firmware="ponytail-papikonda" build="10.3.1-3001"`, matching the compatibility row.
+
+- `playing item: rk=10002`; probe `hevc 3840x2160 23.976 dovi=P8 level=6 bl_compat=1 rpu=1
+  el=0 bl=1`, `dur_ns=10606944000000` (10 606.944 s ≈ 2 h 57 m). The owner described the file as
+  90 GB, which is ~68 Mbit/s average at that duration; an earlier ~110 Mbit/s estimate used the
+  owner's "2 hr" shorthand and is wrong.
+- `decision: … -> DIRECT PLAY`; `load: v=H265 a="AC3 PLUS" fps=23.976 dv=present:1 P8/1 el:0
+  atmos:0 max=3840x2160@60`; `primed: v=2502ms a=4001ms runway=0ms rate=0ms/s profile=Resume
+  -> Play`. The zero rate reading is the sampler going blind with the queue full, not a starved
+  source.
+- `webos-caps: key=tv.config.supportDolbyHDRContents answer=unsupported` and the pipeline's
+  `hdrType:"HDR10"`: the single-layer P8 plays as HDR10 because this set does not declare Dolby
+  Vision support.
+- `feed v#… qbytes=` stayed at ~10.5–11.1 MB across 27 sampled lines; two sampled `reply=B`
+  lines are Starfish backpressure, not a network shortfall. Over the whole log: **zero**
+  `progressive rebuffer` holds, **zero** `sink: dropped` lines, zero heartbeat lines with
+  `dropped>0`, `play=1000pm` (1x), position advancing one second per wall second and
+  `sink: displayed=4–5` per 200 ms (~23.976 fps). The feed log samples every 100th AU, so these
+  are sample counts, not a frame-by-frame census.
+
+At 3962 s the owner picked audio track 3: `switch_audio_native: audio_idx=3`, then `pcm: dts
+decoded in-app -> 48000Hz 16-bit 2ch` and `ff: dts -> PCM decoding on (core only)`; reload
+`load: v=H265 a="PCM" …`, `pcm: audio sink pts +0ms (stack other, not measured on this chip)`.
+The sink reported `PCMMC` and `audio/x-raw … 48.000000 2 … raw`. Why: `devcaps: gstcool
+dropped=["dts"]` removes the TV's native DTS path while `app lossy decode Measured: enabled
+[dts]` permits the in-app stereo core decode. The reload cost `teardown spans: reload
+total=451.2 … sf_unload=352.8` ms; after it, still zero holds and zero dropped frames. Audio AUs
+were 2048 B with a few KB queued, so this path is not a buffer consumer.
+
+### Stable-install playback evidence, film B
+
+- `playing item: rk=10163 audio=5 subs=44`; probe `hevc 3840x2160 23.976 dovi=P7 level=6
+  bl_compat=6 rpu=1 el=1 bl=1`, `dur_ns=9654048000000` (9654.048 s ≈ 2 h 41 m).
+- First Load `v=H265 a="AC3 PLUS" … dv=present:0 P0/0 el:0`: the DOVI keys are deliberately
+  omitted for a P7 with an HDR10 base layer, and the sink again reports `hdrType:"HDR10"`.
+- `pcm: truehd decoded in-app -> 48000Hz 16-bit 2ch`, `ff: truehd -> PCM decoding on`, reload
+  `load: v=H265 a="PCM" … dv=present:0`; `primed: v=2585ms a=3494ms runway=0ms rate=1751ms/s
+  profile=Seek -> Play`. The earlier film logged `ff: PCM resampler 48000->48000Hz: 5223424
+  frames, 0 clipped, peak 0.2609`.
+- Audio AUs were 1920 B with a few KB queued; video `qbytes=` again near 10 MiB; zero
+  `progressive rebuffer` holds and zero dropped-frame lines so far in this film.
+
+### What the diagnostic panel's "Buffer" row shows here
+
+The panel's Buffer row is `playable_buffer_ms` from `rust-modules/play-feed/src/readout.rs`:
+`min(video_tail, audio_tail) - playpos`, with `display_base_ns` added for offset streams. It is not
+a count of bytes and it is not independent of the queue caps. The model's reachable ceiling for
+that value is `rust-modules/media/src/abr/plant.rs:356-359`:
+
+```text
+B_max = min(1.6 s + video_queue_bits / R_v , 3.6 s + audio_queue_bits / R_a)
+```
+
+At the shipped 10 MiB / 1 MiB caps and the 1.6 s / 3.6 s leads, the video term binds:
+
+| Video elementary rate | Video-bound ceiling |
+|---:|---:|
+| 24 Mbit/s | ~5.1 s |
+| 40 Mbit/s | ~3.7 s |
+| 68 Mbit/s (film A's average) | ~2.8 s |
+| 90 Mbit/s | ~2.5 s |
+
+The audio term is far above those numbers (EAC3 at ~448 kbps ≈ 22 s; 48 kHz 16-bit stereo PCM at
+1.536 Mbit/s ≈ 9 s), so it never sets the value. The owner read a **steady 2–4 s** on this panel
+during the heavy films and reported no Wi-Fi dips. That reading is the cap sitting at its own
+ceiling, not a large spare cushion beyond it: at 68 Mbit/s the 10 MiB queue can hold about 1.2 s
+of video and the 1.6 s feed lead adds the rest. A steady 8–10 s would imply a materially larger
+queue than this build has.
+
+The evidence that 10/1 is not the cause on this set is therefore the combination — queue parked
+at its cap, panel value steady at the ceiling, zero `progressive rebuffer` holds, zero dropped
+frames, position advancing at 1x and no link dip — not the 2–4 s figure on its own. Nothing here
+transfers to the BX, whose panel, bitrate, dip history and decoder logs were not collected.
+
+### RAM while film B was playing
+
+| Snapshot | Value |
+|---|---|
+| System `MemTotal` | 1 252 016 kB (~1.22 GiB) |
+| `MemFree` / `MemAvailable` | ~30 MB / **86–132 MB** across three samples |
+| `Cached` / `SwapFree` | ~110–133 MB / ~493 MB |
+| App PID 5375 `VmRSS` | **105 016 kB** (`RssAnon` 92 264 kB, `RssFile` 12 716 kB) |
+| App `VmSwap` / `VmSize` / threads | **66 984 kB** / 792 256 kB / 64 |
+| `smaps_rollup` | Rss 107 540 kB, Pss 103 737 kB |
+
+These are snapshots during playback, not a peak measurement, and the engine may not have been
+active (`sbengine: engine stopped (player left)` appears in the same window), so they describe
+this debrid path rather than a torrent-plus-debrid worst case. Even so, at the current 10 MiB
+cap the app is already ~100 MB resident with ~67 MB swapped out and under ~130 MB available.
+Adding the other fork's +86 MiB video and +7 MiB audio would roughly double the resident
+footprint on this set. That is the concrete reason not to copy 96/8 here; the B4 evidence is from
+the same firmware generation as this set, not from the BX.
+
+### What this establishes and what it does not
+
+It establishes that on the 7500PSC a steady debrid link keeps the 10 MiB queue parked at its cap
+with no holds and no dropped frames on two heavy 4K remuxes, including one with the in-app DTS
+and TrueHD stereo PCM reloads. The cap is a cushion for dips, not a throughput ceiling; the
+owner's rare buffering on Wi-Fi drops is exactly that cushion being spent. It does **not**
+establish anything about the BX: that set is webOS 5 on older silicon and no log from it was
+collected. Before changing any constant, the comparison needed is that set's `primed:`,
+`progressive rebuffer … qv=…B / resume … reason=…`, `sink: displayed=/dropped=`, `type=18` and
+devcaps lines for one of the failing files, plus its Diagnostics Rate/Headroom row, to separate a
+link dip from a decoder limit. The cheap sink-full prime fix remains the candidate to evaluate
+first, subject to the owner's ruling above.
+
+### BX follow-up (same day)
+
+The reporter then said that after restarting the TV the heavy remuxes no longer buffer, guessing
+that the restart "cleared the ram". Taken at face value that rules out the two deterministic
+theories still open: a reboot does not change the compiled 10 MiB / 1 MiB caps, so a steady-state
+throughput ceiling cannot be the cause, and it does not add decoder capability, so a hard codec
+limit is unlikely either. What a restart does clear is accumulated device state — OS cache and
+memory pressure, a degraded Wi-Fi driver, or a set that cooled down while off. Given the RAM
+snapshot above, memory pressure is the most plausible of those, but the report carries no log,
+panel reading, bitrate or devcaps line, so the specific mechanism remains unmeasured. No constant
+change is justified; the BX item drops to transient device state, to be revisited only if it
+returns.
 
 ## Single redb store, no DB8 helper (2026-11-22)
 
