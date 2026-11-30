@@ -1,0 +1,157 @@
+name: Homebrew Channel repository
+
+# Fork-owned (no upstream workflow of this name). `build-ipk.yml` generates and attaches the stable Homebrew
+# manifest to each tagged release; this workflow turns the newest release into the repository a
+# user adds under Homebrew Channel → Settings → Add repository. It serves ONLY these static feed
+# files from this repository's own GitHub Pages URL — no upstream site, no plxnative.com CNAME.
+# A release without a manifest (older releases, e.g. v0.1.1) is handled by generating one locally
+# from the published IPK, so the feed never goes empty while older releases are still current.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to serve (default: the latest release)"
+        required: false
+        type: string
+  push:
+    branches: [nuvio-native]
+    paths:
+      - .github/workflows/homebrew-repo.yml
+      - ci/nuvio_homebrew.py
+      - ci/dependencies.json
+      - ci/check-python-steps.txt
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # The fallback uses webosbrew's arm64 gen-manifest .deb; a plain ubuntu-latest runner is
+    # x86_64 and apt would refuse it. Public repos get this runner free, as build-ipk.yml notes.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Resolve the release to serve
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag='${{ github.event.release.tag_name || inputs.tag }}'
+          if [ -z "$tag" ]; then
+            tag=$(gh release view --repo "${{ github.repository }}" --json tagName --jq .tagName)
+          fi
+          case "$tag" in
+            v*) ;;
+            *) echo "::error::refusing non-release tag $tag — the feed serves stable v* releases only"; exit 1 ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Download the published package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p release _site
+          gh release download "${{ steps.release.outputs.tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern '*.ipk' --pattern 'ipk.sha256' --dir release
+          ls -l release
+
+      - name: Obtain the release's Homebrew manifest
+        # A manifest attached by build-ipk.yml is authoritative. Older releases predate it; for
+        # those we generate an equivalent one from the published IPK instead of leaving the TV
+        # with no feed. Both paths end with the same checked manifest and absolute ipkUrl.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ipk=$(ls release/*.ipk)
+          [ "$(printf '%s\n' "$ipk" | wc -l)" -eq 1 ]
+          has_manifest=$(gh release view "${{ steps.release.outputs.tag }}" \
+            --repo "${{ github.repository }}" --json assets \
+            --jq 'any(.assets[]; .name == "com.nuvionative.app.manifest.json")')
+          if [ "$has_manifest" = "true" ]; then
+            gh release download "${{ steps.release.outputs.tag }}" \
+              --repo "${{ github.repository }}" \
+              --pattern 'com.nuvionative.app.manifest.json' --dir release
+          else
+            echo "::notice::release has no manifest asset — generating one from the published IPK"
+            debs=$(python3 ci/deps.py fetch webosbrew-toolbox --asset gen-manifest)
+            sudo apt-get install -y $debs
+            webosbrew-gen-manifest \
+              -p "$ipk" \
+              -i "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/pkg/icon160.png" \
+              -l "https://github.com/${{ github.repository }}" \
+              -r false \
+              -o release/com.nuvionative.app.manifest.json
+          fi
+          cat release/com.nuvionative.app.manifest.json
+
+      - name: Build and validate the feed
+        # The generator refuses a manifest whose id, hash, size or version disagrees with the
+        # IPK — the checks Homebrew Channel does on the TV, where a mismatch is silent until
+        # an install fails. Running its selftest first keeps a broken gate from shipping.
+        run: |
+          set -euo pipefail
+          python3 ci/nuvio_homebrew.py --selftest
+          python3 ci/nuvio_homebrew.py \
+            --ipk "$(ls release/*.ipk)" \
+            --manifest release/com.nuvionative.app.manifest.json \
+            --sha release/ipk.sha256 \
+            --tag "${{ steps.release.outputs.tag }}" \
+            --repo "${{ github.repository }}" \
+            --out _site
+
+      - name: The feed must stay on the fork's own domain
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          site = pathlib.Path("_site")
+          repo = json.loads((site / "repo.json").read_text())
+          package, = repo["packages"]
+          assert package["id"] == "com.nuvionative.app", package["id"]
+          assert package["manifestUrl"].startswith("https://"), package["manifestUrl"]
+          for name in ("repo.json", "com.nuvionative.app.manifest.json", "description.html", "index.html"):
+              text = (site / name).read_text()
+              assert "plxnative.com" not in text, f"{name} still names the upstream domain"
+          print(f"feed serves {package['title']} from {package['manifestUrl']}")
+          PY
+
+      - name: Add .nojekyll
+        run: touch _site/.nojekyll
+
+      - name: Configure Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+        with:
+          path: _site
+          include-hidden-files: true
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5

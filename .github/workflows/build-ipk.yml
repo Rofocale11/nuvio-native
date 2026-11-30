@@ -1,10 +1,10 @@
 name: build-ipk
 
 # Fork Rofocale11: this fork's ONLY IPK build and release workflow. A `v*` tag builds the ARM
-# package, runs the release gates, and attaches the .ipk and its sha256 to a GitHub Release. A
-# manual dispatch on a branch builds the same package as a test artifact and never creates a
-# release. The upstream `release.yml` publisher is left in the tree but its v* trigger is disabled,
-# so an upstream merge stays a small, marked diff.
+# package, runs the release gates, and attaches the .ipk, its sha256 and the Homebrew Channel
+# manifest to a GitHub Release. A manual dispatch on a branch builds the same package as a test
+# artifact and never creates a release. The upstream `release.yml` publisher is left in the tree
+# but its v* trigger is disabled, so an upstream merge stays a small, marked diff.
 #
 # The tag is only a label: the package version comes from the three files `ci/check-package.py`
 # reads (pkg/appinfo.json, ipkroot/ctl/control, rust-modules/Cargo.toml). The tag guard below
@@ -220,10 +220,51 @@ jobs:
         timeout-minutes: 15
         run: |
           set -euo pipefail
-          debs=$(python3 ci/deps.py fetch webosbrew-toolbox --asset fw-symbols --asset ipk-verify)
+          # Fork Rofocale11: gen-manifest is fetched here too, so a tagged build can attach the
+          # Homebrew Channel manifest beside the IPK in this same workflow.
+          debs=$(python3 ci/deps.py fetch webosbrew-toolbox --asset fw-symbols --asset ipk-verify --asset gen-manifest)
           sudo apt-get install -y $debs
           webosbrew-ipk-verify --details --format markdown \
             --fw-releases '>=4.0' pkg/*.ipk | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate the Homebrew Channel manifest (tagged releases)
+        # Fork Rofocale11: this fork publishes its own Homebrew Channel repository. The manifest
+        # is a RELEASE ASSET so that the catalogue submission in phase 2 can point at a stable
+        # `releases/latest/download/` URL; the feed workflow reads the same asset. `-r false`:
+        # the app runs jailed without root. The icon URL is pinned to the tag's commit so the
+        # tile cannot silently change when another branch edits the icon.
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          ipk=$(ls pkg/*.ipk)
+          icon="https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/pkg/icon160.png"
+          webosbrew-gen-manifest \
+            -p "$ipk" \
+            -i "$icon" \
+            -l "https://github.com/${{ github.repository }}" \
+            -r false \
+            -o "pkg/com.nuvionative.app.manifest.json"
+          cat pkg/com.nuvionative.app.manifest.json
+          # The hash is checked on the television and by nothing else there, so a mismatch is
+          # invisible until install time. Fail the release here instead.
+          python3 - "$ipk" pkg/com.nuvionative.app.manifest.json "${{ github.ref_name }}" <<'PY'
+          import hashlib, json, pathlib, sys
+          ipk, manifest_path, tag = sys.argv[1:]
+          m = json.loads(pathlib.Path(manifest_path).read_text())
+          version = tag.removeprefix("v")
+          have = hashlib.sha256(pathlib.Path(ipk).read_bytes()).hexdigest()
+          if m.get("id") != "com.nuvionative.app":
+              sys.exit(f"::error::manifest id {m.get('id')!r} is not the fork's app id")
+          if str(m.get("version", "")) != version:
+              sys.exit(f"::error::manifest version {m.get('version')!r} != tag {version!r}")
+          if m.get("ipkHash", {}).get("sha256") != have:
+              sys.exit(f"::error::manifest sha256 != artifact {have}")
+          if pathlib.Path(ipk).name != f"com.nuvionative.app_{version}_arm.ipk":
+              sys.exit(f"::error::artifact name does not match the manifest's id and version")
+          if m.get("rootRequired") is not False:
+              sys.exit(f"::error::manifest rootRequired is {m.get('rootRequired')!r}, want false")
+          print(f"Homebrew manifest matches {pathlib.Path(ipk).name} ({have})")
+          PY
 
       - name: Firmware load matrix (tagged releases)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -285,6 +326,14 @@ jobs:
             pkg/ipk.sha256
           if-no-files-found: error
 
+      - name: Upload Homebrew manifest artifact
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nuvio-native-homebrew-manifest
+          path: pkg/com.nuvionative.app.manifest.json
+          if-no-files-found: error
+
       - name: Render the release body from the committed note
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
@@ -310,5 +359,6 @@ jobs:
           files: |
             pkg/*.ipk
             pkg/ipk.sha256
+            pkg/com.nuvionative.app.manifest.json
           body_path: dist/body.md
           generate_release_notes: true

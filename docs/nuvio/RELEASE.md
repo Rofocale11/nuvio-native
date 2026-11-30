@@ -96,13 +96,20 @@ the tag always carry the same number.
 4. **Commit, push, tag.** Commit the version bump, documents and pointers together. Push the branch.
    Then `git tag v0.1.0` and `git push origin v0.1.0`. Watch Actions → build-ipk. If the run is
    red, fix it and make a new tag — a public stable tag is never deleted or reused.
-5. **Publish and install.** The workflow attaches the `.ipk` and `ipk.sha256` to the Release. Its
-   body is auto-generated from commit messages (`generate_release_notes: true`), so open the Release
-   and replace that body with the short owner-facing note from step 2, replacing
-   `__IPK_SHA256__` with the hash in `pkg/ipk.sha256`. Download the real `.ipk`, install it on the
-   stable TV under the TV lock with your explicit permission, and confirm the event log's first
-   line says the stable id and `features=release`. Hash comparison alone cannot tell the two
-   installs apart, since both binaries are named `plxnative`.
+5. **Publish and install.** The workflow attaches the `.ipk`, `ipk.sha256` and the Homebrew
+   Channel manifest `com.nuvionative.app.manifest.json` to the Release. Its body is auto-generated
+   from commit messages (`generate_release_notes: true`), so open the Release and replace that body
+   with the short owner-facing note from step 2, replacing `__IPK_SHA256__` with the hash in
+   `pkg/ipk.sha256`. Download the real `.ipk`, install it on the stable TV under the TV lock with
+   your explicit permission, and confirm the event log's first line says the stable id and
+   `features=release`. Hash comparison alone cannot tell the two installs apart, since both
+   binaries are named `plxnative`.
+
+After publication, `.github/workflows/homebrew-repo.yml` serves the release through the fork's own
+Homebrew Channel repository. See `HOMEBREW.md` for the feed URL, the TV-side install steps and the
+Pages prerequisite; do not describe the feed as live before Pages is enabled and a deployment has
+succeeded. The manifest must stay a release asset — the catalogue submission points at the stable
+`releases/latest/download/` URL.
 
 Oracle for this fork: `docs/nuvio/HANDOFF.md` records how earlier stable builds were made
 (`make FLAVOR=stable RELEASE=1 ipk`). The workflow does that same build, on a clean machine, with

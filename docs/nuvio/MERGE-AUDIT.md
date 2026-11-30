@@ -16,6 +16,29 @@ When rotating this audit into history, keep the heading
 **Status: merge landed at `e618494cc72818e0de23f7700e2ce4d712646a6c`.** Gate results
 are recorded below; device claims appear only in the dated post-merge sections.
 
+## Homebrew Channel repository (2026-11-30)
+
+The fork now builds a stable Homebrew Channel feed from its own releases. The feature itself is
+fork-only; two edits to upstream-owned files are part of the surface an upstream merge must
+re-apply:
+
+- `site/CNAME` — **deleted**. It named `plxnative.com`, upstream's custom domain; serving any
+  Pages artifact with it would claim the fork's site is upstream's. A CNAME has no comment syntax,
+  so the reason is recorded here. The feed workflow stages only its own static files and never a
+  CNAME.
+- `.github/workflows/pages.yml` — one marked line removed: `cp site/CNAME _site/CNAME`. Without it
+  a Pages build would either reassert the upstream domain or fail on the deleted file. The rest of
+  the upstream site workflow is untouched; this fork publishes its feed from
+  `homebrew-repo.yml` instead.
+- `ci/check-python-steps.txt` — one marked step added (`python3 ci/nuvio_homebrew.py --selftest`),
+  so the generator's pure checks are part of `make check`.
+
+Fork-only new files, listed so they are not mistaken for upstream edits:
+`ci/nuvio_homebrew.py` (feed generator/validator), `.github/workflows/homebrew-repo.yml` (Pages
+publisher), `docs/nuvio/HOMEBREW.md` (user runbook). The tagged-release manifest generation, asset
+upload and artifact steps are in the fork-owned `.github/workflows/build-ipk.yml`; upstream's
+`release.yml`, `build-package.yml`, `nightly.yml` and `pages.yml` were left alone.
+
 ## Root README kept as the fork README (2026-11-29)
 
 The repository landing page is now the Nuvio Native README, not upstream's Plex README. This is a

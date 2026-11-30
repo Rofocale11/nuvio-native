@@ -82,7 +82,8 @@ jobs:
           cp site/credits.html _site/credits.html
           cp site/styles.css _site/styles.css
           cp site/site.js _site/site.js
-          cp site/CNAME _site/CNAME
+          # Fork Rofocale11: site/CNAME (plxnative.com) was removed from this fork. Staging it would
+          # claim upstream's domain for this site, and after the deletion would fail the build.
           cp site/robots.txt _site/robots.txt
           cp site/sitemap.xml _site/sitemap.xml
           cp site/404.html _site/404.html
