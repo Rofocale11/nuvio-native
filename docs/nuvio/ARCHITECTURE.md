@@ -5,8 +5,8 @@ import point is recorded in `MERGE-AUDIT-HISTORY.md`) that browses and plays con
 addons — the same addons a user configured in Nuvio — with PlxNative's GPU-rendered UI and native
 Starfish/ACB video pipeline.
 
-Current state: the product branch is `nuvio-native`; the deployed 0.10.0 stable build runs the
-v0.1.5 engine after the reverted v0.1.7 migration. The current upstream merge point and its gate
+Current state: the product branch is `nuvio-native`; the current stable release is v0.1.1 and the
+shipping engine is v0.1.5 after the reverted v0.1.7 migration. The current upstream merge point and its gate
 results are recorded in `MERGE-AUDIT.md`. The sections below are snapshots, not claims about a
 future commit. Dated delivery history lives in `HANDOFF.md` and `VALIDATION.md`; the upstream
 conflict surface is in `MERGE-AUDIT-HISTORY.md`.
@@ -236,6 +236,6 @@ runner dedups by `(sid, rk)` for 60 s and releases the key if the worker is refu
 
 - appid `com.nuvionative.app` (debug: `com.nuvionative.app.debug`), title "Nuvio Native". Installs
   beside `space.nuvio.webos`; never touches it.
-- Packaging version is **0.10.0** — `pkg/appinfo.json`, `ipkroot/ctl/control` and the Cargo
+- Packaging version is **0.1.1** — `pkg/appinfo.json`, `ipkroot/ctl/control` and the Cargo
   manifests agree, and `requiredPermissions` is empty because the app declares no DB8/keymanager
   service. Earlier 0.8.0 package names in the dated docs are historical.

@@ -263,8 +263,8 @@ See `VALIDATION.md` for the stable install's final checks.
 
 The contracts above still describe the shipped path. The current upstream merge point and its gate
 results are recorded in `MERGE-AUDIT.md`; earlier gate counts are dated snapshots in
-`VALIDATION.md` and `HANDOFF.md`. The deployed 0.10.0 stable build (Addons page, P2P switch
-default ON, three hidden Playback rows) was deployed with `make FLAVOR=stable RELEASE=1 deploy`
+`VALIDATION.md` and `HANDOFF.md`. The current stable release is v0.1.1. The locally built stable
+package carrying these changes was deployed with `make FLAVOR=stable RELEASE=1 deploy`
 — `verify-deploy: 50 files match` — and the owner confirmed it works. The three `transcoder.rs`
 lossy-gate failures mentioned in older validation notes were fixed by an earlier `make check`
 alignment pass. Re-run the gates before treating any older count as current.

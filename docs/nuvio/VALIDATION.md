@@ -7,8 +7,8 @@ recorded in `MERGE-AUDIT.md`, not against a future commit. The product branch is
 The current upstream merge point, its landing commit and its gate results live in `MERGE-AUDIT.md`.
 The earlier 146-step gates — all ok (app 1491, `plx_media` 2501, `plx_screens` 2347, `plx_data`
 1667 and `plx_plex` 839; Python harness 753 tests) — and the `ci/test_disk_budget.py` flake an
-earlier run hit and a later pass removed are recorded in the dated sections below. The deployed
-0.10.0 stable build runs the v0.1.5 engine after the reverted v0.1.7 migration. A count in a dated
+earlier run hit and a later pass removed are recorded in the dated sections below. The current
+stable release is v0.1.1 and the shipping engine is v0.1.5 after the reverted v0.1.7 migration. A count in a dated
 section is evidence for that tree, not for today's — rerun `make check` before claiming a pass.
 
 ### Agent host loop (2026-11-26, uncommitted)
@@ -205,7 +205,7 @@ all three fresh synthetic fixtures passed both replay modes with zero difference
 
 ## Stable release
 
-Historical 0.8.0 package (the current package is 0.10.0) built with
+Historical 0.8.0 package (the release line is now at v0.1.1) built with
 `source ~/.cargo/env; make FLAVOR=stable RELEASE=1 ipk`.
 
 Install `com.nuvionative.app` with `tools/nv-tv.py`, import the same addons into that

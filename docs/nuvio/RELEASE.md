@@ -75,13 +75,12 @@ the tag always carry the same number.
 ## The five steps
 
 1. **Version.** Bump all three together: `pkg/appinfo.json`, `ipkroot/ctl/control`,
-   `rust-modules/Cargo.toml`. The tree is at **0.10.0** from the upstream merge. The owner decided
-   on 2026-11-29 that the fork's first public release starts its **own 0.1.x line at 0.1.0**; the
-   upstream lineage is recorded in `MERGE-AUDIT.md`, not in the version string. Two consequences
-   must be handled deliberately: the number is **lower** than the installed manual 0.10.0 build, so
-   the note tells upgraders to remove it first; and upstream's Plex v0.1.0 note and audit occupy
-   the two gate paths, so the preparation step must replace them with pointers and record that
-   replacement in `MERGE-AUDIT.md`.
+   `rust-modules/Cargo.toml`. The tree is at **0.1.1**; later releases increment this fork's own
+   0.1.x line. The owner decided on 2026-11-29 that the line starts at 0.1.0; the upstream lineage
+   is recorded in `MERGE-AUDIT.md`, not in the version string. For v0.1.0 the number was **lower**
+   than the installed manual 0.10.0 build, so its note told upgraders to remove it first; and
+   upstream's Plex v0.1.0 note and audit occupied the two gate paths, so that release's preparation
+   replaced them with pointers and recorded it in `MERGE-AUDIT.md`.
 2. **Write the documents.** Copy the templates in `docs/nuvio/release-notes/` and
    `docs/nuvio/release-audits/` to `v0.1.0.md`, fill them in, and keep them under `docs/nuvio/`.
    Run the two linters before committing:
