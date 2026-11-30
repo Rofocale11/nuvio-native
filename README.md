@@ -51,11 +51,15 @@ From the stable install on an LG webOS TV, shown with real addon data. Posters a
 
 ## Get started
 
-1. Enable **Developer Mode** on the TV and download the `.ipk` from
-   [Releases](https://github.com/Rofocale11/nuvio-native/releases). Install it with
-   [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop). This fork is not in the
-   Homebrew Channel. Root access is not required; keep the Developer Mode session renewed, or the
-   apps installed through it will be removed.
+1. Enable **Developer Mode** on the TV, then install either way:
+   - **Homebrew Channel:** under **Settings → Add repository**, enter our repository URL,
+     `https://rofocale11.github.io/nuvio-native/repo.json`, then install **Nuvio Native** from
+     **Browse**. This fork has its own repository; it is not in the default catalogue.
+   - **Direct install:** download the `.ipk` from
+     [Releases](https://github.com/Rofocale11/nuvio-native/releases) and install it with
+     [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop).
+   Root access is not required. Keep the Developer Mode session renewed, or apps installed through
+   it will be removed.
 2. Sign in with your Nuvio account to import your addons and profiles.
 3. Open **Settings → Addons** to enable addons, then pick a stream from any title's **Streams**
    button.
@@ -71,6 +75,7 @@ helper is used only to resolve trailer URLs.
 - [Torrent engine](docs/nuvio/TORRENT-ENGINE.md) — engine layers, budgets and stream resolution.
 - [TMDB](docs/nuvio/TMDB.md) — the metadata contract and where enrichment is used.
 - [Watch progress](docs/nuvio/WATCH-PROGRESS.md) — account mirror and Home refresh.
+- [Homebrew Channel repository](docs/nuvio/HOMEBREW.md) — add our repository and install from the TV.
 
 ## Attribution
 

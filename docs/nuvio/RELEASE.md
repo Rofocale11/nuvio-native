@@ -108,8 +108,8 @@ the tag always carry the same number.
 After publication, `.github/workflows/homebrew-repo.yml` serves the release through the fork's own
 Homebrew Channel repository. See `HOMEBREW.md` for the feed URL, the TV-side install steps and the
 Pages prerequisite; do not describe the feed as live before Pages is enabled and a deployment has
-succeeded. The manifest must stay a release asset — the catalogue submission points at the stable
-`releases/latest/download/` URL.
+succeeded. The manifest must stay a release asset: the feed serves that asset from a stable URL, and
+users add the repository manually rather than through the default catalogue.
 
 Oracle for this fork: `docs/nuvio/HANDOFF.md` records how earlier stable builds were made
 (`make FLAVOR=stable RELEASE=1 ipk`). The workflow does that same build, on a clean machine, with

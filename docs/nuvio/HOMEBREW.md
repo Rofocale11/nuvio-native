@@ -1,9 +1,9 @@
 # Homebrew Channel repository
 
 Nuvio Native publishes its own Homebrew Channel repository so a TV can find and update the app
-without a direct `.ipk` install. It is an **unofficial** repository: Nuvio Native is not in the
-default webosbrew catalogue (that is a separate submission), and this repository is maintained in
-this fork only.
+without a direct `.ipk` install. It is an **unofficial** repository maintained in this fork only:
+Nuvio Native is not in the default webosbrew catalogue and is not submitted there. Users add this
+repository URL once in Homebrew Channel.
 
 ## Status
 
@@ -43,6 +43,5 @@ offer 0.1.1 as an update to a 0.10.0 install.
 - `ci/nuvio_homebrew.py` is the generator and validator. `python3 ci/nuvio_homebrew.py --selftest`
   is a `make check` gate. The Homebrew Channel verifies the SHA256 on the television; a manifest
   that disagrees with its IPK is refused here rather than served.
-- A future submission to the official webosbrew catalogue would point `manifestUrl` at
-  `https://github.com/<owner>/<repo>/releases/latest/download/com.nuvionative.app.manifest.json`,
-  which the first step guarantees exists for new releases.
+- Every new release keeps the manifest as a stable release asset, so the feed needs no catalogue
+  entry and no further action after a release is published.
