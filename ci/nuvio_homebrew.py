@@ -31,7 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_ID = "com.nuvionative.app"
 TITLE = "Nuvio Native"
-SHORT_DESCRIPTION = "Fast, unofficial Nuvio client for webOS TVs — native UI, 4K/HDR, no browser."
+SHORT_DESCRIPTION = "Unofficial Nuvio client for webOS TVs — native UI, no browser. GPL-3.0-or-later"
 MANIFEST_NAME = f"{PACKAGE_ID}.manifest.json"
 REPO_JSON = "repo.json"
 DESCRIPTION_HTML = "description.html"
@@ -127,11 +127,9 @@ def description_html(*, version: str, tag: str, repo: str) -> str:
     release = f"https://github.com/{esc(repo, quote=True)}/releases/tag/{esc(tag, quote=True)}"
     source = f"https://github.com/{esc(repo, quote=True)}"
     issues = f"https://github.com/{esc(repo, quote=True)}/issues/new"
-    upstream = "https://github.com/plxnative/plx-native/blob/main/README.md"
     return "\n".join([
         "<p><strong>Nuvio Native</strong> — fast, unofficial Nuvio client for LG webOS TVs. "
-        "Native 60 fps GPU UI, 4K HEVC and Dolby Vision where the TV supports it, no Chromium "
-        "or WebView.</p>",
+        "Native 60 fps GPU UI, 4K HEVC/Dolby Vision, no Chromium or WebView.</p>",
         "<p><strong>What you get</strong></p>",
         "<p>Addon-powered library — movies, shows, catalogs and search from the addons you install.</p>",
         "<p>Native torrent playback — an in-process C engine with a bounded 32 MiB window; no Node "
@@ -144,18 +142,15 @@ def description_html(*, version: str, tag: str, repo: str) -> str:
         "PINs, resume and Up Next.</p>",
         "<p>Real diagnostics — live peers, delivery rate, buffer and engine statistics in one panel.</p>",
         "<p><strong>Attribution</strong></p>",
-        "<p>Nuvio Native — a fork of PlxNative (GPL-3.0-or-later); upstream © Gleb Linnik and "
-        "contributors.</p>",
+        "<p>Nuvio Native — free software under GPL-3.0-or-later; a fork of PlxNative with upstream "
+        "© Gleb Linnik and contributors.</p>",
         "<p>This product uses the TMDB API but is not endorsed or certified by TMDB. · "
         "www.themoviedb.org</p>",
         "<p>Posters by BetterPosters (btttr.cc); Rotten Tomatoes scores come from that addon.</p>",
         "<p>Torrent playback is powered by Nuvio Engine (GPL-3.0-or-later), built on libtorrent; "
         "its third-party notices ship with each release.</p>",
-        "<p>Independent and unofficial; not affiliated with Plex, Inc., LG Electronics Inc., The "
-        "Movie Database, Stremio or the Nuvio web app and account service. Nuvio Native uses "
-        "Nuvio or Stremio-compatible addons and the Nuvio account; their owners do not endorse "
-        "or sponsor it.</p>",
-        f"<p>Upstream project: <a href=\"{esc(upstream, quote=True)}\">PlxNative README</a>.</p>",
+        "<p>Independent and unofficial; not affiliated with Plex, Inc., LG Electronics Inc., "
+        "Stremio or Nuvio</p>",
         f"<p>Version {esc(version)} · <a href=\"{release}\">release notes</a> · "
         f"<a href=\"{source}\">source</a> · "
         f"<a href=\"{esc(issues, quote=True)}\">report a problem</a> (include the version).</p>",

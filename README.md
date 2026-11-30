@@ -51,18 +51,23 @@ From the stable install on an LG webOS TV, shown with real addon data. Posters a
 
 ## Get started
 
-1. Enable **Developer Mode** on the TV, then install either way:
-   - **Homebrew Channel:** under **Settings → Add repository**, enter our repository URL,
-     `https://rofocale11.github.io/nuvio-native/repo.json`, then install **Nuvio Native** from
-     **Browse**. This fork has its own repository; it is not in the default catalogue.
-   - **Direct install:** download the `.ipk` from
-     [Releases](https://github.com/Rofocale11/nuvio-native/releases) and install it with
-     [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop).
-   Root access is not required. Keep the Developer Mode session renewed, or apps installed through
-   it will be removed.
-2. Sign in with your Nuvio account to import your addons and profiles.
-3. Open **Settings → Addons** to enable addons, then pick a stream from any title's **Streams**
-   button.
+### Install
+
+Enable **Developer Mode** on the TV first. Then pick one install path:
+
+- **Homebrew Channel:** under **Settings → Add repository**, enter
+  `https://rofocale11.github.io/nuvio-native/repo.json`. Go back to **Browse**, open
+  **Nuvio Native** and choose **Install**.
+- **Direct install:** download the `.ipk` from
+  [Releases](https://github.com/Rofocale11/nuvio-native/releases) and install it with
+  [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop).
+
+Root access is not required. Keep the Developer Mode session renewed, or apps installed through
+it will be removed.
+
+### Sign in
+
+Open the app and sign in with your Nuvio account to import your addons and profiles.
 
 Everything runs inside the app: catalogs, the loopback shim, the playback engine and the single
 local `nuvio.redb` store. There is no separate server or companion service; a short-lived Node
@@ -89,9 +94,6 @@ Posters by BetterPosters (btttr.cc); Rotten Tomatoes scores come from that addon
 Torrent playback is powered by [Nuvio Engine](https://github.com/NuvioMedia/nuvio-engine)
 (GPL-3.0-or-later), built on libtorrent; its third-party notices ship with each release.
 
-Independent and unofficial; not affiliated with Plex, Inc., LG Electronics Inc., The Movie
-Database, Stremio or the Nuvio web app and account service. Nuvio Native is an independent fork
-that uses Nuvio or Stremio-compatible addons and the Nuvio account; their owners do not endorse
-or sponsor it.
+Independent and unofficial; not affiliated with Plex, Inc., LG Electronics Inc., Stremio or Nuvio
 
 Upstream project: [PlxNative README](https://github.com/plxnative/plx-native/blob/main/README.md).
