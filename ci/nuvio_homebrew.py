@@ -31,7 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_ID = "com.nuvionative.app"
 TITLE = "Nuvio Native"
-SHORT_DESCRIPTION = "Native Stremio-addon client for LG webOS; no server or root required."
+SHORT_DESCRIPTION = "Fast, unofficial Nuvio client for webOS TVs — native UI, 4K/HDR, no browser."
 MANIFEST_NAME = f"{PACKAGE_ID}.manifest.json"
 REPO_JSON = "repo.json"
 DESCRIPTION_HTML = "description.html"
@@ -124,19 +124,41 @@ def repo_index(manifest: dict, *, origin: str) -> dict:
 def description_html(*, version: str, tag: str, repo: str) -> str:
     """Homebrew Channel renders this as a sanitised HTML fragment, not a page."""
     esc = html.escape
-    release = f"https://github.com/{repo}/releases/tag/{esc(tag, quote=True)}"
-    issues = f"https://github.com/{repo}/issues/new"
+    release = f"https://github.com/{esc(repo, quote=True)}/releases/tag/{esc(tag, quote=True)}"
+    source = f"https://github.com/{esc(repo, quote=True)}"
+    issues = f"https://github.com/{esc(repo, quote=True)}/issues/new"
+    upstream = "https://github.com/plxnative/plx-native/blob/main/README.md"
     return "\n".join([
-        f"<p><strong>{esc(TITLE)}</strong> — native addon client for LG webOS TV. "
-        "Your Nuvio account brings in addons and profiles; watch progress syncs back. "
-        "No server or companion service, no root access.</p>",
+        "<p><strong>Nuvio Native</strong> — fast, unofficial Nuvio client for LG webOS TVs. "
+        "Native 60 fps GPU UI, 4K HEVC and Dolby Vision where the TV supports it, no Chromium "
+        "or WebView.</p>",
+        "<p><strong>What you get</strong></p>",
+        "<p>Addon-powered library — movies, shows, catalogs and search from the addons you install.</p>",
+        "<p>Native torrent playback — an in-process C engine with a bounded 32 MiB window; no Node "
+        "server and no companion service.</p>",
+        "<p>Rich detail pages — cast &amp; crew, trailers, collections and person pages from TMDB, "
+        "with artwork from BetterPosters.</p>",
+        "<p>Streams picker — choose the addon, then the stream, with resolution, codec, HDR, size "
+        "and bitrate shown up front.</p>",
+        "<p>Account features — Watchlist sync, watch progress, up to six profiles with local TV "
+        "PINs, resume and Up Next.</p>",
+        "<p>Real diagnostics — live peers, delivery rate, buffer and engine statistics in one panel.</p>",
+        "<p><strong>Attribution</strong></p>",
+        "<p>Nuvio Native — a fork of PlxNative (GPL-3.0-or-later); upstream © Gleb Linnik and "
+        "contributors.</p>",
+        "<p>This product uses the TMDB API but is not endorsed or certified by TMDB. · "
+        "www.themoviedb.org</p>",
+        "<p>Posters by BetterPosters (btttr.cc); Rotten Tomatoes scores come from that addon.</p>",
+        "<p>Torrent playback is powered by Nuvio Engine (GPL-3.0-or-later), built on libtorrent; "
+        "its third-party notices ship with each release.</p>",
+        "<p>Independent and unofficial; not affiliated with Plex, Inc., LG Electronics Inc., The "
+        "Movie Database, Stremio or the Nuvio web app and account service. Nuvio Native uses "
+        "Nuvio or Stremio-compatible addons and the Nuvio account; their owners do not endorse "
+        "or sponsor it.</p>",
+        f"<p>Upstream project: <a href=\"{esc(upstream, quote=True)}\">PlxNative README</a>.</p>",
         f"<p>Version {esc(version)} · <a href=\"{release}\">release notes</a> · "
-        f"<a href=\"https://github.com/{esc(repo, quote=True)}\">source</a></p>",
-        "<p>If the set already has a higher-numbered manual Nuvio Native build, remove it "
-        "first. Homebrew Channel installs into Developer Mode, which is removed when the "
-        "session expires.</p>",
-        f"<p><a href=\"{esc(issues, quote=True)}\">Report a problem</a> — include the version "
-        "above.</p>",
+        f"<a href=\"{source}\">source</a> · "
+        f"<a href=\"{esc(issues, quote=True)}\">report a problem</a> (include the version).</p>",
     ]) + "\n"
 
 
