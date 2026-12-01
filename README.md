@@ -73,6 +73,12 @@ Everything runs inside the app: catalogs, the loopback shim, the playback engine
 local `nuvio.redb` store. There is no separate server or companion service; a short-lived Node
 helper is used only to resolve trailer URLs.
 
+## Known Limitations
+
+- Live TV is not supported yet.
+- [May not work on some TV models](docs/nuvio/COMPATIBILITY.md).
+- Narrow scope—built around my own workflows rather than broad use cases.
+
 ## Documentation
 
 - [Architecture](docs/nuvio/ARCHITECTURE.md) — components, storage and identity.
