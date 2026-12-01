@@ -6,8 +6,11 @@ import unittest
 
 import issue_support
 from issue_support import (
-    GUIDE, has_exposed_credential, provided_fields, support_preview, support_turn, thread_revision,
+    has_exposed_credential, provided_fields, support_preview, support_turn, thread_revision,
 )
+
+# Fork Rofocale11: the fixture and the expected public text follow the fork's issue form and bot.
+# The plxnative-support:v1 marker stays upstream's spelling by design (old bot replies must count).
 
 REPORTER = {"login": "reporter", "id": 10, "type": "User"}
 BOT = {"login": "github-actions[bot]", "id": 20, "type": "Bot"}
@@ -16,7 +19,7 @@ MAINTAINER = {"login": "maintainer", "id": 30, "type": "User"}
 REPORT = {
     "state": "open", "locked": False, "assignees": [], "user": REPORTER,
     "author_association": "NONE", "title": "Playback sometimes fails",
-    "body": "### TV model\n\nOLED55C9\n\n### webOS version\n\n_Not sure_\n\n### PlxNative version\n\n0.10.0",
+    "body": "### TV model\n\nOLED55C9\n\n### webOS version\n\n_Not sure_\n\n### Nuvio Native version\n\n0.10.0",
     "labels": [{"name": "user-report"}], "type": {"name": "Bug"},
 }
 
@@ -100,12 +103,12 @@ class Support(unittest.TestCase):
 
     def test_only_vetted_public_text_can_escape_a_model_decision(self):
         turn = support_turn(REPORT, [], "public", 0)
-        related = [{"number": 1259, "url": "https://github.com/plxnative/plx-native/issues/1259",
+        related = [{"number": 1259, "url": "https://github.com/Rofocale11/nuvio-native/issues/1259",
                     "reason": "malicious model prose"}]
         decision = {"outcome": "ask", "topic": "playback_error", "category": "unclear",
                     "handoff": "private analysis for the maintainer"}
         reply = support_preview(turn, decision, related)["reply"]
-        self.assertIn(f"{GUIDE}#what-to-include-in-the-report", reply)
+        self.assertIn("It starts with **Nuvio Native**", reply)
         self.assertIn("Possibly related [#1259]", reply)
         self.assertNotIn("malicious", reply)
         self.assertNotIn("private analysis", reply)

@@ -1,4 +1,4 @@
-"""Eligibility, reply history, and fixed public diagnostics for PlxNative issue support."""
+"""Eligibility, reply history, and fixed public diagnostics for Nuvio Native issue support."""
 from __future__ import annotations
 
 import hashlib
@@ -6,34 +6,36 @@ import json
 import re
 from dataclasses import dataclass
 
-# A diagnosis is chosen from these checked-in questions and safe, documented checks.
-GUIDE = "https://plxnative.com/troubleshooting/"
+# Fork Rofocale11: these replies are posted publicly on the fork's issues. Upstream's questions
+# named PlxNative, linked plxnative.com (which this fork does not publish) and asked about Plex
+# servers and a quality ladder the shim has no transcoder for. The headings in FORM_FIELDS must stay
+# in step with .github/ISSUE_TEMPLATE/bug_report.yml or the bot re-asks answered questions.
 TOPICS = {
     "tv_model": "What is the exact TV model on the sticker or in **Settings → About This TV**?",
     "platform": "Which TV platform and version are you running? On LG, look in **Settings → About This TV**.",
-    "app_version": "Which PlxNative version are you running, including the build number if it is a nightly?",
-    "install_method": "Did you install PlxNative with Dev Manager, Homebrew Channel, or as a nightly?",
-    "reproduction": "What is the shortest sequence of steps from opening PlxNative to seeing this happen?",
+    "app_version": "Which Nuvio Native version are you running, including the build number if it is a nightly?",
+    "install_method": "Did you install Nuvio Native with Dev Manager, Homebrew Channel, or as a nightly?",
+    "reproduction": "What is the shortest sequence of steps from opening Nuvio Native to seeing this happen?",
     "home_row": "Which Home row does this happen on, and does it move while you use the remote or after you let go?",
     "library_startup": "During a slow launch, is Home still loading, or do the rows appear with blank posters?",
-    "playback_error": f"Could you copy the single line at the bottom of the playback error screen? It starts with **PlxNative**. [Where to find it]({GUIDE}#what-to-include-in-the-report)",
-    "playback_quality": "Does the same item fail on Direct Play and on a selected quality? If you only tried one, which was it?",
+    "playback_error": "Could you copy the single line at the bottom of the playback error screen? It starts with **Nuvio Native**. Fetch it before you reopen the app: the event log is emptied on every launch.",
+    "playback_quality": "Which kind of stream is it — a direct addon URL, or a torrent/debrid stream through the Nuvio Engine?",
     "playback_scope": "Does this happen with one item or several, and does it fail before playback begins or after video has started?",
     "seek_or_resume": "Does the same item play from the beginning, and does the failure start only after seeking or resuming?",
-    "playback_events": f"Could you share the relevant redacted lines from the event log, around when playback failed? [Collect the log before reopening the app]({GUIDE}#collecting-logs). Leave out tokens, addresses and private identifiers.",
-    "crash_logs": f"If PlxNative exits on its own, could you share the relevant redacted lines from the crash and event logs? [Collect the logs before reopening the app]({GUIDE}#collecting-logs). Leave out tokens, addresses and private identifiers.",
+    "playback_events": "Could you share the relevant redacted lines from the event log, around when playback failed? Fetch the log before reopening the app: it is emptied on every launch. Leave out tokens, addon URLs and private identifiers.",
+    "crash_logs": "If Nuvio Native exits on its own, could you share the relevant redacted lines from the crash and event logs? Fetch them before reopening the app: the event log is emptied on every launch. Leave out tokens, addon URLs and private identifiers.",
     "sign_in_error": "What exact error does the sign-in screen show? Please leave out any PIN, sign-in code, account details or token.",
-    "sign_in_report": f"On the sign-in failure screen, could you open **Details** and share the **Report ID** if one is shown? [Finding the Report ID]({GUIDE}#cant-sign-in-or-no-servers-are-found)",
-    "tv_clock": f"If the sign-in screen says the TV could not make a secure connection, could you check the date and time in the TV settings and say whether correcting them helps? [Sign-in troubleshooting]({GUIDE}#cant-sign-in-or-no-servers-are-found)",
-    "server_scope": "Is the Plex server on the same network as the TV or remote, and can another Plex client reach it? Please leave out server addresses and account details.",
+    "sign_in_report": "On the sign-in failure screen, could you open **Details** and share the **Report ID** if one is shown? Open Details by holding the report.",
+    "tv_clock": "If the sign-in screen says the TV could not make a secure connection, could you check the date and time in the TV settings and say whether correcting them helps?",
+    "server_scope": "Which addon provides the item, and is that addon reachable from another device on the same network? Please leave out addon URLs and account details.",
     "subtitle_track": "Which subtitle format and language are selected, and does the same problem occur with a different track?",
     "sound_output": "Does this also happen with the TV speakers, or only through a soundbar or receiver? If you use HDMI (e)ARC, is Digital Sound Out set to PCM, Auto, or Pass Through?",
 }
 FORM_FIELDS = {
     "tv_model": "TV model",
     "platform": "webOS version",
-    "app_version": "PlxNative version",
-    "install_method": "How you installed PlxNative",
+    "app_version": "Nuvio Native version",
+    "install_method": "How you installed Nuvio Native",
 }
 OPERATOR_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 # The support state of a thread is two labels. A maintainer removes HANDOFF_LABEL to give it back.
@@ -42,6 +44,8 @@ HANDOFF_LABEL = "support:handoff"
 HUMAN_HANDOFF_LABELS = {"ready", "needs-info", "duplicate", "invalid", "wontfix", HANDOFF_LABEL}
 MAX_SUPPORT_REPLIES = 2
 MAX_REPORTER_UPDATES = 2
+# Fork Rofocale11: keep the upstream marker spelling. Existing bot comments carry it; renaming the
+# regex would turn old replies into handoffs and let the bot re-ask answered questions.
 MARKER = re.compile(r"^<!-- plxnative-support:v1 topic=([a-z_]+) -->\n")
 ACKNOWLEDGEMENTS = {"thanks", "thank you", "ok", "okay", "great", "same", "me too", "+1"}
 EXPOSED_CREDENTIAL = re.compile(
@@ -212,7 +216,7 @@ def support_preview(turn, decision, related):
         if related:
             match = related[0]
             reply += f"\n\nPossibly related [#{match['number']}]({match['url']})."
-        reply += "\n\n_PlxNative support assistant_"
+        reply += "\n\n_Nuvio Native support assistant_"
     return {"phase": turn.phase, "outcome": decision.get("outcome", "quiet"),
             "category": decision.get("category", "unclear"), "topic": topic,
             "prior_replies": turn.replies, "handoff": decision.get("handoff"),
@@ -225,9 +229,10 @@ def support_instructions(turn):
     topics = "\n".join(f"- {topic}: {TOPICS[topic]}" for topic in turn.available) or "(none)"
     return f"""First-line support phase: {turn.phase}. A public reply, if allowed, is rendered from a checked-in topic.
 Read the report and conversation before deciding. The relevant reporter comment ID is {turn.reporter_comment or 'not specified'}.
-Check docs/troubleshooting.md, docs/compatibility.md and relevant implementation or the reported release when needed.
-A simulator or another TV does not establish what this firmware does. Use docs/playback-diagnostics.md for
-specialized playback evidence. A playback failure screen cannot send a sign-in Report ID.
+Check docs/nuvio/COMPATIBILITY.md, docs/nuvio/PLAYBACK.md, docs/nuvio/VALIDATION.md and the reported
+release when needed. Upstream's docs/troubleshooting.md and docs/compatibility.md describe Plex
+sign-in and Plex Media Server playback, not this fork. A simulator or another TV does not establish
+what this firmware does. A playback failure screen cannot send a sign-in Report ID.
 Classify the case as app_bug, platform_limit, configuration, feature, or unclear. Treat causal guesses as hypotheses.
 For one missing fact choose ask. For one concrete, safe diagnostic check choose check. Pick one topic
 from the list and only if the report and conversation do not already answer it. If the reporter

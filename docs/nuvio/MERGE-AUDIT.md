@@ -16,6 +16,34 @@ When rotating this audit into history, keep the heading
 **Status: merge landed at `e618494cc72818e0de23f7700e2ce4d712646a6c`.** Gate results
 are recorded below; device claims appear only in the dated post-merge sections.
 
+## Fork Rofocale11: fork-owned GitHub issue and Discussion copy (2026-12-01)
+
+Every GitHub issue/discussion surface now names Nuvio Native and keeps reports on this repository.
+All six files below are upstream-owned, so an upstream merge must re-apply them:
+
+- `.github/ISSUE_TEMPLATE/bug_report.yml` — marked. Product name, links to this repo's Discussions
+  and `docs/nuvio/COMPATIBILITY.md`, form field id `nuvio-native-version`, the failure-screen line
+  (now `Nuvio Native`, matching `plx_os::brand::UI_PRODUCT`), log instructions and privacy wording.
+  Upstream's Direct Play / quality-ladder options became direct addon vs torrent/debrid streams:
+  the fork has no transcoder.
+- `.github/ISSUE_TEMPLATE/config.yml` — marked. The three contact links now point at this repo's
+  Discussions categories.
+- `.github/DISCUSSION_TEMPLATE/compatibility.yml` — marked. Same rebranding, fork compatibility
+  doc and bug-report link; the tried list names addon streams instead of a transcoded Plex stream.
+- `ci/issue_support.py` — marked. Public bot replies and the model's support instructions now name
+  Nuvio Native, drop `plxnative.com` links and upstream Plex docs, and ask about addon streams. The
+  `plxnative-support:v1` marker regex deliberately keeps upstream's spelling so replies already
+  posted still count as this bot's. The `FORM_FIELDS` headings track the issue form's labels.
+- `ci/test_issue_support.py` — marked. Fixture headings, the related-issue URL and the expected
+  reply follow the fork; the marker test still uses upstream's spelling on purpose.
+- `ci/label-issue.py` — marked. The triage prompt describes a Stremio-addon client, not upstream's
+  Plex client.
+
+GitHub-level caveat: the live repository currently reports `has_issues: false` and
+`has_discussions: false`, so GitHub does not render these forms and still points visitors at
+upstream. Enabling Issues and Discussions in the fork's Settings, and creating the `compatibility`,
+`ideas` and `q-a` categories, is a web-only step; it cannot be done from repository files.
+
 ## Homebrew Channel repository (2026-11-30)
 
 The fork now builds a stable Homebrew Channel feed from its own releases. The feature itself is

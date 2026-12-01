@@ -1,12 +1,15 @@
+# Fork Rofocale11: this form is viewer-facing. Upstream's copy named PlxNative and sent reports to
+# the upstream repo; Nuvio Native must name itself and keep reports on this fork. The failure screen's
+# support line uses plx_os::brand::UI_PRODUCT ("Nuvio Native"), so that quoted text is corrected too.
 name: Bug report
-description: Something in PlxNative does not work, for example playback fails, the app closes or sign-in breaks.
+description: Something in Nuvio Native does not work, for example playback fails, the app closes or sign-in breaks.
 type: Bug
 labels: ["user-report"]
 body:
   - type: markdown
     attributes:
       value: |
-        This form is for something that is **broken**. If PlxNative works on your TV, please [tell me in Discussions](https://github.com/plxnative/plx-native/discussions/new?category=compatibility) instead; those reports feed the [compatibility list](https://github.com/plxnative/plx-native/blob/main/docs/compatibility.md).
+        This form is for something that is **broken**. If Nuvio Native works on your TV, please [tell me in Discussions](https://github.com/Rofocale11/nuvio-native/discussions/new?category=compatibility) instead; those reports feed the [compatibility list](https://github.com/Rofocale11/nuvio-native/blob/nuvio-native/docs/nuvio/COMPATIBILITY.md).
   - type: input
     id: tv-model
     attributes:
@@ -22,16 +25,16 @@ body:
     validations:
       required: true
   - type: input
-    id: plxnative-version
+    id: nuvio-native-version
     attributes:
-      label: PlxNative version
-      description: For example `0.7.0`, or the nightly's version.
+      label: Nuvio Native version
+      description: For example `0.10.0`, or the nightly's version.
     validations:
       required: true
   - type: dropdown
     id: install-method
     attributes:
-      label: How you installed PlxNative
+      label: How you installed Nuvio Native
       options:
         - Dev Manager (Developer Mode)
         - Homebrew Channel
@@ -43,33 +46,31 @@ body:
     id: what-happened
     attributes:
       label: What happened
-      description: What you did, what you expected, and what happened instead. For a playback failure, paste the bottom line of the failure screen (it starts with `PlxNative`) or attach a photo.
+      description: What you did, what you expected, and what happened instead. For a playback failure, paste the bottom line of the failure screen (it starts with `Nuvio Native`) or attach a photo.
     validations:
       required: true
   - type: dropdown
     id: playback-mode
     attributes:
       label: Playback details (only if this is about playback)
-      description: Was the item playing with Direct Play, or at a quality you chose?
+      description: Which addon stream failed?
       options:
         - Not about playback
-        - Direct Play
-        - A quality I chose
-        - Automatic quality
+        - Direct addon stream
+        - Torrent or debrid stream
         - Not sure
   - type: textarea
     id: logs
     attributes:
       label: Logs
       description: |
-        How to get them: https://plxnative.com/troubleshooting/#collecting-logs
-        Fetch before you reopen the app: the event log is emptied on every launch.
-        Logs contain ratingKeys (item numbers on your server), so think before posting publicly.
+        Fetch the event log before you reopen the app: it is emptied on every launch.
+        Logs contain numeric ratingKeys and addon URLs, so think before posting publicly.
       placeholder: Attach the log files here.
   - type: checkboxes
     id: privacy
     attributes:
       label: Before you submit
       options:
-        - label: I have not pasted a Plex token or a passphrase into this issue.
+        - label: I have not pasted a Nuvio token, addon URL or passphrase into this issue.
           required: true
