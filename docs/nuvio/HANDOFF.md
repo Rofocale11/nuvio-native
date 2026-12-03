@@ -6,13 +6,13 @@ Everything from "Build and TV" below is the original 2026-10-10 snapshot, kept a
 product branch is `nuvio-native` in https://github.com/Rofocale11/nuvio-native; the authoritative
 old fork is https://github.com/Rofocale11/nuvio-native-old (branch `nuvio-native`), pinned in
 `MERGE-AUDIT-HISTORY.md`. The current upstream merge point and its gate results are in
-`MERGE-AUDIT.md`. The first public fork release was v0.1.0 and the current release is v0.1.1;
+`MERGE-AUDIT.md`. The first public fork release was v0.1.0 and the current release is v0.1.2;
 `RELEASE.md` records the runbook. The shipping engine is v0.1.5 after the v0.1.7 migration was
 reverted. Facts that supersede the snapshot:
 
-- Stable builds are **v0.1.1**: `pkg/appinfo.json` and `rust-modules/Cargo.toml` carry it and the
-  stable IPK is `pkg/com.nuvionative.app_0.1.1_arm.ipk`. Debug builds emit
-  `pkg/com.nuvionative.app.debug_0.1.1_arm.ipk`. App id is `com.nuvionative.app` (debug `.debug`);
+- Stable builds are **v0.1.2**: `pkg/appinfo.json` and `rust-modules/Cargo.toml` carry it and the
+  stable IPK is `pkg/com.nuvionative.app_0.1.2_arm.ipk`. Debug builds emit
+  `pkg/com.nuvionative.app.debug_0.1.2_arm.ipk`. App id is `com.nuvionative.app` (debug `.debug`);
   `requiredPermissions` is empty. The 0.8.0 names below are historical.
 - Every durable record is in **one `nuvio.redb`** — no DB8, no `plxstorage` helper, no DB8
   permission grant. Self-heal quarantines unreadable canonical records; a 50 MiB soft budget

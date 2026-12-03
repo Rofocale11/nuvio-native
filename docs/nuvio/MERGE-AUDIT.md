@@ -16,6 +16,16 @@ When rotating this audit into history, keep the heading
 **Status: merge landed at `e618494cc72818e0de23f7700e2ce4d712646a6c`.** Gate results
 are recorded below; device claims appear only in the dated post-merge sections.
 
+## Fork Rofocale11: v0.1.2 release documents (2026-12-03)
+
+Release v0.1.2 bumps `pkg/appinfo.json`, `ipkroot/ctl/control`, `rust-modules/Cargo.toml` and
+`rust-modules/Cargo.lock` 0.1.1 → 0.1.2 and adds the canonical owner note and evidence audit
+`docs/nuvio/release-notes/v0.1.2.md` + `docs/nuvio/release-audits/v0.1.2.md`, with byte-identical
+copies (not symlinks; `ci/source_bundle.py` refuses symlinks) at `docs/release-notes/v0.1.2.md` +
+`docs/release-audits/v0.1.2.md` because `ci/check-package.py` reads those hardcoded paths and
+`ci/test_nuvio_release_docs.py` checks the mirrors stay identical. No versioned upstream document
+occupied those gate paths for v0.1.2. Version files cannot carry a comment; this records it.
+
 ## Fork Rofocale11: distinct Skip Recap segment (2026-12-03)
 
 Nuvio shows a separate "Skip Recap" for the "previously on" segment. IntroDB already supplied the

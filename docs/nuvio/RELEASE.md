@@ -75,7 +75,7 @@ the tag always carry the same number.
 ## The five steps
 
 1. **Version.** Bump all three together: `pkg/appinfo.json`, `ipkroot/ctl/control`,
-   `rust-modules/Cargo.toml`. The tree is at **0.1.1**; later releases increment this fork's own
+   `rust-modules/Cargo.toml`. The tree is at **0.1.2**; later releases increment this fork's own
    0.1.x line. The owner decided on 2026-11-29 that the line starts at 0.1.0; the upstream lineage
    is recorded in `MERGE-AUDIT.md`, not in the version string. For v0.1.0 the number was **lower**
    than the installed manual 0.10.0 build, so its note told upgraders to remove it first; and

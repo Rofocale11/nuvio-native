@@ -8,7 +8,7 @@ The current upstream merge point, its landing commit and its gate results live i
 The earlier 146-step gates — all ok (app 1491, `plx_media` 2501, `plx_screens` 2347, `plx_data`
 1667 and `plx_plex` 839; Python harness 753 tests) — and the `ci/test_disk_budget.py` flake an
 earlier run hit and a later pass removed are recorded in the dated sections below. The current
-stable release is v0.1.1 and the shipping engine is v0.1.5 after the reverted v0.1.7 migration. A count in a dated
+stable release is v0.1.2 and the shipping engine is v0.1.5 after the reverted v0.1.7 migration. A count in a dated
 section is evidence for that tree, not for today's — rerun `make check` before claiming a pass.
 The stable-install high-bitrate playback and RAM measurements, and the buffer-sizing comparison
 that came out of them, are recorded in a dated section below.
