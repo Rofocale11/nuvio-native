@@ -1154,8 +1154,11 @@ pub struct Chapter {
 
 /// Plex `Marker[]` on a leaf item — the server-detected intro / credits segments, present only
 /// with `?includeMarkers=1`. `kind` is `"intro"` | `"credits"` (PMS also emits `"commercial"` on
-/// recorded content); offsets are ms into the item. `is_final` marks a credits segment that runs
-/// to the end of the file — the usual case, and what makes "skip credits" equivalent to "finish".
+/// recorded content); offsets are ms into the item. Fork Rofocale11: Nuvio Native's own shim also
+/// emits `"recap"` for a "previously on" segment (a distinct Skip Recap pill); `kind` is read
+/// verbatim and `convert_markers` maps known kinds, dropping any it does not model. `is_final`
+/// marks a credits segment that runs to the end of the file — the usual case, and what makes
+/// "skip credits" equivalent to "finish".
 ///
 /// Verified against the live server 2026-07-29: one episode carries both an intro
 /// (0.99s–99.6s) and a `final` credits marker (3065.6s–3130.7s); two other episodes on the same

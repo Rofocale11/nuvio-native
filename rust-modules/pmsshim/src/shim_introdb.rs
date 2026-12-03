@@ -16,8 +16,10 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-/// The three segments the player can act on. `recap` is published as an `intro` marker: both sit
-/// at the front of the file and both are skipped to the same end.
+/// The three segments the player can act on. Fork Rofocale11: `recap` is published as its own
+/// `recap` marker so Nuvio can offer a distinct "Skip Recap" pill; upstream PMS knows only `intro`
+/// and `credits`. Both recap and intro sit at the front of the file and are skipped forward to
+/// their end.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Segments {
     pub intro: Option<(i64, i64)>,
@@ -85,6 +87,31 @@ impl SegmentsCache {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&key);
         }
+    }
+
+    /// Fork Rofocale11: synchronous-first-read variant. Blocks once for the bounded GET, stores
+    /// either a hit or a settled miss, and returns; the caller re-reads [`get`](Self::get). Used on
+    /// the metadata path so a cold key still publishes its markers (recap/intro/outro) on the SAME
+    /// read instead of only on a later re-read — the async [`warm`](Self::warm) ordering left a
+    /// playing item's markers empty before IntroDB answered. Policy in `introdb_segments` is
+    /// unchanged; only cold-key timing changes. Production calls [`warm_sync`](Self::warm_sync);
+    /// tests inject `fetch_fn` via [`warm_sync_with`](Self::warm_sync_with).
+    pub fn warm_sync(&self, key: String, url: String, duration_ms: i64) {
+        self.warm_sync_with(key, url, duration_ms, fetch);
+    }
+
+    /// Testable core of [`warm_sync`](Self::warm_sync): `fetch_fn(url, duration_ms)` produces the
+    /// answer; it is called once, off any held lock.
+    pub fn warm_sync_with<F>(&self, key: String, url: String, duration_ms: i64, fetch_fn: F)
+    where
+        F: FnOnce(&str, i64) -> Option<Segments>,
+    {
+        let answer = fetch_fn(&url, duration_ms);
+        let mut a = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        if a.len() > 512 {
+            a.clear();
+        }
+        a.insert(key, answer);
     }
 }
 
@@ -231,6 +258,24 @@ mod tests {
         let s = parse(&body, 1_400_000);
         assert_eq!(s.intro, None);
         assert_eq!(s.recap, Some((0, 90_000)));
+    }
+
+    /// Fork Rofocale11 regression: a cold key must be cached on the SAME read, not only a later
+    /// one. Previously a cold key returned nothing on first read (`warm` async + `None`), so a
+    /// playing item's markers were read once before IntroDB answered and Skip Recap never appeared
+    /// (Lost S2E2 `tt0411008` S2E2 recap=`(1000,122000)`; `playing item markers=0`, no re-read).
+    #[test]
+    fn synchronous_first_read_caches_recap_on_a_cold_key() {
+        let cache = SegmentsCache::default();
+        let key = "tt0411008|Some(2)|Some(2)".to_string();
+        assert!(cache.get(&key).is_none(), "starts cold");
+        let recap = Segments { intro: Some((250_528, 262_788)), recap: Some((1_000, 122_000)), outro: None };
+        cache.warm_sync_with(key.clone(), "http://unused".into(), 2_551_572, |_, _| Some(recap));
+        assert_eq!(cache.get(&key), Some(Some(recap)), "first read already carries recap");
+        // A settled miss is cached as a miss, not left cold.
+        let miss = "tt0411008|Some(2)|Some(4)".to_string();
+        cache.warm_sync_with(miss.clone(), "http://unused".into(), 2_595_604, |_, _| None);
+        assert_eq!(cache.get(&miss), Some(None));
     }
 
     #[test]

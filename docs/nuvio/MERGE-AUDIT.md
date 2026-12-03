@@ -16,6 +16,31 @@ When rotating this audit into history, keep the heading
 **Status: merge landed at `e618494cc72818e0de23f7700e2ce4d712646a6c`.** Gate results
 are recorded below; device claims appear only in the dated post-merge sections.
 
+## Fork Rofocale11: distinct Skip Recap segment (2026-12-03)
+
+Nuvio shows a separate "Skip Recap" for the "previously on" segment. IntroDB already supplied the
+recap timing, but the shim published it as an `intro` marker only when no intro existed, so most
+episodes could not skip it and the rest saw it mislabeled "Skip Intro". The shim now publishes a
+distinct `recap` PMS marker alongside the intro; the app parses it as a third `MarkerKind` that
+shares the intro's face, seek behaviour and skip preference, with its own localized copy.
+
+The feature itself is fork-only (`pmsshim/shim_pms.rs`, `shim_introdb.rs`, `shim_probe.rs`, where a
+named "previously on" / recap chapter now produces a distinct `recap` marker instead of folding into
+the intro and a named recap no longer satisfies `has_intro`), and the new copy is added through the
+fork-owned `nuvio-locales/brand.json`. These upstream-owned files carry in-place
+`Fork Rofocale11:` markers and must be re-applied on an upstream merge:
+
+- `rust-modules/data/src/metadata.rs` — new `MarkerKind::Recap` variant, `"recap"` wire parsing, and
+  a regression test.
+- `rust-modules/appkit/src/skip_pill.rs` — recap's "Skip Recap" / "Watch Recap" labels and its test.
+- `rust-modules/appkit/src/skip_policy.rs` — recap shares the intro's grant/mode.
+- `rust-modules/appkit/src/hud_format/compile.rs` — recap uses the intro geometry face, which is
+  sized to the wider of the intro/recap labels; two new `AppLabels` fields.
+- `rust-modules/appkit/src/hud_format/compile_tests.rs` and `lint_text.rs` — the new labels join the
+  compile corpus and the every-language text-fit lint.
+- `rust-modules/src/app/playback.rs` — recap counted as a Skip Intro telemetry use.
+- `rust-modules/src/app/preferences.rs` — recap routes through the intro preference row.
+
 ## Fork Rofocale11: Nuvio redb persistent shared-temp rung (2026-12-03)
 
 `nuvio_data_dir()` now tries `/media/developer/temp/<appid>-nuvio` after `/media/developer/<appid>.nuvio`

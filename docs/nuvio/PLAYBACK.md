@@ -65,7 +65,7 @@ recover. Line anchors below are snapshots — prefer the symbol when one drifts:
 | `Stream(type 2)` per audio track, in order: `codec`, `channels`, `languageCode`, `title`, `default`/`selected` | `p.audio` (`profile` 60 → `DTS-HD MA`, 30 on eac3/truehd → Atmos `title`/`displayTitle`) |
 | `Stream(type 3)` per embedded sub, in order: `codec`, `languageCode`, `title`, `forced`, `default` | `p.subtitles` |
 | `Part.size`, `Part.duration`, `Media.duration` | `p.size`, `p.duration_ms` |
-| `Chapter[]` and `Marker[]` (intro / credits) | `p.chapters` (all chapters read during the same probe) and markers in precedence order: a named chapter, then IntroDB (intro / recap / outro by IMDb id + aired-order S/E), then SkipDB `outro`, then the 30-second synthesized tail |
+| `Chapter[]` and `Marker[]` (intro / recap / credits) | `p.chapters` (all chapters read during the same probe) and markers in precedence order: a named chapter, then IntroDB (intro, recap and outro by IMDb id + aired-order S/E; the recap is its own `recap` marker with a "Skip Recap" pill, offered alongside the intro), then SkipDB `outro`, then the 30-second synthesized tail |
 
 Until the probe answers, label guesses are acceptable for the **detail page** only; a play must
 not start on guessed fields. The Nuvio route fetches this decision BEFORE queueing or

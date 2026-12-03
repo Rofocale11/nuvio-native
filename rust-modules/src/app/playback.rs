@@ -2236,7 +2236,11 @@ fn perform_skip_prompt(player: &mut plx_media::player::machine::Player,
     bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::MarkSkipped(pr.marker));
             plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
                 feature: match pr.kind {
-                    plx_data::metadata::MarkerKind::Intro => plx_telemetry::diag::schema::Feature::SkipIntro,
+                    // Fork Rofocale11: a recap is a front-of-file skip like the intro; the telemetry
+                    // schema has no recap feature, so count it as a Skip Intro use.
+                    plx_data::metadata::MarkerKind::Intro | plx_data::metadata::MarkerKind::Recap => {
+                        plx_telemetry::diag::schema::Feature::SkipIntro
+                    }
                     plx_data::metadata::MarkerKind::Credits => {
                         plx_telemetry::diag::schema::Feature::SkipCredits
                     }

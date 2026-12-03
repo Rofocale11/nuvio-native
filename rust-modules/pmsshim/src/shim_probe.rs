@@ -171,9 +171,7 @@ pub fn intro_marker(info: &ProbeInfo) -> Option<Value> {
         let t = c.title.to_ascii_lowercase();
         (t.contains("intro")
             || t.contains("opening")
-            || t.contains("titles")
-            || t.contains("recap")
-            || t.contains("previously on"))
+            || t.contains("titles"))
             && c.start_ms >= 0
             && c.end_ms > c.start_ms
             && c.start_ms <= dur / 10
@@ -181,6 +179,31 @@ pub fn intro_marker(info: &ProbeInfo) -> Option<Value> {
     })?;
     Some(json!({
         "type": "intro",
+        "startTimeOffset": c.start_ms,
+        "endTimeOffset": c.end_ms,
+        "final": false
+    }))
+}
+
+/// Fork Rofocale11: the PMS `recap` marker a named "previously on" / recap chapter makes, which
+/// drives the app's Skip Recap pill. Nuvio offers it distinctly from the title sequence. Same
+/// narrow geometry as [`intro_marker`]: near the start AND short. `has_recap` keeps the crowd-sourced
+/// IntroDB recap from doubling a named one.
+pub fn recap_marker(info: &ProbeInfo) -> Option<Value> {
+    let dur = info.duration_ms;
+    if dur <= 0 {
+        return None;
+    }
+    let c = info.chapters.iter().find(|c| {
+        let t = c.title.to_ascii_lowercase();
+        (t.contains("recap") || t.contains("previously on"))
+            && c.start_ms >= 0
+            && c.end_ms > c.start_ms
+            && c.start_ms <= dur / 10
+            && c.end_ms <= (dur / 4).min(600_000)
+    })?;
+    Some(json!({
+        "type": "recap",
         "startTimeOffset": c.start_ms,
         "endTimeOffset": c.end_ms,
         "final": false
@@ -708,6 +731,30 @@ mod tests {
         assert_eq!(m["startTimeOffset"], 0);
         assert_eq!(m["endTimeOffset"], 90_000);
         assert_eq!(m["final"], false);
+    }
+
+    /// Fork Rofocale11: a named recap / "previously on" chapter is its OWN Skip Recap marker,
+    /// distinct from the title-sequence intro.
+    #[test]
+    fn a_named_recap_chapter_becomes_a_distinct_recap_marker() {
+        let p = ProbeInfo {
+            duration_ms: 2_700_000,
+            chapters: vec![
+                Chapter { start_ms: 0, end_ms: 90_000, title: "Previously On".into() },
+                Chapter { start_ms: 90_000, end_ms: 150_000, title: "Opening Titles".into() },
+            ],
+            ..Default::default()
+        };
+        let r = recap_marker(&p).expect("a short recap chapter");
+        assert_eq!(r["type"], "recap");
+        assert_eq!(r["startTimeOffset"], 0);
+        assert_eq!(r["endTimeOffset"], 90_000);
+        // The recap chapter does NOT count as the title-sequence intro.
+        assert_eq!(intro_marker(&p).unwrap()["type"], "intro", "a separate opening still fills the intro");
+        // And a lone recap chapter is not an intro.
+        let recap_only = ProbeInfo { duration_ms: 2_700_000, chapters: vec![Chapter { start_ms: 0, end_ms: 90_000, title: "Recap".into() }], ..Default::default() };
+        assert!(intro_marker(&recap_only).is_none(), "recap is not the title sequence");
+        assert!(recap_marker(&recap_only).is_some());
     }
 
     #[test]

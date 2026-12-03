@@ -1288,13 +1288,18 @@ fn convert_chapters(chapters: &[plx_plex::plex::Chapter]) -> Vec<Chapter> {
         .collect()
 }
 
-/// Which timeline segment a [`Marker`] describes. Only the two the player acts on are modelled —
-/// PMS also emits `commercial` on recorded content, which [`convert_markers`] drops, so an
-/// unhandled kind can never be mistaken for one of these.
+/// Which timeline segment a [`Marker`] describes. PMS also emits `commercial` on recorded
+/// content, which [`convert_markers`] drops, so an unhandled kind can never be mistaken for one of
+/// these.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum MarkerKind {
     Intro,
+    /// Fork Rofocale11: the "previously on" segment at the front of an episode. Nuvio shows a
+    /// distinct Skip Recap pill for it; upstream PMS has no such kind, so the shim publishes a
+    /// `recap` marker for IntroDB's recap segment. It is offered alongside the intro, not instead
+    /// of it, and follows the intro's skip policy and seek behaviour.
+    Recap,
     Credits,
 }
 
@@ -1327,6 +1332,10 @@ fn convert_markers(markers: &[plx_plex::plex::Marker], duration_ms: i64) -> Vec<
         .filter_map(|m| {
             let kind = match m.kind.as_str() {
                 "intro" => MarkerKind::Intro,
+                // Fork Rofocale11: IntroDB recaps arrive as a distinct `recap` marker so the
+                // viewer gets a "Skip Recap" pill instead of a mislabeled "Skip Intro" (or no
+                // offer at all when an intro was also present).
+                "recap" => MarkerKind::Recap,
                 "credits" => MarkerKind::Credits,
                 _ => return None,
             };
@@ -6256,6 +6265,24 @@ mod marker_tests {
         // not defaulted into one of the two, or the pill would offer to skip an ad break as an intro.
         assert!(convert_markers(&[wire("commercial", 10, 20, false)], 0).is_empty());
         assert!(convert_markers(&[wire("", 10, 20, false)], 0).is_empty());
+    }
+
+    /// Fork Rofocale11: IntroDB publishes a recap alongside the intro for most episodes; the shim
+    /// sends it as its own `recap` marker so the pill can say "Skip Recap" instead of folding it
+    /// into the intro (and dropping it whenever an intro was present). It is a front-of-file
+    /// segment that seeks forward like an intro, never a `final` one.
+    #[test]
+    fn a_recap_marker_survives_parsing_as_its_own_front_segment() {
+        let m = convert_markers(&[
+            wire("recap", 0, 90_000, false),
+            wire("intro", 95_000, 150_000, false),
+        ], 1_400_000);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].kind, MarkerKind::Recap);
+        assert!(!m[0].final_seg);
+        assert_eq!(m[1].kind, MarkerKind::Intro);
+        assert_eq!(marker_at(&m, 50_000).unwrap().kind, MarkerKind::Recap);
+        assert_eq!(marker_at(&m, 100_000).unwrap().kind, MarkerKind::Intro);
     }
 
     #[test]

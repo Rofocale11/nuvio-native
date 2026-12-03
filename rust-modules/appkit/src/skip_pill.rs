@@ -53,6 +53,9 @@ impl Prompt {
     pub fn label(&self) -> &'static str {
         match self.kind {
             MarkerKind::Intro => plx_os::i18n::msg::widgets_skip_intro(),
+            // Fork Rofocale11: Nuvio names the "previously on" segment in the pill, rather than
+            // shipping every front-of-file segment as "Skip Intro".
+            MarkerKind::Recap => plx_os::i18n::msg::widgets_skip_recap(),
             MarkerKind::Credits => plx_os::i18n::msg::widgets_skip_credits(),
         }
     }
@@ -61,6 +64,7 @@ impl Prompt {
     pub fn watch_label(&self) -> &'static str {
         match self.kind {
             MarkerKind::Intro => plx_os::i18n::msg::widgets_watch_intro(),
+            MarkerKind::Recap => plx_os::i18n::msg::widgets_watch_recap(),
             MarkerKind::Credits => plx_os::i18n::msg::widgets_next_credits(),
         }
     }
@@ -131,7 +135,12 @@ mod tests {
         let _en = plx_os::i18n::language_on_this_thread_for_test(plx_os::i18n::Preference::En);
         let row = crate::player_hud::motion::HudMotion::new();
         let (watch, skip) = (Rect::new(900.0, 800.0, 200.0, 64.0), Rect::new(1116.0, 800.0, 232.0, 64.0));
-        for (kind, filled, cancel) in [(MarkerKind::Intro, "Skip Intro", "Watch Intro"), (MarkerKind::Credits, "Skip Credits", "Watch Credits")] {
+        for (kind, filled, cancel) in [
+            (MarkerKind::Intro, "Skip Intro", "Watch Intro"),
+            // Fork Rofocale11: the recap gets its own copy, not the intro's.
+            (MarkerKind::Recap, "Skip Recap", "Watch Recap"),
+            (MarkerKind::Credits, "Skip Credits", "Watch Credits"),
+        ] {
             let drawn = |automatic: bool| {
                 let prompt = Prompt { automatic, ..prompt_for(marker(kind)) };
                 let mut runs = Vec::new();

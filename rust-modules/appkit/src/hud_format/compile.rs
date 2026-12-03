@@ -103,6 +103,10 @@ pub struct AppLabels {
     /// the Skip pill over an intro
     pub skip_intro: String,
     pub watch_intro: String,
+    /// Fork Rofocale11: the Skip / Watch pill over a recap. The recap uses the intro face's
+    /// geometry, so the face is sized to the wider of the two labels in each language.
+    pub skip_recap: String,
+    pub watch_recap: String,
     /// the Skip pill over credits
     pub skip_credits: String,
     /// the Info card's From the Beginning button
@@ -129,6 +133,8 @@ impl AppLabels {
             watch_credits: msg::widgets_next_credits_in(cx).to_owned(),
             skip_intro: msg::widgets_skip_intro_in(cx).to_owned(),
             watch_intro: msg::widgets_watch_intro_in(cx).to_owned(),
+            skip_recap: msg::widgets_skip_recap_in(cx).to_owned(),
+            watch_recap: msg::widgets_watch_recap_in(cx).to_owned(),
             skip_credits: msg::widgets_skip_credits_in(cx).to_owned(),
             from_beginning: msg::widgets_info_from_beginning_in(cx).to_owned(),
             go_to_show: msg::widgets_info_go_show_in(cx).to_owned(),
@@ -222,9 +228,12 @@ impl SkipKind {
     pub const ALL: [Self; 4] = [Self::Intro, Self::Credits, Self::WatchIntro, Self::WatchCredits];
     pub fn for_prompt(prompt: crate::skip_pill::Prompt) -> Self {
         match (prompt.kind, prompt.automatic) {
-            (plx_data::metadata::MarkerKind::Intro, false) => Self::Intro,
+            // Fork Rofocale11: a recap uses the intro face's geometry — same front-of-file pill and
+            // countdown pair — while `Prompt::label()` supplies the distinct "Skip/Watch Recap" copy
+            // at draw time. No new compiled HUD package faces are needed.
+            (plx_data::metadata::MarkerKind::Intro | plx_data::metadata::MarkerKind::Recap, false) => Self::Intro,
             (plx_data::metadata::MarkerKind::Credits, false) => Self::Credits,
-            (plx_data::metadata::MarkerKind::Intro, true) => Self::WatchIntro,
+            (plx_data::metadata::MarkerKind::Intro | plx_data::metadata::MarkerKind::Recap, true) => Self::WatchIntro,
             (plx_data::metadata::MarkerKind::Credits, true) => Self::WatchCredits,
         }
     }
@@ -2464,9 +2473,24 @@ impl<'e, 'p> Env<'e, 'p> {
             let l = up_next::layout_at(RowAnchor { right: edge(run), top: union.y, h: union.h }, w_filled, w_watch);
             (l.credits, l.next)
         };
-        let (watch_intro, skip_intro) = pair(&self.labels.skip_intro, &self.labels.watch_intro);
+        // Fork Rofocale11: the recap uses the intro face, so size that face to the WIDER of the
+        // intro and recap labels (some languages' "Skip/Watch Recap" is longer) — otherwise the
+        // recap text would overflow the pill, which `Button::draw` centres but does not clip.
+        let skip_intro_label = if self.measure.width_str(&self.labels.skip_recap, theme::size::BODY, true)
+            > self.measure.width_str(&self.labels.skip_intro, theme::size::BODY, true) {
+            &self.labels.skip_recap
+        } else {
+            &self.labels.skip_intro
+        };
+        let watch_intro_label = if self.measure.width_str(&self.labels.watch_recap, theme::size::BODY, true)
+            > self.measure.width_str(&self.labels.watch_intro, theme::size::BODY, true) {
+            &self.labels.watch_recap
+        } else {
+            &self.labels.watch_intro
+        };
+        let (watch_intro, skip_intro) = pair(skip_intro_label, watch_intro_label);
         let (watch_credits, skip_credits) = pair(&self.labels.skip_credits, &self.labels.watch_credits);
-        let skip = [single(&self.labels.skip_intro), single(&self.labels.skip_credits), skip_intro, skip_credits];
+        let skip = [single(skip_intro_label), single(&self.labels.skip_credits), skip_intro, skip_credits];
         let watch = [Rect::default(), Rect::default(), watch_intro, watch_credits];
         let row = match (floor, align) {
             (Some(f), "start") => Rect::new(union.x, union.y, f, union.h),

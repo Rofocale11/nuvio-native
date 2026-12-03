@@ -75,7 +75,7 @@ decode — are named in the last section and are not counted as fork additions.
   IntroDB `outro` keyed by IMDb id and aired-order season/episode, then a SkipDB `outro`, then the
   original 30-second tail. A short named opening chapter — starting in the first tenth and ending
   within the first quarter, or ten minutes — is published as an `intro` marker for Skip Intro;
-  IntroDB's `intro`/`recap` fills the same slot when the file has no named opening. Generic
+  IntroDB's `intro` fills the same slot when the file has no named opening, and its `recap` ("previously on") is published as its own `recap` marker with a distinct "Skip Recap" pill alongside the intro. Generic
   `Chapter N` titles are not boundaries. Both crowd-sourced readers warm off the metadata path and
   cache the answer, and every answer travels as an ordinary PMS marker, so the app's existing chain
   handles them.

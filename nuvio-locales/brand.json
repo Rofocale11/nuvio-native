@@ -232,6 +232,22 @@
     }
   },
   "add": {
+    "widgets.skip.recap": {
+      "description": "Player action that skips the offered 'previously on' recap segment at the front of an episode. Deliberately the same English copy in every language.",
+      "en": "Skip Recap", "es": "Skip Recap", "be": "Skip Recap",
+      "ca": "Skip Recap", "fr": "Skip Recap", "it": "Skip Recap",
+      "pt": "Skip Recap", "de": "Skip Recap", "hu": "Skip Recap",
+      "ru": "Skip Recap", "pl": "Skip Recap", "nl": "Skip Recap",
+      "hr": "Skip Recap"
+    },
+    "widgets.watch.recap": {
+      "description": "Cancellation action for the automatic recap skip prompt: keep watching the recap. Deliberately the same English copy in every language.",
+      "en": "Watch Recap", "es": "Watch Recap", "be": "Watch Recap",
+      "ca": "Watch Recap", "fr": "Watch Recap", "it": "Watch Recap",
+      "pt": "Watch Recap", "de": "Watch Recap", "hu": "Watch Recap",
+      "ru": "Watch Recap", "pl": "Watch Recap", "nl": "Watch Recap",
+      "hr": "Watch Recap"
+    },
     "settings.addons.sync": {
       "description": "Settings > Addons action row: pull the Nuvio cloud addon list and refresh the catalogs.",
       "en": "Sync addons", "es": "Sincronizar addons", "be": "Сінхранізаваць дадаткі",

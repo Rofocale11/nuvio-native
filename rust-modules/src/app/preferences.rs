@@ -131,7 +131,9 @@ pub(super) fn execute_marker(command: PreferenceCmd, view: plx_appkit::skip_poli
         if scope == 0 || scope != view.scope || !view.granted(kind) {
             let _ = reply.send(false); return;
         }
-        choose_setting(match kind { plx_data::metadata::MarkerKind::Intro => Choice::IntroSkip(mode),
+        // Fork Rofocale11: a recap shares the intro's preference row (there is no separate recap
+        // setting); it can only reach here through that row's ChooseMarker command.
+        choose_setting(match kind { plx_data::metadata::MarkerKind::Intro | plx_data::metadata::MarkerKind::Recap => Choice::IntroSkip(mode),
             plx_data::metadata::MarkerKind::Credits => Choice::CreditsSkip(mode) }, reply);
     }
 }

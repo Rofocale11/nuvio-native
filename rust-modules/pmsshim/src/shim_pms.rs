@@ -4321,8 +4321,14 @@ impl Shim {
         }
         let url = crate::shim_introdb::url(&imdb, season, episode);
         plx_base::eventlog::log(&format!("introdb: {key} warming {url}"));
-        self.introdb.warm(key, url, duration_ms);
-        None
+        // Fork Rofocale11: synchronous-first-read. Block once for the bounded GET so THIS read
+        // already carries the marker (recap/intro/outro); previously a cold key returned `None`
+        // here and only a later re-read saw it, but a playing item's markers are read once. The
+        // conservative `segment()` filtering and `no_*` handling in `fetch`/`parse` are unchanged.
+        self.introdb.warm_sync(key.clone(), url, duration_ms);
+        let hit = self.introdb.get(&key).flatten();
+        plx_base::eventlog::log(&format!("introdb: {key} first-read -> {hit:?}"));
+        hit
     }
 
     fn slot(&self, rk: i64, ident: &Ident) -> Option<Arc<StreamSlot>> {
@@ -6873,6 +6879,7 @@ impl Shim {
             // are filled first; the crowd-sourced readers only supply what is left.
             let mut markers: Vec<Value> = Vec::new();
             let mut has_intro = false;
+            let mut has_recap = false;
             let mut has_credits = false;
             // Pre-probe the leading stream once the list is complete, off this request: the play that
             // usually follows a detail page then finds real fields (and a warmed source) waiting.
@@ -6937,6 +6944,11 @@ impl Shim {
                         has_intro = true;
                         markers.push(m);
                     }
+                    // Fork Rofocale11: a named recap / "previously on" chapter is its own Skip Recap.
+                    if let Some(m) = crate::shim_probe::recap_marker(p) {
+                        has_recap = true;
+                        markers.push(m);
+                    }
                     // publish the whole chapter list too. The app already parses
                     // PMS `Chapter[]` into its Chapters strip; the shim simply never had any rows
                     // to give it before the probe started reading them.
@@ -6973,14 +6985,30 @@ impl Shim {
             // first read starts ONE bounded GET and publishes nothing, a later read of the same
             // item gets the cached answer. They publish the same PMS Marker shape as a chapter.
             let duration = row["duration"].as_i64().unwrap_or(0);
-            if !has_intro || !has_credits {
+            if !has_intro || !has_recap || !has_credits {
                 if let Some(seg) = self.introdb_segments(&ident, duration) {
                     plx_base::eventlog::log(&format!(
                         "introdb: rk={rk} intro={:?} recap={:?} outro={:?}",
                         seg.intro, seg.recap, seg.outro
                     ));
+                    // Fork Rofocale11: Nuvio offers a distinct "Skip Recap" for the "previously
+                    // on" segment. Publish the recap as its own marker rather than folding it into
+                    // the intro: `intro.or(recap)` used to DROP the recap on every episode that
+                    // had both (most of them), and mislabeled the ones it did show as "Skip Intro".
+                    // Recap and intro are both front-of-file segments the player skips forward
+                    // through, so they coexist and share the intro's skip policy.
+                    if !has_recap {
+                        if let Some((start, end)) = seg.recap {
+                            markers.push(json!({
+                                "type": "recap",
+                                "startTimeOffset": start,
+                                "endTimeOffset": end,
+                                "final": false
+                            }));
+                        }
+                    }
                     if !has_intro {
-                        if let Some((start, end)) = seg.intro.or(seg.recap) {
+                        if let Some((start, end)) = seg.intro {
                             markers.push(json!({
                                 "type": "intro",
                                 "startTimeOffset": start,
@@ -9891,6 +9919,49 @@ mod playback_regressions {
         let credits = markers.iter().find(|m| m["type"] == "credits").expect("credits");
         assert_eq!(credits["startTimeOffset"], 1_200_000);
         assert_eq!(credits["final"], true);
+    }
+
+    /// Fork Rofocale11: Nuvio shows a distinct Skip Recap for the "previously on" segment. A
+    /// warmed IntroDB answer that has BOTH a recap and an intro must publish both markers: the old
+    /// `intro.or(recap)` shipped only the intro and dropped the recap on nearly every episode.
+    #[test]
+    fn warmed_recap_and_intro_are_both_published_as_distinct_markers() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1254207".into(),
+        });
+        shim.introdb.put_for_test(
+            "tt1254207|None|None".into(),
+            Some(crate::shim_introdb::Segments {
+                intro: Some((95_000, 150_000)),
+                recap: Some((0, 90_000)),
+                outro: None,
+            }),
+        );
+        shim.probes.set_prober(Arc::new(|_, _| {
+            Ok(crate::shim_probe::ProbeInfo {
+                container: "mkv".into(),
+                duration_ms: 1_260_000,
+                video_decodable: true,
+                chapters: vec![
+                    crate::shim_probe::Chapter { title: "Chapter 1".into(), start_ms: 0, end_ms: 1_260_000 },
+                ],
+                ..Default::default()
+            })
+        }));
+        let (row, _, _) = shim.item_probed(rk, Some(0)).expect("a probed item");
+        let markers = row["Marker"].as_array().expect("markers on the item");
+        assert_eq!(markers.len(), 2, "both front-of-file segments are offered");
+        let recap = markers.iter().find(|m| m["type"] == "recap").expect("a recap marker");
+        assert_eq!(recap["startTimeOffset"], 0);
+        assert_eq!(recap["endTimeOffset"], 90_000);
+        let intro = markers.iter().find(|m| m["type"] == "intro").expect("an intro marker");
+        assert_eq!(intro["startTimeOffset"], 95_000);
+        assert_eq!(intro["endTimeOffset"], 150_000);
     }
 
     /// IntroDB keys TV by the SERIES IMDb id + S/E, not by an episode's own IMDb id. Prefer the

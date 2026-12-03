@@ -51,6 +51,9 @@ fn labels() -> AppLabels {
         watch_credits: msg::widgets_next_credits().to_owned(),
         skip_intro: msg::widgets_skip_intro().to_owned(),
         watch_intro: msg::widgets_watch_intro().to_owned(),
+        // Fork Rofocale11: the recap shares the intro face; the lint corpus checks its copy too.
+        skip_recap: msg::widgets_skip_recap().to_owned(),
+        watch_recap: msg::widgets_watch_recap().to_owned(),
         skip_credits: msg::widgets_skip_credits().to_owned(),
         from_beginning: msg::widgets_info_from_beginning().to_owned(),
         go_to_show: msg::widgets_info_go_show().to_owned(),
