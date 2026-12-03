@@ -44,4 +44,10 @@ offer 0.1.1 as an update to a 0.10.0 install.
   is a `make check` gate. The Homebrew Channel verifies the SHA256 on the television; a manifest
   that disagrees with its IPK is refused here rather than served.
 - Every new release keeps the manifest as a stable release asset, so the feed needs no catalogue
-  entry and no further action after a release is published.
+  entry. BUT the `release: published` trigger does NOT fire for a release created by
+  `build-ipk.yml`, because GitHub never starts a workflow from an event caused by `GITHUB_TOKEN`;
+  the push trigger only fires on changes to this workflow, `ci/nuvio_homebrew.py`,
+  `ci/dependencies.json` or `ci/check-python-steps.txt`. After a tagged release, re-run the feed
+  explicitly: `gh workflow run homebrew-repo.yml -R Rofocale11/nuvio-native`, then check
+  `https://rofocale11.github.io/nuvio-native/com.nuvionative.app.manifest.json` serves the new
+  version with a matching sha256.
