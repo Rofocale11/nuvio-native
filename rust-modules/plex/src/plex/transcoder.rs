@@ -607,7 +607,7 @@ impl Client {
                 &if forced { forced_direct_profile_for(caps) } else { profile_for(caps) },
             );
         if self.is_nuvio() {
-            // Fork Rofocale11: the shim's `/decision` waits for the torrent engine to discover
+            // Fork Nuvio: the shim's `/decision` waits for the torrent engine to discover
             // peers and hand back a URL, sending no bytes while it waits. The ordinary deadline
             // policy adds a 15 s silence watchdog on top of the 120 s absolute deadline, which
             // threw a playback error before a cold source could answer. The deadline-only path
@@ -1537,7 +1537,7 @@ mod tests {
     /// Auto direct-play list and its copy lane and in Force Direct Play's; and the lossless set is
     /// untouched either way.
     ///
-    /// Fork Rofocale11: Opus is app-decoded to stereo PCM on this fork (commit 7c5064a7b), so the
+    /// Fork Nuvio: Opus is app-decoded to stereo PCM on this fork (commit 7c5064a7b), so the
     /// Force Direct Play list also carries `opus`; the upstream expectation omitted it.
     #[test]
     fn the_lossy_gate_adds_dca_to_both_profiles_and_off_changes_nothing() {

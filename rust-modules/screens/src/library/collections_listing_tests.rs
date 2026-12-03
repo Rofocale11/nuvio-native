@@ -1,7 +1,7 @@
 // The Collections page as a mounted screen: it asks the store for the section's collections
 // (type 18), wears the crumb instead of the library header, captions its tiles with the member
 // count, and hands the section back to the full grid when left.
-// Fork Rofocale11: the deleted header control was Collections; on this fork the grid's first
+// Fork Nuvio: the deleted header control was Collections; on this fork the grid's first
 // control is Catalogs and the options (`MORE`) pill no longer exists, so neither can be a stop.
 use super::*;
 use plx_data::browse::LibraryType;

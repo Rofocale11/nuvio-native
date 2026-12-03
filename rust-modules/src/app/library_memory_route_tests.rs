@@ -57,7 +57,7 @@ fn collections_restores_from_saved_preferences_for_the_same_profile() {
     let key = sections[0].key;
     assert_eq!(sections[FILM_CLUB].key, key, "both fixture servers use this PMS key");
     let collections = AppArg::LibraryCollections { section: u32::try_from(key).unwrap() };
-    // Fork Rofocale11: the Collections page has no header control any more (Catalogs took the
+    // Fork Nuvio: the Collections page has no header control any more (Catalogs took the
     // slot), so push it by command to keep the durable-view assertion.
     w.open_collections();
     assert!(w.d.top_arg() == Some(&collections), "premise: the Collections page is up");

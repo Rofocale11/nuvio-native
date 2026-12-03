@@ -437,7 +437,7 @@ all four on the 7500PSC; see the device verification section above.
 
 ## Limitations
 
-<!-- Fork Rofocale11: DTS/TrueHD conversion was listed here as follow-up work; it is now
+<!-- Fork Nuvio: DTS/TrueHD conversion was listed here as follow-up work; it is now
      implemented for Auto (in-app stereo PCM) and must be re-checked on every merge. -->
 Watch state/key table and account backend session persistence across TV reboot and the P7 HDR10
 fallback were confirmed on the 7500PSC on 2026-11-25 (see the device verification section above).

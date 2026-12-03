@@ -3998,7 +3998,7 @@ impl AmbientWash {
     /// [`theme::SURFACE_APP`] is snapped to exact codes for the `GL_DITHER` reason in its own doc,
     /// so that is the unit this value is reasoned in.) Its own method because the corner springs are
     /// private.
-    // Fork Rofocale11: restore the old fork's multicolour ground under the Home grid — flatten
+    // Fork Nuvio: restore the old fork's multicolour ground under the Home grid — flatten
     // only when all four corners really are one colour, not merely past the grid cull.
     /// Are the four corners the SAME colour, within `eps`? Only then is a flat clear the same
     /// picture as the gradient it replaces.

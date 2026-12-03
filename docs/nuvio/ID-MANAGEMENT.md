@@ -14,7 +14,7 @@ The shim gives the UI a numeric key and remembers — or decodes — the string 
 
 ## The one durable store
 
-Fork Rofocale11: all Nuvio Native state lives in a single `nuvio.redb` under `<data>/shim/`.
+Fork Nuvio: all Nuvio Native state lives in a single `nuvio.redb` under `<data>/shim/`.
 In particular:
 
 - **The key table** lives in `plx_nuvio_store`'s `Table::Keys` as one JSON row. The old fork's

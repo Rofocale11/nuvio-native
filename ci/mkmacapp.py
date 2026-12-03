@@ -283,7 +283,7 @@ def main():
 
     # paths::app_dir resolves Contents/Resources: both fonts and the dynamically
     # loaded native subtitle renderer must be placed there.
-    # Fork Rofocale11: keep `public-roots.pem` (Mozilla's CA list) in the macOS app's Resources —
+    # Fork Nuvio: keep `public-roots.pem` (Mozilla's CA list) in the macOS app's Resources —
     # it is NuvioNative's roots-mode fallback trust store for public Stremio addon and Nuvio
     # account HTTPS, whose issuers a 2020 TV firmware predates. Upstream's font-only list omits it,
     # which would make the bundled app lose that trust on hosts backed by the same root set.

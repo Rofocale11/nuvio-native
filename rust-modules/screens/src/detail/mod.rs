@@ -42,7 +42,7 @@ use plx_ui::frame::Budget;
 use plx_ui::hero_logo::{HeroLogo, LogoRung};
 use plx_ui::label::HAlign;
 use plx_machine::machine::{
-    // Fork Rofocale11: `RequestId` addresses the My List effect's reply to this page instance.
+    // Fork Nuvio: `RequestId` addresses the My List effect's reply to this page instance.
     Canon, Cx, Edge, Effects, EntryId, FocusKey, Fx, GroupId, Handled, InputKind, Key,
     Leave, LogicalState, Machine, RequestId, Tick,
 };
@@ -98,7 +98,7 @@ const K_STRIP_SCROLL: f32 = 240.0;
 /// of the spring.
 const PILL_PAGE_PX: f32 = 24.0;
 
-// Fork Rofocale11: the My List fields are part of the Detail page's logical state (the Nuvio
+// Fork Nuvio: the My List fields are part of the Detail page's logical state (the Nuvio
 // account-library toggle and its async reply), so they must stay in the recorded SHAPE; upstream's
 // PILL_PAGE_PX constant and the rest of the shape are kept unchanged.
 pub const SHAPE: &str = "DetailScreen{list_pending:bool,list_error:bool,list_state:opt<{signed_in:bool,saved:bool}>,return_pending:bool,next_elem:u32,keys:[DetailKey{identity:DetailIdentity,elem:u32}],sid:u32,rk:str,pending_season:opt<u32>,season_settle:f32,refresh:u32,restore:opt<RestoreIntent{spot:Spot{section:u32,col:u32,ep_text:bool,saved_col:[u32;8],season:opt<u64>},episode:opt<str>,season_requested:bool}>}";
@@ -180,7 +180,7 @@ pub struct DetailScreen {
     /// Derived frame input, shared by shelf captions and live/target section geometry.
     caption_policy: plx_ui::caption_policy::CaptionPolicy,
     entry: EntryId,
-    // Fork Rofocale11: legacy replay-state fields. The old named My List BUTTON is gone — My List
+    // Fork Nuvio: legacy replay-state fields. The old named My List BUTTON is gone — My List
     // is driven only by the Watchlist disc/store now — but these fields are named in SHAPE below,
     // and `state_fp()` hashes every screen SHAPE into the pinned replay fingerprints. Removing
     // them requires re-recording the replay fixtures, not just deleting the UI. They are written
@@ -188,7 +188,7 @@ pub struct DetailScreen {
     list_state: Option<plx_plex::plex::nuvio::LibraryState>,
     list_pending: bool,
     list_error: bool,
-    // Fork Rofocale11: correlation of the one outstanding My List shim effect (0 = none). The
+    // Fork Nuvio: correlation of the one outstanding My List shim effect (0 = none). The
     // answer arrives as an addressed `AppMsg::Nuvio` and is matched against this fence.
     list_req: u32,
     sid: ServerId,
@@ -243,7 +243,7 @@ pub struct DetailScreen {
     /// for free through `Spring::step`'s own `note_spring` call.
     preview_logo: Spring,
     /// The `preview_cache_rk()` this hero already autoplayed a trailer to COMPLETION for, this
-    /// visit — and, Fork Rofocale11:, one the viewer dismissed by moving focus. A key-dismissed
+    /// visit — and, Fork Nuvio:, one the viewer dismissed by moving focus. A key-dismissed
     /// preview must not start again on returning to the hero: each start re-binds the hardware
     /// video plane and cost a ~47 ms swap on the 2026-11-27 detail-nav-deep UP leg. Single slot,
     /// not a history — bouncing between two items and back within one visit can re-arm each once
@@ -371,7 +371,7 @@ pub struct DetailScreen {
     /// [`selected`](Self::selected)'s callers); it is never re-read from the catalog afterward, so
     /// a hub republish while this page is open does not change what it reports.
     selected: Option<plx_data::pms::PmsMovie>,
-    // Fork Rofocale11: the EPISODE the Streams picker was opened for, when an episode still opened
+    // Fork Nuvio: the EPISODE the Streams picker was opened for, when an episode still opened
     // it instead of its detail page. The pick message names no item (the shim has committed one),
     // so this latch says which episode to start. A dismissed picker leaves it set harmlessly and
     // the next opening rewrites it. Unhashed: a latch between two events in one interaction.
@@ -1028,7 +1028,7 @@ impl DetailScreen {
         cards::Cards::new(which, d, policy, key_by_local, local_by_key)
     }
 
-    /// Fork Rofocale11: is this page's item served by the Nuvio shim? A `nuvio://` guid is only ever
+    /// Fork Nuvio: is this page's item served by the Nuvio shim? A `nuvio://` guid is only ever
     /// minted by that backend (the same fact `alt_available` reads as data), so no registry lookup.
     fn is_nuvio_item(d: &Detail) -> bool {
         d.guid.starts_with("nuvio://movie/") || d.guid.starts_with("nuvio://series/")
@@ -2335,7 +2335,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                 self.restore_memory(memory, meta);
                 Handled::Yes
             }
-            // Fork Rofocale11: the addressed answer from the application's My List shim worker.
+            // Fork Nuvio: the addressed answer from the application's My List shim worker.
             // The `RequestId` fences a reply to a request this page no longer owns; the state,
             // error bit and Hubs refetch on a successful read are exactly the old mailbox effects.
             ScreenEvent::Async(RequestId(req), AppMsg::Nuvio(NuvioResult::MyList(state)))
@@ -2376,11 +2376,11 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                 // resumes from what the stop committed, not from the `viewOffset` the page
                 // opened with.
                 let fresh_open = matches!(kind, Enter::Fresh { .. });
-                // Fork Rofocale11: a fresh open (or a page with no My List answer yet) asks the
+                // Fork Nuvio: a fresh open (or a page with no My List answer yet) asks the
                 // Nuvio account backend for the active profile's list state; upstream's provisional
                 // focus seat is independent and is kept below.
                 if fresh_open || self.list_state.is_none() && !self.list_pending && !self.list_error {
-                    // Fork Rofocale11: the My List read is now a typed effect carrying an `Effects`.
+                    // Fork Nuvio: the My List read is now a typed effect carrying an `Effects`.
                     self.request_list(None, fx);
                 }
                 // The page is seated before its item lands (the item is requested right here). With
@@ -2688,7 +2688,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                 self.content(fx, ContentReq::Present(arg.clone()));
                 Handled::Yes
             }
-            // Fork Rofocale11: the shim committed the picked stream at `/nuvio/select` and
+            // Fork Nuvio: the shim committed the picked stream at `/nuvio/select` and
             // reordered the item's `Media[]`, so the thing that was picked starts NOW — exactly
             // the old fork's behavior, which the typed-effect port had narrowed to a re-read.
             // A dismissed picker sends no message, so this press is the only trigger.
@@ -3141,7 +3141,7 @@ impl DetailScreen {
         let art_alpha = (1.0 - sf) * self.preview_art;
         let (sid, path) = self.art_identity(d);
         let (texture, width, height) = if art_alpha > 0.01 {
-            // Fork Rofocale11: the detail backdrop was requested at full panel resolution and a
+            // Fork Nuvio: the detail backdrop was requested at full panel resolution and a
             // device-measured open frame spent 48.6 ms uploading 2,073,600 px. The documented
             // `Residency` budget prices a 1280x720 backdrop; `Rect::FULL.cover` scales the smaller
             // texture to the same rect, so the visible art is unchanged.
@@ -4172,7 +4172,7 @@ impl DetailScreen {
         };
         // The bookmark disc's flip, and the identity the app's feed reads. Decorative: it moves
         // no layout, so it never holds a page image.
-        // Fork Rofocale11: a shim row carries `nuvio://...`, which `catalog_hex_of_guid` refuses;
+        // Fork Nuvio: a shim row carries `nuvio://...`, which `catalog_hex_of_guid` refuses;
         // use the item's ratingKey fallback so the disc and its menu rows name the same My List
         // title the Watchlist page shows.
         self.watchlist_hex = self.detail(meta).and_then(|d| plx_plex::plex::catalog_hex_of_item(&d.guid, &d.rk));
@@ -4403,7 +4403,7 @@ impl DetailScreen {
         if plx_media::player::preview::occupies() && !hero_active && !self.preview_promoted {
             self.preview_dwell = 0.0;
             self.content(fx, ContentReq::PreviewStop);
-            // Fork Rofocale11: walking back to the hero must not spend a second Load and BOUND
+            // Fork Nuvio: walking back to the hero must not spend a second Load and BOUND
             // edge on this item; the trailer was already shown and deliberately dismissed.
             self.note_preview_halted();
         }
@@ -4524,7 +4524,7 @@ impl DetailScreen {
         self.preview_extra(meta).map(|e| e.rk.clone()).unwrap_or_else(|| self.rk.clone())
     }
 
-    /// Fork Rofocale11: treat a preview the viewer stopped by leaving the hero as already shown
+    /// Fork Nuvio: treat a preview the viewer stopped by leaving the hero as already shown
     /// for this visit, using the same single slot natural EOS writes. The identity comes from
     /// `preview_started_for`, captured when the Load actually started, never from a fresh read
     /// that could name an item swapped underneath a live session.
@@ -4689,14 +4689,14 @@ impl DetailScreen {
         }
         self.preview_dwell = 0.0;
         self.content(fx, ContentReq::PreviewStop);
-        // Fork Rofocale11: same play-once rule as the focus-walk halt — a dismissed preview must
+        // Fork Nuvio: same play-once rule as the focus-walk halt — a dismissed preview must
         // not re-bind the video plane on a later return to this hero.
         self.note_preview_halted();
         true
     }
 
     fn request_list<H: ContentLike>(&mut self, saved: Option<bool>, fx: &mut Effects<'_, H>) {
-        // Fork Rofocale11: legacy replay-state read. No control draws or presses this any more —
+        // Fork Nuvio: legacy replay-state read. No control draws or presses this any more —
         // My List is driven only by the Watchlist disc/store — but the fields it fills are named
         // in SHAPE, which state_fp() pins, so the read and its landing stay.
         // The capability check and the HTTP call both move to the application's
@@ -4730,7 +4730,7 @@ impl DetailScreen {
         // `!hero_set().trailer` and then drive `ELEM_TRAILER` directly to prove `activate_hero`'s
         // handling stays correct even though the disc itself is never shown.)
         hero::HeroSet {
-            // Fork Rofocale11: the My List control is offered for Nuvio-backed movie/series items
+            // Fork Nuvio: the My List control is offered for Nuvio-backed movie/series items
             // only — the Nuvio account backend owns those lists, not the plex.tv Watchlist.
             // Nuvio's addon sources belong in the Streams menu, NOT in Play Version: without this
             // guard the same ranked list appears twice and Streams is left empty when the addon
@@ -4742,7 +4742,7 @@ impl DetailScreen {
             trailer: false,
             alt: self.alt_available(meta),
             mark,
-            // Fork Rofocale11: shim rows are a `nuvio://` guid, so the plex-only decoder here left
+            // Fork Nuvio: shim rows are a `nuvio://` guid, so the plex-only decoder here left
             // every Nuvio Detail without a disc even after the Watchlist IO was ported.
             watchlist: self.detail(meta).is_some_and(|d| plx_plex::plex::catalog_hex_of_item(&d.guid, &d.rk).is_some()),
         }
@@ -4758,7 +4758,7 @@ impl DetailScreen {
     /// four controls' worth of geometry and three drawn) is exactly the class of bug this
     /// publication exists to remove.
     pub fn alt_available(&self, meta: plx_data::metadata::MetadataView<'_>) -> bool {
-        // Fork Rofocale11: the old capability read was `client_for(self.sid).is_nuvio()` here. A
+        // Fork Nuvio: the old capability read was `client_for(self.sid).is_nuvio()` here. A
         // `nuvio://` guid is only ever served by that server's Nuvio shim client (it is how the item
         // was loaded), so the guid is the same fact captured as data — a pure read, no registry. The
         // rest of the predicate (a movie, or a real cross-source copy) is unchanged.
@@ -4817,7 +4817,7 @@ impl DetailScreen {
                         self.press_episode(i, elem, cx, fx, meta);
                     }
                     episodes::Action::OpenDetail(sid, rk) => {
-                        // Fork Rofocale11: on a Nuvio show BOTH rows of an episode (still and
+                        // Fork Nuvio: on a Nuvio show BOTH rows of an episode (still and
                         // title) open the same Streams picker for that episode; the pick starts
                         // it. There is no separate file to choose on an episode-detail page.
                         if self.detail(meta).is_some_and(Self::is_nuvio_item) {
@@ -4979,7 +4979,7 @@ impl DetailScreen {
             // refuses. An item with no portable id (an episode) presses nothing.
             hero::HeroCtl::Watchlist => {
                 if let Some(d) = self.detail(meta) {
-                    // Fork Rofocale11: `d.guid` is `nuvio://...`, whose tail is not a catalog id.
+                    // Fork Nuvio: `d.guid` is `nuvio://...`, whose tail is not a catalog id.
                     // Key the press by the resolved NVIO hex, the same identity the Watchlist page
                     // and the store's write use; otherwise the disc appears but does nothing.
                     let guid = self.watchlist_hex.map(|hex| {
@@ -5044,7 +5044,7 @@ impl DetailScreen {
                 ),
             }
         } else {
-            // Fork Rofocale11: the hero's accessibility subject names the card the page was opened
+            // Fork Nuvio: the hero's accessibility subject names the card the page was opened
             // from even when that card carries no playable part. Keep the fork's rule of falling back
             // to the loaded detail for the media itself (part/codecs/route are untouched), but name
             // the CARD's ratingKey in that fallback so the effect a press pushes is the title the

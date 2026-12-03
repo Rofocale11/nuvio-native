@@ -8,7 +8,7 @@ import unittest
 import readonly_generated as generated
 import readonly_dependencies as dependency
 from machine_readonly import Proof, imports
-# Fork Rofocale11: upstream's certificate enumerates upstream's workspace; this fork's
+# Fork Nuvio: upstream's certificate enumerates upstream's workspace; this fork's
 # reviewed certificate lives in ci/fork_proofs so upstream's proof files stay byte-identical
 # and stop conflicting on every merge. Route both modules to it before any test runs.
 from fork_proofs import pins as _fork_pins

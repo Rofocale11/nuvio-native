@@ -2162,7 +2162,7 @@ impl TrackMenuState {
         let subs: &[metadata::Stream] = tracks(meta).map(|t| t.subs.as_slice()).unwrap_or(&[]);
         let offered = visible_subs(ps, meta);
         let names = plx_media::player::SHARED.track_names.lock().unwrap();
-        // Fork Rofocale11: the old fork's drill-down collapses a multi-track "yours" language to
+        // Fork Nuvio: the old fork's drill-down collapses a multi-track "yours" language to
         // ONE row — the track actually drawn — and puts its siblings behind Other languages. Pass
         // the live pick so that row follows a mid-play change instead of a fixed first track.
         let active_sub = (self.active_sub >= 0).then(|| self.active_sub as usize);
@@ -2859,7 +2859,7 @@ mod tests {
         offset_ms: i64,
     ) -> (Vec<Section>, Vec<Option<TrackRow>>) {
         let yours: Vec<String> = yours.iter().map(|y| y.to_string()).collect();
-        // Fork Rofocale11: the drill-down's one row per language follows the active track.
+        // Fork Nuvio: the drill-down's one row per language follows the active track.
         let active = (active_sub >= 0).then(|| active_sub as usize);
         let model = sub_layout::sub_sections(subs, offered, names, &yours, show_timing, active);
         let mut built = FormTable::new(plx_ui::table_screen::BAND_BASE);
@@ -2926,8 +2926,8 @@ mod tests {
         let names = TrackNames::new();
         let (sections, _targets) =
             sub_layout(&subs, &offered, &names, &["rus"], -1, true, 0);
-        assert_eq!(sections[0].rows.len(), 3, "Fork Rofocale11: Off, Forced only and ONE Russian row");
-        // Fork Rofocale11: the forced variant now lives one level down, on the language page.
+        assert_eq!(sections[0].rows.len(), 3, "Fork Nuvio: Off, Forced only and ONE Russian row");
+        // Fork Nuvio: the forced variant now lives one level down, on the language page.
         let model = sub_layout::sub_sections(&subs, &offered, &names, &["rus".to_string()], true, None);
         let forced = model.other[0]
             .tracks
@@ -2954,7 +2954,7 @@ mod tests {
         let names = TrackNames::new();
         let (sections, _targets) =
             sub_layout(&subs, &offered, &names, &["rus"], -1, true, 0);
-        // Fork Rofocale11: the first identical track is the one flat row, the second is a level
+        // Fork Nuvio: the first identical track is the one flat row, the second is a level
         // down; both still get their ordinal, in their own page's vocabulary.
         let root = &sections[0].rows[2];
         assert_eq!(root.label, "Russian");
@@ -6182,7 +6182,7 @@ mod style_page_tests {
             subtitle_effect: SubtitleEffect::Sidecar,
             ..Default::default()
         });
-        // Fork Rofocale11: a collapsed multi-track language is one row, so 40 tracks of ONE
+        // Fork Nuvio: a collapsed multi-track language is one row, so 40 tracks of ONE
         // language no longer push Style below the fold. Use 40 distinct "yours" languages to pin
         // the same scroll-restore behavior at the new depth.
         let codes: Vec<String> = (0..40).map(|i| format!("x{i}")).collect();

@@ -143,7 +143,7 @@
         "up"
       ],
       "expect": [],
-      "note": "Fork Rofocale11: detail jank walk \u2014 open a real title, 5 down @0.5s, 2s pause, 5 up @0.5s. Public addons (benchmark catalog's meta fetch 404s here). Upstream's detail baseline loop_floor=45 plus the smoothness contract."
+      "note": "Fork Nuvio: detail jank walk \u2014 open a real title, 5 down @0.5s, 2s pause, 5 up @0.5s. Public addons (benchmark catalog's meta fetch 404s here). Upstream's detail baseline loop_floor=45 plus the smoothness contract."
     }
   ]
 }

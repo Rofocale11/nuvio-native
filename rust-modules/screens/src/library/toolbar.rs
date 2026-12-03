@@ -3,7 +3,7 @@
 use super::*;
 
 /// The header's controls. Their ids sit beside the other page controls (`SORT`, `FILTER`, ...).
-// Fork Rofocale11: the fabricated "Collections · N" control is gone (the shim has no collections
+// Fork Nuvio: the fabricated "Collections · N" control is gone (the shim has no collections
 // count); its slot on the left of the row is the section's addon-catalog selector.
 pub(super) const CATALOGS: u32 = 8;
 pub(super) const RECOMMENDED: u32 = 9;
@@ -16,7 +16,7 @@ impl LibraryScreen {
     /// catalog in force) and Recommended. They stand over the first poster rather than beside the
     /// Sort & Filter control at the right edge. A section that advertised no catalogs has nothing
     /// to pick and gets no selector.
-    // Fork Rofocale11: the left/right control split replaces the upstream Collections/Recommended/
+    // Fork Nuvio: the left/right control split replaces the upstream Collections/Recommended/
     // Sort row; the top Home/Movies/TV Shows tabs, not a library-options pill, are the switcher.
     pub(super) fn left_controls(&self) -> &'static [u32] {
         if self.listing == Listing::Collections { return &[]; }

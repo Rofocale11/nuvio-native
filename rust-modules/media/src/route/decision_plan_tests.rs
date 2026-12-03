@@ -51,7 +51,7 @@ fn a_mock_pms_that_sees_exactly_its_count_stops_at_once_and_passes() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "it must not wait for its deadline");
 }
 
-// Fork Rofocale11: the shim's file identity and engine marker travel Plan -> PlaybackSession for
+// Fork Nuvio: the shim's file identity and engine marker travel Plan -> PlaybackSession for
 // diagnostics only. A refused/empty landing must keep the previous values so a torrent's swarm
 // block cannot flip back to the adaptive one mid-play.
 #[test]

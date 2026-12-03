@@ -78,7 +78,7 @@
 //! the picture already satisfies does nothing at all. That is a user-initiated switch and not an
 //! adaptive one — nothing measures a link or moves a rung on its own.
 #![allow(non_upper_case_globals)]
-// Fork Rofocale11: the player's Streams drill-in lives in a child module so an upstream merge
+// Fork Nuvio: the player's Streams drill-in lives in a child module so an upstream merge
 // only ever has to reconcile the marked branches in this file, not a second copy of the menu.
 mod nuvio_streams;
 
@@ -103,10 +103,10 @@ pub enum Action {
     None,
     /// flip `crate::app::diagnostics`'s overlay on/off
     ToggleStats,
-    /// Fork Rofocale11: pick the shim stream at this ranked index. The app performs the
+    /// Fork Nuvio: pick the shim stream at this ranked index. The app performs the
     /// `/nuvio/select` write and re-resolves the playing item; this menu never does IO.
     NuvioStream(usize),
-    /// Fork Rofocale11: ask the shim to re-run the stream fan-out after a provider fault. The
+    /// Fork Nuvio: ask the shim to re-run the stream fan-out after a provider fault. The
     /// overlay keeps the picker open and re-arms the request with `retry`; it is not a stream pick.
     NuvioRetryStreams,
     /// select a rung of the playback-quality ladder ([`plx_media::route::set_quality`])
@@ -175,7 +175,7 @@ pub enum MorePage {
     /// The playback speeds, slowest first, Normal checked by default ([`MoreRow::Act`] of a
     /// [`Action::SetSpeed`]).
     Speed,
-    // Fork Rofocale11: the Nuvio Streams drill-in — the addons that answered, then one addon's
+    // Fork Nuvio: the Nuvio Streams drill-in — the addons that answered, then one addon's
     // ranked streams. Addressed by the addon's position so a re-ranked list cannot re-key a page.
     Streams,
     Addon(usize),
@@ -187,7 +187,7 @@ impl MorePage {
         match self {
             Self::Quality => plx_os::i18n::msg::widgets_menu_quality().to_string(),
             Self::Speed => plx_os::i18n::msg::widgets_menu_speed().to_string(),
-            // Fork Rofocale11: the picker's own bands come from the fork module.
+            // Fork Nuvio: the picker's own bands come from the fork module.
             Self::Streams | Self::Addon(_) => String::new(),
         }
     }
@@ -197,7 +197,7 @@ impl MorePage {
         match self {
             Self::Quality => 1,
             Self::Speed => 2,
-            // Fork Rofocale11: clear of the upstream pages' codes; append-only so recordings of
+            // Fork Nuvio: clear of the upstream pages' codes; append-only so recordings of
             // the older pages keep their numbers.
             Self::Streams => 0x4000,
             Self::Addon(i) => 0x4100 + i as u32,
@@ -213,7 +213,7 @@ pub enum MoreRow {
     OpenQuality,
     /// The root's Playback speed row ([`MorePage::Speed`]): reads out the current speed.
     OpenSpeed,
-    // Fork Rofocale11: the Streams drill-in and one addon on its first page.
+    // Fork Nuvio: the Streams drill-in and one addon on its first page.
     OpenStreams,
     OpenAddon(usize),
     Act(Action),
@@ -268,7 +268,7 @@ pub struct MoreMenuState {
     /// menu uses: a row set that changes height animates the top edge, bottom and right stay on the
     /// anchor, and a push or pop slides the two pages.
     motion: PanelMotion,
-    // Fork Rofocale11: the Nuvio stream list and its request bookkeeping. Kept here, built and
+    // Fork Nuvio: the Nuvio stream list and its request bookkeeping. Kept here, built and
     // rebuilt only by the child module; the upstream code below just threads it through the form
     // builders. Unhashed: the picker's replay canon is its page path, as the track menu's is.
     nuvio: nuvio_streams::StreamMenu,
@@ -332,10 +332,10 @@ impl FormId for Action {
             Action::None => 0,
             Action::ToggleStats => 1,
             Action::SendDiagnostics => 2,
-            // Fork Rofocale11: 0x3000 up — clear of the upstream's speeds (20..=29), folded
+            // Fork Nuvio: 0x3000 up — clear of the upstream's speeds (20..=29), folded
             // commands (30..=43) and rungs (10..=16), and of the addon drill-ins (0x1000 + i).
             Action::NuvioStream(i) => 0x3000 + *i as u32,
-            // Fork Rofocale11: clear of every stream index; append-only so recorded keys stay.
+            // Fork Nuvio: clear of every stream index; append-only so recorded keys stay.
             Action::NuvioRetryStreams => 0x3800,
             // 30..=43: the folded commands, one key each (the four a package can never fold are listed so a
             // new command cannot compile without claiming one)
@@ -373,7 +373,7 @@ impl FormId for MoreRow {
             // free in `Action`'s key space (0..=2, 10..=16 and 20..=29)
             MoreRow::OpenQuality => RowKey(3),
             MoreRow::OpenSpeed => RowKey(4),
-            // Fork Rofocale11: 5 and 0x1000 + i, disjoint from every action's key.
+            // Fork Nuvio: 5 and 0x1000 + i, disjoint from every action's key.
             MoreRow::OpenStreams => RowKey(5),
             MoreRow::OpenAddon(i) => RowKey(0x1000 + *i as u32),
             MoreRow::Act(a) => a.key(),
@@ -395,7 +395,7 @@ impl MoreRow {
         match self {
             MoreRow::OpenQuality => path.name("quality"),
             MoreRow::OpenSpeed => path.name("speed"),
-            // Fork Rofocale11: identity-based ids, like the rest of this menu.
+            // Fork Nuvio: identity-based ids, like the rest of this menu.
             MoreRow::OpenStreams => path.name("streams"),
             MoreRow::OpenAddon(i) => path.name("addon").index(*i),
             MoreRow::Act(action) => match action {
@@ -451,7 +451,7 @@ fn quality_offered(rows: &[Action], forced: bool) -> bool {
 /// Subtitles root's Style — each reads out its current choice as its value, Quality also what is
 /// playing), then Options.
 ///
-/// Fork Rofocale11: when `nuvio` has streams for the playing item its Streams drill-in takes the
+/// Fork Nuvio: when `nuvio` has streams for the playing item its Streams drill-in takes the
 /// Quality row's place — one answer to "what quality is this", never two.
 fn root_form(
     ps: &plx_media::route::PlaybackSession,
@@ -467,7 +467,7 @@ fn root_form(
     for a in rows.iter().copied().filter(|a| !matches!(a, Action::SetQuality(_))) {
         options = options.item(MoreRow::Act(a), RowKind::Button, a, row_for(ps, a));
     }
-    // Fork Rofocale11: while the shim has streams for the playing item the Streams drill-in takes
+    // Fork Nuvio: while the shim has streams for the playing item the Streams drill-in takes
     // the Quality row's lead. The two are answers to the same question, so only one is offered.
     let quality = nuvio_streams::root_section(nuvio).item_if(
         !nuvio.offered() && quality_offered(rows, forced),
@@ -574,7 +574,7 @@ impl MoreMenuState {
 
         let speed = plx_media::player::selected_rate(ps).unwrap_or(plx_media::player::RATE_NORMAL);
         let speeds = plx_media::player::speed_offer(ps);
-        // Fork Rofocale11: the stream list is EMPTY at mount — the owning screen asks for it from
+        // Fork Nuvio: the stream list is EMPTY at mount — the owning screen asks for it from
         // `step` and lands the answer into this state. A menu never starts work in a constructor.
         let nuvio = nuvio_streams::StreamMenu::default();
         let mut form = FormTable::new(plx_ui::table_screen::BAND_BASE);
@@ -604,7 +604,7 @@ impl MoreMenuState {
             None => false,
             Some(MorePage::Quality) => quality_offered(&st.rows, st.forced),
             Some(MorePage::Speed) => st.speeds.len() > 1,
-            // Fork Rofocale11: a stream page cannot be opened at construction — the list arrives
+            // Fork Nuvio: a stream page cannot be opened at construction — the list arrives
             // from the shim later, and the screen pushes it from the Streams row.
             Some(MorePage::Streams | MorePage::Addon(_)) => false,
         };
@@ -637,7 +637,7 @@ impl MoreMenuState {
         match page {
             MorePage::Quality => quality_form(ps, &self.rows, self.current),
             MorePage::Speed => speed_form(ps, self.speed, &self.speeds),
-            // Fork Rofocale11: the two-level Streams picker, built only from the captured list.
+            // Fork Nuvio: the two-level Streams picker, built only from the captured list.
             MorePage::Streams | MorePage::Addon(_) => nuvio_streams::page_form(page, &self.nuvio),
         }
     }
@@ -657,7 +657,7 @@ impl MoreMenuState {
         match page {
             MorePage::Quality => Some(MoreRow::Act(Action::SetQuality(self.current))),
             MorePage::Speed => Some(MoreRow::Act(Action::SetSpeed(self.speed))),
-            // Fork Rofocale11: start on the first real row — an inert waiting note is no seat.
+            // Fork Nuvio: start on the first real row — an inert waiting note is no seat.
             MorePage::Streams | MorePage::Addon(_) => nuvio_streams::page_initial(page, &self.nuvio),
         }
     }
@@ -683,7 +683,7 @@ impl MoreMenuState {
         let Some(saved) = self.pages.pop() else { return false };
         let leaving = page_stack::leave_page(&mut self.form);
         self.motion.begin_slide(leaving, -1.0);
-        // Fork Rofocale11: popping an addon page returns to the Streams page (with its band), not
+        // Fork Nuvio: popping an addon page returns to the Streams page (with its band), not
         // straight to the root — the two levels are a real stack, like the track menu's tabs.
         let (form, title) = match self.pages.top() {
             Some(page) => (self.page_form(ps, page), Some(self.title(page))),
@@ -736,7 +736,7 @@ impl MoreMenuState {
 
     pub fn refresh_with_quality(&mut self, ps: &plx_media::route::PlaybackSession, current: plx_media::route::Quality) -> bool {
         let forced = quality_withheld(ps);
-        // Fork Rofocale11: the Streams picker's revision must still reach the panel so a Nuvio
+        // Fork Nuvio: the Streams picker's revision must still reach the panel so a Nuvio
         // source change rebuilds it in place; upstream's withheld rule is the single answer for
         // whether a Quality pick can change what plays.
         let nuvio_rev = self.nuvio.rev;
@@ -782,10 +782,10 @@ impl MoreMenuState {
             // either page can vanish under the viewer: Quality with its ladder, Speed with its offer
             let still_offered = match first.page {
                 MorePage::Speed => self.speeds.len() > 1,
-                // Fork Rofocale11: a Nuvio failure screen's Quality entry pops to the Streams row
+                // Fork Nuvio: a Nuvio failure screen's Quality entry pops to the Streams row
                 // once the shim answers — there is no ladder to repair with a bitrate cap.
                 MorePage::Quality => !self.nuvio.offered() && quality_offered(&self.rows, self.forced),
-                // Fork Rofocale11: an addon page is addressed by its position; a re-rank that
+                // Fork Nuvio: an addon page is addressed by its position; a re-rank that
                 // removes that addon goes back one level instead of naming somebody else's list.
                 MorePage::Streams | MorePage::Addon(_) => self.nuvio.offered(),
             };
@@ -1068,7 +1068,7 @@ impl MoreMenuPart<'_> {
         match form.binding_at(form.index_of_key(RowKey(key.index()?))?)?.id {
             MoreRow::Act(action) => Some(action),
             MoreRow::OpenQuality | MoreRow::OpenSpeed => None,
-            // Fork Rofocale11: a drill-in names a page, not an action for the HUD to perform.
+            // Fork Nuvio: a drill-in names a page, not an action for the HUD to perform.
             MoreRow::OpenStreams | MoreRow::OpenAddon(_) => None,
         }
     }
@@ -1124,10 +1124,10 @@ fn label(a: Action) -> std::borrow::Cow<'static, str> {
         // the picker's leading mark (see this module's doc)
         Action::SetQuality(q) => q.label().into(),
         Action::SetSpeed(r) => speed_label(r).into(),
-        // Fork Rofocale11: a stream row is built from the captured choice on its addon page; this
+        // Fork Nuvio: a stream row is built from the captured choice on its addon page; this
         // fallback only names an action whose choice is no longer in the list.
         Action::NuvioStream(i) => format!("Stream #{i}").into(),
-        // Fork Rofocale11: the same word the Settings retry rows use; no new locale key.
+        // Fork Nuvio: the same word the Settings retry rows use; no new locale key.
         Action::NuvioRetryStreams => plx_os::i18n::msg::settings_audio_retry().into(),
         Action::SendDiagnostics => plx_os::i18n::msg::widgets_menu_diagnostics().into(),
         Action::None => "".into(),
@@ -1164,7 +1164,7 @@ fn is_on(a: Action) -> bool {
         Action::ToggleStats => stats_on(),
         // a rung is not a switch — see `row_for`, which gives it the leading mark instead
         Action::SetQuality(_) | Action::SetSpeed(_) | Action::SendDiagnostics | Action::Hud(_) | Action::None
-        // Fork Rofocale11: a stream is a choice, not a switch — no trailing On/Off.
+        // Fork Nuvio: a stream is a choice, not a switch — no trailing On/Off.
         | Action::NuvioStream(_) | Action::NuvioRetryStreams => false,
     }
 }
@@ -1208,10 +1208,10 @@ fn row_for(ps: &plx_media::route::PlaybackSession, a: Action) -> Row {
         Action::SetQuality(q) => Row::new(label(a)).detail(quality_detail(q, plx_media::route::source_decodable(ps))),
         // a picker row like a rung: the leading mark comes from the page's `choice`
         Action::SetSpeed(_) => Row::new(label(a)),
-        // Fork Rofocale11: the addon page builds its own rows from the captured choice, so this
+        // Fork Nuvio: the addon page builds its own rows from the captured choice, so this
         // arm is only a fallback for a choice that has since left the list.
         Action::NuvioStream(_) => Row::new(label(a)),
-        // Fork Rofocale11: Retry is an action, not a switch — no trailing On/Off.
+        // Fork Nuvio: Retry is an action, not a switch — no trailing On/Off.
         Action::NuvioRetryStreams => Row::new(label(a)),
         _ => Row::new(label(a)).toggle(is_on(a)),
     }

@@ -44,10 +44,10 @@ CRATE = "plxnative_modules"
 # each held to the same rule: an rlib, never an archive. One archive is linked, and it is the webOS
 # platform crate's (the Makefile asks for it with `cargo rustc -p plx_platform_webos --crate-type
 # staticlib`).
-# Fork Rofocale11: `plx_stremio` and `plx_pmsshim` are NuvioNative's Stremio-addon backend and
+# Fork Nuvio: `plx_stremio` and `plx_pmsshim` are NuvioNative's Stremio-addon backend and
 # loopback PMS-dialect shim layer crates. They stay in this gate so a host build cannot silently
 # turn either into an archive; upstream's list omits them because it has no shim wiring at all.
-# Fork Rofocale11: `plx_nuvio_store` (one redb file for the whole fork) joins the layer-crate list
+# Fork Nuvio: `plx_nuvio_store` (one redb file for the whole fork) joins the layer-crate list
 # and the throwaway-workspace file list; upstream has neither. `plx_nuvio_probe` is the fork's
 # extracted addon-stream prober, held to the same rlib-only rule.
 # Upstream's `plx_platform` -> `plx_os` rename and new playback/platform crates are kept.
@@ -59,14 +59,14 @@ TOOLCHAIN = pinned()  # the repo's one toolchain
 # What the workspace needs for cargo to resolve (not compile) the app package: the manifest and
 # lockfile, the `.cargo/config.toml` that cargo finds from the working directory, and the sources
 # the manifest names. A mutated copy replaces `Cargo.toml` only.
-# Fork Rofocale11: `stremio` and `pmsshim` are the fork's source directories for the two crates
+# Fork Nuvio: `stremio` and `pmsshim` are the fork's source directories for the two crates
 # above; the mutation harness symlinks every WORKSPACE_FILES entry, so without them a cargo unit
 # graph resolve in the throwaway copy fails on the missing shim packages.
-# Fork Rofocale11: `nuvio-probe` is the fork-owned stream-prober crate; like stremio/pmsshim it must be
+# Fork Nuvio: `nuvio-probe` is the fork-owned stream-prober crate; like stremio/pmsshim it must be
 # symlinked into the throwaway workspace or cargo cannot resolve the manifest's `plx_nuvio_probe` edge.
 # `nuvio-dash` is the trailer demux crate plx_play_feed depends on; the same rule applies to its path
 # dependency, or the throwaway resolve fails on a missing manifest.
-# Fork Rofocale11: `nuvio-ffmpeg` holds the low-level FFmpeg core that moved out of upstream's
+# Fork Nuvio: `nuvio-ffmpeg` holds the low-level FFmpeg core that moved out of upstream's
 # media/src/ff.rs. plx_media path-depends on it, so the throwaway workspace must symlink it too.
 WORKSPACE_FILES = (".cargo", "Cargo.lock", "build.rs", "build_support", "src", "storage", "base", "machine", "net", "os", "gfx", "ui", "plex", "telemetry", "data", "session", "media", "playback-contract", "play-uri", "play-feed", "media-codecs", "appkit", "screens", "shell-sdl", "platform-webos", "platform-desktop", "platform-tizen", "owp", "stremio", "pmsshim", "nuvio-probe", "nuvio-store", "nuvio-dash", "nuvio-ffmpeg")
 

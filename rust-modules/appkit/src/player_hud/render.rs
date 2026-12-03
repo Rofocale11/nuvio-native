@@ -73,7 +73,7 @@
 
 use std::ffi::CString;
 
-// Fork Rofocale11: Nuvio's clearLogo takes the title band; the child module owns the artwork path.
+// Fork Nuvio: Nuvio's clearLogo takes the title band; the child module owns the artwork path.
 mod nuvio_logo;
 
 use plx_ui::theme;
@@ -755,7 +755,7 @@ fn draw_title(f: &Frame<'_>, row: &mut HudMotion, q: Painter, kicker: Option<Tit
             (words(plx_media::route::ctxline_cptr(f.ps)), words(plx_media::route::title_cptr(f.ps)))
         };
         if let Some(line) = kicker { line.draw(q, &context, f.measure); }
-        // Fork Rofocale11: a resolved clearLogo takes the main line's band; every no-logo case
+        // Fork Nuvio: a resolved clearLogo takes the main line's band; every no-logo case
         // (including plain Plex) keeps the typed title exactly as upstream drew it.
         let logo = nuvio_logo::resolve(f);
         if let Some(line) = main {
@@ -783,7 +783,7 @@ fn draw_title(f: &Frame<'_>, row: &mut HudMotion, q: Painter, kicker: Option<Tit
     };
     let right = main.rect.x + main.rect.w;
     let paused = f.model.paused;
-    // Fork Rofocale11: a resolved clearLogo takes the main line's band and grows UP into the
+    // Fork Nuvio: a resolved clearLogo takes the main line's band and grows UP into the
     // picture, so the episode kicker has to stand above its painted top. No logo leaves both the
     // kicker and the typed title untouched, byte for byte.
     let logo = nuvio_logo::resolve(f);

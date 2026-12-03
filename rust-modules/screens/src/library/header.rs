@@ -4,7 +4,7 @@
 //! name — [`HeaderItem::sort_control`], which the Collections page's Sort and the Watchlist's wear
 //! too) on the RIGHT; on the Collections page, the crumb and its Sort.
 //!
-//! Fork Rofocale11: the fabricated "Collections · N" control is gone, and the library-options ("…")
+//! Fork Nuvio: the fabricated "Collections · N" control is gone, and the library-options ("…")
 //! pill was withdrawn entirely — the top Home/Movies/TV Shows tabs are the switcher. The Catalogs
 //! control takes the old left slot: it names the addon catalog in force, and its menu lists this
 //! tab's catalogs with the one in force checked.
@@ -47,7 +47,7 @@ fn names_w(widths: &[f32], picks: &[usize]) -> f32 {
 
 /// Which of `n` names show when the row cannot hold them all (`budget` is text edge to text edge).
 /// Keep a stable prefix of favorites: choosing another library never reorders these shortcuts.
-/// Fork Rofocale11: the library-options stop is gone, so nothing is reserved after the names.
+/// Fork Nuvio: the library-options stop is gone, so nothing is reserved after the names.
 pub(super) fn pack_names(widths: &[f32], budget: f32, cap: usize) -> Vec<usize> {
     let mut picks = Vec::new();
     for i in 0..widths.len().min(cap) {
@@ -111,7 +111,7 @@ impl LibraryScreen {
     /// The active filter as words the scroll capsule can name beside the sort. A genre and
     /// Unwatched can both be on, and the locale's own joined wording is used then, so the capsule
     /// never invents a separator the reader has not seen in the filter menu.
-    // Fork Rofocale11: the Catalogs dropdown is tab-scoped, and a chosen catalog can carry a genre
+    // Fork Nuvio: the Catalogs dropdown is tab-scoped, and a chosen catalog can carry a genre
     // filter of its own; naming it on the capsule says what the rows on screen are filtered by.
     pub(super) fn filter_value<H: LibraryLike>(&self, cx: &Cx<'_, H>) -> Option<String> {
         if !self.filter_active(cx) { return None; }
@@ -205,7 +205,7 @@ impl LibraryScreen {
     /// fixes the cluster's BUDGET so the room the library names may use does not change when a
     /// value does. Only the sort control stands here now (with the filtered read-out before it):
     /// Catalogs and Recommended moved to [`Self::header_left`], over the first poster.
-    // Fork Rofocale11: no Collections count, no place pills on the right.
+    // Fork Nuvio: no Collections count, no place pills on the right.
     pub(super) fn header_right<H: LibraryLike>(&self, cx: &Cx<'_, H>) -> (Vec<HeaderItem>, Vec<HeaderItem>) {
         use plx_os::i18n::msg;
         let mut right = Vec::new();
@@ -232,7 +232,7 @@ impl LibraryScreen {
 
     /// The catalog the grid is listing — the one the menu checks — or the server's first, which is
     /// what the grid lists until a pick lands. `None` when the section advertised none.
-    // Fork Rofocale11: the old fork's `current_catalog` rule (active key, then the flagged entry,
+    // Fork Nuvio: the old fork's `current_catalog` rule (active key, then the flagged entry,
     // then the first) ported for the catalog selector.
     pub(super) fn current_catalog<H: LibraryLike>(&self, cx: &Cx<'_, H>) -> Option<String> {
         let listing = H::listing(cx);
@@ -247,7 +247,7 @@ impl LibraryScreen {
     /// The controls that stand on the LEFT of the row: the Catalogs selector, drawing the catalog
     /// in force, then Recommended. Returned as (live, widest): the widest catalog title fixes the
     /// room they need so the library names beside them are packed against a stable budget.
-    // Fork Rofocale11: the left cluster replaces the upstream Collections/Recommended places.
+    // Fork Nuvio: the left cluster replaces the upstream Collections/Recommended places.
     pub(super) fn header_left<H: LibraryLike>(&self, cx: &Cx<'_, H>) -> (Vec<HeaderItem>, Vec<HeaderItem>) {
         use plx_os::i18n::msg;
         let mut live = Vec::new();
@@ -279,7 +279,7 @@ impl LibraryScreen {
         let directory = H::directory(cx);
         (std::ptr::from_ref(plx_os::i18n::current()) as usize).hash(&mut h);
         self.view_section(cx).hash(&mut h);
-        // Fork Rofocale11: the catalogs control and the catalog it names are row inputs.
+        // Fork Nuvio: the catalogs control and the catalog it names are row inputs.
         self.catalogs.hash(&mut h);
         self.listing.hash(&mut h);
         self.listed.code().hash(&mut h);
@@ -293,7 +293,7 @@ impl LibraryScreen {
             listing.unwatched(), listing.genre().map(|genre| genre.id.as_str()), listing.total(),
             listing.fetch() == SecFetch::Ready, listing.sorts().len(), self.unfiltered.as_ref().map(|(_, total)| *total),
             self.filtered.as_ref().map(|(_, total)| *total)).hash(&mut h);
-        // Fork Rofocale11: the catalogs the section advertises and the one in force are what the
+        // Fork Nuvio: the catalogs the section advertises and the one in force are what the
         // left control draws; a pick already queued changes the name before the listing lands.
         listing.catalogs().len().hash(&mut h);
         for catalog in listing.catalogs() {
@@ -321,7 +321,7 @@ impl LibraryScreen {
     /// the row already names is not news — without the hold the control dropped and returned on
     /// Back. Across a switch it is another library's answer, so a control is only ever one this
     /// library gave.
-    // Fork Rofocale11: the catalogs flag replaces the collections count and its hold rule.
+    // Fork Nuvio: the catalogs flag replaces the collections count and its hold rule.
     pub(super) fn refresh_header<H: LibraryLike>(&mut self, cx: &Cx<'_, H>) {
         let of = self.view_section(cx).and_then(|index| H::directory(cx).sections().get(index))
             .map(|section| (section.sid, section.key));
@@ -407,7 +407,7 @@ impl LibraryScreen {
             }
         }
         // The controls stand after any names, so on the usual one-library page they sit at the
-        // left text edge, above the first poster. Fork Rofocale11: no library-options ("…") stop.
+        // left text edge, above the first poster. Fork Nuvio: no library-options ("…") stop.
         left.extend(left_controls);
 
         let page = PageHeader::new(PageHeaderSpec { left, right, ..Default::default() }, &widest, measure);

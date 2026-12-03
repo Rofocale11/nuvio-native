@@ -651,12 +651,12 @@ impl<K: Copy + Eq + Hash> TexCache<K> {
     /// is `protect` (the key about to be re-uploaded in place) or was drawn in the current or the
     /// last completed [`TexCache::frame`] (`drawn_frame == 0`, "never drawn since upload", is
     /// deliberately NOT protected — an entry nothing has ever resolved is not what is on screen).
-    /// Fork Rofocale11: a recently-resolved Residency entry is the backdrop of the page the user
+    /// Fork Nuvio: a recently-resolved Residency entry is the backdrop of the page the user
     /// is about to scroll back to. Heavy-first eviction would take it first and buy a full solo
     /// re-upload on the way back — the spinner/churn seen while browsing a Recommended page.
     const RECENT_RESIDENCY_GRACE: u64 = 2_000;
 
-    /// Fork Rofocale11: the most-recently-resolved Residency entry is pinned unconditionally.
+    /// Fork Nuvio: the most-recently-resolved Residency entry is pinned unconditionally.
     fn mru_residency(&self) -> Option<K> {
         self.resident
             .iter()
@@ -1036,7 +1036,7 @@ mod tests {
     fn a_heavy_entry_is_evicted_before_an_older_light_one() {
         const LIGHT: usize = 900_000; // under RESIDENCY_BYTES
         const HEAVY: usize = 2_000_000; // over it: a Residency take
-        // Fork Rofocale11: the old fork's grace/MRU pin means a heavy entry inside the grace (or
+        // Fork Nuvio: the old fork's grace/MRU pin means a heavy entry inside the grace (or
         // that is the MRU) is the page's own art and the older light one goes first. Age it past
         // the grace AND make it non-MRU by landing a second, later heavy entry.
         let mut c: TexCache<u32> = TexCache::with_budget(64, 6_000_000);

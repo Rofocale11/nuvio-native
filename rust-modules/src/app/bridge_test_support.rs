@@ -206,7 +206,7 @@ impl Drop for PreviewReset {
 
 /// The catalogs the rig's Library sections advertise, and the one their listings show (the first):
 /// the header's Catalogs control is on the row, and its menu lists these. The old Collections-count
-/// probe fabricated its number and is gone (Fork Rofocale11).
+/// probe fabricated its number and is gone (Fork Nuvio).
 pub(crate) const RIG_CATALOGS: [(&str, &str); 2] = [("cine/movie/top", "Popular"), ("cine/movie/imdbRating", "Top Rated")];
 
 fn rig_catalogs() -> Vec<plx_data::browse::CatalogEntry> {

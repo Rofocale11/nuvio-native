@@ -586,7 +586,7 @@ pub enum SecFetch {
 }
 
 pub mod bands;
-// Fork Rofocale11: one `mod` seam for the fork's addon-catalog state; the upstream sections
+// Fork Nuvio: one `mod` seam for the fork's addon-catalog state; the upstream sections
 // below only call into it, so a merge reconciles this line, not a scatter of inline blocks.
 mod catalog;
 pub use catalog::CatalogEntry;
@@ -641,7 +641,7 @@ struct SecState {
     sorts: Arc<Vec<SortEntry>>,
     genres: Arc<Vec<GenreEntry>>,
     genres_done: bool, // a genre fetch LANDED (even empty) — kick_genres won't ask again
-    // Fork Rofocale11: the shim's addon catalogs are the Movies/TV Shows header's type choices.
+    // Fork Nuvio: the shim's addon catalogs are the Movies/TV Shows header's type choices.
     /// Server-advertised catalogs for this section. Empty = fall back to the upstream LibraryType
     /// menu (ordinary PMS servers never send `catalogKey`).
     catalogs: Arc<Vec<CatalogEntry>>,
@@ -981,7 +981,7 @@ impl SecState {
         if let Some(genre) = &self.genre {
             filters.push(("genre".into(), genre.id.clone()));
         }
-        self.catalog_filter(&mut filters); // Fork Rofocale11: catalog.rs owns this wire filter.
+        self.catalog_filter(&mut filters); // Fork Nuvio: catalog.rs owns this wire filter.
         filters
     }
 }
@@ -1896,7 +1896,7 @@ impl BrowseState {
         let state = &self.states[current];
         let library_type = state.library_type;
         // The letters are asked with the terms the grid's pages are, from the same source, and keyed
-        // by them. Fork Rofocale11: the shim's genre list belongs to the selected catalog, so the
+        // by them. Fork Nuvio: the shim's genre list belongs to the selected catalog, so the
         // genre directory carries the catalog filter too, not just the listing's type.
         let (filters, letters) = match which {
             listing_jobs::Directory::Genres => {
@@ -2036,7 +2036,7 @@ impl BrowseState {
                         }
                         landed
                     }
-                    // Fork Rofocale11: the header's catalog choice is a query edit like any other.
+                    // Fork Nuvio: the header's catalog choice is a query edit like any other.
                     Some(QueryEdit::Catalog(key)) => self.set_catalog(key),
                     None => true,
                 }
@@ -3294,7 +3294,7 @@ impl BrowseState {
                                 if let Some(genre) = result.genre {
                                     state.genre = Some(Arc::new(genre));
                                 }
-                                state.land_catalogs(result.catalogs); // Fork Rofocale11: catalog.rs owns the landing.
+                                state.land_catalogs(result.catalogs); // Fork Nuvio: catalog.rs owns the landing.
                                 if let Some(sorts) = result.sorts {
                                     if state.sorts.is_empty() {
                                         let sorts = if state.library_type == LibraryType::Primary
@@ -3402,7 +3402,7 @@ struct ListingPage {
     genres: Option<Vec<GenreEntry>>,
     /// The remembered genre this page was filtered by, once the list proved it still exists.
     genre: Option<GenreEntry>,
-    // Fork Rofocale11: the shim's catalogs arrive on the first (includeMeta) page.
+    // Fork Nuvio: the shim's catalogs arrive on the first (includeMeta) page.
     catalogs: Option<Vec<CatalogEntry>>,
     /// Whether each saved choice this page was asked to restore was settled one way or the other.
     resolved: Resolved,
@@ -3504,8 +3504,8 @@ fn fetch_listing_page(
                     default_desc: sort.default_direction == "desc",
                 }).collect())
     });
-    // Fork Rofocale11: the catalog list travels on the same includeMeta page as the sort menu.
-    let catalogs = container.meta.as_ref().and_then(catalog::from_meta); // Fork Rofocale11: parse lives in catalog.rs.
+    // Fork Nuvio: the catalog list travels on the same includeMeta page as the sort menu.
+    let catalogs = container.meta.as_ref().and_then(catalog::from_meta); // Fork Nuvio: parse lives in catalog.rs.
     // **The order of the first page is ONE decision**, made against the menu it has just brought
     // back, and the page is re-asked in that order before anything is published — the unsorted
     // page never reaches the grid, so nothing reorders on screen:
@@ -3591,7 +3591,7 @@ struct PageResult {
     /// See [`ListingPage::genres`] and [`ListingPage::genre`].
     genres: Option<Vec<GenreEntry>>,
     genre: Option<GenreEntry>,
-    // Fork Rofocale11: the shim's advertised catalogs travel with the page that discovered them.
+    // Fork Nuvio: the shim's advertised catalogs travel with the page that discovered them.
     catalogs: Option<Vec<CatalogEntry>>,
     /// See [`ListingPage::resolved`].
     resolved: Resolved,
@@ -4042,7 +4042,7 @@ pub fn hold_listing_for_owner_test(adapter: &BrowseAdapter) {
     adapter.page.claim(0);
 }
 
-/// Fork Rofocale11: thin wrapper over `catalog::seed_for_owner_test`; keep the store's call site
+/// Fork Nuvio: thin wrapper over `catalog::seed_for_owner_test`; keep the store's call site
 /// unchanged so the fork-owned module owns the behavior, not this upstream file.
 #[cfg(any(test, feature = "test-support"))]
 pub fn seed_catalogs_for_owner_test(state: &mut BrowseState, catalogs: Vec<CatalogEntry>, shown: Option<&str>) {
@@ -4591,7 +4591,7 @@ mod reachability_tests;
 #[cfg(test)]
 mod library_type_tests;
 
-// Fork Rofocale11: catalog parsing and selection for the header's Catalogs dropdown.
+// Fork Nuvio: catalog parsing and selection for the header's Catalogs dropdown.
 #[cfg(test)]
 #[path = "browse_catalog_tests.rs"]
 mod catalog_tests;

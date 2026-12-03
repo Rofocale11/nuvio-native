@@ -10,7 +10,7 @@ pub mod feed_driver;
 pub mod feed_resources;
 pub mod feed_pump;
 pub mod feed_state;
-// Fork Rofocale11: preview teardown parks the demux reader off the key frame instead of joining it
+// Fork Nuvio: preview teardown parks the demux reader off the key frame instead of joining it
 // on the UI thread; upstream modules keep only the marked branches that move the ownership set.
 pub(crate) mod preview_teardown;
 /// The host's stand-in for the Starfish/ACB seam (see its module doc): the simulator's `sim` build, and
@@ -23,7 +23,7 @@ pub mod ffi_host;
 #[path = "ffi_host.rs"]
 pub mod ffi_host;
 pub mod ff_pcm;
-// Fork Rofocale11: the four-profile startup prime and its rate sampler. Pure logic in a fork-owned
+// Fork Nuvio: the four-profile startup prime and its rate sampler. Pure logic in a fork-owned
 // file; upstream modules only carry one marked gate term and the per-session state it reads. Public
 // because media's hostsim rigs construct Engines and need the same types.
 pub mod prime_profile;

@@ -82,14 +82,14 @@ pub enum AppFx {
     ItemMenu(ItemMenuReq),
     /// The player-HUD page's commands on the package store, executed by the Bridge (PR10).
     Huds(HudCmd),
-    // Fork Rofocale11: Nuvio's stream picker, stream selection and account My List call the
+    // Fork Nuvio: Nuvio's stream picker, stream selection and account My List call the
     // in-process shim over HTTP. A screen is a machine and starts no worker and reads no registry,
     // so it emits this effect; the application runs the call on a worker and returns the answer as
     // an addressed `AppMsg::Nuvio` event (docs/sans-io-guide.md, "The moves", (c)).
     Nuvio(NuvioReq),
 }
 
-/// Fork Rofocale11: the addressed destination of a [`NuvioReq`]. The application turns this into
+/// Fork Nuvio: the addressed destination of a [`NuvioReq`]. The application turns this into
 /// `Addr { to, req: RequestId(request) }`, which the dispatcher delivers back as
 /// `ScreenEvent::Async(request, AppMsg::Nuvio(result))` to exactly the machine that asked. A screen
 /// always sends `MachineId::Instance(self)`; the request number is never zero.
@@ -99,7 +99,7 @@ pub struct NuvioReply {
     pub request: u32,
 }
 
-/// Fork Rofocale11: one Nuvio shim call a screen asks the application to perform. Everything the
+/// Fork Nuvio: one Nuvio shim call a screen asks the application to perform. Everything the
 /// worker needs is captured here — the server id, the rating key and (for a selection/write) the
 /// argument — so the worker never reads process-global "current" state. `reply` names the one
 /// screen instance and request the result is addressed to.
@@ -107,7 +107,7 @@ pub enum NuvioReq {
     /// `GET /nuvio/streams`: the (possibly paginated) ranked stream list for an item. `delay_ms`
     /// is the retry backoff the shim asks for; it is applied on the worker, never on a frame.
     Streams { sid: plx_plex::plex::ServerId, rk: String, delay_ms: u32, reply: NuvioReply,
-        // Fork Rofocale11: an explicit Retry bypasses the shim's fault backoff; an ordinary poll
+        // Fork Nuvio: an explicit Retry bypasses the shim's fault backoff; an ordinary poll
         // carries false. The worker, never the screen, performs the HTTP read.
         retry: bool },
     /// `GET /nuvio/select`: commit a ranked stream. This is the ONLY reply a screen turns into a
@@ -116,18 +116,18 @@ pub enum NuvioReq {
     /// `GET`/`POST /nuvio/library`: read (or set) the seated profile's My List state for a
     /// `nuvio://` item. `Some(saved)` is a write to the account and is only ever sent after the
     /// screen has confirmed the viewer's press and a signed-in state, as the old worker was.
-    // Fork Rofocale11: legacy Detail replay-state read; no UI control uses it. My List is now
+    // Fork Nuvio: legacy Detail replay-state read; no UI control uses it. My List is now
     // written through the Watchlist store's disc/menu actions.
     MyList { sid: plx_plex::plex::ServerId, rk: String, saved: Option<bool>, reply: NuvioReply },
 }
 
-/// Fork Rofocale11: the typed answer to a [`NuvioReq`], delivered as `AppMsg::Nuvio`. `None` means
+/// Fork Nuvio: the typed answer to a [`NuvioReq`], delivered as `AppMsg::Nuvio`. `None` means
 /// the shim refused, was unreachable, or the server is not a Nuvio backend — the screen treats it
 /// exactly as the old `client_for(..).and_then(..)` failure path did.
 pub enum NuvioResult {
     Streams(Option<plx_plex::plex::nuvio::StreamList>),
     Selected(bool),
-    // Fork Rofocale11: legacy Detail replay-state answer, not a Watchlist source.
+    // Fork Nuvio: legacy Detail replay-state answer, not a Watchlist source.
     MyList(Option<plx_plex::plex::nuvio::LibraryState>),
 }
 
@@ -174,7 +174,7 @@ pub enum ExternalAppFx {
     Catalog(crate::catalog::CatalogOut),
     Player(PlayerReq),
     ItemMenu(ItemMenuReq),
-    // Fork Rofocale11: see the `AppFx::Nuvio` arm — the shim call runs on an application worker.
+    // Fork Nuvio: see the `AppFx::Nuvio` arm — the shim call runs on an application worker.
     Nuvio(NuvioReq),
 }
 
@@ -201,7 +201,7 @@ impl plx_machine::machine::AppEffect for AppFx {
             Self::Catalog(v) => External(ExternalAppFx::Catalog(v)),
             Self::Player(v) => External(ExternalAppFx::Player(v)),
             Self::ItemMenu(v) => External(ExternalAppFx::ItemMenu(v)),
-            // Fork Rofocale11: the Nuvio shim call leaves the machine as an external effect.
+            // Fork Nuvio: the Nuvio shim call leaves the machine as an external effect.
             Self::Nuvio(v) => External(ExternalAppFx::Nuvio(v)),
         }
     }
@@ -282,12 +282,12 @@ pub enum PreferenceCmd {
         update: plx_plex::plex::account::PreferenceUpdate,
         reply: std::sync::mpsc::Sender<AccountPreferenceReply>,
     },
-    // Fork Rofocale11: the rating-source pick writes the Nuvio canonical session record (IMDb vs
+    // Fork Nuvio: the rating-source pick writes the Nuvio canonical session record (IMDb vs
     // Rotten Tomatoes detail scores); it has no `plx_media::route::Choice` because a rating
     // provider is not a live player setting. Upstream's unified `Choose` supersedes the fork's
     // other per-setting variants, so only RatingSource is retained alongside it.
     RatingSource { source: plx_plex::plex::session::RatingSource, reply: std::sync::mpsc::Sender<bool> },
-    // Fork Rofocale11: the P2P switch writes the shim's own install policy, not a Plex preference or
+    // Fork Nuvio: the P2P switch writes the shim's own install policy, not a Plex preference or
     // a live `Choice`; the app executes this through the same transaction/reply machinery local
     // toggles use and answers `reply` with whether the write was durable.
     P2pEnabled { on: bool, reply: std::sync::mpsc::Sender<bool> },
@@ -1372,13 +1372,13 @@ pub enum ContentReq {
 /// overlays, which share a key ladder and a transport rule. These share nothing: two are read-only
 /// `Style::Alert` sheets (one with a page cursor, one with none), one is a `Style::Compact` menu
 /// anchored to a button whose OK navigates.
-// Fork Rofocale11: no `Copy` — the Streams panel carries an optional episode ratingKey, owned
+// Fork Nuvio: no `Copy` — the Streams panel carries an optional episode ratingKey, owned
 // by the page that opened it, so the argument travels as a value exactly once.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ContentPanel {
     /// *Also available* (`screens::alt_sources`), anchored to the drawn rect of the pill that
     /// opened it — bit-preserving, so a canonical argument holds it without float equality.
-    /// Fork Rofocale11: an episode still opens the SAME picker for that episode: `item` names it
+    /// Fork Nuvio: an episode still opens the SAME picker for that episode: `item` names it
     /// instead of the page's own item, so the shim lists ITS addon streams and a pick plays it.
     AltSources { anchor: [u32; 4], item: Option<String> },
     /// *Play Version* (`screens::versions_panel`), anchored to the drawn rect of the disc that
@@ -1420,7 +1420,7 @@ impl ContentPanel {
         self,
         host: plx_machine::machine::InstanceId,
         subject: Option<(plx_plex::plex::ServerId, &str)>,
-        // Fork Rofocale11: the Nuvio capability of the item's server, captured by the application
+        // Fork Nuvio: the Nuvio capability of the item's server, captured by the application
         // at this presentation boundary (where `client_for` is allowed) and carried on the arg. The
         // screen then reads a plain value, never the registry from inside its machine step.
         nuvio: bool,
@@ -1429,7 +1429,7 @@ impl ContentPanel {
         Some(match self {
             Self::AltSources { anchor, item } => {
                 let (sid, rk) = subject?;
-                // Fork Rofocale11: an episode's picker names the episode; the hero pill names the
+                // Fork Nuvio: an episode's picker names the episode; the hero pill names the
                 // page's own item. Both keep the page's server — the shim is one local server.
                 let rk = item.as_deref().unwrap_or(rk);
                 (
@@ -1600,7 +1600,7 @@ pub trait LibraryLike: AppLike<Memory = PageMemory> + ScreenInputsLike + Sized {
     fn listing<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::ListingView<'a>;
     fn directory<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::DirectoryView<'a>;
     fn section_hubs<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::HubsView<'a>;
-    // Fork Rofocale11: `collections_count` is gone with the fabricated Collections control. The
+    // Fork Nuvio: `collections_count` is gone with the fabricated Collections control. The
     // section's addon catalogs arrive on the published `ListingView` (`catalogs()` / `catalog()`),
     // so a screen reads no probe and asks the host nothing.
 
@@ -1619,7 +1619,7 @@ pub trait LibraryLike: AppLike<Memory = PageMemory> + ScreenInputsLike + Sized {
     }
 }
 
-/// The server refused the old collections listing (HTTP 401/403). Fork Rofocale11: no screen
+/// The server refused the old collections listing (HTTP 401/403). Fork Nuvio: no screen
 /// reads a collections count any more; this type stays only until the application bridge drops its
 /// `collections_count` implementation too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1720,11 +1720,11 @@ pub enum AppMsg {
     /// the destination and the PAGE navigates, which is `LibraryMenu`'s shape (`LibraryMenuSelect`) and
     /// what keeps "what a press means on the Detail page" in one place instead of two.
     AltSourceOpen(ContentArg),
-    // Fork Rofocale11: the in-process shim's Streams overlay commits a ranked stream through
+    // Fork Nuvio: the in-process shim's Streams overlay commits a ranked stream through
     // `/nuvio/select`; the Detail page must re-read its reconciliation when that selection lands.
     // Upstream's new Play Version and player messages are independent and are kept.
     NuvioStreamSelected,
-    // Fork Rofocale11: an addressed answer from the application's Nuvio shim worker. Carried on
+    // Fork Nuvio: an addressed answer from the application's Nuvio shim worker. Carried on
     // `ScreenEvent::Async` so it reaches only the screen instance named in the [`NuvioReply`].
     Nuvio(NuvioResult),
     /// The *Play Version* surface committed a row: play that version of the page's item, as its
@@ -1861,9 +1861,9 @@ pub mod word {
     /// `tests/run.py` captures an overlay word as `[\w-]+`.
     pub const LANGUAGE: &str = "language";
     pub const DIAGNOSTICS: &str = "diagnostics";
-    // Fork Rofocale11: the Settings > Addons page's route/heartbeat word (`SettingsPage::Addons`).
+    // Fork Nuvio: the Settings > Addons page's route/heartbeat word (`SettingsPage::Addons`).
     pub const ADDONS: &str = "addons";
-    // Fork Rofocale11: Settings > Profiles' route/heartbeat word.
+    // Fork Nuvio: Settings > Profiles' route/heartbeat word.
     pub const NUVIO_PROFILES: &str = "nuvio-profiles";
     pub const UNDER_POSTERS: &str = "under-posters";
     pub const UNDER_POSTERS_MOVIE: &str = "under-posters-movie";
@@ -3026,7 +3026,7 @@ pub const SCREEN_SHAPES: &[&str] = &[
 // Person adopts `cards::Stack` (cards-stack PR 5): its logical state gains the stack's motion canon
 // (`stack:Stack{scroll,target,sections}`), the same as Collection's; the previous pin was
 // 0xbc1d_d51d_5b11_1273.
-// Fork Rofocale11: the Nuvio rating source adds a Playback field and picker option vocabulary, and
+// Fork Nuvio: the Nuvio rating source adds a Playback field and picker option vocabulary, and
 // My List adds the Detail page's asynchronous account-library state — both are kept in the merged
 // shape inventory. Upstream's shape changes below are integrated alongside them.
 // Real simulator recordings are required; previous fork pin: 0xf541c16b15ec999f.
@@ -3124,14 +3124,14 @@ pub const SCREEN_SHAPES: &[&str] = &[
 // through its closing morph. Previous pin: 0x7e36_4373_746a_c3dc.
 // NOTE: this merged tree combines the fork's Nuvio shapes with upstream's; replay anchors must be
 // re-recorded and this pin recomputed against the combined inventory before the test is trusted.
-// Fork Rofocale11: the Also-available arg now carries the captured `nuvio` capability and the
+// Fork Nuvio: the Also-available arg now carries the captured `nuvio` capability and the
 // panel's shim-effect correlation is in its canonical shape; recomputed pin after those two
 // documented shape changes (previous pin 0x1427_1d82_bf6b_e04c). Replay anchors need re-recording.
-// Fork Rofocale11: the Streams picker is two levels again. `AltSourcesScreen::SHAPE` gains the
+// Fork Nuvio: the Streams picker is two levels again. `AltSourcesScreen::SHAPE` gains the
 // showing page's lead ranked index and the addon name heading it, so a replay tells an addon list
 // from that addon's sources. Previous pin 0x0352_35c6_6aaa_9324; the committed replay anchors must
 // be re-recorded with `tools/plxnative-rec rerecord` before a scenario replay is trusted.
-// Fork Rofocale11: the Catalogs selector adds a fifth pending grid action
+// Fork Nuvio: the Catalogs selector adds a fifth pending grid action
 // (`GridAction::Catalog{key:Option<str>}`), so `transactions::SHAPE` changed and the shape
 // fingerprint is re-baselined here (0x85ebfcad302c4b5) in the same edit as the shape itself.
 // Upstream: Filmography's add-only menu adds WatchlistAdd{hex} to ARG_SHAPE (canonical kind tag 5);
@@ -3558,7 +3558,7 @@ mod a11y_coverage_tests {
                 SettingsPage::ConsentStage(_) => Covered("Settings::ConsentStage", || surface(SettingsPage::ConsentStage(0))),
                 SettingsPage::Picker(_) => Covered("Settings::Picker", || surface(SettingsPage::Picker(PickerKind::Quality))),
                 SettingsPage::Diagnostics => Covered("Settings::Diagnostics", || surface(SettingsPage::Diagnostics)),
-                // Fork Rofocale11: the Addons page is mounted like any other Settings page.
+                // Fork Nuvio: the Addons page is mounted like any other Settings page.
                 SettingsPage::Addons => Covered("Settings::Addons", || surface(SettingsPage::Addons)),
                 SettingsPage::NuvioProfiles => Covered("Settings::NuvioProfiles", || surface(SettingsPage::NuvioProfiles)),
                 SettingsPage::PlayerHud => Covered("Settings::PlayerHud", || surface(SettingsPage::PlayerHud)),
@@ -3572,7 +3572,7 @@ mod a11y_coverage_tests {
     }
 
     /// How many leaf arms the combined table has: 22 flat `AppArg` arms (upstream's Live TV arm
-    /// included), 5 `ContentArg`, 24 `SettingsPage` (Fork Rofocale11: + Addons, + NuvioProfiles)
+    /// included), 5 `ContentArg`, 24 `SettingsPage` (Fork Nuvio: + Addons, + NuvioProfiles)
     /// and `FirstRunConsent`. A new arm fails [`coverage`] to compile, and then this to pass until
     /// the census below holds it too.
     const ARMS: usize = 52;

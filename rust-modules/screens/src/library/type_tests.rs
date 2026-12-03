@@ -1,4 +1,4 @@
-// Fork Rofocale11: the header's first control is the addon Catalogs selector, not the upstream
+// Fork Nuvio: the header's first control is the addon Catalogs selector, not the upstream
 // Collections count; these assertions keep that seam visible when upstream edits this menu.
 use super::*;
 use plx_data::browse::LibraryType;

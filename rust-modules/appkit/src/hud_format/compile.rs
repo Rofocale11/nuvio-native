@@ -103,7 +103,7 @@ pub struct AppLabels {
     /// the Skip pill over an intro
     pub skip_intro: String,
     pub watch_intro: String,
-    /// Fork Rofocale11: the Skip / Watch pill over a recap. The recap uses the intro face's
+    /// Fork Nuvio: the Skip / Watch pill over a recap. The recap uses the intro face's
     /// geometry, so the face is sized to the wider of the two labels in each language.
     pub skip_recap: String,
     pub watch_recap: String,
@@ -228,7 +228,7 @@ impl SkipKind {
     pub const ALL: [Self; 4] = [Self::Intro, Self::Credits, Self::WatchIntro, Self::WatchCredits];
     pub fn for_prompt(prompt: crate::skip_pill::Prompt) -> Self {
         match (prompt.kind, prompt.automatic) {
-            // Fork Rofocale11: a recap uses the intro face's geometry — same front-of-file pill and
+            // Fork Nuvio: a recap uses the intro face's geometry — same front-of-file pill and
             // countdown pair — while `Prompt::label()` supplies the distinct "Skip/Watch Recap" copy
             // at draw time. No new compiled HUD package faces are needed.
             (plx_data::metadata::MarkerKind::Intro | plx_data::metadata::MarkerKind::Recap, false) => Self::Intro,
@@ -2473,7 +2473,7 @@ impl<'e, 'p> Env<'e, 'p> {
             let l = up_next::layout_at(RowAnchor { right: edge(run), top: union.y, h: union.h }, w_filled, w_watch);
             (l.credits, l.next)
         };
-        // Fork Rofocale11: the recap uses the intro face, so size that face to the WIDER of the
+        // Fork Nuvio: the recap uses the intro face, so size that face to the WIDER of the
         // intro and recap labels (some languages' "Skip/Watch Recap" is longer) — otherwise the
         // recap text would overflow the pill, which `Button::draw` centres but does not clip.
         let skip_intro_label = if self.measure.width_str(&self.labels.skip_recap, theme::size::BODY, true)

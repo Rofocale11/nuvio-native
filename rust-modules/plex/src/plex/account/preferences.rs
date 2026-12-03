@@ -10,7 +10,7 @@ use std::time::Instant;
 static PREFERENCE_IO: Mutex<()> = Mutex::new(());
 const CLIENTS_PLEX_TV: &str = "https://clients.plex.tv";
 
-// Fork Rofocale11: Nuvio Native has no plex.tv account, but the in-process shim answers the very
+// Fork Nuvio: Nuvio Native has no plex.tv account, but the in-process shim answers the very
 // same `/api/v2/user` and `/api/v2/user/profile` surface from the one redb file. This client is
 // deliberately left on that path (the one `tests/mock_pms.py` grades) rather than reading redb
 // directly, so a Nuvio login's Settings rows behave exactly like a Plex account's: the shim is the
@@ -73,7 +73,7 @@ impl PreferenceRequest {
         let credential = crate::plex::session::plex_tv_credential(&user);
         let client_id = crate::plex::session::peek().client_id.clone();
         if client_id.is_empty() { return None; }
-        // Fork Rofocale11: with no account token, the registered local shim is the account; without
+        // Fork Nuvio: with no account token, the registered local shim is the account; without
         // either there is nobody to ask. `plex_tv()` already points at the shim in that case.
         if credential.is_none() && plx_base::local_server::get().is_none() { return None; }
         Some(Self { stamp: current.stamp.clone(), key: AudioPreferencesKey::new(&user, current.generation),

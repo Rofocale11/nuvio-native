@@ -8,7 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 import re
 
-# Fork Rofocale11: the upstream proof certificates enumerate upstream's workspace and cannot
+# Fork Nuvio: the upstream proof certificates enumerate upstream's workspace and cannot
 # certify this fork's extra crates. Route the upstream proof modules to the fork-owned pins so
 # the machine-shape gate proves the tree it is actually checking; upstream's files stay pristine.
 from fork_proofs import pins as _fork_pins

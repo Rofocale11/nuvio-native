@@ -44,7 +44,7 @@ pub const SHAPE: &str = "PreferencesV5{kind:u8,selection:u32,busy:bool,status:st
 pub enum Kind { Playback, AudioSubtitles }
 impl PickerKind {
     fn title(self) -> &'static str { match self {
-        // Fork Rofocale11: RatingSource is the Nuvio IMDb / Rotten Tomatoes preference; its title
+        // Fork Nuvio: RatingSource is the Nuvio IMDb / Rotten Tomatoes preference; its title
         // message is kept (now under the renamed `plx_os` i18n crate). Upstream's new picker titles
         // are integrated alongside it.
         Self::RatingSource => plx_os::i18n::msg::settings_ratings_title(),
@@ -67,7 +67,7 @@ impl PickerKind {
     /// What this field's picker says about it under its title. The four account fields share the
     /// account note (it is about where those values are saved); each local one has its own.
     fn copy(self) -> &'static str { match self {
-        // Fork Rofocale11: RatingSource keeps the Nuvio rating-provider explanation; upstream's new
+        // Fork Nuvio: RatingSource keeps the Nuvio rating-provider explanation; upstream's new
         // pickers keep theirs.
         Self::RatingSource => plx_os::i18n::msg::settings_ratings_copy(),
         Self::Quality => plx_os::i18n::msg::settings_playback_quality_copy(),
@@ -90,7 +90,7 @@ impl PickerKind {
     /// The field-list page this field belongs to; `None` for a field the Settings root lists itself.
     fn kind(self) -> Option<Kind> {
         match self {
-            // Fork Rofocale11: RatingSource belongs to the Playback field list — the Nuvio
+            // Fork Nuvio: RatingSource belongs to the Playback field list — the Nuvio
             // rating-source preference is a detail-presentation setting; upstream's relocation of
             // Subtitle Size/Position/Color to Audio & subtitles is kept.
             Self::Quality | Self::DirectPlay | Self::HdrOverlay | Self::NextEpisode | Self::DeckPress | Self::SkipInterval | Self::InstantDpadSeeking | Self::UriEngine | Self::DolbyVision | Self::IntroSkip | Self::CreditsSkip | Self::RatingSource => Some(Kind::Playback),
@@ -119,10 +119,10 @@ impl Kind {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-// Fork Rofocale11: `Value::RatingSource` carries the Nuvio IMDb/Rotten Tomatoes pick; it coexists
+// Fork Nuvio: `Value::RatingSource` carries the Nuvio IMDb/Rotten Tomatoes pick; it coexists
 // with all of upstream's new local-preference values.
 enum Value { RatingSource(plx_plex::plex::session::RatingSource), IntroSkip(MarkerSkipMode, u64), CreditsSkip(MarkerSkipMode, u64), InstantDpadSeeking(InstantDpadSeeking), UriEngine(UriEngine), DolbyVision(DolbyVisionMode), Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), SubtitleTone(SubtitleTone), HdrOverlay(HdrOverlayBrightness), NextEpisode(NextEpisodeMode), DeckPress(DeckPress), SkipInterval(SkipInterval), UiResolution(UiResolution), Language(String), Mode(i64), Forced(i64),
-    // Fork Rofocale11: the P2P switch writes the shim's install policy through its own command.
+    // Fork Nuvio: the P2P switch writes the shim's install policy through its own command.
     P2pEnabled(bool) }
 
 /// The hashed half of a transaction: what the page shows while a load or save is in flight.
@@ -286,11 +286,11 @@ impl Txn {
     fn save_local(&mut self, io: &mut Io, value: Value, fx: &mut Effects<'_, InnerHost>) {
         let (reply, rx) = mpsc::channel();
         let command = match value {
-            // Fork Rofocale11: the rating-source pick goes through the Nuvio canonical session
+            // Fork Nuvio: the rating-source pick goes through the Nuvio canonical session
             // record (`PreferenceCmd::RatingSource`), not upstream's media `Choice` door — there is
             // no live route `Choice` for a rating provider.
             Value::RatingSource(source) => PreferenceCmd::RatingSource { source, reply },
-            // Fork Rofocale11: same transaction/reply path as the other local writes; the app owns
+            // Fork Nuvio: same transaction/reply path as the other local writes; the app owns
             // the shim write and the receipt tells the row whether the pick was durable.
             Value::P2pEnabled(on) => PreferenceCmd::P2pEnabled { on, reply },
             Value::IntroSkip(mode, scope) => PreferenceCmd::ChooseMarker { kind: plx_data::metadata::MarkerKind::Intro, mode, scope, reply },
@@ -369,7 +369,7 @@ impl Txn {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowId { Field(PickerKind), PlayerHud, Retry,
-    // Fork Rofocale11: the P2P section's single toggle. A new stable key (20 — 18 is upstream's
+    // Fork Nuvio: the P2P section's single toggle. A new stable key (20 — 18 is upstream's
     // SubtitleColor), so a recorded focus on an upstream row keeps its identity.
     P2pToggle }
 impl FormId for RowId {
@@ -391,7 +391,7 @@ impl FormId for RowId {
             Self::Field(PickerKind::SkipInterval) => 5,
             Self::Field(PickerKind::DeckPress) => 7,
             Self::Field(PickerKind::HdrOverlay) => 8,
-            // Fork Rofocale11: RatingSource needs a focus key distinct from upstream's HdrOverlay
+            // Fork Nuvio: RatingSource needs a focus key distinct from upstream's HdrOverlay
             // (which took the fork's old 8); 19 was free. It names the Nuvio rating-source picker.
             Self::Field(PickerKind::RatingSource) => 19,
             // Listed on the Settings root, never on a field list; the number only keeps the match total.
@@ -403,7 +403,7 @@ impl FormId for RowId {
             Self::Field(PickerKind::IntroSkip) => 13,
             Self::Field(PickerKind::CreditsSkip) => 14,
             Self::Retry => 6,
-            // Fork Rofocale11: 20 is past every upstream key on this page.
+            // Fork Nuvio: 20 is past every upstream key on this page.
             Self::P2pToggle => 20,
         })
     }
@@ -428,19 +428,19 @@ impl FormId for RowId {
             Self::Field(PickerKind::DolbyVision) => "dolby_vision",
             Self::Field(PickerKind::IntroSkip) => "intro_skip",
             Self::Field(PickerKind::CreditsSkip) => "credits_skip",
-            // Fork Rofocale11: RatingSource is the Nuvio IMDb/Rotten Tomatoes picker; upstream's
+            // Fork Nuvio: RatingSource is the Nuvio IMDb/Rotten Tomatoes picker; upstream's
             // a11y vocabulary did not include it, so it needs its own accessibility id.
             Self::Field(PickerKind::RatingSource) => "rating_source",
             Self::PlayerHud => "player_hud",
             Self::Retry => "retry",
-            // Fork Rofocale11: the Nuvio P2P toggle needs its own accessibility id.
+            // Fork Nuvio: the Nuvio P2P toggle needs its own accessibility id.
             Self::P2pToggle => "p2p_toggle",
         })
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action { Open, Retry,
-    // Fork Rofocale11: OK on the P2P row writes the shim's install policy.
+    // Fork Nuvio: OK on the P2P row writes the shim's install policy.
     ToggleP2p }
 
 struct State {
@@ -481,7 +481,7 @@ pub struct PreferencesPage {
     next_episode: NextEpisodeMode,
     deck_press: DeckPress,
     skip_interval: SkipInterval,
-    // Fork Rofocale11: the cached rating source is the Nuvio IMDb/Rotten Tomatoes preference; it
+    // Fork Nuvio: the cached rating source is the Nuvio IMDb/Rotten Tomatoes preference; it
     // lives in the canonical session record and is read through the nuvio accessor (there is no
     // per-launch `ScreenInputs` preference type for it). Upstream's new fields are all kept.
     rating_source: plx_plex::plex::session::RatingSource,
@@ -538,7 +538,7 @@ impl PreferencesPage {
         self.next_episode = self.inputs.preference::<NextEpisodeModePref>();
         self.deck_press = self.inputs.preference::<DeckPressPref>();
         self.skip_interval = self.inputs.preference::<SkipIntervalPref>();
-        // Fork Rofocale11: refresh the cached Nuvio rating source from the canonical session
+        // Fork Nuvio: refresh the cached Nuvio rating source from the canonical session
         // record so the Playback row's read-out follows a pick made elsewhere.
         self.rating_source = plx_plex::plex::nuvio::rating_source();
         self.instant_dpad_seeking = self.inputs.preference::<InstantDpadSeekingPref>();
@@ -553,7 +553,7 @@ impl PreferencesPage {
         };
         self.state.values = fields_of(&inputs).iter()
             .map(|&f| field_readout_with_marker(f, inputs.quality, inputs.direct_play, inputs.prefs, inputs.marker_prefs, inputs.local)).collect();
-        // Fork Rofocale11: the P2P row's read-out is part of the page's canonical state, as it was
+        // Fork Nuvio: the P2P row's read-out is part of the page's canonical state, as it was
         // in the authoritative fork. It is appended, so upstream field indices stay unchanged.
         if self.state.kind == Kind::Playback {
             self.state.values.push(if inputs.local.p2p_enabled {
@@ -580,7 +580,7 @@ impl PreferencesPage {
                 fx.invalidate(plx_machine::present::Provenance::Input);
             }
             Some(Action::Open) | None => {}
-            // Fork Rofocale11: flip the shim's install policy through the app's command door, then
+            // Fork Nuvio: flip the shim's install policy through the app's command door, then
             // rebuild the row from the published value (and let the receipt reverse it on failure).
             Some(Action::ToggleP2p) => {
                 self.txn.save_local(&mut self.state.io, Value::P2pEnabled(!self.inputs.p2p_enabled), fx);
@@ -598,7 +598,7 @@ fn groups_of(kind: Kind) -> [(&'static str, &'static [PickerKind]); 3] {
     use plx_os::i18n::msg;
     match kind {
         Kind::Playback => [
-            // Fork Rofocale11: RatingSource (the Nuvio IMDb/Rotten Tomatoes picker) stays at the
+            // Fork Nuvio: RatingSource (the Nuvio IMDb/Rotten Tomatoes picker) stays at the
             // end of the Playback page's Video group; upstream's three-group layout is kept.
             (msg::settings_playback_group_video(), &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::DolbyVision, PickerKind::UriEngine, PickerKind::RatingSource]),
             (msg::settings_playback_group_player(), &[PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::HdrOverlay, PickerKind::IntroSkip, PickerKind::CreditsSkip]),
@@ -619,7 +619,7 @@ fn groups_of(kind: Kind) -> [(&'static str, &'static [PickerKind]); 3] {
 /// seats its top row.
 fn shown(field: PickerKind, inputs: &FieldListInputs<'_>) -> bool {
     match field {
-        // Fork Rofocale11: the in-process PMS shim has no transcoder and forces Original quality,
+        // Fork Nuvio: the in-process PMS shim has no transcoder and forces Original quality,
         // so these three PMS-facing controls cannot change a Nuvio stream at all. Hide their ROWS
         // only — the pickers, media settings, strings and constants stay (the picker for `Quality`
         // is still booted by the FPS scene, and the canonical SHAPE must not move).
@@ -668,7 +668,7 @@ fn preference_look(inputs: &crate::registry::ScreenInputs) -> (SubtitleSize, Sub
 /// loaded. Free rather than a page method so [`field_section`] needs no page and no globals.
 fn resolve_value(field: PickerKind, quality: Quality, direct_play: DirectPlayMode, prefs: Option<&AudioPreferences>, local: &crate::registry::ScreenInputs) -> Value {
     match field {
-        // Fork Rofocale11: RatingSource resolves from the canonical Nuvio session record.
+        // Fork Nuvio: RatingSource resolves from the canonical Nuvio session record.
         PickerKind::RatingSource => Value::RatingSource(plx_plex::plex::nuvio::rating_source()),
         PickerKind::IntroSkip | PickerKind::CreditsSkip => unreachable!("marker fields require the frame publication"),
         PickerKind::Quality => Value::Quality(quality),
@@ -694,7 +694,7 @@ fn resolve_value(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
 /// `PickerKind`'s picker options.
 fn field_options(field: PickerKind, _quality: Quality, _direct_play: DirectPlayMode, prefs: Option<&AudioPreferences>) -> Vec<(String, Value)> {
     match field {
-        // Fork Rofocale11: the rating-source picker offers IMDb and Rotten Tomatoes, the Nuvio
+        // Fork Nuvio: the rating-source picker offers IMDb and Rotten Tomatoes, the Nuvio
         // detail-score providers; upstream's marker fields keep their own options.
         PickerKind::RatingSource => vec![
             (plx_os::i18n::msg::settings_ratings_imdb().into(), Value::RatingSource(plx_plex::plex::session::RatingSource::Imdb)),
@@ -784,7 +784,7 @@ struct FieldListInputs<'a> {
     marker_prefs: MarkerPrefsView,
 }
 
-/// Fork Rofocale11: P2P streaming is a Nuvio shim install policy, not a Plex account preference, so
+/// Fork Nuvio: P2P streaming is a Nuvio shim install policy, not a Plex account preference, so
 /// it rides its own section after the three upstream groups. The value is read from the frame's
 /// published [`ScreenInputs`](crate::registry::ScreenInputs) — a screen never reads the shim's
 /// process-global registry.
@@ -828,7 +828,7 @@ fn field_form(inputs: &FieldListInputs<'_>) -> Form<RowId, Action, SettingsPage>
         }
         form = form.section(section);
     }
-    // Fork Rofocale11: the Nuvio P2P switch follows the upstream Playback groups as its own section.
+    // Fork Nuvio: the Nuvio P2P switch follows the upstream Playback groups as its own section.
     if inputs.kind == Kind::Playback { form = form.section(p2p_section(inputs)); }
     form
 }
@@ -947,7 +947,7 @@ impl Machine<InnerHost> for PreferencesPage {
                     || self.next_episode != self.inputs.preference::<NextEpisodeModePref>()
                     || self.deck_press != self.inputs.preference::<DeckPressPref>()
                     || self.skip_interval != self.inputs.preference::<SkipIntervalPref>()
-                    // Fork Rofocale11: rebuild the row when the Nuvio rating-source preference
+                    // Fork Nuvio: rebuild the row when the Nuvio rating-source preference
                     // changes in the canonical session record.
                     || self.rating_source != plx_plex::plex::nuvio::rating_source()
                     || self.instant_dpad_seeking != self.inputs.preference::<InstantDpadSeekingPref>()

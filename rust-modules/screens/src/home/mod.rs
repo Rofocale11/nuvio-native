@@ -17,7 +17,7 @@ use std::sync::Arc;
 use plx_data::pms::{HeroRef, HubIdentity, HubRef, HubsView, PmsMovie};
 use plx_ui::a11y::{A11y, A11yPath, Role as A11yRole, Seg};
 use plx_data::stores::hubs::HubsCmd;
-// Fork Rofocale11: the focus-warm dwell emits a typed `MetadataCmd::Warm` instead of spawning on
+// Fork Nuvio: the focus-warm dwell emits a typed `MetadataCmd::Warm` instead of spawning on
 // this machine; the application runner does the shim GET off-frame.
 use plx_data::stores::metadata::MetadataCmd;
 use plx_data::stores::{StoreCmd, StoreId, StoreWork};
@@ -121,7 +121,7 @@ const HERO_AUTO_S: f32 = 8.0;
 const HINT_REST_PX: f32 = 0.5;
 const K_SLIDE: f32 = 130.0;
 const HERO_SLIDE_REST_PX: f32 = 0.5;
-// Fork Rofocale11: old fork's dissolve needs a small copy drift and a spring span before the
+// Fork Nuvio: old fork's dissolve needs a small copy drift and a spring span before the
 // artwork is taken for exchanged; the newer slide constants are no longer used for the flip.
 const HERO_FLIP_DRIFT: f32 = 32.0;
 const HERO_FLIP_SPAN: f32 = 0.92;
@@ -322,7 +322,7 @@ fn may_read_hero_ground(live: bool, row: Rect, page_alpha: f32) -> bool {
     live && page_alpha >= 0.999 && row.x >= 0.0 && row.x + row.w <= SCR_W
 }
 
-/// Fork Rofocale11: the focus-warm dwell, one lifecycle field rather than a phase plus loose flags.
+/// Fork Nuvio: the focus-warm dwell, one lifecycle field rather than a phase plus loose flags.
 /// A card the viewer rests on long enough gets ONE background shim metadata GET so the shim's cache
 /// is warm before OK opens its Detail. Time is the `Tick.ms` handed to the screen — never a clock.
 /// A scroll step crosses cards in 300-500 ms, well under the dwell, so it never fires a warm.
@@ -333,12 +333,12 @@ struct WarmDwell {
     emitted: bool,
 }
 
-/// Fork Rofocale11: how long focus must rest on one Home card before its `(sid, rk)` is warmed.
+/// Fork Nuvio: how long focus must rest on one Home card before its `(sid, rk)` is warmed.
 /// Well above a scroll step's per-card time and well below a deliberate pause before OK.
 const WARM_DWELL_MS: u32 = 750;
 
 impl WarmDwell {
-    /// Fork Rofocale11: advance the dwell with this tick's focused card. Returns the card exactly
+    /// Fork Nuvio: advance the dwell with this tick's focused card. Returns the card exactly
     /// once — on the tick the rest first reaches [`WARM_DWELL_MS`]. A different card (or no card)
     /// restarts the clock and re-arms the one-shot, so focus moving away and back can warm again;
     /// the APPLICATION's dedup decides whether that second warm is actually issued within 60 s.
@@ -357,14 +357,14 @@ impl WarmDwell {
         }
     }
 
-    /// Fork Rofocale11: a focus move retires the rest even when the engine still reports a card.
+    /// Fork Nuvio: a focus move retires the rest even when the engine still reports a card.
     fn reset(&mut self) {
         self.key = None;
         self.emitted = false;
     }
 }
 
-/// Fork Rofocale11: the exact texture key the Detail page draws for this card. The box comes
+/// Fork Nuvio: the exact texture key the Detail page draws for this card. The box comes
 /// from the shared detail vocabulary rather than being repeated here: a probe at any other size
 /// names a different store slot and buys nothing. `art` (the landscape backdrop) is what Detail
 /// asks for, not `thumb` (the portrait poster).
@@ -375,7 +375,7 @@ fn detail_backdrop_key(item: &PmsMovie) -> Option<(u16, &str, i32, i32)> {
     ))
 }
 
-/// Fork Rofocale11: ask for the backdrop as DEMAND, not as a warm. A warm is refused while any
+/// Fork Nuvio: ask for the backdrop as DEMAND, not as a warm. A warm is refused while any
 /// visible request is outstanding — on a browsing page, almost always — and takes LRU age 0,
 /// making it the first victim of the next miss. A probe is the same call the draw makes: it is
 /// LRU-touched, evict-protected and re-armed after a release, so the next page opens on art that
@@ -615,7 +615,7 @@ impl Backdrop {
     /// (TV, 2026-11-09, `grid-pong`: the ground's `grad` + `image` draw classes were 2.6M of the
     /// frame's 9.5M GPU cycles). While anything moves the backdrop has no name and is drawn live,
     /// exactly as before.
-    // Fork Rofocale11: port old fork's dissolve hero flip (fade-in) and full-panel dive.
+    // Fork Nuvio: port old fork's dissolve hero flip (fade-in) and full-panel dive.
     fn draw(
         &self,
         p: Painter,
@@ -671,7 +671,7 @@ impl Backdrop {
     /// enough, because `bind` leaves a spring at velocity 0 where it `jump`s (a replacement, at the
     /// draw) and where art that was not resident arrives (parked at 0.0), a frame before `update`
     /// steps it. A layer with no texture draws nothing, so its reveal spring says nothing.
-    // Fork Rofocale11: a flip alpha names a moving backdrop just as the old slide did.
+    // Fork Nuvio: a flip alpha names a moving backdrop just as the old slide did.
     fn ground_key(
         &self,
         env: &Env,
@@ -717,7 +717,7 @@ impl Backdrop {
         let wash = !wash_hidden(env.sp, art_a, flipping.then_some(outgoing_a))
             && !self.wash.is_flat(theme::SURFACE_APP, AmbientWash::FLAT_EPS);
         let art_in_ground = wash && !flipping && !held && env.sp < HERO_ART_CULL;
-        // Fork Rofocale11: keep the old fork's four-corner gradient under the Home shelves —
+        // Fork Nuvio: keep the old fork's four-corner gradient under the Home shelves —
         // flatten only when all corners really are one colour, not merely past the grid cull.
         let flat = env.sp >= HERO_ART_CULL && self.wash.is_uniform(AmbientWash::FLAT_EPS);
         let ink_in_ground = wash
@@ -908,7 +908,7 @@ pub struct HomeScreen {
     tint: HeroTint,
     backdrop: Backdrop,
     grid: Grid,
-    /// Fork Rofocale11: focus-rest dwell for the one-shot shim metadata warm (paint/background
+    /// Fork Nuvio: focus-rest dwell for the one-shot shim metadata warm (paint/background
     /// state, not logical state — no input, focus or reveal decision reads it).
     warm: WarmDwell,
 }
@@ -1733,7 +1733,7 @@ impl HomeScreen {
         true
     }
 
-    // Fork Rofocale11: ported from old fork.
+    // Fork Nuvio: ported from old fork.
     /// A flip in flight, as the DISSOLVE reads it: 0 at the press, 1 once the picture is exchanged.
     fn flip_progress(&self) -> Option<f32> {
         self.outgoing.as_ref()?;
@@ -2219,7 +2219,7 @@ impl HomeScreen {
             dt,
             t.ms,
         );
-        // Fork Rofocale11 (old-fork DETAIL-LATENCY Stage 1C, sans-IO): a card the viewer has rested
+        // Fork Nuvio (old-fork DETAIL-LATENCY Stage 1C, sans-IO): a card the viewer has rested
         // on for WARM_DWELL_MS issues ONE typed `MetadataCmd::Warm` — the application runner does a
         // single shim `client_for(sid)?.metadata(rk)` GET on a worker and drops the body, so the
         // shim's cache is warm before OK. No spawn here, no Detail installed, no current()/counter
@@ -2232,7 +2232,7 @@ impl HomeScreen {
                         sid: plx_plex::plex::ServerId::from_raw(sid_raw),
                         rk,
                     }))));
-                // Fork Rofocale11: the command above warms the shim's DATA caches only; Detail's
+                // Fork Nuvio: the command above warms the shim's DATA caches only; Detail's
                 // first frame still fetched its backdrop cold. Probe the exact key that page
                 // draws — same server, same landscape path, same 1280x720 box — while the viewer
                 // is deliberately resting on this card. A scroll step never reaches the dwell,
@@ -2578,7 +2578,7 @@ impl HomeScreen {
         let env = self.env(0.0);
         let focus = self.focused_loc(visible_focus);
         let p = f.painter.alpha(f.page_alpha);
-        // Fork Rofocale11: pass a dissolve alpha to the backdrop, not slide offsets.
+        // Fork Nuvio: pass a dissolve alpha to the backdrop, not slide offsets.
         let flip = self.flip_art();
         // Re-bind the art to the heroes `flip` is about: an event delivered after this frame's
         // `Tick` (a manual flip) has changed them since `update` ran (`Backdrop::bind`).
@@ -2651,7 +2651,7 @@ impl HomeScreen {
         let Some(hero) = self.selected_hero(view) else {
             return;
         };
-        // Fork Rofocale11: the old fork cross-fades the two hero copies instead of sliding them.
+        // Fork Nuvio: the old fork cross-fades the two hero copies instead of sliding them.
         if let Some(((out_dx, out_a), (in_dx, in_a))) = self.flip_faces() {
             if let Some(old) = self.outgoing_hero(view) {
                 let po = p.translate(out_dx, 0.0).alpha(out_a);
@@ -2687,7 +2687,7 @@ impl HomeScreen {
                 plx_ui::icons::draw(p, Icon::Chevron, pager.chevron, theme::TEXT_SECONDARY);
             }
         };
-        // Fork Rofocale11: pagers follow their page's drift in the dissolve, not a slide.
+        // Fork Nuvio: pagers follow their page's drift in the dissolve, not a slide.
         if let Some(((out_dx, _), (in_dx, _))) = self.flip_faces() {
             if let Some(old) = self.outgoing_hero(view) {
                 draw(old.item, Self::index_of(view, self.outgoing.as_ref()), p.translate(out_dx, 0.0));
@@ -3087,7 +3087,7 @@ impl LogicalState for HomeScreen {
             // The hold hint is a paint-only standing note on a `Tick` timer: no input, reveal or
             // focus decision reads it, and it is not hashed (the way `status_ms` is not).
             hold_hint: _,
-            // Fork Rofocale11: the focus-warm dwell is the same kind of tick-timer paint state;
+            // Fork Nuvio: the focus-warm dwell is the same kind of tick-timer paint state;
             // it decides no replayed input, focus or reveal and is deliberately not hashed (SHAPE
             // and the committed replay fixtures stay unchanged).
             warm: _ } = self;
@@ -3287,7 +3287,7 @@ impl<H: HomeLike> Focusable<H> for HomeScreen {
                         index: Some(index as u32) });
                 }
                 if matches!(at, At::Drawn) {
-                    // Fork Rofocale11: place the hit rect where the dissolving control is drawn.
+                    // Fork Nuvio: place the hit rect where the dissolving control is drawn.
                     let dx = self.flip_faces().map_or(0.0, |(_, (incoming_dx, _))| incoming_dx);
                     base.x += dx;
                 }
@@ -3827,7 +3827,7 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
                 // paints; one that RETURNS (`Restored`: a modal's dismissal, a pop) is the page it
                 // was, and paints again only if what it draws changed while it was away.
                 let changed = self.sync_catalog_changed(cx);
-                // Fork Rofocale11: back from Detail/Player, re-probe the selected hero's backdrop
+                // Fork Nuvio: back from Detail/Player, re-probe the selected hero's backdrop
                 // before the fade-in. Residency churn while away can have taken that texture; a
                 // probe issued now is queued as the frame's solo take instead of being discovered
                 // by the first visible frame, which used to paint flat ground for one whole
@@ -3876,7 +3876,7 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
                 Handled::Yes
             }
             ScreenEvent::FocusMoved { from, to, by } => {
-                // Fork Rofocale11: a focus move ends the warm rest even when the engine still
+                // Fork Nuvio: a focus move ends the warm rest even when the engine still
                 // reports a card, so the next card starts a fresh 750 ms dwell.
                 self.warm.reset();
                 if let Some((row, _)) = self.focused_grid(*from) {
@@ -4539,12 +4539,12 @@ fn reveal(tex: u32, spring: &Spring) -> f32 {
         spring.pos
     }
 }
-// Fork Rofocale11: match the old fork's full-panel dissolve — the hero art never translates
+// Fork Nuvio: match the old fork's full-panel dissolve — the hero art never translates
 // vertically; the dive only fades it via (1.0 - snap) in backdrop_art/hero_art below.
 fn art_rect(tex: (u32, f32, f32), dx: f32) -> Rect {
     Rect::new(dx, 0.0, SCR_W, SCR_H).cover(tex.1, tex.2)
 }
-// Fork Rofocale11: smoothstepped flip ramps from the old fork so a dissolve has no faint residue.
+// Fork Nuvio: smoothstepped flip ramps from the old fork so a dissolve has no faint residue.
 fn flip_ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -4642,7 +4642,7 @@ fn hero_line(hero: &PmsMovie) -> Option<HeroLine<'_>> {
     // A movie, a show and an episode read their identity band whatever their watch state: the
     // owner expects "Movie • Year • Length" on every one (v0.10.0 rc1 — a watched film showed its
     // plot instead). Only the kinds with no such band (a season, a collection) read a premise.
-    // Fork Rofocale11: that band is no longer the ONLY line — the plot now sits under it (see
+    // Fork Nuvio: that band is no longer the ONLY line — the plot now sits under it (see
     // `hero_plot`). The identity stays the first line exactly as the owner asked.
     if hero.kind == KIND_MOVIE || is_show || is_episode {
         let identity = match hero.kind {
@@ -4685,7 +4685,7 @@ fn hero_line(hero: &PmsMovie) -> Option<HeroLine<'_>> {
     Some(first_sentence(&hero.summary)).filter(|s| !s.is_empty()).map(HeroLine::Premise)
 }
 
-/// Fork Rofocale11: the plot line Home prints UNDER a movie's / show's / episode's identity band.
+/// Fork Nuvio: the plot line Home prints UNDER a movie's / show's / episode's identity band.
 /// The shim publishes the addon's `description` as `summary` (`pmsshim::preview_row`), so this is
 /// the catalogue's own copy. Kinds without an identity band already read their premise as their one
 /// line; giving them a plot too would print the same sentence twice.
@@ -4700,7 +4700,7 @@ fn hero_plot(hero: &PmsMovie) -> Option<&str> {
 
 /// **Home's hero text** (owner's board CW-13 v2): the title (clearLogo, or its typed fallback) and
 /// ONE block beneath it. That block is the identity band in reading ink, with the plot under it
-/// (Fork Rofocale11); a kind with no identity band reads a premise instead, which can wrap.
+/// (Fork Nuvio); a kind with no identity band reads a premise instead, which can wrap.
 fn hero_content(hero: &PmsMovie, p: Painter, dx: f32, measure: &dyn Measure) {
     if !on_axis(
         MARGIN_X + dx,
@@ -4716,7 +4716,7 @@ fn hero_content(hero: &PmsMovie, p: Painter, dx: f32, measure: &dyn Measure) {
     let Some(block) = stack.block else { return };
     match line {
         Some(HeroLine::Metadata { identity, date, length, genres, quality, range, rating }) => {
-            // Fork Rofocale11: the identity keeps its line and the plot sits under it in the same
+            // Fork Nuvio: the identity keeps its line and the plot sits under it in the same
             // block. One shared VStack owns the gap and both spans, so the ladder's bottom anchor
             // (and the title above it) cannot drift from the height `hero_ladder` reserved.
             let plot = hero_plot(hero).map(home_synopsis);
@@ -4748,7 +4748,7 @@ fn hero_title(hero: &PmsMovie) -> &str {
 
 /// **Home's hero ladder for one hero** and the line it stands on ([`hero_line`]): the one place the
 /// block's height is decided, which [`hero_content`] draws on. A label is one [`HOME_LABEL_H`],
-/// plus the plot's lines when the item has one (Fork Rofocale11); a premise is as tall as its own
+/// plus the plot's lines when the item has one (Fork Nuvio); a premise is as tall as its own
 /// lines (one or two), so a one-line premise brings the title down a line.
 fn hero_ladder(hero: &PmsMovie) -> (plx_ui::landing_hero::HomeStack, Option<HeroLine<'_>>) {
     let line = hero_line(hero);
@@ -4977,7 +4977,7 @@ mod warm_dwell_tests {
 
     #[test]
     fn the_dwell_probe_names_the_exact_key_the_detail_page_draws() {
-        // Fork Rofocale11: a different box — or the portrait `thumb` — is a different store slot,
+        // Fork Nuvio: a different box — or the portrait `thumb` — is a different store slot,
         // so the probe would warm the wrong picture and the page would still open on flat ground.
         let mut card = item(7, "rk-7");
         card.art = "/library/metadata/7/backdrop".into();

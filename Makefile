@@ -453,10 +453,10 @@ endif
 # The codegen flags alone, so ci/check-vfp.py can compile its probe with exactly these
 # (`make -s print-rust-codegen`) and compare them with rust-modules/.cargo/config.toml.
 RUST_CODEGEN = -C target-cpu=cortex-a9 -C target-feature=-neon,-soft-float -C force-frame-pointers=yes
-# Fork Rofocale11: `ring` (the in-process keymanager's AES-256-GCM) is a C build and needs the
+# Fork Nuvio: `ring` (the in-process keymanager's AES-256-GCM) is a C build and needs the
 # NDK compiler under the target-qualified name; the common `LINKER` assignment only covers rustc's
 # link step. On host builds this variable is inert.
-# Fork Rofocale11: the in-process keymanager's `ring` (0.17.14) builds C with the cc crate and adds
+# Fork Nuvio: the in-process keymanager's `ring` (0.17.14) builds C with the cc crate and adds
 # -g3 itself. RUSTFLAGS' --remap-path-prefix is rustc-only, so its registry source paths still landed
 # in the release binary and ci/check-elf.sh failed the first tagged build. Give the cc crate the same
 # prefix maps through its target-specific CFLAGS; target_envs() reads CFLAGS_<target with -/. as _>
@@ -831,7 +831,7 @@ TELEMETRY_ENV = $(foreach v,PLX_SENTRY_DSN PLX_POSTHOG_KEY PLX_SENTRY_DSN_DEV PL
 # simply has no account sign-in. Spliced into TELEMETRY_ENV because that is the one variable every
 # cargo invocation in this file already carries.
 -include rust-modules/stremio/nuvio.local.env
-# Fork Rofocale11: TMDB enrichment reads its key with option_env!("TMDB_API_KEY") in plx_stremio;
+# Fork Nuvio: TMDB enrichment reads its key with option_env!("TMDB_API_KEY") in plx_stremio;
 # the key reaches cargo only when set, so an unset key leaves the build byte-for-byte unchanged.
 NUVIO_ENV_VARS = NUVIO_SUPABASE_URL NUVIO_SUPABASE_ANON_KEY NUVIO_SUPABASE_FALLBACK_URL DEVICE_LOGIN_WEB_BASE_URL TV_LOGIN_WEB_BASE_URL TMDB_API_KEY
 TELEMETRY_ENV += $(foreach v,$(NUVIO_ENV_VARS),$(if $($(v)),$(v)='$($(v))',))
@@ -841,7 +841,7 @@ TELEMETRY_ENV += $(foreach v,$(NUVIO_ENV_VARS),$(if $($(v)),$(v)='$($(v))',))
 # baked in from whichever build happened to run first -- the same class of trap as
 # `make RELEASE=1 && make deploy`. The values are hashed rather than written, so the stamp file
 # (which is not gitignored) never contains a credential.
-# Fork Rofocale11: the TMDB key is folded into the build stamp exactly like the telemetry values —
+# Fork Nuvio: the TMDB key is folded into the build stamp exactly like the telemetry values —
 # hashed only, never written to a tracked file. The `$(if ...)` contributes NOTHING when the key is
 # unset, so an unconfigured build's stamp (and therefore its behavior) is byte-for-byte unchanged;
 # setting it changes the stamp so a configured binary is relinked rather than silently shared.
@@ -976,7 +976,7 @@ RUST_LIB    = rust-modules/$(RUST_TDIR)/$(RUST_TARGET)/$(ARM_PROFILE)/libplx_pla
 SRCS = $(filter-out src/gpdebug.c src/ass.c src/ass_fonts.c src/ass_text.c $(if $(PLAYBACK_HAS_FEED),,src/starfish.c),$(wildcard src/*.c)) src/compat/getauxval.c
 OBJS = $(SRCS:.c=.o)
 
-# Fork Rofocale11: the private DB8 storage helper is gone; its protocol is served in process from
+# Fork Nuvio: the private DB8 storage helper is gone; its protocol is served in process from
 # the app's single redb file (`plx_os::storage::redb_backend`), so there is no second binary.
 all: pkg/plxnative
 
@@ -1027,7 +1027,7 @@ src/%.o: src/%.c $(wildcard src/*.h) Makefile $(CONFIG_LOCAL_STAMP)
 FFMPEG_PREFIX = vendor/ffmpeg-prefix
 FFMPEG_INC    = $(FFMPEG_PREFIX)/include
 # Staged into pkg/ under their SONAMEs, which is the name media-codecs/src/ffi.rs dlopens by absolute path.
-# Fork Rofocale11: FFmpeg 9's native Opus decoder makes libavcodec NEED libswresample by SONAME.
+# Fork Nuvio: FFmpeg 9's native Opus decoder makes libavcodec NEED libswresample by SONAME.
 # media-codecs/src/ffi.rs opens it first with RTLD_GLOBAL, which only resolves against a file that
 # actually ships — leave it out and a clean install cannot load libavcodec, so Opus direct play dies.
 FFMPEG_SONAMES = libavutil-plx.so.61 libavcodec-plx.so.63 libavformat-plx.so.63 \
@@ -1106,12 +1106,12 @@ $(FFABI_STAMP): ci/ffabi-assert.c $(FFMPEG_INC)/libavformat/avformat.h Makefile
 # rule would leave every later `make` linking a library built by the OLD one. Cargo's own
 # `rerun-if-changed` cannot save that — it is only consulted when make decides to invoke cargo at
 # all, and this target is an ordinary timestamp comparison.
-# Fork Rofocale11: NuvioNative adds the plx_stremio addon backend and the in-process plx_pmsshim
+# Fork Nuvio: NuvioNative adds the plx_stremio addon backend and the in-process plx_pmsshim
 # PMS-dialect HTTP shim as workspace path dependencies of the app (rust-modules/Cargo.toml). Both
 # are linked into the shipped ARM staticlib, so an edit in either crate must be a RUST_INPUTS
 # prerequisite — otherwise `make` would silently keep linking the previous library (exactly what
 # ci/check-rust-inputs.py guards against).
-# Fork Rofocale11: nuvio-ffmpeg is the fork-owned crate holding the low-level FFmpeg core moved out
+# Fork Nuvio: nuvio-ffmpeg is the fork-owned crate holding the low-level FFmpeg core moved out
 # of upstream's media/src/ff.rs. It is a path dependency of plx_media and is linked into the ARM
 # library, so an edit there must invalidate the archive just like the other fork crates above.
 RUST_INPUTS := $(shell find rust-modules/src rust-modules/base rust-modules/machine rust-modules/net rust-modules/os rust-modules/gfx rust-modules/ui rust-modules/plex rust-modules/telemetry rust-modules/data rust-modules/session rust-modules/media rust-modules/playback-contract rust-modules/play-uri rust-modules/play-feed rust-modules/media-codecs rust-modules/appkit rust-modules/screens rust-modules/shell-sdl rust-modules/platform-webos rust-modules/stremio rust-modules/pmsshim rust-modules/nuvio-probe rust-modules/nuvio-store rust-modules/nuvio-dash rust-modules/nuvio-ffmpeg rust-modules/build_support locales assets -type f ! -name '*:*' 2>/dev/null)
@@ -1342,7 +1342,7 @@ ICONS     = $(if $(filter stable,$(FLAVOR)),pkg/icon.png pkg/largeIcon.png,$(ICO
 # a Cloud Test Lab set has no ssh and the package is the only channel into it. GITIGNORED, 0600,
 # and in `.claude/hooks/outbound-guard.py`'s PRIVATE_FILES — it carries a live credential.
 LAB_FILES = $(if $(LAB),pkg/lab.json,)
-# Fork Rofocale11: `pkg/public-roots.pem` (Mozilla's CA list, the curl project extract) is
+# Fork Nuvio: `pkg/public-roots.pem` (Mozilla's CA list, the curl project extract) is
 # NuvioNative's roots-mode fallback trust store for the public Stremio addon CDNs and the Nuvio
 # account backend, whose issuers a 2020 webOS television firmware predates. Upstream dropped the
 # file, and without it those HTTPS fetches fail on the TV, so it stays in the package payload.
@@ -1464,7 +1464,7 @@ deploy: pkg/plxnative $(FFMPEG_STAGED) $(SENTRY_NATIVE_STAMP) $(APPINFO) release
 	# live .63/.61. Harmless (media-codecs/src/ffi.rs opens by exact name) but it accumulates, and it ships nothing:
 	# the .ipk only ever contains the current set. Removal comes AFTER the copy so there is never
 	# a moment with no FFmpeg on the device.
-	# Fork Rofocale11: libswresample is not matched by `libav*`; a copy from an older build would
+	# Fork Nuvio: libswresample is not matched by `libav*`; a copy from an older build would
 	# otherwise sit on the television forever after the retirement loop below runs.
 	$(SSH) 'cd $(APPDIR) && for f in libav*-plx.so.* libswresample-plx.so.* libswscale-plx.so.*; do case " $(FFMPEG_SONAMES) " in *" $$f "*) ;; *) rm -f "$$f";; esac; done'
 
@@ -1497,10 +1497,10 @@ deploy: pkg/plxnative $(FFMPEG_STAGED) $(SENTRY_NATIVE_STAMP) $(APPINFO) release
 	# television with no separate line to remember here — which is what `pkg/splash.png` needed and
 	# never got: it was staged into every `.ipk` and never scp'd by this recipe.
 	$(SCP) $(DEPLOY_FILES) tv:$(APPDIR)/
-	@# Fork Rofocale11: the trailer JS children ride in the app directory's own js-service folder.
+	@# Fork Nuvio: the trailer JS children ride in the app directory's own js-service folder.
 	$(SSH) 'mkdir -p $(APPDIR)/js-service'
 	$(SCP) $(JS_SERVICE_FILES) tv:$(APPDIR)/js-service/
-	@# Fork Rofocale11: the C engine sits beside the binary. Absent means torrents unavailable.
+	@# Fork Nuvio: the C engine sits beside the binary. Absent means torrents unavailable.
 	@if [ -f "$(SBENGINE_SO)" ]; then $(SCP) "$(SBENGINE_SO)" tv:$(APPDIR)/libsbengine.so; \
 	 elif [ -f "$(SBENGINE_SO_ALT)" ]; then $(SCP) "$(SBENGINE_SO_ALT)" tv:$(APPDIR)/libsbengine.so; \
 	 else echo "note: libsbengine.so not built — torrents unavailable (no Node fallback)"; fi
@@ -1537,7 +1537,7 @@ VERIFY_FILES = pkg/plxnative $(SENTRY_HANDLER) $(FFMPEG_STAGED) $(DEPLOY_FILES) 
                $(SUBS_FONT_FILES) $(JS_SERVICE_FILES) $(SBENGINE_STAGED) $(if $(LAB),pkg/lab.json,)
 verify-deploy: tv-lock-require
 	@echo "verify-deploy: comparing $(words $(VERIFY_FILES)) files against $(APPID) [$(FLAVOR)]"
-	@# Fork Rofocale11: libsbengine.so is in VERIFY_FILES but must stay in the main md5sum group —
+	@# Fork Nuvio: libsbengine.so is in VERIFY_FILES but must stay in the main md5sum group —
 	@# filtering it out here left no group that hashed it, so deploy always failed with
 	@# "libsbengine.so: MISSING" even after a correct copy. The engine lands in APPDIR itself.
 	@$(SSH) 'cd $(APPDIR) && md5sum $(notdir $(filter-out $(SUBS_FONT_FILES) $(JS_SERVICE_FILES),$(VERIFY_FILES))) 2>&1; \
@@ -1642,7 +1642,7 @@ test: deploy run
 # DISK_TREE is the cargo target dir the entry writes (absolute), DISK_NEED the entry's estimate in GiB when
 # it is not the table's value for that dir's name (tools/disk-budget.py NEED_GIB). `ci/test_disk_preflight.py`
 # finds every target whose recipe runs cargo and fails when one is missing from this list.
-# Fork Rofocale11: `sim-nuvio` and `sim-nuvio-linux` build the host sim with cargo, so they need the
+# Fork Nuvio: `sim-nuvio` and `sim-nuvio-linux` build the host sim with cargo, so they need the
 # same disk-preflight gate as `sim-macos`/`sim-linux` (ci/test_disk_preflight.py enforces this).
 DISK_ENTRIES = check check-replay check-cargo-lint check-cargo-unit-default check-cargo-unit-hostsim lint \
                test-fast test-crate test-hostsim test-host-interface check-nodef check-ass check-ffmpeg sim-macos sim-linux screenshots-sim site-video-sim \
@@ -2260,11 +2260,11 @@ IPK         := pkg/$(APPID)_$(IPK_VERSION)_arm.ipk
 # equals the staged `appinfo.json`'s `id`.
 STAGE       := ipkroot/data/usr/palm/applications/$(APPID)
 
-# Fork Rofocale11: the trailer decipher/proxy children run under system Node, spawned per-resolve
+# Fork Nuvio: the trailer decipher/proxy children run under system Node, spawned per-resolve
 # from `paths::app_dir()/js-service`. The P2P `server.js` is retired — the in-process C engine is
 # the only streaming path. Trailer JS stays because the trailer resolver still needs it.
 JS_SERVICE_FILES = js-service/trailer-decipher.js js-service/trailer-proxy.js
-# Fork Rofocale11: libsbengine.so is a CMake artifact beside the binary, dlopened by
+# Fork Nuvio: libsbengine.so is a CMake artifact beside the binary, dlopened by
 # `plx_stremio::sbengine`. Missing is not a build error; it means torrents are unavailable.
 SBENGINE_SO ?= build/sbengine/libsbengine.so
 SBENGINE_SO_ALT := build/sbengine/build/libsbengine.so
@@ -2370,7 +2370,7 @@ ipk: pkg/plxnative $(APPINFO) release-guard
 	cp $(APP_FILES) $(STAGE)/
 	mkdir -p $(STAGE)/$(SUBS_FONT_DIR) && cp $(SUBS_FONT_FILES) $(STAGE)/$(SUBS_FONT_DIR)/
 	cp $(LICENSE_FILES) $(STAGE)/licenses/
-	@# Fork Rofocale11: trailer JS children and the C engine are payload of the app directory.
+	@# Fork Nuvio: trailer JS children and the C engine are payload of the app directory.
 	@mkdir -p $(STAGE)/js-service
 	cp $(JS_SERVICE_FILES) $(STAGE)/js-service/
 	@if [ -f "$(SBENGINE_SO)" ]; then cp "$(SBENGINE_SO)" "$(STAGE)/libsbengine.so"; \
@@ -2389,7 +2389,7 @@ ipk: pkg/plxnative $(APPINFO) release-guard
 	  python3 ci/stage-link-evidence.py "$$source" "$(STAGE)/$$(basename "$$source")" --stripped \
 	    --evidence-base "pkg/link-evidence/$(FLAVOR)/$$(basename "$$source")" || exit $$?; \
 	done
-	@# Fork Rofocale11: libsbengine.so is built by CMake, outside the Rust link receipt path.
+	@# Fork Nuvio: libsbengine.so is built by CMake, outside the Rust link receipt path.
 	@# Pin the exact bytes this package carries so the packaging gate still proves provenance.
 	@if [ -f "$(STAGE)/libsbengine.so" ]; then \
 	  ( cd "$(STAGE)" && $(SHA256SUM) libsbengine.so ) > pkg/link-evidence/$(FLAVOR)/unreceipted.sha256; \
@@ -2616,7 +2616,7 @@ SIM_PRE = mkdir -p $(SIM_DIR); test -n "$(SIM_PMS)" || \
 # names. `APP_FILES` is an explicit list, so none of it can reach an .ipk or a television.
 FFMPEG_HOST_PREFIX = vendor/ffmpeg-prefix-host
 FFMPEG_HOST_INC    = $(FFMPEG_HOST_PREFIX)/include
-# Fork Rofocale11: the simulator's Opus decoder has the same libswresample dependency as the TV's.
+# Fork Nuvio: the simulator's Opus decoder has the same libswresample dependency as the TV's.
 FFMPEG_HOST_NAMES  = libavutil-plx.61 libavcodec-plx.63 libavformat-plx.63 libswresample-plx.7 libswscale-plx.10
 FFMPEG_HOST_STAGED = $(addprefix pkg/,$(addsuffix .dylib,$(FFMPEG_HOST_NAMES)))
 LIBASS_HOST_NAME = $(if $(filter Darwin,$(shell uname -s)),libass-plx.0.dylib,libass-plx-host.so.0)
@@ -2683,7 +2683,7 @@ sim-macos: $(FFMPEG_HOST_STAGED) $(LIBASS_HOST_STAGED) pkg/.ffabi-host-ok
 	$(TELEMETRY_ENV) \
 	  cargo +$(RUST_TOOLCHAIN) build --manifest-path rust-modules/Cargo.toml --target-dir $(SIM_TDIR)$(if $(LAB),-lab,) --features sim$(if $(LAB), --features lab-diagnostics,) -p plx_platform_desktop --bin plxnative-sim
 
-# Fork Rofocale11: the agent-facing LIVE simulator profile. `sim-macos` carries the shipping
+# Fork Nuvio: the agent-facing LIVE simulator profile. `sim-macos` carries the shipping
 # feature set (no devtriggers), so the `plxnative-nuviolive` boot cannot be armed there. This build
 # brings devtriggers back with BOTH shipping playback backends: real Stremio addons and TMDB
 # through the unchanged shim/data layer, but a sealed identity and a private redb. Its own
@@ -2695,7 +2695,7 @@ sim-nuvio: $(FFMPEG_HOST_STAGED) $(LIBASS_HOST_STAGED) pkg/.ffabi-host-ok
 	  --target-dir $(SIM_NUVIO_TDIR) --no-default-features \
 	  --features sim,play-uri,play-feed,devtriggers -p plx_platform_desktop --bin plxnative-sim
 
-# Fork Rofocale11: Linux/WSLg counterpart of `sim-nuvio`; the macOS-only host FFmpeg is not staged.
+# Fork Nuvio: Linux/WSLg counterpart of `sim-nuvio`; the macOS-only host FFmpeg is not staged.
 sim-nuvio-linux: $(LIBASS_HOST_STAGED)
 	CARGO_INCREMENTAL=0 cargo +$(RUST_TOOLCHAIN) build --manifest-path rust-modules/Cargo.toml \
 	  --target-dir $(SIM_NUVIO_TDIR) --no-default-features \

@@ -847,7 +847,7 @@ fn support_line(offer: &auth::owner::IncidentOffer) -> String {
     let discovery = discovery.map_or(String::new(), |line| format!(" \u{b7} {line}"));
     format!(
         "{} {} \u{b7} {} \u{b7} {} \u{b7} {}{} \u{b7} {}",
-        // Fork Rofocale11: the support line is user-facing; the wire product name is unchanged.
+        // Fork Nuvio: the support line is user-facing; the wire product name is unchanged.
         plx_os::brand::UI_PRODUCT,
         plx_plex::plex::identity::version(),
         plx_os::i18n::webos_release_line(plx_os::tv::device::info()),
@@ -1804,7 +1804,7 @@ impl LoginScreen {
         let status = self.waiting_label();
         let right = qr_layout(layout, status, f.measure);
 
-        // Fork Rofocale11: this caption must name Nuvio, not plex.tv. The app still asks for
+        // Fork Nuvio: this caption must name Nuvio, not plex.tv. The app still asks for
         // /api/v2/pins/qr/{code}, but plx_pmsshim::shim_account answers it with a PNG of Nuvio's
         // verification_uri_complete (from DEVICE_LOGIN_WEB_BASE_URL / TV_LOGIN_WEB_BASE_URL), so
         // plex.tv/link was the wrong destination to show beside the QR.

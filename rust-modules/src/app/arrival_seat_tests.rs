@@ -140,7 +140,7 @@ fn up_then_down_is_a_round_trip_on_every_page() {
     assert!(fails.is_empty(), "{} pages do not return to the remembered cell:\n{}", fails.len(), fails.join("\n"));
 }
 
-/// Fork Rofocale11: the Collections page is pushed by its command, its listing NOT answered — the
+/// Fork Nuvio: the Collections page is pushed by its command, its listing NOT answered — the
 /// frames after the push run with the page dissolved in and nothing to show yet. The page has no
 /// header control any more (the header's first stop is Catalogs).
 fn collections_awaiting_its_listing(name: &str) -> World {

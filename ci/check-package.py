@@ -33,7 +33,7 @@ def check(cond: bool, msg: str) -> None:
         print(f"  FAIL — {msg}")
 
 
-# Fork Rofocale11: keep the upstream-shaped DB8 strings for mergeability, but gate any LS2 send.
+# Fork Nuvio: keep the upstream-shaped DB8 strings for mergeability, but gate any LS2 send.
 # A DB8 URI is allowed to EXIST in the upstream-shaped storage files: the in-process redb shim
 # matches those strings and answers them from the single store, and the test mocks do the same. What
 # is forbidden is sending one over Luna. A file carrying both a DB8 URI and an LS2 send call is the
@@ -718,7 +718,7 @@ const DIAG: [&str; 6] = [
             print(f"  FAIL — rc_stamp_number({stamp!r}) = {got!r}, want {want!r}")
     print(f"check-package: rc_stamp_number {len(rc_cases) - rc_bad}/{len(rc_cases)} cases correct")
 
-    # Fork Rofocale11: pin the guard against a planted LS2 send, not just the inert redb seam.
+    # Fork Nuvio: pin the guard against a planted LS2 send, not just the inert redb seam.
     # The DB8 guard must fail on a planted LS2 send and pass on the in-process redb Rpc seam, or
     # it is just a comment. Private temp dirs; no cargo, no network, no checkout writes.
     with tempfile.TemporaryDirectory() as tmp:
@@ -1084,7 +1084,7 @@ def check_tracked_resources(expect_title: str) -> list:
         desc = d.get("appDescription", "")
         check(bool(desc.strip()) and desc != english,
               f"{loc}/appinfo.json appDescription is present and actually translated")
-        # Fork Rofocale11: `nuvio-locales/brand.json` rewrites CATALOG strings, not these
+        # Fork Nuvio: `nuvio-locales/brand.json` rewrites CATALOG strings, not these
         # appinfo resources, so its "Plex" -> "Nuvio" rule cannot reach a store description.
         # Three upstream locales shipped "unofficial Plex client" here; forbid the claim.
         check(not re.search("plex", desc, flags=re.IGNORECASE),
@@ -1379,7 +1379,7 @@ BUILD = build_configuration(STAMP_TEXT)
 # documented one that stopped shipping still fails. Whether a RELEASE build really dropped them is
 # the separate, narrower check below.
 DEV_ONLY_SONAMES = {"libswscale-plx.so.10"}   # the dev capture stream's scaler; RELEASE=1 drops it
-# Fork Rofocale11: the Linux simulator's host FFmpeg libraries are staged into pkg/ under distinct
+# Fork Nuvio: the Linux simulator's host FFmpeg libraries are staged into pkg/ under distinct
 # `*-plx-host.so.*` loader names (docs/nuvio/MERGE-AUDIT-HISTORY.md). They are gitignored and never in
 # APP_FILES, so they cannot ship in the ipk. Grading them as distributed libraries made every local
 # ipk build fail as soon as a developer staged host FFmpeg for the simulator.
@@ -1978,7 +1978,7 @@ else:
     print("  SKIP — no IPK data.tar.gz member (run `make ipk` first)")
 
 print("== television DB8 ==")
-# Fork Rofocale11: no install-time DB8 permission and no LS2 path to the TV's DB8 remain.
+# Fork Nuvio: no install-time DB8 permission and no LS2 path to the TV's DB8 remain.
 # Source-level half of the invariant: the package gate already refuses any usr/palm/services
 # payload, and the appinfo now requests no database/security-key permission. This catches the
 # remaining way a future edit could reach the TV's DB8 — an LS2 send in shipping Rust. The

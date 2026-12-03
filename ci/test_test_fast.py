@@ -147,7 +147,7 @@ class OtherTargetsAreUnaffected(unittest.TestCase):
         self.assertIn("CARGO_INCREMENTAL=0", out)
 
 
-# Fork Rofocale11: the two Nuvio library crates are in the shipped staticlib and therefore in
+# Fork Nuvio: the two Nuvio library crates are in the shipped staticlib and therefore in
 # `test-fast`'s package list; the upstream list alone does not name them.
 class TestFastRuns(unittest.TestCase):
     def test_incremental_in_its_own_target_dir_and_forwards_the_filter(self):

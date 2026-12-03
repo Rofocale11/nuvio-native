@@ -114,7 +114,7 @@ fn the_pager_drifts_with_the_page_it_belongs_to() {
     assert!(s.flip(view, 1, &plx_machine::machine::PressRead::default()));
     for slide in [0.25, 0.5, 0.75] {
         s.hero_slide.jump(slide);
-        // Fork Rofocale11: the old fork's dissolve gives each page a small drift and alpha,
+        // Fork Nuvio: the old fork's dissolve gives each page a small drift and alpha,
         // not a full-screen slide, so the pager test reads flip_faces.
         let ((out_dx, _), (in_dx, _)) = s.flip_faces().unwrap();
         let mut got: Vec<f32> = chevrons(&s).iter().map(|r| r.x - rest[0].x).collect();

@@ -5,7 +5,7 @@ use plx_ui::rec::{Recording, CAP_BYTES};
 pub(super) const REFUSAL: &str = "incompatible owner-input/presentation state; requires V13 capture";
 const INVALID: &str = "invalid or incompatible recording";
 
-// Fork Rofocale11: `tests/replay-historical-profiles.json` is the single reviewed list. The
+// Fork Nuvio: `tests/replay-historical-profiles.json` is the single reviewed list. The
 // upstream merge re-recorded three of the four pre-V13 fixtures against a live loopback server
 // (their manifests now carry `origin` / `port` / `tier: local` / `token`, and the segments were
 // written by the merged build), so their exact digests in that file were updated and reviewed.

@@ -1,7 +1,7 @@
 use super::*;
 use plx_ui::fixture::FixtureMeasure;
 
-/// Fork Rofocale11: the catalogs this fixture's sections advertise, and one helper to build the
+/// Fork Nuvio: the catalogs this fixture's sections advertise, and one helper to build the
 /// `CatalogEntry` rows the header names and the Type menu lists.
 pub(super) const TEST_CATALOGS: [(&str, &str); 3] = [
     ("cine/movie/top", "Popular"),
@@ -593,7 +593,7 @@ fn a_failed_library_section_and_a_failed_home_share_the_verdict_and_the_row() {
         let cx = fixture.cx(Some(page.key(RETRY)));
         let (caption, reason) = page.status_text(&cx);
         if owner.is_empty() {
-            // Fork Rofocale11: Home and Library share the addon wording.
+            // Fork Nuvio: Home and Library share the addon wording.
             assert_eq!(caption.to_str().unwrap(), "Can\u{2019}t reach your addons");
         }
         let library = page.status_overlay(&cx, &caption, reason.as_deref());
@@ -811,7 +811,7 @@ fn published_library_projection_and_layout_enter_canonical_state() {
     page.target_layout.rows += 1;
     assert_ne!(prior, hash(&page), "target document geometry determines reveal and placement");
     let prior = hash(&page);
-    // Fork Rofocale11: the options stop is gone; a visible favorite name is the control whose
+    // Fork Nuvio: the options stop is gone; a visible favorite name is the control whose
     // presence is canonical state.
     page.libraries.push((9999, 2));
     assert_ne!(prior, hash(&page), "bounded favorite window determines available controls");
@@ -1121,7 +1121,7 @@ impl Fixture {
         let listing = plx_data::browse::view::ListingSnapshot::fixture(sid, (0..36).map(|i|
             Some(plx_data::pms::PmsMovie { sid, rk: format!("{}", i + 1), title: format!("s{i:04x}"), ..Default::default() })).collect(),
             vec![("A".into(), 18), ("Z".into(), 18)])
-            // Fork Rofocale11: the fixture's section advertises catalogs, so the left row carries
+            // Fork Nuvio: the fixture's section advertises catalogs, so the left row carries
             // the Catalogs control (the old Collections count probe is gone).
             .with_catalogs(test_catalogs(), Some(TEST_CATALOGS[0].0));
         let directory = plx_data::browse::view::DirectorySnapshot::fixture(1, 0, vec![
@@ -1274,7 +1274,7 @@ fn sort_chosen_during_section_fade_commits_to_the_incoming_library() {
         }))) if *target == incoming && key == "titleSort")), "leaving flushes selection and semantic sort in one addressed store command");
 }
 
-/// Fork Rofocale11: a singleton keeps its direct shortcut; the Library options ("…") control is
+/// Fork Nuvio: a singleton keeps its direct shortcut; the Library options ("…") control is
 /// gone, so the row holds names only.
 #[test]
 fn a_single_favourite_library_keeps_its_shortcut() {

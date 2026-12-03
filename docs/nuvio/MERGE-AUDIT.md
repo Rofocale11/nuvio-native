@@ -16,7 +16,7 @@ When rotating this audit into history, keep the heading
 **Status: merge landed at `e618494cc72818e0de23f7700e2ce4d712646a6c`.** Gate results
 are recorded below; device claims appear only in the dated post-merge sections.
 
-## Fork Rofocale11: v0.1.2 release documents (2026-12-03)
+## Fork Nuvio: v0.1.2 release documents (2026-12-03)
 
 Release v0.1.2 bumps `pkg/appinfo.json`, `ipkroot/ctl/control`, `rust-modules/Cargo.toml` and
 `rust-modules/Cargo.lock` 0.1.1 → 0.1.2 and adds the canonical owner note and evidence audit
@@ -26,7 +26,7 @@ copies (not symlinks; `ci/source_bundle.py` refuses symlinks) at `docs/release-n
 `ci/test_nuvio_release_docs.py` checks the mirrors stay identical. No versioned upstream document
 occupied those gate paths for v0.1.2. Version files cannot carry a comment; this records it.
 
-## Fork Rofocale11: distinct Skip Recap segment (2026-12-03)
+## Fork Nuvio: distinct Skip Recap segment (2026-12-03)
 
 Nuvio shows a separate "Skip Recap" for the "previously on" segment. IntroDB already supplied the
 recap timing, but the shim published it as an `intro` marker only when no intro existed, so most
@@ -38,7 +38,7 @@ The feature itself is fork-only (`pmsshim/shim_pms.rs`, `shim_introdb.rs`, `shim
 named "previously on" / recap chapter now produces a distinct `recap` marker instead of folding into
 the intro and a named recap no longer satisfies `has_intro`), and the new copy is added through the
 fork-owned `nuvio-locales/brand.json`. These upstream-owned files carry in-place
-`Fork Rofocale11:` markers and must be re-applied on an upstream merge:
+`Fork Nuvio:` markers and must be re-applied on an upstream merge:
 
 - `rust-modules/data/src/metadata.rs` — new `MarkerKind::Recap` variant, `"recap"` wire parsing, and
   a regression test.
@@ -51,7 +51,7 @@ fork-owned `nuvio-locales/brand.json`. These upstream-owned files carry in-place
 - `rust-modules/src/app/playback.rs` — recap counted as a Skip Intro telemetry use.
 - `rust-modules/src/app/preferences.rs` — recap routes through the intro preference row.
 
-## Fork Rofocale11: Nuvio redb persistent shared-temp rung (2026-12-03)
+## Fork Nuvio: Nuvio redb persistent shared-temp rung (2026-12-03)
 
 `nuvio_data_dir()` now tries `/media/developer/temp/<appid>-nuvio` after `/media/developer/<appid>.nuvio`
 and the persistent state root, before the non-durable `/tmp` runtime last resort. The shared-temp rung
@@ -62,7 +62,7 @@ is created app-owned `0700`, refuses symlink/foreign-owned names, and is include
 `rust-modules/base/src/paths/nuvio_erase.rs` has no marker. This is a persistent-rung fallback, not a
 claim that `.probe` proves redb writability or that every model has an app-writable `/media/developer`.
 
-## Fork Rofocale11: fork-owned GitHub issue and Discussion copy (2026-12-01)
+## Fork Nuvio: fork-owned GitHub issue and Discussion copy (2026-12-01)
 
 Every GitHub issue/discussion surface now names Nuvio Native and keeps reports on this repository.
 All six files below are upstream-owned, so an upstream merge must re-apply them:
@@ -121,15 +121,15 @@ The repository landing page is now the Nuvio Native README, not upstream's Plex 
 version. Upstream's 272-line README remains in git history, and the docs it linked to are still in
 the tree.
 
-Upstream file touched: `README.md` — full replacement, marked inline with `Fork Rofocale11:`.
+Upstream file touched: `README.md` — full replacement, marked inline with `Fork Nuvio:`.
 Source of truth is `docs/nuvio/README.md`; both files must be edited together.
 
-## Fork Rofocale11: streams-picker retry and About mark geometry (2026-11-29)
+## Fork Nuvio: streams-picker retry and About mark geometry (2026-11-29)
 
 Two viewer-facing fixes layered on the current merge, recorded here because one touches an
 upstream file and the other changes a fork-owned asset's paint contract:
 
-- `rust-modules/ui/src/icons.rs` (upstream, three inline `Fork Rofocale11:` markers): added
+- `rust-modules/ui/src/icons.rs` (upstream, three inline `Fork Nuvio:` markers): added
   `draw_svg_exact`, a rectangular raster/cache path beside `draw_svg`. The square icon path is
   untouched. Wide marks such as the TMDB wordmark were being drawn from a square mask onto a
   wide rect, squashing a 2.33:1 mark to about 5.5:1. A new `wide_tex` cache is keyed on
@@ -144,7 +144,7 @@ upstream file and the other changes a fork-owned asset's paint contract:
   typed `NuvioReq::Streams` with `retry: true`. The fault note in `nuvio-locales/brand.json`
   (fork-owned, JSON) no longer tells the viewer to close the panel.
 
-## Fork Rofocale11: real credits boundaries for Up Next (2026-11-28)
+## Fork Nuvio: real credits boundaries for Up Next (2026-11-28)
 
 The Up Next trigger used a synthesized 30-second tail because Nuvio's addons carry no intro/credits
 markers. It now resolves the boundary in three layers, best first:
@@ -166,7 +166,7 @@ merely called "Introduction" later on is not mistaken for a title sequence. The 
 published as PMS `Chapter[]` rows, which the app's existing `convert_chapters` uses to fill the
 player's Chapters strip.
 
-Upstream files touched (every edit carries a `Fork Rofocale11:` marker):
+Upstream files touched (every edit carries a `Fork Nuvio:` marker):
 
 - `nuvio-probe/src/lib.rs` — chapter extraction from the container (fork-owned crate).
 - `pmsshim/src/shim_probe.rs` — `ProbeInfo.chapters` (serde-defaulted, so old cache entries still
@@ -179,7 +179,7 @@ Upstream files touched (every edit carries a `Fork Rofocale11:` marker):
 Fork-owned new file: `pmsshim/src/shim_credits.rs` (bounded public GET, parse/gate, in-memory cache
 and single-flight worker). No account is written; SkipDB is read-only.
 
-## Fork Rofocale11: fast launch + Sync Addons (2026-11-28)
+## Fork Nuvio: fast launch + Sync Addons (2026-11-28)
 
 Home/Library used to re-fetch every addon catalog on a launch more than 15 minutes after the
 previous fill. Catalog pages are now **stale-while-revalidate**: the last successful rows are
@@ -187,7 +187,7 @@ served immediately from redb, and their reader starts a background revalidation 
 rows in place. There is still no cloud-content change signal for Stremio addons, so freshness is
 time-based; it no longer gates first paint.
 
-Upstream files touched (each edit carries a `Fork Rofocale11:` marker):
+Upstream files touched (each edit carries a `Fork Nuvio:` marker):
 
 - `pmsshim/src/shim_pms.rs` — `CatalogCache` gained a `refreshing` flag; `ensure_catalog_fill`
   starts a fill for a stale entry even when it already has rows; `fill_catalog` replaces rows from
@@ -209,10 +209,10 @@ Fork-owned files: `pmsshim/src/shim_catalog_cache.rs` (durable stale rows), `src
 **Never call `sync_push_addons`**: that documented RPC is a full replace that deletes omitted
 addons. This feature is pull-only.
 
-## Fork Rofocale11: frame-thread IO removal (2026-11-28)
+## Fork Nuvio: frame-thread IO removal (2026-11-28)
 
 Four fork paths performed blocking work inside the app's frame pump. All work now runs on
-application workers; every upstream file touched carries a `Fork Rofocale11:` marker at the site.
+application workers; every upstream file touched carries a `Fork Nuvio:` marker at the site.
 
 - **Player Streams pick** — `app/nuvio_more.rs` (fork-owned, rewritten): the inline
   `client.nuvio_select()` HTTP call (8 s connect / 25 s total deadline) is queued on a
@@ -236,10 +236,10 @@ application workers; every upstream file touched carries a `Fork Rofocale11:` ma
 Also in `pmsshim/src/shim_pms.rs`, the `pmsshim-warm` and `p2p-warm` speculation threads now call
 `yield_to_frame_thread()` like the shim's request threads and poster workers already do.
 
-## Fork Rofocale11: Stage 1 scroll-hitch contained wins (2026-11-28)
+## Fork Nuvio: Stage 1 scroll-hitch contained wins (2026-11-28)
 
 Three behaviour-identical reductions, all in upstream-owned files; each edit carries a
-`Fork Rofocale11:` marker at the site. They were deployed only to the debug install for an
+`Fork Nuvio:` marker at the site. They were deployed only to the debug install for an
 A/B against a clean HEAD build; no stable install or release was touched. That A/B used the
 gate's default blanked panel and is not a smoothness result — see `VALIDATION.md`.
 
@@ -264,7 +264,7 @@ across walks, and `is_recording()` culling the discovery walk; skipping the rema
 `lookup` would drop its LRU/draw touches and can change which art survives eviction,
 i.e. the picture, so it is not behaviour-identical.
 
-## Fork Rofocale11: trailer autoplay jank (2026-11-27)
+## Fork Nuvio: trailer autoplay jank (2026-11-27)
 
 Fixing the `detail-nav-deep` FPS regression added one fork-owned file and narrow marked
 branches in upstream files; this is the surface a future `upstream/main` merge must reconcile.
@@ -339,7 +339,7 @@ fork-owned copies, with no conflict to resolve.
   shim, Stremio/TMDB clients, Nuvio probe/store/dash crates, multi-profile and TV-PIN support,
   keymanager and engine bindings. JSON cannot carry a comment, so the justification is recorded
   here and in the release commit message.
-- `Makefile` (`RUST_ENV`): `Fork Rofocale11:` marker added because the fork's in-process keymanager
+- `Makefile` (`RUST_ENV`): `Fork Nuvio:` marker added because the fork's in-process keymanager
   pulls in `ring` 0.17.14, whose C sources are built by the `cc` crate with its own `-g3`. The first
   tagged build failed `ci/check-elf.sh` with `/home/runner/.cargo/.../ring-0.17.14` strings that
   rustc's `--remap-path-prefix` cannot touch. Target-specific `CFLAGS_<triple>` and `TARGET_CFLAGS`
@@ -432,10 +432,10 @@ The live simulator profile is a later fork feature on the merged tree. Its exact
 - `rust-modules/src/app/nuvio/nuvio_debug.rs` — fork-owned child module rewritten for
   `Mode::{Normal,Fake,Live}`, the two dev trigger reads and a public-addon installer. No upstream
   file changed for the mode itself.
-- `rust-modules/src/app/nuvio.rs` — TWO marked `Fork Rofocale11:` edits: the sealed-boot latch now
+- `rust-modules/src/app/nuvio.rs` — TWO marked `Fork Nuvio:` edits: the sealed-boot latch now
   covers both debug modes, and the addon-set match adds the `Live` branch. Everything else in that
   file is pre-existing fork work.
-- `Makefile` — one marked `Fork Rofocale11:` block adding `sim-nuvio` / `sim-nuvio-linux` and one
+- `Makefile` — one marked `Fork Nuvio:` block adding `sim-nuvio` / `sim-nuvio-linux` and one
   `.PHONY` line. Plain `sim-macos` is untouched and still has no `devtriggers`.
 - `.gitignore` and `ci/check-python-steps.txt` — one marked line each: the new target dir and the
   driver's offline selftest step. Both are upstream files with only that fork addition.
@@ -448,7 +448,7 @@ The live simulator profile is a later fork feature on the merged tree. Its exact
 
 The device twin of the host loop is a later fork feature, not part of the merge above.
 
-- `tools/tv-session.sh` — upstream file, marked `Fork Rofocale11:` edits: `fifo_send` now reads
+- `tools/tv-session.sh` — upstream file, marked `Fork Nuvio:` edits: `fifo_send` now reads
   the jailed FIFO's uid/gid and writes the token with `setpriv`, because this firmware refuses a
   root write and the old error was swallowed; the offline FIFO selftest stubs `tvq` so it never
   opens an ssh session to the television. Later in the TV-loop work the same file gained ONE more
@@ -473,7 +473,7 @@ The device twin of the host loop is a later fork feature, not part of the merge 
 
 ## Required after all conflicts are resolved
 
-Static `Fork Rofocale11:` marker audit on the diff; host gates and
+Static `Fork Nuvio:` marker audit on the diff; host gates and
 `make check-nodef`; an ARM cross-build; then the owner-run synthetic TV boot
 (`plxnative-nuviofake`, read the identity line) and Streams-picker acceptance.
 Replay fingerprints changed by this merge need `tools/plxnative-rec rerecord`
@@ -490,7 +490,7 @@ surfaces touch file-owned code:
 - `rust-modules/pmsshim/src/shim_pms.rs` (fork-only — `pmsshim` has no upstream path):
   five production image URL builders now format through `plx_stremio::tmdb_image_base()`
   instead of the hardcoded `https://image.tmdb.org/t/p` string. With neither env var
-  set, the emitted URLs are byte-identical to upstream's. No `Fork Rofocale11:`
+  set, the emitted URLs are byte-identical to upstream's. No `Fork Nuvio:`
   marker belongs here: this file cannot meet an upstream merge. Keep the env-origin
   indirection when porting shim behavior, and do not let the hardcoded CDN string return.
 
@@ -503,7 +503,7 @@ surfaces touch file-owned code:
   run cargo and `ci/test_disk_preflight.py` enforces the list.
 
 - `rust-modules/screens/src/detail/mod.rs` (upstream-owned): the detail backdrop is now
-  requested at 1280x720 instead of 1920x1080 (`Fork Rofocale11:` marker at the call),
+  requested at 1280x720 instead of 1920x1080 (`Fork Nuvio:` marker at the call),
   restoring upstream's modest art-size discipline. A device FRAMEDROP line measured a
   48.6 ms one-shot upload of 2,073,600 px on detail open; `Rect::FULL.cover` scales the
   smaller texture over the same rect.
@@ -511,7 +511,7 @@ surfaces touch file-owned code:
 
 
 - `rust-modules/ui/src/cards/shelf.rs` (upstream-owned): restored old fork `204ad687f`'s
-  off-band `card_row::paint_visible` cull (`Fork Rofocale11:` marker at the call). Detail's
+  off-band `card_row::paint_visible` cull (`Fork Nuvio:` marker at the call). Detail's
   Related/Collection/Extras/Cast shelves use this same `Shelf`; an off-band card was paying
   art resolution and label fitting even though it contributes no fragment. The current tree
   had lost this gate in the shim port.
@@ -527,7 +527,7 @@ kill itself is not proven by the event log). The Diagnostics UI only shows the c
 window capacity (32 MB), not `resident` — that row was removed because a used figure may legally
 exceed the window.
 
-Upstream/vendored files touched (each carries a `Fork Rofocale11:` marker):
+Upstream/vendored files touched (each carries a `Fork Nuvio:` marker):
 
 - `vendor/engine-sources/core/sbengine.h` — `SBE_API_VERSION` 4 → 5 and a new trailing
   `stop_stream(ih, idx)` entry. Appended (not inserted) so existing offsets stay stable.

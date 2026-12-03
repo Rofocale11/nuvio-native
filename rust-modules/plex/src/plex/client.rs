@@ -533,7 +533,7 @@ impl Client {
         )
     }
 
-    /// Fork Rofocale11: [`Self::send_until`] with no silence watchdog, for a Nuvio `/decision`
+    /// Fork Nuvio: [`Self::send_until`] with no silence watchdog, for a Nuvio `/decision`
     /// waiting on the torrent engine. Only `deadline` may end it.
     #[track_caller]
     fn send_until_deadline_only(
@@ -699,7 +699,7 @@ impl Client {
         }
     }
 
-    /// Fork Rofocale11: the deadline-only twin for a Nuvio `/decision` that may stay silent while
+    /// Fork Nuvio: the deadline-only twin for a Nuvio `/decision` that may stay silent while
     /// the torrent engine discovers peers. Same parsing, only the transport's silence watchdog is
     /// removed; `deadline` is the single bound.
     #[track_caller]

@@ -134,7 +134,7 @@ ssh_tv() {
   # PLX_TV_LOCK_LOCAL is the selftest's "there is no television" switch (remote_op runs the device
   # half under a local sh for it too): nothing is asked of the set, and it always answers.
   [ -z "${PLX_TV_LOCK_LOCAL:-}" ] || return 0
-  # Fork Rofocale11: NuvioNative drives a NON-ROOTED LG CX through an ares device (`NV_DEVICE=tv`,
+  # Fork Nuvio: NuvioNative drives a NON-ROOTED LG CX through an ares device (`NV_DEVICE=tv`,
   # tools/nv-tv.py), so there is no ssh account on the set for the lock to use. The ares-novacom
   # branch speaks the device's own command channel and rewrites `sh -s` / `true` to commands
   # novacom understands; upstream's ssh-only `tools/tv-ssh` cannot reach this television at all.

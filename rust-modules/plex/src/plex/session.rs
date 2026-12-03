@@ -625,7 +625,7 @@ pub struct Session {
     /// Soft-parsed like every list in this struct: an entry costs itself, never the credentials.
     #[serde(default, deserialize_with = "de_profile_cache")]
     pub profiles: Vec<ProfileCreds>,
-    // Fork Rofocale11: Nuvio Native keeps the rating-source preference (IMDb vs Rotten Tomatoes)
+    // Fork Nuvio: Nuvio Native keeps the rating-source preference (IMDb vs Rotten Tomatoes)
     // in the canonical session record. Upstream's `Preferences` refactor has no such key and no
     // plex.tv rating source it could carry, so keep this fork-only field on `Session` itself while
     // every other preference takes upstream's flattened `prefs`. Dropping it would lose the setting
@@ -668,7 +668,7 @@ struct CanonicalSessionAuth {
 struct CanonicalSessionPreferences {
     #[serde(default)]
     language: plx_os::i18n::Preference,
-    // Fork Rofocale11: the rating-source preference must survive the canonical DB8 round-trip.
+    // Fork Nuvio: the rating-source preference must survive the canonical DB8 round-trip.
     // Upstream's flattened `Preferences` has no rating-source key (there is no plex.tv rating
     // source), so keep this fork-only top-level key here; otherwise a pick would be lost on reload.
     #[serde(default, deserialize_with = "de_soft_rating_source", skip_serializing_if = "is_default_rating_source")]
@@ -696,7 +696,7 @@ impl Default for CanonicalSessionPreferences {
     fn default() -> Self {
         Self {
             language: plx_os::i18n::Preference::System,
-            // Fork Rofocale11: keep the fork's IMDb default for its rating-source preference —
+            // Fork Nuvio: keep the fork's IMDb default for its rating-source preference —
             // upstream's `Preferences` has no such field, so this default must be supplied here
             // for the canonical record whose `rating_source` key the fork owns.
             rating_source: RatingSource::Imdb,
@@ -736,7 +736,7 @@ pub fn split_canonical(
 fn split_public(session: &Session) -> Result<plx_os::storage::state::PublicPayload, ()> {
     let mut preferences = serde_json::to_value(CanonicalSessionPreferences {
         language: session.language,
-        // Fork Rofocale11: carry the fork's rating-source preference into the canonical public
+        // Fork Nuvio: carry the fork's rating-source preference into the canonical public
         // record — upstream's `prefs` clone does not include it, so without this explicit line a
         // Nuvio rating-source pick would never be persisted to DB8.
         rating_source: session.rating_source,
@@ -807,7 +807,7 @@ pub fn join_canonical(
         home_pins,
         recent_searches,
         language: preferences.language,
-        // Fork Rofocale11: restore the fork's rating-source preference from the canonical record —
+        // Fork Nuvio: restore the fork's rating-source preference from the canonical record —
         // upstream's `prefs` field does not carry it, so without this line the Nuvio rating-source
         // pick would reset to IMDb every time the session is reloaded from DB8.
         rating_source: preferences.rating_source,
@@ -828,7 +828,7 @@ fn public_session(public: &plx_os::storage::state::PublicPayload) -> Session {
     Session {
         client_id: public.client_id.clone().unwrap_or_default(),
         language: preferences.language,
-        // Fork Rofocale11: restore the fork's rating-source preference from the canonical record —
+        // Fork Nuvio: restore the fork's rating-source preference from the canonical record —
         // upstream's `prefs` field does not carry it, so without this line the Nuvio rating-source
         // pick would reset to IMDb every time the session is reloaded from DB8.
         rating_source: preferences.rating_source,
@@ -1299,7 +1299,7 @@ impl DeckPress {
     }
 }
 
-// Fork Rofocale11: Nuvio Native's rating-source preference (IMDb vs Rotten Tomatoes) is a
+// Fork Nuvio: Nuvio Native's rating-source preference (IMDb vs Rotten Tomatoes) is a
 // fork-only setting stored in the canonical session record; upstream has no plex.tv rating source
 // and defines no `RatingSource` type. Keep the fork's enum and its soft-parsers, and also keep all
 // of upstream's new setting enums below them.
@@ -5562,7 +5562,7 @@ pub fn clear_for_erase(all_local: bool, retry: Option<Retained>) -> Erasure {
         // A failed helper clear can still leave only an explicitly supported file fallback.
         preference_failures.push("fallback install preferences could not be retained".into());
     }
-    // Fork Rofocale11: the documented forgotten-PIN recovery is "Sign out, then sign back in
+    // Fork Nuvio: the documented forgotten-PIN recovery is "Sign out, then sign back in
     // with the phone". Upstream's sweep cannot see Nuvio's redb verifier table, so clear it here.
     // Only on a confirmed durable clear: a sign-out that failed to revoke credentials must not
     // hand a remote-holder the power to drop a profile lock.
@@ -5991,7 +5991,7 @@ mod prefs_characterisation_tests;
 #[allow(dead_code)] // Stage B connects typed owner admission/completions.
 pub mod async_persistence;
 mod install_preferences;
-// Fork Rofocale11: Nuvio's TV PIN verifiers live in the one redb store, not in the credential
+// Fork Nuvio: Nuvio's TV PIN verifiers live in the one redb store, not in the credential
 // files upstream sweeps; the sign-out hook is a child module so this file keeps one routed call.
 mod nuvio_signout;
 mod memory_only;
@@ -6929,7 +6929,7 @@ mod server_key_pin_tests {
     }
 }
 
-// Fork Rofocale11: Nuvio Native's rating-source preference (IMDb vs Rotten Tomatoes) is a fork-only
+// Fork Nuvio: Nuvio Native's rating-source preference (IMDb vs Rotten Tomatoes) is a fork-only
 // canonical-session setting with no plex.tv equivalent; keep its DB8 split round-trip regression
 // test alongside upstream's new screen-input-revision tests below.
 #[cfg(test)]

@@ -62,7 +62,7 @@ pub const HERO_GROUP: GroupId = GroupId(0);
 // The row's shared geometry (PW, CGAP, CD, FACTS_R, the pill-width formula, the row accumulation,
 // the disc-unfurl budget and the meta line) lives in `appkit::hero_layout`, so the catalog page lays
 // out with the same numbers.
-// Fork Rofocale11: HeroWidths is defined locally below (not re-exported from appkit) so the My List
+// Fork Nuvio: HeroWidths is defined locally below (not re-exported from appkit) so the My List
 // pill's measured width travels with the row's other widths.
 pub use plx_appkit::hero_layout::{CD, DISCS, MAX_CTLS};
 use plx_appkit::hero_layout::FACTS_R;
@@ -1087,7 +1087,7 @@ mod tests {
     }
 
     fn set_full(restart: bool, alt: bool, mark: PosterMark, trailer: bool) -> HeroSet {
-        HeroSet { // Fork Rofocale11: this fixture is a plex item, so My List is absent.
+        HeroSet { // Fork Nuvio: this fixture is a plex item, so My List is absent.
             more: false,
             watchlist: true,
             go_show: false,
@@ -1309,7 +1309,7 @@ mod tests {
                         let set = set_full(restart, alt, mark, trailer);
                         let (controls, n) = hero_ctls(set);
                         let widths: Vec<f32> = controls[..n].iter().map(|ctl| match ctl {
-                            // Fork Rofocale11: My List is a measured pill in the row too.
+                            // Fork Nuvio: My List is a measured pill in the row too.
                             HeroCtl::Play => cw.pill,
                             HeroCtl::Alt => cw.alt,
                             HeroCtl::Restart => cw.disc[0],
@@ -1577,7 +1577,7 @@ mod tests {
 
     #[test]
     fn restart_and_the_watch_tail_are_independent() {
-        let set = HeroSet { more: false, // Fork Rofocale11: plex item, no My List.
+        let set = HeroSet { more: false, // Fork Nuvio: plex item, no My List.
             watchlist: true,
             go_show: false,
             version: false,
@@ -1595,7 +1595,7 @@ mod tests {
 
     #[test]
     fn the_actions_row_grows_an_also_available_control_only_for_a_second_source() {
-        // Fork Rofocale11: this fixture is a plex item, so My List is absent.
+        // Fork Nuvio: this fixture is a plex item, so My List is absent.
         let without = HeroSet { more: false,
             watchlist: true,
             go_show: false,
@@ -1605,7 +1605,7 @@ mod tests {
             alt: false,
             mark: PosterMark::None,
         };
-        let with = HeroSet { // Fork Rofocale11: plex item, no My List.
+        let with = HeroSet { // Fork Nuvio: plex item, no My List.
             watchlist: true,
             go_show: false,
             version: false,
@@ -1620,7 +1620,7 @@ mod tests {
     fn the_hero_row_carries_no_track_information_disc() {
         for alt in [false, true] {
             for trailer in [false, true] {
-                let set = HeroSet { more: false, // Fork Rofocale11: plex item, no My List.
+                let set = HeroSet { more: false, // Fork Nuvio: plex item, no My List.
                     watchlist: true,
                     go_show: false,
                     version: false,
@@ -1755,7 +1755,7 @@ mod tests {
 
     #[test]
     fn hero_indices_mean_different_actions_in_the_two_control_sets() {
-        let compact = HeroSet { more: false, // Fork Rofocale11: plex item, no My List.
+        let compact = HeroSet { more: false, // Fork Nuvio: plex item, no My List.
             watchlist: true,
             go_show: false,
             version: false,
@@ -1764,7 +1764,7 @@ mod tests {
             alt: false,
             mark: PosterMark::None,
         };
-        let wide = HeroSet { more: false, // Fork Rofocale11: plex item, no My List.
+        let wide = HeroSet { more: false, // Fork Nuvio: plex item, no My List.
             watchlist: true,
             go_show: false,
             version: false,
@@ -1783,7 +1783,7 @@ mod tests {
 
     #[test]
     fn the_actions_row_accumulates_around_a_variable_width_control() {
-        let set = HeroSet { more: false, // Fork Rofocale11: plex item, no My List.
+        let set = HeroSet { more: false, // Fork Nuvio: plex item, no My List.
             watchlist: true,
             go_show: false,
             version: false,
@@ -1868,7 +1868,7 @@ mod tests {
         use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         let measure = plx_base::fontcov::advances::ShippedMeasure;
         // Go to Show belongs to an episode page; the on-deck More disc is absent there.
-        let wide = HeroSet { more: false, // Fork Rofocale11: plex item, no My List.
+        let wide = HeroSet { more: false, // Fork Nuvio: plex item, no My List.
             watchlist: true,
             go_show: true,
             version: true,
@@ -1900,7 +1900,7 @@ mod tests {
     #[test]
     fn the_real_verbs_all_fit_the_widest_row() {
         let measure = plx_ui::fixture::FixtureMeasure;
-        let wide = HeroSet { more: false, // Fork Rofocale11: plex item, no My List.
+        let wide = HeroSet { more: false, // Fork Nuvio: plex item, no My List.
             watchlist: true,
             go_show: false,
             version: false,
@@ -1926,7 +1926,7 @@ mod tests {
             "the 5-control row collapses rather than crossing People"
         );
 
-        let roomy = HeroSet { more: false, // Fork Rofocale11: plex item, no My List.
+        let roomy = HeroSet { more: false, // Fork Nuvio: plex item, no My List.
             watchlist: true,
             go_show: false,
             version: false,
@@ -1955,7 +1955,7 @@ mod tests {
 
     #[test]
     fn a_verb_that_does_not_fit_is_dropped_whole() {
-        let set = HeroSet { more: false, // Fork Rofocale11: plex item, no My List.
+        let set = HeroSet { more: false, // Fork Nuvio: plex item, no My List.
             watchlist: true,
             go_show: false,
             version: false,
@@ -1997,7 +1997,7 @@ mod tests {
 
     #[test]
     fn the_widest_action_row_clears_the_people_column() {
-        let set = HeroSet { more: false, // Fork Rofocale11: plex item, no My List.
+        let set = HeroSet { more: false, // Fork Nuvio: plex item, no My List.
             watchlist: true,
             go_show: false,
             version: false,

@@ -4321,7 +4321,7 @@ impl Shim {
         }
         let url = crate::shim_introdb::url(&imdb, season, episode);
         plx_base::eventlog::log(&format!("introdb: {key} warming {url}"));
-        // Fork Rofocale11: synchronous-first-read. Block once for the bounded GET so THIS read
+        // synchronous-first-read. Block once for the bounded GET so THIS read
         // already carries the marker (recap/intro/outro); previously a cold key returned `None`
         // here and only a later re-read saw it, but a playing item's markers are read once. The
         // conservative `segment()` filtering and `no_*` handling in `fetch`/`parse` are unchanged.
@@ -6944,7 +6944,7 @@ impl Shim {
                         has_intro = true;
                         markers.push(m);
                     }
-                    // Fork Rofocale11: a named recap / "previously on" chapter is its own Skip Recap.
+                    // a named recap / "previously on" chapter is its own Skip Recap.
                     if let Some(m) = crate::shim_probe::recap_marker(p) {
                         has_recap = true;
                         markers.push(m);
@@ -6991,7 +6991,7 @@ impl Shim {
                         "introdb: rk={rk} intro={:?} recap={:?} outro={:?}",
                         seg.intro, seg.recap, seg.outro
                     ));
-                    // Fork Rofocale11: Nuvio offers a distinct "Skip Recap" for the "previously
+                    // Nuvio offers a distinct "Skip Recap" for the "previously
                     // on" segment. Publish the recap as its own marker rather than folding it into
                     // the intro: `intro.or(recap)` used to DROP the recap on every episode that
                     // had both (most of them), and mislabeled the ones it did show as "Skip Intro".
@@ -9921,7 +9921,7 @@ mod playback_regressions {
         assert_eq!(credits["final"], true);
     }
 
-    /// Fork Rofocale11: Nuvio shows a distinct Skip Recap for the "previously on" segment. A
+    /// Nuvio shows a distinct Skip Recap for the "previously on" segment. A
     /// warmed IntroDB answer that has BOTH a recap and an intro must publish both markers: the old
     /// `intro.or(recap)` shipped only the intro and dropped the recap on nearly every episode.
     #[test]
@@ -12897,7 +12897,7 @@ mod trailer_tests {
             !mpd.contains("<SegmentTemplate"),
             "parser rejects SegmentTemplate"
         );
-        // Fork Nuvio: the generator/parser contract, exercised rather than asserted as a comment.
+        // the generator/parser contract, exercised rather than asserted as a comment.
         // What the shim actually serves must parse into the two tracks the Feed demux opens.
         let parsed = plx_nuvio_dash::parse_manifest(&mpd).expect("generated MPD parses");
         assert_eq!(parsed.video.mime, "video/mp4");

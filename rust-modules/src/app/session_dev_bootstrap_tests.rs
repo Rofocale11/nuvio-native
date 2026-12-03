@@ -6,7 +6,7 @@ fn frame(rig: &mut Bridge, d: &mut Dispatcher<AppHost>) {
     rig.settle_session_io_for_test(d);
 }
 
-/// Fork Rofocale11: a Nuvio boot must keep the stored account and its one profile — the shim's
+/// Fork Nuvio: a Nuvio boot must keep the stored account and its one profile — the shim's
 /// PMS token is not a dev identity. The upstream dev capture does the opposite, which is why the
 /// Settings rows stayed read-only after every restart.
 #[test]

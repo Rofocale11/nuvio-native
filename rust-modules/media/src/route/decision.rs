@@ -500,7 +500,7 @@ pub struct PlaybackSession {
     /// reason: `stream_fps` is what the Load declares for the stream now playing, and a route
     /// rebuilt mid-play needs the file's rate again ([`video_copy_fps`]).
     src_fps: f64,
-    // Fork Rofocale11: the SOURCE file's name and size in bytes (0 = unknown), from the part
+    // Fork Nuvio: the SOURCE file's name and size in bytes (0 = unknown), from the part
     // `/decision` named, and whether the local torrent engine serves it (the shim's `Media.p2p`).
     // Diagnostics only: the read-out's "which file is this" row and the torrent/debrid switch.
     // They survive a route rebuild — they describe the file, not the delivery. No route decision
@@ -8573,7 +8573,7 @@ pub fn source_vcodec(ps: &PlaybackSession) -> String {
     ps.src_vcodec.clone()
 }
 
-// Fork Rofocale11: pure diagnostics-only projections of the file identity and engine marker
+// Fork Nuvio: pure diagnostics-only projections of the file identity and engine marker
 // carried from the shim's PMS answer. No route decision reads any of them.
 pub fn source_file(ps: &PlaybackSession) -> String {
     ps.src_file.clone()
@@ -12209,7 +12209,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
         // move together because `stream_*` is what arrives and `src_*` is what the file is, and the
         // diagnostics read-out needs both.
         let src_fps = if plan.vcodec.is_empty() { s.src_fps } else { plan.src_fps };
-        // Fork Rofocale11: the same no-codec skip as the codec quartet above. A refused/empty
+        // Fork Nuvio: the same no-codec skip as the codec quartet above. A refused/empty
         // landing keeps the old file marker, so a failed landing cannot turn a torrent's swarm
         // block back into the adaptive one mid-play. No route decision reads these fields.
         let (src_file, src_bytes) = if plan.vcodec.is_empty() {

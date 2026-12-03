@@ -38,7 +38,7 @@ fn grid_page_with_catalogs(libraries: usize, list: Vec<plx_data::browse::Catalog
 
 fn at(engine: &FocusEngine<u32>) -> u32 { engine.current(OWNER).unwrap().elem }
 
-/// Fork Rofocale11: the "…" library-options pill is gone. It is never a stop, never a row item,
+/// Fork Nuvio: the "…" library-options pill is gone. It is never a stop, never a row item,
 /// never a data sink, and no library name is pushed with `usize::MAX` as a section index.
 #[test]
 fn the_library_options_pill_is_never_on_the_row() {
@@ -115,7 +115,7 @@ fn long_favorite_names_leave_room_for_the_catalogs_control_in_every_language() {
         let mut page = LibraryScreen::new(ENTRY, InstanceId(19), SecKind::Movie);
         page.sync(&cx);
         let row = page.header.row().unwrap();
-        // Fork Rofocale11: with the options stop gone each name gets a wider budget, so a full
+        // Fork Nuvio: with the options stop gone each name gets a wider budget, so a full
         // title may now fit; what must hold in every language is that every drawn name fits the
         // box it was placed in (a too-long one is elided by `fit_name`).
         let name_rects: Vec<_> = row.layout.items.iter()
@@ -177,7 +177,7 @@ fn the_catalogs_control_is_on_the_row_only_when_the_section_advertises_catalogs(
         let frame = plx_ui::screen::DrawFrame::new(&cx, plx_ui::Painter::recording());
         plx_ui::draw_census::capture_runs(|| page.draw_header(&frame))
     };
-    // Fork Rofocale11: the fabricated Collections count control is gone; the ordinary
+    // Fork Nuvio: the fabricated Collections count control is gone; the ordinary
     // Collections word still exists for the Collections page's crumb, but not on this row.
     assert!(!drawn(&page).iter().any(|run| run.text == plx_os::i18n::msg::browse_kind_collections()));
     assert!(!page.header.row().unwrap().page.spec().left.iter().any(|item|
@@ -194,7 +194,7 @@ fn the_catalogs_control_is_on_the_row_only_when_the_section_advertises_catalogs(
 
 /// **One rule spaces each cluster of the row** whatever the catalog in force: adjacent items in
 /// the LEFT cluster (names, then Catalogs and Recommended) and in the RIGHT cluster (read-out,
-/// divider, sort) stand one `GAP` apart. Fork Rofocale11: the two clusters are deliberately far
+/// divider, sort) stand one `GAP` apart. Fork Nuvio: the two clusters are deliberately far
 /// apart — the left one sits over the first poster, the right one at the text edge — so the
 /// cross-cluster gap is large and is NOT the row's gap rule.
 #[test]
@@ -475,7 +475,7 @@ fn a_named_catalog_survives_a_sort() {
         "the sort reorders inside the named catalog; it does not re-point it");
 }
 
-/// The fold the left group makes must not depend on which header stop holds focus. Fork Rofocale11:
+/// The fold the left group makes must not depend on which header stop holds focus. Fork Nuvio:
 /// there is no options stop to stay visible; the NAMES stay put instead.
 #[test]
 fn the_fold_stays_wherever_focus_is_in_the_row() {
@@ -541,7 +541,7 @@ fn a_control_its_menu_has_lifted_draws_no_focus_pill() {
 /// Filter and `+N` are both lifted out of the page's pass (no capsule, no label: the page draws
 /// none of the control) and the opener lift (`Screen::redraw_focused`) paints each as the focused
 /// control, the accent pill at the focused extent and every run of the face in the focused ink,
-/// above the scrim. Fork Rofocale11: Sort & Filter and Catalogs are both header menus; the old
+/// above the scrim. Fork Nuvio: Sort & Filter and Catalogs are both header menus; the old
 /// options-pill opener no longer exists.
 #[test]
 fn every_header_opener_is_lit_by_the_lift_while_its_menu_is_open() {
@@ -671,7 +671,7 @@ fn commits(effects: &[AppFx]) -> bool {
 /// listing landed, beside neighbours that travelled on the slide's spring. Driven through the real
 /// ticks, the real commit effect and a `Loading` listing, then the landing: on every frame the
 /// read-out is drawn ONCE at its resting opacity and glides monotonically from its old x to the
-/// new one. Fork Rofocale11: the divider is NOT a peer — it is laid out at once from the new
+/// new one. Fork Nuvio: the divider is NOT a peer — it is laid out at once from the new
 /// criterion's width, whereas the read-out text travels on the row's slide. The left controls no
 /// longer share that slide either.
 #[test]
@@ -1209,7 +1209,7 @@ fn catalog_and_watch(list: Vec<plx_data::browse::CatalogEntry>, current: Option<
 
 /// **The Catalogs control names the catalog in force**: the left item carries the active title
 /// beside its label, and a queued or committed pick changes that value without repacking the
-/// library names or moving the right cluster. Fork Rofocale11: the neighbouring Recommended pill
+/// library names or moving the right cluster. Fork Nuvio: the neighbouring Recommended pill
 /// stands by what it draws, so a shorter catalog title DOES slide it left — that is the old
 /// fork's drawn-width rule, not a regression (the reserved widest title protects the NAMES only).
 #[test]

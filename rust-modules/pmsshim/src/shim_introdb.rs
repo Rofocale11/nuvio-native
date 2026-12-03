@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-/// The three segments the player can act on. Fork Rofocale11: `recap` is published as its own
+/// The three segments the player can act on. `recap` is published as its own
 /// `recap` marker so Nuvio can offer a distinct "Skip Recap" pill; upstream PMS knows only `intro`
 /// and `credits`. Both recap and intro sit at the front of the file and are skipped forward to
 /// their end.
@@ -89,7 +89,7 @@ impl SegmentsCache {
         }
     }
 
-    /// Fork Rofocale11: synchronous-first-read variant. Blocks once for the bounded GET, stores
+    /// synchronous-first-read variant. Blocks once for the bounded GET, stores
     /// either a hit or a settled miss, and returns; the caller re-reads [`get`](Self::get). Used on
     /// the metadata path so a cold key still publishes its markers (recap/intro/outro) on the SAME
     /// read instead of only on a later re-read — the async [`warm`](Self::warm) ordering left a
@@ -260,7 +260,7 @@ mod tests {
         assert_eq!(s.recap, Some((0, 90_000)));
     }
 
-    /// Fork Rofocale11 regression: a cold key must be cached on the SAME read, not only a later
+    /// Fork Nuvio regression: a cold key must be cached on the SAME read, not only a later
     /// one. Previously a cold key returned nothing on first read (`warm` async + `None`), so a
     /// playing item's markers were read once before IntroDB answered and Skip Recap never appeared
     /// (Lost S2E2 `tt0411008` S2E2 recap=`(1000,122000)`; `playing item markers=0`, no re-read).

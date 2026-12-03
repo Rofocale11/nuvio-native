@@ -24,7 +24,7 @@ fn section(source: plx_plex::plex::ServerId, key: i64, index: usize, title: &str
 /// alone — neither a source's connection tier nor its probe state reaches the selector at all.
 /// So every `Location` (plus "no tier yet", `None`) crossed with every `SourceState` — 4x5 = 20
 /// cells — must draw the SAME outcome: one shortcut at F=1, and at F=2 exactly two shortcuts whose
-/// labels never change with the cell. Fork Rofocale11: the library-options pill is gone, so the
+/// labels never change with the cell. Fork Nuvio: the library-options pill is gone, so the
 /// row holds names only. That invariance, not any one cell, is what this pins.
 #[test]
 fn every_connection_tier_and_source_state_draws_the_same_selector() {

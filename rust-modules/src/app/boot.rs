@@ -524,7 +524,7 @@ pub(crate) fn captured_session_for_boot(saved: plx_plex::plex::session::Session,
     plx_session::auth::SessionInit::captured_boot(saved, dev_primary, extras)
 }
 
-/// Fork Rofocale11: the in-process shim's token is a PMS credential, NOT a plex.tv dev token.
+/// Fork Nuvio: the in-process shim's token is a PMS credential, NOT a plex.tv dev token.
 /// `dev::scenarios::dev_token()` returns it on every Nuvio boot, and `captured_boot` would then
 /// classify the boot as `DevPms` and wipe the stored account — which is why a Nuvio install never
 /// seated a profile and the Settings rows stayed dimmed even after a sign-in and restart. This
@@ -592,7 +592,7 @@ pub(super) fn install_pms_owned(
     if let plx_session::auth::owner::ReadyInstall::PrimaryAndExtras(extras) = install {
         plx_session::auth::install_captured_registry(origin, address, token, tier, pin, extras, None);
     }
-    // Fork Rofocale11: `nuvio::boot()` schedules its profile refresh BEFORE this client exists, so
+    // Fork Nuvio: `nuvio::boot()` schedules its profile refresh BEFORE this client exists, so
     // that worker publishes an empty roster and Settings > Profiles shows no profile at all. Reload
     // here, where `set_current` has made the client live; after this the page reads only the cache
     // and a write refreshes it.
@@ -640,7 +640,7 @@ pub(crate) unsafe fn boot(
     }
 }
 
-// Fork Rofocale11: the in-process C torrent engine replaces the retired Node `server.js`.
+// Fork Nuvio: the in-process C torrent engine replaces the retired Node `server.js`.
 // These statics belong to boot's lifecycle; teardown takes them from a different call site.
 #[cfg(all(target_os = "linux", target_arch = "arm", not(feature = "sim"), not(test)))]
 static P2P_SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -818,7 +818,7 @@ pub(crate) unsafe fn construct(
     deferred: Option<plx_plex::plex::session::DeferredLoad>,
 ) -> Result<App, Exit> {
     let controlled = preflight.controlled();
-    // Fork Rofocale11: capture the account-pull baseline BEFORE `activate_session` issues Home's
+    // Fork Nuvio: capture the account-pull baseline BEFORE `activate_session` issues Home's
     // first `/hubs`. The shim's boot-time pull runs on another thread, so a merge landing between
     // that fetch and the `App` literal would otherwise be recorded as already seen and Home would
     // keep showing empty Continue Watching until the next launch.
@@ -838,7 +838,7 @@ pub(crate) unsafe fn construct(
     // first. `peek_settled` would not do: it only reads the cache, which the session owner fills
     // after boot, so its first call answers "not yet". The seams `load` consults (`install_plex_seams`) are installed by
     // `enter_application`, before `boot`. A replay or captured boot brings its own session.
-    // Fork Rofocale11: a synthetic boot must install its PRIVATE empty store BEFORE this read,
+    // Fork Nuvio: a synthetic boot must install its PRIVATE empty store BEFORE this read,
     // otherwise the household's session/preferences/watch state are loaded from nuvio.redb and the
     // "synthetic" Home shows the viewer's own account and Continue Watching.
     if initial.is_none() {
@@ -857,9 +857,9 @@ pub(crate) unsafe fn construct(
     // retries ONCE at the native canvas (the plan's `fallback`); only a refused native window is fatal. On a
     // desktop the request is the desktop's own size, not a setting, so there is no retry there. The title
     // is the platform's too: furniture a television never draws and the first thing a desktop shows.
-    #[allow(unused_mut)] // Fork Rofocale11: only the sim build renames the window title.
+    #[allow(unused_mut)] // Fork Nuvio: only the sim build renames the window title.
     let mut plan = platform.shell.window(session.ui_resolution().size());
-    // Fork Rofocale11: the simulator window is user-visible, so it keeps the product name; the
+    // Fork Nuvio: the simulator window is user-visible, so it keeps the product name; the
     // device title stays the lowercase process name that logs, pidof recipes and skills use (the
     // webOS platform already states it). Only the title is overridden; placement and fallback
     // remain the platform's own answer.
@@ -983,11 +983,11 @@ pub(crate) unsafe fn construct(
     // flushes.
     if !preflight.controlled() { plx_telemetry::telemetry::flush_soon(); }
 
-    // Fork Rofocale11: the shim is the Nuvio account's plex.tv stand-in. Its token is a PMS
+    // Fork Nuvio: the shim is the Nuvio account's plex.tv stand-in. Its token is a PMS
     // credential, so `dev_token` below is always non-empty here — but a Nuvio boot must still go
     // through the ACCOUNT authority to resume a sign-in and seat its one profile.
     let nuvio_local = plx_base::local_server::get().is_some();
-    // Fork Rofocale11: a synthetic debug boot has no Nuvio account to resume. It must take the
+    // Fork Nuvio: a synthetic debug boot has no Nuvio account to resume. It must take the
     // dev-PMS identity path below so an agent reaches a deterministic Home instead of the QR
     // sign-in screen. `nuvio::boot()` latched this from the same devtrig it used to pick FakeBackend.
     let synthetic_boot = super::nuvio::synthetic_boot();
@@ -1131,12 +1131,12 @@ pub(crate) unsafe fn construct(
     let dev_extras = captured_dev_sources(&dev_servers.unwrap_or_default());
     let session_init = match &initial {
         Some(initial) => initial.session.clone(),
-        // Fork Rofocale11: synthetic boots are deliberately DevPms boots. `captured_boot` cleans
+        // Fork Nuvio: synthetic boots are deliberately DevPms boots. `captured_boot` cleans
         // the persisted credentials, so even a TV with a signed-in household account cannot leak
         // that identity into a headless run.
         None if synthetic_boot => captured_session_for_boot(
             session.clone(), dev_primary.clone(), dev_extras.clone()),
-        // Fork Rofocale11: the shim's token must not turn a signed-in Nuvio boot into a dev boot.
+        // Fork Nuvio: the shim's token must not turn a signed-in Nuvio boot into a dev boot.
         // Keeping the account authority is what lets the stored login seat its profile.
         None if nuvio_local => captured_nuvio_boot(session.clone(), dev_extras),
         None => captured_session_for_boot(session.clone(), dev_primary, dev_extras),
@@ -1189,7 +1189,7 @@ pub(crate) unsafe fn construct(
         #[cfg(feature = "devtriggers")]
         log("boot: /tmp/plxnative-login — starting QR login");
         BootTo::Login
-    // Fork Rofocale11: with the shim running, `dev_token` is always its PMS token, not a harness
+    // Fork Nuvio: with the shim running, `dev_token` is always its PMS token, not a harness
     // identity. Taking the dev branch here would skip the account authority and leave nobody
     // seated, so a Nuvio boot resumes its stored sign-in (or opens the Nuvio QR sign-in) instead.
     // A SYNTHETIC boot is the one exception: it has no account to resume, so it deliberately uses
@@ -1234,7 +1234,7 @@ pub(crate) unsafe fn construct(
             BootTo::Home
         } else { BootTo::Login }
     } else if session.can_go_local() {
-        // Fork Rofocale11: a durable TV PIN verifier forces the who's-watching picker even when
+        // Fork Nuvio: a durable TV PIN verifier forces the who's-watching picker even when
         // upstream's Auto Sign In says "go straight in" — the old `&& auto_login_allowed` gate
         // only applied when upstream ALREADY wanted the picker, so a locked profile auto-signed in.
         // The verifier is local and present at boot, unlike the HTTP roster snapshot.
@@ -1965,7 +1965,7 @@ pub(crate) unsafe fn construct(
             maybe_ask_consent(&mut app.pages, &mut app.runtime.consent.machine.ask);
         }
     }
-    // Fork Rofocale11: start the C engine behind the UI, never on a controlled/replay boot.
+    // Fork Nuvio: start the C engine behind the UI, never on a controlled/replay boot.
     if !controlled {
         start_p2p_service();
     }

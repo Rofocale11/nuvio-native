@@ -818,7 +818,7 @@ class LifecycleSubcommand(unittest.TestCase):
     foreground app (unless the stub is told the launch is ignored) and `fuser` answers the app pid.
     """
 
-    # Fork Rofocale11: `background` guards that OUR app is already in front before launching the parking
+    # Fork Nuvio: `background` guards that OUR app is already in front before launching the parking
     # app over it (tv-session.sh's `before != APPID` refusal). APPID is the fork's `com.nuvionative.app.debug`
     # (from the stubbed `make print-appid` above), so the stubbed foreground app must be that same id, not
     # upstream's `com.beb.plxnative.debug`: otherwise the guard fires and the contract under test (a launch

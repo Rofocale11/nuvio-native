@@ -372,7 +372,7 @@ fn a_failed_home_stands_on_the_page_readout_lines() {
     plx_data::pms::seed_for_test(&mut state, &adapter, 0, plx_data::pms::HubState::Failed);
     let snapshot = plx_data::pms::hubs_snapshot(&state);
     let (caption, kind, action) = status_read(snapshot.view()).unwrap();
-    // Fork Rofocale11: the failure names addons, not an upstream Plex server.
+    // Fork Nuvio: the failure names addons, not an upstream Plex server.
     assert_eq!((caption.to_str().unwrap(), kind), ("Can\u{2019}t reach your addons", StatusKind::Failed));
     assert_eq!(action.unwrap().to_str().unwrap(), "Try again");
     let measure = plx_ui::fixture::FixtureMeasure;
@@ -630,7 +630,7 @@ fn drawn_hero_geometry_follows_flip_drift_and_the_captured_press_scale() {
                 let base = s.hero_button_rect(snapshot.view(), 0, context.measure).unwrap();
                 let drawn = Focusable::<TestHost>::place(&s, &key.elem, &context, At::Drawn).unwrap();
                 let target = Focusable::<TestHost>::place(&s, &key.elem, &context, At::SpringTarget).unwrap();
-                // Fork Rofocale11: the old fork's flip drifts the controls a few dozen px,
+                // Fork Nuvio: the old fork's flip drifts the controls a few dozen px,
                 // not a full screen width; keep the press-scale assertions intact.
                 let p = (slide / HERO_FLIP_SPAN).clamp(0.0, 1.0);
                 let expected_dx = dir * HERO_FLIP_DRIFT * (1.0 - p);
@@ -1002,7 +1002,7 @@ fn the_ground_stays_a_gradient_past_the_hero_cull_unless_its_corners_agree() {
         (flat, drawn.iter().filter(|(tag, _)| *tag == 26).count())
     };
     for slide in [None, Some(1.0)] {
-        // Fork Rofocale11: old fork keeps the multicolour ground under the grid; flatten only a
+        // Fork Nuvio: old fork keeps the multicolour ground under the grid; flatten only a
         // wash whose four corners are already one colour.
         for (sp, expected) in [(0.0, (false, cells)), (0.4, (false, cells)),
             (HERO_ART_CULL - 0.001, (false, 0)), (HERO_ART_CULL, (false, 0)), (1.0, (false, 0))] {
@@ -7416,7 +7416,7 @@ fn a_moving_backdrop_has_no_name_and_a_landed_one_has_it_again() {
     let env = env_at(0.0);
     let b = settled_backdrop();
     assert!(b.ground_key(&env, None, None, true).is_some(), "the premise: settled, so named");
-    // Fork Rofocale11: a moving flip has no cached name, as the old slide did.
+    // Fork Nuvio: a moving flip has no cached name, as the old slide did.
     assert_eq!(b.ground_key(&env, Some(1.0), None, true), None, "a hero flip");
     assert_eq!(b.ground_key(&env, None, None, false), None, "the dive's own spring has not landed");
 
@@ -7545,7 +7545,7 @@ fn art_that_arrives_at_the_draw_is_not_named_until_it_has_dissolved_in() {
 #[test]
 fn the_backdrop_asks_for_its_region_by_name_only_when_it_has_settled() {
     let _guard = plx_base::testlock::serial();
-    // Fork Rofocale11: the backdrop's name is now keyed by a flip alpha, not slide offsets.
+    // Fork Nuvio: the backdrop's name is now keyed by a flip alpha, not slide offsets.
     let asks_of = |b: &Backdrop,
                    env: &Env,
                    p: Painter,
@@ -7591,7 +7591,7 @@ fn a_focus_move_along_the_parked_hero_keeps_the_backdrops_name() {
     let mut s = screen(view);
     let card = |s: &HomeScreen, i: usize| FocusKey { entry: s.entry, elem: s.rows[0].elems[i] };
     let mut focus = Some(card(&s, 0));
-    // Fork Rofocale11: read the backdrop's name through the dissolve's flip, not slide offsets.
+    // Fork Nuvio: read the backdrop's name through the dissolve's flip, not slide offsets.
     let name = |s: &HomeScreen| {
         let env = s.env(0.0);
         s.backdrop.ground_key(&env, s.flip_art(), s.backdrop_shade(&env), s.dive_rests())
@@ -7640,7 +7640,7 @@ fn the_backdrop_has_its_name_back_after_a_trip_to_the_grid() {
     let view = snapshot.view();
     let mut s = screen(view);
     let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[0] });
-    // Fork Rofocale11: read the backdrop's name through the dissolve's flip, not slide offsets.
+    // Fork Nuvio: read the backdrop's name through the dissolve's flip, not slide offsets.
     let name = |s: &HomeScreen| {
         let env = s.env(0.0);
         s.backdrop.ground_key(&env, s.flip_art(), s.backdrop_shade(&env), s.dive_rests())

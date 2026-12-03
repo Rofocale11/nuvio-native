@@ -6,7 +6,7 @@ import json
 import re
 from dataclasses import dataclass
 
-# Fork Rofocale11: these replies are posted publicly on the fork's issues. Upstream's questions
+# Fork Nuvio: these replies are posted publicly on the fork's issues. Upstream's questions
 # named PlxNative, linked plxnative.com (which this fork does not publish) and asked about Plex
 # servers and a quality ladder the shim has no transcoder for. The headings in FORM_FIELDS must stay
 # in step with .github/ISSUE_TEMPLATE/bug_report.yml or the bot re-asks answered questions.
@@ -44,7 +44,7 @@ HANDOFF_LABEL = "support:handoff"
 HUMAN_HANDOFF_LABELS = {"ready", "needs-info", "duplicate", "invalid", "wontfix", HANDOFF_LABEL}
 MAX_SUPPORT_REPLIES = 2
 MAX_REPORTER_UPDATES = 2
-# Fork Rofocale11: keep the upstream marker spelling. Existing bot comments carry it; renaming the
+# Fork Nuvio: keep the upstream marker spelling. Existing bot comments carry it; renaming the
 # regex would turn old replies into handoffs and let the bot re-ask answered questions.
 MARKER = re.compile(r"^<!-- plxnative-support:v1 topic=([a-z_]+) -->\n")
 ACKNOWLEDGEMENTS = {"thanks", "thank you", "ok", "okay", "great", "same", "me too", "+1"}

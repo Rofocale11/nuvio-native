@@ -199,7 +199,7 @@ impl LogicalState for PlayerOverlayArg {
                     None => 0,
                     Some(plx_appkit::more_menu::MorePage::Quality) => 1,
                     Some(plx_appkit::more_menu::MorePage::Speed) => 2,
-                    // Fork Rofocale11: the Streams pages' own canon codes, appended after the
+                    // Fork Nuvio: the Streams pages' own canon codes, appended after the
                     // upstream pages so older replays keep their numbers.
                     Some(plx_appkit::more_menu::MorePage::Streams) => 3,
                     Some(plx_appkit::more_menu::MorePage::Addon(_)) => 4,
@@ -494,7 +494,7 @@ impl PlayerOverlayScreen {
         fx.push(Fx::App(AppFx::Player(req)));
     }
 
-    // Fork Rofocale11: the player's `…` menu asks the shim for the playing item's ranked streams.
+    // Fork Nuvio: the player's `…` menu asks the shim for the playing item's ranked streams.
     // The screen is a machine: it emits one typed effect and later consumes one addressed answer;
     // the shim's HTTP call and any retry sleep live on the application's worker. A plain Plex play
     // answers `None` and the upstream Quality row keeps its place.
@@ -594,7 +594,7 @@ impl PlayerOverlayScreen {
                     Self::ask(fx, PlayerReq::Command(command));
                     self.closing(fx);
                 }
-                // Fork Rofocale11: Retry stays in the picker. Re-arm the same addressed request
+                // Fork Nuvio: Retry stays in the picker. Re-arm the same addressed request
                 // with `retry`, so the shim drops the faulted slot and the answer repaints this
                 // open menu instead of closing it on the viewer.
                 MoreOk::Action(plx_appkit::more_menu::Action::NuvioRetryStreams) => {
@@ -807,7 +807,7 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Machine<H> 
                 self.retarget(ps, H::metadata(cx), *kind);
                 Handled::Yes
             }
-            // Fork Rofocale11: the addressed stream-list answer. The request id is the fence: a
+            // Fork Nuvio: the addressed stream-list answer. The request id is the fence: a
             // late reply to a fetch this panel no longer owns is dropped, exactly as the Detail
             // picker drops a stale mailbox write.
             ScreenEvent::Async(RequestId(req), crate::registry::AppMsg::Nuvio(NuvioResult::Streams(list)))
@@ -904,7 +904,7 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Machine<H> 
                 Handled::No
             }
             ScreenEvent::Tick(tick) => {
-                // Fork Rofocale11: the first tick after the `…` menu mounts asks for the streams;
+                // Fork Nuvio: the first tick after the `…` menu mounts asks for the streams;
                 // later ticks only re-arm when a partial answer asked for a poll.
                 self.request_nuvio_streams(ps, fx);
                 let dt = tick.dt();
@@ -1072,11 +1072,11 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Focusable<H
                 let subject = match part.action_at(key) {
                     Some(Action::Hud(command)) => command.plays_rk(ps),
                     Some(Action::SetQuality(_)) => super::quality_pick_subject(ps),
-                    // Fork Rofocale11: a stream pick re-resolves the PLAYING item, whose key the
+                    // Fork Nuvio: a stream pick re-resolves the PLAYING item, whose key the
                     // a11y subject already names; no extra subject is needed on the row.
                     Some(Action::NuvioStream(_)) => None,
                     // exhaustive, so a new action cannot reach here without deciding whether it acts on a title
-                    // Fork Rofocale11: Retry names no title to play; it re-asks the addons.
+                    // Fork Nuvio: Retry names no title to play; it re-asks the addons.
                     Some(Action::NuvioRetryStreams)
                     | Some(Action::None | Action::ToggleStats | Action::SetSpeed(_) | Action::SendDiagnostics) | None => None,
                 };

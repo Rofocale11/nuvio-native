@@ -1,4 +1,4 @@
-<!-- Fork Rofocale11: the repository landing page must present Nuvio Native, not upstream's Plex client; this root file is kept from docs/nuvio/README.md at every upstream merge. Source of truth: docs/nuvio/README.md; keep the two in sync. Upstream's original is in git history. -->
+<!-- Fork Nuvio: the repository landing page must present Nuvio Native, not upstream's Plex client; this root file is kept from docs/nuvio/README.md at every upstream merge. Source of truth: docs/nuvio/README.md; keep the two in sync. Upstream's original is in git history. -->
 
 # Nuvio Native
 

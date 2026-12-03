@@ -56,7 +56,7 @@ pub const CYCLE_BUDGET: u32 = 14;
 /// autoplay feel responsive (Apple TV/Netflix hover-preview territory), matching a browsing pause
 /// rather than a long, deliberate stop.
 ///
-/// Fork Rofocale11: a 1.0 s trial was reverted after the device log showed `preview: start` while
+/// Fork Nuvio: a 1.0 s trial was reverted after the device log showed `preview: start` while
 /// the prefetch's Node decipher was still in flight — the shorter gate moved the wait into
 /// `dwell_ms` without reducing detail-open-to-picture time, and spent the 14 process-lifetime
 /// [`CYCLE_BUDGET`] Loads sooner. 2.0 gives the prefetch more overlap; 0 would spend one Load on

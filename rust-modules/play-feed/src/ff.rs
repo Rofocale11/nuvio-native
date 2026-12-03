@@ -720,12 +720,12 @@ pub mod acquisition;
 pub mod subs;
 #[path = "ff_native_audio.rs"]
 pub mod native_audio;
-// Fork Rofocale11: trailer DASH demux. A child module of `ff` so it borrows the AVIO transport and the
+// Fork Nuvio: trailer DASH demux. A child module of `ff` so it borrows the AVIO transport and the
 // packet-framing helpers without making any of them public; the strict MPD parser it validates
 // lives in the fork-owned crate `plx_nuvio_dash`.
 #[path = "dash.rs"]
 mod dash;
-// Fork Rofocale11: independent AU clock for app-decoded multichannel Opus. A child of `ff` so it is
+// Fork Nuvio: independent AU clock for app-decoded multichannel Opus. A child of `ff` so it is
 // applied where the decoded bytes are; its pure arithmetic and tests live in its own file.
 #[path = "opus_reframe.rs"]
 mod opus_reframe;
@@ -6796,7 +6796,7 @@ pub fn demux(
         .to_ascii_lowercase()
         .ends_with(".mpd")
     {
-        // Fork Rofocale11: trailer DASH. The Rust engine in `dash`, never FFmpeg's absent `dash`
+        // Fork Nuvio: trailer DASH. The Rust engine in `dash`, never FFmpeg's absent `dash`
         // demuxer. No ABR — trailers are direct-play, so any adaptive control is deliberately
         // ignored exactly as in the old fork.
         if abr.is_some() {
@@ -7207,7 +7207,7 @@ pub fn demux(
                 // Decoded blocks shorter than 10 ms (TrueHD's 1/1200 s access units) go to the lane
                 // gathered into AUs of about that length (`ff_pcm::AuBatcher`).
                 let mut pcm_batch = pcm_dec.as_ref().map(|d| d.au_batcher());
-                // Fork Rofocale11: app-decoded Opus carries sparse source timestamps (20 ms of audio
+                // Fork Nuvio: app-decoded Opus carries sparse source timestamps (20 ms of audio
                 // stamped 160 ms apart). Both the converter clock and AuBatcher re-anchor on a >20 ms
                 // gap, so the PCM feed gets 160 ms-spaced AUs and stutters. Re-stamp this lane from a
                 // continuous clock; every other app-decoded codec keeps its source-derived pts.
@@ -7597,7 +7597,7 @@ pub fn demux(
                         if let Some(batch) = pcm_batch.as_mut() {
                             batch.clear();
                         }
-                        // Fork Rofocale11: a seek starts a new content timeline; the Opus AU clock
+                        // Fork Nuvio: a seek starts a new content timeline; the Opus AU clock
                         // must re-anchor at the next decoded block, not continue the old count.
                         opus_clock.reset();
                         session.media().publish(DemuxEffect::FirstAudioPts(i64::MIN));
@@ -7842,7 +7842,7 @@ pub fn demux(
                                     break;
                                 }
                             };
-                            // Fork Rofocale11: replace the sparse source-derived stamp with a
+                            // Fork Nuvio: replace the sparse source-derived stamp with a
                             // continuous one for Opus only. Duration comes from the bytes actually
                             // decoded, so a partial packet cannot leave a hole either.
                             if reframe_opus_pcm && !pcm.is_empty() {

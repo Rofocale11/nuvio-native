@@ -296,7 +296,7 @@
           ]
         }
       ],
-      "note": "Fork Rofocale11: fault the fixture's /stream endpoint once so the picker offers Retry; pressing it must re-arm the fan-out and land the addon row without closing the panel.",
+      "note": "Fork Nuvio: fault the fixture's /stream endpoint once so the picker offers Retry; pressing it must re-arm the fan-out and land the addon row without closing the panel.",
       "local_tmdb": true
     },
     {

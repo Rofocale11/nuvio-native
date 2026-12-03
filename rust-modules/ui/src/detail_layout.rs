@@ -24,7 +24,7 @@ pub const FACTS_INK: [f32; 4] = theme::TEXT_SECONDARY;
 pub const COMPACT_TITLE_BOT: f32 = MARGIN_Y + theme::logo::COMPACT_H_MAX;
 pub const TOP_MARGIN: f32 = COMPACT_TITLE_BOT + 26.0;
 
-/// Fork Rofocale11: the box Detail requests its backdrop at, shared with Home's focus-dwell and
+/// Fork Nuvio: the box Detail requests its backdrop at, shared with Home's focus-dwell and
 /// Enter probes so they ask for the EXACT texture key this page draws. The old 1920x1080 request
 /// produced an 8.3 MB RGBA decode and upload, and a hero->Detail nav missed the 1280x720 texture
 /// Home had just fetched. `Rect::FULL.cover` scales either size to the same rect, so this is not a

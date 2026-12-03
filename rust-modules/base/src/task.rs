@@ -287,7 +287,7 @@ pub fn spawn_small(what: &str, f: impl FnOnce() + Send + 'static) -> bool {
     spawn_with(what, Some(SMALL_STACK), f).is_some()
 }
 
-/// Fork Rofocale11: put the CALLING worker below the frame thread in the scheduler's eyes.
+/// Fork Nuvio: put the CALLING worker below the frame thread in the scheduler's eyes.
 ///
 /// The frame thread has 16.6 ms per frame and every speculative worker shares the same few cores.
 /// Measured on this TV (pre-merge fork, 2026-11-04): a cold Library load read `loop=6, 8, 7, 8`

@@ -22,7 +22,7 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-// Fork Rofocale11: a slow torrent can hold for 20 s with seconds already staged because the hold's
+// Fork Nuvio: a slow torrent can hold for 20 s with seconds already staged because the hold's
 // only certificate was a byte cap. The time-based release is pure logic in a fork-owned child file;
 // this module only names it at the one place the hold's release is decided.
 #[path = "hold_resume.rs"]
@@ -231,7 +231,7 @@ pub struct NativePrepared {
     pub(crate) native_start: NativeSessionStartGuard,
     pub(crate) user_held: bool,
     pub(crate) side_reader: Box<dyn SideReaderPort>,
-    // Fork Rofocale11: the four-profile startup gate's frozen inputs, decided from the route plan
+    // Fork Nuvio: the four-profile startup gate's frozen inputs, decided from the route plan
     // and the armed first seek so a reload cannot silently switch profile mid-session.
     pub(crate) prime_profile: crate::prime_profile::PrimeProfile,
     pub(crate) prime_rate_gate: bool,
@@ -264,7 +264,7 @@ impl NativePrepared {
         Ok(Self {
             open, sample, stream, payload_c, audio_lead, clock_start, native_start,
             user_held, side_reader, dv_landing,
-            // Fork Rofocale11: a direct `arm` caller (the test rig) has no route; it gets the plain
+            // Fork Nuvio: a direct `arm` caller (the test rig) has no route; it gets the plain
             // Initial profile. `prepare_native_open` overwrites both from the route's PrimePlan.
             prime_profile: crate::prime_profile::PrimeProfile::Initial,
             prime_rate_gate: false,
@@ -294,7 +294,7 @@ pub fn drain_aq(eng: &mut Engine) {
     eng.pending_audio = None;
 }
 
-// Fork Rofocale11: the preview reaper drains the parked queues with the same primitive as the
+// Fork Nuvio: the preview reaper drains the parked queues with the same primitive as the
 // ordinary release, so an AU never needs two free paths.
 pub(crate) fn drain_one(q: Option<&mut Box<AuQueue>>) {
     if let Some(q) = q {
@@ -377,7 +377,7 @@ pub fn launch_native_open(
     hooks: &LaunchHooks,
 ) -> Result<(), ()> {
     let NativePrepared { mut open, sample, stream, payload_c, audio_lead, clock_start, native_start,
-        // Fork Rofocale11: the prime profile and rate-gate switch travel to the Engine.
+        // Fork Nuvio: the prime profile and rate-gate switch travel to the Engine.
         user_held, mut side_reader, prime_profile, prime_rate_gate, dv_landing } = prepared;
     let shared = feed.shared();
     // fd = -1 (CLOSED) so a teardown before/without http_open doesn't close(0)
@@ -513,7 +513,7 @@ pub fn launch_native_open(
         feed_pace: FeedPace::default(),
         seek_base_pts: 0,
         prime_play: false,
-        // Fork Rofocale11: the four-profile gate starts its patience here and samples the demuxer's
+        // Fork Nuvio: the four-profile gate starts its patience here and samples the demuxer's
         // media tail from here; a landed seek restarts both in Engine::restart_seek_prime.
         prime_profile,
         prime_rate_gate,
@@ -606,7 +606,7 @@ pub fn reap_abandoned_load_resource(
     mt: &MainThread,
     hooks: &ReleaseHooks,
 ) -> bool {
-    // Fork Rofocale11: the per-frame reap hook this function already is also reaps a parked
+    // Fork Nuvio: the per-frame reap hook this function already is also reaps a parked
     // preview demux, so no new backend trait method or app-loop verb is needed.
     crate::preview_teardown::reap(feed);
     let finished = match feed.abandoned_load_mut() {
@@ -638,7 +638,7 @@ pub fn begin_native_open(feed: &mut FeedResources, mt: &MainThread) -> bool {
             "start_bufferfeed: an abandoned Load has not returned yet (refusing native start)");
         return false;
     }
-    // Fork Rofocale11: a parked preview demux still owns `hs_ptr`; a new open must not overwrite
+    // Fork Nuvio: a parked preview demux still owns `hs_ptr`; a new open must not overwrite
     // the pointer the parked reader is using as its AVIO socket.
     if feed.has_parked_demux() {
         plx_base::eventlog::log(
@@ -771,7 +771,7 @@ pub(crate) struct NativeStop {
     stream: bool,
     spans: TeardownSpans,
     abandoned_load: Option<std::thread::JoinHandle<()>>,
-    // Fork Rofocale11: a hero trailer's demux reader and the queues/socket it holds; moved to
+    // Fork Nuvio: a hero trailer's demux reader and the queues/socket it holds; moved to
     // FeedResources in `release_and_drain`, reaped on a later frame off the key press.
     parked_demux: Option<crate::preview_teardown::ParkedDemux>,
     unload_th: Option<std::thread::JoinHandle<()>>,
@@ -815,7 +815,7 @@ impl NativeStop {
         }
         self.spans.mark("unblock");
         if let Some(thread) = self.eng.stream_th.take() {
-            // Fork Rofocale11: a hero trailer is stopped by an ordinary key press. Joining its
+            // Fork Nuvio: a hero trailer is stopped by an ordinary key press. Joining its
             // demux reader on that frame held the UI for ~44 ms (googlevideo abort/unwind). Park
             // the reader together with every allocation it holds by raw pointer; the per-frame
             // reaper joins and frees them once the thread has actually returned.
@@ -846,7 +846,7 @@ impl NativeStop {
             None => None,
         };
         self.spans.mark("join_media");
-        // Fork Rofocale11: close the socket only after the demux reader no longer owns it. A parked
+        // Fork Nuvio: close the socket only after the demux reader no longer owns it. A parked
         // reader still owns this fd; its reaper closes it after the deferred join.
         if self.stream && self.parked_demux.is_none() {
             let p = shared.hs_ptr.load(Ordering::Acquire);
@@ -870,7 +870,7 @@ impl NativeStop {
     pub fn release_and_drain(&mut self, mt: &MainThread,
         feed: &mut FeedResources, for_reload: bool, hooks: &ReleaseHooks) {
         let shared = self.eng.shared;
-        // Fork Rofocale11: a parked demux still writes into its queues and socket, so the ordinary
+        // Fork Nuvio: a parked demux still writes into its queues and socket, so the ordinary
         // drain/destroy below must not free them here. Hand the whole ownership set to the
         // per-frame reaper; the loop below sees no queues and becomes a no-op for this stop.
         if let Some(parked) = self.parked_demux.take() {
@@ -1001,7 +1001,7 @@ pub enum ProgressiveRelease {
     Full,
     /// The demuxer finished: nothing more will arrive.
     Eof,
-    /// Fork Rofocale11: the stream holds three seconds of playable video past the held playhead,
+    /// Fork Nuvio: the stream holds three seconds of playable video past the held playhead,
     /// so resume instead of waiting for a byte cap that high-bitrate media may take 20 s to reach.
     Time,
 }
@@ -1032,7 +1032,7 @@ impl ProgressiveRelease {
 /// Both play what there is, so neither waits for `decoder_ready`. The end of the stream is named
 /// first when both hold.
 ///
-/// Fork Rofocale11: the caller adds a third arm — three seconds of playable video reserve — so a
+/// Fork Nuvio: the caller adds a third arm — three seconds of playable video reserve — so a
 /// slow source cannot hold for twenty seconds with media already staged. This pure function keeps
 /// answering the cap/EOF question on its own; see `hold_resume.rs` for the time condition.
 pub fn progressive_hold_releases(queue_full: bool, producer_done: bool) -> Option<ProgressiveRelease> {
@@ -1365,7 +1365,7 @@ pub fn try_prime(mt: &MainThread, eng: &mut Engine, transport: &Transport, hooks
     if !eng.prime_play {
         return;
     }
-    // Fork Rofocale11: sample BEFORE deciding, so a ramp that has just crossed the bitrate is
+    // Fork Nuvio: sample BEFORE deciding, so a ramp that has just crossed the bitrate is
     // visible on the very tick that releases Play, not one tick later. The demuxer publishes its
     // media tail for progressive streams too, so this reading exists without any new publisher.
     let prime_now_ms = crate::shared::vclock_ms();
@@ -1433,7 +1433,7 @@ pub fn try_prime(mt: &MainThread, eng: &mut Engine, transport: &Transport, hooks
     // demuxer proved audioless may use the video-only escape; `abuf <= 0` alone is starvation, not
     // evidence that no audio exists.
     let audio_expected = shared.hls_audio_expected.load(Ordering::Acquire) || playable_abuf > 0;
-    // Fork Rofocale11: the old fork's one startup decision, as pure arithmetic in a fork-owned
+    // Fork Nuvio: the old fork's one startup decision, as pure arithmetic in a fork-owned
     // module. The profile's floors, a >=1.2x rate proof, the rate-blind depth and the wall ceiling
     // all come from there; decoder readiness below stays an accepted-data condition.
     let gate = crate::prime_profile::prime_gate_ready(
@@ -1452,7 +1452,7 @@ pub fn try_prime(mt: &MainThread, eng: &mut Engine, transport: &Transport, hooks
         },
     );
     let decoder_ready = if eng.prime_profile == crate::prime_profile::PrimeProfile::Preview {
-        // Fork Rofocale11: a trailer starts on its first accepted AU (plus an audio AU when the
+        // Fork Nuvio: a trailer starts on its first accepted AU (plus an audio AU when the
         // stream has one), never on a film's buffer; the video-only escape covers a silent trailer.
         accepted_vbuf > 0
             && (accepted_abuf > 0
@@ -1513,7 +1513,7 @@ pub fn try_prime(mt: &MainThread, eng: &mut Engine, transport: &Transport, hooks
         HlsPrimeKind::ProgressiveRebuffer { .. } => {
             let aq_p = aq::queue_ptr(&mut eng.aq_audio);
             let parked = aq::aq_would_park(vq) || aq::aq_would_park(aq_p);
-            // Fork Rofocale11: the byte cap and EOF stay the FIRST certificate — a remux whose
+            // Fork Nuvio: the byte cap and EOF stay the FIRST certificate — a remux whose
             // queues only hold ~2 s must resume at the cap instead of waiting for three seconds
             // it can never stage. The new time condition is a second, independent arm.
             match progressive_hold_releases(parked, aq::aq_producer_done(vq)) {
@@ -1549,11 +1549,11 @@ pub fn try_prime(mt: &MainThread, eng: &mut Engine, transport: &Transport, hooks
         _ => None,
     };
     let ready = match prime_kind {
-        // Fork Rofocale11: a stall hold is a recovery, not a startup; its certificate is the
+        // Fork Nuvio: a stall hold is a recovery, not a startup; its certificate is the
         // queue-at-cap / EOF proof OR three seconds of playable reserve, and the profile gate does
         // not apply a second start decision.
         HlsPrimeKind::ProgressiveRebuffer { .. } => progressive_release.is_some(),
-        // Fork Rofocale11: the four-profile gate joins the other startup conditions.
+        // Fork Nuvio: the four-profile gate joins the other startup conditions.
         _ => decoder_ready && boundary_ready && gate,
     };
     if ready && transport.feed_allowed() {
@@ -1614,7 +1614,7 @@ pub fn try_prime(mt: &MainThread, eng: &mut Engine, transport: &Transport, hooks
                         playable_vbuf / 1_000_000,
                         playable_abuf / 1_000_000,
                         observed_runway_ns / 1_000_000,
-                        // Fork Rofocale11: the rate reading that released the four-profile gate;
+                        // Fork Nuvio: the rate reading that released the four-profile gate;
                         // -9223372036854775808 means no sample (rate gate off or HLS).
                         eng.prime_rate.millis_per_s(),
                         eng.prime_profile,
@@ -1848,7 +1848,7 @@ fn feed_stream(mt: &MainThread, eng: &mut Engine, transport: &Transport, hooks: 
                     // fresh Load's pipeline expects a 0-based feed; disp_base carries the offset).
                     shared.pts_shift.store(-pts, Ordering::Relaxed);
                 }
-                // Fork Rofocale11: a landed seek restarts the profile's patience window and its
+                // Fork Nuvio: a landed seek restarts the profile's patience window and its
                 // rate baseline at the new keyframe. A ceiling stamped at Engine construction is
                 // already spent by the reload's 302/TLS round trips, and the demuxer's media-time
                 // counter jumps across the rebase.
@@ -2290,17 +2290,17 @@ pub fn prepare_native_open(
     session_rate: i32,
     side_reader: Box<dyn SideReaderPort>,
     no_audio: bool,
-    // Fork Rofocale11: the route's four-profile prime facts, carried by the open.
+    // Fork Nuvio: the route's four-profile prime facts, carried by the open.
     prime_plan: plx_playback_contract::prime_plan::PrimePlan,
     dv_landing: plx_playback_contract::feed::DvLandingPlan,
     hooks: &PrepareHooks,
 ) -> Result<NativePrepared, PrepareRefusal> {
     let stream = sample.is_none();
-    // Fork Rofocale11: one read of the armed first seek decides both the first-keyframe rebase and
+    // Fork Nuvio: one read of the armed first seek decides both the first-keyframe rebase and
     // this session's prime profile. The old fork derived them from the same fact so a reload does
     // not take a fresh Load's deeper gate.
     let rebase_pending = shared.seek_to_ns.load(Ordering::Relaxed) >= 0;
-    // Fork Rofocale11: the route's seek marker joins the feed's armed seek. At a reload the target
+    // Fork Nuvio: the route's seek marker joins the feed's armed seek. At a reload the target
     // can still be in the readout (not yet published to the demux mailbox) when the Load is
     // prepared, and paying the fresh play's 3 s gate there is what makes a scrub look frozen.
     let prime_profile =
@@ -2487,7 +2487,7 @@ pub fn prepare_native_open(
         shared, open, sample, stream, payload_c, audio_lead,
         user_held, seek_preroll, side_reader, dv_landing,
     )?;
-    // Fork Rofocale11: freeze the four-profile decision on the prepared Load. The route plan is
+    // Fork Nuvio: freeze the four-profile decision on the prepared Load. The route plan is
     // consumed here, after `arm` has taken every other Load fact, so no later route change can move
     // this session's gate.
     prepared.prime_profile = prime_profile;
@@ -2716,7 +2716,7 @@ mod progressive_stall_tests {
             ["full", "eof"],
             "the names the resume line prints and the field checks grep for"
         );
-        // Fork Rofocale11: the time arm's name, so a device log can tell a capped-queue resume from
+        // Fork Nuvio: the time arm's name, so a device log can tell a capped-queue resume from
         // a three-second reserve resume at a glance.
         assert_eq!(ProgressiveRelease::Time.name(), "time");
     }

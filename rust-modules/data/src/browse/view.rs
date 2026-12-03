@@ -33,7 +33,7 @@ struct ListingData {
     items: SecItems,
     sorts: Arc<Vec<SortEntry>>,
     genres: Arc<Vec<GenreEntry>>,
-    // Fork Rofocale11: the shim's catalogs and the one in force, published for the header dropdown.
+    // Fork Nuvio: the shim's catalogs and the one in force, published for the header dropdown.
     catalogs: Arc<Vec<super::CatalogEntry>>,
     catalog: Option<String>,
     letters: Arc<Vec<(String, i64)>>,
@@ -86,7 +86,7 @@ impl ListingSnapshot {
     /// The section's advertised catalogs and the one in force: fixture input for the Library
     /// header's Catalogs control and its menu. A snapshot with none is a section that
     /// advertised none.
-    // Fork Rofocale11: the shim exposes addon catalogs as Meta.Type entries; the old PMS
+    // Fork Nuvio: the shim exposes addon catalogs as Meta.Type entries; the old PMS
     // Collections count this replaced had no value in the backend.
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_catalogs(mut self, catalogs: Vec<super::CatalogEntry>, current: Option<&str>) -> Self {
@@ -311,7 +311,7 @@ impl<'a> ListingView<'a> {
     pub fn genres(self) -> &'a [GenreEntry] {
         self.0.data.as_ref().map_or(&[], |s| s.genres.as_slice())
     }
-    /// Fork Rofocale11: server-advertised catalogs for this section. Empty means the caller falls
+    /// Fork Nuvio: server-advertised catalogs for this section. Empty means the caller falls
     /// back to the client's hardcoded `LibraryType` menu.
     pub fn catalogs(self) -> &'a [super::CatalogEntry] {
         self.0.data.as_ref().map_or(&[], |s| s.catalogs.as_slice())

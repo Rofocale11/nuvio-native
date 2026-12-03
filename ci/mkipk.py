@@ -78,7 +78,7 @@ import flavor  # noqa: E402  — ci/flavor.py, which DECIDES a flavour's id and 
 
 # Any fixed epoch works; 2010-01-01 is safely inside the range old opkg builds accept.
 EPOCH = 1262304000
-# Fork Rofocale11: Nuvio Native has no DB8 record and no keymanager service — both are served in
+# Fork Nuvio: Nuvio Native has no DB8 record and no keymanager service — both are served in
 # process from the single redb file. Declaring these groups would grant the installed app TV
 # database / security-key access it never uses, so the package requests neither.
 STORAGE_PERMISSIONS = []
@@ -115,7 +115,7 @@ def storage_archive_errors(blob: bytes, app_id: str) -> list[str]:
                 errors.append("duplicate archive members are forbidden")
             if any(n.startswith(f"usr/palm/applications/{app_id}/state") for n in members):
                 errors.append("obsolete writable app state is forbidden")
-            # Fork Rofocale11: no storage helper is packaged. Any service payload is a regression
+            # Fork Nuvio: no storage helper is packaged. Any service payload is a regression
             # to DB8 and must fail the package check.
             files = {n for n, m in members.items() if m.isfile() and n.startswith("usr/palm/services/")}
             if files:
@@ -187,7 +187,7 @@ def write_packageinfo(data: Path, app: dict) -> Path:
     out = pkg_dir / "packageinfo.json"
     # Key order and 4-space indent match what `ares-package` emits, so a diff against a
     # stock-tooling package shows only the values.
-    # Fork Rofocale11: Nuvio Native dissolved the private DB8 helper into the app's single redb
+    # Fork Nuvio: Nuvio Native dissolved the private DB8 helper into the app's single redb
     # file, so this package declares no service at all.
     out.write_text(json.dumps({
         "app": app["id"],
@@ -327,7 +327,7 @@ def main() -> int:
     if [p.name for p in staged] != [app["id"]]:
         sys.exit(f"staged applications/{[p.name for p in staged]} does not match appinfo id {app['id']}")
     write_packageinfo(root / "data", app)
-    # Fork Rofocale11: no storage service is staged. The in-process redb backend in
+    # Fork Nuvio: no storage service is staged. The in-process redb backend in
     # plx_os::storage::redb_backend answers the same protocol inside the app process.
     # Before `control_with_size`, which sums the staged tree for `Installed-Size`.
     locales = stage_resources(repo, root / "data", app)

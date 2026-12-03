@@ -89,7 +89,7 @@ Every call returns immediately; the app polls. Ids are 40-character lowercase in
 | `files(ih)` | file count; `-1` metadata still in flight, `-2` failed |
 | `stream(ih, idx, url)` | `1` ready, `0` preparing, `-1` failed; fills a loopback URL |
 | `error`, `stats`, `limits`, `window`, `setting`, `relocate`, `restored`, `remove`, `remove_all` | diagnostics and controls |
-| Fork Rofocale11 / API 5: `stop_stream(ih, idx)` | stop ONE prepared file stream without removing its torrent; used for a season pack's next episode |
+| Fork Nuvio / API 5: `stop_stream(ih, idx)` | stop ONE prepared file stream without removing its torrent; used for a season pack's next episode |
 
 `libsbengine`'s `nuvio_engine_config` is set to the **SOFT** profile (35 peers, 35 connections
 per second), limited upload (2 MiB/s), and **zero** stream-inactivity / warm-torrent timeouts:
@@ -164,7 +164,7 @@ compares the marker's hash with `sbengine::active_hash()` case-insensitively and
 URL when they differ. A same-hash retry of the SAME file is a no-op in `remember`, so it never
 tears its own stream down.
 
-Fork Rofocale11: a **season pack is one hash with many file indexes**. The active identity is
+Fork Nuvio: a **season pack is one hash with many file indexes**. The active identity is
 therefore `(hash, file_idx)`, not the hash alone. A same-hash resolve with a different `file_idx`
 is a FILE switch, not a retry, but the shipping path does **not** clean up explicitly. The
 vendored engine's `register_stream` already stops the previous stream for that torrent when the

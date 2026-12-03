@@ -325,12 +325,12 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
         fr.underlay_moving |= tree_report.underlay_moving;
         fr.tree_report = Some(tree_report);
         let playing = super::bridge::player(&app.pages).is_some();
-        // Fork Rofocale11: leaving the player stops the engine outright — a torrent left
+        // Fork Nuvio: leaving the player stops the engine outright — a torrent left
         // downloading under Home stutters the UI, and the kept resume file makes the next play
         // restore metadata and peers. Entering lifts any limit a previous session left behind.
         if was_player && !playing {
             restore_played_entry(app);
-            // Fork Rofocale11: the C++ teardown deletes every torrent and its payload and writes
+            // Fork Nuvio: the C++ teardown deletes every torrent and its payload and writes
             // the event log synchronously. On a frame it is an unbounded one-shot hitch leaving a
             // film. Run it on an application worker; ordering with a later Start is safe because
             // `resolve_stream` re-lifts the limits at its head after any restored swarm.
@@ -339,7 +339,7 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
                 plx_base::eventlog::log("sbengine: stop worker refused — engine left running");
             }
         } else if !was_player && playing {
-            // Fork Rofocale11: limits + event-log write are IO, not frame work.
+            // Fork Nuvio: limits + event-log write are IO, not frame work.
             plx_base::eventlog::log("sbengine: resume queued on worker");
             let _ = plx_base::task::spawn("sbengine-resume", plx_stremio::sbengine::resume_foreground);
         }
@@ -2341,7 +2341,7 @@ fn pointer_on_bar(app: &App, x: f32, y: f32) -> bool {
     app.pages.input.hit.top_at(x, y).is_some_and(|stop| stop.key.elem >= plx_ui::dispatch::STRIP_BASE)
 }
 
-/// Fork Rofocale11: the generation a newly observed account merge makes Home re-read. No server
+/// Fork Nuvio: the generation a newly observed account merge makes Home re-read. No server
 /// registered (a sign-in mid-flight) means the change stays owed until the roster exists.
 fn account_content_due(seen: u64, now: Option<u64>, servers: usize) -> Option<u64> {
     if servers == 0 { return None; }
@@ -2404,7 +2404,7 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         let _ = app.adapters.player.backend_poll_session_at(&mut app.player.session, backend_at);
         super::playback::drain_uri_track_fallbacks(&mut app.player.session,
             &mut app.adapters.player, app.runtime.metadata_mut());
-        // Fork Rofocale11: a player Streams pick answered on a worker lands here, on the frame,
+        // Fork Nuvio: a player Streams pick answered on a worker lands here, on the frame,
         // and performs only the route reload — never the `/nuvio/select` HTTP call.
         crate::app::nuvio_more::drain_pick_results(&mut app.player.session,
             &mut app.adapters.player, &mut app.runtime.bridge(&mut app.bridge),
@@ -2549,7 +2549,7 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         // would take it is still the player (input is step 2 of the frame, the dip crosses its
         // floor at step 4), so the whole batch goes to Home on the next frame.
         super::playback::return_hold_inputs(app, fr.now);
-        // Fork Rofocale11: a boot-time or profile-switch account pull can merge resume points
+        // Fork Nuvio: a boot-time or profile-switch account pull can merge resume points
         // after Home's first `/hubs` answer. The shim bumps its generation only on a real merge;
         // re-read Home once per observed value. A sign-in can merge before the account's server is
         // registered, so leave the change owed until one exists.
@@ -2731,7 +2731,7 @@ pub(crate) unsafe fn land_results(app: &mut App, fr: &mut Frame) {
         // called from here and from the two tests that used to keep their own inline copy of this
         // exact `match` (see that function's doc for why sharing it, rather than restating it, is
         // what makes those tests prove anything).
-        // Fork Rofocale11: the Forgot-PIN QR reset raises StartLogin from Settings, not from the
+        // Fork Nuvio: the Forgot-PIN QR reset raises StartLogin from Settings, not from the
         // Login/Profiles routes the follower used to be gated on. Without this the phase changed
         // but nothing rooted the QR screen, so the row looked dead. A Creating phase is followed
         // from ANY route; other phases keep the original narrower guard.
@@ -3977,7 +3977,7 @@ pub(crate) unsafe fn shutdown(
     pa: &mut plx_media::player::adapter::PlayerAdapter,
     surface: &dyn super::platform::Surface,
 ) -> Release {
-    // Fork Rofocale11: stop the C torrent engine before the process group goes away. Idempotent.
+    // Fork Nuvio: stop the C torrent engine before the process group goes away. Idempotent.
     super::boot::stop_p2p_service();
     // Upstream extracted the metric/teardown half into this helper (it also handles a parked URI
     // original), so the fork's own teardown is no longer duplicated here.

@@ -174,7 +174,7 @@ use super::StoreEv;
 
 #[derive(Clone)]
 pub enum MetadataCmd {
-    /// Fork Rofocale11: a focus-dwell "warm" of a Home card's shim metadata cache. This is a typed
+    /// Fork Nuvio: a focus-dwell "warm" of a Home card's shim metadata cache. This is a typed
     /// command, not a spawn: the Home screen emits it once focus rests on a card for the dwell, and
     /// the application runner executes one `client_for(sid)?.metadata(rk)` GET on a worker and drops
     /// the body. It deliberately does NOT install a Detail, touch `current()`, move a loading or
@@ -359,7 +359,7 @@ impl MetadataStore {
     }
 
     fn run_with_optional_keys(&mut self, cmd: MetadataCmd, keys: Option<&plx_plex::plex::ClientKeys>) -> bool {
-        // Fork Rofocale11: a warm is executed by the application runner (a worker GET whose body is
+        // Fork Nuvio: a warm is executed by the application runner (a worker GET whose body is
         // dropped), never by this machine. If one reaches a bare step it is inert: no state change,
         // no notice generation bump. A notice here would relayout a mounted Detail page for a fetch
         // nobody is looking at.

@@ -157,7 +157,7 @@ fn the_signed_in_root_carries_no_sub_line_and_its_sentences_fit_elsewhere() {
             assert!(row.detail.is_empty(), "{:?} still carries the sub-line {:?}", row.label, row.detail);
         }
     }
-    // Fork Rofocale11: the Addons and Nuvio Profiles root rows make this thirteen, not upstream's eleven.
+    // Fork Nuvio: the Addons and Nuvio Profiles root rows make this thirteen, not upstream's eleven.
     assert_eq!(
         rows, 13,
         "Favorite libraries, Under posters, Video & playback, Audio & subtitles, Addons, Who's watching?, \

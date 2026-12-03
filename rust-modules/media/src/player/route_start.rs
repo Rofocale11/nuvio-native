@@ -468,7 +468,7 @@ fn start_bufferfeed_prepared(
         super::commit_paused(ps, pa, start_paused);
     }
     let trace_generation = crate::route::playback_trace_generation();
-    // Fork Rofocale11: the old fork's startup gate chose one of four profiles from these facts at
+    // Fork Nuvio: the old fork's startup gate chose one of four profiles from these facts at
     // Engine construction. Compute them here, where `ps` exists, so the feed never reads route
     // state; a preview wins, a cold resume gets its own floors, and segmented HLS keeps its own
     // controller's start decision (rate gate off).
@@ -492,7 +492,7 @@ fn start_bufferfeed_prepared(
         requested_rate: super::play_rate_permille(ps),
         no_audio: super::no_audio_armed(),
         side_reader,
-        prime_plan, // Fork Rofocale11: see the four-profile plan built above.
+        prime_plan, // Fork Nuvio: see the four-profile plan built above.
         // A local sample's static payload carries no node, so only a stream arms the guard.
         dv_landing: if stream {
             super::feed_open::dv_landing_plan(ps)

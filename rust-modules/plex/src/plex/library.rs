@@ -171,7 +171,7 @@ impl Client {
         self.get_json(&section_directory_path(section_key, directory, filters))
     }
 
-    /// Fork Rofocale11: the Nuvio shim scopes its filter-value directories (notably `/genre`) to a
+    /// Fork Nuvio: the Nuvio shim scopes its filter-value directories (notably `/genre`) to a
     /// named addon catalog. This spells the `type=`/`catalog=` terms through the same filter path
     /// the grid uses, so the Filter menu always describes the catalog the grid is browsing.
     /// The same directory scoped to one catalog; `None` keeps the server's default catalog.

@@ -382,7 +382,7 @@ pub(crate) struct MenuPlayAwait {
     /// A miss logs and leaves the stack as it is instead of opening the page: a launch link's key
     /// came from outside the app, so a page for it may not exist (`app::deeplink`).
     stay_on_miss: bool,
-    /// Fork Rofocale11: the name in the miss log. A Home hero's Resume waits on the same
+    /// Fork Nuvio: the name in the miss log. A Home hero's Resume waits on the same
     /// continuation but is not a launch link, so it must not report one when the fetch fails.
     miss_label: &'static str,
     #[cfg(feature = "devtriggers")]
@@ -420,7 +420,7 @@ impl MenuPlayAwait {
         Self { open, stay_on_miss: true, ..Self::new(sid, rk, None, plx_screens::player::input::HUD_LINGER_MS, now) }
     }
 
-    // Fork Rofocale11: the wait for a Home Resume — a hero's OR a Continue Watching card's. The
+    // Fork Nuvio: the wait for a Home Resume — a hero's OR a Continue Watching card's. The
     // shim's hub rows carry no `Media`/`Part`, so playing the row directly refuses on an empty part
     // — the press looked inert. Detail's Resume plays the LOADED item instead; this wait loads the
     // same detail (no page is opened) and then plays the promoted source remembered for the resume
@@ -1783,7 +1783,7 @@ pub(crate) fn delete_all_local_data(meta: &mut plx_data::stores::metadata::Metad
         plx_base::paths::runtime_dir(),
     ));
     meta.run(plx_data::stores::metadata::MetadataCmd::Clear);
-    // Fork Rofocale11: upstream's candidate sets cannot see Nuvio's one redb file or the other
+    // Fork Nuvio: upstream's candidate sets cannot see Nuvio's one redb file or the other
     // app-id-keyed data directories. The caller has already revoked the account; this clears
     // every remaining Nuvio record and unlinks this install's data paths.
     failures.extend(plx_nuvio_store::erase::erase());

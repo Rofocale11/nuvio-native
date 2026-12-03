@@ -309,7 +309,7 @@ plx_base::dynlib! {
         // it could not open, and only one of these two can ever exist in an app directory.
         "libavformat-plx.so.63",
         "libavformat-plx.63.dylib",
-        // Fork Rofocale11: Linux host sim only. A distinct filename lets the x86-64 FFmpeg built by
+        // Fork Nuvio: Linux host sim only. A distinct filename lets the x86-64 FFmpeg built by
         // HOST=1 sit beside the ARM .so in pkg/ without clobbering what `make` ships; the loader
         // opens dependencies first with RTLD_GLOBAL, so their real SONAMEs still resolve.
         "libavformat-plx-host.so.63",
@@ -370,7 +370,7 @@ plx_base::dynlib! {
         // it could not open, and only one of these two can ever exist in an app directory.
         "libavcodec-plx.so.63",
         "libavcodec-plx.63.dylib",
-        // Fork Rofocale11: Linux host sim only — see the libavformat candidate list above.
+        // Fork Nuvio: Linux host sim only — see the libavformat candidate list above.
         "libavcodec-plx-host.so.63",
     ] {
     fn avcodec_version() -> c_uint;
@@ -429,7 +429,7 @@ plx_base::dynlib! {
         // it could not open, and only one of these two can ever exist in an app directory.
         "libavutil-plx.so.61",
         "libavutil-plx.61.dylib",
-        // Fork Rofocale11: Linux host sim only — see the libavformat candidate list above.
+        // Fork Nuvio: Linux host sim only — see the libavformat candidate list above.
         "libavutil-plx-host.so.61",
     ] {
     fn avutil_version() -> c_uint;
@@ -453,7 +453,7 @@ plx_base::dynlib! {
         flags: c_int,
     ) -> *const AVDictionaryEntry;
 }}
-// Fork Rofocale11: FFmpeg 9's libavcodec NEEDs libswresample by SONAME once its native Opus
+// Fork Nuvio: FFmpeg 9's libavcodec NEEDs libswresample by SONAME once its native Opus
 // decoder is enabled. It must be opened FIRST, with RTLD_GLOBAL, so that NEEDED resolves to our
 // staged copy rather than the television's — the same dependency order as avutil/avcodec/avformat.
 plx_base::dynlib! {
@@ -472,7 +472,7 @@ plx_base::dynlib! {
         // it could not open, and only one of these two can ever exist in an app directory.
         "libswscale-plx.so.10",
         "libswscale-plx.10.dylib",
-        // Fork Rofocale11: Linux host sim only — see the libavformat candidate list above.
+        // Fork Nuvio: Linux host sim only — see the libavformat candidate list above.
         "libswscale-plx-host.so.10",
     ] {
     fn sws_getContext(
@@ -685,7 +685,7 @@ fn ver(v: c_uint) -> String {
 /// all" versus "there is one and it is the wrong major".
 type FfmpegLoader = fn(Option<&std::path::Path>) -> plx_base::dynlib::Loaded;
 
-/// Fork Rofocale11: the four required bundled libraries in DT_NEEDED order — avutil <- swresample
+/// Fork Nuvio: the four required bundled libraries in DT_NEEDED order — avutil <- swresample
 /// <- avcodec <- avformat. `load_libraries` opens them in this order with RTLD_GLOBAL so each
 /// library's NEEDED resolves to the one we just opened instead of the television's. Pinned by
 /// `load_order_tests` because a reorder here fails silently on the TV's first playback only.
@@ -709,7 +709,7 @@ fn load_libraries() -> bool {
     // names it the loader finds the one we just opened rather than searching the system paths and
     // finding the TV's. Open libavformat first and that guarantee is gone.
     //
-    // Fork Rofocale11: avutil MUST come before swresample. These libraries carry no rpath and the
+    // Fork Nuvio: avutil MUST come before swresample. These libraries carry no rpath and the
     // app directory is not on the loader's search path, so opening swresample first made dlopen
     // fail on its own NEEDED libavutil-plx.so.61; avcodec then failed on swresample, and avformat
     // on avcodec. ABI_OK stayed false until some later probe re-booted FFmpeg with avutil already

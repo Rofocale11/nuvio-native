@@ -83,7 +83,7 @@ C engine's `warm` opens the torrent to restore its kept swarm state without prep
 and `resolve_stream` waits for metadata plus a bounded prebuffer before handing back the URL;
 probing at decision time (generous deadline) means the player's own open hits a warmed torrent.
 
-Fork Rofocale11: the Nuvio `/decision` is sent with a **30-second deadline and no silence watchdog**.
+Fork Nuvio: the Nuvio `/decision` is sent with a **30-second deadline and no silence watchdog**.
 The shim may be waiting on the torrent engine to find peers and hand back a URL, during which it
 sends no bytes; the ordinary deadline policy layered a 15-second inactivity timer on top of the
 absolute deadline and threw a playback error before a cold source could answer. The deadline-only
@@ -91,7 +91,7 @@ transport removes that inactivity timer, so a cold engine has the full 30 s to a
 deadline-bearing requests keep the watchdog. The engine's own resolve cap is also 30 s, so a
 resolve that uses its whole budget and the player's wait end together.
 
-### Startup prime (Fork Rofocale11)
+### Startup prime (Fork Nuvio)
 
 The first Play follows one of four profiles, fixed at Engine construction and carried through a
 reload by the route's `PrimePlan`. The policy table and the rate sampler are pure, host-tested code
@@ -127,7 +127,7 @@ stages the floor still shows a picture. The hold remains a safety net for a genu
 stall; it is no longer the startup ramp's second gate.
 
 A mid-play stall on a progressive stream is a separate, older mechanism: the clock-debt/dead-link
-watch pauses the sink and holds until it has a certificate. Fork Rofocale11 adds a second
+watch pauses the sink and holds until it has a certificate. Fork Nuvio adds a second
 certificate to the existing byte-cap and EOF ones: **three seconds of playable video ahead of the
 held playhead** (with 300 ms of audio when the stream has an audio lane) resumes the hold. The byte
 cap is still checked FIRST, so a remux whose queues only hold ~2 s still resumes at the cap; a
@@ -153,7 +153,7 @@ string on the wire, the route still logs
 that line is expected and no longer implies an English pick.
 
 
-<!-- Fork Rofocale11: this section previously said DTS/TrueHD conversion was NOT implemented.
+<!-- Fork Nuvio: this section previously said DTS/TrueHD conversion was NOT implemented.
      The upstream merge brought the bundled `dca`/`truehd`/`opus` decoders and the app's PCM
      Load path; this fork now uses them in Auto, so keep this paragraph on the merge checklist. -->
 `devcaps` still admits DTS only when the TV's codec table lists it (a 2020 CX does not), and TrueHD

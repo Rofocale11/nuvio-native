@@ -53,7 +53,7 @@ impl Prompt {
     pub fn label(&self) -> &'static str {
         match self.kind {
             MarkerKind::Intro => plx_os::i18n::msg::widgets_skip_intro(),
-            // Fork Rofocale11: Nuvio names the "previously on" segment in the pill, rather than
+            // Fork Nuvio: Nuvio names the "previously on" segment in the pill, rather than
             // shipping every front-of-file segment as "Skip Intro".
             MarkerKind::Recap => plx_os::i18n::msg::widgets_skip_recap(),
             MarkerKind::Credits => plx_os::i18n::msg::widgets_skip_credits(),
@@ -137,7 +137,7 @@ mod tests {
         let (watch, skip) = (Rect::new(900.0, 800.0, 200.0, 64.0), Rect::new(1116.0, 800.0, 232.0, 64.0));
         for (kind, filled, cancel) in [
             (MarkerKind::Intro, "Skip Intro", "Watch Intro"),
-            // Fork Rofocale11: the recap gets its own copy, not the intro's.
+            // Fork Nuvio: the recap gets its own copy, not the intro's.
             (MarkerKind::Recap, "Skip Recap", "Watch Recap"),
             (MarkerKind::Credits, "Skip Credits", "Watch Credits"),
         ] {

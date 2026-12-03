@@ -369,7 +369,7 @@ class ElfGateTests(unittest.TestCase):
                 self.assertIn(diagnostic, result.stdout)
 
     def test_absent_storage_helper_is_skipped_even_in_ci(self):
-        # Fork Rofocale11: the private DB8 helper was dissolved into the app's in-process redb
+        # Fork Nuvio: the private DB8 helper was dissolved into the app's in-process redb
         # backend and is never packaged, so its absence cannot be a CI failure. An explicitly
         # named STORAGE_BIN is still graded by test_storage_helper_path_can_be_named.
         (self.root / "plxnative-storage").unlink()

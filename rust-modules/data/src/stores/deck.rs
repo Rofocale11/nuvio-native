@@ -235,7 +235,7 @@ pub(crate) fn place(lanes: &mut [Lane], previews: &[&[CwItem]]) {
     let mut fresh = Vec::new();
     for (i, (lane, preview)) in lanes.iter_mut().zip(previews).enumerate() {
         if lane.placed {
-            // Fork Rofocale11: the Nuvio account's first `/hubs` answer can be empty — its watch
+            // Fork Nuvio: the Nuvio account's first `/hubs` answer can be empty — its watch
             // pull has not merged yet. A lane seated on that empty preview holds nothing; when the
             // pull lands and a later preview brings cards, skipping it leaves `fit` nothing to fit
             // and Home draws no Continue Watching until the next launch.
@@ -933,7 +933,7 @@ mod tests {
         assert!(merged.iter().any(|key| key.starts_with("s2-")));
     }
 
-    /// Fork Rofocale11: the account pull merges after Home's first (empty) `/hubs` answer. A lane
+    /// Fork Nuvio: the account pull merges after Home's first (empty) `/hubs` answer. A lane
     /// seated on that empty preview must adopt the cards the follow-up answer brings, or Home stays
     /// empty until the next launch even though the rows are in the shim.
     #[test]

@@ -1,6 +1,6 @@
 # Detail-page latency — current status
 
-Fork Rofocale11. Scope: wall-clock from pressing OK on a Home/Library card to a painted detail
+Fork Nuvio. Scope: wall-clock from pressing OK on a Home/Library card to a painted detail
 page on the TV. Not the player, Home's own first paint, or poster throughput.
 
 This file supersedes the old fork's 452-line plan of the same name

@@ -244,7 +244,7 @@ fn movies_library() -> Rig {
     r
 }
 
-/// Fork Rofocale11: the Collections page is pushed by its command (it has no header control any
+/// Fork Nuvio: the Collections page is pushed by its command (it has no header control any
 /// more — the header's first stop is Catalogs), from the seat the header's first control holds so
 /// BACK returns to it.
 fn collections() -> Rig {

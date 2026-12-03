@@ -1,5 +1,5 @@
 //! A registered Library menu surface. Navigation owns its lifetime, phase, and input scope.
-// Fork Rofocale11: `CatalogEntry` is the Type menu's row when the section advertised catalogs.
+// Fork Nuvio: `CatalogEntry` is the Type menu's row when the section advertised catalogs.
 use plx_data::browse::{CatalogEntry, LibraryType, GenreEntry, SecKind, SortEntry, SrcGroup, SrcRow};
 use crate::registry::{AppFx, AppMsg, LibraryLike, LibraryMenuArg, LibraryMenuKind};
 use plx_data::stores::browse::{BrowseCmd, DirectoryView, LibraryWork, QueryEdit, SectionAddress};
@@ -326,7 +326,7 @@ fn listing_kind(
 }
 
 /// The TYPE menu: every [`LibraryType`] the section's kind offers, the current one checked.
-/// Fork Rofocale11: only a section with no catalogs falls back to this; the catalog menu is
+/// Fork Nuvio: only a section with no catalogs falls back to this; the catalog menu is
 /// [`type_draft_with_catalogs`]. Kept for those sections and for the menu's own tests.
 #[cfg(test)]
 fn type_draft(section_kind: SecKind, current: LibraryType) -> MenuDraft {
@@ -362,7 +362,7 @@ fn type_section(title: &str, section_kind: SecKind, current: LibraryType, offere
 /// each pick a `QueryEdit::Catalog`. A section that advertised none gets the plain type list above
 /// instead — there is no empty catalog menu. No Collections row is offered: the owner chose to
 /// drop that entry point (the page still exists by command, restored view or script).
-// Fork Rofocale11: the old fork's `type_draft_with_catalogs`, adapted to this crate's i18n.
+// Fork Nuvio: the old fork's `type_draft_with_catalogs`, adapted to this crate's i18n.
 fn type_draft_with_catalogs(
     section_kind: SecKind,
     current: LibraryType,
@@ -653,7 +653,7 @@ impl LibraryMenu {
         };
         let mut section = MenuSection::new(title);
         match self.kind {
-            // Fork Rofocale11: the Type menu is the section's catalog selector when it has any.
+            // Fork Nuvio: the Type menu is the section's catalog selector when it has any.
             LibraryMenuKind::Type => return type_draft_with_catalogs(
                 listing_kind(listing, directory),
                 listing.library_type(),
@@ -955,7 +955,7 @@ fn row_path(form: &MenuTable, id: &String) -> A11yPath {
         "sort" => ("sort", "sort:"),
         "type" => ("type", "type:"),
         "genre" => ("genre", "genre:"),
-        // Fork Rofocale11: a catalog row is named by its place, never by the addon's key/title.
+        // Fork Nuvio: a catalog row is named by its place, never by the addon's key/title.
         "catalog" => ("catalog", "catalog:"),
         _ => return unknown(),
     };
@@ -1398,7 +1398,7 @@ impl LibraryLike for HostFixture {
             lay(type_draft(SecKind::Show, LibraryType::Collections)).stamp);
     }
 
-    /// Fork Rofocale11: the catalog menu lists the section's catalogs, checks the catalog in force,
+    /// Fork Nuvio: the catalog menu lists the section's catalogs, checks the catalog in force,
     /// and binds every pick to a `QueryEdit::Catalog`. It never offers the Collections page: that
     /// entry point was dropped with the fabricated count control.
     #[test]

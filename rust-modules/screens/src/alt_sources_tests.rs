@@ -1107,7 +1107,7 @@ pub(crate) mod focus_and_hit {
         ));
     }
 
-/// Fork Rofocale11: the shim's addon fan-out runs to its 60 s deadline. A finite retry budget used
+/// Fork Nuvio: the shim's addon fan-out runs to its 60 s deadline. A finite retry budget used
 /// to expire first and leave the menu stuck on "No playable streams found" while addons were still
 /// answering (reproduced on host: the same ratingKey returned `complete:false, streams:[]` first
 /// and 25 streams ~8 s later). The panel must keep polling until the shim says `complete`.
@@ -1148,7 +1148,7 @@ fn streams_menu_keeps_polling_while_addons_are_still_answering() {
     assert!(p.stream_choices.is_empty(), "premise: nothing to show yet");
 }
 
-/// Fork Rofocale11: the shim answers a dead provider with `failed: true` — a fault is NOT an empty
+/// Fork Nuvio: the shim answers a dead provider with `failed: true` — a fault is NOT an empty
 /// catalog. The picker must put the shared Retry label on a real focusable row, not an inert note
 /// that tells the viewer to close the panel and start over.
 #[test]
@@ -1181,7 +1181,7 @@ fn a_failed_stream_fetch_offers_a_focusable_retry_row() {
     assert_eq!(p.form.focusable_len(), 1, "the faulted panel has one thing to focus and press");
 }
 
-/// Fork Rofocale11: pressing that row re-arms the SAME typed fetch with the shim's `retry` flag,
+/// Fork Nuvio: pressing that row re-arms the SAME typed fetch with the shim's `retry` flag,
 /// without dismissing the panel. The player's Streams menu uses the same effect flag.
 #[test]
 fn the_retry_row_rearms_the_fetch_with_the_shim_bypass() {
@@ -1205,7 +1205,7 @@ fn the_retry_row_rearms_the_fetch_with_the_shim_bypass() {
         "Retry emits the shim bypass, not a plain poll");
 }
 
-/// Fork Rofocale11: the panel opens before the shim answers, so its one focus group is empty at
+/// Fork Nuvio: the panel opens before the shim answers, so its one focus group is empty at
 /// `Enter` and the engine refuses to seat a cursor. When the answer first fills the addon list the
 /// panel must ask the engine to seat focus on the opening row — otherwise the first DOWN is spent
 /// seating row 0 and the viewer has to press DOWN twice to reach the second addon (owner report).
@@ -1286,7 +1286,7 @@ fn the_first_addon_landing_seats_focus_on_the_opening_row() {
 }
 }
 
-// Fork Rofocale11: the two-level Streams picker. All of this is pure over the captured
+// Fork Nuvio: the two-level Streams picker. All of this is pure over the captured
 // `StreamList`; the only writes are effects, so no worker or registry is needed to host-test it.
 fn two_addons() -> Vec<plx_plex::plex::nuvio::StreamChoice> {
     let choice = |index: usize, label: &str, addon: &str| plx_plex::plex::nuvio::StreamChoice {

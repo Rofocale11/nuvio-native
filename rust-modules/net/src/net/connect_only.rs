@@ -52,7 +52,7 @@ pub struct Socket {
     fd: c_int,
 }
 
-// Fork Rofocale11: upstream polls the caller's cancel flag through libcurl's progress/XFERINFO
+// Fork Nuvio: upstream polls the caller's cancel flag through libcurl's progress/XFERINFO
 // callback, but libcurl 8.x on Linux never invokes that callback while a CONNECT_ONLY TLS
 // handshake is stalled on a peer that says nothing — the dial only fails at
 // CURLOPT_CONNECTTIMEOUT (~10 s) with rc 28, so `ws::run` returned Refused instead of Cancelled

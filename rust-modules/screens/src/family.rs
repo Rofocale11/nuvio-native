@@ -65,10 +65,10 @@ pub enum SettingsPage {
     /// Diagnostics (Settings v2): the playback-trace switch, the saved-log button and Delete, one level
     /// below the root's single Diagnostics row.
     Diagnostics,
-    // Fork Rofocale11: Settings > Addons lists the installed Nuvio addons with per-addon switches.
+    // Fork Nuvio: Settings > Addons lists the installed Nuvio addons with per-addon switches.
     // It is pushed from a root row of its own, like Diagnostics, and shares its family plumbing.
     Addons,
-    // Fork Rofocale11: Settings > Profiles manages the Nuvio account's 1..=6 profile slots.
+    // Fork Nuvio: Settings > Profiles manages the Nuvio account's 1..=6 profile slots.
     // A separate page (and ScreenId) keeps its stack entry distinct from Addons and the root.
     NuvioProfiles,
     /// The Player HUD page: the installed packages, the drop folder and the chosen HUD (`hud_settings`).
@@ -99,7 +99,7 @@ pub enum PickerKind {
     SubtitleMode,
     SubtitleLanguage,
     ForcedSubtitles,
-    // Fork Rofocale11: RatingSource is the Nuvio setting that chooses IMDb vs Rotten Tomatoes for
+    // Fork Nuvio: RatingSource is the Nuvio setting that chooses IMDb vs Rotten Tomatoes for
     // detail scores; it is a Playback picker. Upstream's new picker kinds below are independent
     // settings, so both vocabularies must coexist.
     RatingSource,
@@ -181,7 +181,7 @@ impl PickerKind {
     /// The page that lists this field (its picker is pushed from there and returns there).
     pub fn parent(self) -> SettingsPage {
         match self {
-            // Fork Rofocale11: RatingSource stays under Playback — the Nuvio rating-source
+            // Fork Nuvio: RatingSource stays under Playback — the Nuvio rating-source
             // preference is a detail-presentation setting; upstream's other pickers keep their
             // own parents (Subtitle Size/Position/Color moved to Audio & subtitles upstream).
             PickerKind::Quality | PickerKind::DirectPlay | PickerKind::HdrOverlay | PickerKind::NextEpisode | PickerKind::DeckPress | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::UriEngine | PickerKind::DolbyVision | PickerKind::IntroSkip | PickerKind::CreditsSkip | PickerKind::RatingSource => SettingsPage::Playback,
@@ -219,9 +219,9 @@ impl ScreenArg for SettingsPage {
             SettingsPage::HudAbout(..) => 119,
             SettingsPage::HudPreview(..) => 120,
             SettingsPage::Diagnostics => 121,
-            // Fork Rofocale11: a new forward id; reusing 113 would collide with Under posters here.
+            // Fork Nuvio: a new forward id; reusing 113 would collide with Under posters here.
             SettingsPage::Addons => 122,
-            // Fork Rofocale11: forward id, never reuse an upstream page's number.
+            // Fork Nuvio: forward id, never reuse an upstream page's number.
             SettingsPage::NuvioProfiles => 123,
         })
     }

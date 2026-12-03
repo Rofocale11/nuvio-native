@@ -1,4 +1,4 @@
-// Fork Rofocale11: PageResult now carries the shim's advertised `catalogs`; the `catalogs: None`
+// Fork Nuvio: PageResult now carries the shim's advertised `catalogs`; the `catalogs: None`
 // fields in this file are mechanical additions to its struct literals.
 //! Section/page/directory discovery landing lifecycle: repoint, retoken, profile-reset
 //! staleness guards, blocking discovery, and single-flight reset.

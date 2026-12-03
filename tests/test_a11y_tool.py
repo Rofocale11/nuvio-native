@@ -568,7 +568,7 @@ class SubjectBearing(unittest.TestCase):
         exactly the controls with a subject: a control added to one side and not the other fails here."""
         hero = (ROOT / "rust-modules" / "screens" / "src" / "detail" / "hero.rs").read_text()
         names = dict(re.findall(r'HeroCtl::(\w+) => "(\w+)",', hero.split("pub const fn a11y_name", 1)[1].split("}", 1)[0]))
-        # Fork Rofocale11: My List has an a11y word (every hero control does) but NO ratingKey subject: it
+        # Fork Nuvio: My List has an a11y word (every hero control does) but NO ratingKey subject: it
         # toggles the Nuvio account's own list on a `nuvio://` item, so `hero_control_subject` deliberately
         # returns None for it (mod.rs), the screens subject table `acts` below does not place it, and
         # `detail.hero.my_list` is not a guarded id in a11y.SUBJECT_BEARING. It is therefore outside this

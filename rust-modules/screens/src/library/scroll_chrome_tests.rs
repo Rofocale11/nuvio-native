@@ -1,6 +1,6 @@
 //! The Library's use of the shared scroll chrome (`plx_ui::scroll_chrome`) and of the shared rest
 //! rule (`poster_grid::rest_scroll`, through its layout), and what a tucked page declares.
-// Fork Rofocale11: the scrolled capsule must also name the addon catalog and the active filter —
+// Fork Nuvio: the scrolled capsule must also name the addon catalog and the active filter —
 // facts this fork has and upstream Plex does not — so the four items are pinned here.
 use plx_ui::scroll_capsule;
 

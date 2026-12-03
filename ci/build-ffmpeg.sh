@@ -216,7 +216,7 @@ else
     --arch=arm --cpu=cortex-a9 --target-os=linux --sysroot="$SYSROOT" \
     --extra-ldflags='-Wl,--build-id=sha1'
 fi
-# Fork Rofocale11: FFmpeg 9.0 makes the native Opus decoder depend on swresample
+# Fork Nuvio: FFmpeg 9.0 makes the native Opus decoder depend on swresample
 # (opus_decoder_deps="swresample"). With swresample disabled, configure silently sets
 # CONFIG_OPUS_DECODER=0 despite --enable-decoder=opus and app-decoded Opus cannot load.
 set -- "$@" \
@@ -496,7 +496,7 @@ mkdir -p "$PREFIX"
 cp -R "$WORK/destdir/plx/." "$PREFIX/"
 # Strip each real ELF, then prove the exact strip transformation against its link receipt.
 if [ -z "$HOST" ]; then
-  # Fork Rofocale11: libswresample ships too — FFmpeg 9's Opus decoder makes libavcodec NEED it —
+  # Fork Nuvio: libswresample ships too — FFmpeg 9's Opus decoder makes libavcodec NEED it —
   # so it needs the same strip/evidence receipt as the other bundled libraries. Without this the
   # Makefile's staging of the SONAME fails with "elf_sha256 mismatch" on a clean tree.
   for elf in "$SRC"/libavutil/libavutil-plx.so.* "$SRC"/libavcodec/libavcodec-plx.so.* "$SRC"/libavformat/libavformat-plx.so.* "$SRC"/libswscale/libswscale-plx.so.* "$SRC"/libswresample/libswresample-plx.so.*; do

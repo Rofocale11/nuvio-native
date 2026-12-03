@@ -571,7 +571,7 @@ fn a_real_push_seats_the_new_page_fresh_and_a_pop_restores_the_row_that_opened_i
 fn playback_picker_seats_the_saved_option_and_restores_its_parent_row() {
     let _g = plx_base::testlock::serial();
     let _sess = seated_scratch_session("composed-playback-picker-seat");
-    // Fork Rofocale11: the Default-quality row is hidden on this fork; the first Playback row is
+    // Fork Nuvio: the Default-quality row is hidden on this fork; the first Playback row is
     // Dolby Vision (key 11) and its picker still exercises the same parent/picker seat separation.
     for back in [Key::Back, Key::Left] {
         let (mut d, mut rig, id) = consent_opened(SettingsPage::Playback);
@@ -684,7 +684,7 @@ fn force_warning_engine_focus_confirms_only_the_chosen_answer() {
         vec![down, up]
     };
     for confirm in [false, true] {
-        // Fork Rofocale11: the Direct Play row is hidden on this fork (no shim transcoder), but its
+        // Fork Nuvio: the Direct Play row is hidden on this fork (no shim transcoder), but its
         // picker is retained. Boot the picker through the same trail an interactive visit uses.
         let (mut d, mut rig, id) = consent_opened(SettingsPage::Picker(PickerKind::DirectPlay));
         assert!(path(&d, id).contains("picker DirectPlay"), "{}", path(&d, id));

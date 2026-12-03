@@ -22,7 +22,7 @@ use plx_ui::Rect;
 use super::family::{form_activate, form_focus, form_right_target, InnerHost, SettingsPage};
 use super::registry::word;
 
-// Fork Rofocale11: TMDB requires its logo in About/Credits. The child owns the SVG and its paint;
+// Fork Nuvio: TMDB requires its logo in About/Credits. The child owns the SVG and its paint;
 // this file only opts the shared display-only picture slot in, so the upstream diff is a mod and a
 // header builder call.
 mod legal_tmdb;
@@ -30,7 +30,7 @@ mod legal_tmdb;
 
 
 /// **The one contact address the application prints.**
-/// Fork Rofocale11: the fork has no upstream support mailbox, so the single contact point is the
+/// Fork Nuvio: the fork has no upstream support mailbox, so the single contact point is the
 /// project's GitHub Issues. `screens::consent` imports it for the consent ID pages.
 pub const CONTACT_URL: &str = "github.com/Rofocale11/nuvio-native/issues";
 
@@ -637,7 +637,7 @@ mod tests {
         }
     }
 
-    /// **No document may print an email address.** Fork Rofocale11: the fork's one contact point is
+    /// **No document may print an email address.** Fork Nuvio: the fork's one contact point is
     /// the GitHub Issues URL, so a stray `@` is now a wrong address rather than an alternate one.
     #[test]
     fn every_document_prints_only_the_one_contact_address() {
@@ -752,7 +752,7 @@ mod tests {
 
     #[test]
     fn plex_boundary_is_explicit() {
-        // Fork Rofocale11: no upstream Plex services are described any more. The policy names the
+        // Fork Nuvio: no upstream Plex services are described any more. The policy names the
         // Nuvio account, the Stremio addons and the two artwork providers, and points at this repo.
         assert!(PRIVACY.contains("Stremio addons"));
         assert!(PRIVACY.contains("TMDB"));

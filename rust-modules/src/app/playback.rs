@@ -111,7 +111,7 @@ pub(crate) fn is_started(ps: &plx_media::route::PlaybackSession) -> Option<bool>
 pub(crate) fn apply_more_action(ps: &mut plx_media::route::PlaybackSession, pa: &mut plx_media::player::adapter::PlayerAdapter, bridge: &mut super::bridge::Bridge, a: plx_appkit::more_menu::Action, present: &mut plx_machine::present::Present) {
     match a {
         plx_appkit::more_menu::Action::ToggleStats => crate::app::diagnostics::toggle(),
-        // Fork Rofocale11: a player Streams pick. The shim owns this item's stream list, so the
+        // Fork Nuvio: a player Streams pick. The shim owns this item's stream list, so the
         // pick is a `/nuvio/select` write followed by a fresh resolve — never a quality rung.
         plx_appkit::more_menu::Action::NuvioStream(index) => {
             crate::app::nuvio_more::apply_stream_pick(ps, pa, bridge, present, index);
@@ -142,7 +142,7 @@ pub(crate) fn apply_more_action(ps: &mut plx_media::route::PlaybackSession, pa: 
         plx_appkit::more_menu::Action::SendDiagnostics => crate::lab::request_upload("menu", ps, pa),
         // A folded row is a HUD command, and the overlay asks for it as `PlayerReq::Command` (the one performer,
         // `perform_hud_command`), never as `PlayerReq::More`.
-        // Fork Rofocale11: Retry is handled by the overlay, which keeps the picker open and
+        // Fork Nuvio: Retry is handled by the overlay, which keeps the picker open and
         // re-arms the shim request; by the time an Action reaches here there is nothing to do.
         plx_appkit::more_menu::Action::NuvioRetryStreams => {}
         plx_appkit::more_menu::Action::Hud(_) | plx_appkit::more_menu::Action::None => {}
@@ -2236,7 +2236,7 @@ fn perform_skip_prompt(player: &mut plx_media::player::machine::Player,
     bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::MarkSkipped(pr.marker));
             plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
                 feature: match pr.kind {
-                    // Fork Rofocale11: a recap is a front-of-file skip like the intro; the telemetry
+                    // Fork Nuvio: a recap is a front-of-file skip like the intro; the telemetry
                     // schema has no recap feature, so count it as a Skip Intro use.
                     plx_data::metadata::MarkerKind::Intro | plx_data::metadata::MarkerKind::Recap => {
                         plx_telemetry::diag::schema::Feature::SkipIntro

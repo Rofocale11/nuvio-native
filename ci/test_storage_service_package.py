@@ -1,4 +1,4 @@
-"""Fork Rofocale11: Nuvio Native packages NO storage helper — one redb file inside the app.
+"""Fork Nuvio: Nuvio Native packages NO storage helper — one redb file inside the app.
 
 The upstream test graded the private DB8 service archive. The fork dissolved that service into
 `plx_os::storage::redb_backend`, so the grade is now negative: a service payload, a service

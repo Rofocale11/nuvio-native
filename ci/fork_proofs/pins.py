@@ -18,7 +18,7 @@ set or Cargo.lock changes (an upstream merge always does both):
     import readonly_generated as g
     cert = g.produce_certificate(Path('../rust-modules').resolve())
     Path('fork_proofs/platform-generated-enums.json').write_text(
-        json.dumps(cert, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        json.dumps(cert, sort_keys=True, separators=(',', ':'), ensure_ascii=True) + '\n', encoding='utf-8')
     PY
 
 Then update the two SHA constants below with the producer's printed pins.
@@ -28,8 +28,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 GENERATED_CERT = HERE / 'platform-generated-enums.json'
 DEPS_CERT = HERE / 'serde-json-immutable.json'
-GENERATED_SHA256 = '5e0a079274db6c708b785479171bb762a5445c55669b46d70377c9ea2bb87424'
-DEPS_SHA256 = '99359cba57607f06069968cfa69e3326e4a26c9554ea800bc55603eb6e7b2844'
+GENERATED_SHA256 = 'a96554efca9286bfa4aaad574b6fa05a3ba263cce8058b1b44f4e45bea615b76'
+DEPS_SHA256 = '889e6ddbf88aff026326401137309871f398d7db066e4220b6e4bd9514f246fa'
 
 
 def apply(dependencies, generated=None):

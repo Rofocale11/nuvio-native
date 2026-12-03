@@ -1645,7 +1645,7 @@ pub struct Plan {
     /// The played version's `mediaIndex`: 0 for the default, else the picked version's position
     /// in the item this resolve fetched. `part_id` and the source codecs are that version's too.
     pub media_index: usize,
-    // Fork Rofocale11: the SOURCE file's name and size in bytes (0 = unknown), from the part
+    // Fork Nuvio: the SOURCE file's name and size in bytes (0 = unknown), from the part
     // `/decision` named, plus whether the local torrent engine serves it (the shim's `Media.p2p`).
     // Diagnostics only — the read-out's "which file is this" row and the torrent/debrid switch;
     // no route decision reads any of the three. They survive a route rebuild unchanged.
@@ -1830,7 +1830,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
     // (`plx_base::task::beside`). The scope joins it on EVERY exit of the body, the early returns
     // included, and `land_queue` is the one place its answer joins the plan.
     std::thread::scope(|s| {
-        // Fork Rofocale11: NuvioNative's shim has no transcoder and its addon labels cannot declare
+        // Fork Nuvio: NuvioNative's shim has no transcoder and its addon labels cannot declare
         // the TV's decoder. For a shim server we therefore ask its /decision FIRST — before the
         // version picker, the ordinary MDE handshake and any selection write — and refuse an
         // unplayable verdict outright. The probe's Media part/codecs replace the caller's wholesale;
@@ -1842,7 +1842,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
         let session = new_sess(rk);
         // Upstream's disabled-mode refusal precedes every server lookup; keep it ahead of the
         // client read below so an original-only URL with no PMS item still carries its verdict.
-        // Fork Rofocale11: a live channel has no `rk`, but upstream's `build_live_stream` is the
+        // Fork Nuvio: a live channel has no `rk`, but upstream's `build_live_stream` is the
         // one place that refuses an as-recorded read under Direct Play Disabled. Leave that case
         // to the Live TV branch below instead of returning the library-item verdict here.
         if env.direct_play_mode == DirectPlayMode::Disabled && rk.is_empty() && env.live.is_none() {
@@ -1857,7 +1857,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                 ..Default::default()
             };
         }
-        // Fork Rofocale11: reuse build_stream's ONE ledgered client_for read for the probe as well.
+        // Fork Nuvio: reuse build_stream's ONE ledgered client_for read for the probe as well.
         // A second call site would add a process-global registry read in this machine, which
         // ci/check-deps.sh's `globals` rule rejects (the ledger only shrinks).
         let Some(client) = plx_plex::plex::client_for(env.sid) else {
@@ -1909,7 +1909,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             .and_then(|mc| mc.metadata.first())
             .and_then(|m| m.media_version(None))
             .map(|(_, m)| m);
-        // Fork Rofocale11: shadow the caller's part/codecs with the probed Media's for the whole
+        // Fork Nuvio: shadow the caller's part/codecs with the probed Media's for the whole
         // resolve. Upstream's `resolve_candidate` below rebinds these from a picked version; a shim
         // has no version picker, so the probed Media stays the single source of truth. `part` is
         // taken from the probe before the base plan's part id is derived from it.
@@ -1921,7 +1921,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             ),
             None => (part, vcodec, acodec),
         };
-        // Fork Rofocale11: carry the probed file identity and the engine marker beside the codecs
+        // Fork Nuvio: carry the probed file identity and the engine marker beside the codecs
         // above. Diagnostics only — nothing in this resolver or `decision.rs` routes on them.
         let (file, file_bytes, p2p, addon) = match nuvio_media {
             Some(m) => (
@@ -1949,7 +1949,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             source_decodable: true,
             ..Default::default()
         };
-        // Fork Rofocale11: keep the fork's one ledgered `client_for` read and its shim /decision
+        // Fork Nuvio: keep the fork's one ledgered `client_for` read and its shim /decision
         // above. Upstream's Live TV branch is retained for upstream content; Nuvio has no channels,
         // so `env.live` is never set on fork content.
         if let Some(tune) = &env.live {
@@ -1975,7 +1975,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
         // Original its chance on the first Part before substituting a Feed-compatible version.
         // Both candidates are built from the same metadata response.
         let mut first_for_uri = None;
-        // Fork Rofocale11: the shim's /decision response IS the item for this play. Using the
+        // Fork Nuvio: the shim's /decision response IS the item for this play. Using the
         // detail-page fetch here would restore label-guessed streams and a version the shim never
         // probed; `playing_fresh` and the memory/write-back below still read this item the same way.
         let (playing, played) = if nuvio_decision.is_some() {
@@ -3407,7 +3407,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
     })
 }
 
-// Fork Rofocale11: upstream's re-added `uri_decline_line` is dropped — the fork's single
+// Fork Nuvio: upstream's re-added `uri_decline_line` is dropped — the fork's single
 // definition below already serves that call. The two no-backend log helpers are new upstream
 // behavior and are kept for every viewer.
 /// `play: no backend can carry this play (uri original: <reason>; pms: <reason>)`: the refusal a composition with no Feed ends a
@@ -3441,7 +3441,7 @@ fn land_queue(plan: &mut Plan, q: QueueInfo) {
 /// when it re-encodes it (an HLS rung, `no_video_copy`, a burned subtitle) — the encoder owns that
 /// rate and nothing here knows it. The one place the rule lives: the plan, the recovery install and
 /// the retranscode landing all ask it.
-// Fork Rofocale11: this helper was re-added when the fork merged an older plan.rs that predated
+// Fork Nuvio: this helper was re-added when the fork merged an older plan.rs that predated
 // upstream's URI-engine refactor. It is still the single definition here: the ported upstream
 // `build_stream` calls it for the Experimental engine's decline line, and the upstream decision
 // tests call it directly.
@@ -4895,7 +4895,7 @@ pub fn playback_preview_with_audio(
 /// `container=mp4` in PMS metadata.
 pub(super) fn part_is_streamable(part_key: &str) -> bool {
     let name = part_file_name(part_key);
-    // Fork Rofocale11: `.mpd` is the shim's synthesized trailer DASH part. It is streamable by the
+    // Fork Nuvio: `.mpd` is the shim's synthesized trailer DASH part. It is streamable by the
     // Rust engine in `plx_play_feed::ff::dash` (the bundled FFmpeg has no `dash` demuxer). The
     // upstream merge dropped this arm, so the planner sent trailers to `/transcode/universal/start.mkv`
     // — a server the loopback shim does not implement — and every trailer died on a 90-byte

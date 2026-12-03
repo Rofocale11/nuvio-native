@@ -75,7 +75,7 @@ pub(super) fn execute(command: PreferenceCmd) {
                 plx_machine::present::wake_from_worker();
             });
         }
-        // Fork Rofocale11: Nuvio Native has no plex.tv account-preference surface; the rating-source
+        // Fork Nuvio: Nuvio Native has no plex.tv account-preference surface; the rating-source
         // pick is written to its own account backend via `nuvio::set_rating_source`, so upstream's
         // generic `Choose` door (which only covers plex.tv-backed player settings) cannot carry it.
         // Keep the fork's dedicated command and writer, now woken through upstream's owned present
@@ -101,7 +101,7 @@ pub(super) fn execute(command: PreferenceCmd) {
                 plx_machine::present::wake_from_worker();
             });
         }
-        // Fork Rofocale11: Nuvio's P2P Streaming row is not a plex.tv/session preference. It lives
+        // Fork Nuvio: Nuvio's P2P Streaming row is not a plex.tv/session preference. It lives
         // in the one redb LocalSettings record and is applied to the running shim by the fork-owned
         // app adapter, so it needs its own retained write like RatingSource/AutoSignIn above. Runs
         // off the frame thread; the present gate wakes the idle screen on the durable receipt.
@@ -131,7 +131,7 @@ pub(super) fn execute_marker(command: PreferenceCmd, view: plx_appkit::skip_poli
         if scope == 0 || scope != view.scope || !view.granted(kind) {
             let _ = reply.send(false); return;
         }
-        // Fork Rofocale11: a recap shares the intro's preference row (there is no separate recap
+        // Fork Nuvio: a recap shares the intro's preference row (there is no separate recap
         // setting); it can only reach here through that row's ChooseMarker command.
         choose_setting(match kind { plx_data::metadata::MarkerKind::Intro | plx_data::metadata::MarkerKind::Recap => Choice::IntroSkip(mode),
             plx_data::metadata::MarkerKind::Credits => Choice::CreditsSkip(mode) }, reply);

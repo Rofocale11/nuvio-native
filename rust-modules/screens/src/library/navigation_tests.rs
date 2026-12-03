@@ -39,7 +39,7 @@ impl LibraryLike for TestHost {
     fn section_hubs<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::HubsView<'a> {
         cx.views.hubs
     }
-    // Fork Rofocale11: the collections probe is gone; the catalogs come on the published listing.
+    // Fork Nuvio: the collections probe is gone; the catalogs come on the published listing.
 }
 const ENTRY: EntryId = EntryId(81);
 const OWNER: InputOwner = InputOwner::Entry(ENTRY);
@@ -129,7 +129,7 @@ impl Fixture {
             ],
         )
         .with_section(self.epoch, current as i64 + 1)
-        // Fork Rofocale11: every section of this fixture advertises the same catalogs, so the
+        // Fork Nuvio: every section of this fixture advertises the same catalogs, so the
         // Catalogs control is on the row from the first sync of every library.
         .with_catalogs(test_catalogs(), Some(TEST_CATALOGS[0].0));
     }
@@ -276,7 +276,7 @@ fn an_external_library_selection_reseats_the_library_row_once_not_on_metadata_re
     page.initial = false;
     let mut engine = FocusEngine::new();
     assert!(!page.folded.is_empty(), "the fixture must have actual overflow");
-    // Fork Rofocale11: the Sources menu had no header opener after the options pill was removed;
+    // Fork Nuvio: the Sources menu had no header opener after the options pill was removed;
     // the same external selection arrives directly as an addressed `LibrarySelect`.
     let last = page.libraries.last().unwrap().0;
     engine.set(OWNER, page.key(last), Some(LIBRARY_GROUP), By::Restore);

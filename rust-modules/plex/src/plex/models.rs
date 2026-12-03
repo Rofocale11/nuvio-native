@@ -223,7 +223,7 @@ pub struct Meta {
 /// when the v1.5 facet menu consumes it; DTOs here keep only consumed fields.)
 #[derive(Deserialize, Default)]
 pub struct MetaType {
-    // Fork Rofocale11: Nuvio's shim exposes each addon catalog as a `Meta.Type` row so the
+    // Fork Nuvio: Nuvio's shim exposes each addon catalog as a `Meta.Type` row so the
     // Movies/TV Shows header can offer a Catalogs dropdown. Real PMS omits these keys, which
     // is what keeps the upstream LibraryType menu in force on ordinary servers.
     /// Listing URL for this type/catalog, e.g. `/library/sections/1/all?catalog=…`.
@@ -583,7 +583,7 @@ pub fn catalog_hex_of_guid(guid: &str) -> Option<[u8; 12]> {
     Some(out)
 }
 
-// Fork Rofocale11: the Nuvio backend has no 24-hex discover id — a My List title's portable
+// Fork Nuvio: the Nuvio backend has no 24-hex discover id — a My List title's portable
 // identity is the in-process shim's numeric `ratingKey`. Encoding it as `NVIO` + the key in the
 // same 12 bytes keeps Home, Detail and the Watchlist agreeing on one identity without teaching
 // any screen about the shim (`docs/nuvio/ID-MANAGEMENT.md`). The `NVIO` prefix keeps it from
@@ -696,7 +696,7 @@ impl Metadata {
 
     /// This item's own catalog id (movie or show), decoded once.
     pub fn guid_hex(&self) -> Option<[u8; 12]> {
-        // Fork Rofocale11: a shim row carries `nuvio://...`, so fall back to its ratingKey;
+        // Fork Nuvio: a shim row carries `nuvio://...`, so fall back to its ratingKey;
         // otherwise Detail's disc and the hold menu name a different title than the Watchlist.
         catalog_hex_of_item(&self.guid, &self.rating_key)
     }
@@ -704,7 +704,7 @@ impl Metadata {
     /// The show's catalog id for a season (its `parentGuid`) or an episode (its
     /// `grandparentGuid`), decoded once.
     pub fn show_guid_hex(&self) -> Option<[u8; 12]> {
-        // Fork Rofocale11: the show's own ratingKey, not the episode's, for a shim row.
+        // Fork Nuvio: the show's own ratingKey, not the episode's, for a shim row.
         if self.kind == "season" {
             catalog_hex_of_item(&self.parent_guid, &self.parent_rating_key)
         } else {
@@ -795,12 +795,12 @@ pub struct Media {
     /// reads it, and the profile that matters to the decoder rides the Load payload's own fields.
     #[serde(rename = "videoProfile", default)]
     pub video_profile: String,
-    // Fork Rofocale11: the Nuvio shim's marker for "the local torrent engine serves this file" (no
+    // Fork Nuvio: the Nuvio shim's marker for "the local torrent engine serves this file" (no
     // addon URL — the shim resolves the info hash itself). Absent from every real PMS answer, so
     // `default` keeps it false there; only the diagnostics panel reads it, never a route decision.
     #[serde(default)]
     pub p2p: bool,
-    // Fork Rofocale11: the addon that supplied this stream, emitted by the shim for the Streams
+    // Fork Nuvio: the addon that supplied this stream, emitted by the shim for the Streams
     // picker and read by diagnostics to name the source of a debrid link. Absent from a real PMS.
     #[serde(rename = "addon_name", default)]
     pub addon_name: String,
@@ -1154,7 +1154,7 @@ pub struct Chapter {
 
 /// Plex `Marker[]` on a leaf item — the server-detected intro / credits segments, present only
 /// with `?includeMarkers=1`. `kind` is `"intro"` | `"credits"` (PMS also emits `"commercial"` on
-/// recorded content); offsets are ms into the item. Fork Rofocale11: Nuvio Native's own shim also
+/// recorded content); offsets are ms into the item. Fork Nuvio: Nuvio Native's own shim also
 /// emits `"recap"` for a "previously on" segment (a distinct Skip Recap pill); `kind` is read
 /// verbatim and `convert_markers` maps known kinds, dropping any it does not model. `is_final`
 /// marks a credits segment that runs to the end of the file — the usual case, and what makes
@@ -1527,7 +1527,7 @@ mod tests {
         // own tests), which is the whole reason the accessor has to name WHICH one it returned.
     }
 
-    // Fork Rofocale11: the shim's `p2p` marker and the Part's file/size survive the same lenient
+    // Fork Nuvio: the shim's `p2p` marker and the Part's file/size survive the same lenient
     // parse as the technical fields. A real PMS never sends `p2p`, and `#[serde(default)]` reads it
     // as false there — it can never change a playback decision.
     #[test]
@@ -2040,7 +2040,7 @@ mod tests {
         }
     }
 
-    // Fork Rofocale11: the shim's portable identity. Pinned so a future upstream cleanup cannot
+    // Fork Nuvio: the shim's portable identity. Pinned so a future upstream cleanup cannot
     // make shim rows lose their Watchlist disc again.
     #[test]
     fn a_shim_rating_key_is_the_catalog_id() {

@@ -67,7 +67,7 @@ SITE_ORIGIN = "https://plxnative.com"
 REPO_JSON_URL = f"{SITE_ORIGIN}/nightly/repo.json"
 GUIDE_URL = f"{SITE_ORIGIN}/nightly/"
 PACKAGE_ID = "com.nuvionative.app.nightly"
-# Fork Rofocale11: the Samsung constants are upstream's and unused here; this fork only publishes the webOS package id below.
+# Fork Nuvio: the Samsung constants are upstream's and unused here; this fork only publishes the webOS package id below.
 SAMSUNG_GUIDE_URL = f"{GUIDE_URL}samsung/"
 SAMSUNG_ALPHA = (
     "It has never been run on a real Samsung TV - only on Samsung's TV emulator. "

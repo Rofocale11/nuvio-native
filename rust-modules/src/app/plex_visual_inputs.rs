@@ -23,7 +23,7 @@ pub(super) struct PlexVisualInputs {
     facts: u32,
     servers: Vec<ServerVisualInput>,
     preferences: Vec<u16>,
-    // Fork Rofocale11: the fabricated Collections-count probe is gone, so its visual facts are no
+    // Fork Nuvio: the fabricated Collections-count probe is gone, so its visual facts are no
     // longer an input that can damage the Library header.
     dv: plx_os::devcaps::dv::DvProbe,
 }

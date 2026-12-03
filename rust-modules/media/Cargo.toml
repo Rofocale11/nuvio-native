@@ -48,7 +48,7 @@ test-support = ["plx_media_codecs/test-support", "plx_base/test-support", "plx_m
 [dependencies]
 plx_playback_contract = { path = "../playback-contract" }
 plx_media_codecs = { path = "../media-codecs" }
-# Fork Rofocale11: the retained low-level FFmpeg core moved out of this crate's ff.rs so an
+# Fork Nuvio: the retained low-level FFmpeg core moved out of this crate's ff.rs so an
 # upstream merge cannot drag 1300 fork lines into every edit of that file (docs/nuvio/MERGE-AUDIT-HISTORY.md).
 plx_nuvio_ffmpeg = { path = "../nuvio-ffmpeg" }
 plx_base = { path = "../base" }

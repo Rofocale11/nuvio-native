@@ -9,7 +9,7 @@ from issue_support import (
     has_exposed_credential, provided_fields, support_preview, support_turn, thread_revision,
 )
 
-# Fork Rofocale11: the fixture and the expected public text follow the fork's issue form and bot.
+# Fork Nuvio: the fixture and the expected public text follow the fork's issue form and bot.
 # The plxnative-support:v1 marker stays upstream's spelling by design (old bot replies must count).
 
 REPORTER = {"login": "reporter", "id": 10, "type": "User"}

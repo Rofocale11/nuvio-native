@@ -106,7 +106,7 @@
 //! id is reduced to `window ready`/`NO WINDOW`; the only server-derived text is the PMS release and
 //! Pass state, never its name or address. There is no generic "push a string to diagnostics" path,
 //! so adding a field is a deliberate edit to the file that carries these rules.
-// Fork Rofocale11: the torrent/debrid delivery rows live in a fork-owned child module so an
+// Fork Nuvio: the torrent/debrid delivery rows live in a fork-owned child module so an
 // upstream merge cannot reintroduce the Plex-only nine-placeholder right column. Its only seam
 // here is this declaration, the row budgets below and the delegation in `model_rows`.
 mod diagnostics_nuvio;
@@ -234,11 +234,11 @@ const SAMPLE_MS: u32 = 500;
 /// photographs from two modes must be directly comparable by y-coordinate.
 const LEFT_ROWS: usize = 13;
 const RIGHT_ROWS: usize = 10;
-// Fork Rofocale11: the old fork's delivery-column budgets. A torrent's column is `SWARM_ROWS` + 3
+// Fork Nuvio: the old fork's delivery-column budgets. A torrent's column is `SWARM_ROWS` + 3
 // (File, Size, Ram); a debrid link's is `LINK_ROWS`; the adaptive branch keeps this tree's nine
 // controller rows plus one File row. All three total exactly `RIGHT_ROWS`.
 const SWARM_ROWS: usize = 7;
-// Fork Rofocale11: File, Size, Addon, Rate, Headroom, Quality and Ram — the seven facts a debrid
+// Fork Nuvio: File, Size, Addon, Rate, Headroom, Quality and Ram — the seven facts a debrid
 // link actually has. The chart starts under the column's real row count, so these seven replace
 // the old fork's five inert-pitch gap with two more useful rows.
 const LINK_ROWS: usize = 7;
@@ -261,7 +261,7 @@ const CHART_ROWS: usize = LEFT_ROWS - RIGHT_ROWS;
 /// Sixteen seconds at 2 Hz is long enough to show a segment acquisition, a quality transaction and
 /// its buffer consequence while keeping every cell wide enough to survive a phone camera.
 const HIST_N: usize = 32;
-// Fork Rofocale11: the old fork's two plot keys. The third lane plotted the adaptive controller's
+// Fork Nuvio: the old fork's two plot keys. The third lane plotted the adaptive controller's
 // fictional safe spend against demand; the shim opens no adaptive session, so it printed dashes on
 // every photograph. Both remaining lanes are quantities this app actually measures.
 fn chart_labels() -> [&'static str; 2] {
@@ -325,7 +325,7 @@ impl SweepHistory {
         self.filled = self.filled.saturating_add(1).min(HIST_N);
     }
 
-    // Fork Rofocale11: the controller budget/demand sample is gone with the lane that drew it.
+    // Fork Nuvio: the controller budget/demand sample is gone with the lane that drew it.
     fn record(&mut self, epoch: u32, d: &plx_media::player::Diag, now: u32) {
         if !self.has_epoch || self.epoch != epoch {
             self.reset_for(epoch);
@@ -462,7 +462,7 @@ fn header(ps: &plx_media::route::PlaybackSession, d: &plx_media::player::Diag, n
             plx_os::devcaps::dv::capability().compact_display(),
             &vh.to_string(),
             &os,
-            // Fork Rofocale11: the user-facing name; identity::PRODUCT stays the wire value.
+            // Fork Nuvio: the user-facing name; identity::PRODUCT stays the wire value.
             plx_os::brand::UI_PRODUCT,
             plx_plex::plex::identity::version(),
             &vw.to_string(),
@@ -1032,7 +1032,7 @@ fn frames_str(d: &plx_media::player::Diag, now: u32, paused: Option<bool>) -> St
 /// playback and no Auto estimate should be inferred from the empty cells. Deleting those cells
 /// made every mode a different panel and is the regression this shape prevents.
 ///
-/// Fork Rofocale11: the three-way torrent / adaptive / debrid switch — and the rows each branch
+/// Fork Nuvio: the three-way torrent / adaptive / debrid switch — and the rows each branch
 /// owns — is in `diagnostics_nuvio`. The old fork's rule survives there: a branch may use fewer
 /// pitches (a debrid link has only five facts), but never more than `RIGHT_ROWS`, and the chart
 /// starts under the column's actual rows so two photographs stay comparable by y-coordinate.
@@ -1250,7 +1250,7 @@ fn chart_rate(kbps: i64) -> String {
     }
 }
 
-// Fork Rofocale11: two values for the two real lanes. The controller's fictional budget/demand
+// Fork Nuvio: two values for the two real lanes. The controller's fictional budget/demand
 // string was the first of three and is gone with the lane.
 fn chart_values(history: &SweepHistory) -> [String; 2] {
     let Some(s) = history.latest() else {
@@ -1266,7 +1266,7 @@ fn chart_values(history: &SweepHistory) -> [String; 2] {
     ]
 }
 
-// Fork Rofocale11: the plot's gutter is the field rows' key gutter, so the bars start exactly
+// Fork Nuvio: the plot's gutter is the field rows' key gutter, so the bars start exactly
 // under the right column's VALUES — one table, not a chart pushed right by long uppercase keys.
 // The two chart keys are deliberately short (NETWORK / BUFFER) and fit this gutter at DIAGNOSTIC.
 fn chart_key_width() -> f32 {
@@ -1736,7 +1736,7 @@ pub(crate) fn draw(&self) {
     )
     .draw(&e, p);
 
-    // Fork Rofocale11: the old fork starts the chart under the right column's ACTUAL rows, so a
+    // Fork Nuvio: the old fork starts the chart under the right column's ACTUAL rows, so a
     // torrent or a debrid link's freed pitches belong to the plot instead of a blank gap.
     let cy = top + FieldList::height(FieldList::wrapped_line_count(&cols[1]));
     self.draw_chart(
@@ -1776,7 +1776,7 @@ fn draw_chart(&self, p: Painter, r: Rect) {
             .unwrap_or(0)
             .max(1) as f32
     };
-    // Fork Rofocale11: only the two lanes this app actually measures; the controller budget/demand
+    // Fork Nuvio: only the two lanes this app actually measures; the controller budget/demand
     // lane is gone, so the remaining lanes split the whole chart band.
     let activity_peak = peak(|s| s.activity_kbps);
     let activity_mean = history.mean_activity_kbps();
@@ -1894,7 +1894,7 @@ mod tests {
         for row in &left[4..] {
             assert_eq!(row.val.as_deref(), Some(unknown), "{} must not show feed data", row.key);
         }
-        // Fork Rofocale11: a URI attempt with no adaptive session is a debrid/addon link, so the
+        // Fork Nuvio: a URI attempt with no adaptive session is a debrid/addon link, so the
         // right column reports the five facts such a route actually has — not nine Plex-model
         // placeholders and never the Feed backend's measurements.
         let right = model_rows(&ps, &d, 0);
@@ -2104,7 +2104,7 @@ mod tests {
         );
     }
 
-    // Fork Rofocale11: the plot's gutter is now the FIELD rows' key gutter, so the bars begin
+    // Fork Nuvio: the plot's gutter is now the FIELD rows' key gutter, so the bars begin
     // exactly under the right column's values. The short NETWORK / BUFFER keys fit at DIAGNOSTIC.
     #[test]
     fn chart_plot_starts_at_the_field_value_column() {
@@ -2115,7 +2115,7 @@ mod tests {
         ]);
     }
 
-    // Fork Rofocale11: the shim runs no adaptive controller, so the fictional budget/demand lane
+    // Fork Nuvio: the shim runs no adaptive controller, so the fictional budget/demand lane
     // and its colour scale are gone. Only the two measured lanes remain.
     #[test]
     fn chart_has_only_the_two_measured_lanes() {
@@ -2166,7 +2166,7 @@ mod tests {
     }
 
     /// The row budgets are the design: the left column and the right column never exceed their
-    /// budgets. Fork Rofocale11: a debrid link uses fewer pitches than a torrent or an adaptive
+    /// budgets. Fork Nuvio: a debrid link uses fewer pitches than a torrent or an adaptive
     /// session, and the chart starts under its actual rows — so the freed space belongs to the plot.
     #[test]
     fn the_read_out_never_outgrows_its_budget() {
@@ -2191,7 +2191,7 @@ mod tests {
                 };
                 let [left, right] = columns(&ps, &d, (0, 0, 0), 1_000, None);
                 assert_eq!(left.len(), LEFT_ROWS, "vp={vp} abr={abr_mode}: left");
-                // Fork Rofocale11: no adaptive session means a debrid link's short block of five
+                // Fork Nuvio: no adaptive session means a debrid link's short block of five
                 // rows; the other five pitches stay blank so the chart keeps its fixed band.
                 let expected = if abr_mode == 0 { LINK_ROWS } else { RIGHT_ROWS };
                 assert_eq!(right.len(), expected, "vp={vp} abr={abr_mode}: right");
@@ -2219,7 +2219,7 @@ mod tests {
             .map(|f| f.key)
             .collect::<Vec<_>>()
         };
-        // Fork Rofocale11: the old fork's stable-schema rule. The adaptive rows must not move
+        // Fork Nuvio: the old fork's stable-schema rule. The adaptive rows must not move
         // between Original and HLS, while a direct/debrid link gets its own five honest rows
         // instead of the shim's inert controller placeholders. A torrent's column is graded by
         // `diagnostics_nuvio`'s swarm test.
@@ -2686,7 +2686,7 @@ mod tests {
         };
         let build_with = |d: &plx_media::player::Diag, selected: plx_media::route::Quality| {
             let mut v = Vec::new();
-            // Fork Rofocale11: the adaptive branch carries one File row before the controller
+            // Fork Nuvio: the adaptive branch carries one File row before the controller
             // rows, exactly as the old fork's model_rows does.
             v.push(Field::new(
                 plx_os::i18n::msg::browse_diagnostics_field_file(),
@@ -3211,7 +3211,7 @@ mod tests {
     #[test]
     fn the_server_row_states_the_pass_tristate_without_guessing() {
         use plx_plex::plex::serverinfo::Subscription as S;
-        // Fork Rofocale11: the fork has no subscription tier; the read-out names the app instead.
+        // Fork Nuvio: the fork has no subscription tier; the read-out names the app instead.
         assert_eq!(
             server_line("1.43.3.10861-cd85035e7", S::Yes),
             "1.43.3 · Nuvio"

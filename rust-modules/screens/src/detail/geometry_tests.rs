@@ -85,7 +85,7 @@ fn cx<'a>(measure: &'a dyn plx_machine::machine::Measure, elem: Option<u32>) -> 
 
 fn bare(sid: ServerId, rk: &str) -> DetailScreen {
     let mut screen = DetailScreen {
-        // Fork Rofocale11: My List state is owned by the Nuvio account backend, so this fixture
+        // Fork Nuvio: My List state is owned by the Nuvio account backend, so this fixture
         // must initialise the fork's list_state/list_pending/list_error/list_mailbox fields;
         // upstream's caption_policy is a separate under-posters presentation field and both must
         // be present in the integrated DetailScreen.

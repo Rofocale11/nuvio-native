@@ -4,7 +4,7 @@
 Ownership is defined by the LIVE upstream tree, not by a directory convention or
 by what an audit document once said: a path is upstream-owned exactly when it
 exists on `upstream/main`. That is also the set of paths that can conflict on an
-upstream merge, so `Fork Rofocale11:` belongs on edits to those files only. A
+upstream merge, so `Fork Nuvio:` belongs on edits to those files only. A
 fork-only file can never conflict and must use a plain why-comment instead.
 
 Refresh the bookmark first (`git fetch upstream`) when the printed date is old.
@@ -15,7 +15,7 @@ import pathlib
 import subprocess
 
 
-MARKER = "Fork Rofocale11:"
+MARKER = "Fork Nuvio:"
 
 
 def git(*args):

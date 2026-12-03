@@ -1,6 +1,6 @@
 # Third-party notices
 
-<!-- Fork Rofocale11: this notice ships inside com.nuvionative.app. Upstream's opening described
+<!-- Fork Nuvio: this notice ships inside com.nuvionative.app. Upstream's opening described
 a Plex client under a different app id; a recipient of THIS package must be told what they got. -->
 This file accompanies the **Nuvio Native** application package (`com.nuvionative.app`), a fork of
 PlxNative (GPL-3.0-or-later) that browses and plays Stremio addon streams through an in-process
@@ -40,7 +40,7 @@ they no longer do, because the TV's version moves with the firmware (libavformat
 | Shipped file | Upstream | Licence |
 |---|---|---|
 | `libavutil-plx.so.61`, `libavcodec-plx.so.63`, `libavformat-plx.so.63`, `libswresample-plx.so.7` | FFmpeg **9.1**, unmodified | LGPL-2.1-or-later |
-<!-- Fork Rofocale11: the fork's bundled FFmpeg row keeps libswresample-plx.so.7, which upstream's row omits; the version follows ci/dependencies.json so the notice matches what a rebuild ships. -->
+<!-- Fork Nuvio: the fork's bundled FFmpeg row keeps libswresample-plx.so.7, which upstream's row omits; the version follows ci/dependencies.json so the notice matches what a rebuild ships. -->
 
 **These libraries are covered by the GNU Lesser General Public License, version 2.1 or later.** A
 complete copy of that licence is supplied with this package at `licenses/LGPL-2.1.txt`.
@@ -638,7 +638,7 @@ needs an entry in this section first. Every other heading of this file has exact
 
 ### 2.9 Nuvio Engine (`libsbengine.so`) — redistributed inside this package
 
-<!-- Fork Rofocale11: this fork ships libsbengine.so, which upstream's notice never mentions. The
+<!-- Fork Nuvio: this fork ships libsbengine.so, which upstream's notice never mentions. The
 vendored engine notice describes other platforms and pins a different OpenSSL, so this section
 records what the webOS build actually links. -->
 `libsbengine.so` is built by `ci/build-sbengine.sh` from the pinned Nuvio Engine 0.1.5 (`99a1860`)
@@ -782,7 +782,7 @@ and `ci/check-packaged-elf.py`, which is what proves the old archive is absent f
 then-current MIT grant. That original grant and Gleb Linnik notice are preserved in
 `licenses/PlxNative-historical-MIT.txt`; no ownership transfer is claimed.
 
-<!-- Fork Rofocale11: NuvioNative still ships `pkg/public-roots.pem` (Mozilla's CA list, curl
+<!-- Fork Nuvio: NuvioNative still ships `pkg/public-roots.pem` (Mozilla's CA list, curl
 project extract) as the roots-mode fallback trust store for Stremio addon CDNs and the Nuvio
 account backend, whose issuers a 2020 TV firmware predates, so its MPL-2.0 attribution must stay.
 The embedded SDL2/Mesa/Khronos/jsmpeg header notices are carried in this fork's source bundles and

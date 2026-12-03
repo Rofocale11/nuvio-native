@@ -123,7 +123,7 @@ fn watchlist_day() -> Option<i64> {
     Some((secs / 86_400) as i64)
 }
 fn watchlist_io(input: plx_data::stores::watchlist_job::Snapshot) -> std::sync::Arc<dyn plx_data::watchlist::WatchlistIo> {
-    // Fork Rofocale11: upstream's LiveWatchlistIo asks plex.tv for a Watchlist with a credential
+    // Fork Nuvio: upstream's LiveWatchlistIo asks plex.tv for a Watchlist with a credential
     // this fork does not have (HTTP 401 -> "Can't reach your Watchlist"). The Watchlist's list is
     // the Nuvio account's My List, which the in-process shim already reads and writes; keep the
     // captured snapshot for reachability facts and swap only the transport.
@@ -171,7 +171,7 @@ pub(crate) fn refill_client_keys(keys: &mut ClientKeys) {
     );
 }
 
-/// Fork Rofocale11: execute one focus-dwell shim metadata warm — the runner half of the typed
+/// Fork Nuvio: execute one focus-dwell shim metadata warm — the runner half of the typed
 /// `MetadataCmd::Warm` a Home rest emitted. This is the adapter/IO boundary, so the monotonic clock
 /// and the `client_for` registry read belong here, never in the screen machine or the bridge's
 /// logical path. The GET reuses the detail path's `Client::metadata(rk)` and drops the body: no
@@ -192,7 +192,7 @@ pub(crate) fn launch_detail_warm(
     let spawned = plx_base::task::spawn("nuvio-detail-warm", move || {
         if let Some(client) = plx_plex::plex::client_for(sid) {
             plx_data::metadata::warm_detail_get(client, &rk);
-            // Fork Rofocale11: the old fork's focus-warm logged its GET so a TV run could prove
+            // Fork Nuvio: the old fork's focus-warm logged its GET so a TV run could prove
             // the 750 ms dwell actually fired. Without this line the warm is invisible and a slow
             // cold open looks like a missing prefetch when it is only a focus that never rested.
             plx_base::eventlog::log(&format!("detail: warm rk={rk} sid={sid:?} — focus prefetch"));

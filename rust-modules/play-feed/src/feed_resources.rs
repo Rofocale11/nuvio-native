@@ -49,7 +49,7 @@ pub struct FeedResources {
     load_tickets: BTreeMap<u64, LoadTicket>,
     next_load_token: u64,
     abandoned_load: Option<feed_state::AbandonedLoad>,
-    // Fork Rofocale11: a preview stop hands the demux thread and every allocation it writes into to
+    // Fork Nuvio: a preview stop hands the demux thread and every allocation it writes into to
     // this slot; the per-frame reaper releases them rather than blocking the key frame on the join.
     parked_demux: Option<crate::preview_teardown::ParkedDemux>,
     reaped_release: Option<(AttemptId, plx_playback_contract::ReleaseStatus)>,
@@ -181,7 +181,7 @@ impl FeedResources {
     pub fn abandoned_load_mut(&mut self) -> Option<&mut feed_state::AbandonedLoad> { self.abandoned_load.as_mut() }
     pub fn take_abandoned_load(&mut self) -> Option<feed_state::AbandonedLoad> { self.abandoned_load.take() }
 
-    // Fork Rofocale11: the parked-demux slot is per FeedResources, never a process global, and is
+    // Fork Nuvio: the parked-demux slot is per FeedResources, never a process global, and is
     // held by the same owner that already parks an abandoned Load.
     pub(crate) fn park_demux(&mut self, parked: crate::preview_teardown::ParkedDemux) {
         debug_assert!(self.parked_demux.is_none(), "a second parked demux cannot exist");

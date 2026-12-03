@@ -1295,7 +1295,7 @@ fn convert_chapters(chapters: &[plx_plex::plex::Chapter]) -> Vec<Chapter> {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum MarkerKind {
     Intro,
-    /// Fork Rofocale11: the "previously on" segment at the front of an episode. Nuvio shows a
+    /// Fork Nuvio: the "previously on" segment at the front of an episode. Nuvio shows a
     /// distinct Skip Recap pill for it; upstream PMS has no such kind, so the shim publishes a
     /// `recap` marker for IntroDB's recap segment. It is offered alongside the intro, not instead
     /// of it, and follows the intro's skip policy and seek behaviour.
@@ -1332,7 +1332,7 @@ fn convert_markers(markers: &[plx_plex::plex::Marker], duration_ms: i64) -> Vec<
         .filter_map(|m| {
             let kind = match m.kind.as_str() {
                 "intro" => MarkerKind::Intro,
-                // Fork Rofocale11: IntroDB recaps arrive as a distinct `recap` marker so the
+                // Fork Nuvio: IntroDB recaps arrive as a distinct `recap` marker so the
                 // viewer gets a "Skip Recap" pill instead of a mislabeled "Skip Intro" (or no
                 // offer at all when an intro was also present).
                 "recap" => MarkerKind::Recap,
@@ -3506,14 +3506,14 @@ fn fetch_seasons(client: &'static plx_plex::plex::Client, rk: &str) -> Vec<Seaso
         .collect()
 }
 
-/// Fork Rofocale11: the most `/allLeaves` rows we will accept. The shim can answer a whole show
+/// Fork Nuvio: the most `/allLeaves` rows we will accept. The shim can answer a whole show
 /// in one JSON; a very long show makes that answer big enough that parsing and transferring it
 /// costs more than the two round trips it saves, so an oversized answer is refused and the normal
 /// paged `/children` path is used instead (old DETAIL-LATENCY.md plan 3B's "keep the current path
 /// for very long shows if the JSON is large").
 const ALL_LEAVES_MAX_ROWS: usize = 2000;
 
-/// Fork Rofocale11: the shim's one-hop show read. `Client::all_leaves` returns None on a real PMS,
+/// Fork Nuvio: the shim's one-hop show read. `Client::all_leaves` returns None on a real PMS,
 /// so a non-Nuvio server keeps its existing chain untouched. An oversized answer is logged and
 /// refused rather than parsed — see [`ALL_LEAVES_MAX_ROWS`].
 fn fetch_all_leaves(client: &'static plx_plex::plex::Client, rk: &str) -> Option<plx_plex::plex::MediaContainer> {
@@ -3528,7 +3528,7 @@ fn fetch_all_leaves(client: &'static plx_plex::plex::Client, rk: &str) -> Option
     Some(mc)
 }
 
-/// Fork Rofocale11: PURE — filter the shim's all-leaves rows down to one season and build that
+/// Fork Nuvio: PURE — filter the shim's all-leaves rows down to one season and build that
 /// season's page-0 [`Episode`]s with the existing wire → model mapping. Host-testable without a
 /// server; `None` means "these leaves cannot answer this season" (oversized answer, or no rows
 /// for it), which sends the caller back to the `/children` path. A leaf names its season by
@@ -3878,7 +3878,7 @@ fn collection_shelf(
 /// it later (a `LoadSeason` once the page landed) would flash season 1's row first and spend a
 /// round trip fetching episodes nobody looks at.
 ///
-/// Fork Rofocale11: the seasons and all-leaves answer are handed in, already fetched beside the
+/// Fork Nuvio: the seasons and all-leaves answer are handed in, already fetched beside the
 /// item GET (plans 3B/3C) — this function no longer issues the season GET itself. `d.seasons`
 /// still comes from `/children` (the shim's season rows carry the titles and viewed/leaf counts
 /// the tabs need; leaves are episode rows only), and only the opening season's page-0 episodes
@@ -3949,7 +3949,7 @@ fn selected_season_number(state: &MetadataState, sid: plx_plex::plex::ServerId, 
 /// shows — seasons, the opening season's episodes ([`initial_season`]) and a stream backfill, plus
 /// the related hub.
 /// Round trips: 2 for a movie (the item, with Related beside it; then extras, beside what is left
-/// of Related). Fork Rofocale11: for a Nuvio show the seasons and all-leaves reads now go BESIDE
+/// of Related). Fork Nuvio: for a Nuvio show the seasons and all-leaves reads now go BESIDE
 /// the item (plans 3B/3C), so the opening season's page comes from one of those answers rather
 /// than a fourth serial GET; a non-Nuvio server or an oversized/missing leaves answer falls back
 /// to the original `/children` request. Related, the on-deck episode and extras stay beside them.
@@ -3984,16 +3984,16 @@ pub fn fetch_full(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::
     // Everything that needs nothing from the rest is asked beside it, on sibling threads of ONE
     // scope (`plx_base::task::beside`), so the page waits for the slowest chain, not their sum:
     // Related needs only the key, so it goes beside the item; extras and a show's on-deck episode
-    // need the item (its kind, its on-deck key) and go beside it once it lands. Fork Rofocale11:
+    // need the item (its kind, its on-deck key) and go beside it once it lands. Fork Nuvio:
     // the show's seasons and all-leaves reads need only the key too, so they also go beside the
     // item. The scope joins every sibling on every exit, the item-refused one included.
-    // Fork Rofocale11: the phase timers restore the old fork's Stage 0 split so a cold open can be
+    // Fork Nuvio: the phase timers restore the old fork's Stage 0 split so a cold open can be
     // attributed without guessing — `meta_ms` is the item GET alone, `seasons_ms` the show's
     // seasons/leaves work, `streams_ms` the stream backfill, and `related_ms` the wall time from
     // just after the item GET through the related/extras install. `ms=` stays the whole chain.
     let (mut d, primary_extra_key, related, extras, meta_ms, seasons_ms, streams_ms, t_item_done) = std::thread::scope(|s| {
         let related = plx_base::task::beside(s, "detail-related", move || fetch_related(client, sid, rk));
-        // Fork Rofocale11: plans 3B/3C — both of these need only `rk`, so they go beside the item
+        // Fork Nuvio: plans 3B/3C — both of these need only `rk`, so they go beside the item
         // GET rather than after it. Both are gated on `is_nuvio`: a real PMS has no /allLeaves route
         // AND its movie chain must keep the exact original GET sequence, so the non-Nuvio path
         // still fetches seasons serially inside `load_show_seasons` once the item has landed.
@@ -4056,7 +4056,7 @@ pub fn fetch_full(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::
             // (`ui::detail::draw_play_mode`), which is also the only place that knows which
             // episode the button would start.
         } else {
-            // Fork Rofocale11: a movie never uses these answers; join them here so no sibling is
+            // Fork Nuvio: a movie never uses these answers; join them here so no sibling is
             // left holding work on this item's behalf.
             let _ = seasons.map(|job| job.finish());
             let _ = leaves.and_then(|job| job.finish());
@@ -4102,7 +4102,7 @@ pub fn fetch_full(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::
     // so the only mechanism for viewing content is that no call site writes it. This one did,
     // from the day it was added until phase 11 — `'{}'` with `d.title` in it, on every detail
     // open, in a log the maintainer routinely pastes into a public issue.
-    // Fork Rofocale11: this restores the old fork's Stage 0 split so a cold open can be attributed
+    // Fork Nuvio: this restores the old fork's Stage 0 split so a cold open can be attributed
     // from one line. All existing fields keep their names and order; the four new ones sit just
     // before the total, and `related_ms` runs to here (through the related/extras install).
     let related_ms = crate::instruments::elapsed(t_item_done).as_millis();
@@ -4110,7 +4110,7 @@ pub fn fetch_full(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::
     Some(d)
 }
 
-/// Fork Rofocale11: PURE — the one `detail:` summary line, split out of [`fetch_full`] so the
+/// Fork Nuvio: PURE — the one `detail:` summary line, split out of [`fetch_full`] so the
 /// Stage 0 field shape is host-testable. Every existing field keeps its name and order; the four
 /// phase fields are appended immediately before `ms=` so old readers of the tail still find it.
 fn detail_summary_line(
@@ -4411,7 +4411,7 @@ pub fn finish_detail_fetch(
     port.done(addr, (key, d));
 }
 
-/// Fork Rofocale11: the worker body of a focus-dwell warm. It is the SAME GET the detail fetch
+/// Fork Nuvio: the worker body of a focus-dwell warm. It is the SAME GET the detail fetch
 /// opens with (`Client::metadata(rk)` -> `GET /library/metadata/{rk}` against the in-process shim),
 /// so the shim's cache is warm before a later OK asks for the page. The parsed body is deliberately
 /// dropped: a warm builds no `Detail`, lands no port and raises no store notice. The caller (the
@@ -4435,7 +4435,7 @@ pub fn run_with_keys(state: &mut MetadataState, adapter: &std::sync::Arc<Metadat
     use crate::stores::metadata::MetadataCmd;
     let _ = keys;
     match cmd {
-        // Fork Rofocale11: a warm is executed by the application runner's worker, not this machine.
+        // Fork Nuvio: a warm is executed by the application runner's worker, not this machine.
         // A bare step is a no-op: no Detail is installed, no counter or generation moves, no notice.
         MetadataCmd::Warm { .. } => false,
         MetadataCmd::RequestDetail { sid, rk } => {
@@ -6267,7 +6267,7 @@ mod marker_tests {
         assert!(convert_markers(&[wire("", 10, 20, false)], 0).is_empty());
     }
 
-    /// Fork Rofocale11: IntroDB publishes a recap alongside the intro for most episodes; the shim
+    /// Fork Nuvio: IntroDB publishes a recap alongside the intro for most episodes; the shim
     /// sends it as its own `recap` marker so the pill can say "Skip Recap" instead of folding it
     /// into the intro (and dropping it whenever an intro was present). It is a front-of-file
     /// segment that seeks forward like an intro, never a `final` one.
@@ -7066,7 +7066,7 @@ mod credits_tests;
 mod demo_fixture_tests;
 
 #[cfg(test)]
-// Fork Rofocale11: NuvioNative keeps IMDb and Rotten Tomatoes scores together on a cached detail
+// Fork Nuvio: NuvioNative keeps IMDb and Rotten Tomatoes scores together on a cached detail
 // and lets the native canonical session record pick the rating provider, without substituting IMDb
 // for a missing RT detail score; upstream has no per-provider rating view and its test list cannot
 // express this. Kept beside upstream's added test modules — both are independent #[cfg(test)] items.
@@ -7161,7 +7161,7 @@ mod alt_runtime_tests {
 #[path = "metadata/captured_inputs_tests.rs"]
 mod captured_inputs_tests;
 
-// Fork Rofocale11: plan 3B/3C host tests. The shim's all-leaves answer is plain model data, so the
+// Fork Nuvio: plan 3B/3C host tests. The shim's all-leaves answer is plain model data, so the
 // season filter and the Stage 0 log shape can both be graded without a network or a television.
 #[cfg(test)]
 mod nuvio_all_leaves_tests {

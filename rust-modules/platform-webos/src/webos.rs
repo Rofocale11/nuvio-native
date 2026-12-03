@@ -510,7 +510,7 @@ fn ls2_probe() {
 
 /// Grade only the allowlisted fields in the LS2 wake reply. The raw platform JSON never enters a
 /// report or the local snapshot.
-// Fork Rofocale11: no helper is packaged or activated; kept only for its host test of the LS2
+// Fork Nuvio: no helper is packaged or activated; kept only for its host test of the LS2
 // reply grammar, which still documents the upstream service contract.
 #[allow(dead_code)]
 #[cfg(any(test, target_os = "linux"))]

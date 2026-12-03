@@ -14,7 +14,7 @@ The name **PlxNative** and the PLX logo and splash artwork — `assets/logo-mast
 `assets/splash-master.png` — identify the upstream project. They are **not** licensed for use as
 the identity of a derived or redistributed work.
 
-<!-- Fork Rofocale11: Nuvio Native ships under its own mark; the PLX masters above are retained as
+<!-- Fork Nuvio: Nuvio Native ships under its own mark; the PLX masters above are retained as
 upstream source material and are not used as this fork's identity. Recorded in MERGE-AUDIT-HISTORY.md. -->
 **Nuvio Native** is a fork. Its launcher icon, large icon and splash (`pkg/icon.png`,
 `pkg/largeIcon.png`, `pkg/splash.png`) carry the Nuvio mark, not the PLX artwork. The name PlxNative
@@ -40,7 +40,7 @@ This is an unofficial, third-party client. It is **not** affiliated with, endors
 by Plex GmbH or Plex, Inc. "Plex" is their trademark and is used here only to describe what this
 software interoperates with.
 
-## Third-party data and artwork attribution (Fork Rofocale11)
+## Third-party data and artwork attribution (Fork Nuvio)
 
 Nuvio Native uses The Movie Database (TMDB) API for metadata and artwork and BetterPosters
 (`btttr.cc`) for hub posters. TMDB and the TMDB logo are trademarks of The Movie Database;

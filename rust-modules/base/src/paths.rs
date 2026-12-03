@@ -27,7 +27,7 @@ use crate::choice::Choice;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-// Fork Rofocale11: the privacy sweep's Nuvio-side paths live in a child module so this upstream
+// Fork Nuvio: the privacy sweep's Nuvio-side paths live in a child module so this upstream
 // file changes by one declaration, not by a second copy of the app-id-keyed path rules.
 pub mod nuvio_erase;
 
@@ -66,7 +66,7 @@ pub const STABLE_APP_ID: &str = "com.nuvionative.app";
 
 /// The Nuvio Native Developer Mode install directory, kept as a webOS MIGRATION source only.
 ///
-/// Fork Rofocale11: this literal must name THIS fork's shipped app id — upstream's
+/// Fork Nuvio: this literal must name THIS fork's shipped app id — upstream's
 /// `com.beb.plxnative` is a different install. It is not the app's last resort any more: the
 /// platform states the fallback directory, and a test there holds the two together.
 const LEGACY_APP_DIR: &str = "/media/developer/apps/usr/palm/applications/com.nuvionative.app";
@@ -786,7 +786,7 @@ pub fn image_cache_dir_is_private(path: &Path) -> bool {
     path.parent() == Some(Path::new("/media/developer/temp"))
 }
 
-/// Fork Rofocale11: durable directories for the in-process C torrent engine's swarm state (metadata,
+/// Fork Nuvio: durable directories for the in-process C torrent engine's swarm state (metadata,
 /// saved peers, DHT — KB-scale). Mirrors `image_cache_candidates` so a Developer Mode app gets a
 /// writable persistent rung on old firmwares, with the RAM-backed runtime dir last: the payload
 /// itself always stays under the runtime root. `boot::start_sbengine` picks the first rung it can
@@ -806,7 +806,7 @@ pub fn p2p_state_candidates() -> Vec<PathBuf> {
     v
 }
 
-/// Fork Rofocale11: the `/media/developer/temp` swarm-state rung holds peer addresses, so like
+/// Fork Nuvio: the `/media/developer/temp` swarm-state rung holds peer addresses, so like
 /// `imgcache` it must be created owner-only rather than left group/other-readable.
 pub fn p2p_state_dir_is_private(path: &Path) -> bool {
     path.parent().and_then(|p| p.parent()) == Some(Path::new("/media/developer/temp"))
@@ -959,7 +959,7 @@ pub fn obsolete_last_place_candidates() -> Vec<PathBuf> {
 mod tests {
     use std::path::PathBuf;
 
-    // Fork Rofocale11: the engine's swarm state is per-flavour and flat under `/media/`, with the
+    // Fork Nuvio: the engine's swarm state is per-flavour and flat under `/media/`, with the
     // RAM-backed runtime dir last, and exactly the shared-temp rung is created owner-only.
     #[test]
     fn p2p_state_candidates_are_flat_per_flavour_with_runtime_last() {
@@ -1723,7 +1723,7 @@ fn derive_state_root() -> PathBuf {
     }
 }
 
-// Fork Rofocale11: the fork's one durable store lives in the shim's data directory. This used to
+// Fork Nuvio: the fork's one durable store lives in the shim's data directory. This used to
 // be private to `app/nuvio.rs`; it moved here so the app, the shim and the in-process storage
 // backend all resolve the SAME file without any of them depending on the application crate. The
 // writability probe is unchanged: a Developer Mode jail answers `is_dir` and even
@@ -1743,7 +1743,7 @@ pub fn nuvio_data_dir() -> PathBuf {
     );
     let last_resort = candidates.last().cloned().unwrap_or_else(|| runtime_dir().join("nuvio"));
     for d in &candidates {
-        // Fork Rofocale11: `/media/developer/temp` is shared; the Nuvio rung inside it must be a
+        // Fork Nuvio: `/media/developer/temp` is shared; the Nuvio rung inside it must be a
         // real app-owned 0700 directory, never a symlink or foreign-owned path. Otherwise a tighter
         // jail that can write only this temp area would fall through to `/tmp`, which is cleared on
         // reboot and loses the account session and every other durable record.
@@ -1759,7 +1759,7 @@ pub fn nuvio_data_dir() -> PathBuf {
     last_resort
 }
 
-/// Fork Rofocale11: ordered redb data roots. The app-id-keyed shared-temp rung is before `/tmp`
+/// Fork Nuvio: ordered redb data roots. The app-id-keyed shared-temp rung is before `/tmp`
 /// because it is persistent on dev-mode webOS sets where `/media/developer` itself is not
 /// app-writable; it is still not proof redb can open, and `/tmp` remains an explicit last resort.
 fn nuvio_data_dir_candidates(id: &str, persistent: PathBuf, runtime: PathBuf) -> Vec<PathBuf> {
@@ -1771,13 +1771,13 @@ fn nuvio_data_dir_candidates(id: &str, persistent: PathBuf, runtime: PathBuf) ->
     ]
 }
 
-/// Fork Rofocale11: whether `nuvio_data_dir` must create this candidate as a private app-owned
+/// Fork Nuvio: whether `nuvio_data_dir` must create this candidate as a private app-owned
 /// `0700` directory: it sits directly in the shared `/media/developer/temp`.
 pub fn nuvio_data_dir_is_private(path: &Path) -> bool {
     path.parent() == Some(Path::new("/media/developer/temp"))
 }
 
-/// Fork Rofocale11: create `path` as a real directory owned by this uid with mode `0700`, or tighten
+/// Fork Nuvio: create `path` as a real directory owned by this uid with mode `0700`, or tighten
 /// an existing app-owned one. `mkdir` (never `create_dir_all` at the final component), `O_NOFOLLOW`
 /// and `O_DIRECTORY`, and `fchmod` on the opened directory mean a symlink or foreign-owned path at
 /// the name is refused; the ownership check and chmod use the opened directory, not a path lookup.
@@ -1794,7 +1794,7 @@ pub fn create_private_dir(path: &Path) -> bool {
     }
 }
 
-/// Fork Rofocale11: [`create_private_dir`] for a given owning uid, split out so tests can stand in
+/// Fork Nuvio: [`create_private_dir`] for a given owning uid, split out so tests can stand in
 /// a foreign owner and `plx_os` can reuse the same protected creation.
 #[cfg(unix)]
 pub fn create_private_dir_with_owner(path: &Path, owner: u32) -> bool {
@@ -1825,12 +1825,12 @@ pub fn create_private_dir_with_owner(path: &Path, owner: u32) -> bool {
     meta.is_dir() && meta.uid() == owner && meta.mode() & 0o7777 == 0o700
 }
 
-/// Fork Rofocale11: the single `nuvio.redb` every Nuvio Native record is kept in.
+/// Fork Nuvio: the single `nuvio.redb` every Nuvio Native record is kept in.
 pub fn nuvio_store_path() -> PathBuf {
     nuvio_data_dir().join("shim").join(nuvio_store_file_name())
 }
 
-/// Fork Rofocale11: the file name lives in the store crate; kept as a function here so `base`
+/// Fork Nuvio: the file name lives in the store crate; kept as a function here so `base`
 /// has no dependency on that crate (it would be an upward edge from base to a leaf).
 fn nuvio_store_file_name() -> &'static str {
     "nuvio.redb"

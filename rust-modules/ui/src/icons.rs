@@ -413,7 +413,7 @@ impl<'a> Svg<'a> {
 thread_local! {
     static CACHE: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
 }
-// Fork Rofocale11: `draw_svg` rasterizes a SQUARE mask (every icon is square), uniformly fits the
+// Fork Nuvio: `draw_svg` rasterizes a SQUARE mask (every icon is square), uniformly fits the
 // SVG inside it, then maps that square onto the caller's rect. A wide attribution mark such as
 // `assets/nuvio/tmdb_logo.svg` (2.33:1) comes out roughly twice as flat as it should. This second
 // cache and the rectangular path below rasterize at the mark's own width and height; square icons
@@ -421,7 +421,7 @@ thread_local! {
 thread_local! {
     static WIDE_CACHE: RefCell<Vec<(u64, i32, i32, c_uint)>> = const { RefCell::new(Vec::new()) };
 }
-/// Fork Rofocale11: bounds raster work and texture memory for wide marks. A larger mark is
+/// Fork Nuvio: bounds raster work and texture memory for wide marks. A larger mark is
 /// downscaled to this raster, never hidden or cut off — no content is unreachable.
 const WIDE_RASTER_LIMIT: i32 = 512;
 
@@ -576,7 +576,7 @@ pub fn draw_svg_raster(p: Painter, svg: Svg<'_>, r: Rect, raster_px: i32, tint: 
     blit(p, tex_for(Key::Package(svg.key), svg.src, raster_px), r, tint);
 }
 
-/// Fork Rofocale11: draw a package SVG into `r` at `r`'s OWN aspect. Unlike [`draw_svg`], the
+/// Fork Nuvio: draw a package SVG into `r` at `r`'s OWN aspect. Unlike [`draw_svg`], the
 /// raster is rectangular, so a wide mark is not squashed by being mapped from a square mask.
 /// No-op if rasterization failed or `r` is empty.
 pub fn draw_svg_exact(p: Painter, svg: Svg<'_>, r: Rect, tint: [f32; 4]) {
@@ -598,7 +598,7 @@ pub fn draw_svg_exact(p: Painter, svg: Svg<'_>, r: Rect, tint: [f32; 4]) {
     }
 }
 
-/// Fork Rofocale11: the raster size for a rectangular draw — exact at the surface's render scale,
+/// Fork Nuvio: the raster size for a rectangular draw — exact at the surface's render scale,
 /// downscaled proportionally only when it would exceed the mark's work bound.
 fn wide_dims(w: i32, h: i32) -> (i32, i32) {
     let scale = plx_base::surface::render_scale().max(1);
@@ -612,7 +612,7 @@ fn wide_dims(w: i32, h: i32) -> (i32, i32) {
     (w, h)
 }
 
-/// Fork Rofocale11: the rectangular counterpart of `tex_for`, keyed on `(asset, w, h)` so a
+/// Fork Nuvio: the rectangular counterpart of `tex_for`, keyed on `(asset, w, h)` so a
 /// distinct size or aspect never serves a stretched cached mask.
 fn wide_tex(key: u64, src: &str, w: i32, h: i32) -> c_uint {
     if let Some(tex) = WIDE_CACHE.with(|c| {

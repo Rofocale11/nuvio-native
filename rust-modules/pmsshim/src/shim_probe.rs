@@ -185,7 +185,7 @@ pub fn intro_marker(info: &ProbeInfo) -> Option<Value> {
     }))
 }
 
-/// Fork Rofocale11: the PMS `recap` marker a named "previously on" / recap chapter makes, which
+/// the PMS `recap` marker a named "previously on" / recap chapter makes, which
 /// drives the app's Skip Recap pill. Nuvio offers it distinctly from the title sequence. Same
 /// narrow geometry as [`intro_marker`]: near the start AND short. `has_recap` keeps the crowd-sourced
 /// IntroDB recap from doubling a named one.
@@ -733,7 +733,7 @@ mod tests {
         assert_eq!(m["final"], false);
     }
 
-    /// Fork Rofocale11: a named recap / "previously on" chapter is its OWN Skip Recap marker,
+    /// a named recap / "previously on" chapter is its OWN Skip Recap marker,
     /// distinct from the title-sequence intro.
     #[test]
     fn a_named_recap_chapter_becomes_a_distinct_recap_marker() {

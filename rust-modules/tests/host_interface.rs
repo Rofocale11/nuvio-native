@@ -352,7 +352,7 @@ fn run_boots_the_fake_platform_through_init_then_open_and_returns_the_refusal() 
     assert_eq!(exit, Exit { code: REFUSAL, release: Release::Retained }, "the fake's refusal is the entry's Exit");
     assert_eq!(*SHELL.log.lock().unwrap(), ["init", "open"], "init, then open, and nothing after the refusal");
     let (title, placement, high_dpi) = SHELL.asked.lock().unwrap().clone().expect("open was asked for a window");
-    // Fork Rofocale11: the simulator window shows the product name; the device keeps the process name.
+    // Fork Nuvio: the simulator window shows the product name; the device keeps the process name.
     assert_eq!(title, "Nuvio Native", "the title a sim build asks for");
     // The placement is the platform's, now that boot.rs asks the platform for its window.
     assert_eq!(placement, Placement::Desktop, "the placement the platform stated");

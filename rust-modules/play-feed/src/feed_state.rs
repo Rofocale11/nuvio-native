@@ -185,7 +185,7 @@ pub struct Engine {
     // gap is what makes video "fast-forward" to catch the audio clock on resume). feed_stream
     // fires Play once max_fed_pts reaches PRIME_NS.
     pub prime_play: bool,
-    // Fork Rofocale11: the old fork's four-profile startup gate. One profile per session, a wall
+    // Fork Nuvio: the old fork's four-profile startup gate. One profile per session, a wall
     // start stamped at construction AND at each landed seek, and a rate sampler over the demuxer's
     // published media tail. These are per-session fields of the main-thread Engine, not a global.
     pub prime_profile: crate::prime_profile::PrimeProfile,
@@ -236,7 +236,7 @@ impl Engine {
         matches!(self.source, Source::Stream)
     }
 
-    /// Fork Rofocale11: a landed seek starts a new content timeline. The ceiling stamped at
+    /// Fork Nuvio: a landed seek starts a new content timeline. The ceiling stamped at
     /// construction is already spent by the reload's 302/TLS round trips, and the media-time
     /// counter jumps by minutes, so both the patience window and the rate baseline must restart at
     /// the landed keyframe.

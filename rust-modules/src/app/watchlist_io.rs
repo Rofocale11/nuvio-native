@@ -1,4 +1,4 @@
-//! **The Watchlist's I/O seam, answered by the shim's My List** (Fork Rofocale11).
+//! **The Watchlist's I/O seam, answered by the shim's My List** (Fork Nuvio).
 //!
 //! Upstream's Watchlist page is built over the plex.tv Watchlist
 //! (`discover.provider.plex.tv/library/sections/watchlist/all`). This fork has no plex.tv

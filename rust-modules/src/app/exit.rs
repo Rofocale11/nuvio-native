@@ -504,7 +504,7 @@ mod lifecycle_tests {
         for entry in &owns_process_end {
             assert!(entry.is_file(), "{}: an entry the scan allows is gone; update the list", entry.display());
         }
-        // Fork Rofocale11: `plx_pmsshim`'s `pmsshim-serve` is a standalone `fn main()` helper binary
+        // Fork Nuvio: `plx_pmsshim`'s `pmsshim-serve` is a standalone `fn main()` helper binary
         // (a loopback PMS server for the simulator), not library code a host runs. Its bind-failure
         // path uses `std::process::exit(1)` in its OWN process, the same class of entry this scan
         // already leaves out for the `storage` helper and `base/src/process.rs`. Skip only this one

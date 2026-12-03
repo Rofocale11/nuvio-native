@@ -64,7 +64,7 @@ use plx_ui::{Rect, Spring};
 use plx_ui::xfade::Xfade;
 use identity::{KeyRegistry, KeyRegion, region_of_elem};
 use layout::{Layout, Block, CONTENT_TOP};
-// Fork Rofocale11: the Catalogs control replaces the fabricated Collections count; the
+// Fork Nuvio: the Catalogs control replaces the fabricated Collections count; the
 // library-options ("…") pill is gone, so `MORE` has no element and no menu.
 use toolbar::{CATALOGS, CRUMB_ROOT, RECOMMENDED, SORTFILTER};
 #[cfg(test)]
@@ -236,7 +236,7 @@ pub struct LibraryScreen {
     keys: KeyRegistry,
     pair: MasterDetail<RailPart, GridPart, Regions>,
     /// The visible favorite names, the current library when outside those shortcuts, followed by
-    /// any temporary visit. Fork Rofocale11: no library-options (`MORE`) stop — the top tabs are
+    /// any temporary visit. Fork Nuvio: no library-options (`MORE`) stop — the top tabs are
     /// the switcher — but `folded` still records the favorites the row could not fit.
     libraries: Vec<(u32, usize)>,
     /// The directory sections the left cluster's name budget hid.
@@ -266,7 +266,7 @@ pub struct LibraryScreen {
     /// `ListingView::catalogs` for the library on view each `sync`: the same library's last answer
     /// is held across a read of nothing (the store holds one listing per section and a pushed page
     /// re-points it), another library's never is.
-    // Fork Rofocale11: replaces the collections count with the addon-catalog selector.
+    // Fork Nuvio: replaces the collections count with the addon-catalog selector.
     catalogs: bool,
     /// The Collections page's header carries the Sort control (the server declared two or more
     /// sorts for the collections listing). A projection of `header`, read by `toolbar_elems`.
@@ -418,7 +418,7 @@ impl LibraryScreen {
 
     /// The header row's stops in focus order, each named by what it is (`"library"`, `"catalogs"`,
     /// `"recommended"`, `"sort"`, `"crumb"`): the per-stop probe the app-tier route tables walk.
-    // Fork Rofocale11: "collections" is now "catalogs"; "more" is no longer a stop.
+    // Fork Nuvio: "collections" is now "catalogs"; "more" is no longer a stop.
     #[cfg(any(test, feature = "test-support"))]
     pub fn probe_header_stops(&self) -> Vec<(&'static str, u32)> {
         self.header_elems().into_iter().map(|elem| (match elem {
@@ -1058,7 +1058,7 @@ impl LibraryScreen {
         self.placed.retain(|(_, placed)| *placed != elem);
         // Each control opens its menu or page; each favorite name requests a section transition.
         match elem {
-            // Fork Rofocale11: the Catalogs control opens the Type menu, which lists this section's
+            // Fork Nuvio: the Catalogs control opens the Type menu, which lists this section's
             // addon catalogs when it advertised any (and the plain type list when it did not).
             CATALOGS => { self.open_menu(crate::registry::LibraryMenuKind::Type, elem, cx, fx); return Handled::Yes; }
             // The Recommended page lists the server's hubs for the library.
@@ -1153,7 +1153,7 @@ impl LibraryScreen {
             GridAction::Unwatched { desired } => plx_data::stores::browse::QueryEdit::Unwatched(desired),
             GridAction::Genre { id } => plx_data::stores::browse::QueryEdit::Genre(id),
             GridAction::LibraryType(kind) => plx_data::stores::browse::QueryEdit::LibraryType(kind),
-            // Fork Rofocale11: a catalog pick is the same deferred query edit as the other four.
+            // Fork Nuvio: a catalog pick is the same deferred query edit as the other four.
             GridAction::Catalog(key) => plx_data::stores::browse::QueryEdit::Catalog(key),
         }));
         if let Some(target) = selected {
@@ -1209,7 +1209,7 @@ impl LibraryScreen {
             LibraryCmd::OpenMenu(kind) => {
                 use crate::registry::LibraryMenuKind as Kind;
                 let anchor = match kind {
-                    // Fork Rofocale11: the Type menu hangs off the Catalogs control; a section with
+                    // Fork Nuvio: the Type menu hangs off the Catalogs control; a section with
                     // no catalogs falls back to the Sort & Filter control's plain type list.
                     Kind::Type if self.catalogs => CATALOGS,
                     Kind::Type | Kind::Sort | Kind::Filter | Kind::SortFilter => SORTFILTER,
@@ -1415,7 +1415,7 @@ impl LibraryScreen {
                     QueryEdit::Unwatched(desired) => GridAction::Unwatched { desired: *desired },
                     QueryEdit::Genre(id) => GridAction::Genre { id: id.clone() },
                     QueryEdit::LibraryType(kind) => GridAction::LibraryType(*kind),
-                    // Fork Rofocale11: the Catalogs menu's pick, staged like every other query edit.
+                    // Fork Nuvio: the Catalogs menu's pick, staged like every other query edit.
                     QueryEdit::Catalog(key) => GridAction::Catalog(key.clone()),
                 };
                 if matches!(&action, GridAction::Unwatched { desired } if *desired == H::listing(cx).unwatched())

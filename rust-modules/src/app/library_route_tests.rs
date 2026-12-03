@@ -362,7 +362,7 @@ fn many_libraries(w: &mut World) {
     assert_eq!(folded, [6, 8, 10, 12], "premise: the folded libraries");
 }
 
-/// A non-favorite visit changes the store and preserves the favorite shortcuts. Fork Rofocale11:
+/// A non-favorite visit changes the store and preserves the favorite shortcuts. Fork Nuvio:
 /// the deleted options menu used to return focus to the selected pill; with no menu, the equivalent
 /// read-out is the visited library's own name on the header.
 fn the_pick_kept_the_favorite_shortcuts(w: &mut World) -> Vec<String> {
@@ -390,7 +390,7 @@ fn nothing_was_picked(w: &mut World) -> Vec<String> {
     fails
 }
 
-/// Fork Rofocale11: the library-options ("…") pill and its Sources menu were removed — the top
+/// Fork Nuvio: the library-options ("…") pill and its Sources menu were removed — the top
 /// Home/Movies/TV Shows tabs are the switcher. The surviving behavior is the temporary visit: the
 /// header shows the non-favorite as its current-library name without moving the favorite shortcuts,
 /// and a fresh tab entry restores the favorite. Make that visit at the store, which is where the
@@ -430,7 +430,7 @@ fn a_non_favorite_visit_keeps_the_favorite_shortcuts_and_a_fresh_entry_selects_n
 
 /// **The header opener stays the lifted, focused control while its menu is up** (design review
 /// S12): the dispatcher names the page's element as the surface's lifted opener, the one decision
-/// the dispatcher's lift pass paints from. Fork Rofocale11: the `+N` library-options opener and its
+/// the dispatcher's lift pass paints from. Fork Nuvio: the `+N` library-options opener and its
 /// Sources menu are gone (the top tabs are the switcher), so only Sort & Filter remains to pin.
 fn the_menu_lifts_its_opener(stop: &'static str) -> impl Fn(&mut World) -> Vec<String> {
     move |w: &mut World| {
@@ -556,7 +556,7 @@ fn the_sort_filter_pill_is_the_lifts_alone_after_the_panel_and_the_glass_consume
     assert!(close.last().is_some_and(|a| *a >= 1.0), "and it ends whole: {close:?}");
 }
 
-// Fork Rofocale11: `a_library_without_collections_has_no_collections_stop` is gone with the count
+// Fork Nuvio: `a_library_without_collections_has_no_collections_stop` is gone with the count
 // probe it tested. The header's first stop is now the addon Catalogs selector; its visibility and
 // label are asserted in the screens tier (`plx_screens` library header tests), which owns the
 // header's content, not this route tier.
@@ -870,7 +870,7 @@ fn a_non_favorite_visit_survives_child_returns_and_ends_when_leaving_library() {
         let mut w = World::new("temporary-library-visit");
         w.open_library();
         w.climb_into_header();
-        // Fork Rofocale11: the library-options menu that used to select the non-favorite is gone;
+        // Fork Nuvio: the library-options menu that used to select the non-favorite is gone;
         // make the visit at the store, then check the navigation that surrounded that selection.
         visit_non_favorite(&mut w);
         assert_eq!(w.bridge.stores().browse.borrow().current_for_test(), 2);

@@ -464,12 +464,12 @@ python3 ci/test_tizen_package.py
 
 python3 ci/test_tizen_log_stamp.py
 
-# Fork Rofocale11: the agent host loop's offline wiring check — public addon list, dev-trigger
+# Fork Nuvio: the agent host loop's offline wiring check — public addon list, dev-trigger
 # names and token grammar. No network, no simulator build, no key value read.
 python3 tools/nuvio-sim.py selftest
-# Fork Rofocale11: the fork's release docs are canonical under docs/nuvio/ but mirrored at the
+# Fork Nuvio: the fork's release docs are canonical under docs/nuvio/ but mirrored at the
 # upstream paths check-package.py reads. Fail the gate if a mirror is missing or has drifted.
 python3 ci/test_nuvio_release_docs.py
-# Fork Rofocale11: the Homebrew Channel feed generator must refuse a manifest that disagrees with
+# Fork Nuvio: the Homebrew Channel feed generator must refuse a manifest that disagrees with
 # its IPK, hash or tag. Its selftest is pure and writes only to a temporary directory.
 python3 ci/nuvio_homebrew.py --selftest

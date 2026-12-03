@@ -125,7 +125,7 @@ pub fn metrics(measure: &dyn Measure, langs: &[super::lint::LintLang]) -> Vec<Me
             ("label.info", tab_info), ("label.chapters", tab_chapters), ("next", next_episode),
             ("credits", watch_credits), ("skip.intro", skip_intro), ("watch.intro", watch_intro), ("skip.credits", skip_credits),
             ("from_beginning", from_beginning), ("go_to_show", go_to_show), ("go_to_movie", go_to_movie),
-            // Fork Rofocale11: the recap copy shares the intro face, so it joins the corpus that
+            // Fork Nuvio: the recap copy shares the intro face, so it joins the corpus that
             // the text-fit lint checks in every shipped language.
             ("skip.recap", skip_recap), ("watch.recap", watch_recap),
         ].into_iter().map(|(role, text)| (role.to_owned(), text.clone())).collect();

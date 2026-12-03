@@ -354,7 +354,7 @@ pub fn sub_traits(s: &Stream) -> SubTraits {
 /// draws them dim with the reason). `active_sub` is the drawn track's index, so a language with
 /// several tracks promotes THAT track to its one root row; it changes with a live pick.
 ///
-/// Fork Rofocale11: a multi-track "yours" language is NOT expanded into its own section on the
+/// Fork Nuvio: a multi-track "yours" language is NOT expanded into its own section on the
 /// root. The old fork collapses it to one row (the active track, or the first) and folds the
 /// remaining variants into the "Other languages" drill-in, so a viewer with many sidecars per
 /// language does not get a wall of tracks up front. Upstream's inline expansion is the flat-list
@@ -374,7 +374,7 @@ pub fn sub_sections(
 
     let mut mine: Vec<(SubTrack, LangGroup, usize)> = Vec::new();
     let mut other: Vec<(SubTrack, LangGroup)> = Vec::new();
-    // Fork Rofocale11: the variants folded out of a multi-track "yours" language join `other`
+    // Fork Nuvio: the variants folded out of a multi-track "yours" language join `other`
     // below, so they stay reachable through the one "Other languages" drill-in.
     let mut other_extras: Vec<(SubTrack, LangGroup)> = Vec::new();
     for (t, group, key) in sub_tracks(subs, offered, names) {
@@ -408,7 +408,7 @@ pub fn sub_sections(
     let mut sections =
         vec![SubSection { header: SubHeader::Subtitles, rows: vec![SubRow::Off, SubRow::ForcedOnly] }];
 
-    // 2. Fork Rofocale11: each "yours" language contributes ONE flat row — the active track when
+    // 2. Fork Nuvio: each "yours" language contributes ONE flat row — the active track when
     // it is in this bucket, else the stream's own `selected`, else the first. The rest of a
     // multi-track bucket goes to `other_extras` so the variants are one level down, not inline.
     // A language folds into "Subtitles" ONLY while that is still the last section built — once a
@@ -432,7 +432,7 @@ pub fn sub_sections(
 
     // 3. "Other languages": ONE drill-in row in its own headerless section — the page behind it is
     // `other`, a row per distinct language (by the grouping the buckets use — "fre" and "fra" are
-    // one), sorted by name. Fork Rofocale11: include the unselected variants of a multi-track
+    // one), sorted by name. Fork Nuvio: include the unselected variants of a multi-track
     // "yours" language in the same collection, so the root row's promise holds on its page.
     other.extend(other_extras);
     other.sort_by_cached_key(|(t, _)| (t.lang.to_ascii_lowercase(), t.kind.rank(), t.i));
@@ -521,7 +521,7 @@ mod tests {
         ];
         let other = SubHeader::Bare; // the Other languages drill-in's own section
 
-        // Fork Rofocale11: both preference orders collapse Russian to ONE flat row, so English and
+        // Fork Nuvio: both preference orders collapse Russian to ONE flat row, so English and
         // Russian both fold into "Subtitles" and Other languages holds French + the Russian variant.
         let sections = layout(&subs, &["eng", "rus"]);
         assert_eq!(headers(&sections), [SubHeader::Subtitles, other.clone(), SubHeader::Bare]);
@@ -552,7 +552,7 @@ mod tests {
 
     #[test]
     fn a_multitrack_yours_language_ranks_full_then_sdh_then_forced_then_commentary() {
-        // Fork Rofocale11: with the top level collapsed, a multi-track "yours" language contributes
+        // Fork Nuvio: with the top level collapsed, a multi-track "yours" language contributes
         // a single flat row (the selected track, or the first by rank when none is selected). The
         // variants remain ranked on the Other languages page, now with the extras folded in.
         let subs = vec![
@@ -568,7 +568,7 @@ mod tests {
         assert_eq!(kinds, [Kind::Full, Kind::Sdh, Kind::Forced, Kind::Commentary]);
     }
 
-    /// Fork Rofocale11: the one root row of a multi-track "yours" language is the DRAWN track (or
+    /// Fork Nuvio: the one root row of a multi-track "yours" language is the DRAWN track (or
     /// the stream's own `selected`, or the first); every sibling goes down to Other languages, so
     /// the root's single row and the drill-in together still offer every track.
     #[test]
@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(
             headers(&sections),
             [SubHeader::Subtitles, SubHeader::Bare, SubHeader::Bare],
-            "Fork Rofocale11: collapsed to one flat row; the unselected track moves to Other languages"
+            "Fork Nuvio: collapsed to one flat row; the unselected track moves to Other languages"
         );
         let m = model(&subs, &[]);
         assert_eq!(m.sections[1].rows, [SubRow::OtherLanguages { languages: 1 }]);

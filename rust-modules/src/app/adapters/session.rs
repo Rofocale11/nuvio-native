@@ -1504,12 +1504,12 @@ mod tests {
         let plan = CommitPlan { authority: plx_plex::plex::session::SaveAuthority::FreshReauthentication,
             ..queued_plan(&plx_plex::plex::session::load()) };
         enqueue_test_commit(&mut adapter, plan);
-        // Fork Rofocale11: assert the commit is QUEUED, not that `take_committed` has not yet
+        // Fork Nuvio: assert the commit is QUEUED, not that `take_committed` has not yet
         // observed it. The old assertion raced the storage worker: under make check's wrapper the
         // worker sometimes finished before `try_recv`, so a correct write failed the test. The
         // regression this test owns is that the write happens at all, asserted below after drain.
         assert_eq!(adapter.commits.len(), 1, "the new sign-in is queued");
-        // Fork Rofocale11: make check runs six test binaries at once; the process-global storage
+        // Fork Nuvio: make check runs six test binaries at once; the process-global storage
         // worker can briefly refuse a thread start there, leaving this commit unsubmitted. Retry
         // the drain/admit a few times like the frame pump does, then require the real result.
         let mut completed = None;

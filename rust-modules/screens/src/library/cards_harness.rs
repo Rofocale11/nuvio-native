@@ -71,7 +71,7 @@ fn listing_of(rks: &[String]) -> plx_data::stores::browse::ListingSnapshot {
     plx_data::browse::view::ListingSnapshot::fixture(sid,
         rks.iter().map(|rk| Some(plx_data::pms::PmsMovie { sid, rk: rk.clone(), title: rk.clone(), ..Default::default() })).collect(),
         vec![("A".into(), rks.len() as i64)])
-        // Fork Rofocale11: the conformance harness's row carries the Catalogs control, not the
+        // Fork Nuvio: the conformance harness's row carries the Catalogs control, not the
         // withdrawn library-options pill.
         .with_catalogs(test_catalogs(), Some(TEST_CATALOGS[0].0))
 }

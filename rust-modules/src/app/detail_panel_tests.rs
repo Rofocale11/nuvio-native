@@ -179,7 +179,7 @@ fn an_alt_sources_anchor_travels_on_its_arg() {
         sid: plx_plex::plex::ServerId::UNSET,
         rk: "m1".into(),
         anchor: [x, y, 300.0, 60.0].map(f32::to_bits),
-        // Fork Rofocale11: the test surface carries the captured Nuvio capability (false here);
+        // Fork Nuvio: the test surface carries the captured Nuvio capability (false here);
         // this fixture only grades the anchor, so no shim is involved.
         nuvio: false,
     };
@@ -318,7 +318,7 @@ fn page_instance(d: &Dispatcher<AppHost>) -> InstanceId {
 #[test]
 fn a_picked_version_plays_that_version_though_its_panel_is_still_closing() {
     use plx_machine::machine::AppCommandOutcome;
-    // Fork Rofocale11: this pick dispatches a process-global play resolve (`route::PLAY_BUSY`);
+    // Fork Nuvio: this pick dispatches a process-global play resolve (`route::PLAY_BUSY`);
     // `World` already holds the one global-test lock, so the cleanup at the end is serialized with
     // every other test that reads `route::play_pending()`.
     let versions = plx_appkit::version_list::sample();
@@ -351,7 +351,7 @@ fn a_picked_version_plays_that_version_though_its_panel_is_still_closing() {
         "the page asked to play the SECOND version, once, and the runner executed it: {}", tap.account());
     assert!(w.d.nav.modals.surfaces.is_empty(), "the panel closed");
     assert!(matches!(w.d.top_arg(), Some(AppArg::Player)), "the pick entered the player");
-    // Fork Rofocale11: cancel the resolve this pick started and join its worker. Without this the
+    // Fork Nuvio: cancel the resolve this pick started and join its worker. Without this the
     // process-global `route::play_pending()` stays latched and a later test (the deeplink preview
     // waits) sees a Play it never asked for. This only withdraws our own fixture's resolve.
     let mut ps = plx_media::route::PlaybackSession::default();

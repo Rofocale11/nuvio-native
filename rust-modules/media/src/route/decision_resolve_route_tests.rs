@@ -75,7 +75,7 @@ fn expired_uri_landing_retires_its_unstarted_logical_resource_once() {
     plx_plex::plex::reset_servers_for_test();
 }
 
-/// Fork Rofocale11: a Resume pressed while a trailer preview is mid-resolve is HELD
+/// Fork Nuvio: a Resume pressed while a trailer preview is mid-resolve is HELD
 /// (`app::content::hold_feature`) until the preview releases the engine. A held play issues no
 /// `request_play`, so the preview's resolve is still the CURRENT generation when its landing
 /// arrives — `pump_play` would call `apply_plan` on it and install the trailer's `PlayingItem`

@@ -196,7 +196,7 @@ fn every_field_row_pushes_its_picker_and_nothing_else() {
     let mut playback = PreferencesPage::new(EntryId(0), Kind::Playback, &crate::registry::capture_fixture());
     let mut audio = loaded_audio_page(&account);
     for (page, fields) in [
-        // Fork Rofocale11: Quality / Direct Play / Uri Engine are hidden on this fork (no shim
+        // Fork Nuvio: Quality / Direct Play / Uri Engine are hidden on this fork (no shim
         // transcoder), but their picker code is retained and tested directly below.
         (&mut playback, vec![PickerKind::HdrOverlay, PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::DolbyVision]),
         (&mut audio, vec![PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor]),
@@ -234,7 +234,7 @@ fn the_field_list_shows_the_value_a_picker_committed_after_the_pop() {
 }
 
 /// The local fields have no snapshot to publish: the list re-reads the session values on its tick.
-/// Fork Rofocale11: the hidden Default-quality row is gone, so this pins the same behaviour on the
+/// Fork Nuvio: the hidden Default-quality row is gone, so this pins the same behaviour on the
 /// first still-listed local row (Dolby Vision); the quality picker itself is tested directly in
 /// `picker_tests.rs` and its `field_readout` remains available below.
 #[test]
@@ -413,7 +413,7 @@ fn playback_rows_are_read_only_while_no_profile_is_seated() {
     let _session = plx_plex::plex::session::TempSession::new("pref-read-only-unseated");
     let mut page = PreferencesPage::new(EntryId(0), Kind::Playback, &crate::registry::capture_fixture());
     assert_eq!(page.copy, plx_os::i18n::msg::settings_playback_unseated(), "the page says to choose a profile");
-    // Fork Rofocale11: the hidden Quality / Direct Play / Uri Engine rows are absent, so they
+    // Fork Nuvio: the hidden Quality / Direct Play / Uri Engine rows are absent, so they
     // cannot be read-only either; the remaining local rows are.
     for field in [PickerKind::HdrOverlay, PickerKind::NextEpisode, PickerKind::DeckPress,
         PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::DolbyVision] {
@@ -479,7 +479,7 @@ fn the_playback_page_names_the_seated_profile_and_follows_the_seat() {
     drive(&mut page, tick(), 0);
     assert_eq!(page.copy, plx_os::i18n::msg::settings_playback_copy_profile("Maya"));
     assert!(page.copy.contains("Maya"));
-    // Fork Rofocale11: use a still-listed Playback row — the Default Quality row is hidden on this fork.
+    // Fork Nuvio: use a still-listed Playback row — the Default Quality row is hidden on this fork.
     let key = RowId::Field(PickerKind::HdrOverlay).key().0;
     assert_eq!(pushed(&drive(&mut page, ScreenEvent::Activate(key), key)), vec![SettingsPage::Picker(PickerKind::HdrOverlay)],
         "a seated profile's rows open");
@@ -548,7 +548,7 @@ fn video_and_playback_lists_video_player_and_up_next() {
     let granted = MarkerPrefsView { scope: 1, intro_granted: true, credits_granted: true, ..Default::default() };
     let all = FieldListInputs { marker_prefs: granted, ..inputs_of(Kind::Playback, None) };
     assert_eq!(fields_of(&all), vec![
-        // Fork Rofocale11: NuvioNative adds the IMDb/Rotten Tomatoes rating-source picker to the
+        // Fork Nuvio: NuvioNative adds the IMDb/Rotten Tomatoes rating-source picker to the
         // Playback page; upstream's expected field list has no such kind. Quality / Direct Play /
         // Uri Engine are hidden (no shim transcoder), so they are absent here.
         PickerKind::DolbyVision, PickerKind::RatingSource,
@@ -557,7 +557,7 @@ fn video_and_playback_lists_video_player_and_up_next() {
     ]);
     let groups = groups_listed(&all);
     assert_eq!(groups.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>(),
-        // Fork Rofocale11: the P2P section follows the three upstream groups.
+        // Fork Nuvio: the P2P section follows the three upstream groups.
         [msg::settings_playback_group_video(), msg::settings_playback_group_player(), msg::settings_playback_group_up_next(), msg::settings_playback_p2p()]);
     assert_eq!(groups[2].1, vec![PickerKind::NextEpisode, PickerKind::DeckPress], "Up next");
     assert!(!fields_of(&all).contains(&PickerKind::SubtitleSize) && !fields_of(&all).contains(&PickerKind::SubtitlePosition) && !fields_of(&all).contains(&PickerKind::SubtitleColor),
@@ -565,7 +565,7 @@ fn video_and_playback_lists_video_player_and_up_next() {
     assert_eq!(["Video", "Player", "Up next"], [msg::settings_playback_group_video(), msg::settings_playback_group_player(), msg::settings_playback_group_up_next()]);
 }
 
-/// Fork Rofocale11: exactly the three PMS-facing playback controls are hidden on this fork, and every
+/// Fork Nuvio: exactly the three PMS-facing playback controls are hidden on this fork, and every
 /// other Playback row stays listed. The picker machinery for the hidden fields is deliberately kept
 /// (the FPS scene boots `picker-quality` directly), so the test also proves that path still resolves.
 #[test]
@@ -591,7 +591,7 @@ fn fork_hides_only_quality_direct_play_and_uri_engine_rows() {
     }
 }
 
-/// Fork Rofocale11: the P2P toggle is a Playback row driven by the published `p2p_enabled` input,
+/// Fork Nuvio: the P2P toggle is a Playback row driven by the published `p2p_enabled` input,
 /// and OK emits the shim-policy command with the flipped value through the shared reply machinery.
 #[test]
 fn fork_p2p_toggle_reads_published_input_and_writes_the_flip() {
@@ -628,7 +628,7 @@ fn intro_and_credits_skip_rows_follow_their_grants_in_the_player_group() {
     let _serial = plx_base::testlock::serial();
     let none = inputs_of(Kind::Playback, None);
     assert_eq!(fields_of(&none), vec![
-        // Fork Rofocale11: NuvioNative's IMDb/Rotten Tomatoes rating-source picker is a Playback
+        // Fork Nuvio: NuvioNative's IMDb/Rotten Tomatoes rating-source picker is a Playback
         // field; upstream's expected list predates it. Quality / Direct Play / Uri Engine are hidden.
         PickerKind::DolbyVision, PickerKind::RatingSource,
         PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::HdrOverlay, PickerKind::NextEpisode, PickerKind::DeckPress]);
@@ -703,7 +703,7 @@ fn every_field_list_row_states_its_own_sentence() {
     let seated = Whose::Profile("Maya".into());
     let sentence = |kind, id: Option<&RowId>, status, force, whose: &Whose|
         row_sentence(kind, id, page, status, if force { DirectPlayMode::Forced } else { DirectPlayMode::Auto }, whose).into_owned();
-    // Fork Rofocale11: this pins the retained PICKER copy, not the field list, so the three hidden
+    // Fork Nuvio: this pins the retained PICKER copy, not the field list, so the three hidden
     // fields stay here even though no Playback row opens them.
     for field in [PickerKind::Quality, PickerKind::DirectPlay, PickerKind::DolbyVision, PickerKind::UriEngine, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking,
         PickerKind::HdrOverlay, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::NextEpisode, PickerKind::DeckPress] {

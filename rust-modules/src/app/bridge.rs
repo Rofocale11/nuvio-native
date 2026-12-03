@@ -363,7 +363,7 @@ impl plx_screens::registry::LibraryLike for AppHost {
     fn listing<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::ListingView<'a> { cx.views.listing }
     fn directory<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::DirectoryView<'a> { cx.views.directory }
     fn section_hubs<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::HubsView<'a> { cx.views.section_hubs }
-    // Fork Rofocale11: the shim has no real Collections count, so the fabricated probe and this
+    // Fork Nuvio: the shim has no real Collections count, so the fabricated probe and this
     // LibraryLike method are gone; the header's slot is now the addon Catalogs selector.
     fn today(cx: &Cx<'_, Self>) -> Option<[i32; 3]> { cx.views.today }
 }
@@ -611,7 +611,7 @@ pub(crate) struct Bridge<'a> {
     pub(super) retained: &'a mut BridgeRetained,
 }
 
-/// Fork Rofocale11: the app-side dedup for focus-dwell shim metadata warms. One worker per
+/// Fork Nuvio: the app-side dedup for focus-dwell shim metadata warms. One worker per
 /// `(sid, rk)` per 60 s; a worker the runner could not start gives its key back so the next rest
 /// retries. Time is a monotonic `Instant` the runner supplies (this is the app layer, not a
 /// machine step), kept as a parameter so the TTL is gradeable without sleeping.
@@ -709,11 +709,11 @@ pub(crate) struct BridgeRetained {
     /// What the last install or removal said, for the page, until it is opened again.
     huds_notice: Option<plx_data::hudpacks::Notice>,
     trace_save: Option<(MachineId, u64, plx_base::storage_worker::TypedTicket<plx_os::playback_trace::Status>)>,
-    // Fork Rofocale11: addressed results from Nuvio shim workers. A worker pushes `(addr, result)`
+    // Fork Nuvio: addressed results from Nuvio shim workers. A worker pushes `(addr, result)`
     // here and wakes the frame gate; `take_live_results` drains them into `AppResults`, and the
     // dispatcher delivers each as `ScreenEvent::Async` to the exact screen instance that asked.
     nuvio_results: std::sync::Arc<std::sync::Mutex<Vec<(plx_machine::machine::Addr, plx_screens::registry::NuvioResult)>>>,
-    // Fork Rofocale11: the (sid, rk) dedup for focus-dwell shim metadata warms, with a 60 s TTL.
+    // Fork Nuvio: the (sid, rk) dedup for focus-dwell shim metadata warms, with a 60 s TTL.
     // Lives in the app runner (not the screen machine), so a refused worker can release its key.
     warm_dedup: WarmDedup,
 
@@ -1824,7 +1824,7 @@ impl Bridge<'_> {
         use plx_plex::plex::{grant, session};
         let before = revision();
         let mut next = self.retained.screen_inputs.clone();
-        // Fork Rofocale11: the P2P Streaming switch is a live shim fact, not a session preference.
+        // Fork Nuvio: the P2P Streaming switch is a live shim fact, not a session preference.
         // Refresh it on every publication so the Settings row flips without a restart; the atomic
         // read is safe here on the frame thread (see `crate::app::nuvio::p2p_enabled`).
         let p2p_enabled = crate::app::nuvio::p2p_enabled();
@@ -1886,7 +1886,7 @@ impl Bridge<'_> {
         // These tokens fence completed publications, not requests. Keep the previous coherent
         // view if a worker or profile publisher moved while facts were copied; retry next pump.
         if revision() != before || grant::revision() != key.0 { return false; }
-        // Fork Rofocale11: `same_facts` compares this field today, but the screens crate owns that
+        // Fork Nuvio: `same_facts` compares this field today, but the screens crate owns that
         // method and an upstream rewrite could drop a fork-only field silently. Compare it here as
         // well so a toggle always bumps the revision the pages key their caches on, with no edit to
         // a file this lane does not own.
@@ -2766,7 +2766,7 @@ fn start_jobs(&mut self, jobs: Vec<plx_data::stores::StoreJob>) -> usize {
         let profile = Self::seated_profile();
         let mut credential = profile.user.as_ref().and_then(plx_plex::plex::session::plex_tv_credential);
         let mut client_id = plx_plex::plex::session::peek().client_id.clone();
-        // Fork Rofocale11: this fork has no plex.tv token, so the store would stop at NoAccount
+        // Fork Nuvio: this fork has no plex.tv token, so the store would stop at NoAccount
         // before the shim-backed Watchlist IO could read anything. A signed-in Nuvio shim is the
         // account; seat a local identity for it. The shim IO ignores these fields — no request is
         // built with them — and the catalog page keeps its own upstream read-out.
@@ -3386,7 +3386,7 @@ impl Bridge<'_> {
                         if self.controlled_failure().is_some() { AppCommandOutcome::Refused }
                         else { AppCommandOutcome::Completed }
                     }
-                    // Fork Rofocale11: a controlled/replay effect is refused by the `external()`
+                    // Fork Nuvio: a controlled/replay effect is refused by the `external()`
                     // codec check above; here the shim call runs on a worker in the app layer.
                     Ok(ExternalAppFx::Nuvio(request)) => {
                         self.execute_nuvio(d, request);
@@ -3715,7 +3715,7 @@ impl Bridge<'_> {
         Some((to, status))
     }
 
-    /// Fork Rofocale11: hand one focus-dwell warm to the store-runner adapter. The clock read, the
+    /// Fork Nuvio: hand one focus-dwell warm to the store-runner adapter. The clock read, the
     /// `client_for` registry read and the worker start live there (an IO port, not this machine);
     /// the dedup state itself is retained on this Bridge so a refused job can release its key.
     fn warm_detail(&mut self, sid: plx_plex::plex::ServerId, rk: &str) {
@@ -3723,7 +3723,7 @@ impl Bridge<'_> {
     }
 
     fn app_effect(&mut self, from: MachineId, fx: InlineAppFx, out: &mut Effects<'_, AppHost>) {
-        // Fork Rofocale11: a warm is a best-effort background GET that installs nothing and that
+        // Fork Nuvio: a warm is a best-effort background GET that installs nothing and that
         // no replay fixture records, so handle it BEFORE the controlled codec check (a scene that
         // rests on a card must not fail on an effect it has no spelling for). The screen emits only
         // this typed command; the worker start and the registry read are here in the app layer.
@@ -3764,7 +3764,7 @@ impl Bridge<'_> {
         }
     }
 
-    /// Fork Rofocale11: run one Nuvio shim call on a worker and post its addressed result back.
+    /// Fork Nuvio: run one Nuvio shim call on a worker and post its addressed result back.
     /// Both the `client_for` registry read and the thread start live here in the APPLICATION layer;
     /// the screen that asked is a machine and does neither. A refused worker still owes its owner
     /// exactly one terminal answer, matching the screen's old `spawn.is_none()` path so no panel is
@@ -3781,7 +3781,7 @@ impl Bridge<'_> {
             NuvioReq::MyList { .. } => NuvioResult::MyList(None),
         };
         let addr = Addr { to, req: RequestId(correlation) };
-        // Fork Rofocale11: the typed-effect refactor moved Nuvio IO off the screen, but the
+        // Fork Nuvio: the typed-effect refactor moved Nuvio IO off the screen, but the
         // dispatcher only delivers an addressed answer when its request is registered as
         // inflight on the asking instance. Without this, EVERY reply (streams, select and
         // My List) is dropped as undeliverable and the panel sits on its empty caption while
@@ -3799,7 +3799,7 @@ impl Bridge<'_> {
             plx_machine::present::wake_from_worker();
         };
         let spawned = match request {
-            // Fork Rofocale11: `retry` bypasses the shim's fault backoff for an explicit viewer
+            // Fork Nuvio: `retry` bypasses the shim's fault backoff for an explicit viewer
             // Retry; an ordinary poll leaves the cached slot alone.
             NuvioReq::Streams { sid, rk, delay_ms, retry, .. } => plx_base::task::spawn("nuvio-stream-list", move || {
                 if delay_ms > 0 { std::thread::sleep(std::time::Duration::from_millis(delay_ms as u64)); }
@@ -3810,7 +3810,7 @@ impl Bridge<'_> {
                 let ok = plx_plex::plex::client_for(sid).is_some_and(|c| c.nuvio_select(&rk, index));
                 emit(NuvioResult::Selected(ok));
             }),
-            // Fork Rofocale11: legacy Detail replay-state read; no UI control asks for it now.
+            // Fork Nuvio: legacy Detail replay-state read; no UI control asks for it now.
             NuvioReq::MyList { sid, rk, saved, .. } => plx_base::task::spawn("nuvio-my-list", move || {
                 let state = plx_plex::plex::client_for(sid).and_then(|c| c.nuvio_library(&rk, saved));
                 emit(NuvioResult::MyList(state));
@@ -4123,7 +4123,7 @@ impl Bridge<'_> {
                 AppMsg::Session(plx_session::auth::owner::SessionEvent::IncidentReported { id, delivery })));
         }
         results.extend(self.take_hubs_results());
-        // Fork Rofocale11: addressed Nuvio shim answers land here, on the frame thread, and join the
+        // Fork Nuvio: addressed Nuvio shim answers land here, on the frame thread, and join the
         // same `AppResults` batch as Session/Hubs. The dispatcher turns each `Addr` into a
         // `ScreenEvent::Async(req, AppMsg::Nuvio(..))` for exactly the requesting screen instance.
         if let Ok(mut nuvio) = self.retained.nuvio_results.lock() {
@@ -4227,7 +4227,7 @@ fn frame_ingest(
     // page is told of it in the frame that first draws it (`MetadataStore::pump_related`).
     rig.stores.metadata.pump_related();
     let (browse_changed, hubs_changed, search_changed) = rig.capture_views(d);
-    // Fork Rofocale11: no Collections count probe to warm on a directory change; the header now
+    // Fork Nuvio: no Collections count probe to warm on a directory change; the header now
     // reads the section's addon catalogs straight from the listing.
     rig.capture_chrome(d);
     rig.deliver_home_commands(d);
@@ -4800,7 +4800,7 @@ pub(crate) fn open_content_panel(
     // (`ContentPanel::surface`), so a new page-owned panel is declared where the screen is. What is
     // this function's is the PRESENTING: refuse a second copy of one already up, hand the
     // container the style through its one-shot handshake, and request the op.
-    // Fork Rofocale11: capture the Nuvio capability at this host boundary, where reading the
+    // Fork Nuvio: capture the Nuvio capability at this host boundary, where reading the
     // client registry is allowed. The Also-available screen needs it to know whether it is a
     // stream picker; it must not read `client_for` from its own machine step.
     let nuvio = subject.is_some_and(|(sid, _)| plx_plex::plex::client_for(sid).is_some_and(|c| c.is_nuvio()));
@@ -6376,7 +6376,7 @@ mod screen_input_publication_tests {
         });
     }
 
-    /// Fork Rofocale11: the P2P switch is a live shim fact, not a session row. Flipping it must
+    /// Fork Nuvio: the P2P switch is a live shim fact, not a session row. Flipping it must
     /// refresh the captured inputs and move the revision on its own, so the Settings row's result
     /// reaches a page already on screen without a restart.
     #[test]

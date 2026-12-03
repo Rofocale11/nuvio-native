@@ -686,7 +686,7 @@ fn free_bytes(path: &Path) -> Option<u64> {
 /// process can plant a symlink there or pre-create the directory under its own uid. So `mkdir`
 /// (never `create_dir_all`, which follows a link at the final component), then open it with
 /// `O_NOFOLLOW` and `fchmod` THAT descriptor once `fstat` says it is a directory `owner` owns.
-// Fork Rofocale11: share one protected 0700 private-directory mechanism with `plx_base::paths`
+// Fork Nuvio: share one protected 0700 private-directory mechanism with `plx_base::paths`
 // instead of keeping a second symlink/ownership check here; the image cache is in `plx_os`, which
 // can depend downward on `plx_base`.
 fn private_dir(path: &Path, owner: u32) -> bool {

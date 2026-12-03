@@ -87,7 +87,7 @@ fn the_ladder_keeps_its_anchor_for_every_line() {
     assert_eq!(home_synopsis(premise(&two)).measure_h(theme::hero::HOME_SYNOPSIS_W), 2.0 * HOME_LABEL_H, "…and the other is elided at two");
     let stack = |hero: &PmsMovie| hero_ladder(hero).0;
     let (s_two, s_one, s_resumed, s_label) = (stack(&two), stack(&one), stack(&resumed), stack(&long_label));
-    // Fork Rofocale11: identity is now TWO lines (the band plus the plot), so the ladder reserves
+    // Fork Nuvio: identity is now TWO lines (the band plus the plot), so the ladder reserves
     // the extra air and raises the title with it; the block's foot stays pinned at 638.
     let plot_h = home_synopsis(PREMISE).measure_h(theme::hero::HOME_SYNOPSIS_W);
     let identity_h = HOME_LABEL_H + theme::space::SM + plot_h;
@@ -145,7 +145,7 @@ fn the_page_draws_episode_show_and_movie_metadata() {
 
 /// **An HDR film says so beside its resolution**; a show (which has no video of its own) and an
 /// SDR film do not.
-/// Fork Rofocale11: the owner wants the plot on Home as well as the identity band. The shim puts
+/// Fork Nuvio: the owner wants the plot on Home as well as the identity band. The shim puts
 /// the addon's `description` in `summary`, so this is the catalogue's own copy, not invented text.
 #[test]
 fn a_movie_and_a_show_show_their_plot_under_the_identity_band() {

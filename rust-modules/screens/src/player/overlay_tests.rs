@@ -1333,7 +1333,7 @@ fn the_player_panels_dim_through_the_container_in_the_neutral_dim_whatever_the_i
 /// row; each stop is resolved at its own centre through the hit map the way the dispatcher does,
 /// then activated by the key the map returned.
 ///
-/// Fork Rofocale11: two tracks of one language now collapse to ONE root row; the sibling is a
+/// Fork Nuvio: two tracks of one language now collapse to ONE root row; the sibling is a
 /// direct pick on the Other languages page, so the click is exercised there.
 #[test]
 fn a_pointer_click_activates_the_row_it_hit_by_key() {
@@ -1355,7 +1355,7 @@ fn a_pointer_click_activates_the_row_it_hit_by_key() {
         english_audio_with_subs(&ps, vec![sub(11, 0, "English", "eng"), sub(22, 1, "English", "eng")]),
     ))));
     let mut page = PlayerOverlayScreen::new(&ps, store.view(), ENTRY, OverlayKind::Tracks { tab: 1 });
-    // Fork Rofocale11: the drawn English track is the one root row; its sibling is folded into
+    // Fork Nuvio: the drawn English track is the one root row; its sibling is folded into
     // the Other languages drill-in, where it is a direct pick. Go there to click it.
     open_row(&mut page, TrackRow::OpenOther);
     assert_eq!(tracks_path(&page), [TrackPage::OtherLanguages]);
@@ -1370,7 +1370,7 @@ fn a_pointer_click_activates_the_row_it_hit_by_key() {
     let Panel::Tracks(menu) = page.panel() else { panic!("Tracks panel") };
     let mut keys = menu.keys();
     assert!(keys.contains(&TrackRow::Sub(1).key().0), "premise: the second track is a direct pick here");
-    // Fork Rofocale11: the Other languages page has a title band with a pointer-only stop; compare
+    // Fork Nuvio: the Other languages page has a title band with a pointer-only stop; compare
     // the ROW stops, which are the ones the panel's focus keys cover.
     let rows: Vec<_> = stops.iter().filter(|s| !plx_ui::page_stack::is_title_key(s.key.elem)).cloned().collect();
     let mut stop_keys: Vec<u32> = rows.iter().map(|s| s.key.elem).collect();
@@ -1542,7 +1542,7 @@ fn menu_anchor_of(page: &PlayerOverlayScreen, name: &str) -> plx_ui::Rect {
     }
 }
 
-/// Fork Rofocale11: the player's `…` menu asks for the playing item's shim streams through a typed
+/// Fork Nuvio: the player's `…` menu asks for the playing item's shim streams through a typed
 /// effect (no registry read, no worker on the frame), and when the addressed answer lands the
 /// Streams drill-in REPLACES the upstream Quality row. Picking a stream reports the shim index as
 /// an ordinary `PlayerReq::More` action for the app to perform.

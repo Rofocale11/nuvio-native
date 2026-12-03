@@ -156,7 +156,7 @@ fn bare(_guard: &plx_base::testlock::Serial, sid: ServerId, rk: &str) -> DetailS
 /// card-conformance matrix runs every harness inside `run_all`'s guard, `cards_harness`).
 pub(super) fn bare_held(sid: ServerId, rk: &str) -> DetailScreen {
     let mut screen = DetailScreen {
-        // Fork Rofocale11: My List state is owned by the Nuvio account backend, so this fixture
+        // Fork Nuvio: My List state is owned by the Nuvio account backend, so this fixture
         // must initialise the fork's list_* fields; upstream's caption_policy is a separate
         // under-posters presentation field, so both coexist in the integrated DetailScreen.
         list_state: None,
@@ -1416,7 +1416,7 @@ fn hero_focus_follows_its_control_when_the_set_grows_under_it() {
 
 #[test]
 fn hero_focus_stays_in_place_when_also_available_lands() {
-    let before = hero::HeroSet { more: false, // Fork Rofocale11: plex item, no My List.
+    let before = hero::HeroSet { more: false, // Fork Nuvio: plex item, no My List.
         watchlist: true,
         go_show: false,
         version: false,
@@ -1425,7 +1425,7 @@ fn hero_focus_stays_in_place_when_also_available_lands() {
         alt: false,
         mark: PosterMark::None,
     };
-    let after = hero::HeroSet { // Fork Rofocale11: plex item, no My List.
+    let after = hero::HeroSet { // Fork Nuvio: plex item, no My List.
         watchlist: true,
         go_show: false,
         version: false,
@@ -1585,7 +1585,7 @@ fn a_landed_view_state_refresh_puts_the_browsed_season_back_and_never_steers_ano
 #[test]
 fn a_pointer_lands_on_the_capsule_the_unfurl_drew() {
     let y = 812.0;
-    let set = hero::HeroSet { more: false, // Fork Rofocale11: plex item, no My List.
+    let set = hero::HeroSet { more: false, // Fork Nuvio: plex item, no My List.
         watchlist: true,
         go_show: false,
         version: false,
@@ -2562,7 +2562,7 @@ fn preview_already_played_is_a_plain_key_match() {
     assert!(super::preview_already_played(Some("rk1"), "rk1"));
 }
 
-/// Fork Rofocale11: a trailer the viewer dismissed by walking off the hero must use the same
+/// Fork Nuvio: a trailer the viewer dismissed by walking off the hero must use the same
 /// play-once slot natural EOS writes. Otherwise returning to the hero after five UP keys dwells
 /// again and spends a second Load + `videoplane: BOUND` edge (the 2026-11-27 `swap=46.7ms` spike).
 #[test]
@@ -2859,7 +2859,7 @@ fn play_item(effects: &[plx_machine::machine::Stamped<TestHost>]) -> Option<(&Pl
     })
 }
 
-// Fork Rofocale11: the streams picker's addressed answer starts the picked stream immediately. A
+// Fork Nuvio: the streams picker's addressed answer starts the picked stream immediately. A
 // dismissed picker sends no message, so this is the only path that plays without a Play press.
 #[test]
 fn a_movie_stream_pick_plays_the_movie() {
@@ -5288,7 +5288,7 @@ fn the_bookmark_disc_press_emits_the_item_menu_write() {
     assert_eq!(item_menu_acts(&fx), vec![crate::registry::ItemMenuAction::WatchlistRemove(WL_GUID.into())]);
 }
 
-// Fork Rofocale11: a shim row is a `nuvio://` guid with a numeric ratingKey. It must get the same
+// Fork Nuvio: a shim row is a `nuvio://` guid with a numeric ratingKey. It must get the same
 // bookmark disc and the same Add/Remove writes as a plex item, and the older named My List button
 // must stand down once the disc exists (the old fork had one control, not two).
 #[test]
@@ -6265,7 +6265,7 @@ fn the_play_pill_reads_disabled_when_no_playback_driver_is_composed() {
     assert!(inks[0].is_some() && inks[0] != inks[1], "a driver composed: the ordinary ink");
 }
 
-/// Fork Rofocale11: a Nuvio item's addon sources belong in the Streams menu only. The detail page
+/// Fork Nuvio: a Nuvio item's addon sources belong in the Streams menu only. The detail page
 /// used to also offer the same ranked list as Play Version; that left the Streams menu empty while
 /// Play Version had every source (owner report on 45UR7500PSC).
 #[test]
@@ -6286,7 +6286,7 @@ fn a_normal_item_keeps_its_play_version_disc() {
     assert!(screen.hero_set(test_store().view()).version, "upstream's Play Version is untouched for Plex items");
 }
 
-/// Fork Rofocale11: on a Nuvio show an episode still opens the same two-level Streams picker the
+/// Fork Nuvio: on a Nuvio show an episode still opens the same two-level Streams picker the
 /// hero pill opens, carrying THAT episode's ratingKey — it does not open its detail page or play
 /// the file the shim happened to leave in `Media[0]`. A plain Plex show keeps the old direct play.
 #[test]

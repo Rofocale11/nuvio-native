@@ -527,7 +527,7 @@ pub fn transport_mark(
 //  * the support facts (version · firmware · set · failure code) — one dim footer line at the
 //    foot of the screen, always; there is no *Details* control.
 
-/// Fork Rofocale11: the fork has no Plex account and no subscription tier, so the README note must
+/// Fork Nuvio: the fork has no Plex account and no subscription tier, so the README note must
 /// not name an upstream product. Plain words, not a translated product name.
 const SUBSCRIPTION: &str = "premium features";
 

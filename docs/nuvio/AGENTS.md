@@ -26,16 +26,16 @@ routes, `plx_plex::identity::PRODUCT`) stay upstream's: rebranding must not chan
 **Ownership is decided by the live upstream tree, not by a directory, an audit label, or who wrote
 the code.** A path is upstream-owned exactly when it exists on `upstream/main`; check with
 `python3 tools/fork-file-owner.py <path>`, and use `--audit` to find misplaced markers. Only those
-paths can conflict on an upstream merge. **Never put `Fork Rofocale11:` in a fork-only file** —
+paths can conflict on an upstream merge. **Never put `Fork Nuvio:` in a fork-only file** —
 `pmsshim/`, `stremio/`, `nuvio-probe/`, `nuvio-store/` and the other fork-only paths never meet
 upstream in a merge. Use a plain why-comment there instead; the marker means "a future upstream
 merge must re-apply this edit here", and on a fork-only file that message is false.
 
-For any file owned upstream that this fork edits, put the literal string `Fork Rofocale11:` in a
+For any file owned upstream that this fork edits, put the literal string `Fork Nuvio:` in a
 comment beside the edit, with a sentence explaining *why*, not just *what*. Examples:
 
 ```rust
-// Fork Rofocale11: the Nuvio account has no plex.tv row, so ...
+// Fork Nuvio: the Nuvio account has no plex.tv row, so ...
 ```
 
 Formats that have no comment syntax (generated lockfiles, JSON, some Markdown prose) cannot carry
@@ -60,7 +60,7 @@ This is not tidiness, it is the cost of merging. Every line we edit in an upstre
 someone has to reconcile the next time `upstream/main` moves that file; a fork-owned file never
 conflicts, no matter how much upstream changes around it. Before writing a feature, ask "can this
 be a new file?" and only touch upstream code when the answer is no. When it is no, keep the edit to
-the minimum (a `mod`, a variant, a branch) with a `Fork Rofocale11:` marker and a record in
+the minimum (a `mod`, a variant, a branch) with a `Fork Nuvio:` marker and a record in
 `MERGE-AUDIT.md`. Deleting an upstream feature outright is the expensive way to "remove" it: the
 code stays and is simply not offered on fork content, as with the player's quality ladder and the
 Nuvio Streams picker.

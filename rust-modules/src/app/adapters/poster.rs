@@ -79,7 +79,7 @@ pub(crate) fn take_upload_stats() -> (u32, u64) {
     )
 }
 
-const PT_CAP: usize = 96; // Fork Rofocale11: restored from the old fork — fewer cold-row evictions
+const PT_CAP: usize = 96; // Fork Nuvio: restored from the old fork — fewer cold-row evictions
 /// Decoded pixels waiting for upload, independent of the persistent and GPU cache budgets.
 /// Existing active decodes can exceed this threshold; no further demand work starts until
 /// the upload queue drains. This prevents a fast disk from queuing 64 large backdrops.
@@ -160,7 +160,7 @@ struct Pslot {
     /// external logo URL wrapped in a resizer link stayed a skeleton. A `String` has no such
     /// ceiling; [`set_key`] reuses its capacity, so a warm store claims without allocating.
     key: String,
-    // Fork Rofocale11: the old fork's one-word identity for `key` (token excluded), written only by
+    // Fork Nuvio: the old fork's one-word identity for `key` (token excluded), written only by
     // `set_key`. The slot scan is 96 comparisons per probe on EVERY visible tile of EVERY page
     // walk; comparing one word keeps that scan off the render thread's critical path.
     art: u64,
@@ -421,7 +421,7 @@ fn same_art(s: &Pslot, srv: ServerId, key: &[u8]) -> bool {
     same_art_h(s, srv, key, art_hash(key))
 }
 
-/// Fork Rofocale11: [`same_art`] with the probe's hash already computed — what `lookup`'s slot scan
+/// Fork Nuvio: [`same_art`] with the probe's hash already computed — what `lookup`'s slot scan
 /// calls so 96 slots cost integers, not 96 `memcmp`s plus two token scans. The stored hash and the
 /// token-less compare both come from the bytes the slot actually holds; a collision still answers
 /// on the full comparison, never a wrong picture.
@@ -527,7 +527,7 @@ fn key_bytes(s: &Pslot) -> &[u8] {
 fn set_key(s: &mut Pslot, key: &str) {
     s.key.clear();
     s.key.push_str(key);
-    // Fork Rofocale11: hash the STORED bytes, not the argument — the slot must answer for what it
+    // Fork Nuvio: hash the STORED bytes, not the argument — the slot must answer for what it
     // can actually match, and `set_key` is the one writer of those bytes.
     s.art = art_hash(key_bytes(s));
 }
@@ -1138,7 +1138,7 @@ fn lookup(srv: ServerId, key_s: &str, touch: Touch) -> (Hit, Warm) {
     // a stored server under plex.tv's current grant for the same user moves `token_gen` (and the
     // key's `X-Plex-Token`) but not the art — the owner's "every poster blinks when the server is
     // reached" (imgtrace `cause=key_changed`, 2026-09-30).
-    // Fork Rofocale11: one hash per probe, not one per slot — this loop runs for every visible tile
+    // Fork Nuvio: one hash per probe, not one per slot — this loop runs for every visible tile
     // on all three page walks.
     let probe = art_hash(key_s.as_bytes());
     for i in 0..PT_CAP {
@@ -1335,7 +1335,7 @@ fn lookup(srv: ServerId, key_s: &str, touch: Touch) -> (Hit, Warm) {
         Some(i) => i,
         None => { trace::outcome("store_full"); return (None, Warm::Full) } // all visible: skip
     };
-    // Fork Rofocale11: a P_DECODED slot holds a worker-owned buffer; every other holder is a C
+    // Fork Nuvio: a P_DECODED slot holds a worker-owned buffer; every other holder is a C
     // allocation, and the two must be released by their own allocator.
     let (was_ready, was_decoded, old_px) = (g.slots[idx].state == P_READY, g.slots[idx].state == P_DECODED, g.slots[idx].px);
     let (old_w, old_h) = (g.slots[idx].pw, g.slots[idx].ph);
@@ -1603,7 +1603,7 @@ pub(crate) fn begin_frame() -> Vec<ResourceOutcome> {
     results
 }
 
-/// Fork Rofocale11: the old fork's worker-side ownership of decoded pixels. Converting the decoder's
+/// Fork Nuvio: the old fork's worker-side ownership of decoded pixels. Converting the decoder's
 // C allocation into a Rust-owned buffer on the RENDER thread cost 8-82 ms of a 16.7 ms frame in page
 // faults on a fresh multi-megabyte allocation; a worker has the same copy and no deadline. A slot in
 // P_DECODED therefore holds an `owned_px` buffer, and every other holder is a C allocation that goes
@@ -2096,7 +2096,7 @@ fn bake_fan(
     fan::bake(&mut WorkerFanIo { client, srv, rk, cache_gen, disk, token_gen, profile })
 }
 
-/// Fork Rofocale11: the request box a built key names (`width`/`height` from the transcode path).
+/// Fork Nuvio: the request box a built key names (`width`/`height` from the transcode path).
 /// `None` for a fan key or anything the builder did not size.
 fn request_box(key: &str) -> Option<(c_int, c_int)> {
     let query = key.split_once('?')?.1;
@@ -2107,11 +2107,11 @@ fn request_box(key: &str) -> Option<(c_int, c_int)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-/// Fork Rofocale11: the largest box that is still a CARD's. Above it the box is a drawn size (the
+/// Fork Nuvio: the largest box that is still a CARD's. Above it the box is a drawn size (the
 /// Home hero's 1280×720), so the box alone bounds the decode.
 const CAP_BOX_MAX_PX: i64 = 500 * 750;
 
-/// Fork Rofocale11: downscale a decoded RGBA image in place (the old fork's `cap_dims` follow-up).
+/// Fork Nuvio: downscale a decoded RGBA image in place (the old fork's `cap_dims` follow-up).
 /// Some addon CDNs (btttr.cc) answer 500×750 for a 250×375 card: 1.5 MB of RGBA, over
 /// `tex::RESIDENCY_BYTES`, which makes every fast-scroll poster a solo `Residency` frame (fps
 /// 44–54 with `budget …/solo:residency` on the TV). Keeping it under the threshold leaves it an
@@ -2190,7 +2190,7 @@ fn load_content_png<T>(url: &str, sha: plx_data::hudpacks::Sha, cache_gen: u64,
 }
 
 fn poster_worker() {
-    // Fork Rofocale11: a poster has no deadline, the frame waiting on it does. Let the frame thread
+    // Fork Nuvio: a poster has no deadline, the frame waiting on it does. Let the frame thread
     // win the cores whenever they contend (`task::yield_to_frame_thread`'s doc carries the TV
     // reading this answers — `loop=6` on a cold Library load with nothing being uploaded).
     plx_base::task::yield_to_frame_thread();
@@ -2278,7 +2278,7 @@ fn poster_worker() {
                 });
                 if let Some((p, dw, dh)) = loaded.art {
                     (px, w, h) = (p, dw, dh);
-                    // Fork Rofocale11: the old fork's oversized-art cap. Without it a btttr.cc card
+                    // Fork Nuvio: the old fork's oversized-art cap. Without it a btttr.cc card
                     // decode is a solo `Residency` take on every fast scroll, which is exactly the
                     // spinner + `budget …/solo:residency` seen on the TV.
                     let capped = request_box(&key_s)
@@ -2304,7 +2304,7 @@ fn poster_worker() {
             let s = &mut g.slots[idx];
             if s.gen == gen && s.state == P_LOADING {
                 if cache_gen == plx_os::imgcache::generation() && !px.is_null() {
-                    // Fork Rofocale11: own the pixels here, on the worker. The render thread used
+                    // Fork Nuvio: own the pixels here, on the worker. The render thread used
                     // to pay the page faults for this conversion on a frame it had to present.
                     s.px = owned_px(px, w, h);
                     s.pw = w;
@@ -2349,7 +2349,7 @@ fn queue_refresh(
     }
 }
 
-/// Fork Rofocale11: four fetch + decode workers on every set. The old fork measured a cold Home
+/// Fork Nuvio: four fetch + decode workers on every set. The old fork measured a cold Home
 /// row at ≈4 s with two workers and ≈1.2 s at four (imgtrace 2026-11-02: 20 identities in one row,
 /// 450–600 ms each, mostly the shim's upstream fetch), and this fork's tier had lost that floor:
 /// the TV got two workers, or three only when both cores and RAM could be read. The work is mostly
@@ -2411,7 +2411,7 @@ pub(crate) fn shutdown() {
             g.slots[i] = Pslot::ZERO;
         }
     }
-    // Fork Rofocale11: release by owner — a P_DECODED slot holds a worker-owned Box, others C pixels.
+    // Fork Nuvio: release by owner — a P_DECODED slot holds a worker-owned Box, others C pixels.
     for (px, owned, w, h) in to_free {
         free_pixels(px, owned, w, h);
     }
@@ -4188,7 +4188,7 @@ mod tests {
         }
     }
 
-    /// Fork Rofocale11: the slot scan's hash must describe the bytes the slot actually holds, and
+    /// Fork Nuvio: the slot scan's hash must describe the bytes the slot actually holds, and
     /// must ignore a refreshed credential. Without this the 96-slot scan pays two token scans and a
     /// ~250-byte comparison per visible tile on every page walk.
     #[test]
@@ -4316,7 +4316,7 @@ mod tests {
         assert_eq!(builds.get(), 4);
     }
 
-    /// Fork Rofocale11: the count is a floor, not a tier on what the set reports. A set that
+    /// Fork Nuvio: the count is a floor, not a tier on what the set reports. A set that
     /// cannot say how many cores or how much RAM it has gets the same four as one that can.
     #[test]
     fn every_set_gets_four_poster_workers() {
@@ -4735,7 +4735,7 @@ mod tests {
         assert_eq!(run(&mut slots, &second), 0);
     }
 
-    /// Fork Rofocale11: an oversized CDN poster must be capped to the card box so its upload is an
+    /// Fork Nuvio: an oversized CDN poster must be capped to the card box so its upload is an
     /// ordinary `Poster` take, not a solo `Residency` frame. TMDB's smaller art is left alone.
     #[test]
     fn an_oversized_card_poster_is_capped_to_the_box() {

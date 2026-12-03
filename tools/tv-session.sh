@@ -6,7 +6,7 @@
 #   tv-session.sh status         re-assert an existing session without disturbing it
 #   tv-session.sh key <token>…   send key tokens (down, ok, back, play, pause, stop, …); never `focus:`,
 #                                `press:` or `state:` (the three verbs below are their one door)
-# Fork Rofocale11: the Nuvio TV benchmark needs an exact 0.5 s cadence; `key`'s per-token time box
+# Fork Nuvio: the Nuvio TV benchmark needs an exact 0.5 s cadence; `key`'s per-token time box
 # made a 15-key walk arrive at ~2.5 s per key, so keyseq sends the whole walk in ONE ssh command.
 #   tv-session.sh keyseq <gap> <token>…
 #                                send a whole key walk in ONE ssh command, spacing the FIFO writes
@@ -1069,7 +1069,7 @@ selftest_fifo() {
   done
   # fifo_send: a refusal sends nothing, a word is sent as one ssh command carrying the escaped quote.
   _real_tv=$(declare -f tv)
-  # Fork Rofocale11: the FIFO-uid probe below calls tvq, so the offline selftest needs a stub —
+  # Fork Nuvio: the FIFO-uid probe below calls tvq, so the offline selftest needs a stub —
   # otherwise `tv-session.sh selftest` would open an ssh connection to the television.
   _real_tvq=$(declare -f tvq)
   tv() { sent_to_tv=1; sent_arg=$1; }
@@ -1132,7 +1132,7 @@ selftest_door() {  # $1 = scratch file, then the door and its words
   local marker=$1 rc
   shift
   : > "$marker"
-  # Fork Rofocale11: keyseq asks tvq for the FIFO owner, so stub it here too — this selftest must
+  # Fork Nuvio: keyseq asks tvq for the FIFO owner, so stub it here too — this selftest must
   # never open an ssh session to the television.
   ( tv() { printf '%s\n' "$1" >> "$marker"; }; tvq() { :; }; require_lock() { :; }; info() { :; }; "$@" ) >/dev/null 2>&1; rc=$?
   printf '%s %s' "$rc" "$(grep -c . "$marker")"
@@ -1152,7 +1152,7 @@ selftest_key_doors_in() {  # $1 = scratch file
   local -a refused=(
     "cmd_key press:home.continue.card.0" "cmd_key focus:nav.watchlist" "cmd_key state:abc"
     "cmd_key back press:home.continue.card.0" "cmd_key press:home.hero.play back"
-    # Fork Rofocale11: keyseq refuses the same id tokens and a bad/zero gap before sending anything.
+    # Fork Nuvio: keyseq refuses the same id tokens and a bad/zero gap before sending anything.
     "cmd_keyseq 0.5 press:home.continue.card.0" "cmd_keyseq abc down" "cmd_keyseq 0 down"
     "cmd_press home.hero.play" "cmd_press home.hero.info" "cmd_press home.hero.watchlist"
     "cmd_press itemmenu.play" "cmd_press itemmenu.watchlist_remove" "cmd_press itemmenu.version.0"
@@ -1178,7 +1178,7 @@ selftest_key_doors_in() {  # $1 = scratch file
 press:x")" = "2 0" ] || { bad "key sent a word with a newline in it"; return 1; }
   # the doors that stay open: key tokens through `key`/`click`, and the ids through their verbs
   [ "$(selftest_door "$m" cmd_key back ok)" = "0 2" ] || { bad "key did not send two key tokens"; return 1; }
-  # Fork Rofocale11: keyseq batches a whole walk into ONE tv call, spaced by the set-side gap.
+  # Fork Nuvio: keyseq batches a whole walk into ONE tv call, spaced by the set-side gap.
   [ "$(selftest_door "$m" cmd_keyseq 0.5 down down)" = "0 1" ] || { bad "keyseq did not batch two keys into one call"; return 1; }
   grep -q 'sleep 0.5' "$m" && grep -q "'down'" "$m" || { bad "keyseq did not space the FIFO writes by 0.5s"; return 1; }
   [ "$(selftest_door "$m" cmd_click 10 20)" = "0 1" ] && grep -q "'ck:10,20'" "$m" || { bad "click did not send ck:10,20"; return 1; }
@@ -1445,7 +1445,7 @@ fifo_write() {  # $1 = one token; prints the one remote statement that writes it
 # Returns 2 (and sends nothing) for a word `fifo_write` refuses, else 0: the remote `kill` that ends the
 # time box exits non-zero whenever the write finished, so its status says nothing about the send.
 fifo_send() {  # $1 = one token
-  # Fork Rofocale11: the Nuvio debug app's remote FIFO is created by its jailed uid (mode 0660),
+  # Fork Nuvio: the Nuvio debug app's remote FIFO is created by its jailed uid (mode 0660),
   # and this firmware refuses a root write while the old code swallowed that error — so keep token
   # injection working by writing as the FIFO's owner. The rest of this comment explains the shape.
   # The FIFO is created by the jailed app (mode 0660, owner = its uid) and on this firmware root
@@ -1500,7 +1500,7 @@ cmd_key() {
   send_tokens "$@"
 }
 
-# Fork Rofocale11: a graded Nuvio TV walk needs an exact cadence (0.5 s between keys). `key` spends
+# Fork Nuvio: a graded Nuvio TV walk needs an exact cadence (0.5 s between keys). `key` spends
 # two seconds in fifo_send's remote time box PER token, so driving 15 keys one verb at a time makes
 # the walk ~2.5 s per key instead of 0.5 s. keyseq sends the WHOLE walk in ONE ssh command and spaces
 # the FIFO writes on the set, reusing fifo_write's escaping and the jailed-uid write unchanged.
@@ -2003,7 +2003,7 @@ case "${1:-}" in
   background|foreground|fg) cmd_lifecycle "$@" ;;
   status) shift; cmd_status ;;
   key)    shift; cmd_key "$@" ;;
-  # Fork Rofocale11: the benchmark's exact-cadence walk door, one ssh command for the whole leg.
+  # Fork Nuvio: the benchmark's exact-cadence walk door, one ssh command for the whole leg.
   keyseq) shift; cmd_keyseq "$@" ;;
   click)  shift; cmd_click "$@" ;;
   focus)  shift; cmd_focus "$@" ;;

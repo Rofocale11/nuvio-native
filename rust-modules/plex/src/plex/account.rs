@@ -168,7 +168,7 @@ fn discover_resolved() -> DiscoverBase {
 /// (`discover.rs`) and the Watchlist (`watchlist.rs`) both build their URLs on it, so a stand-in
 /// armed for one serves the other and neither can reach the real host behind the other's back.
 pub fn discover() -> String {
-    // Fork Rofocale11: the old fork routes Nuvio's Discover reads (person biography, filmography)
+    // Fork Nuvio: the old fork routes Nuvio's Discover reads (person biography, filmography)
     // to the installed in-process shim. The merge dropped this, so the app dialled
     // `discover.provider.plex.tv` with no Plex credential and every person page returned 401 with
     // no info and no filmography. Read on EVERY call: the shim installs itself during boot, after
@@ -176,12 +176,12 @@ pub fn discover() -> String {
     local_discover().unwrap_or_else(|| discover_resolved().base)
 }
 
-/// Fork Rofocale11: the Discover base the installed local server names, if usable.
+/// Fork Nuvio: the Discover base the installed local server names, if usable.
 fn local_discover() -> Option<String> {
     resolve_local_base(plx_base::local_server::get().map(|local| local.origin.as_str()))
 }
 
-/// Fork Rofocale11: a local origin is followed only when it is plain `http` to a loopback address —
+/// Fork Nuvio: a local origin is followed only when it is plain `http` to a loopback address —
 /// the same rule every Discover trigger obeys, so a hostile server cannot steer the account token.
 fn resolve_local_base(local: Option<&str>) -> Option<String> {
     local
@@ -268,7 +268,7 @@ const AUDIO_PREFERENCES_FAILURE_TTL_MAX: Duration = Duration::from_secs(10 * 60)
 
 /// The account-language input consumed by the playback route. `None` is a successful, explicit
 /// "do not auto-select audio" / unset answer, distinct inside the cache from a failed request.
-// Fork Rofocale11: serde is added so the Nuvio account's language picks can round-trip through the
+// Fork Nuvio: serde is added so the Nuvio account's language picks can round-trip through the
 // single redb file; the Plex account DTO conversion below is untouched.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AudioPreferences {
@@ -1734,7 +1734,7 @@ mod tests {
     use super::{permit_read, resolve_discover, resolve_local_base, DiscoverSource, DISCOVER};
     use std::time::Duration;
 
-    /// Fork Rofocale11: the in-process shim is the Discover base ONLY when it is plain loopback
+    /// Fork Nuvio: the in-process shim is the Discover base ONLY when it is plain loopback
     /// http — the same rule every trigger obeys, so a hostile server cannot steer the token.
     #[test]
     fn the_local_server_is_the_discover_base_only_when_it_is_plain_loopback_http() {

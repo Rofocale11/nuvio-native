@@ -226,7 +226,7 @@ plane or device frame rate.
 ## File map
 
 - `rust-modules/src/app/nuvio/nuvio_debug.rs` — `Mode::{Normal,Fake,Live}`, trigger reads, addon install.
-- `rust-modules/src/app/nuvio.rs` — one routed branch for the addon set; both upstream-file edits carry `Fork Rofocale11:`.
+- `rust-modules/src/app/nuvio.rs` — one routed branch for the addon set; both upstream-file edits carry `Fork Nuvio:`.
 - `rust-modules/pmsshim/src/shim_fake.rs` — unchanged fixed fake backend, now only for `nuviofake`.
 - `tests/nuvio-public-addons.json` — tracked public addon URLs.
 - `tools/nuvio-sim.py` — the one-command agent driver.

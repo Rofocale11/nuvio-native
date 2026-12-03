@@ -141,7 +141,7 @@ impl LibraryScreen {
                 (title, owner, server)
             }))
             .flatten();
-        // Fork Rofocale11: a catalog and a genre/unwatched filter are part of what the reader is
+        // Fork Nuvio: a catalog and a genre/unwatched filter are part of what the reader is
         // looking at, so the capsule names them beside the library and the criterion it already
         // carried. Both are read from the same published listing the grid draws.
         let catalog = name.as_ref().and_then(|_| self.current_catalog(f.cx)).unwrap_or_default();

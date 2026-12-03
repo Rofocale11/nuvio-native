@@ -27,7 +27,7 @@ const DISPLAY: &dyn plx_os::tv::sink::DisplaySink = SINK;
 /// cannot be read (not expected on a device), which the table's `layout` states. `paths` spells the same
 /// directory once more, as the migration source for the pre-flavour `auth.json`; a test below holds the two
 /// together.
-// Fork Rofocale11: the shipped install is Nuvio Native's app id; upstream's id names a different
+// Fork Nuvio: the shipped install is Nuvio Native's app id; upstream's id names a different
 // package on the set, so naming it here would point the migration source at another install.
 const INSTALL_DIR: &str = "/media/developer/apps/usr/palm/applications/com.nuvionative.app";
 
@@ -281,7 +281,7 @@ pub extern "C" fn plex_run(pms_host: *const c_char, pms_port: c_int) -> c_int {
 /// credentials, see `plx_os::storage::client`), not a statement that this is a webOS build; the helper's
 /// own wire type keeps the wake-up out of `tv::StorageHooks`.
 fn plex_main(pms_host: *const c_char, pms_port: c_int) -> ! {
-    // Fork Rofocale11: no helper binary is packaged and the storage client now dispatches to the
+    // Fork Nuvio: no helper binary is packaged and the storage client now dispatches to the
     // in-process redb backend, so there is no LS2 service to wake. Upstream's activator remains
     // installed nowhere; the upstream call is intentionally dropped here.
     plx_gfx::gfx::install_clear_probe(crate::system::frame_probe_waiting, crate::system::frame_probe_acquired);
@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(SERVICES.libraries.egl, ["libEGLfk.so.2", "libEGL.so.1", "libEGL.so"]);
         assert_eq!(
             SERVICES.layout.fallback_dir,
-            // Fork Rofocale11: the two spellings must agree on the Nuvio Native install id.
+            // Fork Nuvio: the two spellings must agree on the Nuvio Native install id.
             "/media/developer/apps/usr/palm/applications/com.nuvionative.app"
         );
         // The same directory `paths` names as the shipped install's migration source: on a shipped (no

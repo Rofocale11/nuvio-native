@@ -1,4 +1,4 @@
-// Fork Rofocale11: PageResult now carries the shim's advertised `catalogs`; the `catalogs: None`
+// Fork Nuvio: PageResult now carries the shim's advertised `catalogs`; the `catalogs: None`
 // fields in this file are mechanical additions to its struct literals.
 //! The three-state fetch machine (section, source, and the (source, section) table):
 //! Loading/Ready/Failed derivation and multi-source table identity.

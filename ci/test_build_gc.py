@@ -1531,7 +1531,7 @@ def copy_tree(src, dst):
         spec = importlib.util.spec_from_file_location("oguard", ROOT / ".claude/hooks/outbound-guard.py")
         guard = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(guard)
-        # Fork Rofocale11: NuvioNative's Stremio addon keeps its real PMS host + X-Plex-Token in
+        # Fork Nuvio: NuvioNative's Stremio addon keeps its real PMS host + X-Plex-Token in
         # rust-modules/stremio/nuvio.local.env, a gitignored PRIVATE file (README/ARCHITECTURE in
         # docs/nuvio/). It is a sibling of the generic `local.env` below but a distinct .gitignore
         # pattern; without naming it here the test misclassifies it as rebuildable build output,

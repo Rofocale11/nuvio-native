@@ -75,7 +75,7 @@ def apt_update_problems(name, text):
 
 
 # `curl` as a shell COMMAND must be bounded. Listing curl as an apt package (or mentioning it in
-# prose on a `run:` line) is not a fetch and must not be flagged: Fork Rofocale11's build-ipk.yml
+# prose on a `run:` line) is not a fetch and must not be flagged: Fork Nuvio's build-ipk.yml
 # installs curl alongside build-essential, which used to trip the old any-token matcher.
 CURL_COMMAND = re.compile(r"(?:^\s*|[;&|]\s*|\(\s*)(?:(?:sudo|timeout\s+\S+|env\s+[^;&|]+)\s+)*curl\s")
 

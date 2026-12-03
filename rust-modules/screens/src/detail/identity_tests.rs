@@ -64,7 +64,7 @@ impl crate::registry::MetadataLike for TestHost {
 // container lifecycle seams, without requiring a configured server or a graphics context.
 fn body(entry: EntryId, rk: &str) -> DetailScreen {
     DetailScreen {
-        // Fork Rofocale11: My List state is owned by the Nuvio account backend, so this fixture
+        // Fork Nuvio: My List state is owned by the Nuvio account backend, so this fixture
         // must initialise the fork's list_state/list_pending/list_error/list_mailbox fields;
         // upstream's caption_policy is a separate under-posters presentation field and both must
         // be present in the integrated DetailScreen.

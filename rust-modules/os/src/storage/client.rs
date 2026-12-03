@@ -382,7 +382,7 @@ static START_GATE: std::sync::Mutex<StartGate> = std::sync::Mutex::new(StartGate
 fn transact(command: Request) -> Result<Response, ClientError> {
     let _block = plx_base::task::assert_may_block(const { &plx_base::task::BlockingLabel::new("storage helper transact") });
     failure::clear();
-    // Fork Rofocale11: Nuvio Native keeps NO DB8 record and ships NO helper. The same wire
+    // Fork Nuvio: Nuvio Native keeps NO DB8 record and ships NO helper. The same wire
     // protocol is dispatched in process against the single redb file; the socket path below is
     // retained only for the upstream helper and is never reached in a fork build.
     match super::redb_backend::dispatch(command) {

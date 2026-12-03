@@ -153,7 +153,7 @@ enum BodyPolicy {
     Api,
     Bulk,
     Probe { max: usize, timeout_s: i32, learn_pin: bool },
-    // Fork Rofocale11: a Nuvio `/decision` can be silent for up to 30 s while the torrent engine
+    // Fork Nuvio: a Nuvio `/decision` can be silent for up to 30 s while the torrent engine
     // finds peers, so the caller's absolute deadline must be the ONLY timer. `liveness: true`
     // keeps the ordinary inactivity watchdog for every other deadline-bearing request.
     Deadline { at: std::time::Instant, liveness: bool },
@@ -235,7 +235,7 @@ pub fn request_until_outcome(
     )
 }
 
-/// Fork Rofocale11: the same request with NO inactivity watchdog — only `deadline` may end it.
+/// Fork Nuvio: the same request with NO inactivity watchdog — only `deadline` may end it.
 /// A Nuvio `/decision` waits on the torrent engine's peer discovery and sends no bytes until it has
 /// a URL, which is exactly the silence the ordinary deadline policy treats as a dead transport.
 #[track_caller]
@@ -554,7 +554,7 @@ fn plaintext(
     let extra_ptr = extra_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
 
     let mut hs = plx_net::stream::http_stream_boxed();
-    // Fork Rofocale11: only liveness-bearing deadlines start the silence watchdog.
+    // Fork Nuvio: only liveness-bearing deadlines start the silence watchdog.
     let mut deadline_liveness = matches!(body_policy, BodyPolicy::Deadline { liveness: true, .. }).then(|| {
         std::time::Instant::now()
             .checked_add(plx_net::stream::media_stall_budget())
@@ -619,7 +619,7 @@ fn plaintext(
             method.as_str(),
         ),
     };
-    // Fork Rofocale11: a deadline-only request does not restart a silence epoch after the head.
+    // Fork Nuvio: a deadline-only request does not restart a silence epoch after the head.
     if opened == 0 && matches!(body_policy, BodyPolicy::Deadline { liveness: true, .. }) {
         // A complete response head is transport progress. Preserve the caller's reserve instant,
         // but begin a fresh ordinary inactivity epoch for the body just as the HLS path and
@@ -700,7 +700,7 @@ fn plaintext(
                 break;
             }
             body.extend_from_slice(&chunk[..n as usize]);
-            // Fork Rofocale11: bytes on a deadline-only request renew only the absolute deadline.
+            // Fork Nuvio: bytes on a deadline-only request renew only the absolute deadline.
             if matches!(body_policy, BodyPolicy::Deadline { liveness: true, .. }) {
                 deadline_liveness = Some(
                     std::time::Instant::now()
@@ -1542,7 +1542,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
-        // Fork Rofocale11: `origin::is_loopback` exempts the in-process PMS shim's literal
+        // Fork Nuvio: `origin::is_loopback` exempts the in-process PMS shim's literal
         // loopback origin from the store's plaintext-credential gate, so a 127.0.0.1 origin
         // cannot grade this gate — it is admitted and dials (Idle), which is exactly what the
         // sibling `store_policy_refuses_credentials_over_plaintext_http` already works around.

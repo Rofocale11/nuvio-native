@@ -251,7 +251,7 @@ fn historical_census() -> &'static [Value] {
     frozen_base_census()["prior_vector"].as_array().expect("historical census vector")
 }
 
-// Fork Rofocale11: the fork widened `DetailScreen` with `list_pending` / `list_error` /
+// Fork Nuvio: the fork widened `DetailScreen` with `list_pending` / `list_error` /
 // `list_state`, `AltSourcesArg` with `nuvio`, and `AltSourcesScreen.streams` with `req`. Those
 // are current-shape facts. The historical profile identities must stay byte-identical to the
 // recordings, so the frozen `prior_vector` rows are read below instead of today's shapes; no
@@ -315,7 +315,7 @@ fn session_app_prior_vector() -> Vec<&'static str> {
     shapes.push(RESOLUTION_SHAPE_V1);
     shapes.push("CaptureReadinessV2{before_dispatch:pending:bool,text:bool}");
     shapes.push("MeasurementV1{query:Width(text:bytes,sz:i32,bold:bool)|Cap(sz:i32)|Line(sz:i32),answer:f32bits:u32}");
-    // Fork Rofocale11: historical fingerprints are frozen, never a projection of today's shapes.
+    // Fork Nuvio: historical fingerprints are frozen, never a projection of today's shapes.
     // The fork's current Detail/AltSources/Catalogs additions stay in the producer census below and
     // must not move the reviewed V13-era identities; JSON fixtures cannot carry this note.
     shapes.extend(historical_screen_shapes());
@@ -2878,7 +2878,7 @@ mod tests {
         // `ProductResolutionV2` (the by-id `Id` resolution row, a11y-ids D6) moves the full census
         // from 0xea74_3865_5115_46c5, which `the_pre_content_navigation_recording_shape_is_refused`
         // keeps refused at the shape boundary like every older value.
-        // Fork Rofocale11: re-pin the CURRENT V13 producer census for the combined tree. The
+        // Fork Nuvio: re-pin the CURRENT V13 producer census for the combined tree. The
         // fork's intentional additions (DetailScreen My List state, AltSourcesArg.nuvio,
         // AltSourcesScreen.streams.req and the Catalogs grid action) are all in this digest, and
         // upstream's new shapes join it; the historical identities above stay frozen separately.

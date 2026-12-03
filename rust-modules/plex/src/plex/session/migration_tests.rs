@@ -766,7 +766,7 @@ fn production_client_coordinator_and_helper_backend_reconcile_committed_lost_rep
 /// production coordinator and the real helper backend, without reviving any credential.
 #[test]
 fn helper_signout_retains_the_language_and_only_the_delete_all_reset_removes_it() {
-    // Fork Rofocale11: Nuvio Native installs as `com.nuvionative.app`, so its DB8 storage kind is
+    // Fork Nuvio: Nuvio Native installs as `com.nuvionative.app`, so its DB8 storage kind is
     // `com.nuvionative.app.storage`. Upstream's `com.beb.plxnative.storage` names a different
     // record, so this helper migration test must run against the fork's own namespace. Keep the
     // fork's string; take only upstream's `plx_platform` -> `plx_os` crate rename.
@@ -830,7 +830,7 @@ fn stored_preferences(transport: &mut dyn client::Transport) -> Value {
 /// reloaded the way the next boot reads it.
 #[test]
 fn a_preference_returned_to_its_default_is_not_resurrected_by_the_public_rewrite() {
-    // Fork Rofocale11: Nuvio Native installs as `com.nuvionative.app`, so its DB8 storage kind is
+    // Fork Nuvio: Nuvio Native installs as `com.nuvionative.app`, so its DB8 storage kind is
     // `com.nuvionative.app.storage`. Upstream's `com.beb.plxnative.storage` names a different
     // record, so this helper migration test must run against the fork's own namespace. Keep the
     // fork's string; take only upstream's `plx_platform` -> `plx_os` crate rename.
@@ -879,7 +879,7 @@ fn a_preference_returned_to_its_default_is_not_resurrected_by_the_public_rewrite
 /// a session with no key.
 #[test]
 fn helper_signout_forgets_the_learned_server_keys_and_the_next_account_inherits_none() {
-    // Fork Rofocale11: Nuvio Native installs as `com.nuvionative.app`, so its DB8 storage kind is
+    // Fork Nuvio: Nuvio Native installs as `com.nuvionative.app`, so its DB8 storage kind is
     // `com.nuvionative.app.storage`. Upstream's `com.beb.plxnative.storage` names a different
     // record, so this helper migration test must run against the fork's own namespace. Keep the
     // fork's string; take only upstream's `plx_platform` -> `plx_os` crate rename.
@@ -938,7 +938,7 @@ fn helper_signout_forgets_the_learned_server_keys_and_the_next_account_inherits_
 /// again rather than handed its earlier answer.
 #[test]
 fn helper_signout_forgets_the_plaintext_answers_and_signing_back_in_asks_again() {
-    // Fork Rofocale11: Nuvio Native installs as `com.nuvionative.app`, so its DB8 storage kind is
+    // Fork Nuvio: Nuvio Native installs as `com.nuvionative.app`, so its DB8 storage kind is
     // `com.nuvionative.app.storage`. Upstream's `com.beb.plxnative.storage` names a different
     // record, so this helper migration test must run against the fork's own namespace. Keep the
     // fork's string; take only upstream's `plx_platform` -> `plx_os` crate rename.

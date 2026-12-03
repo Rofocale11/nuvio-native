@@ -84,7 +84,7 @@ use std::borrow::Cow;
 
 use plx_data::metadata::AltCopy;
 use plx_plex::plex::ServerId;
-// Fork Rofocale11: `AppFx`/`NuvioResult` carry the shim effect and its addressed answer; `RequestId`
+// Fork Nuvio: `AppFx`/`NuvioResult` carry the shim effect and its addressed answer; `RequestId`
 // fences that answer to the one request this panel has in flight.
 use crate::registry::{AppFx, AppLike, AppMsg, ContentArg, NuvioResult, PageMemory};
 use plx_ui::a11y::{A11y, A11yPath};
@@ -99,7 +99,7 @@ use plx_ui::screen::{
     Scrim, Seat, Step, Stop,
 };
 use plx_ui::form::{Form, FormSection, FormTable, RowKey, RowKind};
-// Fork Rofocale11: the two-level Streams picker stands on the same drill-in machinery the player's
+// Fork Nuvio: the two-level Streams picker stands on the same drill-in machinery the player's
 // Subtitles/More menus and the Library's menu use — PageStack remembers the opener, PanelMotion
 // slides the pages. Neither performs IO; both are pure state stepped from Tick's `dt`.
 use plx_ui::page_stack::{self, PageStack};
@@ -111,7 +111,7 @@ use plx_ui::{theme, Rect};
 /// selected ROW is in it deliberately: this panel's UP/DOWN changes nothing else in the app, so
 /// without it a replay grades the panel opening and closing and nothing between.
 pub const SHAPE: [&str; 2] = [
-    // Fork Rofocale11: the arg carries the captured `nuvio` capability; `streams.req` is the
+    // Fork Nuvio: the arg carries the captured `nuvio` capability; `streams.req` is the
     // correlation of the one in-flight shim effect (0 = none), replacing the old worker mailbox.
     "AltSourcesScreen{arg:AltSourcesArg{host:u32,sid:u32,rk:str,anchor:[u32;4],nuvio:bool},rows:[{sid:u32,rk:str,label:str,detail:str,value:opt<str>,badge:opt<str>,checked:bool}],sel:i32,table:TableViewMotion,streams:{mode:bool,pending:bool,error:bool,attempts:u32,req:u32,page:opt<u32>,root:opt<str>,rows:[{index:u32,label:str,detail:str}]}",
     TableView::MOTION_SHAPE,
@@ -131,7 +131,7 @@ pub struct AltSourcesArg {
     /// Bit-preserving rest rectangle of the pill that opened it; valid in canonical arguments
     /// without float equality.
     pub anchor: [u32; 4],
-    // Fork Rofocale11: whether this item's server is a Nuvio backend, captured by the application
+    // Fork Nuvio: whether this item's server is a Nuvio backend, captured by the application
     // when the surface was presented (see `ContentPanel::surface`). A plain input; no registry read.
     pub nuvio: bool,
 }
@@ -291,13 +291,13 @@ pub enum Action {
     None,
     /// Open `rk` on server `sid` — that copy's own page. Never a swap of the copy in place.
     Open { sid: ServerId, rk: String },
-    // Fork Rofocale11: the Streams picker's two levels. A drill-in reports nothing to the Detail
+    // Fork Nuvio: the Streams picker's two levels. A drill-in reports nothing to the Detail
     // page; only a stream pick does, and that is an addressed effect (never IO in this machine).
     /// First level: drill into one addon's streams, by its position in `source_list::addon_pages`.
     Addon(usize),
     /// Second level: select this stream (the shim's ranked index) through the shim worker.
     Stream(usize),
-    // Fork Rofocale11: a faulted fan-out is not an empty catalog. The row that carries this
+    // Fork Nuvio: a faulted fan-out is not an empty catalog. The row that carries this
     // re-arms the SAME typed effect with the shim's `retry` flag, the way the player's Streams
     // menu does, so the viewer never has to close the panel to try again.
     Retry,
@@ -333,7 +333,7 @@ impl AltId {
         AltId { sid: r.sid, rk: r.rk.clone(), nth }
     }
 
-    // Fork Rofocale11: the Streams picker's rows use the SAME identity type: `sid` names nothing
+    // Fork Nuvio: the Streams picker's rows use the SAME identity type: `sid` names nothing
     // and `rk` carries a marker. An addon is keyed by name as well as group position (a re-ranked
     // list must not rename the page under the cursor); a stream by the shim's own ranked index.
     fn addon(group: usize, name: &str) -> Self {
@@ -342,14 +342,14 @@ impl AltId {
     fn stream(index: usize) -> Self {
         AltId { sid: ServerId::default(), rk: format!("stream|{index}"), nth: 0 }
     }
-    // Fork Rofocale11: a fixed identity for the failure row; it is not a source and must never
+    // Fork Nuvio: a fixed identity for the failure row; it is not a source and must never
     // collide with an addon (`addon|…`) or a ranked stream (`stream|…`) key.
     fn retry() -> Self {
         AltId { sid: ServerId::default(), rk: "retry|streams".into(), nth: 0 }
     }
 }
 
-/// Fork Rofocale11: the failure row's focus key — above any ranked stream index but below the
+/// Fork Nuvio: the failure row's focus key — above any ranked stream index but below the
 /// form's key ceiling.
 const RETRY_KEY: RowKey = RowKey(1_073_741_823);
 
@@ -385,14 +385,14 @@ pub struct AltSourcesScreen {
     /// The table and what each row does, replaced together ([`form_for`] / [`Self::stream_form`]).
     pub form: FormTable<AltId, Action, Action>,
     stream_choices: Vec<plx_plex::plex::nuvio::StreamChoice>,
-    // Fork Rofocale11: correlation of the one outstanding Nuvio shim effect (0 = none). The answer
+    // Fork Nuvio: correlation of the one outstanding Nuvio shim effect (0 = none). The answer
     // comes back as an addressed `AppMsg::Nuvio`; this fence drops a reply the panel no longer owns.
     stream_req: u32,
     stream_mode: bool,
     stream_pending: bool,
     stream_error: bool,
     stream_attempts: u32,
-    // Fork Rofocale11: only a pick ALREADY committing refuses a second one. Addons still answering
+    // Fork Nuvio: only a pick ALREADY committing refuses a second one. Addons still answering
     // are no reason to wait — the shim commits the chosen index from its own slot — so this latch
     // replaces the old `stream_pending` pick guard. Unhashed: a latch between two events.
     stream_selecting: bool,
@@ -409,7 +409,7 @@ pub struct AltSourcesScreen {
 
 impl AltSourcesScreen {
     pub fn new(entry: EntryId, arg: AltSourcesArg, meta: plx_data::metadata::MetadataView<'_>) -> Self {
-        // Fork Rofocale11: the capability is an input captured by the application at presentation
+        // Fork Nuvio: the capability is an input captured by the application at presentation
         // (see `ContentPanel::surface`), not a registry read in this machine. The first stream
         // request is emitted on `Mount`, where the screen has an `Effects` to push it onto.
         let stream_mode = arg.nuvio;
@@ -439,7 +439,7 @@ impl AltSourcesScreen {
         self.stream_req
     }
 
-    /// Fork Rofocale11: ask the application to fetch the stream list on a worker. No spawn, no
+    /// Fork Nuvio: ask the application to fetch the stream list on a worker. No spawn, no
     /// registry read here — the correlation and every captured fact leave in a typed effect, and
     /// the answer returns as an addressed `AppMsg::Nuvio` (`Streams`) event.
     fn request_streams<H: AppLike>(&mut self, fx: &mut Effects<'_, H>, retry: bool) {
@@ -452,7 +452,7 @@ impl AltSourcesScreen {
             rk: self.arg.rk.clone(),
             delay_ms,
             reply: crate::registry::NuvioReply { to: fx.from(), request: req },
-            // Fork Rofocale11: ordinary polls respect the shim's fault backoff; the Retry row
+            // Fork Nuvio: ordinary polls respect the shim's fault backoff; the Retry row
             // (and the player menu's Retry) ask it to drop the slot and fan out again now.
             retry,
         })));
@@ -486,7 +486,7 @@ impl AltSourcesScreen {
                 RowKind::Nav(Action::Addon(group)), Action::Addon(group), row)
         });
         if self.stream_error {
-            // Fork Rofocale11: the player's Streams drill-in already puts the shared "Retry"
+            // Fork Nuvio: the player's Streams drill-in already puts the shared "Retry"
             // label on a real row for exactly this case. Reuse it here instead of an inert note
             // that told the viewer to close the panel — a fault is not an empty menu.
             section = section
@@ -640,7 +640,7 @@ impl AltSourcesScreen {
             // choice the Detail page has to act on, so it reports nothing outside the panel.
             if self.stream_page.is_none() {
                 match self.form.index_of_key(RowKey(elem)).and_then(|i| self.form.activate(i)) {
-                    // Fork Rofocale11: Retry re-arms the fetch with the shim's bypass flag, in the
+                    // Fork Nuvio: Retry re-arms the fetch with the shim's bypass flag, in the
                     // open panel. No dismiss, no page change — the viewer stays where the fault was.
                     Some(plx_ui::form::Activation::Action(Action::Retry)) => {
                         plx_base::eventlog::log("nuvio: streams Retry pressed — re-arming the addon fan-out");
@@ -659,7 +659,7 @@ impl AltSourcesScreen {
             // Only a pick ALREADY committing refuses a second one. Addons still answering are no
             // reason to wait: the shim commits the chosen index from its own slot.
             if self.stream_selecting || !self.stream_choices.iter().any(|s| s.index == elem as usize) { return; }
-            // Fork Rofocale11: the `/nuvio/select` write runs on an application worker as a typed
+            // Fork Nuvio: the `/nuvio/select` write runs on an application worker as a typed
             // effect; its boolean answer returns as an addressed `AppMsg::Nuvio` (`Selected`) event.
             self.stream_selecting = true;
             let req = self.next_req();
@@ -695,7 +695,7 @@ impl<H: AppLike<Memory = PageMemory> + crate::registry::MetadataLike> Machine<H>
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
         match ev {
             ScreenEvent::Mount => {
-                // Fork Rofocale11: the first stream fetch is an effect emitted here, where the
+                // Fork Nuvio: the first stream fetch is an effect emitted here, where the
                 // machine has an `Effects` to push it onto. `new()` cannot start work.
                 if self.stream_mode && !self.stream_pending { self.request_streams(fx, false); }
                 self.refresh(H::metadata(cx));
@@ -711,7 +711,7 @@ impl<H: AppLike<Memory = PageMemory> + crate::registry::MetadataLike> Machine<H>
                 }
                 Handled::Yes
             }
-            // Fork Rofocale11: the addressed answers from the application's Nuvio shim worker.
+            // Fork Nuvio: the addressed answers from the application's Nuvio shim worker.
             // The `RequestId` is the fence: a late reply to a request this panel no longer owns is
             // dropped, exactly as a stale mailbox write would have been superseded.
             ScreenEvent::Async(RequestId(req), AppMsg::Nuvio(NuvioResult::Streams(list)))
@@ -719,20 +719,20 @@ impl<H: AppLike<Memory = PageMemory> + crate::registry::MetadataLike> Machine<H>
             {
                 self.stream_pending = false;
                 self.stream_req = 0;
-                // Fork Rofocale11: `failed` is the shim's "faulted with no rows at all" verdict —
+                // Fork Nuvio: `failed` is the shim's "faulted with no rows at all" verdict —
                 // the provider failed, the title was not proven to have no streams. Show the Retry
                 // row for that and for a refused answer, never an empty menu. A partial fault with
                 // rows still shows those rows and keeps polling.
                 self.stream_error = list.as_ref().map_or(true, |l| l.failed);
                 if let Some(list) = list {
                     self.stream_choices = if self.stream_error { Vec::new() } else { list.streams.clone() };
-                    // Fork Rofocale11: the shim's addon fan-out can run to its 60 s deadline. A
+                    // Fork Nuvio: the shim's addon fan-out can run to its 60 s deadline. A
                     // finite retry budget used to expire first and leave the menu stuck on
                     // "No playable streams found" while addons were still answering. Poll until
                     // the shim says `complete`; a failed slot waits for the viewer's Retry instead.
                     if !list.complete && !self.stream_error { self.request_streams(fx, false); }
                 }
-                // Fork Rofocale11: the panel opens BEFORE the shim answers, so its one focus group
+                // Fork Nuvio: the panel opens BEFORE the shim answers, so its one focus group
                 // was empty at `Enter` and the engine refused to seat a cursor (`resolve_group`
                 // rejects a `len == 0` group). On the landing that first fills the addon list, ask
                 // the engine to seat focus on the opening row. Without this the first DOWN is spent
@@ -821,7 +821,7 @@ impl<H: AppLike<Memory = PageMemory> + crate::registry::MetadataLike> Machine<H>
             // the panel — the same "click outside a popover dismisses it" rule this arm used to
             // implement by hand against raw pointer coordinates.
             ScreenEvent::Input(input) => match input.kind {
-                // Fork Rofocale11: the Streams picker walks back one level before it closes —
+                // Fork Nuvio: the Streams picker walks back one level before it closes —
                 // the same LEFT/BACK rule the player's Subtitles and More menus use.
                 InputKind::Key {
                     key: Key::Back | Key::Left,
@@ -896,7 +896,7 @@ impl<H: AppLike<Memory = PageMemory>> Focusable<H> for AltSourcesScreen {
         if self.group_of(&want.elem, cx).is_some() {
             want
         } else {
-            // Fork Rofocale11: after a drill-in POP the page the engine still holds belongs to the
+            // Fork Nuvio: after a drill-in POP the page the engine still holds belongs to the
             // level we just left. `form.restore` has already put the cursor back on the opener, so
             // seat on the SELECTED row (the Library menu's rule), not on `opening_key()` — the
             // latter is the first row of the restored list and is what made BACK snap to the top.
@@ -955,7 +955,7 @@ impl LogicalState for AltSourcesScreen {
         }
         c.u32(self.form.table.sel as u32);
         self.form.table.write_motion(c);
-        // Fork Rofocale11: `stream_req` is the in-flight shim-effect correlation, part of the
+        // Fork Nuvio: `stream_req` is the in-flight shim-effect correlation, part of the
         // recorded state so a replay grades the same outstanding request.
         c.bool(self.stream_mode).bool(self.stream_pending).bool(self.stream_error).u32(self.stream_attempts).u32(self.stream_req);
         // The two-level picker: the page is named by its lead ranked index and by the addon whose

@@ -19,7 +19,7 @@ impl MarkerPrefsView {
     pub fn granted(self, kind: MarkerKind) -> bool {
         self.scope != 0
             && match kind {
-                // Fork Rofocale11: a recap is a front-of-file segment like the intro, governed by
+                // Fork Nuvio: a recap is a front-of-file segment like the intro, governed by
                 // the same viewer preference — the fork has no separate recap setting.
                 MarkerKind::Intro | MarkerKind::Recap => self.intro_granted,
                 MarkerKind::Credits => self.credits_granted,

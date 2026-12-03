@@ -226,7 +226,7 @@ fi
 ok "$(wc -l < "$AUDIT_TMP/dt-needed.actual" | tr -d ' ') entries for $PLAYBACK_MODE, unchanged"
 
 echo "== storage helper =="
-# Fork Rofocale11: Nuvio Native dissolved the private DB8 helper into the app's in-process redb
+# Fork Nuvio: Nuvio Native dissolved the private DB8 helper into the app's in-process redb
 # backend and packages no second binary (ci/mkipk.py fails the IPK if one appears). The grading
 # below stays only for an explicitly named STORAGE_BIN; an absent helper is always a skip, including
 # in CI, where a missing helper used to be fatal and contradicted the package gate.

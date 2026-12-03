@@ -41,7 +41,7 @@ was attached to this document.
 version wins only where the two are semantically incompatible (app identity, the
 in-process PMS shim, Nuvio account/My List/rating-source behavior, public-root TLS
 trust). Every fork-originated block retained in a comment-capable file carries
-`// Fork Rofocale11: <detailed why>` inline. Files whose format cannot carry a
+`// Fork Nuvio: <detailed why>` inline. Files whose format cannot carry a
 comment are listed here instead: locale JSON (strict `value`/`description` object
 shape), replay JSONL and manifests (hash-pinned recordings), `Cargo.lock`, and the
 Debian `control` file.
@@ -139,7 +139,7 @@ global store handle regardless, and the first TV run showed the household's 12 C
 rows. The override makes the loaded rows empty even if the real file was opened earlier in boot.
 
 **Upstream file touched:** `rust-modules/src/app/boot.rs` — three branch sites only, all carrying
-`Fork Rofocale11:` with a why: `prepare_store()` runs before `session::load` so the private empty
+`Fork Nuvio:` with a why: `prepare_store()` runs before `session::load` so the private empty
 store is installed before the household session can be read; the session-init choice keeps
 `captured_boot`'s DevPms authority for a synthetic boot; the boot-gate dev branch gains
 `|| synthetic_boot`. On a future upstream merge, take upstream's surrounding boot gate and reapply
@@ -276,16 +276,16 @@ each is a place to watch on the next upstream merge.
 - `ci/check-package.py` — excludes `*-plx-host.so.*` from the "distributed libraries" set.
   Those gitignored host FFmpeg libraries are staged into `pkg/` for the Linux simulator and are
   never in `APP_FILES`, so they cannot ship; counting them failed every local `make ipk` once
-  host FFmpeg was staged. Carries an inline `Fork Rofocale11:` marker.
+  host FFmpeg was staged. Carries an inline `Fork Nuvio:` marker.
 - `locales/{ca,de,fr,hu,it,nl,pl,pt,ru}/{browse,settings}.json` (18 files, JSON permits no
   comment) — added the fork's 12 pre-existing Nuvio keys (My List, stream picker, rating
   source) with the English wording verbatim. Upstream's catalog build requires every
   English key in every locale; no new wording or branding was introduced. These are the
   keys to re-check on every upstream locale change.
 
-## In-app DTS / TrueHD / Opus conversion (Fork Rofocale11, 2026-11-22)
+## In-app DTS / TrueHD / Opus conversion (Fork Nuvio, 2026-11-22)
 
-All of these carry `// Fork Rofocale11:` comments inline. Re-check each on every upstream merge:
+All of these carry `// Fork Nuvio:` comments inline. Re-check each on every upstream merge:
 
 - `rust-modules/os/src/devcaps.rs` — `AppDecoded::auto_convert` opt-in on the DTS, TrueHD and new
   Opus rows; `auto_converts_codec` / `auto_convert_codecs` helpers; an Auto arm in
@@ -324,7 +324,7 @@ The fork's retained FFmpeg core needed adapting to the APIs upstream moved:
   the identical rule in `plx_play_feed::ff::{StallGuard, arm_active_stall_guard}`, which
   is the live guard for the shipped demuxer. `ff_acquisition.rs` was removed as dead.
 
-All adaptations carry `// Fork Rofocale11:` comments.
+All adaptations carry `// Fork Nuvio:` comments.
 
 ## Verification result
 
@@ -453,7 +453,7 @@ and `ci/check-deps.sh`'s `forks` ledger gap at `plex/servers.rs::register_with_c
   of a storage helper. It is upstream-owned but carries the fork reason in its module docstring.
 - The new `docs/nuvio/AGENTS.md` is fork-owned and needs no marker.
 
-## TMDB metadata client (Fork Rofocale11)
+## TMDB metadata client (Fork Nuvio)
 
 New fork behaviour, confined to the shim's crate and fork-owned docs. The public API and field
 shapes are pinned in `docs/nuvio/TMDB.md` so the shim lane can code against them.
@@ -461,18 +461,18 @@ shapes are pinned in `docs/nuvio/TMDB.md` so the shim lane can code against them
 - `rust-modules/stremio/src/addons_tmdb.rs` (NEW, fork-owned) — TMDB client with a 15-minute
   `(api_key, path)` cache and a local per-key `Condvar` single-flight (upstream's
   `plx_base::flight` does not exist here). No request is made when the key is unset. Module doc
-  carries the `Fork Rofocale11:` marker.
+  carries the `Fork Nuvio:` marker.
 - `rust-modules/stremio/src/lib.rs` — added `pub mod addons_tmdb; pub use addons_tmdb::*;` with
-  an inline `Fork Rofocale11:` comment. Upstream has no TMDB module.
+  an inline `Fork Nuvio:` comment. Upstream has no TMDB module.
 - `rust-modules/stremio/src/model.rs` — added `Meta::moviedb_id` (`moviedb_id` wire name,
-  lenient `opt_u64` for number/string shapes) with an inline `Fork Rofocale11:` comment. Upstream's
+  lenient `opt_u64` for number/string shapes) with an inline `Fork Nuvio:` comment. Upstream's
   Plex model carries no TMDB id; the shim reads this before paying a `/find` round trip.
 - `docs/nuvio/TMDB.md` (NEW, fork-owned doc) — needs no marker.
 
 ### Makefile edit (non-commentable per fork policy; recorded here)
 
 `Makefile` is upstream-owned and its variable/hash lines cannot carry a stable inline marker, so
-the edit is recorded here (inline `# Fork Rofocale11:` notes were added above each line too):
+the edit is recorded here (inline `# Fork Nuvio:` notes were added above each line too):
 
 - `NUVIO_ENV_VARS` gained `TMDB_API_KEY` so `option_env!("TMDB_API_KEY")` in `plx_stremio` sees the
   key. The existing `$(if $($(v)),$(v)='$($(v))',)` means an unset key passes nothing to cargo —
@@ -483,7 +483,7 @@ the edit is recorded here (inline `# Fork Rofocale11:` notes were added above ea
   string, so the build stamp and behavior are unchanged; when set, the stamp changes so a
   configured binary is relinked rather than silently shared with an unconfigured one.
 
-## Account preferences provided by the shim (Fork Rofocale11)
+## Account preferences provided by the shim (Fork Nuvio)
 
 A real Plex account owns the audio/subtitle preference rows and a real PMS echoes them on
 `/api/v2/user/profile`. Nuvio has neither, so the loopback shim provides that surface from the
@@ -504,7 +504,7 @@ writes it. The contract is the one `tests/mock_pms.py` grades (`/user` embeds th
   recorded here because a future upstream merge may reintroduce the enum or a direct-store path.
   `PreferenceRequest::fixture_for_test` keeps its signature, so the screen/test crates are intact.
 
-## Nuvio boot keeps the account authority (Fork Rofocale11)
+## Nuvio boot keeps the account authority (Fork Nuvio)
 
 The first device deploy of the account-preference change still showed Settings dimmed. The event
 log showed why: `boot: dev token` — in this fork `dev::scenarios::dev_token()` returns
@@ -513,7 +513,7 @@ log showed why: `boot: dev token` — in this fork `dev::scenarios::dev_token()`
 dims the rows when nobody is seated; the shim's account surface is unreachable from Settings until
 a seat exists.
 
-- `rust-modules/src/app/boot.rs` (upstream-owned, inline `Fork Rofocale11:` markers) — new pure
+- `rust-modules/src/app/boot.rs` (upstream-owned, inline `Fork Nuvio:` markers) — new pure
   `captured_nuvio_boot` keeps `BootstrapAuthority::Account` and the stored identity/extras; the
   boot chooses it whenever the shim is registered. The `dev_token` is still built so the shim
   stays the PMS, but a Nuvio boot skips the `ActivateDevBootstrap` branch and resumes the stored
@@ -527,13 +527,13 @@ Verification: app crate 1490 lib + 3 host-interface + doc tests pass; `make chec
 `ci/check-deps.sh` and `ci/check-module-layers.py` green. Device re-deploy and sign-in not yet
 verified at the time of writing.
 
-## Account watch progress (Fork Rofocale11)
+## Account watch progress (Fork Nuvio)
 
 The shim now mirrors local resume points into the Nuvio account's per-profile watch history and
 merges another device's rows back. The port came from the old fork's `053b7d982`, `33efb07ec` and
 `6cc885a85`, re-implemented against this tree (the old `shim_pms.rs` is ~4x larger and its app had
 generation polling this tree lacked). Every upstream-owned Rust file touched carries an inline
-`Fork Rofocale11:` marker; the non-commentable Markdown edits are recorded here.
+`Fork Nuvio:` marker; the non-commentable Markdown edits are recorded here.
 
 - `rust-modules/stremio/src/nuvio.rs` (upstream-owned, inline markers) — `WatchProgress` and the
   two `sync_*_watch_progress` RPCs beside My List; `content_id_sNe` episode keys and a guard that
@@ -555,7 +555,7 @@ Verification: focused host tests for `plx_stremio`, `plx_pmsshim`, `plx_data` an
 pass; `cargo check --workspace` green. Cross-device behaviour on a real account was not yet
 verified at this snapshot; the owner confirmed it on the 7500PSC on 2026-11-25 (see top of file).
 
-## Last played source is local (Fork Rofocale11)
+## Last played source is local (Fork Nuvio)
 
 - `rust-modules/pmsshim/src/shim_store.rs` and `shim_pms.rs` (fork-heavy, inline markers) — the
   `Watch` record gains a `LastStream` fingerprint (addon + `info_hash`/`file_idx`, or direct
@@ -577,7 +577,7 @@ The upstream merge moved `rust-modules/Cargo.toml` and `Cargo.lock` to 0.10.0 wh
 `pkg/appinfo.json` and `ipkroot/ctl/control` stayed at 0.8.0. `ci/check-package.py` requires all
 version witnesses to agree, so no `make ipk` could pass on this tree. Bumped the two packaging
 files to 0.10.0 with `ci/bump-version.py 0.10.0` (the repo's shared version writer); neither JSON
-nor a Debian control file can carry an inline `Fork Rofocale11:` marker. Debug/stable package
+nor a Debian control file can carry an inline `Fork Nuvio:` marker. Debug/stable package
 filenames and the docs' historical 0.8.0 build records are from before this alignment.
 
 ## Catalog hub bounding lost in the upstream merge (2026-11-23)
@@ -597,7 +597,7 @@ single-flight `filling`/`cv` fill worker with a 30 s `CATALOG_RETRY` backoff, an
 left unchanged to avoid a second behaviour change at the same time. A first port also bumped
 `content_gen` from each completed catalog fill, copying the pre-merge fork's separate catalog
 generation; on this tree that drove an endless Home re-read (`home: hubs refresh queued after
-account pull`, FPS → 0) and was removed. All edits in `shim_pms.rs` carry inline `Fork Rofocale11:`
+account pull`, FPS → 0) and was removed. All edits in `shim_pms.rs` carry inline `Fork Nuvio:`
 markers. Regression tests: `playback_regressions::a_dead_catalog_is_bounded_and_backed_off` (a dead
 addon returns inside the budget and is not re-fetched during backoff) and
 `nuvio_tmdb_tests::a_catalog_fill_does_not_bump_account_content`; `plx_pmsshim` 48/48.
@@ -626,7 +626,7 @@ the pre-probe and warm threads, profile fetches, watch-state meta reads, and the
 fetch/decode workers. The old fork's comment records the device measurement this answers — a cold
 Library load at `loop=6, 8, 7, 8` with `budget=0/0`, i.e. the frame loop itself starved by fetch
 workers sharing four cores — which is exactly the `budget=…/solo:residency`, `fps=8` signature seen
-after the hub fix. All edits carry inline `Fork Rofocale11:` markers. `plx_pmsshim` 49/49,
+after the hub fix. All edits carry inline `Fork Nuvio:` markers. `plx_pmsshim` 49/49,
 `make check-nodef` clean, dev ipk rebuilt.
 
 A fifth pass fixed the missing catalogs on the Recommended page. The merge had deleted the fork's
@@ -822,7 +822,7 @@ port still failed: the log showed no `dash:` line at all — the planner sent th
 `/video/:/transcode/universal/start.mkv` (`directPlay=0&directStream=1`), and the shim answered a
 90-byte "no transcoder" body. `plan.rs::part_is_streamable` accepted only `.mkv`/`.mp4`/`.m4v`;
 the old fork also accepted `.mpd`, and that arm — plus its test — was dropped by an earlier upstream
-merge. Restored both (with a `Fork Rofocale11:` marker). This is the exact merge hazard the new
+merge. Restored both (with a `Fork Nuvio:` marker). This is the exact merge hazard the new
 crate layout is meant to shrink: a one-line arm in an upstream file can silently disable a whole
 fork feature, so the contract now has tests at both ends (generator→parser, and part-key→route).
 
@@ -974,7 +974,7 @@ deps and ledger are green. The six workspace-wide failures are the known baselin
 **Home hero shows the plot under the identity band (2026-11-23).** Upstream deliberately replaced
 the hero plot with the "Movie · Year · Length" band (v0.10.0 rc1, owner's request), keeping the
 synopsis only on Detail. The owner has now asked for the plot on Home too. Both upstream files
-carry `Fork Rofocale11:` markers at the edit:
+carry `Fork Nuvio:` markers at the edit:
 
 - `screens/src/home/mod.rs` — `hero_plot()` reads the shim-published `summary` (the addon's
   `description`, see `pmsshim::preview_row`) for movies, shows and episodes; `hero_content()` stacks
@@ -988,7 +988,7 @@ carry `Fork Rofocale11:` markers at the edit:
 
 No screen shape, element id or focus group changed, so the replay fingerprints are untouched.
 Focused hero-line tests and `make check-nodef` are green. The upstream `ui/src/CLAUDE.md` sentence
-that said Home only reads metadata or a premise was corrected in place with a `Fork Rofocale11:`
+that said Home only reads metadata or a premise was corrected in place with a `Fork Nuvio:`
 marker (it is Markdown prose with comment syntax, so the inline marker is enough).
 
 **Player title is the clear logo when one resolves (2026-11-23).** Upstream's HUD package format
@@ -1190,7 +1190,7 @@ Release-only gates (ELF, size budget, font hinting, webosbrew, firmware matrix a
 attach) were skipped by design on this `workflow_dispatch` run; the owner confirmed on 2026-11-26
 that they are verified separately (no tag-run log attached here).
 
-## Home hero dissolve port (Fork Rofocale11)
+## Home hero dissolve port (Fork Nuvio)
 
 Ported the old fork's home big-hero animation: hero flip is now a fade/dissolve (incoming art fades
 in over a stationary outgoing art; hero copies cross-fade) instead of a horizontal slide, and the
@@ -1199,16 +1199,16 @@ dive-to-grid art uses the old fork's full-panel fade (no vertical translation).
 - `rust-modules/screens/src/home/mod.rs` (upstream): `Backdrop::draw`/`paint`/`ground_key` now take
   `flip: Option<f32>` instead of `slide: Option<(f32,f32)>`; `art_rect` no longer translates
   vertically; added `flip_progress`, `flip_art`, `flip_faces`, `flip_ease`; hero copy and pagers use
-  `flip_faces`. Marked with `Fork Rofocale11:` comments.
+  `flip_faces`. Marked with `Fork Nuvio:` comments.
 - `rust-modules/screens/src/home/tests.rs`, `hero_shade_tests.rs`: updated to the new flip API.
 
-## Multicolour ground under Home grid (Fork Rofocale11)
+## Multicolour ground under Home grid (Fork Nuvio)
 
 The current tree flattened the Home ground to the mean of its corners at the hero-to-grid cull, so
 focusing a poster changed one flat colour instead of showing the poster's four-corner gradient.
 
 - `rust-modules/ui/src/widgets.rs` (upstream): restored `AmbientWash::is_uniform`, marked
-  `Fork Rofocale11:` — a flat clear is only the same picture when all four corners are one colour.
+  `Fork Nuvio:` — a flat clear is only the same picture when all four corners are one colour.
 - `rust-modules/screens/src/home/mod.rs`: `Backdrop::paint` flattens only when `is_uniform`, so the
   item-keyed bilinear gradient stays under the shelves. Marked.
 - `rust-modules/screens/src/home/tests.rs`: expectation updated and marked.
@@ -1222,7 +1222,7 @@ own state or store. The helpers (`flip_*`) could move to a fork-owned child modu
 copy drawing they drive lives in `Backdrop::draw`/`paint` and `HomeScreen::draw_hero`, so the
 upstream file must change anyway; splitting only the helpers would leave the same conflict surface
 plus an indirection. No new persisted state or new crate is involved. Every upstream edit above
-carries a `Fork Rofocale11:` comment and is listed here.
+carries a `Fork Nuvio:` comment and is listed here.
 
 ## Detail-page latency port (2026-11-24)
 
@@ -1230,7 +1230,7 @@ Status and design are in the new `docs/nuvio/DETAIL-LATENCY.md`; the old fork's 
 the same name is not in this checkout and its line numbers are stale. The following edits close
 every implemented stage it described plus the three it left as plans (2C, 3B, 3C).
 
-**Upstream files touched (every edit carries a `Fork Rofocale11:` why-comment):**
+**Upstream files touched (every edit carries a `Fork Nuvio:` why-comment):**
 
 - `rust-modules/net/src/net.rs` — three `curl_share_*` entries and a pointer-shaped
   `curl_share_setopt` wrapper in the runtime `dynlib!` table, `CURLOPT_SHARE`/`CURL_LOCK_DATA_*`/
@@ -1443,7 +1443,7 @@ Nuvio stream either.
 - **`rust-modules/screens/src/preferences.rs`** — `shown()` hides `Quality`/`DirectPlay`/`UriEngine`
   rows only; `field_form()` appends a fork-owned `p2p_section()` for the Playback kind;
   `RowId::P2pToggle` (key 20, past every upstream key), `Action::ToggleP2p`, `Value::P2pEnabled`
-  and the command write path. All carry inline `Fork Rofocale11:` markers.
+  and the command write path. All carry inline `Fork Nuvio:` markers.
 - **`rust-modules/screens/src/inputs.rs`** — `ScreenInputs.p2p_enabled` (default `true`), its
   `same_facts` term and the fixture capture. The P2P row reads the frame's published input, not a
   process-global, so no new IO site is introduced in a screen.
@@ -1511,7 +1511,7 @@ Reconciled every file in `docs/nuvio/` against the working tree at the then-curr
 `eef501647`. No Rust code, build input, upstream seam or gate changed; all edits are in Markdown.
 Only fork-owned files
 were changed without a marker; the one upstream-owned file touched (`docs/player-submenus.md`)
-keeps its existing inline `Fork Rofocale11:` marker. Corrections made:
+keeps its existing inline `Fork Nuvio:` marker. Corrections made:
 
 - `AGENTS.md` — added `ID-MANAGEMENT.md` and `DETAIL-LATENCY.md` to the documents of record,
   flagged the two dated snapshot docs, and listed the caches/id map in the one-store rule.
@@ -1570,7 +1570,7 @@ library, the catalog in force, the count, the sort and the active filter (for ex
 `Films · Netflix Movies 115 · Popularity · Horror`). The criterion gained a filter word through
 `LibraryScreen::filter_value` in `screens/src/library/header.rs`, and the capsule's leading run is
 built by `capsule_words` in `screens/src/library/draw.rs`; `CapsuleText::get_keyed` now keys on the
-catalog as well. Both files are upstream-owned and carry inline `Fork Rofocale11:` markers, as do
+catalog as well. Both files are upstream-owned and carry inline `Fork Nuvio:` markers, as do
 the two tests (`scroll_chrome_tests.rs`, `header_tests.rs`) that pin the new text and its rebuild
 rule. The shared capsule painter in `plx_ui` was not changed.
 
@@ -1581,7 +1581,7 @@ rule. The shared capsule painter in `plx_ui` was not changed.
   verbatim from the old fork's catalogs key; English carries the old fork's exact value and
   translator description. `ca`, `nl`, `pl` and `ru` were not in the old fork's catalog at that
   revision, so they use the English fallback `Catalogs` (the en description is the source text).
-  JSON cannot carry a `Fork Rofocale11:` marker.
+  JSON cannot carry a `Fork Nuvio:` marker.
 - **`rust-modules/screens/src/CLAUDE.md`** — the Library-header prose no longer says the right
   cluster holds "Collections › and Recommended ›" or that library navigation lives in an ellipsis
   menu; it now describes Catalogs/Recommended on the left, no ellipsis, and command-only access to
@@ -1664,13 +1664,13 @@ How a change is detected:
   bounds it. This is documented in `ARCHITECTURE.md` and is not claimed to be instant.
 
 New fork-owned file: `pmsshim/src/shim_catalog_cache.rs`. Upstream seams touched, all with
-`Fork Rofocale11:` markers: `nuvio-store/src/lib.rs` (table, cache enum, budget list, `def`/get/put
+`Fork Nuvio:` markers: `nuvio-store/src/lib.rs` (table, cache enum, budget list, `def`/get/put
 arms), `stremio/src/nuvio.rs` (three fingerprint helpers), `pmsshim/src/{lib,shim_pms,shim_account}.rs`
 (module, field/init, seeding and write on fill, namespace recompute, account probe), and
 `src/app/nuvio.rs` (boot probe in the existing `nuvio-boot` task). `ci/module-layers.ini` registers
 the new shim module; no locale key changed.
 
-## User-facing rebrand to Nuvio Native (Fork Rofocale11, 2026-11-25)
+## User-facing rebrand to Nuvio Native (Fork Nuvio, 2026-11-25)
 
 **No upstream locale file was edited.** That is the whole point: a key-by-key copy of ~120 strings
 into fork JSON would freeze upstream wording, and every one of those lines would conflict at the
@@ -1687,7 +1687,7 @@ next upstream locale change. Instead:
   `os/build_support/catalog.rs` (`build_with` takes a hook; `build` stays a `#[cfg(test)]` wrapper
   because this file is also compiled as `i18n::catalog_tests`). All marked.
 
-Hardcoded UI lines, each with a `Fork Rofocale11:` marker: `screens/src/legal.rs` (`CONTACT_URL`
+Hardcoded UI lines, each with a `Fork Nuvio:` marker: `screens/src/legal.rs` (`CONTACT_URL`
 now the project's GitHub Issues, its test rewritten, `mod legal_tmdb`, `Header::with_picture` in
 both draw branches), `screens/src/consent.rs` and `screens/src/consent_document_tests.rs` (the
 rename), `appkit/src/player_hud/state.rs` (`PLEX_PASS` → `SUBSCRIPTION` = "premium features"),
@@ -1734,10 +1734,10 @@ reviewed re-pin of `ci/proofs/platform-generated-enums.json` and its `CERTIFICAT
 added to `[os]` in `ci/module-layers.ini`. No enum producer, include namespace, catalogue grammar
 or manifest/lock certificate changed; the two other pinned certificates were left alone.
 
-## Three resume bugs (Fork Rofocale11, 2026-11-25)
+## Three resume bugs (Fork Nuvio, 2026-11-25)
 
 A failing regression was written and observed failing before each fix. Every Rust edit carries an
-inline `Fork Rofocale11:` marker; this section is the merge record the fork rules also require.
+inline `Fork Nuvio:` marker; this section is the merge record the fork rules also require.
 
 - `rust-modules/src/app/content.rs` — `hero_resume_uses_loaded_detail` now answers true for any
   Home Play with a resume point, not just the hero. A Continue Watching card's Play loads the
@@ -1775,9 +1775,9 @@ introduced.
   log-tag slice. Same `not-a-list` class and reason; no cap was added or removed. The re-key is
   required because `ci/check-list-caps.py` matches cap sites by symbol.
 
-## Trailer cache eviction and stale comments (Fork Rofocale11, 2026-11-25)
+## Trailer cache eviction and stale comments (Fork Nuvio, 2026-11-25)
 
-All three touched files are fork-owned (added by fork commits), so no upstream `Fork Rofocale11:`
+All three touched files are fork-owned (added by fork commits), so no upstream `Fork Nuvio:`
 marker is required; this section is the durable record.
 
 - `rust-modules/pmsshim/src/shim_trailer.rs` — `TrailerCache::insert` now drops expired rows and
@@ -1797,10 +1797,10 @@ marker is required; this section is the durable record.
   gate's throttle-detection job; long-lived positive answers stay in the separate RAM
   `TrailerCache`. `docs/nuvio/TRAILERS.md` records the new TTL.
 
-## Autoplay dwell trial: 2 s → 1 s → 2 s (Fork Rofocale11, 2026-11-25)
+## Autoplay dwell trial: 2 s → 1 s → 2 s (Fork Nuvio, 2026-11-25)
 
 - `rust-modules/media/src/player/preview.rs` (upstream `plx_media`) — `DWELL_S` was tried at 1.0
-  with an inline `Fork Rofocale11:` marker, then restored to 2.0 after the owner's device run.
+  with an inline `Fork Nuvio:` marker, then restored to 2.0 after the owner's device run.
   The full event log showed `preview: start` before `trailer: node resolved` in the cold runs: at
   1 s the dwell is shorter than the prefetch, so the wait moved from the dwell into `dwell_ms`
   without reducing detail-open-to-picture time, and spent the 14 process-lifetime `CYCLE_BUDGET`
@@ -1810,7 +1810,7 @@ marker is required; this section is the durable record.
 - `rust-modules/pmsshim/src/shim_pms.rs` (fork-owned) and `docs/nuvio/TRAILERS.md` — the comments
   and table rows were taken to 1 s during the trial and returned to 2 s with the constant.
 
-## Extract the retained FFmpeg core into `plx_nuvio_ffmpeg` (Fork Rofocale11, 2026-11-25)
+## Extract the retained FFmpeg core into `plx_nuvio_ffmpeg` (Fork Nuvio, 2026-11-25)
 
 `upstream/main` at `0a1edc61` has an 88-line `rust-modules/media/src/ff.rs` (a facade over
 `plx_media_codecs::ffi` plus test-module declarations). The fork's copy had grown to 1,442 lines:
@@ -1897,7 +1897,7 @@ New fork-owned code: `stremio/src/nuvio.rs`'s profile-management/settings/avatar
 
 - `plex/src/plex/mod.rs`, `screens/src/settings.rs`, `screens/src/family.rs`,
   `screens/src/registry.rs`, `rust-modules/src/app/nuvio.rs` — one `mod`/variant/mount/arm each,
-  all marked `Fork Rofocale11:`. Settings gains one signed-in root row and one page (ScreenId 123,
+  all marked `Fork Nuvio:`. Settings gains one signed-in root row and one page (ScreenId 123,
   route word `nuvio-profiles`); the app registers a `ProfileControl` beside `AddonControl`.
 - `screens/src/settings_v2_tests.rs` and `settings_draw_and_lifecycle_tests.rs` — the root row
   census and the longest-root scroll pitch (370 → 430 px) for that one added row, marked.
@@ -1951,7 +1951,7 @@ recovered by signing out and scanning the existing QR sign-in as the same accoun
   moved to the first section; the page reads the cached boot snapshot instead of refreshing on
   every mount, and snapshot landings use `FormTable::refresh_with` so the row under the cursor keeps
   focus; Add/Delete/Forgot PIN set a pending row drawn as an inline `Spinner` until the generation
-  moves. `Fork Rofocale11:` markers remain on the module doc.
+  moves. `Fork Nuvio:` markers remain on the module doc.
 - `nuvio-locales/brand.json` (fork-owned, no comment syntax; recorded here) — added
   `nuvio.profiles.detail` in all eleven shipped languages.
 

@@ -50,7 +50,7 @@ pub mod connect_only;
 
 type CURL = c_void;
 pub type curl_slist = c_void;
-// Fork Rofocale11: restore the old fork's process-wide CURLSH share so detail opens stop paying
+// Fork Nuvio: restore the old fork's process-wide CURLSH share so detail opens stop paying
 // 4-6 cold DNS/TCP/TLS handshakes; key mode and the lab's pinned transfers stay excluded. Only the
 // pointer is named here — libcurl owns the share's layout.
 type CURLSH = c_void;
@@ -98,7 +98,7 @@ plx_base::dynlib! {
     fn curl_easy_cleanup(handle: *mut CURL);
     fn curl_slist_append(list: *mut curl_slist, s: *const c_char) -> *mut curl_slist;
     fn curl_slist_free_all(list: *mut curl_slist);
-    // Fork Rofocale11: bind the CURLSH share trio for process-wide DNS/SSL-session reuse, plus a
+    // Fork Nuvio: bind the CURLSH share trio for process-wide DNS/SSL-session reuse, plus a
     // pointer-shaped setopt wrapper for the LOCKFUNC/UNLOCKFUNC callbacks. libcurl requires those
     // callbacks whenever one share is used by multiple threads; without them the caches race.
     // These are plain C symbols from libcurl 7.10, long before the TV's 7.53.1 floor, so the
@@ -213,7 +213,7 @@ const CURLE_UNKNOWN_OPTION: c_int = 48;
 /// costs libcurl a decode of the WHOLE chain, which is why only a request that wants the peer's
 /// key sets it ([`peer_pin_wanted`]).
 const CURLOPT_CERTINFO: c_int = 172;
-// Fork Rofocale11: one process-wide CURLSH shares DNS and SSL-session caches so a detail open
+// Fork Nuvio: one process-wide CURLSH shares DNS and SSL-session caches so a detail open
 // does not pay a fresh lookup and full TLS handshake on every request. The connection cache is NOT
 // shared: libcurl documents CURL_LOCK_DATA_CONNECT as unsupported between concurrent threads, and
 // this share is used by several workers at once. Key mode, pinned transfers and resolve-pinned
@@ -437,7 +437,7 @@ pub fn available() -> bool {
     CURL_OK.load(Ordering::Acquire)
 }
 
-// Fork Rofocale11: libcurl calls these around every access to a shared cache. One mutex per data
+// Fork Nuvio: libcurl calls these around every access to a shared cache. One mutex per data
 // kind, because libcurl asks for a different lock for each. The connection cache is deliberately
 // NOT shared: curl's own docs say CURL_LOCK_DATA_CONNECT is unsupported between concurrent
 // threads even with locks, and this share is used by the shim, account and addon workers at once.
@@ -462,7 +462,7 @@ unsafe extern "C" fn share_unlock(_handle: *mut c_void, data: c_int, _user: *mut
     libc::pthread_mutex_unlock(&mut (*locks)[share_lock_index(data)]);
 }
 
-// Fork Rofocale11: one process-wide CURLSH shares DNS and SSL-session caches, so a detail open
+// Fork Nuvio: one process-wide CURLSH shares DNS and SSL-session caches, so a detail open
 // does not pay a fresh DNS lookup and full TLS handshake on every request. Key mode, the lab's
 // pinned transfers and resolve-pinned requests are excluded at the attach site (they need fresh
 // handshakes or must not leak a resolve entry); a libcurl refusal degrades silently to per-call
@@ -470,7 +470,7 @@ unsafe extern "C" fn share_unlock(_handle: *mut c_void, data: c_int, _user: *mut
 // freed — curl_share_cleanup is bound but deliberately not called, since freeing a share a handle
 // still references is a use-after-free.
 fn share_handle() -> Option<*mut CURLSH> {
-    // Fork Rofocale11: a raw pointer is not `Sync`, so the cell holds `usize` (libcurl's handle is
+    // Fork Nuvio: a raw pointer is not `Sync`, so the cell holds `usize` (libcurl's handle is
     // a pointer and is never freed); the cast back is the one `curl_easy_setopt_ptr` performs.
     static SHARE: OnceLock<usize> = OnceLock::new();
     let s = *SHARE.get_or_init(|| unsafe {
@@ -478,7 +478,7 @@ fn share_handle() -> Option<*mut CURLSH> {
         if s.is_null() {
             return 0;
         }
-        // Fork Rofocale11: locks MUST be installed before any handle attaches to the share, or the
+        // Fork Nuvio: locks MUST be installed before any handle attaches to the share, or the
         // DNS/TLS caches race between the shim, account and addon workers. Set them before the
         // shared data types, as libcurl's share-interface contract requires.
         if curl_share_setopt_ptr(s, CURLSHOPT_LOCKFUNC, share_lock as *const c_void) != 0
@@ -1003,7 +1003,7 @@ pub const BULK: Timeouts = Timeouts {
     low_speed_s: 30,
 };
 
-// Fork Rofocale11: NuvioNative opens third-party addon/debrid stream URLs whose query and userinfo
+// Fork Nuvio: NuvioNative opens third-party addon/debrid stream URLs whose query and userinfo
 // carry per-request tokens and credentials; this helper reduces a URL to scheme+authority before it
 // reaches the `net: curl rc=... peer=` diagnostic log so those secrets and path contents are never
 // written. Upstream logs no peer and has no redaction, so its version cannot be used here.
@@ -2367,16 +2367,16 @@ fn request_tls_sink(
                 return Err(RequestError::Transport.into());
             }
             let easy = Easy(h);
-            // Fork Rofocale11: attach the process-wide CURLSH share so detail opens reuse DNS and
+            // Fork Nuvio: attach the process-wide CURLSH share so detail opens reuse DNS and
             // TLS sessions instead of paying a fresh lookup and full handshake. Key mode is excluded because keypin::apply
             // needs a fresh handshake (FRESH_CONNECT / FORBID_REUSE, session cache off); the lab's
             // pinned transfers are excluded because a pin checks a hash, not a chain. A refused
             // share degrades silently to today's per-call handles, never failing the request.
-            // Fork Rofocale11: a resolve-pinned request injects a host:port -> address entry with
+            // Fork Nuvio: a resolve-pinned request injects a host:port -> address entry with
             // CURLOPT_RESOLVE. Sharing the DNS cache would leak that entry to unrelated handles
             // (and let a later request reuse an address it was never given), so those requests
             // keep the per-call handle too.
-            // Fork Rofocale11: a learning request needs a FRESH handshake. On a resumed SSL
+            // Fork Nuvio: a learning request needs a FRESH handshake. On a resumed SSL
             // session libcurl does not decode the chain again and CURLINFO_CERTINFO carries no
             // leaf, so the identity probe would remember no pin (the discovery test reproduces
             // this). Keep those few requests off the shared session cache.

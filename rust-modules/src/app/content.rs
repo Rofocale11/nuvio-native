@@ -206,7 +206,7 @@ pub(super) fn hold_feature(
     resume_ns: i64,
     ret: Option<ReturnState<u32, PageMemory>>,
 ) {
-    // Fork Rofocale11: a held play means the engine is still occupied by a trailer preview that
+    // Fork Nuvio: a held play means the engine is still occupied by a trailer preview that
     // `clear_engine_for_play` has just halted. That preview's resolve may still be in flight:
     // holding issues no `request_play`, so PLAY_GEN has not advanced and `pump_play` would apply
     // the trailer's landing as a FULL play (its PlayingItem is installed before the app's
@@ -2763,7 +2763,7 @@ fn home_menu_from_deck(ret: &ReturnState<u32, PageMemory>) -> bool {
         HomeItemIdentity::Item { hub: HomeHubIdentity::ContinueWatching, .. }))
 }
 
-/// Fork Rofocale11: any Home Play with a real resume point — a hero OR a Continue Watching card —
+/// Fork Nuvio: any Home Play with a real resume point — a hero OR a Continue Watching card —
 /// takes the loaded-detail play path. The shim's hub rows carry no `Media`/`Part`, so playing a row
 /// directly refuses on an empty part and the press does nothing; Detail resolves a real Part and the
 /// exact resume offset. For a Continue Watching episode card the loaded detail is THAT episode's, so
@@ -2787,7 +2787,7 @@ fn activate_home_item(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, ent
     // reach it (see `apply_item_action`'s note on `from_home`).
     let _ = (source, entry);
     let from_deck = home_menu_from_deck(&ret);
-    // Fork Rofocale11: a Home Resume — a hero's OR a Continue Watching card's — must take the same
+    // Fork Nuvio: a Home Resume — a hero's OR a Continue Watching card's — must take the same
     // path as Detail's Resume: play the LOADED item, not the catalog row. The shim's hub rows carry
     // no `Media`/`Part`, so the row play below refuses on an empty part and the press does nothing;
     // Detail resolves a real Part from `/library/metadata` and plays it. For a card that is an
@@ -2932,7 +2932,7 @@ mod repair_replay_tests {
 mod home_hero_resume_tests {
     use super::*;
 
-    /// Fork Rofocale11: a Continue Watching card's Play with a real resume point must load the
+    /// Fork Nuvio: a Continue Watching card's Play with a real resume point must load the
     /// CARD'S detail before playing — the shim's hub row has no Part, so the plain row play silently
     /// refuses and the press does nothing. Loading the card's own detail plays that exact episode
     /// at its own offset, never the show's next-up. The hero already takes this path; a deck card

@@ -2014,7 +2014,7 @@ mechanism as `plx_ui` and `plx_screens`, so its `crate::` paths and unit tests l
 as `media::curlio`, bound locally rather than importing from `plx_media` so the reference does not
 point upward. It adds no worker, global or `cfg(test)` production fork.
 
-## Fork Rofocale11: addition of `nuvio_store`
+## Fork Nuvio: addition of `nuvio_store`
 
 Nuvio Native keeps every durable record in ONE file, `nuvio.redb` under `<data>/shim/`: the
 canonical session and all Settings preferences, install-wide preferences, the Nuvio account's

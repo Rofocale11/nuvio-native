@@ -85,7 +85,7 @@ fn candidates() -> Vec<PathBuf> {
 /// The first candidate this build accepts: the retained choices and, from a version 2 file, the
 /// install's client id.
 pub(super) fn read() -> Option<(Retained, Option<String>)> {
-    // Fork Rofocale11: install-wide choices (language, UI resolution, client id) live in the one
+    // Fork Nuvio: install-wide choices (language, UI resolution, client id) live in the one
     // redb file on a Nuvio build. A legacy `language.json` is still read as a migration source.
     if let Some(store) = plx_nuvio_store::get() {
         if let Some(bytes) = store.get(plx_nuvio_store::Table::InstallPrefs, "prefs") {

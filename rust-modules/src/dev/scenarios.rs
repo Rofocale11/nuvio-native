@@ -1340,7 +1340,7 @@ pub(crate) fn settings_boot_page(target: &str) -> Option<plx_screens::family::Se
         "contribute" => SettingsPage::Contribute,
         "playback" => SettingsPage::Playback,
         // root → Playback → the Rating source picker.
-        // Fork Rofocale11: Nuvio Native keeps a rating-source preference in its own account backend
+        // Fork Nuvio: Nuvio Native keeps a rating-source preference in its own account backend
         // (IMDb vs Rotten Tomatoes), so upstream's table has no `RatingSource` picker target. Keep the
         // fork's `settings-boot picker-ratings` dev scenario here in the shared helper upstream added.
         "picker-ratings" => SettingsPage::Picker(PickerKind::RatingSource),

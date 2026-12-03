@@ -937,7 +937,7 @@ fn support_line_of(i: &plx_os::tv::device::Info, hw: &plx_os::tv::device::Hardwa
     let set: &str = if set.is_empty() { plx_os::i18n::msg::settings_login_unknown_device() } else { &set };
     format!(
         "{} {} · {} · {} · {}",
-        // Fork Rofocale11: the support line is user-facing; the wire product name is unchanged.
+        // Fork Nuvio: the support line is user-facing; the wire product name is unchanged.
         plx_os::brand::UI_PRODUCT,
         plx_plex::plex::identity::version(),
         plx_os::i18n::webos_release_line(i),
@@ -3732,7 +3732,7 @@ mod tests {
             hw_revision: String::new(),
         };
         let line = support_line_of(&i, &hw, FailureKind::TvPipeline);
-        // Fork Rofocale11: the user-facing product name, not the wire identifier.
+        // Fork Nuvio: the user-facing product name, not the wire identifier.
         assert_eq!(
             line,
             format!(
@@ -4052,7 +4052,7 @@ mod tests {
             "{}",
             e.panel
         );
-        // Fork Rofocale11: the fork's failure copy names no product tier.
+        // Fork Nuvio: the fork's failure copy names no product tier.
         assert!(e.panel.contains("no usable video transcode target was found"), "{}", e.panel);
         assert!(e.no_pass, "the read-out draws the capsule from this flag");
         // …and never as a cause — h264 encoding is free everywhere (audit row 1). The read-out

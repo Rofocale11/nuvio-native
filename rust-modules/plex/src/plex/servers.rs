@@ -1070,7 +1070,7 @@ pub fn register_with_client_id(
         ConnectionFacts::default())
 }
 
-/// Fork Rofocale11: the test-facing spelling of [`register_with_client_id`] that also names the
+/// Fork Nuvio: the test-facing spelling of [`register_with_client_id`] that also names the
 /// credential policy. A bare `cargo test -p plx_plex --lib` leaves `devtriggers` off, so
 /// `CredentialPolicy::build()` is HttpsOnly there and plaintext LAN registrations come back
 /// tokenless; tests need `AllowPlaintext` explicitly. This item is wholly test-owned (`test` or
