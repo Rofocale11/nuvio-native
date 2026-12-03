@@ -6,10 +6,19 @@ name: Homebrew Channel repository
 # files from this repository's own GitHub Pages URL — no upstream site, no plxnative.com CNAME.
 # A release without a manifest (older releases, e.g. v0.1.1) is handled by generating one locally
 # from the published IPK, so the feed never goes empty while older releases are still current.
+#
+# Triggering: a `release: published` event never fires for a release created by `build-ipk.yml`,
+# because GitHub does not start a workflow from an event caused by GITHUB_TOKEN. So the feed is
+# ALSO chained on `workflow_run`: it runs when `build-ipk` completes successfully on a `v*` tag
+# push (not on `workflow_dispatch` builds, which publish no release), after `Attach IPK to
+# release` has run. `workflow_dispatch` and `release` remain for manual re-runs.
 
 on:
   release:
     types: [published]
+  workflow_run:
+    workflows: ["build-ipk"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       tag:
@@ -35,6 +44,14 @@ concurrency:
 
 jobs:
   build:
+    # Chained runs only proceed when build-ipk SUCCEEDED on a `v*` tag push; everything else
+    # (including build-ipk's own `workflow_dispatch`, which publishes no release) is skipped.
+    # `github.event_name` guard keeps release/push/dispatch triggers unconditional.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
     # The fallback uses webosbrew's arm64 gen-manifest .deb; a plain ubuntu-latest runner is
     # x86_64 and apt would refuse it. Public repos get this runner free, as build-ipk.yml notes.
     runs-on: ubuntu-24.04-arm
@@ -51,7 +68,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag='${{ github.event.release.tag_name || inputs.tag }}'
+          tag='${{ github.event.release.tag_name || inputs.tag || github.event.workflow_run.head_branch }}'
           if [ -z "$tag" ]; then
             tag=$(gh release view --repo "${{ github.repository }}" --json tagName --jq .tagName)
           fi
