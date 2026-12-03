@@ -1127,6 +1127,63 @@ mod tests {
     }
 
     #[test]
+    fn nuvio_data_dir_has_app_id_temp_rung_before_nondurable_runtime() {
+        let persistent = PathBuf::from("/media/developer/apps/usr/palm/applications/id/state/nuvio");
+        let runtime = PathBuf::from("/tmp/nuvio");
+        let c = super::nuvio_data_dir_candidates("com.nuvionative.app", persistent.clone(), runtime.clone());
+        assert_eq!(
+            c,
+            vec![
+                PathBuf::from("/media/developer/com.nuvionative.app.nuvio"),
+                persistent,
+                PathBuf::from("/media/developer/temp/com.nuvionative.app-nuvio"),
+                runtime,
+            ]
+        );
+        assert!(super::nuvio_data_dir_is_private(&c[2]));
+        assert!(!super::nuvio_data_dir_is_private(&c[0]));
+        assert!(!super::nuvio_data_dir_is_private(&c[1]));
+        assert!(!super::nuvio_data_dir_is_private(&c[3]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_is_0700_and_refuses_symlink_or_foreign_owner() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("plx-private-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).unwrap();
+        let euid = unsafe { libc::geteuid() };
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().mode() & 0o7777;
+
+        let fresh = base.join("shared-temp").join("com.nuvionative.app-nuvio");
+        assert!(super::create_private_dir_with_owner(&fresh, euid));
+        assert_eq!(mode(&fresh), 0o700);
+        assert!(fresh.is_dir());
+
+        std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(super::create_private_dir_with_owner(&fresh, euid));
+        assert_eq!(mode(&fresh), 0o700, "an app-owned rung is tightened back to 0700");
+
+        let target = base.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = base.join("link");
+        symlink(&target, &link).unwrap();
+        assert!(!super::create_private_dir_with_owner(&link, euid));
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(mode(&target), 0o700, "a symlinked rung must not chmod or use its target");
+
+        let foreign = base.join("foreign");
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!super::create_private_dir_with_owner(&foreign, euid.wrapping_add(1)));
+        assert_eq!(mode(&foreign), 0o700, "a directory another uid owns is not ours");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn c_boot_log_sinks_are_in_the_shared_runtime_catalog() {
         let source = include_str!("../../../src/main.c");
         let names: Vec<&str> = source
@@ -1671,27 +1728,101 @@ fn derive_state_root() -> PathBuf {
 // backend all resolve the SAME file without any of them depending on the application crate. The
 // writability probe is unchanged: a Developer Mode jail answers `is_dir` and even
 // `create_dir_all` on paths it then refuses files in, so the first candidate that can actually
-// create a file wins. The runtime dir is the last resort — writable everywhere, but /tmp on a TV.
+// create a file wins. A shared-temp persistent rung is tried before the non-durable runtime dir.
 pub fn nuvio_data_dir() -> PathBuf {
-    let writable = |d: &Path| {
-        std::fs::create_dir_all(d).is_ok() && {
-            let probe = d.join(".probe");
-            let ok = std::fs::write(&probe, b"1").is_ok();
-            let _ = std::fs::remove_file(&probe);
-            ok
-        }
+    let probe_writable = |d: &Path| {
+        let probe = d.join(".probe");
+        let ok = std::fs::write(&probe, b"1").is_ok();
+        let _ = std::fs::remove_file(&probe);
+        ok
     };
-    let candidates = [
-        PathBuf::from(format!("/media/developer/{}.nuvio", app_id())),
+    let candidates = nuvio_data_dir_candidates(
+        app_id(),
         persistent_state_root().join("nuvio"),
         runtime_dir().join("nuvio"),
-    ];
+    );
+    let last_resort = candidates.last().cloned().unwrap_or_else(|| runtime_dir().join("nuvio"));
     for d in &candidates {
-        if writable(d) {
+        // Fork Rofocale11: `/media/developer/temp` is shared; the Nuvio rung inside it must be a
+        // real app-owned 0700 directory, never a symlink or foreign-owned path. Otherwise a tighter
+        // jail that can write only this temp area would fall through to `/tmp`, which is cleared on
+        // reboot and loses the account session and every other durable record.
+        let made = if nuvio_data_dir_is_private(d) {
+            create_private_dir(d)
+        } else {
+            std::fs::create_dir_all(d).is_ok()
+        };
+        if made && probe_writable(d) {
             return d.clone();
         }
     }
-    candidates[2].clone()
+    last_resort
+}
+
+/// Fork Rofocale11: ordered redb data roots. The app-id-keyed shared-temp rung is before `/tmp`
+/// because it is persistent on dev-mode webOS sets where `/media/developer` itself is not
+/// app-writable; it is still not proof redb can open, and `/tmp` remains an explicit last resort.
+fn nuvio_data_dir_candidates(id: &str, persistent: PathBuf, runtime: PathBuf) -> Vec<PathBuf> {
+    vec![
+        PathBuf::from(format!("/media/developer/{id}.nuvio")),
+        persistent,
+        PathBuf::from(format!("/media/developer/temp/{id}-nuvio")),
+        runtime,
+    ]
+}
+
+/// Fork Rofocale11: whether `nuvio_data_dir` must create this candidate as a private app-owned
+/// `0700` directory: it sits directly in the shared `/media/developer/temp`.
+pub fn nuvio_data_dir_is_private(path: &Path) -> bool {
+    path.parent() == Some(Path::new("/media/developer/temp"))
+}
+
+/// Fork Rofocale11: create `path` as a real directory owned by this uid with mode `0700`, or tighten
+/// an existing app-owned one. `mkdir` (never `create_dir_all` at the final component), `O_NOFOLLOW`
+/// and `O_DIRECTORY`, and `fchmod` on the opened directory mean a symlink or foreign-owned path at
+/// the name is refused; the ownership check and chmod use the opened directory, not a path lookup.
+/// Shared-temp parents need this; `nuvio_data_dir`'s shared `/media/developer/temp` rung uses it.
+pub fn create_private_dir(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        create_private_dir_with_owner(path, unsafe { libc::geteuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Fork Rofocale11: [`create_private_dir`] for a given owning uid, split out so tests can stand in
+/// a foreign owner and `plx_os` can reuse the same protected creation.
+#[cfg(unix)]
+pub fn create_private_dir_with_owner(path: &Path, owner: u32) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(path);
+    let Ok(dir) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(mut meta) = dir.metadata() else { return false };
+    if !meta.is_dir() || meta.uid() != owner {
+        return false;
+    }
+    if meta.mode() & 0o7777 != 0o700 {
+        if dir.set_permissions(std::fs::Permissions::from_mode(0o700)).is_err() {
+            return false;
+        }
+        let Ok(rechecked) = dir.metadata() else { return false };
+        meta = rechecked;
+    }
+    meta.is_dir() && meta.uid() == owner && meta.mode() & 0o7777 == 0o700
 }
 
 /// Fork Rofocale11: the single `nuvio.redb` every Nuvio Native record is kept in.

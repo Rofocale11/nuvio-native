@@ -686,26 +686,11 @@ fn free_bytes(path: &Path) -> Option<u64> {
 /// process can plant a symlink there or pre-create the directory under its own uid. So `mkdir`
 /// (never `create_dir_all`, which follows a link at the final component), then open it with
 /// `O_NOFOLLOW` and `fchmod` THAT descriptor once `fstat` says it is a directory `owner` owns.
+// Fork Rofocale11: share one protected 0700 private-directory mechanism with `plx_base::paths`
+// instead of keeping a second symlink/ownership check here; the image cache is in `plx_os`, which
+// can depend downward on `plx_base`.
 fn private_dir(path: &Path, owner: u32) -> bool {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::DirBuilder::new().mode(0o700).create(path);
-    let Ok(dir) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-    else {
-        return false;
-    };
-    let Ok(meta) = dir.metadata() else {
-        return false;
-    };
-    meta.is_dir()
-        && meta.uid() == owner
-        && (meta.mode() & 0o077 == 0
-            || dir.set_permissions(fs::Permissions::from_mode(0o700)).is_ok())
+    plx_base::paths::create_private_dir_with_owner(path, owner)
 }
 
 fn probe_dir(path: &Path, private: bool) -> bool {

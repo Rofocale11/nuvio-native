@@ -16,6 +16,17 @@ When rotating this audit into history, keep the heading
 **Status: merge landed at `e618494cc72818e0de23f7700e2ce4d712646a6c`.** Gate results
 are recorded below; device claims appear only in the dated post-merge sections.
 
+## Fork Rofocale11: Nuvio redb persistent shared-temp rung (2026-12-03)
+
+`nuvio_data_dir()` now tries `/media/developer/temp/<appid>-nuvio` after `/media/developer/<appid>.nuvio`
+and the persistent state root, before the non-durable `/tmp` runtime last resort. The shared-temp rung
+is created app-owned `0700`, refuses symlink/foreign-owned names, and is included in
+`nuvio_erase::data_dir_candidates()`. `create_private_dir_with_owner` is shared in `plx_base::paths`;
+`plx_os::imgcache` reuses it instead of a second copy. Upstream-owned edits are marked in place:
+`rust-modules/base/src/paths.rs` and `rust-modules/os/src/imgcache.rs`. Fork-only
+`rust-modules/base/src/paths/nuvio_erase.rs` has no marker. This is a persistent-rung fallback, not a
+claim that `.probe` proves redb writability or that every model has an app-writable `/media/developer`.
+
 ## Fork Rofocale11: fork-owned GitHub issue and Discussion copy (2026-12-01)
 
 Every GitHub issue/discussion surface now names Nuvio Native and keeps reports on this repository.

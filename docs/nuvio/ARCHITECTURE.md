@@ -98,8 +98,10 @@ conflict surface is in `MERGE-AUDIT-HISTORY.md`.
 - Watch state / progress: stored by the shim in the same redb file (the app already reports
   timeline to "the server"). Durability across a TV reboot is now whatever `nuvio_data_dir()`
   resolves to: `/media/developer/<appid>.nuvio` when writable, else the persistent state root,
-  else the Developer Mode runtime fallback (`/tmp`). Confirm the chosen directory on the set
-  before claiming reboot durability.
+  else `/media/developer/temp/<appid>-nuvio` (app-owned `0700`, symlink/foreign-owner refusing,
+  on shared-temp dev-mode sets), else the non-durable Developer Mode runtime fallback (`/tmp`).
+  Confirm the chosen directory on the set before claiming reboot durability; `.probe` is not a
+  full redb read/write/reopen canary.
 - Account addon changes: a relaunch makes **one cheap REST read** of the signed-in profile's addon
   rows (`nuvio::addons_fingerprint`) and compares it with the fingerprint stored when the set was
   last applied. Unchanged → keep the persisted set and the durable catalog cache (fast launch).

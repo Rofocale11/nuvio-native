@@ -11,13 +11,14 @@
 use super::{app_id, hud_candidates, image_cache_candidates, in_runtime_dir, p2p_state_candidates, persistent_state_root, runtime_dir};
 use std::path::{Path, PathBuf};
 
-/// all three roots `nuvio_data_dir()` chooses between, not just the winner.
+/// all four roots `nuvio_data_dir()` chooses between, not just the winner.
 /// A jail or firmware change can leave an older rung behind; an erase that only visits the
 /// currently writable one would leave the household's records on the set.
 pub fn data_dir_candidates() -> Vec<PathBuf> {
     vec![
         PathBuf::from(format!("/media/developer/{}.nuvio", app_id())),
         persistent_state_root().join("nuvio"),
+        PathBuf::from(format!("/media/developer/temp/{}-nuvio", app_id())),
         runtime_dir().join("nuvio"),
     ]
 }
@@ -94,6 +95,14 @@ mod tests {
             assert!(is_owned(path), "not an owned data path: {}", path.display());
             assert!(path.components().count() > 1, "never erase a bare root: {}", path.display());
         }
+    }
+
+    #[test]
+    fn shared_temp_nuvio_rung_is_erased() {
+        let expected = PathBuf::from(format!("/media/developer/temp/{}-nuvio", app_id()));
+        assert!(data_dir_candidates().contains(&expected));
+        assert!(is_owned(&expected));
+        assert!(all_data_paths().contains(&expected.join("shim")));
     }
 
     #[test]
