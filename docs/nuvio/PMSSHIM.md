@@ -117,7 +117,7 @@ path into segments and matches on `(method, segments)` (`shim_pms.rs:6811-6827`,
 | `/:/timeline`, `/:/progress`, `/:/scrobble`, `/:/unscrobble`, remove-from-CW | `shim_pms.rs:7337-7399` |
 | `/playQueues` (POST), `/playQueues/{id}` (windowed GET), `/video/:/transcode/universal/decision`, `start.*` (404), generic `/video/*` (200) | `Shim::play_queue`, `Shim::play_queue_window` — the show-keyed POST selects the requested episode with its predecessors; the GET echoes the same queue id |
 | `/library/search` (the typed, paged sibling of `/hubs/search`) | `Shim::typed_search` — `SearchResult[]` with the echoed `offset` the tail reader checks |
-| `/:/eventsource/notifications` | `Shim::route` answers **404**, so the client parks the SSE feed instead of reconnecting forever against an empty 200; there is no streaming transport or live session table |
+| `/:/eventsource/notifications` | `Shim::route` answers **404**, so the client parks the SSE feed instead of reconnecting forever against an empty 200; there is no live session table. `shim_http::Response::stream` exists for finite streaming bodies (e.g. `proxyHeaders`), but not SSE |
 
 PMS payloads are wrapped by `container()` into `{"MediaContainer": …}` with a computed `size`
 (`shim_pms.rs:766-786`). An unmatched path is logged and answered with **404**; intentionally
@@ -204,8 +204,11 @@ normal boots; synthetic boots are the deliberate exception (`nuvio_debug.rs:28-3
 
 Fork-owned `addedAt`: Stremio has no reliable source add time. The shim persists **local first-seen
 Unix seconds** for a stable title identity in `nuvio.redb` (`nuvio-store::added_at`), emits it as
-PMS `addedAt`, and supports `sort=addedAt:asc|desc`. `updatedAt` remains `0`; this is not a claim
-about when an upstream addon added or changed a title.
+PMS `addedAt`, and answers `addedAt>=...` filters before paging. But it does **not** advertise
+`sort=addedAt` as a viewer-facing Date Added sort or Library date-band family on Nuvio addon
+content; a local first-seen timestamp is not meaningful source recency. `updatedAt` remains `0`.
+`CatalogSort::AddedAt` still accepts explicit `addedAt:asc|desc` requests in the PMS dialect, but
+it is not offered in the UI.
 
 The only content source for a normal boot is the addon set: `Backend::{catalogs, all_catalogs,
 catalog_page, search, meta, streams, subtitles}` (`shim_backend.rs:23-86`). The default set is
@@ -481,12 +484,11 @@ Two precise caveats the older prose glosses over:
 each with a direct MP4 and a fake torrent infohash (`shim_fake.rs:1-8`, `:20-33`, `:96-168`). There
 are two ways to use it, plus the live agent profile beside it:
 
-- `pmsshim-serve --fake` (`bin/serve.rs:1-34`) is a host-only dev binary. It swaps the backend but
-  leaves `Config::synthetic = false` and installs **no** redb store (`serve.rs:15-27` builds the
-  `Config` and calls `start_on` without ever opening a `Store`), so keys/watch fall back to memory.
-  Its advertised origin is still `http://127.0.0.1:{port}` even with `--host`
-  (`shim_core.rs:84`). No TV packaging reference for this binary was found in the checkout; its host
-  usage is summarized in `bin/serve.rs:1-6`.
+- `pmsshim-serve --fake` (`bin/serve.rs`) is a host-only dev binary. It swaps the backend but
+  leaves `Config::synthetic = false` and installs **no** redb store; keys/watch fall back to memory.
+  `--data DIR` is a legacy migration directory, not a durable store location. `--host` chooses the
+  bind interface; its advertised origin is still `http://127.0.0.1:{port}`. No TV packaging reference
+  for this binary was found in the checkout; its host usage is summarized in `bin/serve.rs`.
 - `plxnative-nuviofake` is a full synthetic boot (compiled out of release): a private empty
   `nuvio-synthetic.redb` installed before `session::load`, `Config{synthetic:true, data_dir:None,
   torrent_server:None, p2p_enabled:false}`, `FakeBackend`, no account reads/writes and a dev-PMS
@@ -535,10 +537,10 @@ still builds (`docs/nuvio/AGENTS.md:81-90`). The two ignored engine tests run th
   documented exceptions (`nuvio-store/src/lib.rs:384-426`).
 - No async runtime: work is done with detached OS threads and keyed single-flight gates.
 
-## 15. Code questions awaiting the owner's decision
+## 15. Resolved code questions and remaining cleanups
 
-These are properties of the current code that this documentation records but does **not** change.
-They need a product call before anyone edits behavior:
+These are properties of the current code; resolved items are recorded here so stale "open" readings
+are not reused. Remaining cleanup still needs a product call before anyone edits behavior.
 
 1. `MetaCache`/`EnrichCache` stored raw JSON while the store's budget pass expects a TTL envelope
    (§11). **Resolved 2026-11-26 at the owner's direction:** both caches now write the envelope;
@@ -549,17 +551,21 @@ They need a product call before anyone edits behavior:
    do not reopen a store (§11). **Resolved 2026-11-26:** a thread-local store seam now lets a catalog
    test close and reopen the real redb (`shim_catalog_cache.rs:178-214`); subtitle cache I/O is still
    test-no-op'd, with device warmth as its evidence.
-3. `Config::data_dir` is documented as controlling persistence but actually only names the legacy
-   migration directory (§11). Decide whether to rename/deprecate the field or just fix its comment.
-4. `pmsshim-serve --data` installs no store and `--host` still advertises loopback (§12). Decide
-   whether the host tool should get a real store and a truthful advertised origin.
+3. `Config::data_dir` was documented as controlling persistence but only names the legacy migration
+   directory (§11). **Resolved:** the field comment now says durable state lives in process-wide
+   `nuvio.redb`; no rename is required for correctness.
+4. `pmsshim-serve --data` installs no store and `--host` still advertises loopback (§12).
+   **Resolved as truthful host-tool behavior:** `--data` is documented as legacy migration only,
+   `--host` chooses the bind interface, and advertised origin stays `http://127.0.0.1`. A real
+   standalone durable store would be separate host-tool work, not needed to correct the docs.
 5. `PUT /library/parts` was a no-op 200 while the pick was committed only by `/nuvio/select` (§9).
    **Resolved 2026-11-26:** the PMS route now decodes the Part id's ratingKey and arrival index and
    commits the same slot selection (`shim_pms.rs:7881-7897`), pinned by a regression test.
 6. Unmatched paths return 200 with an empty container rather than 404 (§3). **Resolved:** unmatched
    routes now return `Response::not_found()`; intentionally-empty known routes remain explicit.
 7. `Handle::shutdown` stops the listener and drains HTTP connections, but inner workers are still
-   detached threads for process lifetime (§2). Decide whether full worker draining is worth adding.
+   detached threads for process lifetime (§2). Full worker draining is still open; this is not
+   claimed by the current HTTP shutdown.
 8. `Account::sign_out` has a checked `POST /nuvio/sign-out` route and clears canonical session,
    preferences and TV PINs. **Resolved:** no longer dead code. Full `plx_session::clear_for_erase`
    remains the application-level sign-out path; this shim route is separate.

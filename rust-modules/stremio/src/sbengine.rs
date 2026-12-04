@@ -356,6 +356,19 @@ pub fn url_trim(buf: &[u8]) -> String {
 /// heuristic — callers with `(season, episode)` should pre-pick via `torrent.rs`);
 /// else the first file.
 pub fn resolve_stream(magnet: &str, ih: &str, preferred_idx: Option<u32>, timeout_ms: u64) -> Result<String, String> {
+    resolve_stream_with_hint(magnet, ih, preferred_idx, timeout_ms, false)
+}
+
+/// `resolve_stream`, with an explicit `skip_prebuffer` hint. A durable content-keyed probe-cache
+/// hit already proves the container can be read, so the caller can skip the short engine
+/// prebuffer wait; this does not skip metadata, stream readiness, probing, or refusal.
+pub fn resolve_stream_with_hint(
+    magnet: &str,
+    ih: &str,
+    preferred_idx: Option<u32>,
+    timeout_ms: u64,
+    skip_prebuffer: bool,
+) -> Result<String, String> {
     // do NOT reset the engine here. Letting the vendored engine replace the old
     // file's stream is the only path that reliably resolves; an explicit reset before the switch
     // failed on the very first handoff with an empty resolve error. The transient EAGAIN on a
@@ -365,7 +378,7 @@ pub fn resolve_stream(magnet: &str, ih: &str, preferred_idx: Option<u32>, timeou
     if !open(magnet, ih) {
         return Err(error(ih));
     }
-    resolve_open(ih, preferred_idx, timeout_ms)
+    resolve_open(ih, preferred_idx, timeout_ms, skip_prebuffer)
 }
 
 /// The file stream the shim last resolved. The engine keeps every opened torrent alive, still
@@ -491,7 +504,12 @@ fn was_restored(ih: &str) -> bool {
 /// with zero bytes in it made the probe fail before data could arrive. The wait is only enough
 /// for the header now — the engine's reads block until pieces are verified, so the player's own
 /// buffering can start while the rest of the lookahead is still in flight.
-fn resolve_open(ih: &str, preferred_idx: Option<u32>, timeout_ms: u64) -> Result<String, String> {
+fn resolve_open(
+    ih: &str,
+    preferred_idx: Option<u32>,
+    timeout_ms: u64,
+    skip_prebuffer_hint: bool,
+) -> Result<String, String> {
     let started = std::time::Instant::now();
     let deadline = started + std::time::Duration::from_millis(timeout_ms);
     // Wait for metadata first: the resolved file index is what distinguishes a retry of the
@@ -535,7 +553,7 @@ fn resolve_open(ih: &str, preferred_idx: Option<u32>, timeout_ms: u64) -> Result
                 let url = url_trim(&buf);
                 let url_wait = started.elapsed();
                 let restored = was_restored(ih);
-                let prebuffer = if retry_same || restored {
+                let prebuffer = if retry_same || restored || skip_prebuffer_hint {
                     PrebufferOutcome::Skipped
                 } else {
                     wait_for_prebuffer(baseline, deadline)

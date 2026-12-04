@@ -109,8 +109,8 @@ Gates ran after the post-merge fixes; they are evidence for this tree, not for a
 
 - **`addedAt` first-seen**: `plx_nuvio_store::added_at` adds a durable `added_at` table in
   `nuvio.redb`; `shim_pms::preview_row` emits local first-seen Unix seconds and `CatalogSort`
-  accepts `addedAt`. Addons still provide no source add time; `updatedAt` remains `0`. The table is
-  included in privacy erase.
+  accepts `addedAt`. Viewer-facing Date Added is hidden on Nuvio addon content because addons
+  provide no real added-at date; `updatedAt` remains `0`. The table is included in privacy erase.
 - **Unmatched shim routes**: `_ => Response::not_found()` instead of `ok_empty()`; known
   intentionally-empty routes remain explicit.
 - **Checked sign-out**: `Account::sign_out` returns `Result`, clears memory + TV PINs +

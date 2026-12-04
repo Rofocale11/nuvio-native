@@ -318,7 +318,6 @@ fn sort_entries_for(addon_id: Option<&str>) -> Value {
             {"key": "popularity", "defaultDirection": "desc", "title": "Popularity"},
             {"key": "rating", "defaultDirection": "desc", "title": "Rating"},
             {"key": "releaseDate", "defaultDirection": "desc", "title": "Release Date"},
-            {"key": "addedAt", "defaultDirection": "desc", "title": "Date Added"},
             {"key": "titleSort", "defaultDirection": "asc", "title": "Title"}
         ])
     }
@@ -454,6 +453,10 @@ fn first_seen_added_at(meta: &MetaPreview) -> u64 {
         Some(store) => plx_nuvio_store::added_at::first_seen(store, &key, now),
         None => now,
     }
+}
+
+fn added_at_min_keeps(min_added_at: Option<u64>, added_at: u64) -> bool {
+    min_added_at.is_none_or(|min| added_at >= min)
 }
 
 fn catalog_date_of(meta: &MetaPreview) -> Option<String> {
@@ -6617,6 +6620,13 @@ impl Shim {
         // `torrent::info_hash` gives us the engine's lowercased hash; `open`
         // keys on it, so pass it verbatim.
         let preferred = stream.file_idx;
+        let marker = format!("{}{hash}", shim_media::TORRENT_SCHEME);
+        // A durable content-keyed probe hit already proves the container is readable; skip only
+        // the short engine prebuffer wait. Metadata/readiness and the real probe still gate play.
+        let skip_prebuffer = self
+            .probes
+            .cached_for(&marker, preferred, &magnet)
+            .is_some_and(|r| r.is_ok());
         // season/episode currently only feed the Node-side file guesser; the
         // engine picks the largest file when `preferred_idx` is None, which
         // matches that heuristic for season packs.
@@ -6631,7 +6641,13 @@ impl Shim {
             let remaining = 30_000u64
                 .saturating_sub(started.elapsed().as_millis() as u64)
                 .max(1);
-            match plx_stremio::sbengine::resolve_stream(&magnet, &hash, preferred, remaining) {
+            match plx_stremio::sbengine::resolve_stream_with_hint(
+                &magnet,
+                &hash,
+                preferred,
+                remaining,
+                skip_prebuffer,
+            ) {
                 Ok(u) => {
                     // One line per opened stream: the log then says which engine served it, which
                     // is the only evidence on a TV that the C engine (rather than Node) is in play.
@@ -8142,6 +8158,7 @@ impl Shim {
                     None,
                     start,
                     size.unwrap_or(12),
+                    None,
                 )
             }
             (_, ["hubs", "sections", k]) => {
@@ -8236,7 +8253,7 @@ impl Shim {
                     .parse::<usize>()
                     .ok()
                     .and_then(|i| self.all_catalogs().into_iter().nth(i));
-                self.catalog_listing(cat, None, None, start, size.unwrap_or(50))
+                self.catalog_listing(cat, None, None, start, size.unwrap_or(50), None)
             }
             (_, ["hubs", "search"]) => self.search(
                 req.q("query").unwrap_or(""),
@@ -8467,6 +8484,7 @@ impl Shim {
         sort: Option<(CatalogSort, bool)>,
         start: usize,
         size: usize,
+        added_at_min: Option<u64>,
     ) -> Response {
         let Some(cat) = cat else {
             return Response::json(&container(
@@ -8487,15 +8505,40 @@ impl Shim {
             Some(name) => (Some(name.as_str()), None),
             None => (None, wanted),
         };
-        let (rows, total) = self.catalog_range(
-            &cat.key,
-            fetch_genre,
-            match_genre,
-            sort,
-            start,
-            size.min(200),
-            self.cfg.catalog_wait,
-        );
+        let (rows, total) = if let Some(min_added_at) = added_at_min {
+            // Date-band probes need `addedAt>=...` filtering before paging; filtering a page
+            // would undercount `totalSize` and hide trusted bands.
+            let (all_rows, _) = self.catalog_range(
+                &cat.key,
+                fetch_genre,
+                match_genre,
+                sort,
+                0,
+                usize::MAX,
+                self.cfg.catalog_wait,
+            );
+            let filtered: Vec<MetaPreview> = all_rows
+                .into_iter()
+                .filter(|p| added_at_min_keeps(Some(min_added_at), first_seen_added_at(p)))
+                .collect();
+            let total = filtered.len() as i64;
+            let rows = filtered
+                .into_iter()
+                .skip(start)
+                .take(size.min(200))
+                .collect::<Vec<_>>();
+            (rows, total)
+        } else {
+            self.catalog_range(
+                &cat.key,
+                fetch_genre,
+                match_genre,
+                sort,
+                start,
+                size.min(200),
+                self.cfg.catalog_wait,
+            )
+        };
         let rows: Vec<Value> = rows.iter().map(|p| self.preview_row(p)).collect();
         Response::json(&container(
             json!({"Metadata": rows, "totalSize": total, "offset": start}),
@@ -8556,6 +8599,9 @@ impl Shim {
                 };
                 let unwatched = req.q("unwatched").as_deref() == Some("1")
                     || req.q("unwatchedLeaves").as_deref() == Some("1");
+                // Library date bands probe `addedAt>=...`; apply it before paging so `totalSize`
+                // describes the filtered listing. `addedAt` is local first-seen, not source addedAt.
+                let added_at_min = req.q("addedAt>=").and_then(|v| v.parse::<u64>().ok());
                 // The filter the shim itself advertises must actually narrow the grid. Fetch a
                 // wider window from the start, drop watched rows, then hand back the requested page
                 // with a total that describes what is left.
@@ -8564,8 +8610,14 @@ impl Shim {
                 } else {
                     (start, size.unwrap_or(60))
                 };
-                let mut resp =
-                    self.catalog_listing(cat.clone(), genre, sort, fetch_start, fetch_size);
+                let mut resp = self.catalog_listing(
+                    cat.clone(),
+                    genre,
+                    sort,
+                    fetch_start,
+                    fetch_size,
+                    added_at_min,
+                );
                 if req.q("includeMeta") == Some("1") {
                     if let Ok(mut v) = serde_json::from_slice::<Value>(&resp.body) {
                         let catalogs = self.section_catalogs(k);
@@ -10972,6 +11024,22 @@ mod catalog_selector_tests {
             Some((CatalogSort::AddedAt, true))
         );
         assert_eq!(parse_catalog_sort(None), None);
+    }
+
+    #[test]
+    fn added_at_is_not_advertised_as_a_viewer_sort_on_nuvio_content() {
+        let sorts = sort_entries_for(Some("some-addon/movie/catalog"));
+        let sorts = sorts.as_array().unwrap();
+        assert!(sorts.iter().all(|s| s["key"] != "addedAt"));
+        assert!(sorts.iter().any(|s| s["key"] == "titleSort"));
+    }
+
+    #[test]
+    fn added_at_min_filter_keeps_rows_at_or_above_the_probe() {
+        assert!(added_at_min_keeps(None, 0));
+        assert!(added_at_min_keeps(Some(100), 100));
+        assert!(added_at_min_keeps(Some(100), 101));
+        assert!(!added_at_min_keeps(Some(100), 99));
     }
 
     #[test]

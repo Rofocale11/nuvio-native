@@ -27,7 +27,9 @@ decode — are named in the last section and are not counted as fork additions.
   when declared and are matched in memory otherwise; Popularity keeps the catalog's own order.
   Real PMS servers and failed addon loads keep the original Type menu as a fallback.
 - The Library tab is grid-only; Home shelves are unaffected. The Sort menu always offers
-  Popularity, Rating, Release Date and Title, with TMDB's genre list merged into the filter.
+  Popularity, Rating, Release Date and Title, with TMDB's genre list merged into the filter. On the
+  Nuvio shim, Date Added is hidden because addons provide no real added-at date; a local first-seen
+  timestamp would not be meaningful to viewers.
 - **Streams instead of "Play Version".** A two-level picker — addon, then that addon's streams —
   is shared by the detail page's Streams pill, the player's `…` menu and Home hero Play. Back walks
   one level at a time. Source rows are grouped by addon; the upstream quality ladder is not used.
@@ -64,9 +66,10 @@ decode — are named in the last section and are not counted as fork additions.
 - TLS roots-mode fallback: addon/debrid hosts are verified against the TV store first and retried
   once against bundled Mozilla roots on a missing-issuer failure.
 - Cold media streams get a first-byte grace period; a torrent resolve waits for metadata and a
-  bounded prebuffer before handing back the loopback URL. Startup priming and a progressive hold
-  smooth the first frames, and the Nuvio `/decision` uses a 30-second deadline with no silence
-  watchdog so a cold engine has the full window to answer.
+  bounded prebuffer before handing back the loopback URL, except a successful durable
+  content-keyed probe-cache hit skips only the engine prebuffer wait. Startup priming and a
+  progressive hold smooth the first frames, and the Nuvio `/decision` uses a 30-second deadline
+  with no silence watchdog so a cold engine has the full window to answer.
 - Resume plays from the saved position and promotes the still-offered source last played at that
   position. The local identity is addon plus `info_hash`/`file_idx` for a torrent, or addon, file
   name, size and height for a direct/debrid stream; an explicit picker choice wins, and a source

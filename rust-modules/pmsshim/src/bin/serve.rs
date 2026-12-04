@@ -3,6 +3,8 @@
 //!     cargo run -p plx_pmsshim --bin pmsshim-serve -- --port 32400 [--fake] [--host 127.0.0.1]
 //!         [--data DIR] [--addons FILE] [--torrent-server http://host:11470]
 //!
+//! `--data DIR` is a legacy migration directory; this host binary does not open a durable redb
+//! store. `--host` chooses the bind interface; the advertised origin remains `http://127.0.0.1`.
 //! Without `--fake` it serves the addons saved in `--addons` (plx_stremio's JSON), or the defaults.
 
 use std::sync::Arc;
@@ -28,7 +30,11 @@ fn main() {
         eprintln!("pmsshim: bind {host}:{port}: {e}");
         std::process::exit(1)
     });
-    eprintln!("pmsshim: serving PMS dialect on http://{host}:{}", h.port);
+    eprintln!(
+        "pmsshim: serving PMS dialect on bind http://{host}:{}; advertised origin {}",
+        h.port,
+        h.origin()
+    );
     loop {
         std::thread::park();
     }

@@ -26,21 +26,24 @@ reverted. Facts that supersede the snapshot:
   `make FLAVOR=stable RELEASE=1 deploy` (`verify-deploy: 50 files match`). Playback startup is one
   gate on what Starfish holds — see `PLAYBACK.md`; the owner confirmed it behaves well. Dated
   device confirmations, gate counts and the remaining replay-fixture gap are in `VALIDATION.md`.
-- Idea, not implemented: the torrent engine's 1 MiB prebuffer only keeps a cold probe from seeing
-  a zero-byte URL; it does nothing for playback now that the player holds Play until Starfish has
-  three seconds. The safe way to reclaim its ~3.8 s is to skip the wait when the durable probe cache
-  already has a content-keyed entry for this torrent+file (`probe-cache.json` in `shim_probe.rs`) —
-  on a replay the probe never reads the swarm, so the head start buys nothing. That needs a hint
-  from the shim into `sbengine::resolve_stream`.
+- The torrent engine's 1 MiB prebuffer only keeps a cold probe from seeing a zero-byte URL; it does
+  nothing for playback now that the player holds Play until Starfish has three seconds. The ~3.8 s
+  reclaim is implemented as a hint: when `ProbeCache::cached_for` has a successful durable
+  content-keyed entry for this torrent+file (`probe-cache.json` in `shim_probe.rs`), `shim_pms`
+  passes `skip_prebuffer` into `sbengine::resolve_stream_with_hint`, skipping only the engine
+  prebuffer wait. Metadata, stream readiness, probing and refusal still gate play. Device timing
+  evidence is still required before claiming a measured speedup on the TV.
 - Remaining PMS gaps that cannot be closed in this tree: Live TV has no source in Nuvio, so DVRs,
-  EPG lineups, airings and tuning stay unanswered. A real SSE push feed needs a streaming HTTP
-  response and a live session table the shim does not have — the route is parked with a 404 so the
-  client stops reconnecting rather than retrying an empty 200 forever. Transcoding and relay need a
-  server that does not exist: parts play direct. A portable `plex://` guid join across servers has
-  no meaning for addon content. Addons supply no real source `addedAt`; the shim persists local
-  first-seen `addedAt` in `nuvio.redb`, and Library can sort on `addedAt`, but it cannot claim
-  upstream server add dates. The closable gaps have host regression pins, and the IntroDB marker path was also
-  confirmed on the owner's set; their device evidence is in `VALIDATION.md`.
+  EPG lineups, airings and tuning stay unanswered. A real SSE push feed needs a live session table
+  the shim does not have; `shim_http::Response::stream` exists for finite streaming bodies, but the
+  route is parked with a 404 so the client stops reconnecting rather than retrying an empty 200
+  forever. Transcoding and relay need a server that does not exist: parts play direct. A portable
+  `plex://` guid join across servers has no meaning for addon content. Addons supply no real source
+  `addedAt`; the shim persists local first-seen `addedAt` in `nuvio.redb` for PMS compatibility
+  but hides viewer-facing Date Added on Nuvio content because a cache timestamp is not source
+  recency. The closable gaps
+  have host regression pins, and the IntroDB marker path was also confirmed on the owner's set; their
+  device evidence is in `VALIDATION.md`.
 
 Repo / current fork: https://github.com/Rofocale11/nuvio-native. Commit as
 `Rofocale11 <131918567+Rofocale11@users.noreply.github.com>` with no AI

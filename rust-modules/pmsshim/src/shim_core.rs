@@ -11,7 +11,8 @@ pub const MACHINE_ID: &str = "nuvionative-pmsshim-0001";
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Where the key table and watch state live; `None` keeps everything in memory (tests).
+    /// Legacy migration directory for old `keys.tsv` / `watch.json` / cache files. Durable state
+    /// lives in the process-wide one `nuvio.redb` store; `None` uses no legacy migration directory.
     pub data_dir: Option<PathBuf>,
     /// A Stremio-compatible streaming server (`http://host:11470`) for `infoHash` streams.
     pub torrent_server: Option<String>,
