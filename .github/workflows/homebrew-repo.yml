@@ -7,15 +7,13 @@ name: Homebrew Channel repository
 # A release without a manifest (older releases, e.g. v0.1.1) is handled by generating one locally
 # from the published IPK, so the feed never goes empty while older releases are still current.
 #
-# Triggering: a `release: published` event never fires for a release created by `build-ipk.yml`,
-# because GitHub does not start a workflow from an event caused by GITHUB_TOKEN. So the feed is
-# ALSO chained on `workflow_run`: it runs when `build-ipk` completes successfully on a `v*` tag
-# push (not on `workflow_dispatch` builds, which publish no release), after `Attach IPK to
-# release` has run. `workflow_dispatch` and `release` remain for manual re-runs.
+# Triggering: only a successful `build-ipk` release on a `v*` tag push. A `release: published`
+# event is not used because GitHub does not start a workflow from an event caused by GITHUB_TOKEN;
+# `workflow_run` runs after `Attach IPK to release`, after `build-ipk` has finished. The job `if`
+# filters out normal pushes, `workflow_dispatch` builds, failed builds, and non-`v*` refs. Normal
+# pushes never publish. `workflow_dispatch` is retained for explicit manual re-runs.
 
 on:
-  release:
-    types: [published]
   workflow_run:
     workflows: ["build-ipk"]
     types: [completed]
@@ -25,13 +23,6 @@ on:
         description: "Release tag to serve (default: the latest release)"
         required: false
         type: string
-  push:
-    branches: [nuvio-native]
-    paths:
-      - .github/workflows/homebrew-repo.yml
-      - ci/nuvio_homebrew.py
-      - ci/dependencies.json
-      - ci/check-python-steps.txt
 
 permissions:
   contents: read
@@ -44,11 +35,9 @@ concurrency:
 
 jobs:
   build:
-    # Chained runs only proceed when build-ipk SUCCEEDED on a `v*` tag push; everything else
-    # (including build-ipk's own `workflow_dispatch`, which publishes no release) is skipped.
-    # `github.event_name` guard keeps release/push/dispatch triggers unconditional.
+    # Tagged releases require a successful `v*` `build-ipk`; explicit manual runs are also allowed.
     if: >-
-      github.event_name != 'workflow_run' ||
+      github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
        startsWith(github.event.workflow_run.head_branch, 'v'))
@@ -68,7 +57,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag='${{ github.event.release.tag_name || inputs.tag || github.event.workflow_run.head_branch }}'
+          tag='${{ github.event.workflow_run.head_branch || inputs.tag }}'
           if [ -z "$tag" ]; then
             tag=$(gh release view --repo "${{ github.repository }}" --json tagName --jq .tagName)
           fi
