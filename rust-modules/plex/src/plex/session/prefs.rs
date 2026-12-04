@@ -5,8 +5,8 @@
 //! falling back to the frozen install-wide key beside it, see [`profile_prefs`]), and since A5
 //! every other preference key of the
 //! session (`auto_sign_in`, `last_hero_blur`, `ui_resolution`, `hold_hint_taught`, the two Account-scope lists, the
-//! two per-profile library lists and the three memory-door lists, `track_memory`,
-//! `subtitle_offsets` and `recent_channels`), that used to be spelled, field for field, in
+//! two per-profile library lists and the four memory-door lists, `track_memory`,
+//! `subtitle_offsets`, `version_choices` and `recent_channels`), that used to be spelled, field for field, in
 //! [`Session`] AND in the canonical (DB8) preference record: the struct field, the manual
 //! `Default`, the copy in and out of the canonical form, the getter and a `with_<x>` builder, ten
 //! sites per setting. The one key that remains outside it is `language` (its two forms differ on
@@ -33,13 +33,13 @@
 //! remembered audio and subtitle picks per show ([`TrackMemoryEntry`], in the memory door below).
 //! It is a [`Row`] only, so it has no whole-list `items_mut`: its writes go through
 //! [`ProfileMemory::upsert_with`], which merges, prunes and budgets, never through a `Vec`
-//! assignment. `subtitle_offsets` and `recent_channels` (Live TV's per-profile Recent row,
+//! assignment. `subtitle_offsets`, `version_choices` and `recent_channels` (Live TV's per-profile Recent row,
 //! [`RecentChannelEntry`]) are the other tenants of the door and are declared the same way
-//! ([`SubtitleOffsetsPref`], [`RecentChannelsPref`]).
+//! ([`SubtitleOffsetsPref`], [`VersionChoicesPref`], [`RecentChannelsPref`]).
 use super::{
-    MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, UriEngine, DeckPress, DirectPlayMode, HdrOverlayBrightness, LastLibrary, LibraryViews, NativeAudioRefusal, NextEpisodeMode, OpaqueExtensions,
+    DetailAutoplay, MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, UriEngine, DeckPress, DirectPlayMode, HdrOverlayBrightness, LastLibrary, LibraryOrder, LibraryViews, NativeAudioRefusal, NextEpisodeMode, OpaqueExtensions,
     PlaintextConsent, HoldHintTaught, PlaybackQuality, ServerKeyPin, Session, SkipInterval, SubtitleOffsetEntry, SubtitleOffsets, SubtitlePosition,
-    SubtitleSize, SubtitleTone, UiResolution, UnderPosters,
+    SubtitleSize, SubtitleTone, UiResolution, UnderPosters, VersionChoiceEntry, VersionChoices,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -216,6 +216,11 @@ pub struct Preferences {
     /// has no mute, so this is also the only sound control.
     #[serde(default = "super::default_true", deserialize_with = "super::de_soft_bool_on")]
     pub trailer_autoplay: bool,
+    /// **Detail page autoplay** ([`DetailAutoplay`]) — mutually exclusive choice between
+    /// `Trailers`, `ThemeMusic`, and `Off`. `None` falls back to `trailer_autoplay` so installs
+    /// predating this key preserve `Off` vs `Trailers`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_soft_opt")]
+    pub detail_autoplay: Option<DetailAutoplay>,
     /// **Show the estimated local finish time beside the remaining clock.** The top-level value
     /// is the frozen install fallback; profiles keep their own value in `profile_prefs`. `None`
     /// means this build has never supplied a fallback, so the feature defaults ON.
@@ -335,6 +340,27 @@ pub struct Preferences {
     #[serde(rename = "library_sorts", default, deserialize_with = "super::de_soft_vec",
         skip_serializing_if = "Vec::is_empty")]
     pub library_views: Vec<LibraryViews>,
+    /// **The order a profile put its favourite libraries in**, across every server (a friend's share
+    /// can sit between its own libraries) — Settings' Library order. It governs three things and no
+    /// others: the order of Home's shelves, the order of the Library header's pills, and which library
+    /// a tab press lands on when nothing was visited or remembered (the first-ordered favourite of the
+    /// type). Which libraries are favourites, the tab strip's membership, Search and the Sources
+    /// picker's grouping do not read it.
+    ///
+    /// Keyed like [`Preferences::last_library`] and for its reasons: by profile, and by (machine id,
+    /// section key), never a section INDEX. **An absent record is the server order**, and a library the
+    /// record does not name (a new one, a share that arrived later) falls at its default position
+    /// relative to the ones it does ([`crate::plex::library_order`]). Choosing an order that says
+    /// nothing the server order does not (and leaves no offline server's entries behind) deletes the
+    /// record rather than recording it, so the list holds only profiles that really reordered; the one
+    /// rule is `library_order::merged`.
+    ///
+    /// Cleared with the credentials at sign-out (`storage::state::ACCOUNT_BOUND_PREFERENCES`) and,
+    /// like [`Preferences::last_library`], not stamped. Soft-parsed for the reason every list in this
+    /// struct is; omitted while empty so a session that never reordered serializes exactly as it did
+    /// before the field existed, and an older build keeps the key as an opaque extension.
+    #[serde(default, deserialize_with = "super::de_soft_vec", skip_serializing_if = "Vec::is_empty")]
+    pub library_order: Vec<LibraryOrder>,
     // ---- per-profile memory lists (written only through the memory door, `ProfileMemory`) ----
     /// **Each profile's remembered audio and subtitle picks, per show** — see [`TrackMemoryEntry`].
     /// A [`ProfileList`] per profile, soft-parsed per element so one junk record or entry costs
@@ -381,6 +407,22 @@ pub struct Preferences {
     /// that never tuned a subtitle's timing serializes exactly as it did before the field existed.
     #[serde(default, deserialize_with = "super::de_soft_vec", skip_serializing_if = "Vec::is_empty")]
     pub subtitle_offsets: Vec<SubtitleOffsets>,
+    /// **The file Resume and Play start for an item**, per profile: the `Media.id` the viewer
+    /// selected on the Detail page's Select Version list (or the item menu's), or that a playback
+    /// ran as a specific version. Read when a play names no version (the stored one wins while that
+    /// media still exists on the item, else the server's first file as before), and by the Detail
+    /// page's facts line, which describes the file Play takes. Per ITEM, never per show.
+    ///
+    /// A tenant of the memory door (`media::route::{remember, recall}`), account-bound like
+    /// the others (every record carries the account stamp; sign-out drops the whole key,
+    /// `storage::state::ACCOUNT_BOUND_PREFERENCES`). Not count-capped: bounded by
+    /// [`VersionChoiceEntry`]'s byte budget ([`MemoryEntry::BUDGET`]), which evicts the oldest entry
+    /// of the heaviest profile, and by the document guard (`shed_memory`).
+    ///
+    /// Soft-parsed and omitted while empty, so a session that never chose a version serializes
+    /// exactly as it did before the field existed.
+    #[serde(default, deserialize_with = "super::de_soft_vec", skip_serializing_if = "Vec::is_empty")]
+    pub version_choices: Vec<VersionChoices>,
     // ---- per-profile player settings ----
     /// **Each profile's own playback and display settings** — see [`ProfilePrefsRecord`] and the
     /// module doc of `profile_prefs`. A record per (profile, account stamp), soft-parsed per element so one junk
@@ -582,10 +624,36 @@ impl Row for HudSelectionPref {
     const FALLBACK: Fallback = Fallback::LegacyInstallKey;
 }
 
-// The hero trailer autoplay switch (P1c) is the tenth per-profile scalar: the Settings root page's System
-// section saves it through the `choose` door (Confirm), and `player::preview::enabled` reads its cell every frame.
+// Legacy hero trailer autoplay switch kept for stored fallback & migration; the UI writes [`DetailAutoplayPref`].
 setting!(TrailerAutoplayPref: bool = trailer_autoplay, "trailer_autoplay", Profile fallback LegacyInstallKey,
-    account false, live true, settings Some(SettingsWrite::Confirm), parse BoolOn);
+    account false, live true, settings None, parse BoolOn);
+
+/// Unified Detail page autoplay (`Trailers`, `ThemeMusic`, `Off`). Absent falls back to the
+/// legacy `trailer_autoplay` boolean (`true` -> `Trailers`, `false` -> `Off`).
+pub struct DetailAutoplayPref;
+impl Row for DetailAutoplayPref {
+    const KEY: &'static str = "detail_autoplay";
+    const SCOPE: Scope = Scope::Profile;
+    const ACCOUNT_BOUND: bool = false;
+    const LIVE: bool = true;
+    const SETTINGS: Option<SettingsWrite> = Some(SettingsWrite::Confirm);
+    const PARSE: Parse = Parse::OptionalSoft;
+    const FALLBACK: Fallback = Fallback::LegacyInstallKey;
+}
+impl Setting for DetailAutoplayPref {
+    type Stored = Option<DetailAutoplay>;
+    type Value = DetailAutoplay;
+    fn stored(p: &Preferences) -> &Option<DetailAutoplay> { &p.detail_autoplay }
+    fn stored_mut(p: &mut Preferences) -> &mut Option<DetailAutoplay> { &mut p.detail_autoplay }
+    fn get(p: &Preferences) -> DetailAutoplay {
+        p.detail_autoplay.unwrap_or(if p.trailer_autoplay {
+            DetailAutoplay::Trailers
+        } else {
+            DetailAutoplay::Off
+        })
+    }
+    fn to_stored(v: DetailAutoplay) -> Option<DetailAutoplay> { Some(v) }
+}
 
 /// Estimated playback end time in the player HUD. `None` on disk means the default, ON.
 pub struct HudEndTimePref;
@@ -661,6 +729,7 @@ list_row!(NativeAudioRefusedRow: NativeAudioRefusal = native_audio_refused, "nat
 // could not be activated) leaves them to the next account, as it always has.
 list_row!(LastLibraryRow: LastLibrary = last_library, "last_library", Profile, account true);
 list_row!(LibraryViewsRow: LibraryViews = library_views, "library_sorts", Profile, account true);
+list_row!(LibraryOrderRow: LibraryOrder = library_order, "library_order", Profile, account true);
 
 /// A setting as data, so a test (and a later generic restore) can walk them all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -712,6 +781,7 @@ pub const DESCRIPTORS: &[Descriptor] = &[
     Descriptor::of::<AutoSignInPref>(),
     Descriptor::of::<TrailerAutoplayPref>(),
     Descriptor::of::<HudEndTimePref>(),
+    Descriptor::of::<DetailAutoplayPref>(),
     Descriptor::of::<LastHeroBlurPref>(),
     Descriptor::of::<UiResolutionPref>(),
     Descriptor::of::<HoldHintTaughtPref>(),
@@ -720,12 +790,14 @@ pub const DESCRIPTORS: &[Descriptor] = &[
     Descriptor::of::<NativeAudioRefusedRow>(),
     Descriptor::of::<LastLibraryRow>(),
     Descriptor::of::<LibraryViewsRow>(),
+    Descriptor::of::<LibraryOrderRow>(),
     // The per-profile player settings' own values.
     Descriptor::of::<ProfilePrefsPref>(),
     // The memory-door tenants (lists with no value API).
     Descriptor::of::<TrackMemoryPref>(),
     Descriptor::of::<RecentChannelsPref>(),
     Descriptor::of::<SubtitleOffsetsPref>(),
+    Descriptor::of::<VersionChoicesPref>(),
 ];
 
 impl Session {
@@ -745,10 +817,10 @@ impl Session {
 // ---- the memory door: per-profile, per-item lists ---------------------------------------------
 
 /// **One profile's remembered entries of one kind**, oldest first: the record shape a per-profile
-/// list shares (`subtitle_offsets`, `track_memory` and `recent_channels`). `{user, items, extensions}` is
+/// list shares (`subtitle_offsets`, `track_memory`, `version_choices` and `recent_channels`). `{user, items, extensions}` is
 /// exactly what `subtitle_offsets` was on disk before the door, so a file is read and written
 /// byte for byte as before; `account` is the stamp of an account-bound list and is skipped while
-/// empty. `subtitle_offsets`, `track_memory` and `recent_channels` are the three tenants, and all are account-bound, so
+/// empty. `subtitle_offsets`, `track_memory`, `version_choices` and `recent_channels` are the four tenants, and all are account-bound, so
 /// every record they write carries the stamp. A `subtitle_offsets` file written before it was bound
 /// holds records with none, which the list adopts ([`MemoryEntry::ADOPTS_UNSTAMPED`]) and so stamps
 /// at its next write; a `track_memory` record without one is nobody's.
@@ -814,7 +886,10 @@ impl<R: ProfileKeyed> ProfileRecords<R> for Vec<R> {
     }
     fn prune_foreign(&mut self, account: &str) -> bool {
         let before = self.len();
-        self.retain(|r| r.account() == account);
+        // A write that does not yet know its owner must not destroy records already stamped
+        // with one. The next write that does know prunes every stamp but its own.
+        let keep_owner = !super::is_owner_stamp(account);
+        self.retain(|r| r.account() == account || (keep_owner && super::is_owner_stamp(r.account())));
         self.len() != before
     }
     fn prune_empty(&mut self) {
@@ -997,16 +1072,23 @@ impl<E: MemoryEntry> ProfileMemory<E> for Vec<ProfileList<E>> {
 /// cap drains the oldest), so the list never holds two records for one `(user, account)`. Returns
 /// whether anything changed.
 fn adopt_unstamped<E: MemoryEntry>(list: &mut Vec<ProfileList<E>>, account: &str) -> bool {
+    restamp_memory(list, "", account)
+}
+
+/// Move every record stamped `from` onto `to`, merging a profile that already has a `to` record.
+/// The `to` record's entry wins a clash. `from` and `to` differ; the caller checked. An empty
+/// `from` is the unstamped record [`adopt_unstamped`] moves.
+fn restamp_memory<E: MemoryEntry>(list: &mut Vec<ProfileList<E>>, from: &str, to: &str) -> bool {
     let mut changed = false;
     let mut at = 0;
     while at < list.len() {
-        if !list[at].account.is_empty() {
+        if list[at].account != from {
             at += 1;
             continue;
         }
         changed = true;
-        let Some(own) = list.position_of(&list[at].user, account) else {
-            list[at].account = account.to_string();
+        let Some(own) = list.position_of(&list[at].user, to) else {
+            list[at].account = to.to_string();
             at += 1;
             continue;
         };
@@ -1020,6 +1102,120 @@ fn adopt_unstamped<E: MemoryEntry>(list: &mut Vec<ProfileList<E>>, account: &str
         target.items = items;
     }
     changed
+}
+
+/// Move profile-prefs records stamped `from` onto `to`. A profile that already has a `to` record
+/// keeps every field it has picked; a field it never set is filled from the record being moved.
+fn restamp_profile_prefs(records: &mut Vec<ProfilePrefsRecord>, from: &str, to: &str) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i < records.len() {
+        if records[i].account != from {
+            i += 1;
+            continue;
+        }
+        let src = records.remove(i);
+        changed = true;
+        if let Some(at) = records.position_of(&src.user, to) {
+            profile_prefs::fill_absent(&mut records[at].prefs, &src.prefs);
+        } else {
+            records.push(ProfilePrefsRecord { account: to.to_string(), ..src });
+        }
+    }
+    records.prune_empty();
+    changed
+}
+
+/// Move plaintext answers stamped `from` onto `to`. A server `to` already answered keeps that
+/// answer; the `from` row for the same server is dropped.
+fn restamp_consent(list: &mut Vec<super::PlaintextConsent>, from: &str, to: &str) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i < list.len() {
+        if list[i].account != from {
+            i += 1;
+            continue;
+        }
+        changed = true;
+        let machine = list[i].machine_id.clone();
+        if list.iter().any(|c| c.account == to && c.machine_id == machine) {
+            list.remove(i);
+        } else {
+            list[i].account = to.to_string();
+            i += 1;
+        }
+    }
+    changed
+}
+
+/// One account-bound list the owner stamp moves or a different owner drops. The memory-door
+/// tenants, the per-profile settings and plaintext consent are different types; [`stamped_accounts`]
+/// is the one list [`rebind_account_records`] and [`drop_stamped_account_records`] walk, so a new
+/// tenant is named once.
+trait StampedAccount {
+    fn clear_records(&mut self);
+    fn restamp_records(&mut self, from: &str, to: &str) -> bool;
+}
+
+impl<E: MemoryEntry> StampedAccount for Vec<ProfileList<E>> {
+    fn clear_records(&mut self) { self.clear(); }
+    fn restamp_records(&mut self, from: &str, to: &str) -> bool { restamp_memory(self, from, to) }
+}
+
+impl StampedAccount for Vec<ProfilePrefsRecord> {
+    fn clear_records(&mut self) { self.clear(); }
+    fn restamp_records(&mut self, from: &str, to: &str) -> bool { restamp_profile_prefs(self, from, to) }
+}
+
+impl StampedAccount for Vec<PlaintextConsent> {
+    fn clear_records(&mut self) { self.clear(); }
+    fn restamp_records(&mut self, from: &str, to: &str) -> bool { restamp_consent(self, from, to) }
+}
+
+/// Every list a sign-in stamps with the owner. Order is not significant.
+fn stamped_accounts(session: &mut super::Session) -> [&mut dyn StampedAccount; 6] {
+    let prefs = &mut session.prefs;
+    [
+        &mut prefs.track_memory,
+        &mut prefs.subtitle_offsets,
+        &mut prefs.version_choices,
+        &mut prefs.recent_channels,
+        &mut prefs.profile_prefs,
+        &mut prefs.plaintext_consent,
+    ]
+}
+
+/// **Move records stamped `from` onto this session's [`super::account_stamp`].**
+///
+/// `from` is a token fingerprint ([`crate::plex::grant::account_key`]), not a token. Empty, or
+/// already the owner stamp, changes nothing. Used when a same-owner re-sign-in still holds the
+/// stored token, and by [`adopt_legacy_token_stamps`] for the session's own token. Idempotent:
+/// once the records carry the owner stamp, a second call finds nothing under `from`.
+pub fn rebind_account_records(session: &mut super::Session, from: &str) -> bool {
+    let to = super::account_stamp(session);
+    if from.is_empty() || to.is_empty() || from == to {
+        return false;
+    }
+    stamped_accounts(session).into_iter().fold(false, |changed, list| changed | list.restamp_records(from, &to))
+}
+
+/// **Drop every stamped account record.** A known different owner calls this: the lists carry a
+/// stamp, so leaving them would hand the previous account's version choice and recent channels
+/// back when that owner signs in again.
+pub fn drop_stamped_account_records(session: &mut super::Session) {
+    for list in stamped_accounts(session) {
+        list.clear_records();
+    }
+}
+
+/// **Adopt records an older build stamped with this session's token**, onto the owner stamp.
+///
+/// No-op when the roster names no owner (the stamp already is the token fingerprint) and when
+/// the records have already moved. A stamp that is not this session's token fingerprint is left
+/// where it is: that is another account's, or a token this session no longer holds.
+pub fn adopt_legacy_token_stamps(session: &mut super::Session) -> bool {
+    let from = crate::plex::grant::account_key(&session.account_token);
+    rebind_account_records(session, &from)
 }
 
 // ---- the household budget: one eviction rule, shared by the write door and the document guard ----
@@ -1144,8 +1340,10 @@ pub(super) fn evict_by_rule<R: EvictionRecord>(
 ///
 /// `still_over(freed)` is asked before every step with the logical bytes this call has taken out of
 /// `preferences` so far, and the call stops as soon as it says no. Returns the lists that lost
-/// entries and how many each lost. A list that empties leaves the payload (all three skip
-/// themselves while empty), and a payload that does not hold a list as its typed form leaves it
+/// entries and how many each lost. The lists it sheds are `track_memory`, `subtitle_offsets`,
+/// `version_choices` and `library_sorts`, in that order; `recent_channels` is NOT shed (its own cap,
+/// [`MAX_RECENT`] per profile, bounds it). A list that empties leaves the payload (each skips
+/// itself while empty), and a payload that does not hold a list as its typed form leaves it
 /// alone: shedding is for data this build wrote, never a reason to rewrite what it cannot read.
 pub(super) fn shed_memory(
     preferences: &mut serde_json::Value,
@@ -1164,6 +1362,10 @@ pub(super) fn shed_memory(
     note(
         "subtitle_offsets",
         shed_list::<ProfileList<SubtitleOffsetEntry>>(object, "subtitle_offsets", freed_total.get(), &mut still_over),
+    );
+    note(
+        "version_choices",
+        shed_list::<ProfileList<VersionChoiceEntry>>(object, "version_choices", freed_total.get(), &mut still_over),
     );
     note("library_sorts", shed_list::<super::LibraryViews>(object, "library_sorts", freed_total.get(), &mut still_over));
     shed
@@ -1263,6 +1465,53 @@ impl ProfileList<SubtitleOffsetEntry> {
         });
         self.place(&(machine_id.to_string(), rating_key.to_string()), entry);
     }
+}
+
+impl MemoryEntry for VersionChoiceEntry {
+    type Key = (String, String);
+    /// No count cap: a version choice is a few dozen bytes, and the household byte budget below is
+    /// the bound (the oldest entry of the heaviest profile goes first), so a viewer's choice is
+    /// never dropped by the count of OTHER items.
+    const CAP: usize = usize::MAX;
+    /// The household budget in logical bytes, a few hundred choices across every profile.
+    const BUDGET: Option<usize> = Some(VERSION_CHOICES_BUDGET_BYTES);
+    /// Sign-out drops the whole key, so every record carries the account stamp (bound from its
+    /// first write: an unstamped record is nobody's).
+    const ACCOUNT_BOUND: bool = true;
+    fn key(&self) -> Self::Key {
+        (self.machine_id.clone(), self.rating_key.clone())
+    }
+    fn matches(&self, key: &Self::Key) -> bool {
+        self.machine_id == key.0 && self.rating_key == key.1
+    }
+    /// An item with no machine id or ratingKey, or no media id (`0` is "the server sent none"),
+    /// is never recorded.
+    fn forgets(&self) -> bool {
+        self.machine_id.is_empty() || self.rating_key.is_empty() || self.media_id <= 0
+    }
+    fn slot(session: &Session) -> &Vec<ProfileList<Self>> {
+        &session.prefs.version_choices
+    }
+    fn slot_mut(session: &mut Session) -> &mut Vec<ProfileList<Self>> {
+        &mut session.prefs.version_choices
+    }
+}
+
+/// The household budget of `version_choices`, in the os layer's logical bytes (16 KiB: about 150
+/// entries across every profile of a television).
+pub const VERSION_CHOICES_BUDGET_BYTES: usize = 16 * 1024;
+
+/// The `version_choices` row: one item, one profile, bound to the account, applied when a play is
+/// requested (not a live cell), with no Settings row. A [`Row`] and deliberately not a
+/// [`ListRow`], like [`SubtitleOffsetsPref`]: written only through [`ProfileMemory::upsert_with`].
+pub struct VersionChoicesPref;
+impl Row for VersionChoicesPref {
+    const KEY: &'static str = "version_choices";
+    const SCOPE: Scope = Scope::PerItem;
+    const ACCOUNT_BOUND: bool = true;
+    const LIVE: bool = false;
+    const SETTINGS: Option<SettingsWrite> = None;
+    const PARSE: Parse = Parse::SoftVec;
 }
 
 impl Session {

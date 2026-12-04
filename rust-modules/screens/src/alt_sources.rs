@@ -88,24 +88,22 @@ use plx_plex::plex::ServerId;
 // fences that answer to the one request this panel has in flight.
 use crate::registry::{AppFx, AppLike, AppMsg, ContentArg, NuvioResult, PageMemory};
 use plx_ui::a11y::{A11y, A11yPath};
-use plx_ui::frame::Budget;
 use plx_machine::machine::{
-    Canon, Cx, Delivery, Edge, Effects, EntryId, FocusKey, Fx, GroupId, Handled, InputKind,
-    InstanceId, Key, LogicalState, Machine, MachineId, NavOp, RequestId,
+    Canon, Cx, Delivery, Effects, EntryId, FocusKey, Fx, GroupId, Handled,
+    InstanceId, LogicalState, Machine, MachineId, NavOp, RequestId,
 };
 use plx_ui::screen::{
-    Activate, At, AxisMask, Dir, DrawFrame, EdgeRule, ElemKind, Enter, FocusSource, FocusTarget,
-    Focusable, GroupKind, GroupSpec, Hover, HitSource, Placed, RenderStrategy, Screen, ScreenEvent,
-    Scrim, Seat, Step, Stop,
+    At, Dir, FocusSource, Focusable, GroupSpec, HitSource, Placed, RenderStrategy, Screen,
+    ScreenEvent, Step,
 };
-use plx_ui::form::{Form, FormSection, FormTable, RowKey, RowKind};
-// Fork Nuvio: the two-level Streams picker stands on the same drill-in machinery the player's
-// Subtitles/More menus and the Library's menu use — PageStack remembers the opener, PanelMotion
-// slides the pages. Neither performs IO; both are pure state stepped from Tick's `dt`.
-use plx_ui::page_stack::{self, PageStack};
-use plx_ui::panel_motion::PanelMotion;
+use plx_ui::form::{Form, FormSection, RowKey, RowKind};
+// Fork Nuvio: the two-level Streams picker stands on the shared `plx_ui::menu::Menu` — the same
+// drill-in machinery the player's Subtitles/More menus and the Library's menu use. `menu` owns the
+// page stack, the page slide and the title band; neither performs IO; both are pure state stepped
+// from Tick's `dt`. The pushed page names the addon by its lead ranked index (`P = usize`).
+use plx_ui::menu::{self, Class, Event, Host, Menu, Out, Page};
 use plx_ui::table::{Badge, Row, TableView};
-use plx_ui::{theme, Rect};
+use plx_ui::Rect;
 
 /// The fields [`AltSourcesScreen::write`] canonicalises, for the recorder's shape pin (§5.4). The
 /// selected ROW is in it deliberately: this panel's UP/DOWN changes nothing else in the app, so
@@ -148,25 +146,10 @@ impl LogicalState for AltSourcesArg {
     }
 }
 
-// ---- geometry --------------------------------------------------------------------------------
-
-/// The pinned ~20px corner radius, the item menu's.
-const PANEL_RAD: f32 = 20.0;
-/// How far the panel rises into place, matching those same chip menus. The container's appear
-/// spring drives it now (`DrawFrame::page_alpha` IS `Surface::motion.appear`), so the translate is
-/// applied here rather than by `Popover::painter`; at rest it contributes nothing, which is what
-/// makes a settled capture of this panel byte-identical across the conversion.
-const RISE: f32 = plx_ui::popover::Popover::RISE;
 
 // ---- the model (pure) ------------------------------------------------------------------------
 
 /// A copy's quality, as SCAN LINES — the ordering's second key.
-///
-/// It reads the same three fields `ui::fmt::resolution` badges the row with, in the same
-/// precedence (the server's own class first, the stored frame size only as its fallback), so the
-/// ladder the eye sees on the badges and the order the rows are in cannot disagree. Saturating,
-/// because these are wire values through the lenient `de_i64` and a garbage 19-digit height must
-/// not overflow into a top-of-list sort key.
 fn scan_lines(c: &AltCopy) -> i64 {
     let r = c.res.trim().to_ascii_lowercase();
     match r.as_str() {
@@ -184,56 +167,29 @@ fn scan_lines(c: &AltCopy) -> i64 {
     }
 }
 
-/// One drawn row, resolved: what it says and where OK goes. The panel builds its `TableView` from
-/// these and nothing else, so the ordering, the tick and the destination map are ONE list.
+/// One drawn row, resolved: what it says and where OK goes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AltRow {
-    /// the library, on that source
     pub label: String,
-    /// whose copy it is: `"This account"` / `"friend"`
     pub detail: String,
-    /// `detail` is this app's own "This account" word (`true`), not another person's name (`false`,
-    /// user text) — which of the two the sub-line's text-fit check may hold to account.
     pub own_detail: bool,
-    /// the runtime, for the row's trailing read-out — `None` for a copy the server sent no
-    /// duration for, which then says nothing rather than "0m"
     pub value: Option<String>,
-    /// the resolution class, or `None` for a copy the server described no video for
     pub badge: Option<String>,
-    /// the copy the page is on NOW — the picker's tick
     pub checked: bool,
     pub sid: ServerId,
     pub rk: String,
 }
 
-/// What the sub-line calls a source with no owner: the signed-in account's own server. A PERSON in
-/// every case, which is the design's rule for every browsing surface — the machine name never
-/// appears outside the Sources list.
 fn own_account() -> &'static str { plx_os::i18n::msg::browse_account_own() }
 
-/// Build the panel's rows from `list`, given the copy the page is standing on (`here_sid` +
-/// `here_rk`). PURE — every ordering and marking decision in this module is here, and the host
-/// suite drives it directly.
-///
-/// **Exactly one row is ticked**, by construction: the mark is placed on the FIRST copy matching
-/// the page's own (server, ratingKey), so a producer that listed the same copy twice still yields
-/// one "you are here" rather than two. A list with no such copy is ticked nowhere at all — which
-/// is the honest answer while a landing is being reconciled, and never two.
-///
-/// The order is the design's: the copy that plays first, then higher quality, then yours before a
-/// friend's, then by library name so the list cannot reshuffle between two frames that resolved
-/// the same facts.
+/// Build the panel's rows from `list`, given the copy the page is standing on.
 pub fn rows(list: &[AltCopy], here_sid: ServerId, here_rk: &str) -> Vec<AltRow> {
-    // `same_item`, not a hand-rolled `&&`: it is the one place the pair rule lives, and its own doc
-    // promises every stored-item lookup routes through it. These two sites were the last that did
-    // not — and they are the ones that decide which row wears the tick and which press does nothing.
     let here = list
         .iter()
         .position(|c| plx_plex::plex::same_item((c.sid, &c.rk), (here_sid, here_rk)));
     let mut idx: Vec<usize> = (0..list.len()).collect();
     idx.sort_by(|&a, &b| {
         let (ca, cb) = (&list[a], &list[b]);
-        // `false` sorts before `true`, so each key is written as "the one that loses"
         (
             here != Some(a),
             std::cmp::Reverse(scan_lines(ca)),
@@ -255,9 +211,6 @@ pub fn rows(list: &[AltCopy], here_sid: ServerId, here_rk: &str) -> Vec<AltRow> 
                 label: c.library.clone(),
                 detail: who.to_string(),
                 own_detail: c.owner.is_none(),
-                // a copy the server sent no duration for leaves the read-out slot EMPTY rather
-                // than claiming "0m" — the same rule the sub-line's dangling separator followed
-                // while the runtime was part of it
                 value: (c.dur_ms > 0).then(|| plx_ui::fmt::duration(c.dur_ms)),
                 badge: plx_ui::fmt::resolution(&c.res, c.width, c.height),
                 checked: here == Some(i),
@@ -268,9 +221,6 @@ pub fn rows(list: &[AltCopy], here_sid: ServerId, here_rk: &str) -> Vec<AltRow> 
         .collect()
 }
 
-/// One row's drawing: its four content places. The tick is WHICH copy you are on, the label WHICH
-/// LIBRARY (a server's name), the sub-line WHOSE (another person's name, or this app's "This
-/// account"), the read-out HOW LONG and the badge WHAT YOU GET.
 fn row_for(r: &AltRow) -> Row {
     let mut row = Row::new(r.label.clone()).server_label().detail(r.detail.clone()).checked(r.checked);
     if !r.own_detail {
@@ -291,20 +241,15 @@ pub enum Action {
     None,
     /// Open `rk` on server `sid` — that copy's own page. Never a swap of the copy in place.
     Open { sid: ServerId, rk: String },
-    // Fork Nuvio: the Streams picker's two levels. A drill-in reports nothing to the Detail
-    // page; only a stream pick does, and that is an addressed effect (never IO in this machine).
-    /// First level: drill into one addon's streams, by its position in `source_list::addon_pages`.
-    Addon(usize),
-    /// Second level: select this stream (the shim's ranked index) through the shim worker.
-    Stream(usize),
-    // Fork Nuvio: a faulted fan-out is not an empty catalog. The row that carries this
-    // re-arms the SAME typed effect with the shim's `retry` flag, the way the player's Streams
-    // menu does, so the viewer never has to close the panel to try again.
+    // Fork Nuvio: a faulted fan-out is not an empty catalog. The row that carries this re-arms the
+    // SAME typed effect with the shim's `retry` flag, without dismissing the panel.
     Retry,
+    // Fork Nuvio: the Streams picker's second level. A pick on one addon's streams reports this;
+    // the application commits the shim's ranked index. The first level drills in via `RowKind::Nav`.
+    Stream(usize),
 }
 
-/// What one row's OK means, decided once when the row is declared, so the "the row you are on is
-/// not a destination" rule is host-testable and no press ever indexes a list.
+/// What one row's OK means, decided once when the row is declared.
 pub fn action_for(row: &AltRow, here_sid: ServerId, here_rk: &str) -> Action {
     if plx_plex::plex::same_item((row.sid, &row.rk), (here_sid, here_rk)) || row.rk.is_empty() {
         return Action::None;
@@ -315,9 +260,7 @@ pub fn action_for(row: &AltRow, here_sid: ServerId, here_rk: &str) -> Action {
     }
 }
 
-/// A row's identity: the copy it names (server + ratingKey) and, for a producer that listed the
-/// same copy twice, which occurrence — a duplicate is a second row, never a second identity
-/// collision. Selection across a rebuild follows this, not a position.
+/// A row's identity: the copy it names (server + ratingKey) and which occurrence.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AltId {
     sid: ServerId,
@@ -326,38 +269,33 @@ pub struct AltId {
 }
 
 impl AltId {
-    /// The identity of the row at `pos` of `rows`.
     fn of(rows: &[AltRow], pos: usize) -> Self {
         let r = &rows[pos];
         let nth = rows[..pos].iter().filter(|o| o.sid == r.sid && o.rk == r.rk).count();
         AltId { sid: r.sid, rk: r.rk.clone(), nth }
     }
 
-    // Fork Nuvio: the Streams picker's rows use the SAME identity type: `sid` names nothing
-    // and `rk` carries a marker. An addon is keyed by name as well as group position (a re-ranked
-    // list must not rename the page under the cursor); a stream by the shim's own ranked index.
+    // Fork Nuvio: the Streams picker's rows use the SAME identity type: `sid` names nothing and
+    // `rk` carries a marker. An addon is keyed by name as well as group position; a stream by the
+    // shim's own ranked index.
     fn addon(group: usize, name: &str) -> Self {
         AltId { sid: ServerId::default(), rk: format!("addon|{group}|{name}"), nth: 0 }
     }
     fn stream(index: usize) -> Self {
         AltId { sid: ServerId::default(), rk: format!("stream|{index}"), nth: 0 }
     }
-    // Fork Nuvio: a fixed identity for the failure row; it is not a source and must never
-    // collide with an addon (`addon|…`) or a ranked stream (`stream|…`) key.
+    // Fork Nuvio: a fixed identity for the failure row; never collides with `addon|…`/`stream|…`.
     fn retry() -> Self {
         AltId { sid: ServerId::default(), rk: "retry|streams".into(), nth: 0 }
     }
 }
 
-/// Fork Nuvio: the failure row's focus key — above any ranked stream index but below the
-/// form's key ceiling.
+/// Fork Nuvio: the failure row's focus key — above any ranked stream index but below the form's
+/// key ceiling.
 const RETRY_KEY: RowKey = RowKey(1_073_741_823);
 
-/// The panel's one section, declared from the resolved rows alone (pure, so the text-fit suite
-/// drives it): every row carries its own destination ([`action_for`]). The dynamic rows' focus key
-/// is their position in the list (docs/settings-form.md, "Dynamic rows"): the list is one
-/// unheaded section whose length and order the store decides.
-pub fn form_for(rows: &[AltRow], here_sid: ServerId, here_rk: &str) -> Form<AltId, Action, Action> {
+/// The panel's one section, declared from the resolved rows alone.
+pub fn form_for(rows: &[AltRow], here_sid: ServerId, here_rk: &str) -> Form<AltId, Action, usize> {
     let mut sec = FormSection::new("");
     for (pos, r) in rows.iter().enumerate() {
         let id = AltId::of(rows, pos);
@@ -370,54 +308,111 @@ pub fn form_for(rows: &[AltRow], here_sid: ServerId, here_rk: &str) -> Form<AltI
 
 /// Where the selection lands when the table is rebuilt.
 enum Sel {
-    /// Opening: on the copy you are on — the row the tick is against — because that is where the
-    /// eye already is, and one DOWN from it is the alternative.
+    /// Opening: on the copy you are on.
     OnTheCopyYouAreOn,
     /// Rebuilding under an OPEN panel: leave the cursor where the user put it.
     Keep,
 }
 
+/// Fork Nuvio: the two-level Streams picker, as the shared `plx_ui::menu::Menu`. `P = usize` names
+/// a pushed page: the addon's lead ranked index. `menu` owns the page stack, the slide and the
+/// title band; the host builds a [`Page`] for `None` (the root) and `Some(lead)` (one addon).
+type StreamsMenu = Menu<usize, AltId, Action>;
+
 pub struct AltSourcesScreen {
     entry: EntryId,
     arg: AltSourcesArg,
-    /// The rows the `TableView` and `dests` were built from — the rebuild stamp (module doc).
     rows: Vec<AltRow>,
-    /// The table and what each row does, replaced together ([`form_for`] / [`Self::stream_form`]).
-    pub form: FormTable<AltId, Action, Action>,
+    /// The panel: a sheet hung under or above the pill that opened it, on shared `plx_ui::menu::Menu`.
+    // Fork Nuvio: a two-level `Menu`; the fork's Streams picker pushes one page, the addon.
+    pub menu: StreamsMenu,
     stream_choices: Vec<plx_plex::plex::nuvio::StreamChoice>,
-    // Fork Nuvio: correlation of the one outstanding Nuvio shim effect (0 = none). The answer
-    // comes back as an addressed `AppMsg::Nuvio`; this fence drops a reply the panel no longer owns.
+    // Fork Nuvio: correlation of the one outstanding Nuvio shim effect (0 = none).
     stream_req: u32,
     stream_mode: bool,
     stream_pending: bool,
     stream_error: bool,
     stream_attempts: u32,
-    // Fork Nuvio: only a pick ALREADY committing refuses a second one. Addons still answering
-    // are no reason to wait — the shim commits the chosen index from its own slot — so this latch
-    // replaces the old `stream_pending` pick guard. Unhashed: a latch between two events.
+    // Fork Nuvio: only a pick ALREADY committing refuses a second one.
     stream_selecting: bool,
-    /// Which addon's page is showing: `None` is the addon list. NAMED by its lead ranked index so
-    /// a re-rank cannot point the page at another source.
-    stream_page: Option<usize>,
-    /// The opener and scroll the current page pushed over, so a pop restores them exactly. The
-    /// same shared `PageStack` the player's Subtitles/More menus use.
-    pages: PageStack<usize, AltId>,
-    /// The card's resize and page-slide motion (the player menus' `PanelMotion`). Stepped from
-    /// `Tick`'s `dt`; it holds the pointer while a page is sliding.
-    motion: PanelMotion,
+}
+
+/// Fork Nuvio: the page builder every `menu.step` takes, pure over the captured list. `None` asks
+/// for the root; `Some(lead)` for one addon's page; `None` when that page can no longer be built.
+fn build_page(
+    stream_mode: bool,
+    stream_choices: &[plx_plex::plex::nuvio::StreamChoice],
+    stream_error: bool,
+    stream_pending: bool,
+    rows: &[AltRow],
+    arg: &AltSourcesArg,
+    page: Option<usize>,
+) -> Option<Page<AltId, Action, usize>> {
+    if stream_mode {
+        Some(stream_page(stream_choices, stream_error, stream_pending, page)?)
+    } else {
+        let form = form_for(rows, arg.sid, &arg.rk);
+        if page.is_some() {
+            None
+        } else {
+            Some(Page::root(form))
+        }
+    }
+}
+
+/// Fork Nuvio: build the Streams picker page for `page` (`None` = the addon list). `None` when a
+/// pushed page's addon can no longer be built.
+fn stream_page(
+    choices: &[plx_plex::plex::nuvio::StreamChoice],
+    stream_error: bool,
+    stream_pending: bool,
+    page: Option<usize>,
+) -> Option<Page<AltId, Action, usize>> {
+    // Fork Nuvio: placeholder-exempt: this declares rows; draw() counts the visible waiting caption.
+    let pages = plx_appkit::source_list::addon_pages(choices);
+    if let Some(page) = page {
+        let group = pages.iter().find(|g| g.lead == page)?;
+        let sec = group.rows.iter().fold(FormSection::new(""), |sec, pos| {
+            let choice = &choices[*pos];
+            sec.item_keyed(AltId::stream(choice.index), RowKey(choice.index as u32),
+                RowKind::Choice, Action::Stream(choice.index),
+                plx_appkit::source_list::stream_row_with(choice, false))
+        });
+        // the page's title band already names the addon
+        let title = group.name.clone();
+        return Some(Page::new(Form::new().section(sec), title));
+    }
+    let mut section = pages.iter().enumerate().fold(FormSection::new(""), |sec, (group, g)| {
+        let row = Row::new(g.name.clone()).server_label().value(g.rows.len().to_string());
+        // Fork Nuvio: a Nav row pushes the addon's page; `P` names it by lead ranked index.
+        sec.item_keyed(AltId::addon(group, &g.name), RowKey(group as u32),
+            RowKind::Nav(g.lead), Action::None, row)
+    });
+    if stream_error {
+        section = section
+            .note(plx_os::i18n::msg::browse_streams_failed())
+            .item_keyed(AltId::retry(), RETRY_KEY, RowKind::Choice, Action::Retry,
+                Row::new(plx_os::i18n::msg::settings_audio_retry()));
+    } else if choices.is_empty() {
+        section = section.note(if stream_pending {
+            plx_os::i18n::msg::browse_streams_loading()
+        } else {
+            plx_os::i18n::msg::browse_streams_empty()
+        });
+    }
+    Some(Page::root(Form::new().section(section)))
 }
 
 impl AltSourcesScreen {
     pub fn new(entry: EntryId, arg: AltSourcesArg, meta: plx_data::metadata::MetadataView<'_>) -> Self {
-        // Fork Nuvio: the capability is an input captured by the application at presentation
-        // (see `ContentPanel::surface`), not a registry read in this machine. The first stream
-        // request is emitted on `Mount`, where the screen has an `Effects` to push it onto.
         let stream_mode = arg.nuvio;
-        let screen = Self {
+        // Fork Nuvio: a two-level `Menu`; a sheet hung under or above the pill, picker class.
+        let menu = Menu::new(Host::Sheet { anchor: arg.anchor }, Class::Picker, plx_ui::table_screen::BAND_BASE);
+        let mut screen = Self {
             entry,
             arg,
             rows: Vec::new(),
-            form: FormTable::new(plx_ui::table_screen::BAND_BASE),
+            menu,
             stream_choices: Vec::new(),
             stream_req: 0,
             stream_mode,
@@ -425,13 +420,19 @@ impl AltSourcesScreen {
             stream_error: false,
             stream_attempts: 0,
             stream_selecting: false,
-            stream_page: None,
-            pages: PageStack::new(),
-            motion: PanelMotion::new(),
         };
-        let mut screen = screen;
         screen.rebuild(Sel::OnTheCopyYouAreOn, meta);
         screen
+    }
+
+    /// The panel's table and cursor.
+    pub fn form(&self) -> &plx_ui::form::FormTable<AltId, Action, usize> {
+        self.menu.form()
+    }
+
+    /// Fork Nuvio: which addon's page is showing — `menu.top()`. `None` is the addon list.
+    pub fn stream_page(&self) -> Option<usize> {
+        self.menu.top()
     }
 
     fn next_req(&mut self) -> u32 {
@@ -439,9 +440,8 @@ impl AltSourcesScreen {
         self.stream_req
     }
 
-    /// Fork Nuvio: ask the application to fetch the stream list on a worker. No spawn, no
-    /// registry read here — the correlation and every captured fact leave in a typed effect, and
-    /// the answer returns as an addressed `AppMsg::Nuvio` (`Streams`) event.
+    /// Fork Nuvio: ask the application to fetch the stream list on a worker. No spawn, no registry
+    /// read here; the correlation and every captured fact leave in a typed effect.
     fn request_streams<H: AppLike>(&mut self, fx: &mut Effects<'_, H>, retry: bool) {
         self.stream_attempts += 1;
         self.stream_pending = true;
@@ -452,107 +452,65 @@ impl AltSourcesScreen {
             rk: self.arg.rk.clone(),
             delay_ms,
             reply: crate::registry::NuvioReply { to: fx.from(), request: req },
-            // Fork Nuvio: ordinary polls respect the shim's fault backoff; the Retry row
-            // (and the player menu's Retry) ask it to drop the slot and fan out again now.
             retry,
         })));
     }
 
-    /// **The Streams picker, as the page that is showing**: the addons that answered on the first
-    /// level, one addon's streams on the second. Pure over the panel's own captured list, so both
-    /// pages are host-testable and no IO happens here.
-    ///
-    /// A row's focus key is its IDENTITY, not its position: the list is polled and re-ranked while
-    /// the panel is open, so a position-keyed row would slide onto its neighbour under the cursor.
-    fn stream_form(&self) -> Form<AltId, Action, Action> {
+    /// **The Streams picker, as the page that is showing.** Pure over the panel's own captured list.
+    pub fn stream_form(&self) -> Form<AltId, Action, usize> {
         // placeholder-exempt: this declares rows; draw() counts the visible waiting caption.
-        let pages = plx_appkit::source_list::addon_pages(&self.stream_choices);
-        if let Some(page) = self.stream_page {
-            if let Some(group) = pages.iter().find(|g| g.lead == page) {
-                let sec = group.rows.iter().fold(FormSection::new(""), |sec, pos| {
-                    let choice = &self.stream_choices[*pos];
-                    // the page's title band already names the addon, so the row does not repeat it
-                    sec.item_keyed(AltId::stream(choice.index), RowKey(choice.index as u32),
-                        RowKind::Choice, Action::Stream(choice.index),
-                        plx_appkit::source_list::stream_row_with(choice, false))
-                });
-                return Form::new().section(sec);
-            }
+        match stream_page(&self.stream_choices, self.stream_error, self.stream_pending, self.menu.top()) {
+            Some(page) => page.form,
+            None => Form::new().section(FormSection::new("")),
         }
-        let mut section = pages.iter().enumerate().fold(FormSection::new(""), |sec, (group, g)| {
-            // the trailing count is our arithmetic; the name is the addon's own
-            let row = Row::new(g.name.clone()).server_label().value(g.rows.len().to_string());
-            sec.item_keyed(AltId::addon(group, &g.name), RowKey(group as u32),
-                RowKind::Nav(Action::Addon(group)), Action::Addon(group), row)
-        });
-        if self.stream_error {
-            // Fork Nuvio: the player's Streams drill-in already puts the shared "Retry"
-            // label on a real row for exactly this case. Reuse it here instead of an inert note
-            // that told the viewer to close the panel — a fault is not an empty menu.
-            section = section
-                .note(plx_os::i18n::msg::browse_streams_failed())
-                .item_keyed(AltId::retry(), RETRY_KEY, RowKind::Choice, Action::Retry,
-                    Row::new(plx_os::i18n::msg::settings_audio_retry()));
-        } else if self.stream_choices.is_empty() {
-            section = section.note(if self.stream_pending {
-                plx_os::i18n::msg::browse_streams_loading()
-            } else {
-                plx_os::i18n::msg::browse_streams_empty()
-            });
-        }
-        Form::new().section(section)
     }
 
-    /// The second level's title band: the addon whose streams are showing, else none (the first
-    /// level is the panel's own list).
-    fn stream_root(&self) -> Option<String> {
-        let page = self.stream_page?;
+    /// The second level's title band: the addon whose streams are showing, else none.
+    pub fn stream_root(&self) -> Option<String> {
+        let page = self.menu.top()?;
         plx_appkit::source_list::addon_pages(&self.stream_choices)
             .into_iter().find(|g| g.lead == page).map(|g| g.name)
     }
 
-    /// Drill into one addon. The outgoing page is banked whole on the shared `PageStack` and
-    /// handed to `PanelMotion::begin_slide(+1.0)`, so the pages slide instead of snapping. Nothing
-    /// is reported to the Detail page: drilling is not a choice.
-    fn push_stream_page(&mut self, group: usize) {
-        let Some(g) = plx_appkit::source_list::addon_pages(&self.stream_choices).into_iter().nth(group)
-        else { return };
-        if let Some(opener) = self.form.selected_id().cloned() {
-            self.pages.push(g.lead, opener, self.form.table.scroll_pos());
-        }
-        self.stream_page = Some(g.lead);
-        let leaving = page_stack::leave_page(&mut self.form);
-        self.form.open(self.stream_form(), None);
-        self.form.table.set_title(self.stream_root());
-        self.motion.begin_slide(leaving, 1.0);
+    /// Fork Nuvio: drill into one addon. `menu` banks the opener and scroll, pushes the page and
+    /// slides. Nothing is reported to the Detail page.
+    pub fn push_stream_page(&mut self, group: usize) {
+        let key = match self.menu.form().index_of_key(RowKey(group as u32))
+            .and_then(|i| self.menu.form().key_at(i)) {
+            Some(k) => k.0,
+            None => return,
+        };
+        let _ = self.step_menu(Event::Ok(key));
     }
 
-    /// Pop one page: the addon list comes back with its opener and scroll, using the same slide
-    /// the player menus use. `false` at the root means the caller should dismiss the panel.
-    fn pop_stream_page(&mut self) -> bool {
-        if self.stream_page.take().is_none() { return false }
-        let Some(saved) = self.pages.pop() else { return true };
-        let leaving = page_stack::leave_page(&mut self.form);
-        self.motion.begin_slide(leaving, -1.0);
-        let form = self.stream_form();
-        let landing = if form.contains(&saved.return_id) {
-            Some(saved.return_id.clone())
-        } else {
-            form.slots().into_iter().flatten().next().map(|b| b.id.clone())
-        };
-        self.form.restore(form, landing.as_ref(), saved.scroll);
-        self.form.table.set_title(None);
+    /// Fork Nuvio: pop one page. `false` at the root means the caller should dismiss the panel.
+    pub fn pop_stream_page(&mut self) -> bool {
+        if self.menu.top().is_none() { return false }
+        let _ = self.step_menu(Event::Left);
         true
     }
 
-    /// The rows the store would produce right now, marked against **the server the open PAGE
-    /// belongs to** and the item it is showing.
-    ///
-    /// The page's server, not `plex::current_server()`. Those were the same thing only while
-    /// browsing a shared library also re-pointed `current`; once that stopped, opening a borrowed
-    /// film left `current` on our own server, no copy matched the pair, and the panel drew **no
-    /// tick at all** — owner-reported. The tick answers "which of these am I looking at", and only
-    /// the page knows; since phase 10 it says so on the argument.
+    /// Fork Nuvio: commit row `elem`. `menu` decides (`Event::Ok`); `perform` does the answer.
+    pub fn commit<H: AppLike>(&mut self, elem: u32, fx: &mut Effects<'_, H>) {
+        let out = self.step_menu(Event::Ok(elem));
+        self.perform(out, fx);
+    }
+
+    fn step_menu(&mut self, ev: Event<'static, AltId>) -> Out<Action> {
+        let stream_choices = &self.stream_choices;
+        let stream_error = self.stream_error;
+        let stream_pending = self.stream_pending;
+        let stream_mode = self.stream_mode;
+        let rows = &self.rows;
+        let arg = &self.arg;
+        let menu = &mut self.menu;
+        let mut build = move |page: Option<usize>| {
+            build_page(stream_mode, stream_choices, stream_error, stream_pending, rows, arg, page)
+        };
+        menu.step(ev, &mut build)
+    }
+
+    /// The rows the store would produce right now, marked against the server the open PAGE belongs to.
     fn live_rows(&self, meta: plx_data::metadata::MetadataView<'_>) -> Vec<AltRow> {
         rows(
             meta.alt_copies(self.arg.sid, &self.arg.rk),
@@ -577,115 +535,84 @@ impl AltSourcesScreen {
         if matches!(sel_mode, Sel::OnTheCopyYouAreOn) {
             self.rows = self.live_rows(meta);
         }
-        // A re-rank can drop the addon whose page was showing. The page cannot survive under a
-        // name the list no longer has: come back up, discard the banked opener, and let the form
-        // below be the addon list again.
-        if self.stream_mode && self.stream_page.is_some() && self.stream_root().is_none() {
-            self.stream_page = None;
-            self.pages.clear();
-        }
-        let form = if self.stream_mode { self.stream_form() } else { form_for(&self.rows, self.arg.sid, &self.arg.rk) };
-        // rows carry a sub-line — the track menu's size class, not the account popover's
-        self.form.table.compact = false;
-        match sel_mode {
-            // leave the cursor where the user put it — on the same copy, found by identity
-            Sel::Keep => {
-                let held = self.form.selected_id().cloned();
-                self.form.set(form, held.as_ref());
-            }
-            // on the copy you are on (the tick), else the first row
+        let keep = match sel_mode {
+            Sel::Keep => self.menu.form().selected_id().cloned(),
             Sel::OnTheCopyYouAreOn => {
-                let here = self.rows.iter().position(|r| r.checked).map(|pos| AltId::of(&self.rows, pos));
-                self.form.set(form, here.as_ref());
+                if self.stream_mode {
+                    None
+                } else {
+                    self.rows.iter().position(|r| r.checked).map(|pos| AltId::of(&self.rows, pos))
+                }
+            }
+        };
+        match sel_mode {
+            Sel::Keep => {
+                // `menu.refresh` drops a page that can no longer be built (a re-ranked addon) and
+                // lands on the page beneath; it re-derives the title from `stream_root`.
+                let _ = self.step_menu(Event::Refresh { keep });
+            }
+            Sel::OnTheCopyYouAreOn => {
+                let _ = self.step_menu(Event::ReplaceRoot { slide: None });
+                // re-seat on the ticked copy when the root holds it
+                if let Some(here) = keep {
+                    if let Some(i) = self.menu.form().index_of(&here) {
+                        if let Some(k) = self.menu.form().key_at(i) {
+                            let _ = self.step_menu(Event::Focused(k.0));
+                        }
+                    }
+                }
             }
         }
-        // A late stream batch can rebuild the page under an open title band; keep the band naming
-        // the addon the reader drilled into (or clear it if that addon vanished from the list).
-        if self.stream_mode { self.form.table.set_title(self.stream_root()); }
     }
 
     pub fn frame(&self, measure: &dyn plx_machine::machine::Measure) -> Rect {
-        let [x, y, w, h] = self.arg.anchor.map(f32::from_bits);
-        plx_ui::popover::under_or_above(Rect::new(x, y, w, h), self.form.table.measured_width(measure), self.form.table.measured_height())
-    }
-
-    /// The card as laid out, unless a page slide is stretching it: `PanelMotion` caches the
-    /// natural rect by the table's layout revision and springs the drawn rect toward it.
-    fn natural(&self, measure: &dyn plx_machine::machine::Measure) -> Rect {
-        self.motion.natural(self.form.table.layout_rev(), || self.frame(measure))
-    }
-
-    /// Step the card's resize/page slide and the table's own springs from the Tick's `dt`. No
-    /// clock read here — `dt` is the only time a machine sees.
-    fn step_motion(&mut self, dt: f32, measure: &dyn plx_machine::machine::Measure) {
-        let natural = self.natural(measure);
-        self.form.table.update(dt, natural.h);
-        self.motion.step(dt, natural);
+        self.menu.panel_rect(measure)
     }
 
     fn dismiss<H: AppLike>(&self, fx: &mut Effects<'_, H>) {
         fx.push(Fx::Nav(NavOp::Dismiss(self.entry)));
     }
 
-    /// Commit row `elem` and close. The row you are ALREADY on reports nothing — there is nowhere
-    /// to navigate to, and the tick has already answered the question the press was asking.
-    ///
-    /// Takes the elem directly rather than reading the table's cursor: the engine's OK arm reads it
-    /// off the current focus key and a pointer click's `Activate` names the STOP that was clicked,
-    /// which need not be the row the cursor was already resting on — the same distinction
-    /// `AccountMenuScreen::activate` draws.
-    fn commit<H: AppLike>(&mut self, elem: u32, fx: &mut Effects<'_, H>) {
-        if self.stream_mode {
-            // First level: drill into an addon. This is a page change in this machine, not a
-            // choice the Detail page has to act on, so it reports nothing outside the panel.
-            if self.stream_page.is_none() {
-                match self.form.index_of_key(RowKey(elem)).and_then(|i| self.form.activate(i)) {
-                    // Fork Nuvio: Retry re-arms the fetch with the shim's bypass flag, in the
-                    // open panel. No dismiss, no page change — the viewer stays where the fault was.
-                    Some(plx_ui::form::Activation::Action(Action::Retry)) => {
-                        plx_base::eventlog::log("nuvio: streams Retry pressed — re-arming the addon fan-out");
-                        self.stream_error = false;
-                        self.request_streams(fx, true);
-                        fx.invalidate(plx_machine::present::Provenance::Input);
-                    }
-                    Some(plx_ui::form::Activation::Push(Action::Addon(group))) => {
-                        self.push_stream_page(group);
-                        fx.invalidate(plx_machine::present::Provenance::Input);
-                    }
-                    _ => {}
-                }
-                return;
+    /// Fork Nuvio: perform what `menu` answered. A dismissal closes the panel; a pick closes it and
+    /// names the copy to open / commits a stream / re-arms the fetch. Pure over the menu's `Out`.
+    fn perform<H: AppLike>(&mut self, out: Out<Action>, fx: &mut Effects<'_, H>) {
+        match out {
+            Out::Stay | Out::Moved | Out::Edge => {}
+            Out::Dismiss => self.dismiss(fx),
+            Out::Picked(Action::None) => self.dismiss(fx),
+            Out::Picked(Action::Open { sid, rk }) => {
+                self.dismiss(fx);
+                fx.push(Fx::Deliver(
+                    MachineId::Instance(self.arg.host),
+                    Delivery::Screen(ScreenEvent::App(AppMsg::AltSourceOpen(
+                        ContentArg::Detail { sid, rk },
+                    ))),
+                ));
             }
-            // Only a pick ALREADY committing refuses a second one. Addons still answering are no
-            // reason to wait: the shim commits the chosen index from its own slot.
-            if self.stream_selecting || !self.stream_choices.iter().any(|s| s.index == elem as usize) { return; }
-            // Fork Nuvio: the `/nuvio/select` write runs on an application worker as a typed
-            // effect; its boolean answer returns as an addressed `AppMsg::Nuvio` (`Selected`) event.
-            self.stream_selecting = true;
-            let req = self.next_req();
-            fx.push(Fx::App(AppFx::Nuvio(crate::registry::NuvioReq::Select {
-                sid: self.arg.sid,
-                rk: self.arg.rk.clone(),
-                index: elem as usize,
-                reply: crate::registry::NuvioReply { to: fx.from(), request: req },
-            })));
-            return;
+            // Fork Nuvio: re-arm the SAME typed effect with the shim's `retry` flag, in the open panel.
+            Out::Picked(Action::Retry) => {
+                plx_base::eventlog::log("nuvio: streams Retry pressed — re-arming the addon fan-out");
+                self.stream_error = false;
+                self.request_streams(fx, true);
+                fx.invalidate(plx_machine::present::Provenance::Input);
+                let _ = self.step_menu(Event::Refresh { keep: None });
+            }
+            // Fork Nuvio: a pick commits the shim's ranked index; only a pick ALREADY committing
+            // refuses a second. `menu` already seated focus on the row.
+            Out::Picked(Action::Stream(index)) => {
+                if self.stream_selecting || !self.stream_choices.iter().any(|s| s.index == index) { return; }
+                self.stream_selecting = true;
+                let req = self.next_req();
+                fx.push(Fx::App(AppFx::Nuvio(crate::registry::NuvioReq::Select {
+                    sid: self.arg.sid,
+                    rk: self.arg.rk.clone(),
+                    index,
+                    reply: crate::registry::NuvioReply { to: fx.from(), request: req },
+                })));
+            }
         }
-        let action = match self.form.index_of_key(RowKey(elem)).and_then(|i| self.form.activate(i)) {
-            Some(plx_ui::form::Activation::Action(action)) => action,
-            _ => Action::None,
-        };
-        self.dismiss(fx);
-        if let Action::Open { sid, rk } = action {
-            // The PAGE navigates. This surface names the destination and nothing else — the
-            // `LibraryMenu` shape, and what keeps "what a press means on the Detail page" in one
-            // place instead of two.
-            fx.push(Fx::Deliver(
-                MachineId::Instance(self.arg.host),
-                Delivery::Screen(ScreenEvent::App(AppMsg::AltSourceOpen(
-                    ContentArg::Detail { sid, rk },
-                ))),
-            ));
+        if self.stream_mode {
+            fx.invalidate(plx_machine::present::Provenance::Input);
         }
     }
 }
@@ -695,10 +622,11 @@ impl<H: AppLike<Memory = PageMemory> + crate::registry::MetadataLike> Machine<H>
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
         match ev {
             ScreenEvent::Mount => {
-                // Fork Nuvio: the first stream fetch is an effect emitted here, where the
-                // machine has an `Effects` to push it onto. `new()` cannot start work.
+                // Fork Nuvio: the first stream fetch is an effect emitted here.
                 if self.stream_mode && !self.stream_pending { self.request_streams(fx, false); }
                 self.refresh(H::metadata(cx));
+                // the shared menu's `Opening`
+                let _ = self.step_menu(Event::Opening);
                 Handled::Yes
             }
             ScreenEvent::Enter(_) => {
@@ -711,45 +639,29 @@ impl<H: AppLike<Memory = PageMemory> + crate::registry::MetadataLike> Machine<H>
                 }
                 Handled::Yes
             }
-            // Fork Nuvio: the addressed answers from the application's Nuvio shim worker.
-            // The `RequestId` is the fence: a late reply to a request this panel no longer owns is
-            // dropped, exactly as a stale mailbox write would have been superseded.
+            // Fork Nuvio: the addressed answers from the application's Nuvio shim worker. `RequestId`
+            // is the fence: a late reply to a request this panel no longer owns is dropped.
             ScreenEvent::Async(RequestId(req), AppMsg::Nuvio(NuvioResult::Streams(list)))
                 if *req == self.stream_req =>
             {
                 self.stream_pending = false;
                 self.stream_req = 0;
-                // Fork Nuvio: `failed` is the shim's "faulted with no rows at all" verdict —
-                // the provider failed, the title was not proven to have no streams. Show the Retry
-                // row for that and for a refused answer, never an empty menu. A partial fault with
-                // rows still shows those rows and keeps polling.
                 self.stream_error = list.as_ref().map_or(true, |l| l.failed);
                 if let Some(list) = list {
                     self.stream_choices = if self.stream_error { Vec::new() } else { list.streams.clone() };
-                    // Fork Nuvio: the shim's addon fan-out can run to its 60 s deadline. A
-                    // finite retry budget used to expire first and leave the menu stuck on
-                    // "No playable streams found" while addons were still answering. Poll until
-                    // the shim says `complete`; a failed slot waits for the viewer's Retry instead.
                     if !list.complete && !self.stream_error { self.request_streams(fx, false); }
                 }
-                // Fork Nuvio: the panel opens BEFORE the shim answers, so its one focus group
-                // was empty at `Enter` and the engine refused to seat a cursor (`resolve_group`
-                // rejects a `len == 0` group). On the landing that first fills the addon list, ask
-                // the engine to seat focus on the opening row. Without this the first DOWN is spent
-                // on the engine's "no focus yet" fallback (which seats row 0) and the viewer has to
-                // press DOWN twice to reach the second addon. Later polls and page pops already
-                // hold a cursor, so they leave focus alone — `preferences.rs`'s empty-table rule.
-                let had_rows = self.form.focusable_len() > 0;
+                let had_rows = self.menu.form().focusable_len() > 0;
                 self.rebuild(Sel::Keep, H::metadata(cx));
                 if !had_rows
-                    && self.stream_page.is_none()
-                    && self.form.focusable_len() > 0
+                    && self.menu.top().is_none()
+                    && self.menu.form().focusable_len() > 0
                     && cx.focus.current.is_none()
                 {
-                    let elem = self.form.selected_key().or_else(|| self.form.opening_key()).map_or(0, |k| k.0);
+                    let elem = self.menu.form().selected_key().or_else(|| self.menu.form().opening_key()).map_or(0, |k| k.0);
                     let from = fx.from();
                     fx.push(Fx::Deliver(from, Delivery::Screen(ScreenEvent::Enter(
-                        Enter::Fresh { focus: FocusTarget::Elem(FocusKey { entry: self.entry, elem }) },
+                        plx_ui::screen::Enter::Fresh { focus: plx_ui::screen::FocusTarget::Elem(FocusKey { entry: self.entry, elem }) },
                     ))));
                 }
                 fx.invalidate(plx_machine::present::Provenance::Landing(fx.from()));
@@ -771,168 +683,78 @@ impl<H: AppLike<Memory = PageMemory> + crate::registry::MetadataLike> Machine<H>
                 fx.invalidate(plx_machine::present::Provenance::Landing(fx.from()));
                 Handled::Yes
             }
-            ScreenEvent::Tick(tick) => {
-                // Re-derive the drawn selection from the engine's own tracked focus every tick,
-                // exactly as `AccountMenuScreen::step` does — `FocusMoved` already keeps the two
-                // in step, this is the belt to its suspenders for a focus change this screen was
-                // not told about directly (a remembered-cursor seat on `Enter`, say).
-                self.form.table.sel = cx
-                    .focus
-                    .current
-                    .filter(|key| key.entry == self.entry)
-                    .and_then(|key| self.form.index_of_key(RowKey(key.elem)))
-                    .map_or(self.form.table.sel, |i| i as i32);
-                self.step_motion(tick.dt(), cx.measure);
-                Handled::Yes
-            }
-            ScreenEvent::FocusMoved { to, .. } => {
-                if let Some(i) = self.form.index_of_key(RowKey(to.elem)) {
-                    self.form.table.sel = i as i32;
-                }
-                fx.invalidate(plx_machine::present::Provenance::Input);
-                Handled::Yes
-            }
-            // The engine's OK arm, for a `Bare` element, delivers `Activate` directly rather than
-            // arming a hold — see `Focusable::groups` below. A pointer click on a registered row
-            // stop reaches the same arm through the hit map's own `Activate::Immediate` policy.
-            ScreenEvent::Activate(elem) => {
-                // The "< ADDON" band is a pointer-only stop: a click pops one level, the same
-                // affordance the player's drill-in menus give it. D-pad BACK/LEFT uses the arm below.
-                if self.stream_mode && page_stack::is_title_key(*elem) {
-                    if self.pop_stream_page() {
-                        fx.invalidate(plx_machine::present::Provenance::Input);
+            // The rest is the shared menu's (`Menu::on_screen`): Tick, FocusMoved, an OK or click,
+            // BACK, LEFT/RIGHT. Fork Nuvio streams are answered in `perform`.
+            _ => {
+                // Fork Nuvio: re-delivered LEFT/RIGHT at the root are inert but answered, never a
+                // dead press and never a dismiss. `menu` already swallows them; keep `Handled::Yes`.
+                match self.menu.on_screen(ev, cx, self.entry, fx, &mut |page: Option<usize>| {
+                    build_page(self.stream_mode, &self.stream_choices, self.stream_error, self.stream_pending, &self.rows, &self.arg, page)
+                }) {
+                    Some(glued) => {
+                        self.perform(glued.out, fx);
+                        glued.handled
                     }
-                } else {
-                    self.commit(*elem, fx);
+                    None => Handled::No,
                 }
-                Handled::Yes
             }
-            ScreenEvent::PressCommit(_) => {
-                if let Some(key) = cx.focus.current {
-                    self.commit(key.elem, fx);
-                }
-                Handled::Yes
-            }
-            // UP/DOWN, OK and the pointer are no longer read here at all — the engine's own
-            // direction/OK/hit-map machinery drives them through `Focusable` and the arms above,
-            // exactly as it does for every other Engine screen (`AccountMenuScreen` is the
-            // worked example this module follows). A click BESIDE every registered row stop is a
-            // HIT-MAP MISS, and `Style::Compact`'s `on_miss` (`OnMiss::Dismiss`) is what closes
-            // the panel — the same "click outside a popover dismisses it" rule this arm used to
-            // implement by hand against raw pointer coordinates.
-            ScreenEvent::Input(input) => match input.kind {
-                // Fork Nuvio: the Streams picker walks back one level before it closes —
-                // the same LEFT/BACK rule the player's Subtitles and More menus use.
-                InputKind::Key {
-                    key: Key::Back | Key::Left,
-                    edge: Edge::Down,
-                    ..
-                } if self.stream_mode && self.pop_stream_page() => {
-                    fx.invalidate(plx_machine::present::Provenance::Input);
-                    Handled::Yes
-                }
-                InputKind::Key {
-                    key: Key::Back,
-                    edge: Edge::Down,
-                    ..
-                } => {
-                    self.dismiss(fx);
-                    Handled::Yes
-                }
-                _ => Handled::No,
-            },
-            _ => Handled::No,
         }
     }
 }
 
-/// **A single-column `Focusable` over the table's own cursor** (phase 12, D2) — the same shape
-/// `AccountMenuScreen::groups` uses for its own `TableView`: one `GroupKind::Column` of
-/// one `Bare` element per row (OK/click activates on the down edge, never arms a hold —
-/// there is nothing here to hold), `EdgeRule::Stop` on every side since this is a standalone
-/// surface with no page to escape onto, and `place`/`neighbour` read straight off `TableView`'s
-/// own row geometry (`row_frame`, `next_selectable`) rather than a second copy of it.
+/// **A single-column `Focusable` over the table's own cursor**, the shared `plx_ui::menu` answers.
 impl<H: AppLike<Memory = PageMemory>> Focusable<H> for AltSourcesScreen {
     fn groups(&self, cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
-        out.push(GroupSpec {
-            id: GroupId(0),
-            kind: GroupKind::Column,
-            seat: Seat::Remembered,
-            reachable: AxisMask::BOTH,
-            edge: [EdgeRule::Stop; 4],
-            extent: self.frame(cx.measure),
-            len: self.form.focusable_len(),
-            elem: ElemKind::Bare,
-        });
+        self.menu.groups(GroupId(0), cx.measure, out);
     }
     fn group_of(&self, elem: &u32, _cx: &Cx<'_, H>) -> Option<GroupId> {
-        self.form.index_of_key(RowKey(*elem)).map(|_| GroupId(0))
+        self.menu.group_of(elem, GroupId(0))
     }
     fn neighbour(&self, key: FocusKey<u32>, dir: Dir, _cx: &Cx<'_, H>) -> Step<u32> {
-        let delta = match dir {
-            Dir::Up => -1,
-            Dir::Down => 1,
-            _ => return Step::Edge,
-        };
-        match self.form.step_key(RowKey(key.elem), delta) {
-            Some(next) => Step::Move(FocusKey {
-                entry: self.entry,
-                elem: next.0,
-            }),
-            None => Step::Edge,
-        }
+        self.menu.neighbour(self.entry, key, dir)
     }
-    fn place(&self, elem: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
-        let index = self.form.index_of_key(RowKey(*elem))?;
-        let frame = self.natural(cx.measure);
-        let row = self.form.table.row_frame(frame, index as i32)?;
-        let (clip, dx) = match at {
-            At::Drawn => (self.motion.shown(frame), self.motion.live_dx()),
-            At::SpringTarget => (frame, 0.0),
-        };
-        Some(page_stack::panel_stop(row, clip, dx, Some(index as u32)))
+    fn place(&self, elem: &u32, cx: &Cx<'_, H>, _at: At) -> Option<Placed> {
+        self.menu.place(elem, cx.measure)
     }
-    fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, H>) -> FocusKey<u32> {
-        if self.group_of(&want.elem, cx).is_some() {
-            want
-        } else {
-            // Fork Nuvio: after a drill-in POP the page the engine still holds belongs to the
-            // level we just left. `form.restore` has already put the cursor back on the opener, so
-            // seat on the SELECTED row (the Library menu's rule), not on `opening_key()` — the
-            // latter is the first row of the restored list and is what made BACK snap to the top.
-            FocusKey {
-                entry: self.entry,
-                elem: self.form.selected_key().or_else(|| self.form.opening_key()).map_or(0, |k| k.0),
-            }
-        }
+    fn reconcile(&self, want: FocusKey<u32>, _cx: &Cx<'_, H>) -> FocusKey<u32> {
+        self.menu.reconcile(self.entry, want, GroupId(0))
     }
     fn seat(&self, _g: GroupId, _from: Placed, _cx: &Cx<'_, H>) -> FocusKey<u32> {
-        FocusKey {
-            entry: self.entry,
-            elem: self.form.selected_key().or_else(|| self.form.opening_key()).map_or(0, |k| k.0),
-        }
+        self.menu.seat(self.entry)
     }
 
-    /// **Row `n` is `row.<n>`**, the shared table convention
-    /// ([`plx_ui::geom::table_a11y`]): `n` is the row's ordinal among the focusable rows (the same
-    /// count `GroupSpec::len` states), so a separator or note never shifts an id. The label is the
-    /// row's own text, for the state file only. The elements and the inverse are the shared ones.
     fn a11y(&self, elem: &u32, _cx: &Cx<'_, H>) -> Option<A11y<'_>> {
-        let slot = self.form.index_of_key(RowKey(*elem))?;
-        plx_ui::geom::table_a11y(&self.form.table, Some(&self.form), slot)
+        let form = self.menu.form();
+        let slot = form.index_of_key(RowKey(*elem))?;
+        plx_ui::geom::table_a11y(&form.table, Some(form), slot)
     }
     fn a11y_elems(&self, g: GroupId, _cx: &Cx<'_, H>, out: &mut Vec<u32>) {
         if g == GroupId(0) {
+            let form = self.menu.form();
             out.extend(
-                plx_ui::geom::table_elems(&self.form.table, Some(&self.form))
-                    .filter_map(|i| self.form.key_at(i))
+                plx_ui::geom::table_elems(&form.table, Some(form))
+                    .filter_map(|i| form.key_at(i))
                     .map(|k| k.0),
             );
         }
     }
     fn a11y_find(&self, path: &A11yPath, _cx: &Cx<'_, H>) -> Option<u32> {
-        let slot = plx_ui::geom::table_a11y_find(&self.form.table, Some(&self.form), path)?;
-        self.form.key_at(slot).map(|k| k.0)
+        let form = self.menu.form();
+        let slot = plx_ui::geom::table_a11y_find(&form.table, Some(form), path)?;
+        form.key_at(slot).map(|k| k.0)
+    }
+}
+
+/// Fork Nuvio: the fork's two-level Streams picker stands on the shared `plx_ui::menu::Menu`.
+impl menu::HasMenu for AltSourcesScreen {
+    type Page = usize;
+    type Row = AltId;
+    type Act = Action;
+    fn menu(&self) -> &StreamsMenu {
+        &self.menu
+    }
+    fn menu_entry(&self) -> EntryId {
+        self.entry
     }
 }
 
@@ -953,14 +775,13 @@ impl LogicalState for AltSourcesScreen {
                 })
                 .bool(r.checked);
         }
-        c.u32(self.form.table.sel as u32);
-        self.form.table.write_motion(c);
-        // Fork Nuvio: `stream_req` is the in-flight shim-effect correlation, part of the
-        // recorded state so a replay grades the same outstanding request.
+        let table = &self.menu.form().table;
+        c.u32(table.sel as u32);
+        table.write_motion(c);
+        // Fork Nuvio: `stream_req` is the in-flight shim-effect correlation.
         c.bool(self.stream_mode).bool(self.stream_pending).bool(self.stream_error).u32(self.stream_attempts).u32(self.stream_req);
-        // The two-level picker: the page is named by its lead ranked index and by the addon whose
-        // name heads it, so a re-rank cannot silently retarget a recorded page.
-        c.option(self.stream_page.as_ref(), |c, page| { c.u32(*page as u32); });
+        // The two-level picker: page named by lead ranked index + addon name; unchanged replay.
+        c.option(self.stream_page().as_ref(), |c, page| { c.u32(*page as u32); });
         c.option(self.stream_root().as_deref(), |c, root| { c.str(root); });
         c.seq(self.stream_choices.len());
         for choice in &self.stream_choices {
@@ -983,91 +804,8 @@ impl<H: AppLike<Memory = PageMemory> + crate::registry::MetadataLike> Screen<H> 
     fn crumb(&self, _cx: &Cx<'_, H>) -> Option<Cow<'_, str>> {
         None
     }
-    fn prepare(&mut self, _b: &mut Budget, _cx: &Cx<'_, H>) {}
-    /// The modal dim, asked for rather than drawn. Nothing is lifted back out of it: this picker
-    /// hangs under the detail page's Source chip, and the chip is a control that says which copy
-    /// is playing rather than the subject of the panel — unlike the card menu's tile or the
-    /// profile menu's chip, there is nothing here whose dimming contradicts what the panel is
-    /// about.
-    ///
-    /// **The ordering this replaces was load-bearing and is now the container's** (§16.3): the
-    /// panel's ground once sampled the framebuffer (`Glass::CACHED`), so the dim had to be down
-    /// before the backdrop was taken; the ground is the latched underlay field (a sheet is never glass; DS6 glass is for menus), latched at the
-    /// head of the dims from the undimmed page. `ModalStack::draw_scrims` draws it at the end of the PAGE pass,
-    /// which is strictly earlier than the surface pass this `draw` runs in, and multiplies by the
-    /// appear spring and by `nav::page_alpha` — the second of which the in-`draw` version could
-    /// not reach, `DrawFrame::page_alpha` being the surface's own spring alone.
-    fn scrim(&self) -> Scrim {
-        // The PANEL role (`theme::underlay::DIM_PANEL`): a picker in the middle of the frame. The
-        // page recedes; it is not blanked, and the hero behind stays readable.
-        Scrim::dim(theme::underlay::DIM_PANEL)
-    }
-    fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) {
-        let appear = f.page_alpha;
-        let natural = self.natural(f.measure);
-        let p = f.painter.alpha(appear).translate(0.0, RISE * (1.0 - appear));
-        if self.stream_mode && self.stream_pending && self.stream_choices.is_empty() {
-            plx_ui::placeholder::note(p, plx_ui::placeholder::Reason::WorkingReadout, &self.arg.rk);
-        }
-        let measure = f.measure;
-        // Named for `/tmp/plxnative-cpuprof` beside the page's own phases, so a slow frame while
-        // this panel is up can be read as the PANEL or as the host under it.
-        let field = f.underlay;
-        plx_ui::profile::phase("dt.alt", || {
-            // The frosted ground follows the animated card; `PanelMotion::draw` paints the live
-            // page and the leaving one inside the clip, which is the player menus' page slide.
-            plx_ui::widgets::panel_ground(p, self.motion.shown(natural), PANEL_RAD, field, plx_ui::widgets::Ground::Sheet);
-            self.motion.draw(p, natural, PANEL_RAD, &self.form.table, measure);
-        });
-        // The hit map's stops are registered against the SETTLED geometry (`self.frame()`, what
-        // `Focusable::place` answers) rather than the transient slide `p` draws with — at rest
-        // (`appear == 1`) the two coincide exactly (`RISE * (1.0 - appear)` is 0), and only during
-        // the open/close fade would they differ; `ui/hit.rs`'s own module doc already carries the
-        // wider version of this gap (no container feeds a fading surface's alpha into the map
-        // yet), so this keeps the one known edge rather than inventing a second.
-        let hit_p = f.painter.alpha(appear);
-        for index in 0..self.form.table.n_rows() as usize {
-            let Some(elem) = self.form.key_at(index).map(|k| k.0) else {
-                continue;
-            };
-            if let Some(placed) = <Self as Focusable<H>>::place(self, &elem, f.cx, At::Drawn) {
-                f.stop(
-                    hit_p,
-                    Stop {
-                        key: FocusKey {
-                            entry: self.entry,
-                            elem,
-                        },
-                        rect: placed.rect,
-                        rest_rect: placed.rest_rect,
-                        clip: placed.clip,
-                        hover: Hover::Focus,
-                        activate: Activate::Immediate,
-                    },
-                );
-            }
-        }
-        // The second level's title band is the drill-in's "back" affordance: a pointer-only
-        // stop at the shared page-stack key, never a D-pad row (the player menus' rule).
-        if self.stream_mode {
-            if let Some(band) = self.form.table.title_rect(natural) {
-                let placed = page_stack::panel_stop(band, self.motion.shown(natural), self.motion.live_dx(), None);
-                f.stop(hit_p, Stop {
-                    key: FocusKey { entry: self.entry, elem: page_stack::TITLE_KEY },
-                    rect: placed.rect,
-                    rest_rect: placed.rest_rect,
-                    clip: placed.clip,
-                    hover: Hover::Ignore,
-                    activate: Activate::Direct,
-                });
-            }
-        }
-    }
-    /// The pointer is held while a page slides or the card resizes, so no click can mutate a
-    /// surface in motion (the player overlay's `Panel::More` rule).
-    fn pointer_held(&self) -> bool {
-        self.motion.transitioning()
-    }
+    // The shared menu's own (`plx_ui::menu_screen_methods!`): dim, prewarm, pointer hold, draw.
+    plx_ui::menu_screen_methods!(H, "dt.alt");
     fn render(&self) -> RenderStrategy {
         RenderStrategy::Page
     }

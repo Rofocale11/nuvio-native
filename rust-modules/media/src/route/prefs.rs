@@ -36,7 +36,7 @@
 //! frozen top-level keys: no pick in this module ever writes one.
 use super::plan::{supported_quality, Quality, QUALITY_LADDER};
 use plx_plex::plex::session::{
-    MarkerSkipMode, IntroSkipPref, CreditsSkipPref, DolbyVisionMode, DolbyVisionModePref, InstantDpadSeeking, InstantDpadSeekingPref, UriEngine, UriEnginePref, effective, own_prefs, persist_profile_pref, AudioEnhancementsPref, DeckPress, DeckPressPref, DirectPlayMode,
+    DetailAutoplay, DetailAutoplayPref, MarkerSkipMode, IntroSkipPref, CreditsSkipPref, DolbyVisionMode, DolbyVisionModePref, InstantDpadSeeking, InstantDpadSeekingPref, UriEngine, UriEnginePref, effective, own_prefs, persist_profile_pref, AudioEnhancementsPref, DeckPress, DeckPressPref, DirectPlayMode,
     DirectPlayModePref, HdrOverlayBrightness, HdrOverlayBrightnessPref, NextEpisodeMode, NextEpisodeModePref, Preferences, ProfilePrefs, ProfilePrefsRecord,
     ProfileSetting, ProfileWrite, QualityPref, Row, Setting, SkipInterval, SkipIntervalPref, SubtitlePosition,
     SubtitlePositionPref, SubtitleSize, SubtitleSizePref, SubtitleTone, SubtitleTonePref, TrailerAutoplayPref, HudEndTimePref, UnderPosters,
@@ -45,7 +45,7 @@ use plx_plex::plex::session::{
 use plx_plex::plex::session::prefs::{
     MemoryEntry, ProfileKeyed, ProfileList, ProfileMemory, ProfileRecords, RecentChannelEntry, SettingsWrite, TrackMemoryEntry,
 };
-use plx_plex::plex::session::{self, Seat, Session, SubtitleOffsetEntry};
+use plx_plex::plex::session::{self, Seat, Session, SubtitleOffsetEntry, VersionChoiceEntry};
 use plx_plex::plex::AudioEnhancements;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
@@ -143,7 +143,7 @@ macro_rules! packed_by_index {
         }
     )*};
 }
-packed_by_index!(MarkerSkipMode = 1, DolbyVisionMode = 0, InstantDpadSeeking = 0, UriEngine = 0, NextEpisodeMode = 0, SkipInterval = 1, DeckPress = 0, SubtitleSize = 1, SubtitlePosition = 0, SubtitleTone = 0, HdrOverlayBrightness = 1);
+packed_by_index!(DetailAutoplay = 0, MarkerSkipMode = 1, DolbyVisionMode = 0, InstantDpadSeeking = 0, UriEngine = 0, NextEpisodeMode = 0, SkipInterval = 1, DeckPress = 0, SubtitleSize = 1, SubtitlePosition = 0, SubtitleTone = 0, HdrOverlayBrightness = 1);
 
 impl Packed for DirectPlayMode {
     const SEED: u16 = 0;
@@ -285,6 +285,10 @@ live_cell!(
     pub(super) HUD_END_TIME: bool, "estimated playback end time"
 );
 live_cell!(
+    /// What autoplays when opening a Detail page (`Trailers`, `ThemeMusic`, `Off`).
+    pub(super) DETAIL_AUTOPLAY: DetailAutoplay, "detail page autoplay"
+);
+live_cell!(
     /// The seated profile's current quality pick. An atomic rather than a field on `Session` because it
     /// OUTLIVES a playback (it is a preference, not session state) and because `appkit::more_menu`
     /// reads it to draw the checkmark while `ResolveEnv::snapshot` reads it to hand the worker a
@@ -348,6 +352,16 @@ live_setting!(SubtitleTonePref, crate::player::SUBTITLE_TONE, "subtitle tone");
 live_setting!(AudioEnhancementsPref, crate::player::AUDIO_ENHANCEMENTS, "audio enhancements");
 live_setting!(TrailerAutoplayPref, crate::player::preview::TRAILER_AUTOPLAY, "hero trailer autoplay");
 live_setting!(HudEndTimePref, HUD_END_TIME, "estimated playback end time");
+impl LiveSetting for DetailAutoplayPref {
+    fn live() -> DetailAutoplay { DETAIL_AUTOPLAY.get() }
+    fn publish(v: DetailAutoplay) {
+        DETAIL_AUTOPLAY.set(v);
+        crate::player::preview::TRAILER_AUTOPLAY.set(v.allows_trailers());
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    fn publishes() -> u32 { DETAIL_AUTOPLAY.publishes() }
+    fn log_label() -> &'static str { "detail page autoplay" }
+}
 live_setting!(NextEpisodeModePref, NEXT_EPISODE_MODE, "next episode mode",
     fn after_saved(mode: NextEpisodeMode) {
         plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
@@ -411,6 +425,7 @@ pub const LIVE_ROWS: &[LiveRow] = &[
     LiveRow::of::<AudioEnhancementsPref>(),
     LiveRow::of::<TrailerAutoplayPref>(),
     LiveRow::of::<HudEndTimePref>(),
+    LiveRow::of::<DetailAutoplayPref>(),
 ];
 
 /// Capture the actual packed values of every live preference, in LIVE_ROWS order.
@@ -481,7 +496,7 @@ pub trait MemoryTenant: MemoryEntry + Send + 'static {
 }
 
 /// What a mirror was seeded under: the revocation tenure, and the account stamp
-/// (`grant::account_key` of the account token).
+/// ([`plx_plex::plex::session::account_stamp`]).
 type Seed = (u64, String);
 
 struct MirrorState<R> {
@@ -522,10 +537,14 @@ impl<R: ProfileKeyed + Clone> KeyedMirror<R> {
     /// or account stamp; otherwise leave it, since it already holds everything the record does
     /// plus the writes still in flight.
     pub fn reseed(&self, record: &Session) {
-        let seed = (session::tenure(), plx_plex::plex::grant::account_key(&record.account_token));
+        let seed = (session::tenure(), plx_plex::plex::session::account_stamp(record));
         let mut state = self.lock();
         if state.seeded.as_ref() != Some(&seed) {
-            state.lists = R::slot(record).clone();
+            // An older build's records are stamped with the token fingerprint. Adopt them into
+            // this copy so a read under the owner stamp finds them. The file adopts on its next write.
+            let mut adopted = record.clone();
+            plx_plex::plex::session::prefs::adopt_legacy_token_stamps(&mut adopted);
+            state.lists = R::slot(&adopted).clone();
             state.seeded = Some(seed);
         }
     }
@@ -618,11 +637,26 @@ fn reseed_mirror<E: MemoryTenant>(record: &Session) {
 
 /// Every tenant of the memory door, once. (The profiles' own player values are reseeded beside them.)
 pub const MEMORY_ROWS: &[MemoryRow] =
-    &[MemoryRow::of::<SubtitleOffsetEntry>(), MemoryRow::of::<TrackMemoryEntry>(), MemoryRow::of::<RecentChannelEntry>()];
+    &[
+        MemoryRow::of::<SubtitleOffsetEntry>(),
+        MemoryRow::of::<TrackMemoryEntry>(),
+        MemoryRow::of::<VersionChoiceEntry>(),
+        MemoryRow::of::<RecentChannelEntry>(),
+    ];
 
 static SUBTITLE_OFFSETS: MemoryMirror<SubtitleOffsetEntry> = MemoryMirror::new();
 static TRACK_MEMORY: MemoryMirror<TrackMemoryEntry> = MemoryMirror::new();
+static VERSION_CHOICES: MemoryMirror<VersionChoiceEntry> = MemoryMirror::new();
 static RECENT_CHANNELS: MemoryMirror<RecentChannelEntry> = MemoryMirror::new();
+
+impl MemoryTenant for VersionChoiceEntry {
+    fn mirror() -> &'static MemoryMirror<Self> {
+        &VERSION_CHOICES
+    }
+    fn log_label() -> &'static str {
+        "version choice"
+    }
+}
 
 impl MemoryTenant for SubtitleOffsetEntry {
     fn mirror() -> &'static MemoryMirror<Self> {
@@ -655,7 +689,9 @@ impl MemoryTenant for SubtitleOffsetEntry {
 /// token, a replay) cannot write to the owner's record of whatever account is on disk.
 ///
 /// Every tenant is account-bound, so the mirror write and the queued file write carry the account
-/// stamp (the mirror's, and the file's own `account_key`) and [`recall`] reads under it. `track_memory`
+/// stamp (the mirror's seed, and the file's [`account_stamp`](plx_plex::plex::session::account_stamp))
+/// and [`recall`] reads under it. A queued write whose seed is neither the file's stamp nor its
+/// token fingerprint is dropped. `track_memory`
 /// is read through [`recall`] and [`recall_all`] and written here, by `commit_audio_pick` and
 /// `commit_subtitle_pick` (the track menu's pick) and by nothing else but the harness's
 /// `plxnative-trackmemory=clear` and `=fill` (`dev::scenarios::arm_track_memory`), which remove and
@@ -670,7 +706,7 @@ pub fn remember<E: MemoryTenant>(
         plx_base::eventlog::log(&format!("{}: not remembered — no profile seated", E::log_label()));
         return false;
     }
-    {
+    let stamp = {
         let mut state = E::mirror().lock();
         if !MemoryMirror::valid(&state) {
             drop(state);
@@ -679,13 +715,23 @@ pub fn remember<E: MemoryTenant>(
         }
         let stamp = MemoryMirror::stamp(&state).to_string();
         state.lists.upsert_with(user, &stamp, &key, f.clone());
-    }
+        stamp
+    };
     let user = user.to_string();
     session::queue_update(move |cur| {
-        // The file's own account: the guard has already dropped this edit if it is not the one
-        // the mirror was seeded under.
-        let stamp = if E::ACCOUNT_BOUND { plx_plex::plex::grant::account_key(&cur.account_token) } else { String::new() };
-        cur.with_memory::<E>(|m| m.upsert_with(&user, &stamp, &key, f))
+        let current = plx_plex::plex::session::account_stamp(cur);
+        let legacy = plx_plex::plex::grant::account_key(&cur.account_token);
+        if E::ACCOUNT_BOUND && stamp != current && stamp != legacy {
+            return None;
+        }
+        let mut next = cur.clone();
+        let adopted = plx_plex::plex::session::prefs::adopt_legacy_token_stamps(&mut next);
+        let write_stamp = if E::ACCOUNT_BOUND { plx_plex::plex::session::account_stamp(&next) } else { String::new() };
+        match next.with_memory::<E>(|m| m.upsert_with(&user, &write_stamp, &key, f)) {
+            Some(written) => Some(written),
+            None if adopted => Some(next),
+            None => None,
+        }
     })
 }
 
@@ -815,7 +861,7 @@ choices! {
     CreditsSkip => CreditsSkipPref,
     DeckPress => DeckPressPref,
     UnderPosters => UnderPostersPref,
-    TrailerAutoplay => TrailerAutoplayPref,
+    DetailAutoplay => DetailAutoplayPref,
     HudEndTime => HudEndTimePref,
     SubtitleSize => SubtitleSizePref,
     SubtitlePosition => SubtitlePositionPref,
@@ -959,6 +1005,11 @@ pub fn set_deck_press(mode: DeckPress) -> bool { confirm::<DeckPressPref>(mode) 
 pub fn hud_end_time() -> bool { HudEndTimePref::live() }
 /// Restore the end-time cell from the active profile without writing it back.
 pub fn restore_hud_end_time(v: bool) { restore_live::<HudEndTimePref>(v) }
+
+/// What autoplays on a Detail page for the seated profile (`Trailers`, `ThemeMusic`, `Off`).
+pub fn detail_autoplay() -> DetailAutoplay { DetailAutoplayPref::live() }
+#[cfg(any(test, feature = "test-support"))]
+pub fn restore_detail_autoplay(v: DetailAutoplay) { restore_live::<DetailAutoplayPref>(v) }
 
 /// What sits under the focused poster, for the seated profile. Safe from any thread; a reader takes
 /// no lock.

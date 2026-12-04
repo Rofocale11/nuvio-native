@@ -95,6 +95,7 @@ fn bare(sid: ServerId, rk: &str) -> DetailScreen {
         list_req: 0,
         streams_episode: None,
         caption_policy: crate::registry::captions::policy(),
+        delete_allowed: false,
         entry: EntryId(8),
         sid,
         rk: rk.into(),

@@ -207,8 +207,9 @@ All on the shim origin with the token; JSON shapes per `tests/mock_pms.py`.
    stops the playback before a byte moves and shows that sentence. Never answer `transcode`: the
    app would then request `start.mkv` from a server that has no transcoder.
 3. `GET <Part.key>` (with `X-Plex-Session-Identifier`/`session` query) — **302** to the stream URL,
-   or 502 if it cannot be resolved (`shim_pms.rs:7918-7969`). There is **no byte proxy**: the shim
-   never inspects `behaviorHints.proxyHeaders` here (`PMSSHIM.md` §9).
+   or 502 if it cannot be resolved (`shim_pms.rs:7918-7969`). If `behaviorHints.proxyHeaders` is
+   present, the shim streams bytes instead, preserving `Range` and applying declared proxy headers
+   (`PMSSHIM.md` §9).
 4. `PUT /library/parts/<id>?allParts=1&subtitleStreamID=&audioStreamID=` — 200 `ok_empty()` **and a
    committed pick** (`shim_pms.rs:7155`, `:7881-7897`): the Part id is `ratingKey*1000 + arrival
    index`, so the route sets that slot's selected stream, exactly as `/nuvio/select` does

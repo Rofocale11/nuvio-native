@@ -148,9 +148,11 @@ fn every_picker_level_fits_its_column_in_every_language() {
                 Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor, PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::RatingSource],
                 Kind::AudioSubtitles => &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles],
             };
-            // The Interface resolution picker is opened from the Settings root, not a field list.
+            // The Interface resolution and Detail page autoplay pickers open from the Settings root, not a field list.
             let fields: Vec<PickerKind> = fields.iter().copied()
-                .chain((kind == Kind::Playback).then_some(PickerKind::UiResolution)).collect();
+                .chain((kind == Kind::Playback).then_some(PickerKind::UiResolution))
+                .chain((kind == Kind::Playback).then_some(PickerKind::DetailAutoplay))
+                .collect();
             for field in fields {
                 let current = resolve_with_marker(field, Quality::Original, DirectPlayMode::Auto, Some(&prefs), marker_grants(), UiResolution::default(), crate::registry::empty_fixture());
                 let section = options_with_marker(field, Quality::Original, DirectPlayMode::Auto, Some(&prefs), marker_grants()).into_iter()
@@ -216,6 +218,7 @@ fn the_subtitle_mode_readouts_are_pinned_in_every_language() {
         ("nl", "Audio niet in ondertiteltaal"),
         ("ca", "Àudio en un altre idioma"),
         ("hr", "Kada zvuk nije na jeziku titlova"),
+        ("sq", "Audio në gjuhë tjetër"),
     ];
     for (tag, _) in WANT {
         assert!(SHIPPED.iter().any(|p| p.tag() == *tag), "{tag} is pinned but no longer shipped");
@@ -262,7 +265,7 @@ fn every_explanation_under_a_title_fits_the_column_in_every_language() {
     // Fork Nuvio: RatingSource is the Nuvio IMDb/Rotten Tomatoes picker and must be
     // explanation-fit-checked alongside upstream's new pickers.
     let all_fields = [PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor,
-        PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::UiResolution, PickerKind::AudioLanguage, PickerKind::SubtitleMode,
+        PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::DetailAutoplay, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::UiResolution, PickerKind::AudioLanguage, PickerKind::SubtitleMode,
         PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles, PickerKind::RatingSource];
     let mut out = Vec::new();
     for language in SHIPPED {

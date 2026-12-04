@@ -271,6 +271,25 @@ fn fork_auto_convert_enabled() -> bool {
     NUVIO_AUTO_CONVERT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The width of the DTS core, the part of every DTS-family track the pipeline is fed: the demuxer strips
+/// a DTS-HD MA, HRA or ES extension before the ES leaves, and the core under it is 5.1 at most. A DTS
+/// row's channel limit is therefore compared with the CORE a track carries, not with the extension's
+/// layout ([`Caps::audio_supports`]): a 7.1 DTS-HD MA on a `DTS/6` set plays as its 5.1 core in Auto as
+/// it does under Force Direct Play (#1537, an LG B9 on webOS 4.10.2).
+pub const DTS_CORE_CHANNELS: u32 = 6;
+
+/// The widest DTS-family layout a file carries (7.1 DTS-HD MA). The direct-play ask's profile states a
+/// DTS row that holds the core ([`DTS_CORE_CHANNELS`]) as this bound ([`profile_audio_channels`]), so
+/// PMS direct-plays the tracks the local gate admits instead of converting them.
+pub const DTS_HD_CHANNELS: u32 = 8;
+
+/// The `audio.channels` bound the PMS profile states for a codec whose row allows `limit`: the row as it
+/// is, except a DTS row that holds the core, which admits every DTS-family width ([`DTS_HD_CHANNELS`]):
+/// the pipeline is fed the core whatever the extension's layout. `codec` is any spelling.
+pub fn profile_audio_channels(codec: &str, limit: u32) -> u32 {
+    if audio_codec_id(codec) == "dts" && limit >= DTS_CORE_CHANNELS { DTS_HD_CHANNELS.max(limit) } else { limit }
+}
+
 /// The channel ceiling of the PCM path: `pcmInfo.channelMode` has `mono` and `stereo` (and
 /// `dual`), nothing wider, so a multichannel FLAC stays a server conversion.
 pub const PCM_MAX_CHANNELS: u32 = 2;
@@ -391,7 +410,8 @@ pub enum Limit {
     Audio { codec: &'static str, max_channels: u32 },
     /// The set's Dolby Vision splitter takes only an HEVC IDR as the first picture after its init or a
     /// flush ([`DvFirstPicture::IdrOnly`]). Not an audio row, so the `nativeaudiowide` debug flag does
-    /// not skip it.
+    /// not skip it. A row rests on a landing observed on the set: the splitter's NAL table read from
+    /// the image does not predict it (6.5.3-47 reads IDR-only and presents a CRA landing).
     DvFirstPictureIdr,
 }
 
@@ -430,16 +450,6 @@ pub const EXCLUSIONS: &[Exclusion] = &[
         evidence: "the pipeline refuses the first buffers with type=18 num=200 'Audio Codec Not \
                    Supported' (stereo 44.1/48 kHz and 5.1, with the three header packets fed in-band); \
                    libpf's payload has no key for Vorbis headers.",
-    },
-    // LG C1, webOS 6.5.3-47, #1166: read from the firmware image; the hang was not observed on a C1.
-    Exclusion {
-        codename: "kisscurl-koli",
-        limit: Limit::DvFirstPictureIdr,
-        evidence: "libgstdvsplitter.so of the 6.5.3-47 image (sha256 239b3e042cc94c87...) is the same scan as \
-                   5.5.0-19's: gst_dvsplitter_chain dispatches on the NAL type through a table at 0x5b1a that \
-                   sends only 19 and 20 to the branch that sets found_first_IDR (the latch at +0xe0), and \
-                   16/17/18/21 only bump a counter, so a CRA or BLA first picture is skipped. Read from that \
-                   image's disassembly, not observed on a set.",
     },
     // LG CX (OLED55CX6LA), webOS 5.5.0-19, firmware 04.50.90, #1166.
     Exclusion {
@@ -978,14 +988,29 @@ impl Caps {
         self.audio.split(',').any(|c| c == id)
     }
 
-    /// Local counterpart of the profile's codec-scoped audio.channels limitations.
+    /// Local counterpart of the profile's codec-scoped audio.channels limitations, for a track the
+    /// app's own demuxer feeds: a DTS track arrives as its core, so the row bounds the core's width
+    /// ([`DTS_CORE_CHANNELS`], #1537). The TV's own player gets the whole stream instead; it is judged
+    /// by [`Caps::audio_layout_supports`].
     pub fn audio_supports(&self, codec: &str, channels: i64) -> bool {
+        self.supports_channels(codec, channels, true)
+    }
+
+    /// [`Caps::audio_supports`] against the track's own layout, for a source the set's player reads
+    /// whole (the URI backend's original): nothing strips a DTS-HD extension there, and no set has
+    /// been seen playing a 7.1 DTS-HD MA as its core through it, so the row bounds the layout.
+    pub fn audio_layout_supports(&self, codec: &str, channels: i64) -> bool {
+        self.supports_channels(codec, channels, false)
+    }
+
+    fn supports_channels(&self, codec: &str, channels: i64, dts_fed_as_core: bool) -> bool {
         let id = audio_codec_id(codec);
         if !self.audio_has(&id) {
             return false;
         }
         // DTS and the PCM path both need a stated channel count: an unknown one is not admitted.
         let needs_count = id == "dts" || is_pcm_codec(&id);
+        let channels = if id == "dts" && dts_fed_as_core { channels.min(i64::from(DTS_CORE_CHANNELS)) } else { channels };
         match self.audio_channels.get(id.as_ref()) {
             Some(&limit) => (channels > 0 || !needs_count) && channels <= i64::from(limit),
             None => !needs_count,
@@ -2044,10 +2069,8 @@ mod tests {
     fn the_c1s_firmware_family_loses_the_combinations_measured_broken() {
         let mut c = native_set();
         let applied = apply_exclusions(&mut c, "kisscurl-koli", false, EXCLUSIONS);
-        // The Vorbis row has nothing to take away: the pipeline's list does not feed Vorbis at all. The
-        // third row is the Dolby Vision splitter's (#1166), which takes no audio away.
-        assert_eq!(applied, ["opus<=2", "dv-first-picture=idr"]);
-        assert_eq!(c.dv_first_picture, DvFirstPicture::IdrOnly);
+        // The Vorbis row has nothing to take away: the pipeline's list does not feed Vorbis at all.
+        assert_eq!(applied, ["opus<=2"]);
         assert_eq!(c.audio, "aac,ac3,eac3,dts,opus,flac,alac,pcm");
         assert!(c.audio_supports("opus", 2) && !c.audio_supports("opus", 6));
         // Force Direct Play applies no table ceiling, but it holds a measured one.
@@ -2088,21 +2111,12 @@ mod tests {
         assert_eq!(stereo.without(&facet("dts", 2)), stereo);
     }
 
-    /// `native_set()` on a firmware whose Dolby Vision splitter takes only an IDR first: the one
-    /// field a Dolby Vision row moves, and what remains of a family's exclusions once `nativeaudiowide`
-    /// has skipped its audio rows.
-    fn native_set_idr_only() -> Caps {
-        let mut c = native_set();
-        c.dv_first_picture = DvFirstPicture::IdrOnly;
-        c
-    }
-
     #[test]
     fn the_debug_flag_ignores_the_audio_exclusions() {
         let mut c = native_set();
-        // The C1's two audio rows are skipped; its Dolby Vision row (#1166) is not an audio row and stays.
-        assert_eq!(apply_exclusions(&mut c, "kisscurl-koli", true, EXCLUSIONS), ["dv-first-picture=idr"]);
-        assert_eq!(c, native_set_idr_only(), "only the Dolby Vision field moved: the audio table is the set's own");
+        // The C1's two audio rows are skipped, and it has no other row: the set's own table stands.
+        assert!(apply_exclusions(&mut c, "kisscurl-koli", true, EXCLUSIONS).is_empty());
+        assert_eq!(c, native_set(), "the audio table is the set's own");
         assert!(c.audio_supports("opus", 2) && c.forced_feeds_audio_track("opus", 6), "the Opus row was skipped");
         // The sanity half: without the flag the same rows do take Opus away, so the skip is real.
         let mut applied = native_set();
@@ -2134,31 +2148,11 @@ mod tests {
         assert_eq!(c, plain);
     }
 
-    /// The C1's row (webOS 6.5.3-47, `kisscurl-koli`) is read from the firmware image, not observed; it
-    /// shares the codename with the two audio rows, which still apply beside it.
-    #[test]
-    fn dv_first_picture_c1_family_takes_only_an_idr() {
-        let mut c = native_set();
-        let applied = apply_exclusions(&mut c, "kisscurl-koli", false, EXCLUSIONS);
-        assert_eq!(c.dv_first_picture, DvFirstPicture::IdrOnly);
-        assert!(applied.iter().any(|a| a == "dv-first-picture=idr"), "{applied:?}");
-        // The audio rows are still there: Opus bounded to stereo, and Vorbis (not announced) takes nothing.
-        assert!(applied.iter().any(|a| a == "opus<=2"), "{applied:?}");
-        assert!(c.audio_supports("opus", 2) && !c.audio_supports("opus", 6));
-        // The codename compares without regard to case.
-        let mut d = native_set();
-        apply_exclusions(&mut d, "Kisscurl-Koli", false, EXCLUSIONS);
-        assert_eq!(d.dv_first_picture, DvFirstPicture::IdrOnly);
-        // With `nativeaudiowide` the audio rows are skipped and the splitter row is not.
-        let mut wide = native_set();
-        assert_eq!(apply_exclusions(&mut wide, "kisscurl-koli", true, EXCLUSIONS), ["dv-first-picture=idr"]);
-        assert_eq!(wide.dv_first_picture, DvFirstPicture::IdrOnly);
-    }
-
     #[test]
     fn dv_first_picture_5_6_2_and_unknown_families_take_any_irap() {
-        // 5.6.2-21 (`jhericurl-jimna`) admits CRA; the rest are unmeasured and never promised less.
-        for codename in ["jhericurl-jimna", "goldilocks2-grampians", ""] {
+        // 5.6.2-21 (`jhericurl-jimna`) admits CRA; 6.5.3-47 (`kisscurl-koli`, the C1) presents a CRA landing
+        // with the node (#1166, measured); the rest are unmeasured and never promised less.
+        for codename in ["jhericurl-jimna", "kisscurl-koli", "goldilocks2-grampians", ""] {
             let mut c = native_set();
             let applied = apply_exclusions(&mut c, codename, false, EXCLUSIONS);
             assert_eq!(c.dv_first_picture, DvFirstPicture::AnyIrap, "{codename:?}");
@@ -2174,11 +2168,6 @@ mod tests {
         let applied = apply_exclusions(&mut c, "jhericurl-jervisbay", true, EXCLUSIONS);
         assert_eq!(c.dv_first_picture, DvFirstPicture::IdrOnly);
         assert_eq!(applied, ["dv-first-picture=idr"]);
-        // ... while the audio rows stay skipped by it: the C1 has both kinds, and only its Dolby Vision
-        // row is applied (no `opus<=2`), the audio table being the set's own.
-        let mut k = native_set();
-        assert_eq!(apply_exclusions(&mut k, "kisscurl-koli", true, EXCLUSIONS), ["dv-first-picture=idr"]);
-        assert_eq!(k, native_set_idr_only());
     }
 
     #[test]
@@ -2230,7 +2219,7 @@ mod tests {
         // the codec the row left (stereo Opus).
         let mut c = native_set();
         assert_eq!(apply_gst_decoders(&mut c, &GST_C1.replace("dts_audiodec=290", "dts_audiodec=0")).0, ["dts"]);
-        assert_eq!(apply_exclusions(&mut c, "kisscurl-koli", false, EXCLUSIONS), ["opus<=2", "dv-first-picture=idr"]);
+        assert_eq!(apply_exclusions(&mut c, "kisscurl-koli", false, EXCLUSIONS), ["opus<=2"]);
         let c = c.minus(&[refusal("opus", 2)], "");
         assert_eq!(c.audio, "aac,ac3,eac3,flac,alac,pcm");
     }
@@ -2579,7 +2568,7 @@ mod tests {
     fn pms_spelling_dca_is_dts_for_membership_and_channel_bounds() {
         let caps = parse(REAL).unwrap();
         assert!(caps.audio_supports("dca", 6));
-        assert!(!caps.audio_supports("dca", 8));
+        assert!(caps.audio_supports("dca", 8), "a 7.1 DTS-HD MA is bounded by its 5.1 core (#1537)");
         assert!(!caps.audio_supports("dca", 0));
         assert!(caps.audio_supports("DCA", 6), "case folds too");
         assert!(caps.audio_supports("ec-3", 8), "ec-3 is eac3");
@@ -2589,13 +2578,22 @@ mod tests {
     }
 
     /// Forced mode admits DTS only on table evidence (a DTS row with channels), but skips the
-    /// channel ceiling: 7.1 DTS-HD MA is refused in Auto and admitted in Forced.
+    /// channel ceiling. Auto bounds the CORE by the row (#1537): 7.1 DTS-HD MA plays as its 5.1 core
+    /// in both modes on a 6-channel row, and a row narrower than the core keeps it from Auto only.
     #[test]
     fn forced_dts_needs_a_table_row_but_no_channel_ceiling() {
         let caps = parse(REAL).unwrap();
         assert!(caps.forced_feeds_audio("dca"));
         assert!(caps.forced_feeds_audio("dts"));
-        assert!(!caps.audio_supports("dca", 8));
+        assert!(caps.audio_supports("dca", 8));
+        let stereo = Caps { audio_channels: [("dts".into(), 2)].into(), ..caps.clone() };
+        assert!(!stereo.audio_supports("dca", 8) && !stereo.audio_supports("dca", 6));
+        assert!(stereo.forced_feeds_audio("dca"));
+        assert_eq!(profile_audio_channels("dca", 6), DTS_HD_CHANNELS);
+        assert_eq!(profile_audio_channels("dts", 2), 2);
+        assert_eq!(profile_audio_channels("aac", 6), 6);
+        assert!(!caps.audio_layout_supports("dca", 8), "the set's own player gets the whole 7.1 stream");
+        assert!(caps.audio_layout_supports("dca", 6));
         assert!(!Caps::assumed().forced_feeds_audio("dca"));
         assert!(!Caps::assumed().forced_feeds_audio("dts"));
         let no_row = parse(&REAL.replace("DTS", "WMA")).unwrap();
@@ -3035,7 +3033,7 @@ mod tests {
     fn audio_limits_retain_and_merge_the_devices_channel_bounds() {
         let caps = parse(REAL).unwrap();
         assert!(caps.audio_supports("dts", 6));
-        assert!(!caps.audio_supports("dts", 8));
+        assert!(caps.audio_supports("dts", 8), "fed as its 5.1 core (#1537)");
         assert!(!caps.audio_supports("dts", 0));
         assert!(caps.audio_supports("aac", 2));
         assert!(caps.audio_supports("aac", 6));

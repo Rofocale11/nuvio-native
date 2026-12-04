@@ -1,4 +1,15 @@
 use super::*;
+
+/// The place words come from the catalog (one per place to tenth), and a place past tenth states the figure
+/// instead of building a suffix in code: "number 11" in the source language.
+#[test]
+fn an_ordinal_is_the_catalog_s_word_to_tenth_and_the_figure_after() {
+    let words: Vec<String> = (1..=10).map(ordinal).collect();
+    assert_eq!(words.iter().collect::<std::collections::BTreeSet<_>>().len(), 10, "ten different words: {words:?}");
+    assert_eq!(ordinal(0), ordinal(1), "no place zero: a list is counted from the first");
+    assert_eq!(ordinal(11), msg::ordinal_other(11));
+    assert!(ordinal(12).contains("12"), "{}", ordinal(12));
+}
 #[test]
 fn the_webos_release_line_reads_unknown_rather_than_inventing_a_release() {
     let known = crate::tv::device::Info { release: "4.10.2".into(), major: 4, ..Default::default() };
@@ -1023,6 +1034,52 @@ fn dutch_system_locale_resolves_with_regional_formatting() {
     let nl = LocaleContext::resolve(Preference::Nl, None, None, None, None);
     assert_eq!(nl.format_locale(), "nl-NL");
     assert_eq!(nl.decimal(45, 1), "4,5");
+}
+
+#[test]
+fn albanian_month_day_captions_cover_every_month_at_both_widths() {
+    const MEDIUM: [&str; 12] =
+        ["jan", "shk", "mar", "pri", "maj", "qer", "korr", "gush", "sht", "tet", "nën", "dhj"];
+    const LONG: [&str; 12] = [
+        "janar", "shkurt", "mars", "prill", "maj", "qershor", "korrik", "gusht", "shtator", "tetor",
+        "nëntor", "dhjetor",
+    ];
+    let captions = month_captions(Preference::Sq);
+    for (i, (medium, long)) in captions.iter().enumerate() {
+        assert_eq!(medium, &format!("12 {}", MEDIUM[i]));
+        assert_eq!(long, &format!("12 {}", LONG[i]));
+    }
+    let cx = LocaleContext::resolve(Preference::Sq, None, None, None, None);
+    assert_eq!(cx.month_day(2, 29, MonthWidth::Long).as_deref(), Some("29 shkurt"));
+    assert!(cx.month_day(2, 30, MonthWidth::Long).is_none());
+    assert_eq!(cx.month_short(11).as_deref(), Some("nën"));
+    assert_eq!(cx.month_year(2024, 11).as_deref(), Some("nën 2024"));
+}
+
+#[test]
+fn albanian_catalog_counts_follow_albanian_plurals() {
+    let sq = LocaleContext::resolve(Preference::Sq, None, None, None, None);
+    for (count, expected, category) in [
+        (0, "0 episode", PluralCategory::Other),
+        (1, "1 episod", PluralCategory::One),
+        (2, "2 episode", PluralCategory::Other),
+        (21, "21 episode", PluralCategory::Other),
+    ] {
+        assert_eq!(sq.plural(count), category);
+        assert_eq!(msg::browse_detail_episodes_in(&sq, count), expected);
+    }
+}
+
+#[test]
+fn albanian_system_locale_resolves_with_regional_formatting() {
+    for tag in ["sq", "sq-AL", "sq_AL.UTF-8", "sq-XK"] {
+        let cx = LocaleContext::resolve(Preference::System, Some(tag), None, None, None);
+        assert_eq!(cx.language(), Language::Sq, "{tag}");
+        assert_eq!(cx.preference(), Preference::System);
+    }
+    let sq = LocaleContext::resolve(Preference::Sq, None, None, None, None);
+    assert_eq!(sq.format_locale(), "sq-AL");
+    assert_eq!(sq.decimal(45, 1), "4,5");
 }
 
 #[test]

@@ -26,10 +26,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Run Pullfrog
-        uses: pullfrog/pullfrog@19ed08a1c60d607423b3096ae625ddb70bc161ca # v0.1.142
+        uses: pullfrog/pullfrog@297233107454120a5d2e9926b20fdc15d234dca6 # v0.1.146
         env:
           PULLFROG_FORCE_LOCAL_CLI: '1'
         with:
           prompt: ${{ inputs.prompt }}
-          push: disabled
+          # `restricted`: a run that fixes a review finding pushes its own feature branch, and
+          # nothing else — the default branch, branch deletion and tag pushes stay unreachable.
+          # The issue-triage pilot is separate and stays fully read-only in
+          # `.github/actions/classify-issue/action.yml`, whose push permission is disabled on its own.
+          push: restricted
           timeout: 17m

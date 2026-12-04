@@ -281,6 +281,7 @@ enum CatalogSort {
     Rating,
     ReleaseDate,
     Title,
+    AddedAt,
 }
 
 /// `sort=key[:asc|desc]`. Unknown keys are ignored so a stale saved view cannot empty a page.
@@ -295,6 +296,7 @@ fn parse_catalog_sort(raw: Option<&str>) -> Option<(CatalogSort, bool)> {
         "titleSort" | "title" => CatalogSort::Title,
         "rating" | "audienceRating" => CatalogSort::Rating,
         "releaseDate" | "originallyAvailableAt" | "year" => CatalogSort::ReleaseDate,
+        "addedAt" => CatalogSort::AddedAt,
         _ => return None,
     };
     Some((sort, direction.eq_ignore_ascii_case("desc")))
@@ -316,6 +318,7 @@ fn sort_entries_for(addon_id: Option<&str>) -> Value {
             {"key": "popularity", "defaultDirection": "desc", "title": "Popularity"},
             {"key": "rating", "defaultDirection": "desc", "title": "Rating"},
             {"key": "releaseDate", "defaultDirection": "desc", "title": "Release Date"},
+            {"key": "addedAt", "defaultDirection": "desc", "title": "Date Added"},
             {"key": "titleSort", "defaultDirection": "asc", "title": "Title"}
         ])
     }
@@ -435,10 +438,24 @@ fn compare_catalog(a: &MetaPreview, b: &MetaPreview, sort: CatalogSort) -> CmpOr
             (None, Some(_)) => CmpOrdering::Greater,
             (None, None) => CmpOrdering::Equal,
         },
+        CatalogSort::AddedAt => first_seen_added_at(a).cmp(&first_seen_added_at(b)),
     }
 }
 
 /// The comparable release date (`YYYY-MM-DD`, else the year) as a string; missing dates sort last.
+fn added_at_key(meta: &MetaPreview) -> String {
+    format!("{}:{}", meta.type_, meta.id)
+}
+
+fn first_seen_added_at(meta: &MetaPreview) -> u64 {
+    let key = added_at_key(meta);
+    let now = now_secs().max(0) as u64;
+    match plx_nuvio_store::get() {
+        Some(store) => plx_nuvio_store::added_at::first_seen(store, &key, now),
+        None => now,
+    }
+}
+
 fn catalog_date_of(meta: &MetaPreview) -> Option<String> {
     let text = meta.release_info.as_deref()?.trim();
     if text.is_empty() {
@@ -4679,7 +4696,8 @@ impl Shim {
             "summary": p.description.clone().unwrap_or_default(),
             "thumb": poster,
             "art": p.background.clone().unwrap_or_default(),
-            "addedAt": 0, "updatedAt": 0,
+            // Addons carry no reliable addedAt; persist local first-seen time in nuvio.redb.
+            "addedAt": first_seen_added_at(p), "updatedAt": 0,
             "Genre": tags(&p.genres, false),
             "UltraBlurColors": blur_colors(&poster),
         });
@@ -8016,7 +8034,7 @@ impl Shim {
             ("PUT", ["library", "metadata", rk, "subtitles"]) => self.subtitle_install(rk, req),
             (_, ["library", "metadata", _, ..]) => ok_empty(),
             ("PUT", ["library", "parts", pid, ..]) => self.select_part(pid.parse().unwrap_or(-1)),
-            (_, ["library", "parts", pid, ..]) => self.part(pid.parse().unwrap_or(-1)),
+            (_, ["library", "parts", pid, ..]) => self.part_req(pid.parse().unwrap_or(-1), Some(req)),
             (_, ["library", "streams", sid]) => {
                 self.subtitle(sid.split('.').next().unwrap_or("").parse().unwrap_or(-1))
             }
@@ -8199,6 +8217,11 @@ impl Shim {
                 }
             }
             ("GET" | "POST", ["nuvio", "library"]) => self.saved_item(req),
+            // Expose checked sign-out; session sign-out in plx_session remains separate.
+            ("POST", ["nuvio", "sign-out"]) => match self.account.sign_out() {
+                Ok(()) => Response::json(&json!({"ok": true})),
+                Err(error) => Response::json_status(500, &json!({"ok": false, "error": error})),
+            },
             // Fork-owned profile management (Settings). Kept beside the other /nuvio routes.
             (_, ["nuvio", "profiles"]) => self.nuvio_profiles_route(req, &["nuvio", "profiles"]),
             (_, ["nuvio", "profiles", i, "delete"]) =>
@@ -8370,8 +8393,11 @@ impl Shim {
             }
             (_, ["nuvio", "warm"]) => self.warm_torrent(req),
             _ => {
+                // An unmatched PMS route is not a successful empty PMS answer.
+                // Known intentionally-empty routes remain explicit above; never let a typo or an
+                // upstream feature this shim doesn't implement masquerade as "no data".
                 eprintln!("pmsshim: unhandled {} {}", req.method, req.path);
-                ok_empty()
+                Response::not_found()
             }
         }
     }
@@ -8999,7 +9025,12 @@ impl Shim {
         ok_empty()
     }
 
+    #[cfg(test)]
     fn part(&self, pid: i64) -> Response {
+        self.part_req(pid, None)
+    }
+
+    fn part_req(&self, pid: i64, req: Option<&Request>) -> Response {
         if pid < 0 {
             return Response::not_found();
         }
@@ -9091,7 +9122,22 @@ impl Shim {
             self.open_url(rk, s, &u)
         });
         match url {
-            Some(url) => Response::redirect(&url),
+            Some(url) => {
+                // `proxyHeaders` needs a real byte proxy, not a redirect. Reuse the shared
+                // `CurlSource` streaming transport; no second HTTP stack.
+                if let (Some(req), Some(stream)) = (req, stream.as_ref()) {
+                    let proxy_headers = stream.behavior_hints.proxy_headers.as_ref();
+                    let request_headers = proxy_headers_request(proxy_headers);
+                    let response_headers = proxy_headers_response(proxy_headers);
+                    if !request_headers.is_empty() || response_headers.is_some() {
+                        let range = req.headers.get("range");
+                        let range_from = range.and_then(|r| range_start(r)).unwrap_or(0);
+                        let range_end = range.and_then(|r| range_end(r));
+                        return proxy_stream(&url, range_from, range_end, request_headers, response_headers);
+                    }
+                }
+                Response::redirect(&url)
+            }
             None => Response::bytes(502, "text/plain", b"stream no longer available".to_vec()),
         }
     }
@@ -10921,8 +10967,18 @@ mod catalog_selector_tests {
             parse_catalog_sort(Some("popularity:desc")),
             Some((CatalogSort::Popularity, true))
         );
-        assert_eq!(parse_catalog_sort(Some("addedAt:desc")), None);
+        assert_eq!(
+            parse_catalog_sort(Some("addedAt:desc")),
+            Some((CatalogSort::AddedAt, true))
+        );
         assert_eq!(parse_catalog_sort(None), None);
+    }
+
+    #[test]
+    fn unmatched_routes_are_404_not_empty_success() {
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
+        let response = shim.handle(&get("/definitely/not/a/pms/route", &[]));
+        assert_eq!(response.status, 404);
     }
 
     #[test]
@@ -14331,5 +14387,227 @@ mod watch_pull_window_tests {
         assert!(Shim::watch_pull_due(1000 + ttl, Some(1000), ttl));
         assert!(!Shim::watch_pull_due(1000, Some(1000 + ttl), ttl), "a future stamp is not due");
         assert_eq!(Shim::watch_pull_stamp_key(3), "account_watch_pulled_at:3");
+    }
+}
+
+
+#[derive(Clone, Copy)]
+struct AllowAny;
+impl plx_net::range_io::UrlAuthorizer for AllowAny {
+    fn allows(_: &str) -> bool { true }
+}
+
+struct CurlSourceReader {
+    source: Box<plx_net::range_io::CurlSource<AllowAny>>,
+    remaining: Option<u64>,
+}
+// The reader owns its libcurl source exclusively; no concurrent use.
+unsafe impl Send for CurlSourceReader {}
+impl std::io::Read for CurlSourceReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == Some(0) || buf.is_empty() { return Ok(0); }
+        let want = match self.remaining {
+            Some(remaining) => buf.len().min(usize::try_from(remaining).unwrap_or(usize::MAX)),
+            None => buf.len(),
+        };
+        let n = self.source.read(&mut buf[..want]);
+        if n < 0 { return Err(std::io::Error::other("upstream stream failed")); }
+        let n = n as usize;
+        if let Some(remaining) = self.remaining.as_mut() { *remaining = remaining.saturating_sub(n as u64); }
+        Ok(n)
+    }
+}
+
+fn proxy_headers_request(headers: Option<&serde_json::Value>) -> Vec<String> {
+    headers
+        .and_then(|h| h.get("request"))
+        .and_then(|v| v.as_object())
+        .map(|obj| obj.iter().filter_map(|(k, v)| {
+            let value = match v { serde_json::Value::String(s) => s.clone(), other => other.to_string() };
+            if k.trim().is_empty() || value.contains(['\r','\n']) || k.contains(['\r','\n']) { None } else { Some(format!("{k}: {value}")) }
+        }).collect())
+        .unwrap_or_default()
+}
+
+fn proxy_headers_response(headers: Option<&serde_json::Value>) -> Option<Vec<(String,String)>> {
+    headers.and_then(|h| h.get("response")).and_then(|v| v.as_object()).map(|obj| {
+        obj.iter().filter_map(|(k,v)| {
+            let value = match v { serde_json::Value::String(s) => s.clone(), other => other.to_string() };
+            let lower = k.to_ascii_lowercase();
+            let transport = ["connection", "content-length", "transfer-encoding", "location", "content-range", "accept-ranges"];
+            if k.trim().is_empty() || transport.contains(&lower.as_str()) || value.contains(['\r','\n']) || k.contains(['\r','\n']) { None } else { Some((k.clone(), value)) }
+        }).collect()
+    })
+}
+
+fn range_start(range: &str) -> Option<i64> {
+    let raw = range.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    raw.split_once('-')?.0.trim().parse().ok().filter(|start| *start >= 0)
+}
+
+fn range_end(range: &str) -> Option<i64> {
+    let raw = range.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (start, end) = raw.split_once('-')?;
+    if start.trim().is_empty() { return None; }
+    end.trim().parse().ok()
+}
+
+fn proxy_stream(
+    url: &str,
+    range_from: i64,
+    range_end: Option<i64>,
+    request_headers: Vec<String>,
+    response_headers: Option<Vec<(String,String)>>,
+) -> Response {
+    match plx_net::range_io::CurlSource::<AllowAny>::open_with_headers(url, range_from, &request_headers) {
+        Ok(source) => {
+            let remaining = range_end.and_then(|end| {
+                end.checked_sub(range_from).and_then(|n| n.checked_add(1)).and_then(|n| u64::try_from(n).ok())
+            });
+            let range_requested = range_from > 0 || remaining.is_some();
+            let status = if range_requested { 206 } else { source.status() as u16 };
+            let content_range = range_requested.then(|| source.content_range_limited(remaining)).flatten();
+            let mut headers = response_headers.unwrap_or_default();
+            headers.push(("Accept-Ranges".into(), "bytes".into()));
+            if let Some(content_range) = content_range { headers.push(("Content-Range".into(), content_range)); }
+            Response::stream(status, "application/octet-stream", headers, Box::new(CurlSourceReader { source, remaining }))
+        }
+        Err(_) => Response::bytes(502, "text/plain", b"proxy stream failed".to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod proxy_headers_tests {
+    use super::*;
+    use plx_stremio::model::StreamBehaviorHints;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    #[test]
+    fn proxy_headers_end_to_end_local_server_range_headers_and_streaming() {
+        let _ = plx_net::net::global_init();
+        assert!(plx_net::range_io::available(), "host libcurl must be available for this transport test");
+
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let (upstream_tx, upstream_rx) = mpsc::channel::<String>();
+        let upstream_thread = thread::spawn(move || {
+            let (mut socket, _) = upstream.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0, "upstream request ended before headers");
+                request.extend_from_slice(&buf[..n]);
+            }
+            let request_text = String::from_utf8_lossy(&request).into_owned();
+            let range_start = request_text.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("range")
+                    .then(|| value.trim().strip_prefix("bytes=").unwrap_or("0").split('-').next().unwrap_or("0").parse::<usize>().ok())
+                    .flatten()
+            }).unwrap_or(0);
+            let media = b"abcdef";
+            let payload = &media[range_start.min(media.len())..];
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nX-Upstream: kept-by-origin\r\n\r\n",
+                payload.len(), range_start, media.len().saturating_sub(1).max(range_start), media.len()
+            );
+            socket.write_all(head.as_bytes()).unwrap();
+            socket.write_all(payload).unwrap();
+            socket.flush().unwrap();
+            upstream_tx.send(request_text).unwrap();
+        });
+
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt1254207".into() });
+        let stream = Stream {
+            url: Some(format!("http://127.0.0.1:{upstream_port}/media")),
+            behavior_hints: StreamBehaviorHints {
+                proxy_headers: Some(json!({
+                    "request": { "X-Proxy-Token": "addon-token", "Range": "bytes=0-", "Host": "not-origin" },
+                    "response": { "X-Addon-Response": "from-addon", "Content-Length": "999", "Content-Range": "bytes 0-0/1", "Connection": "close" }
+                })),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        shim.streams.lock().unwrap().insert(rk, Arc::new(StreamSlot {
+            started: Instant::now(),
+            state: Mutex::new(SlotState { streams: vec![stream], done: true, ..Default::default() }),
+            cv: Condvar::new(),
+        }));
+        let request = Request {
+            method: "GET".into(),
+            path: format!("/library/parts/{}/file", rk * PART_STRIDE),
+            query: HashMap::new(),
+            headers: HashMap::from([("range".into(), "bytes=1-3".into())]),
+            body: Vec::new(),
+        };
+        let mut response = shim.handle(&request);
+        assert_eq!(response.status, 206);
+        assert_eq!(response.content_type, "application/octet-stream");
+        assert!(response.body.is_empty());
+        assert!(response.content_length.is_none(), "streaming proxy must not claim a buffered length");
+        let header = |name: &str| response.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+        assert_eq!(header("Content-Range").as_deref(), Some("bytes 1-3/6"));
+        assert_eq!(header("Accept-Ranges").as_deref(), Some("bytes"));
+        assert_eq!(header("X-Addon-Response").as_deref(), Some("from-addon"));
+        assert!(header("Content-Length").is_none());
+        assert!(header("Connection").is_none());
+        let mut body = Vec::new();
+        response.stream.take().expect("streaming body").read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"bcd");
+
+        let upstream_request = upstream_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let request_header = |name: &str| upstream_request.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim().to_string())
+        });
+        assert_eq!(request_header("x-proxy-token").as_deref(), Some("addon-token"));
+        assert_eq!(request_header("host").as_deref(), Some(format!("127.0.0.1:{upstream_port}").as_str()));
+        assert_eq!(request_header("range").as_deref(), Some("bytes=1-"), "app Range is applied by CurlSource; addon request.Range cannot override it");
+        upstream_thread.join().unwrap();
+    }
+
+    #[test]
+    fn ordinary_part_stays_redirect_without_proxy_headers() {
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt1254207".into() });
+        shim.streams.lock().unwrap().insert(rk, Arc::new(StreamSlot {
+            started: Instant::now(),
+            state: Mutex::new(SlotState { streams: vec![Stream { url: Some("https://example.invalid/a.mkv".into()), ..Default::default() }], done: true, ..Default::default() }),
+            cv: Condvar::new(),
+        }));
+        let request = Request { method: "GET".into(), path: format!("/library/parts/{}/file", rk * PART_STRIDE), query: HashMap::new(), headers: HashMap::new(), body: Vec::new() };
+        let response = shim.handle(&request);
+        assert_eq!(response.status, 302);
+        assert!(response.stream.is_none());
+    }
+}
+
+#[cfg(test)]
+mod shim_shutdown_sign_out_tests {
+    use super::*;
+
+    #[test]
+    fn sign_out_is_a_checked_post_route_separate_from_shutdown() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config { synthetic: true, ..Default::default() },
+        ));
+        let request = Request {
+            method: "POST".into(),
+            path: "/nuvio/sign-out".into(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        let response = shim.handle(&request);
+        assert_eq!(response.status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap(), json!({"ok": true}));
     }
 }

@@ -61,7 +61,7 @@ file as a progressive URL carrier (`KnownSource::url_carrier`) and `ResolvePort:
 against `ProductEvidence::opted_in()`. `ProductQualifier` answers `Unknown` unless Standard would direct-play
 that original: the plan carries its own verdicts in `OriginalRequest::standard` (`StandardDirectPlay`, built in
 `build_stream` from `video_direct_plays` against `env.caps`, the frozen DV decision,
-`audio_natively_plays_with` and `part_is_streamable`, never re-derived by the qualifier), and `url_carrier`
+`uri_original_audio_plays` and `part_is_streamable`, never re-derived by the qualifier), and `url_carrier`
 certifies a DV record only where the frozen decision admitted it. So a codec or raster the caps refuse, a
 Profile 5 file on a set without Dolby Vision, an audio track only the app decodes or the set cannot decode,
 and a container Standard hands the server to remux (anything but .mkv/.mp4/.m4v) play exactly as in Standard.
@@ -448,7 +448,7 @@ something.
     still rolls back to the retained HLS. A trial that is `Starting` or `AwaitingFrame` is refused.
 - **A starved direct-play (progressive) stream at Quality=Original is HELD and reads Buffering, like
   a starved HLS one** (`feed_pump::maybe_begin_rebuffer`; the pump passes the Feed a
-  `HoldRoute` built from `route::is_segmented_hls`, `is_preview` and `is_progressive_original`).
+  `HoldRoute` built from `route::uses_hls_transport`, `is_preview` and `is_progressive_original`).
   Direct play has no rungs and no segments, so nothing but the sink's late-frame drop used to
   answer a link that stopped delivering: on a link slower than the file the picture played in slow
   motion, and when the link recovered Starfish caught up at about 1.3x by dropping frames. The hold
@@ -471,6 +471,11 @@ something.
   the demuxer is done and while a video or audio queue is at its byte cap (the hold's own release is
   already true: it would Pause and Play in one tick); a non-1x rate disarms only the clock-debt arm (the position then
   advances at the rate, not at the wall), because a stopped clock is a stopped clock at any rate.
+  After any of these the debt arm judges nothing until the position has moved 2 s past where the
+  clock restarted (`clock_debt::DEBT_SETTLE_NS`): a first Play, a seek's, a hold's or a Resume's
+  Play runs behind the wall for a few callbacks while the pipeline spins up, and an in-place seek
+  deep in a film was held 124 ms past its keyframe for exactly that
+  (`a_clock_spinning_up_after_an_in_place_seek_is_not_held`).
   It releases on the first of the end of the stream
   (`reason=eof`; `pushEOS` follows once the video lane drains) or a video OR audio queue at its byte
   cap (`reason=full`: the capped queue is the reserve the stream played with when healthy, and the
@@ -525,8 +530,7 @@ something.
   DTS keeps the existing exception: it is dropped if the only listed decoder is `avdec_dca=0`),
   minus `devcaps::EXCLUSIONS` (rows per firmware codename, each carrying its
   evidence: the C1's `kisscurl-koli` limits Opus to stereo, and records that Vorbis is refused; a row
-  may also declare the Dolby Vision splitter IDR-first (`jhericurl-jervisbay`, webOS 5.5.0-19, and
-  the C1's `kisscurl-koli`, webOS 6.5.3-47, whose row is read from the image and not observed), which
+  may also declare the Dolby Vision splitter IDR-first (`jhericurl-jervisbay`, webOS 5.5.0-19), which
   takes no audio away and is not skipped by `nativeaudiowide`),
   minus the refusals this install learned. Auto's own stereo ceiling for Opus
   (`OPUS_AUTO_MAX_CHANNELS`) stays as it is; the rows add a ceiling Force Direct Play also holds
@@ -1051,6 +1055,16 @@ something.
   a picture on the panel" wants `player::seen_frame()`, not `frames() > 0`. `frames` counts libpf's
   5 Hz POSITION updates, not presented pictures, and the Dolby Vision guard's watch
   (`dv_start::Guard::step`) reads it as exactly that: no position update since the landing.
+- **The failure read-out's row is one table, and *Select Version* is its last fix.** `failure_actions` offers it wherever a
+  retry can happen and the failed item has more than one file (`LiveOffers::versions_available`, read per frame from
+  `PlayingItem.versions`, because the metadata can land after the failure), but only while the row has a slot left
+  (`FAILURE_ROW_SLOTS`, held equal to the UI's `STATUS_ROW_MAX` by a `screens::player` test): a row already holding
+  *Try again* or *Play automatically*, a rung and the track picker goes without it, because five pills are wider than
+  the screen in Belarusian, German and Hungarian. A pick is `Recovery::PickVersion`, through `route::begin_recovery`
+  like every recovery; `retry_current_play` puts it on the request, and it is remembered for the profile
+  (`route::choose_version`) only once that attempt is PLAYING (`PlaybackSession.version_on_trial`, taken by
+  `route::remember_version_that_played`, which the app's per-frame step calls on `player::is_playing`, the state both
+  backends derive: a URI attempt never reaches the Feed pump's decoded-frame door), never when it is asked for.
 - **A remembered track choice is written back to PMS on the first decoded frame, never at the
   landing.** `route::apply_plan` only PARKS it (`PlaybackSession.write_back`: installing a URL is not
   evidence the television accepted it, and a refused direct play's rescue PUTs its own selection);
@@ -1082,6 +1096,45 @@ something.
   its own PUT as before. It holds itself to the
   subtitle the landing put on screen (`owed.landed_sub`, settled from the session by
   `settle_landing_selection`), so it never replaces a remembered sidecar the restore drew.
+- **A track pick the server refuses is not kept, on the server or in the show's memory (#1522).** A
+  pick that needs a conversion (a burn, a transcoded audio, a displaced pick under an Original) PUTs
+  the Part's selection BEFORE `/decision` answers, so a refusal has to undo what the claim wrote.
+  `PlaybackSession::server_selection` (`route/server_selection.rs`) is the ONE value for what the
+  server holds: seeded from the fetched item's `selected` streams as the resolve read them BEFORE the viewer's pick
+  or a retry's override rewrote the flags (`Plan::selection_fetched`; an item from the detail page's
+  cache carries the flags of the fetch that produced it), plus the resolve's own PUTs; reset by another Part, and moved only by a selection PUT: a claim worker records its PUTs
+  (`PutTrail`) and the landing settles them (`FlightSelection::settle`, in `install_claim_landing` and
+  `take_ready_recovery_flight`), the serial queue's sites record theirs at queue time
+  (`queue_session_selection`, `note_queued_selection`; that worker has no way back, so a PUT it fails
+  stays recorded). It is NOT `source_selection` (source intent, overwritten at the pick's commit) and
+  not the applied projection (a fall-through auto-pick is shown and never PUT). A REFUSED claim writes
+  back only the fields its PUT changed and the value knows (an unknown audio is never guessed, the
+  wire drops `audioStreamID` for 0), through `queue_selection` on the main thread at the landing, field by field: a field the main thread
+  wrote since the claim captured the selection, to a value that is neither the captured one nor the
+  claim's own, is the newer word and is left (an in-place subtitle pick's PUT names the subtitle only, so under
+  one a refused audio rebuild is still undone). Every selection PUT goes out on the ONE serial queue: a
+  claim or resolve worker's `put_selection` is queued behind what the serial worker holds and waits for
+  its answer, so a restore queued before it is always sent first and the server ends on the newest PUT. **A start's own PUT
+  (the resolve's, before its `/decision`: a failure-screen pick the retry carries, a remembered choice) is provisional until the attempt shows a
+  picture**: the landing installs it with what the server held before it (`PlaybackSession::provisional_selection`, from
+  `Plan::selection_sent` and `Plan::selection_fetched`), and `route::settle_start_selection`, which the app asks beside the failure's
+  capture (`capture_failure`), drops it once `player::state` is Playing (the state both backends derive, the one
+  `remember_version_that_played` reads) and settles it as a refused claim is (`FlightSelection::settle`, through the serial queue)
+  once the state is Error before that. A transient failure reverts too. The value is then `TakenBack` (`StartPut`, one value,
+  two phases), and a retry that PUTs the pick again (a converting resolve) replaces it, while a retry that plays the pick
+  WITHOUT converting (a direct play PUTs nothing) gets it written again once it plays (`FlightSelection::replay`: one PUT of the
+  fields that differ, only when the playback is of the same Part, the pick is what plays and the server's value is not a newer
+  word); a play whose pick the server already holds sends nothing extra. A visit's stop (or a fresh request) clears it; a
+  replacement stop keeps it for its retry. The show's
+  track memory is not touched by it. The memo half rides the claim: `PlayerControl::pending_memos` (beside
+  `pending_user`, latest wins, merged on coalesce, taken into `claimed_user`, handed back on teardown)
+  is written by `finish_route_action(Prepared)`, or at `install_claim_landing`'s `OriginalRecovery`
+  arm (a displaced pick under an Original lands through `original_tail`, which never settles
+  `Prepared`), and dropped on Rejected or Cancelled. A pick applied in place or natively writes at
+  commit, as before, and supersedes an older rebuild memo of the same half, queued or in flight
+  (`supersede_pick_memos`: the newest pick is the show's memory) (`commit_audio_pick`, `commit_subtitle_pick`; a subtitle rides a rebuild only when
+  `transcoding && !in_place`), and a pick deferred behind a pending Original holds its memo in
+  `PendingOriginal::deferred_audio_memo` for `apply_deferred_original_effects` to write.
 - **App-switch lifecycle** (handled in `app/run.rs`, the frame loop; the machine is
   `player/lifecycle.rs`, its drivers (`drive_foreground` and the `poll_`/`park_` fns) are
   `player/foreground.rs`, and the transport-pause contract is `player/transport.rs`; `app::lifecycle`

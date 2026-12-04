@@ -22,14 +22,14 @@
 use super::*;
 use plx_machine::machine::Measure;
 use plx_ui::hstack::{self, Align, HStack};
-use plx_ui::page_header::{self, HeaderFocus, HeaderItem, HeaderRow, PageHeader, PageHeaderSpec, Slot};
+use plx_ui::page_header::{self, item, HeaderFocus, HeaderItem, HeaderRow, MoreOpener, NamesIn, PageHeader, PageHeaderSpec, Slot};
 use plx_ui::theme;
 
 /// A shared library's owner credit is atomic. An oversized credit gives its room back to the
 /// title, which uses the ordinary single-line fit.
 pub(super) fn fit_name(title: &str, owner: &str, room: f32, measure: &dyn Measure) -> String {
     let size = theme::size::BODY;
-    let full = super::toolbar::joined_name(title, owner);
+    let full = plx_ui::page_header::joined_name(title, owner);
     if measure.width_str(&full, size, false) <= room {
         return full;
     }
@@ -68,10 +68,6 @@ pub(super) struct FilterKey {
     unwatched: bool,
 }
 
-fn item(label: impl Into<String>) -> HeaderItem {
-    HeaderItem { label: label.into(), focusable: true, ..Default::default() }
-}
-
 /// A control that opens a page (Collections, Recommended): the row draws a chevron after it. `name`
 /// is its accessibility name (`header.collections`), a word and never its label, which is the
 /// language's.
@@ -82,6 +78,64 @@ fn place(name: &'static str, label: impl Into<String>) -> HeaderItem {
 /// The hairline between the places and the sort control. Not a stop.
 fn divider() -> HeaderItem {
     HeaderItem { divider: true, ..Default::default() }
+}
+
+/// **The header's right cluster** as the screen's state says it, and in its widest case (every value
+/// at its longest), as pure data: the ONE builder of both, so a page that must show what the Library
+/// header would do (Settings' Library order preview) builds them through it and cannot drift from
+/// the real header. `sorts` are the labels of every sort the library offers and `sort` the one in
+/// force (the widest sizes the sort control's slot for the longest of them).
+pub(super) fn header_controls(
+    readout: Option<String>, sort: &str, sorts: &[&str], measure: &dyn Measure,
+) -> (Vec<HeaderItem>, Vec<HeaderItem>) {
+    use plx_os::i18n::msg;
+    let mut right = Vec::new();
+    let mut widest = Vec::new();
+    if let Some(readout) = readout {
+        let item = HeaderItem { label: readout, readout: true, ..Default::default() };
+        widest.push(item.clone());
+        right.push(item);
+    }
+    // Fork Nuvio: no Collections count and no Recommended pill on the right; only the divider
+    // and the sort control stand here. The widest criterion only sizes the room names may use.
+    right.push(divider());
+    widest.push(divider());
+    let longest = sorts.iter().copied().chain([sort])
+        .map(|label| (page_header::cluster_width(&[HeaderItem::sort_control("", label)], measure), label))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or("", |(_, label)| label).to_owned();
+    right.push(HeaderItem::sort_control(msg::library_header_sort_filter(), sort));
+    widest.push(HeaderItem::sort_control(msg::library_header_sort_filter(), longest));
+    (right, widest)
+}
+
+/// **Does a library header of `kind` reserve a slot for a visiting name?** Whenever the roster can
+/// need one: more than two favourites, or a library of the kind that is not a favourite (one visit
+/// to it must never shift or displace the shortcuts). The ONE decision, read from the directory by
+/// the real header and by every picture of it.
+pub(crate) fn visit_slot(directory: plx_data::stores::browse::DirectoryView<'_>, kind: SecKind, favourites: usize) -> bool {
+    favourites > 2 || directory.sections().iter().any(|section| section.kind == kind && !section.row.pinned)
+}
+
+/// **A picture of the Library header's names row for a library of `kind`** (Settings' Library order
+/// preview): the same assembly the real header runs ([`page_header::names_row`]) against the same
+/// controls at rest (no filter, the Collections answer not in, the grid on Title; the right cluster
+/// of a real library differs only by a read-out or a server sort longer than the shared table's),
+/// the same visit-slot decision ([`visit_slot`], from `directory`) and the same name fit
+/// ([`page_header::fit_name`], which the caller's `label_at` reads), differing only in what the
+/// picture is for: the ⋯ is drawn when it holds folded names ([`MoreOpener::WhenFolded`]).
+pub(crate) fn names_preview<K: Clone + PartialEq>(
+    pills: &[K], current: &K, kind: SecKind, directory: plx_data::stores::browse::DirectoryView<'_>, measure: &dyn Measure,
+    label_at: impl Fn(&K, f32) -> String,
+) -> page_header::NamesRow<K> {
+    // a page that cannot know the listing's sorts takes every sort the shared table knows as the
+    // candidates for the widest (a real library offers a subset plus the server's own)
+    let sorts: Vec<&str> = plx_data::sortfacts::SortFact::ALL.iter().map(|fact| fact.label()).collect();
+    let (right, widest) = header_controls(None, plx_data::sortfacts::SortFact::Title.label(), &sorts, measure);
+    let names = NamesIn {
+        pills, current: Some(current), visit_slot: visit_slot(directory, kind, pills.len()), more: MoreOpener::WhenFolded, right, widest: &widest,
+    };
+    page_header::names_row(names, measure, label_at)
 }
 
 impl LibraryScreen {
@@ -288,6 +342,8 @@ impl LibraryScreen {
         for section in directory.sections() {
             (section.sid.map(|sid| sid.raw()), section.key, section.row.title.as_str(), section.row.pinned).hash(&mut h);
         }
+        // the order the pills are PRESENTED in is what a Library order moves: `sections` stays in table order
+        directory.presentation_order().hash(&mut h);
         for (id, source) in directory.sources() { (id.raw(), source.handle.as_str()).hash(&mut h); }
         (listing.id().map(|id| (id.epoch, id.section, id.query)), listing.sort_index(), listing.sort_desc(),
             listing.unwatched(), listing.genre().map(|genre| genre.id.as_str()), listing.total(),
@@ -413,6 +469,7 @@ impl LibraryScreen {
         let page = PageHeader::new(PageHeaderSpec { left, right, ..Default::default() }, &widest, measure);
         let layout = page.layout(SCR_W, measure);
         self.header_row(page, layout)
+
     }
 
     /// The built row: which element each focusable item of `layout` is. The names are

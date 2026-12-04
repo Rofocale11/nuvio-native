@@ -30,6 +30,7 @@ pub(crate) struct CommandResources<'a> {
     pub(crate) ptr: &'a mut super::input::Pointer,
     pub(crate) rec: &'a mut super::recorder::Recplay,
     pub(crate) boot_initial: &'a mut Option<super::bootstrap::Initial>,
+    pub(crate) theme_music: &'a mut super::theme_music::ThemeMusicController,
 }
 
 struct ScreenCommandApp<'a, 'owners> {
@@ -38,6 +39,7 @@ struct ScreenCommandApp<'a, 'owners> {
     player: &'a mut plx_media::player::machine::Player,
     adapters: &'a mut Adapters,
     menu_play_await: &'a mut Option<super::input::MenuPlayAwait>,
+    theme_music: &'a mut super::theme_music::ThemeMusicController,
 }
 
 impl ScreenCommandApp<'_, '_> {
@@ -49,9 +51,11 @@ pub(crate) fn content_command_label(request: &ContentReq) -> &'static str {
     match request {
         ContentReq::Push(_) => "content:Push", ContentReq::Present(_) => "content:Present",
         ContentReq::Back => "content:Back", ContentReq::Play { .. } => "content:Play",
+        ContentReq::SelectVersion { .. } => "content:SelectVersion",
         ContentReq::PreviewStart { .. } => "content:PreviewStart", ContentReq::PreviewStop => "content:PreviewStop",
         ContentReq::PreviewTransport(_) => "content:PreviewTransport", ContentReq::PreviewSeek(_) => "content:PreviewSeek",
         ContentReq::Panel(_) => "content:Panel", ContentReq::ItemMenu => "content:ItemMenu",
+        ContentReq::CommitPreplayPick { .. } => "content:CommitPreplayPick",
     }
 }
 
@@ -94,7 +98,8 @@ pub(crate) fn execute_resource_command(
     use plx_machine::machine::AppCommandOutcome;
     use plx_screens::registry::ResourceAppFx;
     let mut app = ScreenCommandApp { pages, bridge, player: resources.player,
-        adapters: resources.adapters, menu_play_await: resources.menu_play_await };
+        adapters: resources.adapters, menu_play_await: resources.menu_play_await,
+        theme_music: resources.theme_music };
     match effect {
         ResourceAppFx::Library(request) => library_command(&mut app, source, request, ret, now),
         ResourceAppFx::Home(request) => home_command(&mut app, source, request, ret, now),
@@ -106,6 +111,14 @@ pub(crate) fn execute_resource_command(
                 surface.entry.id == entry && surface.phase == plx_ui::containers::modal::Phase::Closing);
             if app.pages.nav.input_owner() != Some(InputOwner::Entry(entry)) && !closing_menu {
                 return AppCommandOutcome::Refused;
+            }
+            if matches!(
+                request.act,
+                plx_screens::registry::ItemMenuAction::Play(_)
+                    | plx_screens::registry::ItemMenuAction::PlayFromStart(_)
+                    | plx_screens::registry::ItemMenuAction::PlayTrailer { .. }
+            ) {
+                app.theme_music.stop_immediate();
             }
             let mut playback = CommandPlayback { inner: resources.playback, refused: false };
             // Dismiss preceded this effect; the live closing surface is still its addressed sender.
@@ -708,6 +721,7 @@ fn content_command(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, reques
                 content_back(&mut app.pages, source, entry, ret);
             }
             ContentReq::Play { play, resume_ns } => {
+                app.theme_music.stop_immediate();
                 let mounted = bridge::player(&app.pages).is_some();
                 if !clear_engine_for_play(&mut app.player.session, &mut app.adapters.player, mounted) {
                     hold_feature(&mut app.player.session, play, resume_ns, Some(ret));
@@ -730,6 +744,7 @@ fn content_command(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, reques
                     Some(ret), &mut app.pages, &mut app.bridge);
             }
             ContentReq::PreviewStart { sid, rk, part, vcodec, acodec, title } => {
+                app.theme_music.stop_immediate();
                 #[cfg(not(feature = "play-feed"))]
                 {
                     let _ = (part, vcodec, acodec, title);
@@ -776,6 +791,37 @@ fn content_command(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, reques
                 #[cfg(not(feature = "play-feed"))]
                 let _ = target_ns;
             }
+            // The Select Version list's commit: remembered for the seated profile, which is what the
+            // page's Play and Resume and its facts line read. It starts nothing and leaves the page.
+            ContentReq::SelectVersion { sid, rk, media } => {
+                plx_media::route::choose_version(sid, &rk, media);
+            }
+            ContentReq::CommitPreplayPick { tracks, sel, source: tracks_from } => {
+                // The selection PUT (queued off the frame thread) and, for an episode, the show's
+                // track memory; a page's pick is already held by the metadata store.
+                let write = || {
+                    if !plx_appkit::preplay_tracks::commit_for(&tracks, &sel) {
+                        plx_base::eventlog::log("preplay: pick not written (no part to address)");
+                    }
+                };
+                // On the failure screen the pick is what the retry plays, and the pick STARTS it, as a
+                // quality pick from Change quality does (`apply_quality`): the pair is held on the
+                // session, the one owner of what a retry carries, and the retry consumes it. A refusal
+                // DecisionRefused has no Try again, so a pick that only held would have nothing to play it.
+                // The failure screen's pick writes only once the recovery is accepted (see `commit_failed_pick`).
+                if let plx_screens::preplay_panel::Source::Failed { .. } = tracks_from {
+                    commit_failed_pick(
+                        &mut app.player.session,
+                        &mut app.adapters.player,
+                        app.bridge.metadata_mut(),
+                        sel.pick,
+                        write,
+                        || content_back(&mut app.pages, source, entry, ret),
+                    );
+                } else {
+                    write();
+                }
+            }
             ContentReq::Panel(panel) => {
                 halt_screen_preview(app);
                 // **The SUBJECT is the page's item, and a page need not have one.** A panel that
@@ -803,6 +849,25 @@ fn content_command(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, reques
             }
     }
     AppCommandOutcome::Completed
+}
+
+/// **A pick made on the failure screen, performed** as the recovery it is (`Recovery::PickTracks`, through the one
+/// door, `playback::perform_recovery_with`): once the door accepts it the pair is held on the session, the one owner of
+/// what a retry carries, `write` (the selection PUT and the show's track memory) runs, and the retry, which consumes
+/// the pair, starts. The panel closes only when the retry STARTED: a retry that could not start leaves the panel up,
+/// with the pair held for Try again. A door refusal or a server stop holds and writes nothing.
+fn commit_failed_pick(
+    session: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    meta: &mut plx_data::stores::metadata::MetadataStore,
+    pick: plx_data::metadata::PreplayPick,
+    write: impl FnOnce(),
+    close: impl FnOnce(),
+) {
+    let recovery = plx_media::player::Recovery::PickTracks(pick);
+    if super::playback::perform_recovery_with(session, pa, meta, recovery, write) == super::playback::Recovered::Started {
+        close();
+    }
 }
 
 /// **Home's BACK fold, performed**: the screen owns the fold (its dive), the input engine owns the
@@ -2725,7 +2790,9 @@ mod library_publication_tests {
             sid,
             generation: reconciliation,
             detail: None,
-            expected_fresh: false,
+            // With no cached item the settled failure is recorded (`Failed`) and is a change the
+            // screens must hear of; what must not follow is a retry (asserted below).
+            expected_fresh: true,
             landed: false,
             store: rig.metadata_mut() as *mut _,
         };
@@ -2928,6 +2995,7 @@ mod repair_replay_tests {
     }
 }
 
+
 #[cfg(test)]
 mod home_hero_resume_tests {
     use super::*;
@@ -2948,5 +3016,185 @@ mod home_hero_resume_tests {
         assert!(!hero_resume_uses_loaded_detail(true, Some(0)),
             "a card with no resume point has nothing to continue");
         assert!(!hero_resume_uses_loaded_detail(false, None), "Detail is a different request");
+    }
+}
+
+/// Leave a deleted detail page and its surfaces. Parents that remain are re-read in place.
+pub(crate) fn media_deleted(app: &mut App, target: &plx_screens::registry::MediaDeleteRequest) {
+    let entries = &app.pages.nav.tabs.stack.entries;
+    let gone = entries.iter().position(|entry| matches!(&entry.arg,
+        AppArg::Content(ContentArg::Detail { sid, rk }) if *sid == target.sid && *rk == target.rk));
+    if let Some(index) = gone {
+        if index > 0 { let parent = entries[index - 1].id; bridge::nav_pop_to(&mut app.pages, parent); }
+        else { bridge::nav_root(&mut app.pages, AppArg::Home); }
+    }
+}
+
+#[cfg(test)]
+mod failed_pick_tests {
+    use super::commit_failed_pick;
+    use plx_data::metadata::{PreplayPick, SubPick};
+    use plx_media::route::PlaybackSession;
+
+    fn pick() -> PreplayPick {
+        PreplayPick { part_id: 9001, audio_sid: 21, sub: SubPick::Off }
+    }
+
+    /// The failure the viewer picked tracks on: the attempt of `m1` ended in an interrupted stream (the dev trigger's
+    /// `connection` arm, captured the way a frame captures it), whose row offers *Audio & Subtitles*. A pick is
+    /// refused where the failure does not offer it, so a session that performs one has captured its failure first.
+    fn capture_the_failure(session: &mut PlaybackSession) {
+        plx_media::player::observe_failure(
+            session,
+            plx_media::player::FailureTrigger { arm: Some("connection"), armed: false },
+            plx_media::player::report::attempt_id(),
+        );
+    }
+
+    /// **The failure panel closes only on a retry that STARTED**: the pair is held on the session either way a recovery
+    /// is accepted (a refused retry leaves the panel up, with the pair held for Try again), but the panel goes only when
+    /// the retry started.
+    #[test]
+    fn the_failure_panel_closes_when_the_retry_started() {
+        let _guard = plx_base::testlock::serial();
+        let mut session = PlaybackSession::default();
+        plx_media::route::seed_request_for_test(&mut session, "m1");
+        capture_the_failure(&mut session);
+        let mt = unsafe { plx_base::task::MainThread::assume() };
+        let mut adapter = plx_media::player::adapter::PlayerAdapter::new(mt);
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let (mut closed, mut written) = (0, 0);
+        commit_failed_pick(&mut session, &mut adapter, &mut meta, pick(), || written += 1, || closed += 1);
+        assert_eq!((closed, written), (1, 1), "the retry started: the pick was written and the panel closes");
+        assert_eq!(plx_media::route::failed_pick(&session), Some(pick()), "and the pair is held");
+        plx_media::route::cancel_play(&mut session);
+    }
+
+    /// A recovery the failure does not offer is refused: no retry, the panel stays up and nothing is held. A session with
+    /// nothing to retry offers no pick (the row has no *Audio & Subtitles* without a request).
+    #[test]
+    fn a_session_with_nothing_to_retry_leaves_the_panel_up_through_the_real_retry() {
+        let _guard = plx_base::testlock::serial();
+        let mut session = PlaybackSession::default();
+        capture_the_failure(&mut session);
+        let mt = unsafe { plx_base::task::MainThread::assume() };
+        let mut adapter = plx_media::player::adapter::PlayerAdapter::new(mt);
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let (mut closed, mut written) = (false, false);
+        commit_failed_pick(&mut session, &mut adapter, &mut meta, pick(), || written = true, || closed = true);
+        assert!(!closed, "no request descriptor: the recovery is refused and the panel stays");
+        assert!(!written, "a refused pick writes nothing (no selection PUT, no track memory)");
+        assert_eq!(plx_media::route::failed_pick(&session), None,
+            "no request, no item the pick could belong to: nothing is held");
+    }
+
+    /// **A retry that could not START leaves the panel up with the pair held** (`Recovered::Kept`): the door accepted
+    /// the pick (the failure offers it and the session has a request), the failed attempt was stopped, but the request
+    /// names no item to resolve again, so no resolve began. The pick is written and held for Try again; the panel stays.
+    #[test]
+    fn a_retry_that_could_not_start_keeps_the_panel_up_and_the_pick_held() {
+        let _guard = plx_base::testlock::serial();
+        let mut session = PlaybackSession::default();
+        // a request with neither a key nor a part: "something to retry" to the door, never resolvable
+        plx_media::route::seed_request_for_test(&mut session, "");
+        capture_the_failure(&mut session);
+        let mt = unsafe { plx_base::task::MainThread::assume() };
+        let mut adapter = plx_media::player::adapter::PlayerAdapter::new(mt);
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let (mut closed, mut written) = (false, false);
+        commit_failed_pick(&mut session, &mut adapter, &mut meta, pick(), || written = true, || closed = true);
+        assert!(!closed, "no resolve started: the panel stays up");
+        assert!(written, "the door accepted the pick: its selection was written");
+        assert_eq!(plx_media::route::failed_pick(&session), Some(pick()), "and the pair is held for Try again");
+    }
+
+    /// A server's stop ends the playback: the pick is neither held nor written, and the panel stays.
+    #[test]
+    fn a_server_stop_holds_and_writes_nothing() {
+        let _guard = plx_base::testlock::serial();
+        let mut session = PlaybackSession::default();
+        plx_media::route::seed_request_for_test(&mut session, "m1");
+        plx_media::route::note_engine_failure(&mut session, plx_media::player::attempt_view::RuntimeFailure::ServerStopped, 0);
+        assert!(plx_media::player::server_stop_applies(&session), "rig");
+        capture_the_failure(&mut session);
+        let mt = unsafe { plx_base::task::MainThread::assume() };
+        let mut adapter = plx_media::player::adapter::PlayerAdapter::new(mt);
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let (mut closed, mut written) = (false, false);
+        commit_failed_pick(&mut session, &mut adapter, &mut meta, pick(), || written = true, || closed = true);
+        assert!(!closed && !written, "a stopped playback starts and writes nothing");
+        assert_eq!(plx_media::route::failed_pick(&session), None, "and holds nothing");
+    }
+
+    /// **Try again plays the pick it was made for**, through the real retry on a session that HAS a request:
+    /// the retry stops the failed playback (`stop_for_replacement`, the same player visit) and resolves
+    /// again; the pick is still held for it afterwards, not dropped by the stop.
+    #[test]
+    fn the_real_retry_keeps_the_pick_it_was_made_for() {
+        let _guard = plx_base::testlock::serial();
+        let mut session = PlaybackSession::default();
+        plx_media::route::seed_request_for_test(&mut session, "m1");
+        capture_the_failure(&mut session);
+        let mt = unsafe { plx_base::task::MainThread::assume() };
+        let mut adapter = plx_media::player::adapter::PlayerAdapter::new(mt);
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let mut closed = false;
+        commit_failed_pick(&mut session, &mut adapter, &mut meta, pick(), || {}, || closed = true);
+        assert!(closed, "the retry was taken: it stopped and started a resolve");
+        assert_eq!(plx_media::player::report::error_context_for_test(&session).attempt_origin,
+            plx_media::player::report::AttemptOrigin::ViewerReconfigure, "as the viewer's reconfiguration");
+        assert_eq!(plx_media::route::failed_pick(&session), Some(pick()),
+            "the retry stopped and resolved again with the viewer's pick, which the failure screen still reads");
+        // the retry started a real resolve: end it, so no worker or in-flight slot outlives the test
+        plx_media::route::cancel_play(&mut session);
+    }
+
+    /// **The `content_command` arm itself**, not only the helper it calls: a pick committed on the failure
+    /// screen reaches the session's held pick through the product runner (`execute_resource_command`), and
+    /// the retry (on a session with a request) stops and resolves again with the pick still held for it.
+    /// The tracks name no part, so the selection PUT is not queued.
+    #[test]
+    fn the_commit_arm_holds_the_failure_screens_pick_on_the_session() {
+        use plx_appkit::preplay_tracks::{select, Pick, TrackSet};
+        use plx_data::metadata::{PreplayTracks, Stream};
+        use plx_machine::machine::MachineId;
+        use plx_screens::preplay_panel::Source;
+        use plx_screens::registry::{ContentReq, ResourceAppFx};
+        let _guard = plx_base::testlock::serial();
+        let mut d = plx_ui::dispatch::Dispatcher::<crate::app::bridge::AppHost>::new();
+        let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut rig = harness.bridge();
+        crate::app::bridge::nav_root(&mut d, plx_screens::registry::AppArg::Home);
+        crate::app::bridge::frame(&mut d, &mut rig, plx_machine::machine::Tick::default(), vec![]);
+        let instance = d.nav.top_page().and_then(|page| page.inst.as_ref()).expect("Home root").id;
+        let stream = |id| Stream { id, ..Default::default() };
+        let (audio, subs) = (vec![stream(21)], vec![stream(31)]);
+        let set = TrackSet { part_id: 9001, audio: &audio, subs: &subs };
+        let sel = select(set, None, Pick::Subtitle(None)).expect("Off is a row");
+        assert_eq!(sel.pick, pick());
+        let tracks = PreplayTracks {
+            sid: plx_plex::plex::ServerId::from_raw(0), rk: "1".into(), kind: "movie".into(), show_rk: String::new(),
+            part: String::new(), audio: audio.clone(), subs: subs.clone(), pick: None,
+        };
+        let mut resources = crate::app::bridge::test_support::TestCommandResources::new();
+        plx_media::route::seed_request_for_test(resources.session_mut(), "1");
+        capture_the_failure(resources.session_mut());
+        assert_eq!(plx_media::route::failed_pick(resources.session()), None, "nothing held before the commit");
+        let outcome = super::execute_resource_command(
+            &mut d, &mut rig, &mut resources.borrow(), MachineId::Instance(instance),
+            ResourceAppFx::Content(ContentReq::CommitPreplayPick {
+                tracks, sel, source: Source::Failed { part_id: 9001, pick: None },
+            }),
+            plx_ui::screen::ReturnState::default(), 0,
+        );
+        assert_eq!(outcome, plx_machine::machine::AppCommandOutcome::Completed);
+        assert_eq!(plx_media::route::failed_pick(resources.session()), Some(pick()), "the arm held the pick on the session");
+        assert!(plx_media::route::play_pending(), "and its retry started a resolve of the request");
+        assert_eq!(plx_media::player::report::error_context_for_test(resources.session()).attempt_origin,
+            plx_media::player::report::AttemptOrigin::ViewerReconfigure, "as the viewer's reconfiguration, not a retry press");
+        assert!(plx_media::route::failure(resources.session()).is_none(), "the failed attempt's failure went with it");
+        // the retry started a real resolve: end it, so no worker or in-flight slot outlives the test
+        plx_media::route::cancel_play(resources.session_mut());
+
     }
 }

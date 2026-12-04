@@ -125,7 +125,7 @@ pub struct Frame<'a> {
 /// The compiled state this frame draws, or `None` when the package has no state for it
 /// ([`frame_state`], the lookup every geometry consumer takes too).
 fn state_for<'c>(compiled: &'c Compiled, open: u8, f: &Frame<'_>) -> Option<&'c CompiledState> {
-    let chapters = !f.model.is_live && crate::chapters_panel::has_chapters(f.meta);
+    let chapters = crate::chapters_panel::has_chapters(f.meta);
     super::geometry::frame_state_content(compiled, open, f.slot, chapters, f.model.is_episode, f.model.paused).map(|(state, skip)| state.skip_variant(skip))
 }
 
@@ -636,12 +636,6 @@ fn walk<H: Host>(
                     }
                 }
                 DrawOp::Playbar { track, fill, track_ink, clock_size, knob, clocks, mark, clock_rects, .. } => {
-                    if f.model.is_live {
-                        let rect = Rect { w: track.w, ..clock_rects.elapsed };
-                        sections::text_view(plx_os::i18n::msg::browse_home_live_tv(), *clock_size, true,
-                            theme::TINT_WHITE, 1, 1.0).draw(q, sections::line_frame(rect, *clock_size, true));
-                        continue;
-                    }
                     let mut live = Playbar::live(f.model, f.busy, f.focus, row.since_play_ms(f.now), f.now);
                     live.clock_grow = row.preview.motion.clock_grow(f.now);
                     // a cancelled scrub's knob returns to the playhead rather than jumping to it
@@ -940,7 +934,6 @@ fn draw_control(
     state: &CompiledState,
     c: &crate::hud_format::compile::ControlRect,
 ) {
-    if f.model.is_live && c.act.is_some_and(|command| !command.shown_live()) { return; }
     let native_tab = !c.is_action && c.widget == Widget::Pill && c.command == "toggle_section" && c.face == Default::default()
         && c.rest == Rest::Film && c.focus == Focus::Accent;
     let row_index = state.row_ids.iter().position(|id| id.as_deref() == Some(c.id.as_str()));
@@ -995,7 +988,7 @@ fn draw_control(
         Widget::Pill => {
             let Some(section) = c.section.as_deref() else { return };
             let Some(i) = tab_of_section(section) else { return };
-            let labels = tab_labels(!f.model.is_live && crate::chapters_panel::has_chapters(f.meta));
+            let labels = tab_labels(crate::chapters_panel::has_chapters(f.meta));
             let Some(Ok(label)) = usize::try_from(i).ok().and_then(|i| labels[i]).map(CString::new) else { return };
             let (focused, selected) = hud_tab_state(f.transport, f.focus, f.tab, i);
             // the state the walk is in says which sections are open: their tabs read selected, whatever the
@@ -1203,7 +1196,7 @@ mod tests {
     /// **Classic through the renderer is the frozen census of the hand-written draw**: every primitive,
     /// glyph, text run and fill the renderer hands the painter hashes to the line `census-classic.golden.tsv`
     /// froze from the hand-written `classic::draw_hud` (93fc5091d), for every slot, focus, pause and panel
-    /// state, in the eleven historical languages. Catalan has a live-render test below; the state the host cannot reach is the title text and Up Next's
+    /// state, in the eleven historical languages. Newer languages have a live-render test below; the state the host cannot reach is the title text and Up Next's
     /// card (they need a playing item): the simulator's frame dump covers them.
     #[test]
     fn classic_through_the_renderer_draws_what_the_hand_written_hud_draws() {
@@ -1225,17 +1218,22 @@ mod tests {
         assert_eq!(FROZEN_CENSUS.lines().count(), compared, "the frozen file holds one line per case");
     }
 
-    /// Catalan is newer than the frozen hand-written census. Check its live renderer output
-    /// for every reachable frame without fabricating historical hashes.
+    /// Catalan, Croatian and Albanian are newer than the frozen hand-written census. Check every such language's
+    /// live renderer output for every reachable frame without fabricating historical hashes.
     #[test]
-    fn catalan_classic_renders_every_case() {
-        let _language = language_on_this_thread_for_test(Preference::Ca);
-        let cx = plx_os::i18n::current();
-        let hud = crate::player_hud::loaded::load_classic("0.0.0-test", cx, &FM);
-        for c in cases() {
-            let (drawn_census, drew) = drawn(&hud.compiled, c);
-            assert!(drew, "{c:?}: Catalan classic has a state for every frame");
-            assert!(!drawn_census.0.is_empty(), "{c:?}: Catalan classic draws something");
+    fn languages_newer_than_the_census_render_every_case() {
+        let frozen = frozen_census_languages();
+        let newer: Vec<Preference> = SHIPPED.iter().copied().filter(|language| !frozen.contains(language)).collect();
+        assert!(newer.contains(&Preference::Ca) && newer.contains(&Preference::Hr) && newer.contains(&Preference::Sq), "{newer:?}");
+        for language in newer {
+            let _language = language_on_this_thread_for_test(language);
+            let cx = plx_os::i18n::current();
+            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", cx, &FM);
+            for c in cases() {
+                let (drawn_census, drew) = drawn(&hud.compiled, c);
+                assert!(drew, "{} {c:?}: classic has a state for every frame", language.tag());
+                assert!(!drawn_census.0.is_empty(), "{} {c:?}: classic draws something", language.tag());
+            }
         }
     }
 

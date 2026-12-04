@@ -16,7 +16,7 @@ fn layers(mut visit: impl FnMut(Layer)) {
 /// force when the section advertised one. One place spells the separators so the name the header
 /// names and the name the capsule names cannot drift apart.
 pub(super) fn capsule_words(title: &str, owner: &str, server: &str, catalog: &str) -> String {
-    let mut name = super::toolbar::joined_name(title, owner);
+    let mut name = plx_ui::page_header::joined_name(title, owner);
     if !server.is_empty() { name = format!("{name} · {server}"); }
     if !catalog.is_empty() { name = format!("{name} · {catalog}"); }
     name

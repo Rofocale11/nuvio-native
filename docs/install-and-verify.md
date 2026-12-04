@@ -212,7 +212,7 @@ Nothing. A release build compiles out the whole `/tmp` trigger surface, the remo
 ## Scope
 
 Movies and TV shows from a Plex Media Server your account can reach, and that server's Live TV
-channels (watch only). No music, no photos, no guide grid, no DVR recording.
+channels (watch only; a Guide page lays the channels' programmes along a time ruler). No music, no photos, no DVR recording.
 
 There is deliberately nowhere on the television to type a server address — configure servers on a phone or PC, and the app offers what your Plex account already knows about.
 
@@ -220,7 +220,7 @@ There is deliberately nowhere on the television to type a server address — con
 
 The package contains three FFmpeg shared libraries — `libavformat-plx.so.63`, `libavcodec-plx.so.63`, and `libavutil-plx.so.61` — built from **FFmpeg 9.0**, unmodified, and licensed **LGPL-2.1-or-later**.
 
-They contain demuxers, parsers, bitstream filters, subtitle decoders, and audio decoders only: video is decoded by the television's own hardware, and so is audio except FLAC, ALAC and LPCM, and the DTS core where Force Direct Play or a refused open asks the app for it, which are decoded in the app and fed to the television as PCM, and any audio while a playback speed other than 1x is chosen, which the app decodes and time-stretches.
+They contain demuxers, parsers, bitstream filters, subtitle decoders, and audio decoders only: video is decoded by the television's own hardware, and so is audio except FLAC, ALAC and LPCM, and the DTS core where Force Direct Play or a refused open asks the app for it, which are decoded in the app and fed to the television as PCM, any audio while a playback speed other than 1x is chosen, which the app decodes and time-stretches, and when `Settings` > `System` > `Detail page autoplay` is set to `Theme music`, short Plex theme MP3s, which the app decodes with `libavcodec-plx`'s `mp3` decoder to 48 kHz stereo S16LE PCM and plays via SDL2 audio.
 
 The complete corresponding source accompanies every release, as LGPL-2.1 §6 requires and not as a courtesy: `ffmpeg-<version>.tar.xz` (the tarball `ci/dependencies.json` pins) is the pristine upstream tarball with no patches applied, and `build-ffmpeg.sh` is the complete configure invocation that produced the libraries.
 

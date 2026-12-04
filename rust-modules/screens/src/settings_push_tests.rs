@@ -160,7 +160,7 @@ fn held_pages() -> Vec<SettingsPage> {
     use SettingsPage::*;
     let sha = plx_data::hudpacks::Sha::of(b"push-test");
     let mut pages = vec![
-        Root, Language, UnderPosters, UnderPostersDetails(PosterKind::Movie), UnderPostersDetails(PosterKind::Show), Contribute,
+        Root, Language, LibraryOrder, UnderPosters, UnderPostersDetails(PosterKind::Movie), UnderPostersDetails(PosterKind::Show), Contribute,
         Playback, AudioSubtitles, Favourites, LibraryFavourites, Privacy, Legal, About, Document(0), Preview(0), Diagnostics,
         PlayerHud, HudGallery, HudDetail(sha), HudAbout(sha),
     ];
@@ -176,11 +176,11 @@ fn not_held() -> [(SettingsPage, &'static str); 2] {
     ]
 }
 
-const PICKERS: [PickerKind; 19] = [
+const PICKERS: [PickerKind; 20] = [
     PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor, PickerKind::HdrOverlay,
     PickerKind::NextEpisode, PickerKind::SkipInterval, PickerKind::DeckPress, PickerKind::AudioLanguage, PickerKind::SubtitleMode,
     PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles, PickerKind::UiResolution, PickerKind::InstantDpadSeeking, PickerKind::UriEngine,
-    PickerKind::DolbyVision, PickerKind::IntroSkip, PickerKind::CreditsSkip,
+    PickerKind::DolbyVision, PickerKind::DetailAutoplay, PickerKind::IntroSkip, PickerKind::CreditsSkip,
 ];
 
 /// The pages the surface hands a frame to are exactly the ones whose draw is the shared parts, and

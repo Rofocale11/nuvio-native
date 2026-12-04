@@ -110,40 +110,39 @@ impl super::MoreMenuState {
     /// Should the owning screen ask the shim for streams? The screen emits the effect from `step`;
     /// no menu ever starts a worker or reads a registry.
     pub fn nuvio_should_request(&self) -> bool {
-        self.nuvio.should_request()
+        self.core.nuvio.should_request()
     }
 
     /// The request id this panel is waiting on (zero before the first ask), for the screen's
     /// addressed-answer fence.
     pub fn nuvio_request_id(&self) -> u32 {
-        self.nuvio.req
+        self.core.nuvio.req
     }
 
     /// Arm one fetch and return `(sid, rk, delay, request id)` for the screen to put on an effect.
     pub fn nuvio_arm_request(&mut self, sid: plx_plex::plex::ServerId, rk: &str) -> (plx_plex::plex::ServerId, String, u32, u32, bool) {
-        let (req, delay, retry) = self.nuvio.arm();
+        let (req, delay, retry) = self.core.nuvio.arm();
         (sid, rk.to_string(), delay, req, retry)
     }
 
     /// The explicit Retry arm: the picker stays open and the shim request carries `retry`.
     pub fn nuvio_arm_retry_request(&mut self, sid: plx_plex::plex::ServerId, rk: &str) -> (plx_plex::plex::ServerId, String, u32, u32, bool) {
-        let (req, delay, retry) = self.nuvio.arm_retry();
+        let (req, delay, retry) = self.core.nuvio.arm_retry();
         (sid, rk.to_string(), delay, req, retry)
     }
 
     /// Land an addressed answer and rebuild the form if the list moved. The request id fence is
     /// checked by the screen before it calls this, so a stale reply cannot repaint the menu.
     pub fn nuvio_land(&mut self, ps: &plx_media::route::PlaybackSession, list: Option<plx_plex::plex::nuvio::StreamList>) -> bool {
-        if !self.nuvio.land(list) {
+        if !self.core.nuvio.land(list) {
             return false;
         }
-        let forced = self.forced;
-        let rows = self.rows.clone();
-        let current = self.current;
-        let speed = self.speed;
-        let speeds = self.speeds.clone();
-        let rev = self.nuvio.rev;
-        self.refresh_to(ps, forced, rows, current, speed, speeds, rev)
+        // Revision refresh through upstream's Event machinery, not a direct form rebuild.
+        // `nuvio_rev` records the revision the page was rebuilt from; `refresh_with_quality`
+        // (stepped every frame) then sees no change. `nuvio.land` already reported the list moved.
+        self.core.nuvio_rev = self.core.nuvio.rev;
+        self.step(ps, plx_ui::menu::Event::Refresh { keep: None });
+        true
     }
 }
 

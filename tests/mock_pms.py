@@ -105,9 +105,10 @@ listings (`type=3|4`) are ordered by that Title key when it is asked for or no s
 missing) and an air date (some missing). Without it every answer is byte-identical.
 
 `--livetv-fixture` (default off) serves the Live TV surface `docs/pms-api.md` §10 describes, so an app can run
-with no tuner: one DVR (key 7) on a device of two tuners, five channels in an unsorted lineup, a guide that airs
-the half hour `now` falls in on every channel but one, a tune that answers with a live session at
-`/livetv/sessions/<uuid>` and holds a tuner until that session's timeline says `stopped`, the direct-play and the
+with no tuner: one DVR (key 7) on a device of two tuners, sixteen channels (the first five in an unsorted lineup), a
+deterministic guide (back-to-back programmes of 15 to 120 minutes, six hours past the half hour `now` is in, on every
+channel but 103, which has no guide data, with a gap on 112; the grid honours `beginsAt` and `endsAt`; a programme's art is
+an opaque image under `/photo/:/transcode` for `{ORIGIN}/art/` urls), a tune that answers with a live session at `/livetv/sessions/<uuid>` and holds a tuner until that session's timeline says `stopped`, the direct-play and the
 transcode decision of each channel's own codecs, and live playlists that grow and carry no `#EXT-X-ENDLIST`. The
 mock models the protocol, not video: a live segment answers 404 unless `--livetv-segment` (below) names a file.
 `--livetv-busy` is the same with no tuners, so every tune answers 503. With these off, every other answer is
@@ -374,6 +375,8 @@ EXTRA_MEDIA_PART_ID_BASE = 991001
 # `Library(extras=N)` clips: ten ids per movie from 800001, clear of the movie ids (to 2000), the
 # episode ids (rk*10+n from 2001) and the fixture blocks above.
 EXTRA_CLIP_RK_BASE = 800001
+# Valid MPEG-1 Layer III 128 kbps 44.1 kHz stereo frames (~4.18 s) for `--theme-fixture`.
+THEME_MP3_BYTES = (b"\xff\xfb\x90\x00" + b"\x00" * 413) * 160
 # Episode ids of a library built with more than nine episodes a season (`--episodes`): srk*10+e
 # would run into the next season's ids. 3_000_000 clears every block above; a season takes 1000.
 LONG_SEASON_RK_BASE = 3_000_000
@@ -720,13 +723,14 @@ class Library:
     # default library's `__dict__` is unchanged; `add_cw_art_fixture` sets instance attributes.
     cw_art = {}
     cw_extra = frozenset()
+    theme_fixture = False
 
     def __init__(self, seed=1, movies=48, shows=6, seasons=2, episodes=6, rail_fixture=False,
                  media=None, extra_media=None, loudness_analysis=True, extras=0,
                  resume_fixture=False, media_next_episode=False, next_episode_remux=False,
                  media_forced_subtitle=False, caption_edge_cases=False, multi_version=False,
                  band_fixture=False, extra_media_audio=None, extra_media_subtitle=None,
-                 extra_media_video_only=False):
+                 extra_media_video_only=False, theme_fixture=False):
         if extra_media_video_only and not extra_media:
             raise ValueError("--extra-media-video-only needs --extra-media")
         if extra_media_subtitle is not None and not extra_media:
@@ -739,6 +743,8 @@ class Library:
             raise ValueError("--media-forced-subtitle needs --media")
         if next_episode_remux and not media_next_episode:
             raise ValueError("--media-next-episode-remux needs --media-next-episode")
+        if theme_fixture:
+            self.theme_fixture = True
         # Movie keys start at 1001; shows start at 2001. Refuse a fixture that would silently
         # overwrite a film with a show instead of exercising the requested listing size.
         if not 0 <= movies <= 1000:
@@ -840,6 +846,8 @@ class Library:
                                and it["type"] in ("movie", "show")), key=lambda it: it["ratingKey"])
                 for index, it in enumerate(rows):
                     it["titleSort"] = "ACFMZ"[index % 5] + " " + it["titleSort"]
+        if theme_fixture:
+            apply_theme_fixture(self)
 
     def _add_band_fixture(self, generated):
         """`--band-fixture`: spread what the value-sort rail's bands are cut from, over the GENERATED
@@ -1721,9 +1729,21 @@ class Library:
 
     def extras(self, rk):
         """Clips for a movie, as `/library/metadata/{id}/extras` lists them. Generated only when the
-        library was built with `extras=N` (see `__init__`); titles come from the closed alphabet."""
+        library was built with `extras=N` (see `__init__`) or `theme_fixture`; titles come from
+        the closed alphabet."""
         it = self.items.get(rk)
-        if not it or it["type"] != "movie" or not self.extras_per_movie:
+        if not it:
+            return []
+        if self.theme_fixture and it["type"] in ("movie", "show") and not self.extras_per_movie:
+            key = EXTRA_CLIP_RK_BASE + (rk % 10_000) * 10
+            part_id = VERIFY_PARTS[V1_RATING_KEY] if VERIFY_PARTS[V1_RATING_KEY] in getattr(self, "media_files", {}) else key
+            return [{"ratingKey": str(key), "key": f"/library/metadata/{key}", "type": "clip",
+                     "subtype": "trailer",
+                     "title": "s" + hashlib.md5(f"clip{key}".encode()).hexdigest()[:8],
+                     "duration": 90000, "thumb": f"/library/metadata/{key}/thumb/1",
+                     "Media": [{"id": key, "Part": [{"id": part_id, "key": f"/library/parts/{part_id}/file.mkv",
+                                                     "container": "mkv"}]}]}]
+        if it["type"] != "movie" or not self.extras_per_movie:
             return []
         rows = []
         for i in range(self.extras_per_movie):
@@ -2999,13 +3019,21 @@ class DiscoverFixture:
 
 # ---------------------------------------------------------------- `--livetv-fixture` ----------
 
+LIVETV_ORIGIN = "http://192.0.2.10:8409"  # the Live TV device and its art (TEST-NET-1: no real host)
+LIVETV_LENGTHS = (60, 30, 45, 90, 15, 30, 45, 60, 30)  # minutes: what channels 106-116 draw on (101-105 use 15 to 120)
+
+
 class LiveTvFixture:
     """Live TV on the mock PMS (`--livetv-fixture`; `docs/pms-api.md` §10, `rust-modules/plex/src/plex/livetv.rs`).
 
-    One DVR (key 7) on one device of two tuners, and five channels in an UNSORTED lineup (the app sorts
-    them by number). The guide airs every channel but one for the half hour `now` falls in. A tune mints
-    a live session at `/livetv/sessions/<uuid>` and holds one tuner until that session's timeline reports
-    `stopped`. `MockPms.livetv_handle` answers the routes; this class holds the data and the sessions.
+    One DVR (key 7) on one device of two tuners, and sixteen channels in a lineup whose first five are UNSORTED
+    (the app sorts them by number). The guide is a real one: every channel but one (103, no guide data) has a
+    deterministic schedule of back-to-back programmes of 15 to 120 minutes that runs six hours past the half hour
+    a read falls in (`HORIZON`), so Now and Next, a programme cut by the window's edge, scrolling a half hour ahead
+    and the end of the guide data are all there to see; 112 has a gap in its schedule. The grid honours both of its
+    bounds (`grid`). A tune mints a live session at `/livetv/sessions/<uuid>` and holds one tuner until that
+    session's timeline reports `stopped`. `MockPms.livetv_handle` answers the routes; this class holds the data and
+    the sessions. A programme's still is `/art/<vcn>.jpg` on the Live TV device, served by `/photo/:/transcode`.
 
     The device's `status` is deliberately `dead`: §10 says discovery status is a historical result, not a
     health check, and the app must still list these channels. A tune with no free tuner answers 503, which
@@ -3019,22 +3047,55 @@ class LiveTvFixture:
     DVR_KEY = "7"
     EPG_ID = "tv.plex.providers.epg.xmltv:7"
     LINEUP = "lineup://tv.plex.providers.epg.xmltv/mock#Mock"
-    ORIGIN = "http://192.0.2.10:8409"  # the device and its art (TEST-NET-1: no real host)
+    ORIGIN = LIVETV_ORIGIN
 
-    # The lineup, UNSORTED. `airing` is what the guide airs at `now` (None: nothing airs); an episode
-    # names its show as `grandparentTitle`.
+    # The lineup, UNSORTED. `shows` is the channel's schedule: `(title, minutes)` programmes that follow one
+    # another back to back and repeat (a `("", minutes)` entry is a GAP: nothing airs for that long), `None` is a
+    # channel with no guide data at all. `phase` (minutes) shifts where the schedule starts, so the channels do not
+    # all change programme on the same half hour. An episode names its show as `grandparentTitle`.
     CHANNELS = (
         {"id": "C102.243.mock.tv", "vcn": "102", "title": "102 Cartoons", "thumb": f"{ORIGIN}/logos/102.png",
-         "video": "h264", "audio": "aac", "airing": {"type": "movie", "title": "Cartoon Hour"}},
+         "video": "h264", "audio": "aac", "type": "movie", "phase": 10,
+         "shows": (("Cartoon Hour", 60), ("Toon Shorts", 15), ("Space Pups", 30), ("Cartoon Classics", 45),
+                   ("Mighty Moles", 30), ("Saturday Morning Mix", 120))},
         {"id": "C101.242.mock.tv", "vcn": "101", "title": "101 Family Channel", "thumb": f"{ORIGIN}/logos/101.png",
-         "video": "h264", "audio": "aac",
-         "airing": {"type": "episode", "title": "Family - S03E23", "grandparentTitle": "Family Show"}},
+         "video": "h264", "audio": "aac", "type": "episode", "grandparentTitle": "Family Show", "phase": 0,
+         "shows": (("Family - S03E23", 30), ("Family - S03E24", 30), ("Family - S03E25", 45), ("Family - S03E26", 15),
+                   ("Family Weekend Special", 90), ("Family - S03E27", 30))},
         {"id": "C105.246.mock.tv", "vcn": "105", "title": "105 Sports AC-4", "thumb": f"{ORIGIN}/logos/105.png",
-         "video": "h264", "audio": "ac4", "airing": {"type": "movie", "title": "Match Day"}},
+         "video": "h264", "audio": "ac4", "type": "movie", "phase": 20,
+         "shows": (("Match Day", 120), ("Highlights", 30), ("Pre-Game Show", 45), ("Cup Final", 120),
+                   ("Post-Game Analysis", 60))},
         {"id": "C103.244.mock.tv", "vcn": "103", "title": "Anime Movies", "thumb": "",
-         "video": "h264", "audio": "aac", "airing": None},
+         "video": "h264", "audio": "aac", "type": "movie", "phase": 0, "shows": None},
         {"id": "C104.245.mock.tv", "vcn": "104", "title": "104 News MPEG-2", "thumb": f"{ORIGIN}/logos/104.png",
-         "video": "mpeg2video", "audio": "ac3", "airing": {"type": "movie", "title": "Evening News"}},
+         "video": "mpeg2video", "audio": "ac3", "type": "movie", "phase": 5,
+         "shows": (("Evening News", 30), ("Weather Now", 15), ("World Report", 45), ("Late Edition", 60),
+                   ("Market Close", 15), ("Night Desk", 90))},
+        # Eleven more, so the lineup is a row's worth and then some. Their schedules are the same lengths in a
+        # different order (rotated by the channel), so the programmes begin and end at all sorts of times. 112 has a
+        # GAP: its guide has a hole in it, where nothing airs.
+        *(
+            {"id": f"C{vcn}.{int(vcn) + 141}.mock.tv", "vcn": vcn, "title": f"{vcn} {name}",
+             "thumb": f"{LIVETV_ORIGIN}/logos/{vcn}.png", "video": "h264", "audio": "aac", "type": "movie",
+             "phase": (int(vcn) * 5) % 20,
+             "shows": tuple((title, LIVETV_LENGTHS[(i + int(vcn)) % len(LIVETV_LENGTHS)])
+                            if title else ("", 30)
+                            for i, title in enumerate(titles))}
+            for vcn, name, titles in (
+                ("106", "Nature World", ("Wild Coasts", "Deep Forest", "Savanna Diary", "River Giants", "Polar Nights")),
+                ("107", "Documentary Plus", ("Deep Time", "Lost Cities", "The Long Road", "Engines of War", "Ice Core")),
+                ("108", "Kids Zone", ("Puddle Patrol", "Rocket Rabbit", "Bubble School", "Tiny Chefs", "Dino Dance")),
+                ("109", "Movie Classics", ("The Long Reel", "Night Train", "Silver Screen", "The Last Reel", "Matinee")),
+                ("110", "Cooking Hour", ("Quick Suppers", "Bake Off Basics", "Street Food", "Sunday Roast", "Soup Season")),
+                ("111", "Music Mix", ("Live Sessions", "Top Twenty", "Unplugged", "Back Catalogue", "New Wave Hour")),
+                ("112", "Drama Series", ("Harbour Lights", "", "Harbour Lights II", "Winter Court", "Old Money")),
+                ("113", "Science Today", ("Small Worlds", "Space Notes", "How It Works", "Lab Report", "Deep Blue")),
+                ("114", "Travel Log", ("Rail Journeys", "Island Hopping", "City Breaks", "Mountain Passes", "Night Markets")),
+                ("115", "Weather Now", ("The Week Ahead", "Storm Watch", "Coast Forecast", "Sky Report", "Snow Desk")),
+                ("116", "Late Show", ("After Hours", "Comedy Cellar", "Talk of the Town", "Midnight Special", "Last Call")),
+            )
+        ),
     )
 
     def __init__(self):
@@ -3061,23 +3122,58 @@ class LiveTvFixture:
         return [{"id": c["id"], "gridKey": c["id"], "vcn": c["vcn"], "thumb": c["thumb"],
                  "title": c["title"], "callSign": c["title"]} for c in self.CHANNELS]
 
-    def grid(self, now):
-        """The `Metadata` rows of `GET /{epgIdentifier}/grid` at `now`: one airing per channel that has one,
-        on the half hour `now` falls in (`beginsAt` is that half hour, `endsAt` the next one)."""
-        begins = now - now % 1800
+    # How far past the half hour `now` falls in the guide has programmes: one that BEGINS at or after this is not in
+    # the guide, so a Guide scrolled that far ahead meets the end of the data. Relative to the request, so a session
+    # that runs for hours never runs out of guide.
+    HORIZON = 6 * 3600
+
+    def horizon(self, now):
+        """The first instant the guide holds no programme from, for a read at `now`."""
+        return now - now % 1800 + self.HORIZON
+
+    @staticmethod
+    def programmes(channel, first, last):
+        """The channel's programmes that end at or after `first` and begin by `last` (Unix seconds), earliest first, as
+        `(index, title, begins, ends)`: the schedule is a pure function of the clock, so every read agrees with the
+        last. A gap is not a programme. A channel with no guide data has none."""
+        shows = channel["shows"]
+        if not shows:
+            return
+        cycle = sum(mins for _, mins in shows) * 60
+        origin = channel["phase"] * 60
+        n = (first - origin) // cycle - 1
+        while origin + n * cycle <= last:
+            begins = origin + n * cycle
+            for i, (title, mins) in enumerate(shows):
+                ends = begins + mins * 60
+                if title and ends >= first and begins <= last:
+                    yield n * len(shows) + i, title, begins, ends
+                begins = ends
+            n += 1
+
+    def grid(self, now, until=None):
+        """The `Metadata` rows of `GET /{epgIdentifier}/grid?beginsAt<=until&endsAt>=now`: every programme of every
+        channel with guide data that has not ended before `now` and begins by `until` (and before the guide's end,
+        `horizon`), one row each, earliest first per channel. `until` defaults to `now`, the instant read: the
+        programme on now alone (none on a channel whose schedule has a gap there). The Guide reads from the half hour
+        its window starts at, up to thirty minutes before the real now: `now` here is that bound, so a row's `onAir`
+        is judged at it (the client does not read it; it tells what is on from the times)."""
+        until = now if until is None else until
+        end = self.horizon(now)
         rows = []
         for c in self.CHANNELS:
-            airing = c["airing"]
-            if airing is None:
-                continue
             thumb = f"{self.ORIGIN}/art/{c['vcn']}.jpg"
-            row = {"ratingKey": f"mock-airing-{c['vcn']}-{begins}", "type": airing["type"],
-                   "title": airing["title"], "thumb": thumb, "onAir": True,
-                   "Media": [{"channelVcn": c["vcn"], "channelIdentifier": c["id"], "protocol": "livetv",
-                              "beginsAt": begins, "endsAt": begins + 1800, "onAir": True}]}
-            if "grandparentTitle" in airing:
-                row.update(grandparentTitle=airing["grandparentTitle"], grandparentThumb=thumb)
-            rows.append(row)
+            for index, title, begins, ends in self.programmes(c, now, until):
+                if begins >= end:
+                    break
+                on_air = begins <= now
+                row = {"ratingKey": f"mock-airing-{c['vcn']}-{begins}", "type": c["type"],
+                       "title": title, "thumb": thumb, "onAir": on_air,
+                       "Media": [{"channelVcn": c["vcn"], "channelIdentifier": c["id"], "protocol": "livetv",
+                                  "beginsAt": begins, "endsAt": ends, "onAir": on_air}]}
+                if "grandparentTitle" in c:
+                    row.update(grandparentTitle=c["grandparentTitle"], grandparentThumb=thumb)
+                rows.append(row)
         return rows
 
 
@@ -3370,6 +3466,9 @@ class MockPms:
                              "defaultSubtitleForced": 0, "defaultSubtitleAccessibility": 0}
         # #266: myPlexSubscription on `/`/`/identity`; `serve(plex_pass=False)` or
         # `POST /_mock/config {"plex_pass": false}` flips it live.
+        self.allow_media_deletion = False
+        self.refuse_media_deletion = False
+        self.fail_media_deletion = False
         self.plex_pass = True
         # Viewer capabilities are independent of the connected server owner's subscription.
         self.viewer_intro_skip = True
@@ -3566,11 +3665,19 @@ class MockPms:
         if reads and segs == [lv.EPG_ID, "lineups", "dvr", "channels"]:
             rows = lv.lineup()
             return j(self.container(size=len(rows), Channel=rows))
+        if reads and p == "/photo/:/transcode" and q.get("url", "").startswith(f"{lv.ORIGIN}/art/"):
+            # A programme's still (`LiveTvFixture.grid`): an opaque PNG in the colour its path hashes to, at the
+            # size asked. Answered here, before the catalog branch, which has no such image and would 404.
+            url = q["url"]
+            return (200, "image/png", flat_png(q.get("width", 400), q.get("height", 225), colour_for(url)))
         if reads and segs == [lv.EPG_ID, "grid"]:
-            # The client sends `beginsAt%3C=N`, which `parse_qs` decodes to the key `beginsAt<`; a literal
-            # `beginsAt<=N` parses to the same key. Without a number, the clock.
-            now = q.get("beginsAt<", "")
-            return j(self.container(Metadata=lv.grid(int(now) if now.isdigit() else int(time.time()))))
+            # The client sends `beginsAt%3C=U&endsAt%3E=N`, which `parse_qs` decodes to the keys `beginsAt<` and
+            # `endsAt>`; a literal `beginsAt<=U` parses to the same key. Both bounds are honoured: the airings that
+            # have not ended by N and begin by U (the instant read has U == N). A missing bound falls back to the other,
+            # and without either, to the clock.
+            until, now = q.get("beginsAt<", ""), q.get("endsAt>", "")
+            at = int(now) if now.isdigit() else int(until) if until.isdigit() else int(time.time())
+            return j(self.container(Metadata=lv.grid(at, int(until) if until.isdigit() else at)))
         if (method == "POST" and len(segs) == 6 and segs[:2] == ["livetv", "dvrs"]
                 and segs[3] == "channels" and segs[5] == "tune"):
             sid = q.get("X-Plex-Session-Identifier") or headers.get("X-Plex-Session-Identifier")
@@ -3791,7 +3898,7 @@ class MockPms:
                 return j({"error": "invalid JSON body"}, 400)
             if not isinstance(patch, dict):
                 return j({"error": "body must be a JSON object"}, 400)
-            allowed = {"refuse_enhancements", "ignore_enhancements", "refuse_conversions", "plex_pass", "viewer_intro_skip", "viewer_credits_skip"}
+            allowed = {"refuse_enhancements", "ignore_enhancements", "refuse_conversions", "plex_pass", "viewer_intro_skip", "viewer_credits_skip", "allow_media_deletion", "refuse_media_deletion", "fail_media_deletion"}
             unknown = set(patch) - allowed
             if unknown:
                 return j({"error": f"unknown config key(s): {sorted(unknown)}"}, 400)
@@ -3924,8 +4031,32 @@ class MockPms:
         if p == "/" or p == "/identity":
             return j(self.container(machineIdentifier=lib.machine, friendlyName=lib.friendly,
                                     version="1.41.0.0000-synthetic",
-                                    myPlexSubscription=self.plex_pass,
+                                    myPlexSubscription=self.plex_pass, allowMediaDeletion=self.allow_media_deletion,
                                     platform="Linux", myPlex=True))
+        if method == "DELETE" and len(segs) == 3 and segs[:2] == ["library", "metadata"]:
+            if not self.allow_media_deletion or self.refuse_media_deletion:
+                return j({"error": "deletion not permitted"}, 403)
+            if self.fail_media_deletion:
+                return j({"error": "synthetic server failure"}, 503)
+            if not segs[2].isdigit():
+                return j({"error": "one rating key required"}, 400)
+            rk = int(segs[2])
+            with self.lock:
+                if rk not in lib.items:
+                    return j({"error": "not found"}, 404)
+                gone = {rk}
+                while True:
+                    children = {key for key, item in lib.items.items()
+                                if str(item.get("parentRatingKey", "")) in {str(k) for k in gone}}
+                    if children <= gone:
+                        break
+                    gone |= children
+                for key in gone:
+                    lib.items.pop(key, None)
+                lib.on_deck = {key: value for key, value in lib.on_deck.items()
+                               if key not in gone and int(value["ratingKey"]) not in gone}
+            self.note_write(method, path, body)
+            return j({})
         if p == "/library/sections":
             return j(self.container(Directory=[dict(s, agent="tv.plex.agents.movie",
                                                     scanner="Plex Movie", language="en-US",
@@ -4031,6 +4162,8 @@ class MockPms:
                                "&sort=originallyAvailableAt,year:nullsLast",
                         "Metadata": members})
                 return j(self.container(Hub=hubs))
+            if sub == "theme" and getattr(lib, "theme_fixture", False):
+                return (200, "audio/mpeg", THEME_MP3_BYTES)
             if rk in lib.cw_art:  # `--cw-art-fixture`: a missing image (no clearLogo) is a 404
                 img = lib.cw_art_image(p, q.get("width"), q.get("height"))
                 return (200, *img) if img else (404, "text/plain", b"no image")
@@ -4681,6 +4814,23 @@ def home_roster(n, second=False):
     return users
 
 
+def apply_theme_fixture(lib):
+    """Attach `theme` on movies/shows, `grandparentTheme` on episodes/on_deck, and enable `/theme`."""
+    lib.theme_fixture = True
+    for it in lib.items.values():
+        if it["type"] in ("movie", "show"):
+            it["theme"] = f"/library/metadata/{it['ratingKey']}/theme/1"
+    for it in lib.items.values():
+        if it["type"] == "episode":
+            show = lib.items.get(int(it["grandparentRatingKey"]))
+            if show and "theme" in show:
+                it["grandparentTheme"] = show["theme"]
+    for show_rk, ep in getattr(lib, "on_deck", {}).items():
+        show = lib.items.get(show_rk)
+        if show and "theme" in show:
+            ep["grandparentTheme"] = show["theme"]
+
+
 def serve(port, seed=1, host="127.0.0.1", verbose=False, movies=48, rail_fixture=False,
           media=None, extra_media=None, catalog=None, catalog_cache=None, hero=None,
           plaintext_only_lan=False, advertise_ip=None, advertise_port=None, insecure_fail_mode="handshake",
@@ -4694,7 +4844,7 @@ def serve(port, seed=1, host="127.0.0.1", verbose=False, movies=48, rail_fixture
           caption_edge_cases=False, multi_version=False, band_fixture=False, extra_media_audio=None,
           extra_media_subtitle=None, cw_art_fixture=None, cw_art_twin=(), extra_media_video_only=False,
           livetv_fixture=False,
-          livetv_busy=False, livetv_segment=None):
+          livetv_busy=False, livetv_segment=None, theme_fixture=False):
     """Start a mock PMS in a daemon thread; returns (server, pms). Loopback only by default: the
     app on the simulator is on this machine, and a LAN-facing listener would be one more thing
     the outbound guard has to reason about. `catalog` serves the demo library instead of a seed.
@@ -4742,6 +4892,8 @@ def serve(port, seed=1, host="127.0.0.1", verbose=False, movies=48, rail_fixture
     if catalog is not None:
         lib = CatalogLibrary(catalog, cache=catalog_cache, hero=hero,
                              loudness_analysis=loudness_analysis)
+        if theme_fixture:
+            apply_theme_fixture(lib)
     else:
         lib = Library(seed=seed, movies=movies, shows=shows, seasons=seasons, episodes=episodes,
                       rail_fixture=rail_fixture, media=media, extra_media=extra_media,
@@ -4752,7 +4904,8 @@ def serve(port, seed=1, host="127.0.0.1", verbose=False, movies=48, rail_fixture
                       caption_edge_cases=caption_edge_cases, multi_version=multi_version,
                       band_fixture=band_fixture, extra_media_audio=extra_media_audio,
                       extra_media_subtitle=extra_media_subtitle,
-                      extra_media_video_only=extra_media_video_only)
+                      extra_media_video_only=extra_media_video_only,
+                      theme_fixture=theme_fixture)
     lib.smart_collections = smart_collections
     pms = MockPms(lib)
     if cw_art_fixture:
@@ -5185,6 +5338,7 @@ def selftest():
     _selftest_library_feed()
     _selftest_paging()
     _selftest_link()
+    _selftest_theme_fixture()
     print("mock_pms selftest: ok")
 
 
@@ -5588,6 +5742,30 @@ def _selftest_plaintext_only_lan():
         _teardown(srv2)
 
 
+def _selftest_theme_fixture():
+    srv, _ = serve(0, seed=7, theme_fixture=True)
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        def jget(path):
+            with urllib.request.urlopen(base + path, timeout=5) as r:
+                return json.loads(r.read())["MediaContainer"]
+        movie = jget("/library/metadata/1001")["Metadata"][0]
+        show = jget("/library/metadata/2001")["Metadata"][0]
+        ep = jget("/library/metadata/200111")["Metadata"][0]
+        assert movie["theme"] == "/library/metadata/1001/theme/1", movie
+        assert show["theme"] == "/library/metadata/2001/theme/1", show
+        assert ep["grandparentTheme"] == show["theme"], ep
+        with urllib.request.urlopen(base + show["theme"], timeout=5) as r:
+            assert r.status == 200 and r.headers.get("Content-Type") == "audio/mpeg"
+            assert r.read() == THEME_MP3_BYTES
+        extras = jget("/library/metadata/1001/extras")["Metadata"]
+        assert len(extras) == 1 and extras[0]["subtype"] == "trailer"
+        assert extras[0]["Media"][0]["Part"][0]["key"].startswith("/library/parts/")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def main():
     # The PLX-NATIVE-10 reproduction (module doc) is the help's epilog, so `--help` carries it.
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
@@ -5753,7 +5931,7 @@ def main():
                          "a real PMS offers (seeded library only), for the value-sort rail's band "
                          "probes. Default off: every other answer is byte-identical")
     ap.add_argument("--livetv-fixture", action="store_true",
-                    help="Live TV for the mock: one DVR (key 7, two tuners) with five channels, a guide, tune "
+                    help="Live TV for the mock: one DVR (key 7, two tuners) with sixteen channels, a guide, tune "
                          "sessions and growing live playlists (LiveTvFixture; module doc). Default off: every "
                          "other answer is byte-identical")
     ap.add_argument("--livetv-busy", action="store_true",
@@ -5771,6 +5949,9 @@ def main():
     ap.add_argument("--cw-art-twin", type=int, action="append", default=[], metavar="PORT",
                     help="with --cw-art-fixture: also list the `--cw-art-fixture twin` mock on loopback "
                          "PORT in /api/v2/resources (repeatable)")
+    ap.add_argument("--theme-fixture", action="store_true",
+                    help="attach theme / grandparentTheme paths to items and serve valid MPEG-1 Layer III "
+                         "theme music plus a playable trailer clip in extras. Default off.")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
@@ -5852,7 +6033,8 @@ def main():
                          caption_edge_cases=a.caption_edge_cases, multi_version=a.multi_version,
                          band_fixture=a.band_fixture, cw_art_fixture=a.cw_art_fixture,
                          cw_art_twin=a.cw_art_twin, livetv_fixture=a.livetv_fixture,
-                         livetv_busy=a.livetv_busy, livetv_segment=a.livetv_segment)
+                         livetv_busy=a.livetv_busy, livetv_segment=a.livetv_segment,
+                         theme_fixture=a.theme_fixture)
     except ValueError as e:
         ap.error(str(e))
     what = f"catalog={a.catalog}" if a.catalog else f"seed={a.seed}"

@@ -3265,6 +3265,8 @@ mod tests {
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: &profile_key,
+            live_tv_channels: 0,
+            live_tv_source: None,
         });
     }
 
@@ -3341,6 +3343,8 @@ mod tests {
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: &plx_plex::plex::session::current_profile_key(),
+            live_tv_channels: 0,
+            live_tv_source: None,
         });
         assert!(!browse.hubs_answer_waiting_for_test(), "the pump took the one answer");
         assert!(!browse.hubs_read_out_for_test(), "…which lowered the claim");
@@ -3408,6 +3412,8 @@ mod tests {
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: &plx_plex::plex::session::current_profile_key(),
+            live_tv_channels: 0,
+            live_tv_source: None,
         });
         assert!(!browse.hubs_read_out_for_test());
         assert_eq!(runner.run_held(), 0, "nothing left parked");
@@ -3515,6 +3521,8 @@ mod tests {
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: &plx_plex::plex::session::current_profile_key(),
+            live_tv_channels: 0,
+            live_tv_source: None,
         });
     }
 
@@ -3862,6 +3870,8 @@ mod tests {
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: &plx_plex::plex::session::current_profile_key(),
+            live_tv_channels: 0,
+            live_tv_source: None,
         });
     }
 

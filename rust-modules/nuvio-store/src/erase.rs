@@ -14,7 +14,7 @@ use std::path::Path;
 
 /// every table in the one file. A new durable record must be added here as well
 /// as to `Table`, or a privacy erase would silently leave it behind.
-pub const ALL_TABLES: [Table; 16] = [
+pub const ALL_TABLES: [Table; 17] = [
     Table::HelperObjects,
     Table::HelperKeys,
     Table::Addons,
@@ -31,6 +31,7 @@ pub const ALL_TABLES: [Table; 16] = [
     Table::ImdbTmdb,
     Table::SubtitleCache,
     Table::CatalogCache,
+    Table::AddedAt,
 ];
 
 /// clear every row in this store, reporting a table whose transaction failed.

@@ -33,6 +33,9 @@ pub enum SettingsPage {
     Root,
     /// Install-wide language choice, applied next launch.
     Language,
+    /// Settings > Libraries > Library order: the order of the favorite libraries on Home and in the
+    /// Library header, moved one library at a time (`settings_library_order`).
+    LibraryOrder,
     /// Settings > Libraries > Under posters: what the focused poster's caption band shows.
     UnderPosters,
     /// Settings > Libraries > Under posters > Movie details / TV show details: the picker of the
@@ -105,6 +108,7 @@ pub enum PickerKind {
     RatingSource,
     /// Settings > System > Interface resolution (install-wide; pushed from the Settings root).
     UiResolution,
+    DetailAutoplay,
     /// Optional immediate D-pad jumps.
     InstantDpadSeeking,
     /// The viewer's opt-in to the URI engine (Standard / Experimental).
@@ -136,6 +140,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Root
             | SettingsPage::Language
+            | SettingsPage::LibraryOrder
             | SettingsPage::UnderPosters
             | SettingsPage::UnderPostersDetails(_)
             | SettingsPage::Contribute
@@ -186,7 +191,7 @@ impl PickerKind {
             // own parents (Subtitle Size/Position/Color moved to Audio & subtitles upstream).
             PickerKind::Quality | PickerKind::DirectPlay | PickerKind::HdrOverlay | PickerKind::NextEpisode | PickerKind::DeckPress | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::UriEngine | PickerKind::DolbyVision | PickerKind::IntroSkip | PickerKind::CreditsSkip | PickerKind::RatingSource => SettingsPage::Playback,
             PickerKind::AudioLanguage | PickerKind::SubtitleMode | PickerKind::SubtitleLanguage | PickerKind::ForcedSubtitles | PickerKind::SubtitleSize | PickerKind::SubtitlePosition | PickerKind::SubtitleColor => SettingsPage::AudioSubtitles,
-            PickerKind::UiResolution => SettingsPage::Root,
+            PickerKind::UiResolution | PickerKind::DetailAutoplay => SettingsPage::Root,
         }
     }
 }
@@ -203,6 +208,7 @@ impl ScreenArg for SettingsPage {
             SettingsPage::Language => 110,
             SettingsPage::Contribute => 111,
             SettingsPage::UnderPosters => 113,
+            SettingsPage::LibraryOrder => 122,
             SettingsPage::UnderPostersDetails(_) => 114,
             SettingsPage::Favourites => 101,
             SettingsPage::LibraryFavourites => 116,
@@ -219,10 +225,10 @@ impl ScreenArg for SettingsPage {
             SettingsPage::HudAbout(..) => 119,
             SettingsPage::HudPreview(..) => 120,
             SettingsPage::Diagnostics => 121,
-            // Fork Nuvio: a new forward id; reusing 113 would collide with Under posters here.
-            SettingsPage::Addons => 122,
+            // Fork Nuvio: upstream took 122 for LibraryOrder; use forward ids past its range.
+            SettingsPage::Addons => 124,
             // Fork Nuvio: forward id, never reuse an upstream page's number.
-            SettingsPage::NuvioProfiles => 123,
+            SettingsPage::NuvioProfiles => 125,
         })
     }
     fn title(&self) -> Option<&str> {
@@ -257,6 +263,7 @@ impl LogicalState for SettingsPage {
         w.u8(match self {
             SettingsPage::Root
             | SettingsPage::Language
+            | SettingsPage::LibraryOrder
             | SettingsPage::UnderPosters
             | SettingsPage::Contribute
             | SettingsPage::Playback
@@ -282,6 +289,7 @@ impl LogicalState for SettingsPage {
             SettingsPage::Root => "root",
             SettingsPage::Language => "language",
             SettingsPage::Contribute => "contribute",
+            SettingsPage::LibraryOrder => "library-order",
             SettingsPage::UnderPosters => "under-posters",
             SettingsPage::UnderPostersDetails(_) => "under-posters-details",
             SettingsPage::Playback => "playback",
@@ -386,13 +394,18 @@ pub fn inner_cx<'o, 'a: 'o, H: DirectoryLike>(cx: &Cx<'a, H>) -> Cx<'o, InnerHos
 /// Seat a form-backed page's table on the engine's focus: a row key parks the selection on that row
 /// and lights the list; the elem is a row's [`RowKey`] number, not its index. A key the form does
 /// not know (the band, the alert, a row that left) dims the list. Every page answers `FocusMoved`
-/// with this, so the drawn selection and the engine never disagree.
+/// with this, so the drawn selection and the engine never disagree. A key the form binds but whose
+/// row is no stop right now (a row that waits while another is held, `Row::selectable`) is not a
+/// place focus lands: the selection stays where it is.
 pub fn form_focus<Id, A, Dest>(form: &mut FormTable<Id, A, Dest>, elem: u32)
 where
     Id: PartialEq + Clone,
     A: Clone,
     Dest: Clone,
 {
+    if form.index_of_key(RowKey(elem)).is_some() && !form.lands_on(RowKey(elem)) {
+        return;
+    }
     let on_table = form.index_of_key(RowKey(elem)).filter(|_| elem < super::registry::BAND);
     form.note_engine_key(on_table.map(|_| RowKey(elem)));
     match on_table {
@@ -472,6 +485,7 @@ mod tests {
         let pages = [
             SettingsPage::Root,
             SettingsPage::Language,
+            SettingsPage::LibraryOrder,
             SettingsPage::UnderPosters,
             SettingsPage::UnderPostersDetails(PosterKind::Movie),
             SettingsPage::Contribute,

@@ -131,12 +131,12 @@ Menus and popovers
   below the control when there is room, else `(a.y - PANEL_GAP - h).max(PANEL_EDGE)`, which can put a
   tall panel over its opener; x from the control's left edge clamped to `PANEL_EDGE_X`) and `hang_x(pill,
   w, keep)` (`:303-312`: the near edge is the opener's outer edge by screen half, clamped into `keep`).
-  Callers: `screens/src/alt_sources.rs:410`, `screens/src/versions_panel.rs:95` (`under_or_above`),
-  `screens/src/watchlist/options.rs:317`, `screens/src/library/menu.rs:470` (`hang_x`); pinned by
+  `under_or_above` has no production caller now. Callers of `under_or_above_fit` (the same placement with `ClampToRoom`: a tall list is cut to the roomier side and never covers its opener): `ui/src/menu.rs` (`Mount::Sheet`, which Also available and Select Version without an opener share; `Mount::Video` places the failure screen's picker by the same rule, `Placement::UNDER_OR_ABOVE_FIT`, flat over the player). Callers of `hang_x`:
+  `popover::cover_opener` (the placement of every growing menu, `Host::Grows` of `ui/src/menu.rs`: the Library's, the Watchlist's and the profile menu) and `anchor_panel`'s `Cross::Hang`; pinned by
   `screens/src/alt_sources_tests.rs:674-736` and `ui/src/popover_host_tests.rs:254-258`. `PANEL_GAP =
   space::MD` (`:276`), `PANEL_EDGE = space::XL`, `PANEL_EDGE_X = MARGIN_X` (`:280-281`). Open styles
-  `Appear` and `Morph` (`:266-273`), `open_from`/`track_opener` (`:448-458`), `Opener { rect, redraw }`
-  (`:254-263`). The spacing ladder is XS 8, SM 16, MD 24, LG 40, XL 64 (`ui/src/theme.rs:178-186`).
+  `Appear` and `Morph` (`:266-273`), `open_from`/`track_opener` (`:448-458`), `Opener { rect }`
+  (`popover.rs`; rect only, the element's lift is the dispatcher's `lifted_opener` pass, not a fn the popover carries). The spacing ladder is XS 8, SM 16, MD 24, LG 40, XL 64 (`ui/src/theme.rs:178-186`).
 - F22. Other HUD surfaces: the Timing capsule hides the HUD and sits at `CAPSULE_BOTTOM_Y` 836
   (`media/src/player/text_style.rs:70-72`, test `:295`); the scrub-preview card is centred over the knob,
   clamped to the bar and drawn above it, from arguments (`appkit/src/scrub_preview.rs:175-180`); the
@@ -171,8 +171,8 @@ Text, formatting, languages
 - F26. `ui/src/CLAUDE.md`, Localization: "App-owned text (`i18n::msg`, `plex::languages` names,
   `Quality::label`) never elides in any shipped language ... server- and user-owned text ... may", and
   "Adaptive text size or kerning is not used to make text fit"; the player HUD, `up_next` and chapters are
-  listed under "Known unchecked surfaces". `i18n::SHIPPED` is generated from `locales/languages.json`, eleven
-  tags: en es be fr it pt de hu ru pl nl (`python3 -I -c` over the file).
+  listed under "Known unchecked surfaces". `i18n::SHIPPED` is generated from `locales/languages.json`, fourteen
+  tags: en es be ca fr it pt de hu ru pl nl hr sq (`python3 -I -c` over the file).
 - F27. Formatting: `fmt::clock` prints `m:ss` (`h:mm:ss` past an hour) with no leading zero
   (`ui/src/fmt.rs:159-167`), so a chapter at 0 prints "0:00"; `fmt::duration` uses `core.duration_minutes`
   = "{minutes}m" in English (`locales/en/core.json:19-25`), so 56 minutes prints "56m"; the HUD's
@@ -368,7 +368,7 @@ Other subsystems the plan touches
   add a hint if the room test then needs one. Section "Menus and other HUD popovers".
 - D10. **App-owned text never elides; server text may.** A text cell bound to an app label or an
   app-formatted value hugs its measured width (it takes no `w` and no `max_lines`), lint measures it in
-  all eleven shipped languages, and overlap is the z-census's job (F26). Server text (`title.main`, chapter
+  all shipped languages, and overlap is the z-census's job (F26). Server text (`title.main`, chapter
   names, the synopsis) may set `w` and `max_lines`. The kicker mixes the two ("S2, E3 · " is the app's,
   the episode title the server's): only the server tail elides, and lint checks that the app prefix fits,
   as `Section::accessory_app_prefix` does for tables. The facts run drops whole chips tail first (classic's
@@ -463,7 +463,7 @@ logical resource ids. Icon and face roles validate their resources as the existi
 Identity and resource inventory have one owner in the manifest. Strict parsing rejects unknown and
 duplicate keys in both documents, using the shared duplicate-preserving JSON reader. The schema URLs
 are `https://plxnative.com/hud/schema/manifest/1.0.json` and
-`https://plxnative.com/hud/schema/hud/1.0.json` or `https://plxnative.com/hud/schema/hud/1.1.json`. Each optional `$schema` must agree with its document.
+`https://plxnative.com/hud/schema/hud/1.0.json`, `https://plxnative.com/hud/schema/hud/1.1.json` or `https://plxnative.com/hud/schema/hud/1.2.json`. Each optional `$schema` must agree with its document.
 
 The initial archive profile is STORE-only. Entries and central records are in ascending ASCII path order.
 ZIP flags, compression, disk numbers, comments, extras and internal attributes are zero. Version-needed
@@ -676,7 +676,7 @@ Bindings: `title.kicker`, `title.main`, `title.is_episode`, `transport.paused`, 
 `chrome.alpha`, `chapters.present`, `slot.kind`, `focus.id`, `stats.on`, `seek.interval`; the chapter list
 `chapters` with `item.thumb`, `item.start` (`fmt::clock`), `item.title` (the server's chapter name, which may elide; when it is empty, the app's
 `widgets_chapters_number(index)`, `chapters_panel.rs:176-179`, which is APP text: drawn whole, never elided, and lint
-measures it with a 3-digit N at the cell's width in all eleven languages, an error if it does not fit), `item.is_current`
+measures it with a 3-digit N at the cell's width in all shipped languages, an error if it does not fit), `item.is_current`
 (from `HudModel`), `item.focused`; `info.still`, `info.title`, `info.summary`, `info.facts`; app labels
 `label.chapters`, `label.info` (the existing tab strings); Up Next draws its own inside (below), so it has no bindings.
 
@@ -709,6 +709,23 @@ label's width (`classic::stand_in_w` with no floor). The Skip pill is `classic::
 Up Next arrangement of two buttons (the filled Skip at that width, the Watch button its own label's beside it). Logic stays app-owned: when it appears, the countdown's
 timing and cancel rules (`up_next.rs:105-125`, production sites `src/app/run.rs:2001`, `:2026-2045`,
 `src/app/playback.rs:939`), what the buttons do.
+
+**The live banner (`layout.live`, HUD format 1.2).** On a Live TV channel the player draws no transport: no scrubber,
+no control row, no Info, Chapters or track menus. What it draws instead is the live banner, the HUD package's the way
+Up Next is: the package says where it stands, the app owns its inside. `layout.live` is optional and names five px
+values, all required when it is present: `inset` (the block's distance above the screen's bottom edge, and the clock's;
+0 to 540), `x_inset` (its distance from the left edge, and the clock's from the right; 0 to 960), `scrim` (the height of
+the darkening from the screen's bottom; 0 to 1080), `title_width` (the programme title's widest extent before it elides
+to one line) and `progress_width`. A package with no `layout.live`, every package written before 1.2, draws the banner
+where classic's stands (`{"inset": 96, "x_inset": 96, "scrim": 520, "title_width": 1200, "progress_width": 560}`),
+because the compiler reads the absent node as classic's values (`Compiled::live`). The inside is
+`player_hud::live`: the LIVE badge (the theme's `LIVE_BADGE_FILL`, `#ff453a`, a state mark and not a failure read-out),
+the channel's number and station, the programme's title (DISPLAY, bold, one line), the time line (`21:00-22:00 · 22m
+left`, or `21:37-22:39 · Started 1 min ago` within ten minutes of the start, worded by `plx_ui::fmt::airing_line`), a
+progress bar, "Next at 22:00", and the wall clock at the bottom right, over a scrim from transparent through .55 at 45%
+to .88 (`theme::live_scrim`). A package chooses the placement, never the inside; it fades out .35 s after four seconds
+without a key (`live::SHOW_MS`, `live::FADE_MS`, declared values of the banner: `LINGER_MS` is the VOD transport's and
+stays 4500).
 
 Assets: SVG only, under the icon contract (F36): `<svg viewBox>` and `<path d>` only; no `href`, `<image>`,
 `<text>`, `<style>`, entities or external references. A Rust tokenizer checks the subset before nanosvg sees
@@ -796,8 +813,9 @@ seconds on the primary button instead of the legacy ten-second clock.
 3. `version` is the plugin's semver and orders updates of one id.
 4. Optional `app.min` and `app.max` constrain the app release.
 
-Package format remains at 1.0. The runtime supports HUD formats 1.0 and 1.1. HUD 1.1 adds
-`playbar.end_time_width` and Classic declares 1.1. The published HUD 1.0 schema stays frozen.
+Package format remains at 1.0. The runtime supports HUD formats 1.0, 1.1 and 1.2. HUD 1.1 adds
+`playbar.end_time_width`; HUD 1.2 adds `layout.live` (below) and Classic declares 1.2. The published HUD 1.0 and 1.1
+schemas stay frozen: a node born in a later minor (`live`) is left out of an earlier version's `$defs`.
 The SDK/report/catalog protocols remain at integer 1, and plugin semver is independent.
 
 `--hud-info` and the SDK manifest advertise exact `supported_formats` pairs, distinct manifest/HUD
@@ -839,7 +857,7 @@ A package that fails on the TV does not load in that language: playback uses `bu
 event-log line per package, language and cause names the package, the language and the code: the first fit error,
 `HUD-E1401` from the price pass, `faces` when the price model cannot be read, a load refusal (`parse`, `states`), `utf8`,
 or `read` for a pack that could not be read. Settings > Player HUD marks the package's row with the reason for every one
-but `read` (a new key `settings.hud.unfit_language`, "Doesn't fit in {language}", in all eleven catalogs with a
+but `read` (a new key `settings.hud.unfit_language`, "Doesn't fit in {language}", in all shipped catalogs with a
 `fit_report`; a package over a ceiling does not fit that language's budget, so the one reason covers it). A pack that could
 not be read and a price model that could not be read are no verdict on the package: the next store event (a re-pick, a
 Refresh, an install) tries them again, with no second line. The selection is kept, so a change back to a language it fits
@@ -848,7 +866,7 @@ restores it, at the next launch.
 The gap: an app release can lengthen a translation or add a language, so a package that passed can fail later.
 - (a) Re-lint on every app release: YES. A job in `plxnative-huds`, triggered by a `repository_dispatch` from this
   repo's release workflow and also weekly as a backstop (a missed dispatch must not leave the index stale), re-lints
-  the latest version of every entry with the new release's simulator in all eleven languages. Per entry it records the
+  the latest version of every entry with the new release's simulator in all shipped languages. Per entry it records the
   result in the index as `unfit: [{"from": "<app release>", "langs": [...]}]`; when every language fails, or a
   non-text invariant does, it writes `app.max` = the last release that passed, the field Versioning already defines.
   It opens an issue on the registry repo mentioning the author, with the lint JSON per language. The gallery hides an
@@ -856,7 +874,7 @@ The gap: an app release can lengthen a translation or add a language, so a packa
   passes as its update; an installed copy keeps compiling locally and falls back per (b). Why a job: the failure is
   caused by the app's release, not by the author's push, and per-PR CI never runs again on an unchanged entry. In this
   repo, every PR's CI lints `site/hud/examples/` (PR6) and `builtin:classic` (`builtin_classic_passes_every_invariant`,
-  PR5) in all eleven languages, so a string change that breaks a shipped package fails before any release.
+  PR5) in all shipped languages, so a string change that breaks a shipped package fails before any release.
 - (b) The fallback is per language. A failure is a property of (package, app release, language); failing the package
   everywhere would punish ten languages for one translation, and keeping the selection lets a later fix (a new app
   release, a package update, a language switch) restore it with no step from the viewer.
@@ -974,9 +992,10 @@ opener, through ONE shared placer.
   `Hang`: `hang_x`'s half rule), its OVERFLOW rule (`ClampTop`: `under_or_above`'s `.max(PANEL_EDGE)`, which may cover a
   tall list's opener; `ClampToRoom`: never over it) and its `keep` rect. `under_or_above` becomes a call of it with
   `[Below, Above]`, `Leading`, `ClampTop` and its `PANEL_EDGE`/`PANEL_EDGE_X` frame, keeping its width and height clamps
-  (`popover.rs:283-301`), so Also available and Play Version (`alt_sources.rs:410`, `versions_panel.rs:95`) get the SAME
-  rects, pinned by `alt_sources_tests.rs:674-736` (`r.x == btn.x` at `:681`, the tall case at `:700-701`); `hang_x` stays
-  the function its two callers (`watchlist/options.rs:317`, `library/menu.rs:470`) call, untouched. No existing caller's
+  (`popover.rs:283-301`), so every caller of `under_or_above` gets the SAME
+  rects (Also available and Select Version without an opener have since moved to `under_or_above_fit`, `ClampToRoom`, on
+  `ui/src/menu.rs`'s `Mount::Sheet`; `under_or_above` itself is now pinned by the tests rather than called), pinned by `alt_sources_tests.rs:674-736` (`r.x == btn.x` at `:681`, the tall case at `:700-701`); `hang_x` stays
+  the function `cover_opener` calls, untouched. No existing caller's
   result changes and none of the four files is edited. The player's menus pass `Facing`, `Hang`, `ClampToRoom` and
   `keep = SAFE`. `Facing`: the vertical side facing `keep`'s centre (Above for an opener in the lower half), the other
   vertical side, the horizontal side facing the centre (Start for an opener in the right half), the other. Room: for
@@ -993,7 +1012,7 @@ opener, through ONE shared placer.
   language change, does not move an open panel. A menu opened by something that is not a HUD control has
   no HUD anchor, and takes the root state's `open_more` rest rect as its anchor: the failure read-out's
   `More { page: Some(Quality) }` (F18, formerly `More { quality: true }`) therefore opens where classic opens it today, `CTRL_RIGHT - pw`, bottom 764, and a
-  headless trigger is the same `Opener::NONE` case (`popover.rs:321`).
+  headless trigger is the same `Opener::NONE` case (`popover.rs`).
 - The gap. `theme::layout::PLAYER_MENU_GAP = 28.0`, named (it is 792 - 764 today, F20, and `PANEL_GAP` is
   24), replaces `PLAYER_MENU_BOTTOM`; classic's bottom edge stays 764.
 - The need. `need_h` is the tallest page the menu can show with app-owned rows (More: the Quality page with
@@ -1280,7 +1299,8 @@ whole file):
   ],
   "up_next": { "replaces": [ "row" ], "band": "top", "align": "end", "still": true, "caption": true,
                "watch_credits": { "rest": "film", "focus": "accent" }, "play_next": { "rest": "film", "focus": "accent" },
-               "countdown": "fill_sweep" }
+               "countdown": "fill_sweep" },
+  "live": { "inset": 96, "x_inset": 96, "scrim": 520, "title_width": 1200, "progress_width": 560 }
 }
 ```
 
@@ -1394,8 +1414,7 @@ the app's side in the traces below), not rounded and with no headroom. Each clas
 by one section's numbers. The constants are `MAX_<CLASS>_<TERM>` in `appkit/src/hud_format/lint_cost.rs`, each naming
 the state and language it came from, and
 `lint_cost::the_ceilings_are_the_maximum_over_every_state_of_classic_and_the_reference_in_every_language` recomputes
-all twelve from `classic.plxhud` and `reference.plxhud` over all eleven languages, every state and slot (330
-rows) and asserts each is attained by the pair it names, so a layout change that moves one fails until someone
+all twelve from `classic.plxhud` and `reference.plxhud` over all shipped languages, every state and slot and asserts each is attained by the pair it names, so a layout change that moves one fails until someone
 re-measures.
 
 **A strip is priced by what its Shelf paints at rest.** `emit_strip` prices the chapters strip's cards with

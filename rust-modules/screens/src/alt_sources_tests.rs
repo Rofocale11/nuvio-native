@@ -3,6 +3,7 @@
 //! page teardown is as against the FADE a BACK is).
 
 use super::*;
+use plx_ui::form::FormTable;
 use plx_ui::consts::{SCR_H, SCR_W};
 use plx_ui::table::{MENU_MAX_W, MENU_MIN_W};
 use plx_ui::popover::{under_or_above, PANEL_EDGE, PANEL_EDGE_X, PANEL_GAP};
@@ -109,7 +110,7 @@ fn panel(host_sid: ServerId, rk: &str) -> AltSourcesScreen {
 
 /// The one section the screen draws for `list`, built through the same [`form_for`].
 fn section_for(list: &[AltRow]) -> plx_ui::table::Section {
-    let mut t = FormTable::<AltId, Action, Action>::new(plx_ui::table_screen::BAND_BASE);
+    let mut t = FormTable::<AltId, Action, usize>::new(plx_ui::table_screen::BAND_BASE);
     t.set(form_for(list, sid(0), "0"), None);
     t.table.sections.remove(0)
 }
@@ -117,7 +118,7 @@ fn section_for(list: &[AltRow]) -> plx_ui::table::Section {
 /// What the panel would DRAW — the materialised table, not `rows(alt_copies(..))`. The pure path
 /// passes without the rebuild and proves nothing about what is on screen.
 fn drawn(p: &AltSourcesScreen) -> Vec<String> {
-    p.form.table.sections[0]
+    p.form().table.sections[0]
         .rows
         .iter()
         .map(|r| r.detail.clone())
@@ -501,7 +502,7 @@ fn a_re_described_source_restamps_the_credit_on_an_open_page() {
     alt_restamp_owners();
     assert!(p.refresh(test_store().view()), "the correction reached the drawn table");
     assert_eq!(
-        p.form.table.n_rows(),
+        p.form().table.n_rows(),
         2,
         "the open panel is rebuilt, not emptied or duplicated"
     );
@@ -761,7 +762,7 @@ fn the_panel_hangs_off_its_button_and_stays_on_screen() {
         plx_data::stores::metadata::MetadataStore::default().view(),
     );
     let measure = plx_ui::fixture::FixtureMeasure;
-    let want = under_or_above(low, p.form.table.measured_width(&measure), p.form.table.measured_height());
+    let want = under_or_above(low, p.form().table.measured_width(&measure), p.form().table.measured_height());
     let got = p.frame(&measure);
     assert_eq!((got.x, got.y, got.w, got.h), (want.x, want.y, want.w, want.h));
 }
@@ -915,8 +916,9 @@ pub(crate) mod focus_and_hit {
             here,
             "4",
         );
-        p.form.table.compact = false;
-        p.form.set(form_for(&p.rows, here, "4"), None);
+        let held = p.rows.clone();
+        // Fork Nuvio: set rows on the shared `plx_ui::menu::Menu`.
+        p.menu.form_mut().set(form_for(&held, here, "4"), None);
         (p, here, there)
     }
 
@@ -933,9 +935,9 @@ pub(crate) mod focus_and_hit {
         );
     }
 
-    /// **One `Column` group of two `Bare` rows**, matching the two rows the panel built, with
-    /// `EdgeRule::Stop` on every side (there is nowhere else on this standalone surface to hand a
-    /// direction off to).
+    /// **One `Column` group of two `Bare` rows**, matching the two rows the panel built: UP and DOWN
+    /// stop at the ends, LEFT and RIGHT are re-delivered to the screen (the menu's, which swallows
+    /// them: a one-page menu has no page to pop and no row to enter).
     #[test]
     fn groups_is_one_column_sized_to_the_row_count() {
         let (p, ..) = two_row_panel();
@@ -947,7 +949,8 @@ pub(crate) mod focus_and_hit {
         assert_eq!(g.len, 2);
         assert!(matches!(g.kind, plx_ui::screen::GroupKind::Column));
         assert!(matches!(g.elem, plx_ui::screen::ElemKind::Bare));
-        assert!(g.edge.iter().all(|e| matches!(e, plx_ui::screen::EdgeRule::Stop)));
+        assert!(matches!(g.edge[..2], [plx_ui::screen::EdgeRule::Stop, plx_ui::screen::EdgeRule::Stop]));
+        assert!(matches!(g.edge[2..], [plx_ui::screen::EdgeRule::Screen, plx_ui::screen::EdgeRule::Screen]));
     }
 
     /// The *Also available* panel over two servers' rows, run through the id conformance
@@ -1009,7 +1012,7 @@ pub(crate) mod focus_and_hit {
     fn place_matches_the_tables_own_row_geometry() {
         let (p, ..) = two_row_panel();
         let cx = fixture_cx(None);
-        let want = p.form.table.row_frame(p.frame(&plx_ui::fixture::FixtureMeasure), 1).expect("row 1 is drawn");
+        let want = p.form().table.row_frame(p.frame(&plx_ui::fixture::FixtureMeasure), 1).expect("row 1 is drawn");
         let placed = Focusable::<HostFixture>::place(&p, &1, &cx, At::Drawn).expect("row 1 places");
         assert_eq!(
             (placed.rect.x, placed.rect.y, placed.rect.w, placed.rect.h),
@@ -1034,7 +1037,7 @@ pub(crate) mod focus_and_hit {
             by: plx_ui::screen::By::Dir,
         };
         assert_eq!(Machine::step(&mut p, &ev, &cx, &mut fx), Handled::Yes);
-        assert_eq!(p.form.table.sel, 1);
+        assert_eq!(p.form().table.sel, 1);
     }
 
     /// **`Activate` on the row you are NOT standing on navigates to it**, exactly what OK/click
@@ -1089,6 +1092,28 @@ pub(crate) mod focus_and_hit {
             &s.fx,
             plx_machine::machine::Fx::Deliver(.., plx_machine::machine::Delivery::Screen(ScreenEvent::App(_)))
         )));
+    }
+
+    /// **LEFT and RIGHT at the root are inert**: the engine re-delivers them (`EdgeRule::Screen`), the
+    /// screen answers them (an unhandled one is a dead press) and neither closes the panel; BACK alone does.
+    #[test]
+    fn left_and_right_never_close_the_panel() {
+        for key in [Key::Left, Key::Right] {
+            for edge in [Edge::Down, Edge::Up] {
+                let (mut p, ..) = two_row_panel();
+                let cx = fixture_cx(Some(FocusKey { entry: p.entry, elem: 0 }));
+                let mut buf = Vec::new();
+                let mut present = plx_machine::present::Present::default();
+                let mut fx = plx_machine::machine::Effects::new(&mut buf, plx_machine::machine::MachineId::Input, &mut present);
+                let ev = ScreenEvent::Input(InputEvent {
+                    at: Tick::default(),
+                    source: Source::Script,
+                    kind: InputKind::Key { key, sym: 0, wcode: 0, edge, at_edge: true },
+                });
+                assert_eq!(Machine::step(&mut p, &ev, &cx, &mut fx), Handled::Yes, "{key:?} {edge:?} is answered");
+                assert!(buf.is_empty(), "{key:?} {edge:?} closes nothing and reports nothing");
+            }
+        }
     }
 
     #[test]
@@ -1178,7 +1203,7 @@ fn a_failed_stream_fetch_offers_a_focusable_retry_row() {
     assert!(p.stream_error, "the fault is not read as an empty answer");
     assert!(p.stream_choices.is_empty(), "a failed slot paints no stale rows");
     assert!(ids(&p).contains(&AltId::retry()), "Retry is a row, not just a status note");
-    assert_eq!(p.form.focusable_len(), 1, "the faulted panel has one thing to focus and press");
+    assert_eq!(p.form().focusable_len(), 1, "the faulted panel has one thing to focus and press");
 }
 
 /// Fork Nuvio: pressing that row re-arms the SAME typed fetch with the shim's `retry` flag,
@@ -1189,7 +1214,7 @@ fn the_retry_row_rearms_the_fetch_with_the_shim_bypass() {
     let mut p = picker(None);
     p.stream_error = true;
     p.stream_choices.clear();
-    p.form.set(p.stream_form(), None);
+    { let f = p.stream_form(); p.menu.form_mut().set(f, None); }
     let mut present = plx_machine::present::Present::default();
     let mut buf = Vec::new();
     {
@@ -1259,7 +1284,7 @@ fn the_first_addon_landing_seats_focus_on_the_opening_row() {
         _ => None,
     }).expect("the landing seats focus on the opening row");
     assert_eq!(seat.entry, p.entry);
-    assert_eq!(seat.elem, p.form.selected_key().unwrap().0, "row 0 is the opening addon");
+    assert_eq!(seat.elem, p.form().selected_key().unwrap().0, "row 0 is the opening addon");
 
     assert_eq!(buf.iter().filter(|s| is_seat(s)).count(), 1, "exactly one seat on the first landing");
 
@@ -1300,15 +1325,18 @@ fn picker(page: Option<usize>) -> AltSourcesScreen {
     let mut p = panel(sid(0), "0");
     p.stream_mode = true;
     p.stream_choices = two_addons();
-    p.stream_page = page;
-    p.form.table.compact = false;
-    p.form.set(p.stream_form(), None);
-    p.form.table.set_title(p.stream_root());
+    p.rebuild(Sel::Keep, test_store().view());
+    if let Some(lead) = page {
+        let pages = plx_appkit::source_list::addon_pages(&p.stream_choices);
+        if let Some(group) = pages.iter().position(|g| g.lead == lead) {
+            p.push_stream_page(group);
+        }
+    }
     p
 }
 
 fn ids(p: &AltSourcesScreen) -> Vec<AltId> {
-    (0..p.form.table.n_rows() as usize).filter_map(|i| p.form.id_at(i).cloned()).collect()
+    (0..p.form().table.n_rows() as usize).filter_map(|i| p.form().id_at(i).cloned()).collect()
 }
 
 #[test]
@@ -1321,17 +1349,17 @@ fn the_streams_picker_lists_addons_first_and_then_one_addons_streams() {
     assert_eq!(shape, vec![("Torrentio", 3, vec![0, 2]), ("Sootio", 5, vec![1])],
         "groups in ranked order, each named by its lead stream's ranked index");
 
-    let rows = &p.form.table.sections[0].rows;
+    let rows = &p.form().table.sections[0].rows;
     let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
     assert_eq!(labels, ["Torrentio", "Sootio"], "the first level lists addons, not streams");
     let counts: Vec<Option<String>> = rows.iter().map(|r| r.value.clone()).collect();
     assert_eq!(counts, [Some("2".into()), Some("1".into())], "each states its stream count");
-    assert_eq!(p.form.table.title(), None, "the first level carries no band");
+    assert_eq!(p.form().table.title(), None, "the first level carries no band");
     assert_eq!(ids(&p).len(), 2);
 
     let p = picker(Some(5));
-    assert_eq!(p.form.table.title().as_deref(), Some("Sootio"), "the band names the addon");
-    let rows = &p.form.table.sections[0].rows;
+    assert_eq!(p.form().table.title().as_deref(), Some("Sootio"), "the band names the addon");
+    let rows = &p.form().table.sections[0].rows;
     let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
     assert_eq!(labels, ["1080p"], "only that addon's stream");
     assert!(!rows[0].detail.contains("Sootio"), "the row does not repeat the band");
@@ -1343,39 +1371,39 @@ fn the_picker_drills_in_and_back_out_with_the_shared_page_slide() {
 
     let _serial = plx_base::testlock::serial();
     let mut p = picker(None);
-    p.motion.step(1.0 / 60.0, p.natural(&ShippedMeasure));
-    assert!(!p.motion.transitioning(), "a fresh panel is at rest");
+    p.menu.step(plx_ui::menu::Event::Tick { dt: 1.0 / 60.0, measure: &ShippedMeasure, focus: None }, &mut &mut |_: Option<usize>| None);
+    assert!(!p.menu.motion().transitioning(), "a fresh panel is at rest");
 
     // an addon row is a Nav row: a press pushes a page, it does not leave the panel
     assert_eq!(
-        p.form.index_of_key(RowKey(1)).and_then(|i| p.form.activate(i)),
-        Some(plx_ui::form::Activation::Push(Action::Addon(1))),
+        p.form().index_of_key(RowKey(1)).and_then(|i| p.form().activate(i)),
+        Some(plx_ui::form::Activation::Push(5)),
     );
-    p.form.table.sel = 1;
+    p.menu.form_mut().table.sel = 1;
     p.push_stream_page(1);
-    assert_eq!(p.stream_page, Some(5), "named by the addon's first RANKED index");
-    assert_eq!(p.form.table.title().as_deref(), Some("Sootio"));
-    assert_eq!(p.pages.top(), Some(5), "one page is banked on the shared PageStack");
-    assert!(p.motion.sliding(), "a push slides the pages");
-    assert!(p.motion.live_dx() > 0.0, "the arriving page comes in from the right");
-    assert_eq!(p.form.selected_id(), Some(&AltId::stream(5)), "the page opens on its first stream");
-    assert_eq!(p.pages.first().map(|s| s.return_id.clone()), Some(AltId::addon(1, "Sootio")));
+    assert_eq!(p.stream_page(), Some(5), "named by the addon's first RANKED index");
+    assert_eq!(p.form().table.title().as_deref(), Some("Sootio"));
+    assert_eq!(p.menu.top(), Some(5), "one page is banked on the shared Menu");
+    assert!(p.menu.motion().sliding(), "a push slides the pages");
+    assert!(p.menu.motion().live_dx() > 0.0, "the arriving page comes in from the right");
+    assert_eq!(p.form().selected_id(), Some(&AltId::stream(5)), "the page opens on its first stream");
+    assert_eq!(p.menu.pages().next().map(|s| s.return_id.clone()), Some(AltId::addon(1, "Sootio")));
 
     let mut n = 0;
-    while p.motion.transitioning() {
-        p.step_motion(1.0 / 60.0, &ShippedMeasure);
+    while p.menu.motion().transitioning() {
+        p.menu.step(plx_ui::menu::Event::Tick { dt: 1.0 / 60.0, measure: &ShippedMeasure, focus: None }, &mut &mut |_: Option<usize>| None);
         n += 1;
         if n > 240 { panic!("the push never settles"); }
     }
-    assert_eq!(p.motion.live_dx(), 0.0);
+    assert_eq!(p.menu.motion().live_dx(), 0.0);
 
     assert!(p.pop_stream_page(), "BACK pops the page");
-    assert_eq!(p.stream_page, None);
-    assert_eq!(p.form.table.title(), None, "the band goes with the page");
-    assert_eq!(p.pages.len(), 0, "the stack is empty again");
-    assert!(p.motion.sliding(), "a pop slides the pages back");
-    assert!(p.motion.live_dx() < 0.0, "the arriving page comes in from the left");
-    assert_eq!(p.form.selected_id(), Some(&AltId::addon(1, "Sootio")), "the opener comes back focused");
+    assert_eq!(p.stream_page(), None);
+    assert_eq!(p.form().table.title(), None, "the band goes with the page");
+    assert_eq!(p.menu.depth(), 0, "the stack is empty again");
+    assert!(p.menu.motion().sliding(), "a pop slides the pages back");
+    assert!(p.menu.motion().live_dx() < 0.0, "the arriving page comes in from the left");
+    assert_eq!(p.form().selected_id(), Some(&AltId::addon(1, "Sootio")), "the opener comes back focused");
     assert!(!p.pop_stream_page(), "there is nothing to pop at the first level");
 }
 
@@ -1383,17 +1411,17 @@ fn the_picker_drills_in_and_back_out_with_the_shared_page_slide() {
 fn a_pop_whose_addon_was_dropped_by_a_rerank_goes_back_up() {
     let _serial = plx_base::testlock::serial();
     let mut p = picker(None);
-    p.form.table.sel = 1;
+    p.menu.form_mut().table.sel = 1;
     p.push_stream_page(1);
-    assert_eq!(p.stream_page, Some(5));
+    assert_eq!(p.stream_page(), Some(5));
 
     p.stream_choices = p.stream_choices.into_iter()
         .filter(|c| c.addon.as_deref() != Some("Sootio")).collect();
     p.rebuild(Sel::Keep, test_store().view());
 
-    assert_eq!(p.stream_page, None, "the emptied page goes back up");
-    assert_eq!(p.pages.len(), 0);
-    assert_eq!(p.form.selected_id(), Some(&AltId::addon(0, "Torrentio")),
+    assert_eq!(p.stream_page(), None, "the emptied page goes back up");
+    assert_eq!(p.menu.depth(), 0);
+    assert_eq!(p.form().selected_id(), Some(&AltId::addon(0, "Torrentio")),
         "the fallback is the first surviving row, not the dropped opener");
 }
 
@@ -1459,10 +1487,8 @@ fn every_app_owned_run_fits_the_panel_in_every_language() {
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
         let mut table = plx_ui::table::TableView::new();
-        table.compact = false;
         table.set_sections(vec![section_for(&built)], 0, false);
         let mut capped = plx_ui::table::TableView::new();
-        capped.compact = false;
         capped.set_sections(vec![section_for(&short_built)], 0, false);
         out.extend(capped.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
         out.extend(table.app_fit_failures(MENU_MAX_W, language.tag()));
@@ -1494,16 +1520,16 @@ fn the_streams_picker_pages_fit_the_panel_in_every_language() {
         let _guard = language_on_this_thread_for_test(language);
         for page in [None, Some(5)] {
             let p = picker(page);
-            out.extend(p.form.table.menu_cap_failure(&ShippedMeasure, language.tag()));
-            out.extend(p.form.table.app_fit_failures(MENU_MAX_W, language.tag()));
-            out.extend(p.form.table.app_fit_failures_hugged(language.tag()));
+            out.extend(p.form().table.menu_cap_failure(&ShippedMeasure, language.tag()));
+            out.extend(p.form().table.app_fit_failures(MENU_MAX_W, language.tag()));
+            out.extend(p.form().table.app_fit_failures_hugged(language.tag()));
         }
         let mut p = picker(None);
         p.stream_choices = untagged.clone();
-        p.form.set(p.stream_form(), None);
-        out.extend(p.form.table.menu_cap_failure(&ShippedMeasure, language.tag()));
-        out.extend(p.form.table.app_fit_failures(MENU_MAX_W, language.tag()));
-        out.extend(p.form.table.app_fit_failures_hugged(language.tag()));
+        { let f = p.stream_form(); p.menu.form_mut().set(f, None); }
+        out.extend(p.form().table.menu_cap_failure(&ShippedMeasure, language.tag()));
+        out.extend(p.form().table.app_fit_failures(MENU_MAX_W, language.tag()));
+        out.extend(p.form().table.app_fit_failures_hugged(language.tag()));
     }
     plx_ui::table::assert_no_fit_failures(&out);
 }
@@ -1516,19 +1542,19 @@ fn clicking_the_addon_title_band_pops_one_page() {
 
     let _serial = plx_base::testlock::serial();
     let mut p = picker(None);
-    p.form.table.sel = 1;
+    p.menu.form_mut().table.sel = 1;
     p.push_stream_page(1);
-    assert_eq!(p.stream_page, Some(5));
+    assert_eq!(p.stream_page(), Some(5));
     let cx = focus_and_hit::fixture_cx(None);
     let mut present = plx_machine::present::Present::default();
     let mut buf = Vec::new();
     {
         let mut fx: Effects<'_, focus_and_hit::HostFixture> =
             Effects::new(&mut buf, plx_machine::machine::MachineId::Input, &mut present);
-        assert_eq!(Machine::step(&mut p, &ScreenEvent::Activate(page_stack::TITLE_KEY), &cx, &mut fx), Handled::Yes);
+        assert_eq!(Machine::step(&mut p, &ScreenEvent::Activate(plx_ui::page_stack::TITLE_KEY), &cx, &mut fx), Handled::Yes);
     }
-    assert_eq!(p.stream_page, None, "the title band walks back one level");
-    assert_eq!(p.form.selected_id(), Some(&AltId::addon(1, "Sootio")), "the opener is restored");
+    assert_eq!(p.stream_page(), None, "the title band walks back one level");
+    assert_eq!(p.form().selected_id(), Some(&AltId::addon(1, "Sootio")), "the opener is restored");
 }
 
 /// A BACK out of a drill-in leaves the engine holding a focus key from the page that just left.
@@ -1540,11 +1566,11 @@ fn a_pop_reconciles_focus_to_the_opener_not_the_first_row() {
 
     let _serial = plx_base::testlock::serial();
     let mut p = picker(None);
-    p.form.table.sel = 1;
+    p.menu.form_mut().table.sel = 1;
     p.push_stream_page(1);
     let stale = FocusKey { entry: p.entry, elem: 5 }; // the stream row we drilled into
     assert!(p.pop_stream_page());
-    assert_eq!(p.form.selected_id(), Some(&AltId::addon(1, "Sootio")));
+    assert_eq!(p.form().selected_id(), Some(&AltId::addon(1, "Sootio")));
 
     let cx = focus_and_hit::fixture_cx(Some(stale));
     let got = <AltSourcesScreen as Focusable<focus_and_hit::HostFixture>>::reconcile(&p, stale, &cx);

@@ -45,9 +45,8 @@ conflict surface is in `MERGE-AUDIT-HISTORY.md`.
 - Catalogs → PMS library sections and Home hubs. Metas → movie/show/season/episode items.
   Search → `/hubs/search`. Streams → the item's `Media[]` list (one Media per stream, with
   resolution/codec/HDR/size/bitrate from `plx_stremio::classify`), so PlxNative's existing
-  version/source picker is the stream picker. Part URLs answer **302** to the stream's real URL;
-  the shim has no byte proxy, even for addons that declare `behaviorHints.proxyHeaders`
-  (`PMSSHIM.md` §9). The decision endpoint waits for discovery/probing
+  version/source picker is the stream picker. Part URLs answer **302** to the stream's real URL unless `behaviorHints.proxyHeaders`
+  is present; then the shim streams bytes with `CurlSource` (`PMSSHIM.md` §9). The decision endpoint waits for discovery/probing
   and refuses media that cannot direct play; the native route uses its probed fields.
   The Streams overlay uses `/nuvio/streams` and `/nuvio/select`, retaining the shim's
   ranked index instead of confusing it with the selected-first Media list.

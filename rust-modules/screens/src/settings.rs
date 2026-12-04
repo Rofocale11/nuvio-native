@@ -490,6 +490,7 @@ fn mount_page(
     match arg {
         SettingsPage::Root => Box::new(RootPage::new(entry, cx.views.directory, &cx.views.inputs)),
         SettingsPage::Language => Box::new(LanguagePage::new(entry, cx.views.inputs)),
+        SettingsPage::LibraryOrder => Box::new(library_order::LibraryOrderPage::new(entry, cx.views.directory)),
         SettingsPage::UnderPosters => Box::new(under_posters::UnderPostersPage::new(entry)),
         SettingsPage::UnderPostersDetails(kind) => Box::new(under_posters::DetailsPage::new(entry, kind)),
         SettingsPage::Contribute => Box::new(super::legal::DocumentPage::contribute(entry)),
@@ -737,6 +738,8 @@ impl<H: DirectoryLike> Machine<H> for RouteSurface {
             ScreenEvent::Timer(id) => self.step_top(ScreenEvent::Timer(*id), cx, fx),
             ScreenEvent::App(super::registry::AppMsg::PlaybackTrace(status)) => self.step_top(
                 ScreenEvent::App(super::registry::AppMsg::PlaybackTrace(*status)), cx, fx),
+            ScreenEvent::App(super::registry::AppMsg::PacketProbe(status)) => self.step_top(
+                ScreenEvent::App(super::registry::AppMsg::PacketProbe(*status)), cx, fx),
             ScreenEvent::StoreChanged(o, g) => {
                 for eid in self.inner.entries.iter().map(|e| e.id).collect::<Vec<_>>() {
                     self.deliver(eid, ScreenEvent::StoreChanged(*o, *g), cx, fx);
@@ -1086,12 +1089,13 @@ struct ServerMachineId(String);
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum RootId {
     Favourites,
+    LibraryOrder,
     UnderPosters,
     Playback,
     AudioSubtitles,
     Language,
     AutoSignIn,
-    TrailerAutoplay,
+    DetailAutoplay,
     Resolution,
     /// One server's switch. Its key is [`PLAINTEXT_KEY_BASE`] plus its position in the section
     /// ([`root_form`] assigns it); its identity is the machine, so a rebuild keeps the row.
@@ -1119,17 +1123,18 @@ impl FormId for RootId {
             RootId::Favourites => 3,
             RootId::Language => 4,
             RootId::AutoSignIn => 5,
-            RootId::TrailerAutoplay => 6,
+            RootId::DetailAutoplay => 6,
             RootId::Privacy => 7,
             RootId::Legal => 8,
             RootId::About => 9,
             RootId::Resolution => 10,
             RootId::UnderPosters => 11,
+            RootId::LibraryOrder => 13,
             RootId::Diagnostics => 12,
-            // Fork Nuvio: 13 is past every upstream root key.
-            RootId::Addons => 13,
+            // Fork Nuvio: upstream took 13 for LibraryOrder; fork rows live past its range.
+            RootId::Addons => 20,
             // Fork Nuvio: another forward key, past the Addons row.
-            RootId::NuvioProfiles => 14,
+            RootId::NuvioProfiles => 21,
             // the base; `root_form` adds the position (`item_keyed`)
             RootId::Plaintext(_) => PLAINTEXT_KEY_BASE,
         })
@@ -1138,11 +1143,12 @@ impl FormId for RootId {
         Some(match self {
             RootId::Favourites => "favourites",
             RootId::UnderPosters => "under_posters",
+            RootId::LibraryOrder => "library_order",
             RootId::Playback => "playback",
             RootId::AudioSubtitles => "audio_subtitles",
             RootId::Language => "language",
             RootId::AutoSignIn => "auto_sign_in",
-            RootId::TrailerAutoplay => "trailer_autoplay",
+            RootId::DetailAutoplay => "detail_autoplay",
             RootId::Resolution => "resolution",
             // one row per server, so no one name fits them all: the position names each (`row.<i>`)
             RootId::Plaintext(_) => return None,
@@ -1163,7 +1169,6 @@ enum Action {
     /// A `Nav` row's slot: opening its page is [`RowKind::Nav`]'s job, so nothing dispatches this.
     Door,
     AutoSignIn,
-    TrailerAutoplay,
     /// A server's "connect without encryption" switch.
     Plaintext(ServerMachineId),
 }
@@ -1177,14 +1182,7 @@ pub struct RootPage {
     inputs: crate::registry::ScreenInputs,
     session_snapshot: std::sync::Arc<plx_plex::plex::session::Session>,
     pending_auto: Option<(bool, std::sync::mpsc::Receiver<bool>)>,
-    /// The hero trailer switch picked here and not yet answered: the value the row shows meanwhile,
-    /// and the receipt of its `route::choose` (Confirm) write. A `false` (or dropped) receipt means
-    /// the pick was not saved, and the row goes back to the stored value.
-    pending_trailer: Option<(bool, std::sync::mpsc::Receiver<bool>)>,
     auto_receipt: Option<bool>,
-    trailer_receipt: Option<bool>,
-    trailer_seat: plx_plex::plex::session::Seat,
-    trailer_scope: u32,
     /// The servers the signed-in account answered plx_os::i18n::msg::settings_plaintext_question() for, then the
     /// ones discovery offers it for and nobody has answered, by row — the `(machine_id, allowed)`
     /// each switch shows.
@@ -1198,6 +1196,8 @@ pub struct RootPage {
     grant_seen: u64,
     /// The libraries whose shelves the Under posters picture is owed, asked once the row has focus.
     under_ask: under_posters::PosterAsk,
+    /// The header preview the Library order row shows beside the table while it has focus.
+    order_preview: library_order::Preview,
     /// The sentence beside the table: the focused row's own, else the page's (Settings v2). A pure
     /// function of the focused row ([`sentence_for`]); this only fades between its answers.
     follow: plx_ui::follow_copy::FollowCopy,
@@ -1207,7 +1207,7 @@ struct RootState {
     /// The selected row's focus key — an identity, not a position.
     sel: RowKey,
     auto_sign_in: bool,
-    trailer_autoplay: bool,
+    detail_autoplay: plx_plex::plex::session::DetailAutoplay,
     language: plx_os::i18n::Preference,
     /// What shows under a poster, as the Under posters row summarises it. Written to the canon only
     /// when it is not the default, so every default root's digest is unchanged.
@@ -1220,11 +1220,15 @@ struct RootState {
 
 impl LogicalState for RootState {
     fn write(&self, w: &mut Canon) {
-        w.u32(self.sel.0).bool(self.auto_sign_in).bool(self.trailer_autoplay).str(self.language.tag());
+        w.u32(self.sel.0)
+            .bool(self.auto_sign_in)
+            .bool(self.detail_autoplay == plx_plex::plex::session::DetailAutoplay::Trailers)
+            .str(self.language.tag());
         if self.under_posters != plx_plex::plex::session::UnderPosters::DEFAULT {
             w.u32(u32::from(self.under_posters.pack()));
         }
         if self.trace != plx_os::playback_trace::Status::Off { w.u8(0xd1).u8(self.trace as u8); }
+        if self.detail_autoplay == plx_plex::plex::session::DetailAutoplay::ThemeMusic { w.u8(0xd2); }
         if !self.plaintext.is_empty() {
             w.u32(self.plaintext.len() as u32);
             for &on in &self.plaintext {
@@ -1234,8 +1238,8 @@ impl LogicalState for RootState {
     }
     fn probe(&self, out: &mut String) {
         out.push_str(&format!(
-            "root sel={} auto_sign_in={} trailer_autoplay={} language={}",
-            self.sel.0, self.auto_sign_in, self.trailer_autoplay, self.language.tag()
+            "root sel={} auto_sign_in={} detail_autoplay={:?} language={}",
+            self.sel.0, self.auto_sign_in, self.detail_autoplay, self.language.tag()
         ));
         out.push_str(&format!(" trace={:?}", self.trace));
         if !self.plaintext.is_empty() {
@@ -1270,7 +1274,7 @@ struct RootInputs {
     multi_user: bool,
     library_count: i64,
     auto_sign_in: bool,
-    trailer_autoplay: bool,
+    detail_autoplay: plx_plex::plex::session::DetailAutoplay,
     resolution: UiResolution,
     /// Whether this set is offered the Interface resolution row at all: webOS 1-3 only
     /// (`plx_os::tv::device::ui_resolution_offered`). A plain flag, like the others, so the
@@ -1280,6 +1284,8 @@ struct RootInputs {
     /// What shows under a poster (the stored setting, read at the build), which the Under posters
     /// row summarises the way Language shows its name.
     under_posters: plx_plex::plex::session::UnderPosters,
+    /// The Library order row's value ("Server order", "Anime first"), read from the Browse publication.
+    library_order: String,
     /// Unencrypted-connection switches, in row order — empty when signed out or when nobody has
     /// an answered/offered plaintext question.
     plaintext: Vec<PlaintextRowInput>,
@@ -1311,12 +1317,13 @@ fn sentence_for(id: Option<&RootId>) -> Cow<'static, str> {
     use plx_os::i18n::msg;
     match id {
         Some(RootId::Favourites) => Cow::Owned(format!("{} {}", msg::settings_libraries_detail(), msg::settings_libraries_more())),
+        Some(RootId::LibraryOrder) => Cow::Borrowed(msg::library_order_row_detail()),
         Some(RootId::UnderPosters) => Cow::Borrowed(msg::under_posters_detail()),
         Some(RootId::Playback) => Cow::Borrowed(msg::settings_playback_detail()),
         Some(RootId::AudioSubtitles) => Cow::Borrowed(msg::settings_audio_detail()),
         Some(RootId::Language) => Cow::Borrowed(msg::settings_language_detail()),
         Some(RootId::AutoSignIn) => Cow::Borrowed(msg::settings_auto_sign_in_detail()),
-        Some(RootId::TrailerAutoplay) => Cow::Borrowed(msg::settings_trailers_detail()),
+        Some(RootId::DetailAutoplay) => Cow::Borrowed(msg::settings_detail_autoplay_detail()),
         Some(RootId::Resolution) => Cow::Borrowed(msg::settings_resolution_detail()),
         Some(RootId::Privacy) => Cow::Borrowed(msg::settings_privacy_detail()),
         Some(RootId::Diagnostics) => Cow::Borrowed(msg::settings_diagnostics_detail()),
@@ -1333,13 +1340,13 @@ fn sentence_for(id: Option<&RootId>) -> Cow<'static, str> {
 
 fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
     let signed_in = inputs.signed_in;
-    // Order (Settings v2): Libraries (Favorite libraries, Under posters), Playback (Video &
+    // Order (Settings v2): Libraries (Favorite libraries, Library order, Under posters), Playback (Video &
     // playback, Audio & subtitles), System (Language, Automatically Sign In, Play trailers
     // automatically, Interface resolution on webOS 1-3), Unencrypted connections, then Support
     // (Privacy & data, Diagnostics, Legal notices, About PlxNative). A row is its label and a value,
     // a switch or a chevron: its sentence is [`sentence_for`]'s.
     //
-    // The Libraries section is Libraries and the row is Favorite libraries: the switch governs
+    // The Libraries section is Libraries and its first row is Favorite libraries: the switch governs
     // the whole app — Home's shelves, the top tab strip and the Library's Sources picker.
     let libraries = FormSection::new(plx_os::i18n::msg::settings_libraries_section())
         .visible(signed_in)
@@ -1349,6 +1356,14 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
             Action::Door,
             Row::new(plx_os::i18n::msg::settings_libraries_title())
                 .value(plx_os::i18n::msg::settings_libraries_count(inputs.library_count))
+                .chevron(true),
+        )
+        .item(
+            RootId::LibraryOrder,
+            RowKind::Nav(SettingsPage::LibraryOrder),
+            Action::Door,
+            Row::new(plx_os::i18n::msg::library_order_title())
+                .value(&inputs.library_order)
                 .chevron(true),
         )
         .item(
@@ -1409,10 +1424,12 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
         )
         .item_if(
             signed_in,
-            RootId::TrailerAutoplay,
-            RowKind::Toggle,
-            Action::TrailerAutoplay,
-            Row::new(plx_os::i18n::msg::settings_trailers_title()).toggle(inputs.trailer_autoplay),
+            RootId::DetailAutoplay,
+            RowKind::Nav(SettingsPage::Picker(PickerKind::DetailAutoplay)),
+            Action::Door,
+            Row::new(plx_os::i18n::msg::settings_detail_autoplay_title())
+                .value(super::preferences::detail_autoplay_label(inputs.detail_autoplay))
+                .chevron(true),
         )
         // Signed in AND on webOS 1-3 only (`resolution_offered`), like the switches above for the
         // first: the signed-out root is the sign-in path's own short list. On webOS 4+ the root is
@@ -1491,10 +1508,10 @@ impl RootPage {
             session_watch: Default::default(),
             inputs: inputs.clone(),
             session_snapshot: Default::default(),
-            pending_auto: None, pending_trailer: None,
-            auto_receipt: None, trailer_receipt: None,
-            trailer_seat: inputs.profile.seat(), trailer_scope: inputs.profile.generation,
+            pending_auto: None,
+            auto_receipt: None,
             under_ask: Default::default(),
+            order_preview: library_order::Preview::new(),
             plaintext_rows: Vec::new(),
             pending_plaintext: None,
             alert: PlaintextAlert::new(ALERT_GROUP, super::registry::ALERT, super::registry::ALERT + 1),
@@ -1504,7 +1521,7 @@ impl RootPage {
             state: RootState {
                 sel: RowKey(0),
                 auto_sign_in: false,
-                trailer_autoplay: true,
+                detail_autoplay: plx_plex::plex::session::DetailAutoplay::Trailers,
                 language: plx_os::i18n::Preference::System,
                 under_posters: plx_plex::plex::session::UnderPosters::DEFAULT,
                 plaintext: Vec::new(),
@@ -1528,24 +1545,21 @@ impl RootPage {
         let sess = &self.session_snapshot;
         let signed_in = sess.account(self.inputs.profile.user.as_ref()).signed_in;
         let auto_sign_in = self.pending_auto.as_ref().map_or_else(|| sess.auto_sign_in(), |(value, _)| *value);
-        // The SEATED profile's own switch, else the TV's older key, else on (`stored_effective`).
-        let trailer_autoplay = self.pending_trailer.as_ref().filter(|_| self.trailer_scope == self.inputs.profile.generation).map_or_else(|| {
-            plx_plex::plex::session::stored_effective::<plx_plex::plex::session::TrailerAutoplayPref>(
-                sess, &self.inputs.profile.seat())
-        }, |(value, _)| *value);
+        // The SEATED profile's own setting, else the TV's older key, else Trailers (`DetailAutoplayPref`).
+        let detail_autoplay = self.inputs.preference::<plx_plex::plex::session::DetailAutoplayPref>();
         let resolution = sess.ui_resolution();
         let resolution_offered = self.inputs.resolution_offered;
         let multi_user = sess.home_users.len() > 1;
         self.state.auto_sign_in = auto_sign_in;
-        self.state.trailer_autoplay = trailer_autoplay;
+        self.state.detail_autoplay = detail_autoplay;
         self.state.language = self.inputs.install_language;
         self.state.under_posters = self.inputs.preference::<plx_plex::plex::session::UnderPostersPref>();
         let plaintext = if signed_in { self.plaintext_inputs() } else { Vec::new() };
         let form = root_form(&RootInputs {
             trace: self.state.trace,
             signed_in, multi_user, library_count: directory.pinned_count() as i64,
-            auto_sign_in, trailer_autoplay, resolution, resolution_offered, language: self.state.language,
-            under_posters: self.state.under_posters, plaintext,
+            auto_sign_in, detail_autoplay, resolution, resolution_offered, language: self.state.language,
+            under_posters: self.state.under_posters, library_order: library_order::root_value(directory), plaintext,
         });
         let keep = self.form.selected_id().cloned();
         self.form.set(form, keep.as_ref());
@@ -1642,19 +1656,6 @@ impl RootPage {
                 self.pending_auto = Some((on, receipt));
                 self.rebuild(directory);
             }
-            Action::TrailerAutoplay => {
-                // The seated profile's own pick, through the one write door (Confirm: nothing is
-                // claimed until the write is durable). The app executes it.
-                let on = !self.state.trailer_autoplay;
-                let (reply, receipt) = std::sync::mpsc::channel();
-                fx.push(Fx::App(AppFx::Preferences(super::registry::PreferenceCmd::Choose(
-                    plx_media::route::Choice::TrailerAutoplay(on), reply))));
-                self.trailer_receipt = None;
-                self.trailer_seat = self.inputs.profile.seat();
-                self.trailer_scope = self.inputs.profile.generation;
-                self.pending_trailer = Some((on, receipt));
-                self.rebuild(directory);
-            }
             Action::Plaintext(ServerMachineId(machine)) => {
                 use plx_plex::plex::session::PlaintextChoice;
                 let Some(on) = self.plaintext_rows.iter().find(|(m, _)| *m == machine).map(|(_, on)| *on) else {
@@ -1744,10 +1745,16 @@ impl Machine<InnerHost> for RootPage {
                 if owed && cx.focus.current.is_some_and(|key| key.entry == self.entry) {
                     self.under_ask.step(cx, fx);
                 }
+                if self.form.selected_id() == Some(&RootId::LibraryOrder) {
+                    let rows = library_order::rows_of(cx.views.directory);
+                    self.order_preview.sync(rows, rows.iter().find(|r| r.kind.library().is_some()), cx.views.directory, cx.measure);
+                    self.order_preview.step(t.dt());
+                }
                 let key = self.inputs.session_key();
                 let mut landed = self.session_watch != Some(key)
                     || self.state.language != self.inputs.install_language
-                    || self.state.under_posters != self.inputs.preference::<plx_plex::plex::session::UnderPostersPref>();
+                    || self.state.under_posters != self.inputs.preference::<plx_plex::plex::session::UnderPostersPref>()
+                    || self.state.detail_autoplay != self.inputs.preference::<plx_plex::plex::session::DetailAutoplayPref>();
                 self.session_watch = Some(key);
                 if let Some((value, ticket)) = &self.pending_auto {
                     if self.auto_receipt.is_none() {
@@ -1763,27 +1770,6 @@ impl Machine<InnerHost> for RootPage {
                         !saved || self.inputs.session.auto_sign_in() == *value) {
                         self.pending_auto = None;
                         self.auto_receipt = None;
-                        landed = true;
-                    }
-                }
-                if self.pending_trailer.is_some() && self.trailer_scope != self.inputs.profile.generation {
-                    self.pending_trailer = None;
-                    self.trailer_receipt = None;
-                    landed = true;
-                }
-                if let Some((value, ticket)) = &self.pending_trailer {
-                    if self.trailer_receipt.is_none() {
-                        self.trailer_receipt = match ticket.try_recv() {
-                            Ok(saved) => Some(saved),
-                            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(false),
-                        };
-                    }
-                    let stored = plx_plex::plex::session::stored_effective::<
-                        plx_plex::plex::session::TrailerAutoplayPref>(&self.inputs.session, &self.trailer_seat);
-                    if self.inputs.settled && self.trailer_receipt.is_some_and(|saved| !saved || stored == *value) {
-                        self.pending_trailer = None;
-                        self.trailer_receipt = None;
                         landed = true;
                     }
                 }
@@ -1919,8 +1905,10 @@ impl Screen<InnerHost> for RootPage {
         let fan = plx_ui::follow_copy::PosterFan { arts: posters.iter().map(|m| plx_ui::widgets::Art::Poster(Some(super::registry::tile_facts::of(m)))).collect() };
         let kind_posters = under_posters::preview_posters(f.cx);
         let under = under_posters::RootPicture { value: self.state.under_posters, posters: &kind_posters, sorted: false, opacity: [1.0, 1.0] };
+        let order = self.order_preview.slot();
         let picture: Option<&dyn plx_ui::follow_copy::PictureSlot> = match self.form.selected_id() {
             Some(RootId::Favourites) => Some(&fan),
+            Some(RootId::LibraryOrder) => order.as_ref().map(|slot| slot as &dyn plx_ui::follow_copy::PictureSlot),
             Some(RootId::UnderPosters) => Some(&under),
             _ => None,
         };
@@ -1944,6 +1932,8 @@ impl Screen<InnerHost> for RootPage {
 
 #[path = "settings_under_posters.rs"]
 mod under_posters;
+#[path = "settings_library_order.rs"]
+mod library_order;
 #[path = "settings_diagnostics.rs"]
 mod diagnostics;
 // Fork Nuvio: Settings > Addons is a fork-owned page (the Nuvio addon inventory and switch);

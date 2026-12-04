@@ -56,6 +56,8 @@ pub enum AppFx {
     Preferences(PreferenceCmd),
     /// Local firmware logging; the runner answers this surface through an addressed event.
     PlaybackTrace(plx_os::playback_trace::Command),
+    /// The platform's packet-player probe; answered like the trace, by an addressed event.
+    PacketProbe(plx_os::tv::packet_probe::Command),
     /// A store command, executed as a `Deliver` to the store machine in the same drain.
     Store(StoreId, StoreCmd),
     /// Poll only the store work this visible route owns, after its read-only step returns.
@@ -80,6 +82,8 @@ pub enum AppFx {
     Player(PlayerReq),
     /// The item context menu's committed row (phase 10) — see [`ItemMenuReq`].
     ItemMenu(ItemMenuReq),
+    /// Confirmed deletion; the resource runner answers this exact surface.
+    MediaDelete(MediaDeleteRequest),
     /// The player-HUD page's commands on the package store, executed by the Bridge (PR10).
     Huds(HudCmd),
     // Fork Nuvio: Nuvio's stream picker, stream selection and account My List call the
@@ -135,6 +139,7 @@ pub enum NuvioResult {
 pub enum InlineAppFx {
     Session(plx_session::auth::SessionCmd),
     PlaybackTrace(plx_os::playback_trace::Command),
+    PacketProbe(plx_os::tv::packet_probe::Command),
     Store(StoreId, StoreCmd),
     StoreWork(StoreWork),
     Consent(ConsentCmd),
@@ -176,6 +181,7 @@ pub enum ExternalAppFx {
     ItemMenu(ItemMenuReq),
     // Fork Nuvio: see the `AppFx::Nuvio` arm — the shim call runs on an application worker.
     Nuvio(NuvioReq),
+    MediaDelete(MediaDeleteRequest),
 }
 
 impl plx_machine::machine::AppEffect for AppFx {
@@ -186,6 +192,7 @@ impl plx_machine::machine::AppEffect for AppFx {
         match self {
             Self::Session(v) => Inline(InlineAppFx::Session(v)),
             Self::PlaybackTrace(v) => Inline(InlineAppFx::PlaybackTrace(v)),
+            Self::PacketProbe(v) => Inline(InlineAppFx::PacketProbe(v)),
             Self::Store(id, v) => Inline(InlineAppFx::Store(id, v)),
             Self::StoreWork(v) => Inline(InlineAppFx::StoreWork(v)),
             Self::Consent(v) => Inline(InlineAppFx::Consent(v)),
@@ -203,6 +210,7 @@ impl plx_machine::machine::AppEffect for AppFx {
             Self::ItemMenu(v) => External(ExternalAppFx::ItemMenu(v)),
             // Fork Nuvio: the Nuvio shim call leaves the machine as an external effect.
             Self::Nuvio(v) => External(ExternalAppFx::Nuvio(v)),
+            Self::MediaDelete(v) => External(ExternalAppFx::MediaDelete(v)),
         }
     }
 }
@@ -229,8 +237,18 @@ pub type AppCommand = plx_machine::machine::AppCommand<ExternalAppFx, ReturnStat
 /// The package-store view delivered through the HUD command channels.
 pub use crate::hud_settings::HudList;
 
-/// What the Player HUD settings page asks of the package store (`plx_data::hudpacks::HudStore`). The
-/// answers come back as the page's own data, the list the Bridge sends down the channel `Open` carries.
+/// A confirmed item on one server, bound to the owner profile and server credential at open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaDeleteRequest {
+    pub sid: plx_plex::plex::ServerId,
+    pub rk: String,
+    pub kind: i32,
+    pub show_rk: String,
+    pub profile: u32,
+    pub key: plx_plex::plex::ClientKey,
+}
+
+/// What the Player HUD settings page asks of the package store. Answers return on Open's channel.
 #[derive(Clone)]
 pub enum HudCmd {
     /// The page opened: read every candidate directory again, and publish the list (now and whenever it
@@ -308,11 +326,21 @@ pub use crate::item_menu::has_actions as item_has_menu;
 pub use crate::item_menu::Action as ItemMenuAction;
 /// Re-exported so a screen's test host names its init through the registry.
 pub use crate::family::NoInit;
+/// **The Library header's names row as a picture** (the `sibling` gate admits only `crate::registry`):
+/// Settings > Library order draws it through the one assembly the real Library header runs, with the
+/// same controls, visit slot and name fit, so the preview folds where the header does.
+pub(crate) use crate::library::{names_preview, visit_slot};
 /// The panels a sibling screen's host test reads through the shared vocabulary (the `sibling` gate
 /// admits only `crate::registry`): the Detail page's tests drive the real About panel and compare
 /// the audio summary against the tracks panel's full list.
 #[cfg(test)]
 pub(crate) use crate::{about_panel::AboutPanelScreen, tracks_panel::audio_rows as tracks_panel_audio_rows};
+#[cfg(test)]
+pub(crate) use crate::preplay_panel::PreplayArg;
+/// The tracks' source a menu page commits with (`item_menu` may not name the panel's module).
+pub(crate) use crate::preplay_panel::Source as PreplaySource;
+/// A pick of Audio & Subtitles as effects: the one pair of every surface that lists the tracks.
+pub(crate) use crate::preplay_panel::commit_pick;
 
 /// **What the item context menu asks of the loop**, once its own `step` has resolved the pressed
 /// row to an [`crate::item_menu::Action`].
@@ -381,19 +409,23 @@ pub enum PlayerReq {
     CancelAutoSkip(plx_appkit::skip_policy::OfferId),
     /// Accepted only after the owned player confirmation. Never emitted by boot or Play.
     RepairSandbox,
-    /// The failure read-out's *Try again*: resolve the failed item again, unchanged, at the
-    /// position the viewer was at (`app::playback::retry_failed_playback`).
-    RetryPlayback,
-    /// The failure read-out's fix for Force Direct Play: set the Direct Play preference to Auto —
-    /// the same persisted value Settings writes — and resolve the failed item again under it.
-    PlayAutomatically,
+    /// **The failure read-out's recovery**, as the viewer chose it: *Try again* (resolve the failed item again,
+    /// unchanged, at the position the viewer was at) or *Play automatically* (the fix for Force or Disabled Direct
+    /// Play: set the Direct Play preference to Auto, the same persisted value Settings writes, and resolve again
+    /// under it). The app performs it through the one door (`app::playback::perform_recovery`), which refuses one the
+    /// failure does not offer. A rung and a track pick are recoveries too, and arrive through the pickers that
+    /// choose them (`More(SetQuality)`, `ContentReq::CommitPreplayPick`).
+    Recover(plx_media::player::Recovery),
     /// A transport key FELL THROUGH the panel (§ `overlay_transport_key_tests`): a viewer holding
     /// the track menu, the Info card or the Chapters strip open still expects PAUSE/PLAY to work,
     /// and the panel stays up. `true` = the key was PLAY, `false` = PAUSE; a PLAYPAUSE toggle is
     /// neither and is carried as `None`.
     Transport(Option<bool>),
-    /// CH+/CH−: +1 is the next higher channel in the lineup, −1 the next lower. The app only tunes a Live TV request.
-    Channel(i32),
+    /// **Tune this Live TV channel** (Live TV PR4): the live player's zap, asked once the debounce has closed on
+    /// the channel the presses landed on (`player::zap`). The app retires the playing stream and starts the
+    /// channel's, so one run of presses opens one Plex session. Named by identity (server, DVR, key), never by a
+    /// number or an offset from the channel playing, which the lineup may have moved since the screen read it.
+    Tune { sid: plx_plex::plex::ServerId, dvr: String, channel: String, title: String },
     /// Seek to this position in ns and resume if paused — the Chapters strip's OK, and OK or PLAY
     /// taking the scrub's pending key target (a playing film simply seeks and plays on).
     SeekTo(i64),
@@ -426,6 +458,21 @@ pub enum PlayerReq {
     /// `super::bridge::open_player_overlay` straight from the loop's key ladder; `PlayerScreen`
     /// may not name that function itself (§2.2), so it asks instead.
     OpenOverlay(crate::player::overlay::OverlayKind),
+    /// **The failure read-out's *Audio & Subtitles***: present the before-playback picker over the
+    /// player page, on the tracks of the item that failed (`preplay_panel::Source::Failed`). The app
+    /// names the item and the attempt's part, and the style (`bridge::open_failed_tracks`).
+    /// `anchor` is the drawn rect of the read-out's control (bits), never a fallback.
+    OpenFailedTracks { anchor: [u32; 4] },
+    /// **The failure read-out's *Select Version***: present the item's versions over the player page, a
+    /// `versions_panel` on `versions_panel::Source::Failed` (the app names the item and the file the failed attempt
+    /// asked for, and the style, `bridge::open_failed_versions`). A pick comes back as
+    /// `PlayerReq::Recover(Recovery::PickVersion)`, the one recovery door. `anchor` is as for `OpenFailedTracks`.
+    OpenFailedVersions { anchor: [u32; 4] },
+    /// **A digit was typed over a live channel: open number entry** (Live TV PR5, `screens::channel_entry_panel`).
+    /// `first` is the digit (0-9) and `playing` the channel on screen by identity, so the panel tags it. Presented as
+    /// a `Style::PlayerPanel` over the player page, which leaves the video plane live under it
+    /// (`bridge::open_channel_entry`). The pick comes back as `AppMsg::LiveChannelPicked`, never as a second tune path.
+    OpenChannelEntry { first: u8, playing: Option<crate::channel_entry_panel::PlayingKey> },
 
     /// **A press on a control of the discs committed**, after the engine's tvOS dip has played
     /// (`PressCommit`, [`PlayerScreen`](crate::player::PlayerScreen)): perform this command. The screen resolves the command of the control the
@@ -676,7 +723,32 @@ pub enum ItemMenuKind {
     /// `sid` is `UNSET` and `rk` empty; the subject is [`ItemMenuArg::catalog`] and `state` picks the
     /// rows (`item_menu::hold::rows_for`).
     Catalog { state: plx_data::watchlist::model::TileState },
+    /// The Detail hero's More (…) menu: the actions that did not fit the row's round buttons
+    /// (`detail::hero::overflow_ctls`), in the row's priority order, captured when it opened. `rk` on the
+    /// argument is the item Play acts on ([`plx_data::metadata::Detail::play_rk`]). `opener` is the Detail
+    /// page's instance: a row is the round button it replaces, so the menu hands that [`HeroCtl`] back to
+    /// the page (`AppMsg::HeroCtl`), whose `activate_hero` is the one path a hero action takes. The row's
+    /// icon and label are the button's, from the one table ([`hero_face`]). `page` is the Detail page's
+    /// OWN rating key (`Detail::rk`): the pages the menu hosts (Select Version, Audio & Subtitles) are
+    /// read off that page, as the standalone panels' `(sid, rk)` is, while `rk` on the argument is the
+    /// item Play acts on, which on a show page is its on-deck episode and so names no loaded page.
+    /// `delete` is the page's own item when the page offers deletion (`detail::hero::HeroSet::delete`):
+    /// the menu's last row is then Delete, which confirms inside the menu (`item_menu::media_delete`).
+    HeroOverflow { rows: Vec<HeroCtl>, opener: plx_machine::machine::InstanceId, page: String, delete: Option<HeroDelete> },
 }
+
+/// The Detail page's own item as the hero's … menu's Delete row addresses it, captured by the page
+/// when the menu opened (`detail::hero_delete_subject`): a show page's show, never the episode its
+/// hero plays next. `kind` is 0 movie, 1 show, 2 season, 3 episode ([`MediaDeleteRequest::kind`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeroDelete {
+    pub rk: String,
+    pub kind: i32,
+    pub title: String,
+    pub show_rk: String,
+}
+
+pub use crate::detail::{hero_face, HeroCtl};
 
 /// **Identity, not contents.** `PmsMovie` is a wire DTO with no `PartialEq` of its own, and one
 /// derived over its forty-odd fields would be the wrong question anyway: two menus are the same
@@ -690,6 +762,7 @@ impl PartialEq for ItemMenuKind {
             (Self::Card { row: a, from_deck: da }, Self::Card { row: b, from_deck: db }) =>
                 da == db && a.sid == b.sid && a.rk == b.rk && a.kind == b.kind,
             (Self::Episode { mark: a, .. }, Self::Episode { mark: b, .. }) => a == b,
+            (Self::HeroOverflow { rows: a, delete: da, .. }, Self::HeroOverflow { rows: b, delete: db, .. }) => a == b && da == db,
             (Self::Season { mark: a, show_rk: sa, index: ia }, Self::Season { mark: b, show_rk: sb, index: ib }) =>
                 a == b && sa == sb && ia == ib,
             (Self::Catalog { state: a }, Self::Catalog { state: b }) => a == b,
@@ -718,6 +791,10 @@ impl plx_machine::machine::LogicalState for ItemMenuArg {
             ItemMenuKind::Episode { mark, .. } => { c.u32(1).u32(*mark as u32); }
             ItemMenuKind::Season { mark, show_rk, index } => { c.u32(2).u32(*mark as u32).str(show_rk).u64(*index as u64); }
             ItemMenuKind::Catalog { state } => { c.u32(3).u32(*state as u32); }
+            ItemMenuKind::HeroOverflow { rows, delete, .. } => {
+                c.u32(6).seq(rows.len());
+                c.option(delete.as_ref(), |c, d| { c.u32(d.kind as u32).str(&d.rk).str(&d.title).str(&d.show_rk); });
+            }
         }
         c.u32(self.host.0);
         c.option(self.focus, |c, key| { c.u32(key.entry.0).u32(key.elem); });
@@ -880,17 +957,102 @@ fn versions_page<'a>(
     meta: plx_data::metadata::MetadataView<'a>,
     arg: &crate::versions_panel::VersionsArg,
 ) -> Option<&'a plx_data::metadata::Detail> {
-    meta.current().filter(|d| plx_plex::plex::same_item((d.sid, d.rk.as_str()), (arg.sid, arg.rk.as_str())))
+    loaded_page(meta, arg.sid, &arg.rk)
 }
 
-/// **The ratingKey a Play Version row plays**, the subject of its accessibility id: the page's Play pill's own
+/// **The versions a Select Version panel lists, and the one that wears the check mark**: on a Detail page the hero's
+/// (`detail::hero_versions`, and the file its Play takes now), on the failure screen the playing item's own (the
+/// metadata store's `failed_versions`, and the file the failed attempt asked for, else what plays unasked).
+fn versions_of<'a>(
+    meta: plx_data::metadata::MetadataView<'a>,
+    arg: &crate::versions_panel::VersionsArg,
+) -> (&'a [plx_data::pms::MediaVersion], Option<plx_plex::plex::MediaId>) {
+    match arg.source {
+        crate::versions_panel::Source::Page => {
+            let page = versions_page(meta, arg);
+            (page.map_or(&[][..], crate::detail::hero_versions), page.and_then(crate::detail::taken_version))
+        }
+        crate::versions_panel::Source::Failed { attempted, .. } => {
+            let versions = meta.failed_versions(arg.sid, &arg.rk).unwrap_or(&[]);
+            (versions, plx_media::route::taken_version(versions, attempted))
+        }
+    }
+}
+
+/// The loaded Detail when it is the item `(sid, rk)`: the page the hero's panels belong to.
+fn loaded_page<'a>(
+    meta: plx_data::metadata::MetadataView<'a>,
+    sid: plx_plex::plex::ServerId,
+    rk: &str,
+) -> Option<&'a plx_data::metadata::Detail> {
+    meta.current().filter(|d| plx_plex::plex::same_item((d.sid, d.rk.as_str()), (sid, rk)))
+}
+
+/// **The versions the hero's Select Version lists, and the one Play takes now** (the check mark), of the
+/// page that is `(sid, rk)`: what the standalone panel's mount reads, for the hero's `…` menu to host the
+/// same list as a page (`item_menu`, which may not name the page's module).
+pub(crate) fn hero_page_versions(
+    meta: plx_data::metadata::MetadataView<'_>,
+    sid: plx_plex::plex::ServerId,
+    rk: &str,
+) -> (Vec<plx_data::pms::MediaVersion>, Option<plx_plex::plex::MediaId>) {
+    let page = loaded_page(meta, sid, rk);
+    (page.map_or_else(Vec::new, |d| crate::detail::hero_versions(d).to_vec()), page.and_then(crate::detail::taken_version))
+}
+
+/// **The tracks the hero's Audio & Subtitles offers** for the page that is `(sid, rk)` ([`preplay_tracks_of`]'s
+/// `Source::Page`): the ones of the item its hero plays, an empty set when the page cannot say.
+pub(crate) fn page_preplay_tracks(
+    meta: plx_data::metadata::MetadataView<'_>,
+    sid: plx_plex::plex::ServerId,
+    rk: &str,
+) -> plx_data::metadata::PreplayTracks {
+    loaded_page(meta, sid, rk)
+        .and_then(|d| meta.preplay_tracks(sid, d.play_rk(), crate::detail::taken_version(d)))
+        .unwrap_or_else(|| empty_tracks(sid, rk))
+}
+
+/// A page that cannot say what it offers: nothing to pick, rather than another item's tracks.
+pub(crate) fn empty_tracks(sid: plx_plex::plex::ServerId, rk: &str) -> plx_data::metadata::PreplayTracks {
+    plx_data::metadata::PreplayTracks {
+        sid,
+        rk: rk.to_string(),
+        kind: String::new(),
+        show_rk: String::new(),
+        part: String::new(),
+        audio: Vec::new(),
+        subs: Vec::new(),
+        pick: None,
+    }
+}
+
+/// **The ratingKey a Select Version row selects for**, the subject of its accessibility id: the page's Play pill's own
 /// (`detail::hero_control_subject(Play, ..)`: on a show the episode the hero plays, else the page's item), because
-/// the row's OK delivers `AppMsg::PlayVersion` to that page, which plays it as its Play pill would. It lives here
+/// the row's OK delivers `AppMsg::SelectVersion` to that page, which selects it for what its Play pill plays. It lives here
 /// because a panel may not name the page's module (`ci/check-deps.sh`, `sibling`), and it reads the page off
 /// the host's metadata view, the way the mount does.
 pub(crate) fn versions_subject<H: MetadataLike>(cx: &Cx<'_, H>, arg: &crate::versions_panel::VersionsArg) -> Option<String> {
+    // On the failure screen the rows pick a file of the failed item itself, not of a page's hero.
+    if let crate::versions_panel::Source::Failed { .. } = arg.source {
+        return Some(arg.rk.clone());
+    }
     let d = versions_page(H::metadata(cx), arg)?;
-    crate::detail::play_subject(d).map(str::to_owned)
+    Some(d.play_rk().to_owned())
+}
+
+/// **The tracks a Preplay panel offers** ([`crate::preplay_panel::Source`]): on a Detail page the ones
+/// of the item its hero plays (`MetadataView::preplay_tracks`; the page's own item, or a show's hero
+/// episode, `Detail::play_rk`); on the failure screen the playing item's own lists, addressed
+/// to the failed attempt's part. A page that cannot say gets an empty set, so the panel opens
+/// with nothing to pick rather than naming another item's tracks.
+pub(crate) fn preplay_tracks_of(meta: plx_data::metadata::MetadataView<'_>, arg: &crate::preplay_panel::PreplayArg) -> plx_data::metadata::PreplayTracks {
+    use crate::preplay_panel::Source;
+    match arg.source {
+        Source::Page => page_preplay_tracks(meta, arg.sid, &arg.rk),
+        Source::Failed { part_id, pick } => meta
+            .failed_tracks(arg.sid, &arg.rk, part_id, pick)
+            .unwrap_or_else(|| empty_tracks(arg.sid, &arg.rk)),
+    }
 }
 
 /// The slot ranges to project, sorted and merged, clamped to `total`. Shared by the sliding-window
@@ -1326,6 +1488,11 @@ pub enum ContentReq {
     Present(ContentArg),
     Back,
     Play { play: PlayIntent, resume_ns: i64 },
+    /// **The viewer selected a version** of the item `(sid, rk)` on the Select Version list: the app
+    /// remembers it for the profile (`route::choose_version`), which is what Resume, Play and the
+    /// page's facts line read. A request, not a write from the screen's step, as the track picks
+    /// are. Starts nothing.
+    SelectVersion { sid: plx_plex::plex::ServerId, rk: String, media: plx_plex::plex::MediaId },
     /// Start a hero preview. Does not push the player route.
     PreviewStart {
         sid: plx_plex::plex::ServerId,
@@ -1358,6 +1525,17 @@ pub enum ContentReq {
     /// all.
     PreviewSeek(i64),
     ItemMenu,
+    /// **Commit a track pick made before playback** (#1532, `screens::preplay_panel`): the selection
+    /// PUT and, for an episode, the show's track memory. Addressed to the loop because the PUT is
+    /// queued off the frame thread; the store patch that makes the first start plan the pick is the
+    /// panel's own `AppFx::Store`.
+    /// `source` says where the tracks were read from: a pick on the failure screen is also HELD for the
+    /// retry (`route::hold_pick_for_retry`), which a pick on a page has no attempt to hand it to.
+    CommitPreplayPick {
+        tracks: plx_data::metadata::PreplayTracks,
+        sel: plx_appkit::preplay_tracks::Selection,
+        source: crate::preplay_panel::Source,
+    },
     /// **Present one of the Detail page's own panels** on the container tree (spec §6.2's
     /// "page-owned panels"). The page names WHICH and supplies whatever the panel needs to place
     /// itself; the loop knows the style and the page's identity, so neither is on this request.
@@ -1381,9 +1559,18 @@ pub enum ContentPanel {
     /// Fork Nuvio: an episode still opens the SAME picker for that episode: `item` names it
     /// instead of the page's own item, so the shim lists ITS addon streams and a pick plays it.
     AltSources { anchor: [u32; 4], item: Option<String> },
-    /// *Play Version* (`screens::versions_panel`), anchored to the drawn rect of the disc that
+    /// *Select Version* (`screens::versions_panel`), anchored to the drawn rect of the disc that
     /// opened it, as [`Self::AltSources`] is to its pill.
-    Versions { anchor: [u32; 4] },
+    /// `opener` is the page's entry and the hero control the panel grows out of (the `…` button when
+    /// the menu handed the row over, else the disc itself): the page leaves it out of its own pass and
+    /// the opener lift draws it at the morph's alpha (`Screen::opener`).
+    Versions { anchor: [u32; 4], opener: (plx_machine::machine::EntryId, u32) },
+    /// *Audio & Subtitles* before playback (`screens::preplay_panel`, #1532), anchored to the drawn
+    /// rect of what opened it (the hero's disc; the `…` menu hosts the same pages inside itself). **The entry point for any
+    /// host**: send `ContentReq::Panel(ContentPanel::PreplayTracks { anchor })` from the Detail
+    /// page; the subject is the page's `(sid, rk)` and the panel reads the tracks of the item the
+    /// hero PLAYS (`Detail::play_rk`: a show page's hero episode, never the show).
+    PreplayTracks { anchor: [u32; 4], opener: (plx_machine::machine::EntryId, u32) },
     /// *Track information* (`screens::tracks_panel`), opened at 1-based `page`. Every interactive
     /// opening passes 1; `/tmp/plxnative-tracks=<n>` is the only caller that does not, and it is
     /// what makes a headless capture of page 2 possible at all.
@@ -1399,6 +1586,15 @@ pub enum ContentPanel {
     /// About sheet (`screens::about_panel`) reading the collection store's current collection; it
     /// carries nothing, for `Bio`'s reason.
     CollectionAbout,
+    /// **Number entry** (`screens::channel_entry_panel`): the Live TV page's channel-number panel, opened by a digit
+    /// typed on the What's on page. `first` is that digit (0-9). It takes no subject: the lineup is the Live TV
+    /// store's and nothing is playing under the page.
+    ChannelEntry { first: u8 },
+    /// **Browse's filter menu** (`screens::livetv::filter_menu`): the Live TV page's filter control opens it. `chosen` is the
+    /// filter in force (the row it opens on), `anchor` the drawn rect of the control it grows out of (bit-preserving) and
+    /// `opener` that control, the page's entry and element, which the page leaves out of its own pass and the opener lift
+    /// draws. It takes no subject: the filter is the page's own.
+    LiveTvFilter { chosen: crate::livetv::browse::Filter, anchor: [u32; 4], opener: (plx_machine::machine::EntryId, u32) },
 }
 
 impl ContentPanel {
@@ -1443,7 +1639,7 @@ impl ContentPanel {
                     }),
                 )
             }
-            Self::Versions { anchor } => {
+            Self::Versions { anchor, opener } => {
                 let (sid, rk) = subject?;
                 (
                     Style::Compact,
@@ -1452,9 +1648,34 @@ impl ContentPanel {
                         sid,
                         rk: rk.to_string(),
                         anchor,
+                        opener: Some(opener),
+                        source: crate::versions_panel::Source::Page,
                     }),
                 )
             }
+            Self::PreplayTracks { anchor, opener } => {
+                let (sid, rk) = subject?;
+                (
+                    Style::Compact,
+                    AppArg::PreplayPanel(crate::preplay_panel::PreplayArg {
+                        host,
+                        sid,
+                        rk: rk.to_string(),
+                        anchor,
+                        opener: Some(opener),
+                        source: crate::preplay_panel::Source::Page,
+                    }),
+                )
+            }
+            // Over a page the panel is a compact surface, so the page under it stays live and cached.
+            Self::ChannelEntry { first } => (
+                Style::Compact,
+                AppArg::ChannelEntry(crate::channel_entry_panel::ChannelEntryArg::opened_by(host, first, None)),
+            ),
+            Self::LiveTvFilter { chosen, anchor, opener } => (
+                Style::Compact,
+                AppArg::LiveTvFilter(crate::livetv::filter_menu::LiveTvFilterArg { host, chosen, anchor, opener }),
+            ),
             Self::Tracks { page } => (
                 Style::Alert,
                 AppArg::TracksPanel(crate::tracks_panel::TracksPanelArg { page }),
@@ -1561,6 +1782,8 @@ pub trait MetadataLike: AppLike + Sized {
 pub trait HomeLike: AppLike<Memory = PageMemory> + ScreenInputsLike + Sized {
     fn clock_facts<'a>(cx: &Cx<'a, Self>) -> Option<&'a plx_plex::plex::ClockFacts>;
     fn hubs<'a>(cx: &Cx<'a, Self>) -> plx_data::pms::HubsView<'a>;
+    fn home_livetv<'a>(_cx: &Cx<'a, Self>) -> Option<plx_data::livetv::LiveTvView<'a>> { None }
+    fn home_wall(_cx: &Cx<'_, Self>) -> Option<plx_ui::fmt::Wall> { None }
 }
 
 /// A host publishing the Live TV store's retained view for this frame.
@@ -1577,6 +1800,13 @@ pub trait LiveTvLike: AppLike<Memory = PageMemory> + Sized {
     fn wall(_cx: &Cx<'_, Self>) -> Option<plx_ui::fmt::Wall> {
         None
     }
+    /// **The Unix second of this frame's clock**, with or without a zone: what a page that only needs WHEN (the
+    /// Guide's board is laid out against the guide's UTC schedule) reads, so a zone the platform cannot read
+    /// costs it its clock words and not its content. By default the wall's second; `AppHost` answers the
+    /// publication's own, which has the instant where the wall has none.
+    fn instant(cx: &Cx<'_, Self>) -> Option<i64> {
+        Self::wall(cx).map(|wall| wall.unix_s())
+    }
 }
 
 /// A host that publishes this frame's playback session (spec §2.3). The player's owned screens
@@ -1587,6 +1817,14 @@ pub trait PlayerLike: AppLike<Memory = PageMemory> + ScreenInputsLike + Sized {
     fn session<'a>(cx: &Cx<'a, Self>) -> &'a plx_media::route::PlaybackSession;
     /// Viewer pause intent sampled by the host at this frame's Tick boundary.
     fn transport_paused(cx: &Cx<'_, Self>) -> bool;
+    /// **The Live TV lineup, in number order**: what the live player zaps through (CH+, CH-). Empty where
+    /// a host has none, and a live channel then steps nowhere.
+    ///
+    /// CONTRACT FREEZE: a provided method so every existing host compiles; `AppHost` (`src/app/bridge.rs`) answers
+    /// it with the store's view.
+    fn lineup<'a>(_cx: &Cx<'a, Self>) -> &'a [plx_data::livetv::Channel] {
+        &[]
+    }
 }
 
 pub trait SearchLike: AppLike<Memory = PageMemory> + ScreenInputsLike + Sized {
@@ -1679,11 +1917,14 @@ pub(crate) fn run_person_fixture(store: &mut plx_data::stores::person::PersonSto
 
 /// The application's messages (spec §3.1).
 pub enum AppMsg {
+    /// None acknowledges admission; Some is the one terminal result.
+    MediaDelete(Option<plx_plex::plex::DeleteResult>),
     /// Pure observation of the actual visible Watch opportunity after a successful final swap.
     /// Frame/entry/instance addressing and one-shot admission belong to Dispatcher.
     PlayerPresented { watch: Option<plx_appkit::skip_policy::OfferId>, paired: bool },
     AutoSkipResolved { id: plx_appkit::skip_policy::OfferId, outcome: plx_appkit::skip_policy::OfferOutcome },
     PlaybackTrace(plx_os::playback_trace::Status),
+    PacketProbe(plx_os::tv::packet_probe::Status),
     Session(plx_session::auth::owner::SessionEvent),
     Consent(ConsentCmd),
     /// A command of the player-HUD package store, delivered to [`MachineId::Huds`].
@@ -1722,7 +1963,7 @@ pub enum AppMsg {
     AltSourceOpen(ContentArg),
     // Fork Nuvio: the in-process shim's Streams overlay commits a ranked stream through
     // `/nuvio/select`; the Detail page must re-read its reconciliation when that selection lands.
-    // Upstream's new Play Version and player messages are independent and are kept.
+    // Upstream's new Select Version and player messages are independent and are kept.
     NuvioStreamSelected,
     // Fork Nuvio: an addressed answer from the application's Nuvio shim worker. Carried on
     // `ScreenEvent::Async` so it reaches only the screen instance named in the [`NuvioReply`].
@@ -1730,6 +1971,14 @@ pub enum AppMsg {
     /// The *Play Version* surface committed a row: play that version of the page's item, as its
     /// Play pill would (resuming). The surface names the version and the page plays it.
     PlayVersion(plx_plex::plex::MediaId),
+    /// The *Select Version* surface committed a row: that version is the file Play and Resume
+    /// start for the page's item from now on. It plays nothing. The surface names the version and
+    /// the page reports the choice (`ContentReq::SelectVersion`), so "what Play means on this
+    /// page" stays in one place.
+    SelectVersion(plx_plex::plex::MediaId),
+    /// A row of the hero's … menu was chosen: the page performs `ctl` exactly as its own round button
+    /// would, anchoring a panel on `anchor`, the rect the menu hung off.
+    HeroCtl { ctl: HeroCtl, anchor: [u32; 4] },
     /// **A `toggle_section` command was performed** (`app::playback::perform_hud_command`, from a tab's
     /// OK or click or from a package's disc): the player page opens that section if it is closed and closes it
     /// if it is open, under the package's policy. The page owns the sections ([`crate::player::input::Sections`]),
@@ -1746,6 +1995,20 @@ pub enum AppMsg {
     PlayerStart { now: u32, hud_ms: u32 },
     PlayerPinHud { now: u32, duration_ms: u32, tab: Option<i32> },
     PlayerSlot { slot: plx_appkit::player_hud::ControlSlot, primary: bool },
+    /// **Seat the Live TV page on the channel the player left** (Live TV PR4), delivered to the page the player was
+    /// launched from, which is covered while the player is up. The page keeps it and seats the channel's card when it
+    /// is restored: its Recent tile, else the row it belongs to. Named by identity (server, DVR, key).
+    LiveTvSeat { sid: plx_plex::plex::ServerId, dvr: String, channel: String },
+    /// **Browse's filter menu chose a filter** (Live TV PR7, `screens::livetv::filter_menu`), delivered to the Live TV page that
+    /// opened it. The page is the filter's only owner: it changes it on this message and nowhere else.
+    LiveTvFilterPicked(crate::livetv::browse::Filter),
+    /// **The app took no request for the tune the player asked for** (`PlayerReq::Tune`): its zap ends on this word, not
+    /// on an inference from timing.
+    LiveTuneRefused,
+    /// **Number entry chose a channel** (Live TV PR5), delivered by `screens::channel_entry_panel` to the instance that
+    /// opened it. The What's on page plays it through its own play path; the live player hands it to its zap machine
+    /// (`ZapEvent::Jump`), which makes the one `PlayerReq::Tune`. Named by identity (server, DVR, key).
+    LiveChannelPicked { sid: plx_plex::plex::ServerId, dvr: String, channel: String },
     PlayerFollowRow { slot: plx_appkit::player_hud::ControlSlot, now: u32 },
     PlayerCancelNext { decline: bool },
     PlayerHudCommand { command: plx_appkit::player_hud::command::HudCommand, now: u32 },
@@ -1854,8 +2117,8 @@ pub mod word {
     pub const PICKER: &str = "picker";
     /// The Player HUD page (`screens::hud_settings`), a page of the Settings family's inner stack.
     pub const PLAYER_HUD: &str = "player-hud";
-    /// The Language page, the Diagnostics page and the Under posters pages (`screens::settings`,
-    /// `settings_diagnostics`, `settings_under_posters`): pages of the Settings family's inner stack, each its own
+    /// The Language page, the Diagnostics page, the Library order page and the Under posters pages (`screens::settings`,
+    /// `settings_diagnostics`, `settings_library_order`, `settings_under_posters`): pages of the Settings family's inner stack, each its own
     /// `overlay=` word. The two details pickers answer one word PER KIND (`DetailsPage::name`) so a scene
     /// that boots the Show picker cannot be satisfied by the Movie one. Several are hyphenated, which is why
     /// `tests/run.py` captures an overlay word as `[\w-]+`.
@@ -1865,6 +2128,7 @@ pub mod word {
     pub const ADDONS: &str = "addons";
     // Fork Nuvio: Settings > Profiles' route/heartbeat word.
     pub const NUVIO_PROFILES: &str = "nuvio-profiles";
+    pub const LIBRARY_ORDER: &str = "library-order";
     pub const UNDER_POSTERS: &str = "under-posters";
     pub const UNDER_POSTERS_MOVIE: &str = "under-posters-movie";
     pub const UNDER_POSTERS_SHOW: &str = "under-posters-show";
@@ -1991,6 +2255,27 @@ impl RepeatGate {
         }
         due
     }
+    /// Admit at an AVERAGE of one step per `step_ms` whatever the source's own cadence:
+    /// the schedule advances by `step_ms` from the last admission rather than restarting at
+    /// `now`, so a 50 ms or 100 ms hardware repeat paced at 110 ms yields ~110 ms instead of
+    /// the 150 / 200 ms `ready_every`'s `last = now` rounds it up to. A gap of at least two
+    /// steps re-bases on `now`, so a pause (or a source slower than `step_ms`) never banks a burst.
+    pub fn paced(&mut self, now: u32, step_ms: u32) -> bool {
+        let Some(last) = self.last else {
+            self.last = Some(now);
+            return true;
+        };
+        let since = now.wrapping_sub(last);
+        if since < step_ms {
+            return false;
+        }
+        self.last = Some(if since - step_ms < step_ms {
+            last.wrapping_add(step_ms)
+        } else {
+            now
+        });
+        true
+    }
     /// **A fresh press restarts the cadence from itself.** The press is acted on unconditionally
     /// by its own arm — a fresh press is never swallowed by the cadence of the press before it —
     /// and this records it as the step it is, so the FIRST hardware repeat of the new hold waits a
@@ -2015,9 +2300,16 @@ impl RepeatGate {
 /// cadence has to be applied by the surface that receives it. Same number, same feel, one owner.
 pub const PANEL_REPEAT_MS: u32 = 110;
 
+/// **The cadence a held direction walks a card page (shelves and grids) at**, in ms.
+///
+/// Matches Apple TV's measured ~100 ms/card cruise (~9 cards/s) while reusing
+/// [`PANEL_REPEAT_MS`] rather than inventing a second cadence; Settings, Consent and Legal
+/// stay on [`RepeatGate::STEP_MS`] (160 ms) because a row of text is not a glance.
+pub const CARD_REPEAT_MS: u32 = PANEL_REPEAT_MS;
+
 #[cfg(test)]
 mod repeat_gate_tests {
-    use super::{RepeatGate, PANEL_REPEAT_MS};
+    use super::{RepeatGate, CARD_REPEAT_MS, PANEL_REPEAT_MS};
 
     #[test]
     fn a_gate_admits_the_first_step_then_holds_the_cadence() {
@@ -2055,6 +2347,68 @@ mod repeat_gate_tests {
         gate.rearm(1_115);
         assert!(!gate.ready_every(1_165, PANEL_REPEAT_MS), "the repeat behind a fresh press waits");
         assert!(gate.ready_every(1_225, PANEL_REPEAT_MS));
+    }
+
+    #[test]
+    fn paced_averages_card_cadence_for_50ms_and_100ms_hardware_repeats() {
+        let mut gate_50 = RepeatGate::IDLE;
+        let admitted_50: Vec<u32> = (0..=1100)
+            .step_by(50)
+            .filter(|&now| gate_50.paced(now, CARD_REPEAT_MS))
+            .collect();
+        assert_eq!(admitted_50, vec![0, 150, 250, 350, 450, 550, 700, 800, 900, 1000, 1100]);
+
+        let mut gate_100 = RepeatGate::IDLE;
+        let admitted_100: Vec<u32> = (0..=1100)
+            .step_by(100)
+            .filter(|&now| gate_100.paced(now, CARD_REPEAT_MS))
+            .collect();
+        assert_eq!(admitted_100, vec![0, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100]);
+
+        // Jittered 45–60 ms repeats over 2.2 s still average right around 110 ms/step.
+        let mut gate_jitter = RepeatGate::IDLE;
+        let mut t = 0u32;
+        let mut count = 0u32;
+        for (i, gap) in [45u32, 60, 52, 48, 55].into_iter().cycle().enumerate() {
+            if t > 2_200 {
+                break;
+            }
+            if gate_jitter.paced(t, CARD_REPEAT_MS) {
+                count += 1;
+            }
+            t += gap + ((i as u32) % 3);
+        }
+        assert!((19..=22).contains(&count), "expected ~20 steps over 2.2 s, got {count}");
+    }
+
+    #[test]
+    fn paced_rebases_after_pause_and_handles_slow_source_and_tick_wrap() {
+        let mut gate = RepeatGate::IDLE;
+        assert!(gate.paced(0, CARD_REPEAT_MS));
+        assert!(gate.paced(300, CARD_REPEAT_MS), "gap >= 2*step advances and re-bases on now");
+        assert!(!gate.paced(350, CARD_REPEAT_MS), "must not bank a burst after pause");
+        assert!(gate.paced(410, CARD_REPEAT_MS));
+
+        let mut slow = RepeatGate::IDLE;
+        let mut admitted = 0u32;
+        for i in 0..30 {
+            if slow.paced(i * 115, CARD_REPEAT_MS) {
+                admitted += 1;
+            }
+        }
+        assert_eq!(admitted, 30, "slower-than-cadence source admits every beat once");
+
+        let mut zero = RepeatGate::IDLE;
+        assert!(zero.paced(10, 0));
+        assert!(zero.paced(10, 0));
+
+        let mut wrap = RepeatGate::IDLE;
+        let at = u32::MAX - 50;
+        assert!(wrap.paced(at, CARD_REPEAT_MS));
+        assert!(!wrap.paced(at.wrapping_add(100), CARD_REPEAT_MS));
+        assert!(wrap.paced(at.wrapping_add(110), CARD_REPEAT_MS));
+        assert!(!wrap.paced(at.wrapping_add(210), CARD_REPEAT_MS));
+        assert!(wrap.paced(at.wrapping_add(220), CARD_REPEAT_MS));
     }
 }
 
@@ -2209,6 +2563,18 @@ pub enum AppArg {
     /// The Detail page's *Play Version* list (§6.2's page-owned panels), anchored to the hero disc
     /// that opened it, [`Self::AltSources`]'s shape.
     VersionsPanel(crate::versions_panel::VersionsArg),
+    /// *Audio & Subtitles* before playback (`screens::preplay_panel`, #1532): presented over the
+    /// Detail page (`Source::Page`) or over the playback failure screen (`Source::Failed`).
+    PreplayPanel(crate::preplay_panel::PreplayArg),
+    /// **Number entry** (`screens::channel_entry_panel`, Live TV PR5): the channel-number panel a typed digit opens, over
+    /// the What's on page (`Style::Compact`) or over the live player (`Style::PlayerPanel`). It carries the host
+    /// instance the pick is reported to, the digits that opened it (one key, or several that arrived in the same frame
+    /// and were folded in by `AppArg::absorb`) and the channel already on screen.
+    ChannelEntry(crate::channel_entry_panel::ChannelEntryArg),
+    /// **Live TV Browse's filter menu** (`screens::livetv::filter_menu`, PR7): the four filters, in a glass panel that grows out
+    /// of the filter control on the page's header row. It carries the Live TV instance the pick is reported to, the filter in
+    /// force, the control's drawn rect and the control itself (the opener lift's).
+    LiveTvFilter(crate::livetv::filter_menu::LiveTvFilterArg),
     /// The Detail page's *Track information* sheet (§6.2's page-owned panels). It carries only the
     /// 1-based PAGE the sheet opens at — a boot address like `Settings`'s root, not an identity —
     /// because the sheet describes `metadata::current()` and the host it is presented over is the
@@ -2310,7 +2676,7 @@ impl AppArg {
             Self::Settings(_) | Self::FirstRunConsent(_) | Self::LibraryMenu(_)
             | Self::AccountMenu | Self::WatchlistMenu(_) | Self::ItemMenu(_)
             | Self::PlayerOverlay(_) | Self::AltSources(_) | Self::VersionsPanel(_)
-            | Self::TracksPanel(_) | Self::AboutPanel | Self::PersonBio | Self::CollectionAbout => ("", Surface),
+            | Self::PreplayPanel(_) | Self::ChannelEntry(_) | Self::LiveTvFilter(_) | Self::TracksPanel(_) | Self::AboutPanel | Self::PersonBio | Self::CollectionAbout => ("", Surface),
         };
         RouteProbe { word, kind }
     }
@@ -2323,14 +2689,27 @@ impl AppArg {
     pub fn is_library_family(&self) -> bool {
         matches!(self, AppArg::Library | AppArg::LibraryCollections { .. } | AppArg::LibraryRecommended { .. })
     }
+
+    /// **A second request for this surface arrived while the first is still parked** (two keys in one frame, before
+    /// the commit that mounts it): the surface is one, so the later request is folded into the parked argument
+    /// rather than presented again. Only number entry carries anything to fold (its later digits); every other
+    /// surface's second request is simply refused by the caller.
+    pub fn absorb(&mut self, later: &AppArg) {
+        if let (AppArg::ChannelEntry(parked), AppArg::ChannelEntry(later)) = (self, later) {
+            parked.absorb(later);
+        }
+    }
 }
 
 pub const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,LibraryCollections{section:u32},LibraryRecommended{section:u32},Search,Watchlist,LiveTv,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Filmography{sid:u32,key:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str},Catalog{hex:str}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,LibraryFavourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
      PlayerOverlay{Tracks(tab:i32),Info,Chapters,More(page:u8)},\
      AltSources{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
-     VersionsPanel{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
+     VersionsPanel{host:u32,sid:u32,rk:str,anchor:[u32;4],opener:Option<{entry:u32,elem:u32}>},\
+     PreplayPanel{host:u32,sid:u32,rk:str,anchor:[u32;4],opener:Option<{entry:u32,elem:u32}>,source:{Page,Failed{part_id:u64}}},\
+     ChannelEntry{host:u32,digits:str,playing:Option<{sid:u32,dvr:str,channel:str}>},\
+     LiveTvFilter{host:u32,chosen:u32,anchor:[u32;4],opener:{entry:u32,elem:u32}},\
      TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,AccountMenu,\
-     ItemMenu{sid:u32,rk:str,kind:{Card{from_deck:bool,type:u32},Episode{mark:u32},Season{mark:u32},Catalog{state:u32},WatchlistAdd{hex:str}},\
+     ItemMenu{sid:u32,rk:str,kind:{Card{from_deck:bool,type:u32},Episode{mark:u32},Season{mark:u32},Catalog{state:u32},WatchlistAdd{hex:str},HeroOverflow{rows:len,delete:Option<{kind:u32,rk:str,title:str,show_rk:str}>}},\
      host:u32,focus:Option<{entry:u32,elem:u32}>,anchor:[u32;4],loaded_episode:bool,from_home:bool,catalog:Option<{guid:str}>},\
      WatchlistMenu{host:u32,options:{type:u32,sort:u32,descending:bool,show:u32},anchor:[u32;4]}}";
 
@@ -2375,6 +2754,12 @@ impl LogicalState for AppArg {
             Self::WatchlistMenu(arg) => { c.u32(13); arg.write(c); }
             // 14, forward of the Watchlist menu's 13.
             Self::VersionsPanel(arg) => { c.u32(14); arg.write(c); }
+            // 15, forward of the Versions panel's 14.
+            Self::PreplayPanel(arg) => { c.u32(15); arg.write(c); }
+            // 16, forward of the Audio & Subtitles panel's 15.
+            Self::ChannelEntry(arg) => { c.u32(16); arg.write(c); }
+            // 17, forward of number entry's 16.
+            Self::LiveTvFilter(arg) => { c.u32(17); arg.write(c); }
             // The seven PAGE variants keep the canon bytes `Legacy(Route)` wrote — a `0` tag and
             // then the route's own — so a recording taken before the fold and one taken after are
             // byte-comparable at every page frame. Only the SHAPE STRING moved, which is what the
@@ -2426,6 +2811,9 @@ impl plx_ui::screen::ScreenArg for AppArg {
             | AppArg::PlayerOverlay(_)
             | AppArg::AltSources(_)
             | AppArg::VersionsPanel(_)
+            | AppArg::PreplayPanel(_)
+            | AppArg::ChannelEntry(_)
+            | AppArg::LiveTvFilter(_)
             | AppArg::TracksPanel(_)
             | AppArg::AboutPanel
             | AppArg::PersonBio
@@ -2485,6 +2873,12 @@ impl plx_ui::screen::ScreenArg for AppArg {
             AppArg::Content(ContentArg::Catalog { .. }) => 27,
             // 30, forward of the Recommended page's 29.
             AppArg::VersionsPanel(_) => 30,
+            // 32, forward of the Live TV page's 31.
+            AppArg::PreplayPanel(_) => 32,
+            // 33, forward of the Audio & Subtitles panel's 32.
+            AppArg::ChannelEntry(_) => 33,
+            // 34, forward of number entry's 33.
+            AppArg::LiveTvFilter(_) => 34,
         })
     }
     fn title(&self) -> Option<&str> {
@@ -2610,9 +3004,17 @@ where
                 crate::alt_sources::AltSourcesScreen::new(entry, arg.clone(), H::metadata(cx)),
             ),
             AppArg::VersionsPanel(arg) => {
-                let versions = versions_page(H::metadata(cx), arg).map_or(&[][..], crate::detail::hero_versions);
-                Box::new(crate::versions_panel::VersionsPanelScreen::new(entry, arg.clone(), versions, H::screen_inputs(cx).can_play()))
+                let (versions, taken) = versions_of(H::metadata(cx), arg);
+                Box::new(crate::versions_panel::VersionsPanelScreen::new(entry, arg.clone(), versions, taken, H::screen_inputs(cx).can_play()))
             }
+            AppArg::PreplayPanel(arg) => {
+                let tracks = preplay_tracks_of(H::metadata(cx), arg);
+                Box::new(crate::preplay_panel::PreplayPanelScreen::new(entry, arg.clone(), tracks))
+            }
+            AppArg::ChannelEntry(arg) => {
+                Box::new(crate::channel_entry_panel::ChannelEntryScreen::new(entry, arg.clone(), H::livetv(cx).channels))
+            }
+            AppArg::LiveTvFilter(arg) => Box::new(crate::livetv::filter_menu::new(entry, *arg)),
             AppArg::TracksPanel(arg) => Box::new(
                 crate::tracks_panel::TracksPanelScreen::new(entry, *arg),
             ),
@@ -2813,6 +3215,27 @@ pub fn every_surface_arg() -> Vec<AppArg> {
             sid: plx_plex::plex::ServerId::UNSET,
             rk: "1".into(),
             anchor: [0; 4],
+            opener: None,
+            source: crate::versions_panel::Source::Page,
+        }),
+        AppArg::PreplayPanel(crate::preplay_panel::PreplayArg {
+            host: plx_machine::machine::InstanceId(1),
+            sid: plx_plex::plex::ServerId::UNSET,
+            rk: "1".into(),
+            anchor: [0; 4],
+            opener: None,
+            source: crate::preplay_panel::Source::Page,
+        }),
+        AppArg::ChannelEntry(crate::channel_entry_panel::ChannelEntryArg {
+            host: plx_machine::machine::InstanceId(1),
+            digits: "2".into(),
+            playing: None,
+        }),
+        AppArg::LiveTvFilter(crate::livetv::filter_menu::LiveTvFilterArg {
+            host: plx_machine::machine::InstanceId(1),
+            chosen: crate::livetv::browse::Filter::OnNow,
+            anchor: [0; 4],
+            opener: (EntryId(0), 0),
         }),
         AppArg::TracksPanel(crate::tracks_panel::TracksPanelArg { page: 1 }),
         AppArg::AboutPanel,
@@ -2831,6 +3254,9 @@ pub fn every_surface_arg() -> Vec<AppArg> {
             | AppArg::WatchlistMenu(_)
             | AppArg::AltSources(_)
             | AppArg::VersionsPanel(_)
+            | AppArg::PreplayPanel(_)
+            | AppArg::ChannelEntry(_)
+            | AppArg::LiveTvFilter(_)
             | AppArg::TracksPanel(_)
             | AppArg::AboutPanel
             | AppArg::PersonBio
@@ -2918,6 +3344,9 @@ pub const SCREEN_SHAPES: &[&str] = &[
     crate::catalog::CatalogScreen::SHAPE,
     crate::versions_panel::SHAPE,
     crate::livetv::LiveTvScreen::SHAPE,
+    crate::preplay_panel::SHAPE,
+    crate::channel_entry_panel::SHAPE,
+    crate::livetv::filter_menu::SHAPE,
 ];
 
 /// The pin over [`SCREEN_SHAPES`] — bump it in the same edit that adds an entry, and say why.
@@ -3104,6 +3533,18 @@ pub const SCREEN_SHAPES: &[&str] = &[
 // (tag 13, with its `media:u64` id); `ARG_SHAPE` gains `VersionsPanel{host,sid,rk,anchor}` and
 // `screens::versions_panel::SHAPE` is appended. One bump; the three replay fixtures were
 // re-recorded against it; the previous pin was 0x209b_8063_1907_d7c8.
+// Preplay tracks (#1532): `AppArg` gains `PreplayPanel{host,sid,rk,anchor,source}` (canon tag 15, page id
+// 32) and `screens::preplay_panel::SHAPE` is appended; the previous pin was 0x17bd_9205_2e59_cd6e. The same
+// bump: the item menu's kind list gains `HeroOverflow{rows:len}` (canon kind tag 6: the hero's ... menu, its
+// row count), which the Detail hero's overflow already presented. The hero row (#1553) then moved it again:
+// `item_menu::SHAPE`'s `Action` gains `ctl:u32(Hero only)` (`Action::Hero(HeroCtl)`, canon tag 14). The
+// replay fixtures v13-owned-input-content and 13-by-id-filmography were re-recorded against the shape
+// (the app census is pinned in `app/recorder.rs`); this screen-half pin only
+// asserts the inventory, it is not a recorded value. The hero menus' morph then added `opener` to
+// `VersionsPanel` and `PreplayPanel` (`opener:Option<{entry:u32,elem:u32}>`): the control each grows out of.
+// Select Version and Audio & Subtitles then became pages of the hero `…` menu: the item menu's `Action` gains
+// `Pick(PickRow)` (canon tag 15) and its screen shape `depth:u32` (the page stack's depth). Previous pin:
+// 0x8e9e_7e81_3543_b640.
 // Immediate jump state adds SeekBurst target/time and the pending FF/REW tap flag.
 // The independent settings also update the Preferences and Picker state versions.
 // Previous pin: 0x3cf2_5b06_5ed9_8faa. Re-record the incompatible anchors through plxnative-rec.
@@ -3136,7 +3577,8 @@ pub const SCREEN_SHAPES: &[&str] = &[
 // fingerprint is re-baselined here (0x85ebfcad302c4b5) in the same edit as the shape itself.
 // Upstream: Filmography's add-only menu adds WatchlistAdd{hex} to ARG_SHAPE (canonical kind tag 5);
 // Live TV adds a route and a screen shape for the store status, shelves and current airings.
-const SCREEN_SHAPES_PIN: u64 = 0xe13e_5eec_6a32_71ff;
+const SCREEN_SHAPES_PIN: u64 = 0x428a_1620_ac5d_1b05;
+
 
 #[cfg(test)]
 mod arg_tests {
@@ -3514,6 +3956,9 @@ mod a11y_coverage_tests {
             AppArg::PlayerOverlay(_) => Covered("PlayerOverlay", crate::player::overlay_tests::player_overlay_conforms),
             AppArg::AltSources(_) => Covered("AltSources", crate::alt_sources::tests::focus_and_hit::alt_sources_conforms),
             AppArg::VersionsPanel(_) => Covered("VersionsPanel", crate::versions_panel::tests::versions_panel_conforms),
+            AppArg::LiveTvFilter(_) => Covered("LiveTvFilter", crate::livetv::filter_menu::tests::livetv_filter_conforms),
+            AppArg::PreplayPanel(_) => Covered("PreplayPanel", crate::preplay_panel::tests::preplay_panel_conforms),
+            AppArg::ChannelEntry(_) => Covered("ChannelEntry", crate::channel_entry_panel::tests::channel_entry_conforms),
             AppArg::TracksPanel(_) => Covered("TracksPanel", crate::tracks_panel::tests::tracks_panel_conforms),
             AppArg::AboutPanel => Covered("AboutPanel", crate::about_panel::tests::about_panel_conforms),
             AppArg::PersonBio => Covered("PersonBio", crate::person_bio::tests::person_bio_conforms),
@@ -3539,6 +3984,7 @@ mod a11y_coverage_tests {
             AppArg::Settings(page) => match page {
                 SettingsPage::Root => Covered("Settings::Root", || surface(SettingsPage::Root)),
                 SettingsPage::Language => Covered("Settings::Language", || surface(SettingsPage::Language)),
+                SettingsPage::LibraryOrder => Covered("Settings::LibraryOrder", || surface(SettingsPage::LibraryOrder)),
                 SettingsPage::UnderPosters => Covered("Settings::UnderPosters", || surface(SettingsPage::UnderPosters)),
                 SettingsPage::UnderPostersDetails(_) => Covered("Settings::UnderPostersDetails", || {
                     let mut namespaces = surface(SettingsPage::UnderPostersDetails(PosterKind::Movie));
@@ -3575,7 +4021,7 @@ mod a11y_coverage_tests {
     /// included), 5 `ContentArg`, 24 `SettingsPage` (Fork Nuvio: + Addons, + NuvioProfiles)
     /// and `FirstRunConsent`. A new arm fails [`coverage`] to compile, and then this to pass until
     /// the census below holds it too.
-    const ARMS: usize = 52;
+    const ARMS: usize = 56;
 
     /// **A value of every leaf arm** the table names: the registry's own page and surface censuses, plus
     /// the arms those leave out (Filmography and every Settings page).
@@ -3591,6 +4037,7 @@ mod a11y_coverage_tests {
             [
                 SettingsPage::Root,
                 SettingsPage::Language,
+                SettingsPage::LibraryOrder,
                 SettingsPage::UnderPosters,
                 SettingsPage::UnderPostersDetails(PosterKind::Movie),
                 SettingsPage::Contribute,

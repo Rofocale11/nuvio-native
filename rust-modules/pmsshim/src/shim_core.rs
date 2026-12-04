@@ -55,12 +55,20 @@ pub struct Handle {
     pub port: u16,
     pub token: String,
     pub shim: Arc<crate::shim_pms::Shim>,
+    server: crate::shim_http::Server,
 }
 
 impl Handle {
     /// `http://127.0.0.1:{port}` — what the app registers as its server and as plex.tv.
     pub fn origin(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Stop accepting connections, drain in-flight HTTP requests, and join the listener.
+    /// Inner addon/account workers are not joined. Sign-out is separate (`POST /nuvio/sign-out`);
+    /// shutdown does not silently erase account data.
+    pub fn shutdown(self) {
+        self.server.shutdown();
     }
 }
 
@@ -114,6 +122,6 @@ pub fn start_on(backend: Arc<dyn Backend>, cfg: Config, host: &str, port: u16) -
     }
     let s2 = shim.clone();
     let handler: Arc<crate::shim_http::Handler> = Arc::new(move |req: &crate::shim_http::Request| s2.handle(req));
-    std::thread::Builder::new().name("pmsshim".into()).spawn(move || crate::shim_http::serve(listener, handler))?;
-    Ok(Handle { port, token, shim })
+    let server = crate::shim_http::serve_handle(listener, handler)?;
+    Ok(Handle { port, token, shim, server })
 }

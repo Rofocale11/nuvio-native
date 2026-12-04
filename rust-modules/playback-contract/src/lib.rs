@@ -8,6 +8,7 @@ mod state;
 mod time;
 pub use time::MediaTimeMs;
 pub mod adaptive;
+pub mod arrival_drawdown;
 pub mod clock_debt;
 // Fork Nuvio: the four-profile startup prime's route facts travel across this boundary in a
 // fork-owned file so OpenRequest itself stays a neutral contract; see prime_plan.rs.

@@ -57,9 +57,10 @@ decode — are named in the last section and are not counted as fork additions.
 
 ## Playback
 
-- Part URLs answer **302** to the real stream URL; seeks reopen with `Range`. When an addon
-  requires request headers, the shim fetches the addon URL itself and serves it locally instead.
-  Credentials never cross origin.
+- Part URLs answer **302** to the real stream URL; seeks reopen with `Range`. A stream with
+  `behaviorHints.proxyHeaders` uses a shared `CurlSource` media byte proxy, preserving `Range`
+  and applying declared `proxyHeaders` request/response headers. External sidecars use the shim's local subtitle
+  endpoint. Credentials never cross origin.
 - TLS roots-mode fallback: addon/debrid hosts are verified against the TV store first and retried
   once against bundled Mozilla roots on a missing-issuer failure.
 - Cold media streams get a first-byte grace period; a torrent resolve waits for metadata and a

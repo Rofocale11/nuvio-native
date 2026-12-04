@@ -10,8 +10,7 @@ fn sid(n: u16) -> ServerId { ServerId::from_raw(n) }
 
 fn channel(server: u16, number: &str) -> Channel {
     Channel { sid: sid(server), dvr: "7".into(), channel: format!("C{number}"), vcn: number.into(),
-        name: format!("Channel {number}"), thumb: String::new(), now: String::new(), now_thumb: String::new(),
-        now_summary: String::new(), begins_at: 0, ends_at: 0 }
+        name: format!("Channel {number}"), thumb: String::new(), airings: Airings::default() }
 }
 fn key(server: u16, number: &str) -> RecentKey {
     RecentKey { sid: sid(server), dvr: "7".into(), channel: format!("C{number}") }
@@ -235,4 +234,24 @@ fn a_frame_with_no_time_asks_nothing_and_still_resolves_the_row() {
     let lit = LiveTvInput { now: Some(100), ..dark.clone() };
     stores.livetv_pump(&lit);
     assert!(stores.has_jobs(), "the next frame with a time asks");
+}
+
+#[test]
+fn recent_tiles_match_recent_in_order_and_update_on_publish() {
+    let keys = roster(1, &[(0, "machine-a")]);
+    let mut stores = Stores::default();
+    let first = [entry("machine-a", "1"), entry("machine-a", "3")];
+    stores.livetv_pump(&seated(&keys, &first));
+    stores.livetv.install_for_test(lineup(0, &["1", "2", "3"]));
+    assert!(stores.livetv_view().recent_tiles.is_empty());
+    stores.livetv_pump(&seated(&keys, &first));
+    let view = stores.livetv_view();
+    let tile_rks: Vec<_> = view.recent_tiles.iter().map(|t| t.rk.as_str()).collect();
+    assert_eq!(tile_rks, ["livetv:7:C3", "livetv:7:C1"]);
+    assert_eq!(view.recent_tiles.len(), view.recent.len());
+
+    let updated = [entry("machine-a", "1"), entry("machine-a", "3"), entry("machine-a", "2")];
+    stores.livetv_pump(&seated(&keys, &updated));
+    let tile_rks: Vec<_> = stores.livetv_view().recent_tiles.iter().map(|t| t.rk.as_str()).collect();
+    assert_eq!(tile_rks, ["livetv:7:C2", "livetv:7:C3", "livetv:7:C1"]);
 }

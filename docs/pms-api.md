@@ -1257,7 +1257,7 @@ mirrored in `img.rs`'s decode-budget note.
 
 | UI element | request (all `minSize=1`) | source aspect differs from the box → |
 |---|---|---|
-| Poster card | `width=250&height=375`, `url=thumb` | long side overshoots; cropped at draw (`art_uv`) |
+| Poster card | `width=250&height=375`, `url=thumb` | long side overshoots; cropped at draw (`art_uv`), except on Live TV's On now shelf (`RowStyle::PROGRAMME`), where art more than 8% off 2:3 is contained whole over its own blurred copy (`art_fit::place`), or, for a programme image with transparency, over the flat Recent-plate ground instead of a blur (`art_fit::CopySpec::ground`); Live TV's Channels shelf and Home's Recent channels row are not poster rows, they draw the 250 x 140 channel plate |
 | Landscape still (episode / shelf) | `width=420&height=236`, still → show art → poster | cropped at draw (`art_uv`) |
 | Person headshot, profile avatar | `width=300&height=300`, `url=thumb` | cropped at draw, headshots riding high (`Crop::Headshot`) |
 | Profile chip avatar | `width=128&height=128` | cropped at draw |
@@ -1265,6 +1265,7 @@ mirrored in `img.rs`'s decode-budget note.
 | Home hero backdrop | `width=1280&height=720`, `url=art` | overflowed off-panel (`Rect::cover`) |
 | Detail backdrop | `width=1920&height=1080`, `url=art` | overflowed off-panel (`Rect::cover`) |
 | Hero clearLogo | `width=600&height=240&format=png` | contained in its column (`hero_logo::fit`) |
+| Live TV channel logo (the 250 x 140 plate) | `width=436&height=168&format=png` (twice its slot, for the focus pop, as the logos are) | contained in the plate's 218 x 84 slot, sized by the mark's INK, not the canvas (a resizer pads a logo with clear texels): the request asks for the picture's ink box (`art_fit::Derive::Ink`), found once at decode, and the plate draws that window of the texture, a texel or two wider, and never past 2 px a texel (`hero_logo::fit_ink`); a logo with no visible texel draws the channel's name instead |
 
 ---
 
@@ -1361,6 +1362,7 @@ for the raw captures behind this table.
 | M7 | Enhanced remux plus an explicit `subtitleStreamID=<id>&subtitles=burn` for an embedded subtitle, instead of the `=embedded`/`=sidecar`/`=auto` shapes M4 measured | **Verified live (PMS 1.43.4, host, Guest identity, 2026-09-29)**, against our own transcode query shape plus `normalizeLoudness=1`. Enhanced remux + `subtitles=embedded`: video copy, the text subtitle is absent from the decision entirely, and a PGS one decides `unavailable` — confirming M4's refusal generalizes past SRT. Enhanced + `subtitles=burn` at a re-encode flavour (`videoResolution=3840x2160&maxVideoBitrate=60000`) on HDR10 4K sources, both SRT and PGS: video transcodes to HEVC 10-bit with `colorTrc` kept at `smpte2084` (confirmed by `ffprobe` on the output: `yuv420p10le`/`smpte2084`), the hardware encoder runs it, throughput measured 2.0–2.6× realtime, source resolution is kept (no downscale), and the PGS case's own decision reads `burn`. The SRT case lists no subtitle Stream in the decision at all even though the video is re-encoded — the burn happens, but the decision body gives no wire signal of it for a text track; a visual (on-screen) confirmation that the burned text actually appears is still pending the device run. The SAME sources with the enhancement OFF cost the identical video transcode — the burn itself is the cost, not the DSP params riding along with it. A Dolby Vision Profile 8 source asked to burn: PMS copies the video (`DOVIPresent=1` in the decision, matching the enhanced remux's video copy) and silently drops the subtitle — confirming `DisabledReason::DolbyVisionSubtitle`'s refusal is not just this app being conservative; the server itself cannot do both. Official Plex clients ask for `subtitles=burn` explicitly rather than relying on `=auto`'s refuse-then-decide path M4 found; this app now does the same: an embedded subtitle forces `remux: false` (a real re-encode, `EnhancementRoute::Burn`) carrying both the DSP params and the burn request in the one decision, so the subtitle is never silently dropped (superseding I6's "cannot share a route" for the embedded case). An external sidecar stays on the ordinary enhanced remux and is drawn by the app over it: a remux contract never names a subtitle (see M8), and picking or clearing a sidecar on a live remux rebuilds nothing. |
 | M8 | **UNMEASURED** — a remux (plain or enhanced) whose subtitle the app draws sends `subtitleStreamID=0&subtitles=none` on the transcode leg (`route::plan::transcode_spec`, `TranscodeSpec::client_subtitles`) | The spelling is the MDE handshake's client-rendered mode (`Client::mde_decision`), which PMS has accepted before; it has not been sent on a `/video/:/transcode/universal/decision` or `start.mkv` request. Expected: video copy, subtitle absent from the decision, no re-encode. A TV or host run must confirm PMS does not answer `auto`'s refuse-then-decide path or burn the part's own selected subtitle instead. **A TV run on 2026-10-06** showed PMS serving the Part to a fresh session id (`<live>-subs`) during a live remux, which is what the side reader (`player::subside`, `route::side_reader_target`) reads for an embedded subtitle. **Measured on the same TV (2026-10-06):** a Part `Range` read during a live remux answers 503 when it carries that remux session id and 206 with a fresh or absent session id; so a release from a remux (or burn) back to Direct Play (`route::decision::OriginalRecoveryPlan::direct_session`) probes and opens the Part on a freshly minted session id and stops the old remux once decoded frames confirm, while a release from a live hls encoder keeps that encoder's id (the Part shares its Streaming Resource). Whether `subtitles=none` on the start leg keeps the video a copy is still UNMEASURED: that run sent the dev trigger's remux with no subtitle selected. |
 | M9 | Enhanced remux (`directStream=1&directStreamAudio=1&boostDialog=1&subtitles=none`, `start.mkv`) of a Dolby Vision Profile 8 and a Profile 7 FEL source | **Measured 2026-10-19 (PMS 1.43.4.10903, host, Guest identity; the dev TV for the picture).** Both `/decision` answers copied the video (`decision=copy`), the decision Stream carrying `DOVIPresent=1` and the source's `DOVIProfile`. `ffprobe` of the output found the DOVI configuration record intact (P8: profile 8, compat 1; P7: profile 7, `el_present` 1, `bl_present` 1, compat 6), and the P7 output still carried its UNSPEC62 RPUs and UNSPEC63 enhancement-layer NALs. On the dev TV both played with the panel in Dolby Vision (Glasshouse `picture.dynamicRange`), the P7 one with the app's P7→P8.1 conversion armed on the remuxed stream. So a video copy keeps the declaration the file would have made as a direct play, and `route::plan::copied_video_dv` declares it. With an embedded subtitle selected the server instead re-encoded the video to burn it (`decision=transcode`), and no declaration is made. |
+| M10 | Soft WebVTT subtitle beside a COPIED video: `protocol=hls&directPlay=0&directStream=1&directStreamAudio=0&subtitles=auto` (no caps), `X-Plex-Client-Profile-Extra` adding two targets to the usual direct-play profile: `add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264,hevc&audioCodec=aac,ac3)` and `add-transcode-target(type=subtitleProfile&context=all&protocol=hls&container=webvtt&subtitleCodec=webvtt)`; `/decision` then `/start.m3u8` | **Measured 2026-11-26 (PMS 1.43.5.11079, host, Guest identity; read-only, every session stopped).** On a Dolby Vision Profile 8 source (E-AC-3 5.1, an English SRT the Part had selected) the decision is: video `copy` with `DOVIPresent=1` / `DOVIProfile=8` (`location=segments-av`), audio `transcode` to AAC (6 channels), subtitle `transcode` to `webvtt` at `location=segments-subs`. `container=mp4` (fMP4) gives the same decision. The master playlist carries `VIDEO-RANGE=PQ` and an `#EXT-X-MEDIA:TYPE=SUBTITLES` group (`DEFAULT=YES`, `FORCED=NO`) whose playlist lists one `.vtt` per 4 s; a segment holds `WEBVTT`, `X-TIMESTAMP-MAP=LOCAL:00:00.000,MPEGTS:900000`, timed cues and their text. `ffprobe` of the video: the fMP4 init segment carries the DOVI configuration record (profile 8, `bl_present_flag` 1, compatibility id 1, `hvc1`); the TS segment carries only the RPUs (frames show Dolby Vision RPU data), no container-level record. The master has NO `CODECS` / `SUPPLEMENTAL-CODECS` declaring DV. An SDR h264 source gives the same shape (copy, AAC, WebVTT). **Each piece is required:** without the webvtt target `subtitles=auto` burns (video `transcode`); with the h264-only HLS target our flavour sends today the video is re-encoded; `subtitles=embedded` or `sidecar` with both targets copies the video but leaves the subtitle `unavailable` (`location=sidecar-subs`); `subtitles=burn` re-encodes. A Profile 7 source with DTS 5.1 copied (`DOVIProfile=7`) only WITHOUT `videoResolution` / `maxVideoBitrate`; with the 3840x2160 / 60000 caps it transcoded. PGS is never WebVTT: `auto` burns it (video transcoded), `embedded` leaves it `unavailable`. An `srt` subtitle target on an http mkv remux changes nothing (the subtitle stays `unavailable`, as M4 and M7). `/decision` IGNORES `subtitleStreamID` (with and without `subtitles=burn`, with a selected subtitle or none): the subtitle named is the Part's own selected stream, which is set by `PUT /library/parts` (not exercised here: it writes the account's stream selection). **UNMEASURED:** playback on a TV of the subtitle group; Dolby Vision entry on the panel from this stream (TS or fMP4); seek and VTT timestamp offsets after a seek or restart; switching the subtitle; the `X-Plex-Client-Identifier` of a real TV (the probe used its own); the AAC channel count PMS delivers beyond the 6 reported by the decision; throughput beyond the first segments. |
 
 **Known device-only gap on M5 (`audio_enhancement_normalize_reset`, `tests/manifest.json`, 2026-09-29).**
 Admitting the Part before the trial (`admit_original_part`) does not close the 503 in every case (the admission and the trial now read the Part on a fresh session id rather than the remux's, per M8, which this entry predates; whether that closes the case below is unmeasured):
@@ -1752,12 +1754,12 @@ after a gap re-asks the server's titles whole. The tile flips when the answer la
 *Live-update gaps*). The same create or delete also moves that server's lists: one quiet Home refetch
 and one section-shelf invalidate (coalesced like a `stopped`'s), and one `BrowseCmd::ListingsChanged` for its
 library listings. **None of these four (the re-match, the refetch, the invalidate and the re-list) is made
-when the entry arrives.** A scan delivers about one finished entry a second for minutes, and over a remote
+when a feed entry arrives.** A scan delivers about one finished entry a second for minutes, and over a remote
 link one row read takes seconds, so re-reading on each entry kept every read the viewer scrolled to stuck in
 a queue (#1458). A server's entries wait for ITS feed to go quiet: the four are made once, when no library
 entry for that server has arrived for 10 s (`LIBRARY_QUIET_FRAMES`) or when 60 s
 (`LIBRARY_LONGEST_WAIT_FRAMES`) have passed since the oldest entry not yet spent, so a feed that never goes
-quiet still refreshes about once a minute; the next entry starts a new wait. The wait is counted in pumped frames and holds only library entries: a `stopped` session's
+quiet still refreshes about once a minute; the next entry starts a new wait. A delete the viewer made and the server confirmed (`NotifyOut::confirmed`) is not waited on: it ends its server's wait in the pump that carries it. The wait is counted in pumped frames and holds only library entries: a `stopped` session's
 refetch and invalidate, a feed gap's sweep and the read-backs above are not waited on, and the spacings
 downstream (5 s per quiet refetch, per section shelf and per re-match) still apply.
 PMS sends the same `finished` frame for a refreshed item as for a new one, so the open grid
@@ -1859,6 +1861,23 @@ XMLTV guide. The app's reads live in `rust-modules/plex/src/plex/livetv.rs`.
   `channelIdentifier`, `channelTitle`, `channelThumb`, `protocol` `livetv`, `beginsAt` and `endsAt`
   (Unix seconds), and a `Channel[]` tag. The comparison operator is part of the KEY (`beginsAt%3C=`).
   Adding `type=1,4` returned the same four rows.
+- **The window form (measured 2026-11-26, read-only, as Guest, on the maintainer's server):**
+  `GET /{epgIdentifier}/grid?beginsAt%3C={until}&endsAt%3E={now}` honours BOTH bounds, so `until` after `now` asks
+  for every airing that has not ended by `now` and begins by `until`. Asked with `until` = `now` it answered one airing for
+  the one channel of the lineup that has guide data (the lineup is 16 channels; the other 15, Pluto channels,
+  have none and appear in no answer); with `until` = `now` + 90 min, still one (the airing
+  ran past that); with `until` = `now` + 6 h, two (the airing on now and the one after it). An answer took 2-4 ms. This is
+  the Guide's read (`livetv::guide_path`): `until` is the store's `Reach` (the 90-minute window
+  that starts at the last half hour at or before `now`, or, once the reader has scrolled the board by half hours, the
+  later window's end plus one more step; Browse's Later today sets it to the end of the local day), which only grows
+  while the page is open and returns to the live window's end when it leaves. The far read is made when `Reach` grows
+  and again every 30 minutes; the scheduled reads in between ask for the live window alone (`until` = 0, widened to the
+  window's end) and the store keeps the far programmes the last far read answered. The Guide's window starts at the half hour at or before `now`, so a programme
+  that has already ended can still be in it: the app sends `endsAt%3E={window start}` (`livetv::window_start`), not `{now}`, and
+  keeps every airing that ends after it (an airing that ends exactly on it leaves no cell and is dropped), so such a programme is a
+  cell, shaded as aired, instead of a blank. The operator is the one measured above; a lower-bound value earlier than `now` is accepted
+  without error by the maintainer's local PMS (0.5, 2, 6 and 24 hours before `now`), but that guide holds no past airings (the earliest is the
+  airing on now), so it is unproven on real data (the mock honours it). A channel with no airing in the answer has no guide data for the window.
 
 ### Watching a channel (the official LG client's sequence, read from the server log 2026-10-21)
 
@@ -1945,9 +1964,20 @@ every open and publishes no duration. This is an implemented extension of the li
 resource cleanup for this route still require device or server evidence; the official client's
 sequence above proves only the direct-play route.
 
+**Zapping: one run of presses is one session.** CH+ and CH- in the live player step a target the banner
+follows at once (D-pad Up and Down no longer zap; they only raise the banner), and the app is asked to tune only 600 ms after the last press (`PlayerReq::Tune`, the player screen's
+`zap` machine), so a run of presses sends steps 1 to 4 above once, for the channel it ended on, and none for the
+channels it passed; a run that ends on the channel already playing (CH+ then CH-, or a full lap of the lineup) sends
+nothing, and the stream is neither stopped nor restarted. The tune retires the playing channel first, with the ritual an exit uses (the `stopped` timeline of
+step 5, which frees the tuner of a one-tuner server before it is asked for another), then starts the new one. Nothing is
+sent while the debounce runs, so the old stream keeps playing under the art and the banner until the tune. How a real
+server answers a retune after a stop is as unmeasured as the rest of this route.
+
 The mock server models this whole sequence for tests without a tuner:
-`tests/mock_pms.py --livetv-fixture` (one DVR, two tuners, five channels including an MPEG-2/AC-3
-and an AC-4 one; `--livetv-busy` for no free tuner), pinned by `tests/test_mock_pms_livetv.py`.
+`tests/mock_pms.py --livetv-fixture` (one DVR, two tuners, sixteen channels including an MPEG-2/AC-3
+and an AC-4 one; a deterministic guide of back-to-back programmes of 15 to 120 minutes that runs six hours past the half
+hour a read falls in, on every channel but 103, which has no guide data, with a gap on 112; the grid honours both bounds;
+`--livetv-busy` for no free tuner), pinned by `tests/test_mock_pms_livetv.py`.
 Its busy (503) and live-transcode answers follow the inferences above; they are not captures.
 
 ---
@@ -1977,7 +2007,7 @@ only `size`.
 | Key of `movie.topunwatched` and `movie.by.actor.or.director` (random hubs) | yes | not recorded | The listing came back in the same order on two calls; the windows (0,6) and (6,50) together equal the whole listing; every preview card is in it. The library held only 13 items, so large lists are not covered. |
 | `/playlists/all` (the key of the playlists hub in the Home hub list, `/hubs` and `/hubs/promoted`) | yes | yes | Measured on PMS 1.43: `X-Plex-Container-Start=2&X-Plex-Container-Size=2` answered `size` 2, `totalSize` 5, `offset` 2, items of type `playlist`. The app does not page it and no row shows it: a hub of type `playlist` is not listed (`pms::listable`), so it never reaches a shelf, and `is_pageable_hub_key` does not admit the key. |
 
-| `/livetv/dvrs`, `/{epg}/lineups/dvr/channels`, `/{epg}/grid?beginsAt%3C=…&endsAt%3E=…` (Live TV, §10) | no | no | Measured on PMS 1.43.3 with one DVR: the DVR list and the lineup come whole (one DVR, four mapped channels); the grid bounded to one instant returns one airing per channel. |
+| `/livetv/dvrs`, `/{epg}/lineups/dvr/channels`, `/{epg}/grid?beginsAt%3C=…&endsAt%3E=…` (Live TV, §10) | no | no | Measured on PMS 1.43.3 with one DVR: the DVR list and the lineup come whole (one DVR, four mapped channels); the grid bounded to one instant returns one airing per channel, and to the Guide's window (`beginsAt<=window end`, `endsAt>=now`) the airing on now and the ones after it that begin inside it; the app now sends `endsAt>=window start` (up to half an hour before `now`) so the airings that ended inside the window come too (accepted, but unproven on real data: see the window form above). |
 
 ## App data-layer summary
 

@@ -86,6 +86,7 @@ pub(crate) mod chrome;
 pub(crate) mod content;
 pub(crate) mod deeplink;
 pub(crate) mod reread;
+pub(crate) mod theme_music;
 pub(crate) mod run;
 use self::boot::*;
 use self::events::*;
@@ -130,6 +131,7 @@ pub(crate) struct Adapters {
 /// helpers they still reach through `&mut App` need to be visible outside this module's subtree.
 /// Nothing here becomes `pub` — only as wide as the crate.
 pub(crate) struct App {
+    home_one_poster: bool,
     last_input: u32,
     loop_t: u32,
     iters_ct: i32,
@@ -308,6 +310,8 @@ pub(crate) struct App {
     /// the value it was given. There is no process-global copy: a missing one is a compile error, not
     /// a television that boots with no window. A host test builds an `App` with `platform::Platform::HOST_TEST`.
     platform: &'static platform::Platform,
+    /// Detail screen theme music state machine & lazy SDL2 PCM sink.
+    pub(crate) theme_music: theme_music::ThemeMusicController,
 }
 
 impl App {
@@ -491,6 +495,7 @@ unsafe fn run_and_shutdown(app: &mut App) -> Exit {
     let failed = finish_recording(&mut app.rec, bridge.landgate())
         || bridge.controlled_failure().is_some();
     app.glass.sources.borrow_mut().clear();
+    app.theme_music.shutdown();
     let release = run::shutdown(&mut app.player.session, &mut app.adapters.player, &*app.surface);
     // The crash-channel guard is the one `Drop` that persists something (it closes the capture
     // backend and removes its database), so it runs here explicitly: nothing drops the `App`.

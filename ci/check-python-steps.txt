@@ -473,3 +473,6 @@ python3 ci/test_nuvio_release_docs.py
 # Fork Nuvio: the Homebrew Channel feed generator must refuse a manifest that disagrees with
 # its IPK, hash or tag. Its selftest is pure and writes only to a temporary directory.
 python3 ci/nuvio_homebrew.py --selftest
+# Antigravity lifecycle hooks bridge (.agents/hooks.json -> .claude/hooks/agy-hook-bridge.py): schema, PreToolUse
+# guards, PostToolUse release-config-check / disk-low-notify / tv-lock-notify forwarding, and PreInvocation drain.
+python3 .claude/hooks/agy-hook-bridge-test.py

@@ -96,8 +96,7 @@ pub(crate) fn drain_pick_results(
             ps,
             pa,
             bridge.metadata_mut(),
-            None,
-            plx_media::player::report::AttemptOrigin::QualityChange,
+            plx_media::player::RetryOverrides { direct_play: None, version: None, origin: plx_media::player::report::AttemptOrigin::QualityChange },
         ) {
             present.note_in_scope(
                 plx_machine::present::Scope::Page,

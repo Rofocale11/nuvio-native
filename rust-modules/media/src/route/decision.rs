@@ -24,6 +24,7 @@ use std::sync::Mutex;
 use super::flight::*;
 use super::plan::*;
 use super::prefs::*;
+use super::server_selection::{PutTrail, ServerSelection, StartPut};
 use super::track_memory::{SubMode, TrackContext};
 
 // The track memory's effects: the recall at a resolve, the parked write-back and the track menu's
@@ -31,12 +32,16 @@ use super::track_memory::{SubMode, TrackContext};
 // says what is remembered about it; every public name keeps its `route::` path.
 #[path = "decision_memory.rs"]
 mod memory;
+pub use memory::{remember_version_that_played, version_on_trial_pending};
+pub use memory::{attempt_media, attempt_version, begin_recovery, commit_preplay_pick, failed_pick, hold_pick_for_retry, PreplayItem};
 pub use memory::{
-    commit_audio_pick, commit_forced_only_and_sidecar, commit_forced_only_pick, commit_subtitle_and_sidecar, commit_subtitle_pick,
+    commit_audio_pick,commit_forced_only_and_sidecar, commit_forced_only_pick, commit_subtitle_and_sidecar, commit_subtitle_pick,
     on_decoded_frame, persist_subtitle_offset, rematch_subtitle_with_names, repoint_parked_subtitle, send_parked_write_back,
 };
 pub use memory::{confirm_uri_audio_pick, confirm_uri_subtitle_pick,
     remember_accepted_source_audio, remember_accepted_source_subtitle};
+pub use memory::{choose_version, chosen_version};
+use memory::settle_version;
 #[cfg(any(test, feature = "test-support"))]
 pub use memory::{park_write_back_for_test, write_back_parked};
 pub(super) use memory::ParkedWriteBack;
@@ -81,6 +86,17 @@ struct HeldSelection {
     part_id: i64,
     audio_sid: i64,
     sub_sid: i64,
+}
+
+/// The pick the viewer made on a failure screen ([`PlaybackSession::held_pick`]), with the item whose
+/// failure it was made on. The pick keys a FILE (`selection.part_id`, which may be another file of the
+/// item than the failed attempt's), so the item is what says which failure screen it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldPick {
+    /// The `(server, ratingKey)` of the request in force when it was held ([`attempt_item`]); a pick
+    /// is never held without a request, so there is always one.
+    item: (ServerId, String),
+    selection: HeldSelection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +183,21 @@ pub struct PlaybackSession {
     metric_request: Option<crate::player::backend::LogicalRequestId>,
     /// Pure addressed facts awaiting the app runner's single monotonic clock and backend owner.
     pending_metric_lifecycle: Vec<crate::player::backend::RequestLifecycle>,
+    /// **The pre-play pick the landed plan will spend once its engine confirms the start**
+    /// ([`PickSpend`]). Held for the PLAN, not for one route transaction: a cold resume's rebuild flight
+    /// or a recovery starts the same landed plan under a transaction of its own. Set by [`apply_plan`]
+    /// for a playable, non-preview plan of the viewer's own and nothing else; moved to
+    /// [`Self::confirmed_pick_spends`] by [`settle_route_start`]'s ordinary `Started` edge, the only
+    /// confirmation (the reducer refuses a superseded attempt's result before it gets that far). A failed
+    /// start leaves it, so a retry that starts spends it; the next landing replaces it
+    /// ([`apply_plan`]) and a full stop ([`retire_stopped_playback`]) drops it unspent. A new REQUEST
+    /// does not: one cancelled before it lands (`cancel_playback_request`) restores the old plan, whose
+    /// start still spends it.
+    pick_spend_on_start: Option<PickSpend>,
+    /// Starts the engine confirmed and the loop has not yet drained ([`Self::take_confirmed_pick_spends`],
+    /// then [`spend_confirmed_picks`]): one typed effect per confirmed start, the session's hand-off to
+    /// the metadata owner it has no handle on.
+    confirmed_pick_spends: Vec<PickSpend>,
     /// Viewer pause goal captured for an explicit same-item reconfiguration. The physical Feed
     /// hold is executor state and cannot describe a URI attempt's viewer intent.
     reconfigure_pause_goal: Option<bool>,
@@ -192,6 +223,15 @@ pub struct PlaybackSession {
     /// them; this keeps the cause. `player::state` derives `Error` from it, like the refusals
     /// above. Cleared with them, and by the next playback request.
     engine_failure: Option<crate::player::RuntimeFailure>,
+    /// **The failure the read-out and the report both name**, captured ONCE when the attempt entered
+    /// Error ([`crate::player::observe_failure`], the one place that builds it, through
+    /// [`record_failure`]): the cause, the settings in force and the offers the attempt's request and
+    /// composition made. Everything that shows or reports a failure reads THIS value
+    /// ([`failure`]); none derives one. It is not an input of [`crate::player::state`], which is
+    /// still derived from the fields above; it is what those fields said when the state became Error.
+    /// Cleared with them: by the next request, by a plan landing and by a stop ([`clear_play_verdict`]),
+    /// and by [`clear_failure`] when the state is no longer Error.
+    failure: Option<crate::player::PlaybackFailure>,
     /// The viewer left this item for the next one from its credits (Up Next, or Skip on a `final`
     /// credits marker). A stop BELOW the server's own watched threshold (PMS's is about 90 %,
     /// `docs/pms-api.md` §6; [`plx_data::viewstate::past_watched_threshold`]) then marks it watched
@@ -391,6 +431,20 @@ pub struct PlaybackSession {
     /// physical backend chooses a different effective stream. Both backends use this one intent;
     /// `cur_audio` remains the stream the current Feed route actually carries.
     source_selection: Option<SourceSelection>,
+    /// What PMS holds as the playing Part's selected audio and subtitle streams (see
+    /// [`ServerSelection`]): the fetched item's own `selected` streams, then every selection PUT the
+    /// server answered. What a refused rebuild's restore writes back. Unlike
+    /// [`Self::source_selection`] a pick's commit never writes it: only a PUT does.
+    pub(super) server_selection: Option<ServerSelection>,
+    /// **The start's own selection PUT, until the attempt it belongs to has shown a picture**: what the
+    /// landing's plan wrote to the Part before its own `/decision`, and what the server held before it
+    /// ([`FlightSelection`](super::server_selection::FlightSelection), from `Plan::selection_sent` /
+    /// `Plan::selection_fetched`), as one two-phase value ([`StartPut`]). An attempt that fails first writes
+    /// the earlier selection back and keeps the pick for the retry that plays it unconverted
+    /// ([`super::settle_start_selection`]); the first picture drops it. Written by the landing, the settlement
+    /// and the stop of a visit (or a fresh request). `None` for a plan that wrote nothing, and for a playback
+    /// that is over.
+    pub(super) provisional_selection: Option<StartPut>,
     /// The playback backends composed for this session: `BackendSet::FEED` until the composition installs
     /// the set its drivers form (`install_backends`). Policy asks it which physical backend can be offered,
     /// never which drivers were compiled in.
@@ -417,6 +471,26 @@ pub struct PlaybackSession {
     /// kept across a refused landing, dropped by a playable one ([`apply_plan`]).
     /// [`current_retry_context`] reads it only while the selection is unknown.
     carried_selection: Option<HeldSelection>,
+    /// **The pair the viewer chose on the failure screen** (`memory::hold_pick_for_retry`): the
+    /// pick the next retry carries INSTEAD of the standing selection, which describes the attempt that
+    /// just failed. One owner of 'what Try again plays': [`current_retry_context`] reads it first.
+    /// **Lifetime: ONE player visit.** It survives retry requests and [`cancel_playback_request`]
+    /// (BACK, Home or a background suspend during a retry's resolve leave the failure screen's pick
+    /// standing), and ends at exactly three places: the LANDING that consumes it ([`apply_plan`]
+    /// installs the next playback with none held); the full stop or exit
+    /// ([`retire_stopped_playback`], beside [`Self::pick_spend_on_start`]); and a fresh, non-retry
+    /// request ([`begin_track_selection`] with no retry), so a pick from an earlier visit never
+    /// outranks a newer one made elsewhere.
+    /// **Read only through [`held_pick`]**, which also returns it only while the request in force is
+    /// for the item it was held on.
+    held_pick: Option<HeldPick>,
+    /// **The version the viewer picked on the failure screen, not yet proven to play** (`Recovery::PickVersion`):
+    /// `(server, ratingKey, media)`. It is remembered for the profile ([`choose_version`]) once the attempt
+    /// that asked for it is playing, on either backend ([`remember_version_that_played`], which takes it), never when it is asked for, so a version that fails does not
+    /// become what Play starts next time. Set only by [`retry_current_play`] once its request was accepted. It survives
+    /// retries and the landing (a refused or failed attempt leaves it for the next one of the same request), and ends
+    /// where the request it belongs to does: a fresh, non-retry request and a [`StopKind::Visit`].
+    version_on_trial: Option<(ServerId, String, plx_plex::plex::MediaId)>,
     /// Is [`Self::cur_sub_sid`] an external sidecar (`metadata::Stream::sidecar_renderable`) rather
     /// than an embedded (in-container) track? Meaningless when `cur_sub_sid == 0`. Issue #266 I6:
     /// this is what tells `route::decision::facts`'s [`super::plan::SubtitleEffect::Sidecar`]
@@ -571,7 +645,7 @@ pub struct PlaybackSession {
     ///
     /// Shared, not owned: [`publication`](Self::publication) copies the session every frame, and
     /// the Up Next still is a card whose placement history is keyed by the address of this row's
-    /// `thumb` (`plx_ui::widgets::Art::motion_identity`). A deep copy gave the card a new identity
+    /// `thumb` (`plx_ui::widgets::Art::motion_identity_for`). A deep copy gave the card a new identity
     /// every frame, so a still that was not cached yet was declined for ever and the player
     /// screen never came to rest.
     up_next: Option<std::sync::Arc<UpNext>>,
@@ -1118,7 +1192,7 @@ mod backend_offer_session_tests {
         session.cur_src = (20_000, 1920, 1080); // more than a 480p rung admits: the pick would re-transcode
         let (ceiling, delivery) = (cur_ceiling(&session), cur_delivery(&session));
         assert!(!session.quality_pick_carriable());
-        assert!(!crate::player::failure_context(&session).quality_carriable,
+        assert!(!crate::player::failure_for_test(&session).quality_carriable(),
             "the failure read-out reads the same question: no Change quality either");
         assert!(!set_quality(&mut session, Quality::P480), "a refused pick reports refusal");
         assert_eq!(quality(), Quality::Original, "a refused pick persists nothing");
@@ -1127,7 +1201,7 @@ mod backend_offer_session_tests {
         // A provider that can certify a converted output, or a Feed, carries the pick as before.
         session.install_uri_preflight_port(ResolvePort::new(evidence, std::sync::Arc::new(CarrierQualifier)));
         assert!(session.quality_pick_carriable());
-        assert!(crate::player::failure_context(&session).quality_carriable);
+        assert!(crate::player::failure_for_test(&session).quality_carriable());
         session.install_backends(plx_playback_contract::BackendSet::BOTH);
         session.install_uri_preflight_port(None);
         assert!(session.quality_pick_carriable());
@@ -1495,6 +1569,19 @@ impl PlaybackSession {
     /// The runner consumes each accepted lifecycle fact once before dispatching a Start.
     pub fn take_metric_lifecycle(&mut self) -> Vec<crate::player::backend::RequestLifecycle> {
         std::mem::take(&mut self.pending_metric_lifecycle)
+    }
+
+    /// The runner consumes each confirmed start once: [`spend_confirmed_picks`] is the one caller.
+    pub fn take_confirmed_pick_spends(&mut self) -> Vec<PickSpend> {
+        std::mem::take(&mut self.confirmed_pick_spends)
+    }
+
+    /// The engine confirmed a start. The pick the landed plan holds (if any) becomes one effect for the
+    /// loop, once: a second confirmation finds nothing.
+    fn confirm_pick_spend(&mut self) {
+        if let Some(spend) = self.pick_spend_on_start.take() {
+            self.confirmed_pick_spends.push(spend);
+        }
     }
 
     /// A common terminal verdict, after recovery is exhausted or the viewer leaves. Physical
@@ -1907,6 +1994,8 @@ impl PlaybackSession {
         attempt_origin: crate::player::attempt_metrics::Origin::Fresh,
         metric_request: None,
         pending_metric_lifecycle: Vec::new(),
+        pick_spend_on_start: None,
+        confirmed_pick_spends: Vec::new(),
         reconfigure_pause_goal: None,
         backends: plx_playback_contract::BackendSet::FEED,
         uri_preflight_port: None,
@@ -1914,6 +2003,7 @@ impl PlaybackSession {
         jail_load_blocked: false,
         native_start_refused: None,
         engine_failure: None,
+        failure: None,
         finished: false,
         repair_status: plx_os::tv::native_video::State::Idle,
         request: None,
@@ -1944,9 +2034,13 @@ impl PlaybackSession {
         cur_sid: ServerId::UNSET,
         cur_audio: None,
         source_selection: None,
+        server_selection: None,
+        provisional_selection: None,
         cur_sub_sid: 0,
         selection_known: false,
         carried_selection: None,
+        held_pick: None,
+        version_on_trial: None,
         cur_sub_sidecar: false,
         cur_sub_client_drawable: false,
         cur_sub_ordinal: -1,
@@ -2022,6 +2116,8 @@ impl PlaybackSession {
             attempt_origin,
             metric_request: _,
             pending_metric_lifecycle: _,
+            pick_spend_on_start: _,
+            confirmed_pick_spends: _,
             reconfigure_pause_goal,
             backends,
             uri_preflight_port: _,
@@ -2029,6 +2125,9 @@ impl PlaybackSession {
             jail_load_blocked,
             native_start_refused,
             engine_failure,
+            // The presentation carries what a screen draws of a failure; the value itself is the
+            // loop's (the report and the capture read it there).
+            failure: _,
             finished,
             repair_status,
             request,
@@ -2059,9 +2158,14 @@ impl PlaybackSession {
             cur_sid,
             cur_audio,
             source_selection,
+            server_selection,
+            // The owner's own pending effect, settled once by the main thread: a screen's copy has none.
+            provisional_selection: _,
             cur_sub_sid,
             selection_known,
             carried_selection,
+            held_pick,
+            version_on_trial,
             cur_sub_sidecar,
             cur_sub_client_drawable,
             cur_sub_ordinal,
@@ -2119,6 +2223,8 @@ impl PlaybackSession {
             attempt_origin: *attempt_origin,
             metric_request: None,
             pending_metric_lifecycle: Vec::new(),
+            pick_spend_on_start: None,
+            confirmed_pick_spends: Vec::new(),
             reconfigure_pause_goal: *reconfigure_pause_goal,
             backends: *backends,
             uri_preflight_port: None,
@@ -2126,6 +2232,7 @@ impl PlaybackSession {
             jail_load_blocked: *jail_load_blocked,
             native_start_refused: *native_start_refused,
             engine_failure: *engine_failure,
+            failure: None,
             finished: *finished,
             repair_status: *repair_status,
             request: request.clone(),
@@ -2156,9 +2263,13 @@ impl PlaybackSession {
             cur_sid: *cur_sid,
             cur_audio: cur_audio.clone(),
             source_selection: *source_selection,
+            server_selection: *server_selection,
+            provisional_selection: None,
             cur_sub_sid: *cur_sub_sid,
             selection_known: *selection_known,
             carried_selection: *carried_selection,
+            held_pick: held_pick.clone(),
+            version_on_trial: version_on_trial.clone(),
             cur_sub_sidecar: *cur_sub_sidecar,
             cur_sub_client_drawable: *cur_sub_client_drawable,
             cur_sub_ordinal: *cur_sub_ordinal,
@@ -2333,25 +2444,42 @@ pub fn set_url(ps: &mut PlaybackSession, s: &str) {
 pub fn clear_url(ps: &mut PlaybackSession) {
     ps.url.clear()
 }
+/// Which stop is retiring the playback: the end of the player VISIT, or a REPLACEMENT inside the same
+/// one (a retry, a queue handoff). The teardown path carries it so that the stop itself decides what it
+/// ends, never a caller that clears and then restores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopKind {
+    /// Back, Home, exit, an end of the queue: the visit is over, so is everything it held.
+    Visit,
+    /// `stop_for_replacement`: the old server resources end, but the descriptor (`request`) and the
+    /// failure screen's [`PlaybackSession::held_pick`] are what the replacement plays, so this stop
+    /// never clears them.
+    Replacement,
+}
+
 /// A full stop retires the logical playback after capturing its final report. A late timeline
 /// reply can still name that old playback, but can no longer match the foreground session.
-pub(crate) fn retire_stopped_playback(ps: &mut PlaybackSession) {
+///
+/// **`request` and `held_pick` have ONE writer across a stop**: a [`StopKind::Visit`] clears both (the
+/// player visit is over, so is the failure screen's pick); a [`StopKind::Replacement`] touches neither,
+/// because the retry it serves plays the viewer's pick under the same request. A queue handoff ends the
+/// visit through its own fresh request ([`begin_track_selection`] with no retry).
+pub(crate) fn retire_stopped_playback(ps: &mut PlaybackSession, kind: StopKind) {
     clear_url(ps);
     ps.sess.clear();
-    ps.request = None;
+    // an abandoned playback never spends: nothing will start under the plan that held the pick
+    ps.pick_spend_on_start = None;
+    if kind == StopKind::Visit {
+        ps.request = None;
+        ps.held_pick = None;
+        // the visit is over: nothing is left to prove, undo or write again of its start's selection PUT (a
+        // replacement keeps it, for the retry it serves)
+        ps.provisional_selection = None;
+        ps.version_on_trial = None;
+    }
     if ps.engine_failure == Some(crate::player::RuntimeFailure::ServerStopped) {
         ps.engine_failure = None;
     }
-}
-
-/// A replacement ends the old server resources but still needs its descriptor to retry, or has
-/// already published the next item's request. A plain Stop/Back never retains that descriptor.
-pub(crate) fn retaining_request_for_replacement(
-    ps: &mut PlaybackSession, stop: impl FnOnce(&mut PlaybackSession),
-) {
-    let request = ps.request.clone();
-    stop(ps);
-    ps.request = request;
 }
 
 pub fn transcode_session(ps: &PlaybackSession) -> String {
@@ -2786,6 +2914,50 @@ impl TimelineSnapshot {
     }
 }
 
+/// **The track memory a viewer's pick owes, held until the server has agreed to it.** A pick that rides
+/// a server rebuild (an audio pick that needs a conversion, a subtitle burn) is written to the show's
+/// memory only once the claim that carries it is accepted ([`settle_claim_memos`]): written at commit,
+/// a refused pick stayed remembered and the next start of the show planned from it (#1522). One
+/// memo per half, the newest wins: a rebuild applies the whole projection, so two picks of one half
+/// before it are one pick.
+///
+/// It lives beside [`PlayerControl::pending_user`] exactly as `displaced_pick` does: taken with the
+/// intent at the claim ([`PlayerControl::claimed_user`] keeps it under the claim's serial), written
+/// when the claim lands accepted, dropped when it is refused or cancelled, handed back with the
+/// intent when a teardown drops the flight, merged when picks coalesce, and cleared wherever
+/// `pending_user` is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PickMemos {
+    audio: Option<plx_plex::plex::session::prefs::AudioMemo>,
+    subtitle: Option<plx_plex::plex::session::prefs::SubtitleMemo>,
+}
+
+impl PickMemos {
+    const NONE: Self = Self { audio: None, subtitle: None };
+
+    pub(super) fn audio(memo: Option<plx_plex::plex::session::prefs::AudioMemo>) -> Self {
+        Self { audio: memo, subtitle: None }
+    }
+
+    pub(super) fn subtitle(memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>) -> Self {
+        Self { audio: None, subtitle: memo }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.audio.is_none() && self.subtitle.is_none()
+    }
+
+    /// Fold `newer` over `self`: each half the newer one names replaces the older's.
+    fn merge(&mut self, newer: PickMemos) {
+        if newer.audio.is_some() {
+            self.audio = newer.audio;
+        }
+        if newer.subtitle.is_some() {
+            self.subtitle = newer.subtitle;
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ControlPhase {
     Idle,
@@ -2863,11 +3035,14 @@ pub(super) struct PlayerControl {
     /// suspend drops ([`begin_engine_teardown`]) still owes the viewer's pick, so the teardown puts
     /// the intent back in `pending_user` for the foreground restore's Engine to claim. Only read
     /// under a matching `Applying(serial)`; a settled claim's record is dead weight, never consulted.
-    claimed_user: Option<(u64, UserRouteIntent, bool)>,
+    claimed_user: Option<(u64, UserRouteIntent, bool, PickMemos)>,
     /// Issue #266: the pending user intent stands in for a track pick's reload (see
     /// [`reconcile_enhancement`]). Lives and dies with `pending_user`: cleared at every site that
     /// clears it, taken with it at claim, so it can never outlive the pick it describes.
     displaced_pick: bool,
+    /// The track memory the pending user intent's picks owe ([`PickMemos`]). Lives and dies with
+    /// `pending_user`, like `displaced_pick`.
+    pending_memos: PickMemos,
     pending_auto: Option<AutomaticRouteIntent>,
     /// Latest requested playhead which has not yet crossed a real media discontinuity.
     pending_seek_ns: Option<i64>,
@@ -2977,6 +3152,7 @@ static PLAYER_CONTROL: std::sync::Mutex<PlayerControl> = std::sync::Mutex::new(P
     pending_user: None,
     claimed_user: None,
     displaced_pick: false,
+    pending_memos: PickMemos::NONE,
     pending_auto: None,
     pending_seek_ns: None,
     phase: ControlPhase::Stable,
@@ -3175,6 +3351,7 @@ fn begin_playback_request() -> Option<u64> {
     control.desired_quality = quality();
     control.pending_user = None;
     control.displaced_pick = false;
+    control.pending_memos = PickMemos::NONE;
     control.pending_auto = None;
     control.pending_seek_ns = None;
     control.original_refused_on = None;
@@ -3394,6 +3571,57 @@ pub fn cancel_user_route_intent(intent: UserRouteIntent) {
     if control.pending_user == Some(intent) {
         control.pending_user = None;
         control.displaced_pick = false;
+        control.pending_memos = PickMemos::NONE;
+    }
+}
+
+/// Hand the memos of a pick that rides a rebuild to the pending intent ([`PickMemos`]). Called right
+/// after the commit queued the intent, on the same thread, so no claim can take the intent first.
+pub(super) fn queue_pick_memos(memos: PickMemos) {
+    if memos.is_empty() {
+        return;
+    }
+    let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    control.pending_memos.merge(memos);
+}
+
+/// A pick applied at once (natively, or in place) writes its memo at the commit and is the newest word
+/// for its half: an older rebuild's memo for the same half, queued or carried by the claim in flight,
+/// must not overwrite it when that claim lands accepted (the base remembered the newest pick).
+pub(super) fn supersede_pick_memos(audio: bool, subtitle: bool) {
+    let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    if audio {
+        control.pending_memos.audio = None;
+    }
+    if subtitle {
+        control.pending_memos.subtitle = None;
+    }
+    if let Some((.., memos)) = control.claimed_user.as_mut() {
+        if audio {
+            memos.audio = None;
+        }
+        if subtitle {
+            memos.subtitle = None;
+        }
+    }
+}
+
+/// Settle the memos the claim `serial` carried: write them when the server agreed (the claim is
+/// accepted, [`finish_route_action`]'s `Prepared`, or an Original trial it started), drop them when it
+/// did not. Nothing for another claim's serial.
+pub(super) fn settle_claim_memos(ps: &PlaybackSession, serial: u64, accepted: bool) {
+    let memos = {
+        let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+        match control.claimed_user.take() {
+            Some((claimed, _, _, memos)) if claimed == serial => memos,
+            other => {
+                control.claimed_user = other;
+                return;
+            }
+        }
+    };
+    if accepted {
+        memory::write_pick_memos(ps, memos);
     }
 }
 
@@ -3405,8 +3633,10 @@ pub fn claim_route_action() -> Option<ClaimedRouteAction> {
         return None;
     }
     let mut displaced_pick = false;
+    let mut memos = PickMemos::NONE;
     let intent = if let Some(user) = control.pending_user.take() {
         displaced_pick = std::mem::take(&mut control.displaced_pick);
+        memos = std::mem::take(&mut control.pending_memos);
         RouteIntent::User(user)
     } else {
         let automatic = control.pending_auto.take()?;
@@ -3420,7 +3650,7 @@ pub fn claim_route_action() -> Option<ClaimedRouteAction> {
     let ticket = worker_ticket_of(&control);
     control.phase = ControlPhase::Applying(serial);
     control.claimed_user = match intent {
-        RouteIntent::User(user) => Some((serial, user, displaced_pick)),
+        RouteIntent::User(user) => Some((serial, user, displaced_pick, memos)),
         RouteIntent::Automatic(_) => None,
     };
     Some(ClaimedRouteAction {
@@ -3470,6 +3700,9 @@ pub fn finish_route_action(ps: &mut PlaybackSession, action: &ClaimedRouteAction
         // user desire would immediately revoke the worker which the automatic action created.
         control.applied_projection = Some(projection);
         control.phase = ControlPhase::Prepared(action.serial);
+        drop(control);
+        // The server agreed: the picks this claim carried are now the show's memory.
+        settle_claim_memos(ps, action.serial, true);
         return true;
     }
     // A refused automatic Original recovery is remembered against the HLS encoder it was asked
@@ -3486,6 +3719,9 @@ pub fn finish_route_action(ps: &mut PlaybackSession, action: &ClaimedRouteAction
     if let Some(applied) = restore {
         install_route_projection(ps, &applied);
     }
+    // Refused or cancelled: the picks this claim carried are not the viewer's choice any more than
+    // the route is, and nothing of them was written.
+    settle_claim_memos(ps, action.serial, false);
     let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     if control.phase == ControlPhase::Applying(action.serial) {
         control.phase = ControlPhase::Stable;
@@ -3675,6 +3911,9 @@ pub fn abort_route_start(ticket: RouteStartTransaction, result: RouteStartResult
 /// a live route. An Original failure remains `OriginalTrialPhase::Failed` with the retained HLS
 /// rollback projection until the explicit rollback edge.
 pub fn settle_route_start(ps: &mut PlaybackSession, ticket: RouteStartAttempt, result: RouteStartResult) -> bool {
+    // The ordinary transaction's `Started` is the ONE edge that confirms a viewer's playback started,
+    // whichever backend settled it (an Original trial's `Started` is a mid-playback handoff, not a start).
+    let mut confirmed_start = false;
     let deferred = {
         let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
         let ordinary = control.phase == ControlPhase::Starting(ticket.serial, ticket.attempt);
@@ -3689,6 +3928,7 @@ pub fn settle_route_start(ps: &mut PlaybackSession, ticket: RouteStartAttempt, r
         control.last_start_result = Some((ticket, result));
         match (ordinary, result) {
             (true, RouteStartResult::Started) => {
+                confirmed_start = true;
                 let effects = control
                     .start_deferred
                     .take()
@@ -3722,6 +3962,9 @@ pub fn settle_route_start(ps: &mut PlaybackSession, ticket: RouteStartAttempt, r
             }
         }
     };
+    if confirmed_start {
+        ps.confirm_pick_spend();
+    }
     if let Some(effects) = deferred {
         apply_deferred_original_effects(ps, effects);
         let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
@@ -3947,6 +4190,7 @@ pub fn begin_engine_teardown(for_reload: bool) {
         control.desired_revision = next_generation(control.desired_revision);
         control.pending_user = None;
         control.displaced_pick = false;
+        control.pending_memos = PickMemos::NONE;
         control.pending_seek_ns = None;
         control.phase = ControlPhase::Stopping;
         control.clear_flight();
@@ -3971,13 +4215,17 @@ pub fn begin_engine_teardown(for_reload: bool) {
             ControlPhase::Applying(serial) if control.flight == Some(serial) => {
                 control.clear_flight();
                 dropped_claim_flight = true;
-                if let Some((claimed, intent, displaced)) = control.claimed_user.take() {
+                if let Some((claimed, intent, displaced, memos)) = control.claimed_user.take() {
                     if claimed == serial {
                         control.pending_user = Some(match control.pending_user.take() {
                             Some(newer) => merge_user_route_intent(Some(intent), newer, false),
                             None => intent,
                         });
                         control.displaced_pick |= displaced;
+                        // The claim's memos are the older picks; any newer ones queued meanwhile win.
+                        let mut handed_back = memos;
+                        handed_back.merge(std::mem::take(&mut control.pending_memos));
+                        control.pending_memos = handed_back;
                     }
                 }
                 ControlPhase::Stable
@@ -4195,6 +4443,7 @@ pub fn reset_player_control_for_test(ps: &PlaybackSession) {
     control.pending_user = None;
     control.claimed_user = None;
     control.displaced_pick = false;
+    control.pending_memos = PickMemos::NONE;
     control.pending_auto = None;
     control.pending_seek_ns = None;
     control.phase = ControlPhase::Stable;
@@ -5648,7 +5897,7 @@ pub fn fallback_auto_to_hls_for(
     offset_secs: i64,
 ) -> Option<String> {
     let plan = plan_auto_hls(ps, expected, measured_kbps, offset_secs)?;
-    let outcome = run_auto_hls(&plx_base::task::OffFrame::for_test(), &plan);
+    let outcome = run_auto_hls(&plx_base::task::OffFrame::for_test(), &plan, &mut PutTrail::default());
     let installed = install_auto_hls_outcome(ps, plan, outcome)?;
     installed.retire_replaced();
     Some(installed.url())
@@ -5964,7 +6213,7 @@ pub fn dispatch_refusal_conversion(ps: &mut PlaybackSession, offset_secs: i64, v
 #[cfg(any(test, feature = "test-support"))]
 pub fn fallback_unopened_auto_to_hls(ps: &mut PlaybackSession, offset_secs: i64) -> Option<String> {
     let plan = plan_unopened_auto_hls(ps, offset_secs)?;
-    let outcome = run_auto_hls(&plx_base::task::OffFrame::for_test(), &plan);
+    let outcome = run_auto_hls(&plx_base::task::OffFrame::for_test(), &plan, &mut PutTrail::default());
     let installed = install_auto_hls_outcome(ps, plan, outcome)?;
     installed.retire_replaced();
     Some(installed.url())
@@ -5995,6 +6244,16 @@ pub(super) struct AutoHlsPlan {
     visible_switch: bool,
     reason: crate::player::report::DeliveryReason,
     route: AutoHlsRoute,
+}
+
+impl AutoHlsPlan {
+    /// The server its selection PUT goes to and what it held (`None` for the fixture tier, which has no PMS).
+    pub(super) fn selection_context(&self) -> Option<(ServerId, Option<ServerSelection>)> {
+        match &self.route {
+            AutoHlsRoute::Fixture { .. } => None,
+            AutoHlsRoute::Encode { inputs, .. } => Some((inputs.sid, inputs.server_before)),
+        }
+    }
 }
 
 enum AutoHlsRoute {
@@ -6079,8 +6338,13 @@ fn plan_auto_hls_for(
 /// The PMS half of the fallback — everything that blocks on the server and nothing that touches a
 /// `PlaybackSession` or the route, so it runs on a worker (`_off` is the proof: the frame thread
 /// cannot mint one). It sends the selection PUT and registers the replacement encoder with
-/// `/decision`; the COMMIT is [`install_auto_hls_outcome`]'s, on the frame thread.
-pub(super) fn run_auto_hls(off: &plx_base::task::OffFrame, plan: &AutoHlsPlan) -> AutoHlsOutcome {
+/// `/decision`; the COMMIT is [`install_auto_hls_outcome`]'s, on the frame thread. The selection PUT
+/// is recorded in `puts`, so the claim's landing can undo it when the fallback is refused.
+pub(super) fn run_auto_hls(
+    off: &plx_base::task::OffFrame,
+    plan: &AutoHlsPlan,
+    puts: &mut PutTrail,
+) -> AutoHlsOutcome {
     match &plan.route {
         AutoHlsRoute::Fixture { base } => AutoHlsOutcome::Fixture {
             encoder: format!("auto-fixture-{}", plan.rung.kbps()),
@@ -6091,7 +6355,7 @@ pub(super) fn run_auto_hls(off: &plx_base::task::OffFrame, plan: &AutoHlsPlan) -
             ),
         },
         AutoHlsRoute::Encode { inputs, contract } => {
-            select_streams_for_encode(off, inputs);
+            puts.note(select_streams_for_encode(off, inputs));
             request_retranscode(off, inputs, *contract).map_or(AutoHlsOutcome::Refused, AutoHlsOutcome::Prepared)
         }
     }
@@ -6328,7 +6592,7 @@ pub fn recover_auto_to_original_for(
     cause: RecoveryCause,
 ) -> Option<AutoOriginalReload> {
     let plan = plan_original_recovery(ps, expected, offset_secs, cause)?;
-    let net = run_original_recovery(&plx_base::task::OffFrame::for_test(), &plan)?;
+    let net = run_original_recovery(&plx_base::task::OffFrame::for_test(), &plan, &mut PutTrail::default())?;
     install_original_recovery(ps, plan, net)
 }
 
@@ -6353,11 +6617,15 @@ pub(super) struct OriginalRecoveryPlan {
     /// The attempt's capability value ([`PlaybackSession::attempt_caps`]) the replacement remux's profile
     /// and grading are derived from.
     caps: std::sync::Arc<plx_os::devcaps::Caps>,
-    sid: ServerId,
+    pub(super) sid: ServerId,
     rk: String,
     media_index: usize,
     part_id: i64,
     subtitle_sid: i64,
+    /// What the server held of this Part when the recovery was planned, the same capture a claim's
+    /// [`RetranscodeClaimInputs::server_before`] holds: a recovery claim with no encode to fly with
+    /// carries no inputs, and its candidate PUT can still end refused.
+    pub(super) server_before: Option<ServerSelection>,
     /// The namespace the replacement encoder's session id is minted under.
     namespace: String,
     /// The session id a DIRECT trial's Part reads (the admission probe and the trial URL) and the
@@ -6477,6 +6745,7 @@ fn plan_original_recovery(
         media_index: cur_media_index(ps),
         part_id: cur_part_id(ps),
             subtitle_sid: cur_sub_sid(ps),
+        server_before: ps.server_selection,
         namespace,
         direct_session,
         src_acodec: ps.src_acodec.clone(),
@@ -6520,10 +6789,12 @@ pub(super) struct PreparedOriginalRemux {
 /// The PMS half of an Original recovery — everything that blocks on the server and nothing that
 /// touches a `PlaybackSession`, so it runs on a worker (`_off` is the proof: the frame thread
 /// cannot mint one). The only route state it writes is the remux's `replace_active_encoder_for`
-/// commit, which is gated on `plan.expected`.
+/// commit, which is gated on `plan.expected`. The selection PUTs it sends are recorded in `puts`, so
+/// the claim's landing can undo them when the recovery is refused.
 pub(super) fn run_original_recovery(
     off: &plx_base::task::OffFrame,
     plan: &OriginalRecoveryPlan,
+    puts: &mut PutTrail,
 ) -> Option<OriginalRecoveryNet> {
     // A direct trial is only worth starting on a Part the server will actually serve this
     // identity. One the server refuses is reached as its codec-copy remux instead — the shape the
@@ -6546,7 +6817,7 @@ pub(super) fn run_original_recovery(
     // stopping the old HLS encoder, then puts both exact identities in PendingOriginal; decoded
     // frames retire HLS, while a failed open restores its client-side route snapshot and retires
     // this unproven remux. Only the next HLS response establishes PMS-side cursor continuity.
-    match prepare_original_remux(off, plan, audio, plan.force_burn_for(audio), false)? {
+    match prepare_original_remux(off, plan, audio, plan.force_burn_for(audio), false, puts)? {
         OriginalRemux::Prepared(prepared) => Some(OriginalRecoveryNet::Remux(prepared)),
         // The server will not apply the params and the candidate direct-plays: the plain
         // Original IS that direct play, exactly as the resolve's own fallback returns to it —
@@ -6557,7 +6828,7 @@ pub(super) fn run_original_recovery(
             }
             AdmitOrPlainRemux::PlainRemux => {
                 let none = plx_plex::plex::AudioEnhancements::NONE;
-                match prepare_original_remux(off, plan, none, plan.subtitle_burn, true)? {
+                match prepare_original_remux(off, plan, none, plan.subtitle_burn, true, puts)? {
                     OriginalRemux::Prepared(prepared) => Some(OriginalRecoveryNet::Remux(prepared)),
                     OriginalRemux::RefusedToDirect => None,
                 }
@@ -6896,6 +7167,9 @@ struct PendingOriginal {
     /// proven; a terminal failure drops them rather than leaking them into a later trial.
     deferred_quality: Option<Quality>,
     deferred_audio: Option<CarriedAudio>,
+    /// The track memory the deferred pick owes ([`PickMemos`]); replayed with it, never written
+    /// while the pick is only held.
+    deferred_audio_memo: Option<plx_plex::plex::session::prefs::AudioMemo>,
     /// Issue #266: the enhancement preference changed while this trial owned the route. The
     /// reconcile it asked for runs against whichever route the trial settles on — the candidate
     /// or its rollback — never against the unproven half-state in between.
@@ -6906,6 +7180,7 @@ struct PendingOriginal {
 pub struct DeferredOriginalEffects {
     quality: Option<Quality>,
     audio: Option<CarriedAudio>,
+    audio_memo: Option<plx_plex::plex::session::prefs::AudioMemo>,
     reconcile: bool,
 }
 
@@ -6914,6 +7189,7 @@ impl DeferredOriginalEffects {
         Self {
             quality: pending.deferred_quality.take(),
             audio: pending.deferred_audio.take(),
+            audio_memo: pending.deferred_audio_memo.take(),
             reconcile: std::mem::take(&mut pending.deferred_reconcile),
         }
     }
@@ -6950,6 +7226,7 @@ fn snapshot_route(ps: &PlaybackSession, encoder: String, offset_secs: i64) -> Pe
         charge_visible_switch_on_commit: false,
         deferred_quality: None,
         deferred_audio: None,
+        deferred_audio_memo: None,
         deferred_reconcile: false,
     }
 }
@@ -7267,6 +7544,33 @@ pub fn play_resolution_failed(ps: &PlaybackSession) -> bool {
 pub(crate) fn engine_failure(ps: &PlaybackSession) -> Option<crate::player::RuntimeFailure> {
     ps.engine_failure
 }
+/// **The failure value of this playback**, if one was captured ([`PlaybackSession::failure`]): the ONE thing the
+/// read-out, the report and the request metrics read. `None` until the attempt entered Error, and again once it
+/// left it. MAIN THREAD.
+pub fn failure(ps: &PlaybackSession) -> Option<&crate::player::PlaybackFailure> {
+    ps.failure.as_ref()
+}
+/// The writer of [`failure`]: record the value built for this attempt. Called only by
+/// [`crate::player::observe_failure`], which decides when.
+pub(crate) fn record_failure(ps: &mut PlaybackSession, failure: crate::player::PlaybackFailure) {
+    ps.failure = Some(failure);
+}
+/// The one refinement a standing failure takes: a later, better-informed cause for the SAME attempt (a server's
+/// stop note that arrived after the failure was captured). The settings and the offers stand; only the words and
+/// the kind are replaced.
+pub(crate) fn refine_failure(ps: &mut PlaybackSession, cause: crate::player::ErrorShape) {
+    if let Some(failure) = ps.failure.take() {
+        ps.failure = Some(failure.refined(cause));
+    }
+}
+/// The state is not Error (and no diagnostic forces a read-out): there is no failure to show.
+pub(crate) fn clear_failure(ps: &mut PlaybackSession) {
+    ps.failure = None;
+}
+/// The Direct Play mode this playback was resolved under (frozen for one logical playback).
+pub(crate) fn direct_play_mode_of(ps: &PlaybackSession) -> DirectPlayMode {
+    ps.direct_play_mode
+}
 /// Record that the Engine failed for good and is about to be released: its `cause`, and the
 /// position a retry resumes from (`resume_ns`, kept in the unpresented-resume slot a retry already
 /// reads, since the playhead goes with the Engine).
@@ -7290,6 +7594,12 @@ pub fn note_engine_failure(ps: &mut PlaybackSession, cause: crate::player::Runti
 /// `request_play` — neither of which can run inside a frame's draw.
 pub fn play_verdict(ps: &PlaybackSession) -> Option<std::borrow::Cow<'_, str>> {
     ps.play_verdict.as_ref().map(PlayVerdict::text)
+}
+/// The refusal as the TYPED verdict, for the one reader that must tell the app's own refusals from the
+/// server's (the failure derivation in `player::failure`): [`play_verdict`] is the sentence, and a sentence cannot say whose
+/// decision it was. `None` when nothing was refused. MAIN THREAD, like [`play_verdict`].
+pub(crate) fn play_verdict_typed(ps: &PlaybackSession) -> Option<&PlayVerdict> {
+    ps.play_verdict.as_ref()
 }
 pub(crate) fn tuners_busy(ps: &PlaybackSession) -> bool {
     matches!(ps.play_verdict, Some(PlayVerdict::TunersBusy))
@@ -7330,6 +7640,7 @@ fn clear_play_verdict(ps: &mut PlaybackSession) {
         s.jail_load_blocked = false;
         s.native_start_refused = None;
         s.engine_failure = None;
+        s.failure = None;
         s.resolve_failed = false;
         s.requested_resume_ns = 0;
     } }
@@ -7425,6 +7736,13 @@ pub fn set_subtitle(ps: &mut PlaybackSession, sid: i64) {
 /// the subtitle stream id currently burned into the transcode (0 = none).
 pub fn cur_sub_sid(ps: &PlaybackSession) -> i64 {
     ps.cur_sub_sid
+}
+/// **The embedded subtitle the app draws, as `(stream id, render ordinal)`**: the selected stream when the session
+/// says the app's own renderer draws it from an embedded track (`metadata::sub_render_ordinal`'s ordinal, never a
+/// sidecar). A URI driver's captions are kept only for this stream, and drawn at this ordinal.
+pub fn embedded_subtitle_drawn_by_app(ps: &PlaybackSession) -> Option<(i64, i32)> {
+    (ps.cur_sub_sid > 0 && ps.cur_sub_client_drawable && !ps.cur_sub_sidecar && ps.cur_sub_ordinal >= 0)
+        .then_some((ps.cur_sub_sid, ps.cur_sub_ordinal))
 }
 /// The subtitle-language preference this play resolved under (show pref, else account pref), as
 /// a BCP-47 code — `metadata::sub_layout::sub_sections`'s "yours" grouping reads this, never a Plex
@@ -8569,6 +8887,14 @@ pub fn is_segmented_hls(ps: &PlaybackSession) -> bool {
         plx_plex::plex::TranscodeDelivery::FixedHls { .. }
     )
 }
+
+/// Whether the active route feeds segmented HLS media (PMS `FixedHls` transcodes or Live TV
+/// sessions). Direct Live TV carries no PMS transcode contract (`is_segmented_hls` is false),
+/// yet it demuxes segmented HLS playlists, needs both A/V lanes primed before `SMP Play`, and uses
+/// the HLS hold route rather than the progressive hold.
+pub fn uses_hls_transport(ps: &PlaybackSession) -> bool {
+    is_segmented_hls(ps) || is_live(ps)
+}
 pub fn source_vcodec(ps: &PlaybackSession) -> String {
     ps.src_vcodec.clone()
 }
@@ -8618,6 +8944,9 @@ struct ScrobbleWork {
     audio_stream_id: i64,
     subtitle_stream_id: i64,
     transcode_session: String,
+    /// The id the play's `/decision` reserved its Streaming Resource under. The playback may have
+    /// moved onto an encoder id derived from it, which a stop never names.
+    logical_session: String,
     /// The item whose last reported id [`ScrobbleWork::run`] takes ([`ReportedTimeline`]), and the
     /// server it was reported to. The take is the worker's, after the reporter is joined: a tick
     /// in flight when the stop began still writes the record, and a take on the main thread
@@ -8813,6 +9142,10 @@ impl ScrobbleWork {
                 .is_some_and(|c| c.transcode_stop(&self.transcode_session));
             plx_base::eventlog::log(&format!("transcode stopped ok={}", ok as i32));
         }
+        if !self.logical_session.is_empty() && self.logical_session != self.transcode_session {
+            let closed = self.client.and_then(|c| c.transcode_resource_reconciled(&self.logical_session));
+            plx_base::eventlog::log(&format!("logical resource close ok={}", closed.is_some() as i32));
+        }
     }
 }
 
@@ -8838,6 +9171,13 @@ pub fn scrobble_stop(
     report_th: Option<std::thread::JoinHandle<()>>,
 ) {
     if preview_request(ps) {
+        // A trailer writes no watch state, but its `/decision` reserved a stream slot all the same.
+        // Retired off the main thread, like an abandoned plan's identities, and never behind
+        // `drain_scrobble`: a trailer's retirement must not wait for a film's stop worker.
+        let logical = sess(ps);
+        if !logical.is_empty() {
+            retire_plan_resources(AbandonedPlanResources { sid: cur_sid(ps), identities: vec![logical], live: None });
+        }
         return;
     }
     let (logical_session, pq, pqi) = (sess(ps), pq_id(ps), pq_item_id(ps));
@@ -8845,7 +9185,7 @@ pub fn scrobble_stop(
     let (aud, sub) = (cur_audio_sid(ps), cur_sub_sid(ps)); // the selection this playback reported under
     let tsession = take_active_encoder();
     let session = if tsession.is_empty() {
-        logical_session
+        logical_session.clone()
     } else {
         tsession.clone()
     };
@@ -8859,11 +9199,18 @@ pub fn scrobble_stop(
     // the rest is still read after teardown returns — see `reset_session`'s doc for the reader that
     // would break.
     let live = ps.cur_live.take();
+    // The id the decision reserved its Streaming Resource under, closed only when the playback had
+    // moved onto a DIFFERENT encoder id that this stop takes: an encoder under the same id (a direct
+    // play installs the logical id itself) is closed by its own stop, no encoder taken means an
+    // earlier stop or retirement already owned the close, and a live route's tune is ended by the
+    // timeline's `stopped`.
+    let logical_session =
+        if live.is_some() || tsession.is_empty() || logical_session == tsession { String::new() } else { logical_session };
     { let s = &mut *ps; {
         s.tsession.clear();
         s.cur_contract.remux = false;
     } };
-    if final_report.is_none() && tsession.is_empty() && report_th.is_none() && live.is_none() {
+    if final_report.is_none() && tsession.is_empty() && report_th.is_none() && live.is_none() && logical_session.is_empty() {
         // Nothing to post and nobody to wait for, so no worker. The record a reporter left must
         // still go with its playback, and a take is only ordered after the reporter's last POST
         // while the effect lane is free: a reporter cut loose by a reload may be mid-POST on it.
@@ -8918,6 +9265,7 @@ pub fn scrobble_stop(
         } else {
             tsession
         },
+        logical_session,
         reported_sid,
         reported_rk,
         timeline_stop,
@@ -9721,6 +10069,11 @@ pub fn forced_direct_play(ps: &PlaybackSession) -> bool {
     ps.direct_play_mode == DirectPlayMode::Forced
 }
 
+/// Direct Play is set to **Disabled** for this session: every rung asks the server to convert.
+pub fn direct_play_disabled(ps: &PlaybackSession) -> bool {
+    ps.direct_play_mode == DirectPlayMode::Disabled
+}
+
 pub fn audio_track_direct_plays(ps: &PlaybackSession, codec: &str, channels: i64, sample_rate: i64) -> bool {
     audio_direct_plays_with(&ps.attempt_caps(), ps.direct_play_mode, codec, channels, sample_rate)
 }
@@ -10177,19 +10530,37 @@ pub(super) fn server_decision(
     audio_stream_id: i64,
     subtitle_stream_id: i64,
 ) -> Option<MdeVerdict> {
-    let mc = match c.mde_decision(rk, media_index, session, audio_stream_id, subtitle_stream_id, caps) {
-        Some(mc) => mc,
-        None => {
-            // failed fetch OR unparseable (XML/truncated) body — no Original Part
-            crate::player::log("decision: no/unparseable response -> no Original");
-            return None;
-        }
+    mde_response(
+        c.mde_decision(rk, media_index, session, audio_stream_id, subtitle_stream_id, caps),
+        false,
+    )
+}
+
+fn mde_response(mc: Option<plx_plex::plex::MediaContainer>, forced: bool) -> Option<MdeVerdict> {
+    let Some(mc) = mc else {
+        // failed fetch OR unparseable (XML/truncated) body — no Original Part
+        crate::player::log(if forced {
+            "decision: forced no/unparseable response -> no Original"
+        } else {
+            "decision: no/unparseable response -> no Original"
+        });
+        return None;
     };
     mde_verdict(&mc)
 }
 
 fn mde_verdict(mc: &plx_plex::plex::MediaContainer) -> Option<MdeVerdict> {
-    if refusal(mc).is_some() { return None; }
+    if let Some(reason) = refusal(mc) {
+        crate::player::log(&format!(
+            "decision: REFUSED general={:?} dp={:?} mde={:?} transcode={:?} — dp=\"{}\" reason=\"{reason}\"",
+            mc.general_decision_code,
+            mc.direct_play_decision_code,
+            mc.mde_decision_code,
+            mc.transcode_decision_code,
+            mc.direct_play_decision_text.trim(),
+        ));
+        return None;
+    }
     // Part.decision is the Original-vs-not verdict (Media/container carry none). Video copy
     // is the VIDEO stream's own decision — Part=transcode + video=copy is a remux.
     let part = match mc
@@ -10201,8 +10572,12 @@ fn mde_verdict(mc: &plx_plex::plex::MediaContainer) -> Option<MdeVerdict> {
         Some(p) => p,
         None => {
             crate::player::log(&format!(
-                "decision: no media (general={:?}) -> no Original",
-                mc.general_decision_code
+                "decision: no media (general={:?} dp={:?} \"{}\" / \"{}\" / \"{}\") -> no Original",
+                mc.general_decision_code,
+                mc.direct_play_decision_code,
+                mc.direct_play_decision_text.trim(),
+                mc.general_decision_text.trim(),
+                mc.transcode_decision_text.trim(),
             ));
             return None;
         }
@@ -10228,6 +10603,16 @@ fn mde_verdict(mc: &plx_plex::plex::MediaContainer) -> Option<MdeVerdict> {
             "REMUX"
         }
     ));
+    if !original
+        && (mc.direct_play_decision_code.is_some()
+            || !mc.direct_play_decision_text.trim().is_empty())
+    {
+        crate::player::log(&format!(
+            "decision: direct play refused dp={:?} \"{}\"",
+            mc.direct_play_decision_code,
+            mc.direct_play_decision_text.trim(),
+        ));
+    }
     Some(MdeVerdict {
         original,
         video_forbids_copy,
@@ -10238,7 +10623,7 @@ pub(super) fn forced_server_decision(
     c: &plx_plex::plex::Client, caps: &plx_os::devcaps::Caps, rk: &str, media_index: usize, session: &str,
     audio: i64, sub: i64,
 ) -> Option<MdeVerdict> {
-    mde_verdict(&c.mde_decision_forced(rk, media_index, session, audio, sub, caps)?)
+    mde_response(c.mde_decision_forced(rk, media_index, session, audio, sub, caps), true)
 }
 
 /// Select the audio + subtitle streams server-side for the current part before a
@@ -10262,22 +10647,33 @@ pub(super) fn forced_server_decision(
 /// credential stamp, `(instance_gen, grant_epoch)` of `client_for(sid)` at queue time, and a queued
 /// request is dropped, not sent, if the slot's client or grant moved before the worker ran it
 /// ([`QueuedSelection`], W11).
-pub(super) fn put_selection(_off: &plx_base::task::OffFrame, sid: ServerId, part: i64, aud: i64, sub: i64) {
-    if part <= 0 {
-        return;
+///
+/// Returns what the server now holds because of it ([`ServerSelection::put`]) when it answered success,
+/// `None` when nothing was sent or it did not: the report a flight's worker posts with its landing
+/// ([`FlightSelection`](super::server_selection::FlightSelection)) and the resolve posts on its plan.
+///
+/// **Every selection PUT goes out on the ONE serial channel.** This one is queued behind whatever the
+/// serial selection worker holds (a refused claim's restore, an in-place pick) and the calling worker
+/// waits for its answer, so a PUT queued earlier is always sent first and PMS ends on the newest one;
+/// sent directly it could overtake a restore queued before it, and the encode would carry the refused
+/// pick the restore was putting back. The `_off` proof is that the wait is on a worker, never the frame.
+pub(super) fn put_selection(
+    _off: &plx_base::task::OffFrame, sid: ServerId, part: i64, aud: i64, sub: i64,
+) -> Option<ServerSelection> {
+    let (answer, answered) = std::sync::mpsc::sync_channel(1);
+    if !enqueue_selection(sid, part, aud, Some(sub), false, Some(answer)) {
+        return None;
     }
-    let c = match plx_plex::plex::client_for(sid) {
-        Some(c) => c,
-        None => return,
-    };
-    send_selection(c, part, aud, Some(sub));
+    // The worker answers every request it takes; a request dropped unsent (a worker that never started,
+    // a panicked one) drops its sender and reads as a PUT that did not happen.
+    answered.recv().unwrap_or(false).then(|| ServerSelection::put(part, aud, Some(sub)))
 }
 
 /// The PUT itself, on a client the CALLER chose: [`put_selection`] resolves it per call, the queue
 /// worker checks the credential it was queued under first and sends on that same `&Client`.
 /// `sub == None` omits `subtitleStreamID` (an audio-only write-back with no subtitle to keep), and
 /// the log line says `-` for it.
-fn send_selection(c: &plx_plex::plex::Client, part: i64, aud: i64, sub: Option<i64>) {
+fn send_selection(c: &plx_plex::plex::Client, part: i64, aud: i64, sub: Option<i64>) -> bool {
     let st = c.select_streams(&plx_plex::plex::StreamSelection {
         part_id: part,
         audio_stream_id: aud,
@@ -10287,6 +10683,7 @@ fn send_selection(c: &plx_plex::plex::Client, part: i64, aud: i64, sub: Option<i
     crate::player::log(&format!(
         "select streams: part={part} audio={aud} sub={sub} -> HTTP {st}"
     ));
+    (200..300).contains(&st)
 }
 
 /// One queued selection PUT and WHO it was queued for. `(instance_gen, grant_epoch)` is the
@@ -10303,6 +10700,8 @@ struct QueuedSelection {
     instance_gen: u32,
     grant_epoch: u32,
     write_back: bool,
+    /// A caller that waits for the PUT's result ([`put_selection`], the claim and resolve workers).
+    answer: Option<std::sync::mpsc::SyncSender<bool>>,
 }
 
 /// `Some` when `queued` may still be sent on `c`: the slot holds the same client incarnation and the
@@ -10312,19 +10711,20 @@ fn credential_unchanged(queued: &QueuedSelection, c: &plx_plex::plex::Client) ->
     c.instance_gen() == queued.instance_gen && c.grant_epoch() == queued.grant_epoch
 }
 
-/// Run one dequeued request: the PUT, unless the credential changed since it was queued.
-fn run_queued_selection(_off: &plx_base::task::OffFrame, req: &QueuedSelection) {
+/// Run one dequeued request: the PUT, unless the credential changed since it was queued. `true` when
+/// the server answered success.
+fn run_queued_selection(_off: &plx_base::task::OffFrame, req: &QueuedSelection) -> bool {
     let Some(c) = plx_plex::plex::client_for(req.sid) else {
-        return;
+        return false;
     };
     if !credential_unchanged(req, c) {
         crate::player::log("select streams: dropped (credential changed since queued)");
         if req.write_back {
             crate::player::log("track-memory: write-back dropped (profile changed)");
         }
-        return;
+        return false;
     }
-    send_selection(c, req.part, req.aud, req.sub);
+    send_selection(c, req.part, req.aud, req.sub)
 }
 
 /// The pending selection PUTs and whether a worker is draining them. One lock covers both, so the
@@ -10362,19 +10762,65 @@ fn selection_queue_idle() -> bool {
 /// dropped, not sent, if either moved before the worker runs it (W11; it logs `select streams:
 /// dropped (credential changed since queued)`), so a request queued behind a slow server never goes
 /// out under the next profile's token.
-pub(super) fn queue_put_selection(sid: ServerId, part: i64, aud: i64, sub: i64) {
-    queue_selection(sid, part, aud, Some(sub), false);
+pub(super) fn queue_put_selection(sid: ServerId, part: i64, aud: i64, sub: i64) -> bool {
+    queue_selection(sid, part, aud, Some(sub), false)
+}
+
+/// [`queue_put_selection`] of the session's own pair, recorded as the server's selection
+/// ([`PlaybackSession::server_selection`]). The serial worker has no result path back to the
+/// session, so a queued PUT counts as sent: the owner writes the value where it queues, in the order
+/// the FIFO will send.
+pub(super) fn queue_session_selection(ps: &mut PlaybackSession) {
+    let (part, aud, sub) = (cur_part_id(ps), cur_audio_sid(ps), cur_sub_sid(ps));
+    if queue_put_selection(cur_sid(ps), part, aud, sub) {
+        note_queued_selection(ps, ServerSelection::put(part, aud, Some(sub)));
+    }
+}
+
+/// [`queue_session_selection`] for a SUBTITLE pick: it names the subtitle only. The session's audio can
+/// be a pick whose rebuild has not been claimed yet (it waits in `pending_user`), and a PUT that
+/// repeated it would write that pending pick to the server with no claim to settle or undo it (the
+/// wire drops `audioStreamID` for 0, so PMS keeps the audio it has).
+pub(super) fn queue_session_subtitle(ps: &mut PlaybackSession) {
+    let (part, sub) = (cur_part_id(ps), cur_sub_sid(ps));
+    if queue_selection(cur_sid(ps), part, 0, Some(sub), false) {
+        note_queued_selection(ps, ServerSelection::put(part, 0, Some(sub)));
+    }
+}
+
+/// Record a selection PUT the serial worker was handed ([`queue_session_selection`] and the
+/// write-back).
+pub(super) fn note_queued_selection(ps: &mut PlaybackSession, put: ServerSelection) {
+    ps.server_selection = Some(ServerSelection::after(ps.server_selection, put));
 }
 
 /// [`queue_put_selection`] with the subtitle optional and the request's provenance. The credential
 /// identity is captured HERE, on the thread that knows who is asking, and checked again when the
 /// worker runs the request (W11).
-fn queue_selection(sid: ServerId, part: i64, aud: i64, sub: Option<i64>, write_back: bool) {
+pub(super) fn queue_selection(sid: ServerId, part: i64, aud: i64, sub: Option<i64>, write_back: bool) -> bool {
+    enqueue_selection(sid, part, aud, sub, write_back, None)
+}
+
+fn enqueue_selection(
+    sid: ServerId, part: i64, aud: i64, sub: Option<i64>, write_back: bool,
+    answer: Option<std::sync::mpsc::SyncSender<bool>>,
+) -> bool {
+    enqueue_selection_via(run_queued_selection, sid, part, aud, sub, write_back, answer)
+}
+
+/// The type of what sends one dequeued request: [`run_queued_selection`] in production, a stand-in in
+/// the test that panics the send.
+type SelectionRunner = fn(&plx_base::task::OffFrame, &QueuedSelection) -> bool;
+
+fn enqueue_selection_via(
+    run: SelectionRunner, sid: ServerId, part: i64, aud: i64, sub: Option<i64>, write_back: bool,
+    answer: Option<std::sync::mpsc::SyncSender<bool>>,
+) -> bool {
     if part <= 0 {
-        return;
+        return false;
     }
     let Some(c) = plx_plex::plex::client_for(sid) else {
-        return;
+        return false;
     };
     let request = QueuedSelection {
         sid,
@@ -10384,6 +10830,7 @@ fn queue_selection(sid: ServerId, part: i64, aud: i64, sub: Option<i64>, write_b
         instance_gen: c.instance_gen(),
         grant_epoch: c.grant_epoch(),
         write_back,
+        answer,
     };
     let spawn = {
         let mut queue = selection_queue();
@@ -10391,29 +10838,54 @@ fn queue_selection(sid: ServerId, part: i64, aud: i64, sub: Option<i64>, write_b
         !std::mem::replace(&mut queue.worker_running, true)
     };
     if spawn {
-        spawn_selection_worker();
+        spawn_selection_worker(run);
+    }
+    true
+}
+
+fn spawn_selection_worker(run: SelectionRunner) {
+    let spawned = plx_base::task::spawn_off_frame("put-selection", move |off| {
+        // A panicking send must not strand the queue: `worker_running` would stay set and every waiter
+        // (and every later `put_selection`, so every later playback start) would wait on a thread that
+        // is gone. `catch_unwind` outside the loop, as the claim worker does; the request that panicked
+        // drops its sender with the unwind, and the waiters still queued are released below.
+        let drained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drain_selection_queue(off, run)));
+        if drained.is_err() {
+            crate::player::log("select streams: the selection worker panicked; its waiters are released");
+            let mut queue = selection_queue();
+            queue.worker_running = false;
+            // The next push starts a fresh worker for what is left; a waiter must not wait for this one.
+            queue.pending.retain(|req| req.answer.is_none());
+        }
+    });
+    if !spawned {
+        // The OS refused the thread. Drop the running flag so a later `queue_put_selection` gets a
+        // chance to retry, rather than leaving every future selection stranded in the queue behind
+        // a flag nobody will ever clear.
+        let mut queue = selection_queue();
+        queue.worker_running = false;
+        // A worker waiting for its answer must not wait for a thread that never started.
+        queue.pending.retain(|req| req.answer.is_none());
     }
 }
 
-fn spawn_selection_worker() {
-    let spawned = plx_base::task::spawn_off_frame("put-selection", |off| loop {
+/// The serial worker's loop: send what is queued, in order, and retire when nothing is left.
+fn drain_selection_queue(off: &plx_base::task::OffFrame, run: SelectionRunner) {
+    loop {
         let req = {
             let mut queue = selection_queue();
             let Some(req) = queue.pending.pop_front() else {
                 // Nothing left: retire under the same lock the push takes, so a racing
                 // `queue_put_selection` either pushed before this check or spawns a fresh worker.
                 queue.worker_running = false;
-                break;
+                return;
             };
             req
         };
-        run_queued_selection(off, &req);
-    });
-    if !spawned {
-        // The OS refused the thread. Drop the running flag so a later `queue_put_selection` gets a
-        // chance to retry, rather than leaving every future selection stranded in the queue behind
-        // a flag nobody will ever clear.
-        selection_queue().worker_running = false;
+        let sent = run(off, &req);
+        if let Some(answer) = &req.answer {
+            let _ = answer.send(sent);
+        }
     }
 }
 
@@ -10552,7 +11024,7 @@ impl ResolveEnv {
     /// carries the server it came from (`PmsMovie`/`UpNext`/`Detail` all hold one now), so a play
     /// raised off a merged shelf resolves against the server that shelf's row belongs to rather
     /// than whichever server happens to be current when the worker gets around to asking.
-    fn snapshot(ps: &PlaybackSession, meta: plx_data::metadata::MetadataView<'_>, sid: ServerId, rk: &str) -> ResolveEnv {
+    pub(in crate::route) fn snapshot(ps: &PlaybackSession, meta: plx_data::metadata::MetadataView<'_>, sid: ServerId, rk: &str) -> ResolveEnv {
         let s = ps;
         ResolveEnv {
             sid,
@@ -10573,6 +11045,7 @@ impl ResolveEnv {
             sub_mode: SubMode::Track,
             forced_lang: forced_only_lang(ps).to_string(),
             cached_item: meta.cached_playing(sid, rk),
+            picks: meta.picks_of(sid, rk),
             version: None,
             quality: quality(),
             direct_play_mode: direct_play_mode(),
@@ -10605,23 +11078,54 @@ impl ResolveEnv {
 }
 
 pub fn playback_preview(d: &plx_data::metadata::Detail) -> Option<Preview> {
-    detail_playback_preview(d).map(|(preview, _)| preview)
+    detail_playback_preview(d, &[]).map(|(preview, _)| preview)
 }
 
 /// The route preview and its source facts from the same selection and capability snapshot.
-pub fn detail_playback_preview(d: &plx_data::metadata::Detail) -> Option<(Preview, PlayedVideo<'_>)> {
-    playback_preview_with_capability(d, None)
+/// `picks` are the viewer's pre-play picks for the item Play starts (`MetadataView::picks_of`): the
+/// page's own track flags describe the server, not the pick, so the preview applies the pick the way
+/// the plan does ([`plx_data::metadata::PreplayPick::apply`], the audio half as the session audio).
+pub fn detail_playback_preview<'d>(
+    d: &'d plx_data::metadata::Detail, picks: &[plx_data::metadata::PreplayPick],
+) -> Option<(Preview, PlayedVideo<'d>)> {
+    playback_preview_with_capability(d, None, picks)
 }
 
 pub fn detail_played_video(d: &plx_data::metadata::Detail) -> Option<PlayedVideo<'_>> {
     let caps = plx_os::devcaps::start_caps(&plx_plex::plex::session::peek().applied_refusals());
-    played_video(d, direct_play_mode(), &caps, dolby_vision_mode(), plx_os::devcaps::dv::capability())
+    played_video(d, direct_play_mode(), &caps, dolby_vision_mode(), plx_os::devcaps::dv::capability(), chosen_for(d))
 }
 
-fn playback_preview_with_capability(
-    d: &plx_data::metadata::Detail,
+/// **The version this profile selected for the item this page's Play starts**
+/// ([`chosen_version`]), which the facts line, the play-mode clause and the Play they describe all
+/// follow. The one read both [`detail_played_video`] and [`detail_playback_preview`] take, so the
+/// resolution chip and the play-mode clause cannot describe two files.
+pub fn chosen_for(d: &plx_data::metadata::Detail) -> Option<plx_plex::plex::MediaId> {
+    chosen_version(item_sid(d.sid), d.play_rk())
+}
+
+/// **The version a Play of `versions` starts now**, for the check mark on the Select Version list:
+/// the viewer's `chosen` one while its media is still in the list, else what plays unasked (the
+/// automatic substitute for a first file the set cannot decode, [`version_play_starts`]), else the
+/// server's first file. The same answer [`played_video`] describes for the facts line.
+pub fn taken_version(
+    versions: &[plx_data::pms::MediaVersion],
+    chosen: Option<plx_plex::plex::MediaId>,
+) -> Option<plx_plex::plex::MediaId> {
+    if let Some(id) = chosen.filter(|id| versions.iter().any(|v| v.id == *id)) {
+        return Some(id);
+    }
+    let caps = plx_os::devcaps::start_caps(&plx_plex::plex::session::peek().applied_refusals());
+    version_play_starts(versions, direct_play_mode(), &caps, dolby_vision_mode(), plx_os::devcaps::dv::capability())
+        .or_else(|| versions.first())
+        .map(|v| v.id)
+}
+
+fn playback_preview_with_capability<'d>(
+    d: &'d plx_data::metadata::Detail,
     capability: Option<plx_os::devcaps::dv::DvCapability>,
-) -> Option<(Preview, PlayedVideo<'_>)> {
+    picks: &[plx_data::metadata::PreplayPick],
+) -> Option<(Preview, PlayedVideo<'d>)> {
     let mode = direct_play_mode();
     // The facts row is a read-out of what the device would do NOW, with no attempt behind it, so it
     // is a start edge of its own: the value a play started this moment would begin on (the boot
@@ -10630,7 +11134,7 @@ fn playback_preview_with_capability(
     let caps = plx_os::devcaps::start_caps(&plx_plex::plex::session::peek().applied_refusals());
     let dv_mode = dolby_vision_mode();
     let dv_probed = capability.unwrap_or_else(plx_os::devcaps::dv::capability);
-    let file = played_video(d, mode, &caps, dv_mode, dv_probed)?;
+    let file = played_video(d, mode, &caps, dv_mode, dv_probed, chosen_for(d))?;
     let (part, audio, subs) = match file.version {
         Some(v) => {
             let streams = d.version_parts.iter().find(|p| p.id == v.id)?;
@@ -10638,6 +11142,9 @@ fn playback_preview_with_capability(
         }
         None => (file.primary_part, &d.audio, &d.subs),
     };
+    // The viewer's pick over the page's flags, through the plan's own path.
+    let picked = plx_data::metadata::PreplayPick::applied(picks, part_id_of(part), audio, subs);
+    let (audio, subs, session_audio) = (&*picked.audio, &*picked.subs, picked.session_audio);
     let presentation = file.dv.presentation;
     if mode == DirectPlayMode::Forced {
         return (part_is_streamable(part)
@@ -10661,6 +11168,7 @@ fn playback_preview_with_capability(
             local_link: plx_plex::plex::client_for(d.sid)
                 .is_some_and(|c| c.link() == Some(plx_plex::plex::probe::Location::Local)),
             part_kbps: file.kbps,
+            session_audio,
         },
     )?;
     // The user's quality ceiling is the LAST gate `build_stream` applies, so it is the last one
@@ -10690,7 +11198,7 @@ pub fn playback_preview_with_capability_for_test(
     d: &plx_data::metadata::Detail,
     capability: plx_os::devcaps::dv::DvCapability,
 ) -> Option<Preview> {
-    playback_preview_with_capability(d, Some(capability)).map(|(preview, _)| preview)
+    playback_preview_with_capability(d, Some(capability), &[]).map(|(preview, _)| preview)
 }
 
 static PLAY_GEN: AtomicU32 = AtomicU32::new(0);
@@ -10827,13 +11335,13 @@ pub fn is_preview(ps: &PlaybackSession) -> bool {
 /// **Is this a progressive stream at Quality=Original?** The Feed holds such a stream's clock and
 /// shows Buffering when its link stops keeping up (`plx_playback_contract::feed::HoldRoute`).
 /// Progressive delivery with no quality ceiling: direct play and remux, where Original and forced
-/// direct play carry no ceiling. Three cases that are progressive are NOT it. Segmented HLS has its
-/// own hold. A fixed quality's progressive re-encode carries a ceiling. And a playback Quality=Auto's
-/// Original supervisor watches (`cur_auto_original_watched`) keeps Auto's own Original -> HLS exit
-/// (`auto_original_watch`) as the answer to a starved link, which a hold would stand in front of.
+/// direct play carry no ceiling. Three cases are NOT it: segmented HLS (including Live TV, which
+/// reads HLS playlists) has its own hold, a fixed quality's progressive re-encode carries a
+/// ceiling, and a playback Quality=Auto's Original supervisor watches (`cur_auto_original_watched`)
+/// keeps Auto's own Original -> HLS exit (`auto_original_watch`) as the answer to a starved link.
 /// A trailer preview is the caller's to exclude.
 pub fn is_progressive_original(ps: &PlaybackSession) -> bool {
-    !is_segmented_hls(ps) && cur_ceiling(ps).is_none() && !ps.cur_auto_original_watched
+    !uses_hls_transport(ps) && cur_ceiling(ps).is_none() && !ps.cur_auto_original_watched
 }
 
 pub fn clear_preview(ps: &mut PlaybackSession) {
@@ -10903,6 +11411,13 @@ pub fn request_play(
     version: Option<plx_plex::plex::MediaId>,
     show_rk: &str,
 ) -> bool {
+    // The one place a viewer's version is read and written (the `version_choices` memory): a play
+    // that names a version remembers it, one that names none takes the remembered one. (A preview
+    // and a trailer start through their own requests and never reach this.)
+    let version = {
+        let known = meta.view().current().filter(|d| item_sid(d.sid) == sid).and_then(|d| d.versions_known(rk));
+        settle_version(sid, rk, version, known)
+    };
     request_play_inner(
         ps,
         meta,
@@ -11059,8 +11574,9 @@ pub fn live_request(ps: &PlaybackSession) -> Option<(ServerId, &LiveTune)> {
 }
 
 /// Guide facts the app publishes for the channel this player is tuned to. Raw facts only: the
-/// airing's clock times and "22m left" are worded at draw from `channel.begins_at` / `ends_at` and
-/// the HUD model's wall time (`plx_ui::fmt::airing_line`), never cached here.
+/// airing's clock times and "22m left" are worded at draw from `channel.airings.begins_at()` /
+/// `ends_at()` (the programme on now, read from the channel's one guide row) and the HUD model's
+/// wall time (`plx_ui::fmt::airing_line`), never cached here.
 pub struct LiveInfo {
     pub channel: plx_data::livetv::Channel,
 }
@@ -11390,6 +11906,7 @@ fn request_play_with_queue(
         s.jail_load_blocked = false;
         s.native_start_refused = None;
         s.engine_failure = None;
+        s.failure = None;
         s.resolve_failed = false;
         // A film request retires the previous trailer's mark: `resolved_as_preview` is otherwise
         // replaced only by a LANDING, so a film whose resolve never lands (a refused worker spawn)
@@ -11514,7 +12031,9 @@ fn request_play_with_queue(
 }
 
 /// What a play REQUEST clears of the outgoing item's live track selection (the landing installs
-/// the incoming item's own).
+/// the incoming item's own). Not [`PlaybackSession::held_pick`]: a request cancelled before it lands
+/// restores the failed attempt, whose screen still shows the viewer's pick; its lifetime is
+/// [`begin_track_selection`]'s (a fresh request), the landing's and the full stop's.
 fn clear_track_selection(s: &mut PlaybackSession) {
     s.cur_audio = None;
     s.source_selection = None;
@@ -11528,8 +12047,14 @@ fn clear_track_selection(s: &mut PlaybackSession) {
 
 /// What a play request does to the live track selection: clear it, and keep the pair a RETRY
 /// carried ([`PlaybackSession::carried_selection`]) so a retry built before this one lands still
-/// finds it. A new item (`None`) carries nothing.
+/// finds it. A new item (`None`) carries nothing, and ends the failure screen's held pick
+/// ([`PlaybackSession::held_pick`]): a fresh request is a new player visit, a retry is the same one.
 fn begin_track_selection(s: &mut PlaybackSession, retry: Option<RetryContext>) {
+    if retry.is_none() {
+        s.held_pick = None;
+        s.version_on_trial = None;
+        s.provisional_selection = None;
+    }
     let source_selection = retry.and(s.source_selection);
     clear_track_selection(s);
     s.source_selection = source_selection;
@@ -11593,18 +12118,37 @@ pub fn confirm_resume_presented(ps: &mut PlaybackSession) {
     }
 }
 
+/// The track pair the CURRENT attempt stands on, as a retry would carry it (`None` before any is known).
+fn standing_selection(ps: &PlaybackSession) -> Option<HeldSelection> {
+    ps.source_selection.map(|selection| HeldSelection {
+        part_id: selection.part_id, audio_sid: selection.audio_sid, sub_sid: selection.subtitle_sid,
+    }).or_else(|| {
+        if ps.selection_known {
+            Some(HeldSelection { part_id: cur_part_id(ps), audio_sid: cur_audio_sid(ps), sub_sid: cur_sub_sid(ps) })
+        }
+        else { ps.carried_selection }
+    })
+}
+
+/// The item the attempt in force is about: the `(server, ratingKey)` of the session's request.
+fn attempt_item(ps: &PlaybackSession) -> Option<(ServerId, String)> {
+    ps.request.as_ref().map(|r| (r.sid, r.rk.clone()))
+}
+
+/// **The ONE reader of [`PlaybackSession::held_pick`]**: the viewer's failure-screen pick, only while the
+/// attempt in force is for the item it was made on. Another item's request that never landed (and
+/// failed) shows its own failure, never the previous item's pick. The pick's file may differ from the
+/// failed attempt's (another version of the item), so the rule keys the ITEM, not the part.
+fn held_pick(ps: &PlaybackSession) -> Option<HeldSelection> {
+    let item = attempt_item(ps)?;
+    ps.held_pick.as_ref().filter(|h| h.item == item).map(|h| h.selection)
+}
+
 fn current_retry_context(ps: &PlaybackSession, resume_ns: i64) -> RetryContext {
     RetryContext {
         resume_ns: resume_ns.max(0),
         candidate_purpose: CandidatePurpose::ReopenCurrent,
-        selection: ps.source_selection.map(|selection| HeldSelection {
-            part_id: selection.part_id, audio_sid: selection.audio_sid, sub_sid: selection.subtitle_sid,
-        }).or_else(|| {
-            if ps.selection_known {
-                Some(HeldSelection { part_id: cur_part_id(ps), audio_sid: cur_audio_sid(ps), sub_sid: cur_sub_sid(ps) })
-            }
-            else { ps.carried_selection }
-        }),
+        selection: held_pick(ps).or_else(|| standing_selection(ps)),
         sub_offset_ms: crate::player::subtitle_offset_ms(),
         direct_play_mode: ps.direct_play_mode,
         suppress_enhancement: false,
@@ -11790,21 +12334,27 @@ fn apply_retry_enhancement(env: &mut ResolveEnv, retry: RetryContext) {
     }
 }
 
-/// `direct_play` replaces the failed attempt's Direct Play mode for this resolve (the failure
-/// read-out's *Switch to Auto and play*); `None` keeps it. `origin` is why the viewer asked: a
-/// Retry press is `user_retry`, a quality pick on the failure screen is `quality_change`. The new
-/// attempt is the NEXT open of the same session, so its ordinal continues the failed one's.
+/// `overrides` is what the viewer's recovery changes about this retry ([`begin_recovery`] answers it): its
+/// `direct_play` replaces the failed attempt's Direct Play mode for this resolve (the failure read-out's *Play
+/// automatically*; `None` keeps it), and its `origin` is why the viewer asked: a Retry press is `user_retry`, a quality
+/// pick on the failure screen is `quality_change`. The new attempt is the NEXT open of the same session, so its
+/// ordinal continues the failed one's.
 pub fn retry_current_play(
     ps: &mut PlaybackSession,
     meta: &mut plx_data::stores::metadata::MetadataStore,
     resume_ns: i64,
-    direct_play: Option<DirectPlayMode>,
-    origin: crate::player::report::AttemptOrigin,
+    overrides: crate::player::RetryOverrides,
 ) -> bool {
-    let Some(request) = ps.request.clone() else {
+    let crate::player::RetryOverrides { direct_play, version, origin } = overrides;
+    let Some(mut request) = ps.request.clone() else {
         crate::player::log("playback retry: no Plex request descriptor");
         return false;
     };
+    // *Select Version*: the same item on another file. The pick replaces the request's version here and nowhere else
+    // (`settle_version`, which remembers on ask, is the Detail page's: a version that fails must not be remembered).
+    if let Some(media) = version {
+        request.version = Some(media);
+    }
     // A channel has no position to return to: a retry tunes again and starts at the live edge.
     let resume_ns = if request.live.is_some() { 0 } else { resume_ns };
     crate::player::log(&format!(
@@ -11814,7 +12364,15 @@ pub fn retry_current_play(
     let retry = retry_context_with(ps, resume_ns, direct_play);
     // A retry repeats the attempt: it plans from the value that attempt began on.
     let caps = ps.attempt_caps();
-    request_play_inner(ps, meta, caps, request, Some(retry), None, true, origin)
+    let (sid, rk) = (request.sid, request.rk.clone());
+    let started = request_play_inner(ps, meta, caps, request, Some(retry), None, true, origin);
+    // Only an accepted request replaced the one in force; the pick is remembered by the first frame that plays it.
+    if started {
+        if let Some(media) = version {
+            ps.version_on_trial = Some((sid, rk, media));
+        }
+    }
+    started
 }
 
 /// [`rescue_retry_context`] with the failed attempt's Direct Play mode optionally replaced — the
@@ -12001,7 +12559,12 @@ pub fn pump_play(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata
     // read-out; `apply_plan` leaves the selection UNKNOWN for it), but it has no Engine and therefore no ACTIVE_ENCODER/scrobble owner. The cold
     // source probe or the decision itself may already have registered the logical resource.
     let refused_resources = (!ok).then(|| abandoned_plan_resources(&plan)).flatten();
-    if !ps.backends.feed && !ok
+    if refused_resources.as_ref().is_some_and(|resources| resources.live.is_some()) {
+        // Cleanup owns the failed tune and its encoder. Installing either would let player
+        // teardown stop the same resource again. The request still identifies the channel.
+        plan.live = None;
+        plan.tsession.clear();
+    } else if !ps.backends.feed && !ok
         && matches!(plan.verdict, Some(PlayVerdict::NoQualifiedBackend)) {
         // The resource identities above have moved to the abandonment worker. A refusing
         // session must not also install the encoder as an active stop owner.
@@ -12103,6 +12666,25 @@ pub fn pump_play(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata
         uri_offer })
 }
 
+/// One start the engine confirmed, for the pre-play pick held for that file: what
+/// `MetadataCmd::SpendPick` is sent with. Built by [`apply_plan`] for a playable, non-preview plan,
+/// released by [`settle_route_start`]'s `Started` edge, drained by [`spend_confirmed_picks`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickSpend {
+    pub sid: plx_plex::plex::ServerId,
+    pub rk: String,
+    pub part_id: i64,
+}
+
+/// The loop's half of the hand-off: send each confirmed start's `SpendPick` to the metadata owner,
+/// the session having no handle on it. The ONE place a pick is spent (`metadata::pick_step`
+/// `PickEvent::Started` stays its only writer).
+pub fn spend_confirmed_picks(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::MetadataStore) {
+    for PickSpend { sid, rk, part_id } in ps.take_confirmed_pick_spends() {
+        meta.run(plx_data::stores::metadata::MetadataCmd::SpendPick { sid, rk, part_id });
+    }
+}
+
 /// MAIN THREAD ONLY: the one place a resolved [`Session`] is installed, + the player's audio-track
 /// request. Everything here was previously written from inside `build_stream`, i.e. from whatever
 /// thread ran it.
@@ -12158,6 +12740,30 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
     // The remembered choice this landing applied and the server may not have (W6). Computed here
     // because the playing item moves into the store just below, and only for a playable landing.
     let write_back = parked_write_back(&plan);
+    // What the server holds of this Part: the fetched item's selected streams, then the PUTs the plan
+    // sent (its resolve worker returned them on the plan, the only way back to this owner).
+    let server_selection = plan
+        .selection_fetched
+        .map(|fetched| plan.selection_sent.map_or(fetched, |put| ServerSelection::after(Some(fetched), put)))
+        .or(plan.selection_sent);
+    // …and the plan's own PUT is provisional until the attempt shows a picture: an attempt that fails first
+    // writes what the server held back ([`settle_start_selection`]).
+    let provisional_selection = StartPut::landed(ps.provisional_selection, plan.sid, plan.selection_fetched, plan.selection_sent);
+    // **The start of a playback is what spends the viewer's pick, and only a playable plan of the viewer's
+    // own starts one**: a REFUSED plan installs its item too (its verdict feeds the read-out) but nothing
+    // played, so BACK and Play must still find the pick; a hero preview is not the viewer's playback. A
+    // playable plan spends the pick held for its file whether or not the plan was planned under it: a
+    // retry that carries the failure screen's pair (`ResolveEnv::picks_in_force`) is a start all the same,
+    // and the pick must not outlive it to be applied to a later Resume. `source_ready` is the same
+    // predicate that says the plan has a source to start.
+    //
+    // **The spend is on the engine's confirmation, not on this landing**: the plan only NAMES the pair here
+    // (`pick_spend_on_start`, below, once the landing has its route transaction), and
+    // [`settle_route_start`]'s `Started` edge releases it as one effect the loop drains
+    // ([`spend_confirmed_picks`]). An engine that then fails to start spent nothing.
+    let preview = ps.request.as_ref().is_some_and(|r| r.preview);
+    let pick_to_spend = plan.playing.as_ref().filter(|_| source_ready && !preview)
+        .map(|item| PickSpend { sid: item.sid, rk: item.rk.clone(), part_id: plan.part_id });
     meta.run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(
         plan.playing,
     ));
@@ -12244,8 +12850,10 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
         let attempt_origin = s.attempt_origin;
         let metric_request = s.metric_request;
         let pending_metric_lifecycle = std::mem::take(&mut s.pending_metric_lifecycle);
+        // A start already confirmed but not yet drained is a fact about the PREVIOUS playback and still
+        // spends; what the previous landing merely held is superseded by this one (`None` below).
+        let confirmed_pick_spends = std::mem::take(&mut s.confirmed_pick_spends);
         let reconfigure_pause_goal = s.reconfigure_pause_goal;
-        let preview = request.as_ref().is_some_and(|r| r.preview);
         *s = PlaybackSession {
             attempt_view: crate::player::attempt_view::AttemptView::EMPTY,
             // A new plan is not a new item or a torn-down engine: the readout's members live
@@ -12259,6 +12867,8 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             attempt_origin,
             metric_request,
             pending_metric_lifecycle,
+            pick_spend_on_start: None,
+            confirmed_pick_spends,
             reconfigure_pause_goal,
             backends: s.backends,
             uri_preflight_port: s.uri_preflight_port.clone(),
@@ -12266,6 +12876,8 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             jail_load_blocked: false,
             native_start_refused: None,
             engine_failure: None,
+            // A landing starts a playback: the failure of the one before it is not this one's.
+            failure: None,
             finished: false,
             repair_status: plx_os::tv::native_video::State::Idle,
             request,
@@ -12314,11 +12926,16 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             // The pre-plan source intent is retained across physical route reconstruction.
             // A resolved Plan with its own source selection installs that exact value here.
             source_selection: plan.source_selection.or(s.source_selection),
+            server_selection,
+            provisional_selection,
             // the part/show-selected subtitle (0 = none), so the menu checkmark, the timeline report
             // and any later transcode of this item all agree with what the renderer is told below
             cur_sub_sid: plan.sub_sid,
             selection_known,
             carried_selection,
+            held_pick: None,
+            // The landing is not the proof: the attempt playing is (`remember_version_that_played`, from the app's per-frame step).
+            version_on_trial: s.version_on_trial.take(),
             // Negative = an external sidecar the client draws itself (`sub_render_ordinal`'s own
             // convention); `None` (Off) never sets `sub_sid` either, so this reads `false` for it.
             cur_sub_sidecar: plan.sub_render_ordinal.is_some_and(|ord| ord < 0),
@@ -12406,6 +13023,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
     }
     settle_landing_selection(ps);
     let start = prepare_playback_landing(ps, source_ready);
+    ps.pick_spend_on_start = start.and(pick_to_spend);
     // The session's audio choice reaches the Feed's demuxer copy at the start (`SelectAudio`) — main thread only.
     if let Some(ord) = plan.feed_audio_ordinal {
         crate::player::route_fx::set_audio_track(ps, ord);
@@ -12457,6 +13075,7 @@ fn prepare_original_remux(
     audio: plx_plex::plex::AudioEnhancements,
     force_burn: bool,
     known_refused: bool,
+    puts: &mut PutTrail,
 ) -> Option<OriginalRemux> {
     let c = plan.client?;
     let rk = plan.rk.as_str();
@@ -12468,7 +13087,7 @@ fn prepare_original_remux(
     let replacement = next_encoder_session(&plan.namespace);
     let subtitle = plan.subtitle_sid;
     let candidate_audio_sid = candidate.audio.as_ref().map_or(0, |a| a.sid);
-    put_selection(off, plan.sid, plan.part_id, candidate_audio_sid, subtitle);
+    puts.note(put_selection(off, plan.sid, plan.part_id, candidate_audio_sid, subtitle));
     let spec_for = |audio, force_burn| {
         transcode_spec(
             &plan.caps,
@@ -12593,7 +13212,7 @@ fn retranscode_for(ps: &mut PlaybackSession, expected: &WorkerTicket, offset_sec
     let contract = plain_rebuild_precheck(ps, expected)?;
     let inputs = prepare_retranscode_inputs(ps, expected, offset_secs)?;
     let off = plx_base::task::OffFrame::for_test();
-    select_streams_for_encode(&off, &inputs);
+    let _ = select_streams_for_encode(&off, &inputs);
     match try_retranscode(&off, &inputs, contract) {
         RetranscodeWorkerOutcome::Applied(applied) => {
             install_retranscode_outcome(ps, &applied);
@@ -12814,12 +13433,16 @@ pub(super) struct RetranscodeClaimInputs {
     /// claim builds: the profile PMS reads is derived from it, so a recovery flight that began a new
     /// attempt (`dispatch_refusal_conversion`) asks for exactly the conversion it narrowed to.
     caps: std::sync::Arc<plx_os::devcaps::Caps>,
-    sid: ServerId,
+    pub(super) sid: ServerId,
     rk: String,
     media_index: usize,
     part_id: i64,
     audio_sid: i64,
     subtitle_sid: i64,
+    /// What the server held of this Part when the claim was made ([`PlaybackSession::server_selection`],
+    /// read on the main thread beside the other inputs): the value a refusal of this claim writes
+    /// back over the claim's own selection PUT. Settled at the landing ([`FlightSelection::settle`](super::server_selection::FlightSelection::settle)).
+    pub(super) server_before: Option<ServerSelection>,
     namespace: String,
     offset_secs: i64,
     expected: WorkerTicket,
@@ -12875,7 +13498,8 @@ pub(super) enum RetranscodeWorkerOutcome {
 
 /// The audio codec a codec-preserving remux is GUESSED to deliver when its `/decision` cannot be
 /// read (the answer, when there is one, replaces this). An enhanced remux re-encodes the audio
-/// (I4), and a carried track the profile cannot admit is converted by the server, both to the
+/// (I4), and a carried track the session profile cannot admit (`plex::is_session_audio_track_with`,
+/// which bounds a DTS track by its own layout, #1537) is converted by the server, both to the
 /// profile's first target (`ac3`) — the source codec would describe bytes that never arrive
 /// (silent audio). A plain remux of an admissible track copies it; with no carried track (the
 /// server default) it falls back to the file's own default codec.
@@ -12883,7 +13507,7 @@ fn remux_output_acodec(
     caps: &plx_os::devcaps::Caps, enhanced: bool, carried: Option<&CarriedAudio>, src_acodec: &str,
 ) -> String {
     let carried = carried.filter(|a| !a.codec.is_empty());
-    if enhanced || carried.is_some_and(|a| !plx_plex::plex::is_dp_audio_track_with(caps, &a.codec, a.channels, a.sample_rate)) {
+    if enhanced || carried.is_some_and(|a| !plx_plex::plex::is_session_audio_track_with(caps, &a.codec, a.channels, a.sample_rate)) {
         "ac3".to_owned()
     } else {
         carried.map_or_else(|| src_acodec.to_owned(), |a| a.codec.clone())
@@ -12917,12 +13541,18 @@ fn retranscode_fallback_codecs(
 /// [`try_retranscode`] attempt: every attempt of a claim shares `inputs`, so a fallback attempt
 /// would send the identical PUT again. Skipped for a stale ticket, exactly as the attempt's own
 /// gate refuses to start.
-pub(super) fn select_streams_for_encode(off: &plx_base::task::OffFrame, inputs: &RetranscodeClaimInputs) {
+///
+/// Returns what the server now holds because of it (see [`put_selection`]); the flight records it in
+/// its [`PutTrail`], so a refusal of the claim can write the earlier selection back.
+pub(super) fn select_streams_for_encode(
+    off: &plx_base::task::OffFrame, inputs: &RetranscodeClaimInputs,
+) -> Option<ServerSelection> {
     // A channel has no Part to select streams on: the tune's session is the whole source, and the
     // server is already recording it.
     if inputs.live.is_none() && is_worker_ticket_current(&inputs.expected) {
-        put_selection(off, inputs.sid, inputs.part_id, inputs.audio_sid, inputs.subtitle_sid);
+        return put_selection(off, inputs.sid, inputs.part_id, inputs.audio_sid, inputs.subtitle_sid);
     }
+    None
 }
 
 /// What one accepted `/decision` answered, before the route has named it: the encoder session the
@@ -13144,6 +13774,7 @@ fn prepare_retranscode_inputs(
         part_id: cur_part_id(ps),
         audio_sid: cur_audio_sid(ps),
         subtitle_sid: cur_sub_sid(ps),
+        server_before: ps.server_selection,
         namespace,
         offset_secs,
         expected: expected.clone(),
@@ -14433,19 +15064,42 @@ pub fn enhancement_test_session(route: EnhTestFixture) -> (PlaybackSession, Serv
 /// CONTAINER audio ordinal (the menu converts its row via metadata::audio_ordinal); `audio` itself
 /// is the frozen `CarriedAudio` snapshot (issue #266) the menu built via `CarriedAudio::from_stream`.
 ///
-/// **Returns whether the route accepted the pick**, which is what the track memory is written on: it
-/// is `false` only for the Forced refusal (the pick is not played and the verdict says so). A pick
-/// deferred behind a pending Original handoff, or one the enhancement reconcile re-routes, is
-/// accepted.
+/// **Returns whether the route accepted the pick**: `false` only for the Forced refusal (the pick is
+/// not played and the verdict says so). A pick deferred behind a pending Original handoff, or one
+/// the enhancement reconcile re-routes, is accepted. The track memory is NOT written on this bool but
+/// on [`commit_audio_selection_routed`]'s [`PickRoute`]: only `Applied` writes at once, a rebuild's
+/// memo rides its claim.
 ///
 /// **While the subtitle mode is Forced only the pick also re-points it** (FO): the forced
 /// track in the language of the audio just chosen is committed as a derived selection
 /// ([`follow_audio_with_forced_only`]), which PUTs like any in-playback subtitle change and writes
 /// NO memory: the memo stays Forced only.
 pub fn commit_audio_selection(ps: &mut PlaybackSession, audio: CarriedAudio) -> bool {
-    if !ps.backends.feed { return false; }
+    commit_audio_selection_routed(ps, audio) != PickRoute::Refused
+}
+
+/// How an accepted track pick reaches the server, which decides when its track memory is written
+/// ([`PickMemos`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PickRoute {
+    /// The route will not play the pick (the Forced refusal): nothing is committed.
+    Refused,
+    /// Committed without asking the server for a conversion (a native stream switch, an in-place
+    /// subtitle): nothing can refuse it, so its memory is written at once.
+    Applied,
+    /// Committed as a server rebuild still to be claimed: the memory waits for the claim's acceptance.
+    Rebuild,
+    /// Held behind a pending Original handoff ([`PendingOriginal::deferred_audio`]): the memory waits
+    /// with it and is written when the replay's own route settles.
+    Deferred,
+}
+
+/// [`commit_audio_selection`], saying which way the accepted pick goes.
+pub(super) fn commit_audio_selection_routed(ps: &mut PlaybackSession, audio: CarriedAudio) -> PickRoute {
+    if !ps.backends.feed { return PickRoute::Refused; }
     let sid = audio.sid;
-    let accepted = commit_audio_route(ps, audio);
+    let route = commit_audio_route(ps, audio);
+    let accepted = route != PickRoute::Refused;
     if accepted {
         follow_audio_with_forced_only(ps, sid);
         if let Some(source) = ps.source_selection.as_mut() {
@@ -14454,11 +15108,11 @@ pub fn commit_audio_selection(ps: &mut PlaybackSession, audio: CarriedAudio) -> 
             source.audio_contract = ps.cur_contract.audio;
         }
     }
-    accepted
+    route
 }
 
 /// The route half of [`commit_audio_selection`]: which way the pick reloads, and what it displaces.
-fn commit_audio_route(ps: &mut PlaybackSession, audio: CarriedAudio) -> bool {
+fn commit_audio_route(ps: &mut PlaybackSession, audio: CarriedAudio) -> PickRoute {
     if forced_direct_play(ps) && !audio_track_direct_plays(ps, &audio.codec, audio.channels, audio.sample_rate) {
         let friendly = plx_data::metadata::friendly_codec(&audio.codec);
         crate::player::log(&format!(
@@ -14467,7 +15121,7 @@ fn commit_audio_route(ps: &mut PlaybackSession, audio: CarriedAudio) -> bool {
         ps.play_verdict = Some(PlayVerdict::Forced(ForcedFailure::AudioNeedsConversion {
             codec: friendly,
         }));
-        return false;
+        return PickRoute::Refused;
     }
     if original_recovery_pending() {
         if let Some(pending) = PLAYER_CONTROL
@@ -14477,9 +15131,11 @@ fn commit_audio_route(ps: &mut PlaybackSession, audio: CarriedAudio) -> bool {
             .as_mut()
         {
             pending.deferred_audio = Some(audio);
+            // The memo of the pick now held is set by the caller that has one ([`hold_deferred_audio_memo`]).
+            pending.deferred_audio_memo = None;
         }
         crate::player::log("audio: deferred until pending Original handoff commits or rolls back");
-        return true;
+        return PickRoute::Deferred;
     }
     // Audio always changes the decoder/server route contract, even when the eventual route stays
     // direct. Fence the old worker before publishing the selected stream or invalidating its
@@ -14526,7 +15182,7 @@ fn commit_audio_route(ps: &mut PlaybackSession, audio: CarriedAudio) -> bool {
         // (`send_parked_write_back`); a fall-through auto-pick still only reports. Reached
         // from `app/playback.rs::commit_track` inside the run-loop's `FrameScope`, so this PUT runs
         // on the serial selection worker instead of blocking the frame thread.
-        queue_put_selection(cur_sid(ps), cur_part_id(ps), cur_audio_sid(ps), cur_sub_sid(ps));
+        queue_session_selection(ps);
     }
     // The new track may change what the enhancement offer says (capability, candidate). If the
     // route must change for that, the reconcile's Retranscode REPLACES this pick's own reload and
@@ -14534,17 +15190,27 @@ fn commit_audio_route(ps: &mut PlaybackSession, audio: CarriedAudio) -> bool {
     if reconcile_enhancement(ps, true) {
         // the reconcile's Retranscode owes this pick its reload
         crate::player::note_audio_pick();
-        return true;
+        return PickRoute::Rebuild;
     }
-    if native {
-        if !ps.backends.feed { return false; }
+    let route = if native {
+        if !ps.backends.feed { return PickRoute::Refused; }
         crate::player::route_fx::request_audio_track(ps, ordinal, &codec);
+        PickRoute::Applied
     } else {
         crate::player::request_audio_switch(ps, stream_id);
-    }
+        PickRoute::Rebuild
+    };
     // the rebuild now loading is this pick's: the read-out says "Switching audio…"
     crate::player::note_audio_pick();
-    true
+    route
+}
+
+/// Attach the track memory of the audio pick just deferred ([`PickRoute::Deferred`]) to the pending
+/// Original handoff that holds it.
+pub(super) fn hold_deferred_audio_memo(memo: Option<plx_plex::plex::session::prefs::AudioMemo>) {
+    if let Some(pending) = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner()).pending_original.as_mut() {
+        pending.deferred_audio_memo = memo;
+    }
 }
 
 /// Apply commands which were attached to one exact Original trial, after either the candidate or
@@ -14555,7 +15221,7 @@ pub fn apply_deferred_original_effects(ps: &mut PlaybackSession, mut effects: De
         apply_quality_choice(ps, q);
     }
     if let Some(audio) = effects.audio.take() {
-        commit_audio_selection(ps, audio);
+        memory::commit_audio_pick(ps, audio, effects.audio_memo.take());
     }
     if effects.reconcile {
         reconcile_enhancement(ps, false);
@@ -14575,7 +15241,20 @@ pub fn commit_subtitle_selection(
     stream_id: i64,
     client_renderable: bool,
 ) {
-    commit_subtitle_selection_inner(ps, sub_idx, stream_id, client_renderable, true);
+    commit_subtitle_selection_routed(ps, sub_idx, stream_id, client_renderable);
+}
+
+/// [`commit_subtitle_selection`], saying whether the pick rides a server rebuild still to be claimed
+/// (a burn: `transcoding && !in_place`) rather than applying at once. A subtitle commit that applies
+/// in place PUTs its selection on the serial queue and asks the server for no conversion, so nothing
+/// can refuse it and its track memory is written at commit ([`PickMemos`]).
+pub(super) fn commit_subtitle_selection_routed(
+    ps: &mut PlaybackSession,
+    sub_idx: i32,
+    stream_id: i64,
+    client_renderable: bool,
+) -> bool {
+    commit_subtitle_selection_inner(ps, sub_idx, stream_id, client_renderable, true)
 }
 
 /// [`commit_subtitle_selection`] with the direct-play selection PUT optional. `put == false` is for
@@ -14590,7 +15269,7 @@ fn commit_subtitle_selection_inner(
     stream_id: i64,
     client_renderable: bool,
     put: bool,
-) {
+) -> bool {
     // An ORDINARY commit settles the mode from the stream it picks (Forced only is put back by the
     // commits derived from it), and a viewer's pick ends any owed container-name re-match: the
     // viewer has decided what is on screen.
@@ -14680,7 +15359,7 @@ fn commit_subtitle_selection_inner(
         // from `app/playback.rs::commit_track` inside the run-loop's `FrameScope`, so this PUT runs
         // on the serial selection worker instead of blocking the frame thread.
         if put {
-            queue_put_selection(cur_sid(ps), cur_part_id(ps), cur_audio_sid(ps), cur_sub_sid(ps));
+            queue_session_subtitle(ps);
         }
     }
     if in_place {
@@ -14690,12 +15369,14 @@ fn commit_subtitle_selection_inner(
     }
     // A subtitle turns the enhancement's offer off (I6) and Off may turn it back on. On direct
     // play a subtitle never reloads, so there is no pick of its own to displace.
-    if reconcile_enhancement(ps, transcoding && !in_place) {
-        return;
+    let rebuilds = transcoding && !in_place;
+    if reconcile_enhancement(ps, rebuilds) {
+        return rebuilds;
     }
-    if transcoding && !in_place {
+    if rebuilds {
         crate::player::request_transcode_refresh(ps); // retranscode PUTs the selection itself
     }
+    rebuilds
 }
 
 /// Which of the three subtitle states the playback is in ([`SubMode`]).
@@ -15054,6 +15735,18 @@ mod queue_predecessor_tests;
 #[cfg(test)]
 #[path = "decision_track_memory_tests.rs"]
 mod track_memory_tests;
+
+#[cfg(test)]
+#[path = "decision_version_choice_tests.rs"]
+mod version_choice_tests;
+
+#[cfg(test)]
+#[path = "decision_refused_pick_tests.rs"]
+mod refused_pick_tests;
+
+#[cfg(test)]
+#[path = "decision_refused_start_tests.rs"]
+mod refused_start_tests;
 
 #[cfg(test)]
 #[path = "decision_write_back_tests.rs"]

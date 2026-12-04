@@ -366,8 +366,8 @@ impl Client {
                 self.grant_epoch.store(next_gen(), Relaxed);
             }
             *g = token.to_owned();
+            self.token_gen.store(next_gen(), Relaxed);
         }
-        self.token_gen.store(next_gen(), Relaxed);
     }
     /// **Revoke a live token that `token` would replace**, when the caller cannot prove the two
     /// speak for one identity: the live one is blanked, so the replacement lands across a
@@ -378,13 +378,11 @@ impl Client {
             Ok(mut g) if !g.is_empty() && g.as_str() != token => {
                 g.clear();
                 self.grant_epoch.store(next_gen(), Relaxed);
+                self.token_gen.store(next_gen(), Relaxed);
                 true
             }
             _ => false,
         };
-        if revoked {
-            self.token_gen.store(next_gen(), Relaxed);
-        }
         revoked
     }
     /// The identity epoch of this server's credential — see the field. Unchanged by a live-to-live
@@ -747,18 +745,24 @@ impl Client {
     /// response` (a transport with no code, or a link this client may not send on) -- never the
     /// URL, host or token.
     #[track_caller]
-    pub(super) fn get_sidecar_bytes(&self, path_no_token: &str) -> Result<Vec<u8>, String> {
+    pub(super) fn get_bounded_bytes(&self, path_no_token: &str, max_bytes: usize, timeout_s: i32) -> Result<Vec<u8>, String> {
         if !self.may_send() { return Err("not sendable".into()); }
         let owned = self.pms_headers(&[]);
         let headers: Vec<&str> = owned.iter().map(String::as_str).collect();
         let r = http::request_probe(
             &self.origin, &self.with_token(path_no_token), Method::Get, &headers,
-            super::SIDECAR_MAX_BYTES, 25, self.resolve_pin.as_ref(),
+            max_bytes, timeout_s, self.resolve_pin.as_ref(),
         ).map_err(|failure| match failure.and_then(|f| f.curl_rc) {
             Some(rc) => format!("curl rc={rc}"),
             None => "no response".to_string(),
         })?;
         if r.ok() { Ok(r.body) } else { Err(format!("HTTP {} ({} bytes)", r.status, r.body.len())) }
+    }
+
+    /// Size-bounded subtitle sidecar fetch using [`Self::get_bounded_bytes`].
+    #[track_caller]
+    pub(super) fn get_sidecar_bytes(&self, path_no_token: &str) -> Result<Vec<u8>, String> {
+        self.get_bounded_bytes(path_no_token, super::SIDECAR_MAX_BYTES, 25)
     }
 
     /// GET raw bytes for a path this server ALREADY BUILT — the one entry point that does **not**
@@ -846,6 +850,17 @@ impl Client {
             .map(|reply| reply.status)
     }
 
+    /// One destructive request with the credential captured by its confirmation. Never borrows
+    /// a replacement token after a profile switch, and never follows redirects.
+    pub(super) fn delete_status(&self, path: &str, expected: super::ClientKey) -> Option<i32> {
+        if !self.may_send() { return None; }
+        let path = self.with_token_at(path, Some(expected))?;
+        let owned = self.pms_headers(&[ACCEPT_JSON]);
+        let headers: Vec<&str> = owned.iter().map(String::as_str).collect();
+        http::request(&self.origin, &path, Method::Delete, &headers, self.resolve_pin.as_ref())
+            .map(|reply| reply.status)
+    }
+
     /// Deadline-bearing GET status for one phase of a larger media transaction.
     #[track_caller]
     pub(super) fn get_status_until(
@@ -920,9 +935,17 @@ impl Client {
 
     /// THE token choke point. Appends `X-Plex-Token=…` with the right separator.
     pub(super) fn with_token(&self, path: &str) -> String {
+        self.with_token_at(path, None).unwrap_or_else(|| {
+            let sep = if path.contains('?') { '&' } else { '?' };
+            format!("{path}{sep}X-Plex-Token=")
+        })
+    }
+
+    fn with_token_at(&self, path: &str, expected: Option<super::ClientKey>) -> Option<String> {
         let sep = if path.contains('?') { '&' } else { '?' };
-        let tok = self.token.read().map(|g| g.clone()).unwrap_or_default();
-        format!("{path}{sep}X-Plex-Token={tok}")
+        let tok = self.token.read().ok()?;
+        if expected.is_some_and(|key| key != super::ClientKey::of(self)) { return None; }
+        Some(format!("{path}{sep}X-Plex-Token={tok}"))
     }
 }
 

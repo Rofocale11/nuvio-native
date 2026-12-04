@@ -110,16 +110,31 @@ pub enum Level {
 pub enum SrcTarget {
     /// browse (Browse level) or favourite (OnHome level) this section
     Library(usize),
+    /// toggle Live TV on Home and in the top bar (OnHome level only)
+    LiveTv,
     Recheck,
+}
+
+/// Live TV's state for [`form_with_live_tv`] at [`Level::OnHome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveTvToggle {
+    pub pinned: bool,
+    pub channels: usize,
+    /// Index into `groups` of the sole server providing the channels, or `None` when the lineup
+    /// spans multiple servers (or no group matches). When `Some(gi)`, the toggle sits inside that
+    /// server's section; when `None`, it sits in its own headed section rather than headerless
+    /// beneath another server.
+    pub source: Option<usize>,
 }
 
 /// The hand-assigned focus key of each row: a library's key is its directory section index (the
 /// section, not the row's position in a group-ordered list, so a server's libraries landing later
-/// moves no other row's key); the roster refresh sits far above any section index.
+/// moves no other row's key); Live TV and the roster refresh sit far above any section index.
 impl FormId for SrcTarget {
     fn key(&self) -> RowKey {
         RowKey(match self {
             SrcTarget::Library(section) => *section as u32,
+            SrcTarget::LiveTv => 0x0100_0001,
             SrcTarget::Recheck => 0x0100_0000,
         })
     }
@@ -293,13 +308,33 @@ pub fn form(
     rows: &[plx_data::browse::SrcRow],
     tail: Tail,
 ) -> SrcForm {
+    form_with_live_tv(level, groups, rows, None, tail)
+}
+
+fn live_tv_row(lt: LiveTvToggle) -> Row {
+    Row::new(plx_os::i18n::msg::browse_home_live_tv())
+        .toggle(lt.pinned)
+        .detail(plx_os::i18n::msg::browse_livetv_channel_count(lt.channels as i64))
+}
+
+/// [`form`] with an optional Live TV toggle row at [`Level::OnHome`].
+pub fn form_with_live_tv(
+    level: Level,
+    groups: &[plx_data::browse::SrcGroup],
+    rows: &[plx_data::browse::SrcRow],
+    live_tv: Option<LiveTvToggle>,
+    tail: Tail,
+) -> SrcForm {
     let mut out: Vec<FormSection<SrcTarget, SrcTarget, Infallible>> = Vec::new();
+    let mut live_tv_placed = false;
     for (gi, g) in groups.iter().enumerate() {
         let mine = rows.iter().filter(|r| r.src == gi);
+        let attach_live_tv = level == Level::OnHome && live_tv.is_some_and(|lt| lt.source == Some(gi));
         // a server whose libraries we have never learned contributes no group at all — a header
         // over nothing reads as broken, and D's answer for a source that cannot be reached on a
-        // FIRST run is absence
-        if mine.clone().next().is_none() {
+        // FIRST run is absence (a server whose only visible offering on Home is Live TV still
+        // contributes its Live TV row).
+        if mine.clone().next().is_none() && !attach_live_tv {
             continue;
         }
         // the header is the MACHINE, its accessory the PERSON — the one place in the app a machine
@@ -348,7 +383,21 @@ pub fn form(
             let target = SrcTarget::Library(r.section);
             sec = sec.item(target, kind, target, row);
         }
+        if attach_live_tv {
+            if let Some(lt) = live_tv {
+                sec = sec.item(SrcTarget::LiveTv, RowKind::Toggle, SrcTarget::LiveTv, live_tv_row(lt));
+                live_tv_placed = true;
+            }
+        }
         out.push(sec);
+    }
+    if level == Level::OnHome && !live_tv_placed {
+        if let Some(lt) = live_tv {
+            out.push(
+                FormSection::new(plx_os::i18n::msg::browse_home_live_tv())
+                    .item(SrcTarget::LiveTv, RowKind::Toggle, SrcTarget::LiveTv, live_tv_row(lt)),
+            );
+        }
     }
     // …and the one row that is not a library, last, under a separator. It rides BOTH levels, which
     // is what keeps their row counts — and therefore the panel's height — identical.
@@ -541,7 +590,7 @@ mod tests {
         use plx_ui::table::TableView;
         // the library panel is a menu table; the favourites editor is a route page's table
         let widths: [(&str, f32, fn() -> TableView); 2] = [
-            ("library panel", plx_ui::table::MENU_MAX_W, || { let mut t = TableView::new(); t.compact = false; t }),
+            ("library panel", plx_ui::table::MENU_MAX_W, TableView::new),
             ("favourites editor", RouteLayout::screen().sectioned_table().w, TableView::page),
         ];
         let groups = vec![
@@ -568,6 +617,21 @@ mod tests {
                     let mut table = table_for();
                     table.set_sections(secs, 0, false);
                     out.extend(table.app_fit_failures(w, &format!("{tag} {surface} {level_name}")));
+                }
+                for (lt_name, source) in [("on_home_livetv_attached", Some(1)), ("on_home_livetv_standalone", None)] {
+                    let mut built = FormTable::<SrcTarget, SrcTarget, Infallible>::new(plx_ui::table_screen::BAND_BASE);
+                    built.table = table_for();
+                    built.set(
+                        form_with_live_tv(
+                            Level::OnHome,
+                            &groups,
+                            &rows,
+                            Some(LiveTvToggle { pinned: true, channels: 28, source }),
+                            Tail::None,
+                        ),
+                        None,
+                    );
+                    out.extend(built.table.app_fit_failures(w, &format!("{tag} {surface} {lt_name}")));
                 }
             }
         }
@@ -611,7 +675,6 @@ mod tests {
                         let mut g = group(state, tier, handle);
                         g.name = name.into();
                         let mut table = TableView::new();
-                        table.compact = false;
                         table.set_sections(one_group_sections(g), 0, false);
                         out.extend(table.app_fit_failures(plx_ui::table::MENU_MAX_W, &format!("{} {state:?} {handle:?}", language.tag())));
                     }

@@ -42,7 +42,8 @@ impl Observation {
                 // Fork Nuvio: the Nuvio shim effect leaves no observer record — its result is
                 // delivered as an addressed event, not an application command trace.
                 Ok(ExternalAppFx::SessionEffect(_) | ExternalAppFx::Preferences(_) | ExternalAppFx::Catalog(_)
-                   | ExternalAppFx::Nuvio(_)) | Err(_) => Record::None,
+                    // Fork Nuvio: `Nuvio` is the fork's shim effect; `MediaDelete` is upstream's.
+                    | ExternalAppFx::Nuvio(_) | ExternalAppFx::MediaDelete(_)) | Err(_) => Record::None,
             };
             Self { record }
         }

@@ -389,11 +389,14 @@ impl Account {
         }
     }
 
-    pub fn sign_out(&self) {
+    /// Expose sign-out as a checked shim operation. Clears the in-memory account,
+    /// removes TV PIN verifiers, wipes preferences, and removes canonical session state in
+    /// `nuvio.redb`. `Ok` is returned only after the durable session removal succeeds.
+    pub fn sign_out(&self) -> Result<(), String> {
         // a synthetic boot has no account to sign out. Without this guard a
         // screen's Sign out row would clear the REAL install's preferences and TV PINs.
         if self.synthetic {
-            return;
+            return Ok(());
         }
         {
             let mut context = self.library.lock().unwrap_or_else(|e| e.into_inner());
@@ -410,15 +413,19 @@ impl Account {
         // remote cannot remove a lock this way; the account owner can always get back in.
         if let Some(store) = plx_nuvio_store::get() {
             for index in 1..=plx_stremio::nuvio::MAX_PROFILES {
-                let _ = plx_nuvio_store::pins::remove(store, index);
+                plx_nuvio_store::pins::remove(store, index)?;
             }
             plx_stremio::nuvio::log_account_event("nuvio: TV PINs cleared on sign-out");
         }
         // Signing out WIPES the install's preferences with the session: the next sign-in pulls the
         // account's own settings, and local leftovers would only disagree with them. With no
-        // session and no preferences the write removes the file.
-        if let Err(e) = self.write_prefs() {
-            log_prefs_error(&e);
+        // session and no preferences `save_session_file` removes the canonical session row.
+        match self.write_prefs() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                log_prefs_error(&e);
+                Err(e)
+            }
         }
     }
 
@@ -1453,7 +1460,7 @@ mod tests {
         account.set_pin(2, Some("4821")).unwrap();
         assert!(account.pin_locked(2), "the lock must exist before sign-out");
         assert!(plx_nuvio_store::get().unwrap().get(plx_nuvio_store::Table::AccountSession, "session").is_some(), "the write must land first");
-        account.sign_out();
+        account.sign_out().unwrap();
         assert!(
             plx_nuvio_store::get().unwrap().get(plx_nuvio_store::Table::AccountSession, "session").is_none(),
             "a signed-out install keeps no preferences"

@@ -82,10 +82,9 @@ account at boot and again on profile switch (`shim_core.rs:85-98`; `shim_account
 profile: a relaunch inside that window reuses the durable watch rows instead of asking the account
 again (`WATCH_PULL_TTL` in `shim_pms.rs`).
 
-There is **no shutdown or join path** in the shim crate: the listener thread serves for the process
-lifetime, connections end on close or a 30 s idle timeout, and background workers are detached
-threads (`shim_http.rs:18`, `:96`; e.g. `shim_pms.rs:3036`, `:3459`, `:3778`, `:6756`). This is a
-current design property, not a claim that it is ideal; see §15.
+**`Handle::shutdown`** stops accepting connections, drains in-flight HTTP requests, and joins
+the listener thread. Connections otherwise end on close or a 30 s idle timeout. Inner addon/account
+workers remain **detached** and are not joined; full worker draining is still open, see §15.
 
 ## 3. HTTP transport and dispatch
 
@@ -113,7 +112,7 @@ path into segments and matches on `(method, segments)` (`shim_pms.rs:6811-6827`,
 | `/library/parts` PUT, `/library/parts/{pid}/…`, `/library/streams/{sid}` | `shim_pms.rs:7155-7159` |
 | `/library/people/…`, `/library/collections/…` | `shim_pms.rs:7160-7201` |
 | `/hubs`, `/hubs/sections/{k}`, `/hubs/search`, `/hubs/nuvio/{i}`, `/hubs/nuvio/list`, Continue Watching | `shim_pms.rs:7203-7333` |
-| `/nuvio/library`, `/nuvio/streams`, `/nuvio/select`, `/nuvio/warm`, `/nuvio/profiles`, `/nuvio/avatars`, `/nuvio/profile-pin` | `shim_pms.rs:7313-7471`, `:6832-6943` |
+| `/nuvio/library`, `/nuvio/streams`, `/nuvio/select`, `/nuvio/warm`, `/nuvio/profiles`, `/nuvio/avatars`, `/nuvio/profile-pin`, `POST /nuvio/sign-out` | `shim_pms.rs:7313-7471`, `:6832-6943` |
 | `/photo/:/transcode` | `shim_pms.rs:7335`, handler `:8126-8352` |
 | `/:/timeline`, `/:/progress`, `/:/scrobble`, `/:/unscrobble`, remove-from-CW | `shim_pms.rs:7337-7399` |
 | `/playQueues` (POST), `/playQueues/{id}` (windowed GET), `/video/:/transcode/universal/decision`, `start.*` (404), generic `/video/*` (200) | `Shim::play_queue`, `Shim::play_queue_window` — the show-keyed POST selects the requested episode with its predecessors; the GET echoes the same queue id |
@@ -121,8 +120,8 @@ path into segments and matches on `(method, segments)` (`shim_pms.rs:6811-6827`,
 | `/:/eventsource/notifications` | `Shim::route` answers **404**, so the client parks the SSE feed instead of reconnecting forever against an empty 200; there is no streaming transport or live session table |
 
 PMS payloads are wrapped by `container()` into `{"MediaContainer": …}` with a computed `size`
-(`shim_pms.rs:766-786`). An unmatched path is logged and answered with **200 and an empty
-container**, not a 404 (`shim_pms.rs:7472-7474`). Only `Content-Length`/`Connection` and paging
+(`shim_pms.rs:766-786`). An unmatched path is logged and answered with **404**; intentionally
+empty known routes remain explicit. Only `Content-Length`/`Connection` and paging
 headers (`X-Plex-Container-Start/Size`, via `q_or_header`) are read from the request
 (`shim_http.rs:38-40`, `:148`, `:154`; `shim_pms.rs:935-945`).
 
@@ -202,6 +201,11 @@ to Home with nobody seated (`boot.rs:1217-1221`, `:1280-1317`). `docs/nuvio/AGEN
 normal boots; synthetic boots are the deliberate exception (`nuvio_debug.rs:28-39`).
 
 ## 5. Catalogs, sections, hubs and search
+
+Fork-owned `addedAt`: Stremio has no reliable source add time. The shim persists **local first-seen
+Unix seconds** for a stable title identity in `nuvio.redb` (`nuvio-store::added_at`), emits it as
+PMS `addedAt`, and supports `sort=addedAt:asc|desc`. `updatedAt` remains `0`; this is not a claim
+about when an upstream addon added or changed a title.
 
 The only content source for a normal boot is the addon set: `Backend::{catalogs, all_catalogs,
 catalog_page, search, meta, streams, subtitles}` (`shim_backend.rs:23-86`). The default set is
@@ -370,10 +374,13 @@ pass through unchanged
    to the stream URL, or 502 if it cannot resolve one (`shim_pms.rs:7918-7969`, `:5884-6018`).
    The media transports follow that hop and confine credentials to the shim origin
    (`net/src/stream_redirect.rs:1-33`, `:46-56`). A seek reopens the Part URL, so the 302 is reissued
-   per seek (`PLAYBACK.md:18-22`).
-7. **No byte proxy and no transcode.** `part()` has no proxy branch, even for streams whose addon
-   declares `behaviorHints.proxyHeaders`; the only `behavior_hints` use is a filename fallback
-   (`shim_media.rs:114`). `start.*` answers 404 `"no transcoder: streams play direct"`
+   per seek (`PLAYBACK.md:18-22`). A stream with `behaviorHints.proxyHeaders` instead uses the
+   byte proxy described in item 7.
+7. **Proxy only when requested; no transcode.** Normal parts answer 302. If a stream has
+   `behaviorHints.proxyHeaders` (`request` and/or `response`), `part_req` uses shared `CurlSource`
+   streaming, forwards request headers to original origin only, forwards `Range`, preserves response
+   headers except transport headers, emits `Content-Range`/`Accept-Ranges`, and adds declared
+   `proxyHeaders.response`. `start.*` answers 404 `"no transcoder: streams play direct"`
    (`shim_pms.rs:7403-7408`). `PUT /library/parts/{pid}` now commits the **same pick** as
    `/nuvio/select`: a Part id is `ratingKey*1000 + arrival index`, so the route resolves that slot
    and sets its selected stream (`:7155`, `:7881-7897`); `/nuvio/select` addresses the same slot by
@@ -518,6 +525,7 @@ still builds (`docs/nuvio/AGENTS.md:81-90`). The two ignored engine tests run th
 ## 14. What the shim deliberately does not do
 
 - No transcoder: `start.*` is 404 and a failing probe is a refusal, never a `transcode` decision.
+- Byte proxy only for streams declaring `behaviorHints.proxyHeaders`; no unconditional byte proxy.
 - No token check in the server: loopback plus client-side discovery gating is the boundary.
 - No LAN server: `start_on` can bind another interface for the host tool, but the advertised origin
   is always `127.0.0.1` (`shim_core.rs:73-84`).
@@ -548,14 +556,13 @@ They need a product call before anyone edits behavior:
 5. `PUT /library/parts` was a no-op 200 while the pick was committed only by `/nuvio/select` (§9).
    **Resolved 2026-11-26:** the PMS route now decodes the Part id's ratingKey and arrival index and
    commits the same slot selection (`shim_pms.rs:7881-7897`), pinned by a regression test.
-6. Unmatched paths return 200 with an empty container rather than 404 (§3). Decide whether changing
-   that is safe for the upstream client's parsing.
-7. There is no shim shutdown/join path; workers are detached threads for process lifetime (§2).
-   Decide whether a clean shutdown is worth the plumbing.
-8. `Account::sign_out()` itself still has no route and no production caller
-   (`shim_account.rs:265-295`, `:377-389`). Its forgotten-PIN behavior is now covered by the session
-   sign-out hook (`plex/session.rs:5565-5571`, `session/nuvio_signout.rs:37-46`), so it is dead code
-   rather than a broken recovery path. Decide whether to remove it or route it as well.
+6. Unmatched paths return 200 with an empty container rather than 404 (§3). **Resolved:** unmatched
+   routes now return `Response::not_found()`; intentionally-empty known routes remain explicit.
+7. `Handle::shutdown` stops the listener and drains HTTP connections, but inner workers are still
+   detached threads for process lifetime (§2). Decide whether full worker draining is worth adding.
+8. `Account::sign_out` has a checked `POST /nuvio/sign-out` route and clears canonical session,
+   preferences and TV PINs. **Resolved:** no longer dead code. Full `plx_session::clear_for_erase`
+   remains the application-level sign-out path; this shim route is separate.
 
 ## 16. Corrections made to the other documents
 

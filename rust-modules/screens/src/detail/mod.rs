@@ -11,7 +11,9 @@ mod cast;
 mod collection;
 mod episodes;
 mod extras;
+mod failed;
 mod hero;
+pub use hero::{face as hero_face, HeroCtl};
 mod related;
 mod season;
 mod section;
@@ -179,6 +181,8 @@ const EP_RETRY_MS: u32 = 1000;
 pub struct DetailScreen {
     /// Derived frame input, shared by shelf captions and live/target section geometry.
     caption_policy: plx_ui::caption_policy::CaptionPolicy,
+    /// Derived frame input: the captured profile and server allow deletion.
+    delete_allowed: bool,
     entry: EntryId,
     // Fork Nuvio: legacy replay-state fields. The old named My List BUTTON is gone — My List
     // is driven only by the Watchlist disc/store now — but these fields are named in SHAPE below,
@@ -500,7 +504,7 @@ struct LayoutStamp {
 impl LayoutStamp {
     fn of(d: &Detail) -> Self {
         use std::hash::{Hash, Hasher};
-        let hero = hero::hero_episode(d);
+        let hero = d.resume_episode();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         let paged = d.episodes.len() > plx_data::metadata::EPISODE_PAGE;
         if !paged {
@@ -585,6 +589,7 @@ impl DetailScreen {
         }
         Self {
             caption_policy: crate::registry::caption_policy_of(plx_plex::plex::session::UnderPosters::DEFAULT),
+            delete_allowed: false,
             entry,
             list_state: None,
             list_pending: false,
@@ -635,7 +640,7 @@ impl DetailScreen {
             related: Shelf::new(entry, *cards::Which::Related.style()),
             collection: Shelf::new(entry, *cards::Which::Collection.style()),
             extras: Shelf::new(entry, *cards::Which::Extras.style()),
-            cast: Shelf::new(entry, *cards::Which::Cast.style()),
+            cast: Shelf::new(entry, *cards::Which::Cast.style()).label_cull(cast::UNDER_H),
             tabs: TabStrip::new(),
             season_pop: CtlPop::new(),
             ctl_pop: CtlPop::new(),
@@ -889,13 +894,44 @@ impl DetailScreen {
         }
     }
 
-    /// The More disc follows the on-deck subject even when a different season is loaded below it.
-    pub fn hero_menu_episode<'a>(&self, focus: Option<FocusKey<u32>>, meta: plx_data::metadata::MetadataView<'a>)
-        -> Option<(&'a plx_data::metadata::Episode, PosterMark)> {
+    /// **What the hero's … opens**: the item its Play from Start / Play Version act on (the on-deck
+    /// episode on a show page, via [`Detail::play_rk`]) and one row per action the round buttons had no
+    /// room for ([`hero::overflow_ctls`]), in the row's order, the page's own key (`Detail::rk`) for
+    /// the pages the menu hosts, and Delete when the page offers it ([`hero::HeroSet::delete`]):
+    /// Delete addresses this PAGE's item (the show, not its next-up episode), captured here as the
+    /// menu opens. `None` unless focus is on the … button.
+    /// A new hero action is one more arm in the `match` below.
+    pub fn hero_overflow(
+        &self,
+        focus: Option<FocusKey<u32>>,
+        meta: plx_data::metadata::MetadataView<'_>,
+        opener: plx_machine::machine::InstanceId,
+    ) -> Option<(String, crate::registry::ItemMenuKind)> {
         let key = focus.filter(|key| key.entry == self.entry)?;
-        if key.elem != hero::ELEM_MORE { return None; }
-        let ep = hero::hero_episode(self.detail(meta)?)?;
-        Some((ep, episodes::watch_state(ep)))
+        if key.elem != hero::ELEM_MORE {
+            return None;
+        }
+        let d = self.detail(meta)?;
+        let set = self.hero_set(meta);
+        let (moved, n) = hero::overflow_ctls(set);
+        let mut rows: Vec<_> = moved[..n]
+            .iter()
+            .filter(|ctl| match ctl {
+                hero::HeroCtl::GoToShow => hero::go_to_show_target(d).is_some(),
+                hero::HeroCtl::Restart | hero::HeroCtl::Version | hero::HeroCtl::AudioSubtitles => true,
+                // Never moved into the menu (`hero::overflow_ctls`): they keep their own disc or pill.
+                hero::HeroCtl::Play | hero::HeroCtl::Trailer | hero::HeroCtl::Alt | hero::HeroCtl::Watchlist
+                | hero::HeroCtl::MarkWatched | hero::HeroCtl::MarkUnwatched | hero::HeroCtl::More => false,
+            })
+            .copied()
+            .collect();
+        if set.play_trailer {
+            rows.push(hero::HeroCtl::Trailer);
+        }
+        let delete = if set.delete { hero_delete_subject(d) } else { None };
+        Some((d.play_rk().to_string(), rows))
+            .filter(|(_, rows)| !rows.is_empty() || delete.is_some())
+            .map(|(rk, rows)| (rk, crate::registry::ItemMenuKind::HeroOverflow { rows, opener, page: d.rk.clone(), delete }))
     }
 
     pub fn focused_episode(
@@ -986,6 +1022,17 @@ impl DetailScreen {
                 f.measure,
                 meta,
             ),
+            // A hero control a surface lifts: the page pass left it out (`draw`), so this is its one
+            // copy, drawn exactly where and how the row draws it (the row's scroll, fade and chrome
+            // alpha, the focus spring the frozen page holds) at the alpha the morph says.
+            Some(Located::Hero(ctl)) => {
+                let hero_vis = hero_alpha(self.scroll.pos, HERO_FADE);
+                if hero_vis > 0.01 {
+                    let chain = self.hero_chain(measure, meta);
+                    let p = f.painter.translate(0.0, -self.scroll.pos).alpha(hero_vis).alpha(self.preview_chrome);
+                    self.draw_buttons(p, f.cx, chain.btn_y, f.nav_page_alpha, ButtonPass::Lift(ctl.elem()));
+                }
+            }
             Some(Located::Related(_)) => self.related.redraw_focused(
                 f,
                 f.painter,
@@ -1038,6 +1085,12 @@ impl DetailScreen {
         meta.current().filter(|d| {
             plx_plex::plex::same_item((d.sid, d.rk.as_str()), (self.sid, self.rk.as_str()))
         })
+    }
+
+    /// Did this page's fetch settle without an item ([`failed`])? The store's word for the page's
+    /// own `(sid, rk)`, so a covered page never reads the failure of the one over it.
+    fn failed(&self, meta: plx_data::metadata::MetadataView<'_>) -> bool {
+        matches!(meta.detail_slot(self.sid, &self.rk), plx_data::metadata::DetailSlot::Failed)
     }
 
     fn selected(&self) -> Option<&plx_data::pms::PmsMovie> {
@@ -1338,6 +1391,9 @@ impl DetailScreen {
     /// `tracks` is [`Self::tracks_available`] — the page's own answer, threaded in because this is
     /// an associated fn and because the About footer's element range is exactly what it decides.
     fn locate_local(elem: u32, tracks: bool) -> Option<Located> {
+        if elem == failed::RETRY_ELEM {
+            return Some(Located::Retry);
+        }
         if let Some(c) = hero::HeroCtl::of_elem(elem) {
             return Some(Located::Hero(c));
         }
@@ -1522,6 +1578,9 @@ impl DetailScreen {
     /// waits or retires all leave the toggle without any one of them having to fire, and a reflex OK
     /// on a page that has just appeared never writes to someone's account.
     fn default_elem<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(&self, cx: &Cx<'_, H>) -> u32 {
+        if self.failed(<H as crate::registry::MetadataLike>::metadata(cx)) {
+            return failed::RETRY_ELEM;
+        }
         let stops = self.stops(cx);
         let set = self.hero_set(<H as crate::registry::MetadataLike>::metadata(cx));
         if let Some(ctl) = hero::default_stop(set, stops) {
@@ -1542,6 +1601,21 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
     fn groups(&self, cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
         let meta = H::metadata(cx);
         let measure = cx.measure;
+        // A page whose item will not come has one lone stop, *Try again*, and no hero row to
+        // declare ([`failed`]).
+        if self.failed(meta) {
+            out.push(GroupSpec {
+                id: failed::RETRY_GROUP,
+                kind: GroupKind::Row { wrap: false },
+                seat: Seat::First,
+                reachable: AxisMask::BOTH,
+                edge: [EdgeRule::Stop; 4],
+                extent: failed::retry_rect(measure),
+                len: 1,
+                elem: ElemKind::Control,
+            });
+            return;
+        }
         let set = self.hero_set(meta);
         let widths = hero::hero_widths(
             cx.measure,
@@ -1772,6 +1846,8 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
             }),
             // A lone stop: UP leaves by the heading group's own edge, DOWN by the shelf link.
             Located::CollectionHeading => None,
+            // The failed page's one stop: nowhere to travel to.
+            Located::Retry => None,
             Located::Cast(_) => return self.detail(meta).map_or(Step::Edge, |d| {
                 self.cast.neighbour::<H, _>(&self.cards(cards::Which::Cast, d), key, dir)
             }),
@@ -1803,6 +1879,10 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
             self.scroll_target
         };
         let (rect, rest_rect, index) = match located {
+            Located::Retry => {
+                let rect = failed::retry_rect(measure);
+                (rect, rect, Some(0))
+            }
             Located::Hero(ctl) => {
                 let set = self.hero_set(meta);
                 let i = hero::index_of(set, ctl)?;
@@ -1911,6 +1991,13 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
 
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, H>) -> FocusKey<u32> {
         let meta = H::metadata(cx);
+        // A page whose item will not come seats on *Try again*, and this is the FIRST check: the
+        // `return_pending` hold and the `provisional` seat below can each keep focus on a hero
+        // control, and the failed page has none, so a press could otherwise commit on the watched
+        // toggle the moment the fetch failed.
+        if self.failed(meta) {
+            return FocusKey { entry: want.entry, elem: failed::RETRY_ELEM };
+        }
         // Full-trailer mode narrows the hero row to its Play anchor, and this must be the
         // FIRST check in the function: the return_pending/restore_intent short-circuit below and
         // restore_focus() can each hand back a hero elem without knowing about full-trailer mode,
@@ -1931,7 +2018,8 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
         // the item brings back (Go to Show, Restart, Play Version) is not gone, only not here yet, so
         // a focus held on one stays there: sent to Play for the length of the load, it would be
         // Play's by the time the item landed, and the restore (`restore_focus`) is spent on a focus
-        // that has already been moved. `pump_restore` ends the wait when the request fails.
+        // that has already been moved. `pump_restore` ends the wait when the request fails, and the page
+        // is then the failed read-out, whose seat is Try again (`reconcile` answers it first).
         if self.return_pending && self.detail(meta).is_none() && hero::HeroCtl::of_elem(want.elem).is_some() {
             return want;
         }
@@ -2028,7 +2116,9 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
         // The row's stop a press UP into it seats on, and where a section's key that cannot be
         // resolved falls back to: the default stop, else (a row of writes only) its first stop.
         let first_stop = hero::default_stop(set, stops).unwrap_or_else(|| hero::first_stop(set, stops)).elem();
-        let elem = if group == hero::HERO_GROUP {
+        let elem = if group == failed::RETRY_GROUP {
+            return FocusKey { entry: self.entry, elem: failed::RETRY_ELEM };
+        } else if group == hero::HERO_GROUP {
             // The page's FIRST seat (nothing of this page focused yet: the container's
             // `FirstInGroup`) is its default, which may sit below the row; a viewer already on the
             // page who presses UP into the row chose it, so it seats on a stop of the row even when
@@ -2119,6 +2209,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
         // projection outlives the borrow of the views (a read-side state file only)
         let with_subject = |a: A11y<'static>, rk: &str| if rk.is_empty() { a } else { a.with_subject(rk.to_owned()) };
         Some(match located {
+            Located::Retry => A11y::new(named("status").name("retry"), A11yRole::Button),
             Located::Hero(ctl) => {
                 let a = A11y::new(named("hero").name(ctl.a11y_name()), A11yRole::Button);
                 match d.and_then(|d| hero_control_subject(ctl, d, self.selected())) {
@@ -2159,6 +2250,10 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
     /// listing cannot name.
     fn a11y_elems(&self, g: GroupId, cx: &Cx<'_, H>, out: &mut Vec<u32>) {
         let meta = H::metadata(cx);
+        if g == failed::RETRY_GROUP {
+            out.push(failed::RETRY_ELEM);
+            return;
+        }
         if g == hero::HERO_GROUP {
             let (ctls, n) = hero::visible_ctls(self.hero_set(meta), self.stops(cx));
             out.extend(ctls[..n].iter().map(|ctl| ctl.elem()));
@@ -2201,6 +2296,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
         let mut segs = path.segs();
         let located = match (segs.next(), segs.next(), segs.next(), segs.next()) {
             (Some(Seg::Name("hero")), Some(Seg::Name(word)), None, _) => Located::Hero(hero::HeroCtl::of_a11y_name(word)?),
+            (Some(Seg::Name("status")), Some(Seg::Name("retry")), None, _) => Located::Retry,
             (Some(Seg::Name("season")), Some(Seg::Index(i)), None, _) => Located::Season(i),
             (Some(Seg::Name("episodes")), Some(Seg::Name("still")), Some(Seg::Index(i)), None) => {
                 Located::Episode(i, episodes::Row::Still)
@@ -2232,8 +2328,15 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
 
 impl DetailScreen {
     fn valid(&self, located: Located, meta: plx_data::metadata::MetadataView<'_>, stops: hero::Stops) -> bool {
+        // The failed page has one stop and no other control is valid on it: the hero's controls act
+        // on an item that is not there (a Play that plays nothing, a watched toggle with nothing to
+        // mark), and `Retry` is valid nowhere else.
+        if self.failed(meta) {
+            return located == Located::Retry;
+        }
         let d = self.detail(meta);
         match located {
+            Located::Retry => false,
             // A control other than Play is never valid while full-trailer mode has narrowed the
             // row to its anchor, and a control that plays is never valid while no driver is
             // composed — `hero::focusable` is the same predicate `reconcile` and
@@ -2259,7 +2362,7 @@ impl DetailScreen {
 /// series keeps the whole-show action; a season addresses its own number under its parent show.
 fn hero_mark_scope(d: &Detail) -> plx_data::viewstate::Scope {
     use plx_data::viewstate::Scope;
-    if hero::hero_episode(d).is_some() {
+    if d.resume_episode().is_some() {
         Scope::Leaf
     } else if d.is_show {
         Scope::Show
@@ -2288,7 +2391,11 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
         // Extras (landscape stills) and Cast (headshots) are not posters and keep the legacy block.
         // Settings changes the setting while it covers the page, and a returning page raises no
         // damage of its own: the first event after it is where the page learns, and repaints.
-        if crate::registry::moved(&mut self.caption_policy, crate::registry::captions::policy_for(H::screen_inputs(cx))) {
+        let inputs = H::screen_inputs(cx);
+        let captions_changed = crate::registry::moved(&mut self.caption_policy, crate::registry::captions::policy_for(inputs));
+        let deletion_changed = crate::registry::moved(&mut self.delete_allowed,
+            inputs.deletable.iter().any(|(sid, _)| *sid == self.sid));
+        if captions_changed || deletion_changed {
             fx.invalidate(Provenance::Nav);
         }
         let policy = Some(self.caption_policy);
@@ -2719,6 +2826,30 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                 }
                 Handled::Yes
             }
+            // The *Select Version* surface committed a row: that version is now the file this page's
+            // Play and Resume start (and its facts line describes). Nothing plays.
+            // A row of the hero's … menu, handed back with the rect the menu hung off: the page performs the
+            // control as if its own disc had been pressed, so `activate_hero` is the only action path.
+            ScreenEvent::App(AppMsg::HeroCtl { ctl, anchor }) => {
+                // The menu was built from the page as it stood: a page read since (a version list that
+                // shrank, a resume point that finished) may have taken the control away, and a row of a
+                // menu that outlived it acts on nothing. The ONE check, at the one door the overflow
+                // uses, against the same list the row's buttons and … menu are built from.
+                let set = self.hero_set(H::metadata(cx));
+                let (actions, n) = hero::actions(set);
+                if actions[..n].contains(ctl) || (*ctl == hero::HeroCtl::Trailer && set.play_trailer) {
+                    self.activate_hero(*ctl, Some(*anchor), cx, fx, H::metadata(cx));
+                }
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::SelectVersion(media)) => {
+                // The panel's rows are disabled with no driver composed (`versions_panel`) and send
+                // nothing; a message that arrives anyway selects nothing.
+                if H::screen_inputs(cx).can_play() {
+                    self.select_version(*media, fx, H::metadata(cx));
+                }
+                Handled::Yes
+            }
             // Dismissed: the page under this surface has just been entered again, and it decided
             // what to ask for on the store as it stands. A request of this page's still in flight
             // would land on top of the item that page found loaded — and this page's teardown,
@@ -2845,6 +2976,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
         DetailScreen::redraw_focused::<H>(self, f, focus)
     }
     fn glides(&self) -> bool { true }
+    fn held_step_ms(&self) -> Option<u32> { Some(crate::registry::CARD_REPEAT_MS) }
     fn name(&self) -> &'static str {
         "detail"
     }
@@ -2872,11 +3004,24 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
         }
         let p = f.painter;
         let nav_page_alpha = f.nav_page_alpha;
+        if self.failed(meta) {
+            self.draw_failed(f);
+            return;
+        }
         let d = self.detail(meta);
         self.draw_backdrop(p, d, f.measure, preview, meta);
         let hero_vis = hero_alpha(self.scroll.pos, HERO_FADE);
         if hero_vis > 0.01 {
-            self.draw_hero(p.translate(0.0, -self.scroll.pos).alpha(hero_vis), f, d, nav_page_alpha);
+            // A hero control a surface lifts (the `…` a menu grew out of, the disc a panel did) is
+            // left OUT of this pass: the opener lift (`redraw_focused`) draws its only copy, at the
+            // morph's alpha, above the scrim and the glass, as it does for an episode still.
+            let lifted = f
+                .lifted
+                .filter(|k| k.entry == self.entry)
+                .filter(|k| matches!(self.locate(k.elem, meta), Some(Located::Hero(_))))
+                .filter(|k| f.leaves_out(self.entry, k.elem))
+                .map(|k| k.elem);
+            self.draw_hero(p.translate(0.0, -self.scroll.pos).alpha(hero_vis), f, d, nav_page_alpha, lifted);
         }
         if let Some(d) = d {
             self.draw_compact_title(p, d, hero_vis, f.measure);
@@ -3108,7 +3253,7 @@ impl DetailScreen {
     fn art_identity<'a>(&'a self, d: Option<&'a Detail>) -> (ServerId, &'a str) {
         if let Some(d) = d {
             let path = if d.is_show {
-                hero::hero_episode(d)
+                d.resume_episode()
                     .map(|ep| ep.thumb.as_str())
                     .filter(|path| !path.is_empty())
                     .unwrap_or(&d.art)
@@ -3184,7 +3329,7 @@ impl DetailScreen {
         }
     }
 
-    fn draw_hero<H: ContentLike + crate::registry::MetadataLike>(&self, p: Painter, cx: &Cx<'_, H>, d: Option<&Detail>, nav_page_alpha: f32) {
+    fn draw_hero<H: ContentLike + crate::registry::MetadataLike>(&self, p: Painter, cx: &Cx<'_, H>, d: Option<&Detail>, nav_page_alpha: f32, lifted: Option<u32>) {
         let meta = H::metadata(cx);
         let measure = cx.measure;
         use plx_ui::detail_layout::HERO_TEXT_W;
@@ -3233,7 +3378,8 @@ impl DetailScreen {
             );
         }
         if let Some(d) = d {
-            hero::draw_facts(chrome, d, H::screen_inputs(cx).can_play(), chain.facts_y, cx.measure);
+            let picks = H::metadata(cx).picks_of(d.sid, d.play_rk());
+            hero::draw_facts(chrome, d, &picks, H::screen_inputs(cx).can_play(), chain.facts_y, cx.measure);
             hero::draw_people(chrome, d, chain.btn_y, measure);
         }
         // Full-trailer mode takes the action row with the rest of the page: the viewer asked for
@@ -3242,7 +3388,7 @@ impl DetailScreen {
         // focus there — `hero::focusable` keeps Play legitimate, so the engine has somewhere to
         // stand and the page does not scroll itself into the sections below — it simply fades out
         // with `chrome`, like everything else the page owns.
-        self.draw_buttons(chrome, cx, chain.btn_y, nav_page_alpha);
+        self.draw_buttons(chrome, cx, chain.btn_y, nav_page_alpha, ButtonPass::Page { lifted });
         // The hint that UP is there — since 2026-09-18 a third element on the HEADER line rather
         // than page furniture under the action row: centred on the screen, vertically centred on
         // the same row the preview-shrunk logo/title occupies (`PREVIEW_LOGO_Y`/`compact_band`),
@@ -3373,7 +3519,7 @@ impl DetailScreen {
         }
     }
 
-    fn draw_buttons<H: ContentLike + crate::registry::MetadataLike>(&self, p: Painter, cx: &Cx<'_, H>, y: f32, nav_page_alpha: f32) {
+    fn draw_buttons<H: ContentLike + crate::registry::MetadataLike>(&self, p: Painter, cx: &Cx<'_, H>, y: f32, nav_page_alpha: f32, pass: ButtonPass) {
         let meta = H::metadata(cx);
         let set = self.hero_set(meta);
         let widths = hero::hero_widths(
@@ -3398,7 +3544,11 @@ impl DetailScreen {
         let picture = plx_media::player::preview::view().picture;
         // A text-recording pass (the transition's prewarm, or a headless sweep) drew no pixels
         // under this row, so a read-back there would sample some other page's ground.
+        // The lift reads no ground of its own: the framebuffer it would sample is the dimmed page under
+        // the scrim, so it wears the palette the page pass last sampled (`sample_control_ground` hands
+        // back that one when it may not read), and the two copies are the same colour.
         let may_read = !picture
+            && matches!(pass, ButtonPass::Page { .. })
             && !p.is_recording()
             && may_sample_control_ground(nav_page_alpha, hero_alpha(self.scroll.pos, HERO_FADE));
         let palette = if picture {
@@ -3414,6 +3564,9 @@ impl DetailScreen {
             ControlGround::Keyed
         };
         for (i, ctl) in controls[..n].iter().copied().enumerate() {
+            if !pass.draws(ctl.elem()) {
+                continue;
+            }
             let rect = hero::hero_btn_rect_at(set, i, y, widths);
             let fill = self.ctl_pop.focus(i);
             let scale = self.ctl_pop.scale(i, cx.press);
@@ -3443,15 +3596,13 @@ impl DetailScreen {
                 }
                 ctl => {
                     let icon = match ctl {
-                        hero::HeroCtl::Restart => plx_ui::icons::Icon::Restart,
-                        hero::HeroCtl::Trailer => plx_ui::icons::Icon::Trailer,
+                        hero::HeroCtl::Restart | hero::HeroCtl::Trailer | hero::HeroCtl::GoToShow | hero::HeroCtl::Version
+                        | hero::HeroCtl::AudioSubtitles => hero::face(ctl).map(|f| f.0).unwrap_or_else(|| unreachable!()),
                         hero::HeroCtl::More => plx_ui::icons::Icon::More,
                         hero::HeroCtl::MarkWatched => plx_ui::icons::Icon::Check,
                         hero::HeroCtl::MarkUnwatched => plx_ui::icons::Icon::Minus,
                         // At either rest the plain face; only a flip in flight layers the fill.
                         hero::HeroCtl::Watchlist => plx_appkit::watchlist_disc::paint(self.watchlist.pos()).0,
-                        hero::HeroCtl::GoToShow => hero::GO_TO_SHOW_ICON,
-                        hero::HeroCtl::Version => hero::VERSION_ICON,
                         _ => unreachable!(),
                     };
                     let mut button = CircleButton::new(c"".as_ptr())
@@ -3513,12 +3664,25 @@ impl DetailScreen {
             );
     }
 
+    /// **The failed page** ([`failed`]): the shared page-placed read-out with *Try again* focused when
+    /// it holds the seat, and that one control's stop. Nothing else draws: no backdrop, no hero.
+    fn draw_failed<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(&self, f: &mut DrawFrame<'_, '_, H>) {
+        let on = f.focus.current.is_some_and(|key| key.entry == self.entry && key.elem == failed::RETRY_ELEM);
+        failed::overlay().focused(on).draw_measured(&Env::inert(), f.painter.alpha(f.page_alpha), f.measure);
+        self.record_stops(f);
+    }
+
     fn record_stops<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(&self, f: &mut DrawFrame<'_, '_, H>) {
         if !f.records_stops() { return; }
         let meta = H::metadata(f.cx);
         // Two placements per episode, each reading the section flow: one validation for all.
         let _layout = self.pin_layout(meta, f.cx.measure);
         let mut elems = Vec::new();
+        if self.failed(meta) {
+            // The one stop the failed page has: the hero's controls are not valid (`valid`) and the
+            // page below them does not exist.
+            elems.push((failed::RETRY_ELEM, Activate::Press));
+        }
         let set = self.hero_set(meta);
         // Full-trailer mode draws none of the row, Play included (`draw_buttons` fades it to
         // alpha 0 with the rest of the chrome) — Play only stays `valid()` so the engine has a
@@ -3529,7 +3693,7 @@ impl DetailScreen {
         // hover and click both go away together. A control that plays, with no driver composed, is
         // not `valid()` either, so `place` below yields it no rect and it registers no stop:
         // hovering a disabled pill never parks focus on it, nor does a click reach it.
-        if !self.stops(f.cx).full_trailer {
+        if !self.stops(f.cx).full_trailer && !self.failed(meta) {
             let (controls, n) = hero::hero_ctls(set);
             elems.extend(controls[..n].iter().map(|c| (c.elem(), Activate::Press)));
         }
@@ -3641,6 +3805,25 @@ fn play_resume_ns(from_start: bool, resume_ms: i64, duration_ms: i64) -> i64 {
 /// stable backdrop to sample: `sample_control_ground` caches its result across frames
 /// (`CONTROL_GROUND_SAMPLE_EVERY`), so a sample taken mid-transition would be read back for
 /// several frames after the transition ends, on a real device screen this cannot be tested on.
+/// **Which hero controls one `draw_buttons` call paints**: the page pass draws every control but the
+/// one a surface lifts, and the opener lift draws that one alone.
+#[derive(Clone, Copy)]
+enum ButtonPass {
+    /// The page's own pass; `lifted` is the control the lift owns this frame, left out.
+    Page { lifted: Option<u32> },
+    /// The opener lift: only this control (its engine elem).
+    Lift(u32),
+}
+
+impl ButtonPass {
+    fn draws(self, elem: u32) -> bool {
+        match self {
+            ButtonPass::Page { lifted } => lifted != Some(elem),
+            ButtonPass::Lift(only) => only == elem,
+        }
+    }
+}
+
 fn may_sample_control_ground(nav_page_alpha: f32, hero_alpha: f32) -> bool {
     nav_page_alpha >= 0.999 && hero_alpha > 0.99
 }
@@ -3675,7 +3858,7 @@ fn hero_blurb<'a>(
 ) -> (String, String) {
     if let Some(d) = d {
         if d.is_show {
-            if let Some(ep) = hero::hero_episode(d) {
+            if let Some(ep) = d.resume_episode() {
                 let lead = plx_appkit::hero_layout::episode_lead(ep.season, ep.index, &ep.title);
                 return (lead, ep.summary.clone());
             }
@@ -3739,6 +3922,8 @@ enum Located {
     About(usize),
     Collection(usize),
     CollectionHeading,
+    /// *Try again* on the failed page ([`failed`]): the only stop it has.
+    Retry,
 }
 
 impl Located {
@@ -3751,6 +3936,7 @@ impl Located {
             Self::Extras(index) => extras::elem(index),
             Self::Collection(index) => collection::elem(index),
             Self::CollectionHeading => Some(collection::HEADING_ELEM),
+            Self::Retry => Some(failed::RETRY_ELEM),
             Self::Cast(index) => cast::elem(index),
             Self::About(0) => Some(about::CARD_ELEM),
             Self::About(_) => Some(about::LANGUAGES_ELEM),
@@ -3758,7 +3944,7 @@ impl Located {
     }
     fn section(self) -> i32 {
         match self {
-            Self::Hero(_) => 0,
+            Self::Hero(_) | Self::Retry => 0,
             Self::Season(_) => 1,
             Self::Episode(_, _) => 2,
             Self::Related(_) => 3,
@@ -3778,6 +3964,7 @@ impl Located {
             Self::Extras(_) => extras::EXTRAS_GROUP,
             Self::Collection(_) => collection::COLLECTION_GROUP,
             Self::CollectionHeading => collection::HEADING_GROUP,
+            Self::Retry => failed::RETRY_GROUP,
             Self::Cast(_) => cast::CAST_GROUP,
             Self::About(_) => about::ABOUT_GROUP,
         }
@@ -3788,7 +3975,7 @@ impl Located {
             Self::Hero(c) => c.elem() as usize,
             Self::Season(i) | Self::Episode(i, _) | Self::Related(i) | Self::Extras(i) | Self::Cast(i)
             | Self::Collection(i) => i,
-            Self::CollectionHeading => 0,
+            Self::CollectionHeading | Self::Retry => 0,
             Self::About(0) => 0,
             // Legacy Spot/focusprobe vocabulary keeps the four visual About columns numbered
             // Card=0, Information=1, Languages=2, Accessibility=3 even though only two are stops.
@@ -3980,9 +4167,9 @@ impl DetailScreen {
         if self.detail(meta).is_none() && meta.detail_request_status(self.sid, &self.rk) == Some(false) {
             self.restore_intent = None;
             self.return_pending = false;
-            // Nothing draws without a detail but the hero, which is faded out past `HERO_FADE`, and
-            // `reveal_focus` holds off without one: a body that kept its scroll through
-            // `restore_memory` would sit on the backdrop alone.
+            // The request failed: the page is the failed read-out (`failed`), which has no body to
+            // scroll, and `reveal_focus` holds off without a detail: a body that kept its scroll
+            // through `restore_memory` would sit past the top of a page that has nothing below it.
             self.scroll_target = 0.0;
             return;
         }
@@ -4293,7 +4480,8 @@ impl DetailScreen {
             self.restore_intent = None;
             self.return_pending = false;
         }
-        if !loaded {
+        // The spinner turns only while there is a fetch to wait for: the failed page is still.
+        if !loaded && !self.failed(meta) {
             self.spin_ms = self.spin_phase.advance(t, &mut fx.present());
         }
         if moving || meta.season_loading() {
@@ -4730,13 +4918,13 @@ impl DetailScreen {
         // `!hero_set().trailer` and then drive `ELEM_TRAILER` directly to prove `activate_hero`'s
         // handling stays correct even though the disc itself is never shown.)
         hero::HeroSet {
-            // Fork Nuvio: the My List control is offered for Nuvio-backed movie/series items
-            // only — the Nuvio account backend owns those lists, not the plex.tv Watchlist.
-            // Nuvio's addon sources belong in the Streams menu, NOT in Play Version: without this
-            // guard the same ranked list appears twice and Streams is left empty when the addon
-            // fetch is still in flight while the cached `Media[]` already fills Play Version.
-            more: self.detail(meta).is_some_and(|d| hero::hero_episode(d).is_some()),
+            // Fork Nuvio: Nuvio's addon sources belong in the Streams menu, NOT in Play Version:
+            // without this guard the same ranked list appears twice and Streams is left empty when
+            // the addon fetch is still in flight while the cached `Media[]` already fills Play Version.
+            delete: self.delete_allowed && self.detail(meta).and_then(hero_delete_subject).is_some(),
+            play_trailer: self.detail(meta).and_then(hero::trailer_play).is_some(),
             version: self.detail(meta).is_some_and(|d| !Self::is_nuvio_item(d) && hero_versions(d).len() >= 2),
+            tracks: self.detail(meta).is_some_and(|d| meta.has_preplay_tracks(d.sid, d.play_rk(), taken_version(d))),
             go_show: self.detail(meta).is_some_and(|d| hero::go_to_show_target(d).is_some()),
             restart,
             trailer: false,
@@ -4792,6 +4980,14 @@ impl DetailScreen {
 
     fn activate<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(&mut self, elem: u32, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
         let meta = H::metadata(cx);
+        // The failed page answers *Try again* and nothing else: a press that reaches a hero control
+        // in the frame before `reconcile` moved focus off it acts on an item that is not there.
+        if self.failed(meta) {
+            if self.locate(elem, meta) == Some(Located::Retry) {
+                self.retry(cx, fx);
+            }
+            return;
+        }
         // An OK on a landed page is the viewer's act on the focus it holds. One before the item is
         // there presses nothing (`activate_hero`) and must not end the page's claim on the seat: the
         // landing would then leave focus on a toggle the next OK writes with.
@@ -4800,7 +4996,7 @@ impl DetailScreen {
         }
         let local = self.locate(elem, meta).and_then(Located::local_key).unwrap_or(elem);
         match self.locate(elem, meta) {
-            Some(Located::Hero(ctl)) => self.activate_hero(ctl, cx, fx, meta),
+            Some(Located::Hero(ctl)) => self.activate_hero(ctl, None, cx, fx, meta),
             Some(Located::Season(i)) => {
                 // A direct press skips the dwell entirely — pre-loading `season_settle` past the
                 // threshold fires on the very NEXT `tick` rather than after a full `SETTLE_S`.
@@ -4892,9 +5088,24 @@ impl DetailScreen {
         fx.invalidate(Provenance::Input);
     }
 
+    /// **Try again**: ask for the page's own item again, as a fresh open does. The store takes the page
+    /// back to loading when it admits the request, and the seat is the page's again until the viewer
+    /// acts at it (`provisional`, as `Enter` sets it): with no playback driver the first seat of a
+    /// page with no item is the watched toggle, which writes to the account once the item lands, and
+    /// the retry's landing must not leave focus there any more than a first open's does.
+    fn retry<H: ContentLike>(&mut self, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
+        self.provisional = !H::screen_inputs(cx).can_play();
+        fx.push(Fx::App(AppFx::Store(
+            StoreId::Metadata,
+            StoreCmd::Metadata(MetadataCmd::RequestDetail { sid: self.sid, rk: self.rk.clone() }),
+        )));
+        fx.invalidate(Provenance::Input);
+    }
+
     fn activate_hero<H: ContentLike>(
         &mut self,
         ctl: hero::HeroCtl,
+        menu_anchor: Option<[u32; 4]>,
         cx: &Cx<'_, H>,
         fx: &mut Effects<'_, H>,
         meta: plx_data::metadata::MetadataView<'_>,
@@ -4949,9 +5160,10 @@ impl DetailScreen {
                     from_home: false,
                 })));
             }
-            hero::HeroCtl::Alt | hero::HeroCtl::Version => {
+            hero::HeroCtl::Alt | hero::HeroCtl::Version | hero::HeroCtl::AudioSubtitles => {
                 let set = self.hero_set(meta);
-                if let Some(i) = hero::index_of(set, ctl) {
+                // A control moved into the … menu has no disc: the menu's own rect is its anchor.
+                let drawn = hero::index_of(set, ctl).map(|i| {
                     let widths = hero::hero_widths(
                         cx.measure,
                         set,
@@ -4963,12 +5175,18 @@ impl DetailScreen {
                     rect.y -= self.scroll.pos;
                     // The ANCHOR travels on the argument, bit for bit, so the surface places
                     // itself off the control without the page or a static holding a `Rect` for it.
-                    let anchor = [rect.x, rect.y, rect.w, rect.h].map(f32::to_bits);
-                    let panel = if ctl == hero::HeroCtl::Version {
-                        ContentPanel::Versions { anchor }
-                    } else {
-                        self.open_streams(rect, None, fx);
-                        return;
+                    [rect.x, rect.y, rect.w, rect.h].map(f32::to_bits)
+                });
+                if let Some(anchor) = menu_anchor.or(drawn) {
+                    // The control the panel grows out of and drains back into: the `…` button when the
+                    // menu handed the row over (`menu_anchor`), else the control's own disc.
+                    let opener = (self.entry, if menu_anchor.is_some() { hero::ELEM_MORE } else { ctl.elem() });
+                    let panel = match ctl {
+                        hero::HeroCtl::Version => ContentPanel::Versions { anchor, opener },
+                        hero::HeroCtl::AudioSubtitles => ContentPanel::PreplayTracks { anchor, opener },
+                        // Fork Nuvio: the hero Also-available panel is the shared Streams picker;
+                        // `item` names a specific episode only on the episode-press path.
+                        _ => ContentPanel::AltSources { anchor, item: None },
                     };
                     self.content(fx, ContentReq::Panel(panel));
                 }
@@ -4998,7 +5216,12 @@ impl DetailScreen {
                     }
                 }
             }
-            hero::HeroCtl::More => self.content(fx, ContentReq::ItemMenu),
+            hero::HeroCtl::More => {
+                // only while the row has a … to press (the permission behind Delete can be withdrawn)
+                if hero::index_of(self.hero_set(meta), hero::HeroCtl::More).is_some() {
+                    self.content(fx, ContentReq::ItemMenu);
+                }
+            }
             hero::HeroCtl::MarkWatched | hero::HeroCtl::MarkUnwatched => {
                 if let Some(d) = self.detail(meta) {
                     fx.push(Fx::App(AppFx::Store(
@@ -5013,7 +5236,7 @@ impl DetailScreen {
                             } else {
                                 plx_data::viewstate::Write::Unwatched
                             },
-                            guid: if hero::hero_episode(d).is_some() { String::new() } else { d.guid.clone() },
+                            guid: if d.resume_episode().is_some() { String::new() } else { d.guid.clone() },
                         }),
                     )));
                 }
@@ -5023,6 +5246,27 @@ impl DetailScreen {
 
     /// Play what the hero is about. `version` is a pick off the Play Version panel
     /// ([`hero_versions`]): on a show page it is a version of the episode the hero plays.
+    /// **Select `media` as the file this page's Play takes**: reported as a request for the app to
+    /// remember (`ContentReq::SelectVersion`), keyed by the item Play plays (the page's movie or
+    /// episode; on a show page the hero's episode, never the show), then a redraw, since the facts
+    /// line reads the choice. Refused for a version the item does not have.
+    fn select_version<H: ContentLike>(
+        &mut self,
+        media: plx_plex::plex::MediaId,
+        fx: &mut Effects<'_, H>,
+        meta: plx_data::metadata::MetadataView<'_>,
+    ) {
+        let Some(d) = self.detail(meta) else { return };
+        let rk = d.play_rk();
+        if !hero_versions(d).iter().any(|v| v.id == media) {
+            return;
+        }
+        let sid = plx_media::route::item_sid(d.sid);
+        let rk = rk.to_owned();
+        self.content(fx, ContentReq::SelectVersion { sid, rk, media });
+        fx.invalidate(Provenance::Input);
+    }
+
     fn play_hero<H: ContentLike>(
         &mut self,
         from_start: bool,
@@ -5032,7 +5276,7 @@ impl DetailScreen {
     ) -> bool {
         let Some(d) = self.detail(meta) else { return false };
         if d.is_show {
-            let i = hero::hero_episode(d).and_then(|ep| d.episodes.position(&ep.rk));
+            let i = d.resume_episode().and_then(|ep| d.episodes.position(&ep.rk));
             match i {
                 Some(i) => self.play_episode_at(i, from_start, version, fx, meta),
                 None => self.play_episode_value(
@@ -5212,8 +5456,8 @@ impl DetailScreen {
 /// `None` for the controls that only navigate or open a menu or a panel (Go to Show, Also available, Play
 /// Version, More): the control itself acts on no title. The panel or menu one of them opens has rows of its
 /// own, each guarded by its own subject: a library item's menu (`itemmenu.*`) carries its title's key, and the
-/// Play Version panel's `versions.row.<n>` (`versions_panel.rs`, OK delivers `AppMsg::PlayVersion`, which plays)
-/// carries [`play_subject`], this function's answer for Play. Exhaustive, so a new control must be placed here.
+/// Select Version panel's `versions.row.<n>` (`versions_panel.rs`, OK delivers `AppMsg::SelectVersion`, which selects)
+/// carries [`Detail::play_rk`], this function's answer for Play. Exhaustive, so a new control must be placed here.
 pub(crate) fn hero_control_subject<'a>(
     ctl: hero::HeroCtl,
     d: &'a Detail,
@@ -5221,22 +5465,34 @@ pub(crate) fn hero_control_subject<'a>(
 ) -> Option<&'a str> {
     use hero::HeroCtl;
     match ctl {
-        HeroCtl::Play | HeroCtl::Restart => Some(if d.is_show {
-            d.play_episode().map_or(d.rk.as_str(), |ep| ep.rk.as_str())
-        } else {
-            selected.map_or(d.rk.as_str(), |m| m.rk.as_str())
-        }),
-        HeroCtl::MarkWatched | HeroCtl::MarkUnwatched => Some(hero::hero_episode(d).map_or(d.rk.as_str(), |ep| ep.rk.as_str())),
+        HeroCtl::Play | HeroCtl::Restart => Some(if d.is_show { d.play_rk() } else { selected.map_or(d.play_rk(), |m| m.rk.as_str()) }),
+        HeroCtl::MarkWatched | HeroCtl::MarkUnwatched => Some(d.resume_episode().map_or(d.rk.as_str(), |ep| ep.rk.as_str())),
         HeroCtl::Watchlist | HeroCtl::Trailer => Some(d.rk.as_str()),
-        HeroCtl::GoToShow | HeroCtl::Alt | HeroCtl::Version | HeroCtl::More => None,
+        HeroCtl::GoToShow | HeroCtl::Alt | HeroCtl::Version | HeroCtl::AudioSubtitles | HeroCtl::More => None,
     }
 }
 
-/// **The ratingKey the hero's Play plays** ([`hero_control_subject`] of Play, with no loaded card to prefer): what the
-/// Play Version panel's rows play too, since a committed row plays the hero's title in that version
-/// (`AppMsg::PlayVersion`, [`DetailScreen::play_hero`]).
-pub(crate) fn play_subject(d: &Detail) -> Option<&str> {
-    hero_control_subject(hero::HeroCtl::Play, d, None)
+/// **What the … menu's Delete row addresses**: this page's own item (a show page's show, never the
+/// episode its hero plays next), with the kind and title the confirmation names. `None` for an item
+/// deletion is not offered for (a collection, or one with no key or title yet).
+pub(crate) fn hero_delete_subject(d: &Detail) -> Option<crate::registry::HeroDelete> {
+    let kind = match d.kind.as_str() {
+        "movie" => 0,
+        "show" => 1,
+        "season" => 2,
+        "episode" => 3,
+        _ => return None,
+    };
+    if d.rk.is_empty() || d.title.is_empty() {
+        return None;
+    }
+    let title = if kind == 3 {
+        format!("{} · S{} E{} · {}", d.show_title, d.season, d.index, d.title)
+    } else {
+        d.title.clone()
+    };
+    let show_rk = if kind == 2 { d.parent_rk.clone() } else { d.show_rk.clone() };
+    Some(crate::registry::HeroDelete { rk: d.rk.clone(), kind, title, show_rk })
 }
 
 /// The versions the hero's Play chooses among, for its Play Version disc and panel: the page's
@@ -5247,6 +5503,12 @@ pub(crate) fn hero_versions(d: &Detail) -> &[plx_data::pms::MediaVersion] {
     } else {
         &d.versions
     }
+}
+
+/// **The version Play takes now**, the row of the Select Version list that wears the check mark: the profile's
+/// choice for the hero's item while its media is still there, else what plays unasked (`route::taken_version`).
+pub(crate) fn taken_version(d: &Detail) -> Option<plx_plex::plex::MediaId> {
+    plx_media::route::taken_version(hero_versions(d), plx_media::route::chosen_for(d))
 }
 
 /// A presented preview must leave the framebuffer transparent. The player route punches this

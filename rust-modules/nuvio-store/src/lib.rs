@@ -18,6 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// TV-side profile PIN verifiers. Nuvio's public API has no PIN verification call, so a profile
 /// is locked on this TV only when the viewer created a verifier here.
 pub mod pins;
+/// Local first-seen `addedAt` timestamps for addon content.
+pub mod added_at;
 
 /// the Nuvio half of Settings ▸ Privacy & data's "Delete all local data".
 /// Upstream's sweep cannot see this file, so without this module an erase signed out but left
@@ -63,6 +65,8 @@ pub const SUBTITLE_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("s
 // catalog first pages are durable for one 15-minute window so a TV relaunch with
 // an unchanged addon set does not re-fetch every Home shelf. Faults are never written here.
 pub const CATALOG_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("catalog_cache");
+/// Local first-seen timestamps for addon content; durable, not a cache.
+pub const ADDED_AT: TableDefinition<&str, &[u8]> = TableDefinition::new("added_at");
 
 /// The tables of the single file. A new feature that needs durable state adds one here rather
 /// than a second file or a new DB8 kind.
@@ -81,6 +85,8 @@ pub enum Table {
     InstallPrefs,
     /// TV-side PIN verifiers, one per profile slot.
     ProfilePins,
+    /// Local first-seen Unix seconds for addon content, keyed by stable title identity.
+    AddedAt,
     MetaCache,
     EnrichCache,
     ImdbIds,
@@ -118,6 +124,7 @@ impl Table {
             Self::AccountPrefs => ACCOUNT_PREFS,
             Self::InstallPrefs => INSTALL_PREFS,
             Self::ProfilePins => PROFILE_PINS,
+            Self::AddedAt => ADDED_AT,
             Self::MetaCache => META_CACHE,
             Self::EnrichCache => ENRICH_CACHE,
             Self::ImdbIds => IMDB_IDS,

@@ -846,7 +846,7 @@ fn a_termination_on_the_answer_ends_the_reporter_and_keeps_the_server_s_reason()
         "the reporter ends here, so no more `playing` reaches the server"
     );
     let lines = requests_until_quiet(&rx);
-    let shape = crate::player::error_now(&ps);
+    let shape = crate::player::error_for_test(&ps);
     leave_recording_pms_case(&mut ps);
     crate::player::SHARED.reset_session();
     assert_eq!(lines.len(), 2, "the report, then the stop that clears the row: {lines:#?}");
@@ -874,7 +874,7 @@ fn server_stop_is_visible_while_dashboard_cleanup_waits_and_retires_the_row_once
     });
     let first = rx.recv_timeout(Duration::from_secs(5)).expect("playing(A)");
     let parked = rx.recv_timeout(Duration::from_secs(5)).expect("continuing stop(A)");
-    let shape = crate::player::error_now(&ps);
+    let shape = crate::player::error_for_test(&ps);
     commit_hls_encoder("logical-1236-abr-2");
 
     release.send(()).unwrap();
@@ -893,7 +893,7 @@ fn server_stop_is_visible_while_dashboard_cleanup_waits_and_retires_the_row_once
     assert_eq!(shape.kind, crate::player::FailureKind::ServerStopped);
     assert_eq!(shape.detail, "stopped by the admin");
     assert!(!replacement_sent, "the replacement reporter must send no playing report");
-    assert_eq!(remaining.len(), 2, "only the final stopped and the encoder stop: {remaining:#?}");
+    assert_eq!(remaining.len(), 3, "the final stopped, the encoder stop and the logical close: {remaining:#?}");
     assert!(remaining[0].contains("state=stopped") && !remaining[0].contains("continuing=1"));
     assert!(remaining[0].contains("X-Plex-Session-Identifier=logical-1236-abr-2"));
     assert!(remaining[1].contains("/transcode/universal/stop"));
@@ -1098,8 +1098,8 @@ fn the_final_stop_also_retires_the_last_reported_id_when_it_moved_on() {
     leave_recording_pms_case(&mut ps);
     assert_eq!(
         lines.len(),
-        4,
-        "playing(abr-1), stopped(abr-1), stopped(abr-2), encoder stop: {lines:#?}"
+        5,
+        "playing(abr-1), stopped(abr-1), stopped(abr-2), encoder stop, the logical close: {lines:#?}"
     );
     assert!(
         lines[1].contains("state=stopped")
@@ -1131,7 +1131,7 @@ fn the_final_stop_under_the_reported_id_sends_no_extra_stopped() {
 
     let lines = requests_until_quiet(&rx);
     leave_recording_pms_case(&mut ps);
-    assert_eq!(lines.len(), 3, "playing, the final stopped, the encoder stop: {lines:#?}");
+    assert_eq!(lines.len(), 4, "playing, the final stopped, the encoder stop, the logical close: {lines:#?}");
     assert!(
         lines[1].contains("state=stopped")
             && !lines[1].contains("continuing")
@@ -1161,8 +1161,8 @@ fn the_final_stop_retires_the_last_reported_id_after_the_engine_teardown_ran_fir
     leave_recording_pms_case(&mut ps);
     assert_eq!(
         lines.len(),
-        4,
-        "playing(abr-1), stopped(abr-1), stopped(abr-2), encoder stop: {lines:#?}"
+        5,
+        "playing(abr-1), stopped(abr-1), stopped(abr-2), encoder stop, the logical close: {lines:#?}"
     );
     assert!(
         lines[1].contains("state=stopped")
@@ -1269,8 +1269,8 @@ fn a_tick_in_flight_at_the_stop_is_not_retired_twice_and_leaves_no_record() {
     );
     assert_eq!(
         lines.len(),
-        5,
-        "playing(A), stopped(A), playing(B), the final stopped(B), the encoder stop: {lines:#?}"
+        6,
+        "playing(A), stopped(A), playing(B), the final stopped(B), the encoder stop, the logical close: {lines:#?}"
     );
     assert!(
         lines[3].contains("state=stopped")
@@ -1920,6 +1920,54 @@ fn a_live_plan_abandoned_after_its_tune_still_stops_the_recording() {
     assert!(abandoned_plan_resources(&Plan::default()).is_none());
 }
 
+/// A successful tune followed by a build panic lands as failed and retires the recording once.
+#[test]
+fn a_live_build_that_unwinds_after_its_tune_stops_the_recording_once() {
+    use std::time::Duration;
+    let mut ps = PlaybackSession::IDLE;
+    let _guard = fresh_registry(&mut ps);
+    let (port, rx) = live_pms(false);
+    let sid = plx_plex::plex::register_for_test("live-build-panic", "127.0.0.1", port, "tok", "cid");
+    let client = plx_plex::plex::client_for(sid).unwrap();
+    let off = plx_base::task::OffFrame::for_test();
+    let tune = LiveTune { dvr: "7".into(), channel: "C101.242.ersatztv.org".into() };
+    let mut plan = Plan { sid, ..Plan::default() };
+    build_live_stream(&off, &tune, client, &mut plan, |plan, _, session| {
+        plan.url = "http://127.0.0.1/half-built".into();
+        plan.tsession = session.to_owned();
+        panic!("a fault after the tune");
+    });
+    let session = plan.sess.clone();
+    let request = rx.recv_timeout(Duration::from_secs(5)).expect("PMS received the tune");
+    assert!(request.starts_with("POST /livetv/"), "{request}");
+    assert_eq!(query_param(&request, "X-Plex-Session-Identifier"), Some(session.as_str()));
+
+    *PLAY_SLOT.lock().unwrap() = Some(PlayLanding {
+        gen: PLAY_GEN.load(Ordering::SeqCst),
+        trace_generation: 0,
+        contract_revision: desired_contract_revision(),
+        candidate_purpose: CandidatePurpose::NewCandidate,
+        plan,
+        rk: String::new(),
+    });
+    let mut meta = plx_data::stores::metadata::MetadataStore::default();
+    assert!(pump_play(&mut ps, &mut meta).is_none(), "a half-built source never plays");
+    assert!(wait_resolve_workers_for_test(Duration::from_secs(5)), "cleanup releases the tune fence");
+    let stopped = rx.recv_timeout(Duration::from_secs(5)).expect("cleanup sent stopped");
+    assert!(stopped.starts_with("POST /:/timeline?"), "{stopped}");
+    assert_eq!(query_param(&stopped, "state"), Some("stopped"));
+    assert_eq!(query_param(&stopped, "X-Plex-Session-Identifier"), Some(session.as_str()));
+    let encoder_stop = rx.recv_timeout(Duration::from_secs(5)).expect("cleanup stopped the conversion");
+    assert!(encoder_stop.starts_with("GET /video/:/transcode/universal/stop?"), "{encoder_stop}");
+    assert_eq!(query_param(&encoder_stop, "session"), Some(session.as_str()));
+    let still_owned = ps.cur_live.is_some() || !ps.tsession.is_empty();
+    scrobble_stop(&mut ps, None, None);
+    drain_scrobble();
+    assert!(!still_owned, "retirement owns the failed tune and its conversion");
+    assert!(rx.try_iter().all(|line| query_param(&line, "state") != Some("stopped")),
+        "closing the failed player must not send another stopped");
+}
+
 #[test]
 fn a_full_stop_retires_the_live_request_but_replacement_keeps_its_descriptor() {
     let mut ps = PlaybackSession::IDLE;
@@ -1943,6 +1991,37 @@ fn a_full_stop_retires_the_live_request_but_replacement_keeps_its_descriptor() {
     crate::player::stop_playback(&mut ps, &mut adapter);
 }
 
+/// **Try again plays the pick it was made for, through the real stop**: the viewer's pick on the failure
+/// screen is held, the retry stops the failed playback through `stop_for_replacement` (the one door that
+/// means "stop, same visit", which retains the request and the pick), and the retry's selection is the
+/// pick. A full stop of the same session ends the visit instead.
+#[test]
+fn a_retry_through_the_replacement_stop_carries_the_held_pick() {
+    use plx_data::metadata::{PreplayPick, SubPick};
+    let mut ps = PlaybackSession::IDLE;
+    let _guard = fresh_registry(&mut ps);
+    let mut meta = plx_data::stores::metadata::MetadataStore::default();
+    let mut adapter = crate::player::adapter::PlayerAdapter::new(unsafe { plx_base::task::MainThread::assume() });
+    seed_request_for_test(&mut ps, "m1");
+    let pick = PreplayPick { part_id: 9001, audio_sid: 11, sub: SubPick::Track(21) };
+    memory::hold_pick_for_retry(&mut ps, &pick);
+    assert!(ps.held_pick.is_some(), "setup: the pick is held");
+
+    assert!(crate::player::stop_for_replacement(&mut ps, &mut adapter));
+    assert!(ps.held_pick.is_some(), "the replacement stop is the same visit: the pick stays held");
+    let held = |sel: Option<HeldSelection>| sel.map(|s| (s.part_id, s.audio_sid, s.sub_sid));
+    assert_eq!(held(current_retry_context(&ps, 0).selection), Some((9001, 11, 21)), "and the retry would carry it");
+
+    let _ = retry_current_play(&mut ps, &mut meta, 0, crate::player::Recovery::RetrySame.overrides());
+    assert_eq!(held(ps.carried_selection), Some((9001, 11, 21)), "the retry's request carries the pick");
+    assert_eq!(memory::failed_pick(&ps), Some(pick), "and the failure panel still reads it");
+    cancel_playback_request(&mut ps, true);
+
+    // a full stop is the end of the visit
+    crate::player::stop_playback(&mut ps, &mut adapter);
+    assert!(ps.held_pick.is_none(), "a full stop ended the visit");
+}
+
 /// A converted channel that fails is tried again by tuning it again, and starts at the live edge.
 /// Its playhead names nothing on a channel, and a resume rebuild needs a library ratingKey that a live
 /// recording never has: the retry used to carry the position into that rebuild, which is refused
@@ -1963,8 +2042,8 @@ fn a_live_retry_tunes_again_and_starts_at_the_edge_not_at_the_failed_position() 
     settle_plan_start_in_unit_test(&mut ps, first.route_start);
 
     // The channel failed 30 seconds into its picture; the retry is handed that playhead.
-    assert!(retry_current_play(&mut ps, &mut meta, 30_000_000_000, None,
-        crate::player::report::AttemptOrigin::UserRetry), "a tuned channel can be tuned again");
+    assert!(retry_current_play(&mut ps, &mut meta, 30_000_000_000, crate::player::Recovery::RetrySame.overrides()),
+        "a tuned channel can be tuned again");
     assert_eq!(unpresented_resume_ns(&ps), 0, "the retry carries no position to return to");
     assert!(PLAY_RESUME.lock().unwrap_or_else(|e| e.into_inner()).is_none(), "and no resume is pending");
     assert!(wait_resolve_workers_for_test(Duration::from_secs(10)));

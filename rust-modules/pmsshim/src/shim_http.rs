@@ -5,8 +5,9 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Connections served at once. The app opens a handful (control plane, poster workers, the media
@@ -45,6 +46,9 @@ pub struct Response {
     pub content_type: &'static str,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub content_length: Option<usize>,
+    /// Streaming body for proxied media; `body` is empty in this case.
+    pub stream: Option<Box<dyn Read + Send>>,
 }
 
 impl Response {
@@ -52,43 +56,120 @@ impl Response {
         Response::json_status(200, v)
     }
     pub fn json_status(status: u16, v: &serde_json::Value) -> Response {
-        Response { status, content_type: "application/json", headers: Vec::new(), body: serde_json::to_vec(v).unwrap_or_default() }
+        let body = serde_json::to_vec(v).unwrap_or_default();
+        let content_length = Some(body.len());
+        Response { status, content_type: "application/json", headers: Vec::new(), body, content_length, stream: None }
     }
     pub fn bytes(status: u16, content_type: &'static str, body: Vec<u8>) -> Response {
-        Response { status, content_type, headers: Vec::new(), body }
+        let content_length = Some(body.len());
+        Response { status, content_type, headers: Vec::new(), body, content_length, stream: None }
     }
     pub fn redirect(location: &str) -> Response {
-        Response { status: 302, content_type: "text/plain", headers: vec![("Location".into(), location.into())], body: Vec::new() }
+        Response { status: 302, content_type: "text/plain", headers: vec![("Location".into(), location.into())], body: Vec::new(), content_length: Some(0), stream: None }
     }
     pub fn not_found() -> Response {
         Response::bytes(404, "text/plain", b"not found".to_vec())
+    }
+    /// Streaming response; no buffering. `content_length` may be `None`, in which case close frames EOF.
+    pub fn stream(
+        status: u16,
+        content_type: &'static str,
+        headers: Vec<(String, String)>,
+        reader: Box<dyn Read + Send>,
+    ) -> Response {
+        Response { status, content_type, headers, body: Vec::new(), content_length: None, stream: Some(reader) }
     }
 }
 
 pub type Handler = dyn Fn(&Request) -> Response + Send + Sync;
 
-/// Serve forever on `listener` (call from a dedicated thread).
+/// Serve until the listener stops; joinable via [`serve_handle`].
 pub fn serve(listener: TcpListener, handler: Arc<Handler>) {
-    let live = Arc::new(AtomicUsize::new(0));
-    for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
-        if live.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
-            drop(stream);
-            continue;
+    if let Ok(server) = serve_handle(listener, handler) {
+        server.shutdown();
+    }
+}
+
+/// A running HTTP listener that can stop accepting connections and drain in-flight requests.
+pub struct Server {
+    stop: Arc<ServerState>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct ServerState {
+    stopping: AtomicBool,
+    live: AtomicUsize,
+    lock: Mutex<()>,
+    drained: Condvar,
+}
+
+impl Server {
+    /// Stop accepting new connections, drain in-flight requests, and join the listener thread.
+    /// This does not join inner addon/account workers.
+    pub fn shutdown(mut self) {
+        self.stop.stopping.store(true, Ordering::Release);
+        self.stop.drained.notify_all();
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
         }
-        live.fetch_add(1, Ordering::Relaxed);
-        let (h, live2) = (handler.clone(), live.clone());
-        let spawned = std::thread::Builder::new().name("pmsshim-conn".into()).stack_size(1024 * 1024).spawn(move || {
-            // Every addon fetch, TMDB round trip and artwork GET is answered on one of these. They
-            // are pure speculation from the frame thread's point of view — a slower answer is
-            // invisible, a starved frame is not — so they run below it (`yield_to_frame_thread`).
-            plx_base::task::yield_to_frame_thread();
-            connection(stream, &*h);
-            live2.fetch_sub(1, Ordering::Relaxed);
-        });
-        if spawned.is_err() {
-            live.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Start serving on `listener`, returning a stop handle instead of blocking forever.
+pub fn serve_handle(listener: TcpListener, handler: Arc<Handler>) -> std::io::Result<Server> {
+    let stop = Arc::new(ServerState {
+        stopping: AtomicBool::new(false),
+        live: AtomicUsize::new(0),
+        lock: Mutex::new(()),
+        drained: Condvar::new(),
+    });
+    let _ = listener.set_nonblocking(true);
+    let stop2 = stop.clone();
+    let thread = std::thread::Builder::new().name("pmsshim".into()).spawn(move || {
+        loop {
+            if stop2.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if stop2.live.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+                        drop(stream);
+                        continue;
+                    }
+                    stop2.live.fetch_add(1, Ordering::AcqRel);
+                    let (h, live2) = (handler.clone(), stop2.clone());
+                    let spawned = std::thread::Builder::new().name("pmsshim-conn".into()).stack_size(1024 * 1024).spawn(move || {
+                        // Every addon fetch, TMDB round trip and artwork GET is answered on one of these. They
+                        // are pure speculation from the frame thread's point of view — a slower answer is
+                        // invisible, a starved frame is not — so they run below it (`yield_to_frame_thread`).
+                        plx_base::task::yield_to_frame_thread();
+                        connection(stream, &*h);
+                        live2.live.fetch_sub(1, Ordering::AcqRel);
+                        let _guard = live2.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        live2.drained.notify_all();
+                    });
+                    if spawned.is_err() {
+                        stop2.live.fetch_sub(1, Ordering::AcqRel);
+                        let _guard = stop2.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        stop2.drained.notify_all();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
         }
+        // Holding the same mutex used by connection completion avoids a lost wake-up.
+        let mut guard = stop2.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while stop2.live.load(Ordering::Acquire) != 0 {
+            guard = stop2.drained.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    });
+    match thread {
+        Ok(thread) => Ok(Server { stop, thread: Some(thread) }),
+        Err(error) => Err(error),
     }
 }
 
@@ -102,9 +183,10 @@ fn connection(stream: TcpStream, handler: &Handler) {
         let head_only = req.method == "HEAD";
         // A bug in one route answers 500 rather than taking the connection (and, under an abort
         // strategy, the app) with it.
-        let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&req)))
+        let mut resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(&req)))
             .unwrap_or_else(|_| Response::bytes(500, "text/plain", b"internal error".to_vec()));
-        if write_response(&mut out, &resp, head_only, keep_alive).is_err() || !keep_alive {
+        let response_keep_alive = keep_alive && resp.stream.is_none();
+        if write_response(&mut out, &mut resp, head_only, response_keep_alive).is_err() || !response_keep_alive {
             return;
         }
     }
@@ -164,7 +246,7 @@ fn read_request(rd: &mut BufReader<TcpStream>) -> Option<(Request, bool)> {
     ))
 }
 
-fn write_response(out: &mut TcpStream, r: &Response, head_only: bool, keep_alive: bool) -> std::io::Result<()> {
+fn write_response(out: &mut TcpStream, r: &mut Response, head_only: bool, keep_alive: bool) -> std::io::Result<()> {
     let reason = match r.status {
         200 => "OK",
         201 => "Created",
@@ -179,15 +261,19 @@ fn write_response(out: &mut TcpStream, r: &Response, head_only: bool, keep_alive
         503 => "Service Unavailable",
         _ => "Status",
     };
+    let keep_alive = keep_alive && r.stream.is_none();
+    let content_type = r.headers.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str()).unwrap_or(r.content_type);
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: {}\r\n",
-        r.status,
-        reason,
-        r.content_type,
-        r.body.len(),
-        if keep_alive { "keep-alive" } else { "close" }
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nConnection: {}\r\n",
+        r.status, reason, content_type, if keep_alive { "keep-alive" } else { "close" }
     );
+    if let Some(len) = r.content_length {
+        head.push_str(&format!("Content-Length: {len}\r\n"));
+    }
     for (k, v) in &r.headers {
+        if k.eq_ignore_ascii_case("content-type") { continue; }
         head.push_str(k);
         head.push_str(": ");
         head.push_str(v);
@@ -196,7 +282,11 @@ fn write_response(out: &mut TcpStream, r: &Response, head_only: bool, keep_alive
     head.push_str("\r\n");
     out.write_all(head.as_bytes())?;
     if !head_only {
-        out.write_all(&r.body)?;
+        if let Some(reader) = r.stream.as_mut() {
+            std::io::copy(reader, out)?;
+        } else {
+            out.write_all(&r.body)?;
+        }
     }
     out.flush()
 }
@@ -252,6 +342,44 @@ fn hex(c: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shutdown_stops_accepting_and_joins_listener() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let handler: Arc<Handler> = Arc::new(|_| Response::json(&serde_json::json!({"ok": true})));
+        let server = serve_handle(listener, handler).unwrap();
+        server.shutdown();
+    }
+
+    #[test]
+    fn shutdown_drains_in_flight_requests_and_joins_connections() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let handler: Arc<Handler> = Arc::new(move |_| {
+            started_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+            Response::json(&serde_json::json!({"ok": true}))
+        });
+        let server = serve_handle(listener, handler).unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let shutdown = std::thread::spawn(move || { server.shutdown(); done_tx.send(()).unwrap(); });
+        assert!(done_rx.try_recv().is_err(), "shutdown returned while a request was still in flight");
+        release_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        shutdown.join().unwrap();
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "in-flight response was truncated: {response}");
+        assert!(response.ends_with(r#"{"ok":true}"#), "in-flight body was truncated: {response}");
+    }
+
     #[test]
     fn decode_roundtrip() {
         assert_eq!(pct_decode("a%2Fb%3Fc"), "a/b?c");

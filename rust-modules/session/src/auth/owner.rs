@@ -141,9 +141,10 @@ pub struct ProfilePublication {
     pub epoch: u64,
     pub profile: Option<UserRef>,
     pub scope: ProfileScope,
-    /// `grant::account_key` of the account token the profile is published under: the half of the
-    /// seat (`plex::session::Seat`) that says which sign-in the profile belongs to. Empty with no
-    /// account token, and in a recording made before the field existed. An empty stamp is left off
+    /// The account stamp the profile is published under ([`plx_plex::plex::session::account_stamp`]):
+    /// the half of the seat (`plex::session::Seat`) that says which sign-in the profile belongs to.
+    /// The token fingerprint while the roster names no owner. Empty with no account token, and in
+    /// a recording made before the field existed. An empty stamp is left off
     /// the wire: a controlled replay grades the regenerated effect as complete canonical JSON
     /// against the committed recordings, which hold `{epoch, profile, scope}` alone.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -612,7 +613,7 @@ pub enum SessionFx {
     BackReply { to: ReplyTo, resumed: bool },
     /// Record the person's plaintext answer for one server: this launch's grant authority
     /// (`plex::grant::answer`) and the persisted choice (`Preferences::plaintext_consent`), under
-    /// `account` — `plex::grant::account_key` of the account signed in when it was given.
+    /// `account` — [`plex::session::account_stamp`] of the account signed in when it was given.
     PlaintextAnswer { machine_id: String, choice: plx_plex::plex::session::PlaintextChoice, account: String },
     /// Read the session cache's authority once and install it (`plex::session::refresh_cache_job`),
     /// installing only while the cache is still at `generation`. The adapter answers EVERY one of
@@ -1268,6 +1269,13 @@ pub struct SessionSnapshot {
     /// it is `false` the key hands the screen to the television, and a *Back* pill saying
     /// otherwise would lie.
     pub readout_back_resumes: bool,
+    /// **The kind the picker was raised as** ([`Picker`]) — what the roster read-out's *Try again*
+    /// raises it as again, so a retry changes nothing about what BACK may skip.
+    pub picker: Picker,
+    /// **A dev-token session** (`BootstrapAuthority::DevPms`): no account stands behind it, so
+    /// `StartSwitch` is refused by raising the read-out again. The roster read-out withholds its
+    /// *Try again* on it rather than focus a control that cannot change anything.
+    pub dev_session: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1329,6 +1337,8 @@ impl SessionSnapshot {
             && self.switch_refused == partition.switch_refused()
             && self.readout_back_resumes == (partition.roster_readout_up() && partition.roster_dead_end()
                 && partition.dead_end_resumes())
+            && self.picker == partition.attempt.picker_data().picker
+            && self.dev_session == partition.dev_session()
             && match (&self.profile, state.active_profile) {
                 (None, None) => true,
                 (Some(read), Some(profile)) => read.uuid == profile.uuid
@@ -1367,7 +1377,9 @@ impl SessionSnapshot {
             account: partition.readout_account().map(Arc::from),
             switch_refused: partition.switch_refused(),
             readout_back_resumes: partition.roster_readout_up() && partition.roster_dead_end()
-                && partition.dead_end_resumes() }
+                && partition.dead_end_resumes(),
+            picker: partition.attempt.picker_data().picker,
+            dev_session: partition.dev_session() }
     }
 }
 
@@ -2456,7 +2468,7 @@ let (req, arrival, terminal, plan, delta,): (u32, u64, bool, CommitPlan, CommitD
 
         use plx_plex::plex::session::PlaintextChoice;
         if self.state.phase() == Phase::Error {
-            let account = plx_plex::plex::grant::account_key(&self.common.persisted.account_token);
+            let account = plx_plex::plex::session::account_stamp(&self.common.persisted);
             let answered = self.state.plaintext().filter(|v| v.offers()
                 && matches!(v.choice, PlaintextChoice::Declined | PlaintextChoice::Revoked));
             if let (Some(v), false) = (answered, account.is_empty()) {
@@ -2542,7 +2554,7 @@ let (profile,): (Option<UserRef>,) = (Some(self.common.persisted.user.clone()),)
         self.common.active_profile = profile;
         fx.push(SessionFx::PublishProfile(ProfilePublication {
             epoch: self.common.epoch, profile: self.common.active_profile.clone(), scope: self.common.profile_scope,
-            stamp: plx_plex::plex::grant::account_key(&self.common.persisted.account_token),
+            stamp: plx_plex::plex::session::account_stamp(&self.common.persisted),
         }));
 
 };
@@ -2764,7 +2776,7 @@ let (profile,): (Option<UserRef>,) = (None,);
         self.common.active_profile = profile;
         fx.push(SessionFx::PublishProfile(ProfilePublication {
             epoch: self.common.epoch, profile: self.common.active_profile.clone(), scope: self.common.profile_scope,
-            stamp: plx_plex::plex::grant::account_key(&self.common.persisted.account_token),
+            stamp: plx_plex::plex::session::account_stamp(&self.common.persisted),
         }));
 
 }; }
@@ -2988,7 +3000,7 @@ let (profile,): (Option<UserRef>,) = (None,);
         self.common.active_profile = profile;
         fx.push(SessionFx::PublishProfile(ProfilePublication {
             epoch: self.common.epoch, profile: self.common.active_profile.clone(), scope: self.common.profile_scope,
-            stamp: plx_plex::plex::grant::account_key(&self.common.persisted.account_token),
+            stamp: plx_plex::plex::session::account_stamp(&self.common.persisted),
         }));
 
 };
@@ -3042,7 +3054,7 @@ let (profile,): (Option<UserRef>,) = (None,);
         self.common.active_profile = profile;
         fx.push(SessionFx::PublishProfile(ProfilePublication {
             epoch: self.common.epoch, profile: self.common.active_profile.clone(), scope: self.common.profile_scope,
-            stamp: plx_plex::plex::grant::account_key(&self.common.persisted.account_token),
+            stamp: plx_plex::plex::session::account_stamp(&self.common.persisted),
         }));
 
 };
@@ -3094,7 +3106,7 @@ let (sid,): (plx_plex::plex::ServerId,) = (*sid,);
 let (machine_id, choice, sid,): (&str, plx_plex::plex::session::PlaintextChoice, Option<plx_plex::plex::ServerId>,) = (machine_id, *choice, *sid,);
 
         use plx_plex::plex::session::PlaintextChoice;
-        let account = plx_plex::plex::grant::account_key(&self.common.persisted.account_token);
+        let account = plx_plex::plex::session::account_stamp(&self.common.persisted);
         if account.is_empty() || machine_id.is_empty() || choice == PlaintextChoice::Undecided {
             break 'answer_plaintext false;
         }
@@ -3319,7 +3331,7 @@ let (profile,): (Option<UserRef>,) = (None,);
         self.common.active_profile = profile;
         fx.push(SessionFx::PublishProfile(ProfilePublication {
             epoch: self.common.epoch, profile: self.common.active_profile.clone(), scope: self.common.profile_scope,
-            stamp: plx_plex::plex::grant::account_key(&self.common.persisted.account_token),
+            stamp: plx_plex::plex::session::account_stamp(&self.common.persisted),
         }));
 
 };
@@ -3414,7 +3426,7 @@ let (profile,): (Option<UserRef>,) = (Some(self.common.persisted.user.clone()),)
         self.common.active_profile = profile;
         fx.push(SessionFx::PublishProfile(ProfilePublication {
             epoch: self.common.epoch, profile: self.common.active_profile.clone(), scope: self.common.profile_scope,
-            stamp: plx_plex::plex::grant::account_key(&self.common.persisted.account_token),
+            stamp: plx_plex::plex::session::account_stamp(&self.common.persisted),
         }));
 
 };
@@ -3523,7 +3535,7 @@ let (profile,): (Option<UserRef>,) = (Some(self.common.persisted.user.clone()),)
         self.common.active_profile = profile;
         fx.push(SessionFx::PublishProfile(ProfilePublication {
             epoch: self.common.epoch, profile: self.common.active_profile.clone(), scope: self.common.profile_scope,
-            stamp: plx_plex::plex::grant::account_key(&self.common.persisted.account_token),
+            stamp: plx_plex::plex::session::account_stamp(&self.common.persisted),
         }));
 
 };
@@ -3557,7 +3569,7 @@ let (profile,): (Option<UserRef>,) = (Some(self.common.persisted.user.clone()),)
         self.common.active_profile = profile;
         fx.push(SessionFx::PublishProfile(ProfilePublication {
             epoch: self.common.epoch, profile: self.common.active_profile.clone(), scope: self.common.profile_scope,
-            stamp: plx_plex::plex::grant::account_key(&self.common.persisted.account_token),
+            stamp: plx_plex::plex::session::account_stamp(&self.common.persisted),
         }));
 
 };
@@ -4704,7 +4716,7 @@ let (profile,): (Option<UserRef>,) = (None,);
         self.common.active_profile = profile;
         fx.push(SessionFx::PublishProfile(ProfilePublication {
             epoch: self.common.epoch, profile: self.common.active_profile.clone(), scope: self.common.profile_scope,
-            stamp: plx_plex::plex::grant::account_key(&self.common.persisted.account_token),
+            stamp: plx_plex::plex::session::account_stamp(&self.common.persisted),
         }));
 
 };

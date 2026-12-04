@@ -365,9 +365,11 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   `address_parse`, `catalog_parse` (the registry index), `catalog_verify` (the signed index: no input is accepted
   under the shipped keys; the fuzzer's bytes are also signed with the data layer's TEST ONLY keys to reach what
   follows the signature check), `catalog_cache` (its cache record, verified again), `ws_frame` (the
-  WebSocket codec, `plx_net::ws`: the server's upgrade answer and frames, split at any byte) and `owp_json`
+  WebSocket codec, `plx_net::ws`: the server's upgrade answer and frames, split at any byte), `owp_json`
   (the Open Watch Party reader, `plx_owp::json`: the scan keeps the length, and the visitor marks the same strings
-  and numbers as the scan). Each target
+  and numbers as the scan) and `owp_party` (the Open Watch Party session, `plx_owp::party`: calls and answers to
+  its open effects, some with dead IDs; one `Done` per call, every `Open` closed, one command per lane, no effect
+  on a dead ID, and no deadline left once `close` has run and every open effect has its answer). Each target
   asserts only what its code promises (no panic, the documented bounds, round trips) and a crash fails the
   run, with the input in `fuzz/artifacts/<target>/`. The package is a top-level `fuzz/` with its own
   `[workspace]`, so no shipped `Cargo.toml` names it and no shipped build changes; it depends on the layer
@@ -377,7 +379,7 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   (the shared crates are exactly the shipped versions), builds with the nightly named by `FUZZ_TOOLCHAIN`
   (default `nightly`; CI names a dated one; `cargo install cargo-fuzz --locked` once) in
   `rust-modules/target-fuzz` (3.1 GiB after a cold build of the first eight targets, plus 83 MiB for
-  `ws_frame` and 49 MiB for `owp_json`; `make disk` lists it), generates the seeds from
+  `ws_frame`, 49 MiB for `owp_json` and 50 MiB for `owp_party`; `make disk` lists it), generates the seeds from
   the fixtures, the examples and the icons the repository already has plus a dictionary from the published
   schemas, and runs the targets one after another. A corpus is thousands of tiny files read and written all
   run long: on a slow or shared disk (the external one a lane may sit on) set `FUZZ_WORK=<dir>` to move seeds,
@@ -2347,7 +2349,12 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   gate off (DIAG-exempt, so an A/B does not also change which screen you boot to), and
   `/tmp/plxnative-nobudget` is its twin for the FRAME BUDGET (DIAG for the same reason):
   admission as it was before phase 11 — the poster quota of three per frame, no time ceiling and
-  no solo frame — so an A/B leg prices the admission rule rather than two builds. **The exclusion
+  no solo frame — so an A/B leg prices the admission rule rather than two builds.
+  Nightly caps ordinary poster jobs at one per presented frame during Home layout motion. To test
+  this on a debug build, enable `--extra-trigger plxnative-home-one-poster` and use the unarmed
+  build as the baseline. Stable uses the normal quota throughout. Nightly and the armed debug
+  build resume the normal quota when layout settles.
+  **The exclusion
   is the bound video plane, not the player route** — pre-bind (the Resolving/Loading spinner) and
   post-unbind (the failure read-out, teardown) player frames are gated exactly like Home, which is
   why `PlayerScreen::clock_fingerprint` exists: every clock-driven player animator reports motion
@@ -2660,18 +2667,22 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   and green on the simulator with a stored session; pair a `/tmp/plxnative-servers` entry's
   `"scheme":"https"` with its new `"pin":"<address>"` field to put a pinned TLS origin through the
   registry headlessly),
-  `/tmp/plxnative-failtest[=verdict|audio|novideo|stream|connection|tv|jail|none]` (force one
+  `/tmp/plxnative-failtest[=verdict|audio|novideo|stream|connection|tv|jail|policy|disabled|no_backend|none]` (force one
   variant of the full-screen **failure read-out** — the one screen that cannot be reached on
   purpose, since it needs a server that refuses, and the one most meant to be LOOKED at: it is
   shaped to survive a phone photograph in an issue thread. Live-read, so arming it mid-playback
   swaps the frame at once; `stream`, `connection`, and `tv` exercise the runtime media-source,
   interrupted-transfer, and native-pipeline reasons; `jail` forces the missing-`/dev/rtkmem`
   read-out regardless of the real device probe, since most dev machines are not an affected SoC;
-  pair `audio` with
+  `policy`, `disabled` and `no_backend` are the app's own refusals (Force Direct Play, Direct Play
+  Disabled, a build with no qualified backend: the read-out says whose refusal it is, and its row is
+  the table's for that setting); pair `audio` with
   `/tmp/plxnative-nopass` for the PLEX PASS capsule line. Every arm but `jail` feeds the real
   `player::error_shape` (`jail` is the one `ErrorShape` `error_shape` never produces, so it calls
-  the sibling `jail_error_shape` directly instead), and forces the STATE only at
-  `appkit::player_hud::busy` — never at `player::state()`, which the pump acts on),
+  the sibling `jail_error_shape` directly instead), and forces the read-out, not the
+  state: the app samples the arm each frame and hands it to `player::observe_failure`, which captures a
+  `PlaybackFailure` under that arm although `player::state()` is not `Error` (a different arm is a different
+  failure, a removed file clears it) — `player::state()`, which the pump acts on, is never forced),
   `/tmp/plxnative-testpat=<spec>` — **replace the page's picture with a SYNTHETIC ground**
   (`flat:<L*>`, `ramp`, `edge`, `checker:<px>`, `lines:<px>`, `hbars:<px>`, `hue[:L*]`, `rainbow[:L*]`,
   `solid:<deg>[:L*]`), drawn as page content so it is exactly what the tab track samples and what
@@ -2707,7 +2718,7 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   as `homeosc`; `libosc` shares the cadence and reverses at its document's ends instead, above). The
   oscillator does NOT reach the screen on its own: pair it with `plxnative-search`, and with a query
   the library actually matches, or `fps:search-type` has no shelves to sweep. Design, and the
-  on-screen-keyboard research behind the field (three traps, two dead ends): **`docs/search.md`**.
+  on-screen-keyboard research behind the field (four traps, two dead ends): **`docs/search.md`**.
   Plus
   `/tmp/plxnative-navosc[=<ratingKey>]` (bounce the ROUTE every 1400 ms through the real press path —
   the only scenes that change route, and so the only ones that sample the whole-screen page

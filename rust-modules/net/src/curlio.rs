@@ -222,6 +222,8 @@ use crate::net::keypin::TLS_VERIFY_FAILED;
 const CURLOPT_WRITEDATA: c_int = 10001;
 const CURLOPT_URL: c_int = 10002;
 const CURLOPT_RANGE: c_int = 10007;
+// Fork Nuvio: libcurl header list for `proxyHeaders.request`.
+const CURLOPT_HTTPHEADER: c_int = 10023;
 const CURLOPT_WRITEFUNCTION: c_int = 20011;
 const CURLOPT_LOW_SPEED_LIMIT: c_int = 19;
 const CURLOPT_LOW_SPEED_TIME: c_int = 20;
@@ -859,6 +861,18 @@ impl<A: UrlAuthorizer + Send + Sync + 'static> RangeFactory for AuthorizingRange
     }
 }
 
+// Fork Nuvio: filter transport-owned headers and reject header injection.
+fn normalize_request_headers(headers: &[String]) -> Vec<CString> {
+    const IGNORED: [&str; 5] = ["host", "range", "content-length", "connection", "transfer-encoding"];
+    headers.iter().filter_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        let name = name.trim();
+        if name.is_empty() || IGNORED.contains(&name.to_ascii_lowercase().as_str()) { return None; }
+        if name.contains(['\r','\n']) || value.contains(['\r','\n']) { return None; }
+        CString::new(format!("{name}: {}", value.trim())).ok()
+    }).collect()
+}
+
 /// One remote file, pulled over http(s) by byte range.
 ///
 /// Lives on the demux thread for its whole life — created there, read there, dropped there. Only
@@ -906,6 +920,10 @@ pub struct CurlSource<A: UrlAuthorizer> {
     /// `stop`'s catastrophic path (freeing it under a handle libcurl may still reference would be
     /// a use-after-free, which is the one thing that path exists to avoid).
     resolve: *mut crate::net::curl_slist,
+    /// Fork Nuvio: extra `proxyHeaders.request`, applied to original origin only.
+    request_headers: Vec<CString>,
+    /// Fork Nuvio: owned libcurl `CURLOPT_HTTPHEADER` list for current attempt.
+    header_list: *mut crate::net::curl_slist,
     xfer: Box<Xfer>,
     abort: Arc<Abort>,
     /// Byte offset of the next byte [`CurlSource::read`] will deliver.
@@ -1034,6 +1052,30 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         Self::open_with_reservation(url, at, reservation)
     }
 
+    /// Fork Nuvio: open `url` with extra request headers on original origin only (`proxyHeaders.request`).
+    /// Redirect hops never receive these headers. `Host`, `Range`, `Content-Length`, `Connection`
+    /// and `Transfer-Encoding` are ignored; `CurlSource` owns transport framing.
+    pub fn open_with_headers(
+        url: &str,
+        at: i64,
+        headers: &[String],
+    ) -> Result<Box<CurlSource<A>>, OpenErr> {
+        if !available() {
+            plx_base::eventlog::log("curlio: refusing — libcurl multi is not available on this device");
+            return Err(OpenErr::Unavailable);
+        }
+        let reservation = OpenReservation::publish().ok_or(OpenErr::Local)?;
+        Self::open_with_reservation_range_until_with_headers(
+            url,
+            at,
+            None,
+            reservation,
+            None,
+            &mut NoCheckpoint,
+            normalize_request_headers(headers),
+        )
+    }
+
     fn open_with_reservation(
         url: &str,
         at: i64,
@@ -1092,6 +1134,27 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint,
     ) -> Result<Box<CurlSource<A>>, OpenErr> {
+        Self::open_with_reservation_range_until_with_headers(
+            url,
+            at,
+            range_end,
+            reservation,
+            deadline,
+            checkpoint,
+            Vec::new(),
+        )
+    }
+
+    // Fork Nuvio: shared opener for ordinary sources and `proxyHeaders.request`.
+    fn open_with_reservation_range_until_with_headers(
+        url: &str,
+        at: i64,
+        range_end: Option<i64>,
+        reservation: OpenReservation,
+        deadline: Option<std::time::Instant>,
+        checkpoint: &mut dyn Checkpoint,
+        request_headers: Vec<CString>,
+    ) -> Result<Box<CurlSource<A>>, OpenErr> {
         if !A::allows(url) {
             return Err(OpenErr::Local);
         }
@@ -1118,6 +1181,8 @@ impl<A: UrlAuthorizer> CurlSource<A> {
             roots_path: None,
             resolve_entry,
             resolve: std::ptr::null_mut(),
+            request_headers,
+            header_list: std::ptr::null_mut(),
             xfer: Box::new(Xfer::new()),
             abort: Arc::clone(&abort),
             off: 0,
@@ -1407,6 +1472,24 @@ impl<A: UrlAuthorizer> CurlSource<A> {
             crate::net::apply_user_agent(easy);
             if let Some(r) = &self.range {
                 crate::net::curl_easy_setopt_ptr(easy, CURLOPT_RANGE, r.as_ptr() as *const c_void);
+            }
+            // Fork Nuvio: `proxyHeaders.request` applies to original origin only, never redirect hops.
+            if hop.n == 0 && !self.request_headers.is_empty() {
+                let mut list = std::ptr::null_mut();
+                for header in &self.request_headers {
+                    let next = crate::net::curl_slist_append(list, header.as_ptr());
+                    if next.is_null() {
+                        if !list.is_null() { crate::net::curl_slist_free_all(list); }
+                        crate::net::curl_easy_cleanup(easy);
+                        self.easy = std::ptr::null_mut();
+                        return Err(OpenErr::Local);
+                    }
+                    list = next;
+                }
+                self.header_list = list;
+                crate::net::curl_easy_setopt_ptr(easy, CURLOPT_HTTPHEADER, list as *const c_void);
+            } else {
+                crate::net::curl_easy_setopt_ptr(easy, CURLOPT_HTTPHEADER, std::ptr::null());
             }
             // The resolve pin, one list entry, owned by THIS easy handle (`stop` frees it after the
             // handle, or abandons both). It is the pin of THIS hop's host: a handle dials one URL.
@@ -1881,6 +1964,14 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         }
     }
 
+    // Fork Nuvio: free libcurl header list only after easy handle teardown.
+    fn free_header_list(&mut self) {
+        if !self.header_list.is_null() {
+            unsafe { crate::net::curl_slist_free_all(self.header_list) };
+            self.header_list = std::ptr::null_mut();
+        }
+    }
+
     /// Detach and free the current easy handle. Idempotent.
     ///
     /// If libcurl refuses the detach, ownership is no longer provable. Its documented cleanup
@@ -1926,6 +2017,8 @@ impl<A: UrlAuthorizer> CurlSource<A> {
             self.easy = std::ptr::null_mut();
             // After the handle, never before: the list must outlive the transfer.
             self.free_resolve_list();
+            // Fork Nuvio: release header list after easy handle.
+            self.free_header_list();
         }
         self.range = None;
     }
@@ -2170,6 +2263,22 @@ impl<A: UrlAuthorizer> CurlSource<A> {
     /// Total size of the resource, or -1 when the server never said. What `AVSEEK_SIZE` answers.
     pub fn size(&self) -> i64 {
         self.size
+    }
+
+    /// Fork Nuvio: synthesize `Content-Range` for a shim proxying this validated source. `None` if total/body
+    /// length is unknown. The app-side `CurlSource` uses this to verify Range semantics.
+    pub fn content_range(&self) -> Option<String> {
+        self.content_range_limited(None)
+    }
+
+    /// Fork Nuvio: `content_range`, clamped to `max_body` bytes for a shim's bounded Range reply.
+    pub fn content_range_limited(&self, max_body: Option<u64>) -> Option<String> {
+        if self.size < 0 || self.xfer.body_len < 0 { return None; }
+        let start = if self.xfer.range_start >= 0 { self.xfer.range_start } else { self.off };
+        let mut body_len = self.xfer.body_len.max(0) as u64;
+        if let Some(max_body) = max_body { body_len = body_len.min(max_body); }
+        let end = u64::try_from(start).ok()?.checked_add(body_len)?.checked_sub(1)?;
+        Some(format!("bytes {start}-{end}/{}", self.size))
     }
 
     /// The last response's HTTP status — the diagnostics read-out's `dg_http_status`.

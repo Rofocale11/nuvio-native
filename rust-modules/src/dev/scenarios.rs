@@ -1351,6 +1351,7 @@ pub(crate) fn settings_boot_page(target: &str) -> Option<plx_screens::family::Se
         "picker-hdr-overlay" => SettingsPage::Picker(PickerKind::HdrOverlay),
         // root → the Interface resolution picker
         "picker-resolution" => SettingsPage::Picker(PickerKind::UiResolution),
+        "picker-detail-autoplay" => SettingsPage::Picker(PickerKind::DetailAutoplay),
         "picker-instant-dpad-seeking" => SettingsPage::Picker(PickerKind::InstantDpadSeeking),
         "picker-dolby-vision" => SettingsPage::Picker(PickerKind::DolbyVision),
         "picker-uri-engine" => SettingsPage::Picker(PickerKind::UriEngine),
@@ -1362,6 +1363,7 @@ pub(crate) fn settings_boot_page(target: &str) -> Option<plx_screens::family::Se
         // Prints `overlay=legal`, the Legal index's word (a `DocumentPage` answers `word::LEGAL`), so no fps scene
         // selects on it.
         "about" => SettingsPage::About,
+        "library-order" => SettingsPage::LibraryOrder,
         "under-posters" => SettingsPage::UnderPosters,
         // root → Under posters → the details picker of one kind (`SettingsPage::boot_trail`)
         "under-posters-movie" => SettingsPage::UnderPostersDetails(PosterKind::Movie),

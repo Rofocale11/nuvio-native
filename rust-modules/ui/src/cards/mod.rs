@@ -110,7 +110,7 @@ pub use avatars::AvatarRow;
 // Geometry and painters a screen's own layout reads (L0 `card_row` / `poster_grid`, re-exported so
 // those modules can stay `pub(crate)`).
 pub use crate::card_row::{
-    column_near_x, credit_role_dy, draw_credit_label, draw_heading, draw_heading_c, draw_label, cw_caption, heading_flow, heading_parts, HeadingPart, HEADING_SOURCE_PAD, heading_lift_max, heading_lift_of, label_band, paint_visible,
+    column_near_x, credit_role_dy, draw_credit_label, draw_heading, draw_heading_c, draw_label, heading_ink_drop, HEADING_LINE_BOX, cw_caption, heading_flow, heading_parts, HeadingPart, HEADING_SOURCE_PAD, heading_lift_max, heading_lift_of, label_band, paint_visible,
     most_painted_at_rest, resume_bar, reveal, scroll_into_view, settled_top, settled_top_by, settled_top_for, tile_rect, under_band, under_band_for, LabelFace, Rim, RowStyle, SortValue, TileLabel,
     band_open_for, BAND_OPEN, CREDIT_ROLE_LEADING, LABEL_BAND_COLLAPSED, LABEL_EDGE_FADE, LEGACY_BAND_H, MAX_ROW_ITEMS, ROW_PITCH_FIXED, SORT_VALUE_BAND_H, SORT_VALUE_PLUS, SORT_VALUE_REACH, SORT_VALUE_ROW_GAP, UNDER_LABEL_H,
 };
@@ -613,9 +613,24 @@ pub(crate) fn press_scale<H: Host>(pop: f32, i: usize, pressed: Option<usize>, c
 pub(crate) fn pop_progress<H: Host, S: CardSource<H>>(
     s: f32, i: usize, entry: EntryId, src: &S, cx: &Cx<'_, H>, focus_scale: f32,
 ) -> f32 {
+    pop_progress_with_pressed(s, i, pressed_index(cx, entry, src), cx, focus_scale)
+}
+
+pub(crate) fn pop_progress_with_pressed<H: Host>(
+    s: f32, i: usize, pressed: Option<usize>, cx: &Cx<'_, H>, focus_scale: f32,
+) -> f32 {
     let dip = cx.press.dip();
-    let popped = if dip > 0.0 && pressed_index(cx, entry, src) == Some(i) { s / dip } else { s };
+    let popped = if dip > 0.0 && pressed == Some(i) { s / dip } else { s };
     crate::widgets::pop_factor(popped, focus_scale)
+}
+
+/// Whether a shelf heading at `y` (painter space) should be measured and drawn in this pass.
+/// Always `true` when recording or discovering backdrop consumers; otherwise culls against
+/// `CULL_RECT` with generous vertical slack for badges and focus pills.
+pub fn heading_visible(p: Painter, y: f32) -> bool {
+    p.is_recording()
+        || crate::frame::backdrop::discovering()
+        || !plx_gfx::gfx::culled(0.0, y + p.dy() - 24.0, crate::consts::SCR_W, 96.0)
 }
 
 /// `r` (screen space) in painter `p`'s space: the painter's own translate undone, so a rect drawn

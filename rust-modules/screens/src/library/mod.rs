@@ -15,6 +15,7 @@ mod transactions;
 mod draw;
 mod collections_page;
 mod header;
+pub(crate) use header::{names_preview, visit_slot};
 mod toolbar;
 mod status;
 pub mod menu;
@@ -1809,6 +1810,7 @@ impl<H: LibraryLike> Screen<H> for LibraryScreen {
         LibraryScreen::redraw_focused::<H>(self, f, focus)
     }
     fn glides(&self) -> bool { true }
+    fn held_step_ms(&self) -> Option<u32> { Some(crate::registry::CARD_REPEAT_MS) }
     fn name(&self) -> &'static str { "library" }
     fn chrome_tuck(&self) -> f32 { self.handoff.tuck() }
     fn state(&self) -> &dyn LogicalState { self }

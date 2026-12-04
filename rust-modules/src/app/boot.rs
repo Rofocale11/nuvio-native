@@ -1338,6 +1338,13 @@ pub(crate) unsafe fn construct(
     // dev: /tmp/plxnative-nobudget — the frame budget's A/B CONTROL leg (spec §8.1). Read here
     // with the other boot triggers; applied to the one `Budget` below, once the tree exists.
     let nobudget = !controlled && crate::dev::scenarios::nobudget_armed();
+    let home_one_poster = !controlled
+        && !nobudget
+        && (matches!(option_env!("PLX_CHANNEL"), Some("nightly"))
+            || plx_base::devtrig::flag("home-one-poster"));
+    if home_one_poster {
+        plx_base::eventlog::log("budget: one poster job while Home layout moves");
+    }
     if !controlled { crate::dev::scenarios::arm_profile_hwcnt(); }
     // dev: /tmp/plxnative-cpuprof — the render thread's OWN time per phase, every phase at
     // once, no glFinish. The one mode that can see a frame the frame-drop detector reports as
@@ -1727,6 +1734,7 @@ pub(crate) unsafe fn construct(
     // End the bootstrap capability before moving its physical owners into App.
     drop(bridge);
     let mut app = App {
+        home_one_poster,
         platform,
         last_input,
         loop_t,
@@ -1790,6 +1798,13 @@ pub(crate) unsafe fn construct(
         a11y_pending: Default::default(),
         runtime,
         bridge: retained,
+        theme_music: if !controlled && platform.shell.uses_sdl_audio() {
+            super::theme_music::ThemeMusicController::new(plx_shell_sdl::audio::ThemeAudioSink::sdl(
+                platform.shell.sdl().flavor,
+            ))
+        } else {
+            super::theme_music::ThemeMusicController::stub()
+        },
         // Every dev-trigger arm's own state (spec: `dev/scenarios.rs`'s module doc).
         scenarios: crate::dev::scenarios::Scenarios {
             #[cfg(feature = "devtriggers")]

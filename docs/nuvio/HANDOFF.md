@@ -37,8 +37,9 @@ reverted. Facts that supersede the snapshot:
   response and a live session table the shim does not have — the route is parked with a 404 so the
   client stops reconnecting rather than retrying an empty 200 forever. Transcoding and relay need a
   server that does not exist: parts play direct. A portable `plex://` guid join across servers has
-  no meaning for addon content, and the Library's date-band rail is absent because addons supply no
-  real `addedAt`. The closable gaps have host regression pins, and the IntroDB marker path was also
+  no meaning for addon content. Addons supply no real source `addedAt`; the shim persists local
+  first-seen `addedAt` in `nuvio.redb`, and Library can sort on `addedAt`, but it cannot claim
+  upstream server add dates. The closable gaps have host regression pins, and the IntroDB marker path was also
   confirmed on the owner's set; their device evidence is in `VALIDATION.md`.
 
 Repo / current fork: https://github.com/Rofocale11/nuvio-native. Commit as

@@ -4,6 +4,7 @@ use crate::stores::fanout::{Fanout, Standing};
 use plx_machine::job::{Job, Port};
 use plx_machine::machine::{Addr, MachineId, RequestId};
 use plx_plex::plex::livetv::{self, LiveChannel};
+pub use plx_plex::plex::livetv::{Airings, LiveAiring};
 use plx_plex::plex::{Client, ClientKey, ClientKeys, ServerId};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -32,24 +33,23 @@ pub struct Channel {
     pub vcn: String,
     pub name: String,
     pub thumb: String,
-    pub now: String,
-    pub now_thumb: String,
-    pub now_summary: String,
-    pub begins_at: i64,
-    pub ends_at: i64,
+    /// **Every programme the held reads kept** for the channel, in start order, the one on now among them: the ones
+    /// that have aired inside the Guide's earliest window, the one on now and the ones to come, up to the end the held
+    /// reads asked for (the live window's, or the far read's while a page reaches further: [`LiveTvCmd::Reach`]).
+    /// What is on now is read from it ([`Airings::on_air`]) and stored nowhere else. Empty: the guide has no data.
+    pub airings: Airings,
 }
 
 impl Channel {
     fn of(sid: ServerId, ch: &LiveChannel) -> Self {
         Self { sid, dvr: ch.dvr.clone(), channel: ch.channel.clone(), vcn: ch.vcn.clone(),
-            name: ch.name.clone(), thumb: ch.thumb.clone(), now: ch.now.clone(),
-            now_thumb: ch.now_thumb.clone(), now_summary: ch.now_summary.clone(), begins_at: ch.begins_at, ends_at: ch.ends_at }
+            name: ch.name.clone(), thumb: ch.thumb.clone(), airings: ch.airings.clone() }
     }
 }
 
 pub fn channel_tile(ch: &Channel) -> PmsMovie {
     PmsMovie { sid: ch.sid, kind: KIND_LIVE_CHANNEL, rk: format!("livetv:{}:{}", ch.dvr, ch.channel),
-        title: format!("{} {}", ch.vcn, ch.name).trim().to_owned(), show_title: ch.now.clone(),
+        title: format!("{} {}", ch.vcn, ch.name).trim().to_owned(), show_title: ch.airings.now_title().to_owned(),
         // The unnumbered identity is retained for Play, including a channel with no vcn.
         summary: ch.name.clone(), thumb: ch.thumb.clone(), still: ch.thumb.clone(), ..Default::default() }
 }
@@ -74,13 +74,21 @@ pub struct LiveTvView<'a> {
     /// The seated profile's Recent channels, newest first, at most [`MAX_RECENT`]: lineup channels,
     /// so a remembered channel the lineup does not list is not here. Empty is a row to hide.
     pub recent: &'a [Channel],
+    /// [`Self::recent`] projected as shelf tiles for Home, kept synchronized with `recent`.
+    pub recent_tiles: &'a [Arc<PmsMovie>],
     revision: u32,
 }
 impl<'a> LiveTvView<'a> {
     pub fn revision(self) -> u32 { self.revision }
+    /// The sole server providing every channel in the lineup, or `None` when the lineup is empty
+    /// or spans more than one server.
+    pub fn single_server(self) -> Option<ServerId> {
+        let first = self.channels.first()?.sid;
+        (first != ServerId::UNSET && self.channels.iter().all(|ch| ch.sid == first)).then_some(first)
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(status: LiveTvStatus, channels: &'a [Channel], tiles: &'a [Arc<PmsMovie>], revision: u32) -> Self {
-        Self { status, channels, tiles, recent: &[], revision }
+        Self { status, channels, tiles, recent: &[], recent_tiles: &[], revision }
     }
     /// [`for_test`](Self::for_test) with a Recent row.
     #[cfg(any(test, feature = "test-support"))]
@@ -88,11 +96,29 @@ impl<'a> LiveTvView<'a> {
         self.recent = recent;
         self
     }
-    pub const LOADING: Self = Self { status: LiveTvStatus::Loading, channels: &[], tiles: &[], recent: &[], revision: 0 };
+    /// [`for_test_with_recent`](Self::for_test_with_recent) with matching Recent shelf tiles.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test_with_recent_tiles(mut self, recent: &'a [Channel], recent_tiles: &'a [Arc<PmsMovie>]) -> Self {
+        self.recent = recent;
+        self.recent_tiles = recent_tiles;
+        self
+    }
+    pub const LOADING: Self = Self { status: LiveTvStatus::Loading, channels: &[], tiles: &[], recent: &[], recent_tiles: &[], revision: 0 };
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LiveTvCmd { Reset, Retry }
+pub enum LiveTvCmd {
+    Reset,
+    Retry,
+    /// **How far ahead a page shows**: the Unix second the guide must be read to (the far end of the window the Guide is
+    /// on, a step more so the next shift has its programmes, or the end of the local day under Browse's Later today), or
+    /// `0` when nothing shows beyond the live window. It is the screen's to set and to release; the store holds it and reads
+    /// a guide that was read to less again by the one re-read rule ([`Guide::due`]). That far read is made when the reach
+    /// grows and again every [`FAR_STEP_SECONDS`]; the scheduled reads of what is on now ask the live window alone and keep
+    /// the far programmes the last far read answered ([`merge_far`]). Setting what it already holds, or less than a guide
+    /// has been read to, reads nothing.
+    Reach(i64),
+}
 
 /// **What the app captured for one step of the store**: the clients, the time and the seat. The step
 /// reads no registry, no clock and no preference of its own; the same input to the same state is the
@@ -111,7 +137,13 @@ pub struct LiveTvInput<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Guide { dvr: String, provider: String, channels: Vec<LiveChannel>, refresh_at: i64, retry_cd: u32,
     /// Consecutive failed grid reads, which set the next wait ([`Guide::backoff`]).
-    strikes: u32 }
+    strikes: u32,
+    /// The far end the programmes held after the live window were read to ([`LiveTvReq::until`]): the guide is due again
+    /// while the reach is past it. `0` while it holds none.
+    until: i64,
+    /// When those far programmes are read again: [`FAR_STEP_SECONDS`] after they were. The scheduled reads in between
+    /// ask for the live window alone and keep what the far read answered ([`merge_far`]). `0` while it holds none.
+    far_at: i64 }
 impl Guide {
     /// A grid that keeps failing is asked again at the lineup's doubling interval
     /// ([`RETRY_DOUBLINGS`]), not every [`RETRY_FRAMES`] for as long as the server is down.
@@ -119,18 +151,72 @@ impl Guide {
         self.retry_cd = RETRY_FRAMES << self.strikes.min(RETRY_DOUBLINGS);
         self.strikes = self.strikes.saturating_add(1);
     }
-    fn due(&self, now: i64) -> bool { self.retry_cd == 0 && now >= self.refresh_at }
+    /// Is the far span (the live window's end to `reach`) owed a read: the reach is past what was read, or what was read is
+    /// [`FAR_STEP_SECONDS`] old? Nothing is owed while nothing reaches past the live window.
+    fn far_due(&self, now: i64, reach: i64) -> bool { reach > 0 && (self.until < reach || (self.far_at > 0 && now >= self.far_at)) }
+    /// Due when its time has come, or when the far span is owed (`reach`: the Guide, or Browse's Later today, reaches further).
+    fn due(&self, now: i64, reach: i64) -> bool { self.retry_cd == 0 && (now >= self.refresh_at || self.far_due(now, reach)) }
+    /// When the guide is next read: when the soonest airing on now ends, or when the Guide's window next
+    /// moves (every half hour, [`livetv::window_start`]) if that comes first, so a programme that enters the
+    /// window's far end is asked for the half hour it does and not only when some airing happens to end.
     fn next_refresh(channels: &[LiveChannel], now: i64) -> i64 {
-        channels.iter().filter_map(|c| (c.ends_at > now).then_some(c.ends_at)).min()
-            .unwrap_or_else(|| now.saturating_add(GUIDE_POLL_SECONDS))
+        let roll = livetv::window_start(now).saturating_add(livetv::WINDOW_STEP_SECONDS);
+        channels.iter().filter_map(|c| (c.airings.ends_at() > now).then_some(c.airings.ends_at())).min()
+            .unwrap_or_else(|| now.saturating_add(GUIDE_POLL_SECONDS)).min(roll)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Work { Discover, Grid(Guide) }
+impl Work {
+    /// How far this read asks: the reach when it is the first read, the far span is owed ([`Guide::far_due`]) or the reach
+    /// ends inside the live window, else the live window alone (`0`), so a scheduled refresh of what is on now does not read
+    /// the span to the reach again. A reach inside the live window has no far span and so no far read to hold apart
+    /// ([`far_at`] is `0`): the read carries the reach itself and the guide stays read to it, where `0` would let
+    /// [`merge_far`] drop what it was read to and owe a second read straight after.
+    fn until(&self, now: i64, reach: i64) -> i64 {
+        match self {
+            Work::Grid(guide) if !guide.far_due(now, reach) && reach > livetv::window_end(now) => 0,
+            _ => reach,
+        }
+    }
+}
+
+/// How long the programmes read past the live window are held before they are read again (the Guide's window step).
+const FAR_STEP_SECONDS: i64 = livetv::WINDOW_STEP_SECONDS;
+
+/// When the far programmes a read to `until` at `now` answered are read again: [`FAR_STEP_SECONDS`] on, or `0` when the
+/// read reached no further than the live window.
+fn far_at(now: i64, until: i64) -> i64 {
+    if until > livetv::window_end(now) { now.saturating_add(FAR_STEP_SECONDS) } else { 0 }
+}
+
+/// **A scheduled read answers the live window; the far programmes an earlier read answered stay**: `fresh` is the guide as
+/// the live read left it, `held` as it was before, `now` the read's instant. While the far read is current (`held.far_at`
+/// not reached) each channel keeps the programmes the live window ends before, so the set a far reach shows does not shrink
+/// to the window between its own reads; once it is stale they go (nothing asks for them any more, or the far read is due).
+fn merge_far(fresh: &mut Guide, held: &Guide, now: i64) {
+    if held.until == 0 || now >= held.far_at {
+        fresh.until = 0;
+        fresh.far_at = 0;
+        return;
+    }
+    let live_end = livetv::window_end(now);
+    for (channel, old) in fresh.channels.iter_mut().zip(&held.channels) {
+        channel.airings.extend_later(old.airings.all().iter().filter(|airing| airing.begins_at > live_end).cloned());
+    }
+    fresh.until = held.until;
+    fresh.far_at = held.far_at;
+}
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct LiveTvReq { sid: ServerId, key: ClientKey, now: i64, work: Work }
+pub struct LiveTvReq {
+    sid: ServerId, key: ClientKey, now: i64, work: Work,
+    /// The far end this read asks: the store's reach for the first read, when the far span is owed
+    /// ([`Guide::far_due`]) or when the reach ends inside the live window ([`Work::until`]), else `0`, the live window
+    /// alone (the read widens it to the window's own end), so a scheduled refresh does not read the far span again.
+    until: i64,
+}
 impl LiveTvReq {
     pub fn server(&self) -> (ServerId, ClientKey) { (self.sid, self.key) }
 }
@@ -177,8 +263,8 @@ impl Source {
         Self { sid, key, adapter: Arc::new(Default::default()), request: 0, guides: Vec::new(),
             reading_grid: None, answered: false, complete: false, failed: false, retry_cd: 0, strikes: 0 }
     }
-    fn work(&self, now: i64) -> Option<Work> {
-        self.guides.iter().filter(|g| g.due(now)).min_by_key(|g| g.refresh_at).cloned().map(Work::Grid)
+    fn work(&self, now: i64, reach: i64) -> Option<Work> {
+        self.guides.iter().filter(|g| g.due(now, reach)).min_by_key(|g| g.refresh_at).cloned().map(Work::Grid)
             .or_else(|| (!self.complete && self.retry_cd == 0).then_some(Work::Discover))
     }
     fn failed(&mut self) {
@@ -191,9 +277,9 @@ impl Source {
         self.retry_cd = RETRY_FRAMES << self.strikes.min(RETRY_DOUBLINGS);
         self.strikes = self.strikes.saturating_add(1);
     }
-    fn standing(&self, now: i64) -> Standing {
+    fn standing(&self, now: i64, reach: i64) -> Standing {
         if self.adapter.fetch.busy() { Standing::Running }
-        else if (!self.complete && self.retry_cd == 0) || self.guides.iter().any(|g| g.due(now)) { Standing::Wanting }
+        else if (!self.complete && self.retry_cd == 0) || self.guides.iter().any(|g| g.due(now, reach)) { Standing::Wanting }
         else { Standing::Idle }
     }
 }
@@ -208,19 +294,23 @@ pub struct LiveTvState {
     /// The Recent mode the last seat input put the store in, and the row it resolves to (see [`recent`]).
     recent: Recent,
     recent_row: Vec<Channel>,
+    recent_tiles: Vec<Arc<PmsMovie>>,
+    /// How far ahead the page shows ([`LiveTvCmd::Reach`]: the Guide's window and a step, or Browse's Later today, the end
+    /// of the local day); `0` when it shows no more than the live window.
+    reach: i64,
     pub(crate) jobs: Vec<crate::stores::StoreJob>,
 }
 impl Default for LiveTvState {
     fn default() -> Self {
         Self { sources: Vec::new(), channels: Vec::new(), tiles: Vec::new(), status: LiveTvStatus::Loading,
             revision: 0, fanout: Default::default(), recent: Default::default(), recent_row: Vec::new(),
-            jobs: Vec::new() }
+            recent_tiles: Vec::new(), reach: 0, jobs: Vec::new() }
     }
 }
 impl LiveTvState {
     pub fn view(&self) -> LiveTvView<'_> {
         LiveTvView { status: self.status, channels: &self.channels, tiles: &self.tiles, recent: &self.recent_row,
-            revision: self.revision }
+            recent_tiles: &self.recent_tiles, revision: self.revision }
     }
     pub fn run(&mut self, cmd: LiveTvCmd, gate: &plx_machine::landgate::Gate, input: &LiveTvInput<'_>) -> bool {
         let reset = matches!(cmd, LiveTvCmd::Reset);
@@ -236,6 +326,8 @@ impl LiveTvState {
                     for guide in &mut s.guides { guide.retry_cd = 0; }
                 }
             }
+            // held, not acted on here: a guide read to less is due, and the pump below asks for it
+            LiveTvCmd::Reach(until) => self.reach = until.max(0),
         }
         let changed = self.pump(gate, input);
         changed || (reset && self.publish(input.keys, &input.recent))
@@ -302,9 +394,10 @@ impl LiveTvState {
         }
         // With no time to judge a due refresh by, nothing is asked (the next frame that has one asks).
         if let Some(now) = input.now {
-            let mut turn = self.fanout.turn(self.sources.iter().enumerate().map(|(i, s)| (i, s.standing(now))));
+            let reach = self.reach;
+            let mut turn = self.fanout.turn(self.sources.iter().enumerate().map(|(i, s)| (i, s.standing(now, reach))));
             for (i, s) in self.sources.iter_mut().enumerate() {
-                if s.standing(now) != Standing::Wanting || !turn.admit(i) { continue; }
+                if s.standing(now, reach) != Standing::Wanting || !turn.admit(i) { continue; }
                 let Some(key) = s.key else {
                     dirty |= !s.failed;
                     s.failed = true;
@@ -312,13 +405,13 @@ impl LiveTvState {
                     turn.finished();
                     continue;
                 };
-                let work = s.work(now).expect("a wanting Live TV source has work");
+                let work = s.work(now, reach).expect("a wanting Live TV source has work");
                 s.reading_grid = match &work { Work::Discover => None, Work::Grid(g) => Some(g.dvr.clone()) };
                 s.request = s.request.wrapping_add(1);
                 s.adapter.fetch.claim(s.request);
                 self.jobs.push(crate::stores::StoreJob::LiveTv(Job {
                     addr: Addr { to: MachineId::Store(crate::stores::StoreId::LiveTv.ord()), req: RequestId(s.request) },
-                    req: LiveTvReq { sid: s.sid, key, now, work },
+                    req: LiveTvReq { sid: s.sid, key, now, until: work.until(now, reach), work },
                 }, LiveTvPort(Arc::clone(&s.adapter))));
             }
         }
@@ -329,6 +422,7 @@ impl LiveTvState {
         let row = self.recent.row(seat, keys, &self.channels);
         if row.iter().copied().eq(self.recent_row.iter()) { return false; }
         self.recent_row = row.into_iter().cloned().collect();
+        self.recent_tiles = self.recent_row.iter().map(|c| Arc::new(channel_tile(c))).collect();
         self.revision = self.revision.wrapping_add(1);
         true
     }
@@ -344,6 +438,7 @@ impl LiveTvState {
         if channels == self.channels && status == self.status && recent.iter().copied().eq(self.recent_row.iter()) { return false; }
         let recent: Vec<Channel> = recent.into_iter().cloned().collect();
         self.tiles = channels.iter().map(|c| Arc::new(channel_tile(c))).collect();
+        self.recent_tiles = recent.iter().map(|c| Arc::new(channel_tile(c))).collect();
         self.recent_row = recent;
         self.channels = channels;
         self.status = status;
@@ -356,6 +451,7 @@ impl LiveTvState {
         self.tiles = channels.iter().map(|c| Arc::new(channel_tile(c))).collect();
         // A seated row is resolved by the next step, which holds the list and the roster it joins through.
         self.recent_row = self.recent.row(&RecentSeat::Unseated, &ClientKeys::default(), &channels).into_iter().cloned().collect();
+        self.recent_tiles = self.recent_row.iter().map(|c| Arc::new(channel_tile(c))).collect();
         self.channels = channels;
         self.revision = self.revision.wrapping_add(1);
     }
@@ -374,12 +470,12 @@ fn finish_with(port: &LiveTvPort, addr: Addr, req: LiveTvReq,
 trait LiveTvIo {
     fn dvrs(&self) -> (Option<i32>, Option<Vec<plx_plex::plex::Dvr>>);
     fn channels(&self, provider: &str) -> (Option<i32>, Option<Vec<plx_plex::plex::EpgChannel>>);
-    fn on_now(&self, provider: &str, now: i64) -> Option<Vec<plx_plex::plex::Metadata>>;
+    fn guide(&self, provider: &str, now: i64, until: i64) -> Option<Vec<plx_plex::plex::Metadata>>;
 }
 impl LiveTvIo for Client {
     fn dvrs(&self) -> (Option<i32>, Option<Vec<plx_plex::plex::Dvr>>) { self.live_tv_dvrs() }
     fn channels(&self, provider: &str) -> (Option<i32>, Option<Vec<plx_plex::plex::EpgChannel>>) { self.epg_channels(provider) }
-    fn on_now(&self, provider: &str, now: i64) -> Option<Vec<plx_plex::plex::Metadata>> { self.epg_on_now(provider, now) }
+    fn guide(&self, provider: &str, now: i64, until: i64) -> Option<Vec<plx_plex::plex::Metadata>> { self.epg_guide(provider, now, until) }
 }
 
 /// What one lineup read says its HTTP status was: `none` when the transport never answered (so the
@@ -434,27 +530,36 @@ fn read(client: &impl LiveTvIo, req: &LiveTvReq) -> Option<ReadResult> {
                     result.complete = false; result.retry = true; continue;
                 };
                 let mapped = channels.len();
-                let mut channels = livetv::lineup(dvr, &channels, &[]);
+                let mut channels = livetv::lineup(dvr, &channels, &[], req.now);
                 log_lineup(req.sid, &dvr.key, status, mapped, channels.len());
                 if channels.is_empty() {
                     result.guides.push(Guide { dvr: dvr.key.clone(), provider: dvr.epg_identifier.clone(), channels,
-                        refresh_at: i64::MAX, retry_cd: 0, strikes: 0 });
+                        refresh_at: i64::MAX, retry_cd: 0, strikes: 0, until: 0, far_at: 0 });
                     continue;
                 }
-                let airings = client.on_now(&dvr.epg_identifier, req.now);
-                if let Some(airings) = airings.as_deref() { livetv::update_on_now(&mut channels, airings); }
+                let airings = client.guide(&dvr.epg_identifier, req.now, req.until);
+                if let Some(airings) = airings.as_deref() { livetv::update_airings(&mut channels, airings, req.now); }
                 let refresh_at = if airings.is_some() { Guide::next_refresh(&channels, req.now) }
                     else { result.retry = true; req.now };
-                result.guides.push(Guide { dvr: dvr.key.clone(), provider: dvr.epg_identifier.clone(), channels, refresh_at, retry_cd: if airings.is_some() { 0 } else { RETRY_FRAMES }, strikes: 0 });
+                // A grid that was not read holds no far programmes: the far span stays owed, as an empty lineup's does.
+                let (until, far) = if airings.is_some() { (req.until, far_at(req.now, req.until)) } else { (0, 0) };
+                result.guides.push(Guide { dvr: dvr.key.clone(), provider: dvr.epg_identifier.clone(), channels, refresh_at, retry_cd: if airings.is_some() { 0 } else { RETRY_FRAMES }, strikes: 0,
+                    until, far_at: far });
             }
             Some(result)
         }
         Work::Grid(guide) => {
-            let now = client.on_now(&guide.provider, req.now)?;
+            let airings = client.guide(&guide.provider, req.now, req.until)?;
             let mut updated = guide.clone();
-            livetv::update_on_now(&mut updated.channels, &now);
+            livetv::update_airings(&mut updated.channels, &airings, req.now);
             updated.refresh_at = Guide::next_refresh(&updated.channels, req.now);
             updated.strikes = 0;
+            if req.until > 0 {
+                updated.until = req.until;
+                updated.far_at = far_at(req.now, req.until);
+            } else {
+                merge_far(&mut updated, guide, req.now);
+            }
             Some(ReadResult { guides: vec![updated], roster: None, complete: true, retry: false })
         }
     }

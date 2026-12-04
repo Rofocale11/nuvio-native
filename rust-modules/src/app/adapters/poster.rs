@@ -25,8 +25,8 @@
 //! recycled by [`victim`] frees its cache entry on the way out.
 //!
 //! Rust port of the old src/posters.c; rewritten on std::sync (a `Mutex<Store>` + `Condvar` +
-//! four `task::spawn` workers, [`POSTER_WORKERS`]). The decoded-pixel pointer is stored as an address (usize) so the
-//! shared `Store` stays `Send`.
+//! four `task::spawn` workers, [`POSTER_WORKERS`]). Each slot holds an owned `Option<Decoded>` with its derived copy attached on the
+//! worker, so the `Store` is `Send` with no raw-pointer cast.
 //!
 //! ## Plex artwork names its server; public immutable content names its verified digest
 //!
@@ -58,8 +58,9 @@ mod baked_tests;
 use plx_gfx::img;
 use plx_plex::plex::ServerId;
 use plx_machine::machine::PosterKey;
+use plx_ui::art_fit::Derive;
 use plx_ui::tex::{self, Decoded, PosterError, PosterReady, Tex, Uploader, Warm};
-use std::os::raw::{c_int, c_uchar, c_uint};
+use std::os::raw::{c_int, c_uint};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -152,7 +153,6 @@ enum Touch {
 // `Warm` — what a prefetch did — is the library's `ui::tex::Warm` now (re-exported through
 // the `use` above): the prefetch loops in `ui/` read it without naming this module.
 
-#[derive(Clone)]
 struct Pslot {
     /// The full built request path (or synthetic baked key) = store key, held WHOLE. A
     /// fixed-size array here once capped reachable art at 255 bytes (#1408): a longer key would
@@ -171,7 +171,8 @@ struct Pslot {
     srv: ServerId,
     pw: c_int,
     ph: c_int,
-    px: usize, // decoded RGBA ptr as address (0 = none) — keeps Pslot Send
+    /// Fork Nuvio: an owned decoded picture, with any derived copy attached on the worker.
+    decoded: Option<Decoded>,
     state: c_int,
     /// A draw has asked for this key. Workers serve visible work before speculative warms.
     visible: bool,
@@ -219,6 +220,9 @@ struct Pslot {
     /// cooldown is armed ([`PosterSource::unresident`]) or the slot's eviction history is
     /// otherwise cleared (recovery, recycle) — a new deadline is something to wake for again.
     evict_wake_sent: bool,
+    /// Fork Nuvio: upstream's derived-art request identity. A derived request never reuses a
+    /// slot whose picture lacks the copy it asked for.
+    derive: Option<Derive>,
 }
 impl Pslot {
     const ZERO: Pslot = Pslot {
@@ -227,7 +231,7 @@ impl Pslot {
         srv: ServerId::UNSET,
         pw: 0,
         ph: 0,
-        px: 0,
+        decoded: None,
         state: P_EMPTY,
         visible: false,
         ahead: false,
@@ -244,6 +248,7 @@ impl Pslot {
         evict_attempts: 0,
         evict_cooldown_until: None,
         evict_wake_sent: false,
+        derive: None,
     };
 }
 
@@ -1114,6 +1119,12 @@ type Hit = Option<PosterKey>;
 /// outside that scope remain eligible.
 /// A refusal claims no source slot; a follow-up present samples placement again.
 fn lookup(srv: ServerId, key_s: &str, touch: Touch) -> (Hit, Warm) {
+    lookup_art(srv, key_s, touch, None)
+}
+
+/// Fork Nuvio: [`lookup`] for a request that asks for derived art. The claim records `derive`
+/// and the hit loop matches it, so a picture never answers a request whose copy it lacks.
+fn lookup_art(srv: ServerId, key_s: &str, touch: Touch, derive: Option<Derive>) -> (Hit, Warm) {
     // An empty key names no request (an unknown server, or no art), so it claims no slot.
     // `Warm::Known` (not `Full`) so a prefetch loop walks on to the
     // next candidate instead of retiring this frame's one warm here.
@@ -1142,7 +1153,7 @@ fn lookup(srv: ServerId, key_s: &str, touch: Touch) -> (Hit, Warm) {
     // on all three page walks.
     let probe = art_hash(key_s.as_bytes());
     for i in 0..PT_CAP {
-        if g.slots[i].cache_gen == cache_gen && g.slots[i].grant_epoch == grant_epoch && same_art_h(&g.slots[i], srv, key_s.as_bytes(), probe) {
+        if g.slots[i].cache_gen == cache_gen && g.slots[i].grant_epoch == grant_epoch && g.slots[i].derive == derive && same_art_h(&g.slots[i], srv, key_s.as_bytes(), probe) {
             // Same identity, refreshed credential: carry the fresh request so any later fetch of
             // this slot (a re-arm after eviction, a retry) dials with the grant now in force.
             let key_changed = key_bytes(&g.slots[i]) != key_s.as_bytes();
@@ -1335,10 +1346,9 @@ fn lookup(srv: ServerId, key_s: &str, touch: Touch) -> (Hit, Warm) {
         Some(i) => i,
         None => { trace::outcome("store_full"); return (None, Warm::Full) } // all visible: skip
     };
-    // Fork Nuvio: a P_DECODED slot holds a worker-owned buffer; every other holder is a C
-    // allocation, and the two must be released by their own allocator.
-    let (was_ready, was_decoded, old_px) = (g.slots[idx].state == P_READY, g.slots[idx].state == P_DECODED, g.slots[idx].px);
-    let (old_w, old_h) = (g.slots[idx].pw, g.slots[idx].ph);
+    let was_ready = g.slots[idx].state == P_READY;
+    // Fork Nuvio: take the old decoded picture off-lock so it is dropped on this thread.
+    let old_decoded = g.slots[idx].decoded.take();
     if trace::armed() {
         if g.slots[idx].state != P_EMPTY {
             trace::lost(idx, g.slots[idx].gen, "recycled");
@@ -1363,11 +1373,12 @@ fn lookup(srv: ServerId, key_s: &str, touch: Touch) -> (Hit, Warm) {
     };
     {
         let s = &mut g.slots[idx];
-        s.px = 0;
+        s.decoded = None;
         s.gen = s.gen.wrapping_add(1);
         s.cache_gen = cache_gen;
         s.token_gen = token_gen;
         s.grant_epoch = grant_epoch;
+        s.derive = derive;
         set_key(s, key_s);
         s.srv = srv; // captured HERE, on the main thread — the worker asks no one which server
         s.state = P_WANT;
@@ -1395,7 +1406,7 @@ fn lookup(srv: ServerId, key_s: &str, touch: Touch) -> (Hit, Warm) {
     if was_ready {
         tex::free(PosterKey(idx as u32), &mut GfxUploader);
     }
-    free_pixels(old_px, was_decoded, old_w, old_h);
+    drop(old_decoded);
     #[cfg(feature = "devtriggers")]
     plx_ui::card_motion_metrics::request();
     CV.notify_one();
@@ -1407,16 +1418,16 @@ struct PosterSource;
 static SOURCE: PosterSource = PosterSource;
 
 impl tex::Source for PosterSource {
-    fn probe(&self, srv: u16, path: &str, w: i32, h: i32, png: bool) -> Option<PosterKey> {
+    fn probe(&self, srv: u16, path: &str, w: i32, h: i32, png: bool, derive: Option<Derive>) -> Option<PosterKey> {
         let sid = ServerId::from_raw(srv);
         let key = built_key(sid, path, w, h, png)?;
         if !trace::armed() {
-            return lookup(sid, &key, Touch::Draw).0;
+            return lookup_art(sid, &key, Touch::Draw, derive).0;
         }
         let id = trace::draw_id(srv, path, w, h, png);
         let kid = trace::key_id(srv, key.as_bytes());
         trace::set_current(id);
-        let hit = lookup(sid, &key, Touch::Draw).0;
+        let hit = lookup_art(sid, &key, Touch::Draw, derive).0;
         let gate = match plx_ui::card_motion::verdict() {
             Some(plx_ui::card_motion::Verdict::Unknown) => trace::Gate::Unknown,
             Some(plx_ui::card_motion::Verdict::Moving) => trace::Gate::Moving,
@@ -1432,12 +1443,12 @@ impl tex::Source for PosterSource {
     /// bumps `use_` (LRU age 0, permanently the first victim). A key that cannot be built answers
     /// `Known`, so a prefetch loop walks on to the next candidate instead of retiring this
     /// frame's one warm on a key that can never resolve.
-    fn warm(&self, srv: u16, path: &str, w: i32, h: i32, png: bool) -> Warm {
+    fn warm(&self, srv: u16, path: &str, w: i32, h: i32, png: bool, derive: Option<Derive>) -> Warm {
         let srv = ServerId::from_raw(srv);
         match built_key(srv, path, w, h, png) {
             Some(k) => {
                 if trace::armed() { trace::set_current(trace::draw_id(srv.raw(), path, w, h, png)); }
-                let r = lookup(srv, &k, Touch::Warm).1;
+                let r = lookup_art(srv, &k, Touch::Warm, derive).1;
                 if trace::armed() { trace::set_current(0); }
                 r
             }
@@ -1447,9 +1458,9 @@ impl tex::Source for PosterSource {
     /// The at-rest lookahead: a [`warm`](Self::warm) that survives. Same key, same admission
     /// ([`warm_admissible`]), same dormancy for an EVICTED slot — only the slot it claims differs
     /// ([`ahead_victim`]), which is what keeps a screenful of lookahead from evicting itself.
-    fn warm_ahead(&self, srv: u16, path: &str, w: i32, h: i32, png: bool) -> Warm {
+    fn warm_ahead(&self, srv: u16, path: &str, w: i32, h: i32, png: bool, derive: Option<Derive>) -> Warm {
         let srv = ServerId::from_raw(srv);
-        built_key(srv, path, w, h, png).map_or(Warm::Known, |k| lookup(srv, &k, Touch::Ahead).1)
+        built_key(srv, path, w, h, png).map_or(Warm::Known, |k| lookup_art(srv, &k, Touch::Ahead, derive).1)
     }
     fn logo(&self, srv: u16, logo: &str) -> Option<PosterKey> {
         logo_probe(ServerId::from_raw(srv), logo)
@@ -1603,79 +1614,59 @@ pub(crate) fn begin_frame() -> Vec<ResourceOutcome> {
     results
 }
 
-/// Fork Nuvio: the old fork's worker-side ownership of decoded pixels. Converting the decoder's
-// C allocation into a Rust-owned buffer on the RENDER thread cost 8-82 ms of a 16.7 ms frame in page
-// faults on a fresh multi-megabyte allocation; a worker has the same copy and no deadline. A slot in
-// P_DECODED therefore holds an `owned_px` buffer, and every other holder is a C allocation that goes
-// back through `img_free` (the guard-page allocator is not interchangeable with `free`).
-fn owned_px(px: *mut c_uchar, w: c_int, h: c_int) -> usize {
-    let n = (w as usize) * (h as usize) * 4;
-    // SAFETY: `px` is a non-null w*h*4 allocation this worker owns and it is freed right here.
-    let owned: Box<[u8]> = unsafe { std::slice::from_raw_parts(px as *const u8, n) }.into();
-    img::img_free(px);
-    Box::into_raw(owned) as *mut u8 as usize
+/// Fork Nuvio: upstream's worker-side derivation. The old fork converted the decoder's C
+/// allocation into a Rust-owned buffer on the render thread, which cost 8-82 ms of a 16.7 ms
+/// frame in page faults. A `Decoded` now owns its pixels AND the derived blurred copy or ink
+/// box, built on the poster worker, so the frame thread only hands it to the cache.
+fn build_decoded(rgba: Box<[u8]>, w: c_int, h: c_int, derive: Option<Derive>) -> Option<Decoded> {
+    if w <= 0 || h <= 0 || w > u16::MAX as c_int || h > u16::MAX as c_int {
+        return None;
+    }
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if rgba.len() != expected {
+        return None;
+    }
+    let picture = Decoded { w: w as u16, h: h as u16, rgba, backdrop: None, ink: None };
+    Some(match derive {
+        Some(spec) => plx_ui::art_fit::attach_derived(picture, spec),
+        None => picture,
+    })
 }
 
-/// # Safety
-/// `px` must be an [`owned_px`] address and nothing else may hold it any more.
-unsafe fn take_owned_px(px: usize, w: c_int, h: c_int) -> Box<[u8]> {
-    let n = (w as usize) * (h as usize) * 4;
-    unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(px as *mut u8, n)) }
-}
-
-fn free_pixels(px: usize, owned: bool, w: c_int, h: c_int) {
-    if px == 0 {
-        return;
-    }
-    if owned {
-        // SAFETY: `owned` is passed exactly for a P_DECODED slot's `px`.
-        unsafe { drop(take_owned_px(px, w, h)) };
-    } else {
-        img::img_free(px as *mut c_uchar);
-    }
+fn decode_owned_rgba(bytes: &[u8]) -> Option<(c_int, c_int, Box<[u8]>)> {
+    let (w, h, raw) = img::img_decode_owned(bytes)?;
+    let w = w.try_into().ok()?;
+    let h = h.try_into().ok()?;
+    Some((w, h, raw.into_boxed_slice()))
 }
 
 /// MAIN thread, once per frame (§3.3 step 3, the adapter's results): every slot a worker has
-/// DECODED hands its pixels to the render cache as one `PosterReady` and becomes READY. No GL here
-/// (the cache uploads in PREPARE) and no pixel copy either — the worker already converted the
-/// decoder's allocation into an owned buffer, so this loop only moves the pointer.
+/// DECODED hands its owned `Decoded` (with any derived copy already attached on the worker)
+/// to the render cache as one `PosterReady` and becomes READY. No GL here — the cache uploads
+/// in PREPARE.
 pub(crate) fn drain_decoded() {
     loop {
-        let (idx, px, w, h, current) = {
+        let (idx, decoded, current) = {
             let mut g = store();
             let Some(i) = (0..PT_CAP).find(|&i| g.slots[i].state == P_DECODED) else {
                 break;
             };
             let s = &mut g.slots[i];
-            let (px, w, h) = (s.px, s.pw, s.ph);
-            s.px = 0;
+            let decoded = s.decoded.take();
             trace::handoff(i, s.gen);
             let current = s.cache_gen == plx_os::imgcache::generation();
             // Retain the decoded-byte charge until tex::accept publishes its pending bytes.
-            // A brief double charge is safe; a gap would let the workers over-admit decodes.
             if !current { s.state = P_FAILED; }
-            (i, px, w, h, current)
+            (i, decoded, current)
         };
         if !current {
-            free_pixels(px, true, w, h);
+            drop(decoded);
             continue;
         }
         let key = PosterKey(idx as u32);
-        let result = if px != 0 && w > 0 && h > 0 && w <= u16::MAX as c_int && h <= u16::MAX as c_int {
-            // SAFETY: a P_DECODED slot holds exactly what `owned_px` stored — a Box of w*h*4 bytes.
-            let rgba: Box<[u8]> = unsafe { take_owned_px(px, w, h) };
-            Ok(Decoded {
-                w: w as u16,
-                h: h as u16,
-                rgba,
-            })
-        } else {
-            free_pixels(px, true, w, h);
-            Err(PosterError::Decode)
-        };
+        let result = decoded.ok_or(PosterError::Decode);
         tex::accept(PosterReady { key, result });
         let mut g = store();
-        // Rejection may synchronously notify unresident during accept. Preserve that verdict.
         if g.slots[idx].state == P_DECODED { g.slots[idx].state = P_READY; }
     }
 }
@@ -2141,16 +2132,13 @@ fn cap_dims(w: c_int, h: c_int, box_w: c_int, box_h: c_int) -> Option<(c_int, c_
     (dw != w || dh != h).then_some((dw, dh))
 }
 
-fn downscale_rgba(px: *mut c_uchar, w: c_int, h: c_int, dw: c_int, dh: c_int) -> Option<(*mut c_uchar, c_int, c_int)> {
-    if px.is_null() || w <= 0 || h <= 0 || dw <= 0 || dh <= 0 {
+fn downscale_owned(buf: &[u8], w: c_int, h: c_int, dw: c_int, dh: c_int) -> Option<(Box<[u8]>, c_int, c_int)> {
+    if w <= 0 || h <= 0 || dw <= 0 || dh <= 0 {
         return None;
     }
-    let len = (w as usize) * (h as usize) * 4;
-    let src = unsafe { std::slice::from_raw_parts(px, len) };
-    let img = image::RgbaImage::from_raw(w as u32, h as u32, src.to_vec())?;
+    let img = image::RgbaImage::from_raw(w as u32, h as u32, buf.to_vec())?;
     let scaled = image::imageops::resize(&img, dw as u32, dh as u32, image::imageops::FilterType::Triangle);
-    let out = img::img_malloc_copy(scaled.as_raw(), || format!("{dw}x{dh} from {w}x{h}"));
-    (!out.is_null()).then_some((out, dw, dh))
+    Some((scaled.into_raw().into_boxed_slice(), dw, dh))
 }
 
 /// BACKGROUND worker: claim a request, read disk or fetch and decode off-lock, publish pixels.
@@ -2195,7 +2183,7 @@ fn poster_worker() {
     // reading this answers — `loop=6` on a cold Library load with nothing being uploaded).
     plx_base::task::yield_to_frame_thread();
     loop {
-        let (idx, key_s, srv, gen, cache_gen, token_gen, grant_epoch) = {
+        let (idx, key_s, srv, gen, cache_gen, token_gen, grant_epoch, derive) = {
             let mut g = store();
             let idx = loop {
                 if g.quit { return; }
@@ -2208,23 +2196,18 @@ fn poster_worker() {
             };
             let s = &mut g.slots[idx];
             s.state = P_LOADING;
-            (idx, String::from_utf8_lossy(key_bytes(s)).into_owned(), s.srv, s.gen, s.cache_gen, s.token_gen, s.grant_epoch)
+            (idx, String::from_utf8_lossy(key_bytes(s)).into_owned(), s.srv, s.gen, s.cache_gen, s.token_gen, s.grant_epoch, s.derive)
         };
         trace::worker_start(idx, gen);
-        let (mut w, mut h) = (0, 0);
-        let mut px = std::ptr::null_mut();
+        let mut raw: Option<(c_int, c_int, Box<[u8]>)> = None;
         let mut stale = None;
         let mut transient = false;
         let mut baked_final = false;
         // Revoked servers cannot use disk as a route around sign-out. Keep this client snapshot
         // for both identity and transport; a later registry repoint must not mix the two.
         if let Some(sha) = (srv == ServerId::UNSET).then(|| content_png(&key_s)).flatten() {
-            let loaded = load_content_png(&key_s, sha, cache_gen, |b| {
-                let (mut dw, mut dh) = (0, 0);
-                let p = img::img_decode_rgba(b.as_ptr(), b.len() as c_int, &mut dw, &mut dh);
-                (!p.is_null()).then_some((p, dw, dh))
-            });
-            if let Some((p, dw, dh)) = loaded.art { (px, w, h) = (p, dw, dh); }
+            let loaded = load_content_png(&key_s, sha, cache_gen, decode_owned_rgba);
+            raw = loaded.art;
             transient = loaded.transient;
         } else if let Some(client) = plx_plex::plex::client_for(srv)
             .filter(|c| cache_gen == plx_os::imgcache::generation() && c.token_gen() == token_gen)
@@ -2232,9 +2215,6 @@ fn poster_worker() {
             let hex = plx_plex::plex::artwork::cover_parts(&key_s);
             let card = plx_plex::plex::artwork::card_parts(&key_s);
             if hex.is_some() || card.is_some() {
-                // A deck card's cover or composite. Never `Transient` for a cover (every failure is a
-                // session-latched miss, see `cover`), and a composite's `Transient` is a server that
-                // did not answer: parked for the store's backoff like any art.
                 let (bake, disk) = match (hex, card) {
                     (Some(hex), _) => workers::bake_cover(client, hex, cache_gen, token_gen),
                     (None, Some((logo, art))) => workers::bake_card(client, logo, art, cache_gen, token_gen),
@@ -2242,28 +2222,21 @@ fn poster_worker() {
                 };
                 match bake.got {
                     fan::Got::Ok(out) => {
-                        px = img::img_malloc_copy(&out.px, || format!("{}x{} deck card art", out.w, out.h));
-                        (w, h) = (out.w as c_int, out.h as c_int);
-                        if bake.stale {
-                            stale = disk.map(|k| (client, k));
-                        }
+                        raw = Some((out.w as c_int, out.h as c_int, out.px.into_boxed_slice()));
+                        if bake.stale { stale = disk.map(|k| (client, k)); }
                     }
                     fan::Got::Final => {
                         miss::settle(srv, &key_s, miss::Currency { cache_gen, grant_epoch, token_gen }, bake.lasting);
                         log_baked_miss(hex.is_some());
                         baked_final = true;
-                        // A stale marker is revalidated like any stale entry.
-                        if bake.stale {
-                            stale = disk.map(|k| (client, k));
-                        }
+                        if bake.stale { stale = disk.map(|k| (client, k)); }
                     }
                     fan::Got::Transient => transient = true,
                 }
             } else if let Some((rk, stamp)) = fan::parse_fan_key(&key_s) {
                 match bake_fan(client, srv, rk, stamp, cache_gen, token_gen) {
                     fan::Got::Ok(out) => {
-                        px = img::img_malloc_copy(&out.px, || format!("{}x{} collection {rk} fan", out.w, out.h));
-                        (w, h) = (out.w as c_int, out.h as c_int);
+                        raw = Some((out.w as c_int, out.h as c_int, out.px.into_boxed_slice()));
                     }
                     fan::Got::Final => plx_base::eventlog::log(&format!(
                         "posters: collection {rk} has no usable member art - its card draws the neutral tile"
@@ -2271,24 +2244,18 @@ fn poster_worker() {
                     fan::Got::Transient => transient = true,
                 }
             } else {
-                let loaded = load_art(client, srv, &key_s, cache_gen, |b| {
-                    let (mut dw, mut dh) = (0, 0);
-                    let p = img::img_decode_rgba(b.as_ptr(), b.len() as c_int, &mut dw, &mut dh);
-                    (!p.is_null()).then_some((p, dw, dh))
-                });
-                if let Some((p, dw, dh)) = loaded.art {
-                    (px, w, h) = (p, dw, dh);
-                    // Fork Nuvio: the old fork's oversized-art cap. Without it a btttr.cc card
-                    // decode is a solo `Residency` take on every fast scroll, which is exactly the
-                    // spinner + `budget …/solo:residency` seen on the TV.
+                let loaded = load_art(client, srv, &key_s, cache_gen, decode_owned_rgba);
+                raw = loaded.art.and_then(|(dw, dh, buf)| {
+                    // Fork Nuvio: the old fork's oversized-art cap, now on owned buffers. Without
+                    // it a btttr.cc card decode is a solo `Residency` take on every fast scroll.
                     let capped = request_box(&key_s)
-                        .and_then(|(bw, bh)| cap_dims(w, h, bw, bh))
-                        .and_then(|(cw, ch)| downscale_rgba(px, w, h, cw, ch));
-                    if let Some((p2, cw, ch)) = capped {
-                        img::img_free(px);
-                        (px, w, h) = (p2, cw, ch);
-                    }
-                }
+                        .and_then(|(bw, bh)| cap_dims(dw, dh, bw, bh))
+                        .and_then(|(cw, ch)| downscale_owned(&buf, dw, dh, cw, ch));
+                    Some(match capped {
+                        Some((b, cw, ch)) => (cw, ch, b),
+                        None => (dw, dh, buf),
+                    })
+                });
                 trace::disk(idx, gen, if loaded.from_disk { "hit" } else { "net" });
                 stale = loaded.stale.map(|k| (client, k));
                 transient = loaded.transient;
@@ -2297,34 +2264,32 @@ fn poster_worker() {
             transient = cache_gen == plx_os::imgcache::generation();
             warn_fetch_failed(srv, ArtFail::NoServer);
         }
+        let mut decoded = raw.and_then(|(dw, dh, buf)| build_decoded(buf, dw, dh, derive));
         // End this scope BEFORE any further disk/network work. The former avatar refresh held
         // Store throughout its network timeout and froze every main-thread artwork lookup.
         let accepted = {
             let mut g = store();
             let s = &mut g.slots[idx];
             if s.gen == gen && s.state == P_LOADING {
-                if cache_gen == plx_os::imgcache::generation() && !px.is_null() {
-                    // Fork Nuvio: own the pixels here, on the worker. The render thread used
-                    // to pay the page faults for this conversion on a frame it had to present.
-                    s.px = owned_px(px, w, h);
-                    s.pw = w;
-                    s.ph = h;
+                let current = cache_gen == plx_os::imgcache::generation();
+                if current && decoded.is_some() {
+                    let d = decoded.take().expect("checked is_some");
+                    s.pw = d.w as c_int;
+                    s.ph = d.h as c_int;
+                    s.decoded = Some(d);
                     s.state = P_DECODED;
                     trace::decoded(idx, gen);
                     true
                 } else {
                     if plx_gfx::dump::armed() { note_dump_failure(key_bytes(s), transient); }
-                    let outcome = if transient && cache_gen == plx_os::imgcache::generation() { park_retry(s) }
+                    let outcome = if transient && current { park_retry(s) }
                     else { s.state = P_FAILED; ResourceOutcome::LoadFailed };
                     trace::lost(idx, gen, "failed");
-                    // Publish the actual result. The runner owns its repaint provenance; this
-                    // mutation-only source does not manufacture a worker/platform wake.
                     g.results.push(outcome);
                     false
                 }
             } else { false }
         };
-        if !accepted && !px.is_null() { img::img_free(px); }
         queue_refresh(accepted, baked_final, stale, key_s, cache_gen, token_gen);
     }
 }
@@ -2407,14 +2372,11 @@ pub(crate) fn shutdown() {
     {
         let mut g = store();
         for i in 0..PT_CAP {
-            to_free.push((g.slots[i].px, g.slots[i].state == P_DECODED, g.slots[i].pw, g.slots[i].ph));
+            to_free.push(g.slots[i].decoded.take());
             g.slots[i] = Pslot::ZERO;
         }
     }
-    // Fork Nuvio: release by owner — a P_DECODED slot holds a worker-owned Box, others C pixels.
-    for (px, owned, w, h) in to_free {
-        free_pixels(px, owned, w, h);
-    }
+    drop(to_free);
     tex::shutdown(&mut GfxUploader);
 }
 
@@ -2454,7 +2416,7 @@ mod tests {
         slots[0].ph = 1024;
         assert!(decode_admitted(&slots, 0));
         assert!(!decode_admitted(&slots, 4 * 1024 * 1024));
-        slots[1] = slots[0].clone();
+        slots[1].state = P_DECODED; slots[1].pw = 1024; slots[1].ph = 1024;
         assert!(!decode_admitted(&slots, 0));
         slots[0].state = P_READY;
         assert!(decode_admitted(&slots, 0));
@@ -2877,7 +2839,7 @@ mod tests {
             slot.grant_epoch = plx_plex::plex::client_for(sid).unwrap().grant_epoch();
             set_key(slot, &path);
             slot.state = P_DECODED;
-            slot.px = 0;
+            slot.decoded = None;
             slot.pw = 0;
             slot.ph = 0;
         }
@@ -2939,7 +2901,7 @@ mod tests {
             result: Ok(Decoded {
                 w: 2,
                 h: 2,
-                rgba: vec![0; BYTES].into_boxed_slice(),
+                rgba: vec![0; BYTES].into_boxed_slice(), backdrop: None, ink: None
             }),
         };
         tex::accept(decoded(PosterKey(0)));
@@ -2990,15 +2952,9 @@ mod tests {
             slot.state = P_LOADING;
             drop(g);
 
-            unsafe extern "C" {
-                fn malloc(size: usize) -> *mut std::ffi::c_void;
-            }
-            let px = unsafe { malloc(BYTES) as *mut c_uchar };
-            assert!(!px.is_null());
-            unsafe { std::ptr::write_bytes(px, 0, BYTES) };
             let mut g = store();
             let slot = &mut g.slots[0];
-            slot.px = px as usize;
+            slot.decoded = Some(Decoded { w: 2, h: 2, rgba: vec![0; BYTES].into_boxed_slice(), backdrop: None, ink: None });
             slot.pw = 2;
             slot.ph = 2;
             slot.state = P_DECODED;
@@ -3083,7 +3039,7 @@ mod tests {
 
         let decoded = |key| PosterReady {
             key,
-            result: Ok(Decoded { w: 2, h: 2, rgba: vec![0; BYTES].into_boxed_slice() }),
+            result: Ok(Decoded { w: 2, h: 2, rgba: vec![0; BYTES].into_boxed_slice(), backdrop: None, ink: None }),
         };
         let mut budget = plx_ui::frame::Budget::new();
         let mut present = plx_machine::present::Present::new();
@@ -4240,9 +4196,14 @@ mod tests {
 
         // eviction only flips the state — the key bytes and the server stay behind, so an EMPTY
         // slot must be rejected before either is even compared
+        // `same_art` reads only state, server, art hash and key; clone those to build the
+        // evicted slot without cloning the owned picture.
         let evicted = Pslot {
             state: P_EMPTY,
-            ..s.clone()
+            srv: s.srv,
+            art: s.art,
+            key: s.key.clone(),
+            ..Pslot::ZERO
         };
         assert!(!same_art(&evicted, a, KEY.as_bytes()));
 
