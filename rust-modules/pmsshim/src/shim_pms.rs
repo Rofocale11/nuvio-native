@@ -6733,7 +6733,12 @@ impl Shim {
             "grandparentGuid": format!("nuvio://show/{}", m.id),
             "grandparentTitle": m.name, "grandparentThumb": m.poster.clone().unwrap_or_default(),
             "grandparentArt": m.background.clone().unwrap_or_default(),
-            "thumb": v.thumbnail.clone().or_else(|| m.background.clone()).unwrap_or_default(),
+            "thumb": v
+                .thumbnail
+                .clone()
+                .map(|thumb| canonical_episode_thumb(&thumb))
+                .or_else(|| m.background.clone())
+                .unwrap_or_default(),
             "art": m.background.clone().unwrap_or_default(),
             "UltraBlurColors": blur_colors(m.background.as_deref().unwrap_or_default()),
             "summary": v.overview.clone().unwrap_or_default(),
@@ -9687,6 +9692,48 @@ pub fn sized_image_url(url: &str, width: u32) -> String {
                     };
                     return url.replacen(&pat, &format!("/{kind}/{to}/"), 1);
                 }
+            }
+        }
+    }
+    if url.contains("episodes.metahub.space/") {
+        // Cinemeta episode stills carry their size as the trailing segment
+        // (`…/w780.jpg`); the full TMDB ladder exists behind it. Ask for the size
+        // the request actually needs. A backdrop-width ask (1280) gets the
+        // ORIGINAL, like a movie backdrop's 1920 source: the poster worker
+        // downscales it into the 1280 box, and that downscale is what keeps it
+        // sharp — a native w1280 encode is low-bitrate and reads soft stretched
+        // over the panel. Card-sized asks downscale back down the ladder.
+        let size = match width {
+            0 => "w780",
+            w if w <= 185 => "w185",
+            w if w <= 342 => "w342",
+            w if w <= 500 => "w500",
+            w if w <= 780 => "w780",
+            w if w < 1280 => "w1280",
+            _ => "original",
+        };
+        if let Some(i) = url.rfind('/') {
+            if url[i + 1..].ends_with(".jpg") {
+                return format!("{}/{size}.jpg", &url[..i]);
+            }
+        }
+    }
+    url.to_string()
+}
+
+/// The canonical form of an addon episode still: a fixed size segment, `w1280`.
+///
+/// The segment itself is never fetched as-is — `sized_image_url` replaces it per
+/// request (cards downscale, backdrops get the original). What it is FOR is the
+/// app's art-cache key, which names the URL it was handed: changing the serving
+/// size policy without changing this segment would leave devices serving the
+/// old bytes from cache until they age out. Bump it when the policy changes.
+/// Non-MetaHub thumbnails pass through untouched.
+fn canonical_episode_thumb(url: &str) -> String {
+    if url.contains("episodes.metahub.space/") {
+        if let Some(i) = url.rfind('/') {
+            if url[i + 1..].ends_with(".jpg") {
+                return format!("{}/w1280.jpg", &url[..i]);
             }
         }
     }
@@ -12729,7 +12776,7 @@ mod content_generation_tests {
 
 #[cfg(test)]
 mod image_sizing_tests {
-    use super::sized_image_url;
+    use super::{canonical_episode_thumb, sized_image_url};
 
     /// The card box is 250×375 (`widgets::POSTER_RES`). MetaHub's `small` is 300×450 (540 KB
     /// decoded); its `medium` is 500×750 (1.5 MB), which crosses `tex::RESIDENCY_BYTES` and makes
@@ -12777,6 +12824,45 @@ mod image_sizing_tests {
         assert_eq!(
             sized_image_url(url, 780),
             "https://image.tmdb.org/t/p/w780/abc.jpg"
+        );
+    }
+
+    /// Cinemeta episode stills arrive at w780; each ask gets the size its box
+    /// needs — a backdrop-width ask (1280) gets the original (downscaled into
+    /// the box by the poster worker, like a movie backdrop's 1920 source),
+    /// rather than a low-bitrate native w1280 encode stretched soft.
+    #[test]
+    fn an_episode_still_asks_for_the_size_the_box_needs() {
+        let url = "https://episodes.metahub.space/tt2357547/1/6/w1280.jpg";
+        assert_eq!(
+            sized_image_url(url, 420),
+            "https://episodes.metahub.space/tt2357547/1/6/w500.jpg"
+        );
+        assert_eq!(
+            sized_image_url(url, 780),
+            "https://episodes.metahub.space/tt2357547/1/6/w780.jpg"
+        );
+        assert_eq!(
+            sized_image_url(url, 0),
+            "https://episodes.metahub.space/tt2357547/1/6/w780.jpg"
+        );
+        assert_eq!(
+            sized_image_url(url, 1280),
+            "https://episodes.metahub.space/tt2357547/1/6/original.jpg",
+            "a backdrop-width ask gets the original"
+        );
+        assert_eq!(
+            sized_image_url(url, 1920),
+            "https://episodes.metahub.space/tt2357547/1/6/original.jpg"
+        );
+        assert_eq!(
+            canonical_episode_thumb("https://episodes.metahub.space/tt2357547/1/6/w780.jpg"),
+            url,
+            "rows carry the canonical segment"
+        );
+        assert_eq!(
+            canonical_episode_thumb("https://example.invalid/still.jpg"),
+            "https://example.invalid/still.jpg"
         );
     }
 }
