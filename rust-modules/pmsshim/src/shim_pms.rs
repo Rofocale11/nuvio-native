@@ -6742,6 +6742,12 @@ impl Shim {
             "duration": runtime_ms(m.runtime.as_deref()).unwrap_or(DEFAULT_EPISODE_MS),
             "addedAt": 0, "updatedAt": 0,
         });
+        // The show's logo rides the episode snapshot: this row is stored whole as the
+        // Continue Watching card, and a deck card's title art is baked from the show's
+        // clearLogo (see `continue_rows`), so a snapshot without it could never grow one.
+        if let Some(logo) = m.logo.as_deref().filter(|logo| !logo.is_empty()) {
+            row["clearLogo"] = json!(logo);
+        }
         if let Some(d) = date_of(v.released.as_deref()) {
             row["year"] = json!(year_of(Some(&d)));
             row["originallyAvailableAt"] = json!(d);
@@ -7225,6 +7231,65 @@ impl Shim {
                     };
                     row["thumb"] = json!(self.poster_url(&id, row["thumb"].as_str()));
                 }
+                // Speak PMS for the deck's baked card: the app derives the card's
+                // composite key (`/plx/card/…`) only from a server-relative `art` and a
+                // stamped clearLogo in `Image[]` (`artwork::card_path`/`clear_logo`),
+                // so an absolute addon background and a top-level logo — the shapes
+                // every other row carries — left Continue Watching on its title-in-type
+                // rung. Stamp each path from the URL it stands for, so a changed
+                // background or logo is a new key and re-bakes. The title is the show
+                // for a season/episode, the item itself otherwise; an old episode
+                // snapshot has no logo of its own, so the show's is read from the
+                // in-memory meta cache only — a resume read must never fetch.
+                let backdrop = row["art"].as_str().unwrap_or_default().to_string();
+                if !backdrop.is_empty() {
+                    let title_rk = match &ident {
+                        Some(Ident::Episode { .. }) => row["grandparentRatingKey"]
+                            .as_str()
+                            .and_then(|rk| rk.parse::<i64>().ok())
+                            .or_else(|| match &ident {
+                                Some(Ident::Episode { series, .. }) => Some(self.keys.key_of(
+                                    &Ident::Title { type_: "series".into(), id: series.clone() },
+                                )),
+                                _ => None,
+                            }),
+                        Some(Ident::Season { .. }) => row["parentRatingKey"]
+                            .as_str()
+                            .and_then(|rk| rk.parse::<i64>().ok())
+                            .or_else(|| match &ident {
+                                Some(Ident::Season { series, .. }) => Some(self.keys.key_of(
+                                    &Ident::Title { type_: "series".into(), id: series.clone() },
+                                )),
+                                _ => None,
+                            }),
+                        _ => Some(rk),
+                    };
+                    if let Some(title_rk) = title_rk {
+                        let art_path = format!("/library/metadata/{title_rk}/art/{}", fnv1a(&backdrop));
+                        let mut images = vec![json!({"type": "background", "url": art_path})];
+                        let logo = row["clearLogo"]
+                            .as_str()
+                            .filter(|logo| !logo.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| match &ident {
+                                Some(Ident::Season { series, .. })
+                                | Some(Ident::Episode { series, .. }) => self
+                                    .metas
+                                    .get("series", series)
+                                    .and_then(|m| m.logo.clone())
+                                    .filter(|logo| !logo.is_empty()),
+                                _ => None,
+                            });
+                        if let Some(logo) = logo {
+                            images.push(json!({
+                                "type": "clearLogo",
+                                "url": format!("/library/metadata/{title_rk}/clearLogo/{}", fnv1a(&logo)),
+                            }));
+                        }
+                        row["Image"] = json!(images);
+                        row["art"] = json!(art_path);
+                    }
+                }
                 if row.get("UltraBlurColors").is_none() {
                     row["UltraBlurColors"] = blur_colors(row["thumb"].as_str().unwrap_or_default());
                 }
@@ -7237,16 +7302,36 @@ impl Shim {
         let all = self.continue_rows(section);
         let total = all.len();
         let rows: Vec<Value> = all.into_iter().take(count).collect();
-        json!({"title": "Continue Watching", "type": "mixed", "hubIdentifier": "home.continue",
-               "key": "/hubs/continueWatching", "size": rows.len(), "more": total > rows.len(),
+        // A per-section hub carries the per-section identity a real PMS gives it
+        // (`tv.inprogress.{id}` / `movie.inprogress.{id}` with the section items key,
+        // docs/pms-api.md §3a), NOT the whole-server `home.continue`: the client
+        // recognises a section's deck by that id/key alone, and without it the
+        // Recommended page drew the shelf as an ordinary episode row — no deck art
+        // walk (plain backdrop plus live text) and no deck edits applied to it.
+        let (hub_id, key) = match section {
+            Some(s) if s == SECTION_SHOWS => (
+                format!("tv.inprogress.{s}"),
+                format!("/hubs/sections/{s}/continueWatching/items"),
+            ),
+            Some(s) => (
+                format!("movie.inprogress.{s}"),
+                format!("/hubs/sections/{s}/continueWatching/items"),
+            ),
+            None => (
+                "home.continue".to_string(),
+                "/hubs/continueWatching".to_string(),
+            ),
+        };
+        json!({"title": "Continue Watching", "type": "mixed", "hubIdentifier": hub_id,
+               "key": key, "size": rows.len(), "more": total > rows.len(),
                "totalSize": total, "Metadata": rows})
     }
 
     /// The listing behind the Continue Watching hub: the same rows the preview shows, paged.
     /// `data`'s deck reads this (one window per server) and requires the echoed `offset` to equal
     /// the requested start; `totalSize` is the whole listing, not a page cap.
-    fn continue_watching_items(&self, start: usize, size: usize) -> Response {
-        let rows = self.continue_rows(None);
+    fn continue_watching_items(&self, start: usize, size: usize, section: Option<i64>) -> Response {
+        let rows = self.continue_rows(section);
         let total = rows.len();
         let page: Vec<Value> = rows.into_iter().skip(start).take(size.min(200)).collect();
         Response::json(&container(json!({
@@ -8143,7 +8228,14 @@ impl Shim {
             }
             (_, ["hubs", "continueWatching", "items"]) => {
                 let (start, size) = page_params(req);
-                self.continue_watching_items(start, size.unwrap_or(12))
+                self.continue_watching_items(start, size.unwrap_or(12), None)
+            }
+            // The per-section deck's own listing key (see `continue_hub`): the
+            // Recommended page pages a section's Continue Watching shelf through it.
+            (_, ["hubs", "sections", k, "continueWatching", "items"]) => {
+                let section: i64 = k.parse().unwrap_or(0);
+                let (start, size) = page_params(req);
+                self.continue_watching_items(start, size.unwrap_or(12), Some(section))
             }
             (_, ["hubs", "home", "recentlyAdded"]) => {
                 let section = if req.q("type") == Some("2") || req.q("type") == Some("4") {
@@ -9352,11 +9444,11 @@ impl Shim {
         let Some(source) = req.q("url") else {
             return Response::not_found();
         };
-        // PMS artwork callers may send an absolute CDN URL or the item's local art path.
+        // PMS artwork callers may send an absolute CDN URL or the item's local art path,
+        // stamped (`…/art/{stamp}`) or bare — `metadata_art` reads both.
         let local = source.split('?').next().unwrap_or(source);
-        let pieces: Vec<_> = local.trim_matches('/').split('/').collect();
-        let resolved = match pieces.as_slice() {
-            ["library", "metadata", rk, kind @ ("thumb" | "art" | "clearLogo")] => {
+        let resolved = match metadata_art(local) {
+            Some((rk, kind)) => {
                 // A synthetic related key has no `Ident` in the key table, so `row` alone answers
                 // `None` — and its clearLogo is the one piece of art the app asks for BY PATH
                 // (`logo_key` in `app/adapters/poster.rs` always builds `/library/metadata/{rk}/
@@ -9375,12 +9467,12 @@ impl Shim {
                     // to the 404 below.
                     return Response::bytes(503, "text/plain", Vec::new());
                 };
-                row[*kind]
+                row[kind]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
             }
-            _ => None,
+            None => None,
         };
         let url = resolved.as_deref().unwrap_or(source);
         if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -9516,8 +9608,33 @@ fn crop_ink(bytes: &[u8]) -> Option<Vec<u8>> {
 fn logo_path_key(source: &str) -> Option<&str> {
     let path = source.split('?').next().unwrap_or(source);
     let mut segs = path.trim_end_matches('/').rsplit('/');
-    let (kind, rk, metadata) = (segs.next()?, segs.next()?, segs.next()?);
+    let first = segs.next()?;
+    // A stamped path ends in the version stamp: `…/clearLogo/{stamp}`.
+    let kind = if first == "clearLogo" {
+        first
+    } else if !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()) {
+        segs.next()?
+    } else {
+        return None;
+    };
+    let (rk, metadata) = (segs.next()?, segs.next()?);
     (kind == "clearLogo" && metadata == "metadata" && !rk.is_empty()).then_some(rk)
+}
+
+/// `(ratingKey, kind)` when `local` is a bare PMS art path —
+/// `/library/metadata/{rk}/{thumb|art|clearLogo}` with an optional trailing version
+/// stamp segment (`…/art/{stamp}`, as a real PMS issues and as `continue_rows` now
+/// stamps its deck art). Anything else (an absolute CDN URL, a host-prefixed path)
+/// is not a local art path and the caller fetches it as the URL it is.
+fn metadata_art(local: &str) -> Option<(&str, &str)> {
+    let pieces: Vec<&str> = local.trim_matches('/').split('/').collect();
+    let stamped =
+        pieces.len() == 5 && !pieces[4].is_empty() && pieces[4].bytes().all(|b| b.is_ascii_digit());
+    let core = if stamped { &pieces[..4] } else { &pieces[..] };
+    match core {
+        ["library", "metadata", rk, kind @ ("thumb" | "art" | "clearLogo")] => Some((rk, kind)),
+        _ => None,
+    }
 }
 
 fn sniff_image(b: &[u8]) -> &'static str {
@@ -10408,6 +10525,44 @@ mod playback_regressions {
         worker.join().unwrap();
     }
 
+    /// The deck's composite asks for its sources by the stamped PMS paths a real
+    /// server issues (`…/art/{stamp}`, `…/clearLogo/{stamp}`); the photo route must
+    /// read those exactly as the bare paths it always read, and the logo crop must
+    /// still recognise a stamped logo path as a logo.
+    #[test]
+    fn stamped_art_paths_read_as_the_bare_paths() {
+        assert_eq!(
+            metadata_art("/library/metadata/42/art"),
+            Some(("42", "art"))
+        );
+        assert_eq!(
+            metadata_art("/library/metadata/42/art/1700000000"),
+            Some(("42", "art"))
+        );
+        assert_eq!(
+            metadata_art("/library/metadata/42/clearLogo/1700000000"),
+            Some(("42", "clearLogo"))
+        );
+        assert_eq!(
+            metadata_art("/library/metadata/42/thumb/9"),
+            Some(("42", "thumb"))
+        );
+        assert_eq!(
+            metadata_art("/library/metadata/42/art/soon"),
+            None,
+            "a non-numeric stamp is not a stamp"
+        );
+        assert_eq!(
+            metadata_art("https://example.invalid/library/metadata/42/art/1"),
+            None
+        );
+        assert_eq!(logo_path_key("/library/metadata/42/clearLogo"), Some("42"));
+        assert_eq!(logo_path_key("/library/metadata/42/clearLogo/1700000000"), Some("42"));
+        assert_eq!(logo_path_key("http://host/library/metadata/42/clearLogo/1700000000"), Some("42"));
+        assert_eq!(logo_path_key("/library/metadata/42/art/1700000000"), None);
+        assert_eq!(logo_path_key("/library/metadata/42/clearLogo/soon"), None);
+    }
+
     #[test]
     fn a_failed_poster_provider_falls_back_to_the_original_artwork() {
         use std::io::{Read, Write};
@@ -10693,16 +10848,19 @@ mod account_progress_tests {
     }
 }
 
+/// FNV-1a (64-bit) over the string's bytes: a stable, dependency-free stamp for
+/// a URL, so the same art always stamps alike and changed art stamps anew.
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 /// Deterministic four-corner `UltraBlurColors` envelope derived from a poster URL's hash.
 fn blur_colors(seed: &str) -> serde_json::Value {
-    fn fnv(s: &str) -> u64 {
-        let mut h: u64 = 0xcbf29ce484222325;
-        for b in s.bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        h
-    }
     fn hsl_to_hex(h: f32, s: f32, l: f32) -> String {
         let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
         let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
@@ -10725,7 +10883,7 @@ fn blur_colors(seed: &str) -> serde_json::Value {
         let b = ((b1 + m) * 255.0).round() as u8;
         format!("#{:02x}{:02x}{:02x}", r, g, b)
     }
-    let h = fnv(if seed.is_empty() { "nuvio" } else { seed });
+    let h = fnv1a(if seed.is_empty() { "nuvio" } else { seed });
     let mut corners: Vec<String> = vec![String::new(); 4];
     for i in 0..4u64 {
         let hue =
@@ -11501,7 +11659,7 @@ mod catalog_selector_tests {
             "the preview hub painted the outgoing profile's resume rows: {cw_hub:?}"
         );
         assert_eq!(cw_hub["totalSize"], 0);
-        let cw_page: Value = serde_json::from_slice(&shim.continue_watching_items(0, 5).body).unwrap();
+        let cw_page: Value = serde_json::from_slice(&shim.continue_watching_items(0, 5, None).body).unwrap();
         assert_eq!(
             cw_page["MediaContainer"]["Metadata"].as_array().unwrap().len(),
             0,
@@ -11544,7 +11702,7 @@ mod catalog_selector_tests {
             1,
             "the resume row must be readable again once the set has landed"
         );
-        let cw_after: Value = serde_json::from_slice(&shim.continue_watching_items(0, 5).body).unwrap();
+        let cw_after: Value = serde_json::from_slice(&shim.continue_watching_items(0, 5, None).body).unwrap();
         assert_eq!(
             cw_after["MediaContainer"]["Metadata"].as_array().unwrap().len(),
             1,
@@ -12001,7 +12159,7 @@ mod switch_durable_rows_tests {
         assert_eq!(rows.len(), 1, "the target profile's durable resume row was not served");
         assert_eq!(rows[0]["title"], "Profile 2 resume");
         assert_eq!(rows[0]["viewOffset"], 120_000);
-        let cw: Value = serde_json::from_slice(&shim.continue_watching_items(0, 5).body).unwrap();
+        let cw: Value = serde_json::from_slice(&shim.continue_watching_items(0, 5, None).body).unwrap();
         assert_eq!(cw["MediaContainer"]["Metadata"].as_array().unwrap().len(), 1);
         assert_eq!(cw["MediaContainer"]["totalSize"], 1);
         assert_eq!(backend.pages.load(Ordering::SeqCst), pages_before, "a resume read fetched a page");
@@ -12239,6 +12397,191 @@ mod continue_watching_paging_tests {
         assert_eq!(hub["size"], 2);
         assert_eq!(hub["totalSize"], 5);
         assert_eq!(hub["more"], true);
+    }
+
+    fn assert_stamped(path: &str, rk: i64, kind: &str) {
+        let prefix = format!("/library/metadata/{rk}/{kind}/");
+        let stamp = path
+            .strip_prefix(&prefix)
+            .unwrap_or_else(|| panic!("{path} is not a stamped {kind} path for {rk}"));
+        assert!(
+            !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()),
+            "stamp {stamp:?} of {path} is not numeric"
+        );
+    }
+
+    /// The app bakes a deck card's composite only from a server-relative `art` and a
+    /// stamped clearLogo in `Image[]`; a resume row carrying the absolute CDN shapes
+    /// every other row carries could never take that rung and drew its title in type.
+    #[test]
+    fn a_movie_resume_row_carries_the_decks_stamped_art_and_logo() {
+        let _watch_rows = watch_rows_serial();
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1254207".into(),
+        });
+        shim.watch.progress(
+            rk,
+            60_000,
+            7_200_000,
+            Some(json!({
+                "ratingKey": rk.to_string(), "type": "movie", "title": "Big Buck Bunny",
+                "librarySectionID": 1,
+                "art": "https://images.metahub.space/background/medium/tt1254207/img",
+                "clearLogo": "https://images.metahub.space/logo/medium/tt1254207/img",
+            })),
+        );
+        let _clean = ClearSeeded(Arc::clone(&shim), vec![rk]);
+
+        let rows = shim.continue_rows(None);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let art = row["art"].as_str().expect("the row's art");
+        assert_stamped(art, rk, "art");
+        let images = row["Image"].as_array().expect("the deck art Image[]");
+        let background = images
+            .iter()
+            .find(|i| i["type"] == "background")
+            .expect("a background image entry");
+        assert_eq!(
+            background["url"], art,
+            "the Image background names the row's art"
+        );
+        let clear = images
+            .iter()
+            .find(|i| i["type"] == "clearLogo")
+            .expect("a clearLogo image entry");
+        assert_stamped(
+            clear["url"].as_str().expect("the clearLogo url"),
+            rk,
+            "clearLogo",
+        );
+    }
+
+    /// An episode's deck art is its SHOW's, stamped under the show's key — including
+    /// for a snapshot stored before episode rows carried the show's logo, whose logo
+    /// is read from the meta cache the snapshot was built from, never fetched.
+    #[test]
+    fn an_episode_resume_row_carries_its_shows_stamped_art_and_logo() {
+        let _watch_rows = watch_rows_serial();
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let series = "tt0640658";
+        let show_rk = shim.keys.key_of(&Ident::Title {
+            type_: "series".into(),
+            id: series.into(),
+        });
+        let ep_rk = shim.episode_key(series, "tt0640658:1:4");
+        shim.metas.insert(
+            "series",
+            series,
+            Arc::new(Meta {
+                id: series.into(),
+                type_: "series".into(),
+                name: "Show".into(),
+                background: Some("https://images.metahub.space/background/medium/show/img".into()),
+                logo: Some("https://images.metahub.space/logo/medium/show/img".into()),
+                ..Default::default()
+            }),
+        );
+        shim.watch.progress(
+            ep_rk,
+            60_000,
+            3_000_000,
+            Some(json!({
+                "ratingKey": ep_rk.to_string(), "type": "episode", "title": "S1 E4",
+                "grandparentRatingKey": show_rk.to_string(), "grandparentTitle": "Show",
+                "librarySectionID": 2,
+                "art": "https://images.metahub.space/background/medium/show/img",
+            })),
+        );
+        let _clean = ClearSeeded(Arc::clone(&shim), vec![ep_rk]);
+
+        let rows = shim.continue_rows(None);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_stamped(row["art"].as_str().expect("the row's art"), show_rk, "art");
+        let images = row["Image"].as_array().expect("the deck art Image[]");
+        let clear = images
+            .iter()
+            .find(|i| i["type"] == "clearLogo")
+            .expect("a clearLogo image entry");
+        assert_stamped(
+            clear["url"].as_str().expect("the clearLogo url"),
+            show_rk,
+            "clearLogo",
+        );
+    }
+
+    /// A section's Continue Watching hub carries the per-section identity a real PMS
+    /// gives it (`tv.inprogress.{id}`, the section items key), not the whole-server
+    /// `home.continue` — the client recognises a section's deck by that id/key alone,
+    /// and with the whole-server spelling the Recommended page drew the shelf as an
+    /// ordinary episode row: no deck art walk, plain backdrop and live text. Its
+    /// listing key pages the same section-filtered rows.
+    #[test]
+    fn a_section_continue_hub_carries_the_per_section_identity_and_listing() {
+        let _watch_rows = watch_rows_serial();
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let series = "tt0640658";
+        let ep_rk = shim.episode_key(series, "tt0640658:1:4");
+        let movie_rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0371746".into(),
+        });
+        shim.watch.progress(
+            ep_rk,
+            600_000,
+            3_000_000,
+            Some(json!({
+                "ratingKey": ep_rk.to_string(), "type": "episode", "title": "S1 E4",
+                "grandparentGuid": format!("nuvio://show/{series}"), "librarySectionID": 2,
+            })),
+        );
+        shim.watch.progress(
+            movie_rk,
+            600_000,
+            7_200_000,
+            Some(json!({
+                "ratingKey": movie_rk.to_string(), "type": "movie", "title": "Iron Man",
+                "librarySectionID": 1,
+            })),
+        );
+        let _clean = ClearSeeded(Arc::clone(&shim), vec![ep_rk, movie_rk]);
+
+        let body = json_of(shim.handle(&request("/hubs/sections/2", &[("count", "12")])));
+        let hub = &body["MediaContainer"]["Hub"][0];
+        assert_eq!(hub["hubIdentifier"], "tv.inprogress.2");
+        assert_eq!(hub["key"], "/hubs/sections/2/continueWatching/items");
+        let rows = hub["Metadata"].as_array().expect("the section deck's rows");
+        assert_eq!(rows.len(), 1, "only the show section's row: {hub:?}");
+        assert_eq!(rows[0]["ratingKey"], ep_rk.to_string());
+
+        let page = json_of(shim.handle(&request(
+            "/hubs/sections/2/continueWatching/items",
+            &[("X-Plex-Container-Start", "0"), ("X-Plex-Container-Size", "12")],
+        )));
+        assert_eq!(page["MediaContainer"]["offset"], 0);
+        let rows = page["MediaContainer"]["Metadata"].as_array().expect("the listing's rows");
+        assert_eq!(rows.len(), 1, "the listing names the hub's own rows: {page:?}");
+        assert_eq!(rows[0]["ratingKey"], ep_rk.to_string());
+
+        let body = json_of(shim.handle(&request("/hubs/sections/1", &[("count", "12")])));
+        assert_eq!(body["MediaContainer"]["Hub"][0]["hubIdentifier"], "movie.inprogress.1");
+        assert_eq!(
+            body["MediaContainer"]["Hub"][0]["key"],
+            "/hubs/sections/1/continueWatching/items"
+        );
+        assert_eq!(shim.continue_hub(5, None)["hubIdentifier"], "home.continue");
     }
 
     /// A real PMS hub lists one episode per show, and the client's cross-server grouping is a no-op
