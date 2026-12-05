@@ -604,6 +604,10 @@ struct SlotState {
     /// Arrival order — a Part id names a stream by its position HERE, which never changes while the
     /// slot lives, however the ranking moves as later addons answer.
     streams: Vec<Stream>,
+    /// The fan-out threads are running (or ran): a detail-born slot sits unlaunched —
+    /// no threads, no addon calls — until a demand read (picker poll, decision)
+    /// launches it. Streams never fetch during browsing or painting.
+    launched: bool,
     done: bool,
     /// A stream (arrival index) the user picked; it leads `Media[]`.
     selected: Option<usize>,
@@ -2523,21 +2527,22 @@ mod tmdb_metadata_tests {
         );
     }
 
-    /// A synthetic movie's detail open starts the addon stream fetch in the background:
-    /// the same `StreamSlot` the Streams picker polled lazily now starts at the metadata
-    /// route (`warm_synthetic_streams`), so clicking a Related movie no longer waits for
-    /// Streams to be opened. A synthetic show has no stream id until an episode is chosen,
-    /// so it stays slotless; a collection/person never reaches the movie branch. This is
-    /// the click-time counterpart of Home's focus prefetch — it fires on the detail open
-    /// itself, not on focus, and the picker reuses the slot rather than starting a second
-    /// fetch.
+    /// A synthetic movie's detail open creates its `StreamSlot` unlaunched
+    /// (`warm_synthetic_streams`), and a demand read (`start_slot`) runs the addon
+    /// fetch in the background, so clicking a Related movie no longer waits for
+    /// Streams to be opened — and the paint never waits for the fan-out. A synthetic
+    /// show has no stream id until an episode is chosen, so it stays slotless; a
+    /// collection/person never reaches the movie branch. The picker reuses the slot
+    /// rather than starting a second fetch.
     #[test]
     fn synthetic_movie_detail_open_starts_stream_fetch() {
         let backend = Arc::new(RecordingBackend::default());
         let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
         // 1_000_000_603 = TMDB_FALLBACK_KEY_BASE + 603 (The Matrix).
         shim.warm_synthetic_streams(1_000_000_603);
-        // The slot spawns its stream/subtitle workers as threads: wait for them to report.
+        // The detail-born slot sits unlaunched until a demand read; the workers
+        // then report as threads: wait for them.
+        assert!(shim.start_slot(1_000_000_603), "a demand read launches the slot");
         for _ in 0..100 {
             if !backend.streams.lock().unwrap().is_empty()
                 && !backend.subtitles.lock().unwrap().is_empty()
@@ -2616,6 +2621,7 @@ mod tmdb_metadata_tests {
         let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
         let rk = 1_000_000_603i64;
         shim.warm_synthetic_streams(rk);
+        assert!(shim.start_slot(rk), "a demand read launches the slot");
         for _ in 0..200 {
             let done = shim.streams.lock().unwrap().get(&rk)
                 .is_some_and(|s| s.state.lock().unwrap().done);
@@ -4351,7 +4357,7 @@ impl Shim {
         hit
     }
 
-    fn slot(&self, rk: i64, ident: &Ident) -> Option<Arc<StreamSlot>> {
+    fn slot(&self, rk: i64, ident: &Ident, launch: bool) -> Option<Arc<StreamSlot>> {
         let (type_, id) = self.stream_target(ident)?;
         // Synthetic related keys have no `Ident` in the table; they name the title as `tmdb:<id>`
         // to addons. Both that and a real catalog item whose id IS a `tmdb:` id go through the
@@ -4361,6 +4367,17 @@ impl Shim {
         let mut g = self.streams.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = g.get(&rk) {
             let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+            // An unlaunched slot (born of a detail read) fetches nothing until a
+            // demand read launches it (`start_slot` via picker/decision).
+            if !st.launched {
+                let s = s.clone();
+                drop(st);
+                drop(g);
+                if launch {
+                    self.launch_slot_threads(rk, &s, type_.clone(), translated_id.clone());
+                }
+                return Some(s);
+            }
             // A slot still filling is shared, never duplicated. A failed or genuinely empty slot
             // is kept through its short backoff so the picker can see the fault and offer Retry;
             // only after that, or after the full TTL for real rows, is a fresh fetch started.
@@ -4385,6 +4402,24 @@ impl Shim {
         });
         g.insert(rk, slot.clone());
         drop(g);
+        if launch {
+            self.launch_slot_threads(rk, &slot, type_, translated_id);
+        }
+        Some(slot)
+    }
+
+    /// Spawn a slot's streams + subtitles fan-out threads (once — `launched` guards
+    /// it): a slot born of a detail read sits unlaunched until a demand read
+    /// launches it, so addon fetches never compete with the paint window.
+    fn launch_slot_threads(&self, rk: i64, slot: &Arc<StreamSlot>, type_: String, translated_id: String) {
+        {
+            let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.launched {
+                return;
+            }
+            st.launched = true;
+        }
+        plx_base::eventlog::log(&format!("streams: rk={rk} fan-out launched"));
         let (backend, s2, deadline) =
             (self.backend.clone(), slot.clone(), self.cfg.stream_deadline);
         let subs_backend = self.backend.clone();
@@ -4464,7 +4499,16 @@ impl Shim {
             drop(g);
             slot.cv.notify_all();
         }
-        Some(slot)
+    }
+
+    /// Start a title's streams fan-out now: a demand read (picker poll, decision)
+    /// launches the slot the detail read left unlaunched. Creates the slot if the
+    /// detail read somehow never did; a no-op if it is already launched.
+    pub fn start_slot(&self, rk: i64) -> bool {
+        let Some(ident) = self.keys.ident(rk).or_else(|| synthetic_ident(rk)) else {
+            return false;
+        };
+        self.slot(rk, &ident, true).is_some()
     }
 
     /// Drop the item's slot and start a fresh fan-out now, bypassing the fault backoff. An
@@ -4473,7 +4517,7 @@ impl Shim {
     pub fn retry_streams(&self, rk: i64) -> bool {
         let Some(ident) = self.keys.ident(rk).or_else(|| synthetic_ident(rk)) else { return false };
         self.streams.lock().unwrap_or_else(|e| e.into_inner()).remove(&rk);
-        self.slot(rk, &ident).is_some()
+        self.slot(rk, &ident, true).is_some()
     }
 
     /// The ranked playable streams of an item (waiting per the deadline/grace rules) and the
@@ -4496,7 +4540,11 @@ impl Shim {
         max_wait: Duration,
         chosen: bool,
     ) -> Ranked {
-        let Some(slot) = self.slot(rk, ident) else {
+        // The detail paint read (zero wait, not chosen) leaves the slot UNLAUNCHED:
+        // streams fetch only on a demand read (picker poll, decision), never during
+        // browsing or painting.
+        let launch = !max_wait.is_zero() || chosen;
+        let Some(slot) = self.slot(rk, ident, launch) else {
             return Ranked { streams: Vec::new(), subs: Vec::new(), done: true, subs_done: true,
                 subs_faulted: false, faulted: true, failed: true, retry_after_ms: 0 };
         };
@@ -6146,9 +6194,9 @@ impl Shim {
             return;
         }
         let Some(ident) = synthetic_ident(rk) else { return };
-        // `slot()` spawns the background addon workers and caches the `StreamSlot`;
-        // `ranked` with zero wait is avoided — no blocking here, just start the fetch.
-        let _ = self.slot(rk, &ident);
+        // `slot()` caches the `StreamSlot` unlaunched; a demand read (`start_slot`)
+        // runs the background addon workers when the viewer actually asks.
+        let _ = self.slot(rk, &ident, false);
     }
 
     fn tmdb_show_recommendation_row(&self, show: &TmdbShow) -> Value {
@@ -8464,6 +8512,11 @@ impl Shim {
                 // fault backoff. It is a viewer action, never an automatic poll behaviour.
                 if req.q("retry").is_some_and(|v| v == "1") {
                     self.retry_streams(rk);
+                } else {
+                    // A poll is a demand read: launch a slot the detail paint left
+                    // unlaunched, so polling a picker that opened before any demand
+                    // signal still starts the fetch.
+                    self.start_slot(rk);
                 }
                 let Ranked { streams: ranked, subs, done, subs_done, subs_faulted, faulted, failed, retry_after_ms } =
                     self.ranked(rk, &ident, None, Duration::ZERO, false);
@@ -10044,8 +10097,9 @@ mod playback_regressions {
         assert_eq!(media[0]["title"], "Finding streams…");
         assert_eq!(media[0]["addon_name"], "", "the placeholder names no addon");
 
-        // The slot's background fetch keeps running; once it lands, the same read has the real
-        // Media instead of the placeholder.
+        // A demand read (`start_slot`) starts the slot's background fetch; once it
+        // lands, the same read has the real Media instead of the placeholder.
+        assert!(shim.start_slot(rk), "a demand read launches the slot");
         for _ in 0..100 {
             let body: Value = serde_json::from_slice(&shim.handle(&get()).body).unwrap();
             let media = body["MediaContainer"]["Metadata"][0]["Media"]
@@ -10259,7 +10313,12 @@ mod playback_regressions {
             rk,
             Arc::new(StreamSlot {
                 started: Instant::now() - Duration::from_secs(90),
-                state: Mutex::new(SlotState::default()),
+                // Launched but still in flight (no answer yet): the decision read
+                // must see the placeholder, never a stream to probe.
+                state: Mutex::new(SlotState {
+                    launched: true,
+                    ..Default::default()
+                }),
                 cv: Condvar::new(),
             }),
         );
