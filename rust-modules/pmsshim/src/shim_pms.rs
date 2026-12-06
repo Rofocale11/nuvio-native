@@ -9808,11 +9808,13 @@ fn logo_path_key(source: &str) -> Option<&str> {
 /// is not a local art path and the caller fetches it as the URL it is.
 fn metadata_art(local: &str) -> Option<(&str, &str)> {
     let pieces: Vec<&str> = local.trim_matches('/').split('/').collect();
-    let stamped =
-        pieces.len() == 5 && !pieces[4].is_empty() && pieces[4].bytes().all(|b| b.is_ascii_digit());
-    let core = if stamped { &pieces[..4] } else { &pieces[..] };
-    match core {
+    let stamped = pieces.len() == 5
+        && pieces.get(4).is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()));
+    match pieces.as_slice() {
         ["library", "metadata", rk, kind @ ("thumb" | "art" | "clearLogo")] => Some((rk, kind)),
+        ["library", "metadata", rk, kind @ ("thumb" | "art" | "clearLogo"), _] if stamped => {
+            Some((rk, kind))
+        }
         _ => None,
     }
 }
