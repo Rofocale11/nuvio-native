@@ -113,7 +113,7 @@ nuvio: shim serving on http://127.0.0.1:…
 The boot line may still say `discover: base=real reads=open`. In this fork it is **not** a verdict
 about where person reads go: `account::discover()` prefers `local_discover()` on every call, and the
 shim is installed as that local server, so a person page's biography and filmography are served by
-the shim from TMDB (`shim_pms.rs:5804`, `:5838`). Do not arm `plxnative-discover` to a hard-coded
+the shim from TMDB (`shim_pms.rs:8254-8255`). Do not arm `plxnative-discover` to a hard-coded
 port to "fix" that line — it would break when the shim falls back to a free port.
 
 `nuvio: SYNTHETIC private redb store — household records untouched` appears by design. The
@@ -180,7 +180,7 @@ real engine against public peers. Do not press a source row unless that is inten
 
 `make sim-linux` / `make sim-nuvio-linux` deliberately skip bundled FFmpeg. The ARM `.so`s in `pkg/`
 cannot be dlopened by the host binary, but the same `ci/build-ffmpeg.sh` with `HOST=1` builds the
-same FFmpeg 9.0 for this machine. The Linux host names must be **distinct** from the shipping ARM
+same pinned FFmpeg (9.1 today, from `ci/dependencies.json`) for this machine. The Linux host names must be **distinct** from the shipping ARM
 ones so `make ipk` can never pick them up (`ci/check-package.py` excludes `*-plx-host.so.*`).
 
 ```sh
@@ -226,7 +226,7 @@ plane or device frame rate.
 ## File map
 
 - `rust-modules/src/app/nuvio/nuvio_debug.rs` — `Mode::{Normal,Fake,Live}`, trigger reads, addon install.
-- `rust-modules/src/app/nuvio.rs` — one routed branch for the addon set; both upstream-file edits carry `Fork Nuvio:`.
+- `rust-modules/src/app/nuvio.rs` — one routed branch for the addon set (fork-only file, so no `Fork Nuvio:` marker by design).
 - `rust-modules/pmsshim/src/shim_fake.rs` — unchanged fixed fake backend, now only for `nuviofake`.
 - `tests/nuvio-public-addons.json` — tracked public addon URLs.
 - `tools/nuvio-sim.py` — the one-command agent driver.

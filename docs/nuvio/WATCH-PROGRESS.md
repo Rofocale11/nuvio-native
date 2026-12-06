@@ -165,14 +165,16 @@ Host tests (`make test-crate C=plx_pmsshim`, `C=plx_stremio`, `C=plx_data`, plus
 
 - `nuvio::progress_tests` — push body shape and profile scoping, `content_id_sNe` episode keys,
   the 50-row cap, validation before any request, row parsing from both field spellings.
-- `shim_store::tests::merge_remote_takes_only_the_newer_side_and_never_binds_a_key`.
+- `shim_store::tests::merge_remote_takes_only_the_newer_side` (the never-binds-a-key half is
+  `merge_remote`'s code path — it never calls `bind_account_key` — not a separate test).
 - `shim_pms::account_progress_tests` — IMDb naming for a film and an episode, the throttle,
   synthetic-episode placement through season/episode, and bumping only on a real merge.
-- `shim_account::tests::a_profile_load_installs_addons_before_it_pulls_watch`.
+- `shim_account::tests::a_profile_load_installs_its_addons_before_it_pulls_watch`.
 - `stores::deck::tests::a_lane_placed_on_an_empty_preview_adopts_the_cards_it_gets_later`.
 - `shim_store::tests::last_stream_survives_a_reopen_and_clears_with_the_resume_point` — the pick is
   durable, an empty identity records nothing, and a finished title clears it.
-- `shim_pms::account_progress_tests::a_remembered_source_promotes_but_an_explicit_pick_or_a_missing_source_wins`.
+- `shim_pms::account_progress_tests::a_remembered_torrent_promotes_even_when_ranking_demotes_it`
+  and `a_missing_source_and_an_explicit_pick_steer_randomly_differently`.
 - `app::run::account_content_tests` — a merge is owed once and only after a server exists.
 
 **Verified on the 7500PSC (owner, 2026-11-25)** against a real account, in both directions: play

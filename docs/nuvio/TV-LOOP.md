@@ -23,8 +23,9 @@ An agent may drive the set itself under this contract — no per-action owner pr
   wait with `tv-lock.sh acquire --wait` rather than overriding. Every session verb now fails closed
   when `tv-lock.sh require` refuses.
 
-No Nuvio/Plex account, household redb or watch state is ever opened. Sound-off and panel-off are
-requested on every boot (`tests/run.py --fps` and `profile-tv` follow the same standing rule), but
+No Nuvio/Plex account, household redb or watch state is ever opened. Sound-off is requested on
+every boot, and panel-off only on `bench`/`gate` (`tests/run.py --fps` and `profile-tv` follow
+the same standing rule in their own harnesses), but
 they are **best-effort**: the webOS 10.3.1 set currently answers `setMuted`/`getVolume` with
 “Unknown method”, and the tool warns and continues rather than blocking a run. `bench` asks to blank the panel by default;
 `bench --panel-on` leaves it lit so the owner can watch the walk, while sound stays muted. An interactive
@@ -112,14 +113,16 @@ form still read `tests/nuvio-public-addons.json`, so an ordinary session never s
 name its own `addons` file; otherwise the benchmark list is the default.
 
 `bench --suite` is this fork's equivalent of upstream's `--fps` suite; it lives in `nuvio-tv.py`,
-not in a second `run-nuvio.py` harness. Each scene still gets its own boot and its own lease, and
-the suite reports one PASS/FAIL line per scene.
+not in a second `run-nuvio.py` harness. Each scene still gets its own sealed boot, under one
+lease held for the whole suite, and the suite reports one PASS/FAIL line per scene.
 
 The default scene file is `tests/nuvio-tv-scenes.json` (fork-owned); generated coverage sets live
-in `tests/nuvio-fork-scenes.json` and `tests/nuvio-upstream-scenes.json`, selected with `--scenes`
-(`tools/nuvio-tv.py:1057`). Each scene names a boot screen, route, key
+in `tests/nuvio-fork-scenes.json` and `tests/nuvio-upstream-scenes.json`, selected with
+`--scenes FILE` **before the verb** (`tools/nuvio-tv.py:1057` — written after the verb it is
+swallowed by the remainder args and silently ignored). Each scene names a boot screen, route, key
 tokens (`key_gap`, plus `pause_after`/`pause_s` for a mid-walk rest), warmup/run seconds and optional
-`loop_floor` / `fps_floor` / `framedrop` gates. Add a scene
+`loop_floor` / `fps_floor` gates (`framedrop` only arms the detector and reports counts; the
+fail gates are the ceiling checks). Add a scene
 there rather than hand-writing a boot command. `home-idle`, `home-nav` and `detail-idle` have **no
 floor**: they run on the fast `tvdev` debug build and only report numbers, which is the cheap loop.
 `home-nav-release` carries a floor and refuses a `tvdev` binary through
@@ -285,4 +288,6 @@ this file or in that file's `doc` block instead of leaving it to memory.
   press, send a key (or wait) before shooting. Verify the route from `state` and the log, not from a
   stale keepalive frame.
 - `no metadata` on a Detail boot → stale `ratingKey`; use `detail`, not `--screen detail=<rk>`.
-- Exit 1 is a failed assertion or device command; 2 is usage/preconditions.
+- Exit 1 is a failed assertion or device command; 2 is usage/preconditions; 3 is `tv-lock.sh with`
+  refusing because the TV is IN USE (your command was not started) — `run`/`bench`/`gate`/`selftest`
+  re-exec under it and pass its code through.

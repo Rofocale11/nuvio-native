@@ -42,9 +42,10 @@ no longer applicable as-is (`git apply --check --reverse` reports a corrupt patc
 treat the vendored source as authoritative.
 
 `make ipk` / `make deploy` stage the `.so` beside the binary as `libsbengine.so`; a missing
-artifact is a packaging note, not a build error. `plx_stremio::sbengine::api()` uses the repo's
-`dynlib!` seam to open exactly that app-dir file, call `sbe_get()`, and check `api() ==
-API_VERSION (5)`. The handle is deliberately **never** `dlclose`d: engine threads live inside
+artifact is a packaging note, not a build error. `plx_stremio::sbengine::available()` (over the
+private `api()`) uses the repo's `dynlib!` seam to open exactly that app-dir file, call
+`sbe_get()`, and check the table's `api()` result against `API_VERSION (5)`;
+`available()` is `api().is_some()`. The handle is deliberately **never** `dlclose`d: engine threads live inside
 the library. A missing library, incomplete symbol table or version mismatch latches `None` for
 the process; `available()` is then false and **torrents are unavailable on that install**.
 
@@ -89,7 +90,7 @@ Every call returns immediately; the app polls. Ids are 40-character lowercase in
 | `files(ih)` | file count; `-1` metadata still in flight, `-2` failed |
 | `stream(ih, idx, url)` | `1` ready, `0` preparing, `-1` failed; fills a loopback URL |
 | `error`, `stats`, `limits`, `window`, `setting`, `relocate`, `restored`, `remove`, `remove_all` | diagnostics and controls |
-| Fork Nuvio / API 5: `stop_stream(ih, idx)` | stop ONE prepared file stream without removing its torrent; used for a season pack's next episode |
+| Fork Nuvio / API 5: `stop_stream(ih, idx)` | stop ONE prepared file stream without removing its torrent; exposed but not currently called — the season-pack switch relies on the engine stopping the previous stream in place (explicit `stop_stream` cleanup was tried and reverted) |
 
 `libsbengine`'s `nuvio_engine_config` is set to the **SOFT** profile (35 peers, 35 connections
 per second), limited upload (2 MiB/s), and **zero** stream-inactivity / warm-torrent timeouts:
@@ -155,8 +156,9 @@ its PMS `Media` row `p2p: true`. An addon/debrid HTTP URL is never a marker. At 
      so the player's own buffering can start while the rest of the lookahead is still in flight.
    - One `sbengine: <hash12> metadata …ms (n files, index …) -> url …ms -> prebuffer … -> resolve
      …ms` line per stream, plus `sbengine: serving … via engine (file …)`.
-5. `Shim::part` answers the Part with a **302** to that URL. The shim's decision request uses a
-   30 s deadline with no inactivity watchdog, matching the engine's own 30 s resolve cap.
+5. `Shim::part` answers the Part with a **302** to that URL. The shim's decision request uses its
+   60 s stream deadline (`Config::default().stream_deadline`) with no inactivity watchdog; the
+   engine's own resolve has a separate 30 s cap.
 
 **Cached URLs are torrent-scoped.** `remember` removes the old torrent, and its `/stream/<id>`
 then 404s for the rest of the session (the old "playback retry" loop). `engine_url_is_current`

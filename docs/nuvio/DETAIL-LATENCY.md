@@ -16,7 +16,7 @@ fresh DNS/TCP/TLS handshake; nothing was prefetched at focus).
 |---|---|---|
 | 0 — shim split | `pmsshim/src/shim_pms.rs` `detail: shim …` line | prints `meta_ms`, `streams_ms`, `tmdb_ms`, `total_ms` for the shim's half of the loopback |
 | 0 — app split | `data/src/metadata.rs::detail_summary_line` | prints the same four phases on the app line: `meta_ms`, `seasons_ms`, `streams_ms`, `related_ms` before the total `ms=` |
-| 1A — no stream wait on detail | `shim_pms.rs::item_probed` | a detail read passes `Duration::ZERO` to `ranked`; the Play button gets the `"Finding streams…"` placeholder Part while the slot fetches in the background |
+| 1A — no stream wait on detail | `shim_pms.rs::item_probed` | a detail read passes `Duration::ZERO` to `ranked`; the Play button gets the `"Finding streams…"` placeholder Part, but the slot is created unlaunched and no fan-out fetches in the background — it starts only on a demand read (Streams poll or Play decision) |
 | 1B — `moviedb_id` | `shim_pms.rs::resolve_tmdb_movie_id` / `…_series_id` | Cinemeta's TMDB id skips `/find`; the client lookup stays as the fallback |
 | 1C — focus warm | `screens/src/home/mod.rs` (`WARM_DWELL_MS = 750`), `data/src/stores/metadata.rs` (`MetadataCmd::Warm`), `app/bridge.rs`, `app/adapters/stores.rs` | one background shim GET after a 750 ms focus rest, deduped per `(sid, rk)` for 60 s; installs no Detail and raises no notice; logs `detail: warm rk=… — focus prefetch` |
 | 2A — persisted meta cache | `pmsshim/src/shim_store.rs::MetaCache` (`META_CACHE` in `nuvio.redb`) | movie rows keep 30 days, series 6 h; the old JSONL files are migrated once on first boot |
@@ -54,8 +54,6 @@ detail: shim rk=… meta_ms=… streams_ms=… tmdb_ms=… total_ms=…
 streams: rk=… fan-out launched
 detail: sid=… rk=… show=… … extras=… meta_ms=… seasons_ms=… streams_ms=… related_ms=… ms=…
 detail: warm rk=… sid=… — focus prefetch
-shim: meta cache warm-start with N row(s), M unreadable
-shim: enrich cache warm-start with N row(s), M unreadable
 detail: rk=… /allLeaves answered with N rows (> 2000) — using /children for this show
 ```
 

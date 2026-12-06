@@ -19,7 +19,7 @@ Brand copy lives in the fork-owned `nuvio-locales/brand.json`, applied by
 `locales/<tag>/*.json` file for branding. The About page must keep the exact TMDB notice, the TMDB
 mark and the BetterPosters credit, and state that this is a fork of PlxNative under GPL-3.0-or-later
 with upstream's © Gleb Linnik attribution intact. Wire identifiers (`X-Plex-*`, `ratingKey`, PMS
-routes, `plx_plex::identity::PRODUCT`) stay upstream's: rebranding must not change a byte on the wire.
+routes, `plx_plex::plex::identity::PRODUCT`) stay upstream's: rebranding must not change a byte on the wire.
 
 ## Mark upstream files you touch — and only those
 
@@ -87,7 +87,8 @@ with the old fork about shim behavior — hub rows, BetterPoster selection, `/ph
 poster URLs — the old fork is right and the newer tree is the regression. Port the old behavior;
 adapt only the **boundary** (storage, renamed crate APIs, types this tree no longer owns) and add a
 test that pins the behavior. Do not "improve" the shim's poster or catalog logic to match the newer
-fork's rules. `MERGE-AUDIT.md` records the API adaptations made in the wholesale port.
+fork's rules. `MERGE-AUDIT-HISTORY.md` records the API adaptations made in the wholesale port;
+`MERGE-AUDIT.md` is the current merge only.
 
 ## Verification and device work
 

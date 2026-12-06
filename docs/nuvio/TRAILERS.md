@@ -86,9 +86,11 @@ Part ids are bounded well below `i64::MAX` (there is a debug assertion for it).
 `visitorData`, then POSTs `youtubei/v1/player` with the **VISIONOS** client and that visitor
 identity. That is the one anonymous client measured to serve adaptive tracks to their **end**;
 every other anonymous client grants only the first 60 s. Without `visitorData`, VISIONOS itself
-answers `LOGIN_REQUIRED`. The child ranks DASH pairs by height (VP9/AV1 above h264 where the set
-can decode them), prefers the original audio track over auto-dubs (`audioIsDefault`, and never an
-`isAutoDubbed` entry), and falls back first to IOS adaptive and then to the ANDROID muxed
+answers `LOGIN_REQUIRED`. The child ranks DASH pairs by height first, breaking equal-height ties
+for the earlier codec in `PLX_TRAILER_CODECS` (h264 before VP9 before AV1, each only where the
+set can decode it), ranks the original audio track (`audioIsDefault`) above untagged audio and
+auto-dubs (`isAutoDubbed` ranks last but is not excluded — it can still win when no non-dubbed
+mp4a track exists), and falls back first to IOS adaptive and then to the ANDROID muxed
 itag-18/360p file. It does not run a `signatureCipher` decipher: no measured client returns one
 that needs it. Only built-in `https`, no npm deps, no disk write.
 
@@ -200,7 +202,7 @@ process-wide breaker stop a known-bad trailer from being retried on every dwell.
 
 **UP promotes the running preview to full-trailer mode** without a route change: all page chrome
 fades out and `screens/src/detail/trailer.rs` draws the player HUD's own scrim/title/playbar.
-Keys: OK / PLAYPAUSE / dedicated PLAY / PAUSE toggle playback; UP toggles the transport; LEFT and
+Keys: OK / PLAYPAUSE toggle playback (dedicated PLAY resumes, dedicated PAUSE pauses); UP toggles the transport; LEFT and
 RIGHT hold-to-scrub (a tap hops a skip interval, a held key ramps); DOWN and BACK collapse to
 background. The transport auto-hides on the HUD's `LINGER_MS` unless paused. LEFT/RIGHT go through
 `player::preview::seek`'s **admitted reload** accounting, never `player::request_seek`: an
@@ -211,9 +213,10 @@ stays on; a preview has no mute control.
 
 ### One-shot full trailer (item menu)
 
-`Action::PlayTrailer` (`screens/src/item_menu.rs`) builds a `PlayIntent::Item` with
-`TRAILER_CONTEXT` and goes through `app::content::clear_engine_for_play`, or holds it with
-`hold_feature` when the menu press lands while the autoplay preview's Load still owns the engine.
+`Action::PlayTrailer` (`screens/src/item_menu.rs`) is turned into a `PlayIntent::Item` with
+`TRAILER_CONTEXT` in `app::input::apply_item_action`, which goes through
+`app::content::clear_engine_for_play`, or holds it with `hold_feature` when the menu press lands
+while the autoplay preview's Load still owns the engine.
 That hold is deliberate: starting a second Load against an installed engine hits the
 double-start guard and silently refuses.
 

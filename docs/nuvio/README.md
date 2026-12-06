@@ -12,7 +12,7 @@ vocabulary behind it is an internal compatibility boundary, not a product surfac
 ## What you get
 
 - **Addon-powered library** — Movies, Shows, catalogs and search from the addons you install.
-- **Native torrent playback** — an in-process C engine with a bounded 32 MiB window; no Node
+- **Native torrent playback** — an in-process C++ engine with a bounded 32 MiB window; no Node
   server and no companion service.
 - **Rich detail pages** — cast & crew, trailers, collections and person pages from TMDB, with
   artwork from BetterPosters.

@@ -21,7 +21,8 @@ the machine is a free ARM runner; the result is the `.ipk` file plus a GitHub Re
 - The tag must equal the version in the files, or the build stops.
 
 So the heavy lifting is done. Your job is to choose the version, have the note/audit ready, tag,
-and confirm the result on the TV.
+and confirm the workflow result. Installing on the TV is a separate, explicitly authorised
+action (see the prompt contract below), not part of saying "release vX.Y.Z".
 
 ## Versioning: the fork's own 0.1.x line
 
@@ -33,14 +34,15 @@ merge; the release bumps them down to 0.1.0 to start the fork's own line. The to
   refuse to install it over that build, so the note tells anyone upgrading to remove the old app
   first. This is a deliberate cost of starting a clean fork line; do not silently reuse it.
 - **Occupied gate paths.** Upstream's first Plex release left `docs/release-notes/v0.1.0.md` and
-  `docs/release-audits/v0.1.0.md` in the tree. Those two files must be replaced by pointers to the
-  fork's documents under `docs/nuvio/`, and that replacement recorded in `MERGE-AUDIT.md`. The
+  `docs/release-audits/v0.1.0.md` in the tree. Those two files must be replaced by mirrored
+  copies of the fork's documents under `docs/nuvio/`, and that replacement recorded in
+  `MERGE-AUDIT.md`. The
   originals remain recoverable from upstream's repository and this fork's history.
 - **Lineage is recorded, not numbered.** `MERGE-AUDIT.md` names the exact upstream merge and what
   was kept. The app's identity comes from `com.nuvionative.app`, the product name and the About
   attribution, not from sharing upstream's version number.
 - Later releases increment this fork's own line: 0.1.1, 0.2.0, and so on. The tag always equals the
-  three version files, and the two pointers move with each release.
+  three version files, and the two mirrored copies move with each release.
 
 ## What the owner says, and what the agent does
 
@@ -51,7 +53,7 @@ agent reads this file and follows it; nothing is left to memory.
 
 1. Confirm the tree is clean, on `nuvio-native`, and in sync with origin. Run
    `./tools/cut-release-nuvio.sh [--replace] X.Y.Z`. It bumps the three version files, scaffolds the
-   note and audit, adds the two pointers and runs the linters. `--replace` is only needed when
+   note and audit, adds the two mirrored copies and runs the linters. `--replace` is only needed when
    upstream already occupies a gate path, as it does for v0.1.0.
 2. Fill the note. For the first fork release, `docs/nuvio/FEATURE.md` is the source for `What's new`:
    the whole fork is new. For later releases, use `git log v<previous>..HEAD` and write only
@@ -69,8 +71,8 @@ agent reads this file and follows it; nothing is left to memory.
 6. Stop. Tell the owner the Release is up; installing it on the TV is a separate, explicitly
    authorised action under the TV lock.
 
-Later releases advance the fork's own line: 0.1.1, 0.1.2, 0.2.0. The script, the two pointers and
-the tag always carry the same number.
+Later releases advance the fork's own line: 0.1.1, 0.1.2, 0.2.0. The script, the two mirrored
+copies and the tag always carry the same number.
 
 ## The five steps
 
@@ -80,12 +82,12 @@ the tag always carry the same number.
    is recorded in `MERGE-AUDIT.md`, not in the version string. For v0.1.0 the number was **lower**
    than the installed manual 0.10.0 build, so its note told upgraders to remove it first; and
    upstream's Plex v0.1.0 note and audit occupied the two gate paths, so that release's preparation
-   replaced them with pointers and recorded it in `MERGE-AUDIT.md`.
+   replaced them with mirrored copies and recorded it in `MERGE-AUDIT.md`.
 2. **Write the documents.** Copy the templates in `docs/nuvio/release-notes/` and
-   `docs/nuvio/release-audits/` to `v0.1.0.md`, fill them in, and keep them under `docs/nuvio/`.
+   `docs/nuvio/release-audits/` to `vX.Y.Z.md`, fill them in, and keep them under `docs/nuvio/`.
    Run the two linters before committing:
-   `python3 ci/check-package.py --lint-note docs/nuvio/release-notes/v0.1.0.md` and
-   `python3 ci/check-package.py --lint-audit docs/nuvio/release-audits/v0.1.0.md`.
+   `python3 ci/check-package.py --lint-note docs/nuvio/release-notes/vX.Y.Z.md` and
+   `python3 ci/check-package.py --lint-audit docs/nuvio/release-audits/vX.Y.Z.md`.
 3. **Mirror the two documents.** `ci/check-package.py` looks for the note and audit at
    `docs/release-notes/vX.Y.Z.md` and `docs/release-audits/vX.Y.Z.md`, hardcoded, and
    `ci/source_bundle.py` refuses symlinks in tracked files. The canonical docs stay under
@@ -93,16 +95,18 @@ the tag always carry the same number.
    fails `make check` if a mirror is missing or differs. For v0.1.0 upstream's Plex documents
    already sat at those paths, so the preparation used `--replace` and recorded it in
    `MERGE-AUDIT.md`.
-4. **Commit, push, tag.** Commit the version bump, documents and pointers together. Push the branch.
-   Then `git tag v0.1.0` and `git push origin v0.1.0`. Watch Actions → build-ipk. If the run is
+4. **Commit, push, tag.** Commit the version bump, documents and mirrors together. Push the branch.
+   Then `git tag vX.Y.Z` and `git push origin vX.Y.Z`. Watch Actions → build-ipk. If the run is
    red, fix it and make a new tag — a public stable tag is never deleted or reused.
 5. **Publish and install.** The workflow attaches the `.ipk`, `ipk.sha256` and the Homebrew
-   Channel manifest `com.nuvionative.app.manifest.json` to the Release. Its body is auto-generated
-   from commit messages (`generate_release_notes: true`), so open the Release and replace that body
-   with the short owner-facing note from step 2, replacing `__IPK_SHA256__` with the hash in
-   `pkg/ipk.sha256`. Download the real `.ipk`, install it on the stable TV under the TV lock with
-   your explicit permission, and confirm the event log's first line says the stable id and
-   `features=release`. Hash comparison alone cannot tell the two installs apart, since both
+   Channel manifest `com.nuvionative.app.manifest.json` to the Release. Its body is rendered by
+   CI from the committed note at the gate path (`dist/body.md`: leading heading stripped,
+   `__IPK_SHA256__` already substituted with the built `.ipk` hash; `generate_release_notes: true`
+   only appends GitHub's generated notes after it), so no manual Release-body edit is needed.
+   **Install only under a separate explicit authorisation** (the prompt contract above does not
+   include it): download the real `.ipk`, install it on the stable TV under the TV lock, and
+   confirm the event log's first line says the stable id and `features=release`. Hash comparison
+   alone cannot tell the two installs apart, since both
    binaries are named `plxnative`.
 
 After publication, `.github/workflows/homebrew-repo.yml` serves the release through the fork's own

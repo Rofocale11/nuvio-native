@@ -5,7 +5,7 @@ import point is recorded in `MERGE-AUDIT-HISTORY.md`) that browses and plays con
 addons — the same addons a user configured in Nuvio — with PlxNative's GPU-rendered UI and native
 Starfish/ACB video pipeline.
 
-Current state: the product branch is `nuvio-native`; the current stable release is v0.1.1 and the
+Current state: the product branch is `nuvio-native`; the current stable release is v0.1.2 and the
 shipping engine is v0.1.5 after the reverted v0.1.7 migration. The current upstream merge point and its gate
 results are recorded in `MERGE-AUDIT.md`. The sections below are snapshots, not claims about a
 future commit. Dated delivery history lives in `HANDOFF.md` and `VALIDATION.md`; the upstream
@@ -63,7 +63,7 @@ conflict surface is in `MERGE-AUDIT-HISTORY.md`.
   `language.json`) are read once as migration sources and written into redb. DB8 records cannot
   be migrated — no helper is available to read them — so anything that lived only there starts
   fresh.
-- Torrents (`infoHash`): played through the **in-process C engine** (`libsbengine.so`, `dlopen`ed
+- Torrents (`infoHash`): played through the **in-process C++ engine** (`libsbengine.so`, `dlopen`ed
   beside the binary by `plx_stremio::sbengine`, never linked). `boot::start_p2p_service` starts it
   on a parked thread with durable swarm state and a RAM-backed payload window; the shim resolves a
   stream with `sbengine::resolve_stream` and serves it on the engine's own loopback Range URL.
@@ -180,9 +180,10 @@ sidecar:
 - `META_CACHE` and `ENRICH_CACHE` — one TTL-enveloped JSON row per `(type, id)` written by the
   shim's `MetaCache` / `EnrichCache` (`pmsshim/src/shim_store.rs`), each carrying its own `at`
   unix-seconds stamp and an in-memory warm copy. On open the shim reads both the enveloped rows and
-  the pre-envelope raw JSON of earlier builds (`decode_cached`, `:415-423`), deletes the expired
-  ones from redb and rewrites the live ones under an envelope (`:447-476`, `:616-645`). The row's own
-  `at` stays authoritative for in-memory freshness (`:483-485`, `:640-642`). The old
+  the pre-envelope raw JSON of earlier builds (`decode_cached`, `:447-449`), deletes the expired
+  ones from redb and rewrites the still-plain-JSON live ones under an envelope (`:499-516`,
+  `:679-695`). The row's own `at` stays authoritative for in-memory freshness (`:488`, `:524`,
+  `:669`, `:702`). The old
   `meta-cache.jsonl` / `enrich-cache.jsonl` files are read **once** as migration sources only when
   the redb table is empty; nothing writes them any more.
 - `IMDB_IDS` — the old generic TTL table, retained in `nuvio-store` and still used by its own
@@ -237,6 +238,6 @@ runner dedups by `(sid, rk)` for 60 s and releases the key if the worker is refu
 
 - appid `com.nuvionative.app` (debug: `com.nuvionative.app.debug`), title "Nuvio Native". Installs
   beside `space.nuvio.webos`; never touches it.
-- Packaging version is **0.1.1** — `pkg/appinfo.json`, `ipkroot/ctl/control` and the Cargo
+- Packaging version is **0.1.2** — `pkg/appinfo.json`, `ipkroot/ctl/control` and the Cargo
   manifests agree, and `requiredPermissions` is empty because the app declares no DB8/keymanager
   service. Earlier 0.8.0 package names in the dated docs are historical.

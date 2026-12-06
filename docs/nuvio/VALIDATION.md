@@ -7,7 +7,8 @@ recorded in `MERGE-AUDIT.md`, not against a future commit. The product branch is
 The current upstream merge point, its landing commit and its gate results live in `MERGE-AUDIT.md`.
 The earlier 146-step gates — all ok (app 1491, `plx_media` 2501, `plx_screens` 2347, `plx_data`
 1667 and `plx_plex` 839; Python harness 753 tests) — and the `ci/test_disk_budget.py` flake an
-earlier run hit and a later pass removed are recorded in the dated sections below. The current
+earlier run hit and a later pass removed are summarised here; the dated sections below record
+those runs without repeating every per-crate figure. The current
 stable release is v0.1.2 and the shipping engine is v0.1.5 after the reverted v0.1.7 migration. A count in a dated
 section is evidence for that tree, not for today's — rerun `make check` before claiming a pass.
 The stable-install high-bitrate playback and RAM measurements, and the buffer-sizing comparison
@@ -176,7 +177,9 @@ from session state, restart, readback verification and rejected writes. Shim tes
 cover image passthrough, actual HEVC/DV/track metadata and decision refusal.
 
 Fresh synthetic UI anchors pass Targets and Resolve (six replays, zero differences).
-The shipping Rust feature set passes `cargo +nightly check --lib --no-default-features`.
+The shipping Rust feature set passes `make check-nodef` (pinned `1.100.1` toolchain,
+`--no-default-features --features play-uri,play-feed`; a bare `--no-default-features` drops the
+playback backends).
 The complete `make check` gate passed: all 79 auxiliary steps and the 443-test Python
 harness at this snapshot (146 steps and a 753-test harness at that time), plus the
 default and hostsim Rust suites and lint checks. Representative
@@ -207,7 +210,7 @@ all three fresh synthetic fixtures passed both replay modes with zero difference
 
 ## Stable release
 
-Historical 0.8.0 package (the release line is now at v0.1.1) built with
+Historical 0.8.0 package (the release line is now at v0.1.2) built with
 `source ~/.cargo/env; make FLAVOR=stable RELEASE=1 ipk`.
 
 Install `com.nuvionative.app` with `tools/nv-tv.py`, import the same addons into that

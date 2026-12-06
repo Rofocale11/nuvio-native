@@ -123,7 +123,7 @@ Gates ran after the post-merge fixes; they are evidence for this tree, not for a
   intentionally-empty routes remain explicit.
 - **Checked sign-out**: `Account::sign_out` returns `Result`, clears memory + TV PINs +
   preferences + canonical `nuvio.redb` session, and is exposed as `POST /nuvio/sign-out`. Separate
-  application-level `plx_session::clear_for_erase` is unchanged.
+  application-level `plx_plex::plex::session::clear_for_erase` is unchanged.
 - **Shim shutdown**: `shim_http::serve_handle` / `Server::shutdown` and `Handle::shutdown` stop
   accepting connections, drain in-flight HTTP requests, and join the listener. Inner workers remain
   detached; no claim of full worker draining.

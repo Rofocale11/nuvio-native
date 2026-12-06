@@ -31,8 +31,10 @@ impl TmdbClient {
 }
 ```
 
-`Result`/`Error` come from `plx_stremio::model`. Every network method returns `Err(Error::NoAddon)`
-on an unconfigured client **before** touching the HTTP door, so an unset key makes no request.
+`Result`/`Error` come from `plx_stremio::model`. A network call on an unconfigured client returns
+`Err(Error::NoAddon)` **before** touching the HTTP door, so an unset key makes no request — but
+`movie_id`/`series_id` short-circuit first: a direct TMDB id (`tmdb:N`, numeric) returns
+`Ok(Some(N))` and any other non-`tt` id `Ok(None)`, configured or not.
 `Debug` on the client prints only `configured`, never the key.
 
 ### Types
@@ -41,7 +43,9 @@ All public serde types derive `Clone, Debug, Default, Serialize, Deserialize`, c
 `#[serde(default)]` at the container level, and have all fields `pub`, so a missing field never
 fails a whole response. The fields are exactly:
 
-- `TmdbCast { id, name, character, profile_path }` — the Role array; `id` is the synthetic person key.
+- `TmdbCast { id, name, character, profile_path }` — TMDB's cast row (the shim builds Plex
+  `Role[]` rows from it); `id` is TMDB's person id — the synthetic person key
+  (`TMDB_PERSON_KEY_BASE + id`) is made downstream in the shim.
 - `TmdbCredit { id, name, title, overview, poster_path, backdrop_path, release_date, first_air_date, character, job, department, profile_path, media_type }` — one combined-credit row. `TmdbCredit::movie()` / `::show()` turn it into the WORK the person appeared in, so a filmography row shows that title's poster, synopsis and year rather than the person's face.
 - `TmdbGenre { id, name }`, `TmdbCollectionRef { id, name }`, `TmdbMovie { id, title, overview, release_date, runtime, backdrop_path, poster_path, genres, belongs_to_collection }`, `TmdbCollection { id, name, overview, poster_path, backdrop_path, parts }`.
 - `TmdbShow { id, name, overview, first_air_date, backdrop_path, poster_path, genres }` — a show spells a movie's `title`/`release_date` as `name`/`first_air_date`.
@@ -74,8 +78,10 @@ clears wholesale — a bound on work/memory, never on reachable content.
 `direct_tmdb_id` resolves `tmdb:123`, `123` and `tmdb603` locally with no request. IMDb `tt…` ids
 go through `GET /find/{id}?external_source=imdb_id`, cached under the same key for both helpers
 (one request serves both). `movie_id` reads `movie_results`; `series_id` reads `tv_results` from
-that same answer. Using `movie_id` for a series returns `None` and silently drops the cast, so
-always pick the helper that matches the kind. `crate::addons::content_level_id` first strips
+that same answer. On the `/find` path, using `movie_id` for a series returns `None` and drops
+the cast, so match the helper to the kind for IMDb ids. A direct `tmdb:N`/numeric series id is
+the exception: it returns `Some(N)` from either helper, and the caller then goes to `/movie/{n}`
+or `/tv/{n}` accordingly. `crate::addons::content_level_id` first strips
 episode suffixes (`tt0944947:1:2` → `tt0944947`). The shim checks `Meta::moviedb_id` (Cinemeta's
 `moviedb_id`) before either helper, so a Cinemeta title never reaches `/find`.
 

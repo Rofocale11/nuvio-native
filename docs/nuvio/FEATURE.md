@@ -26,14 +26,16 @@ decode — are named in the last section and are not counted as fork additions.
   and opens the Library Type menu; choosing one lists only that catalog. Genres come from the addon
   when declared and are matched in memory otherwise; Popularity keeps the catalog's own order.
   Real PMS servers and failed addon loads keep the original Type menu as a fallback.
-- The Library tab is grid-only; Home shelves are unaffected. The Sort menu always offers
-  Popularity, Rating, Release Date and Title, with TMDB's genre list merged into the filter. On the
+- The Library tab is grid-only; Home shelves are unaffected. On the Nuvio shim the Sort menu
+  offers whatever the catalog section advertises — Popularity, Rating, Release Date and Title
+  for ordinary addons, but only Popularity and Rating for the builtin Cinemeta — with TMDB's
+  genre list merged into the filter. On the
   Nuvio shim, Date Added is hidden because addons provide no real added-at date; a local first-seen
   timestamp would not be meaningful to viewers.
 - **Streams instead of "Play Version".** A two-level picker — addon, then that addon's streams —
   is shared by the detail page's Streams pill, the player's `…` menu and Home hero Play. Back walks
   one level at a time. Source rows are grouped by addon; the upstream quality ladder is not used.
-- Torrents are resolved and played by an **in-process C engine** (`libsbengine.so`) loaded by the
+- Torrents are resolved and played by an **in-process C++ engine** (`libsbengine.so`) loaded by the
   app itself. It is the only streaming engine: there is no Node `server.js` and no separate webOS
   service. If the library cannot load, torrents are unavailable on that install rather than
   silently falling back. Debrid-resolved HTTP URLs play directly.
@@ -91,7 +93,9 @@ decode — are named in the last section and are not counted as fork additions.
   1920×1080 canvas, with viewer size, tone and position preferences.
 - Audio and subtitle language preferences, auto-selection and forced-subtitle choices are stored
   in the fork's single durable store and applied at the first launch of the day without a network
-  round trip. `nuvio-session.json` remains only for local per-install overrides.
+  round trip. `nuvio-session.json` is read only as a one-time legacy migration input when no
+  redb session doc exists; nothing writes it, and local per-install overrides live in that same
+  redb row.
 - Codec handling: where the TV has no native path, the app converts DTS, TrueHD and Opus to
   stereo 48 kHz PCM in Auto. The Nuvio probe marks those tracks decodable so the shim does not
   refuse them; a TV that can decode a codec natively keeps using its own decoder. Dolby Vision
@@ -128,8 +132,9 @@ decode — are named in the last section and are not counted as fork additions.
   same `nuvio.redb` (older flat rows migrate as profile 1). Content caches and the ratingKey table
   stay shared.
 - **Who's watching?** is both the boot picker and a fork-owned Settings page. The picker shows the
-  account's circular avatars; a known, unlocked previous profile can skip it even with Auto Sign
-  In off, while a TV-locked profile or an unloaded snapshot always opens it. Settings > Who's
+  account's circular avatars; a known, seated previous profile skips it only with Auto Sign In
+  on — with Auto Sign In off, a multi-profile account still opens the picker — while a
+  TV-locked profile or an unloaded snapshot always opens it. Settings > Who's
   watching? adds, renames and deletes slots, picks an avatar, shares profile 1's main addons with
   a child profile, and sets or clears a TV PIN. Slot 1 cannot be deleted. Writes send the complete
   roster with `p_client_max_profiles: 6`; a refresh keeps the row under the cursor and an affected
@@ -170,7 +175,7 @@ These exist to build, verify and drive the app; none of them is a product featur
 
 The previous fork's file described an earlier tree. The following are no longer true here:
 addon configuration in a DB8 kind via the authenticated storage helper (now one `nuvio.redb`, no
-permissions); a P2P webOS service or Node streaming server (both retired, in-process C engine
+permissions); a P2P webOS service or Node streaming server (both retired, in-process C++ engine
 only); trailer demuxing by upstream's demuxer (now fork-owned Rust, though the Node resolver for
 the YouTube pair remains); runtime knobs from `/media/developer/plxnative-fork.conf` (no longer
 referenced); 50 MiB video / 4 MiB audio decode buffers (current engine budgets are 32 MiB window

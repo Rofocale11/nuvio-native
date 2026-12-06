@@ -47,8 +47,9 @@ offer 0.1.1 as an update to a 0.10.0 install.
   entry. NOTE on triggering: a `release: published` event does NOT fire for a release created by
   `build-ipk.yml`, because GitHub never starts a workflow from an event caused by `GITHUB_TOKEN`.
   The feed is therefore chained on `workflow_run`: it runs when `build-ipk` completes successfully
-  on a `v*` tag push. The push trigger only fires on changes to this workflow,
-  `ci/nuvio_homebrew.py`, `ci/dependencies.json` or `ci/check-python-steps.txt`. Manual re-run
+  on a `v*` tag push. There is no `push` trigger: editing this workflow,
+  `ci/nuvio_homebrew.py`, `ci/dependencies.json` or `ci/check-python-steps.txt` does not rebuild
+  the feed — only a successful `v*` `build-ipk` run or a manual dispatch does. Manual re-run
   (and checking `https://rofocale11.github.io/nuvio-native/com.nuvionative.app.manifest.json`
   serves the new version with matching sha256) stays available:
   `gh workflow run homebrew-repo.yml -R Rofocale11/nuvio-native`.

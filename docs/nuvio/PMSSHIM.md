@@ -42,7 +42,8 @@ The shim is the adapter that lets the unchanged client talk to that world. It ha
 
 1. **A real loopback HTTP server.** It binds `127.0.0.1:<port>` on a dedicated OS thread
    (`rust-modules/pmsshim/src/shim_core.rs:67-70`, `:99-102`); the Plex data layer dials it through
-   libcurl's transport (`plex/src/http.rs:10-14`). Inside the shim, dispatch is a direct Rust call
+   the plaintext transport (raw TCP via `plx_net::stream`; libcurl serves https —
+   `plex/src/http.rs:10-14`). Inside the shim, dispatch is a direct Rust call
    to `Shim::handle`, not a second network hop (`shim_core.rs:99-101`).
 2. **A content seam.** `Backend` (`shim_backend.rs:23-86`) is the only way the shim asks for
    catalogs, metadata, streams and subtitles. The shipping implementation wraps
@@ -53,7 +54,7 @@ The shim is the adapter that lets the unchanged client talk to that world. It ha
    (`rust-modules/src/app/nuvio.rs:307-329`, `:336-388`, `:421`; `app/watchlist_io.rs:37-43`).
 
 The shim is **not** a Plex Media Server, a plex.tv service or a transcoder. It publishes upstream's
-wire identifiers unchanged (`X-Plex-*`, `ratingKey`, PMS routes, `plx_plex::identity::PRODUCT`);
+wire identifiers unchanged (`X-Plex-*`, `ratingKey`, PMS routes, `plx_plex::plex::identity::PRODUCT`);
 rebranding never changes a byte on the wire (`docs/nuvio/AGENTS.md:13-22`).
 
 ## 2. Boot, address and lifecycle
@@ -122,9 +123,9 @@ path into segments and matches on `(method, segments)` (`shim_pms.rs:6811-6827`,
 PMS payloads are wrapped by `container()` into `{"MediaContainer": …}` with `size` for `Metadata`,
 `Directory`, `Hub`, `SearchResult`, `CreditGroup`, and `Stream`. `Extras.Metadata` is PMS-shaped;
 `Extras.Video` is retained as an additive Nuvio alias. An unmatched path is logged and answered with **404**; intentionally
-empty known routes remain explicit. Only `Content-Length`/`Connection` and paging
-headers (`X-Plex-Container-Start/Size`, via `q_or_header`) are read from the request
-(`shim_http.rs:38-40`, `:148`, `:154`; `shim_pms.rs:935-945`).
+empty known routes remain explicit. Only `Content-Length`/`Connection`, paging
+headers (`X-Plex-Container-Start/Size`, via `q_or_header`) and — for byte-proxy requests —
+`Range` (§9.7) are read from the request (`shim_http.rs:38-40`, `:148`, `:154`; `shim_pms.rs:935-945`).
 
 ## 4. Identity, account and profiles
 
@@ -179,8 +180,9 @@ in-flight revalidation from overwriting the new list.
 audio/subtitle preference fields under `profile`, because upstream's playback plan reads them from
 this route while Settings reads `/api/v2/user/profile`; answering only the latter left the player's
 Subtitles > Search page with no language and it defaulted to English. `/api/v2/resources` advertises
-exactly one owned server with the loopback connection (`shim_account.rs:532-542`), with a local
-roster fallback when signed out (`:544-553`). The real Nuvio roster is projected into Plex-shaped
+exactly one owned server with the loopback connection (`shim_account.rs::resources`, no signed-in
+check and so no fallback); the local roster fallback when signed out (`local_home_users()`) belongs
+to `/api/v2/home/users` (`home_users()`), not this route. The real Nuvio roster is projected into Plex-shaped
 tiles by pure helpers (`shim_account.rs:558-574`; `shim_profiles.rs:50-72`); `shim_profiles` is the
 IO-free uuid↔index/avatar/settings projection layer (`shim_profiles.rs:1-8`, `:13-46`, `:93-101`).
 
@@ -355,7 +357,7 @@ pass through unchanged
    `id = ratingKey*1000 + index` and a `Part` whose `key` is `/library/parts/<pid>/…` and whose
    `file` is the release filename (not a filesystem path) (`shim_media.rs:334-416`, `:411`).
    Label guesses fill codec/resolution fields (`:353-393`); there are no addon-supplied chapter/intro/credit
-   markers and no `protocol` field in those rows. Fork Nuvio: a stream whose CONTAINER has a named opening or final credits chapter (common in BluRay REMUXes) contributes a PMS `Marker` row (Skip Intro / Up Next); whichever kind the chapter names did not supply is filled from IntroDB's public `/segments` reply (intro → intro, recap → its own `recap` marker with a "Skip Recap" pill, outro → credits), keyed by IMDb id + aired-order season/episode (`shim_introdb.rs`), then from SkipDB's outro as the last crowd-sourced fallback. Both crowd-sourced reads are warm-on-miss and cached off the metadata path, so the first read never waits and a file's own chapter still wins. The whole chapter list is also published as PMS `Chapter[]` rows, so the player's Chapters strip works for files that carry them — generic `Chapter N` titles do NOT become markers. The 30-second synthesized tail remains the last fallback of all.
+   markers and no `protocol` field in those rows. Fork Nuvio: a stream whose CONTAINER has a named opening or final credits chapter (common in BluRay REMUXes) contributes a PMS `Marker` row (Skip Intro / Up Next); whichever kind the chapter names did not supply is filled from IntroDB's public `/segments` reply (intro → intro, recap → its own `recap` marker with a "Skip Recap" pill, outro → credits), keyed by IMDb id + aired-order season/episode (`shim_introdb.rs`), then from SkipDB's outro as the last crowd-sourced fallback. Both crowd-sourced reads are warm-on-miss and cached off the metadata path, so the first read never waits and a file's own chapter still wins. The whole chapter list is also published as PMS `Chapter[]` rows, so the player's Chapters strip works for files that carry them — generic `Chapter N` titles do NOT become markers. The 10-second synthesized tail remains the last fallback of all.
 4. **Real probe.** The app installs `prober()` (`app/nuvio.rs:303-329`, `:485-546`) backed by
    `plx_nuvio_probe::probe_url`, which opens a private curl transfer at byte 0, wraps it in AVIO and
    calls libavformat (`nuvio-probe/src/lib.rs:291-354`). There is no HEAD request.
@@ -497,7 +499,7 @@ are two ways to use it, plus the live agent profile beside it:
 - `plxnative-nuviofake` is a full synthetic boot (compiled out of release): a private empty
   `nuvio-synthetic.redb` installed before `session::load`, `Config{synthetic:true, data_dir:None,
   torrent_server:None, p2p_enabled:false}`, `FakeBackend`, no account reads/writes and a dev-PMS
-  identity path to Home (`nuvio-debug.rs`; `app/nuvio.rs`; `shim_core.rs:80-98`).
+  identity path to Home (`nuvio_debug.rs`; `app/nuvio.rs`; `shim_core.rs:80-98`).
   Arm `plxnative-nuviofake` in the instance root to drive it.
 - `plxnative-nuviolive` is the agent host loop, also compiled out of release (`nuvio_debug.rs`'s
   `Mode::Live`). It keeps the sealed identity, private redb and dev-PMS path, but installs the REAL
@@ -572,7 +574,7 @@ are not reused. Remaining cleanup still needs a product call before anyone edits
    detached threads for process lifetime (§2). Full worker draining is still open; this is not
    claimed by the current HTTP shutdown.
 8. `Account::sign_out` has a checked `POST /nuvio/sign-out` route and clears canonical session,
-   preferences and TV PINs. **Resolved:** no longer dead code. Full `plx_session::clear_for_erase`
+   preferences and TV PINs. **Resolved:** no longer dead code. Full `plx_plex::plex::session::clear_for_erase`
    remains the application-level sign-out path; this shim route is separate.
 
 ## 16. Corrections made to the other documents

@@ -17,7 +17,7 @@ reverted. Facts that supersede the snapshot:
 - Every durable record is in **one `nuvio.redb`** — no DB8, no `plxstorage` helper, no DB8
   permission grant. Self-heal quarantines unreadable canonical records; a 50 MiB soft budget
   sheds only cache rows. References to DB8 restoration below describe the pre-migration builds.
-- Torrents run through the **in-process C engine** (`libsbengine.so`, no Node fallback), not a
+- Torrents run through the **in-process C++ engine** (`libsbengine.so`, no Node fallback), not a
   separate Stremio-compatible server. Settings > Playback has a P2P switch (absent key means ON)
   and Settings > Addons lists/flips installed addons; Default quality, Direct Play and Playback
   engine rows are hidden, not deleted. A torrent/debrid diagnostics panel replaced the inert
@@ -43,7 +43,7 @@ reverted. Facts that supersede the snapshot:
   but hides viewer-facing Date Added on Nuvio content because a cache timestamp is not source
   recency. The closable gaps
   have host regression pins, and the IntroDB marker path was also confirmed on the owner's set; their
-  device evidence is in `VALIDATION.md`.
+  device evidence is in `release-audits/v0.1.1.md` (and `v0.1.2.md`), not `VALIDATION.md`.
 
 Repo / current fork: https://github.com/Rofocale11/nuvio-native. Commit as
 `Rofocale11 <131918567+Rofocale11@users.noreply.github.com>` with no AI

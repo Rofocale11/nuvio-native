@@ -10,8 +10,8 @@ the shim (`plx_pmsshim`) must do for that to work. Read with `ARCHITECTURE.md`.
 **302 `Location: <stream url>`** → the player follows it:
 
 - plaintext hop chain in `plx_net::stream::redirect::open_following`; the first https hop is
-  handed to `curlio` (libcurl), which follows any further hops itself (max 5 total, never
-  https → http);
+  handed to `curlio` (libcurl), which follows any further hops itself (max 5 redirects followed
+  after the first request, never https → http);
 - **credentials never cross origin**: the `X-Plex-Token` query pair and the credential header
   block ride a hop only when scheme+host+port equal the shim's; a third-party host gets exactly
   what its `Location` spells (`stream_redirect.rs` module doc; curlio `next_hop`);
@@ -36,7 +36,8 @@ the same fallback**.
 
 The route, the Load payload (`"video":"H265"`, `"audio":"AC3 PLUS"`), the audio-track pick and
 the Dolby Vision presentation are all derived from PMS metadata **before** the stream opens
-(`engine::start_bufferfeed_inner` reads `route::stream_vcodec/stream_acodec`). A label-guessed
+(`player::route_start::start_bufferfeed_inner`, via `feed_open`'s capture, reads
+`route::stream_vcodec/stream_acodec`). A label-guessed
 codec that is wrong makes the Load declare the wrong decoder and stall. So:
 
 ```rust
@@ -50,8 +51,10 @@ duration, size, the video track (codec, WxH, fps, bit depth, profile, `color_trc
 `plx_media_codecs::ffi::boot()` — it is the same single ABI table the demuxer uses, not a second
 one. The shim runs it when the player asks `/video/:/transcode/universal/decision`
 for an item (a detail read also pre-probes the leading stream in the background), and emits the PMS
-fields from it. `ProbeCache` keys by scheme+host+path with the query stripped — torrents by content
-and file index — for 30 min, so a re-signed CDN URL for the same file reuses the verdict. Content
+fields from it. `ProbeCache` keys by scheme+host+path with the query stripped (except
+`*.googlevideo.com`, which keeps `id`+`itag`) — torrents by content and file index. The 30-min
+TTL applies only to URL-keyed entries; content-keyed verdicts never expire, so a re-signed CDN
+URL for the same file reuses the verdict. Content
 verdicts survive a relaunch; a plain-URL failure is cached for that window, while a content-keyed
 failure and a googlevideo failure are never cached so a slow swarm or a throttled trailer edge can
 recover. Line anchors below are snapshots — prefer the symbol when one drifts:
@@ -65,7 +68,7 @@ recover. Line anchors below are snapshots — prefer the symbol when one drifts:
 | `Stream(type 2)` per audio track, in order: `codec`, `channels`, `languageCode`, `title`, `default`/`selected` | `p.audio` (`profile` 60 → `DTS-HD MA`, 30 on eac3/truehd → Atmos `title`/`displayTitle`) |
 | `Stream(type 3)` per embedded sub, in order: `codec`, `languageCode`, `title`, `forced`, `default` | `p.subtitles` |
 | `Part.size`, `Part.duration`, `Media.duration` | `p.size`, `p.duration_ms` |
-| `Chapter[]` and `Marker[]` (intro / recap / credits) | `p.chapters` (all chapters read during the same probe) and markers in precedence order: a named chapter, then IntroDB (intro, recap and outro by IMDb id + aired-order S/E; the recap is its own `recap` marker with a "Skip Recap" pill, offered alongside the intro), then SkipDB `outro`, then the 30-second synthesized tail |
+| `Chapter[]` and `Marker[]` (intro / recap / credits) | `p.chapters` (all chapters read during the same probe) and markers in precedence order: a named chapter, then IntroDB (intro, recap and outro by IMDb id + aired-order S/E; the recap is its own `recap` marker with a "Skip Recap" pill, offered alongside the intro), then SkipDB `outro`, then the 10-second synthesized tail |
 
 Until the probe answers, label guesses are acceptable for the **detail page** only; a play must
 not start on guessed fields. The Nuvio route fetches this decision BEFORE queueing or
@@ -100,8 +103,8 @@ in `play-feed/src/prime_profile.rs`; the only upstream player edit is one marked
 
 | profile | when | playable floor | pipe must fill | ceiling |
 |---|---|---|---|---|
-| `Initial` | fresh foreground Load | 3 s video / 2 s audio | ≥ 1.2× realtime | 12 s |
-| `Resume` | cold resume at a saved offset | 3 s / 1 s | ≥ 1.2× | 8 s |
+| `Initial` | fresh foreground Load | 3 s video / 2 s audio | none | 12 s |
+| `Resume` | cold resume at a saved offset | 3 s / 1 s | none | 8 s |
 | `Seek` | seek, reload, in-place rebase | 0.7 s / 0.3 s | ≥ 1.2× | 3 s |
 | `Preview` | hero trailer | one accepted AU | none | none |
 
@@ -176,7 +179,9 @@ observation on this set — not a rule that overrides a TV's native decoder.
 
 With the probe's `dovi` record in the PMS fields, `Dovi::presentation` behaves as on a Plex server:
 P8.x and P5 single-layer **declare** (when configd confirms DV) and direct play; **P7 (UHD BluRay
-remux, `el=true`) is refused** ("dual-layer") — the buffer feed carries one elementary stream.
+remux, `el=true`) converts to single-layer P8.1 and declares** when the base layer is
+cross-compatible (`bl_compat != 0`, as a UHD remux's 6 is) — the buffer feed carries one
+elementary stream; only an unconvertible P7 (e.g. `bl_compat == 0`) is refused ("dual-layer").
 **Decision (lead/playback): the player keeps upstream's rule; the shim does this:** to play a P7
 remux as HDR10 instead, the shim must **omit `DOVIELPresent`/all DOVI keys for a
 P7 stream whose `bl_compat` is 6 or 1 (HDR10 base)** — the route then direct-plays it as plain
@@ -264,7 +269,7 @@ See `VALIDATION.md` for the stable install's final checks.
 
 The contracts above still describe the shipped path. The current upstream merge point and its gate
 results are recorded in `MERGE-AUDIT.md`; earlier gate counts are dated snapshots in
-`VALIDATION.md` and `HANDOFF.md`. The current stable release is v0.1.1. The locally built stable
+`VALIDATION.md` and `HANDOFF.md`. The current stable release is v0.1.2. The locally built stable
 package carrying these changes was deployed with `make FLAVOR=stable RELEASE=1 deploy`
 — `verify-deploy: 50 files match` — and the owner confirmed it works. The three `transcoder.rs`
 lossy-gate failures mentioned in older validation notes were fixed by an earlier `make check`
