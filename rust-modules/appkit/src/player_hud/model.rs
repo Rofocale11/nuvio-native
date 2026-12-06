@@ -62,6 +62,11 @@ pub struct HudModel {
     pub sub_size: SubtitleSize,
     /// `plx_media::route::subtitle_position()`: the viewer's caption position pick.
     pub sub_position: SubtitlePosition,
+    // Fork Nuvio: the y (logical px) of the video picture's bottom edge this frame — the
+    // letterbox-aware `video_viewport` bottom (`SCR_H` full-frame or unknown). Auto's lift is
+    // derived from it; the app publishes it beside `sub_position` so the caption draws read one
+    // snapshot, never the session twice.
+    pub video_bottom: f32,
     /// `plx_media::player::subtitle_tone()`: the caption ink's tone.
     pub sub_tone: SubtitleTone,
     /// `plx_media::player::desired_sub_idx()`: the selected subtitle track, -1 when off.
@@ -111,6 +116,8 @@ impl Default for HudModel {
             loading: false,
             sub_size: SubtitleSize::default(),
             sub_position: SubtitlePosition::default(),
+            // Fork Nuvio: an idle process has no picture, so the bottom is the frame's (Auto = Low).
+            video_bottom: plx_ui::consts::SCR_H,
             sub_tone: SubtitleTone::default(),
             sub_sel: -1,
             controls: super::state::Controls::NONE,

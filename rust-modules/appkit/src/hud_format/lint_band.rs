@@ -102,17 +102,19 @@ fn finding(cx: &LangCtx<'_>, band_top: f32, limit: f32, found: Option<(BandExten
 /// exact-once edits, the code and pointer the edit must yield.
 #[cfg(test)]
 pub(super) const INVALID: &[super::lint::testing::InvalidCase] = &[
-    // classic with its whole block lifted 200 px (inset 13 -> 213): the control row's top, 792, becomes 592,
-    // above the highest top (about 645) a three-line caption at the largest size and position still fits under.
+    // classic with its whole block lifted 240 px (inset 13 -> 253): the control row's top, 792, becomes 552,
+    // above the highest top (566) a three-line caption at the largest size and position still fits under.
     // A row whose top is above the bound has less than 600 px above it (the menus' `NEED_H`) however it got
     // there, so its Audio and More menus leave the Above side and stop sharing an edge with the Subtitles one:
     // the two `also` are that consequence (`lint_menus`, M4), not a second defect
+    // Fork Nuvio: the lift deepened from 200 to 240 because the corrected subtitle presets
+    // lowered the bound from about 645 to 566 — at 200 the row would no longer violate it.
     InvalidCase {
         name: "classic lifted: the control row's top is above the caption bound",
         code: "HUD-E1201",
         pointer: "/layout/block/0/cells/1/segment/items/2",
         base: Base::Classic,
-        edits: &[(r#""inset": 13,"#, r#""inset": 213,"#)],
+        edits: &[(r#""inset": 13,"#, r#""inset": 253,"#)],
         langs: &[],
         skew: 0.0,
         also: &[
@@ -297,11 +299,11 @@ mod tests {
         let names: Vec<&str> = ctx.rects.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["extent", "band", "limit"]);
         let limit = min_controls_top_y();
-        assert_eq!(ctx.rects[0].y, 592.0, "the control row, lifted 200 px from classic's 792");
-        assert_eq!(ctx.rects[1].y, 592.0, "the band starts where the extent does");
+        assert_eq!(ctx.rects[0].y, 552.0, "the control row, lifted 240 px from classic's 792");
+        assert_eq!(ctx.rects[1].y, 552.0, "the band starts where the extent does");
         assert_eq!(ctx.rects[2].y, limit);
         assert_eq!(ctx.rects[2].h, SCR_H - limit);
-        assert!(found[0].message.contains("592") && found[0].message.contains(&limit.to_string()), "{}", found[0].message);
+        assert!(found[0].message.contains("552") && found[0].message.contains(&limit.to_string()), "{}", found[0].message);
     }
 
     /// A scan that found no extent at the band's top still reports the violation, at the layout root.

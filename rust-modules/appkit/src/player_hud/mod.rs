@@ -45,7 +45,7 @@ use plx_machine::machine::Measure;
 // shared with the synthesized ASS header (plan `libass-text-subs` §2.5, PR 5a).
 pub use plx_media::player::text_style::{HudBand, CAPSULE_BOTTOM_Y};
 use plx_media::player::text_style::{
-    position_lift, size_scale, wrap_width, CAPTION_ANCHOR_LINES, CAPTION_FACE, CAPTION_FLOOR_Y,
+    position_lift, position_lift_for, size_scale, wrap_width, CAPTION_ANCHOR_LINES, CAPTION_FACE, CAPTION_FLOOR_Y,
     CAPTION_INK_CLEARANCE, CAPTION_LINE_PITCH, CAPTION_TEXT_INSET, SUB_BASE_Y,
 };
 pub use state::*;
@@ -72,7 +72,9 @@ pub fn draw_subtitle_message(text: &str, hud_up: bool, band: HudBand, model: &Hu
         model.sub_size,
         model.sub_position,
         hud_up,
-        band,
+        // Fork Nuvio: stamp this frame's picture bottom so Auto lands over the picture, not
+        // the screen (the band is the one value every caption reader takes).
+        band.with_viewport_bottom(model.video_bottom),
         anchored_height(lines.len(), scale),
     );
     let lay = caption_layout(lines.len(), scale, baseline, floor);
@@ -113,7 +115,9 @@ fn caption_geometry_for_block(
 ) -> (f32, f32, f32) {
     let scale = size_scale(size);
     let rise = if hud_up { HudBand::clear_rise(band.rise_for(position), band.rest_limit(position), block_h) } else { 0.0 };
-    let baseline = (if hud_up { band.ceil_y } else { SUB_BASE_Y }) - position_lift(position) - rise;
+    // Fork Nuvio: Auto's lift is the picture's bottom bar (band-stamped), the fixed presets'
+    // own lift otherwise — `position_lift_for` is the one spelling both paths share.
+    let baseline = (if hud_up { band.ceil_y } else { SUB_BASE_Y }) - position_lift_for(position, band.viewport_bottom) - rise;
     let floor = if hud_up { band.ceil_y } else { CAPTION_FLOOR_Y };
     (scale, baseline, floor)
 }
@@ -191,7 +195,10 @@ impl CaptionLayout {
 
 /// The steps a caption block too tall for its area is stepped down through, as factors of the
 /// viewer's own size. The first step is that size, so a block that fits is drawn as it always was.
-const CAPTION_FIT_STEPS: [f32; 4] = [1.0, 0.875, 0.75, 0.625];
+const CAPTION_FIT_STEPS: [f32; 5] = [1.0, 0.875, 0.75, 0.625, 0.5];
+// Fork Nuvio: the 0.5 step — Low's baseline now rests on the floor itself, so the old ladder's
+// smallest step left a 6-line bespoke block ending past it; one more halving keeps the
+// "every line inside the floor" invariant the steps exist for.
 
 /// Place one caption block of `lines` lines at the viewer's `scale`, its bottom on `baseline` for a
 /// block of up to [`CAPTION_ANCHOR_LINES`] lines. A taller block keeps that anchor's top and grows
@@ -222,6 +229,9 @@ fn caption_layout(lines: usize, scale: f32, baseline: f32, floor: f32) -> Captio
 pub fn min_controls_top_y() -> f32 {
     use plx_plex::plex::session::{SubtitlePosition, SubtitleSize};
     let scale = SubtitleSize::LADDER.iter().map(|&s| size_scale(s)).fold(0.0, f32::max);
+    // Fork Nuvio: Auto contributes its fixed lift (0) here, deliberately — its real lift is
+    // the picture's bottom bar, which no package bound can promise room for; the safe-area
+    // clamps (`clear_rise`, the fit steps) absorb that overflow instead of rejecting packages.
     let raise = SubtitlePosition::LADDER.iter().map(|&p| position_lift(p)).fold(0.0, f32::max);
     // A block whose bottom is on y = 0 has its top at minus its height.
     let height = -caption_layout(CAPTION_ANCHOR_LINES, scale, 0.0, f32::MAX).top;

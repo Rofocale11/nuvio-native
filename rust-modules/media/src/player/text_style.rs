@@ -30,20 +30,29 @@ pub const CAPTION_MAX_W: f32 = SCR_W * 0.75;
 pub const CAPTION_ANCHOR_LINES: usize = 3;
 
 /// The gap between the bottom of the frame and the bottom of the bespoke caption block at the Low
-/// position (`SCR_H - SUB_BASE_Y`), and, symmetrically, the gap between the top of the frame and the
-/// top of the first line of a top-aligned cue ([`TOP_MARGIN_V`]). It is the geometry of the block
-/// the appkit draw places, which the Timing capsule is cleared against, so it is NOT the libass
-/// `MarginV` of the Low position: libass sets the same line on a different box ([`INK_TRIM`]).
-pub const BOTTOM_GAP: f32 = 100.0;
+/// position (`SCR_H - SUB_BASE_Y`). It is the geometry of the block the appkit draw places, which
+/// the Timing capsule is cleared against, so it is NOT the libass `MarginV` of the Low position:
+/// libass sets the same line on a different box ([`INK_TRIM`]).
+// Fork Nuvio: 15, after 100 then 54 then 20 — the owner tested both 54 and 20 on the panel
+// (20 accepted, then tightened) so Low now hugs the bottom edge with a 15 px gap (1.4% of the
+// 1080 panel). Basis: comfortably above the 12 px ink clearance the HUD ceiling keeps
+// (`CAPTION_INK_CLEARANCE`) and above the 3 px `INK_TRIM`, so descenders keep clear air;
+// accepted trade-off: a set with overscan still on could crop the lowest descenders
+// (streaming apps normally run overscan-free, and the owner — who sees the panel — chose
+// the lower side). Auto (below) reuses this same gap above the picture's bottom edge, so
+// full-frame Auto and Low coincide; top-aligned cues keep their own safe margin
+// ([`TOP_MARGIN_V`]), decoupled from this value.
+pub const BOTTOM_GAP: f32 = 15.0;
 
 /// How much nearer the frame's bottom libass's `MarginV` sits than [`BOTTOM_GAP`], so the ink
 /// baseline of a one-line cue lands where [`today_ink_baseline`] puts it. Fixed by the native
 /// golden (`ass::tests::synth`): with `MarginV = BOTTOM_GAP`, libass's Inter Bold baseline
 /// sat 3.56 / 3 / 2 / 2 px ABOVE today's at the four sizes (971 / 968 / 966 / 963 against
-/// 974.56 / 971 / 968 / 965 at Low), because the two layouts put the line on different boxes;
-/// shifting every size down by 3 px leaves each within 1. It costs 3 px of the clearance the HUD
-/// lift leaves under the band's ceiling (the lifted ink of "Hxg" ends about 2 px past it, today's
-/// "g" about 1).
+/// 974.56 / 971 / 968 / 965 at the then-Low baseline), because the two layouts put the line on
+/// different boxes; shifting every size down by 3 px leaves each within 1. It costs 3 px of
+/// the clearance the HUD lift leaves under the band's ceiling (the lifted ink of "Hxg" ends
+/// about 2 px past it, today's "g" about 1). The golden's relative offsets are unchanged by
+/// the gap's later moves (54, then 20): both layouts moved together.
 pub const INK_TRIM: f32 = 3.0;
 
 /// The inset the bespoke caption draw adds under a line's top (`player_hud::draw_caption_block`
@@ -65,7 +74,9 @@ pub const CAPTION_INK_CLEARANCE: f32 = 12.0;
 pub const CAPTION_SAFE_TOP_Y: f32 = 54.0;
 
 /// The `MarginV` of the top-aligned styles: independent of the Position setting.
-pub const TOP_MARGIN_V: f32 = BOTTOM_GAP;
+// Fork Nuvio: decoupled from `BOTTOM_GAP` (a top cue at 15 px would start above the safe
+// area `CAPTION_SAFE_TOP_Y`, which it was already at 20) — the top keeps the old 54 margin.
+pub const TOP_MARGIN_V: f32 = 54.0;
 
 /// Where the caption block sits with the transport DOWN, before the Position pick. With the
 /// transport UP it lifts to the ceiling of the HUD's [`HudBand`].
@@ -83,7 +94,7 @@ pub const SUB_BASE_Y: f32 = SCR_H - BOTTOM_GAP;
 /// the viewer's Position (`ceil_y - position_lift`) while no section is open, and
 /// `min(P, S - CAPTION_INK_CLEARANCE)` while one is, `S` being the resting top of everything the HUD
 /// has open. `rise[i]` is `P - limit` for Position `i` in [`SubtitlePosition::LADDER`] order (Low,
-/// Middle, High), so a Position that already clears the section has none, and the limit is `P - rise`
+/// Middle, High, Auto), so a Position that already clears the section has none, and the limit is `P - rise`
 /// exactly: a band with every `rise` zero leaves every reader's arithmetic as it was. The rise is
 /// motion (a spring the HUD steps, `player_hud::motion`), which is why it is a field of the value
 /// the readers take and not something they compute.
@@ -92,27 +103,39 @@ pub struct HudBand {
     pub ceil_y: f32,
     pub controls_top_y: f32,
     pub lift: f32,
-    pub rise: [f32; 3],
+    pub rise: [f32; 4],
+    // Fork Nuvio: the y of the video picture's bottom edge on this frame (the letterbox-aware
+    // `video_viewport` bottom, `SCR_H` for a full-frame picture). Auto's lift is derived from
+    // it, so it rides the band like the rise does: one value every caption reader already takes,
+    // stamped per frame by the player screen (which alone has the session), defaulting to the
+    // full frame in `from_controls_top` so a band nobody stamps behaves exactly as before.
+    pub viewport_bottom: f32,
 }
 
 impl HudBand {
     /// The one constructor: `ceil_y` and `lift` follow from the control row's top; nothing is open.
     pub const fn from_controls_top(controls_top_y: f32) -> Self {
         let ceil_y = controls_top_y - CAPTION_INK_CLEARANCE;
-        Self { ceil_y, controls_top_y, lift: SUB_BASE_Y - ceil_y, rise: [0.0; 3] }
+        Self { ceil_y, controls_top_y, lift: SUB_BASE_Y - ceil_y, rise: [0.0; 4], viewport_bottom: SCR_H }
     }
 
-    /// Classic's band: control row at 792, ceiling 780, lift 200 (`text_style::tests` pins them).
+    /// Classic's band: control row at 792, ceiling 780, lift 285 (`text_style::tests` pins them).
     pub const CLASSIC: Self = Self::from_controls_top(HUD_CONTROLS_TOP_Y);
 
     /// This band with the rise a section has lifted the captions by (one entry per Position).
-    pub const fn with_rise(self, rise: [f32; 3]) -> Self {
+    pub const fn with_rise(self, rise: [f32; 4]) -> Self {
         Self { rise, ..self }
+    }
+
+    // Fork Nuvio: stamp this frame's picture bottom (see the field). Clamped to the frame in
+    // `auto_lift`; a caller with no viewport yet passes `SCR_H`, which is the Low placement.
+    pub const fn with_viewport_bottom(self, bottom: f32) -> Self {
+        Self { viewport_bottom: bottom, ..self }
     }
 
     /// P: where the HUD-up limit of `position` sits with no section open.
     pub fn rest_limit(&self, position: SubtitlePosition) -> f32 {
-        self.ceil_y - position_lift(position)
+        self.ceil_y - position_lift_for(position, self.viewport_bottom)
     }
 
     /// The rise of `position`'s limit, before the safe-area clamp ([`clear_rise`](Self::clear_rise)).
@@ -123,7 +146,7 @@ impl HudBand {
     /// The rise each Position takes to stand `CAPTION_INK_CLEARANCE` above a block whose top edge is
     /// `block_top`: `max(0, P - (block_top - CAPTION_INK_CLEARANCE))`. A Position already above that
     /// takes none (Position gives way first).
-    pub fn rise_to_clear(&self, block_top: f32) -> [f32; 3] {
+    pub fn rise_to_clear(&self, block_top: f32) -> [f32; 4] {
         SubtitlePosition::LADDER.map(|p| (self.rest_limit(p) - (block_top - CAPTION_INK_CLEARANCE)).max(0.0))
     }
 
@@ -141,9 +164,13 @@ impl HudBand {
 /// bottom-anchored, so a three-line caption never overlaps the capsule.
 pub const CAPSULE_BOTTOM_Y: f32 = SUB_BASE_Y - CAPTION_ANCHOR_LINES as f32 * CAPTION_LINE_PITCH;
 
-/// The screen's bottom margin (`plx_ui::consts::MARGIN_Y`, which media cannot name): the lowest y
-/// a caption block may reach with the transport down.
-pub const CAPTION_FLOOR_Y: f32 = SCR_H - 54.0;
+/// The lowest y a caption block may reach with the transport down: Low's own baseline
+/// ([`SUB_BASE_Y`]), so a block of up to [`CAPTION_ANCHOR_LINES`] lines fits exactly and taller
+/// ones step down through the fit ladder instead of sinking past the edge.
+// Fork Nuvio: follows `BOTTOM_GAP` (15), not the old hard-coded 54 (`MARGIN_Y`) — with Low
+// hugging the bottom per the owner's panel test, a 54 floor would make every Low block
+// "overflow" and step down to the smallest size.
+pub const CAPTION_FLOOR_Y: f32 = SCR_H - BOTTOM_GAP;
 
 /// libass sizes a face by its OS/2 win metrics, not by its em: for the shipped Inter Bold,
 /// `(usWinAscent 2269 + usWinDescent 660) / unitsPerEm 2048`. A style's `Fontsize` is therefore
@@ -174,8 +201,39 @@ pub fn size_scale(size: SubtitleSize) -> f32 {
 pub fn position_lift(position: SubtitlePosition) -> f32 {
     match position {
         SubtitlePosition::Low => 0.0,
-        SubtitlePosition::Middle => 160.0,
-        SubtitlePosition::High => 320.0,
+        // Fork Nuvio: 120/240, not 160/320 — with Low now hugging the bottom edge (see
+        // `BOTTOM_GAP`), the old steps put Middle at 820 and High at 660, both reading too
+        // high. The bottoms (1065/945/825 HUD-down; 780/660/540 with the HUD up) are each
+        // one caption-line pitch pair (120 px = 2.5 Medium pitches) apart and every one lower
+        // than the preset it replaces.
+        SubtitlePosition::Middle => 120.0,
+        SubtitlePosition::High => 240.0,
+        // Fork Nuvio: Auto has no fixed lift — `position_lift_for` derives it from the picture
+        // bottom. 0 here keeps every fixed-preset reader (the synthesized header's `MarginV`,
+        // the HUD-package bound) answering for Auto exactly as for Low when no viewport is in
+        // hand; the draw then shifts Auto's regions by `auto_lift` (screens' `lift_dys`).
+        SubtitlePosition::Auto => 0.0,
+    }
+}
+
+/// Fork Nuvio: Auto's lift for a picture whose bottom edge sits at `viewport_bottom` (logical
+/// px, from `video_geometry::Aspect::fit` over the panel — the same rect the authored scripts
+/// and image subtitles are placed in). The caption block's bottom then stands `BOTTOM_GAP`
+/// above the picture's bottom edge: full-frame, that is Low's placement; a 2.39:1 film centred
+/// on the 16:9 panel (bottom at 940) lifts by the 140 px bottom bar. Clamped at 0, so a bottom
+/// at or below the frame's is Low, never a downward shift.
+pub fn auto_lift(viewport_bottom: f32) -> f32 {
+    (SUB_BASE_Y - (viewport_bottom - BOTTOM_GAP)).max(0.0)
+}
+
+/// Fork Nuvio: the lift of `position` on a picture ending at `viewport_bottom` — the fixed
+/// presets ignore the second argument, Auto is `auto_lift`. The one spelling every
+/// viewport-aware reader (today's baseline, the HUD band's limits, the bespoke caption draw)
+/// takes, so the two paths cannot drift apart on what Auto means.
+pub fn position_lift_for(position: SubtitlePosition, viewport_bottom: f32) -> f32 {
+    match position {
+        SubtitlePosition::Auto => auto_lift(viewport_bottom),
+        fixed => position_lift(fixed),
     }
 }
 
@@ -201,6 +259,13 @@ pub fn bottom_margin_v(position: SubtitlePosition) -> u32 {
 /// to tell a bottom region from a top or middle one.
 pub fn bottom_anchor_y(position: SubtitlePosition) -> f32 {
     SCR_H - bottom_margin_v(position) as f32
+}
+
+/// Fork Nuvio: `bottom_anchor_y` where the draw actually puts the block — for Auto, the
+/// header's Low-equivalent margin shifted up by `auto_lift` (the screens draw applies that shift
+/// to the regions, since the header is built from picks alone). Fixed presets ignore the bottom.
+pub fn bottom_anchor_y_for(position: SubtitlePosition, viewport_bottom: f32) -> f32 {
+    bottom_anchor_y(position) - (position_lift_for(position, viewport_bottom) - position_lift(position))
 }
 
 /// The `Fontsize` of the synthesized styles at `scale`: today's em times the Inter win ratio.
@@ -284,7 +349,8 @@ pub struct TodayBaseline {
 /// Port of `player_hud::caption_geometry_for` (with `hud_up` and a zero-height block) for a given `scale`, `position` and HUD `band`.
 pub fn today_baseline(position: SubtitlePosition, scale: f32, hud_up: bool, band: HudBand) -> TodayBaseline {
     let rise = if hud_up { band.rise_for(position) } else { 0.0 };
-    let baseline = (if hud_up { band.ceil_y } else { SUB_BASE_Y }) - position_lift(position) - rise;
+    // Fork Nuvio: Auto's lift comes from the band's stamped picture bottom (see `HudBand`).
+    let baseline = (if hud_up { band.ceil_y } else { SUB_BASE_Y }) - position_lift_for(position, band.viewport_bottom) - rise;
     let floor = if hud_up { band.ceil_y } else { CAPTION_FLOOR_Y };
     TodayBaseline { scale, baseline, floor }
 }
@@ -384,9 +450,11 @@ mod tests {
         let scales: Vec<f32> = SubtitleSize::LADDER.iter().map(|s| size_scale(*s)).collect();
         assert_eq!(scales, [0.78, 1.0, 1.25, 1.5, 1.8]);
         let lifts: Vec<f32> = SubtitlePosition::LADDER.iter().map(|p| position_lift(*p)).collect();
-        assert_eq!(lifts, [0.0, 160.0, 320.0]);
-        assert_eq!(SUB_BASE_Y, 980.0);
-        assert_eq!(CAPSULE_BOTTOM_Y, 836.0);
+        // Fork Nuvio: the corrected presets (see `position_lift`); Auto's fixed lift is 0 and
+        // its real lift is viewport-derived (`auto_places_above_the_picture_bottom`).
+        assert_eq!(lifts, [0.0, 0.0, 120.0, 240.0], "LADDER order: Auto, Low, Middle, High");
+        assert_eq!(SUB_BASE_Y, 1065.0);
+        assert_eq!(CAPSULE_BOTTOM_Y, 921.0);
     }
 
     /// `CLASSIC` is the constructor's value for today's control row, and today's three numbers.
@@ -396,10 +464,10 @@ mod tests {
         assert_eq!(HudBand::CLASSIC, HudBand::from_controls_top(HUD_CONTROLS_TOP_Y));
         assert_eq!(
             HudBand::CLASSIC,
-            HudBand { ceil_y: 780.0, controls_top_y: 792.0, lift: 200.0, rise: [0.0; 3] }
+            HudBand { ceil_y: 780.0, controls_top_y: 792.0, lift: 285.0, rise: [0.0; 4], viewport_bottom: SCR_H }
         );
         let band = HudBand::from_controls_top(700.0);
-        assert_eq!(band, HudBand { ceil_y: 688.0, controls_top_y: 700.0, lift: 292.0, rise: [0.0; 3] });
+        assert_eq!(band, HudBand { ceil_y: 688.0, controls_top_y: 700.0, lift: 377.0, rise: [0.0; 4], viewport_bottom: SCR_H });
         assert_eq!(band.ceil_y, band.controls_top_y - CAPTION_INK_CLEARANCE);
         assert_eq!(band.lift, SUB_BASE_Y - band.ceil_y);
     }
@@ -410,12 +478,15 @@ mod tests {
     fn the_rise_clears_the_block_and_gives_way_by_position() {
         let band = HudBand::CLASSIC;
         let rise = |top: f32| band.rise_to_clear(top);
-        assert_eq!(rise(1080.0), [0.0; 3], "no block");
-        assert_eq!(rise(668.0), [124.0, 0.0, 0.0], "built-in Info: only Low is in the way");
-        assert_eq!(rise(684.0), [108.0, 0.0, 0.0], "built-in Chapters");
-        assert_eq!(rise(600.0), [192.0, 32.0, 0.0], "a taller block reaches Middle too");
-        assert_eq!(rise(480.0), [312.0, 152.0, 0.0]);
-        assert_eq!(rise(300.0), [492.0, 332.0, 172.0], "…and High");
+        assert_eq!(rise(1080.0), [0.0; 4], "no block");
+        // Fork Nuvio: the corrected rests are 780/660/540 (Auto unstamped = Low's 780), so
+        // Middle now takes a small rise at Info where the old 620 took none. LADDER order:
+        // Auto, Low, Middle, High.
+        assert_eq!(rise(668.0), [124.0, 124.0, 4.0, 0.0], "built-in Info: Auto and Low are in the way");
+        assert_eq!(rise(684.0), [108.0, 108.0, 0.0, 0.0], "built-in Chapters");
+        assert_eq!(rise(600.0), [192.0, 192.0, 72.0, 0.0], "a taller block reaches Middle too");
+        assert_eq!(rise(480.0), [312.0, 312.0, 192.0, 72.0]);
+        assert_eq!(rise(300.0), [492.0, 492.0, 372.0, 252.0], "…and High");
         assert_eq!(band.with_rise(rise(668.0)).rise_for(SubtitlePosition::Low), 124.0);
         assert_eq!(HudBand::clear_rise(0.0, 780.0, 1000.0), 0.0, "no rise stays none, whatever the block");
         assert_eq!(HudBand::clear_rise(124.0, 780.0, 144.0), 124.0, "a block that fits keeps its rise");
@@ -442,11 +513,40 @@ mod tests {
     #[test]
     fn bottom_anchor_follows_position() {
         // BOTTOM_GAP less INK_TRIM, plus the Position lift.
-        assert_eq!(bottom_margin_v(SubtitlePosition::Low), 97);
-        assert_eq!(bottom_margin_v(SubtitlePosition::Middle), 257);
-        assert_eq!(bottom_margin_v(SubtitlePosition::High), 417);
+        // Fork Nuvio: corrected presets; Auto's header margin is Low's (its lift is applied at
+        // draw time), so its anchor here is Low's — `bottom_anchor_y_for` is the drawn anchor.
+        assert_eq!(bottom_margin_v(SubtitlePosition::Low), 12);
+        assert_eq!(bottom_margin_v(SubtitlePosition::Middle), 132);
+        assert_eq!(bottom_margin_v(SubtitlePosition::High), 252);
+        assert_eq!(bottom_margin_v(SubtitlePosition::Auto), 12);
         assert_eq!(bottom_anchor_y(SubtitlePosition::Low), SUB_BASE_Y + INK_TRIM);
-        assert_eq!(bottom_anchor_y(SubtitlePosition::High), 663.0);
+        assert_eq!(bottom_anchor_y(SubtitlePosition::High), 828.0);
+    }
+
+    /// Fork Nuvio: Auto puts the block's bottom `BOTTOM_GAP` above the picture's bottom edge —
+    /// the gap is preserved for a letterboxed picture, a full frame reads as Low, and the fixed
+    /// presets ignore the picture entirely. The block bottom is the baseline whatever the line
+    /// count, so a multiline block keeps the same gap.
+    #[test]
+    fn auto_places_above_the_picture_bottom() {
+        assert_eq!(auto_lift(SCR_H), 0.0, "full frame: no lift");
+        assert_eq!(auto_lift(940.0), 140.0, "2.39:1 centred on 16:9: the 140px bottom bar");
+        assert_eq!(position_lift_for(SubtitlePosition::Auto, 940.0), 140.0);
+        assert_eq!(position_lift_for(SubtitlePosition::Middle, 940.0), 120.0, "fixed presets ignore the picture");
+        assert_eq!(bottom_anchor_y_for(SubtitlePosition::Auto, 940.0), 928.0, "header anchor 1063 + INK_TRIM 3 - auto_lift 140");
+        assert_eq!(bottom_anchor_y_for(SubtitlePosition::High, 940.0), bottom_anchor_y(SubtitlePosition::High));
+
+        let letterboxed = HudBand::CLASSIC.with_viewport_bottom(940.0);
+        let down = today_baseline(SubtitlePosition::Auto, 1.0, false, letterboxed);
+        assert_eq!(down.baseline, 925.0, "940 - BOTTOM_GAP (15)");
+        assert_eq!(today_layout(3, 1.0, down.baseline).top + 3.0 * CAPTION_LINE_PITCH, down.baseline, "multiline keeps the gap");
+        let up = today_baseline(SubtitlePosition::Auto, 1.0, true, letterboxed);
+        assert_eq!(up.baseline, 640.0, "the HUD-up limit rises by the same bar");
+        assert_eq!(letterboxed.rest_limit(SubtitlePosition::Auto), 640.0);
+        assert_eq!(letterboxed.rise_to_clear(668.0), [0.0, 124.0, 4.0, 0.0], "Auto already clears Info on this picture");
+
+        let full = today_baseline(SubtitlePosition::Auto, 1.0, false, HudBand::CLASSIC);
+        assert_eq!(full.baseline, today_baseline(SubtitlePosition::Low, 1.0, false, HudBand::CLASSIC).baseline, "full-frame Auto is Low");
     }
 
     #[test]
@@ -454,10 +554,11 @@ mod tests {
         for position in SubtitlePosition::LADDER {
             let lift = position_lift(position);
             let down = today_baseline(position, 1.0, false, HudBand::CLASSIC);
-            assert_eq!((down.baseline, down.floor), (980.0 - lift, 1026.0));
+            // Fork Nuvio: Low now rests on the floor (1065), so baseline and floor meet there.
+            assert_eq!((down.baseline, down.floor), (1065.0 - lift, 1065.0));
             let up = today_baseline(position, 1.0, true, HudBand::CLASSIC);
             assert_eq!((up.baseline, up.floor), (780.0 - lift, 780.0));
-            // The HUD moves the baseline by the same 200 px at every position.
+            // The HUD moves the baseline by the same 285 px at every position.
             assert_eq!(down.baseline - up.baseline, HudBand::CLASSIC.lift);
         }
     }
@@ -494,20 +595,22 @@ mod tests {
 
     #[test]
     fn today_ink_baseline_sits_under_the_block_top() {
-        // 36 px face: line top 932, drawn at 936, baseline ceil(34.875) = 35 rows down.
-        assert_eq!(today_ink_baseline(SubtitlePosition::Low, 1.0, false, HudBand::CLASSIC), 971.0);
+        // 36 px face: line top 1017, drawn at 1021, baseline ceil(34.875) = 35 rows down.
+        // Fork Nuvio: every HUD-down row follows the baseline down to the 15 px gap.
+        assert_eq!(today_ink_baseline(SubtitlePosition::Low, 1.0, false, HudBand::CLASSIC), 1056.0);
         assert_eq!(today_ink_baseline(SubtitlePosition::Low, 1.0, true, HudBand::CLASSIC), 771.0);
-        assert_eq!(today_ink_baseline(SubtitlePosition::High, 1.0, false, HudBand::CLASSIC), 651.0);
+        assert_eq!(today_ink_baseline(SubtitlePosition::High, 1.0, false, HudBand::CLASSIC), 816.0);
         // 28 / 45 / 54 px faces, pitch 37.44 / 60 / 72.
-        assert!((today_ink_baseline(SubtitlePosition::Low, 0.78, false, HudBand::CLASSIC) - 974.56).abs() < 1e-3);
-        assert_eq!(today_ink_baseline(SubtitlePosition::Low, 1.25, false, HudBand::CLASSIC), 968.0);
-        assert_eq!(today_ink_baseline(SubtitlePosition::Low, 1.5, false, HudBand::CLASSIC), 965.0);
+        assert!((today_ink_baseline(SubtitlePosition::Low, 0.78, false, HudBand::CLASSIC) - 1059.56).abs() < 1e-3);
+        assert_eq!(today_ink_baseline(SubtitlePosition::Low, 1.25, false, HudBand::CLASSIC), 1053.0);
+        assert_eq!(today_ink_baseline(SubtitlePosition::Low, 1.5, false, HudBand::CLASSIC), 1050.0);
     }
 
     #[test]
     fn today_layout_anchors_at_three_lines() {
         let lay = today_layout(1, 1.0, SUB_BASE_Y);
-        assert_eq!((lay.face, lay.pitch, lay.top), (36, 48.0, 932.0));
+        // Fork Nuvio: 1017 since the baseline dropped to the 15 px gap (see `BOTTOM_GAP`).
+        assert_eq!((lay.face, lay.pitch, lay.top), (36, 48.0, 1017.0));
         assert_eq!(today_layout(3, 1.0, SUB_BASE_Y).top, CAPSULE_BOTTOM_Y);
         assert_eq!(today_layout(6, 1.0, SUB_BASE_Y).top, CAPSULE_BOTTOM_Y, "taller blocks keep the 3-line top");
         assert_eq!(today_layout(2, 1.5, SUB_BASE_Y).face, 54);
@@ -551,7 +654,8 @@ mod tests {
                 assert!(seen.insert(TextStyle { size, position, ..TextStyle::default() }.generation()), "{size:?} {position:?}");
             }
         }
-        assert_eq!(seen.len(), 15);
+        // Fork Nuvio: Auto is a fourth rung of the generation (5 sizes x 4 positions).
+        assert_eq!(seen.len(), 20);
         for tone in [SubtitleTone::White, SubtitleTone::Yellow] {
             for size in SubtitleSize::LADDER {
                 for position in SubtitlePosition::LADDER {
@@ -559,7 +663,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(seen.len(), 30, "the colour pick is part of the generation");
+        assert_eq!(seen.len(), 40, "the colour pick is part of the generation");
         assert_eq!(TextStyle::default().generation(), TextStyle { size: SubtitleSize::Medium, position: SubtitlePosition::Low, ..TextStyle::default() }.generation());
     }
 }

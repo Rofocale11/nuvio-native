@@ -178,6 +178,7 @@
   "settings.playback.subtitle_position.low": "Nisko",
   "settings.playback.subtitle_position.middle": "Pośrodku",
   "settings.playback.subtitle_position.high": "Wysoko",
+  "settings.playback.subtitle_position.auto": "Automatyczna",
   "settings.playback.subtitle_color": "Kolor napisów",
   "settings.playback.hdr_overlay": "Jasność nakładki HDR",
   "settings.playback.hdr_overlay.full": "100%",

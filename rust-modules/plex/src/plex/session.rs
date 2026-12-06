@@ -1141,7 +1141,8 @@ impl SubtitleSize {
     }
 }
 
-/// The persisted subtitle vertical placements, lowest first — one per profile, like [`SubtitleTone`].
+/// The persisted subtitle vertical placements (Auto first in the picker, then lowest first —
+/// see [`SubtitlePosition::LADDER`]) — one per profile, like [`SubtitleTone`].
 /// Absence is `Low`, which is where every build before this preference drew the caption
 /// (`media::player::text_style`'s fixed `SUB_BASE_Y` baseline, lifted to the HUD's `HudBand` ceiling). Only the plain-text caption draw
 /// moves with this; image (PGS/VobSub) captions and native ASS/SSA keep their own placement
@@ -1155,11 +1156,22 @@ pub enum SubtitlePosition {
     Middle,
     #[serde(rename = "high")]
     High,
+    // Fork Nuvio: Auto is appended after High rather than inserted, so every stored
+    // "low"/"middle"/"high" pick keeps its rung and an older build reads "auto" as
+    // unparseable (soft fallback to Low), never as a neighbouring preset.
+    #[serde(rename = "auto")]
+    Auto,
 }
 
 impl SubtitlePosition {
-    /// Every rung, lowest first — the order the picker lists them in.
-    pub const LADDER: [SubtitlePosition; 3] = [
+    /// Every rung in picker order: Auto first, then the fixed presets lowest first.
+    pub const LADDER: [SubtitlePosition; 4] = [
+        // Fork Nuvio: Auto heads the picker (owner's order on the TV); the presets follow
+        // lowest-first as ever. Safe to reorder because nothing persists by index — serde
+        // names are per-variant, `index()`/`from_index()` only translate within a run, and
+        // every positional consumer (the band's rise array, the generation) derives its
+        // order from this same LADDER.
+        SubtitlePosition::Auto,
         SubtitlePosition::Low,
         SubtitlePosition::Middle,
         SubtitlePosition::High,
@@ -1172,7 +1184,9 @@ impl SubtitlePosition {
     }
 
     pub fn index(self) -> u8 {
-        Self::LADDER.iter().position(|&p| p == self).unwrap_or(0) as u8
+        // Fork Nuvio: the fallback is Low's rung (1), not 0 — Auto took index 0 in the reorder
+        // above, and an unreachable fallback must still never name Auto by accident.
+        Self::LADDER.iter().position(|&p| p == self).unwrap_or(1) as u8
     }
 }
 

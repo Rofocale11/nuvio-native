@@ -836,6 +836,11 @@ fn hud_model(
         loading,
         sub_size: plx_media::route::subtitle_size(),
         sub_position: plx_media::route::subtitle_position(),
+        // Fork Nuvio: the picture's bottom edge this frame (the shared `video_viewport` fit,
+        // `SCR_H` when no aspect is known yet) — Auto's caption lift is derived from it beside
+        // the position pick it qualifies, in this one snapshot the draws read.
+        video_bottom: plx_media::player::video_viewport(ps, plx_media::player::text_style::SCR_W as i32, plx_media::player::text_style::SCR_H as i32)
+            .map_or(plx_media::player::text_style::SCR_H, |v| (v.y + v.height) as f32),
         sub_tone: plx_media::player::subtitle_tone(),
         sub_sel: plx_media::player::desired_sub_idx(),
         controls: plx_appkit::player_hud::Controls::now(ps),

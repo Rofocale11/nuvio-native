@@ -178,6 +178,7 @@
   "settings.playback.subtitle_position.low": "Нізка",
   "settings.playback.subtitle_position.middle": "Пасярэдзіне",
   "settings.playback.subtitle_position.high": "Высока",
+  "settings.playback.subtitle_position.auto": "Аўтаматычна",
   "settings.playback.subtitle_color": "Колер субцітраў",
   "settings.playback.hdr_overlay": "Яркасць інтэрфейсу ў HDR",
   "settings.playback.hdr_overlay.full": "100%",

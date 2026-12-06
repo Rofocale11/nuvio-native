@@ -88,7 +88,9 @@ UI_ENUMS = {
     'direct_play_mode': ('auto', 'forced', 'disabled'),
     'subtitle_tone': ('white', 'yellow', 'grey_85', 'grey_70', 'grey_55', 'grey_40', 'grey_28'),
     'subtitle_size': ('small', 'medium', 'large', 'extra_large', 'huge'),
-    'subtitle_position': ('low', 'middle', 'high'),
+    # Fork Nuvio: 'auto' appended at the end, matching the enum's variant order in
+    # plex/src/plex/session.rs (Auto added last; no existing value changes spelling or index).
+    'subtitle_position': ('low', 'middle', 'high', 'auto'),
     'hdr_overlay_brightness': ('full', 'three_quarters', 'half'),
     'next_episode_mode': ('countdown', 'after_credits', 'off'),
     'skip_interval': ('5s', '10s', '15s', '30s', '60s'),

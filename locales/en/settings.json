@@ -719,6 +719,10 @@
     "value": "High",
     "description": "Subtitle position picker option: the caption sits near the top of the safe area."
   },
+  "settings.playback.subtitle_position.auto": {
+    "value": "Auto",
+    "description": "Subtitle position picker option: the caption sits a small gap above the bottom edge of the video picture itself, following its aspect ratio (above the letterbox bar on a wide film)."
+  },
   "settings.playback.subtitle_color": {
     "value": "Subtitle color",
     "description": "Settings, consent or sign-in UI: the color of the client-rendered subtitle caption's text (white, yellow or a gray)."

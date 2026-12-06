@@ -1037,7 +1037,9 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 // as the springs above, so it starts on the frame their appear does
                 let open = self.hud.sections.bits();
                 let block_top = if open != 0 { self.hud_geometry(cx).open_top() } else { None };
-                self.row.follow_captions(open, self.compiled.band(), block_top);
+                // Fork Nuvio: stamped with the picture bottom, so Auto's rise spring aims from
+                // its letterboxed rest limit (the same stamp `caption_band` draws with).
+                self.row.follow_captions(open, self.compiled.band().with_viewport_bottom(self.model.video_bottom), block_top);
                 self.row.step_appear(*tick, &mut fx.present());
                 // …and the strip's Shelf on the same Tick as the spring that carries it in, not while that spring is
                 // still held at appear 0: the panel's card began to pop with its fade, not ahead of it
@@ -2567,7 +2569,9 @@ impl PlayerScreen {
     /// ([`HudMotion::caption_rise`](player_hud::motion::HudMotion::caption_rise)). It is read on every drawn
     /// frame, so it asks the compile for the value itself and builds no report.
     fn caption_band(&self) -> plx_media::player::text_style::HudBand {
-        self.compiled.band().with_rise(self.row.caption_rise())
+        // Fork Nuvio: stamp this frame's picture bottom (from the published model) so Auto's
+        // limit and rise follow the letterbox, in this one builder every caption draw reads.
+        self.compiled.band().with_rise(self.row.caption_rise()).with_viewport_bottom(self.model.video_bottom)
     }
 
     /// Which of the HUD's three transport groups holds `elem` — the failure row and the repair

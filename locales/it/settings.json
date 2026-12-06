@@ -176,6 +176,7 @@
   "settings.playback.subtitle_position.low": "Bassa",
   "settings.playback.subtitle_position.middle": "Centrale",
   "settings.playback.subtitle_position.high": "Alta",
+  "settings.playback.subtitle_position.auto": "Automatica",
   "settings.playback.subtitle_color": "Colore sottotitoli",
   "settings.playback.hdr_overlay": "Luminosità dell’interfaccia in HDR",
   "settings.playback.hdr_overlay.full": "100%",

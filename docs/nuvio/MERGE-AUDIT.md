@@ -91,6 +91,14 @@ reports no misplaced markers.
 - Test-only parity relaxations on the fork's picker and header preview are marked in place with
   `Fork Nuvio:` comments in `alt_sources_tests.rs`, `widgets_glass_budget_tests.rs` and
   `library/header_tests.rs`.
+- `locales/<tag>/settings.json` (all 14 shipped tags) — one added key each,
+  `settings.playback.subtitle_position.auto`, naming the fork's Auto subtitle-position rung;
+  each language reuses its own `settings.resolution.auto` word. JSON carries no comment syntax,
+  so there is no inline marker; on an upstream merge re-apply the key beside `...position.high`
+  if upstream's catalog rewrite drops it. The Rust surface of the same change (enum rung,
+  geometry, band/model plumbing, captures) is marked `Fork Nuvio:` in place in `session.rs`,
+  `text_style.rs`, `player_hud/{mod,model,motion,caption_rise}.rs`, `track_menu.rs`,
+  `screens/src/player/{mod,ass_subtitles}.rs`, `app/run.rs` and the `lint_band` fixture lift.
 
 ## Gate results on the merged tree
 

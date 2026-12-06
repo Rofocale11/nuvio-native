@@ -176,6 +176,7 @@
   "settings.playback.subtitle_position.low": "Baixo",
   "settings.playback.subtitle_position.middle": "Meio",
   "settings.playback.subtitle_position.high": "Alto",
+  "settings.playback.subtitle_position.auto": "Automática",
   "settings.playback.subtitle_color": "Cor das legendas",
   "settings.playback.next_episode": "Próximo episódio",
   "settings.playback.next_episode.countdown": "Contagem decrescente A seguir",

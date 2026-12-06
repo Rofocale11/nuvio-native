@@ -812,7 +812,8 @@ fn live_cell_indices_are_pinned() {
         assert_eq!(SUBTITLE_SIZE.raw(), index, "{size:?}");
     }
     assert_eq!(SubtitleSize::from_index(250), SubtitleSize::Medium);
-    for (position, index) in [(SubtitlePosition::Low, 0), (SubtitlePosition::Middle, 1), (SubtitlePosition::High, 2)] {
+    // Fork Nuvio: Auto heads the ladder (index 0); Low follows at 1.
+    for (position, index) in [(SubtitlePosition::Auto, 0), (SubtitlePosition::Low, 1), (SubtitlePosition::Middle, 2), (SubtitlePosition::High, 3)] {
         restore_subtitle_position(position);
         assert_eq!(SUBTITLE_POSITION.raw(), index, "{position:?}");
     }
@@ -889,7 +890,8 @@ fn unrestored_cells_hold_their_seeds() {
     assert_eq!(SKIP_INTERVAL.raw(), 1);
     assert_eq!(DECK_PRESS.raw(), 0);
     assert_eq!(SUBTITLE_SIZE.raw(), 1);
-    assert_eq!(SUBTITLE_POSITION.raw(), 0);
+    // Fork Nuvio: seed raw is Low's index (1) since Auto took index 0 — the read below stays Low.
+    assert_eq!(SUBTITLE_POSITION.raw(), 1);
     assert_eq!(QUALITY.raw(), 1);
     assert_eq!(quality(), Quality::Original);
     assert_eq!(direct_play_mode(), DirectPlayMode::Auto);

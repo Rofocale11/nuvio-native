@@ -1445,12 +1445,13 @@ fn caption_lines_stay_inside_the_wrap_width() {
 
 /// `text_style::today_baseline`/`today_layout` are a port of `caption_geometry_for`/`caption_layout`
 /// with hard-coded constants (the synthesized ASS header is built from them); this pins that the
-/// port and the code it replaces cannot drift: 3 positions x 5 sizes x HUD up/down, 1-3 lines.
+/// port and the code it replaces cannot drift: 4 positions x 5 sizes x HUD up/down, 1-3 lines.
 #[test]
 fn text_style_baseline_ties_to_caption_geometry_and_layout() {
     use plx_media::player::text_style::{today_baseline, today_layout};
     use plx_plex::plex::session::{SubtitlePosition, SubtitleSize};
-    assert_eq!(CAPTION_FLOOR_Y, SCR_H - plx_ui::consts::MARGIN_Y, "media hard-codes the screen margin");
+    // Fork Nuvio: the floor follows the 15px Low gap now, not the old MARGIN_Y hard-code.
+    assert_eq!(CAPTION_FLOOR_Y, plx_media::player::text_style::SUB_BASE_Y, "the floor is Low's baseline");
     assert_eq!((plx_media::player::text_style::SCR_W, plx_media::player::text_style::SCR_H), (SCR_W, SCR_H));
     for band in [HudBand::CLASSIC, HudBand::from_controls_top(700.0)] {
         let mut n = 0;
@@ -1469,7 +1470,7 @@ fn text_style_baseline_ties_to_caption_geometry_and_layout() {
                 }
             }
         }
-        assert_eq!(n, 30);
+        assert_eq!(n, 40);
     }
 }
 
@@ -1515,14 +1516,14 @@ fn image_sub_lift_follows_the_band() {
 
 /// **`min_controls_top_y`**: the highest row top for which the largest block (three lines at the
 /// largest size, the highest position) is still inside `SAFE`. The number is computed, not
-/// estimated: 54 (SAFE top) + 3 x 48 x 1.8 (block) + 320 (position) + 12 (clearance) = 645.2, up
-/// to the whole pixel 646. A band exactly there keeps the block on screen through
+/// estimated: 54 (SAFE top) + 3 x 48 x 1.8 (block) + 240 (position) + 12 (clearance) = 565.2, up
+/// to the whole pixel 566. A band exactly there keeps the block on screen through
 /// `caption_geometry_for` and `hud_lift`; one px higher does not.
 #[test]
 fn min_controls_top_y_is_where_the_largest_block_just_fits() {
     use plx_plex::plex::session::{SubtitlePosition, SubtitleSize};
     let bound = min_controls_top_y();
-    assert_eq!(bound, 646.0);
+    assert_eq!(bound, 566.0);
     assert!(bound <= HudBand::CLASSIC.controls_top_y, "classic's own row passes");
     let (size, position) = (SubtitleSize::Huge, SubtitlePosition::High);
     let top_of_block = |band: HudBand| {
@@ -1585,13 +1586,14 @@ fn a_three_line_caption_keeps_its_size_and_position() {
     let lay = caption_layout(3, 1.0, SUB_BASE_Y, CAPTION_FLOOR_Y);
     assert_eq!(lay.face, 36);
     assert_eq!(lay.pitch, 48.0);
-    assert_eq!(lay.top, 836.0);
-    assert_eq!(lay.line_top(0), 836.0);
-    assert_eq!(lay.line_top(2), 932.0);
+    // Fork Nuvio: the baseline dropped to the 15 px gap (see `BOTTOM_GAP`).
+    assert_eq!(lay.top, 921.0);
+    assert_eq!(lay.line_top(0), 921.0);
+    assert_eq!(lay.line_top(2), 1017.0);
     let one = caption_layout(1, 1.0, SUB_BASE_Y, CAPTION_FLOOR_Y);
-    assert_eq!((one.face, one.top), (36, 932.0), "one line sits on the baseline");
+    assert_eq!((one.face, one.top), (36, 1017.0), "one line sits on the baseline");
     let two = caption_layout(2, 1.0, SUB_BASE_Y, CAPTION_FLOOR_Y);
-    assert_eq!((two.face, two.top), (36, 884.0));
+    assert_eq!((two.face, two.top), (36, 969.0));
 }
 
 /// **A six-line block at the default size is too tall for the area below the capsule, so it
@@ -1611,7 +1613,8 @@ fn a_six_line_block_steps_down_and_keeps_every_line() {
 fn a_block_too_tall_for_any_step_keeps_all_its_lines() {
     let lay = caption_layout(12, 1.5, SUB_BASE_Y, CAPTION_FLOOR_Y);
     assert_eq!(lay.lines, 12);
-    assert_eq!(lay.face, (36.0 * 1.5 * CAPTION_FIT_STEPS[3]).round() as i32, "smallest step");
+    // Fork Nuvio: the ladder gained a 0.5 step (see `CAPTION_FIT_STEPS`); the smallest is last.
+    assert_eq!(lay.face, (36.0 * 1.5 * CAPTION_FIT_STEPS[CAPTION_FIT_STEPS.len() - 1]).round() as i32, "smallest step");
 }
 
 /// **The Timing capsule's y is the same for a 1, 3 or 6-line caption.** Its bottom edge is
@@ -1619,7 +1622,7 @@ fn a_block_too_tall_for_any_step_keeps_all_its_lines() {
 /// capsule.
 #[test]
 fn the_capsule_edge_is_fixed_and_a_taller_block_grows_away_from_it() {
-    assert_eq!(CAPSULE_BOTTOM_Y, 836.0);
+    assert_eq!(CAPSULE_BOTTOM_Y, 921.0);
     for n in [1usize, 3, 6] {
         let lay = caption_layout(n, 1.0, SUB_BASE_Y, CAPTION_FLOOR_Y);
         assert!(
@@ -1924,7 +1927,8 @@ mod caption_rise_pins {
     use std::sync::Arc;
     use super::command::Section;
 
-    const LOW: usize = 0;
+    // Fork Nuvio: Auto heads the LADDER now, so Low's rise index is 1.
+    const LOW: usize = 1;
 
     fn top_of(c: &Compiled, open: u8) -> Option<f32> {
         geometry(c, open, ControlSlot::Discs(Controls::NONE), true, false).open_top()
@@ -2009,19 +2013,21 @@ mod caption_rise_pins {
     }
 
     /// The table, classic's rows, exact at the settled limit through the real reader, for each Position.
+    // Fork Nuvio: the rests are the corrected presets' (780/660/540); Middle now rises 4 px
+    // at Info (rest 660 vs limit 656) where the old 620 cleared it outright.
     #[test]
     fn classic_rows_of_the_table_settle_exactly() {
         let mut rig = classic();
-        same(rig.limits(), [780.0, 620.0, 460.0], "HUD up, nothing open");
+        same(rig.limits(), [780.0, 660.0, 540.0], "HUD up, nothing open");
         rig.open(OPEN_INFO);
         rig.settle();
-        same(rig.limits(), [656.0, 620.0, 460.0], "built-in Info (668)");
+        same(rig.limits(), [656.0, 656.0, 540.0], "built-in Info (668)");
         rig.close(0, Section::Info);
         rig.settle();
-        same(rig.limits(), [780.0, 620.0, 460.0], "the last close returns to P");
+        same(rig.limits(), [780.0, 660.0, 540.0], "the last close returns to P");
         rig.open(OPEN_CHAPTERS);
         rig.settle();
-        same(rig.limits(), [672.0, 620.0, 460.0], "built-in Chapters (684)");
+        same(rig.limits(), [672.0, 660.0, 540.0], "built-in Chapters (684)");
     }
 
     /// The image reader (Low's ceiling, no Position) and the bespoke reader land on the same limit, and the HUD
@@ -2070,15 +2076,15 @@ mod caption_rise_pins {
         rig.settle();
         rig.open(OPEN_CHAPTERS);
         rig.settle();
-        same(rig.limits(), [656.0, 620.0, 460.0], "Info -> Chapters holds");
+        same(rig.limits(), [656.0, 656.0, 540.0], "Info -> Chapters holds");
 
         let mut rig = classic();
         rig.open(OPEN_CHAPTERS);
         rig.settle();
-        same(rig.limits(), [672.0, 620.0, 460.0], "Chapters");
+        same(rig.limits(), [672.0, 660.0, 540.0], "Chapters");
         rig.open(OPEN_INFO);
         rig.settle();
-        same(rig.limits(), [656.0, 620.0, 460.0], "Chapters -> Info rises 16 px");
+        same(rig.limits(), [656.0, 656.0, 540.0], "Chapters -> Info rises 16 px");
 
         let mut rig = reference();
         let p = [Pos::Low, Pos::Middle, Pos::High].map(|p| rig.c.band().rest_limit(p));
@@ -2095,7 +2101,7 @@ mod caption_rise_pins {
         rig.close(0, Section::Info);
         rig.settle();
         same(rig.limits(), p, "the last close returns to P");
-        assert_eq!(rig.m.caption_rise(), [0.0; 3], "and exactly at rest");
+        assert_eq!(rig.m.caption_rise(), [0.0; 4], "and exactly at rest");
     }
 
     /// Opening with a taller section first, then a shorter one: the shorter does not lower it.
@@ -2116,8 +2122,8 @@ mod caption_rise_pins {
         let mut rig = classic();
         for _ in 0..120 {
             rig.frame();
-            assert_eq!(rig.m.caption_rise(), [0.0; 3]);
-            assert_eq!(rig.limits(), [780.0, 620.0, 460.0]);
+            assert_eq!(rig.m.caption_rise(), [0.0; 4]);
+            assert_eq!(rig.limits(), [780.0, 660.0, 540.0]);
         }
     }
 

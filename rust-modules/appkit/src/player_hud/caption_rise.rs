@@ -25,16 +25,20 @@ use plx_machine::motion;
 use plx_media::player::text_style::HudBand;
 use plx_ui::popover::K_APPEAR;
 
-/// The rise per Position (Low, Middle, High) and the spring that moves it.
+/// The rise per Position (Low, Middle, High, Auto) and the spring that moves it.
 #[derive(Clone, Copy, Debug)]
 pub struct CaptionRise {
-    rise: [f32; 3],
-    vel: [f32; 3],
-    target: [f32; 3],
+    // Fork Nuvio: four entries — Auto is a fourth Position rung with its own spring, like the rest.
+    rise: [f32; 4],
+    vel: [f32; 4],
+    target: [f32; 4],
     /// The lowest block top of every state visited while a section has been open, `None` with none open.
     held_top: Option<f32>,
     /// The `ceil_y` the rest value was built on (NaN until the first call).
     ceil: f32,
+    // Fork Nuvio: the picture bottom the rest value was built on — Auto's rest limit moves with
+    // it, so a picture change mid-section retargets Auto's spring like a band swap does.
+    bottom: f32,
 }
 
 impl Default for CaptionRise {
@@ -45,7 +49,7 @@ impl Default for CaptionRise {
 
 impl CaptionRise {
     pub const fn new() -> Self {
-        Self { rise: [0.0; 3], vel: [0.0; 3], target: [0.0; 3], held_top: None, ceil: f32::NAN }
+        Self { rise: [0.0; 4], vel: [0.0; 4], target: [0.0; 4], held_top: None, ceil: f32::NAN, bottom: f32::NAN }
     }
 
     /// **Aim the springs** at the sections that are open now. `open` is `HudState::sections` as bits (`0`
@@ -61,13 +65,16 @@ impl CaptionRise {
         } else if let Some(top) = top {
             self.held_top = Some(self.held_top.map_or(top, |held| held.min(top)));
         }
-        if self.ceil != band.ceil_y {
+        // Fork Nuvio: the rest key is the band's ceiling AND the picture bottom (Auto's rest
+        // limit follows the bottom, so a new picture retargets like a swapped package).
+        if self.ceil != band.ceil_y || self.bottom != band.viewport_bottom {
             self.ceil = band.ceil_y;
+            self.bottom = band.viewport_bottom;
             if self.held_top.is_none() {
-                *self = Self { ceil: band.ceil_y, ..Self::new() };
+                *self = Self { ceil: band.ceil_y, bottom: band.viewport_bottom, ..Self::new() };
             }
         }
-        self.target = self.held_top.map_or([0.0; 3], |held| band.rise_to_clear(held));
+        self.target = self.held_top.map_or([0.0; 4], |held| band.rise_to_clear(held));
     }
 
     /// **Step the springs**, once per frame from the same call that steps the sections' appear. `hold` is
@@ -77,7 +84,7 @@ impl CaptionRise {
         if hold {
             return;
         }
-        for i in 0..3 {
+        for i in 0..4 {
             motion::spring(&mut self.rise[i], &mut self.vel[i], self.target[i], K_APPEAR, t, present);
             if !motion::moving(self.rise[i], self.target[i], self.vel[i], t.dt()) {
                 let changed = self.rise[i] != self.target[i] || self.vel[i] != 0.0;
@@ -92,13 +99,13 @@ impl CaptionRise {
     }
 
     /// The rise the captions are drawn at this frame, per Position.
-    pub fn presented(&self) -> [f32; 3] {
+    pub fn presented(&self) -> [f32; 4] {
         self.rise
     }
 
     /// Where the springs are headed (a test reads it; nothing in a draw does).
     #[cfg(any(test, feature = "test-support"))]
-    pub fn target(&self) -> [f32; 3] {
+    pub fn target(&self) -> [f32; 4] {
         self.target
     }
 

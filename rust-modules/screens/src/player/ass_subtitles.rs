@@ -162,7 +162,11 @@ impl AssSubtitles {
             });
         }
         let origin = self.frame_origin;
-        let aligns = if lift && origin.is_text() {
+        // Fork Nuvio: an Auto text frame needs its alignment classes with the HUD down too —
+        // Auto shifts its bottom regions by the picture's bottom bar in that state, which
+        // `lift_dys` can only do for regions it knows are bottom-anchored.
+        let want_aligns = origin.is_text() && (lift || matches!(origin, ass::Origin::Text(style) if style.position == plx_plex::plex::session::SubtitlePosition::Auto));
+        let aligns = if want_aligns {
             aligns_for(&mut self.aligns, frame.serial, || ass::published_aligns(frame.serial))
         } else {
             UNKNOWN_ALIGNS
@@ -255,13 +259,17 @@ fn lift_dys(
     dys.clear();
     dys.resize(regions.len(), 0.0);
     let ass::Origin::Text(style) = origin else { return };
-    if !lift || !aligns.bottom {
+    // Fork Nuvio: Auto's ever-present shift — the picture's bottom bar, from the band's stamped
+    // picture bottom — on top of the HUD lift. Zero for the fixed presets (their lift is
+    // already in the header's `MarginV`), so every number below is theirs exactly as before.
+    let auto_dy = text_style::position_lift_for(style.position, band.viewport_bottom) - text_style::position_lift(style.position);
+    if !aligns.bottom || (!lift && auto_dy == 0.0) {
         return;
     }
     let pitch = text_style::CAPTION_LINE_PITCH * style.scale();
     // `dys` doubles as the "moves" mark (-1) until the lift is known.
     if aligns.middle || aligns.top {
-        let bottom_edge = text_style::bottom_anchor_y(style.position) - pitch / 2.0;
+        let bottom_edge = text_style::bottom_anchor_y_for(style.position, band.viewport_bottom) - pitch / 2.0;
         let mut merged = false;
         for (dy, &(y, h)) in dys.iter_mut().zip(regions) {
             if (y + h) as f32 >= bottom_edge {
@@ -296,8 +304,10 @@ fn lift_dys(
     // instead, at its own size). The one shared delta is the same for every region that moves.
     let position = style.position;
     let height = (moving_bottom(regions, dys).unwrap_or(top) - top) as f32;
-    let rise = HudBand::clear_rise(band.rise_for(position), band.rest_limit(position), height);
-    let lift = (band.lift + rise).min(top.max(0) as f32);
+    let rise = if lift { HudBand::clear_rise(band.rise_for(position), band.rest_limit(position), height) } else { 0.0 };
+    // Fork Nuvio: Auto's bottom-bar shift rides under the HUD lift (and stands alone with the
+    // HUD down); the clamp keeps the group on the screen in either state.
+    let lift = (auto_dy + if lift { band.lift + rise } else { 0.0 }).min(top.max(0) as f32);
     for dy in dys.iter_mut().filter(|d| **d != 0.0) {
         *dy = -lift;
     }
@@ -438,8 +448,9 @@ mod tests {
                 let plain = line_at(style, 0);
                 let deep = line_at(style, 12);
                 let dys = dys_of(ass::Origin::Text(style), true, &[plain, deep], BOTTOM);
-                assert_eq!(dys, [-200.0, -200.0], "{position:?} {size:?}");
-                assert_eq!(HudBand::CLASSIC.lift, 200.0);
+                // Fork Nuvio: the band lift is 285 since Low hugs the bottom edge.
+                assert_eq!(dys, [-285.0, -285.0], "{position:?} {size:?}");
+                assert_eq!(HudBand::CLASSIC.lift, 285.0);
             }
         }
     }
@@ -499,8 +510,10 @@ mod tests {
     #[test]
     fn a_bottom_cue_stands_on_the_limit_the_open_section_leaves() {
         let table = [
-            (668.0, [656.0, 620.0, 460.0]), // built-in Info
-            (684.0, [672.0, 620.0, 460.0]), // built-in Chapters
+            // Fork Nuvio: rests 780/660/540 with Auto at Low's (unstamped band), capped by S - 12;
+            // LADDER order is Auto, Low, Middle, High.
+            (668.0, [656.0, 656.0, 656.0, 540.0]), // built-in Info
+            (684.0, [672.0, 672.0, 660.0, 540.0]), // built-in Chapters
         ];
         for (top, limits) in table {
             let band = HudBand::CLASSIC.with_rise(HudBand::CLASSIC.rise_to_clear(top));
@@ -527,7 +540,8 @@ mod tests {
         let (y, h) = line_at(style, 0);
         let regions = [(y - h, h), (y, h), (100, 48)];
         let dys = dys_in(band, text(style), true, &regions, TOP_AND_BOTTOM);
-        assert_eq!(dys, [-324.0, -324.0, 0.0], "the two lines of the block move together, the top sign stays");
+        // Fork Nuvio: band lift 285 + Low's Info rise 124.
+        assert_eq!(dys, [-409.0, -409.0, 0.0], "the two lines of the block move together, the top sign stays");
     }
 
     /// Where the lifted block's top would cross the safe area the rise stops: the block overlaps the section.
@@ -564,13 +578,36 @@ mod tests {
         assert_eq!(dys_of(text(style), false, &[line_at(style, 0)], BOTTOM), [0.0]);
     }
 
+    /// Fork Nuvio: Auto's bottom cue stands the picture's bottom bar above the header's
+    /// Low-equivalent resting place — with the HUD down, with it up (bar + band lift), and
+    /// beside a top cue — while a full-frame picture does not move it at all.
+    #[test]
+    fn auto_cues_stand_over_the_picture_with_the_hud_down_and_up() {
+        let style = style(SubtitleSize::Medium, SubtitlePosition::Auto);
+        let band = HudBand::CLASSIC.with_viewport_bottom(940.0);
+        let bottom = text_style::bottom_anchor_y_for(SubtitlePosition::Auto, 940.0) as i32;
+        let line = (bottom - 48, 48);
+        assert_eq!(dys_in(band, text(style), false, &[line], BOTTOM), [-140.0], "HUD down: the bar alone");
+        assert_eq!(dys_in(band, text(style), true, &[line], BOTTOM), [-425.0], "HUD up: bar + band lift");
+        assert_eq!(
+            dys_in(band, text(style), false, &[(100, 48), line], TOP_AND_BOTTOM),
+            [0.0, -140.0],
+            "a top cue stays screen-placed beside an Auto bottom cue"
+        );
+        assert_eq!(
+            dys_in(HudBand::CLASSIC, text(style), false, &[line], BOTTOM),
+            [0.0],
+            "full frame: Auto is Low, unmoved"
+        );
+    }
+
     #[test]
     fn a_four_line_block_moves_as_one() {
         let style = style(SubtitleSize::ExtraLarge, SubtitlePosition::High);
         let pitch = 72;
         let bottom = text_style::bottom_anchor_y(style.position) as i32;
         let region = (bottom - 4 * pitch, 4 * pitch);
-        assert_eq!(dys_of(ass::Origin::Text(style), true, &[region], BOTTOM), [-200.0]);
+        assert_eq!(dys_of(ass::Origin::Text(style), true, &[region], BOTTOM), [-285.0]);
     }
 
     #[test]
@@ -593,7 +630,7 @@ mod tests {
                 let bottom_cue = line_at(style, 12);
                 assert_eq!(
                     dys_of(text(style), true, &[top_cue, bottom_cue], TOP_AND_BOTTOM),
-                    [0.0, -200.0],
+                    [0.0, -285.0],
                     "{position:?} {size:?}"
                 );
             }
@@ -625,7 +662,7 @@ mod tests {
         regions.extend((1..=4).rev().map(|n| (bottom - n * pitch, pitch)));
         assert_eq!(
             dys_of(text(style), true, &regions, TOP_AND_BOTTOM),
-            [0.0, -200.0, -200.0, -200.0, -200.0]
+            [0.0, -285.0, -285.0, -285.0, -285.0]
         );
     }
 
@@ -642,7 +679,7 @@ mod tests {
                     &[(100, 48), (450, 48), line_at(style, 12)],
                     UNKNOWN_ALIGNS,
                 );
-                assert_eq!(dys, [0.0, 0.0, -200.0], "{position:?} {size:?}");
+                assert_eq!(dys, [0.0, 0.0, -285.0], "{position:?} {size:?}");
             }
         }
     }
@@ -659,7 +696,7 @@ mod tests {
         // The top region does not move under the unknown set.
         let style = TextStyle::default();
         let regions = [(100, 48), line_at(style, 0)];
-        assert_eq!(dys_of(text(style), true, &regions, UNKNOWN_ALIGNS), [0.0, -200.0]);
+        assert_eq!(dys_of(text(style), true, &regions, UNKNOWN_ALIGNS), [0.0, -285.0]);
     }
 
     #[test]
@@ -727,7 +764,7 @@ mod tests {
         let full = frame_at(Full, 1920, 1080, vec![region(480, y, 680, h)]);
         let half = frame_at(Half, 1920, 1080, vec![region(240, y / 2, 340, h / 2)]);
         assert_eq!(dys(&half), dys(&full));
-        assert_eq!(dys(&full), [-200.0]);
+        assert_eq!(dys(&full), [-285.0]);
     }
 
     #[test]

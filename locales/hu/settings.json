@@ -174,6 +174,7 @@
   "settings.playback.subtitle_position.low": "Lent",
   "settings.playback.subtitle_position.middle": "Középen",
   "settings.playback.subtitle_position.high": "Fent",
+  "settings.playback.subtitle_position.auto": "Automatikus",
   "settings.playback.subtitle_color": "Felirat színe",
   "settings.playback.hdr_overlay": "Kezelőfelület fényereje HDR-nél",
   "settings.playback.hdr_overlay.full": "100%",

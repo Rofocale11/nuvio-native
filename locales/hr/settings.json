@@ -176,6 +176,7 @@
   "settings.playback.subtitle_position.low": "Nisko",
   "settings.playback.subtitle_position.middle": "Sredina",
   "settings.playback.subtitle_position.high": "Visoko",
+  "settings.playback.subtitle_position.auto": "Automatski",
   "settings.playback.subtitle_color": "Boja titlova",
   "settings.playback.hdr_overlay": "Svjetlina HDR sloja",
   "settings.playback.hdr_overlay.full": "100%",

@@ -176,6 +176,7 @@
   "settings.playback.subtitle_position.low": "Baixa",
   "settings.playback.subtitle_position.middle": "Mitjana",
   "settings.playback.subtitle_position.high": "Alta",
+  "settings.playback.subtitle_position.auto": "Automàtica",
   "settings.playback.subtitle_color": "Color dels subtítols",
   "settings.playback.hdr_overlay": "Brillantor de la interfície en HDR",
   "settings.playback.hdr_overlay.full": "100 %",

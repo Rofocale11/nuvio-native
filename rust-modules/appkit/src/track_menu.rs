@@ -2271,6 +2271,9 @@ pub fn subtitle_position_label(position: SubtitlePosition) -> &'static str {
         SubtitlePosition::Low => msg::settings_playback_subtitle_position_low(),
         SubtitlePosition::Middle => msg::settings_playback_subtitle_position_middle(),
         SubtitlePosition::High => msg::settings_playback_subtitle_position_high(),
+        // Fork Nuvio: Auto, the fourth rung — a gap above the picture's bottom edge (see
+        // `text_style::auto_lift`), not a fixed height on the screen.
+        SubtitlePosition::Auto => msg::settings_playback_subtitle_position_auto(),
     }
 }
 
