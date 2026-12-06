@@ -9,17 +9,16 @@
 //!
 //! The read is public and credential-free; nothing here writes to an account, and a failure is a
 //! settled miss rather than a reason to change playback. IntroDB's `post_credits` is deliberately
-//! not modelled: PMS has only `intro` and `credits` marker kinds, and inventing a third would be
-//! dropped by the app's converter.
+//! not modelled: strict PMS has only `intro`, `credits`, and `commercial` marker kinds.
 
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// The three segments the player can act on. `recap` is published as its own
-/// `recap` marker so Nuvio can offer a distinct "Skip Recap" pill; upstream PMS knows only `intro`
-/// and `credits`. Both recap and intro sit at the front of the file and are skipped forward to
-/// their end.
+/// `recap` marker so Nuvio can offer a distinct "Skip Recap" pill; strict PMS knows only `intro`,
+/// `credits`, and `commercial`. Both recap and intro sit at the front of the file and are skipped
+/// forward to their end. `recap` is a documented Nuvio extension, not a strict-PMS marker kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Segments {
     pub intro: Option<(i64, i64)>,

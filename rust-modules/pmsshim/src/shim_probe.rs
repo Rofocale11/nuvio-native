@@ -118,6 +118,7 @@ pub fn chapters_json(info: &ProbeInfo) -> Option<Value> {
         .enumerate()
         .map(|(i, c)| {
             json!({
+                "id": (i + 1) as i64,
                 "index": (i + 1) as i64,
                 "startTimeOffset": c.start_ms,
                 "endTimeOffset": c.end_ms,
@@ -151,10 +152,11 @@ pub fn credits_marker(info: &ProbeInfo) -> Option<Value> {
         return None;
     }
     Some(json!({
-        "type": "credits",
+        "id": 0, "type": "credits",
         "startTimeOffset": c.start_ms,
         "endTimeOffset": c.end_ms.max(dur),
-        "final": true
+        "final": true,
+        "Attributes": {"id": 0, "version": 1}
     }))
 }
 
@@ -178,10 +180,11 @@ pub fn intro_marker(info: &ProbeInfo) -> Option<Value> {
             && c.end_ms <= (dur / 4).min(600_000)
     })?;
     Some(json!({
-        "type": "intro",
+        "id": 0, "type": "intro",
         "startTimeOffset": c.start_ms,
         "endTimeOffset": c.end_ms,
-        "final": false
+        "final": false,
+        "Attributes": {"id": 0, "version": 1}
     }))
 }
 
@@ -203,10 +206,11 @@ pub fn recap_marker(info: &ProbeInfo) -> Option<Value> {
             && c.end_ms <= (dur / 4).min(600_000)
     })?;
     Some(json!({
-        "type": "recap",
+        "id": 0, "type": "recap",
         "startTimeOffset": c.start_ms,
         "endTimeOffset": c.end_ms,
-        "final": false
+        "final": false,
+        "Attributes": {"id": 0, "version": 1}
     }))
 }
 

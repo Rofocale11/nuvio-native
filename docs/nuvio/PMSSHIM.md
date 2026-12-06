@@ -107,7 +107,7 @@ path into segments and matches on `(method, segments)` (`shim_pms.rs:6811-6827`,
 | --- | --- |
 | `/`, `/identity` | `shim_pms.rs:6968-6975` |
 | `/api/v2/*` (pins, QR, user, resources, home users, switch, ping, **features**) | `shim_pms.rs:6977`; `Account::handle` in `shim_account.rs` — `/features` grants `intro-markers`/`credits-markers` only, never a Plex Pass |
-| `/library/sections`, `…/{k}/all` and the sorts/genres/filters directories | `Shim::section` in `shim_pms.rs`; the advertised `unwatched` filter and `firstCharacter` directory are now answered from watch state and handed-out cards |
+| `/library/sections`, `…/{k}/all` and the sorts/genres/filters directories | `Shim::section` in `shim_pms.rs`; `unwatched`, `unwatchedLeaves`, `addedAt>=`/`addedAt>>=`, `genre`, `catalog`, title sorting, and filtered `firstCharacter` are applied before paging; `firstCharacter` keys use prefix-summed `X-Plex-Container-Start`, not `firstCharacter=X` |
 | `/library/metadata/{rk}` (single or CSV), `…/children`, `…/allLeaves`, `…/related`, `…/extras`, `…/trailer`, `…/subtitles` | `shim_pms.rs`; a single show detail also carries `OnDeck.Metadata` (`shim_on_deck::pick`) |
 | `/library/parts` PUT, `/library/parts/{pid}/…`, `/library/streams/{sid}` | `shim_pms.rs:7155-7159` |
 | `/library/people/…`, `/library/collections/…` | `shim_pms.rs:7160-7201` |
@@ -116,11 +116,12 @@ path into segments and matches on `(method, segments)` (`shim_pms.rs:6811-6827`,
 | `/photo/:/transcode` | `shim_pms.rs:7335`, handler `:8126-8352` |
 | `/:/timeline`, `/:/progress`, `/:/scrobble`, `/:/unscrobble`, remove-from-CW | `shim_pms.rs:7337-7399` |
 | `/playQueues` (POST), `/playQueues/{id}` (windowed GET), `/video/:/transcode/universal/decision`, `start.*` (404), generic `/video/*` (200) | `Shim::play_queue`, `Shim::play_queue_window` — the show-keyed POST selects the requested episode with its predecessors; the GET echoes the same queue id |
-| `/library/search` (the typed, paged sibling of `/hubs/search`) | `Shim::typed_search` — `SearchResult[]` with the echoed `offset` the tail reader checks |
+| `/library/search` (the typed, paged sibling of `/hubs/search`) | `Shim::typed_search` — `SearchResult[]`, `size`, `totalSize`, `offset`, comma-separated `searchTypes`, and `limit` applied before windowing |
 | `/:/eventsource/notifications` | `Shim::route` answers **404**, so the client parks the SSE feed instead of reconnecting forever against an empty 200; there is no live session table. `shim_http::Response::stream` exists for finite streaming bodies (e.g. `proxyHeaders`), but not SSE |
 
-PMS payloads are wrapped by `container()` into `{"MediaContainer": …}` with a computed `size`
-(`shim_pms.rs:766-786`). An unmatched path is logged and answered with **404**; intentionally
+PMS payloads are wrapped by `container()` into `{"MediaContainer": …}` with `size` for `Metadata`,
+`Directory`, `Hub`, `SearchResult`, `CreditGroup`, and `Stream`. `Extras.Metadata` is PMS-shaped;
+`Extras.Video` is retained as an additive Nuvio alias. An unmatched path is logged and answered with **404**; intentionally
 empty known routes remain explicit. Only `Content-Length`/`Connection` and paging
 headers (`X-Plex-Container-Start/Size`, via `q_or_header`) are read from the request
 (`shim_http.rs:38-40`, `:148`, `:154`; `shim_pms.rs:935-945`).
@@ -233,9 +234,11 @@ Cinemeta + OpenSubtitles (`stremio/src/addons.rs:553-558`). A catalog page is a 
   (`shim_pms.rs:7581-7662`). A sorted or genre-filtered read needs the whole catalog; otherwise it
   fetches only `[start, start+size)` (`:3379-3388`). One background filler walks up to 20 pages,
   dedupes by id and never holds the row lock across a fetch (`:3429-3477`, `:3498-3578`).
-  `totalSize` is fetched rows plus `MORE_HINT = 50` while not exhausted (`:51-53`, `:3423`).
-- **Rows:** `preview_row` publishes a numeric `ratingKey`, `key=/library/metadata/{rk}`,
-  `guid=nuvio://{type}/{id}`, title/summary, `thumb` (poster), `art` (addon background),
+  `totalSize` is fetched rows plus `MORE_HINT = 50` while not exhausted (`:51-53`, `:3423`);
+  this is a Nuvio paging hint, not strict-PMS `totalSize`, and is not emitted when the catalog is exhausted.
+- **Rows:** `preview_row` publishes a numeric `ratingKey`, `key=/library/metadata/{rk}` for leaves,
+  `key=/library/metadata/{rk}/children` for shows/seasons, `guid=nuvio://{type}/{id}`,
+  title/summary, `titleSort`, `thumb` (poster), `art` (addon background),
   `Genre`, `UltraBlurColors`, addon `clearLogo`, year, IMDb/RT scores and watch fields, and
   remembers the card for CSV listings (`shim_pms.rs:4056-4116`, `:4118-4127`, `:7063-7082`).
   `meta_row` adds dates, roles, duration and show child/leaf counts (`:4129-4165`).
@@ -295,7 +298,9 @@ This is the actual artwork behavior in the shipped code, which is narrower than 
 - A missing TMDB logo omits `clearLogo` on a synthetic row instead of substituting the poster
   (`shim_pms.rs:952-967`).
 
-The remaining PMS-shaped fields the client reads are answered from shim-owned state, not invented:
+The remaining PMS-shaped fields the client reads are answered from shim-owned state; fields that cannot be
+known from an addon are omitted rather than replaced with fake source data where possible. Known
+PMS-compatible shim state is used for:
 
 - A show's detail row carries `OnDeck.Metadata` (a single object, as `de_on_deck` accepts).
   `shim_on_deck::pick` prefers the most recent resume point of one of that show's episodes, else the

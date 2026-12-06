@@ -1,5 +1,6 @@
-//! The PMS routes. Every shape here is one `plx_plex::plex::models` deserialises; fields it does not
-//! read are left out rather than invented.
+//! The PMS routes. PMS-shaped rows stay compatible with `plx_plex::plex::models`; unknown values
+//! are not invented when a strict PMS consumer needs an honest absence. Nuvio-only controls live on
+//! `/nuvio/*`, and documented app-only extensions are additive.
 
 use crate::shim_backend::{Backend, CatalogInfo};
 use crate::shim_core::{Config, MACHINE_ID};
@@ -399,6 +400,17 @@ fn genre_parts(name: &str) -> Vec<String> {
         .collect()
 }
 
+/// PMS `titleSort` strips leading articles for ordering and A-Z placement, but leaves `title` intact.
+fn title_sort_key(title: &str) -> String {
+    let title = title.trim().to_lowercase();
+    for article in ["the ", "a ", "an "] {
+        if let Some(rest) = title.strip_prefix(article) {
+            return rest.trim_start().to_string();
+        }
+    }
+    title
+}
+
 /// `candidate` names the same genre as `wanted`. A compound TMDB name matches either of its
 /// halves, and "Sci-Fi" matches "Science Fiction".
 fn genre_matches(candidate: &str, wanted: &str) -> bool {
@@ -424,7 +436,7 @@ fn compare_catalog(a: &MetaPreview, b: &MetaPreview, sort: CatalogSort) -> CmpOr
     match sort {
         // The catalog already arrives in its own popularity order; sorting is a no-op.
         CatalogSort::Popularity => CmpOrdering::Equal,
-        CatalogSort::Title => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        CatalogSort::Title => title_sort_key(&a.name).cmp(&title_sort_key(&b.name)),
         CatalogSort::Rating => match (catalog_rating_of(a), catalog_rating_of(b)) {
             (Some(x), Some(y)) => x.total_cmp(&y),
             (Some(_), None) => CmpOrdering::Less,
@@ -866,7 +878,9 @@ fn container(fields: Value) -> Value {
             mc.insert(k, v);
         }
     }
-    for k in ["Metadata", "Directory", "Hub"] {
+    // `size` is the number of rows in THIS answer. PMS uses it for every list container; in
+    // particular `/library/search` wraps hits in `SearchResult`, not `Metadata`.
+    for k in ["Metadata", "Directory", "Hub", "SearchResult", "CreditGroup", "Stream"] {
         if let Some(n) = mc.get(k).and_then(Value::as_array).map(Vec::len) {
             mc.insert("size".into(), json!(n));
         }
@@ -895,7 +909,11 @@ fn tags(v: &[String], role: bool) -> Value {
             .take(20)
             .map(|s| {
                 if role {
-                    json!({"tag": s, "id": tag_id(s), "role": ""})
+                    json!({
+                        "tag": s, "id": tag_id(s), "role": "",
+                        // PMS carries a ready-made filter for a person tag as well as its id.
+                        "filter": format!("actor={}", tag_id(s)),
+                    })
                 } else {
                     json!({"tag": s, "id": tag_id(s)})
                 }
@@ -1076,6 +1094,7 @@ fn tmdb_role(cast: &TmdbCast) -> Option<Value> {
     if cast.id > 0 && cast.id < (i64::MAX - TMDB_PERSON_KEY_BASE) as u64 {
         role["id"] = json!(TMDB_PERSON_KEY_BASE + cast.id as i64);
         role["tagKey"] = json!(person_guid(cast.id));
+        role["filter"] = json!(format!("actor={}", TMDB_PERSON_KEY_BASE + cast.id as i64));
     }
     Some(role)
 }
@@ -1169,7 +1188,7 @@ fn person_credit_group(kind: &str, title: &str, mut rows: Vec<Value>) -> Value {
 fn related_hub_json(kind: &str, rows: Vec<Value>) -> Value {
     json!({
         "title": "More Like This", "type": kind, "hubIdentifier": format!("{kind}.related"),
-        "size": rows.len(), "Metadata": rows
+        "key": "", "size": rows.len(), "more": false, "Metadata": rows
     })
 }
 
@@ -1229,7 +1248,9 @@ fn trailer_extras(rk: i64, candidates: &[TrailerCandidate]) -> Value {
             })
         })
         .collect();
-    json!({"size": videos.len(), "Video": videos})
+    // PMS nests extras as `Extras.Metadata[]`, the same clip rows returned by `/extras`.
+    // `Video` is kept as an additive Nuvio compatibility alias; PMS consumers read `Metadata`.
+    json!({"size": videos.len(), "Metadata": videos.clone(), "Video": videos})
 }
 
 /// Escape the five XML characters for `dash_manifest` BaseURLs.
@@ -1532,6 +1553,8 @@ mod tmdb_metadata_tests {
                 "id": 3_000_000_638i64,
                 // …and the global identity its biography/filmography reads are addressed to
                 "tagKey": "nuvio-person-638",
+                // PMS also carries a ready-made tag filter.
+                "filter": "actor=3000000638",
                 "tag": "Actor Name",
                 "role": "Character Name",
                 "thumb": "https://image.tmdb.org/t/p/w300/actor.jpg"
@@ -1554,6 +1577,16 @@ mod tmdb_metadata_tests {
             ),
             json!({
                 "size": 1,
+                // PMS `Extras.Metadata[]`; `Video` remains an additive Nuvio alias.
+                "Metadata": [{
+                    "ratingKey": clip.to_string(),
+                    "key": format!("/library/metadata/{clip}"),
+                    "type": "clip",
+                    "subtype": "trailer",
+                    "extraType": 1,
+                    "title": "Official Trailer",
+                    "thumb": "https://img.youtube.com/vi/youtube123/hqdefault.jpg"
+                }],
                 "Video": [{
                     "ratingKey": clip.to_string(),
                     "key": format!("/library/metadata/{clip}"),
@@ -4738,10 +4771,12 @@ impl Shim {
         };
         let poster = self.poster_url(&p.id, p.poster.as_deref());
         let mut row = json!({
-            "ratingKey": rk.to_string(), "key": format!("/library/metadata/{rk}"),
+            "ratingKey": rk.to_string(),
+            // PMS show keys address `/children`; leaves address `/library/metadata/{rk}`.
+            "key": format!("/library/metadata/{rk}{}", if series { "/children" } else { "" }),
             "guid": format!("nuvio://{}/{}", p.type_, p.id),
             "type": if series { "show" } else { "movie" },
-            "title": p.name, "titleSort": p.name,
+            "title": p.name, "titleSort": title_sort_key(&p.name),
             "librarySectionID": section, "librarySectionTitle": if series { "TV Shows" } else { "Movies" },
             "librarySectionKey": format!("/library/sections/{section}"),
             "summary": p.description.clone().unwrap_or_default(),
@@ -4803,7 +4838,7 @@ impl Shim {
         let p = preview_from_meta(m, &m.id);
         let mut row = self.preview_row(&p);
         row["ratingKey"] = json!(rk.to_string());
-        row["key"] = json!(format!("/library/metadata/{rk}"));
+        row["key"] = json!(format!("/library/metadata/{rk}{}", if is_series(&m.type_) { "/children" } else { "" }));
         if let Some(d) = date_of(m.released.as_deref()) {
             row["originallyAvailableAt"] = json!(d);
         }
@@ -6736,7 +6771,7 @@ impl Shim {
             .filter(|(_, _, v)| self.watch.get(self.episode_key(&m.id, &v.id)).view_count > 0)
             .count();
         json!({
-            "ratingKey": rk.to_string(), "key": format!("/library/metadata/{rk}"),
+            "ratingKey": rk.to_string(), "key": format!("/library/metadata/{rk}/children"),
             "guid": format!("nuvio://season/{}/{n}", m.id),
             "type": "season", "title": season_title(n), "titleSort": season_title(n), "index": n,
             "parentRatingKey": show_rk.to_string(), "parentKey": format!("/library/metadata/{show_rk}"),
@@ -7093,20 +7128,22 @@ impl Shim {
                     if !has_recap {
                         if let Some((start, end)) = seg.recap {
                             markers.push(json!({
-                                "type": "recap",
+                                "id": 0, "type": "recap",
                                 "startTimeOffset": start,
                                 "endTimeOffset": end,
-                                "final": false
+                                "final": false,
+                                "Attributes": {"id": 0, "version": 1}
                             }));
                         }
                     }
                     if !has_intro {
                         if let Some((start, end)) = seg.intro {
                             markers.push(json!({
-                                "type": "intro",
+                                "id": 0, "type": "intro",
                                 "startTimeOffset": start,
                                 "endTimeOffset": end,
-                                "final": false
+                                "final": false,
+                                "Attributes": {"id": 0, "version": 1}
                             }));
                         }
                     }
@@ -7114,10 +7151,11 @@ impl Shim {
                         if let Some((start, end)) = seg.outro {
                             has_credits = true;
                             markers.push(json!({
-                                "type": "credits",
+                                "id": 0, "type": "credits",
                                 "startTimeOffset": start,
                                 "endTimeOffset": end,
-                                "final": true
+                                "final": true,
+                                "Attributes": {"id": 0, "version": 1}
                             }));
                         }
                     }
@@ -7128,10 +7166,11 @@ impl Shim {
             if !has_credits {
                 if let Some((start, end)) = self.skipdb_credits(&ident, duration) {
                     markers.push(json!({
-                        "type": "credits",
+                        "id": 0, "type": "credits",
                         "startTimeOffset": start,
                         "endTimeOffset": end,
-                        "final": true
+                        "final": true,
+                        "Attributes": {"id": 0, "version": 1}
                     }));
                 }
             }
@@ -8655,6 +8694,7 @@ impl Shim {
             Some(name) => (Some(name.as_str()), None),
             None => (None, wanted),
         };
+        let page_size = if size == usize::MAX { usize::MAX } else { size.min(200) };
         let (rows, total) = if let Some(min_added_at) = added_at_min {
             // Date-band probes need `addedAt>=...` filtering before paging; filtering a page
             // would undercount `totalSize` and hide trusted bands.
@@ -8675,7 +8715,7 @@ impl Shim {
             let rows = filtered
                 .into_iter()
                 .skip(start)
-                .take(size.min(200))
+                .take(page_size)
                 .collect::<Vec<_>>();
             (rows, total)
         } else {
@@ -8685,7 +8725,7 @@ impl Shim {
                 match_genre,
                 sort,
                 start,
-                size.min(200),
+                page_size,
                 self.cfg.catalog_wait,
             )
         };
@@ -8747,16 +8787,21 @@ impl Shim {
                     (Some((k, _)), Some((_, desc))) => Some((k, desc)),
                     (other, _) => other,
                 };
-                let unwatched = req.q("unwatched").as_deref() == Some("1")
-                    || req.q("unwatchedLeaves").as_deref() == Some("1");
+                let unwatched = req.q("unwatched").as_deref() == Some("1");
+                // PMS's show filter is distinct from `unwatched`: `unwatchedLeaves=1`
+                // means at least one episode remains, not that the show itself was never opened.
+                let unwatched_leaves = req.q("unwatchedLeaves").as_deref() == Some("1");
+                let filtering_unwatched = unwatched || unwatched_leaves;
                 // Library date bands probe `addedAt>=...`; apply it before paging so `totalSize`
                 // describes the filtered listing. `addedAt` is local first-seen, not source addedAt.
-                let added_at_min = req.q("addedAt>=").and_then(|v| v.parse::<u64>().ok());
+                let added_at_min = req.q("addedAt>=").or_else(|| req.q("addedAt>>=")).and_then(|v| v.parse::<u64>().ok());
                 // The filter the shim itself advertises must actually narrow the grid. Fetch a
                 // wider window from the start, drop watched rows, then hand back the requested page
                 // with a total that describes what is left.
-                let (fetch_start, fetch_size) = if unwatched {
-                    (0usize, (start + size.unwrap_or(60)).min(200))
+                let (fetch_start, fetch_size) = if filtering_unwatched {
+                    // Filter before paging and compute `totalSize` over the whole filtered listing,
+                    // not merely the first 200 rows.
+                    (0usize, usize::MAX)
                 } else {
                     (start, size.unwrap_or(60))
                 };
@@ -8800,15 +8845,20 @@ impl Shim {
                         resp = Response::json(&v);
                     }
                 }
-                if unwatched {
+                if filtering_unwatched {
                     if let Ok(mut v) = serde_json::from_slice::<Value>(&resp.body) {
                         let filtered = v["MediaContainer"]["Metadata"].as_array_mut().map(|rows| {
                             rows.retain(|row| {
-                                row["ratingKey"]
-                                    .as_str()
-                                    .and_then(|key| key.parse::<i64>().ok())
-                                    .map(|key| self.watch.get(key).view_count == 0)
-                                    .unwrap_or(true)
+                                let unwatched_ok = !unwatched || row["viewCount"].as_i64().unwrap_or(0) == 0;
+                                let leaves_ok = !unwatched_leaves || match row["type"].as_str() {
+                                    Some("show" | "season") => {
+                                        let viewed = row["viewedLeafCount"].as_i64().unwrap_or(0);
+                                        let total = row["leafCount"].as_i64().unwrap_or(0);
+                                        total > viewed
+                                    }
+                                    _ => row["viewCount"].as_i64().unwrap_or(0) == 0,
+                                };
+                                unwatched_ok && leaves_ok
                             });
                             let total = rows.len();
                             let page: Vec<Value> = rows
@@ -8820,6 +8870,7 @@ impl Shim {
                             (total, page)
                         });
                         if let Some((total, page)) = filtered {
+                            v["MediaContainer"]["size"] = json!(page.len());
                             v["MediaContainer"]["Metadata"] = json!(page);
                             v["MediaContainer"]["totalSize"] = json!(total);
                             v["MediaContainer"]["offset"] = json!(start);
@@ -8862,36 +8913,99 @@ impl Shim {
                 {"filter": "genre", "filterType": "string",
                  "key": format!("/library/sections/{k}/genre"), "title": "Genre"},
                 {"filter": "unwatched", "filterType": "boolean",
-                 "key": format!("/library/sections/{k}/all?unwatched=1"), "title": "Unwatched"}
+                 "key": format!("/library/sections/{k}/all?unwatched=1"), "title": "Unwatched"},
+                {"filter": "unwatchedLeaves", "filterType": "boolean",
+                 "key": format!("/library/sections/{k}/all?unwatchedLeaves=1"), "title": "Unwatched Leaves"}
             ]}))),
             ["firstCharacter"] => {
-                // The A-Z rail counts the cards the shim has actually handed out for this section.
-                // There is no library scan to enumerate, so a title the viewer has never landed on
-                // cannot have a letter yet; every row the rail does show is a real title in the grid.
-                let kind = if k == SECTION_SHOWS { "show" } else { "movie" };
+                // PMS `firstCharacter` is a filtered, title-sorted directory. `key` uses a
+                // prefix-summed `X-Plex-Container-Start`, NOT `firstCharacter=X` on `/all`
+                // (real PMS silently ignores that query parameter).
+                let cat = self.section_catalog(req, k);
+                let genre = req.q("genre").filter(|g| !g.is_empty());
+                let all = merged_genres(
+                    cat.as_ref().map(|c| c.genres.as_slice()).unwrap_or_default(),
+                    k == SECTION_SHOWS,
+                );
+                let wanted = genre.map(|g| resolve_genre(&all, g)).filter(|g| !g.is_empty());
+                let native = wanted.and_then(|g| cat.as_ref()?.genres.iter().find(|have| genre_matches(have, g)));
+                let (fetch_genre, match_genre) = match native {
+                    Some(name) => (Some(name.clone()), None),
+                    None => (None, wanted.map(str::to_string)),
+                };
+                let added_at_min = req.q("addedAt>=").or_else(|| req.q("addedAt>>=")).and_then(|v| v.parse::<u64>().ok());
+                let unwatched = req.q("unwatched").as_deref() == Some("1");
+                let unwatched_leaves = req.q("unwatchedLeaves").as_deref() == Some("1");
                 let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-                for row in self.cards.lock().unwrap_or_else(|e| e.into_inner()).values() {
-                    if row["type"].as_str() != Some(kind) {
-                        continue;
-                    }
-                    let Some(letter) = row["title"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .chars()
-                        .find(|c| c.is_alphabetic())
-                        .map(|c| c.to_ascii_uppercase().to_string())
-                    else {
-                        continue;
-                    };
-                    *counts.entry(letter).or_default() += 1;
+                let mut key_filters: Vec<String> = Vec::new();
+                if let Some(c) = req.q("catalog").filter(|v| !v.is_empty()) {
+                    key_filters.push(format!("catalog={}", pct_encode(c)));
                 }
+                if let Some(g) = genre {
+                    key_filters.push(format!("genre={}", pct_encode(g)));
+                }
+                if unwatched {
+                    key_filters.push("unwatched=1".into());
+                }
+                if unwatched_leaves {
+                    key_filters.push("unwatchedLeaves=1".into());
+                }
+                if let Some(min) = added_at_min {
+                    key_filters.push(format!("addedAt%3E%3D={min}"));
+                }
+                let base = if key_filters.is_empty() {
+                    format!("/library/sections/{k}/all?sort=titleSort")
+                } else {
+                    format!("/library/sections/{k}/all?{}&sort=titleSort", key_filters.join("&"))
+                };
+                if let Some(c) = &cat {
+                    let (rows, _) = self.catalog_range(
+                        &c.key,
+                        fetch_genre.as_deref(),
+                        match_genre.as_deref(),
+                        Some((CatalogSort::Title, false)),
+                        0,
+                        usize::MAX,
+                        self.cfg.catalog_wait,
+                    );
+                    // `catalog_range` already filtered genres; `addedAt` and watch state are PMS terms.
+                    let mut rows: Vec<Value> = rows
+                        .into_iter()
+                        .filter(|p| added_at_min_keeps(added_at_min, first_seen_added_at(p)))
+                        .map(|p| self.preview_row(&p))
+                        .collect();
+                    rows.retain(|row| {
+                        let unwatched_ok = !unwatched || row["viewCount"].as_i64().unwrap_or(0) == 0;
+                        let leaves_ok = !unwatched_leaves || match row["type"].as_str() {
+                            Some("show" | "season") => {
+                                row["viewedLeafCount"].as_i64().unwrap_or(0)
+                                    < row["leafCount"].as_i64().unwrap_or(0)
+                            }
+                            _ => row["viewCount"].as_i64().unwrap_or(0) == 0,
+                        };
+                        unwatched_ok && leaves_ok
+                    });
+                    for row in rows {
+                        let Some(letter) = row["titleSort"]
+                            .as_str()
+                            .or_else(|| row["title"].as_str())
+                            .unwrap_or_default()
+                            .trim_start_matches(|c: char| !c.is_alphanumeric())
+                            .chars()
+                            .find(|c| c.is_alphabetic())
+                            .map(|c| c.to_uppercase().to_string())
+                        else {
+                            continue;
+                        };
+                        *counts.entry(letter).or_default() += 1;
+                    }
+                }
+                let mut offset = 0usize;
                 let dirs: Vec<Value> = counts
                     .into_iter()
                     .map(|(letter, size)| {
-                        let key = format!(
-                            "/library/sections/{k}/all?firstCharacter={}",
-                            pct_encode(&letter)
-                        );
+                        let key = format!("{base}{}X-Plex-Container-Start={offset}", if base.contains('?') { "&" } else { "?" });
+                        offset += size;
                         json!({"key": key, "title": letter, "size": size})
                     })
                     .collect();
@@ -9020,10 +9134,16 @@ impl Shim {
         let limit = limit.max(1);
         movies.truncate(limit);
         shows.truncate(limit);
-        let hub = |kind: &str, rows: Vec<Value>| json!({"title": kind, "type": kind, "hubIdentifier": kind, "size": rows.len(), "Metadata": rows});
+        let hub = |kind: &str, key: &str, rows: Vec<Value>| json!({
+            "title": kind, "type": kind, "hubIdentifier": kind,
+            "key": key, "size": rows.len(), "more": false, "Metadata": rows
+        });
         Response::json(&container(
-            json!({"Hub": [hub("movie", movies), hub("show", shows),
-            {"title": "episode", "type": "episode", "hubIdentifier": "episode", "size": 0, "Metadata": []}]}),
+            json!({"Hub": [
+                hub("movie", "/library/sections/1/all?type=1", movies),
+                hub("show", "/library/sections/2/all?type=2", shows),
+                hub("episode", "/library/sections/2/all?type=4", Vec::new())
+            ]}),
         ))
     }
 
@@ -9049,11 +9169,13 @@ impl Shim {
                     if !seen.insert((p.type_.clone(), p.id.clone())) {
                         continue;
                     }
-                    let wanted = match kind {
+                    // PMS accepts a comma-separated `searchTypes` list. Unknown kinds simply
+                    // contribute no rows; they are not an error.
+                    let wanted = kind.split(',').any(|kind| match kind.trim() {
                         "tv" => is_series(&p.type_),
-                        "people" => false,
-                        _ => !is_series(&p.type_),
-                    };
+                        "movies" => !is_series(&p.type_),
+                        _ => false,
+                    });
                     if wanted {
                         rows.push(json!({"Metadata": self.preview_row(&p)}));
                     }
@@ -14874,24 +14996,18 @@ mod compatibility_surface_tests {
     }
 
     #[test]
-    fn the_a_z_rail_counts_cards_the_section_actually_handed_out() {
+    fn the_a_z_rail_uses_a_filtered_title_sorted_catalog_and_offset_keys() {
         let _watch_rows = watch_rows_serial();
         let shim = shim();
-        for name in ["Alpha", "Beta", "Another"] {
-            shim.preview_row(&MetaPreview {
-                id: format!("tt-{name}"),
-                type_: "movie".into(),
-                name: name.into(),
-                ..Default::default()
-            });
-        }
         let mc = get(&shim, "/library/sections/1/firstCharacter", Vec::new());
         let dirs = mc["Directory"].as_array().unwrap();
-        assert_eq!(dirs.len(), 2);
-        assert_eq!(dirs[0]["title"], "A");
-        assert_eq!(dirs[0]["size"], 2);
-        assert_eq!(dirs[1]["title"], "B");
-        assert_eq!(dirs[1]["size"], 1);
+        assert!(!dirs.is_empty());
+        assert!(dirs.iter().all(|d| d["size"].as_u64().unwrap_or(0) > 0));
+        assert!(dirs.iter().all(|d| {
+            let key = d["key"].as_str().unwrap_or("");
+            !key.contains("firstCharacter=") && key.contains("X-Plex-Container-Start=")
+        }));
+        assert!(dirs.iter().any(|d| d["key"].as_str().unwrap_or("").contains("sort=titleSort")));
     }
 
     #[test]
