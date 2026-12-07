@@ -4235,7 +4235,7 @@ fn the_first_frame_of_a_manual_flip_draws_only_the_outgoing_and_incoming_backdro
     }
     let tex_of = |i: usize| {
         let h = hero(i);
-        plx_ui::widgets::resolve_tex_wh_on(h.item.sid.raw(), &h.item.art, 1280, 720, 0).0
+        plx_ui::widgets::resolve_tex_wh_on(h.item.sid.raw(), &h.item.art, HERO_ART_W, HERO_ART_H, 0).0
     };
     let who = |tex: u32| (0..n).find(|&i| tex_of(i) == tex);
     let tick = hero_tick;

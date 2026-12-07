@@ -364,6 +364,14 @@ impl WarmDwell {
     }
 }
 
+/// Fork Nuvio: **the hero's art box — the panel's own resolution, the same box Detail's backdrop
+/// asks for.** One key per title, so the billboard's own draw is also the detail page's prefetch.
+/// Upstream asks 1280×720 here, which drew the same picture at 1.5× upscale AND made a second
+/// cache entry: every title a viewer rested on was fetched and decoded twice, once for the
+/// billboard and once by the dwell probe for the detail page.
+pub(crate) const HERO_ART_W: i32 = plx_ui::detail_layout::BACKDROP_W;
+pub(crate) const HERO_ART_H: i32 = plx_ui::detail_layout::BACKDROP_H;
+
 /// Fork Nuvio: the exact texture key the Detail page draws for this card. The box comes
 /// from the shared detail vocabulary rather than being repeated here: a probe at any other size
 /// names a different store slot and buys nothing. `art` (the landscape backdrop) is what Detail
@@ -378,8 +386,12 @@ fn detail_backdrop_key(item: &PmsMovie) -> Option<(u16, &str, i32, i32)> {
 /// Fork Nuvio: ask for the backdrop as DEMAND, not as a warm. A warm is refused while any
 /// visible request is outstanding — on a browsing page, almost always — and takes LRU age 0,
 /// making it the first victim of the next miss. A probe is the same call the draw makes: it is
-/// LRU-touched, evict-protected and re-armed after a release, so the next page opens on art that
-/// is already resident instead of showing flat ground for one solo-upload frame.
+/// LRU-touched, evict-protected and re-armed after a release, so the page opens on art that is
+/// already resident instead of showing flat ground for one solo-upload frame.
+///
+/// One caller left, [returning to a page](Self::event): the hero's own draw demands this exact
+/// key every frame, so a dwell-time probe would repeat it. What it still buys is the ordering —
+/// the probe is queued as the first frame's solo take, before the fade-in asks for it.
 fn probe_detail_backdrop(item: &PmsMovie) {
     if let Some((srv, path, w, h)) = detail_backdrop_key(item) {
         plx_ui::widgets::resolve_tex_wh_on(srv, path, w, h, 0);
@@ -507,7 +519,7 @@ impl Backdrop {
         snap: f32,
     ) {
         let resolve = |h: Option<HeroRef<'_>>| {
-            h.map(|h| plx_ui::widgets::resolve_tex_wh_on(h.item.sid.raw(), &h.item.art, 1280, 720, 0))
+            h.map(|h| plx_ui::widgets::resolve_tex_wh_on(h.item.sid.raw(), &h.item.art, HERO_ART_W, HERO_ART_H, 0))
                 .unwrap_or((0, 0.0, 0.0))
         };
         let changed = match (self.keyed.as_ref(), selected) {
@@ -529,7 +541,7 @@ impl Backdrop {
             self.tex = resolve(hero);
             self.outgoing_tex = match (outgoing, self.held.as_ref()) {
                 (Some(_), _) | (None, None) => resolve(outgoing),
-                (None, Some((sid, art))) => plx_ui::widgets::resolve_tex_wh_on(*sid, art, 1280, 720, 0),
+                (None, Some((sid, art))) => plx_ui::widgets::resolve_tex_wh_on(*sid, art, HERO_ART_W, HERO_ART_H, 0),
             };
         } else {
             self.tex = (0, 0.0, 0.0);
@@ -2288,15 +2300,9 @@ impl HomeScreen {
                         sid: plx_plex::plex::ServerId::from_raw(sid_raw),
                         rk,
                     }))));
-                // Fork Nuvio: the command above warms the shim's DATA caches only; Detail's
-                // first frame still fetched its backdrop cold. Probe the exact key that page
-                // draws — same server, same landscape path, same `detail_layout` box (the panel's
-                // own resolution, NOT this billboard's 1280x720) — while the viewer is
-                // deliberately resting on this card. A scroll step never reaches the dwell, so
-                // this does not add requests to a moving row.
-                if let Some(item) = grid_item {
-                    probe_detail_backdrop(item);
-                }
+                // The command above warms the shim's DATA caches. The backdrop needs no probe here:
+                // the billboard draws this card's art at HERO_ART_W×HERO_ART_H, which IS the box
+                // Detail's backdrop asks for, so the hero's own draw already demanded the key.
             }
         } else {
             self.warm.reset();
@@ -2350,7 +2356,7 @@ impl HomeScreen {
         );
         let neighbours = || order[..count].iter().filter_map(|&i| view.hero(i as usize));
         for hero in neighbours() {
-            plx_ui::widgets::resolve_tex_wh_on(hero.item.sid.raw(), &hero.item.art, 1280, 720, 0);
+            plx_ui::widgets::resolve_tex_wh_on(hero.item.sid.raw(), &hero.item.art, HERO_ART_W, HERO_ART_H, 0);
         }
         if !(prefetch_armed(self.snap.pos, self.outgoing.is_some())
             && plx_ui::tex::source_idle())
@@ -5153,6 +5159,23 @@ mod warm_dwell_tests {
         );
         card.art.clear();
         assert_eq!(detail_backdrop_key(&card), None, "no landscape art, no backdrop probe");
+    }
+
+    /// **One key, not two.** The billboard and the Detail page must name the same art box, or
+    /// every title a viewer rests on is fetched, decoded and cached twice — which is exactly what
+    /// the hero's old 1280×720 box against Detail's 1920×1080 did (and the dwell probe below it
+    /// existed only to pay that second time).
+    #[test]
+    fn the_billboard_and_the_detail_page_share_one_backdrop_key() {
+        let mut card = item(7, "rk-7");
+        card.art = "/library/metadata/7/backdrop".into();
+        assert_eq!(
+            detail_backdrop_key(&card),
+            Some((7, "/library/metadata/7/backdrop", HERO_ART_W, HERO_ART_H)),
+            "the hero's box is the detail page's box"
+        );
+        assert_eq!(HERO_ART_W, plx_ui::detail_layout::BACKDROP_W);
+        assert_eq!(HERO_ART_H, plx_ui::detail_layout::BACKDROP_H);
     }
 
     #[test]
