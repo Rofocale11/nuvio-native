@@ -2290,9 +2290,10 @@ impl HomeScreen {
                     }))));
                 // Fork Nuvio: the command above warms the shim's DATA caches only; Detail's
                 // first frame still fetched its backdrop cold. Probe the exact key that page
-                // draws — same server, same landscape path, same 1280x720 box — while the viewer
-                // is deliberately resting on this card. A scroll step never reaches the dwell,
-                // so this does not add requests to a moving row.
+                // draws — same server, same landscape path, same `detail_layout` box (the panel's
+                // own resolution, NOT this billboard's 1280x720) — while the viewer is
+                // deliberately resting on this card. A scroll step never reaches the dwell, so
+                // this does not add requests to a moving row.
                 if let Some(item) = grid_item {
                     probe_detail_backdrop(item);
                 }
@@ -4697,13 +4698,13 @@ fn show_of(item: &PmsMovie) -> Option<&str> {
     (item.kind == 3 && !item.show_rk.is_empty()).then_some(item.show_rk.as_str())
 }
 fn hero_logo_source(item: &PmsMovie) -> &str {
-    item.logo.as_deref().unwrap_or_else(|| {
-        if item.kind == 3 && !item.show_rk.is_empty() {
-            &item.show_rk
-        } else {
-            &item.rk
-        }
-    })
+    // Fork Nuvio: the title is the logo's identity, never the row's `Image[]` clearLogo — Continue
+    // Watching rows carry a stamped one and a shelf row does not, so keying off the row made the
+    // same logotype a different texture on Home and on Detail (see `hero_layout::logo_rk`).
+    plx_appkit::hero_layout::logo_rk(
+        &item.rk,
+        matches!(item.kind, 2 | 3).then_some(item.show_rk.as_str()),
+    )
 }
 fn prefetch_order(cur: i32, n: i32, out: &mut [i32; 2 * HERO_PREFETCH]) -> usize {
     if n <= 1 {

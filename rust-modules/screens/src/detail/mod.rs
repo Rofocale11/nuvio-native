@@ -375,6 +375,23 @@ pub struct DetailScreen {
     /// [`selected`](Self::selected)'s callers); it is never re-read from the catalog afterward, so
     /// a hub republish while this page is open does not change what it reports.
     selected: Option<plx_data::pms::PmsMovie>,
+    // Fork Nuvio: the shipped page dropped a replaced backdrop to the bare wash while its new
+    // art resolved (a Continue Watching card's stamped art vs the item's own), so hold the
+    // previous picture. Paint-only state, never hashed.
+    /// **The backdrop picture this page last had on screen** (its server and art path), so a
+    /// landing that names a different art for the same page does not drop the picture to the bare
+    /// wash while the new texture resolves.
+    ///
+    /// The first paint names the card the page was opened from: a Continue Watching row carries a
+    /// STAMPED art path (`/library/metadata/{title}/art/{stamp}`, `continue_rows` in the shim),
+    /// while the item's own detail row names its art as the addon's absolute URL — the same
+    /// picture under a different key — and a show's echo is its on-deck still
+    /// ([`art_identity`](Self::art_identity)). Resolving the landed key alone left `texture == 0`
+    /// for every frame the fetch/decode needed: the backdrop blinked out and back (owner report).
+    /// Holding the previous picture until the new one is resident is the same rule Home's
+    /// billboard already plays for a replaced hero (`home::Backdrop::held`). Paint-only state:
+    /// never hashed, not in [`SHAPE`].
+    art_shown: std::cell::RefCell<Option<(ServerId, String)>>,
     // Fork Nuvio: the EPISODE the Streams picker was opened for, when an episode still opened
     // it instead of its detail page. The pick message names no item (the shim has committed one),
     // so this latch says which episode to start. A dismissed picker leaves it set harmlessly and
@@ -651,6 +668,8 @@ impl DetailScreen {
             about_rows: about::Rows::new(),
             ground,
             selected,
+            // Fork Nuvio: the held-backdrop slot (see `art_shown`).
+            art_shown: std::cell::RefCell::new(None),
             spin_ms: 0.0,
             spin_phase: plx_machine::motion::Phase::default(),
             layout: Cell::new(None),
@@ -3286,15 +3305,38 @@ impl DetailScreen {
         let art_alpha = (1.0 - sf) * self.preview_art;
         let (sid, path) = self.art_identity(d);
         let (texture, width, height) = if art_alpha > 0.01 {
-            // Fork Nuvio: the detail backdrop was requested at full panel resolution and a
-            // device-measured open frame spent 48.6 ms uploading 2,073,600 px. The documented
-            // `Residency` budget prices a 1280x720 backdrop; `Rect::FULL.cover` scales the smaller
-            // texture to the same rect, so the visible art is unchanged.
+            // Fork Nuvio: the panel's own logical resolution, which is what upstream asks for.
+            // A 1280x720 backdrop stretched across the 1920x1080 rect read soft; what that box
+            // saved was one 8.3 MB `Residency` upload on the open frame, a scheduling cost the
+            // frame budget pays and Home's dwell probe pre-warms (same key, same box) — not a
+            // reason to ship a smaller picture.
             plx_ui::widgets::resolve_tex_wh_on(sid.raw(), path,
                 plx_ui::detail_layout::BACKDROP_W, plx_ui::detail_layout::BACKDROP_H, 0)
         } else {
             (0, 0.0, 0.0)
         };
+        // Fork Nuvio: a landing can name a different art for the same page — the card's stamped key
+        // becomes the item's own (or a show's on-deck still) — and resolving only the new key drew
+        // the bare wash for as long as its fetch and decode took, so the backdrop blinked out and
+        // back. Keep the picture already on screen (`art_shown`) until the new one is resident.
+        let held = if art_alpha > 0.01 && texture == 0 {
+            let shown = self.art_shown.borrow();
+            match shown.as_ref() {
+                Some((held_sid, held_path)) if *held_sid != sid || held_path.as_str() != path => {
+                    let (t, w, h) = plx_ui::widgets::resolve_tex_wh_on(
+                        held_sid.raw(), held_path,
+                        plx_ui::detail_layout::BACKDROP_W, plx_ui::detail_layout::BACKDROP_H, 0);
+                    (t != 0).then_some((t, w, h))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if texture != 0 {
+            *self.art_shown.borrow_mut() = Some((sid, path.to_string()));
+        }
+        let (texture, width, height) = held.unwrap_or((texture, width, height));
         // The backdrop is DRAWN only when its alpha is visible (`art_alpha`), and a path with no
         // texture behind it is art that has not arrived: the bare wash is the placeholder.
         if backdrop_pending(art_alpha, texture, &path) {
@@ -3329,18 +3371,34 @@ impl DetailScreen {
         }
     }
 
+    fn hero_logo_source<'a>(&'a self, d: Option<&'a Detail>) -> (ServerId, &'a str) {
+        // Fork Nuvio: one logo identity in BOTH states — the title's rk, never the row's `Image[]`
+        // clearLogo. The card this page was opened from can carry a stamped logo while the detail
+        // row does not (or the other way round), and reading it made the hero draw the logo, fall
+        // back to text when the landing changed the key, then draw the logo again.
+        if let Some(d) = d {
+            let title = match d.kind.as_str() {
+                "episode" => Some(d.show_rk.as_str()),
+                "season" => Some(d.parent_rk.as_str()),
+                _ => None,
+            };
+            (d.sid, plx_appkit::hero_layout::logo_rk(&d.rk, title))
+        } else if let Some(m) = self.selected() {
+            (m.sid, plx_appkit::hero_layout::logo_rk(
+                &m.rk,
+                matches!(m.kind, 2 | 3).then_some(m.show_rk.as_str()),
+            ))
+        } else {
+            (self.sid, self.rk.as_str())
+        }
+    }
+
     fn draw_hero<H: ContentLike + crate::registry::MetadataLike>(&self, p: Painter, cx: &Cx<'_, H>, d: Option<&Detail>, nav_page_alpha: f32, lifted: Option<u32>) {
         let meta = H::metadata(cx);
         let measure = cx.measure;
         use plx_ui::detail_layout::HERO_TEXT_W;
 
-        let (sid, logo) = if let Some(d) = d {
-            (d.sid, d.logo.as_deref().unwrap_or(&d.rk))
-        } else {
-            self.selected()
-                .map(|m| (m.sid, m.logo.as_deref().unwrap_or(&m.rk)))
-                .unwrap_or((self.sid, self.rk.as_str()))
-        };
+        let (sid, logo) = self.hero_logo_source(d);
         let title = self.hero_title(d).unwrap_or_else(|| {
             // No item has landed: the hero's title IS the "Loading" message (counted at the draw).
             plx_ui::placeholder::note(p, plx_ui::placeholder::Reason::DetailTitle, &self.rk);
@@ -3649,8 +3707,9 @@ impl DetailScreen {
         if alpha <= 0.01 {
             return;
         }
+        let (sid, logo) = self.hero_logo_source(Some(d));
         let band = plx_ui::hero_logo::band_h(LogoRung::Compact);
-        HeroLogo::new(d.sid.raw(), d.logo.as_deref().unwrap_or(&d.rk), &d.title, LogoRung::Compact)
+        HeroLogo::new(sid.raw(), logo, &d.title, LogoRung::Compact)
             .align(HAlign::Center)
             .draw(
                 p.alpha(alpha),

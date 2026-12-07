@@ -159,6 +159,8 @@ fn bare(sid: ServerId, rk: &str) -> DetailScreen {
                 .filter(|_| plx_data::pms::index_of_rk(&pms_state, sid, rk) >= 0)
                 .cloned()
         },
+        // Fork Nuvio: the held-backdrop slot this fixture never fills (`art_shown`).
+        art_shown: std::cell::RefCell::new(None),
         spin_ms: 0.0,
         spin_phase: plx_machine::motion::Phase::default(),
         layout: std::cell::Cell::new(None),

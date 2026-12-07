@@ -291,11 +291,19 @@ This is the actual artwork behavior in the shipped code, which is narrower than 
   (`shim_backend.rs:158-162`). `imdb_base` is **not** on this path. Tests:
   `better_posters_apply_to_titles_from_other_catalogs` (`shim_backend.rs:192`) and
   `the_items_own_id_is_the_poster_lookup_identity` (`shim_pms.rs:9285`).
-- `art` and `clearLogo` on real rows are the addon's `background` and `logo` verbatim
-  (`shim_pms.rs:4077`, `:4082-4085`); enrichment does not overwrite them (`:4174-4268`). TMDB
-  backdrops/logos are written only on **synthetic TMDB detail rows** (`:5580-5585`, `:5639-5644`
-  via `tmdb_image`/`tmdb_logo` at `:947-967`). Continue Watching preserves stored `art`
-  (`:6401-6426`). There is no linear "TMDB first, then BetterPosters, then metahub" selector.
+- `art` and `clearLogo` are built from the addon's `background` and `logo` verbatim
+  (`preview_row`, `episode_row`); enrichment does not overwrite them. TMDB backdrops/logos are
+  written only on **synthetic TMDB detail rows** (`tmdb_details_row`/`tmdb_show_details_row` via
+  `tmdb_image`/`tmdb_logo`). There is no linear "TMDB first, then BetterPosters, then metahub"
+  selector.
+- **The two surfaces a viewer names the same title across name ONE art identity.** A Continue
+  Watching row and a single-key `/library/metadata/{rk}` response are stamped, response copy only,
+  by `speak_pms_art`: `art`/`clearLogo`/`Image[]` become
+  `/library/metadata/{title_rk}/art|clearLogo/{fnv1a(source URL)}`, hashed from the item's CURRENT
+  in-memory meta (never a fetch, and never a stale watch snapshot), with the show's key for an
+  episode or season. A real PMS gives every surface that one shape; without it the detail page
+  re-keyed its backdrop and clear logo when the item landed. `/photo` still resolves the row's
+  absolute values, so serving is unchanged, and `thumb` (posters) stays the addon URL.
 - `UltraBlurColors` is derived from the poster actually chosen (`shim_pms.rs:4080`).
 - A missing TMDB logo omits `clearLogo` on a synthetic row instead of substituting the poster
   (`shim_pms.rs:952-967`).

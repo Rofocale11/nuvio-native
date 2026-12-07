@@ -191,6 +191,22 @@ pub fn episode_lead(season: i64, index: i64, title: &str) -> String {
     if kicker.is_empty() { kicker } else { format!("{kicker}: ") }
 }
 
+// Fork Nuvio: one logo identity for every hero (see the doc below); the shim's rows disagree
+// about whether they carry a stamped clearLogo, and keying off the row made the same logotype a
+// different texture on Home, on Detail before its item landed, and on Detail after.
+/// **The `ratingKey` whose clearLogo a hero draws**: the title's own, or the SHOW's for an episode
+/// or a season (neither carries a logotype of its own).
+///
+/// One identity for one mark, so every hero names the same logo texture for the same title. A
+/// row's own `Image[]` is NOT that identity: the shim's Continue Watching rows carry a stamped
+/// clearLogo and a shelf row does not, so keying the hero off the row's logo made Home and Detail —
+/// and a page before and after its item landed — resolve different keys for the same logotype:
+/// the logo drew, the row changed, and the hero fell back to its title text until the new key
+/// arrived. The title is what stays the same across all of them.
+pub fn logo_rk<'a>(rk: &'a str, title: Option<&'a str>) -> &'a str {
+    title.filter(|title| !title.is_empty()).unwrap_or(rk)
+}
+
 /// The date and duration shared by Home and Detail. A valid resume point replaces total duration.
 pub fn time_facts(year: i64, aired: &str, episode: bool, dur_ms: i64, resume_ms: i64) -> (String, Option<String>) {
     let date = if episode { plx_ui::fmt::hero_date(aired, year) }

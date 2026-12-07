@@ -1098,6 +1098,18 @@ fn the_hero_logo_key_is_the_shows_for_an_episode() {
         "42",
         "a movie is never keyed to a stray parent"
     );
+    // Fork Nuvio: a row's stamped `Image[]` clearLogo is not the hero's identity.
+    let stamped = PmsMovie {
+        kind: 0,
+        rk: "42".into(),
+        logo: Some("/library/metadata/42/clearLogo/9".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        hero_logo_source(&stamped),
+        "42",
+        "the title key outranks the row's own stamped logo"
+    );
 }
 
 #[test]

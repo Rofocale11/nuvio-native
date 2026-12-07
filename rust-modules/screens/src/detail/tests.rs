@@ -221,6 +221,7 @@ pub(super) fn bare_held(sid: ServerId, rk: &str) -> DetailScreen {
                 .filter(|_| plx_data::pms::index_of_rk(&pms_state, sid, rk) >= 0)
                 .cloned()
         },
+        art_shown: std::cell::RefCell::new(None),
         spin_ms: 0.0,
         spin_phase: plx_machine::motion::Phase::default(),
         layout: std::cell::Cell::new(None),
@@ -2016,6 +2017,41 @@ fn a_shows_hero_still_outranks_every_other_art() {
     let _guard = install(d);
     let screen = bare(&_guard, sid, "show");
     assert_eq!(screen.art_identity(screen.detail(test_store().view())).1, "next-still");
+    clear();
+}
+
+/// **One logo identity in both hero states** (fork): the title's rk, never the row's `Image[]`
+/// clearLogo. Continue Watching rows carry a stamped logo and a shelf row does not, so keying off
+/// the row made a cold detail page paint its logo, land on a different key, fall back to the title
+/// text while it fetched, then paint the logo again.
+#[test]
+fn the_hero_logo_is_the_titles_key_before_and_after_the_item_lands() {
+    let sid = ServerId::UNSET;
+    let mut d = detail(sid, "show");
+    d.logo = Some("/library/metadata/show/clearLogo/9".into());
+    let _guard = install(d);
+    let mut screen = bare(&_guard, sid, "show");
+    screen.selected = Some(plx_data::pms::PmsMovie {
+        sid,
+        rk: "show".into(),
+        logo: Some("/library/metadata/show/clearLogo/8".into()),
+        ..Default::default()
+    });
+    let landed = screen.detail(test_store().view()).expect("installed");
+    assert_eq!(screen.hero_logo_source(None).1, "show", "the card's row does not decide it");
+    assert_eq!(
+        screen.hero_logo_source(Some(landed)).1,
+        "show",
+        "the landed row's stamped logo does not decide it either"
+    );
+
+    // An episode wears its SHOW's logotype, the same key Home's hero uses for it.
+    let mut episode = detail(sid, "episode");
+    episode.is_show = false;
+    episode.kind = "episode".into();
+    episode.rk = "ep".into();
+    episode.show_rk = "show".into();
+    assert_eq!(screen.hero_logo_source(Some(&episode)).1, "show");
     clear();
 }
 
@@ -6599,3 +6635,116 @@ fn a_nuvio_episode_title_row_opens_the_picker_too() {
     assert_eq!(screen.streams_episode.as_deref(), Some("e1"));
     clear();
 }
+
+// ---- Fork Nuvio: the backdrop a landing replaces is held while the new art resolves -----------
+// The fork's Continue Watching rows carry a stamped art path while the item's detail row names its
+// own, so opening a card changes the art key and the shipped page blinked to the bare wash.
+
+thread_local! {
+    /// What [`DetailArtSpy`] has decoded; a path's index is its `PosterKey`.
+    static DETAIL_ART: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A poster source that answers READY only for the art a test delivered.
+struct DetailArtSpy;
+impl plx_ui::tex::Source for DetailArtSpy {
+    fn probe(&self, _: u16, path: &str, _: i32, _: i32, _: bool, _: Option<plx_ui::art_fit::Derive>) -> Option<plx_machine::machine::PosterKey> {
+        DETAIL_ART.with(|d| d.borrow().iter().position(|p| p == path).map(|i| plx_machine::machine::PosterKey(i as u32)))
+    }
+    fn warm(&self, _: u16, _: &str, _: i32, _: i32, _: bool, _: Option<plx_ui::art_fit::Derive>) -> plx_ui::tex::Warm {
+        plx_ui::tex::Warm::Claimed
+    }
+    fn logo(&self, _: u16, _: &str) -> Option<plx_machine::machine::PosterKey> { None }
+    fn logo_warm(&self, _: u16, _: &str) -> plx_ui::tex::Warm { plx_ui::tex::Warm::Known }
+    fn unresident(&self, _: plx_machine::machine::PosterKey, _: bool) {}
+    fn idle(&self) -> bool { true }
+}
+
+/// Decode and upload `path` through the real render cache, so a draw probe resolves a texture.
+fn deliver_detail_art(path: &str) {
+    struct StubUp(u32);
+    impl plx_ui::tex::Uploader for StubUp {
+        fn upload(&mut self, d: &plx_ui::tex::Decoded) -> plx_ui::tex::Tex {
+            self.0 += 1;
+            plx_ui::tex::Tex { id: 200 + self.0, w: d.w, h: d.h }
+        }
+        fn warm(&mut self, _: plx_ui::tex::Tex) {}
+        fn free(&mut self, _: plx_ui::tex::Tex) {}
+    }
+    let key = DETAIL_ART.with(|d| {
+        let mut d = d.borrow_mut();
+        if let Some(i) = d.iter().position(|p| p == path) {
+            return i;
+        }
+        d.push(path.into());
+        d.len() - 1
+    });
+    plx_ui::tex::accept(plx_ui::tex::PosterReady {
+        key: plx_machine::machine::PosterKey(key as u32),
+        result: Ok(plx_ui::tex::Decoded { w: 16, h: 9, rgba: vec![0; 16 * 9 * 4].into_boxed_slice(), backdrop: None, ink: None }),
+    });
+    let mut budget = plx_ui::frame::Budget::new();
+    budget.begin_frame(0);
+    let mut present = plx_machine::present::Present::new();
+    let mut handle = plx_machine::machine::PresentHandle::of(&mut present);
+    let mut up = StubUp(key as u32 * 10);
+    plx_ui::tex::prepare(&mut budget, &mut up, &mut handle, || 0);
+}
+
+/// **Owner field report: opening a movie or a show from Continue Watching blinks the backdrop.**
+/// The page paints the card it was opened from first, and a Continue Watching row's `art` is a
+/// STAMPED server path (`continue_rows` in the shim), while the item's own detail read names the
+/// addon's absolute art — the same picture under another key — and a show's item is its on-deck
+/// still. The landing used to resolve only the new key, so the frames its fetch and decode needed
+/// fell back to the bare wash: the picture blinked out and back. The page now holds the picture
+/// already up until the landed art is resident.
+#[test]
+fn the_card_backdrop_is_held_while_the_landed_items_art_resolves() {
+    let sid = ServerId::UNSET;
+    const CARD: &str = "/library/metadata/42/art/111";
+    const ITEM: &str = "https://images.metahub.space/background/medium/42/img";
+    let _guard = plx_base::testlock::serial();
+    plx_ui::tex::install(&DetailArtSpy);
+    plx_ui::tex::reset_for_test(64 << 20);
+    DETAIL_ART.with(|d| d.borrow_mut().clear());
+    plx_data::metadata::set_current_for_test(test_store().state_mut(), None);
+    let mut screen = bare_held(sid, "42");
+    screen.selected = Some(plx_data::pms::PmsMovie {
+        sid, rk: "42".into(), title: "Film".into(), art: CARD.into(), ..Default::default()
+    });
+    deliver_detail_art(CARD);
+    let measure = plx_ui::fixture::FixtureMeasure;
+    // Every backdrop-sized textured quad the frame draws, by texture.
+    let drawn = |screen: &mut DetailScreen| -> Vec<u32> {
+        let context = cx(&measure, None);
+        plx_ui::draw_census::capture_tex(|| {
+            let mut f = DrawFrame::new(&context, plx_ui::Painter::recording());
+            plx_gfx::gfx::without_frame_clear(|| Screen::<TestHost>::draw(screen, &mut f));
+        })
+        .into_iter()
+        .filter(|(_, r, a)| r.w >= plx_ui::consts::SCR_W - 1.0 && *a > 0.01)
+        .map(|(tex, _, _)| tex)
+        .collect()
+    };
+    let tex_of = |path: &str| {
+        plx_ui::widgets::resolve_tex_wh_on(
+            sid.raw(), path, plx_ui::detail_layout::BACKDROP_W, plx_ui::detail_layout::BACKDROP_H, 0).0
+    };
+    assert_eq!(drawn(&mut screen), vec![tex_of(CARD)], "premise: the card's backdrop is up");
+
+    // The item lands naming its own art, which is not resident yet.
+    plx_data::metadata::set_current_for_test(test_store().state_mut(), Some(Detail {
+        sid, rk: "42".into(), kind: "movie".into(), title: "Film".into(), art: ITEM.into(), ..Default::default()
+    }));
+    assert_eq!(tex_of(ITEM), 0, "premise: the landed art is not resident");
+    assert_eq!(
+        drawn(&mut screen),
+        vec![tex_of(CARD)],
+        "the picture already up stays instead of the bare wash",
+    );
+
+    deliver_detail_art(ITEM);
+    assert_eq!(drawn(&mut screen), vec![tex_of(ITEM)], "the landed picture takes over once it is resident");
+    clear();
+}
+

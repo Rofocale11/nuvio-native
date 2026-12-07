@@ -7323,71 +7323,100 @@ impl Shim {
                     };
                     row["thumb"] = json!(self.poster_url(&id, row["thumb"].as_str()));
                 }
-                // Speak PMS for the deck's baked card: the app derives the card's
-                // composite key (`/plx/card/…`) only from a server-relative `art` and a
-                // stamped clearLogo in `Image[]` (`artwork::card_path`/`clear_logo`),
-                // so an absolute addon background and a top-level logo — the shapes
-                // every other row carries — left Continue Watching on its title-in-type
-                // rung. Stamp each path from the URL it stands for, so a changed
-                // background or logo is a new key and re-bakes. The title is the show
-                // for a season/episode, the item itself otherwise; an old episode
-                // snapshot has no logo of its own, so the show's is read from the
-                // in-memory meta cache only — a resume read must never fetch.
-                let backdrop = row["art"].as_str().unwrap_or_default().to_string();
-                if !backdrop.is_empty() {
-                    let title_rk = match &ident {
-                        Some(Ident::Episode { .. }) => row["grandparentRatingKey"]
-                            .as_str()
-                            .and_then(|rk| rk.parse::<i64>().ok())
-                            .or_else(|| match &ident {
-                                Some(Ident::Episode { series, .. }) => Some(self.keys.key_of(
-                                    &Ident::Title { type_: "series".into(), id: series.clone() },
-                                )),
-                                _ => None,
-                            }),
-                        Some(Ident::Season { .. }) => row["parentRatingKey"]
-                            .as_str()
-                            .and_then(|rk| rk.parse::<i64>().ok())
-                            .or_else(|| match &ident {
-                                Some(Ident::Season { series, .. }) => Some(self.keys.key_of(
-                                    &Ident::Title { type_: "series".into(), id: series.clone() },
-                                )),
-                                _ => None,
-                            }),
-                        _ => Some(rk),
-                    };
-                    if let Some(title_rk) = title_rk {
-                        let art_path = format!("/library/metadata/{title_rk}/art/{}", fnv1a(&backdrop));
-                        let mut images = vec![json!({"type": "background", "url": art_path})];
-                        let logo = row["clearLogo"]
-                            .as_str()
-                            .filter(|logo| !logo.is_empty())
-                            .map(str::to_string)
-                            .or_else(|| match &ident {
-                                Some(Ident::Season { series, .. })
-                                | Some(Ident::Episode { series, .. }) => self
-                                    .metas
-                                    .get("series", series)
-                                    .and_then(|m| m.logo.clone())
-                                    .filter(|logo| !logo.is_empty()),
-                                _ => None,
-                            });
-                        if let Some(logo) = logo {
-                            images.push(json!({
-                                "type": "clearLogo",
-                                "url": format!("/library/metadata/{title_rk}/clearLogo/{}", fnv1a(&logo)),
-                            }));
-                        }
-                        row["Image"] = json!(images);
-                        row["art"] = json!(art_path);
-                    }
-                }
+                // Speak PMS for the deck's baked card: the app derives the card's composite key
+                // (`/plx/card/…`) only from a server-relative `art` and a stamped clearLogo in
+                // `Image[]`, and it names the SAME art/logo on the item's detail row (see
+                // `speak_pms_art`), so the picture does not change identity when the page lands.
+                self.speak_pms_art(&mut row, rk);
+
                 if row.get("UltraBlurColors").is_none() {
                     row["UltraBlurColors"] = blur_colors(row["thumb"].as_str().unwrap_or_default());
                 }
                 Some(row)
             })
             .collect()
+    }
+
+    /// **Speak PMS dialect for artwork**: name a row's background and clearLogo by the STAMPED,
+    /// server-relative paths a real PMS issues, instead of the addon's absolute CDN URLs.
+    ///
+    /// One identity per picture is the whole point. `/photo` resolves a local
+    /// `/library/metadata/{title}/art/{stamp}` by reading the row's CURRENT absolute value, while an
+    /// absolute URL is fetched exactly as it stands; so a row that carries one shape and a row that
+    /// carries the other are two identities for one picture. Continue Watching's deck cards need
+    /// the local shape (`artwork::card_path`); the item's own detail row used to answer with the
+    /// absolute one, so opening a card from Home painted the card's picture, then re-keyed the
+    /// backdrop and the clear logo when the detail landed — the owner's "blink", and a different
+    /// picture whenever the two sources disagreed.
+    ///
+    /// The hash is taken from the CURRENT in-memory meta URL on every surface (a resume read must
+    /// never fetch), falling back to the row's own URL, so both surfaces name the same key for the
+    /// same title. Applied to a RESPONSE COPY only: `/photo` must keep resolving the row's absolute
+    /// values, which this never rewrites in place.
+    fn speak_pms_art(&self, row: &mut Value, rk: i64) {
+        let ident = self.keys.ident(rk);
+        // The title is the show for a season/episode, the item itself otherwise: that is the key
+        // the app's `clear_logo()` looks a logo up under, and the one the deck stamped.
+        let title_rk = match &ident {
+            Some(Ident::Episode { .. }) => row["grandparentRatingKey"]
+                .as_str()
+                .and_then(|rk| rk.parse::<i64>().ok())
+                .or_else(|| match &ident {
+                    Some(Ident::Episode { series, .. }) => Some(self.keys.key_of(
+                        &Ident::Title { type_: "series".into(), id: series.clone() },
+                    )),
+                    _ => None,
+                }),
+            Some(Ident::Season { .. }) => row["parentRatingKey"]
+                .as_str()
+                .and_then(|rk| rk.parse::<i64>().ok())
+                .or_else(|| match &ident {
+                    Some(Ident::Season { series, .. }) => Some(self.keys.key_of(
+                        &Ident::Title { type_: "series".into(), id: series.clone() },
+                    )),
+                    _ => None,
+                }),
+            _ => Some(rk),
+        };
+        let Some(title_rk) = title_rk else { return };
+        // In-memory only: a detail or resume read must never fetch to name a picture.
+        let meta = match &ident {
+            Some(Ident::Episode { series, .. }) | Some(Ident::Season { series, .. }) => {
+                self.metas.get("series", series)
+            }
+            Some(Ident::Title { type_, id }) => self.metas.get(type_, id),
+            None => None,
+        };
+        let source = |on_row: &str, on_meta: Option<&str>| {
+            on_meta
+                .filter(|url| !url.is_empty())
+                .or(Some(on_row).filter(|url| !url.is_empty()))
+                .filter(|url| url.starts_with("http"))
+                .map(str::to_string)
+        };
+        let art = source(
+            row["art"].as_str().unwrap_or_default(),
+            meta.as_ref().and_then(|m| m.background.as_deref()),
+        );
+        let logo = source(
+            row["clearLogo"].as_str().unwrap_or_default(),
+            meta.as_ref().and_then(|m| m.logo.as_deref()),
+        );
+        if art.is_none() && logo.is_none() {
+            return;
+        }
+        let mut images = Vec::new();
+        if let Some(art) = &art {
+            let path = format!("/library/metadata/{title_rk}/art/{}", fnv1a(art));
+            images.push(json!({"type": "background", "url": path}));
+            row["art"] = json!(path);
+        }
+        if let Some(logo) = &logo {
+            let path = format!("/library/metadata/{title_rk}/clearLogo/{}", fnv1a(logo));
+            images.push(json!({"type": "clearLogo", "url": path}));
+            row["clearLogo"] = json!(path);
+        }
+        row["Image"] = json!(images);
     }
 
     fn continue_hub(&self, count: usize, section: Option<i64>) -> Value {
@@ -8178,6 +8207,16 @@ impl Shim {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                // One identity for the picture the card showed: the app paints the row it was
+                // opened from first and the item's own row when the read lands, so both must name
+                // the picture the same way (a stamped PMS path, not the addon's absolute URL).
+                if !listing {
+                    for row in &mut rows {
+                        if let Some(key) = row["ratingKey"].as_str().and_then(|value| value.parse().ok()) {
+                            self.speak_pms_art(row, key);
                         }
                     }
                 }
@@ -12692,8 +12731,73 @@ mod continue_watching_paging_tests {
         );
     }
 
-    /// An episode's deck art is its SHOW's, stamped under the show's key — including
-    /// for a snapshot stored before episode rows carried the show's logo, whose logo
+    /// **The deck card and the item's own detail row name ONE picture.** The detail page paints the
+    /// row it was opened from first and the item's row when the read lands; if the two name the
+    /// picture differently (a stamped path vs the addon's absolute URL) the backdrop and clear logo
+    /// re-key on landing — the owner's blink — and a stale snapshot's art shows a different picture
+    /// than the read. Both surfaces now stamp the item's CURRENT art/logo, so the identities match.
+    #[test]
+    fn a_resume_card_and_its_detail_row_name_the_same_art_and_logo() {
+        let _watch_rows = watch_rows_serial();
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let series = "tt1254207";
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: series.into(),
+        });
+        let art = "https://images.metahub.space/background/medium/tt1254207/img";
+        let logo = "https://images.metahub.space/logo/medium/tt1254207/img";
+        shim.metas.insert(
+            "movie",
+            series,
+            Arc::new(Meta {
+                id: series.into(),
+                type_: "movie".into(),
+                name: "Big Buck Bunny".into(),
+                background: Some(art.into()),
+                logo: Some(logo.into()),
+                ..Default::default()
+            }),
+        );
+        // A snapshot taken before the meta last moved: its URLs are stale, so only the CURRENT
+        // meta can make the two surfaces agree.
+        shim.watch.progress(
+            rk,
+            60_000,
+            7_200_000,
+            Some(json!({
+                "ratingKey": rk.to_string(), "type": "movie", "title": "Big Buck Bunny",
+                "librarySectionID": 1,
+                "art": "https://old-cdn.example/stale-backdrop.jpg",
+                "clearLogo": "https://old-cdn.example/stale-logo.png",
+            })),
+        );
+        let _clean = ClearSeeded(Arc::clone(&shim), vec![rk]);
+
+        let cw = shim.continue_rows(None);
+        assert_eq!(cw.len(), 1);
+        let mut detail = shim.row(rk).expect("the item's own row");
+        shim.speak_pms_art(&mut detail, rk);
+        assert_eq!(
+            cw[0]["art"], detail["art"],
+            "the card and the detail row must name one background"
+        );
+        assert_eq!(
+            cw[0]["clearLogo"], detail["clearLogo"],
+            "…and one clear logo"
+        );
+        let want = format!("/library/metadata/{rk}/art/{}", fnv1a(art));
+        assert_eq!(
+            cw[0]["art"].as_str(),
+            Some(want.as_str()),
+            "stamped from the current meta URL, not the stale snapshot"
+        );
+    }
+
+    /// An episode's deck art is its SHOW's, stamped under the show's key — including    /// for a snapshot stored before episode rows carried the show's logo, whose logo
     /// is read from the meta cache the snapshot was built from, never fetched.
     #[test]
     fn an_episode_resume_row_carries_its_shows_stamped_art_and_logo() {
