@@ -340,11 +340,40 @@ fn normalise_videos(meta: &mut Value) {
 
 pub fn parse_meta(mut v: Value) -> Option<Meta> {
     normalise_videos(&mut v);
-    let m: Meta = lenient::decode(v)?;
+    let mut m: Meta = lenient::decode(v)?;
     if m.id.trim().is_empty() {
         return None;
     }
+    if m.moviedb_id.is_none() {
+        m.moviedb_id = tmdb_id_from_links(&m.links);
+    }
     Some(m)
+}
+
+/// The TMDB id an addon's `links[]` names, when its meta omitted `moviedb_id`.
+///
+/// Nuvio's TMDB catalogs put it at `https://www.themoviedb.org/movie/603` (or `/tv/1399`) and send
+/// no `moviedb_id`, so without this the shim pays `GET /find/tt…?external_source=imdb_id` on a
+/// title's first open to learn an id the addon already sent. Only a `source` link with a
+/// `movie`/`tv` path is read — a person or collection link is never a title id — and a slugged URL
+/// (`/movie/603-the-matrix`) still yields the leading digits.
+fn tmdb_id_from_links(links: &[Value]) -> Option<u64> {
+    links.iter().find_map(|link| {
+        if link.get("category").and_then(Value::as_str) != Some("source") {
+            return None;
+        }
+        let rest = link.get("url").and_then(Value::as_str)?.split_once("themoviedb.org/")?.1;
+        let mut parts = rest.split('/');
+        if !matches!(parts.next()?, "movie" | "tv") {
+            return None;
+        }
+        let digits: String = parts
+            .next()?
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse::<u64>().ok().filter(|id| *id > 0)
+    })
 }
 
 fn parse_streams(body: Value, addon: &Addon) -> Vec<Stream> {
@@ -1156,6 +1185,44 @@ mod tests {
         assert_eq!(search.len(), 2);
         assert!(search.iter().all(|c| c.decl.id == "top"));
         assert!(set.stream_addons("movie", "tt1").is_empty());
+    }
+
+    /// Nuvio's TMDB catalogs send no `moviedb_id` but do send the TMDB link, so the shim used to
+    /// pay `GET /find/tt…` on a title's first open to learn an id already in hand. An explicit
+    /// `moviedb_id` still wins, and a person/collection link is never a title id.
+    #[test]
+    fn a_tmdb_source_link_supplies_the_id_the_meta_omitted() {
+        let movie = parse_meta(serde_json::json!({
+            "id": "tt0133093", "type": "movie", "name": "The Matrix",
+            "links": [
+                {"name": "TMDB", "category": "source", "url": "https://www.themoviedb.org/movie/603"},
+                {"name": "IMDb", "category": "source", "url": "https://www.imdb.com/title/tt0133093/"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(movie.moviedb_id, Some(603));
+
+        // A slugged show URL still yields the leading digits.
+        let show = parse_meta(serde_json::json!({
+            "id": "tt0944947", "type": "series", "name": "Game of Thrones",
+            "links": [{"category": "source", "url": "https://www.themoviedb.org/tv/1399-game-of-thrones"}]
+        }))
+        .unwrap();
+        assert_eq!(show.moviedb_id, Some(1399));
+
+        let explicit = parse_meta(serde_json::json!({
+            "id": "tt1", "type": "movie", "name": "M", "moviedb_id": 11,
+            "links": [{"category": "source", "url": "https://www.themoviedb.org/movie/603"}]
+        }))
+        .unwrap();
+        assert_eq!(explicit.moviedb_id, Some(11), "the addon's own field wins");
+
+        let person = parse_meta(serde_json::json!({
+            "id": "tt2", "type": "movie", "name": "M",
+            "links": [{"category": "source", "url": "https://www.themoviedb.org/person/638"}]
+        }))
+        .unwrap();
+        assert_eq!(person.moviedb_id, None, "a person link is not a title id");
     }
 
     #[test]

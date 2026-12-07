@@ -228,6 +228,10 @@ pub struct Meta {
     /// the old fork's trailer candidates from addon meta. Empty for addons that
     /// do not send the field; the shim reads it before falling back to TMDB videos.
     pub trailer_streams: Vec<serde_json::Value>,
+    /// The addon's `links[]` as sent. Nuvio's TMDB catalogs put the title's TMDB id here
+    /// (`https://www.themoviedb.org/movie/603`) and send no `moviedb_id`, so `parse_meta`
+    /// reads it rather than paying `GET /find/tt…` on the title's first open.
+    pub links: Vec<serde_json::Value>,
     pub behavior_hints: serde_json::Value,
 }
 
