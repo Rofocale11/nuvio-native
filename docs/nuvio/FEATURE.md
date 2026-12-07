@@ -54,8 +54,8 @@ decode — are named in the last section and are not counted as fork additions.
   a missing key disables enrichment gracefully.
 - Synthetic numeric rating keys are allocated for TMDB-only items (related titles, people,
   collections) through a key table, so the UI and the shim can address them like library items.
-- Related detail pages reuse the same cached TMDB response instead of issuing a new request per
-  linked title; that keeps drill-down off the critical path.
+- Related shelf rows are built from the recommending title's cached TMDB response, never one
+  request per linked title; opening a related card's own page is one cached TMDB read for that card.
 - BetterPosters Rotten Tomatoes posters, WebP poster decode, and an RT/IMDb rating-source
   preference. The ambient background wash follows the focused poster.
 

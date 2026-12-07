@@ -17,6 +17,28 @@ use std::time::{Duration, Instant};
 const API_BASE: &str = "https://api.themoviedb.org/3";
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
+/// The append set a **synthetic** TMDB detail row needs (`tmdb_details_row`,
+/// `tmdb_show_details_row`). `images` is here for its `logos`: a synthetic key has no addon `meta`
+/// behind it, so TMDB's wordmark is the only logo it can have.
+pub const DETAIL_APPENDS_TILE: &str = "credits,recommendations,images,videos";
+
+/// The default append set an **addon-backed** detail read falls back to when nothing is known about
+/// the addon's own `meta` (a synthetic key, which has no addon behind it). A real addon-backed read
+/// builds its set per title instead — `shim_pms.rs::enrich_appends` drops `videos` when the meta
+/// already named a trailer and `images` when it already supplied a wordmark.
+///
+/// `credits` carries the TMDB person ids the cast shelf opens a person page by, and
+/// `recommendations` is the Related shelf's only source; no addon can supply either.
+pub const DETAIL_APPENDS_ENRICH: &str = "credits,recommendations,videos";
+
+/// The one place a details path is spelled: `/movie/603?append_to_response=…`.
+fn details_path(kind: &str, id: u64, appends: &str) -> String {
+    match appends.trim() {
+        "" => format!("/{kind}/{id}"),
+        appends => format!("/{kind}/{id}?append_to_response={appends}"),
+    }
+}
+
 /// Origin for TMDB image paths (`/w500/...`), overridden by `TMDB_IMAGE_BASE` so a hermetic
 /// harness can serve logos, headshots and collection art from loopback too.
 pub fn tmdb_image_base() -> &'static str {
@@ -413,20 +435,28 @@ impl TmdbClient {
         serde_json::from_value(body).map_err(|error| Error::Parse(error.to_string()))
     }
 
-    /// `/movie/{id}?append_to_response=credits,recommendations,images,videos` — one request for the
-    /// cast, related films, title logo and every trailer.
+    /// `/movie/{id}` with [`DETAIL_APPENDS_TILE`] — one request for the cast, related films, title
+    /// logo and every trailer.
     pub fn movie_details(&self, id: u64) -> Result<TmdbMovieDetails> {
-        self.get(&format!(
-            "/movie/{id}?append_to_response=credits,recommendations,images,videos"
-        ))
+        self.movie_details_with(id, DETAIL_APPENDS_TILE)
     }
 
-    /// `/tv/{id}` with the same append. A show's `credits`/`videos` live only here; there is no
-    /// separate `/videos` hop.
+    /// [`Self::movie_details`] with an explicit `append_to_response` set, so a caller that already
+    /// holds what one of the legs would bring does not pay for it (see
+    /// [`DETAIL_APPENDS_ENRICH`]).
+    pub fn movie_details_with(&self, id: u64, appends: &str) -> Result<TmdbMovieDetails> {
+        self.get(&details_path("movie", id, appends))
+    }
+
+    /// `/tv/{id}` with [`DETAIL_APPENDS_TILE`]. A show's `credits`/`videos` live only here; there
+    /// is no separate `/videos` hop.
     pub fn tv_details(&self, id: u64) -> Result<TmdbShowDetails> {
-        self.get(&format!(
-            "/tv/{id}?append_to_response=credits,recommendations,images,videos"
-        ))
+        self.tv_details_with(id, DETAIL_APPENDS_TILE)
+    }
+
+    /// [`Self::tv_details`] with an explicit `append_to_response` set.
+    pub fn tv_details_with(&self, id: u64, appends: &str) -> Result<TmdbShowDetails> {
+        self.get(&details_path("tv", id, appends))
     }
 
     /// Resolves a Stremio movie id (`tmdb:123`, `123`, `tt…`) to TMDB's numeric id. An IMDb id uses
@@ -622,6 +652,29 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(absent.moviedb_id, None);
+    }
+
+    #[test]
+    fn an_enrich_read_asks_for_no_images_and_a_synthetic_tile_read_does() {
+        // These two strings are the whole contract: the addon-backed read must not pay for
+        // `images` (≈76 KB of ≈154 KB, and `enrich_row` reads no logo from it), while a synthetic
+        // TMDB row needs `images` for its wordmark.
+        assert_eq!(
+            details_path("movie", 603, DETAIL_APPENDS_ENRICH),
+            "/movie/603?append_to_response=credits,recommendations,videos"
+        );
+        assert_eq!(
+            details_path("tv", 1399, DETAIL_APPENDS_ENRICH),
+            "/tv/1399?append_to_response=credits,recommendations,videos"
+        );
+        assert!(!DETAIL_APPENDS_ENRICH.contains("images"));
+        assert!(DETAIL_APPENDS_TILE.contains("images"));
+        assert_eq!(
+            details_path("movie", 603, DETAIL_APPENDS_TILE),
+            "/movie/603?append_to_response=credits,recommendations,images,videos"
+        );
+        // A caller that needs only the base row asks for nothing appended.
+        assert_eq!(details_path("movie", 603, ""), "/movie/603");
     }
 
     #[test]

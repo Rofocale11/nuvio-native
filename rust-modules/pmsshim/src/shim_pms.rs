@@ -15,7 +15,7 @@ use crate::shim_profiles;
 // the layer gate classifies a bare `plx_stremio::` root item as [app], which [pmsshim] may not use.
 use plx_stremio::addons_tmdb::{
     tmdb_image_base, TmdbCast, TmdbClient, TmdbCollection, TmdbCredit, TmdbImages, TmdbMovie,
-    TmdbMovieDetails, TmdbPerson, TmdbShow, TmdbShowDetails,
+    TmdbMovieDetails, TmdbPerson, TmdbShow, TmdbShowDetails, DETAIL_APPENDS_ENRICH,
 };
 use plx_stremio::model::{Meta, MetaPreview, Stream, Video};
 use serde_json::{json, Map, Value};
@@ -1075,6 +1075,54 @@ fn tmdb_logo(images: Option<&TmdbImages>) -> Option<String> {
         .map(|path| format!("{}/w500{path}", tmdb_image_base()))
 }
 
+/// Fill the fields this title's addon left **empty** from the TMDB answer the same read already
+/// paid for, and report what was filled so the caller can keep it in the meta cache.
+///
+/// Only blanks are filled: the addon's own copy stays the page's source of truth. This is the
+/// other half of the append rule — `images` is requested precisely when `logo` is blank, so a thin
+/// meta stops producing a synopsis-less, art-less page. `poster`/`backdrop`/`overview` ride in the
+/// base details response, so those fills cost no extra leg.
+fn tmdb_fill(
+    row: &mut Value,
+    overview: Option<&str>,
+    poster: Option<&str>,
+    backdrop: Option<&str>,
+    images: Option<&TmdbImages>,
+) -> Vec<(&'static str, String)> {
+    let blank = |row: &Value, key: &str| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .is_none_or(|value| value.trim().is_empty())
+    };
+    let mut out = Vec::new();
+    if blank(row, "summary") {
+        if let Some(text) = overview.filter(|text| !text.trim().is_empty()) {
+            row["summary"] = json!(text);
+            out.push(("summary", text.to_string()));
+        }
+    }
+    if blank(row, "thumb") {
+        if let Some(url) = tmdb_image(poster) {
+            row["thumb"] = json!(url);
+            out.push(("thumb", url.clone()));
+        }
+    }
+    if blank(row, "art") {
+        if let Some(path) = backdrop.filter(|path| path.starts_with('/')) {
+            let url = format!("{}/w1280{path}", tmdb_image_base());
+            row["art"] = json!(url);
+            out.push(("art", url.clone()));
+        }
+    }
+    if blank(row, "clearLogo") {
+        if let Some(logo) = tmdb_logo(images) {
+            row["clearLogo"] = json!(logo);
+            out.push(("clearLogo", logo.clone()));
+        }
+    }
+    out
+}
+
 fn tmdb_role(cast: &TmdbCast) -> Option<Value> {
     if cast.name.trim().is_empty() {
         return None;
@@ -1705,6 +1753,96 @@ mod tmdb_metadata_tests {
             None,
             "P2P off must drop every torrent"
         );
+    }
+
+    /// The append set follows what the addon already gave the row, so the read asks for what is
+    /// missing and nothing else. `/related` computes the same set from the same cached meta, so the
+    /// two halves of a detail read keep sharing one request.
+    #[test]
+    fn the_enrich_appends_leave_out_what_the_addon_already_supplied() {
+        let shim = Shim::new(Arc::new(TmdbMetaBackend), Config::default());
+        let meta = |id: &str, trailers: bool, logo: bool| Meta {
+            id: id.into(),
+            type_: "movie".into(),
+            name: id.into(),
+            trailers: if trailers {
+                vec![json!({"source": "FVI84Dfx2-I", "type": "Trailer"})]
+            } else {
+                Vec::new()
+            },
+            logo: logo.then(|| "https://image.tmdb.org/t/p/w500/logo.png".to_string()),
+            ..Default::default()
+        };
+
+        shim.metas.insert("movie", "tt9900001", Arc::new(meta("tt9900001", false, false)));
+        assert_eq!(
+            shim.enrich_appends("movie", "tt9900001"),
+            "credits,recommendations,videos,images",
+            "a meta with no trailer and no wordmark still needs both TMDB legs"
+        );
+
+        shim.metas.insert("movie", "tt9900002", Arc::new(meta("tt9900002", true, false)));
+        assert_eq!(
+            shim.enrich_appends("movie", "tt9900002"),
+            "credits,recommendations,images",
+            "the addon's own trailer fills the shelf; only the wordmark is missing"
+        );
+
+        shim.metas.insert("movie", "tt9900003", Arc::new(meta("tt9900003", true, true)));
+        assert_eq!(
+            shim.enrich_appends("movie", "tt9900003"),
+            "credits,recommendations",
+            "nothing the addon supplied is asked for again"
+        );
+
+        // A synthetic key has no addon meta behind it, so nothing is already supplied.
+        assert_eq!(
+            shim.enrich_appends("series", "tmdb:1399"),
+            "credits,recommendations,videos,images"
+        );
+    }
+
+    /// The other half of the same rule: TMDB fills only what the addon left blank, and never
+    /// overwrites a field the addon supplied. The returned list is what goes back into the meta
+    /// cache, so a later open costs no TMDB call for it.
+    #[test]
+    fn tmdb_fills_only_the_fields_the_addon_left_blank() {
+        let images = plx_stremio::addons_tmdb::TmdbImages {
+            logos: vec![plx_stremio::addons_tmdb::TmdbLogo {
+                file_path: Some("/logo.png".into()),
+                iso_639_1: Some("en".into()),
+            }],
+        };
+        let mut thin = json!({"title": "A", "summary": "", "thumb": "", "art": ""});
+        let fills = tmdb_fill(
+            &mut thin,
+            Some("TMDB overview"),
+            Some("/poster.jpg"),
+            Some("/backdrop.jpg"),
+            Some(&images),
+        );
+        assert_eq!(thin["summary"], "TMDB overview");
+        assert!(thin["thumb"].as_str().unwrap().ends_with("/w300/poster.jpg"));
+        assert!(thin["art"].as_str().unwrap().ends_with("/w1280/backdrop.jpg"));
+        assert!(thin["clearLogo"].as_str().unwrap().ends_with("/w500/logo.png"));
+        assert_eq!(fills.len(), 4, "{fills:?}");
+
+        let mut full = json!({
+            "summary": "The addon's own",
+            "thumb": "https://addon.example/p.jpg",
+            "art": "https://addon.example/b.jpg",
+            "clearLogo": "https://addon.example/l.png",
+        });
+        let fills = tmdb_fill(
+            &mut full,
+            Some("TMDB overview"),
+            Some("/poster.jpg"),
+            Some("/backdrop.jpg"),
+            Some(&images),
+        );
+        assert!(fills.is_empty(), "nothing is overwritten: {fills:?}");
+        assert_eq!(full["summary"], "The addon's own");
+        assert_eq!(full["thumb"], "https://addon.example/p.jpg");
     }
 
     /// A Related card is rendered from TMDB alone — no addon is asked for its `tmdb:` meta. An
@@ -4820,6 +4958,37 @@ impl Shim {
         row
     }
 
+    /// The `append_to_response` set this title still needs, read from what its addon `meta`
+    /// already supplied: ask for what is missing, and nothing else.
+    ///
+    /// - `credits` and `recommendations` always: no addon names a TMDB person id (the cast
+    ///   shelf's click-through and its filmography) or a recommendation list (the Related shelf's
+    ///   only source).
+    /// - `videos` only when the meta named no trailer — [`Self::trailer_candidates`] builds the
+    ///   shelf from the meta's ids otherwise.
+    /// - `images` only when the meta has no wordmark. It is roughly half the answer (≈76 KB of
+    ///   ≈154 KB on `movie/603`), so a title whose addon supplied a logo never pays for it, while
+    ///   a thin addon gets a real logo instead of the text fallback (`tmdb_fill`).
+    ///
+    /// A cache read only. The item route has just loaded this meta, and `/related` resolves its
+    /// TMDB id through the same `meta`, so both halves of a detail read agree on the URL and share
+    /// one request.
+    fn enrich_appends(&self, type_: &str, id: &str) -> String {
+        let meta = self.metas.get(type_, id);
+        let blank = |value: Option<&str>| value.is_none_or(|value| value.trim().is_empty());
+        let mut legs = vec!["credits", "recommendations"];
+        let named_trailer = meta.as_ref().is_some_and(|meta| {
+            !meta.trailers.is_empty() || !meta.trailer_streams.is_empty()
+        });
+        if !named_trailer {
+            legs.push("videos");
+        }
+        if meta.as_ref().is_none_or(|meta| blank(meta.logo.as_deref())) {
+            legs.push("images");
+        }
+        legs.join(",")
+    }
+
     /// TMDB cast on a detail row (a movie also gets its TMDB trailer). One request per title:
     /// `movie_details` / `tv_details` already append `credits` (and `recommendations`).
     ///
@@ -4881,10 +5050,19 @@ impl Shim {
         // every trailer/teaser (`append_to_response=…,videos`). The old split
         // spent a second call per movie on `/movie/{id}/videos` just to pick
         // the first one; the shelf needs them all anyway.
+        let appends = self.enrich_appends(&type_, &id);
+        let mut fills: Vec<(&'static str, String)> = Vec::new();
         let videos = if series {
-            match client.tv_details(tmdb_id) {
+            match client.tv_details_with(tmdb_id, &appends) {
                 Ok(details) => {
                     set_roles(row, &details.credits.cast);
+                    fills = tmdb_fill(
+                        row,
+                        details.show.overview.as_deref(),
+                        details.show.poster_path.as_deref(),
+                        details.show.backdrop_path.as_deref(),
+                        details.images.as_ref(),
+                    );
                     learned.roles = row.get("Role").cloned();
                     learned.related = Some(RelatedSource::Shows(details.recommendations.results));
                     details.videos
@@ -4895,9 +5073,16 @@ impl Shim {
                 }
             }
         } else {
-            match client.movie_details(tmdb_id) {
+            match client.movie_details_with(tmdb_id, &appends) {
                 Ok(details) => {
                     set_roles(row, &details.credits.cast);
+                    fills = tmdb_fill(
+                        row,
+                        details.movie.overview.as_deref(),
+                        details.movie.poster_path.as_deref(),
+                        details.movie.backdrop_path.as_deref(),
+                        details.images.as_ref(),
+                    );
                     learned.roles = row.get("Role").cloned();
                     learned.related = Some(RelatedSource::Movies(details.recommendations.results));
                     learned.collection_ref = details.movie.belongs_to_collection;
@@ -4909,6 +5094,22 @@ impl Shim {
                 }
             }
         };
+        // Put the filled fields back into the meta cache: a later open (and every listing card
+        // built from that meta) carries them without another TMDB request. The addon's own values
+        // are never overwritten — only the blanks are.
+        if !fills.is_empty() {
+            let mut patched = (*meta).clone();
+            for (key, value) in &fills {
+                match *key {
+                    "summary" => patched.description = Some(value.clone()),
+                    "thumb" => patched.poster = Some(value.clone()),
+                    "art" => patched.background = Some(value.clone()),
+                    "clearLogo" => patched.logo = Some(value.clone()),
+                    _ => {}
+                }
+            }
+            self.metas.insert(&type_, &id, Arc::new(patched));
+        }
         // keep the raw videos beside the rendered Extras. The `/extras` route
         // and the play-time picker ask for trailer ids again on every detail open; without this
         // they re-fetch the SAME TMDB details the enrichment already paid for.
@@ -4949,12 +5150,21 @@ impl Shim {
             out = self.meta_candidates(&type_, &id);
             meta_loaded = true;
         }
+        // A real key whose meta names trailers already has its shelf: `enrich_row` left `videos`
+        // out of its append for exactly this title, so asking TMDB here would re-add the hop the
+        // append rule removed. A synthetic key is never in `metas` — its `meta()` would be a live
+        // `tmdb:` miss — so it keeps the TMDB half unconditionally.
+        let meta_named = if with_alternates {
+            real_ident.is_some() && !self.meta_candidates(&type_, &id).is_empty()
+        } else {
+            !out.is_empty()
+        };
         // TMDB `videos` for movies AND shows. A show's Cinemeta meta often names
         // no trailer at all, and a synthetic related-show key has no meta worth
         // a live miss (its `tmdb:` id is TMDB's own) — this is the source that
         // gives those a shelf. Host tests never reach YouTube/TMDB here; the
         // in-hand `trailer_candidates_from_videos` is what they exercise.
-        if with_alternates || out.is_empty() {
+        if !meta_named {
             // the enrichment row already holds the TMDB `videos` answer that
             // `enrich_row` fetched and paid for. Use it before any network call — the shelf and the
             // play-time picker both ask for trailer ids on every detail open, and re-fetching the
@@ -4981,9 +5191,15 @@ impl Shim {
                         .or_else(|| tmdb_id(&id, series));
                     if let Some(tmdb_id) = tmdb_id {
                         fetched = if series {
-                            client.tv_details(tmdb_id).ok().and_then(|d| d.videos)
+                            client
+                                .tv_details_with(tmdb_id, DETAIL_APPENDS_ENRICH)
+                                .ok()
+                                .and_then(|d| d.videos)
                         } else {
-                            client.movie_details(tmdb_id).ok().and_then(|d| d.videos)
+                            client
+                                .movie_details_with(tmdb_id, DETAIL_APPENDS_ENRICH)
+                                .ok()
+                                .and_then(|d| d.videos)
                         };
                     }
                 }
@@ -5853,8 +6069,15 @@ impl Shim {
                 );
             }
         };
+        // The same append rule as `enrich_row`, from the same cached meta: identical URLs mean the
+        // item read and this shelf share ONE TMDB request, whether or not the enrichment landed
+        // first. A synthetic key has no addon meta and asks for the whole enrich set.
+        let appends = match self.keys.ident(rk) {
+            Some(Ident::Title { type_, id }) => self.enrich_appends(&type_, &id),
+            _ => DETAIL_APPENDS_ENRICH.to_string(),
+        };
         let (rows, collection_hub): (Vec<Value>, Option<Value>) = if series {
-            let details = match client.tv_details(tmdb_id) {
+            let details = match client.tv_details_with(tmdb_id, &appends) {
                 Ok(details) => details,
                 Err(error) => {
                     return Response::json_status(
@@ -5877,7 +6100,7 @@ impl Shim {
                 .collect();
             (rows, None)
         } else {
-            let details = match client.movie_details(tmdb_id) {
+            let details = match client.movie_details_with(tmdb_id, &appends) {
                 Ok(details) => details,
                 Err(error) => {
                     return Response::json_status(

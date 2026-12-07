@@ -62,12 +62,38 @@ fails a whole response. The fields are exactly:
 
 ## One request per title
 
-`movie_details` and `tv_details` each fetch once:
-`/movie|tv/{id}?append_to_response=credits,recommendations,images,videos`. Do not add separate
-`/credits`, `/recommendations`, `/images` or `/videos` calls — trailers ride in the same append and
-are the only source a synthetic related-show key has. `/collection/{id}` is the one extra hop, for
-a film that belongs to a franchise. `/person/{id}` and `/person/{id}/combined_credits` are the two
-requests behind a person's header and filmography (they share the cache).
+`movie_details` and `tv_details` each fetch once, with one of two append sets:
+
+| Constant | Append | Used by |
+| --- | --- | --- |
+| `DETAIL_APPENDS_TILE` | `credits,recommendations,images,videos` | a **synthetic** TMDB detail row (`tmdb_details_row`, `tmdb_show_details_row`): it has no addon `meta` behind it, so `images.logos` is its only logo |
+| `DETAIL_APPENDS_ENRICH` | `credits,recommendations,videos` | the default for a key with no addon `meta` behind it (a synthetic card); a real addon-backed read builds its own set, below |
+
+A real addon-backed read builds its set per title in `shim_pms.rs::enrich_appends`, from the `Meta`
+the read already holds — ask for what is missing, and nothing else:
+
+- `credits` and `recommendations` **always**: no addon names a TMDB person id (the cast shelf's
+  click-through and the filmography behind it) or a recommendation list (the Related shelf's only
+  source).
+- `videos` only when the addon's meta named **no** trailer id; otherwise `trailer_candidates` fills
+  the shelf from the meta's ids and TMDB's list would be the duplicate.
+- `images` only when the addon's meta has **no** wordmark. It is roughly half the answer (≈76 KB of
+  ≈154 KB on `movie/603`), so a title whose addon supplied a logo never pays for it, and a thin
+  addon gets a real logo instead of the text fallback.
+
+`enrich_row` and `/related` compute the set from the same cached meta, so a detail open keeps
+making **one** request: both halves name the same URL and share the cache entry.
+
+The other half of the rule is `shim_pms.rs::tmdb_fill`: the same response fills the row fields the
+addon left **blank** — `summary` from `overview`, `thumb` from `poster_path`, `art` from
+`backdrop_path`, `clearLogo` from `images.logos` — and those fills are written back into the meta
+cache, so a later open needs no TMDB call for them. A field the addon supplied is never overwritten.
+
+Do not add separate `/credits`, `/recommendations`, `/images` or `/videos` calls — trailers ride in
+the same append and are the only source a synthetic related-show key has. `/collection/{id}` is the
+one extra hop, for a film that belongs to a franchise. `/person/{id}` and
+`/person/{id}/combined_credits` are the two requests behind a person's header and filmography (they
+share the cache).
 
 Responses are cached in memory for **15 minutes**, keyed by `(api_key, path)`. Clones of a client
 share one cache. The cache is bounded to 512 entries; when full it drops expired entries, then
