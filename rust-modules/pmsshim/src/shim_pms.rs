@@ -7419,6 +7419,29 @@ impl Shim {
         row["Image"] = json!(images);
     }
 
+    /// Stamp every item row nested anywhere in `value` — a hub list, a children list, a detail read
+    /// with its `OnDeck` — through [`speak_pms_art`]. One idiom for every surface the app paints a
+    /// card or a hero from, so a card and the item's own read name one picture (and Home's dwell
+    /// probe warms the key the detail page will draw, instead of fetching the same backdrop twice).
+    fn stamp_pms_rows(&self, value: &mut Value) {
+        if let Some(rk) = value.get("ratingKey").and_then(Value::as_str).and_then(|rk| rk.parse::<i64>().ok()) {
+            self.speak_pms_art(value, rk);
+        }
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    self.stamp_pms_rows(item);
+                }
+            }
+            Value::Object(map) => {
+                for child in map.values_mut() {
+                    self.stamp_pms_rows(child);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn continue_hub(&self, count: usize, section: Option<i64>) -> Value {
         let all = self.continue_rows(section);
         let total = all.len();
@@ -8215,9 +8238,7 @@ impl Shim {
                 // the picture the same way (a stamped PMS path, not the addon's absolute URL).
                 if !listing {
                     for row in &mut rows {
-                        if let Some(key) = row["ratingKey"].as_str().and_then(|value| value.parse().ok()) {
-                            self.speak_pms_art(row, key);
-                        }
+                        self.stamp_pms_rows(row);
                     }
                 }
                 // Stage 0's split, on the shim's side of the loopback: the app's own `detail:`
@@ -8237,11 +8258,15 @@ impl Shim {
             }
             (_, ["library", "metadata", rk, "children"]) => {
                 let key = rk.parse().ok().or_else(|| tmdb_rating_key(rk)).unwrap_or(0);
-                Response::json(&container(json!({"Metadata": self.children(key)})))
+                let mut body = json!({"Metadata": self.children(key)});
+                self.stamp_pms_rows(&mut body);
+                Response::json(&container(body))
             }
-            (_, ["library", "metadata", rk, "allLeaves"]) => Response::json(&container(
-                json!({"Metadata": self.leaves(rk.parse().unwrap_or(0))}),
-            )),
+            (_, ["library", "metadata", rk, "allLeaves"]) => {
+                let mut body = json!({"Metadata": self.leaves(rk.parse().unwrap_or(0))});
+                self.stamp_pms_rows(&mut body);
+                Response::json(&container(body))
+            }
             (_, ["library", "metadata", rk, "related"]) => {
                 let key = rk
                     .parse()
@@ -8346,16 +8371,20 @@ impl Shim {
                     Some((start.saturating_sub(lead), size.saturating_sub(hubs.len()))),
                 );
                 hubs.extend(rows);
-                Response::json(&container(json!({
+                let mut body = json!({
                     "Hub": hubs, "offset": start, "totalSize": total + lead,
-                })))
+                });
+                self.stamp_pms_rows(&mut body);
+                Response::json(&container(body))
             }
             (_, ["hubs", "continueWatching"]) => {
                 let count = req
                     .q("count")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(12usize);
-                Response::json(&container(json!({"Hub": [self.continue_hub(count, None)]})))
+                let mut body = json!({"Hub": [self.continue_hub(count, None)]});
+                self.stamp_pms_rows(&mut body);
+                Response::json(&container(body))
             }
             (_, ["hubs", "continueWatching", "items"]) => {
                 let (start, size) = page_params(req);
@@ -8411,9 +8440,11 @@ impl Shim {
                     Some((start.saturating_sub(1), size.saturating_sub(hubs.len()))),
                 );
                 hubs.extend(rows);
-                Response::json(&container(json!({
+                let mut body = json!({
                     "Hub": hubs, "offset": start, "totalSize": total + 1,
-                })))
+                });
+                self.stamp_pms_rows(&mut body);
+                Response::json(&container(body))
             }
             (_, ["hubs", "nuvio", "list"]) => {
                 let (start, size) = page_params(req);
@@ -12795,6 +12826,22 @@ mod continue_watching_paging_tests {
             Some(want.as_str()),
             "stamped from the current meta URL, not the stale snapshot"
         );
+
+        // A hub row goes through the same stamp: Home's dwell probe and the detail page must ask
+        // for ONE key, or the backdrop is fetched and uploaded twice for one picture.
+        let mut hub = json!({"Hub": [{"Metadata": [shim.row(rk).expect("the item's own row")]}]});
+        shim.stamp_pms_rows(&mut hub);
+        assert_eq!(
+            hub["Hub"][0]["Metadata"][0]["art"], detail["art"],
+            "a Home hub row and the item's row name one background"
+        );
+        assert_eq!(
+            hub["Hub"][0]["Metadata"][0]["clearLogo"], detail["clearLogo"],
+            "…and one clear logo"
+        );
+        let once = hub.clone();
+        shim.stamp_pms_rows(&mut hub);
+        assert_eq!(hub, once, "stamping a response twice changes nothing");
     }
 
     /// An episode's deck art is its SHOW's, stamped under the show's key — including    /// for a snapshot stored before episode rows carried the show's logo, whose logo
