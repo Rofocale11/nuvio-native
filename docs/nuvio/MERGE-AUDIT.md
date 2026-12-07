@@ -8,7 +8,7 @@ audit rotation.
 **Audit range:** `00b0e631d` (previous upstream merge point, 2026-12-04) → `1fb66a948`
 (upstream head, 2026-12-07): 39 upstream commits, 452 files changed, 303 conflicting files.
 Worktree branch `merge/upstream-2026-12-07`, merge commit `efe626363`. Product-branch landing
-commit: not yet recorded.
+commit: `0cdbe4697` (the squash), with `9fb67a843` recording upstream as an ancestor.
 
 ## Resolution policy applied
 
