@@ -1707,8 +1707,12 @@ mod tmdb_metadata_tests {
         );
     }
 
+    /// A Related card is rendered from TMDB alone — no addon is asked for its `tmdb:` meta. An
+    /// addon that serves `tmdb:` ids (PenguPlay does; Cinemeta declares only `tt`) turned a cold
+    /// related shelf into ten sequential round trips, measured at 15-23 s, and the detail page
+    /// waited out its own deadline for it.
     #[test]
-    fn tmdb_related_rating_key_resolves_to_full_metadata() {
+    fn a_related_card_is_built_from_tmdb_without_asking_an_addon() {
         let shim = Arc::new(Shim::new(Arc::new(TmdbMetaBackend), Config::default()));
         let movie = plx_stremio::addons_tmdb::TmdbMovie {
             id: 603,
@@ -1717,24 +1721,16 @@ mod tmdb_metadata_tests {
             ..Default::default()
         };
         let related = shim.tmdb_recommendation_row(&movie);
-        let rating_key = related["ratingKey"].as_str().unwrap();
-        assert!(rating_key.parse::<i64>().is_ok());
-        assert_eq!(related["key"], format!("/library/metadata/{rating_key}"));
-
-        let response = shim.handle(&Request {
-            method: "GET".into(),
-            path: related["key"].as_str().unwrap().into(),
-            query: HashMap::new(),
-            headers: HashMap::new(),
-            body: Vec::new(),
-        });
-        assert_eq!(response.status, 200);
-        let body: Value = serde_json::from_slice(&response.body).unwrap();
-        assert_eq!(
-            body["MediaContainer"]["Metadata"][0]["ratingKey"],
-            rating_key
+        assert_eq!(related["ratingKey"], "1000000603", "the TMDB fallback key");
+        assert_eq!(related["key"], "/library/metadata/1000000603");
+        assert_eq!(related["title"], "The Matrix");
+        assert_eq!(related["thumb"], "https://image.tmdb.org/t/p/w300/matrix.jpg");
+        assert!(
+            shim.metas.get("movie", "tmdb:603").is_none(),
+            "the card asked no addon for metadata"
         );
-        assert_eq!(body["MediaContainer"]["Metadata"][0]["title"], "The Matrix");
+        // The card still opens its own page: that key is the synthetic TMDB detail.
+        assert_eq!(synthetic_tmdb_id(1_000_000_603), Some(603));
 
         let fallback = shim.tmdb_recommendation_row(&plx_stremio::addons_tmdb::TmdbMovie {
             id: 999,
@@ -6097,13 +6093,17 @@ impl Shim {
         resolve_tmdb_series_id(&persistent, &id, imdb_id.as_deref(), moviedb_id)
     }
 
+    /// One Related / franchise-shelf card, rendered from **TMDB alone**.
+    ///
+    /// It used to prefer an addon's `meta` for the card's `tmdb:<id>`. That id is served by
+    /// whichever addon declares `tmdb:` prefixes — PenguPlay does, Cinemeta declares only `tt` — so
+    /// with such an addon installed a cold related shelf became ten sequential addon round trips:
+    /// measured on the set at 15–23 s for `GET /library/metadata/{rk}/related`, past the app's own
+    /// deadline, so the shelf came back empty and the page waited out a timeout. The TMDB answer the
+    /// route already holds is the shelf's own source of truth, and the same rule `person_credit_rows`
+    /// already applies for the same reason; a click opens the card's detail, which fetches the full
+    /// meta then.
     fn tmdb_recommendation_row(&self, movie: &TmdbMovie) -> Value {
-        let stremio_id = format!("tmdb:{}", movie.id);
-        if let Some(meta) = self.meta("movie", &stremio_id) {
-            let preview = preview_from_meta(&meta, &stremio_id);
-            return self.preview_row(&preview);
-        }
-
         let fallback_key = TMDB_FALLBACK_KEY_BASE + movie.id as i64;
         self.tmdb_fallbacks
             .lock()
@@ -6186,12 +6186,8 @@ impl Shim {
         let _ = self.slot(rk, &ident);
     }
 
+    /// [`Self::tmdb_recommendation_row`] for a show card: TMDB alone, never an addon `meta` lookup.
     fn tmdb_show_recommendation_row(&self, show: &TmdbShow) -> Value {
-        let stremio_id = format!("tmdb:{}", show.id);
-        if let Some(meta) = self.meta("series", &stremio_id) {
-            let preview = preview_from_meta(&meta, &stremio_id);
-            return self.preview_row(&preview);
-        }
         self.tmdb_show_fallback_row(show, TMDB_SHOW_KEY_BASE + show.id as i64)
     }
 

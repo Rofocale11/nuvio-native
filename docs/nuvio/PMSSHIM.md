@@ -282,6 +282,15 @@ the click that warmed it from issuing two addon/TMDB fetches (`shim_flight.rs:1-
 `shim_pms.rs:8415`). TMDB is used **only** on detail pages and their children: cast, title logo,
 landscape `art`, trailers, More Like This and franchise collections (`TMDB.md:83-101`).
 
+Related and franchise-shelf cards are rendered from **TMDB alone**: `tmdb_recommendation_row` /
+`tmdb_show_recommendation_row` build each card from the TMDB answer the route already holds and never
+ask an addon for the card's `tmdb:<id>` meta. Those ids are served by whichever addon declares `tmdb:`
+prefixes (PenguPlay does; Cinemeta declares only `tt`), so asking per card turned a cold related shelf
+into ten sequential addon round trips — measured on the set at 15–23 s inside `GET
+/library/metadata/{rk}/related`, past the app's own deadline, which left the shelf empty and the detail
+page waiting out a timeout. `person_credit_rows` already applied the same rule for the same reason. A
+click on a card opens its synthetic detail, which fetches the full metadata then.
+
 This is the actual artwork behavior in the shipped code, which is narrower than some older prose:
 
 - A row's `thumb` is `poster_url(id, original)` (`shim_pms.rs:4067`, `:6386-6399`). It passes the
