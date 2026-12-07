@@ -75,8 +75,12 @@ the read already holds — ask for what is missing, and nothing else:
 - `credits` and `recommendations` **always**: no addon names a TMDB person id (the cast shelf's
   click-through and the filmography behind it) or a recommendation list (the Related shelf's only
   source).
-- `videos` only when the addon's meta named **no** trailer id; otherwise `trailer_candidates` fills
-  the shelf from the meta's ids and TMDB's list would be the duplicate.
+- `videos` **always**. An addon meta may name one trailer — Cinemeta and Nuvio's catalogs often name
+  exactly one — but TMDB's `videos` is a *set*, so the append widens the shelf instead of skipping
+  it. The leg costs ≈7 KB on a request that is paid for anyway, and `trailer_candidates` keeps the
+  addon's own ids first, then merges TMDB's behind them deduped by YouTube id. The only thing still
+  gated on the meta naming nothing is its *live* network fallback: a title whose shelf already has
+  an id never pays a second details call.
 - `images` only when the addon's meta has **no** wordmark. It is roughly half the answer (≈76 KB of
   ≈154 KB on `movie/603`), so a title whose addon supplied a logo never pays for it, and a thin
   addon gets a real logo instead of the text fallback.

@@ -1755,11 +1755,12 @@ mod tmdb_metadata_tests {
         );
     }
 
-    /// The append set follows what the addon already gave the row, so the read asks for what is
-    /// missing and nothing else. `/related` computes the same set from the same cached meta, so the
-    /// two halves of a detail read keep sharing one request.
+    /// The append set follows what the addon already gave the row — except `videos`, which is the
+    /// one leg a supplied value does NOT replace: an addon names one trailer, TMDB names a set, and
+    /// the shelf is built from both. `/related` computes the same set from the same cached meta, so
+    /// the two halves of a detail read keep sharing one request.
     #[test]
-    fn the_enrich_appends_leave_out_what_the_addon_already_supplied() {
+    fn the_enrich_appends_ask_videos_always_and_images_only_without_a_wordmark() {
         let shim = Shim::new(Arc::new(TmdbMetaBackend), Config::default());
         let meta = |id: &str, trailers: bool, logo: bool| Meta {
             id: id.into(),
@@ -1784,15 +1785,15 @@ mod tmdb_metadata_tests {
         shim.metas.insert("movie", "tt9900002", Arc::new(meta("tt9900002", true, false)));
         assert_eq!(
             shim.enrich_appends("movie", "tt9900002"),
-            "credits,recommendations,images",
-            "the addon's own trailer fills the shelf; only the wordmark is missing"
+            "credits,recommendations,videos,images",
+            "one addon trailer does not fill TMDB's set; the wordmark is still missing"
         );
 
         shim.metas.insert("movie", "tt9900003", Arc::new(meta("tt9900003", true, true)));
         assert_eq!(
             shim.enrich_appends("movie", "tt9900003"),
-            "credits,recommendations",
-            "nothing the addon supplied is asked for again"
+            "credits,recommendations,videos",
+            "a supplied wordmark is never asked for again; the trailer set still is"
         );
 
         // A synthetic key has no addon meta behind it, so nothing is already supplied.
@@ -4973,16 +4974,24 @@ impl Shim {
     /// A cache read only. The item route has just loaded this meta, and `/related` resolves its
     /// TMDB id through the same `meta`, so both halves of a detail read agree on the URL and share
     /// one request.
+    /// The TMDB `append_to_response` set for one title, built from the addon's own meta.
+    ///
+    /// `credits` and `recommendations` are always asked: no addon in the protocol carries a TMDB
+    /// person id or a recommendation list.
+    ///
+    /// `videos` is always asked too. An addon meta may name one trailer (Cinemeta and Nuvio's
+    /// catalogs often name exactly one), but TMDB's `videos` is a SET — the shelf drew a single
+    /// tile where the title has several — and the leg costs ~7 KB on a request that is paid for
+    /// anyway. The addon's own ids still come first (`trailer_candidates`), so this widens the
+    /// shelf without reordering it.
+    ///
+    /// `images` is asked only when the meta supplied no wordmark: it is roughly half the answer
+    /// (measured 154 KB against 78 KB on `movie/603`), and an addon-backed row's logo is the
+    /// addon's own `meta.logo`.
     fn enrich_appends(&self, type_: &str, id: &str) -> String {
         let meta = self.metas.get(type_, id);
         let blank = |value: Option<&str>| value.is_none_or(|value| value.trim().is_empty());
-        let mut legs = vec!["credits", "recommendations"];
-        let named_trailer = meta.as_ref().is_some_and(|meta| {
-            !meta.trailers.is_empty() || !meta.trailer_streams.is_empty()
-        });
-        if !named_trailer {
-            legs.push("videos");
-        }
+        let mut legs = vec!["credits", "recommendations", "videos"];
         if meta.as_ref().is_none_or(|meta| blank(meta.logo.as_deref())) {
             legs.push("images");
         }
@@ -5126,14 +5135,17 @@ impl Shim {
 
     /// Every trailer this title could answer with, most-preferred first.
     ///
-    /// The order is the shelf order: TMDB's trailers before its teasers, then
-    /// the ids Cinemeta already names. Deduped by YouTube id, so the same
-    /// video listed by both sources appears once.
+    /// Deduped by YouTube id, so the same video listed by both sources appears once. Within
+    /// TMDB's own list, trailers come before teasers.
     ///
-    /// `with_alternates` is the shelf/play-time call. A detail open has just
-    /// fetched `movie_details`/`tv_details` (which now append `videos`), so
-    /// the TMDB half is a cache hit and costs nothing; the cheap pass exists
-    /// for the single-id callers.
+    /// Which source leads depends on the caller. A detail open (`with_alternates` false) seeds the
+    /// list with the ids the addon's meta names — those are the ones the page already promised —
+    /// and lets TMDB's set widen it behind them. The shelf/play-time call (`with_alternates` true)
+    /// asks TMDB first and appends the meta ids, which is the order a shelf is browsed in.
+    ///
+    /// Either way the TMDB half is a cache read: the enrichment appends `videos` for every title,
+    /// so the details call it would need has already been paid for by the page open. The live
+    /// fallback below is only for a title whose meta names no trailer and has no enrichment row.
     fn trailer_candidates(&self, rk: i64, with_alternates: bool) -> Vec<TrailerCandidate> {
         let real_ident = self.keys.ident(rk);
         let Some(Ident::Title { type_, id }) =
@@ -5150,10 +5162,11 @@ impl Shim {
             out = self.meta_candidates(&type_, &id);
             meta_loaded = true;
         }
-        // A real key whose meta names trailers already has its shelf: `enrich_row` left `videos`
-        // out of its append for exactly this title, so asking TMDB here would re-add the hop the
-        // append rule removed. A synthetic key is never in `metas` — its `meta()` would be a live
-        // `tmdb:` miss — so it keeps the TMDB half unconditionally.
+        // The enrichment now appends `videos` for EVERY title, so its answer is merged in even
+        // when the meta named a trailer of its own: the addon's ids stay in front, TMDB's set
+        // widens the shelf behind them. What is still gated on the meta naming NOTHING is the
+        // live network fallback below — a title whose shelf already has an id must not pay a
+        // second details call here, and a synthetic key has no meta worth a live `tmdb:` miss.
         let meta_named = if with_alternates {
             real_ident.is_some() && !self.meta_candidates(&type_, &id).is_empty()
         } else {
@@ -5164,7 +5177,7 @@ impl Shim {
         // a live miss (its `tmdb:` id is TMDB's own) — this is the source that
         // gives those a shelf. Host tests never reach YouTube/TMDB here; the
         // in-hand `trailer_candidates_from_videos` is what they exercise.
-        if !meta_named {
+        {
             // the enrichment row already holds the TMDB `videos` answer that
             // `enrich_row` fetched and paid for. Use it before any network call — the shelf and the
             // play-time picker both ask for trailer ids on every detail open, and re-fetching the
@@ -5176,7 +5189,7 @@ impl Shim {
                 .and_then(|enrich| enrich.videos.clone());
             let videos = if let Some(videos) = cached_videos {
                 Some(videos)
-            } else if cfg!(test) {
+            } else if cfg!(test) || meta_named {
                 None
             } else {
                 let mut fetched = None;
@@ -14655,6 +14668,60 @@ mod trailer_tests {
         assert!(
             backend.calls.load(Ordering::SeqCst) >= 2,
             "both kinds went to the backend live"
+        );
+    }
+
+    /// **One addon trailer does not end the enrichment.** Cinemeta and Nuvio's catalogs often name
+    /// exactly one trailer; TMDB's `videos` is a set, so the append now asks for it for every title
+    /// and the shelf merges both — the addon's id first, TMDB's extras behind it, deduped by
+    /// YouTube id. The merge reads the enrichment row the detail open already paid for, so it
+    /// costs no request of its own.
+    #[test]
+    fn a_single_addon_trailer_is_widened_by_the_tmdb_videos() {
+        let backend = Arc::new(TrailerMetaBackend {
+            calls: AtomicUsize::new(0),
+            trailer: "metatrailer".into(),
+        });
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt0133094".into() });
+        // The addon's own id is in the cached set too: a merge must dedupe it, not draw it twice.
+        shim.enrich.insert(
+            "movie",
+            "tt0133094",
+            crate::shim_store::Enrichment {
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos {
+                    results: ["metatrailer", "tmdbvideo"]
+                        .iter()
+                        .map(|key| plx_stremio::addons_tmdb::TmdbVideo {
+                            id: format!("v-{key}"),
+                            key: (*key).into(),
+                            site: "YouTube".into(),
+                            name: "Trailer".into(),
+                            type_: "Trailer".into(),
+                        })
+                        .collect(),
+                }),
+                ..Default::default()
+            },
+        );
+        let ids = |alternates: bool| -> Vec<String> {
+            shim.trailer_candidates(rk, alternates)
+                .into_iter()
+                .map(|c| c.youtube_id)
+                .collect()
+        };
+        assert_eq!(
+            ids(false),
+            vec!["metatrailer".to_string(), "tmdbvideo".to_string()],
+            "the detail open keeps the addon's own trailer first and adds TMDB's behind it"
+        );
+        let mut shelf = ids(true);
+        shelf.sort();
+        assert_eq!(shelf, vec!["metatrailer".to_string(), "tmdbvideo".to_string()]);
+        assert_eq!(
+            backend.calls.load(Ordering::SeqCst),
+            1,
+            "one meta read; the widened set comes from the enrichment cache, not a live details call"
         );
     }
 

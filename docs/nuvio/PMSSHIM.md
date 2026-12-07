@@ -309,9 +309,9 @@ the fallback set, where Cinemeta's two `top` catalogs (movie and series) answer,
 `search: no installed catalog served this query …` once. The query itself is never logged — it is the
 viewer's own text.
 
-The TMDB enrichment asks only for what the addon's meta did not supply — `credits` and
-`recommendations` always, `videos` only when the meta named no trailer, `images` only when it
-supplied no wordmark — and fills the fields the addon left blank (`tmdb_fill`), writing them back into
+The TMDB enrichment asks for what the addon's meta cannot fill — `credits`, `recommendations` and
+`videos` always (an addon names one trailer; TMDB names a set), `images` only when it supplied no
+wordmark — and fills the fields the addon left blank (`tmdb_fill`), writing them back into
 the meta cache. `TMDB.md` states the contract.
 
 This is the actual artwork behavior in the shipped code, which is narrower than some older prose:
