@@ -24,8 +24,8 @@ use std::time::Duration;
 
 use plx_stremio::model::Meta;
 
+use crate::shim_backend::Backend;
 use crate::shim_store::MetaCache;
-use crate::Backend;
 
 /// Titles per `content_gen` bump while a batch is being filled. Home re-reads its cached hubs on
 /// each move, which is cheap (no network) but still a repaint, so a 160-title cold shelf must not
@@ -187,7 +187,7 @@ mod tests {
     }
 
     impl Backend for OneMeta {
-        fn catalogs(&self) -> Vec<crate::CatalogInfo> {
+        fn catalogs(&self) -> Vec<crate::shim_backend::CatalogInfo> {
             Vec::new()
         }
         fn catalog_page(
@@ -198,7 +198,7 @@ mod tests {
         ) -> Result<Vec<plx_stremio::model::MetaPreview>, ()> {
             Ok(Vec::new())
         }
-        fn search(&self, _query: &str) -> Vec<(crate::CatalogInfo, Vec<plx_stremio::model::MetaPreview>)> {
+        fn search(&self, _query: &str) -> Vec<(crate::shim_backend::CatalogInfo, Vec<plx_stremio::model::MetaPreview>)> {
             Vec::new()
         }
         fn meta(&self, _type_: &str, _id_: &str) -> Option<Meta> {
