@@ -27,7 +27,6 @@ fresh DNS/TCP/TLS handshake; nothing was prefetched at focus).
 | 3A — connection reuse | `net/src/net.rs::share_handle` | one process-wide `CURLSH` sharing DNS and SSL-session caches across control-plane handles, with mutex callbacks; the connection cache is deliberately NOT shared (libcurl does not support that across threads); key mode, the lab's pinned transfers and resolve-pinned requests keep per-call handles |
 | 3B — collapse the show chain | `plex/src/plex/nuvio.rs::all_leaves`, `data/src/metadata.rs::fetch_all_leaves` / `leaves_for_season` | the shim's `/library/metadata/{rk}/allLeaves` answers the opening season's page in one hop; answers over 2000 rows are refused and the paged `/children` path is used |
 | 3C — parallel show chain | `data/src/metadata.rs::fetch_full` | seasons and all-leaves are `beside` siblings of the item GET; related, extras and the on-deck episode remain siblings too, so the page waits for the slowest chain rather than their sum |
-| 1D — demand-only streams slot | `pmsshim/src/shim_pms.rs` (`slot(launch)`, `launch_slot_threads`, `start_slot`) | a detail read creates the title's stream slot UNLAUNCHED — no addon calls during browsing or the paint window, so stream addons can never contend with the meta/TMDB/poster legs on the TV (measured: with stream addons enabled, the previous title's still-running fan-out stretched the next open's legs several-fold). The fan-out starts only on a demand read: the Streams picker's poll or a Play decision (`ranked` with a wait / `chosen`), which launch it on the spot. Before this, every detail read spawned the full fan-out inside the item handler |
 
 The shim's season rows are still read from `/children` — leaves are episode rows only and cannot
 supply the tab titles and viewed/leaf counts. Later episode pages still page through `/children`.
@@ -51,7 +50,6 @@ well below the television's 7.53.1 floor.
 
 ```
 detail: shim rk=… meta_ms=… streams_ms=… tmdb_ms=… total_ms=…
-streams: rk=… fan-out launched
 detail: sid=… rk=… show=… … extras=… meta_ms=… seasons_ms=… streams_ms=… related_ms=… ms=…
 detail: warm rk=… sid=… — focus prefetch
 detail: rk=… /allLeaves answered with N rows (> 2000) — using /children for this show
