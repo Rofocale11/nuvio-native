@@ -20,6 +20,9 @@ use crate::model::*;
 
 pub const CINEMETA_URL: &str = "https://v3-cinemeta.strem.io";
 pub const OPENSUBTITLES_URL: &str = "https://opensubtitles-v3.strem.io";
+/// The Nuvio Catalog addon (TMDB-backed catalogs + `meta`). Baked here so the shim's last-resort
+/// metadata provider needs no manifest fetch at boot; it is never installed into the user's set.
+pub const NUVIO_CATALOG_URL: &str = "https://catalog.nuvio.tv";
 
 /// One catalog the UI can show as a shelf / library section.
 #[derive(Clone, Debug)]
@@ -404,8 +407,29 @@ pub fn builtin_cinemeta() -> Addon {
     Addon { transport_url: CINEMETA_URL.into(), manifest: parse_manifest(v).expect("builtin manifest"), disabled: false, display_name: None }
 }
 
-pub fn builtin_opensubtitles() -> Addon {
+/// The Nuvio Catalog addon's manifest, trimmed to the one resource a metadata fallback needs.
+///
+/// It declares `meta` for **`tt` and `tmdb:`** ids, where Cinemeta declares `tt` only — this is
+/// the provider that answers the `tmdb:` ids Cinemeta 404s, and the second chance when Cinemeta is
+/// unreachable. `catalogs` is deliberately empty: the fallback is never a browse surface, only a
+/// last-resort `GET /meta/{type}/{id}`.
+pub fn builtin_nuvio_catalog() -> Addon {
     let v = serde_json::json!({
+        "id": "com.nuvio.tmdb.catalogs",
+        "name": "Nuvio Catalog",
+        "version": "builtin",
+        "description": "TMDB-backed metadata fallback",
+        "resources": [
+            {"name": "meta", "types": ["movie", "series"], "idPrefixes": ["tt", "tmdb:"]}
+        ],
+        "types": ["movie", "series"],
+        "idPrefixes": ["tt", "tmdb:"],
+        "catalogs": []
+    });
+    Addon { transport_url: NUVIO_CATALOG_URL.into(), manifest: parse_manifest(v).expect("builtin manifest"), disabled: false, display_name: None }
+}
+
+pub fn builtin_opensubtitles() -> Addon {    let v = serde_json::json!({
         "id": "org.stremio.opensubtitlesv3",
         "name": "OpenSubtitles v3",
         "version": "builtin",

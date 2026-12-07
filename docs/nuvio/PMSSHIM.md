@@ -291,6 +291,29 @@ into ten sequential addon round trips — measured on the set at 15–23 s insid
 page waiting out a timeout. `person_credit_rows` already applied the same rule for the same reason. A
 click on a card opens its synthetic detail, which fetches the full metadata then.
 
+**When no installed addon serves `meta`, the backend falls back to two builtin providers**
+(`shim_backend.rs::fallback_set`), tried only after every enabled addon failed for that id: the baked
+Cinemeta manifest for `tt…` ids (no manifest fetch, and it names `moviedb_id`, so the TMDB id costs no
+`/find`) and the baked Nuvio Catalog manifest for `tmdb:…` ids (Cinemeta answers 404 there). Without
+this, an install whose addons are catalog-only (Global Catalogs and friends declare `catalog` and no
+`meta` at all) failed every detail page with an empty `Metadata: []`. The providers are NEVER members
+of the user's set — Cinemeta's manifest declares catalogs, so inserting it would put shelves on Home
+and an entry in Settings > Addons nobody installed; this is the same outside-the-set pattern
+`opensubtitles_candidates` uses. The first fallback answer logs one line (`meta: no installed addon
+served …`) so a device log explains it. A user with any `meta` addon never reaches the fallback.
+
+**Search falls back to the same set** (`AddonBackend::search`): `AddonSet::search` drops empty answers,
+so an empty result means no installed catalog served the query — either it declares no `search` extra
+at all (Global Catalogs declares none of its 56) or every one of them failed. The backend then queries
+the fallback set, where Cinemeta's two `top` catalogs (movie and series) answer, and logs
+`search: no installed catalog served this query …` once. The query itself is never logged — it is the
+viewer's own text.
+
+The TMDB enrichment asks only for what the addon's meta did not supply — `credits` and
+`recommendations` always, `videos` only when the meta named no trailer, `images` only when it
+supplied no wordmark — and fills the fields the addon left blank (`tmdb_fill`), writing them back into
+the meta cache. `TMDB.md` states the contract.
+
 This is the actual artwork behavior in the shipped code, which is narrower than some older prose:
 
 - A row's `thumb` is `poster_url(id, original)` (`shim_pms.rs:4067`, `:6386-6399`). It passes the

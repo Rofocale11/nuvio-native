@@ -3,7 +3,8 @@
 //! and for running the simulator with no network.
 
 use plx_stremio::model::{Meta, MetaPreview, Stream, Subtitle};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 pub use plx_stremio::model::Fetch;
@@ -121,6 +122,52 @@ pub struct AddonBackend {
     set: RwLock<plx_stremio::addons::AddonSet>,
 }
 
+/// The last-resort metadata providers, tried only after **every installed addon** failed to answer
+/// `GET /meta/{type}/{id}` for this id.
+///
+/// An install whose addons are catalog-only (Global Catalogs and friends serve no `meta` at all)
+/// used to fail every detail page: the shim 404s and the page offers *Try again*. These two answer
+/// that case, and also cover a configured meta provider that is down for one title.
+///
+/// They are deliberately NOT members of the user's set: Cinemeta's manifest declares catalogs, so
+/// inserting it would put shelves on Home and an entry in Settings > Addons that nobody installed.
+/// This is the same pattern [`plx_stremio::addons::opensubtitles_candidates`] uses for subtitle
+/// search — a builtin provider used directly, outside the installed set.
+///
+/// The order is the routing: Cinemeta owns `tt…` and its baked manifest costs no fetch (and names
+/// `moviedb_id`, so the TMDB id costs no `/find`); it answers no `tmdb:…` id, where Nuvio Catalog
+/// serves both and normalizes to `tt`.
+fn fallback_set() -> &'static plx_stremio::addons::AddonSet {
+    static SET: OnceLock<plx_stremio::addons::AddonSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        let mut set = plx_stremio::addons::AddonSet::default();
+        set.addons.push(plx_stremio::addons::builtin_cinemeta());
+        set.addons.push(plx_stremio::addons::builtin_nuvio_catalog());
+        set
+    })
+}
+
+/// One line the first time the fallback answers, so a TV log explains why a title loaded on an
+/// install with no metadata addon. Ids only — never a title.
+fn log_fallback_once(type_: &str, id: &str) {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        plx_base::eventlog::log(&format!(
+            "meta: no installed addon served {type_}/{id} — using the built-in fallback (Cinemeta for tt…, Nuvio Catalog for tmdb:…)"
+        ));
+    }
+}
+
+/// The same note for Search. The query is the viewer's own text, so it is not logged.
+fn log_search_fallback_once() {
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        plx_base::eventlog::log(
+            "search: no installed catalog served this query — using the built-in fallback",
+        );
+    }
+}
+
 impl AddonBackend {
     pub fn new(set: plx_stremio::addons::AddonSet) -> AddonBackend {
         AddonBackend { set: RwLock::new(set) }
@@ -194,10 +241,37 @@ impl Backend for AddonBackend {
     }
     fn search(&self, query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
         let set = self.snapshot();
-        set.search(query).into_iter().map(|(c, v)| (info(&set, &c), v)).collect()
+        let found: Vec<(CatalogInfo, Vec<MetaPreview>)> =
+            set.search(query).into_iter().map(|(c, v)| (info(&set, &c), v)).collect();
+        // `AddonSet::search` drops empty answers, so an empty list means no installed catalog
+        // served this query — either it declares no `search` extra at all (Global Catalogs
+        // declares none of its 56) or every one of them failed. The same last-resort provider that
+        // answers a meta miss answers the query then.
+        if found.iter().any(|(_, rows)| !rows.is_empty()) {
+            return found;
+        }
+        let fallback = fallback_set();
+        let rows: Vec<(CatalogInfo, Vec<MetaPreview>)> =
+            fallback.search(query).into_iter().map(|(c, v)| (info(fallback, &c), v)).collect();
+        if !rows.is_empty() {
+            log_search_fallback_once();
+        }
+        rows
     }
     fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
-        self.snapshot().meta(type_, id).ok()
+        if let Ok(meta) = self.snapshot().meta(type_, id) {
+            return Some(meta);
+        }
+        // Neither builtin serves an id scheme it does not declare (`kitsu:…`, `tvdb:…`), so do not
+        // pay two doomed requests on the way to the same `None`.
+        if !(id.starts_with("tt") || id.starts_with("tmdb:")) {
+            return None;
+        }
+        // Last resort only: an installed provider that answered has already returned above, so a
+        // user with Cinemeta / Nuvio Catalog / any `meta` addon never reaches these.
+        let meta = fallback_set().meta(type_, id).ok()?;
+        log_fallback_once(type_, id);
+        Some(meta)
     }
     fn poster(&self, id: &str, original: Option<&str>) -> Option<String> {
         if id.strip_prefix("tt").is_some_and(|digits| digits.len() >= 7 && digits.bytes().all(|b| b.is_ascii_digit())) {
@@ -286,5 +360,51 @@ mod override_tests {
         assert!(backend.apply_enabled_overrides(&saved));
         assert!(backend.snapshot().addons[1].disabled);
         assert!(!backend.apply_enabled_overrides(&saved));
+    }
+
+    /// The fallback's whole routing rule, without a network call: a `tt…` id is asked of Cinemeta
+    /// first (baked manifest, no `/find` needed), and a `tmdb:…` id never is — Cinemeta answers
+    /// 404 there, so Nuvio Catalog is the first candidate.
+    #[test]
+    fn the_fallback_routes_tt_to_cinemeta_and_tmdb_ids_to_nuvio_catalog() {
+        let set = fallback_set();
+        let first = |type_: &str, id: &str| {
+            set.meta_candidates(type_, id)
+                .first()
+                .map(|(index, _)| set.addons[*index].manifest.id.clone())
+        };
+        assert_eq!(first("movie", "tt0133093").as_deref(), Some("com.linvo.cinemeta"));
+        assert_eq!(first("series", "tt0944947").as_deref(), Some("com.linvo.cinemeta"));
+        assert_eq!(first("movie", "tmdb:603").as_deref(), Some("com.nuvio.tmdb.catalogs"));
+        assert!(
+            set.meta_candidates("movie", "tmdb:603")
+                .iter()
+                .all(|(index, _)| set.addons[*index].manifest.id != "com.linvo.cinemeta"),
+            "Cinemeta declares `tt` only and must not be a `tmdb:` candidate"
+        );
+        // The fallback is a meta lookup, never a browse surface: an empty installed set still has
+        // no Home shelves, because `catalogs()` reads only the set the account installed.
+        let backend = AddonBackend::new(plx_stremio::addons::AddonSet::default());
+        assert!(backend.all_catalogs().is_empty());
+    }
+
+    /// Search has the same hole as a detail read: an install whose catalogs declare no `search`
+    /// extra (Global Catalogs declares none of its 56) would answer every query with nothing. The
+    /// fallback is what makes Search work there, and it is Cinemeta's two `top` catalogs.
+    #[test]
+    fn an_install_without_a_search_catalog_still_has_the_fallback() {
+        let installed = plx_stremio::addons::AddonSet::default();
+        assert!(installed.search_catalogs().is_empty());
+        let fallback = fallback_set();
+        let cats = fallback.search_catalogs();
+        assert!(
+            cats.iter().any(|c| c.decl.type_ == "movie") && cats.iter().any(|c| c.decl.type_ == "series"),
+            "the fallback searches both kinds: {:?}",
+            cats.iter().map(|c| (c.decl.type_.clone(), c.decl.id.clone())).collect::<Vec<_>>()
+        );
+        assert!(
+            cats.iter().all(|c| fallback.addons[c.addon].manifest.id == "com.linvo.cinemeta"),
+            "Cinemeta's `top` catalogs are the search fallback"
+        );
     }
 }
