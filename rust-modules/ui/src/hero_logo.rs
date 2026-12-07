@@ -227,7 +227,7 @@ pub fn place(band: Rect, w: f32, h: f32, align: HAlign) -> Rect {
 /// rung, `card_art::needs_type_title`) cannot set the same title two ways. The caller adds the
 /// alignment and the measure (`.h(..)`, `.with_measure(..)`) and places it, bottom-anchored.
 pub fn title_text(rung: LogoRung, title: &str) -> TextView<'_> {
-    title_text_inked(rung, title, theme::TEXT_PRIMARY)
+    title_text_inked(rung, title, theme::hero::INK_PRIMARY)
 }
 
 /// [`title_text`] in another ink — the placeholder accounting's sentinel ink in [`HeroLogo::draw`].
@@ -334,7 +334,7 @@ impl<'a> HeroLogo<'a> {
             // SCALED content, and the crispness contract snaps 1:1-texel content only
             // (see the note above `theme.rs`'s size ladder).
             let ((w, h), uv) = fit_ink(self.rung, sw, sh, ink, band.w);
-            p.tex_uv(tex, uv, place(band, w, h, align), 0.0, theme::TEXT_PRIMARY);
+            p.tex_uv(tex, uv, place(band, w, h, align), 0.0, theme::hero::INK_PRIMARY);
             return;
         }
         // An item with a logo source that has not resolved draws its title as text, and that is
@@ -349,12 +349,12 @@ impl<'a> HeroLogo<'a> {
         // only picks between the two accounting calls below (and, in the sentinel build, the ink):
         // when nothing can see them, neither call records and both draw TEXT_PRIMARY, so skip it.
         let (p, ink) = if self.logo.is_empty() || !crate::placeholder::accounting_visible() {
-            (p, theme::TEXT_PRIMARY)
+            (p, theme::hero::INK_PRIMARY)
         } else if crate::tex::logo_failed(self.sid, self.logo) {
             crate::placeholder::note_absent(p, crate::placeholder::Reason::HeroLogoAbsent, self.logo);
-            (p, theme::TEXT_PRIMARY)
+            (p, theme::hero::INK_PRIMARY)
         } else {
-            crate::placeholder::ink(p, crate::placeholder::Reason::HeroLogoText, self.logo, theme::TEXT_PRIMARY)
+            crate::placeholder::ink(p, crate::placeholder::Reason::HeroLogoText, self.logo, theme::hero::INK_PRIMARY)
         };
         title_text_inked(self.rung, self.title, ink).h(align).with_measure(measure)
             .draw(p, Rect::new(band.x, band.y + band.h - type_lift(self.rung) - fallback_h, band.w, fallback_h));
