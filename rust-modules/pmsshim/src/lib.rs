@@ -50,6 +50,10 @@ pub mod shim_tmdb_ids;
 // carry the played source across episodes of a series, so Next keeps the
 // season-pack torrent instead of falling to a higher-ranked (and often expired) debrid URL.
 pub mod shim_source_memory;
+// the Under posters details line words Length and Age rating from the row. A thin catalog entry
+// (Nuvio's TMDB catalogs send no runtime and no rating) borrows them from the title's own meta,
+// fetched once off the request path and cached in the same MetaCache a detail open reads.
+pub mod shim_facts;
 
 pub use shim_backend::{AddonBackend, Backend, CatalogInfo};
 pub use shim_core::{start, start_on, Config, Handle, MACHINE_ID};

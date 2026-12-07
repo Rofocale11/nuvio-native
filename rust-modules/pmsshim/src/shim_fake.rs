@@ -45,6 +45,8 @@ fn preview(f: &Film) -> MetaPreview {
         imdb_rating: Some("7.0".into()),
         ratings: serde_json::Value::Null, mdb_list_ratings: serde_json::Value::Null, rotten_tomatoes_rating: None,
         genres: vec![f.genre.into()],
+        runtime: Some("1h 33m".into()),
+        certification: Some("PG-13".into()),
     }
 }
 
@@ -61,6 +63,8 @@ fn series_preview() -> MetaPreview {
         imdb_rating: Some("8.1".into()),
         ratings: serde_json::Value::Null, mdb_list_ratings: serde_json::Value::Null, rotten_tomatoes_rating: None,
         genres: vec!["Animation".into()],
+        runtime: None,
+        certification: None,
     }
 }
 

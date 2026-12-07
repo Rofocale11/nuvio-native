@@ -882,7 +882,11 @@ impl AddonSet {
             Value::Object(mut o) => o.remove("meta"),
             _ => None,
         };
-        meta.and_then(parse_meta).ok_or(Error::Status(404))
+        let mut meta = meta.and_then(parse_meta).ok_or(Error::Status(404))?;
+        // Provenance for the shim's meta cache: this row came from THIS addon, so an addon-set
+        // change can drop only the rows whose provider left instead of the whole warm cache.
+        meta.provider = Some(a.transport_url.clone());
+        Ok(meta)
     }
 
     /// Addons (index, request type) that serve streams for this type/id — no id-type fallback.

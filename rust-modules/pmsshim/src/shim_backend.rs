@@ -23,6 +23,42 @@ pub struct CatalogInfo {
     pub genres: Vec<String>,
 }
 
+/// The providers behind each role of the addon set, in the set's own order.
+///
+/// One fingerprint for the whole set made a streams-only toggle (Torrentio) drop every title's
+/// meta, and a catalog edit drop the TMDB enrichment — caches those roles cannot invalidate. The
+/// roles let [`Shim::addons_changed`](crate::shim_pms::Shim::addons_changed) clear only what the
+/// moved role actually owns.
+///
+/// Each entry is `(transport URL, enabled)`. The `meta` role always includes the two baked
+/// providers (Cinemeta and Nuvio Catalog) because the shim answers a meta miss from them whether
+/// or not they are installed — a row they filled stays valid when the installed copy is disabled.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AddonRoles {
+    pub meta: Vec<(String, bool)>,
+    pub catalog: Vec<(String, bool)>,
+    pub stream: Vec<(String, bool)>,
+    pub subtitles: Vec<(String, bool)>,
+}
+
+impl AddonRoles {
+    /// The transport URLs that can still answer a meta read: every enabled entry (baked providers
+    /// included). Cache rows stamped with one of these are kept.
+    pub fn reachable_meta(&self) -> std::collections::HashSet<String> {
+        self.meta
+            .iter()
+            .filter(|(_, enabled)| *enabled)
+            .map(|(url, _)| url.clone())
+            .collect()
+    }
+}
+
+/// The one place the baked metadata providers are named, so the role list and the fallback set
+/// cannot drift.
+pub(crate) fn baked_meta_providers() -> [&'static str; 2] {
+    [plx_stremio::addons::CINEMETA_URL, plx_stremio::addons::NUVIO_CATALOG_URL]
+}
+
 pub trait Backend: Send + Sync {
     /// A fingerprint of the addon set, used only to decide whether a cache-clearing addon change
     /// actually happened. The concrete `AddonBackend` overrides this with the transport urls and
@@ -40,6 +76,20 @@ pub trait Backend: Send + Sync {
         }
         fp.sort();
         fp
+    }
+
+    /// The provider sets behind each role (meta, catalog, stream, subtitles). The shim clears a
+    /// cache only when the role that owns it moved. A pseudo/test backend has no addon set, so all
+    /// four roles fall back to [`Backend::addons_fingerprint`], which keeps the old
+    /// any-change-clears behaviour for them.
+    fn addon_roles(&self) -> AddonRoles {
+        let fp = self.addons_fingerprint();
+        AddonRoles {
+            meta: fp.clone(),
+            catalog: fp.clone(),
+            stream: fp.clone(),
+            subtitles: fp,
+        }
     }
 
     /// Settings > Addons persists its toggle in the account's `addonEnabled`
@@ -62,6 +112,14 @@ pub trait Backend: Send + Sync {
     /// Search across every search-capable catalog.
     fn search(&self, query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)>;
     fn meta(&self, type_: &str, id: &str) -> Option<Meta>;
+    /// The first meta answer that carries a **content rating**, when the first answer does not.
+    /// A provider can be authoritative for a runtime and silent about the certificate (Cinemeta
+    /// sends `runtime`, no `certification`); a poster's Age rating line needs the latter, so a
+    /// caller that has a meta without a rating asks once more here. Fakes and stream-only
+    /// backends answer none.
+    fn meta_with_rating(&self, _type_: &str, _id_: &str) -> Option<Meta> {
+        None
+    }
     /// Poster provider; fake/other backends retain their supplied artwork.
     fn poster(&self, _id: &str, original: Option<&str>) -> Option<String> { original.map(str::to_string) }
     /// Streams for a movie (`id`) or an episode (the video id), progressively through `on_batch`.
@@ -137,6 +195,27 @@ pub struct AddonBackend {
 /// The order is the routing: Cinemeta owns `tt…` and its baked manifest costs no fetch (and names
 /// `moviedb_id`, so the TMDB id costs no `/find`); it answers no `tmdb:…` id, where Nuvio Catalog
 /// serves both and normalizes to `tt`.
+/// The first `meta` answer in `set` that names a content rating, asking the candidates in the same
+/// order [`plx_stremio::addons::AddonSet::meta`] does. A provider that answers without one is
+/// skipped rather than ending the search.
+fn rated_meta(
+    set: &plx_stremio::addons::AddonSet,
+    type_: &str,
+    id: &str,
+) -> Option<Meta> {
+    for (i, t) in set.meta_candidates(type_, id) {
+        let Ok(meta) = set.meta_from(i, &t, id) else { continue };
+        if meta
+            .certification
+            .as_deref()
+            .is_some_and(|c| !c.trim().is_empty())
+        {
+            return Some(meta);
+        }
+    }
+    None
+}
+
 fn fallback_set() -> &'static plx_stremio::addons::AddonSet {
     static SET: OnceLock<plx_stremio::addons::AddonSet> = OnceLock::new();
     SET.get_or_init(|| {
@@ -220,6 +299,39 @@ impl Backend for AddonBackend {
         fp
     }
 
+    /// Which addons serve each role, by transport URL. A `meta` row is stamped with the URL that
+    /// answered it, so this list is what tells the cache which rows survive a set change. The two
+    /// baked providers are always part of `meta` (they answer a meta miss whether installed or
+    /// not); a disabled installed copy is therefore still "reachable" through its baked twin.
+    fn addon_roles(&self) -> AddonRoles {
+        let set = self.snapshot();
+        let mut roles = AddonRoles::default();
+        for a in &set.addons {
+            let enabled = !a.disabled;
+            let url = || a.transport_url.clone();
+            if a.manifest.has_resource("meta") {
+                roles.meta.push((url(), enabled));
+            }
+            if a.manifest.has_resource("catalog") || !a.manifest.catalogs.is_empty() {
+                roles.catalog.push((url(), enabled));
+            }
+            if a.manifest.has_resource("stream") {
+                roles.stream.push((url(), enabled));
+            }
+            if a.manifest.has_resource("subtitles") {
+                roles.subtitles.push((url(), enabled));
+            }
+        }
+        for url in baked_meta_providers() {
+            roles.meta.push((url.to_string(), true));
+        }
+        for role in [&mut roles.meta, &mut roles.catalog, &mut roles.stream, &mut roles.subtitles] {
+            role.sort();
+            role.dedup();
+        }
+        roles
+    }
+
     fn apply_enabled_overrides(&self, overrides: &serde_json::Map<String, serde_json::Value>) -> bool {
         self.apply_overrides(overrides)
     }
@@ -272,6 +384,16 @@ impl Backend for AddonBackend {
         let meta = fallback_set().meta(type_, id).ok()?;
         log_fallback_once(type_, id);
         Some(meta)
+    }
+    fn meta_with_rating(&self, type_: &str, id: &str) -> Option<Meta> {
+        let set = self.snapshot();
+        rated_meta(&set, type_, id).or_else(|| {
+            // The same last-resort set `meta` uses. Nuvio Catalog is the one builtin that sends
+            // TMDB's `ageRating`, so an install without it still answers a rating here.
+            (id.starts_with("tt") || id.starts_with("tmdb:"))
+                .then(|| rated_meta(fallback_set(), type_, id))
+                .flatten()
+        })
     }
     fn poster(&self, id: &str, original: Option<&str>) -> Option<String> {
         if id.strip_prefix("tt").is_some_and(|digits| digits.len() >= 7 && digits.bytes().all(|b| b.is_ascii_digit())) {
@@ -406,5 +528,36 @@ mod override_tests {
             cats.iter().all(|c| fallback.addons[c.addon].manifest.id == "com.linvo.cinemeta"),
             "Cinemeta's `top` catalogs are the search fallback"
         );
+    }
+}
+
+#[cfg(test)]
+mod rated_meta_tests {
+    use super::*;
+
+    /// **A Cinemeta-only install still has a rating source.** The installed set has no certificate
+    /// for an `tt…` id, so the rating comes from the baked providers — Nuvio Catalog is the one
+    /// that sends TMDB's `ageRating`. If this candidate list loses it, every Age rating line goes
+    /// blank on a metadata-only install.
+    #[test]
+    fn the_fallback_set_offers_nuvio_catalog_for_a_tt_id() {
+        let ids: Vec<&str> = fallback_set()
+            .meta_candidates("movie", "tt0133093")
+            .into_iter()
+            .map(|(i, _)| fallback_set().addons[i].manifest.id.as_str())
+            .collect();
+        assert!(
+            ids.contains(&"com.nuvio.tmdb.catalogs"),
+            "the baked Nuvio Catalog is a meta candidate: {ids:?}"
+        );
+    }
+
+    /// Network check, run by hand (`cargo test -p plx_pmsshim --lib rated_meta -- --ignored`),
+    /// never in CI: the endpoint is public and needs no account.
+    #[test]
+    #[ignore]
+    fn live_fallback_answers_a_rating() {
+        let meta = rated_meta(fallback_set(), "movie", "tt0133093").expect("a rated meta");
+        assert!(meta.certification.as_deref().is_some_and(|c| !c.trim().is_empty()));
     }
 }

@@ -179,7 +179,12 @@ sidecar:
 
 - `META_CACHE` and `ENRICH_CACHE` — one TTL-enveloped JSON row per `(type, id)` written by the
   shim's `MetaCache` / `EnrichCache` (`pmsshim/src/shim_store.rs`), each carrying its own `at`
-  unix-seconds stamp and an in-memory warm copy. On open the shim reads both the enveloped rows and
+  unix-seconds stamp and an in-memory warm copy. A meta row also carries `meta.provider`, the
+  transport URL of the addon that answered it: when the addon set changes, `Shim::addons_changed`
+  keeps every row whose provider is still reachable (installed and enabled, or a baked provider the
+  shim always answers from) and drops only the rest (`MetaCache::retain_providers`). The enrichment
+  rows are never cleared by an addon change at all — TMDB data is keyed by the content, not by the
+  addon that named it. On open the shim reads both the enveloped rows and
   the pre-envelope raw JSON of earlier builds (`decode_cached`, `:447-449`), deletes the expired
   ones from redb and rewrites the still-plain-JSON live ones under an envelope (`:499-516`,
   `:679-695`). The row's own `at` stays authoritative for in-memory freshness (`:488`, `:524`,
@@ -198,9 +203,10 @@ sidecar:
   addons paints Home from redb at any row age and revalidates in the background. The 15-minute
   `CATALOG_TTL` is a freshness hint that triggers that revalidation, not an expiry; the redb
   envelope's 30-day durable window keeps a still-useful row from being purged, and each row carries
-  its own fetch time. The key is namespaced by the addon set **and** the installed manifests'
-  catalog declarations, so adding/removing an addon, switching profile, or a manifest that changes
-  its catalogs misses the old rows. Catalog *content* has no change signal in the Stremio protocol;
+  its own fetch time. The key is namespaced by the addon set's **catalog role** (only addons that
+  serve catalogs, with their enabled flags) and the installed manifests' catalog declarations, so
+  adding/removing a catalog addon, switching profile, or a manifest that changes its catalogs misses
+  the old rows. A stream or subtitle toggle leaves the namespace alone. Catalog *content* has no change signal in the Stremio protocol;
   a failed fill is never cached. Its durable helpers no-op by default under
   `#[cfg(test)]`, but a thread-local test store lets one test close and reopen the real redb
   (`shim_catalog_cache.rs:178-214`); the older shim test named "relaunch" still covers in-memory

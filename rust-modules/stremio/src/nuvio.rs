@@ -930,6 +930,13 @@ fn library_preview(v: &Value) -> Option<crate::model::MetaPreview> {
         release_info: v["release_info"].as_str().map(str::to_string),
         imdb_rating: match &v["imdb_rating"] { Value::Number(n) => Some(n.to_string()), Value::String(s) => Some(s.clone()), _ => None },
         genres: v["genres"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
+        // The account's saved rows carry the same facts a catalog row does, so a My List poster
+        // can word Length and Age rating instead of falling back to its year.
+        runtime: { let r = str_field(v, &["runtime"]); (!r.is_empty()).then_some(r) },
+        certification: {
+            let c = str_field(v, &["certification", "ageRating", "age_rating"]);
+            (!c.is_empty()).then_some(c)
+        },
         ..Default::default()
     })
 }

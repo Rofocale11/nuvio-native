@@ -698,10 +698,11 @@ pub struct Shim {
     /// subtitle candidates, cached in the one store. Faults stay in memory so a
     /// provider outage is never persisted as "no subtitles for this title".
     subtitle_cache: Arc<crate::shim_subtitle_cache::SubtitleCache>,
-    /// the addon set the shim saw at construction. The boot path re-applies the
+    /// the provider roles the shim saw at construction. The boot path re-applies the
     /// same set and calls `addons_changed()` before the first read; clearing there threw away the
-    /// meta rows the durable cache had just loaded. Only a real change may drop the caches.
-    addons_fp: Mutex<Option<Vec<(String, bool)>>>,
+    /// meta rows the durable cache had just loaded. Only a real change may drop the caches, and
+    /// only the cache a moved role owns.
+    addons_fp: Mutex<Option<crate::shim_backend::AddonRoles>>,
     /// One addon-meta fetch per `(type, id)` at a time: the focus prefetch and the detail click
     /// it was warming would otherwise each ask the addon for the same title.
     meta_flight: crate::shim_flight::Flight,
@@ -814,7 +815,7 @@ pub struct Shim {
     /// profile's resume points merged, or a boot warm filled the catalog caches. The app polls
     /// this once a frame (a worker may not touch the dispatcher) and refetches Home when it moves.
     /// Unlike a boolean it cannot lose a change that lands between two frames.
-    content_gen: AtomicU64,
+    content_gen: Arc<AtomicU64>,
     /// A monotonic count of catalog fills that landed rows after a section listing answered with a
     /// partial window. Separate from [`Shim::content_gen`]: Home re-reads on that one, and a fill
     /// for the library must not repaint every Home shelf. The app re-lists a holed section when
@@ -1412,6 +1413,8 @@ fn preview_from_meta(meta: &Meta, id: &str) -> MetaPreview {
         mdb_list_ratings: meta.mdb_list_ratings.clone(),
         rotten_tomatoes_rating: meta.rotten_tomatoes_rating.clone(),
         genres: meta.genres.clone(),
+        runtime: meta.runtime.clone(),
+        certification: meta.certification.clone(),
     }
 }
 
@@ -1475,6 +1478,40 @@ fn resolve_tmdb_series_id(
 #[cfg(test)]
 mod tmdb_metadata_tests {
     use super::*;
+
+    /// A catalog row is the only place a poster's Length and Age rating can come from before the
+    /// title is opened: the Under posters details line words them from the row's `duration` and
+    /// `contentRating` (`plx_data::pms::parse_item`), and the addon's own catalog entry is the only
+    /// source at listing time. Both must survive the parse.
+    #[test]
+    fn a_catalog_row_carries_the_runtime_and_content_rating_it_was_sent() {
+        let shim = Shim::new(Arc::new(TmdbMetaBackend), Config::default());
+        let p: MetaPreview = serde_json::from_value(json!({
+            "id": "tt0133093", "type": "movie", "name": "The Matrix",
+            "releaseInfo": "1999", "runtime": "136 min", "certification": "R"
+        }))
+        .unwrap();
+        let row = shim.preview_row(&p);
+        assert_eq!(row["duration"], 136 * 60_000);
+        assert_eq!(row["contentRating"], "R");
+
+        // Nuvio's TMDB catalogs spell the rating `ageRating` and word runtime as `136m`.
+        let p: MetaPreview = serde_json::from_value(json!({
+            "id": "tt1", "type": "movie", "name": "M", "runtime": "2h 5m", "ageRating": "PG-13"
+        }))
+        .unwrap();
+        let row = shim.preview_row(&p);
+        assert_eq!(row["duration"], 125 * 60_000);
+        assert_eq!(row["contentRating"], "PG-13");
+
+        // An addon that sent neither leaves both absent: the caption falls back to the year
+        // rather than drawing a zero-length line.
+        let p: MetaPreview =
+            serde_json::from_value(json!({"id": "tt2", "type": "movie", "name": "M"})).unwrap();
+        let row = shim.preview_row(&p);
+        assert_eq!(row.get("duration"), None);
+        assert_eq!(row.get("contentRating"), None);
+    }
 
     #[test]
     fn a_meta_that_names_its_tmdb_id_skips_the_find_lookup() {
@@ -2487,6 +2524,8 @@ mod tmdb_metadata_tests {
                     mdb_list_ratings: serde_json::Value::Null,
                     rotten_tomatoes_rating: None,
                     genres: vec![],
+                    runtime: None,
+                    certification: None,
                 }])
             } else {
                 Ok(Vec::new())
@@ -3119,10 +3158,6 @@ struct AccountIdentity {
 /// `AddonBackend` can report its transport urls and `disabled` flags (catalog keys alone miss a
 /// catalog-less addon such as OpenSubtitles) while test backends fall back to their catalogs.
 /// Captured at `Shim::new` so the first `addons_changed()` after boot sees no change.
-fn addons_fingerprint(backend: &dyn Backend) -> Vec<(String, bool)> {
-    backend.addons_fingerprint()
-}
-
 /// the namespace for durable catalog pages. It changes when the addon set changes
 /// (Settings or account) OR when an installed manifest adds/renames a catalog or changes its genre
 /// options, so a stale row from a different configuration can never be read. A catalog's CONTENT
@@ -3134,7 +3169,9 @@ fn catalog_namespace(backend: &dyn Backend) -> String {
         .map(|c| (c.key, c.title, c.type_, c.genres))
         .collect();
     decls.sort();
-    format!("{:?}|{:?}", addons_fingerprint(backend), decls)
+    // Only the CATALOG role belongs in this namespace: a stream or subtitle toggle must not make a
+    // durable catalog page unreachable (it used to, through the whole-set fingerprint).
+    format!("{:?}|{:?}", backend.addon_roles().catalog, decls)
 }
 
 // per-profile catalog snapshots go in the one redb file's `InstallPrefs` table.
@@ -3215,9 +3252,9 @@ impl Shim {
         let cfg_token = cfg.token.clone();
         // captured with the other Config fields before `cfg` moves into the Shim.
         let cfg_synthetic = cfg.synthetic;
-        let initial_fp = addons_fingerprint(backend.as_ref());
+        let initial_fp = backend.addon_roles();
         let initial_ns = catalog_namespace(backend.as_ref());
-        Shim {
+        let shim = Shim {
             backend,
             keys: Keys::open(dir.as_deref()),
             watch: WatchState::open(dir.as_deref()),
@@ -3263,7 +3300,7 @@ impl Shim {
             torrent_server: std::sync::RwLock::new(cfg_ts),
             p2p_enabled: AtomicBool::new(cfg_p2p),
             audio_codecs: std::sync::RwLock::new(Vec::new()),
-            content_gen: AtomicU64::new(0),
+            content_gen: Arc::new(AtomicU64::new(0)),
             catalog_gen: AtomicU64::new(0),
             profile_switch_in_flight: AtomicBool::new(false),
             switch_override: Mutex::new(None),
@@ -3277,7 +3314,17 @@ impl Shim {
             } else {
                 crate::shim_account::Account::new(dir.as_deref(), &cfg_token)
             },
-        }
+        };
+        // A card with no runtime asks the title's own meta for it once; the answer lands in the
+        // same `MetaCache` `preview_row` reads and Home is told to repaint. Host tests build the
+        // worker directly (`shim_facts::tests`), so no test ever shares this thread or backend.
+        #[cfg(not(test))]
+        crate::shim_facts::install(
+            Arc::clone(&shim.backend),
+            Arc::clone(&shim.metas),
+            Arc::clone(&shim.content_gen),
+        );
+        shim
     }
 
     pub fn bind_self(self: &Arc<Self>) {
@@ -3705,56 +3752,87 @@ impl Shim {
         }
     }
 
-    /// Drop every in-memory cache that depends on the addon set (after Settings changed it).
-    /// Durable catalog pages are deliberately NOT cleared: they are keyed by the installed
-    /// namespace, so another profile's rows stay reusable and this profile's old rows are simply
-    /// missed until its namespace comes round again (then served stale and revalidated).
+    /// Drop the caches a change to the addon set actually invalidates.
+    ///
+    /// The set is described by four **roles** (meta, catalog, streams, subtitles). Each cache is
+    /// cleared only when its own role moved, and `enrich` is never cleared here: TMDB enrichment is
+    /// keyed by the content, not by the addon that named it, so no addon toggle can make it wrong.
+    /// Meta rows are dropped per **provider** ([`Meta::provider`]): a row whose addon is still
+    /// reachable — installed and enabled, or a baked provider the shim always answers from — stays
+    /// warm. That is the difference between "a real change may clear" and "any change clears all".
+    ///
+    /// Durable catalog pages are deliberately NOT deleted: they are keyed by the catalog namespace,
+    /// so a different configuration simply misses them (they are served stale and revalidated when
+    /// that namespace comes round again).
     pub fn addons_changed(&self) {
         // the boot path applies the session's addon set and calls this before the
-        // first request. With an unchanged fingerprint that call must NOT clear the meta rows just
-        // loaded from the durable cache — that was the cold-open regression of DETAIL-LATENCY 2A.
-        let fp = addons_fingerprint(self.backend.as_ref());
-        {
+        // first request. With unchanged roles that call must NOT clear the meta rows just loaded
+        // from the durable cache — that was the cold-open regression of DETAIL-LATENCY 2A.
+        let roles = self.backend.addon_roles();
+        let Some(previous) = ({
             let mut seen = self.addons_fp.lock().unwrap_or_else(|e| e.into_inner());
-            if seen.as_ref() == Some(&fp) {
-                // A switch to a profile with the SAME addon set still has to end, and that profile
-                // still needs its own snapshot for the next switch away from it.
-                let ns = self.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
-                self.record_active_profile_catalogs(ns);
-                self.release_switch_hold();
-                return;
+            if seen.as_ref() == Some(&roles) {
+                None
+            } else {
+                Some(seen.replace(roles.clone()).unwrap_or_else(|| roles.clone()))
             }
-            *seen = Some(fp);
+        }) else {
+            // A switch to a profile with the SAME addon set still has to end, and that profile
+            // still needs its own snapshot for the next switch away from it.
+            let ns = self.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
+            self.record_active_profile_catalogs(ns);
+            self.release_switch_hold();
+            return;
+        };
+
+        if previous.meta != roles.meta {
+            // The titles those rows cover may now be answered by a different provider, and the
+            // facts fill may need to re-ask one that left (the addon that supplied a rating, for
+            // one). Rows from a provider that is still reachable keep their place.
+            let dropped = self.metas.retain_providers(&roles.reachable_meta());
+            if dropped > 0 {
+                plx_base::eventlog::log(&format!(
+                    "addons: dropped {dropped} cached metadata rows whose provider left"
+                ));
+            }
+            crate::shim_facts::reset();
         }
-        self.metas.clear();
-        self.enrich.clear();
-        // a different addon set may offer different subtitles — and a provider
-        // that was down under the old set must be asked at once under the new one.
-        self.subtitle_cache.clear();
+        if previous.subtitles != roles.subtitles {
+            // a provider that was down under the old set must be asked at once under the new one.
+            self.subtitle_cache.clear();
+        }
+        if previous.catalog != roles.catalog {
+            self.catalogs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            // a new catalog role (Settings OR the Nuvio account) gets a new namespace. The durable
+            // rows are keyed by it, so no row from the old configuration can be read — but every
+            // other profile's rows stay in the one store instead of being wiped on every change.
+            let ns = catalog_namespace(self.backend.as_ref());
+            *self.catalog_ns.write().unwrap_or_else(|e| e.into_inner()) = ns;
+            *self.catalog_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.browse_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        if previous.stream != roles.stream {
+            self.streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        // Artwork choices are memory-only and depend on whichever addon supplied the art, so they
+        // go on any set change; the image cache on disk is keyed by URL and is untouched.
         self.poster_fallbacks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.catalogs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        // a new addon set (Settings OR the Nuvio account) gets a new catalog namespace. The durable
-        // rows are keyed by it, so no row from the old configuration can be read — but every other
-        // profile's rows stay in the one store instead of being wiped on every addon change.
-        let ns = catalog_namespace(self.backend.as_ref());
-        *self.catalog_ns.write().unwrap_or_else(|e| e.into_inner()) = ns.clone();
-        self.record_active_profile_catalogs(ns);
-        *self.catalog_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.browse_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.streams
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+
         // LAST, not first: a client that sees the new generation must never read a cache this
         // call has not cleared yet.
         self.bump_content();
         // The new set is fully applied: only now may catalog/hub reads touch the backend again.
+        let ns = self.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
+        self.record_active_profile_catalogs(ns);
         self.release_switch_hold();
     }
 
@@ -4857,6 +4935,28 @@ impl Shim {
             SECTION_MOVIES
         };
         let poster = self.poster_url(&p.id, p.poster.as_deref());
+        // A catalog entry is thin: Cinemeta's `metas` carry a runtime, Nuvio's carry neither it nor
+        // a rating. The title's own `meta` (asked when its detail page opened in this run) has
+        // both, so a thin entry borrows them rather than leaving the card's Length and Age rating
+        // blank. This is a cache read only — a card never starts a network call.
+        let detail_meta = (p.runtime.is_none() || p.certification.is_none())
+            .then(|| self.metas.get(&p.type_, &p.id))
+            .flatten();
+        let runtime = p
+            .runtime
+            .as_deref()
+            .or_else(|| detail_meta.as_deref().and_then(|m| m.runtime.as_deref()));
+        let certification = p
+            .certification
+            .as_deref()
+            .or_else(|| detail_meta.as_deref().and_then(|m| m.certification.as_deref()));
+        // A real PMS knows every film's duration and rating because it stores the file and its
+        // metadata. Here both live in the title's own addon `meta`, which a catalog entry may not
+        // carry (Nuvio's TMDB catalogs send neither; Cinemeta sends a runtime but no certificate).
+        // Ask for what is missing once, off the request path; the next paint reads the answer.
+        if runtime.is_none() || certification.is_none() {
+            crate::shim_facts::want(&p.type_, &p.id);
+        }
         let mut row = json!({
             "ratingKey": rk.to_string(),
             // PMS show keys address `/children`; leaves address `/library/metadata/{rk}`.
@@ -4881,6 +4981,16 @@ impl Shim {
         }
         if let Some(y) = year_of(p.release_info.as_deref()) {
             row["year"] = json!(y);
+        }
+        // The Under posters details line reads these as `duration` / `contentRating`, and a
+        // catalog row is the only place it can get them: without the addon's own runtime a poster
+        // has no Length, and with no certification no Age rating. Both are optional on the wire
+        // and absent on most catalogs, so each is emitted only when the addon supplied it.
+        if let Some(ms) = runtime_ms(runtime) {
+            row["duration"] = json!(ms);
+        }
+        if let Some(rating) = certification.map(str::trim).filter(|r| !r.is_empty()) {
+            row["contentRating"] = json!(rating);
         }
         if let Some(r) = rating_of(p.imdb_rating.as_deref()) {
             row["audienceRating"] = json!(r);
@@ -15745,5 +15855,106 @@ mod shim_shutdown_sign_out_tests {
         let response = shim.handle(&request);
         assert_eq!(response.status, 200);
         assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap(), json!({"ok": true}));
+    }
+}
+
+/// The addon-set fingerprint is split by role, and a meta row is dropped by PROVIDER, not by set.
+/// These are the cases that made a single streams-only toggle throw away every title's metadata.
+#[cfg(test)]
+mod addon_role_tests {
+    use super::*;
+    use plx_stremio::model::{Addon, Manifest};
+
+    fn addon(url: &str, resources: &[&str]) -> Addon {
+        Addon {
+            transport_url: url.into(),
+            manifest: Manifest {
+                id: url.into(),
+                name: url.into(),
+                version: "1".into(),
+                raw_resources: resources.iter().map(|r| json!(r)).collect(),
+                types: vec!["movie".into(), "series".into()],
+                ..Default::default()
+            },
+            disabled: false,
+            display_name: None,
+        }
+    }
+
+    fn shim_with(set: plx_stremio::addons::AddonSet) -> (Arc<Shim>, Arc<crate::shim_backend::AddonBackend>) {
+        let backend = Arc::new(crate::shim_backend::AddonBackend::new(set));
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        (shim, backend)
+    }
+
+    fn meta(id: &str, provider: &str) -> Arc<plx_stremio::model::Meta> {
+        Arc::new(plx_stremio::model::Meta {
+            id: id.into(),
+            type_: "movie".into(),
+            name: id.into(),
+            provider: Some(provider.into()),
+            ..Default::default()
+        })
+    }
+
+    fn disable(backend: &Arc<crate::shim_backend::AddonBackend>, url: &str) {
+        let mut set = backend.snapshot();
+        let i = set.addons.iter().position(|a| a.transport_url == url).expect("installed");
+        set.addons[i].disabled = true;
+        backend.replace(set);
+    }
+
+    /// **A streams-only toggle cannot invalidate metadata.** Disabling Torrentio used to drop every
+    /// title's `MetaCache` and `EnrichCache`; now only the cache the stream role owns is touched.
+    #[test]
+    fn a_stream_only_change_keeps_metadata_and_enrichment() {
+        let mut set = plx_stremio::addons::AddonSet::defaults();
+        set.addons.push(addon("https://torrentio.test", &["stream"]));
+        let (shim, backend) = shim_with(set);
+        shim.metas.insert("movie", "tt1", meta("tt1", plx_stremio::addons::CINEMETA_URL));
+        shim.enrich.insert(
+            "movie",
+            "tt1",
+            crate::shim_store::Enrichment { tmdb_id: 603, ..Default::default() },
+        );
+
+        disable(&backend, "https://torrentio.test");
+        shim.addons_changed();
+
+        assert!(shim.metas.get("movie", "tt1").is_some(), "a stream toggle must not drop metadata");
+        assert!(
+            shim.enrich.get("movie", "tt1").is_some(),
+            "TMDB enrichment is keyed by content, not by the addon set"
+        );
+    }
+
+    /// **Only the rows of the provider that left.** A third-party meta addon disabled while
+    /// Cinemeta stays keeps Cinemeta's rows warm and drops the third party's.
+    #[test]
+    fn a_meta_change_drops_only_the_provider_that_left() {
+        let mut set = plx_stremio::addons::AddonSet::defaults();
+        set.addons.push(addon("https://meta.example", &["meta"]));
+        let (shim, backend) = shim_with(set);
+        shim.metas.insert("movie", "tt1", meta("tt1", "https://meta.example"));
+        shim.metas.insert("movie", "tt2", meta("tt2", plx_stremio::addons::CINEMETA_URL));
+
+        disable(&backend, "https://meta.example");
+        shim.addons_changed();
+
+        assert!(shim.metas.get("movie", "tt1").is_none(), "the provider that left is dropped");
+        assert!(shim.metas.get("movie", "tt2").is_some(), "Cinemeta is still reachable and keeps its row");
+    }
+
+    /// Disabling the INSTALLED Cinemeta loses nothing: the baked Cinemeta answers the same URL, so
+    /// the rows stay warm instead of being refetched on the next Home paint.
+    #[test]
+    fn a_disabled_installed_provider_still_served_by_its_baked_twin_keeps_its_rows() {
+        let (shim, backend) = shim_with(plx_stremio::addons::AddonSet::defaults());
+        shim.metas.insert("movie", "tt3", meta("tt3", plx_stremio::addons::CINEMETA_URL));
+
+        disable(&backend, plx_stremio::addons::CINEMETA_URL);
+        shim.addons_changed();
+
+        assert!(shim.metas.get("movie", "tt3").is_some());
     }
 }

@@ -243,6 +243,20 @@ Cinemeta + OpenSubtitles (`stremio/src/addons.rs:553-558`). A catalog page is a 
   title/summary, `titleSort`, `thumb` (poster), `art` (addon background),
   `Genre`, `UltraBlurColors`, addon `clearLogo`, year, IMDb/RT scores and watch fields, and
   remembers the card for CSV listings (`shim_pms.rs:4056-4116`, `:4118-4127`, `:7063-7082`).
+  The addon's `runtime` becomes `duration` and its `certification` (or Nuvio's `ageRating`) becomes
+  `contentRating` when the catalog entry carries them — the row's only source for the Under posters
+  Length and Age rating lines. A thin entry borrows them from the title's cached `meta` (a cache
+  read only); when a fact is still missing, the title is queued for `shim_facts` and ONE background
+  worker fills it (bounded queue, deduped per process), writing the answer into the same `MetaCache`
+  a detail open reads and bumping `content_gen` every 12 titles so Home repaints. A meta that names a
+  runtime but **no certificate** (Cinemeta answers exactly that) is followed by
+  `Backend::meta_with_rating`, which asks the remaining providers for the first rating — Nuvio
+  Catalog's `ageRating` is the one that answers — and the rated meta replaces the thin one. An addon
+  that sent neither fact leaves both off rather than drawing a zero. A **meta** role change drops
+  only the cached rows whose provider is gone (a row is stamped with the transport URL that answered
+  it, and the baked providers always count as reachable) and resets the process dedupe set, so the
+  new providers are asked in the same session instead of only after a restart. A stream, subtitle or
+  catalog toggle does not touch `MetaCache` at all.
   `meta_row` adds dates, roles, duration and show child/leaf counts (`:4129-4165`).
 
 ## 6. Identities: real ratingKeys and synthetic ranges
@@ -492,7 +506,7 @@ owns the encoding, keys and TTL policy (`nuvio-store/src/lib.rs:1-9`, `:213-247`
 | `EnrichCache` | `shim_store.rs` | `"{type}\t{id}"`, TTL envelope + JSON `EnrichRow { …at, enrich }` (`:512-660`) |
 | `AccountSession`, `InstallPrefs`, `ProfilePins` | `shim_account.rs` | session JSON, addon fingerprint, PBKDF2 verifiers (`:84-94`, `:765-766`; `pins.rs:51-68`) |
 | `ImdbTmdb` | `shim_tmdb_ids.rs` | `movie:{tt…}`/`show:{tt…}` → plain 8-byte BE `u64`, no TTL (`:9-10`, `:24-43`) |
-| `CatalogCache` | `shim_catalog_cache.rs` | stale-while-revalidate envelope + `CachedCatalog`: 15 min freshness hint, 30-day durable window, served at any age, namespaced by addon set and manifests |
+| `CatalogCache` | `shim_catalog_cache.rs` | stale-while-revalidate envelope + `CachedCatalog`: 15 min freshness hint, 30-day durable window, served at any age, namespaced by the addon set's catalog role and the manifests |
 | `SubtitleCache` | `shim_subtitle_cache.rs` | TTL envelope + candidates, 6 h / real empty 10 min, never a fault (`:61-186`) |
 
 **Privacy erase.** Settings ▸ Privacy & data ▸ *Delete all local data* revokes the account first

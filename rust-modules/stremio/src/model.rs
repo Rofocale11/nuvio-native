@@ -177,6 +177,15 @@ pub struct MetaPreview {
     pub rotten_tomatoes_rating: Option<String>,
     #[serde(deserialize_with = "crate::lenient::string_vec")]
     pub genres: Vec<String>,
+    /// The runtime as the addon words it (`"136 min"`, `"2h 5m"`, `"136m"`). A catalog entry has
+    /// no other source for it, and a poster's Length line is worded from the row, so this has to
+    /// survive the listing parse (Cinemeta sends it; most catalogs do not).
+    #[serde(deserialize_with = "crate::lenient::opt_string")]
+    pub runtime: Option<String>,
+    /// The addon's content rating. Stremio's standard spelling is `certification`; Nuvio's
+    /// TMDB-backed catalogs send `ageRating` instead, so both are read.
+    #[serde(alias = "ageRating", deserialize_with = "crate::lenient::opt_string")]
+    pub certification: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -205,6 +214,9 @@ pub struct Meta {
     pub rotten_tomatoes_rating: Option<String>,
     #[serde(deserialize_with = "crate::lenient::opt_string")]
     pub runtime: Option<String>,
+    /// The addon's content rating, as [`MetaPreview::certification`].
+    #[serde(alias = "ageRating", deserialize_with = "crate::lenient::opt_string")]
+    pub certification: Option<String>,
     #[serde(deserialize_with = "crate::lenient::string_vec")]
     pub genres: Vec<String>,
     #[serde(deserialize_with = "crate::lenient::string_vec")]
@@ -233,6 +245,12 @@ pub struct Meta {
     /// reads it rather than paying `GET /find/tt…` on the title's first open.
     pub links: Vec<serde_json::Value>,
     pub behavior_hints: serde_json::Value,
+    /// The transport URL of the addon that answered this meta, stamped by the addon layer. The
+    /// shim's meta cache uses it for provenance: when the addon set changes it can drop exactly
+    /// the rows whose provider is gone instead of the whole cache. `None` on a meta that did not
+    /// come from an addon (a fake, or a row written before the stamp existed).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 /// A series episode (or a channel video).

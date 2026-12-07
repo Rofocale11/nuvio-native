@@ -553,6 +553,37 @@ impl MetaCache {
         plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
     }
 
+    /// Drop only the rows a provider set can no longer answer, and keep everything still
+    /// reachable warm. `keep` is the set of enabled provider transport URLs **plus the baked
+    /// providers** the shim always has (Cinemeta and Nuvio Catalog), so disabling an installed
+    /// addon whose data the baked one still serves loses nothing.
+    ///
+    /// A row with no provider stamp — written by a build before provenance existed, or by a test
+    /// fake — cannot be proven still valid, so it is dropped on a meta-set change. Returns how
+    /// many rows went, for one log line.
+    pub fn retain_providers(self: &Arc<Self>, keep: &std::collections::HashSet<String>) -> usize {
+        let dropped: Vec<(String, String)> = {
+            let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+            let gone: Vec<(String, String)> = rows
+                .iter()
+                .filter(|(_, (_, meta))| {
+                    meta.provider.as_deref().is_none_or(|p| !keep.contains(p))
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in &gone {
+                rows.remove(key);
+            }
+            gone
+        };
+        if let Some(store) = plx_nuvio_store::get() {
+            for (type_, id) in &dropped {
+                let _ = store.remove(plx_nuvio_store::Table::MetaCache, &cache_key(type_, id));
+            }
+        }
+        dropped.len()
+    }
+
     /// Writes are synchronous redb commits now; kept so the old cache's tests still compile.
     #[cfg(test)]
     fn flush_for_test(&self) {}
