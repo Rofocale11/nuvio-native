@@ -374,8 +374,13 @@ by `poster_url` in `poster_fallbacks` (up to 4096 entries) (`:6386-6399`, `:8171
 non-ok or empty response advances to the next candidate; if none succeeds it answers 502
 (`:8184-8209`; test `a_failed_poster_provider_falls_back_to_the_original_artwork` at `:8945`).
 CDN URLs are rewritten to a size near the card box: TMDB images use the
-`w185/w342/w500/w780/w1280/original` ladder (`:8310-8326`; test `:10096`), MetaHub images the
-`small/medium/large` ladder (`:8327-8350`; test `:10068`). `clearLogo` paths alone receive
+`w185/w342/w500/w780/w1280/w1920/original` ladder (`:8310-8326`; test `:10096`), MetaHub images the
+`small/medium/large` ladder (`:8327-8350`; test `:10068`). `w1920` is the rung that matters for the
+hero and the detail backdrop: they ask a 1920×1080 box, TMDB's published `backdrop_sizes` stop at
+`w1280`, and the CDN nevertheless answers `w1920` with exactly 1920×1080 (measured 310–664 KB
+against 823 KB–3.1 MB for `original`). Because that tier is unpublished, the un-rewritten source URL
+is kept as the last candidate (`photo_candidates`): a tier that vanishes costs one full-size
+download, never a blank tile. `clearLogo` paths alone receive
 transparent-border ink cropping, cached in `plx_os::imgcache` under `logo-ink-v1`; posters and JPEGs
 pass through unchanged
 (`:8164-8202`, `:8213-8286`; tests `:8828`, `:8854`, `:8884`).

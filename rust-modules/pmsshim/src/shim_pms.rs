@@ -9900,20 +9900,15 @@ impl Shim {
         let logo_rk = logo_path_key(source);
         let width: u32 = req.q("width").and_then(|v| v.parse().ok()).unwrap_or(0);
         let height: u32 = req.q("height").and_then(|v| v.parse().ok()).unwrap_or(0);
-        let sized = sized_image_url(url, width.max(height.saturating_mul(2) / 3));
+        let box_width = width.max(height.saturating_mul(2) / 3);
+        let sized = sized_image_url(url, box_width);
         let fallback = self
             .poster_fallbacks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(url)
             .cloned();
-        let mut urls = vec![sized];
-        if let Some(original) = fallback {
-            urls.push(sized_image_url(
-                &original,
-                width.max(height.saturating_mul(2) / 3),
-            ));
-        }
+        let urls = photo_candidates(sized, url, fallback, box_width);
         let mut status = 502;
         for url in urls {
             if let Some(r) = plx_net::net::request(
@@ -10067,6 +10062,28 @@ fn sniff_image(b: &[u8]) -> &'static str {
 
 /// Ask the image CDNs addons use for a size near what the app draws, instead of the original
 /// (a 2000x3000 TMDB poster costs the TV a lot to decode for a 250px card).
+/// Every URL the photo route tries for one request, in order: the copy sized for the caller's
+/// box, the source itself, then the provider fallback `poster_url` registered (also sized).
+///
+/// The source stays in the list because the `w1920` tier this route asks for is REAL on TMDB's
+/// image CDN — `image.tmdb.org/t/p/w1920/<path>` answers a 1920×1080 backdrop — but it is NOT one
+/// of the `backdrop_sizes` TMDB publishes (`w300/w780/w1280/original`). An unpublished tier that
+/// disappears must cost one full-size download, never a blank tile. Deduplicated, so a request
+/// that was not re-written is fetched once.
+fn photo_candidates(sized: String, source: &str, fallback: Option<String>, width: u32) -> Vec<String> {
+    let mut urls = vec![sized];
+    if urls[0].as_str() != source {
+        urls.push(source.to_string());
+    }
+    if let Some(original) = fallback {
+        let candidate = sized_image_url(&original, width);
+        if !urls.contains(&candidate) {
+            urls.push(candidate);
+        }
+    }
+    urls
+}
+
 pub fn sized_image_url(url: &str, width: u32) -> String {
     if let Some(i) = url.find("image.tmdb.org/t/p/") {
         let head = &url[..i + "image.tmdb.org/t/p/".len()];
@@ -10079,6 +10096,13 @@ pub fn sized_image_url(url: &str, width: u32) -> String {
                 w if w <= 500 => "w500",
                 w if w <= 780 => "w780",
                 w if w <= 1280 => "w1280",
+                // The hero and the detail backdrop are 1920×1080 boxes, and TMDB serves exactly
+                // that at `w1920` (verified: 1920×1080, 310–664 KB against 823 KB–3.1 MB for
+                // `original`). The old mapping had no rung between `w1280` and `original`, so a
+                // 1920 box paid for a 3840×2160 picture: four times the pixels to decode, and the
+                // cache stored the 3840 so EVERY later open re-decoded it. Nothing above 1920 is
+                // drawn on this panel; `original` remains for the simulator's supersampled boxes.
+                w if w <= 1920 => "w1920",
                 _ => "original",
             };
             return format!("{head}{size}/{tail}");
@@ -13270,7 +13294,7 @@ mod content_generation_tests {
 
 #[cfg(test)]
 mod image_sizing_tests {
-    use super::{canonical_episode_thumb, sized_image_url};
+    use super::{canonical_episode_thumb, photo_candidates, sized_image_url};
 
     /// The card box is 250×375 (`widgets::POSTER_RES`). MetaHub's `small` is 300×450 (540 KB
     /// decoded); its `medium` is 500×750 (1.5 MB), which crosses `tex::RESIDENCY_BYTES` and makes
@@ -13318,6 +13342,66 @@ mod image_sizing_tests {
         assert_eq!(
             sized_image_url(url, 780),
             "https://image.tmdb.org/t/p/w780/abc.jpg"
+        );
+    }
+
+    /// **A 1920×1080 box gets a 1920×1080 picture, not the 3840×2160 original.** The hero and the
+    /// detail backdrop ask for 1920×1080, and TMDB's CDN serves exactly that at `w1920` while its
+    /// published `backdrop_sizes` stop at `w1280`. Before this rung existed the request fell
+    /// through to `original` — 4× the pixels to decode and (measured on `movie/603`) 823 KB
+    /// against 310 KB — for a picture the poster worker then downscaled into the same 1920 box.
+    #[test]
+    fn a_1920_box_gets_the_1920_rung_not_the_original() {
+        let url = "https://image.tmdb.org/t/p/w1280/abc.jpg";
+        assert_eq!(
+            sized_image_url(url, 1920),
+            "https://image.tmdb.org/t/p/w1920/abc.jpg",
+            "the panel's own box is a rung TMDB serves"
+        );
+        assert_eq!(
+            sized_image_url(url, 1280),
+            "https://image.tmdb.org/t/p/w1280/abc.jpg",
+            "the Home hero's box is unchanged"
+        );
+        assert_eq!(
+            sized_image_url(url, 1921),
+            "https://image.tmdb.org/t/p/original/abc.jpg",
+            "above the panel's width the original is the only larger picture"
+        );
+        assert_eq!(
+            sized_image_url(url, 720),
+            "https://image.tmdb.org/t/p/w780/abc.jpg"
+        );
+    }
+
+    /// The `w1920` rung is real but UNPUBLISHED by TMDB, so the source URL stays in the candidate
+    /// list as the last resort: a tier that vanishes costs one full-size download, never a blank
+    /// tile. The list is deduplicated, so an un-rewritten request is fetched once.
+    #[test]
+    fn an_unpublished_size_tier_falls_back_to_the_source() {
+        let source = "https://image.tmdb.org/t/p/w1280/abc.jpg";
+        assert_eq!(
+            photo_candidates(
+                "https://image.tmdb.org/t/p/w1920/abc.jpg".into(),
+                source,
+                Some("https://image.tmdb.org/t/p/w780/fb.jpg".into()),
+                1920
+            ),
+            vec![
+                "https://image.tmdb.org/t/p/w1920/abc.jpg".to_string(),
+                source.to_string(),
+                "https://image.tmdb.org/t/p/w1920/fb.jpg".to_string(),
+            ]
+        );
+        assert_eq!(
+            photo_candidates(
+                "https://example.invalid/a.png".into(),
+                "https://example.invalid/a.png",
+                None,
+                0
+            ),
+            vec!["https://example.invalid/a.png".to_string()],
+            "a source that was not re-written is named once"
         );
     }
 
