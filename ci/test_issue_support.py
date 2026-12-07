@@ -197,6 +197,19 @@ class Support(unittest.TestCase):
         # A thread with no marker and no waiting label was never the bot's.
         self.assertIsNone(change(REPORT, [looking, comment(3, "webOS 25")], None, {}, ""))
 
+    def test_general_event_logs_topic_is_available_and_guided_for_unclear_bugs(self):
+        turn = support_turn(REPORT, [], "public", 0)
+        self.assertIn("event_logs", turn.available)
+        decision = {"outcome": "ask", "topic": "event_logs", "category": "unclear", "handoff": None}
+        reply = support_preview(turn, decision, [])["reply"]
+        self.assertTrue(reply.startswith("<!-- plxnative-support:v1 topic=event_logs -->\n"))
+        # Fork Nuvio: this fork publishes no troubleshooting site, so the guidance is the text's own
+        # instruction to collect the log before relaunching rather than a link to one.
+        self.assertIn("Fetch the log before reopening the app", reply)
+        instructions = issue_support.support_instructions(turn)
+        self.assertIn("event_logs", instructions)
+        self.assertIn("ask for logs", instructions)
+
 
 if __name__ == "__main__":
     unittest.main()

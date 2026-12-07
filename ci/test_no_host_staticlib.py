@@ -51,7 +51,7 @@ CRATE = "plxnative_modules"
 # and the throwaway-workspace file list; upstream has neither. `plx_nuvio_probe` is the fork's
 # extracted addon-stream prober, held to the same rlib-only rule.
 # Upstream's `plx_platform` -> `plx_os` rename and new playback/platform crates are kept.
-LAYER_CRATES = ("plx_base", "plx_machine", "plx_net", "plx_os", "plx_gfx", "plx_ui", "plx_plex", "plx_telemetry", "plx_data", "plx_session", "plx_media", "plx_playback_contract", "plx_play_uri", "plx_play_feed", "plx_media_codecs", "plx_appkit", "plx_screens", "plx_shell_sdl", "plx_stremio", "plx_pmsshim", "plx_nuvio_probe", "plx_nuvio_store", "plx_nuvio_dash")
+LAYER_CRATES = ("plx_base", "plx_machine", "plx_net", "plx_os", "plx_gfx", "plx_ui", "plx_plex", "plx_telemetry", "plx_data", "plx_session", "plx_media", "plx_playback_contract", "plx_play_uri", "plx_play_feed", "plx_media_codecs", "plx_appkit", "plx_screens", "plx_shell_sdl", "plx_stremio", "plx_pmsshim", "plx_nuvio_probe", "plx_nuvio_store", "plx_nuvio_dash", "plx_owp")
 # The three platform crates (W7b, and W9's Tizen): dependents of the app crate, never dependencies of it, so they are
 # in a unit graph of their own, and held to the same rule.
 PLATFORM_CRATES = ("plx_platform_webos", "plx_platform_desktop", "plx_platform_tizen")

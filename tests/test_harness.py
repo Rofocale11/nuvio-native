@@ -24,6 +24,7 @@ tomorrow that breaks one of them should fail here rather than on the television.
 """
 import array
 import concurrent.futures
+import contextlib
 import functools
 import hashlib
 import http.client
@@ -3468,6 +3469,72 @@ class FixtureKeepAlive(unittest.TestCase):
             )
 
 
+class NetcondControl(unittest.TestCase):
+    def test_cli_default_creates_and_cleans_up_a_private_control(self):
+        def start(_listen, _target, mode, **_kwargs):
+            self.assertEqual(os.stat(os.path.dirname(mode.path)).st_mode & 0o777, 0o700)
+            self.assertEqual(mode.read(), "stall")
+            return mock.Mock(), 0
+
+        with mock.patch.object(sys, "argv", ["netcond", "--mode", "stall"]), \
+             mock.patch.object(netcond, "start_proxy", side_effect=start) as proxy, \
+             mock.patch.object(netcond.threading, "Event"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(netcond.main(), 0)
+        self.assertFalse(os.path.exists(proxy.call_args.args[2].path))
+
+    def test_control_requires_a_private_parent(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mode")
+            os.chmod(d, 0o755)
+            with self.assertRaises(PermissionError):
+                netcond._create_control(path, "pass")
+            self.assertFalse(os.path.lexists(path))
+
+    def test_cli_refuses_existing_control_without_overwriting_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mode")
+            with open(path, "w") as f:
+                f.write("previous")
+            with mock.patch.object(sys, "argv", ["netcond", "--control", path]), \
+                 contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                 mock.patch.object(netcond, "start_proxy") as start:
+                with self.assertRaises(SystemExit) as result:
+                    netcond.main()
+            self.assertEqual(result.exception.code, 2)
+            self.assertIn("cannot create control file", stderr.getvalue())
+            start.assert_not_called()
+            with open(path) as f:
+                self.assertEqual(f.read(), "previous")
+
+    def test_control_stays_private_and_ignores_unsafe_replacements(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mode")
+            netcond._create_control(path, "pass")
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            mode = netcond.Mode(path, "reject")
+            self.assertEqual(mode.read(), "pass")
+            target = os.path.join(d, "other")
+            netcond._create_control(target, "stall")
+            os.unlink(path)
+            os.symlink(target, path)
+            with self.assertRaises(FileExistsError):
+                netcond._create_control(path, "reject")
+            self.assertEqual(mode.read(), "pass")
+            with open(target) as f:
+                self.assertEqual(f.read(), "stall")
+            os.unlink(path)
+            os.mkfifo(path, 0o600)
+            self.assertEqual(mode.read(), "pass")
+            os.unlink(path)
+            os.link(target, path)
+            self.assertEqual(mode.read(), "pass")
+            os.unlink(path)
+            os.chmod(target, 0o644)
+            os.replace(target, path)
+            self.assertEqual(mode.read(), "pass")
+
+
 class NetcondRate(unittest.TestCase):
     """`tools/netcond.py`'s `rate:<kbps>` — the mode LG #43 CASE1's legs are produced with.
 
@@ -3502,7 +3569,7 @@ class NetcondRate(unittest.TestCase):
         self.origin, oport = netcond.start_origin(self.N)
         self.addCleanup(self.origin.close)
         self.mode = netcond.Mode(self.ctl, "pass")
-        self._set("pass")
+        netcond._create_control(self.ctl, "pass")
         self.proxy, self.port = netcond.start_proxy(
             0,
             ("127.0.0.1", oport),
@@ -11544,7 +11611,6 @@ unittest.TextTestRunner(stream=io.StringIO()).run(suite)
                 self.assertNotIn("ran-after-stop", os.listdir(probe))
 
 
-import contextlib
 import copy
 import urllib.request
 
@@ -12955,6 +13021,44 @@ class MockRouteSideReader(unittest.TestCase):
             run._resolve_mock_route([c], root, flavour="debug", config=cfg.name)
             self.assertNotIn("skip", c)
             self.assertEqual(c["transcode_path"], os.path.join(root, "pipe_side_reader_remux.mkv"))
+
+
+class TheImageCueLineMatchesTheHarnessRegex(unittest.TestCase):
+    """Pin `subtitle_cue.rs`'s `image cue` log lines against `run.RE_IMGCUE` / `op_image_subtitle`.
+
+    PR #1651 changed `[<ms>ms]` to `[<ms>ms..<end>]`, breaking `RE_IMGCUE`. Reading the
+    Rust test module's `// wire-example` literals back out of source ensures the emitter and
+    the harness regex stay coupled for both timed (`until=1234ms`) and open-ended (`until=open`)
+    bitmap cues.
+    """
+
+    SUBTITLE_CUE_RS = os.path.join(
+        REPO_ROOT, "rust-modules", "media", "src", "player", "subtitle_cue.rs",
+    )
+
+    @classmethod
+    def wire_examples(cls):
+        with open(cls.SUBTITLE_CUE_RS, encoding="utf-8") as fh:
+            source = fh.read()
+        pattern = r'// wire-example\n\s*"((?:[^"\\]|\\[\s\S])*)"'
+        return [re.sub(r"\\\n\s*", "", body) for body in re.findall(pattern, source)]
+
+    def test_timed_and_open_examples_match_re_imgcue_and_op_image_subtitle(self):
+        examples = self.wire_examples()
+        self.assertGreaterEqual(len(examples), 2, f"no wire examples found in {self.SUBTITLE_CUE_RS}")
+        self.assertTrue(any("until=" in ln and ln.endswith("ms") for ln in examples), examples)
+        self.assertTrue(any(ln.endswith("until=open") for ln in examples), examples)
+        for line in examples:
+            with self.subTest(line=line):
+                self.assertIsNotNone(run.RE_IMGCUE.search(line), f"RE_IMGCUE missed {line!r}")
+                ok, why = run.op_image_subtitle([line])
+                self.assertTrue(ok, why)
+
+    def test_range_inside_brackets_is_rejected_by_op_image_subtitle(self):
+        broken = "image cue [1000ms..1234ms] 320x48 at 200,400 rects=2 canvas=720x480"
+        self.assertIsNone(run.RE_IMGCUE.search(broken))
+        ok, _ = run.op_image_subtitle([broken])
+        self.assertFalse(ok)
 
 
 def load_tests(loader, tests, pattern):

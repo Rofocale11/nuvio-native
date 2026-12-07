@@ -1,6 +1,46 @@
 {
   "replace": [
     [
+      "https://github.com/plyn-tv/plyn",
+      "https://github.com/Rofocale11/nuvio-native"
+    ],
+    [
+      "github.com/plyn-tv/plyn",
+      "github.com/Rofocale11/nuvio-native"
+    ],
+    [
+      "plyn-tv/plyn",
+      "Rofocale11/nuvio-native"
+    ],
+    [
+      "plyn.tv/troubleshooting/#playback-reports-jail_missing_rtkmem",
+      "github.com/Rofocale11/nuvio-native/issues"
+    ],
+    [
+      "plyn.tv",
+      "github.com/Rofocale11/nuvio-native"
+    ],
+    [
+      "support@plyn.tv",
+      "github.com/Rofocale11/nuvio-native/issues"
+    ],
+    [
+      "Płyń",
+      "Nuvio Native"
+    ],
+    [
+      "PŁYŃ",
+      "NUVIO NATIVE"
+    ],
+    [
+      "Plyn",
+      "Nuvio Native"
+    ],
+    [
+      "PLYN",
+      "NUVIO NATIVE"
+    ],
+    [
       "PLXNATIVE",
       "NUVIO NATIVE"
     ],
@@ -47,18 +87,18 @@
   ],
   "override": {
     "settings.about.body": {
-      "en": "Version {version}\nBuild {build}\n\nNuvio Native — a fork of PlxNative (GPL-3.0-or-later)\nUpstream © Gleb Linnik and contributors\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nPosters by BetterPosters (btttr.cc); Rotten Tomatoes scores come from that addon.\n\nNuvio Native is independent and is not affiliated with Plex or LG.",
-      "es": "Versión {version}\nCompilación {build}\n\nNuvio Native — una bifurcación de PlxNative (GPL-3.0-or-later)\nCódigo original © Gleb Linnik y colaboradores\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nCarteles de BetterPosters (btttr.cc); las puntuaciones de Rotten Tomatoes provienen de ese addon.\n\nNuvio Native es independiente y no está afiliada a Plex ni a LG.",
-      "be": "Версія {version}\nЗборка {build}\n\nNuvio Native — форк PlxNative (GPL-3.0-or-later)\nАрыгінальны код © Gleb Linnik і ўдзельнікі праекта\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nПостары ад BetterPosters (btttr.cc); ацэнкі Rotten Tomatoes пастаўляе гэты дадатак.\n\nNuvio Native — незалежная праграма, не звязаная з Plex або LG.",
-      "ca": "Versió {version}\nBuild {build}\n\nNuvio Native — una bifurcació de PlxNative (GPL-3.0-or-later)\nCodi original © Gleb Linnik i col·laboradors\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nCartells de BetterPosters (btttr.cc); les puntuacions de Rotten Tomatoes provenen d'aquest addon.\n\nNuvio Native és independent i no està afiliada a Plex ni a LG.",
-      "fr": "Version {version}\nBuild {build}\n\nNuvio Native — un fork de PlxNative (GPL-3.0-or-later)\nCode amont © Gleb Linnik et les contributeurs\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nAffiches par BetterPosters (btttr.cc) ; les notes Rotten Tomatoes proviennent de cet addon.\n\nNuvio Native est indépendante et n'est affiliée ni à Plex ni à LG.",
-      "it": "Versione {version}\nBuild {build}\n\nNuvio Native — un fork di PlxNative (GPL-3.0-or-later)\nCodice originale © Gleb Linnik e collaboratori\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nLocandine di BetterPosters (btttr.cc); i punteggi Rotten Tomatoes provengono da questo addon.\n\nNuvio Native è indipendente e non è affiliata a Plex o LG.",
-      "pt": "Versão {version}\nBuild {build}\n\nNuvio Native — um fork do PlxNative (GPL-3.0-or-later)\nCódigo original © Gleb Linnik e colaboradores\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nCartazes da BetterPosters (btttr.cc); as classificações Rotten Tomatoes vêm desse addon.\n\nA Nuvio Native é independente e não está afiliada à Plex nem à LG.",
-      "de": "Version {version}\nBuild {build}\n\nNuvio Native — ein Fork von PlxNative (GPL-3.0-or-later)\nUrsprünglicher Code © Gleb Linnik und Mitwirkende\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nPoster von BetterPosters (btttr.cc); die Rotten-Tomatoes-Werte stammen von diesem Addon.\n\nNuvio Native ist unabhängig und weder mit Plex noch mit LG verbunden.",
-      "hu": "Verzió {version}\nBuild {build}\n\nNuvio Native — a PlxNative elágazása (GPL-3.0-or-later)\nEredeti kód © Gleb Linnik és közreműködők\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nPoszterek: BetterPosters (btttr.cc); a Rotten Tomatoes pontszámok ettől a kiegészítőtől származnak.\n\nA Nuvio Native független, és nem kapcsolódik a Plexhez vagy az LG-hez.",
-      "ru": "Версия {version}\nСборка {build}\n\nNuvio Native — форк PlxNative (GPL-3.0-or-later)\nОригинальный код © Gleb Linnik и участники проекта\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nПостеры от BetterPosters (btttr.cc); оценки Rotten Tomatoes предоставляет этот надстрой.\n\nNuvio Native — независимое приложение, не связанное с Plex или LG.",
-      "pl": "Wersja {version}\nBuild {build}\n\nNuvio Native — fork PlxNative (GPL-3.0-or-later)\nOryginalny kod © Gleb Linnik i współtwórcy\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nPlakaty od BetterPosters (btttr.cc); oceny Rotten Tomatoes pochodzą z tego dodatku.\n\nNuvio Native jest niezależna i nie jest powiązana z Plex ani LG.",
-      "nl": "Versie {version}\nBuild {build}\n\nNuvio Native — een fork van PlxNative (GPL-3.0-or-later)\nOorspronkelijke code © Gleb Linnik en bijdragers\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nPosters van BetterPosters (btttr.cc); Rotten Tomatoes-scores komen van die addon.\n\nNuvio Native is onafhankelijk en niet verbonden met Plex of LG."
+      "en": "Version {version}\nBuild {build}\n\nNuvio Native — a fork of Płyń (formerly PlxNative) under GPL-3.0-or-later\nUpstream © Gleb Linnik and contributors\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nPosters by BetterPosters (btttr.cc); Rotten Tomatoes scores come from that addon.\n\nNuvio Native is independent and is not affiliated with Plex or LG.",
+      "es": "Versión {version}\nCompilación {build}\n\nNuvio Native — una bifurcación de Płyń (GPL-3.0-or-later)\nCódigo original © Gleb Linnik y colaboradores\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nCarteles de BetterPosters (btttr.cc); las puntuaciones de Rotten Tomatoes provienen de ese addon.\n\nNuvio Native es independiente y no está afiliada a Plex ni a LG.",
+      "be": "Версія {version}\nЗборка {build}\n\nNuvio Native — форк Płyń (GPL-3.0-or-later)\nАрыгінальны код © Gleb Linnik і ўдзельнікі праекта\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nПостары ад BetterPosters (btttr.cc); ацэнкі Rotten Tomatoes пастаўляе гэты дадатак.\n\nNuvio Native — незалежная праграма, не звязаная з Plex або LG.",
+      "ca": "Versió {version}\nBuild {build}\n\nNuvio Native — una bifurcació de Płyń (GPL-3.0-or-later)\nCodi original © Gleb Linnik i col·laboradors\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nCartells de BetterPosters (btttr.cc); les puntuacions de Rotten Tomatoes provenen d'aquest addon.\n\nNuvio Native és independent i no està afiliada a Plex ni a LG.",
+      "fr": "Version {version}\nBuild {build}\n\nNuvio Native — un fork de Płyń (GPL-3.0-or-later)\nCode amont © Gleb Linnik et les contributeurs\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nAffiches par BetterPosters (btttr.cc) ; les notes Rotten Tomatoes proviennent de cet addon.\n\nNuvio Native est indépendante et n'est affiliée ni à Plex ni à LG.",
+      "it": "Versione {version}\nBuild {build}\n\nNuvio Native — un fork di Płyń (GPL-3.0-or-later)\nCodice originale © Gleb Linnik e collaboratori\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nLocandine di BetterPosters (btttr.cc); i punteggi Rotten Tomatoes provengono da questo addon.\n\nNuvio Native è indipendente e non è affiliata a Plex o LG.",
+      "pt": "Versão {version}\nBuild {build}\n\nNuvio Native — um fork do Płyń (GPL-3.0-or-later)\nCódigo original © Gleb Linnik e colaboradores\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nCartazes da BetterPosters (btttr.cc); as classificações Rotten Tomatoes vêm desse addon.\n\nA Nuvio Native é independente e não está afiliada à Plex nem à LG.",
+      "de": "Version {version}\nBuild {build}\n\nNuvio Native — ein Fork von Płyń (GPL-3.0-or-later)\nUrsprünglicher Code © Gleb Linnik und Mitwirkende\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nPoster von BetterPosters (btttr.cc); die Rotten-Tomatoes-Werte stammen von diesem Addon.\n\nNuvio Native ist unabhängig und weder mit Plex noch mit LG verbunden.",
+      "hu": "Verzió {version}\nBuild {build}\n\nNuvio Native — a Płyń elágazása (GPL-3.0-or-later)\nEredeti kód © Gleb Linnik és közreműködők\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nPoszterek: BetterPosters (btttr.cc); a Rotten Tomatoes pontszámok ettől a kiegészítőtől származnak.\n\nA Nuvio Native független, és nem kapcsolódik a Plexhez vagy az LG-hez.",
+      "ru": "Версия {version}\nСборка {build}\n\nNuvio Native — форк Płyń (GPL-3.0-or-later)\nОригинальный код © Gleb Linnik и участники проекта\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nПостеры от BetterPosters (btttr.cc); оценки Rotten Tomatoes предоставляет этот надстрой.\n\nNuvio Native — независимое приложение, не связанное с Plex или LG.",
+      "pl": "Wersja {version}\nBuild {build}\n\nNuvio Native — fork Płyń (GPL-3.0-or-later)\nOryginalny kod © Gleb Linnik i współtwórcy\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nPlakaty od BetterPosters (btttr.cc); oceny Rotten Tomatoes pochodzą z tego dodatku.\n\nNuvio Native jest niezależna i nie jest powiązana z Plex ani LG.",
+      "nl": "Versie {version}\nBuild {build}\n\nNuvio Native — een fork van Płyń (GPL-3.0-or-later)\nOorspronkelijke code © Gleb Linnik en bijdragers\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nPosters van BetterPosters (btttr.cc); Rotten Tomatoes-scores komen van die addon.\n\nNuvio Native is onafhankelijk en niet verbonden met Plex of LG."
     },
     "settings.legal.privacy.responsible_body": {
       "en": "Nuvio Native contributors are responsible only for data this app stores locally and for optional reports you choose to share. Upstream PlxNative is © Gleb Linnik and contributors.",

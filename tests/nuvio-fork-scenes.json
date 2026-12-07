@@ -833,19 +833,22 @@
         "eng,alb,ind,spa"
       ],
       "expect_regex": [
-        "trailer:|dash:"
+        "dash: demux start"
+      ],
+      "expect_absent": [
+        "track open failed: Local"
       ],
       "a11y_checks": [
         {
           "route": "player"
         }
       ],
-      "note": "S15: trailer card opens the player; DASH manifest/framing evidence is in the log if the host demux is armed.",
+      "note": "S15: trailer card opens the player and the DASH demux starts; no track open may be refused for being off the manifest's origin (the 2026-12-07 merge confined DASH track opens to the shim's loopback origin, and the old trailer:|dash: regex stayed green while every trailer failed). A `track open failed: Aborted` is normal here: the hosted preview is superseded.",
       "doc": {
         "s": [
           "S15"
         ],
-        "markdown": "### S15 — Trailer DASH demux and play\n\n**Fork feature:** `b26d45dd1` / `290423d2d` ported the trailer DASH demux and end-to-end trailer\nplayback. From the fixture-backed detail, the Extras shelf carries real trailer cards with\nsynthetic keys (e.g. `5000010001`):\n\n```sh\npython3 tools/a11y.py state R    # detail.extras.card.0 and its subject\n# FIFO: press:detail.extras.card.0@<subject>\nrg -n 'trailer:|dash:|route=player' R/plxnative-events.log\n```\n\n**Pass:** the log shows `trailer: dash probe ok=true container=mp4 vcodec=h264`, the shim serving a\n`file.mpd`, `dash: demux start`, `dash: fetching trailer manifest`, `dash: manifest video=… audio=…`,\nand `dash: v=#0 codec=h264 …`, with the app on `route=player`. That proves the Node-deciphered DASH\nmanifest is fetched and framed on the host. The screenshot can be black: no decoder runs here.\n\n**Regression signature:** no `dash: demux start`, no manifest, a codec the framing refuses, or the\npress does not reach the player. Device autoplay and full-trailer mode are still TV-only, despite\nthis host demux proof.\n",
+        "markdown": "### S15 — Trailer DASH demux and play\n\n**Fork feature:** `b26d45dd1` / `290423d2d` ported the trailer DASH demux and end-to-end trailer\nplayback. From the fixture-backed detail, the Extras shelf carries real trailer cards with\nsynthetic keys (e.g. `5000010001`):\n\n```sh\npython3 tools/a11y.py state R    # detail.extras.card.0 and its subject\n# FIFO: press:detail.extras.card.0@<subject>\nrg -n 'trailer:|dash:|route=player' R/plxnative-events.log\n```\n\n**Pass:** the log shows `trailer: dash probe ok=true container=mp4 vcodec=h264`, the shim serving a\n`file.mpd`, `dash: demux start`, `dash: fetching trailer manifest`, `dash: manifest video=… audio=…`,\nand `dash: v=#0 codec=h264 …`, with the app on `route=player`. That proves the Node-deciphered DASH\nmanifest is fetched and framed on the host. The screenshot can be black: no decoder runs here.\n\n**Regression signature:** no `dash: demux start`, no manifest, a codec the framing refuses, or the\npress does not reach the player. Device autoplay and full-trailer mode are still TV-only, despite\nthis host demux proof.\n\n**Known regression this scene now pins (2026-12-07 merge):** the merge resolution confined\nDASH track opens to the feed origin \"like HLS\". A trailer's MPD comes from the shim's loopback\nPart, but every BaseURL in it is a signed `https://*.googlevideo.com` URL, so each open was refused\nwith `OpenErr::Local` — `dash: video track open failed: Local`, `dash: demux failed: DASH track\nopen failed`, `open recovery: no rung left for source failed` — and every trailer failed on the set.\nThe machine check requires `dash: v=#0 codec=`, logged only after both tracks open, and\n`expect_absent` refuses any `track open failed` line, so a reinstated confinement fails here.\n",
         "setup": "doc.fixture_backed_playback_setup"
       }
     },

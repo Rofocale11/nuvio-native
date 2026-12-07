@@ -311,6 +311,18 @@ pub fn spawn_off_frame(what: &str, f: impl FnOnce(&OffFrame) + Send + 'static) -
     spawn_small(what, move || f(&OffFrame::mint()))
 }
 
+/// [`spawn_off_frame`] on the platform's default stack, for a worker that builds a whole playback
+/// plan rather than paying one round trip: the route resolver reads the item, its streams and the
+/// show's language preferences, and each response decodes through nested models
+/// (envelope → metadata → media → part → stream). In a DEBUG build that parse alone is most of
+/// [`SMALL_STACK`]'s budget; measured as a stack overflow in the `resolve` worker when the
+/// 2026-12-07 merge added plan-building layers ahead of it. Reserved address space, not committed,
+/// and only one such worker runs at a time, so the 2 MB default is the cheaper trade here (see the
+/// module doc's limit table for why the crossover matters).
+pub fn spawn_off_frame_plan(what: &str, f: impl FnOnce(&OffFrame) + Send + 'static) -> bool {
+    spawn(what, move || f(&OffFrame::mint())).is_some()
+}
+
 /// [`spawn`] for a long-lived worker that reads the proof, and whose handle the caller keeps
 /// (the demuxer, which parks on the network for a whole playback): `f` receives the [`OffFrame`]
 /// token, minted inside the new thread.

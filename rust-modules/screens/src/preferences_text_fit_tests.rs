@@ -93,6 +93,10 @@ fn every_field_readout_and_detail_fits_its_column_in_every_language() {
             let local = captured(ProfilePrefs { dolby_vision_mode: Some(mode), ..Default::default() });
             check_field_section(&format!("{tag} dolby_vision={mode:?}"), &FieldListInputs { local: &local, ..playback(Quality::Original, DirectPlayMode::Auto) }, &mut out);
         }
+        for mode in plx_plex::plex::session::RemoteControl::LADDER {
+            let local = captured(ProfilePrefs { remote_control: Some(mode), ..Default::default() });
+            check_field_section(&format!("{tag} remote_control={mode:?}"), &FieldListInputs { local: &local, ..playback(Quality::Original, DirectPlayMode::Auto) }, &mut out);
+        }
 
         for mode in MarkerSkipMode::LADDER {
             let mut inputs = playback(Quality::Original, DirectPlayMode::Auto);
@@ -145,7 +149,7 @@ fn every_picker_level_fits_its_column_in_every_language() {
             let fields: &[PickerKind] = match kind {
                 // Fork Nuvio: RatingSource is the Nuvio IMDb/Rotten Tomatoes picker and must be
                 // fit-checked alongside upstream's new Playback pickers.
-                Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor, PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::RatingSource],
+                Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor, PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::RemoteControl, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::RatingSource],
                 Kind::AudioSubtitles => &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles],
             };
             // The Interface resolution and Detail page autoplay pickers open from the Settings root, not a field list.
@@ -265,7 +269,7 @@ fn every_explanation_under_a_title_fits_the_column_in_every_language() {
     // Fork Nuvio: RatingSource is the Nuvio IMDb/Rotten Tomatoes picker and must be
     // explanation-fit-checked alongside upstream's new pickers.
     let all_fields = [PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor,
-        PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::DetailAutoplay, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::UiResolution, PickerKind::AudioLanguage, PickerKind::SubtitleMode,
+        PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::RemoteControl, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::DetailAutoplay, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::UiResolution, PickerKind::AudioLanguage, PickerKind::SubtitleMode,
         PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles, PickerKind::RatingSource];
     let mut out = Vec::new();
     for language in SHIPPED {
@@ -337,7 +341,7 @@ fn each_local_picker_has_its_own_explanation_in_every_language() {
     // Fork Nuvio: RatingSource is the Nuvio IMDb/Rotten Tomatoes picker and its own
     // explanation must stay distinct from upstream's new pickers'.
     let fields = [PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor,
-        PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::RatingSource];
+        PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::RemoteControl, PickerKind::UriEngine, PickerKind::DolbyVision, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::RatingSource];
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
         let tag = language.tag();

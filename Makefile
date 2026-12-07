@@ -1114,7 +1114,7 @@ $(FFABI_STAMP): ci/ffabi-assert.c $(FFMPEG_INC)/libavformat/avformat.h Makefile
 # Fork Nuvio: nuvio-ffmpeg is the fork-owned crate holding the low-level FFmpeg core moved out
 # of upstream's media/src/ff.rs. It is a path dependency of plx_media and is linked into the ARM
 # library, so an edit there must invalidate the archive just like the other fork crates above.
-RUST_INPUTS := $(shell find rust-modules/src rust-modules/base rust-modules/machine rust-modules/net rust-modules/os rust-modules/gfx rust-modules/ui rust-modules/plex rust-modules/telemetry rust-modules/data rust-modules/session rust-modules/media rust-modules/playback-contract rust-modules/play-uri rust-modules/play-feed rust-modules/media-codecs rust-modules/appkit rust-modules/screens rust-modules/shell-sdl rust-modules/platform-webos rust-modules/stremio rust-modules/pmsshim rust-modules/nuvio-probe rust-modules/nuvio-store rust-modules/nuvio-dash rust-modules/nuvio-ffmpeg rust-modules/build_support locales assets -type f ! -name '*:*' 2>/dev/null)
+RUST_INPUTS := $(shell find rust-modules/src rust-modules/base rust-modules/machine rust-modules/net rust-modules/os rust-modules/gfx rust-modules/ui rust-modules/plex rust-modules/telemetry rust-modules/data rust-modules/session rust-modules/media rust-modules/playback-contract rust-modules/play-uri rust-modules/play-feed rust-modules/media-codecs rust-modules/appkit rust-modules/screens rust-modules/shell-sdl rust-modules/owp rust-modules/platform-webos rust-modules/stremio rust-modules/pmsshim rust-modules/nuvio-probe rust-modules/nuvio-store rust-modules/nuvio-dash rust-modules/nuvio-ffmpeg rust-modules/build_support locales assets -type f ! -name '*:*' 2>/dev/null)
 $(RUST_LIB): LICENSE $(RUST_INPUTS) rust-modules/Cargo.toml rust-modules/Cargo.lock rust-modules/build.rs ci/install-identities.json rust-modules/.cargo/config.toml Makefile ci/check-staticlib-artifact.py $(FFABI_STAMP)
 	@# BEFORE the mkdir: the seed is only ever cloned into a target dir that does not exist yet.
 	$(CARGO_SEED) restore $(RUST_TDIR) rust-modules/$(RUST_TDIR)
@@ -2604,8 +2604,10 @@ SIM_W ?=
 SIM_H ?=
 SIM_WIN = $(if $(and $(SIM_W),$(SIM_H)),PLXNATIVE_WIN=$(SIM_W)x$(SIM_H),)
 SIM_ENV = PLXNATIVE_RUNTIME_DIR=$(SIM_DIR) PLXNATIVE_APP_DIR=$(CURDIR)/pkg $(SIM_WIN)
-SIM_PRE = mkdir -p $(SIM_DIR); test -n "$(SIM_PMS)" || \
-          { echo "no PMS host — set SIM_PMS=<ip> or add PMS_HOST to src/config.local.h"; exit 1; }
+# Use a trusted parent (for example the sticky /tmp or a directory under your home).
+SIM_RUNTIME = python3 tools/sim_runtime.py "$(SIM_DIR)"
+SIM_PRE = $(SIM_RUNTIME) && { test -n "$(SIM_PMS)" || \
+          { echo "no PMS host — set SIM_PMS=<ip> or add PMS_HOST to src/config.local.h"; exit 1; }; }
 
 # **The simulator needs its own FFmpeg, and that is what makes it able to STREAM.** `media-codecs/src/ffi.rs` opens
 # the bundled libraries by absolute path out of the app directory, where they are 32-bit ARM ELF —
@@ -2795,9 +2797,7 @@ sim-macos-shot: sim-macos
 # variadic C function correctly) — this line used to say it could not.
 sim-token: sim-macos-token
 sim-macos-token:
-	@mkdir -p $(SIM_DIR)
-	@printf '%s' '$(call cfg_macro,PMS_TOKEN)' > $(SIM_DIR)/plxnative-token
-	@test -s $(SIM_DIR)/plxnative-token || { echo "no PMS_TOKEN in src/config.local.h"; rm -f $(SIM_DIR)/plxnative-token; exit 1; }
+	@python3 tools/sim_runtime.py --stage-token "$(SIM_DIR)" src/config.local.h
 	@echo "token staged in $(SIM_DIR)"
 
 # `make sim-play` — a REAL playback session on this Mac, with no television and no Plex.
@@ -2822,7 +2822,7 @@ sim-play: sim-macos-play
 sim-macos-play: sim-macos
 	@test -n "$(SIM_SAMPLE)" || { echo "SIM_SAMPLE=<file.h264> is required — an Annex-B elementary stream WITH access-unit delimiters, e.g."; \
 	  echo "  ffmpeg -i clip.ts -c:v copy -an -bsf:v h264_metadata=aud=insert -f h264 /tmp/sample.h264"; exit 1; }
-	@mkdir -p $(SIM_DIR)
+	@$(SIM_RUNTIME)
 	@rm -f $(SIM_DIR)/plxnative-playurl $(SIM_DIR)/plxnative-events.log
 	@cp $(SIM_SAMPLE) $(SIM_DIR)/sample.h264
 	@touch $(SIM_DIR)/plxnative-clocksink $(SIM_DIR)/plxnative-autoplay $(SIM_DIR)/plxnative-stats
@@ -2836,7 +2836,7 @@ sim-macos-clean:
 	rm -rf $(SIM_DIR)
 
 # ---------------------------------------------------------------------------------------------
-# PlxNative.app — the same host build, packaged as a SELF-CONTAINED macOS application you can send
+# Plyn.app — the same host build, packaged as a SELF-CONTAINED macOS application you can send
 # to somebody who has none of this installed. `ci/mkmacapp.py` is the whole recipe and its module
 # doc is the account of the three ways it silently ships broken; `docs/macos-app.md` is the design
 # note (what it can and cannot do — chiefly: no video off-device).

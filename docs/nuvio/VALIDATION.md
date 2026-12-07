@@ -177,7 +177,7 @@ from session state, restart, readback verification and rejected writes. Shim tes
 cover image passthrough, actual HEVC/DV/track metadata and decision refusal.
 
 Fresh synthetic UI anchors pass Targets and Resolve (six replays, zero differences).
-The shipping Rust feature set passes `make check-nodef` (pinned `1.100.1` toolchain,
+The shipping Rust feature set passes `make check-nodef` (the `rust-modules/rust-toolchain.toml` pin,
 `--no-default-features --features play-uri,play-feed`; a bare `--no-default-features` drops the
 playback backends).
 The complete `make check` gate passed: all 79 auxiliary steps and the 443-test Python

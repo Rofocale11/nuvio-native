@@ -1,11 +1,12 @@
 use super::{
     apply_user_agent, available, curl_easy_init, curl_easy_perform, curl_easy_setopt_long, curl_easy_setopt_ptr,
-    curl_version_num, origin, refuse_name, require_option, require_trust_store, threaded_tls_ready,
-    tls_failure_reason, Easy, Tls, CURL, CURLOPT_CAINFO, CURLOPT_CONNECTTIMEOUT, CURLOPT_NOPROGRESS, CURLOPT_NOSIGNAL,
-    CURLOPT_PROGRESSFUNCTION, CURLOPT_PROTOCOLS, CURLOPT_SSL_VERIFYHOST, CURLOPT_SSL_VERIFYPEER, CURLOPT_URL,
-    CURLOPT_XFERINFODATA, CURLOPT_XFERINFOFUNCTION, CURLPROTO_HTTP, CURLPROTO_HTTPS, CURL_XFERINFO_MIN_VERSION,
+    curl_version_num, keypin, origin, refuse_name, require_option, require_trust_store, threaded_tls_ready,
+    tls_failure_reason, verify_result, Easy, Tls, CURL, CURLOPT_CAINFO, CURLOPT_CONNECTTIMEOUT, CURLOPT_NOPROGRESS,
+    CURLOPT_NOSIGNAL, CURLOPT_PROGRESSFUNCTION, CURLOPT_PROTOCOLS, CURLOPT_SSL_VERIFYHOST, CURLOPT_SSL_VERIFYPEER,
+    CURLOPT_URL, CURLOPT_XFERINFODATA, CURLOPT_XFERINFOFUNCTION, CURLPROTO_HTTP, CURLPROTO_HTTPS,
+    CURL_XFERINFO_MIN_VERSION,
 };
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::os::raw::{c_int, c_long, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -112,15 +113,67 @@ pub fn open(
         return Err(OpenError::Connect { rc: CURLE_COULDNT_RESOLVE_HOST, why: None });
     }
     let url = CString::new(address).map_err(|_| OpenError::Address)?;
-    let bundle = match &secure {
+    let ca_file = match &secure {
         Some(Tls::CaBundle(path)) => Some(CString::new(*path).map_err(|_| OpenError::Address)?),
         Some(Tls::Pinned(_)) => return Err(OpenError::Refused("CURLOPT_PINNEDPUBLICKEY")),
-        Some(Tls::Ca) | None => None,
+        Some(Tls::Ca) => device_store()?,
+        None => None,
     };
+    let failure = match attempt(&url, tls, ca_file.as_deref(), connect_timeout_s, cancel) {
+        Ok(socket) => return Ok(socket),
+        Err(failure) => failure,
+    };
+    let roots = match failure.error {
+        OpenError::Connect { rc, .. } if matches!(secure, Some(Tls::Ca)) && keypin::is_untrusted_issuer(rc, failure.verify) => {
+            keypin::roots_bundle().and_then(|path| CString::new(path).ok())
+        }
+        _ => None,
+    };
+    let Some(roots) = roots else {
+        return Err(failure.error);
+    };
+    if cancel.load(Ordering::Acquire) {
+        return Err(OpenError::Cancelled);
+    }
+    plx_base::eventlog::log(&format!(
+        "net: a wss:// certificate failed the device trust store (X509 verify result {}) — retrying against the bundled public roots",
+        failure.verify.unwrap_or_default()
+    ));
+    attempt(&url, tls, Some(&roots), connect_timeout_s, cancel).map_err(|failure| failure.error)
+}
+
+struct Failure {
+    error: OpenError,
+    verify: Option<c_long>,
+}
+
+impl From<OpenError> for Failure {
+    fn from(error: OpenError) -> Failure {
+        Failure { error, verify: None }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn device_store() -> Result<Option<CString>, OpenError> {
+    super::test_ca_bundle::get().map(|path| CString::new(path).map_err(|_| OpenError::Address)).transpose()
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn device_store() -> Result<Option<CString>, OpenError> {
+    Ok(None)
+}
+
+fn attempt(
+    url: &CStr,
+    tls: bool,
+    ca_file: Option<&CStr>,
+    connect_timeout_s: c_long,
+    cancel: &AtomicBool,
+) -> Result<Socket, Failure> {
     unsafe {
         let handle = curl_easy_init();
         if handle.is_null() {
-            return Err(OpenError::Unavailable);
+            return Err(OpenError::Unavailable.into());
         }
         let easy = Easy(handle);
         let protocols = if tls { CURLPROTO_HTTPS } else { CURLPROTO_HTTP };
@@ -130,8 +183,8 @@ pub fn open(
             require(curl_easy_setopt_long(easy.0, CURLOPT_SSL_VERIFYPEER, 1), "CURLOPT_SSL_VERIFYPEER")?;
             require(curl_easy_setopt_long(easy.0, CURLOPT_SSL_VERIFYHOST, 2), "CURLOPT_SSL_VERIFYHOST")?;
         }
-        if let Some(bundle) = &bundle {
-            require_trust_store(curl_easy_setopt_ptr(easy.0, CURLOPT_CAINFO, bundle.as_ptr() as *const c_void))
+        if let Some(ca_file) = ca_file {
+            require_trust_store(curl_easy_setopt_ptr(easy.0, CURLOPT_CAINFO, ca_file.as_ptr() as *const c_void))
                 .map_err(|_| OpenError::Refused("CURLOPT_CAINFO"))?;
         }
         require(curl_easy_setopt_long(easy.0, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1), "CURLOPT_HTTP_VERSION")?;
@@ -151,6 +204,10 @@ pub fn open(
                 perform(dial);
             }
         });
+        // The worker owns its copy of the URL and the CA path: libcurl retains both pointers for
+        // the whole perform, and a caller that has already left on Cancelled drops its own.
+        let url = url.to_owned();
+        let bundle = ca_file.map(|path| path.to_owned());
         let dial = Dial { easy: SendEasy(easy), url, bundle, stop: Arc::clone(&stop), watching, tx };
         let (rc, fd, socket, SendEasy(easy)) = if worker.is_some() {
             let _ = hand_tx.send(dial);
@@ -161,10 +218,10 @@ pub fn open(
                     Err(RecvTimeoutError::Timeout) => {
                         if cancel.load(Ordering::Acquire) {
                             stop.store(true, Ordering::Release);
-                            return Err(OpenError::Cancelled);
+                            return Err(OpenError::Cancelled.into());
                         }
                     }
-                    Err(RecvTimeoutError::Disconnected) => return Err(OpenError::Unavailable),
+                    Err(RecvTimeoutError::Disconnected) => return Err(OpenError::Unavailable.into()),
                 }
             }
             outcome.unwrap()
@@ -174,13 +231,14 @@ pub fn open(
             rx.recv().map_err(|_| OpenError::Unavailable)?
         };
         if rc == CURLE_ABORTED_BY_CALLBACK && stop.load(Ordering::Acquire) {
-            return Err(OpenError::Cancelled);
+            return Err(OpenError::Cancelled.into());
         }
         if rc != CURLE_OK {
-            return Err(OpenError::Connect { rc, why: tls_failure_reason(easy.0, rc) });
+            let verify = if rc == keypin::TLS_VERIFY_FAILED { verify_result(easy.0) } else { None };
+            return Err(Failure { error: OpenError::Connect { rc, why: tls_failure_reason(easy.0, rc) }, verify });
         }
         if !socket {
-            return Err(OpenError::NoSocket);
+            return Err(OpenError::NoSocket.into());
         }
         Ok(Socket { easy, fd })
     }

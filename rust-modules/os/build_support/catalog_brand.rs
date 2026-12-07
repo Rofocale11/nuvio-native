@@ -12,8 +12,9 @@
 //!
 //! Because this runs before `compile()`, upstream's checks still apply: every key must exist in
 //! every shipped language, placeholders must match, and plural forms must be complete. The final
-//! scan fails the build if any user-facing string still mentions Plex, which is the promise the UI
-//! makes: this app has no Plex account, no Plex server and no plex.tv service.
+//! scan fails the build if any user-facing string still names an upstream brand (Plex, or the
+//! upstream project's current name Płyń/Plyn), which is the promise the UI makes: this app has no
+//! Plex account, no Plex server and no plex.tv service, and it is Nuvio Native, not upstream.
 
 use crate::catalog::Catalog;
 use serde_json::Value;
@@ -104,9 +105,9 @@ pub fn apply(catalogs: &mut [Catalog]) -> Result<(), Vec<String>> {
                 continue;
             }
             for text in user_facing(value, english) {
-                if mentions_plex(text) {
+                if names_upstream_brand(text) {
                     errors.push(format!(
-                        "{}: {}/{}: still mentions Plex: {}",
+                        "{}: {}/{}: still names an upstream brand: {}",
                         SOURCE,
                         catalog.spec.tag,
                         key,
@@ -121,10 +122,15 @@ pub fn apply(catalogs: &mut [Catalog]) -> Result<(), Vec<String>> {
 }
 
 /// Whole-word only: "desmultiplexació" is Catalan for demultiplexing, not a product name.
-fn mentions_plex(text: &str) -> bool {
+///
+/// `płyń` is here because upstream renamed the project: a merge that brings a new `settings.legal.*`
+/// or `settings.about.body` string must not ship upstream's name, and the earlier silence is
+/// exactly how a rename turned an About page into an offer of somebody else's source. `ł` is not
+/// ASCII, so the byte before/after test below still sees word boundaries around it.
+fn names_upstream_brand(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
-    for needle in ["plex", "plxnative"] {
+    for needle in ["plex", "plxnative", "płyń", "plyn"] {
         let mut from = 0;
         while let Some(i) = lower[from..].find(needle) {
             let start = from + i;

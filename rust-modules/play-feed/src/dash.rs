@@ -117,9 +117,16 @@ fn dash_open_track(
     if unsafe { crate::aq::aq_is_aborted(aq) } {
         return Err(HlsExit::Aborted);
     }
+    // A trailer's tracks are NOT on the manifest's origin, and cannot be: the MPD is served by the
+    // in-process shim over plaintext loopback, while every BaseURL in it is a signed
+    // `https://*.googlevideo.com/videoplayback` URL (`shim_trailer.rs` passes no BaseURL overrides).
+    // Confining this open to the manifest origin — what `open_reserved_on_origin` exists to do for
+    // HLS, where the URL carries a Plex token — refuses every trailer with `OpenErr::Local` before
+    // the first byte, which is exactly the "every trailer is playback failed" this fix answers.
+    // Nothing of ours is exposed by leaving it unconfined: these URLs carry YouTube's signature.
     let cs = transport
         .range
-        .open_reserved_checked(url, 0, reservation, None, &mut plx_base::checkpoint::NoCheckpoint)
+        .open_reserved(url, 0, reservation)
         .map_err(|e| {
             if let range_io::OpenErr::Status(st) = e {
                 observer.publish(DemuxCallbackEffect::HttpStatus(st));

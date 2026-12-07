@@ -1136,6 +1136,7 @@ dependencies = [
  "plx_nuvio_probe",
  "plx_nuvio_store",
  "plx_os",
+ "plx_owp",
  "plx_play_feed",
  "plx_play_uri",
  "plx_playback_contract",

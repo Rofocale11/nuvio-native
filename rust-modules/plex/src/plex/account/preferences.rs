@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 static PREFERENCE_IO: Mutex<()> = Mutex::new(());
-const CLIENTS_PLEX_TV: &str = "https://clients.plex.tv";
+pub(super) const CLIENTS_PLEX_TV: &str = "https://clients.plex.tv";
 
 // Fork Nuvio: Nuvio Native has no plex.tv account, but the in-process shim answers the very
 // same `/api/v2/user` and `/api/v2/user/profile` surface from the one redb file. This client is
@@ -139,9 +139,8 @@ impl PreferenceRequest {
         let url = if query.is_empty() { format!("{base}{path}") }
             else { format!("{base}{path}?{query}") };
         let client = AccountClient::new(&self.client_id, Some(&self.credential));
-        let response = plx_net::net::request_evidence(&url, &client.headers(), method,
-            (method == "PUT").then_some(b"".as_slice()), plx_net::net::API, false, None, None);
-        super::note_response_contact(&url, &response);
+        let response = client.send_account_request(&url, method,
+            (method == "PUT").then_some(b"".as_slice()), plx_net::net::API);
         response.map_err(preference_failure).and_then(accepted)
     }
 
@@ -451,7 +450,8 @@ mod tests {
 
 /// Viewer capabilities from Plex Web's authenticated `/api/v2/features` collection. A server's
 /// subscription is deliberately absent: a shared server owner cannot grant viewer features.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct MarkerAccess {
     pub intro: bool,
     pub credits: bool,

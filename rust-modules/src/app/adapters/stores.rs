@@ -3260,11 +3260,13 @@ mod tests {
         refill_client_keys(&mut keys);
         let session = plx_plex::plex::session::peek();
         let profile_key = plx_plex::plex::session::current_profile_key();
+        let seat = plx_plex::plex::session::current_seat();
         browse.run_with_input(cmd, &plx_data::browse::BrowseRosterInput { tenure: 0,
             keys: &keys, session: &session,
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: &profile_key,
+            seat: &seat,
             live_tv_channels: 0,
             live_tv_source: None,
         });
@@ -3343,6 +3345,7 @@ mod tests {
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: &plx_plex::plex::session::current_profile_key(),
+            seat: &plx_plex::plex::session::current_seat(),
             live_tv_channels: 0,
             live_tv_source: None,
         });
@@ -3412,6 +3415,7 @@ mod tests {
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: &plx_plex::plex::session::current_profile_key(),
+            seat: &plx_plex::plex::session::current_seat(),
             live_tv_channels: 0,
             live_tv_source: None,
         });
@@ -3521,6 +3525,7 @@ mod tests {
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: &plx_plex::plex::session::current_profile_key(),
+            seat: &plx_plex::plex::session::current_seat(),
             live_tv_channels: 0,
             live_tv_source: None,
         });
@@ -3870,6 +3875,7 @@ mod tests {
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
             profile_key: &plx_plex::plex::session::current_profile_key(),
+            seat: &plx_plex::plex::session::current_seat(),
             live_tv_channels: 0,
             live_tv_source: None,
         });

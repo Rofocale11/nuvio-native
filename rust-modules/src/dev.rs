@@ -4,12 +4,8 @@
 //! which item to play, which URL to stream, whether to auto-press OK, which PMS token to use.
 //! That is how `tests/run.py` and every capture scene work, and it is not going away.
 //!
-//! It must not exist in a public build. `/tmp` is the SHARED system `/tmp` in the production jail
-//! too (mode 1777, both jail profiles), so on an ordinary user's TV every one of those files is a
-//! behaviour switch any co-resident process can throw. Three are outright takeovers:
-//! `plxnative-token` beats the signed-in session (`app.rs`'s boot gate), `plxnative-servers` hands
-//! the app a whole additional server — an address AND the token to trust it with (see [`servers`])
-//! — and `plxnative-url` replaces the stream the player feeds.
+//! Public builds compile this input out. Developer builds authenticate trigger files before
+//! acting on them; see [`plx_base::devtrig`] for the filesystem policy.
 //!
 //! So every read goes through [`plx_base::devtrig`] — the primitives (`flag`, `read`, `latched_flag!`,
 //! `read_sample`, `no_wan`, …), a base-layer module no application type can leak into — and that
@@ -76,12 +72,11 @@ pub(crate) mod framedump;
 /// Every log this app writes belongs here, not just its trigger. `plxnative-anim` was listed and
 /// `plxnative-anim.log` was not, while arming the overlay creates exactly that file and nothing
 /// ever removes it (`make run` clears only the event log; `tests/run.py` spares every `*.log` by
-/// design) — so a single historical anim session skipped the who's-watching picker on every later
-/// boot, interactive ones included.
+/// design) — so a single historical anim session marked every later boot as automated.
 // `test` as well as the feature: `any_trigger_present` is the only caller and it is cfg'd out of a
 // release build, but the test below asserts this list's contents and runs with default features.
 #[cfg(any(feature = "devtriggers", test))]
-const DIAG: [&str; 54] = [
+const DIAG: [&str; 57] = [
     "plxnative-diag.log",
     "plxnative-hud-text-metrics",
     "plxnative-hud-text-metrics.json",
@@ -105,8 +100,7 @@ const DIAG: [&str; 54] = [
     "plxnative-noidle",
     // The focus fingerprint ([`crate::focusprobe`]). Diagnostic for `noidle`'s reason and one of
     // its own: it only READS focus and writes a log line, and a (route × key) characterization
-    // harness has to be able to observe the who's-watching picker, which a non-DIAG trigger would
-    // suppress — the observer would remove the screen it was armed to watch.
+    // harness uses it to observe interactive boot without marking the run as automated.
     "plxnative-focus",
     // `fx=` on Home's fingerprint (the focused card's drawn x) and, on every page that draws a
     // card section, the `cd*` fields (`plx_ui::card_probe`): a pure observer of `focus`.
@@ -191,6 +185,10 @@ const DIAG: [&str; 54] = [
     // route policy, so an experiment must not independently replace Home with the profile picker.
     "plxnative-dvcaps0",
     "plxnative-dvcaps1",
+    // Boot-latched EDID DTS capability A/B (`plx_os::devcaps::edid`). Same as `dvcaps0`/`dvcaps1`:
+    // alters only the platform answer used by the URI route policy, never the boot screen.
+    "plxnative-ediddts0",
+    "plxnative-ediddts1",
     // The AV1 framing A/B (`media::ff`'s `av1obu` tokens: notd, noseq, raw). It alters only
     // how an AV1 packet is framed before the decoder sees it, so an on-device comparison of the
     // variants must not move the boot screen out from under the playback being compared.
@@ -225,6 +223,7 @@ const DIAG: [&str; 54] = [
     // the next boot of that harness would not land on the screen the last one did.
     "plxnative-a11y.json",
     "plxnative-a11y.json.tmp",
+    "plxnative-owprelay",
 ];
 
 /// **Turn on the TELEVISION'S OWN GStreamer logging** — `/tmp/plxnative-gstlog`.
@@ -466,6 +465,104 @@ pub(crate) fn freeze_on_purpose() {
 }
 #[cfg(not(feature = "devtriggers"))]
 pub(crate) fn freeze_on_purpose() {}
+
+#[cfg(any(test, feature = "devtriggers"))]
+#[derive(Debug, PartialEq)]
+pub(crate) enum WatchPartyStep {
+    Wait,
+    Refuse(&'static str),
+    Call { name: String, base: String, request: plx_owp::party::Request },
+}
+
+#[cfg(any(test, feature = "devtriggers"))]
+pub(crate) fn watch_party_step(command: &str, relay: Option<&str>, name: Option<&str>) -> WatchPartyStep {
+    use plx_owp::party::Request;
+    let Some(name) = name.filter(|name| !name.is_empty()) else { return WatchPartyStep::Wait };
+    let Some(base) = relay.filter(|base| !base.is_empty()) else {
+        return WatchPartyStep::Refuse("it needs /tmp/plxnative-owprelay: rooms stay off the public relays until the privacy text ships");
+    };
+    let request = match command.split_once(' ') {
+        Some(("join", code)) if !code.trim().is_empty() => Request::Join { code: code.trim().to_owned(), create: false },
+        None if command == "create" => Request::Create,
+        None if command == "leave" => Request::Leave,
+        Some(_) | None => return WatchPartyStep::Refuse("the command is create, join <code> or leave"),
+    };
+    WatchPartyStep::Call { name: name.to_owned(), base: base.to_owned(), request }
+}
+
+#[cfg(feature = "devtriggers")]
+const WATCH_PARTY_TRIGGER_EVERY_MS: u32 = 500;
+
+#[cfg(feature = "devtriggers")]
+pub(crate) fn watch_party_trigger(party: &mut crate::app::watch_party::WatchParty, now: u32) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static LOOKED: AtomicU32 = AtomicU32::new(0);
+    if now.wrapping_sub(LOOKED.load(Ordering::Relaxed)) < WATCH_PARTY_TRIGGER_EVERY_MS {
+        return;
+    }
+    LOOKED.store(now, Ordering::Relaxed);
+    let Some(command) = plx_base::devtrig::read("owp") else { return };
+    let relay = plx_base::devtrig::read("owprelay");
+    let name = plx_plex::plex::session::peek_settled().map(|session| session.user.title.clone());
+    match watch_party_step(&command, relay.as_deref(), name.as_deref()) {
+        WatchPartyStep::Wait => {}
+        WatchPartyStep::Refuse(why) => {
+            let _ = std::fs::remove_file(plx_base::devtrig::path("owp"));
+            plx_base::eventlog::log(&format!("watchparty: {command:?} refused: {why}"));
+        }
+        WatchPartyStep::Call { name, base, request } => {
+            let _ = std::fs::remove_file(plx_base::devtrig::path("owp"));
+            match party.from_trigger(now, &name, &base, request) {
+                Ok(Some(call)) => plx_base::eventlog::log(&format!("watchparty: call {call}: {command}")),
+                Ok(None) => plx_base::eventlog::log(&format!("watchparty: {command:?} refused: no room was started")),
+                Err(error) => {
+                    plx_base::eventlog::log(&format!("watchparty: cannot start: {} ({})", error.code, error.message));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "devtriggers")]
+pub(crate) fn watch_party_log(party: &mut crate::app::watch_party::WatchParty) {
+    use plx_owp::party::{Outcome, PartyEvent};
+    let outcomes = party.take_outcomes();
+    let events = party.take_events();
+    for (call, outcome) in &outcomes {
+        let said = match outcome {
+            Outcome::Done => "done".to_owned(),
+            Outcome::Code(code) => format!("room {code}"),
+            Outcome::Answer(answer) => format!("answer {answer}"),
+            Outcome::Failed(error) => format!("failed: {} ({})", error.code, error.message),
+        };
+        plx_base::eventlog::log(&format!("watchparty: call {call} {said}"));
+    }
+    for event in &events {
+        let said = match event {
+            PartyEvent::Action { kind, by_me, .. } => format!("action {kind}{}", if *by_me { " (mine)" } else { "" }),
+            PartyEvent::ParticipantJoined { .. } => "a participant joined".to_owned(),
+            PartyEvent::ParticipantLeft { .. } => "a participant left".to_owned(),
+            PartyEvent::Error { error } => format!("error {}", error.code),
+            PartyEvent::ResolveFailed { .. } => "resolve failed".to_owned(),
+            PartyEvent::PlayBlocked { .. } => "play blocked".to_owned(),
+            PartyEvent::Ended { reason, error } => {
+                format!("ended: {}{}", reason.name(), error.as_ref().map(|error| format!(" ({})", error.code)).unwrap_or_default())
+            }
+        };
+        plx_base::eventlog::log(&format!("watchparty: {said}"));
+    }
+    if outcomes.is_empty() && events.is_empty() {
+        return;
+    }
+    if let Some(state) = party.state() {
+        plx_base::eventlog::log(&format!(
+            "watchparty: {} host={} control={}",
+            state.connection.name(),
+            state.is_host,
+            state.can_control
+        ));
+    }
+}
 
 /// Heartbeats to let pass before [`freeze_on_purpose`] looks at its trigger.
 #[cfg(feature = "devtriggers")]
@@ -873,24 +970,8 @@ pub(crate) fn servers() -> Result<Vec<DevServer>, String> {
     Ok(Vec::new())
 }
 
-/// Is ANY non-diagnostic trigger armed? Used to skip the boot who's-watching picker, so that a
-/// headless run lands on a deterministic Home.
-///
-/// This is the surface with no path literal: it `read_dir`s the runtime root and matches by
-/// prefix (and takes the preset table's names, which arm a trigger as a file does), so in a release build it would still have run — and still have changed the boot
-/// screen from a squatted file — after every named read had been compiled out.
-///
-/// **A trigger is a FILE in the runtime root, or a name of the platform's preset table**
-/// ([`plx_base::devtrig::set_preset`], which a hosted platform with no writable root fills): a preset arms a trigger
-/// exactly as a file does, for every reader, so a preset name that is not a [`DIAG`] entry counts here as a file would.
-///
-/// Nothing else here names a path, so nothing else could have caught a
-/// non-file entry whose name happens to match: a directory called `plxnative-anything` sitting in
-/// the runtime root would read as an armed trigger and permanently suppress the boot picker,
-/// silently changing which screen this install comes up on with no line in any log. That became
-/// reachable the moment two installs could share `/tmp` — the obvious name for a second install's
-/// runtime root is exactly `plxnative-<flavour>`, which is why `paths::resolve_runtime_dir` spells
-/// it with a DOT instead. Two independent reasons is the right number for a failure this quiet.
+/// Is a trusted non-diagnostic file or platform preset marking the boot as automated?
+/// This can suppress onboarding prompts. The stored-session picker has its own policy.
 #[cfg(feature = "devtriggers")]
 pub(crate) fn any_trigger_present() -> bool {
     any_trigger_in(plx_base::paths::runtime_dir(), &plx_base::devtrig::preset_names())
@@ -921,11 +1002,11 @@ fn armed_triggers_in(root: &std::path::Path, preset: &[&str]) -> Vec<String> {
         .ok()
         .map(|rd| {
             rd.filter_map(|e| e.ok())
-                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
                 .filter_map(|e| {
                     let n = e.file_name().to_string_lossy().into_owned();
-                    // Runtime logs share the prefix and are not triggers
-                    (n.starts_with("plxnative-") && !n.ends_with(".log")).then_some(n)
+                    // Runtime logs share the prefix and are not triggers.
+                    (n.starts_with("plxnative-") && !n.ends_with(".log")
+                        && plx_base::devtrig::trusted_file(&e.path())).then_some(n)
                 })
                 .collect()
         })
@@ -942,10 +1023,8 @@ pub(crate) fn armed_triggers() -> Vec<String> {
 
 #[cfg(feature = "devtriggers")]
 fn is_armed_trigger(entry: &std::fs::DirEntry) -> bool {
-    if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-        return false;
-    }
     is_armed_name(&entry.file_name().to_string_lossy())
+        && plx_base::devtrig::trusted_file(&entry.path())
 }
 
 /// Is the full name `plxnative-<name>` automation: it carries the prefix and is not a [`DIAG`] entry. The one predicate
@@ -995,13 +1074,12 @@ mod tests {
         }
     }
 
-    /// The DIAG list must name every log the app writes, or that log permanently suppresses the
-    /// boot picker. This asserts the property against the paths the code actually opens rather
+    /// The DIAG list must name every log the app writes so logs never count as automation. This asserts the property against the paths the code actually opens rather
     /// than against a copy of the list, so adding another log sink without listing it fails here.
     #[test]
     fn diag_names_every_log_this_app_writes() {
         for log in plx_base::paths::runtime_file::LOGS {
-            assert!(super::DIAG.contains(&log), "{log} is written by this app but absent from DIAG — it would suppress the boot picker forever");
+            assert!(super::DIAG.contains(&log), "{log} is written by this app but absent from DIAG");
         }
     }
 
@@ -1011,27 +1089,41 @@ mod tests {
         assert!(super::DIAG.contains(&"plxnative-api"));
     }
 
+    #[cfg(unix)]
+    fn write_test_file(path: &std::path::Path, bytes: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, bytes).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn create_test_dir(path: &std::path::Path) {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[test]
     fn storage_diagnostics_is_never_an_armed_trigger() {
         let _serial = plx_base::testlock::serial();
         let root = std::env::temp_dir().join(format!(".plx-diag-trigger-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        create_test_dir(&root);
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
         }
         let _cleanup = Cleanup(root.clone());
-        std::fs::write(root.join(plx_os::storage::diagnostics::NAME), b"schema=1\n").unwrap();
+        write_test_file(&root.join(plx_os::storage::diagnostics::NAME), b"schema=1\n");
         let entry = std::fs::read_dir(&root).unwrap().next().unwrap().unwrap();
         assert!(!super::is_armed_trigger(&entry));
         assert!(super::armed_triggers_in(&root, &[]).is_empty());
-        std::fs::write(root.join("plxnative-home"), b"").unwrap();
+        write_test_file(&root.join("plxnative-home"), b"");
         assert_eq!(super::armed_triggers_in(&root, &[]), vec!["plxnative-home"]);
     }
 
     /// **A preset arms a trigger as a file does, for the scans too.** The names are GIVEN (the pure halves take them as an
     /// argument; the process-global table is read only at the edge, and no test here sets it): a `token` preset with no file
-    /// makes the boot automated, so the consent question is not owed and the picker is skipped, lists beside the files without
+    /// makes the boot automated, so the consent question is not owed, lists beside the files without
     /// a repeat, and a recording boot that carries a `url` preset is refused as a `url` file is.
     #[cfg(feature = "devtriggers")]
     #[test]
@@ -1039,7 +1131,7 @@ mod tests {
         use plx_telemetry::telemetry::consent::{should_ask, Consent};
         let _serial = plx_base::testlock::serial();
         let root = std::env::temp_dir().join(format!(".plx-preset-trigger-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        create_test_dir(&root);
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
@@ -1053,7 +1145,7 @@ mod tests {
         assert!(owed(super::any_trigger_in(&root, &[])), "an interactive boot is asked");
         assert!(!owed(super::any_trigger_in(&root, &["token"])), "a harness-driven boot by preset is not asked");
 
-        std::fs::write(root.join("plxnative-token"), b"t").unwrap();
+        write_test_file(&root.join("plxnative-token"), b"t");
         assert_eq!(super::armed_triggers_in(&root, &["token", "url"]), ["plxnative-token", "plxnative-url"], "listed once");
         assert_eq!(super::armed_triggers_in(&root, &[]), ["plxnative-token"]);
 
@@ -1066,20 +1158,20 @@ mod tests {
 
     /// A `state:<nonce>` request leaves `plxnative-a11y.json` (and, between its temp write and its
     /// rename, the `.tmp` beside it) in the runtime root. Neither may read as an armed trigger, or
-    /// one harness run would take the who's-watching picker away from every later boot.
+    /// one harness run would suppress onboarding prompts on later boots.
     #[cfg(feature = "devtriggers")]
     #[test]
     fn the_a11y_state_files_are_never_armed_triggers() {
         let _serial = plx_base::testlock::serial();
         let root = std::env::temp_dir().join(format!(".plx-a11y-trigger-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        create_test_dir(&root);
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
         }
         let _cleanup = Cleanup(root.clone());
         for name in [plx_base::paths::runtime_file::A11Y_STATE, plx_base::paths::runtime_file::A11Y_STATE_TMP] {
-            std::fs::write(root.join(name), b"{}").unwrap();
+            write_test_file(&root.join(name), b"{}");
         }
         let mut seen = 0;
         for entry in std::fs::read_dir(&root).unwrap() {
@@ -1087,7 +1179,7 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 2);
-        std::fs::write(root.join("plxnative-a11y"), b"").unwrap();
+        write_test_file(&root.join("plxnative-a11y"), b"");
         assert!(std::fs::read_dir(&root).unwrap().any(|e| super::is_armed_trigger(&e.unwrap())),
             "a name that merely starts like the state file is still an armed trigger");
     }
@@ -1101,16 +1193,16 @@ mod tests {
     fn the_poster_observers_are_never_armed_triggers() {
         let _serial = plx_base::testlock::serial();
         let root = std::env::temp_dir().join(format!(".plx-poster-observers-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        create_test_dir(&root);
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
         }
         let _cleanup = Cleanup(root.clone());
         for name in ["plxnative-imgtrace", "plxnative-imagecache-stats"] {
-            std::fs::write(root.join(name), b"").unwrap();
+            write_test_file(&root.join(name), b"");
         }
-        // `is_armed_trigger` is the predicate `any_trigger_present` (the picker suppression) applies
+        // `is_armed_trigger` is the predicate `any_trigger_present` (the automation check) applies
         // to each runtime entry; `armed_triggers_in` lists DIAG files too, by design.
         let armed: Vec<String> = std::fs::read_dir(&root).unwrap().filter_map(|e| e.ok())
             .filter(super::is_armed_trigger)
@@ -1119,12 +1211,7 @@ mod tests {
         assert!(armed.is_empty(), "a poster observer counts as an armed trigger: {armed:?}");
     }
 
-    /// A DIRECTORY whose name matches the trigger prefix must not read as an armed trigger.
-    ///
-    /// The failure it prevents is silent and permanent: `any_trigger_present` suppresses the boot
-    /// who's-watching picker, so a squatted entry changes which screen this install comes up on
-    /// with nothing logged anywhere. It became reachable when two installs started sharing `/tmp`
-    /// — the second install's runtime root is a directory sitting right there.
+    /// A directory whose name matches the trigger prefix must not mark boot as automated.
     // `is_armed_trigger` itself is compiled out entirely under `--no-default-features` (it is
     // `devtriggers`-only, not merely dead code behind the runtime `ENABLED` check below), so this
     // test cannot exist in that build at all rather than just skip at runtime.
@@ -1429,9 +1516,7 @@ mod tests {
         assert_eq!(v[0].describe(), "SHARED ref=71c955 port_set=true");
     }
 
-    /// `plxnative-servers` must NOT be exempt from the picker-suppression scan: it names a host and
-    /// carries the token to trust it with, which is automation of the strongest kind. Listing it in
-    /// DIAG would let a headless run boot to the who's-watching picker instead of Home.
+    /// The server fixture is automation: it injects a server address and credentials.
     #[test]
     fn servers_trigger_is_not_diagnostic() {
         assert!(!super::DIAG.contains(&"plxnative-servers"));
@@ -1477,6 +1562,41 @@ mod tests {
     #[test]
     fn playurl_trigger_is_not_diagnostic() {
         assert!(!super::DIAG.contains(&"plxnative-playurl"));
+    }
+
+    #[test]
+    fn owprelay_trigger_is_diagnostic_and_owp_is_not() {
+        assert!(super::DIAG.contains(&"plxnative-owprelay"));
+        assert!(!super::DIAG.contains(&"plxnative-owp"));
+    }
+
+    #[test]
+    fn the_owp_trigger_never_reaches_the_public_relays() {
+        for relay in [None, Some("")] {
+            assert!(matches!(super::watch_party_step("create", relay, Some("Ann")), super::WatchPartyStep::Refuse(_)));
+        }
+    }
+
+    #[test]
+    fn the_owp_trigger_waits_for_a_seated_profile() {
+        for name in [None, Some("")] {
+            assert_eq!(super::watch_party_step("create", Some("http://192.0.2.1:8080"), name), super::WatchPartyStep::Wait);
+        }
+    }
+
+    #[test]
+    fn the_owp_trigger_reads_create_join_and_leave() {
+        use plx_owp::party::Request;
+        let base = Some("http://192.0.2.1:8080");
+        let request = |command: &str| match super::watch_party_step(command, base, Some("Ann")) {
+            super::WatchPartyStep::Call { request, .. } => Some(request),
+            super::WatchPartyStep::Wait | super::WatchPartyStep::Refuse(_) => None,
+        };
+        assert_eq!(request("create"), Some(Request::Create));
+        assert_eq!(request("leave"), Some(Request::Leave));
+        assert_eq!(request("join K7M-Q2X"), Some(Request::Join { code: "K7M-Q2X".to_owned(), create: false }));
+        assert_eq!(request("join "), None);
+        assert_eq!(request("end"), None);
     }
 
     /// **One vocabulary for a rung, in both directions.** `plxnative-quality` and

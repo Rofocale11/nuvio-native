@@ -10,9 +10,9 @@ is stated in `LICENSING.md`; this trademark guidance remains separate.
 
 ## Trademarks and brand assets
 
-The name **PlxNative** and the PLX logo and splash artwork — `assets/logo-master.png` and
-`assets/splash-master.png` — identify the upstream project. They are **not** licensed for use as
-the identity of a derived or redistributed work.
+The names **Płyń**, **Plyn** and **PlxNative**, and the PŁYŃ / PLX logo and splash artwork —
+`assets/logo-master.png` and `assets/splash-master.png` — identify the upstream project. They are
+**not** licensed for use as the identity of a derived or redistributed work.
 
 <!-- Fork Nuvio: Nuvio Native ships under its own mark; the PLX masters above are retained as
 upstream source material and are not used as this fork's identity. Recorded in MERGE-AUDIT-HISTORY.md. -->

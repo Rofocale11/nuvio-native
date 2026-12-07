@@ -95,7 +95,7 @@ def stage_storage_service(repo: Path, data: Path, app: dict) -> Path:
     shutil.copyfile(executable, target / "plxnative-storage")
     (target / "plxnative-storage").chmod(0o755)
     (target / "services.json").write_text(json.dumps({
-        "id": service_id, "description": "PlxNative private storage",
+        "id": service_id, "description": "Plyn private storage",
         "engine": "native", "executable": "plxnative-storage",
         "services": [{"name": service_id, "commands": []}],
     }, indent=4) + "\n")

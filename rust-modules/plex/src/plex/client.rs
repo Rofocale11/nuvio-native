@@ -112,7 +112,7 @@ pub struct Client {
     // What "fixed" was actually protecting is stability ACROSS RUNS, and the persisted UUID gives
     // that too, per install rather than per binary.
     pub(super) client_id: String, // X-Plex-Client-Identifier — stable device id (NEVER per-item)
-    pub(super) product: String,   // "PlxNative"
+    pub(super) product: String,   // "Plyn"
     pub(super) version: String,   // "0.1.0"
     // Token generation, PER SERVER. Bumped by `set_token`; read by caches keyed on a path that
     // bakes the token in (`app::adapters::poster::built_key`'s memo). This used to be a process-global
@@ -124,15 +124,18 @@ pub struct Client {
     // when `client()` starts answering with a different server.
     token_gen: AtomicU32,
     /// **Grant epoch**: which IDENTITY the token speaks for, as opposed to which token string it
-    /// is. Moves only when a token is revoked (blanked) or admitted after a revocation — the two
-    /// edges every change of who is asking passes through, because the registry blanks a slot's
-    /// token before a profile switch, a sign-out or a withdrawn plaintext grant re-keys it
-    /// (`servers::revoke_for_profile_switch`, `revoke_all`, `regrade_credentials`). A live token
-    /// replaced in place by another live one is the same identity's credential refreshed —
-    /// discovery re-registering a stored server under plex.tv's current grant — and keeps it.
-    /// Read by caches of what a server SERVED rather than of a request string (resident poster
-    /// art, `app::adapters::poster::lookup`), which must drop on a new identity and survive a
-    /// refresh. Seeded from the same sequence as `token_gen`, so a new `Client` never shares one.
+    /// is. A new [`Client`] draws a fresh epoch from `next_gen()`, except that an active
+    /// live-to-live same-server re-point in [`super::servers::register_lazy`] carries the
+    /// superseded client's `grant_epoch` across the replacement (while `instance_gen` and
+    /// `token_gen` advance). Otherwise it moves only when a token is revoked (blanked) or
+    /// admitted after a revocation — the edges every change of who is asking passes through,
+    /// because the registry blanks a slot's token before a profile switch, a sign-out, a foreign
+    /// retoken, or a withdrawn plaintext grant re-keys it (`servers::revoke_for_profile_switch`,
+    /// `revoke_all`, `revoke_before_foreign_retoken`, `regrade_credentials`), and an
+    /// `InsecureOnly` re-point starts a fresh tokenless client. A live token replaced in place by
+    /// another live one is the same identity's credential refreshed and keeps it. Read by caches of
+    /// what a server SERVED (`app::adapters::poster::lookup`, `collections_probe` paired with
+    /// `instance_gen`, and `LiveTvState`).
     grant_epoch: AtomicU32,
     /// Immutable process-local instance identity for adapter recordings, distinct from both the
     /// secret token and the Plex device identifier. A token swap must not rename this instance.
@@ -157,6 +160,42 @@ pub struct Client {
     /// an HTTPS origin is normally a `plex.direct` hostname, while the winning candidate still
     /// knows whether the address behind that certificate name was v4 or v6.
     ip_version: AtomicU8,
+    teardown: std::sync::Mutex<TeardownState>,
+}
+
+struct TeardownState {
+    holds: usize,
+    wipe_on_release: bool,
+}
+
+/// Keeps a transient Companion client's token alive across off-frame teardown requests
+/// until the last worker using the captured `&'static Client` finishes.
+pub struct TeardownTokenHold(&'static Client);
+
+impl Clone for TeardownTokenHold {
+    fn clone(&self) -> Self {
+        self.0.hold_token_for_teardown()
+    }
+}
+
+impl std::fmt::Debug for TeardownTokenHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeardownTokenHold").finish_non_exhaustive()
+    }
+}
+
+impl Drop for TeardownTokenHold {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .teardown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.holds = state.holds.saturating_sub(1);
+        if state.holds == 0 && state.wipe_on_release {
+            self.0.write_token_locked("");
+        }
+    }
 }
 
 /// The source of every [`Client::token_gen`] value, process-wide. Only the UNIQUENESS matters
@@ -278,6 +317,10 @@ impl Client {
             denied_data_requests: AtomicU32::new(0),
             link: AtomicU8::new(LINK_UNKNOWN),
             ip_version: AtomicU8::new(IP_UNKNOWN),
+            teardown: std::sync::Mutex::new(TeardownState {
+                holds: 0,
+                wipe_on_release: false,
+            }),
         }
     }
 
@@ -286,6 +329,14 @@ impl Client {
     /// a bare client stays as it was.
     pub(super) fn with_resolve_pin(mut self, pin: Option<super::origin::ResolvePin>) -> Client {
         self.resolve_pin = pin;
+        self
+    }
+
+    /// Carry the superseded client's [`Client::grant_epoch`] across an active live-to-live
+    /// same-server re-point in [`super::servers::register_lazy`]. `instance_gen` and `token_gen`
+    /// still advance so object- and token-keyed caches distinguish the replacement client.
+    pub(super) fn with_grant_epoch(mut self, grant_epoch: u32) -> Client {
+        self.grant_epoch = AtomicU32::new(grant_epoch);
         self
     }
 
@@ -360,7 +411,29 @@ impl Client {
     /// token). Cheap; the next request picks it up via [`Client::with_token`]. Bumps the token
     /// generation so token-baked caches (the poster key memo) invalidate, and — only across a
     /// revocation edge (live → blank, blank → live) — the [`Client::grant_epoch`].
-    pub fn set_token(&self, token: &str) {
+    pub fn hold_token_for_teardown(&'static self) -> TeardownTokenHold {
+        let mut state = self.teardown.lock().unwrap_or_else(|e| e.into_inner());
+        state.holds += 1;
+        TeardownTokenHold(self)
+    }
+
+    pub(super) fn request_token_wipe_on_release(&self) {
+        let mut state = self.teardown.lock().unwrap_or_else(|e| e.into_inner());
+        state.wipe_on_release = true;
+        if state.holds == 0 {
+            self.write_token_locked("");
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn token_for_test(&self) -> String {
+        self.token
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn write_token_locked(&self, token: &str) {
         if let Ok(mut g) = self.token.write() {
             if g.is_empty() != token.is_empty() {
                 self.grant_epoch.store(next_gen(), Relaxed);
@@ -368,6 +441,14 @@ impl Client {
             *g = token.to_owned();
             self.token_gen.store(next_gen(), Relaxed);
         }
+    }
+
+    pub fn set_token(&self, token: &str) {
+        let mut state = self.teardown.lock().unwrap_or_else(|e| e.into_inner());
+        if !token.is_empty() {
+            state.wipe_on_release = false;
+        }
+        self.write_token_locked(token);
     }
     /// **Revoke a live token that `token` would replace**, when the caller cannot prove the two
     /// speak for one identity: the live one is blanked, so the replacement lands across a
@@ -1185,7 +1266,7 @@ mod tests {
             socket.set_read_timeout(Some(CLIENT_WAIT)).unwrap();
             let headers: Vec<_> = BufReader::new(&socket).lines().map(Result::unwrap)
                 .skip(1).take_while(|line| !line.is_empty()).collect();
-            let identified = ["X-Plex-Product: PlxNative", "X-Plex-Platform: webOS",
+            let identified = ["X-Plex-Product: Plyn", "X-Plex-Platform: webOS",
                 "X-Plex-Client-Identifier: cid"].iter().all(|h| headers.iter().any(|line| line == h));
             let mut media = vec![serde_json::json!({"videoResolution": "1080"})];
             if identified {
@@ -1433,6 +1514,40 @@ mod tests {
             StreamUrl::parse("http://192.0.2.10:8020/f.mkv").port(),
             8020
         );
+    }
+
+    #[test]
+    fn concurrent_teardown_hold_and_wipe_never_blank_a_held_token() {
+        let client: &'static Client = Box::leak(Box::new(a_client("m-race", "tok-race")));
+        for _ in 0..200 {
+            client.set_token("tok-race");
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let b_hold = std::sync::Arc::clone(&barrier);
+            let h = std::thread::spawn(move || {
+                b_hold.wait();
+                let hold = client.hold_token_for_teardown();
+                // If wipe won the lock first, the token was already wiped before `hold` existed;
+                // if hold won first, the token MUST remain intact for the entire lifetime of `hold`.
+                let observed_on_acquire = client.token_for_test();
+                std::thread::yield_now();
+                let observed_before_drop = client.token_for_test();
+                if !observed_on_acquire.is_empty() {
+                    assert_eq!(
+                        observed_before_drop, "tok-race",
+                        "token must stay intact until the live TeardownTokenHold drops"
+                    );
+                }
+                drop(hold);
+            });
+            barrier.wait();
+            client.request_token_wipe_on_release();
+            h.join().unwrap();
+            assert_eq!(
+                client.token_for_test(),
+                "",
+                "token must be wiped once both request_token_wipe_on_release and hold finish"
+            );
+        }
     }
 }
 

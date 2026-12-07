@@ -54,7 +54,7 @@ pub(crate) fn install_panic_logger() {
 /// message is whatever the failing call was formatting, and the raw line used to go to this file
 /// while only the event-log copy ([`log`]) was redacted. And the open is
 /// [`plx_base::eventlog::open_log_append`]'s (`O_NOFOLLOW`, a regular file this uid owns with ONE
-/// link, 0640, never truncated) rather than a bare `OpenOptions` at the umask's mode, so a name
+/// link, created at 0640 and never widened on reuse, never truncated) rather than a bare `OpenOptions` at the umask's mode, so a name
 /// planted in the shared `/tmp` is refused instead of written through. `Err` is for the hook to
 /// ignore: a panic hook has nowhere to report a failure to.
 ///
@@ -113,7 +113,7 @@ mod panic_log_tests {
     }
 
     /// The same open discipline as the event log's sink ([`plx_base::eventlog::open_log_append`]):
-    /// 0640 even under a restrictive umask, appended to, never truncated.
+    /// created at 0640 even under a restrictive umask (existing files can only lose permission bits), appended to, never truncated.
     #[test]
     fn the_crash_log_is_0640_and_appended_to() {
         let dir = scratch("mode");
@@ -126,6 +126,11 @@ mod panic_log_tests {
             std::fs::read_to_string(&path).unwrap(),
             "*** SIGNAL 11 earlier\n*** RUST PANIC [t] at src/a.rs:1: boom\ntime: 1750000000\n"
         );
+        let private = dir.join("private.log");
+        std::fs::write(&private, b"*** SIGNAL 11 earlier\n").unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+        record_panic_in_crash_log(&private, "*** RUST PANIC [t] at src/a.rs:1: boom", 1_750_000_000).unwrap();
+        assert_eq!(std::fs::metadata(&private).unwrap().mode() & 0o7777, 0o600, "existing 0600 file must not be widened");
         let fresh = dir.join("fresh.log");
         record_panic_in_crash_log(&fresh, "*** RUST PANIC [t] at src/a.rs:1: boom", 1_750_000_000).unwrap();
         assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o7777, 0o640);
@@ -1070,14 +1075,8 @@ pub(crate) unsafe fn construct(
     #[cfg(feature = "devtriggers")]
     super::api::init(); // command API — both transports are devtrig-only; a release build has no door at all (see api.rs's doc)
 
-    // Any dev trigger under /tmp marks the boot as automated (the harness token override,
-    // autoplay/detail captures, playback-path knobs): those runs need a deterministic Home,
-    // so the boot who's-watching picker is skipped. Pure diagnostics (the logs, the profiler,
-    // the anim overlay) don't count as automation.
-    // The scan itself, and the DIAG exemption list that decides what does NOT count as
-    // automation, live in `dev::any_trigger_present` — together with the `plxnative-anim.log`
-    // bug that list was rewritten for. It is the one dev-trigger surface that names no file,
-    // so it is also the one a release build had to be taught about explicitly.
+    // Trusted automation can suppress onboarding prompts. Stored profile selection
+    // follows the same policy whether or not the boot is automated.
     let automated_boot = || controlled || crate::dev::any_trigger_present();
 
     // Boot gate. Order matters:
@@ -1085,9 +1084,9 @@ pub(crate) unsafe fn construct(
     //  2. /tmp/plxnative-token (the harness / headless runs) beats the stored session — automation
     //     must run as the injected test identity no matter who is signed in on the TV.
     //  3. A stored session (offline-capable LAN server) → Home. A multi-user Plex Home roster
-    //     still goes through the who's-watching picker first on interactive boots, unless
+    //     still goes through the who's-watching picker first, unless
     //     Automatically Sign In is on and a profile is already seated (that skip is an explicit
-    //     opt-in, PIN included). Automated boots and a roster of one still skip the picker.
+    //     opt-in, PIN included). A roster of one still skips the picker.
     //  4. Nothing → the QR sign-in flow (no credentials are compiled in — like a real client).
     // The destination itself is [`BootTo`], at module scope with the rest of the vocabulary.
     //
@@ -1239,7 +1238,7 @@ pub(crate) unsafe fn construct(
         // only applied when upstream ALREADY wanted the picker, so a locked profile auto-signed in.
         // The verifier is local and present at boot, unlike the HTTP roster snapshot.
         let fork_must_pick = plx_plex::plex::nuvio_profiles::must_show_picker(&session.user.uuid);
-        if session.boot_shows_picker(automated_boot(), pick_user.is_some()) || fork_must_pick {
+        if session.boot_shows_picker(pick_user.is_some()) || fork_must_pick {
             // The Session owner installs the avatar read client and retained grants, publishes
             // the captured profile, then owns the picker/refresh flows. It does NOT issue the
             // Ready handoff before a viewer is selected. Boot BACK therefore retains its
@@ -1267,7 +1266,6 @@ pub(crate) unsafe fn construct(
                 if session.auto_sign_in()
                     && session.home_users.len() > 1
                     && session.seated_in_roster()
-                    && !automated_boot()
                     && pick_user.is_none()
                 {
                     log("boot: stored session — auto sign-in");
@@ -1608,8 +1606,7 @@ pub(crate) unsafe fn construct(
     // picker at all: the two paths into Home are the picker's `take_ready` and this gate, and
     // a question asked on only one of them is a question half the accounts never see.
     // `install_pms` above has already registered the stored roster, so "is there a source"
-    // has a real answer by this line. An AUTOMATED boot is exempt for the reason the picker is
-    // — a harness run must land on a deterministic Home.
+    // has a real answer by this line. Automated runs skip this onboarding prompt.
     //
     // dev: `/tmp/plxnative-firstrun` forces it — a screen that is by definition asked once is
     // otherwise unreachable the moment you have answered it, and the two-source roster it
@@ -1764,9 +1761,11 @@ pub(crate) unsafe fn construct(
         last_route_reported,
         ptr,
         menu_play_await: None,
+        companion_resolve_gen: None,
         #[cfg(feature = "devtriggers")]
         api_waiting: Default::default(),
         deeplink: Default::default(),
+        deeplink_preflight: Default::default(),
         prev,
         refresh_hubs,
         content_gen_seen,

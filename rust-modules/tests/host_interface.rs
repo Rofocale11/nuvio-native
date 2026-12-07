@@ -81,11 +81,11 @@ impl Shell for FakeShell {
     /// the application hands to `open` unchanged.
     #[cfg(feature = "sim")]
     fn window(&self, _stored: Option<(c_int, c_int)>) -> WindowPlan {
-        WindowPlan { title: c"PlxNative", placement: Placement::Desktop }
+        WindowPlan { title: c"Plyn", placement: Placement::Desktop }
     }
     #[cfg(not(feature = "sim"))]
     fn window(&self, _stored: Option<(c_int, c_int)>) -> WindowPlan {
-        WindowPlan { title: c"PlxNative", placement: Placement::Panel { size: (1920, 1080), fallback: None } }
+        WindowPlan { title: c"Plyn", placement: Placement::Panel { size: (1920, 1080), fallback: None } }
     }
     fn init(&self, _mt: &MainThread) -> Result<(), Exit> {
         self.note("init");

@@ -17,7 +17,8 @@ server/account as something the viewer uses, or print `PlxNative` except as upst
 Brand copy lives in the fork-owned `nuvio-locales/brand.json`, applied by
 `rust-modules/os/build_support/catalog_brand.rs` during the catalog build — never edit an upstream
 `locales/<tag>/*.json` file for branding. The About page must keep the exact TMDB notice, the TMDB
-mark and the BetterPosters credit, and state that this is a fork of PlxNative under GPL-3.0-or-later
+mark and the BetterPosters credit, and state that this is a fork of Płyń (formerly PlxNative)
+under GPL-3.0-or-later
 with upstream's © Gleb Linnik attribution intact. Wire identifiers (`X-Plex-*`, `ratingKey`, PMS
 routes, `plx_plex::plex::identity::PRODUCT`) stay upstream's: rebranding must not change a byte on the wire.
 

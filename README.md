@@ -5,7 +5,7 @@
 **A native Nuvio client for LG webOS TVs.** Addon catalogs, torrent playback and TMDB
 enrichment — one app, no separate server.
 
-[LG webOS (compatibility)](docs/nuvio/COMPATIBILITY.md) · `GPL-3.0-or-later` · [Stable build](https://github.com/Rofocale11/nuvio-native/releases) · `Fork of PlxNative`
+[LG webOS (compatibility)](docs/nuvio/COMPATIBILITY.md) · `GPL-3.0-or-later` · [Stable build](https://github.com/Rofocale11/nuvio-native/releases) · A fork of Płyń (formerly PlxNative)
 
 Nuvio Native browses and plays streams from Nuvio or Stremio-compatible addons. It keeps
 PlxNative's GPU-rendered UI and native Starfish/ACB video pipeline, but the Plex REST
@@ -90,7 +90,7 @@ helper is used only to resolve trailer URLs.
 
 ## Attribution
 
-**Nuvio Native** — a fork of PlxNative (GPL-3.0-or-later); upstream © Gleb Linnik and
+**Nuvio Native** — a fork of Płyń, formerly PlxNative (GPL-3.0-or-later); upstream © Gleb Linnik and
 contributors.
 
 This product uses the TMDB API but is not endorsed or certified by TMDB. · www.themoviedb.org

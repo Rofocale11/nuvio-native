@@ -191,8 +191,9 @@ const CURLOPT_PINNEDPUBLICKEY: c_int = 10230;
 
 /// `CURLOPT_CAINFO` (OBJECTPOINT + 65) — a path to a PEM bundle to verify the peer against,
 /// INSTEAD of whatever trust store this firmware shipped with in 2019. Production sets it in two
-/// places only: [`Tls::CaBundle`] (the telemetry bundle) and [`keypin::apply_roots`] (the
-/// `*.plex.direct` fallback, after the device store has already said no).
+/// places only: [`Tls::CaBundle`] (the telemetry bundle) and the bundled public roots after the
+/// device store has already said no ([`keypin::apply_roots`] for a `*.plex.direct` request,
+/// [`connect_only::open`] for a `wss://`).
 ///
 /// **It is not pinning and must not be read as pinning**, which is the confusion
 /// [`CURLOPT_PINNEDPUBLICKEY`]'s own doc exists to prevent from the other side: this selects which
@@ -1210,6 +1211,10 @@ mod loopback_pms {
             let issuer = self.issuer_der.clone().expect("only a CA-issued leaf has an issuer to serve");
             self.chain_tail = vec![issuer];
             self
+        }
+
+        pub fn server_config(&self) -> Arc<rustls::ServerConfig> {
+            tls_config(self)
         }
     }
 
@@ -3075,6 +3080,29 @@ pub fn https_get_public_bounded(url: &str, max_body: usize) -> Result<Resp, Requ
     request_result_evidence(url, &[], "GET", None, API, true, Some(max_body), None, false)
 }
 
+pub const STRICT: Timeouts = Timeouts { connect_s: 5, total_s: 5, total_ms: 0, low_speed_bps: 0, low_speed_s: 0 };
+pub const STRICT_BODY_BYTES: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrictGetFailure {
+    Request(RequestFailure),
+    Status(u16),
+    NotText,
+}
+
+pub fn strict_get(url: &str) -> Result<String, StrictGetFailure> {
+    strict_get_within(url, STRICT)
+}
+
+fn strict_get_within(url: &str, t: Timeouts) -> Result<String, StrictGetFailure> {
+    let resp = request_evidence(url, &[], "GET", None, t, false, Some(STRICT_BODY_BYTES), None)
+        .map_err(StrictGetFailure::Request)?;
+    if resp.status != 200 {
+        return Err(StrictGetFailure::Status(resp.status));
+    }
+    String::from_utf8(resp.body).map_err(|_| StrictGetFailure::NotText)
+}
+
 fn require_option(rc: c_int, option: &str) -> Result<(), RequestError> {
     if rc == 0 {
         return Ok(());
@@ -3331,7 +3359,8 @@ pub mod keypin {
     /// to every OTHER DNS-named host — debrid CDNs, addon hosts — whose issuer a 2020 firmware's
     /// store lacks. Same rules as [`ROOTS_FILE`]: chain, dates and name are all still verified.
     pub const PUBLIC_ROOTS_FILE: &str = "public-roots.pem";
-    /// The only host names the bundled roots are ever offered for.
+    /// The only host names a request's roots-mode fallback offers the bundle for; a `wss://` has its
+    /// own ([`super::connect_only::open`]).
     const PLEX_DIRECT_SUFFIX: &str = ".plex.direct";
 
     /// libcurl 60 with a date verify result: the one failure a wrong clock explains.
@@ -3344,7 +3373,7 @@ pub mod keypin {
     /// 2/20/21 share nothing), which is what lets key mode and roots mode coexist without a
     /// precedence rule: a failure is one or the other, and a failure that is neither (a name
     /// mismatch, a self-signed leaf, a refused connection) gets neither.
-    fn is_untrusted_issuer(rc: c_int, verify: Option<c_long>) -> bool {
+    pub(super) fn is_untrusted_issuer(rc: c_int, verify: Option<c_long>) -> bool {
         rc == TLS_VERIFY_FAILED
             && matches!(verify, Some(X509_NO_ISSUER | X509_NO_LOCAL_ISSUER | X509_NO_LEAF_SIGNATURE_KEY))
     }
@@ -3422,8 +3451,18 @@ pub mod keypin {
     /// handing libcurl a `CURLOPT_CAINFO` it cannot load (rc 77 on every `*.plex.direct` request
     /// that lacked an issuer). Fail-closed either way; said once per process, since it does not
     /// change between requests.
-    fn roots_bundle(key: &str) -> Option<String> {
-        let file = roots_file_for(host_of_key(key))?;
+    fn public_roots_bundle(key: &str) -> Option<String> {
+        bundle_file(roots_file_for(host_of_key(key))?)
+    }
+
+    /// The same, for the one bundle a WebSocket retries against. A `wss://` whose issuer the device
+    /// store lacks is retried against it too ([`super::connect_only::open`]).
+    pub(super) fn roots_bundle() -> Option<String> {
+        bundle_file(ROOTS_FILE)
+    }
+
+    /// The named bundle as a non-empty file this process can read, or `None`.
+    fn bundle_file(file: &str) -> Option<String> {
         #[cfg(any(test, feature = "test-support"))]
         let path = test_roots::get().map_or_else(|| plx_base::paths::in_app_dir(file), std::path::PathBuf::from);
         #[cfg(not(any(test, feature = "test-support")))]
@@ -3763,7 +3802,7 @@ pub mod keypin {
         if roots_live {
             // Looked up outside the lock (it stats a file). A bundle that has gone since the
             // latch was set ends the latch: there is nothing to serve the host against.
-            match roots_bundle(key) {
+            match public_roots_bundle(key) {
                 Some(path) => return Mode::Roots { path, verify: None },
                 None => {
                     state().roots_latched.remove(key);
@@ -3819,7 +3858,7 @@ pub mod keypin {
         }
         match ran {
             Mode::Strict if !roots_tried && is_untrusted_issuer(rc, verify) && roots_file_for(host_of_key(key)).is_some() => {
-                let path = roots_bundle(key)?;
+                let path = public_roots_bundle(key)?;
                 plx_base::eventlog::log(&format!(
                     "net: a certificate failed the device trust store (X509 verify result {}) — retrying against the bundled public roots",
                     verify.unwrap_or_default()
@@ -4717,6 +4756,10 @@ mod roots_tests;
 #[cfg(test)]
 #[path = "net_response_header_tests.rs"]
 mod response_header_tests;
+
+#[cfg(test)]
+#[path = "net_strict_get_tests.rs"]
+mod strict_get_tests;
 
 /// The `User-Agent` the transport installs: one header value, whichever path sends it.
 #[cfg(test)]

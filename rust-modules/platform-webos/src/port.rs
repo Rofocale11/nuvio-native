@@ -96,7 +96,8 @@ const SDL: InitHooks = InitHooks {
     gl: GlProfile::Es2,
 };
 
-/// The webOS window ask: the process-shaped title every log, `pidof` recipe and skill already uses, and a
+/// The webOS window ask: the title (the process name, which is what this fork's tooling looks
+/// for — see the row below), and a
 /// panel at the canvas size unless a webOS 1-3 owner picked a smaller Interface resolution (or the debug
 /// drawable trigger asked for one), retried once at the canvas if the set refuses it.
 fn window(stored: Option<(c_int, c_int)>) -> WindowPlan {
@@ -106,6 +107,9 @@ fn window(stored: Option<(c_int, c_int)>) -> WindowPlan {
 /// The plan for a panel of `size`: the fallback is what keeps a stored size the set will not give from
 /// bricking the launch, so it is part of the plan, not a separate step the caller could forget.
 fn plan_for(size: (c_int, c_int)) -> WindowPlan {
+    // Fork Nuvio: the device window keeps the lowercase process name that logging, pidof recipes
+    // and the skills use; `app/boot.rs` renames only the simulator's window, which a person sees.
+    // Upstream's post-rename product name (`Plyn`) is not what this fork's tooling looks for.
     WindowPlan { title: c"plxnative", placement: Placement::Panel { size, fallback: window_fallback(size) } }
 }
 
