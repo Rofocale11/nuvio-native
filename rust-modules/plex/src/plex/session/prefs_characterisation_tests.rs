@@ -742,25 +742,27 @@ fn file_backend_sign_out_then_in_reads_the_defaults() {
 }
 
 #[test]
-fn remote_control_is_omitted_at_default_and_round_trips_off() {
-    assert_eq!(Preferences::default().remote_control, RemoteControl::On);
+fn remote_control_is_omitted_at_default_and_round_trips_on() {
+    // Fork Nuvio: the companion is not offered, so Off is the default and On is the value that
+    // must survive the write/parse round trip.
+    assert_eq!(Preferences::default().remote_control, RemoteControl::Off);
     assert!(legacy(&Session::default()).get("remote_control").is_none());
     assert!(public(&Session::default())["preferences"].get("remote_control").is_none());
 
     let legacy_without: Session = legacy_from(json!({}));
-    assert_eq!(legacy_without.prefs.remote_control, RemoteControl::On);
+    assert_eq!(legacy_without.prefs.remote_control, RemoteControl::Off);
 
-    let mut off_session = Session::default();
-    off_session.prefs.remote_control = RemoteControl::Off;
-    assert_eq!(legacy_key(&off_session, "remote_control"), Some(json!("off")));
-    assert_eq!(canonical_key(&off_session, "remote_control"), Some(json!("off")));
+    let mut on_session = Session::default();
+    on_session.prefs.remote_control = RemoteControl::On;
+    assert_eq!(legacy_key(&on_session, "remote_control"), Some(json!("on")));
+    assert_eq!(canonical_key(&on_session, "remote_control"), Some(json!("on")));
 
-    let parsed_off: Session = legacy_from(json!({ "remote_control": "off" }));
-    assert_eq!(parsed_off.prefs.remote_control, RemoteControl::Off);
+    let parsed_on: Session = legacy_from(json!({ "remote_control": "on" }));
+    assert_eq!(parsed_on.prefs.remote_control, RemoteControl::On);
 
     for bad in [json!("future"), json!(null), json!(42), json!(false)] {
         let parsed: Session = legacy_from(json!({ "remote_control": bad }));
-        assert_eq!(parsed.prefs.remote_control, RemoteControl::On);
+        assert_eq!(parsed.prefs.remote_control, RemoteControl::Off);
         assert!(legacy_key(&parsed, "remote_control").is_none());
     }
 }

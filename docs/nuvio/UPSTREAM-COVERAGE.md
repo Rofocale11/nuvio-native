@@ -138,7 +138,7 @@ full bench window are listed as deferred.
 | `sc-s11-p2p-gate` | S11: toggle Enable P2P off in the SAME boot, then open Sources; the toggle state and the empty-picker text must be read from sc-s11-p2p-off-1.png (log-only proof is unreliable for a visual setting). | NOT RUN |  |
 | `sc-s12-resume` | S12: stop a partial playback, back to Home, and assert the Continue Watching card; the Resume pill label must be read from the shot. | NOT RUN |  |
 | `sc-s14-logo-plot` | S14: Home hero plot and player clear logo are VISUAL pins — open sc-s14-home-hero-1.png; no log-only proof. | NOT RUN |  |
-| `sc-s15-trailer-dash` | S15: trailer card opens the player; DASH manifest/framing evidence is in the log if the host demux is armed. | NOT RUN |  |
+| `sc-s15-trailer-dash` | S15: trailer card opens the player and the DASH demux starts; no track open may be refused for being off the manifest's origin (the 2026-12-07 merge confined DASH track opens to the shim's loopback origin, and the old trailer:|dash: regex stayed green while every trailer failed). A `track open failed: Aborted` is normal here: the hosted preview is superseded. | NOT RUN |  |
 | `sc-s16-fake-mode` | S16: fixed fake catalog with no public addons and no TMDB; the control that makes S1 meaningful. | NOT RUN |  |
 | `fork-show-playqueue` | S17: play S2E2 of the fixture show; the show-keyed queue must carry seven predecessors (item=8 of 12). | NOT RUN |  |
 | `fork-show-on-deck` | S18: after S2E2 is stopped, the show's detail hero names S2E3, not episode 1. | NOT RUN |  |

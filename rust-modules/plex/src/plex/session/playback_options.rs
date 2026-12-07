@@ -112,12 +112,18 @@ impl DolbyVisionMode {
 }
 
 /// Whether Plex Companion remote-control listeners and remote playback commands are enabled
-/// for this profile (Settings > Playback > Remote control). Default: On.
+/// for this profile (Settings > Playback > Remote control). Default: Off.
+///
+/// Fork Nuvio: this fork does not offer the companion surface — the Settings row is hidden — so the
+/// value defaults to `Off` and nothing binds the LAN discovery or HTTP listener on a fresh profile.
+/// Upstream's machine, wire code, picker and stored preference all stay for the day it ships; a
+/// profile that stores `On` still gets it, which is what the loopback suites drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RemoteControl {
-    #[default]
     #[serde(rename = "on")]
     On,
+    /// Fork Nuvio: the default (see the type's doc).
+    #[default]
     #[serde(rename = "off")]
     Off,
 }
@@ -127,7 +133,8 @@ impl RemoteControl {
     pub const LADDER: [RemoteControl; 2] = [RemoteControl::On, RemoteControl::Off];
 
     pub fn is_default(&self) -> bool {
-        *self == Self::On
+        // Fork Nuvio: `Off` is this fork's default (see the type's doc).
+        *self == Self::Off
     }
 
     pub fn is_on(self) -> bool {
@@ -136,8 +143,9 @@ impl RemoteControl {
 
     pub fn from_index(i: u8) -> RemoteControl {
         match i {
-            1 => RemoteControl::Off,
-            _ => RemoteControl::On,
+            0 => RemoteControl::On,
+            // Fork Nuvio: an unseen index lands on this fork's default.
+            _ => RemoteControl::Off,
         }
     }
 
@@ -225,30 +233,31 @@ mod tests {
     }
 
     #[test]
-    fn remote_control_is_defaulted_on_and_scoped_per_profile() {
+    fn remote_control_is_defaulted_off_and_scoped_per_profile() {
         for json in ["{}", r#"{"remote_control":"future"}"#, r#"{"remote_control":null}"#] {
             let prefs: Preferences = serde_json::from_str(json).unwrap();
-            assert_eq!(prefs.remote_control, RemoteControl::On);
-            assert!(prefs.remote_control.is_on());
+            // Fork Nuvio: the companion is not offered, so an absent value means Off.
+            assert_eq!(prefs.remote_control, RemoteControl::Off);
+            assert!(!prefs.remote_control.is_on());
             assert!(prefs.remote_control.is_default());
             let encoded = serde_json::to_value(&prefs).unwrap();
             assert!(encoded.get("remote_control").is_none(), "the default is never written");
         }
         let prefs = Preferences::default();
         let mut records = Vec::new();
-        assert!(put_own::<RemoteControlPref>(&mut records, "alice", "account", RemoteControl::Off));
-        assert_eq!(effective::<RemoteControlPref>(&prefs, own_prefs(&records, "alice", "account")), RemoteControl::Off);
+        assert!(put_own::<RemoteControlPref>(&mut records, "alice", "account", RemoteControl::On));
+        assert_eq!(effective::<RemoteControlPref>(&prefs, own_prefs(&records, "alice", "account")), RemoteControl::On);
         for (user, account) in [("bob", "account"), ("alice", "other")] {
-            assert_eq!(effective::<RemoteControlPref>(&prefs, own_prefs(&records, user, account)), RemoteControl::On);
+            assert_eq!(effective::<RemoteControlPref>(&prefs, own_prefs(&records, user, account)), RemoteControl::Off);
         }
         let encoded = serde_json::to_string(&records[0].prefs).unwrap();
         assert_eq!(serde_json::from_str::<ProfilePrefs>(&encoded).unwrap(), records[0].prefs);
         assert_eq!(RemoteControl::LADDER.map(RemoteControl::index), [0, 1]);
         assert_eq!(RemoteControl::from_index(0), RemoteControl::On);
         assert_eq!(RemoteControl::from_index(1), RemoteControl::Off);
-        assert_eq!(RemoteControl::from_index(99), RemoteControl::On);
+        assert_eq!(RemoteControl::from_index(99), RemoteControl::Off);
         assert!(!RemoteControl::Off.is_on());
-        assert!(!RemoteControl::Off.is_default());
+        assert!(RemoteControl::Off.is_default());
     }
 }
 

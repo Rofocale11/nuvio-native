@@ -209,7 +209,7 @@ fn restore_profile_rows_unseated_reads_the_legacy_keys_and_never_an_own_value() 
         cells(),
         Cells(Quality::Original, DirectPlayMode::Auto, SubtitleSize::Medium, SubtitlePosition::Low,
             NextEpisodeMode::Countdown, SkipInterval::Seconds10, DeckPress::Details, SubtitleTone::White,
-            AudioEnhancements::NONE, HdrOverlayBrightness::ThreeQuarters, false, DetailAutoplay::Off, RemoteControl::On),
+            AudioEnhancements::NONE, HdrOverlayBrightness::ThreeQuarters, false, DetailAutoplay::Off, RemoteControl::Off),
         "a record that chose nothing restores every default (an absent quality is Original; the derived \
          `Preferences::default()` has trailers off: a PARSED record reads them on, see below)"
     );
@@ -881,23 +881,24 @@ fn restore_detail_autoplay_follows_seat_and_syncs_preview_enabled() {
 }
 
 #[test]
-fn remote_control_follows_the_seated_profile_and_defaults_on() {
+fn remote_control_follows_the_seated_profile() {
     use plx_plex::plex::session::RemoteControl;
     let _g = plx_base::testlock::serial();
     let _session = session::TempSession::new("restore-remote-control");
     let _restore = Put::back(cells());
-    assert_eq!(remote_control(), RemoteControl::On, "default is On");
+    // Fork Nuvio: the default (Off) is graded in `plx_plex`'s own preference test; this one is
+    // about which profile's stored value the live cell reads.
 
-    let own = vec![picked("u1", &stamp(), serde_json::json!({ "remote_control": "off" }))];
+    let own = vec![picked("u1", &stamp(), serde_json::json!({ "remote_control": "on" }))];
     let rec = record(Preferences::default(), own);
 
     restore(&rec, &seat("u1"), Overrides::default());
-    assert_eq!(remote_control(), RemoteControl::Off);
+    assert_eq!(remote_control(), RemoteControl::On, "a profile that stored On keeps it");
     restore(&rec, &seat("u2"), Overrides::default());
-    assert_eq!(remote_control(), RemoteControl::On);
+    assert_eq!(remote_control(), RemoteControl::Off, "another profile keeps the fork's default");
     restore_remote_control(RemoteControl::Off);
     restore(&rec, &Seat::Unseated, Overrides::default());
-    assert_eq!(remote_control(), RemoteControl::On, "unseated reads the install key, which defaults On");
+    assert_eq!(remote_control(), RemoteControl::Off, "unseated reads the install key, which defaults Off");
 }
 
 #[test]
@@ -912,16 +913,16 @@ fn remote_control_confirm_is_durable_and_isolated_per_profile() {
     session::save(&legacy);
     seed_profile_prefs_for_test(&session::peek());
     restore_profile_rows(&session::peek(), &seat("u1"), Overrides::default());
-    assert_eq!(remote_control(), RemoteControl::On);
+    assert_eq!(remote_control(), RemoteControl::Off);
     assert!(matches!(How::settings::<RemoteControlPref>(std::sync::mpsc::channel().0), How::Confirm(_)));
 
-    assert!(confirm::<RemoteControlPref>(RemoteControl::Off));
-    assert_eq!(remote_control(), RemoteControl::Off);
+    assert!(confirm::<RemoteControlPref>(RemoteControl::On));
+    assert_eq!(remote_control(), RemoteControl::On);
     let records = session::load().prefs.profile_prefs;
-    assert_eq!(own_of::<RemoteControlPref>(&records, "u1"), Some(RemoteControl::Off));
+    assert_eq!(own_of::<RemoteControlPref>(&records, "u1"), Some(RemoteControl::On));
     assert_eq!(own_of::<RemoteControlPref>(&records, "u2"), None);
 
     session.seated("u2", TOKEN);
     restore_profile_rows(&session::peek(), &seat("u2"), Overrides::default());
-    assert_eq!(remote_control(), RemoteControl::On, "u2 keeps the default On");
+    assert_eq!(remote_control(), RemoteControl::Off, "u2 keeps the fork's default Off");
 }

@@ -60,10 +60,14 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
 - **Window title**: upstream's rename set the platform window's title to `Plyn`; the fork keeps the
   lowercase process name (`plxnative`) that its logging, pidof recipes and skills look for, with
   `app/boot.rs` renaming only the simulator's window, which a person actually sees.
-- **Settings**: `RemoteControl` joins the fork's Playback rows beside `RatingSource` at focus key
-  21 (20 is the fork's `P2pToggle`), and its ROW is then hidden the way Quality, Direct Play and
-  Playback Engine are: the companion receiver is a surface this fork does not offer, so the setting,
-  its picker and its wiring stay for the day it is offered, but nothing reaches the page.
+- **Settings / companion**: `RemoteControl` joins the fork's Playback rows beside `RatingSource` at
+  focus key 21 (20 is the fork's `P2pToggle`), and its ROW is then hidden the way Quality, Direct
+  Play and Playback Engine are. Hiding the row is not enough on its own: upstream defaults the
+  preference to `On`, so a fresh profile bound the LAN discovery and HTTP listener while giving the
+  viewer no way to stop it. The fork's default is therefore **`Off`** — a profile that stores `On`
+  still gets the receiver, which is how the loopback suites drive it — so nothing starts unless
+  something writes the preference, and the machine, wire code and picker all stay for the day the
+  surface ships.
 - **About attribution**: `settings.about.body` names the upstream project by its post-rename name —
   "a fork of Płyń (formerly PlxNative) under GPL-3.0-or-later" — in English, and `Płyń` in the other
   eleven locales, which is the fork's own rule now that upstream is Płyń. The TMDB notice, the

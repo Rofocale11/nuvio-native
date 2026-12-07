@@ -387,7 +387,7 @@ fn the_playback_engine_row_defaults_to_standard_and_its_picker_saves_the_opt_in(
 }
 
 #[test]
-fn the_remote_control_row_defaults_to_on_and_its_picker_saves_the_choice() {
+fn the_remote_control_row_defaults_to_off_and_its_picker_saves_the_choice() {
     use plx_plex::plex::session::RemoteControl;
     let _serial = plx_base::testlock::serial();
     let _en = plx_os::i18n::language_on_this_thread_for_test(plx_os::i18n::Preference::En);
@@ -399,8 +399,9 @@ fn the_remote_control_row_defaults_to_on_and_its_picker_saves_the_choice() {
     let readout = field_readout(PickerKind::RemoteControl, Quality::Original, DirectPlayMode::Auto, Some(&prefs), crate::registry::empty_fixture());
     let options = field_options(PickerKind::RemoteControl, Quality::Original, DirectPlayMode::Auto, Some(&prefs));
     let current = resolve_value(PickerKind::RemoteControl, Quality::Original, DirectPlayMode::Auto, Some(&prefs), crate::registry::empty_fixture());
-    assert_eq!(readout, "On");
-    assert_eq!(current, Value::RemoteControl(RemoteControl::On));
+    // Fork Nuvio: the companion is not offered, so the row reads this fork's default.
+    assert_eq!(readout, "Off");
+    assert_eq!(current, Value::RemoteControl(RemoteControl::Off));
     assert_eq!(options, [
         ("On".to_string(), Value::RemoteControl(RemoteControl::On)),
         ("Off".to_string(), Value::RemoteControl(RemoteControl::Off)),
@@ -409,13 +410,14 @@ fn the_remote_control_row_defaults_to_on_and_its_picker_saves_the_choice() {
     assert_eq!(PickerKind::RemoteControl.parent(), SettingsPage::Playback);
 
     let mut picker = PickerPage::new(EntryId(0), PickerKind::RemoteControl, &crate::registry::capture_fixture());
-    let emitted = drive(&mut picker, ScreenEvent::Activate(1), 1);
+    // The checked line is this fork's default (Off), so the choice that writes is On.
+    let emitted = drive(&mut picker, ScreenEvent::Activate(0), 0);
     plx_media::route::restore_remote_control(prior);
     let saved = emitted.into_iter().find_map(|e| match e.fx {
         Fx::App(AppFx::Preferences(PreferenceCmd::Choose(plx_media::route::Choice::RemoteControl(mode), _))) => Some(mode),
         _ => None,
     });
-    assert_eq!(saved, Some(RemoteControl::Off));
+    assert_eq!(saved, Some(RemoteControl::On));
     plx_media::route::restore_remote_control(RemoteControl::Off);
     let inputs = crate::registry::ScreenInputs {
         preferences: Some(plx_plex::plex::session::ProfilePrefs { remote_control: Some(RemoteControl::Off), ..Default::default() }),

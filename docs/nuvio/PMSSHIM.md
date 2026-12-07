@@ -380,7 +380,7 @@ pass through unchanged
    and shadows its item with the probed Media (`media/src/route/plan.rs:1815-1822`, `:1853-1913`).
    For a Nuvio server it uses a 30 s deadline-only read (`plex/src/plex/transcoder.rs:545-617`).
 6. **Part open.** `GET <Part.key>` decodes `pid = rk*1000 + idx`, resolves a stale index from the
-   remembered stream identity, resolves torrent markers through the C engine and answers a **302**
+   remembered stream identity, resolves torrent markers through the C++ engine and answers a **302**
    to the stream URL, or 502 if it cannot resolve one (`shim_pms.rs:7918-7969`, `:5884-6018`).
    The media transports follow that hop and confine credentials to the shim origin
    (`net/src/stream_redirect.rs:1-33`, `:46-56`). A seek reopens the Part URL, so the 302 is reissued

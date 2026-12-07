@@ -115,7 +115,8 @@ fn every_marker_names_its_own_field() {
     check_row::<DolbyVisionModePref>(DolbyVisionMode::Off);
     check_row::<super::IntroSkipPref>(super::MarkerSkipMode::Automatic);
     check_row::<super::CreditsSkipPref>(super::MarkerSkipMode::Disabled);
-    check_row::<RemoteControlPref>(RemoteControl::Off);
+    // Fork Nuvio: `Off` is the default now, so the marker fixture must be `On`.
+    check_row::<RemoteControlPref>(RemoteControl::On);
     check_row::<DeckPressPref>(DeckPress::Play);
     check_row::<UnderPostersPref>(UnderPosters { title: true, details: DetailParts::of(&[DetailPart::Genre]), show_details: DetailParts::of(&[DetailPart::Genre]), sort_value: false });
     check_row::<AudioEnhancementsPref>(crate::plex::AudioEnhancements { boost_dialog: true, normalize_loudness: false });

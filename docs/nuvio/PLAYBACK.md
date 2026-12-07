@@ -82,7 +82,7 @@ or unreachable); say so instead of starting the player.
 
 The probe also **pre-warms** slow sources: a cold torrent takes far longer than the player's 15 s
 plaintext header timeout (`stream.rs MEDIA_RECV_TIMEOUT_MS`) and curl's 30 s low-speed floor. The
-C engine's `warm` opens the torrent to restore its kept swarm state without preparing a stream,
+C++ engine's `warm` opens the torrent to restore its kept swarm state without preparing a stream,
 and `resolve_stream` waits for metadata plus a bounded prebuffer before handing back the URL;
 probing at decision time (generous deadline) means the player's own open hits a warmed torrent.
 

@@ -483,22 +483,22 @@ fn the_remote_control_picker_lists_on_and_off_and_saves_the_choice() {
     ]);
 
     let mut page = PickerPage::new(EntryId(0), PickerKind::RemoteControl, &crate::registry::capture_fixture());
-    assert_eq!(page.state.checked, 0, "opens on On by default");
-    let emitted = drive(&mut page, ScreenEvent::Activate(0), 0);
-    assert!(popped(&emitted) && preference_commands(&emitted) == 0, "OK on checked On pops without write");
+    assert_eq!(page.state.checked, 1, "opens on this fork's default (Off)");
+    let emitted = drive(&mut page, ScreenEvent::Activate(1), 1);
+    assert!(popped(&emitted) && preference_commands(&emitted) == 0, "OK on the checked Off pops without write");
 
     for ok in [false, true] {
         let mut page = PickerPage::new(EntryId(0), PickerKind::RemoteControl, &crate::registry::capture_fixture());
-        let off = key_of(&page, &Value::RemoteControl(RemoteControl::Off));
-        let emitted = drive(&mut page, ScreenEvent::Activate(off), off);
+        let on = key_of(&page, &Value::RemoteControl(RemoteControl::On));
+        let emitted = drive(&mut page, ScreenEvent::Activate(on), on);
         assert!(!popped(&emitted), "waits for durable receipt");
         let (mode, reply) = emitted.into_iter().find_map(|e| match e.fx {
             Fx::App(AppFx::Preferences(PreferenceCmd::Choose(plx_media::route::Choice::RemoteControl(mode), reply))) => Some((mode, reply)),
             _ => None,
-        }).expect("choosing Off emits Choice::RemoteControl(Off)");
-        assert_eq!(mode, RemoteControl::Off);
+        }).expect("choosing On emits Choice::RemoteControl(On)");
+        assert_eq!(mode, RemoteControl::On);
         reply.send(ok).unwrap();
-        let emitted = drive(&mut page, tick(), off);
+        let emitted = drive(&mut page, tick(), on);
         assert_eq!(popped(&emitted), ok);
         assert_eq!(page.state.io.status.is_empty(), ok);
     }

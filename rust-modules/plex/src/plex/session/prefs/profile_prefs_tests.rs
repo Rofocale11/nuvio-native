@@ -894,8 +894,9 @@ fn remote_control_profile_pref_preserves_off_and_isolates_per_profile() {
     let kid = Seat::Seated { user: "kid".into(), stamp: STAMP.into() };
     let sibling = Seat::Seated { user: "sibling".into(), stamp: STAMP.into() };
     assert_eq!(stored_effective::<RemoteControlPref>(&tv, &kid), RemoteControl::Off);
-    assert_eq!(stored_effective::<RemoteControlPref>(&tv, &sibling), RemoteControl::On);
-    assert_eq!(stored_effective::<RemoteControlPref>(&tv, &Seat::Unseated), RemoteControl::On);
+    // Fork Nuvio: the companion is not offered, so an unset value is Off.
+    assert_eq!(stored_effective::<RemoteControlPref>(&tv, &sibling), RemoteControl::Off);
+    assert_eq!(stored_effective::<RemoteControlPref>(&tv, &Seat::Unseated), RemoteControl::Off);
 
     let serialized = serde_json::to_value(&tv.prefs).unwrap();
     let round_tripped: Preferences = serde_json::from_value(serialized).unwrap();
