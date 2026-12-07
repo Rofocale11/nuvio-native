@@ -2132,13 +2132,28 @@ fn cap_dims(w: c_int, h: c_int, box_w: c_int, box_h: c_int) -> Option<(c_int, c_
     (dw != w || dh != h).then_some((dw, dh))
 }
 
-fn downscale_owned(buf: &[u8], w: c_int, h: c_int, dw: c_int, dh: c_int) -> Option<(Box<[u8]>, c_int, c_int)> {
+/// Fork Nuvio: resize an owned decoded RGBA frame down to `dw`×`dh`, or hand it straight back when
+/// it cannot (a size that does not match the buffer, or non-positive dimensions) — the caller then
+/// draws the full-size picture rather than nothing.
+///
+/// **It takes the buffer by value on purpose.** `image::RgbaImage::from_raw` needs to own the
+/// pixels, and the old spelling (`&[u8]` + `to_vec()`) therefore duplicated the whole decoded frame
+/// on this device's slow core before resizing it: 8.3 MB for a 1920×1080 backdrop and 33 MB for a
+/// TMDB `original`, on every capped image. `Box<[u8]>::into_vec` reuses the allocation instead.
+fn downscale_owned(buf: Box<[u8]>, w: c_int, h: c_int, dw: c_int, dh: c_int) -> (Box<[u8]>, c_int, c_int) {
     if w <= 0 || h <= 0 || dw <= 0 || dh <= 0 {
-        return None;
+        return (buf, w, h);
     }
-    let img = image::RgbaImage::from_raw(w as u32, h as u32, buf.to_vec())?;
+    // `from_raw` is only fallible on a buffer that does not hold exactly `w`×`h` RGBA; checking
+    // the length first is what lets a mismatch hand the picture back untouched instead of losing it.
+    if (w as usize).saturating_mul(h as usize).saturating_mul(4) != buf.len() {
+        return (buf, w, h);
+    }
+    let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, buf.into_vec()) else {
+        return (Box::new([]), 0, 0);
+    };
     let scaled = image::imageops::resize(&img, dw as u32, dh as u32, image::imageops::FilterType::Triangle);
-    Some((scaled.into_raw().into_boxed_slice(), dw, dh))
+    (scaled.into_raw().into_boxed_slice(), dw, dh)
 }
 
 /// BACKGROUND worker: claim a request, read disk or fetch and decode off-lock, publish pixels.
@@ -2245,16 +2260,16 @@ fn poster_worker() {
                 }
             } else {
                 let loaded = load_art(client, srv, &key_s, cache_gen, decode_owned_rgba);
-                raw = loaded.art.and_then(|(dw, dh, buf)| {
+                raw = loaded.art.map(|(dw, dh, buf)| {
                     // Fork Nuvio: the old fork's oversized-art cap, now on owned buffers. Without
                     // it a btttr.cc card decode is a solo `Residency` take on every fast scroll.
-                    let capped = request_box(&key_s)
-                        .and_then(|(bw, bh)| cap_dims(dw, dh, bw, bh))
-                        .and_then(|(cw, ch)| downscale_owned(&buf, dw, dh, cw, ch));
-                    Some(match capped {
-                        Some((b, cw, ch)) => (cw, ch, b),
+                    match request_box(&key_s).and_then(|(bw, bh)| cap_dims(dw, dh, bw, bh)) {
+                        Some((cw, ch)) => {
+                            let (b, cw, ch) = downscale_owned(buf, dw, dh, cw, ch);
+                            (cw, ch, b)
+                        }
                         None => (dw, dh, buf),
-                    })
+                    }
                 });
                 trace::disk(idx, gen, if loaded.from_disk { "hit" } else { "net" });
                 stale = loaded.stale.map(|k| (client, k));
@@ -4704,5 +4719,23 @@ mod tests {
         assert_eq!(cap_dims(780, 1170, 250, 375), Some((250, 375)));
         assert_eq!(cap_dims(342, 513, 250, 375), None, "TMDB w342 already fits");
         assert_eq!(cap_dims(1920, 1080, 1280, 720), Some((1280, 720)));
+    }
+
+    /// The cap hands the decoded frame to `downscale_owned` BY VALUE, so the resize does not copy
+    /// a whole RGBA frame first: `to_vec()` duplicated 8.3 MB for a 1920×1080 backdrop and 33 MB
+    /// for a TMDB `original`, per capped image, on this device's slow core. The answer must not
+    /// change — exactly the requested box — and a buffer that does not hold `w`×`h` RGBA is handed
+    /// back untouched rather than dropped.
+    #[test]
+    fn a_capped_frame_is_resized_without_copying_it_first() {
+        let px = |w: usize, h: usize| -> Box<[u8]> {
+            (0..w * h).flat_map(|i| [i as u8, 0, 0, 255]).collect::<Vec<_>>().into_boxed_slice()
+        };
+        let (out, w, h) = downscale_owned(px(4, 4), 4, 4, 2, 2);
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(out.len(), 2 * 2 * 4, "the resized frame is the box, not the source");
+        let (out, w, h) = downscale_owned(px(4, 4), 8, 8, 2, 2);
+        assert_eq!((w, h), (8, 8), "a buffer that contradicts the declared size keeps it");
+        assert_eq!(out.len(), 4 * 4 * 4, "and keeps its pixels: nothing is thrown away");
     }
 }
