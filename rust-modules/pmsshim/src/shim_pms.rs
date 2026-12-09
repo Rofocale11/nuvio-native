@@ -734,6 +734,33 @@ fn synthetic_ident(rk: i64) -> Option<Ident> {
     })
 }
 
+/// The catalog-reading state, grouped: the in-memory per-catalog windows, the
+/// durable catalog-page cache (keyed by `ns`, which changes with the addon set
+/// and manifest declarations so a configuration change can never read a stale
+/// row), the Home shelf list, and the full browse list (**every
+/// `/hubs/nuvio/{i}` index is an index into `browse`**, so Home and
+/// Recommended must both build rows from it). Methods stay on `Shim` this
+/// slice (they need its backend/permits/hold); this struct owns only state.
+struct CatalogState {
+    windows: Mutex<HashMap<(String, Option<String>), Arc<Mutex<CatalogCache>>>>,
+    durable: crate::shim_catalog_cache::CatalogCache,
+    ns: std::sync::RwLock<String>,
+    list: Mutex<Option<(Instant, Vec<CatalogInfo>)>>,
+    browse: Mutex<Option<(Instant, Vec<CatalogInfo>)>>,
+}
+
+impl CatalogState {
+    fn new(store: Option<Arc<plx_nuvio_store::Store>>, initial_ns: String) -> Self {
+        CatalogState {
+            windows: Mutex::new(HashMap::new()),
+            durable: crate::shim_catalog_cache::CatalogCache::open(store),
+            ns: std::sync::RwLock::new(initial_ns),
+            list: Mutex::new(None),
+            browse: Mutex::new(None),
+        }
+    }
+}
+
 /// One catalog window's cache. Readers answer from `rows` under a bounded wait; the network work
 /// is done by one [`Shim::fill_catalog`] worker at a time (`filling`), which never holds this lock
 /// across a fetch, so a request can always take the rows that have already landed.
@@ -1057,17 +1084,9 @@ pub struct Shim {
     /// One addon-meta fetch per `(type, id)` at a time: the focus prefetch and the detail click
     /// it was warming would otherwise each ask the addon for the same title.
     meta_flight: crate::shim_flight::Flight,
-    catalogs: Mutex<HashMap<(String, Option<String>), Arc<Mutex<CatalogCache>>>>,
-    /// durable catalog pages. Keyed by `catalog_ns`, which changes with the
-    /// addon set and the manifests' catalog declarations, so a configuration change can never
-    /// read a stale row; content staleness is bounded by the 15-minute TTL.
-    catalog_cache: crate::shim_catalog_cache::CatalogCache,
-    catalog_ns: std::sync::RwLock<String>,
-    catalog_list: Mutex<Option<(Instant, Vec<CatalogInfo>)>>,
-    /// The full browse list, same cache shape. **Every `/hubs/nuvio/{i}` index is an index into
-    /// this list**, so Home and Recommended must both build their rows from it — a row's key has to
-    /// page the catalog the row previewed.
-    browse_list: Mutex<Option<(Instant, Vec<CatalogInfo>)>>,
+    /// Catalog windows, durable pages, namespace and browse/shelf lists
+    /// (see `CatalogState`).
+    catalog_state: CatalogState,
     /// The last card the shim built for a rating key, by `ratingKey`. A LISTING read
     /// (`/library/metadata/{rk1},{rk2},…`) is a row of cards the shim itself just handed out, so
     /// answering it from here costs nothing; resolving it through the addon's `meta` + TMDB costs
@@ -3549,13 +3568,13 @@ mod tmdb_metadata_tests {
             backend.clone(),
             Config { store: Some(temp_test_store()), ..Config::default() },
         ));
-        let ns = shim.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let ns = shim.catalog_state.ns.read().unwrap_or_else(|e| e.into_inner()).clone();
         let key = crate::shim_catalog_cache::CatalogCache::key(&ns, "a/movie/top", None);
-        shim.catalog_cache.put(&key, vec![MetaPreview {
+        shim.catalog_state.durable.put(&key, vec![MetaPreview {
             id: "tt-cached".into(), type_: "movie".into(), name: "Cached".into(), ..Default::default()
         }], true);
         // Simulate the process restart: the in-memory map is empty, the durable row is not.
-        shim.catalogs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        shim.catalog_state.windows.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let (rows, _) = shim.catalog_range("a/movie/top", None, None, None, 0, 10, Duration::ZERO);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "tt-cached");
@@ -3585,7 +3604,7 @@ mod tmdb_metadata_tests {
             retry_at: None,
             cv: Arc::new(Condvar::new()),
         }));
-        shim.catalogs
+        shim.catalog_state.windows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(k.clone(), Arc::clone(&entry));
@@ -3922,11 +3941,7 @@ impl Shim {
             subtitle_cache: crate::shim_subtitle_cache::SubtitleCache::open(store.clone()),
             addons_fp: Mutex::new(Some(initial_fp)),
             meta_flight: crate::shim_flight::Flight::default(),
-            catalogs: Mutex::new(HashMap::new()),
-            catalog_cache: crate::shim_catalog_cache::CatalogCache::open(store.clone()),
-            catalog_ns: std::sync::RwLock::new(initial_ns),
-            catalog_list: Mutex::new(None),
-            browse_list: Mutex::new(None),
+            catalog_state: CatalogState::new(store.clone(), initial_ns),
             cards: Mutex::new(HashMap::new()),
             play_queues: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
@@ -5370,7 +5385,7 @@ impl Shim {
         snapshot.home.iter().any(|c| {
             let key =
                 crate::shim_catalog_cache::CatalogCache::key(&snapshot.namespace, &c.key, None);
-            self.catalog_cache
+            self.catalog_state.durable
                 .get(&key)
                 .is_some_and(|answer| !answer.rows.is_empty())
         })
@@ -5433,7 +5448,7 @@ impl Shim {
         }) else {
             // A switch to a profile with the SAME addon set still has to end, and that profile
             // still needs its own snapshot for the next switch away from it.
-            let ns = self.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let ns = self.catalog_state.ns.read().unwrap_or_else(|e| e.into_inner()).clone();
             self.record_active_profile_catalogs(ns);
             self.release_hold_unless_pull_pending();
             return;
@@ -5456,7 +5471,7 @@ impl Shim {
             self.subtitle_cache.clear();
         }
         if previous.catalog != roles.catalog {
-            self.catalogs
+            self.catalog_state.windows
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
@@ -5464,9 +5479,9 @@ impl Shim {
             // rows are keyed by it, so no row from the old configuration can be read — but every
             // other profile's rows stay in the one store instead of being wiped on every change.
             let ns = catalog_namespace(self.backend.as_ref());
-            *self.catalog_ns.write().unwrap_or_else(|e| e.into_inner()) = ns;
-            *self.catalog_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *self.browse_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.catalog_state.ns.write().unwrap_or_else(|e| e.into_inner()) = ns;
+            *self.catalog_state.list.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.catalog_state.browse.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         if previous.stream != roles.stream {
             self.streams
@@ -5485,7 +5500,7 @@ impl Shim {
         // call has not cleared yet.
         self.bump_content();
         // The new set is fully applied: only now may catalog/hub reads touch the backend again.
-        let ns = self.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let ns = self.catalog_state.ns.read().unwrap_or_else(|e| e.into_inner()).clone();
         self.record_active_profile_catalogs(ns);
         self.release_hold_unless_pull_pending();
     }
@@ -5510,12 +5525,12 @@ impl Shim {
     /// release; the watchdog from [`Shim::arm_switch_hold_watchdog`] is the bound.
     // factored out so sign-in and a profile pick cannot drift on hold semantics.
     fn raise_switch_hold(&self, profile: u32, snapshot: Option<ProfileCatalogs>, log_line: &str) -> u64 {
-        self.catalogs
+        self.catalog_state.windows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        *self.catalog_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.browse_list.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.catalog_state.list.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.catalog_state.browse.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.streams
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -5602,7 +5617,7 @@ impl Shim {
                 .map(|s| s.home.clone())
                 .unwrap_or_default();
         }
-        let mut g = self.catalog_list.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.catalog_state.list.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, v)) = g.as_ref() {
             if at.elapsed() < CATALOG_TTL {
                 return v.clone();
@@ -5648,7 +5663,7 @@ impl Shim {
                 .map(|s| s.browse.clone())
                 .unwrap_or_default();
         }
-        let mut g = self.browse_list.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.catalog_state.browse.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, v)) = g.as_ref() {
             if at.elapsed() < CATALOG_TTL {
                 return v.clone();
@@ -5699,10 +5714,10 @@ impl Shim {
                 .unwrap_or((Vec::new(), 0));
         }
         let k = (key.to_string(), match_genre.or(fetch_genre).map(genre_key));
-        let ns = self.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let ns = self.catalog_state.ns.read().unwrap_or_else(|e| e.into_inner()).clone();
         let durable_key = crate::shim_catalog_cache::CatalogCache::key(&ns, &k.0, k.1.as_deref());
         let entry = {
-            let mut g = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.catalog_state.windows.lock().unwrap_or_else(|e| e.into_inner());
             let fresh = g.get(&k).is_some_and(|c| {
                 c.lock().unwrap_or_else(|e| e.into_inner()).at.elapsed() < CATALOG_TTL
             });
@@ -5711,7 +5726,7 @@ impl Shim {
                 // relaunch with unchanged addons then answers Home from redb, not from the addons.
                 // A stale row still seeds the entry. Its real `at` is preserved so the caller
                 // revalidates in the background while the shelf paints from local data.
-                let seeded = self.catalog_cache.get(&durable_key).map(|answer| {
+                let seeded = self.catalog_state.durable.get(&durable_key).map(|answer| {
                     let age = Duration::from_secs(now_secs().saturating_sub(answer.at) as u64);
                     CatalogCache {
                         at: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
@@ -5804,10 +5819,10 @@ impl Shim {
         let genre = genre.map(genre_key);
         let durable_key =
             crate::shim_catalog_cache::CatalogCache::key(namespace, key, genre.as_deref());
-        let Some(answer) = self.catalog_cache.get(&durable_key) else {
+        let Some(answer) = self.catalog_state.durable.get(&durable_key) else {
             return (Vec::new(), 0);
         };
-        self.catalog_cache.mark_stale(&durable_key);
+        self.catalog_state.durable.mark_stale(&durable_key);
         let mut ordered: Vec<&MetaPreview> = answer.rows.iter().collect();
         if let Some((kind, desc)) = sort.filter(|(kind, _)| *kind != CatalogSort::Popularity) {
             let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -5893,7 +5908,7 @@ impl Shim {
         k: &(String, Option<String>),
         entry: &Arc<Mutex<CatalogCache>>,
     ) -> bool {
-        self.catalogs
+        self.catalog_state.windows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(k)
@@ -6024,9 +6039,9 @@ impl Shim {
                     let c = entry.lock().unwrap_or_else(|e| e.into_inner());
                     (c.rows.clone(), c.exhausted)
                 };
-                let ns = self.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
+                let ns = self.catalog_state.ns.read().unwrap_or_else(|e| e.into_inner()).clone();
                 let durable_key = crate::shim_catalog_cache::CatalogCache::key(&ns, &k.0, k.1.as_deref());
-                self.catalog_cache.put(&durable_key, rows, exhausted);
+                self.catalog_state.durable.put(&durable_key, rows, exhausted);
             }
             self.catalog_gen.fetch_add(1, Ordering::Relaxed);
         }
@@ -10220,7 +10235,7 @@ impl Shim {
             return true;
         }
         let entry = {
-            let g = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
+            let g = self.catalog_state.windows.lock().unwrap_or_else(|e| e.into_inner());
             g.get(&(c.key.clone(), None)).cloned()
         };
         if let Some(entry) = entry {
@@ -10232,9 +10247,9 @@ impl Shim {
                 return true;
             }
         }
-        let ns = self.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let ns = self.catalog_state.ns.read().unwrap_or_else(|e| e.into_inner()).clone();
         let durable_key = crate::shim_catalog_cache::CatalogCache::key(&ns, &c.key, None);
-        self.catalog_cache.get(&durable_key).is_some_and(|answer| {
+        self.catalog_state.durable.get(&durable_key).is_some_and(|answer| {
             answer.rows.len() >= count
                 || (answer.exhausted
                     && now_secs().saturating_sub(answer.at) < CATALOG_TTL.as_secs() as i64)
@@ -10374,9 +10389,9 @@ impl Shim {
     /// The rows the viewer can currently see are put back with an old `at`, so shelves stay painted
     /// while the background fills replace them; catalogs not yet on screen start cold.
     pub fn refresh_catalogs(self: &Arc<Self>) {
-        let ns = self.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let ns = self.catalog_state.ns.read().unwrap_or_else(|e| e.into_inner()).clone();
         let mut keys: Vec<String> = self
-            .catalogs
+            .catalog_state.windows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .keys()
@@ -10388,11 +10403,11 @@ impl Shim {
         keys.sort();
         keys.dedup();
         for key in keys {
-            self.catalog_cache.mark_stale(&key);
+            self.catalog_state.durable.mark_stale(&key);
         }
         // The in-memory entries must also look stale, or `catalog_range` keeps answering from
         // them and never re-seeds (and therefore never revalidates) the marked durable rows.
-        for entry in self.catalogs.lock().unwrap_or_else(|e| e.into_inner()).values() {
+        for entry in self.catalog_state.windows.lock().unwrap_or_else(|e| e.into_inner()).values() {
             let mut c = entry.lock().unwrap_or_else(|e| e.into_inner());
             c.at = Instant::now() - CATALOG_TTL - Duration::from_secs(1);
             c.retry_at = None;
@@ -13927,7 +13942,7 @@ mod playback_regressions {
         let k = ("dup/movie/all".to_string(), None);
         let held = MetaPreview { id: "tt-held".into(), type_: "movie".into(), name: "Held".into(), ..Default::default() };
         let entry = dup_fill_entry(vec![held], false);
-        shim.catalogs.lock().unwrap().insert(k.clone(), Arc::clone(&entry));
+        shim.catalog_state.windows.lock().unwrap().insert(k.clone(), Arc::clone(&entry));
         shim.fill_catalog(Arc::clone(&entry), k, None, None, 10);
         let c = entry.lock().unwrap();
         let ids: Vec<(&str, &str)> = c.rows.iter().map(|r| (r.id.as_str(), r.name.as_str())).collect();
@@ -13943,7 +13958,7 @@ mod playback_regressions {
         let k = ("dup/movie/all".to_string(), None);
         let stale = MetaPreview { id: "tt-stale".into(), type_: "movie".into(), name: "Stale".into(), ..Default::default() };
         let entry = dup_fill_entry(vec![stale], true);
-        shim.catalogs.lock().unwrap().insert(k.clone(), Arc::clone(&entry));
+        shim.catalog_state.windows.lock().unwrap().insert(k.clone(), Arc::clone(&entry));
         shim.fill_catalog(Arc::clone(&entry), k, None, None, 10);
         let c = entry.lock().unwrap();
         let ids: Vec<(&str, &str)> = c.rows.iter().map(|r| (r.id.as_str(), r.name.as_str())).collect();
@@ -13976,7 +13991,7 @@ mod playback_regressions {
         let permits_before = *shim.permits.0.lock().unwrap_or_else(|e| e.into_inner());
         let entry = dup_fill_entry(Vec::new(), false);
         let k = ("panic/movie/all".to_string(), None);
-        shim.catalogs.lock().unwrap_or_else(|e| e.into_inner()).insert(k.clone(), Arc::clone(&entry));
+        shim.catalog_state.windows.lock().unwrap_or_else(|e| e.into_inner()).insert(k.clone(), Arc::clone(&entry));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             shim.fill_catalog(Arc::clone(&entry), k, None, None, 10);
         }));
@@ -15680,7 +15695,7 @@ mod catalog_selector_tests {
         let before = shim.catalog_generation();
 
         // Seed every in-memory, profile-scoped cache the switch drops with a stale row.
-        shim.catalogs
+        shim.catalog_state.windows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(
@@ -15701,9 +15716,9 @@ mod catalog_selector_tests {
             type_: "movie".into(),
             genres: Vec::new(),
         }];
-        *shim.catalog_list.lock().unwrap_or_else(|e| e.into_inner()) =
+        *shim.catalog_state.list.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((Instant::now(), stale_list.clone()));
-        *shim.browse_list.lock().unwrap_or_else(|e| e.into_inner()) =
+        *shim.catalog_state.browse.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((Instant::now(), stale_list));
         shim.streams.lock().unwrap_or_else(|e| e.into_inner()).insert(
             1,
@@ -15745,15 +15760,15 @@ mod catalog_selector_tests {
             "a client polling the generation must see the invalidation"
         );
         assert!(
-            shim.catalogs.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            shim.catalog_state.windows.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
             "the outgoing profile's cached rows are still present"
         );
         assert!(
-            shim.catalog_list.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            shim.catalog_state.list.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
             "the outgoing profile's catalog list is still cached"
         );
         assert!(
-            shim.browse_list.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            shim.catalog_state.browse.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
             "the outgoing profile's browse list is still cached"
         );
         assert!(
@@ -15984,7 +15999,7 @@ mod profile_switch_cache_tests {
         shim.addons_changed(); // records the active profile's first snapshot
 
         let other_key = crate::shim_catalog_cache::CatalogCache::key("ns-other", "b/movie/top", None);
-        shim.catalog_cache.put(&other_key, vec![preview("tt-other")], true);
+        shim.catalog_state.durable.put(&other_key, vec![preview("tt-other")], true);
         shim.store_profile_catalogs(2, &ProfileCatalogs {
             namespace: "ns-other".into(),
             home: vec![cat("b/movie/top")],
@@ -15995,7 +16010,7 @@ mod profile_switch_cache_tests {
         *backend.browse.lock().unwrap_or_else(|e| e.into_inner()) = vec![cat("a/movie/new")];
         shim.addons_changed();
 
-        let kept = shim.catalog_cache.get(&other_key).expect("another profile's rows were wiped");
+        let kept = shim.catalog_state.durable.get(&other_key).expect("another profile's rows were wiped");
         assert_eq!(kept.rows[0].id, "tt-other");
         let other = shim.load_profile_catalogs(2).expect("another profile's snapshot was wiped");
         assert_eq!(other.namespace, "ns-other");
@@ -16003,7 +16018,7 @@ mod profile_switch_cache_tests {
         let active = shim.load_profile_catalogs(1).expect("the active profile was not recorded");
         assert_eq!(
             active.namespace,
-            shim.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            shim.catalog_state.ns.read().unwrap_or_else(|e| e.into_inner()).clone(),
             "the active profile's namespace must follow the set that just landed"
         );
     }
@@ -16024,7 +16039,7 @@ mod profile_switch_cache_tests {
             browse: vec![cat("in/movie/top")],
         });
         let key = crate::shim_catalog_cache::CatalogCache::key("ns-target", "in/movie/top", None);
-        shim.catalog_cache.put(&key, vec![preview("tt-target")], true);
+        shim.catalog_state.durable.put(&key, vec![preview("tt-target")], true);
         let decls_before = backend.decl_calls.load(AOrdering::SeqCst);
         let pages_before = backend.page_calls.load(AOrdering::SeqCst);
 
@@ -16041,7 +16056,7 @@ mod profile_switch_cache_tests {
         assert_eq!(backend.page_calls.load(AOrdering::SeqCst), pages_before,
             "a fill fetched from the outgoing backend during the hold");
         assert!(
-            now_secs().saturating_sub(shim.catalog_cache.get(&key).unwrap().at)
+            now_secs().saturating_sub(shim.catalog_state.durable.get(&key).unwrap().at)
                 >= CATALOG_TTL.as_secs() as i64,
             "the seeded durable row must be stale so it revalidates after the hold"
         );
@@ -16065,7 +16080,7 @@ mod profile_switch_cache_tests {
         ));
         let shim = Arc::new(Shim::new(backend.clone(), store.cfg()));
         let before = shim.catalog_generation();
-        shim.catalogs
+        shim.catalog_state.windows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(
@@ -16080,9 +16095,9 @@ mod profile_switch_cache_tests {
                     cv: Arc::new(Condvar::new()),
                 })),
             );
-        *shim.catalog_list.lock().unwrap_or_else(|e| e.into_inner()) =
+        *shim.catalog_state.list.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((Instant::now(), vec![cat("out/movie/top")]));
-        *shim.browse_list.lock().unwrap_or_else(|e| e.into_inner()) =
+        *shim.catalog_state.browse.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((Instant::now(), vec![cat("out/movie/top")]));
 
         shim.begin_sign_in_hold(2);
@@ -16092,9 +16107,9 @@ mod profile_switch_cache_tests {
             "hold reads must target the account's resolved slot");
         assert_eq!(shim.catalog_generation(), before + 1,
             "the hold must move the generation clients poll");
-        assert!(shim.catalogs.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
-        assert!(shim.catalog_list.lock().unwrap_or_else(|e| e.into_inner()).is_none());
-        assert!(shim.browse_list.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(shim.catalog_state.windows.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(shim.catalog_state.list.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(shim.catalog_state.browse.lock().unwrap_or_else(|e| e.into_inner()).is_none());
         assert!(shim.hold_snapshot().override_catalogs.is_none(),
             "a fresh account has no durable shelves to paint during the hold");
         assert!(!shim.hold_has_paintable_shelves());
@@ -16175,7 +16190,7 @@ mod profile_switch_cache_tests {
             cv: Arc::new(Condvar::new()),
         }));
         let k = ("out/movie/top".to_string(), None);
-        shim.catalogs.lock().unwrap_or_else(|e| e.into_inner()).insert(k.clone(), Arc::clone(&entry));
+        shim.catalog_state.windows.lock().unwrap_or_else(|e| e.into_inner()).insert(k.clone(), Arc::clone(&entry));
         shim.fill_catalog(Arc::clone(&entry), k, None, None, 10);
         assert_eq!(shim.catalog_generation(), catalogs_before + 1, "the fill moved the client-visible generation");
 
@@ -16209,7 +16224,7 @@ mod profile_switch_cache_tests {
         shim.invalidate_for_profile_switch("nuvio-profile-2");
         assert!(!shim.hold_has_paintable_shelves());
         let key = crate::shim_catalog_cache::CatalogCache::key("ns-empty", "in/movie/top", None);
-        shim.catalog_cache.put(&key, vec![preview("tt-now")], true);
+        shim.catalog_state.durable.put(&key, vec![preview("tt-now")], true);
         assert!(shim.hold_has_paintable_shelves());
     }
 
