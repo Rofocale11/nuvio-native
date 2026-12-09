@@ -174,6 +174,13 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
   (`TMDB_FALLBACK_MAX` 512, `SUB_URL_MAX` 1024, `RESOLVED_URL_MAX` 512 in `shim_pms.rs`) are
   classed `work` the same way: hits refresh an entry's sequence so the playing item is never
   the eviction victim, and every eviction cost is a rebuild, a re-search, or a re-resolve.
+- `ci/module-layers.ini` — upstream-owned: `[pmsshim]` members gains `legacy` and `rating_key`
+  (with the why-comment inline, which ini comments allow) because the layer gate fails a new shim
+  module that is in no layer; both are pmsshim-internal modules from the quality stack (the
+  consolidated pre-redb migration readers and the typed ratingKey with its synthetic ranges).
+- `ci/list-caps.ini` — the `MAX_TRAILERS` section is re-keyed from `shim_pms.rs` to
+  `rating_key.rs`, keeping its `reach`/`open` classification and reason unchanged, because the
+  RatingKey slice moved the constant with the trailer arithmetic it bounds.
 - `play-feed/src/ff.rs` and `play-feed/src/ff_subs.rs` — upstream-owned: every
   `CStr::from_ptr(avcodec_get_name(...))` site now null-checks the name pointer first, because
   this FFmpeg build returns NULL for an id it does not name and `CStr::from_ptr(NULL)` is UB.
