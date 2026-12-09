@@ -1053,6 +1053,12 @@ pub(crate) mod focus_and_hit {
             .iter()
             .position(|(r, _, _)| edge_dist(*r) <= 2.0)
             .expect("the slab arrives ON the tracked card rect");
+        // Fork Nuvio: the travel is not truncated — arrival lands late in the fitted close
+        // (the morph-level pin `a_card_close_keeps_its_rows_for_the_travel` carries the
+        // content visibility; through this real screen the slab must still be travelling
+        // at tick ~12, not gone by tick 7 as the owner's "just disappears" reported).
+        assert!(arrival >= 11, "the slab travels until late in the close, arrived at tick {arrival}: {travelled:?}");
+        assert!(travelled.len() >= 12, "the close draws its full travel: {} frames", travelled.len());
         let (_, arrived_radius, arrived_alpha) = travelled[arrival];
         assert!(
             (arrived_radius - plx_ui::theme::STILL_RADIUS).abs() <= 1.0,

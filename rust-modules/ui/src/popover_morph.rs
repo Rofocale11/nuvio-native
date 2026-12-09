@@ -210,6 +210,14 @@ pub const A_GONE_AT: f32 = 0.04;
 /// ≈67 ms to within 4%: the content leaves over about three frames while the slab shrinks (the
 /// reference's rows are gone by 50-67 ms; the old 9000 had them gone in two frames, over a rect that held).
 pub const K_OUT: f32 = 6000.0;
+/// Fork Nuvio: the content-fade stiffness for a close into a non-capsule opener (a card,
+/// gated on `opener_corner`): the rows leave over ~200 ms — the slab's whole travel — instead
+/// of the pill's ~50 ms, so the panel visibly shrinks/fades INTO the card instead of vanishing
+/// and leaving a frost slab to shrink under whole art. It drives the separate `fade` spring
+/// only; `out` keeps [`K_OUT`] for every blend (slowing `out` itself was measured to drift
+/// the start rect off the card and arrive at radius 18, not the card's 12). Pill closes are
+/// untouched.
+pub const K_OUT_CARD: f32 = 450.0;
 /// The rows' LENS spring: they start at 0 when the glass first draws and ring past 1 to a ~12% peak at
 /// ~167 ms, as iOS's lens magnifies them (measured 2026-11-17, `series.md` "ROWS": 0.65 at 67 ms,
 /// 1.12 at 167, 1.0 by ~360), largest error against the table 0.016. Not the glass's height ratio.
@@ -482,6 +490,11 @@ pub struct Morph {
     rows: Spring,
     /// A close's content phase, the rows leaving: 0 = in, 1 = out ([`K_OUT`]); the glass stays frosted.
     out: Spring,
+    // Fork Nuvio: a non-capsule opener's (a card's) slower content fade ([`K_OUT_CARD`]),
+    // blended in by `out` in `frame` — `out` itself stays fast because it also drives every
+    // close blend (start rect, blob corner, radius), and slowing IT moved the start rect off
+    // the card for seconds of frames (measured: y drifted 23 px, arrival radius 18 not 12).
+    fade: Spring,
     /// The corner: 0 = the round lens (half the smaller side), 1 = the caller's panel radius
     /// ([`K_SHAPE`], released at [`SHAPE_AT`] on an open, back to 0 on a close).
     shape: Spring,
@@ -512,6 +525,7 @@ impl Morph {
             h: Spring::at(0.0),
             rows: Spring::at(ROWS_FROM),
             out: Spring::at(0.0),
+            fade: Spring::at(0.0),
             lens: Spring::at(0.0),
             shape: Spring::at(0.0),
             fold: Spring::at(0.0),
@@ -562,6 +576,8 @@ impl Morph {
             self.closing = false;
             self.out.step(0.0, K_OUT, dt);
             self.out.land_if_still(0.0, still);
+            self.fade.step(0.0, K_OUT, dt);
+            self.fade.land_if_still(0.0, still);
             self.fold.step(0.0, K_FOLD, dt);
             self.fold.land_if_still(0.0, still);
             let mut dt_w = dt;
@@ -595,6 +611,11 @@ impl Morph {
         }
         self.out.step(1.0, K_OUT, dt);
         self.out.land_if_still(1.0, still);
+        // Fork Nuvio: the card content fade (see `fade`): stepped here so an interrupted
+        // close carries its partial fade into a re-open from the same spring.
+        let k_fade = if self.opener_corner.is_some() { K_OUT_CARD } else { K_OUT };
+        self.fade.step(1.0, k_fade, dt);
+        self.fade.land_if_still(1.0, still);
         self.w.step(CLOSE_W_TARGET, K_CLOSE_W, dt);
         self.w.land_if_still(CLOSE_W_TARGET, still);
         self.h.step(CLOSE_H_TARGET, K_CLOSE_H, dt);
@@ -635,7 +656,7 @@ impl Morph {
     /// frame, so the settled panel stops being settled with it.
     pub fn settled(&self) -> bool {
         [&self.w, &self.h, &self.rows, &self.lens, &self.shape].iter().all(|s| s.pos == 1.0 && s.vel == 0.0)
-            && [&self.out, &self.fold].iter().all(|s| s.pos == 0.0 && s.vel == 0.0)
+            && [&self.out, &self.fade, &self.fold].iter().all(|s| s.pos == 0.0 && s.vel == 0.0)
     }
 
     /// The draw state now, for the opener rect `from` (`None` = the fade+scale fallback) and the
@@ -656,6 +677,17 @@ impl Morph {
         // glass's own cross-in is still short of whole, and a row must never be the surface's only
         // content): `ground_alpha` is the glass's alpha, each branch below states its own.
         let rows = ramp(progress, ROWS_FROM_AT, ROWS_OPAQUE_AT) * (1.0 - out);
+        // Fork Nuvio: on a card close the rows do not ride `progress` down either — the width
+        // spring reaches 0 by ~frame 7 (its target overshoots past the card), which would take
+        // the ramp to ~0 while the slab's height is still travelling to ~frame 12. Blended by
+        // the fast `out` spring from the ramp form to the card's slow `(1 - fade)`: an open is
+        // bit-identical (out = fade = 0), an interrupted close picks the fade up from wherever
+        // the blend had reached, and the rows stay present (shrinking with the slab, clipped
+        // by its rect) for the travel instead of vanishing in the first ~4 frames.
+        let rows = match self.opener_corner {
+            Some(_) => lerp_f(rows, 1.0 - self.fade.pos.clamp(0.0, 1.0), smooth(out, 0.0, 0.4)),
+            None => rows,
+        };
         // A close's dim follows the (slower) HEIGHT and is out when the slab is gone
         let dim = dim_at(lerp_f(progress, ph, smooth(out, 0.0, 1.0))) * (1.0 - fold);
         let Some(f) = from else {
@@ -764,7 +796,12 @@ impl Morph {
         // last fifth — three frames at 60 fps, which is the owner's blink. The blob's first
         // frame is still alpha 0 (it is born as glass, over the still-covered card).
         let close_alpha = match self.opener_corner {
-            Some(_) => smooth(fold, OPENER_BACK_FROM, 1.0).max(smooth(sb, BLOB_BORN, 1.0)).max(smooth(1.0 - progress, 0.25, 1.0)),
+            // The travel term reads the HEIGHT spring (`ph`), not `progress`: the width reaches
+            // the card by ~frame 7 while the height converges to ~frame 12, and `progress`
+            // (the min) hitting 0 made the landing art whole four frames before the slab
+            // arrived — the tail then travelled under opaque art and read as a freeze. An
+            // open has c = 0 and never reads this term.
+            Some(_) => smooth(fold, OPENER_BACK_FROM, 1.0).max(smooth(sb, BLOB_BORN, 1.15)).max(smooth(1.0 - ph, 0.4, 1.0)),
             None => smooth(fold, OPENER_BACK_FROM, 1.0),
         };
         Frame {
@@ -1836,13 +1873,62 @@ mod tests {
         }
         assert!(uncovered <= 1, "at most the blob's born frame lacks the landing copy, got {uncovered} uncovered frames");
         // The landing copy is substantially present while the blob is still re-forming
-        // (half its final size), not only in the fold's tail.
+        // (half its final size), not only in the fold's tail. Retimed with the rows pin
+        // below: the art now tracks the HEIGHT travel (whole at arrival, frame 12) rather
+        // than completing at frame 7 with the width, so at blob-65% it stands at ~0.38 —
+        // still landing over the re-forming blob, no longer whole while the slab travels.
         let reforming = drawn.iter().find(|f| f.merge.is_some_and(|b| b.rect.w > 0.65 * CARD.w)).expect("the blob re-forms");
-        assert!(reforming.opener_alpha > 0.45, "the art is landing over the re-forming blob: {reforming:?}");
+        assert!(reforming.opener_alpha > 0.3, "the art is landing over the re-forming blob: {reforming:?}");
         // And it is whole (within a frame's step) while glass still draws: no blink at hand-back.
         let last_drawn = drawn.last().expect("drawn frames");
         assert!(last_drawn.opener_alpha > 0.95, "the last glass frame already wears the art whole: {last_drawn:?}");
         assert!(last_drawn.merge.is_some(), "the blob is there to hand back on the last drawn frame");
+    }
+
+    /// Fork Nuvio: **a card close keeps its rows for the travel** (owner TV verdict on the
+    /// v2 close: "it just disappears"). Measured before this pin at 60 fps on this geometry
+    /// (panel top-flush with the 420x236 card, 560x340): the close handed back at step 14
+    /// (233 ms, the pill's fitted duration) but `content_alpha` was 0.63 -> 0.27 -> 0.09 ->
+    /// 0.02 -> 0.005 by frame 4, and the landing art was already whole at frame 7 while the
+    /// slab's height was still converging to frame 12 — so ~8 of 13 drawn frames were a
+    /// shrinking frost rectangle under opaque art, with no positional travel to read (the
+    /// panel stands top-flush ON the card). The card's rows now fade on the slow `fade`
+    /// spring and the art tracks the HEIGHT spring, so the panel visibly shrinks/fades into
+    /// the card over the whole travel; the rect, corner, arrival and hand-back frame are
+    /// unchanged, and a pill close (no opener corner) is byte-identical (`the_close_…`).
+    #[test]
+    fn a_card_close_keeps_its_rows_for_the_travel() {
+        const CARD: Rect = Rect::new(600.0, 750.0, 420.0, 236.0);
+        const PANEL: Rect = Rect::new(600.0, 750.0, 560.0, 340.0);
+        let mut m = Morph::new();
+        m.set_opener_radius(12.0);
+        for _ in 0..120 { m.step(true, DT); }
+        let mut drawn: Vec<Frame> = Vec::new();
+        for _ in 0..40 {
+            m.step(false, DT);
+            let f = m.frame(Some(CARD), PANEL, RAD);
+            if m.closed() { break; }
+            drawn.push(f);
+        }
+        assert!(m.closed(), "the close lands");
+        // Duration unchanged: 13 drawn frames, hand-back on step 14 (233 ms at 60 fps).
+        assert_eq!(drawn.len(), 13, "the close keeps the fitted 233 ms duration");
+        // Content rides the travel: still clearly present past the midpoint (frame 6 of
+        // 0..12), still faintly present at arrival, monotonic after the first frame.
+        assert!(drawn[6].content_alpha >= 0.25, "rows visible mid-travel: {:?}", drawn[6]);
+        assert!(drawn[10].content_alpha >= 0.08, "rows visible late in the travel: {:?}", drawn[10]);
+        assert!(drawn[12].content_alpha > 0.03, "rows still present at arrival: {:?}", drawn[12]);
+        for w in drawn.windows(2) {
+            assert!(w[1].content_alpha <= w[0].content_alpha + 1e-6, "content fades monotonically: {} -> {}", w[0].content_alpha, w[1].content_alpha);
+            assert!((w[1].opener_alpha - w[0].opener_alpha).abs() <= 0.35, "art steps stay bounded: {} -> {}", w[0].opener_alpha, w[1].opener_alpha);
+        }
+        // Arrival is still exact: on the card rect, at the card's corner, art whole — and
+        // the art was NOT whole four frames early (the v2 freeze-then-pop signature).
+        let arrived = &drawn[12];
+        assert_eq!(arrived.rect, CARD);
+        assert!((arrived.radius - 12.0).abs() <= 1.0, "corner at arrival: {arrived:?}");
+        assert!(arrived.opener_alpha >= 0.9, "art whole at arrival: {arrived:?}");
+        assert!(drawn[7].opener_alpha < 0.75, "art not whole while the height still travels: {:?}", drawn[7]);
     }
 
     /// The glass the painter receives on a close frame: the slab A (`Frame::rect`) joined to the opener's
