@@ -89,8 +89,8 @@ Every call returns immediately; the app polls. Ids are 40-character lowercase in
 | `open(magnet, ih)` | add the torrent once; 0 = ok or already open |
 | `files(ih)` | file count; `-1` metadata still in flight, `-2` failed |
 | `stream(ih, idx, url)` | `1` ready, `0` preparing, `-1` failed; fills a loopback URL |
-| `error`, `stats`, `limits`, `window`, `setting`, `relocate`, `restored`, `remove`, `remove_all` | diagnostics and controls |
-| Fork Nuvio / API 5: `stop_stream(ih, idx)` | stop ONE prepared file stream without removing its torrent; exposed but not currently called — the season-pack switch relies on the engine stopping the previous stream in place (explicit `stop_stream` cleanup was tried and reverted) |
+| `error`, `stats`, `limits`, `window`, `setting`, `relocate`, `restored`, `remove`, `remove_all` | diagnostics and controls (C ABI; the Rust `window`/`relocate` wrappers were removed — their ABI fields are retained only for the version-gated table shape, not exposed) |
+| Fork Nuvio / API 5: `stop_stream(ih, idx)` | stop ONE prepared file stream without removing its torrent; Rust wrapper removed, not exposed — the ABI field is retained only for the version-gated table shape. The season-pack switch relies on the engine stopping the previous stream in place (explicit `stop_stream` cleanup was tried and reverted) |
 
 `libsbengine`'s `nuvio_engine_config` is set to the **SOFT** profile (35 peers, 35 connections
 per second), limited upload (2 MiB/s), and **zero** stream-inactivity / warm-torrent timeouts:
@@ -101,7 +101,7 @@ a paused stream must still be there, and the app decides when it ends. App-side 
 | Streaming window (disk/RAM payload) | 32 MiB | ~10 s of lookahead at the ~24 Mbit/s measured on the set; engine minimum is 24 MiB |
 | Verified-piece memory cache | 8 MiB | a second copy of window bytes for fast re-reads |
 | Total | 40 MiB | both are **RAM** on the TV; the set measured 78 MB `MemAvailable` mid-film at the old 72 MiB setting |
-| Segment size | 0 | per-torrent files with hole punching; `relocate()` switches to segment files for storage that cannot punch holes (FAT32) |
+| Segment size | 0 | per-torrent files with hole punching; the C ABI `relocate()` switches to segment files for storage that cannot punch holes (FAT32), but no Rust wrapper is exposed for it (ABI field retained only for the table shape) |
 
 `sbengine.rs::budget_tests` fails if the total rises above 40 MiB or the window holds less than
 8 s at 25 Mbit/s. Changing either constant requires device memory evidence first.

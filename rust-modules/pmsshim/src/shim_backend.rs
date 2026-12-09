@@ -836,12 +836,20 @@ mod rated_meta_tests {
         assert!(rated.is_none());
     }
 
-    /// Network check, run by hand (`cargo test -p plx_pmsshim --lib rated_meta -- --ignored`),
-    /// never in CI: the endpoint is public and needs no account.
+    /// Network check, run by hand (`PLX_LIVE_NETWORK=1 cargo test -p plx_pmsshim --lib rated_meta -- --ignored`),
+    /// never in CI: the endpoint is public and needs no account. Without the env
+    /// prerequisite it panics by name rather than passing silently (or failing
+    /// obscurely offline), so an `--ignored` run is never vacuous evidence.
     #[test]
-    #[ignore]
+    #[ignore = "needs live network to the public fallback addons; set PLX_LIVE_NETWORK=1"]
     fn live_fallback_answers_a_rating() {
-        let meta = rated_meta(fallback_set(), "movie", "tt0133093", &mut Vec::new()).expect("a rated meta");
+        assert_eq!(
+            std::env::var("PLX_LIVE_NETWORK").as_deref(),
+            Ok("1"),
+            "missing prerequisite: PLX_LIVE_NETWORK=1 (live network access to the public Cinemeta/Nuvio Catalog fallback addons)"
+        );
+        let meta = rated_meta(fallback_set(), "movie", "tt0133093", &mut Vec::new())
+            .expect("missing prerequisite: live network access to the public Cinemeta/Nuvio Catalog fallback addons returned no rated meta");
         assert!(meta.certification.as_deref().is_some_and(|c| !c.trim().is_empty()));
     }
 }

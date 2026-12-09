@@ -20,9 +20,10 @@
 //! process: `torrent_server()` returns `None` and `shim_media::rank` drops every
 //! torrent and magnet stream. There is no Node fallback on that install.
 //!
-//! API 5 appends `stop_stream`. It is available for a future in-place file
-//! switch, but the shipping path lets the engine replace the old file's stream itself: both
-//! `stop_stream` and remove + re-open broke the Next handoff on the stable set.
+//! API 5 appends `stop_stream`. The ABI field is retained for the version-gated
+//! table shape, but no Rust wrapper is exposed for it (likewise `window` and
+//! `relocate`): the shipping path lets the engine replace the old file's stream itself, and
+//! both `stop_stream` and remove + re-open broke the Next handoff on the stable set.
 //!
 //! # Build
 //!
@@ -142,6 +143,8 @@ pub struct EngineStats {
 
 // The function-pointer table `sbe_get` returns. `#[repr(C)]` and the field order
 // must mirror `sbe_api` in sbengine.h exactly; a mismatch here is silent UB.
+// The `window`, `relocate` and `stop_stream` fields are retained for that shape
+// only: they have no Rust wrappers and no production callers.
 #[repr(C)]
 struct EngineApi {
     api: unsafe extern "C" fn() -> c_int,
@@ -832,18 +835,6 @@ pub fn remove(ih: &str) {
     }
 }
 
-/// stop ONE prepared file stream on a torrent, leaving the torrent and its
-/// swarm alive. Available for a future in-place switch; the shipping season-pack path lets the
-/// engine's own `register_stream` replace the old file's stream. Stopping the last stream made
-/// the engine unload the torrent (`EAGAIN`), and remove + re-open failed with an empty resolve
-/// error right after the re-add.
-pub fn stop_stream(ih: &str, idx: u32) -> Result<(), String> {
-    let a = api().ok_or_else(|| "engine unavailable".to_string())?;
-    let c_ih = c_string(ih).ok_or_else(|| "invalid info hash".to_string())?;
-    let rc = unsafe { (a.stop_stream)(c_ih.as_ptr(), idx) };
-    if rc == 0 { Ok(()) } else { Err(error(ih)) }
-}
-
 /// Remove every torrent and its payload.
 pub fn remove_all() {
     if let Some(a) = api() {
@@ -889,29 +880,11 @@ pub fn resume_foreground() {
     }
 }
 
-/// Set the streaming-window size (payload bytes kept around the playhead).
-pub fn window(bytes: u64) {
-    if let Some(a) = api() {
-        unsafe { (a.window)(bytes) };
-    }
-}
-
 /// Apply one libtorrent setting by name (int or bool); 0 == applied.
 pub fn setting(name: &str, value: c_int) -> bool {
     match api() {
         Some(a) => match c_string(name) {
             Some(c_name) => unsafe { (a.setting)(c_name.as_ptr(), value) == 0 },
-            None => false,
-        },
-        None => false,
-    }
-}
-
-/// Point the payload at another folder (0 == queued). Streams keep their address.
-pub fn relocate(cache_dir: &str, segment_bytes: u64) -> bool {
-    match api() {
-        Some(a) => match c_string(cache_dir) {
-            Some(c_dir) => unsafe { (a.relocate)(c_dir.as_ptr(), segment_bytes) == 0 },
             None => false,
         },
         None => false,
