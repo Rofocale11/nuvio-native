@@ -316,9 +316,16 @@ fn cell_rect(x: f32) -> Rect {
 
 /// The strip, as the PAGE pass draws it. `scale` is each cell's pop spring and `dip` the press
 /// machine's factor for its still (`PressRead::dip_of`; `1.0` for every cell but the pressed one),
-/// so a press dips the page's own copy as it dips a card. `left_out` names the cell a surface lifts
-/// out of the dim (`DrawFrame::leaves_out`): the page draws NOTHING of it, still or label plate,
-/// because the opener lift ([`draw_focused`]) is its only copy.
+/// so a press dips the page's own copy as it dips a card. `left_out` names the ROW of a cell a
+/// surface lifts out of the dim (`DrawFrame::leaves_out` on that row's engine elem): the page
+/// draws nothing of THAT row — still art or label plate — because the opener lift
+/// ([`draw_focused`]) is its only copy, while the cell's other row stays in the pass, dimmed
+/// under the scrim beside the panel that does not cover it.
+// Fork Nuvio: row-granular, where this used to skip the whole cell. The morphing Streams
+// picker CONSUMES its opener only while closing (the lift fades the cell in over the
+// re-forming blob as the slab drains into it); a cell is larger than the panel laid over its
+// pill, so whole-cell leave-out erased the uncovered remainder (the synopsis under a
+// still-press panel) for as long as the lift stood.
 #[allow(clippy::too_many_arguments)]
 pub fn draw(
     p: Painter,
@@ -328,7 +335,8 @@ pub fn draw(
     focused: Option<(usize, Row)>,
     scale: impl Fn(usize) -> f32,
     dip: impl Fn(usize) -> f32,
-    left_out: impl Fn(usize) -> bool,
+    // Fork Nuvio: the row a surface lifts out of this pass (`None` in the cell), per `draw`'s doc.
+    left_out: impl Fn(usize) -> Option<Row>,
     lift: impl Fn(usize) -> TextLift,
     measure: &dyn plx_machine::machine::Measure,
     meta: plx_data::metadata::MetadataView<'_>,
@@ -353,10 +361,7 @@ pub fn draw(
             plx_ui::placeholder::skeleton(p, plx_ui::placeholder::Reason::CardSkeleton, "", cell_rect(x), CARD_RADIUS);
             continue;
         };
-        if left_out(i) {
-            continue;
-        }
-        draw_cell(p, d, i, ep, focused, scale(i), dip(i), &lift(i), cap_top, measure);
+        draw_cell(p, d, i, ep, focused, scale(i), dip(i), &lift(i), cap_top, measure, left_out(i));
         if reloading {
             plx_ui::placeholder::note(p, plx_ui::placeholder::Reason::StaleEpisodes, &ep.rk);
             plx_ui::placeholder::stale_cover(p, cell_rect(x), CARD_RADIUS);
@@ -388,6 +393,15 @@ pub fn draw_focused(
         1.0
     };
     let cell = p.alpha(stale).translate(-scroll, top);
+    // Fork Nuvio: the lift redraws ONLY the opener row — `row` is the lifted row (the match on
+    // `Located::Episode(i, row)` in `redraw_focused` carries it), so the other row is skipped
+    // here and stays only in the page pass, dimmed. On the Streams picker's close the drain
+    // lands as the art card alone (owner: "animating to the art card only"); the synopsis
+    // never sharpens in as part of the landing copy.
+    let skip = Some(match row {
+        Row::Still => Row::Text,
+        Row::Text => Row::Still,
+    });
     draw_cell(
         cell,
         d,
@@ -399,6 +413,7 @@ pub fn draw_focused(
         lift,
         kicker_cap_top(),
         measure,
+        skip,
     );
     if reloading {
         plx_ui::placeholder::note(cell, plx_ui::placeholder::Reason::StaleEpisodes, &episode.rk);
@@ -423,6 +438,8 @@ fn draw_cell(
     lift: &TextLift,
     kicker_cap_top: f32,
     measure: &dyn plx_machine::machine::Measure,
+    // Fork Nuvio: the row this pass leaves out (the opener the lift owns); the other row draws.
+    skip: Option<Row>,
 ) {
     let x = strip_x(i);
     let still_focused = focused == Some((i, Row::Still));
@@ -432,139 +449,147 @@ fn draw_cell(
     let focused_here = still_focused || pop > 0.0;
     let drawn_scale = scale * dip;
     let card = Rect::new(x, -theme::EP_CARD_FOCUS_LIFT * widgets::pop_factor(drawn_scale, theme::EP_CARD_FOCUS_SCALE), W, H);
-    #[cfg(feature = "devtriggers")]
-    plx_ui::card_probe::begin_card();
-    widgets::draw_card_peaked(
-        p,
-        card,
-        d.sid.raw(),
-        &ep.thumb,
-        (640, 360),
-        CARD_RADIUS,
-        focused_here,
-        drawn_scale,
-        theme::EP_CARD_FOCUS_SCALE,
-    );
-    let drawn = if focused_here {
-        card.scaled(drawn_scale)
-    } else {
-        card
-    };
-    // `plxnative-focusx`: the strip is not a `cards::Shelf`, so it reports its focused still itself.
-    #[cfg(feature = "devtriggers")]
-    if still_focused && !p.is_recording() {
-        let at = p.to_screen(drawn).0;
-        plx_ui::card_probe::focused(at.x, at.y, at.w, i, d.episodes.len(), i);
-    }
-    let st = state(ep);
-    widgets::art_scrim(
-        p,
-        drawn,
-        CARD_RADIUS,
-        widgets::STILL_SCRIM_H_1,
-        widgets::STILL_SCRIM_A,
-    );
-    // The strip's footer: no show name (the page is inside one season of one show), no episode tag,
-    // and no focus cue (every cell plays, and the focus pop is the cue). Watched = the length and a
-    // muted tick; in progress = "Nm left" and the amber bar; not started = the length alone.
-    still_footer::draw_footer(
-        p,
-        drawn,
-        "",
-        &Footer {
-            tag: "",
-            status: &st.label,
-            right: match (st.progress, st.glyph) {
-                (Some(frac), _) => Right::Bar(frac),
-                (None, Glyph::Watched) => Right::Tick,
-                (None, _) => Right::None,
+    // Fork Nuvio: a lifted Still opener owns the art (card, scrim, footer, mark); the lift
+    // redraws the opener row only, this pass draws the label block alone (dimmed beside the panel).
+    if skip != Some(Row::Still) {
+        #[cfg(feature = "devtriggers")]
+        plx_ui::card_probe::begin_card();
+        widgets::draw_card_peaked(
+            p,
+            card,
+            d.sid.raw(),
+            &ep.thumb,
+            (640, 360),
+            CARD_RADIUS,
+            focused_here,
+            drawn_scale,
+            theme::EP_CARD_FOCUS_SCALE,
+        );
+        let drawn = if focused_here {
+            card.scaled(drawn_scale)
+        } else {
+            card
+        };
+        // `plxnative-focusx`: the strip is not a `cards::Shelf`, so it reports its focused still itself.
+        #[cfg(feature = "devtriggers")]
+        if still_focused && !p.is_recording() {
+            let at = p.to_screen(drawn).0;
+            plx_ui::card_probe::focused(at.x, at.y, at.w, i, d.episodes.len(), i);
+        }
+        let st = state(ep);
+        widgets::art_scrim(
+            p,
+            drawn,
+            CARD_RADIUS,
+            widgets::STILL_SCRIM_H_1,
+            widgets::STILL_SCRIM_A,
+        );
+        // The strip's footer: no show name (the page is inside one season of one show), no episode tag,
+        // and no focus cue (every cell plays, and the focus pop is the cue). Watched = the length and a
+        // muted tick; in progress = "Nm left" and the amber bar; not started = the length alone.
+        still_footer::draw_footer(
+            p,
+            drawn,
+            "",
+            &Footer {
+                tag: "",
+                status: &st.label,
+                right: match (st.progress, st.glyph) {
+                    (Some(frac), _) => Right::Bar(frac),
+                    (None, Glyph::Watched) => Right::Tick,
+                    (None, _) => Right::None,
+                },
+                cue: None,
+                focus: 0.0,
+                place: still_footer::Place::InArt,
             },
-            cue: None,
-            focus: 0.0,
-            place: still_footer::Place::InArt,
-        },
-        measure,
-    );
-    // VER-7 D3 E: an episode with two or more files wears the sheets mark and the count at the
-    // still's top-left. It rides the still's own drawn rect (the pop included), on a 250 tile's
-    // ratios (`CARD_W`), so it is the watched tick's size, not a 420 still's.
-    widgets::versions_mark(
-        p,
-        drawn,
-        CARD_RADIUS,
-        drawn.w * plx_ui::consts::CARD_W / W,
-        ep.versions.len(),
-        measure,
-    );
+            measure,
+        );
+        // VER-7 D3 E: an episode with two or more files wears the sheets mark and the count at the
+        // still's top-left. It rides the still's own drawn rect (the pop included), on a 250 tile's
+        // ratios (`CARD_W`), so it is the watched tick's size, not a 420 still's.
+        widgets::versions_mark(
+            p,
+            drawn,
+            CARD_RADIUS,
+            drawn.w * plx_ui::consts::CARD_W / W,
+            ep.versions.len(),
+            measure,
+        );
+    }
 
     // Every episode's label block draws in the same ink; focus is marked by the shared
     // `ui::text_lift` treatment. The plate shows while the still pops or the text is lifted; the
     // scale and shadow belong to the text stop alone, and the still above does not follow them.
-    let text_top = H + META_TOP;
-    let (date_y, summary_y, content_h_with_pad) = meta_layout(ep, measure);
-    let text_x = x + PLATTER_PAD;
-    let labels = |p: Painter| {
-        if let Ok(kicker) = CString::new(plx_ui::fmt::episode_card_kicker(ep.index)) {
-            p.text(
-                kicker.as_ptr(),
-                text_x,
-                text_top,
-                theme::size::CAPTION,
-                theme::EP_META_INK,
-                0,
-                1,
-            );
-        }
-        TextView::new(&ep.title, theme::size::BODY, theme::EP_TITLE_INK)
-        .bold()
-        .with_measure(measure)
-        .leading(TITLE_LEAD)
-        .max_lines(2)
-        .draw(p, Rect::new(text_x, text_top + TITLE_DY, TEXT_W, 0.0));
-        if !ep.summary.is_empty() {
-            TextView::new(&ep.summary, theme::size::CAPTION, theme::EP_SUMMARY_INK)
-            .with_measure(measure)
-            .leading(SUMMARY_LEAD)
-            .max_lines(SUMMARY_MAX_LINES)
-            .draw(p, Rect::new(text_x, text_top + summary_y, TEXT_W, 0.0));
-        }
-        let date = plx_ui::fmt::pretty_date(&ep.aired, 0);
-        if let Ok(date) = CString::new(date) {
-            let width = p.text(
-                date.as_ptr(),
-                text_x,
-                text_top + date_y,
-                theme::size::MICRO,
-                theme::EP_META_INK,
-                0,
-                0,
-            );
-            if !ep.rating.is_empty() {
-                let (top, baseline) = plx_gfx::text::text_cap_band(theme::size::MICRO, 0);
-                // The date run, one SM, then the chip: the chip's left edge is the marker's x.
-                let run = [Item::new(width), Item::new(0.0)];
-                let chip_x = HStack::new(&run, theme::space::SM, Align::Leading(text_x)).span(1).map_or(text_x, |(x, _)| x);
-                plx_ui::widgets::keyline_chip(
-                    p,
-                    chip_x,
-                    text_top + date_y + (top + baseline) * 0.5,
-                    &ep.rating,
+    // Fork Nuvio: a lifted Text opener owns the label block (title + synopsis); the lift
+    // redraws the opener row only, this pass draws the still alone (dimmed beside the panel).
+    if skip != Some(Row::Text) {
+        let text_top = H + META_TOP;
+        let (date_y, summary_y, content_h_with_pad) = meta_layout(ep, measure);
+        let text_x = x + PLATTER_PAD;
+        let labels = |p: Painter| {
+            if let Ok(kicker) = CString::new(plx_ui::fmt::episode_card_kicker(ep.index)) {
+                p.text(
+                    kicker.as_ptr(),
+                    text_x,
+                    text_top,
+                    theme::size::CAPTION,
                     theme::EP_META_INK,
-                    measure,
+                    0,
+                    1,
                 );
             }
+            TextView::new(&ep.title, theme::size::BODY, theme::EP_TITLE_INK)
+            .bold()
+            .with_measure(measure)
+            .leading(TITLE_LEAD)
+            .max_lines(2)
+            .draw(p, Rect::new(text_x, text_top + TITLE_DY, TEXT_W, 0.0));
+            if !ep.summary.is_empty() {
+                TextView::new(&ep.summary, theme::size::CAPTION, theme::EP_SUMMARY_INK)
+                .with_measure(measure)
+                .leading(SUMMARY_LEAD)
+                .max_lines(SUMMARY_MAX_LINES)
+                .draw(p, Rect::new(text_x, text_top + summary_y, TEXT_W, 0.0));
+            }
+            let date = plx_ui::fmt::pretty_date(&ep.aired, 0);
+            if let Ok(date) = CString::new(date) {
+                let width = p.text(
+                    date.as_ptr(),
+                    text_x,
+                    text_top + date_y,
+                    theme::size::MICRO,
+                    theme::EP_META_INK,
+                    0,
+                    0,
+                );
+                if !ep.rating.is_empty() {
+                    let (top, baseline) = plx_gfx::text::text_cap_band(theme::size::MICRO, 0);
+                    // The date run, one SM, then the chip: the chip's left edge is the marker's x.
+                    let run = [Item::new(width), Item::new(0.0)];
+                    let chip_x = HStack::new(&run, theme::space::SM, Align::Leading(text_x)).span(1).map_or(text_x, |(x, _)| x);
+                    plx_ui::widgets::keyline_chip(
+                        p,
+                        chip_x,
+                        text_top + date_y + (top + baseline) * 0.5,
+                        &ep.rating,
+                        theme::EP_META_INK,
+                        measure,
+                    );
+                }
+            }
+        };
+        let plate_factor = pop.max(lift.factor());
+        if plate_factor <= 0.0 {
+            return labels(p);
         }
-    };
-    let plate_factor = pop.max(lift.factor());
-    if plate_factor <= 0.0 {
-        return labels(p);
+        // Hug the content: the top sits `PLATTER_PAD` above the kicker's cap-top, the bottom
+        // `PLATTER_PAD` below the date/rating row `meta_layout` measured to.
+        let platter_top = text_top + kicker_cap_top - PLATTER_PAD;
+        let content_h = content_h_with_pad - META_BOTTOM_PAD - kicker_cap_top;
+        let platter = Rect::new(x, platter_top, W, content_h + 2.0 * PLATTER_PAD);
+        plx_ui::text_lift::draw(p, platter, CARD_RADIUS, lift, plate_factor, TOP_CENTRE, labels);
     }
-    // Hug the content: the top sits `PLATTER_PAD` above the kicker's cap-top, the bottom
-    // `PLATTER_PAD` below the date/rating row `meta_layout` measured to.
-    let platter_top = text_top + kicker_cap_top - PLATTER_PAD;
-    let content_h = content_h_with_pad - META_BOTTOM_PAD - kicker_cap_top;
-    let platter = Rect::new(x, platter_top, W, content_h + 2.0 * PLATTER_PAD);
-    plx_ui::text_lift::draw(p, platter, CARD_RADIUS, lift, plate_factor, TOP_CENTRE, labels);
 }
 
 #[cfg(test)]
@@ -701,7 +726,7 @@ mod tests {
         let d = Detail::default();
         let ep = Episode { dur_ms: 100, ..Default::default() };
         plx_ui::draw_census::capture(|| {
-            draw_cell(Painter::recording(), &d, 0, &ep, None, scale, 1.0, lift, kicker_cap_top(), &measure)
+            draw_cell(Painter::recording(), &d, 0, &ep, None, scale, 1.0, lift, kicker_cap_top(), &measure, None)
         })
     }
 
@@ -710,11 +735,80 @@ mod tests {
         let measure = plx_ui::fixture::FixtureMeasure;
         let d = Detail::default();
         plx_ui::draw_census::capture_text(|| {
-            draw_cell(Painter::recording(), &d, 0, ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure)
+            draw_cell(Painter::recording(), &d, 0, ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure, None)
         })
         .into_iter()
         .map(|(text, _)| text)
         .collect()
+    }
+
+    /// Fork Nuvio: regression — a skipped row leaves ONLY that row out of the page pass, so the
+    /// cell's other row (still-press synopsis, title-press art) stays dimmed-visible beside the
+    /// panel while the lift owns the skipped row. (Whole-cell skip erased both while a morph
+    /// consumed the opener; row-granular is what the close-landing lift requires.)
+    #[test]
+    fn a_skipped_row_leaves_only_that_row_out_of_the_page_pass() {
+        let measure = plx_ui::fixture::FixtureMeasure;
+        let d = Detail::default();
+        let ep = Episode { title: "Pilot".into(), summary: "A synopsis.".into(), dur_ms: 100, ..Default::default() };
+        let census = |skip: Option<Row>| {
+            plx_ui::draw_census::capture(|| {
+                draw_cell(Painter::recording(), &d, 0, &ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure, skip)
+            })
+        };
+        let words = |skip: Option<Row>| {
+            plx_ui::draw_census::capture_text(|| {
+                draw_cell(Painter::recording(), &d, 0, &ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure, skip)
+            })
+            .into_iter()
+            .map(|(w, _)| w)
+            .collect::<Vec<_>>()
+        };
+        let has = |ws: &[String], want: &str| ws.iter().any(|w| w == want);
+        let whole = words(None);
+        assert!(has(&whole, "Pilot") && has(&whole, "A synopsis."), "premise: the cell draws its labels: {whole:?}");
+        let still_skipped = words(Some(Row::Still));
+        assert!(has(&still_skipped, "Pilot") && has(&still_skipped, "A synopsis."), "skipping the still keeps the synopsis: {still_skipped:?}");
+        assert!(census(Some(Row::Still)).len() < census(None).len(), "skipping the still removes the art from the pass");
+        let text_skipped = words(Some(Row::Text));
+        assert!(!has(&text_skipped, "Pilot") && !has(&text_skipped, "A synopsis."), "skipping the text removes the labels: {text_skipped:?}");
+        assert!(!census(Some(Row::Text)).is_empty(), "skipping the text keeps the art in the pass");
+    }
+
+    /// Fork Nuvio: the LIFT copy is the opener row only — a Still lift draws the art and none
+    /// of the label block (the close landing is the card alone; the synopsis stays dimmed in
+    /// the page pass, never sharpening in as part of the landing), and symmetrically for Text.
+    #[test]
+    fn the_lift_copy_draws_only_the_opener_row() {
+        let measure = plx_ui::fixture::FixtureMeasure;
+        let store = plx_data::stores::metadata::MetadataStore::default();
+        let meta = store.view();
+        let d = Detail::default();
+        let ep = Episode { title: "Pilot".into(), summary: "A synopsis.".into(), dur_ms: 100, ..Default::default() };
+        let mut d = d;
+        d.episodes = vec![ep].into();
+        let words = |row: Row| {
+            plx_ui::draw_census::capture_text(|| {
+                draw_focused(Painter::recording(), &d, 0, row, 0.0, 0.0, 1.0, 1.0, &TextLift::new(), &measure, meta)
+            })
+            .into_iter()
+            .map(|(w, _)| w)
+            .collect::<Vec<_>>()
+        };
+        let has_card = |row: Row| {
+            plx_ui::draw_census::capture(|| {
+                draw_focused(Painter::recording(), &d, 0, row, 0.0, 0.0, 1.0, 1.0, &TextLift::new(), &measure, meta)
+            })
+            .iter()
+            .any(|(_, r)| r.w >= 400.0 && r.h >= 200.0)
+        };
+        let has = |ws: &[String], want: &str| ws.iter().any(|w| w == want);
+        let still_words = words(Row::Still);
+        assert!(!has(&still_words, "Pilot") && !has(&still_words, "A synopsis."), "a Still lift carries no labels: {still_words:?}");
+        assert!(has_card(Row::Still), "a Still lift draws the full card rect");
+        let text_words = words(Row::Text);
+        assert!(has(&text_words, "Pilot") && has(&text_words, "A synopsis."), "a Text lift carries the labels: {text_words:?}");
+        assert!(!has_card(Row::Text), "a Text lift draws no card art");
     }
 
     fn versions_of(n: usize) -> Vec<plx_data::pms::MediaVersion> {
@@ -731,7 +825,7 @@ mod tests {
         let numeral = |n: usize| -> Vec<(String, Rect)> {
             let ep = Episode { dur_ms: 0, versions: versions_of(n), ..Default::default() };
             plx_ui::draw_census::capture_text(|| {
-                draw_cell(Painter::recording(), &d, 0, &ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure)
+                draw_cell(Painter::recording(), &d, 0, &ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure, None)
             })
             .into_iter()
             .filter(|(w, _)| w.chars().all(|c| c.is_ascii_digit()) && !w.is_empty())
@@ -740,7 +834,7 @@ mod tests {
         let sheets = |n: usize| -> Vec<Rect> {
             let ep = Episode { dur_ms: 0, versions: versions_of(n), ..Default::default() };
             plx_ui::draw_census::capture_icons(|| {
-                draw_cell(Painter::recording(), &d, 0, &ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure)
+                draw_cell(Painter::recording(), &d, 0, &ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure, None)
             })
             .into_iter()
             .filter(|(icon, _)| *icon == plx_ui::icons::Icon::Collection)
@@ -772,7 +866,7 @@ mod tests {
         let census = |n: usize| {
             let ep = Episode { dur_ms: 100, versions: versions_of(n), ..Default::default() };
             plx_ui::draw_census::capture(|| {
-                draw_cell(Painter::recording(), &d, 0, &ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure)
+                draw_cell(Painter::recording(), &d, 0, &ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure, None)
             })
         };
         assert_eq!(census(0), census(1), "one file draws exactly what none does");
@@ -954,7 +1048,7 @@ mod tests {
         let platter_bottom = text_top + (bottom - META_BOTTOM_PAD) + PLATTER_PAD;
         let d = Detail::default();
         let runs = plx_ui::draw_census::capture_runs(|| {
-            draw_cell(Painter::recording(), &d, 0, &ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure)
+            draw_cell(Painter::recording(), &d, 0, &ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure, None)
         });
         let chip = runs.iter().find(|r| r.text == "TV-14").expect("the rating chip is drawn");
         assert!(chip.at.y + theme::size::MICRO as f32 <= platter_bottom + 0.5, "chip run at {} + MICRO past platter bottom {platter_bottom}", chip.at.y);

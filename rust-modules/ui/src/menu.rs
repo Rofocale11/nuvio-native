@@ -186,10 +186,17 @@ impl Shade {
 /// (a hero control: it never moves while the menu is up); `Fade` is `Popover::open_from(None)`, the
 /// fade-and-scale entrance, for a control whose rect is read again every frame ([`Menu::track_opener`]:
 /// the profile chip rides the bar's tuck), so the morph starts and ends on where the control IS drawn.
+// Fork Nuvio: `FromRect` also morphs from the host's rect (`open_from(Some(rect))`), but the
+// panel is SIZED BY ITS ROWS (`popover::panel_at_opener`, no cover-at-least-opener-size floors)
+// for an opener that STAYS DRAWN by the page (the screen answers `opener_lifts() == false` for
+// it): a tall opener (an episode card) under the covering rule would reserve a blank void below
+// short content and force the consumed-opener-only layout on a control that is not consumed while open.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Morph {
     FromPill,
     Fade,
+    // Fork Nuvio: see the note above.
+    FromRect,
 }
 
 /// **How wide a growing panel is**, a choice of its [`Host::Grows`] alone (no other host has a width rule to
@@ -221,7 +228,7 @@ impl Host {
     /// path and not on a copy. `None` for a host that does not grow.
     pub fn grown(&self, size: (f32, f32)) -> Option<Rect> {
         match self {
-            Host::Grows { pill, clear_y, .. } => Some(grow_over(*pill, *clear_y, size)),
+            Host::Grows { pill, clear_y, morph, .. } => Some(grow_over(*pill, *clear_y, *morph, size)),
             _ => None,
         }
     }
@@ -391,7 +398,12 @@ pub struct MenuCore {
 }
 
 /// `size` over `pill`, clear of `clear_y` when there is one.
-fn grow_over(pill: Rect, clear_y: Option<f32>, size: (f32, f32)) -> Rect {
+// Fork Nuvio: a `FromRect` morph's panel is exactly `size` (`panel_at_opener`) — its opener
+/// stays drawn by the page, so covering it at-least-opener-size would only reserve blank glass.
+fn grow_over(pill: Rect, clear_y: Option<f32>, morph: Morph, size: (f32, f32)) -> Rect {
+    if morph == Morph::FromRect {
+        return popover::panel_at_opener(pill, size, crate::consts::SAFE);
+    }
     match clear_y {
         Some(y) => popover::cover_opener_clear(pill, size, crate::consts::SAFE, y),
         None => popover::cover_opener(pill, size, crate::consts::SAFE),
@@ -474,10 +486,16 @@ impl MenuCore {
             table.measured_height()
         };
         match &self.mount {
-            Mount::Grows { pill, clear_y, width, .. } => {
-                let w = match width {
-                    GrowWidth::Catch => table.menu_panel_width_from(measure, *pill),
-                    GrowWidth::Names { ceiling } => table.menu_panel_width_to(measure, *pill, *ceiling),
+            Mount::Grows { pill, clear_y, morph, width, .. } => {
+                // Fork Nuvio: a `FromRect` panel is sized by its rows exactly as a sheet's is
+                // (width and height from the table, no opener-size floors), because its opener
+                // stays drawn by the page — flooring at a tall card's size reserves blank glass
+                // below short content as rows arrive. `Names` keeps its pill floor (unused with
+                // `FromRect` today; the width that names a list may still span its control).
+                let w = match (morph, width) {
+                    (Morph::FromRect, GrowWidth::Catch) => table.menu_panel_width(measure),
+                    (_, GrowWidth::Catch) => table.menu_panel_width_from(measure, *pill),
+                    (_, GrowWidth::Names { ceiling }) => table.menu_panel_width_to(measure, *pill, *ceiling),
                 };
                 let h = height(w);
                 let safe = crate::consts::SAFE;
@@ -487,7 +505,7 @@ impl MenuCore {
                     Some(_) => safe.h,
                     None => (safe.y + safe.h - pill.y).clamp(120.0, safe.h),
                 };
-                (grow_over(*pill, *clear_y, (w, h.clamp(120.0, room))), None)
+                (grow_over(*pill, *clear_y, *morph, (w, h.clamp(120.0, room))), None)
             }
             Mount::BesideGlass { anchor } => {
                 let w = table.menu_panel_width(measure);
@@ -682,6 +700,21 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
         Self::new(host, Class::Action, band)
     }
 
+    // Fork Nuvio: **wear the CLEARER frost face** ([`crate::popover_glass::CLEAR_FROST_FACE`], the
+    // shipped hues at .24/.30 instead of .36/.44) **over this menu's growing glass**. Opt-in and
+    // default-off: a menu that never calls this wears the shipped faces byte-for-byte, and only a
+    // [`Host::Grows`] glass honours it (the morph's popover carries the override; a sheet or a
+    // video card has no frost face to clear). The one caller today is the Detail hero's Streams
+    // picker, whose panel stands on hero art the page's own shade already darkens — the graded
+    // backdrop and its limits are stated at the tokens (`theme::MENU_GLASS_CLEAR_TOP`) and graded
+    // in `popover_glass`'s tests.
+    pub fn clearer_glass(mut self) -> Self {
+        if let Some(glass) = self.core.glass_mut() {
+            glass.frost_face(crate::popover_glass::CLEAR_FROST_FACE);
+        }
+        self
+    }
+
     // ---- what is derived ------------------------------------------------------------------------
 
     /// The machine's whole state.
@@ -742,6 +775,12 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
     /// (`Screen::handed_back`). Never for a host with no morph.
     pub fn handed_back(&self) -> bool {
         self.core.glass().is_some_and(Popover::handed_back)
+    }
+
+    // Fork Nuvio: whether the glass is draining back (`Screen::opener_lifts` reads it: a
+    // non-consumed opener lifts only for the close landing, never while open).
+    pub fn is_closing(&self) -> bool {
+        self.core.glass().is_some_and(Popover::is_closing)
     }
 
     /// The stack's part of the host's replay canon, whole: the depth, then each pushed page's stable `code`
@@ -933,7 +972,8 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
         match ev {
             Event::Opening => {
                 if let Mount::Grows { pill, morph, glass, .. } = &mut self.core.mount {
-                    glass.open_from((*morph == Morph::FromPill).then_some(*pill));
+                    // Fork Nuvio: `FromRect` morphs from its rect exactly as `FromPill` does.
+                    glass.open_from((matches!(morph, Morph::FromPill | Morph::FromRect)).then_some(*pill));
                 }
                 Out::Stay
             }

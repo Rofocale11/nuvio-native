@@ -308,10 +308,16 @@ const RISE: f32 = plx_ui::popover::Popover::RISE;
 /// Detail page's About card (`metadata::current()`) and the Collection page's 3-line summary
 /// (`collection::current()`). The source is fixed by the ARGUMENT that mounted it
 /// (`AppArg::AboutPanel` / `AppArg::CollectionAbout`), so it is not logical state of its own.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+// Fork Nuvio: `Episode(rk)` — the same sheet over one episode's synopsis, read from the landed
+// show detail's episode list (the text row's press: expand that episode's synopsis in place,
+// the About card's own gesture, instead of navigating to the episode's page or popping the
+// streams picker). No tagline: episodes carry none.
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum AboutSource {
     Detail,
     Collection,
+    // Fork Nuvio: see the note above.
+    Episode(String),
 }
 
 /// The About footer's card, read in full. Presented on the Detail page's own `ModalStack`
@@ -341,6 +347,17 @@ impl AboutPanelScreen {
         Self {
             entry,
             source: AboutSource::Collection,
+            scroll: ProseScroll::new(),
+        }
+    }
+
+    // Fork Nuvio: one episode's synopsis, read in full from the landed show detail's episode
+    // list (`prose`/`draw` resolve it by ratingKey; absent there, the sheet draws nothing, as
+    // a Detail sheet over an unlanded item does).
+    pub fn episode(entry: plx_machine::machine::EntryId, rk: String) -> Self {
+        Self {
+            entry,
+            source: AboutSource::Episode(rk),
             scroll: ProseScroll::new(),
         }
     }
@@ -460,7 +477,8 @@ impl AboutPanelScreen {
         &self,
         cx: &plx_machine::machine::Cx<'a, H>,
     ) -> Option<(&'a str, &'a str)> {
-        match self.source {
+        // Fork Nuvio: by reference — the Episode subject carries its ratingKey.
+        match &self.source {
             AboutSource::Detail => {
                 let d = H::metadata(cx).current()?;
                 Some((d.summary.as_str(), d.tagline.as_str()))
@@ -468,6 +486,12 @@ impl AboutPanelScreen {
             AboutSource::Collection => {
                 let c = H::collection(cx).current()?;
                 Some((c.summary.as_str(), ""))
+            }
+            // Fork Nuvio: the pressed episode's own synopsis from the landed show detail.
+            AboutSource::Episode(rk) => {
+                let d = H::metadata(cx).current()?;
+                let (_, ep) = d.episodes.iter_loaded().find(|(_, e)| &e.rk == rk)?;
+                Some((ep.summary.as_str(), ""))
             }
         }
     }
@@ -636,7 +660,8 @@ impl<H: crate::registry::AppLike + crate::registry::MetadataLike + crate::regist
         // `metadata::current()` keeps this module's dependency at the store it always had rather
         // than adding a copy of the page's identity to an argument that carries nothing.
         let meta = H::metadata(f.cx);
-        let (summary, tagline) = match self.source {
+        // Fork Nuvio: by reference — the Episode subject carries its ratingKey.
+        let (summary, tagline) = match &self.source {
             AboutSource::Detail => {
                 let Some(d) = meta.current() else { return };
                 (d.summary.as_str(), d.tagline.as_str())
@@ -644,6 +669,12 @@ impl<H: crate::registry::AppLike + crate::registry::MetadataLike + crate::regist
             AboutSource::Collection => {
                 let Some(c) = H::collection(f.cx).current() else { return };
                 (c.summary.as_str(), "")
+            }
+            // Fork Nuvio: the pressed episode's synopsis (see `prose`).
+            AboutSource::Episode(rk) => {
+                let Some(d) = meta.current() else { return };
+                let Some((_, ep)) = d.episodes.iter_loaded().find(|(_, e)| &e.rk == rk) else { return };
+                (ep.summary.as_str(), "")
             }
         };
         // The container owns the appear spring; `DrawFrame::page_alpha` IS `Surface::motion.appear`
@@ -1201,6 +1232,30 @@ pub(crate) mod tests {
         settle(&mut panel);
         assert_eq!(panel.scroll.page, 1);
         assert_eq!(panel.scroll.offset(0.0), 0.0);
+        plx_data::metadata::set_current_for_test(test_store().state_mut(), None);
+    }
+
+    // Fork Nuvio: the episode subject reads THAT episode's synopsis from the landed show
+    // detail (the text row's in-place expansion), never the show's own summary.
+    #[test]
+    fn an_episode_sheet_reads_that_episodes_synopsis() {
+        let _serial = plx_base::testlock::serial();
+        let ep = |rk: &str, summary: &str| plx_data::metadata::Episode { rk: rk.into(), summary: summary.into(), ..Default::default() };
+        plx_data::metadata::set_current_for_test(
+            test_store().state_mut(),
+            Some(plx_data::metadata::Detail {
+                rk: "show".into(),
+                summary: "The show's own synopsis.".into(),
+                episodes: vec![ep("e1", "First episode."), ep("e2", "Second episode synopsis.")].into(),
+                ..Default::default()
+            }),
+        );
+        let measure = plx_ui::fixture::FixtureMeasure;
+        let panel = AboutPanelScreen::episode(ENTRY, "e2".into());
+        assert_eq!(panel.prose(&cx(&measure)), Some(("Second episode synopsis.", "")), "the pressed episode's prose, not the show's");
+        assert!(panel.last_line_in_view(&cx(&measure)), "a fitting episode synopsis is whole in view");
+        let missing = AboutPanelScreen::episode(ENTRY, "nope".into());
+        assert_eq!(missing.prose(&cx(&measure)), None, "an episode the landed detail does not hold reads nothing");
         plx_data::metadata::set_current_for_test(test_store().state_mut(), None);
     }
 

@@ -613,6 +613,21 @@ fn a_panel_opens_over_its_opener_top_edges_flush() {
     assert!(tall.y < right.y && tall.y >= keep.y, "slid up, not down, and not off the top: {tall:?}");
 }
 
+// Fork Nuvio: `panel_at_opener` is `cover_opener` without its floors — exactly the panel's
+// own size (its rows'), hung top-flush over the opener and clamped into the keep rect — for a
+// morph whose opener stays drawn by the page (an episode card): flooring at a tall card's size
+// reserved a blank void under short content.
+#[test]
+fn a_sized_panel_at_the_opener_is_exactly_its_own_size() {
+    let keep = crate::consts::SAFE;
+    let card = crate::Rect::new(300.0, 700.0, 458.0, 257.0);
+    let panel = crate::popover::panel_at_opener(card, (520.0, 184.0), keep);
+    assert_eq!((panel.w, panel.h), (520.0, 184.0), "short content, no void reserved for the card: {panel:?}");
+    assert_eq!(panel.y, card.y, "top edges flush");
+    let low = crate::popover::panel_at_opener(crate::Rect::new(300.0, 900.0, 458.0, 257.0), (520.0, 300.0), keep);
+    assert_eq!(low.y + low.h, keep.y + keep.h, "a low opener slides the panel up inside the frame, still exact-sized");
+}
+
 /// DS7: every popover that does not opt in keeps the shared fade+slide, byte for byte.
 #[test]
 fn the_default_popover_keeps_the_shared_fade_and_slide() {

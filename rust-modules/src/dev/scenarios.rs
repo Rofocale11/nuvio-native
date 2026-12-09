@@ -886,7 +886,8 @@ pub(crate) fn advance_content_boot(app: &mut App, fr: &Frame) {
                         &mut app.pages,
                         host,
                         Some((sid, &rk)),
-                        plx_screens::registry::ContentPanel::About,
+                        // Fork Nuvio: adapted to the episode-carrying About variant (page item's sheet here).
+                        plx_screens::registry::ContentPanel::About { episode: None },
                     );
                 }
             }
@@ -2750,7 +2751,8 @@ fn modal_bench_open(app: &mut App, target: bench::ModalTarget) {
         bench::ModalTarget::AccountMenu => crate::app::bridge::open_account_menu(&mut app.pages),
         bench::ModalTarget::About => {
             if let Some(host) = app.pages.top_page() {
-                crate::app::bridge::open_content_panel(&mut app.pages, host, None, ContentPanel::About);
+                // Fork Nuvio: adapted to the episode-carrying About variant (page item's sheet here).
+                crate::app::bridge::open_content_panel(&mut app.pages, host, None, ContentPanel::About { episode: None });
             }
         }
         bench::ModalTarget::ItemMenu => {

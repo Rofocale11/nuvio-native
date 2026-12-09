@@ -3089,9 +3089,15 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
                             |i| episodes::elem(i, episodes::Row::Still)
                                 .and_then(|local| self.engine_key(local))
                                 .map_or(1.0, |elem| f.press.dip_of(&FocusKey { entry: self.entry, elem })),
-                            |i| episodes::elem(i, episodes::Row::Still)
-                                .and_then(|local| self.engine_key(local))
-                                .is_some_and(|elem| f.leaves_out(self.entry, elem)),
+                            // Fork Nuvio: the lifted ROW leaves this pass (row-granular, see
+                            // `episodes::draw`): the cell's other row stays dimmed beside the
+                            // panel instead of vanishing with the consumed opener row.
+                            |i| [episodes::Row::Still, episodes::Row::Text].iter().find_map(|row| {
+                                episodes::elem(i, *row)
+                                    .and_then(|local| self.engine_key(local))
+                                    .filter(|elem| f.leaves_out(self.entry, *elem))
+                                    .map(|_| *row)
+                            }),
                             |i| self.episode_lift(i),
                             f.measure,
                             meta,
@@ -5072,12 +5078,13 @@ impl DetailScreen {
                         self.press_episode(i, elem, cx, fx, meta);
                     }
                     episodes::Action::OpenDetail(sid, rk) => {
-                        // Fork Nuvio: on a Nuvio show BOTH rows of an episode (still and
-                        // title) open the same Streams picker for that episode; the pick starts
-                        // it. There is no separate file to choose on an episode-detail page.
+                        // Fork Nuvio: the title row EXPANDS that episode's synopsis in place —
+                        // the About sheet over the episode (the About card's own gesture), not
+                        // the streams pill (the fork's earlier reroute here was the owner's
+                        // reported bug) and not navigation to the episode's page. A non-Nuvio
+                        // item keeps upstream's push: there the episode page is served whole.
                         if self.detail(meta).is_some_and(Self::is_nuvio_item) {
-                            let anchor = self.elem_anchor(elem, cx);
-                            self.open_streams(anchor, Some(rk), fx);
+                            self.content(fx, ContentReq::Panel(ContentPanel::About { episode: Some(rk) }))
                         } else {
                             self.content(fx, ContentReq::Push(ContentArg::Detail { sid, rk }))
                         }
@@ -5138,7 +5145,8 @@ impl DetailScreen {
                     );
                 }
             }
-            Some(Located::About(0)) => self.content(fx, ContentReq::Panel(ContentPanel::About)),
+            // Fork Nuvio: the page item's sheet (no episode subject — the text row's is below).
+            Some(Located::About(0)) => self.content(fx, ContentReq::Panel(ContentPanel::About { episode: None })),
             Some(Located::About(1)) => {
                 self.content(fx, ContentReq::Panel(ContentPanel::Tracks { page: 1 }))
             }
@@ -5245,7 +5253,19 @@ impl DetailScreen {
                         hero::HeroCtl::AudioSubtitles => ContentPanel::PreplayTracks { anchor, opener },
                         // Fork Nuvio: the hero Also-available panel is the shared Streams picker;
                         // `item` names a specific episode only on the episode-press path.
-                        _ => ContentPanel::AltSources { anchor, item: None },
+                        // Fork Nuvio: hand the already-computed `opener` over instead of dropping
+                        // it, so this panel grows out of (and drains back into) the hero control —
+                        // the Alt pill, or the `…` button when the menu handed the row over —
+                        // exactly as Versions and PreplayTracks above already do.
+                        // Fork Nuvio: consumed (the hero pill's own rule — its panel covers it
+                        // whole); the episode still below grows unconsumed instead.
+                        _ => ContentPanel::AltSources {
+                            anchor,
+                            item: None,
+                            opener: Some(opener),
+                            grows: true,
+                            consume: true,
+                        },
                     };
                     self.content(fx, ContentReq::Panel(panel));
                 }
@@ -5452,14 +5472,23 @@ impl DetailScreen {
         true
     }
 
-    /// Present the Streams picker for `episode`, or for this page's own item when `None` (the
-    /// hero pill). The episode's ratingKey travels on the panel argument so the shim lists ITS
-    /// addon streams; the latch here says which episode a later pick starts.
-    fn open_streams<H: ContentLike>(&mut self, anchor: Rect, episode: Option<String>, fx: &mut Effects<'_, H>) {
+    /// Present the Streams picker for `episode`. The episode's ratingKey travels on the panel
+    /// argument so the shim lists ITS addon streams; the latch here says which episode a later
+    /// pick starts.
+    // Fork Nuvio: the still press opens the picker MORPHING from the card's rect (`grows`) on
+    // the clearer glass, with the pressed still as its tracked opener — but NOT consumed while
+    // open (`consume: false`): card and synopsis stay drawn by the page pass (no leave-out, no
+    // lift copy, no alpha fade), dimmed by the morph's scrim, while the glass grows from the
+    // card's live rect; on Back the still row alone lifts to land the drain. Morph geometry
+    // and opener-lift are decoupled here; only the hero pill's opener is consumed throughout.
+    fn open_streams<H: ContentLike>(&mut self, anchor: Rect, episode: Option<String>, opener_elem: u32, fx: &mut Effects<'_, H>) {
         self.streams_episode = episode.clone();
         self.content(fx, ContentReq::Panel(ContentPanel::AltSources {
             anchor: [anchor.x, anchor.y, anchor.w, anchor.h].map(f32::to_bits),
             item: episode,
+            opener: Some((self.entry, opener_elem)),
+            grows: true,
+            consume: false,
         }));
     }
 
@@ -5485,7 +5514,7 @@ impl DetailScreen {
             return;
         };
         let anchor = self.elem_anchor(elem, cx);
-        self.open_streams(anchor, Some(rk), fx);
+        self.open_streams(anchor, Some(rk), elem, fx);
     }
 
     /// The drawn rect of a control, used as the popover's anchor. A control a stale id cannot

@@ -423,6 +423,17 @@ pub fn cover_opener(pill: Rect, size: (f32, f32), keep: Rect) -> Rect {
 /// cannot, the answer is plain [`cover_opener`]'s (the panel still covers its opener and stays
 /// inside `keep`); the caller does not choose between covering the text and cutting rows, the numbers
 /// decide, and a panel that does not fit says so by overlapping.
+// Fork Nuvio: **[`cover_opener`] without its floors** — the panel is exactly `size` (its rows'
+/// own measure, as a sheet's is), hung top-flush over `pill` and clamped into `keep` by the same
+/// slide-up rule. For a morph whose opener is not consumed while open, the panel
+/// must not be stretched to the opener's size: a tall opener (an episode card) would reserve a
+/// blank void below short content, which is the pre-prototype sheet's sizing bug by another name.
+/// Covered (consumed) openers keep [`cover_opener`]'s floors above, unchanged.
+pub fn panel_at_opener(pill: Rect, size: (f32, f32), keep: Rect) -> Rect {
+    let y = pill.y.min(keep.y + keep.h - size.1).max(keep.y.min(pill.y));
+    Rect::new(hang_x(pill, size.0, keep), y, size.0, size.1)
+}
+
 pub fn cover_opener_clear(pill: Rect, size: (f32, f32), keep: Rect, clear_y: f32) -> Rect {
     let top = keep.y.max(clear_y);
     let below = Rect::new(keep.x, top, keep.w, (keep.y + keep.h - top).max(0.0));
@@ -487,6 +498,9 @@ pub struct Popover {
     /// The colour the opener's own focused face is drawn with, when it has a flat one
     /// ([`opener_fill`](Self::opener_fill)); a close's re-forming blob whitens toward it.
     opener_fill: Option<[f32; 4]>,
+    // Fork Nuvio: an opt-in frost-face override for this popover's glass ([`frost_face`]); `None`
+    // wears the shipped faces. Only a morphing popover's glass reads it (through `panel`).
+    face: Option<plx_gfx::gfx::GlassFace>,
 }
 impl Popover {
     pub const fn new() -> Self {
@@ -495,6 +509,7 @@ impl Popover {
             morph: crate::popover_morph::Morph::new(),
             from: None,
             opener_fill: None,
+            face: None, // Fork Nuvio: no frost-face override unless a menu opts in.
             open: false,
             closing: false,
             appear: Spring::at(0.0),
@@ -533,6 +548,19 @@ impl Popover {
         self.opener_fill = Some(fill);
         self
     }
+    // Fork Nuvio: **wear `face` over this popover's frost instead of the shipped frost face**,
+    // at the painter's opacity like every face. Opt-in and default-off: a popover that never
+    // calls this draws the shipped faces byte-for-byte, and a popover with no frost standing
+    // keeps the shipped field face whatever this names (the field body is uncapped). The one
+    // caller today is `menu::Menu::clearer_glass`, setting it on the glass it already owns.
+    pub fn frost_face(&mut self, face: plx_gfx::gfx::GlassFace) -> &mut Self {
+        self.face = Some(face);
+        self
+    }
+    /// The frost-face override this popover wears, if it opted into one ([`frost_face`]).
+    pub(crate) const fn frost_face_override(&self) -> Option<plx_gfx::gfx::GlassFace> {
+        self.face
+    }
     /// This popover's open style.
     pub const fn open_style(&self) -> OpenStyle {
         self.style
@@ -568,6 +596,11 @@ impl Popover {
     /// to rest (a Sheet's, about twice as long as the droplet's close) with the opener held on the
     /// lift's frozen ground the whole time. `false` for a popover that does not morph, and while it
     /// is open or its close is still draining.
+    // Fork Nuvio: whether this popover is draining (dismiss ran) — a host whose opener lifts
+    // only for the close landing reads it to lift exactly then (see `Menu::is_closing`).
+    pub fn is_closing(&self) -> bool {
+        self.closing
+    }
     pub fn handed_back(&self) -> bool {
         self.style == OpenStyle::Morph
             && !self.open
@@ -840,7 +873,9 @@ impl Popover {
         ground: crate::widgets::Ground,
     ) {
         if let Some(g) = self.ground(r, rad) {
-            crate::widgets::panel_ground_shadowed(p.alpha(g.alpha), g.rect, r, g.radius, field, ground, g.shadow, g.morph);
+            // Fork Nuvio: hand the popover's opt-in frost face down with the ground; `None` (every
+            // popover but the one clearer menu) draws the shipped faces unchanged.
+            crate::widgets::panel_ground_shadowed_with_face(p.alpha(g.alpha), g.rect, r, g.radius, field, ground, g.shadow, g.morph, self.face);
         }
         self.ground_done();
     }

@@ -205,10 +205,29 @@ pub fn panel_ground_shadowed(
     shadow: f32,
     morph: plx_gfx::gfx::GlassMorph,
 ) {
+    // Fork Nuvio: no face override — the shipped faces, exactly as before.
+    panel_ground_shadowed_with_face(p, r, settled, radius, field, ground, shadow, morph, None);
+}
+
+/// [`panel_ground_shadowed`] with an optional frost-face override for a glass ground (see
+/// `popover_glass::draw_shadowed_with_face`); `None` is [`panel_ground_shadowed`] unchanged, and
+/// a sheet ground ignores it (a sheet never takes the glass branch).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn panel_ground_shadowed_with_face(
+    p: Painter,
+    r: Rect,
+    settled: Rect,
+    radius: f32,
+    field: Option<&crate::underlay::UnderlayField>,
+    ground: Ground,
+    shadow: f32,
+    morph: plx_gfx::gfx::GlassMorph,
+    face_override: Option<plx_gfx::gfx::GlassFace>,
+) {
     // DS6: a menu is glass on the frozen ground (`popover_glass`); the field ground below is the
     // fallback when there is nothing frozen to stand on. A sheet never takes this branch.
     if ground == Ground::Menu
-        && crate::profile::phase("panel.glass", || crate::popover_glass::draw_shadowed(p, r, settled, radius, field, shadow, morph))
+        && crate::profile::phase("panel.glass", || crate::popover_glass::draw_shadowed_with_face(p, r, settled, radius, field, shadow, morph, face_override))
     {
         return;
     }

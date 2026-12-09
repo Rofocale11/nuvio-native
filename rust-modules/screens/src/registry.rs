@@ -1558,7 +1558,16 @@ pub enum ContentPanel {
     /// opened it — bit-preserving, so a canonical argument holds it without float equality.
     /// Fork Nuvio: an episode still opens the SAME picker for that episode: `item` names it
     /// instead of the page's own item, so the shim lists ITS addon streams and a pick plays it.
-    AltSources { anchor: [u32; 4], item: Option<String> },
+    /// Fork Nuvio: `opener` is the control the panel morphs from and drains back into (the `…`
+    /// button when the menu handed the hero row over, else the Alt pill itself; on the episode
+    /// still path, the pressed card's engine element). It rides to `AltSourcesArg::opener`,
+    /// exactly as [`Self::Versions`]'s does to its panel.
+    /// Fork Nuvio: `grows` says the panel MORPHS from the anchor's rect instead of arriving as a
+    /// sheet; `consume` says the opener is also LIFTED (left out of the page pass, consumed at
+    /// the morph's alpha — the hero pill only). The episode still grows with `consume: false`:
+    /// panel morphs, card stays drawn dimmed in the page pass. The episode title row opens the
+    /// episode's synopsis sheet instead and never reaches here.
+    AltSources { anchor: [u32; 4], item: Option<String>, opener: Option<(plx_machine::machine::EntryId, u32)>, grows: bool, consume: bool },
     /// *Select Version* (`screens::versions_panel`), anchored to the drawn rect of the disc that
     /// opened it, as [`Self::AltSources`] is to its pill.
     /// `opener` is the page's entry and the hero control the panel grows out of (the `…` button when
@@ -1577,7 +1586,10 @@ pub enum ContentPanel {
     Tracks { page: i32 },
     /// *About* (`screens::about_panel`), the footer card's synopsis read in full. It carries
     /// nothing: the sheet has no cursor to open at and describes the item that landed.
-    About,
+    // Fork Nuvio: `episode` names one episode (by ratingKey) whose synopsis the same sheet
+    // reads in full from the landed show detail — the episode text row's press (expand that
+    // synopsis in place, the About card's own gesture). `None`: the page item's synopsis.
+    About { episode: Option<String> },
     /// The **Person** page's biography, in full (`screens::person_bio`) — the alert behind that
     /// page's `MORE` mark. It carries nothing and takes no subject: the sheet is about the person
     /// the person store holds, and this page has no `(sid, rk)` to give.
@@ -1623,7 +1635,7 @@ impl ContentPanel {
     ) -> Option<(plx_ui::containers::modal::Style, AppArg)> {
         use plx_ui::containers::modal::Style;
         Some(match self {
-            Self::AltSources { anchor, item } => {
+            Self::AltSources { anchor, item, opener, grows, consume } => {
                 let (sid, rk) = subject?;
                 // Fork Nuvio: an episode's picker names the episode; the hero pill names the
                 // page's own item. Both keep the page's server — the shim is one local server.
@@ -1635,6 +1647,10 @@ impl ContentPanel {
                         sid,
                         rk: rk.to_string(),
                         anchor,
+                        // Fork Nuvio: the morph anchor, whether to morph, whether to consume it.
+                        opener,
+                        grows,
+                        consume,
                         nuvio,
                     }),
                 )
@@ -1680,7 +1696,7 @@ impl ContentPanel {
                 Style::Alert,
                 AppArg::TracksPanel(crate::tracks_panel::TracksPanelArg { page }),
             ),
-            Self::About => (Style::Alert, AppArg::AboutPanel),
+            Self::About { episode } => (Style::Alert, AppArg::AboutPanel(episode)),
             Self::Bio => (Style::Alert, AppArg::PersonBio),
             Self::CollectionAbout => (Style::Alert, AppArg::CollectionAbout),
         })
@@ -2587,7 +2603,10 @@ pub enum AppArg {
     /// [`Self::AccountMenu`] and for the same reason twice over: the sheet describes
     /// `metadata::current()`, it has no cursor to be opened at, and the host it is presented over
     /// is the container's own knowledge.
-    AboutPanel,
+    // Fork Nuvio: `Some(rk)` — the sheet reads that EPISODE's synopsis from the landed show
+    // detail instead of the page item's (the episode text row's in-place expansion; see
+    // `ContentPanel::About`). The sheet still has no cursor of its own.
+    AboutPanel(Option<String>),
     /// The Person page's biography sheet (§6.2's page-owned panels). **It carries nothing**, for
     /// `AboutPanel`'s reasons: the sheet describes `person::current()`, it opens at the top of the
     /// prose every time, and the host it is presented over is the container's own knowledge.
@@ -2679,7 +2698,7 @@ impl AppArg {
             Self::Settings(_) | Self::FirstRunConsent(_) | Self::LibraryMenu(_)
             | Self::AccountMenu | Self::WatchlistMenu(_) | Self::ItemMenu(_)
             | Self::PlayerOverlay(_) | Self::AltSources(_) | Self::VersionsPanel(_)
-            | Self::PreplayPanel(_) | Self::ChannelEntry(_) | Self::LiveTvFilter(_) | Self::TracksPanel(_) | Self::AboutPanel | Self::PersonBio | Self::CollectionAbout => ("", Surface),
+            | Self::PreplayPanel(_) | Self::ChannelEntry(_) | Self::LiveTvFilter(_) | Self::TracksPanel(_) | Self::AboutPanel(_) | Self::PersonBio | Self::CollectionAbout => ("", Surface),
         };
         RouteProbe { word, kind }
     }
@@ -2706,12 +2725,12 @@ impl AppArg {
 
 pub const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,LibraryCollections{section:u32},LibraryRecommended{section:u32},Search,Watchlist,LiveTv,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Filmography{sid:u32,key:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str},Catalog{hex:str}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,LibraryFavourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
      PlayerOverlay{Tracks(tab:i32),Info,Chapters,More(page:u8)},\
-     AltSources{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
+     AltSources{host:u32,sid:u32,rk:str,anchor:[u32;4],opener:Option<{entry:u32,elem:u32}>,grows:bool,consume:bool},\
      VersionsPanel{host:u32,sid:u32,rk:str,anchor:[u32;4],opener:Option<{entry:u32,elem:u32}>},\
      PreplayPanel{host:u32,sid:u32,rk:str,anchor:[u32;4],opener:Option<{entry:u32,elem:u32}>,source:{Page,Failed{part_id:u64}}},\
      ChannelEntry{host:u32,digits:str,playing:Option<{sid:u32,dvr:str,channel:str}>},\
      LiveTvFilter{host:u32,chosen:u32,anchor:[u32;4],opener:{entry:u32,elem:u32}},\
-     TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,AccountMenu,\
+     TracksPanel{page:i32},AboutPanel{episode:opt<str>},PersonBio,CollectionAbout,AccountMenu,\
      ItemMenu{sid:u32,rk:str,kind:{Card{from_deck:bool,type:u32},Episode{mark:u32},Season{mark:u32},Catalog{state:u32},WatchlistAdd{hex:str},HeroOverflow{rows:len,delete:Option<{kind:u32,rk:str,title:str,show_rk:str}>}},\
      host:u32,focus:Option<{entry:u32,elem:u32}>,anchor:[u32;4],loaded_episode:bool,from_home:bool,catalog:Option<{guid:str}>},\
      WatchlistMenu{host:u32,options:{type:u32,sort:u32,descending:bool,show:u32},anchor:[u32;4]}}";
@@ -2744,7 +2763,8 @@ impl LogicalState for AppArg {
             // 10, after the two menus' 8 and 9: a canon tag is a surface's identity in a recorded
             // state, so a retired or reallocated one would make two surfaces indistinguishable in
             // a replay. They are allocated forward, exactly as `ScreenId` is.
-            Self::AboutPanel => { c.u32(10); }
+            // Fork Nuvio: an episode subject rides the sheet's own canon tag.
+            Self::AboutPanel(episode) => { c.u32(10); c.option(episode.as_deref(), |c, rk| { c.str(rk); }); }
             Self::PersonBio => { c.u32(11); }
             Self::CollectionAbout => { c.u32(12); }
             // 8 and 9 rather than the 6/7 the profile and card menus carried on their own
@@ -2818,7 +2838,7 @@ impl plx_ui::screen::ScreenArg for AppArg {
             | AppArg::ChannelEntry(_)
             | AppArg::LiveTvFilter(_)
             | AppArg::TracksPanel(_)
-            | AppArg::AboutPanel
+            | AppArg::AboutPanel(_)
             | AppArg::PersonBio
             | AppArg::CollectionAbout => Chrome::None,
         }
@@ -2834,7 +2854,7 @@ impl plx_ui::screen::ScreenArg for AppArg {
             AppArg::TracksPanel(_) => 18,
             // 21, not a vacated id: allocated forward, so a retired identity is never handed to
             // the screen that replaced it.
-            AppArg::AboutPanel => 21,
+            AppArg::AboutPanel(_) => 21,
             AppArg::PersonBio => 22,
             AppArg::CollectionAbout => 24,
             // 19 and 20, not the 5 and 6 `Route::Account`/`Route::ItemMenu` vacated when this
@@ -3021,8 +3041,12 @@ where
             AppArg::TracksPanel(arg) => Box::new(
                 crate::tracks_panel::TracksPanelScreen::new(entry, *arg),
             ),
-            AppArg::AboutPanel => Box::new(
-                crate::about_panel::AboutPanelScreen::new(entry),
+            // Fork Nuvio: an episode subject mounts the same sheet over that episode.
+            AppArg::AboutPanel(episode) => Box::new(
+                match episode {
+                    Some(rk) => crate::about_panel::AboutPanelScreen::episode(entry, rk.clone()),
+                    None => crate::about_panel::AboutPanelScreen::new(entry),
+                },
             ),
             AppArg::PersonBio => Box::new(
                 crate::person_bio::PersonBioScreen::new(entry),
@@ -3211,6 +3235,9 @@ pub fn every_surface_arg() -> Vec<AppArg> {
             sid: plx_plex::plex::ServerId::UNSET,
             rk: "1".into(),
             anchor: [0; 4],
+            opener: None,
+            grows: false,
+            consume: false,
             nuvio: false,
         }),
         AppArg::VersionsPanel(crate::versions_panel::VersionsArg {
@@ -3241,7 +3268,7 @@ pub fn every_surface_arg() -> Vec<AppArg> {
             opener: (EntryId(0), 0),
         }),
         AppArg::TracksPanel(crate::tracks_panel::TracksPanelArg { page: 1 }),
-        AppArg::AboutPanel,
+        AppArg::AboutPanel(None),
         AppArg::PersonBio,
         AppArg::CollectionAbout,
     ];
@@ -3261,7 +3288,7 @@ pub fn every_surface_arg() -> Vec<AppArg> {
             | AppArg::ChannelEntry(_)
             | AppArg::LiveTvFilter(_)
             | AppArg::TracksPanel(_)
-            | AppArg::AboutPanel
+            | AppArg::AboutPanel(_)
             | AppArg::PersonBio
             | AppArg::CollectionAbout
             | AppArg::PlayerOverlay(_)
@@ -3580,7 +3607,13 @@ pub const SCREEN_SHAPES: &[&str] = &[
 // fingerprint is re-baselined here (0x85ebfcad302c4b5) in the same edit as the shape itself.
 // Upstream: Filmography's add-only menu adds WatchlistAdd{hex} to ARG_SHAPE (canonical kind tag 5);
 // Live TV adds a route and a screen shape for the store status, shelves and current airings.
-const SCREEN_SHAPES_PIN: u64 = 0x428a_1620_ac5d_1b05;
+// Fork Nuvio: the Streams picker's arg final shape — `opener:Option<{entry:u32,elem:u32}>`
+// (the morph anchor control, hero+episode), `grows:bool`, `consume:bool` (no `clear_y` field:
+// `hero_host` derives the hero keep-clear from the anchor) — and the About sheet's episode
+// subject (`AboutPanel{episode:opt<str>}`) moved this pin (previous pin
+// 0x428a_1620_ac5d_1b05); replay anchors need re-recording with
+// `tools/plxnative-rec rerecord` before a scenario replay is trusted.
+const SCREEN_SHAPES_PIN: u64 = 0xad1f_18c4_6b7b_1344;
 
 
 #[cfg(test)]
@@ -3735,9 +3768,9 @@ mod arg_tests {
             .expect("a page with no item subject can still offer its summary");
         assert!(matches!(style, plx_ui::containers::modal::Style::Alert));
         assert!(matches!(arg, AppArg::CollectionAbout));
-        assert_ne!(arg.id(), AppArg::AboutPanel.id(),
+        assert_ne!(arg.id(), AppArg::AboutPanel(None).id(),
             "the Detail About sheet and the Collection summary are distinct surfaces");
-        assert_ne!(arg.hash(), AppArg::AboutPanel.hash());
+        assert_ne!(arg.hash(), AppArg::AboutPanel(None).hash());
     }
 
     #[test]
@@ -3963,7 +3996,7 @@ mod a11y_coverage_tests {
             AppArg::PreplayPanel(_) => Covered("PreplayPanel", crate::preplay_panel::tests::preplay_panel_conforms),
             AppArg::ChannelEntry(_) => Covered("ChannelEntry", crate::channel_entry_panel::tests::channel_entry_conforms),
             AppArg::TracksPanel(_) => Covered("TracksPanel", crate::tracks_panel::tests::tracks_panel_conforms),
-            AppArg::AboutPanel => Covered("AboutPanel", crate::about_panel::tests::about_panel_conforms),
+            AppArg::AboutPanel(_) => Covered("AboutPanel", crate::about_panel::tests::about_panel_conforms),
             AppArg::PersonBio => Covered("PersonBio", crate::person_bio::tests::person_bio_conforms),
             AppArg::CollectionAbout => Covered("CollectionAbout", crate::about_panel::tests::collection_about_conforms),
             AppArg::Login => Covered("Login", crate::login::tests::login_conforms),

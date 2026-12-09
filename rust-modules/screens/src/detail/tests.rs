@@ -2209,7 +2209,7 @@ fn a_long_episode_summary_is_readable_to_its_end_through_the_episode_route() {
     let mut page = bare(&_guard, sid, "e2");
     let (_, effects) = step(&mut page, &ScreenEvent::Activate(about::CARD_ELEM), Some(about::CARD_ELEM));
     assert!(
-        effects.iter().any(|e| matches!(&e.fx, Fx::App(AppFx::Content(ContentReq::Panel(ContentPanel::About))))),
+        effects.iter().any(|e| matches!(&e.fx, Fx::App(AppFx::Content(ContentReq::Panel(ContentPanel::About { episode: None }))))),
         "OK on the About card requests the About panel"
     );
 
@@ -4887,7 +4887,7 @@ fn a_hole_in_view_draws_a_skeleton_and_fills_on_landing_without_moving_the_focus
         let (_, frame) = plx_ui::placeholder::capture_declared(|| {
             let meta = test_store().view();
             let d = screen.detail(meta).unwrap();
-            episodes::draw(plx_ui::Painter::root(), d, 0.0, screen.episode_scroll.pos, None, |_| 1.0, |_| 1.0, |_| false, |_| Default::default(), &measure, meta);
+            episodes::draw(plx_ui::Painter::root(), d, 0.0, screen.episode_scroll.pos, None, |_| 1.0, |_| 1.0, |_| None, |_| Default::default(), &measure, meta); // Fork Nuvio: row-granular leave-out; this rig lifts nothing.
         });
         frame.of(plx_ui::placeholder::Reason::CardSkeleton)
     };
@@ -5663,12 +5663,13 @@ fn the_resolution_badge_names_the_version_play_starts() {
     assert!(painted_x(&runs, "4K").is_none(), "not the first version: {runs:?}");
 }
 
-/// **The held episode still is drawn ONCE while its hold menu is up.** The page pass (a frame
-/// carrying `lifted`, like a card section's) leaves the whole cell out - still AND label-block
-/// platter - and says so (`popover::lift_owns`); the opener lift (`redraw_focused`, a frame with no
-/// `lifted`) is the cell's only copy, at the press's own dip. Before, the page drew it at the
-/// undipped pop under the lift's dipped copy (two sizes of one still), and drew its platter too
-/// (two stacked plates while the menu was up, one the moment the lift stood down: a colour snap).
+/// Fork Nuvio: **the held episode still is drawn ONCE while its hold menu is up — as ART only.** The page
+/// pass (a frame carrying `lifted`, like a card section's) leaves the STILL row out and says so
+/// (`DrawFrame::leaves_out`); the opener lift (`redraw_focused`, a frame with no `lifted`) is
+/// the art's only copy, at the press's own dip. The label block STAYS in the page pass,
+/// dimmed under the hold menu's scrim (owner-accepted: hold-menu labels stay dimmed rather
+/// than lifted sharp with the card). Before the row-granular skip, the page drew the still at
+/// the undipped pop under the lift's dipped copy (two sizes of one still).
 #[test]
 fn the_held_episode_still_is_left_out_of_the_page_pass_and_drawn_once_by_the_lift() {
     let sid = ServerId::UNSET;
@@ -5708,13 +5709,13 @@ fn the_held_episode_still_is_left_out_of_the_page_pass_and_drawn_once_by_the_lif
         v.iter().filter(|(t, r)| *t == 2 && (r.w - episodes::W).abs() < 8.0 && r.x < 540.0 && r.y > 900.0 && r.h < 200.0).map(|(_, r)| *r).collect()
     };
 
-    // the menu is up: the page pass leaves the whole cell out and says so...
+    // the menu is up: the page pass leaves the STILL out and says so, keeping its dimmed plate...
     let page_lifted = census(Some(key), false);
     // The local receipt was asserted within the page pass above.
-    assert_eq!((stills(&page_lifted).len(), plates(&page_lifted).len()), (0, 0), "the page pass drew {page_lifted:?}");
-    // ...and the lift (a frame with no `lifted`) is its only copy: one still, one plate.
+    assert_eq!((stills(&page_lifted).len(), plates(&page_lifted).len()), (0, 1), "the page pass drew {page_lifted:?}");
+    // ...and the lift (a frame with no `lifted`) is the art's only copy: one still, no plate.
     let lift = census(None, true);
-    assert_eq!((stills(&lift).len(), plates(&lift).len()), (1, 1), "the lift drew {lift:?}");
+    assert_eq!((stills(&lift).len(), plates(&lift).len()), (1, 0), "the lift drew {lift:?}");
 
     // the press is in: the page's own copy dips exactly as the lift's does (one size of one still)
     let page_pressed = census(None, false);
@@ -5727,11 +5728,12 @@ fn the_held_episode_still_is_left_out_of_the_page_pass_and_drawn_once_by_the_lif
     );
     assert!(a.w < episodes::W * theme::EP_CARD_FOCUS_SCALE - 1.0, "the still is dipped: {a:?}");
 
-    // across the frame the lift stands down (`lifted` clears) there is one plate before and after
+    // across the frame the lift stands down (`lifted` clears) the plate never moves: it was
+    // the page pass's dimmed plate all along, and remains the page's own plate after.
     let before = plates(&page_lifted).len() + plates(&lift).len();
     let after = plates(&page_pressed).len();
     assert_eq!((before, after), (1, 1), "plates before / after the lift stands down");
-    assert_eq!(plates(&lift), plates(&page_pressed), "...and it is the same plate");
+    assert_eq!(plates(&page_lifted), plates(&page_pressed), "...and it is the same plate throughout");
     clear();
 }
 
@@ -6578,8 +6580,8 @@ fn a_nuvio_episode_still_opens_the_streams_picker_for_that_episode() {
     );
     assert!(effects.iter().any(|effect| matches!(
         &effect.fx,
-        Fx::App(AppFx::Content(ContentReq::Panel(ContentPanel::AltSources { item: Some(rk), .. })))
-            if rk == "e2"
+        Fx::App(AppFx::Content(ContentReq::Panel(ContentPanel::AltSources { item: Some(rk), opener: Some((en, op)), grows: true, consume: false, .. }))) // Fork Nuvio: morphs from the card, consumes nothing.
+            if rk == "e2" && *op == elem && *en == screen.entry
     )), "the picker is opened for episode e2");
     assert!(!effects.iter().any(|effect| matches!(
         &effect.fx,
@@ -6607,10 +6609,12 @@ fn an_episode_stream_pick_plays_the_latched_episode() {
     clear();
 }
 
-/// The title row follows the still on a Nuvio show (owner's call): it opens the picker for that
-/// episode instead of pushing its detail page. On a plain Plex show it still opens the detail page.
+/// Fork Nuvio: the title row EXPANDS that episode's synopsis in place (the About sheet over
+/// the episode, the About card's own gesture) — not the streams pill (the fork's earlier
+/// reroute here was the owner's reported bug) and not navigation to the episode's page.
+/// The still alone opens the picker.
 #[test]
-fn a_nuvio_episode_title_row_opens_the_picker_too() {
+fn a_nuvio_episode_title_row_opens_the_episodes_synopsis_sheet() {
     let sid = ServerId::UNSET;
     let mut d = detail(sid, "show");
     d.guid = "nuvio://series/abc".into();
@@ -6625,14 +6629,15 @@ fn a_nuvio_episode_title_row_opens_the_picker_too() {
     );
     assert!(effects.iter().any(|effect| matches!(
         &effect.fx,
-        Fx::App(AppFx::Content(ContentReq::Panel(ContentPanel::AltSources { item: Some(rk), .. })))
+        Fx::App(AppFx::Content(ContentReq::Panel(ContentPanel::About { episode: Some(rk) })))
             if rk == "e1"
-    )), "the title row opens the picker for e1");
+    )), "the title row expands e1's synopsis in place (the About sheet over the episode)");
     assert!(!effects.iter().any(|effect| matches!(
         &effect.fx,
         Fx::App(AppFx::Content(ContentReq::Push(ContentArg::Detail { .. })))
-    )));
-    assert_eq!(screen.streams_episode.as_deref(), Some("e1"));
+            | Fx::App(AppFx::Content(ContentReq::Panel(ContentPanel::AltSources { .. })))
+    )), "and neither navigates nor pops the streams pill");
+    assert_eq!(screen.streams_episode, None, "no picker latch rides a page push");
     clear();
 }
 

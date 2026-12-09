@@ -579,6 +579,22 @@ pub const MENU_GLASS_TOP: [f32; 4] = with_a(rgb8(58, 58, 64), 0.36);
 /// The glass menu face's gradient, bottom stop, over a frost: `rgb(40,40,46)` at .44 (was .86); see
 /// [`MENU_GLASS_TOP`].
 pub const MENU_GLASS_BOT: [f32; 4] = with_a(rgb8(40, 40, 46), 0.44);
+// Fork Nuvio: the CLEARER frost face's two stops — the same two hues as the shipped face, one clear
+// step thinner (.24/.30 against .36/.44), for the one menu that opted in (the Detail hero's Streams
+// picker, `menu::Menu::clearer_glass` — hero pill and episode rows alike). A role, not a per-screen
+// literal: the numbers live here so the ink-floor grading in `popover_glass` has the tokens to grade.
+// They do NOT hold the floors over the worst-case frost body ([`FROST_BODY_CEILING`]: tertiary
+// 2.88:1, secondary 4.46:1 at the top stop) — they are graded over the shaded body that picker
+// actually stands on (the hero's mid scrim; for episodes, the below-hero shade over the backdrop
+// behind the lifted-out cell), where the composite lands back on the shipped face's luminance (see
+// `popover_glass`'s clear-face tests). The ungraded remainder is stated there too: a bright backdrop
+// the panel reaches high on screen (shade under the mid weight), the too-tall panel's fallback
+// slide, and a bright neighbouring still can still deliver a body at the ceiling, where the clear
+// top stop marginal-fails tertiary/secondary — the shipped tokens keep their own ceiling test.
+// Over the field ground (no frost) the shipped heavy face still wears; this face is frost-only.
+pub const MENU_GLASS_CLEAR_TOP: [f32; 4] = with_a(rgb8(58, 58, 64), 0.24);
+/// The clearer face's gradient, bottom stop, over a frost; see [`MENU_GLASS_CLEAR_TOP`].
+pub const MENU_GLASS_CLEAR_BOT: [f32; 4] = with_a(rgb8(40, 40, 46), 0.30);
 /// The face's density where there is NO frost to stand on (a menu whose page was not snapshotted,
 /// before the frost exists, the frost variant unlinked, a failed build or bake): the board's `rgba(58,58,64,.78)` over the latched underlay
 /// field, which is a colour wash with no shapes and so needs the heavier face. Same hue as

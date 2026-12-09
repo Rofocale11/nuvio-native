@@ -75,6 +75,49 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
 - **Brand**: the transform follows upstream's rename — `brand.json` maps `plyn-tv`/`plyn`,
   `plyn.tv` and `Płyń`/`Plyn` to the fork's URLs and name, and the catalog scan fails on a
   surviving upstream brand.
+- **Streams picker morph + clearer glass (owner-approved on TV)**: the hero Alt pill
+  path threads its already-computed opener into the picker (the morph's `…`-button animation
+  via `detail_layout::hero_host`, byte-identical) and the hero-grown panel wears a clearer
+  frost face (`theme::MENU_GLASS_CLEAR_TOP`/`BOT`, .24/.30 against the shipped .36/.44,
+  through a default-off `menu::Menu::clearer_glass` opt-in in `ui`). The player's in-popover
+  picker (`Host::Video`) is untouched.
+  Episode paths, final shape after three owner TV rounds (earlier iterations — consumed
+  episode opener, then static-card decoupling — are superseded and removed): the STILL press
+  morphs from the card's exact rect on the clearer glass (`Morph::FromRect` +
+  `popover::panel_at_opener`: panel sized by its rows like a sheet's, no opener-size floors —
+  `cover_opener`'s pill-height floor reserved a blank void under short content) with the
+  pressed still as TRACKED opener but `consume: false`: while OPEN there is no lift target
+  (`Screen::opener_lifts` reads false) — no page-pass leave-out, no alpha consume, card and
+  synopsis stay drawn dimmed while the glass grows from the card's LIVE rect (dispatcher
+  `opener_track` hand-off + `Menu::track_opener`). On BACK it lifts only while closing
+  (`opener_lifts` reads the menu's closing state): the lift copy — the opener ROW only
+  (`episodes::draw_focused` skips the other row) — fades in over the re-forming blob as the
+  slab drains onto the card art, hero-style landing instead of a frost-only silhouette
+  popping out at hand-back (owner TV/appearance bugs, fixed; the row-granular leave-out
+  returns for exactly this, so the synopsis stays dimmed in the page pass and never
+  sharpens in as part of the landing copy). Accepted consequence (owner, digest
+  streams-hold-menu): the row-granular lift is global, so the episode HOLD (item) menu's
+  labels likewise stay dimmed in the page pass instead of lifting sharp with the card — the
+  held-still test contract states exactly that. The static morph carries NO opener fill
+  (`grows_host(…, fill: None)`): the hero host's accent fill tinted the re-forming drain blob
+  blank white over the card art, blinking out at hand-back (owner TV bug, fixed). The TEXT row expands that episode's synopsis IN PLACE:
+  the shared About sheet over the episode (`ContentPanel::About{episode: Some(rk)}` →
+  `AboutSource::Episode`, synopsis read from the landed show detail) — the fork's reroute of
+  this row to the picker (streams-picker restoration) was the owner's reported pre-existing
+  bug; non-Nuvio items keep upstream's push to the episode's own page. Arg final shape: `opener` (morph anchor elem, hero+episode),
+  `grows:bool`, `consume:bool` (no `clear_y` field — `hero_host` derives the hero keep-clear
+  from the anchor); `SCREEN_SHAPES_PIN` recomputed for these (replay anchors still need
+  re-recording). The clear face's graded backdrop (mid-shade body passes; capped-ceiling
+  remainder ungraded, incl. bright neighbouring stills in the frost) is pinned in
+  `popover_glass`'s tests; the no-frost fallback keeps the shipped heavy field face.
+  Upstream-owned surface (each edit carries a `Fork Nuvio:` why-comment):
+  `screens/src/detail/mod.rs`, `screens/src/detail/episodes.rs`, `screens/src/registry.rs`,
+  `screens/src/alt_sources.rs`, `screens/src/about_panel.rs`, `ui/src/theme.rs`,
+  `ui/src/popover.rs`, `ui/src/popover_glass.rs`, `ui/src/widgets.rs`, `ui/src/menu.rs`,
+  `ui/src/screen.rs`, `ui/src/dispatch.rs`, `ui/src/detail_layout.rs`, plus fixture/test
+  sites in `screens/src/alt_sources_tests.rs`, `screens/src/detail/tests.rs`,
+  `ui/src/menu_tests.rs`, `ui/src/popover_host_tests.rs`, `src/app/detail_panel_tests.rs`,
+  `src/app/bootstrap/effects.rs` and `src/dev/scenarios.rs`.
 
 ## Mechanical resolutions
 

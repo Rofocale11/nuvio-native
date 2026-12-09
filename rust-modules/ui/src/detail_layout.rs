@@ -93,11 +93,26 @@ pub fn hero_pill(anchor: [u32; 4]) -> Rect {
 /// does not fit covers the text by exactly its shortfall); and the close's blob whitens toward the control's
 /// focused face. `anchor` is the control's drawn rect (`[x, y, w, h]` bits): its top is the action row's.
 pub fn hero_host(anchor: [u32; 4]) -> super::menu::Host {
+    grows_host(hero_pill(anchor), Some(f32::from_bits(anchor[1]) - SYNOPSIS_FOOT_ABOVE_ACTIONS), super::menu::Morph::FromPill, Some(theme::ACCENT))
+}
+
+/// Fork Nuvio: **a growing host off an explicit morph rect, with the caller's slide-up
+/// keep-clear** (`clear_y`: the panel may slide up to here over what stands above its opener
+/// when it fits, and covers by its shortfall when it cannot — [`super::menu::Host::Grows`]).
+/// The caller names the rect the glass morphs from and drains into: the hero control's focused
+/// pill ([`hero_pill`], through [`hero_host`] above, byte-identical), or an episode card's
+/// EXACT drawn rect (the anchor itself, no pill outset — the drain must land on the silhouette
+/// the page pass is drawing, which the live `track_opener` rect keeps exact). `morph` is the
+/// entrance's own rule ([`super::menu::Morph::FromRect`] for a card that stays drawn).
+/// `fill` is the opener's focused face the close's re-forming blob whitens toward: the hero
+/// pill's accent white through [`hero_host`]; `None` for a card (artwork has no flat fill —
+/// an accent tint there drains as a blank white blob over the art and blinks out at hand-back).
+pub fn grows_host(pill: Rect, clear_y: Option<f32>, morph: super::menu::Morph, fill: Option<[f32; 4]>) -> super::menu::Host {
     super::menu::Host::Grows {
-        pill: hero_pill(anchor),
-        clear_y: Some(f32::from_bits(anchor[1]) - SYNOPSIS_FOOT_ABOVE_ACTIONS),
-        fill: Some(theme::ACCENT),
-        morph: super::menu::Morph::FromPill,
+        pill,
+        clear_y,
+        fill,
+        morph,
         width: super::menu::GrowWidth::Catch,
     }
 }
@@ -171,6 +186,34 @@ mod tests {
             assert_eq!(over, crate::popover::cover_opener(pill, (612.0, room + 40.0), crate::consts::SAFE), "syn {syn_h}");
             assert!((foot - over.y - 40.0).abs() < 0.01, "syn {syn_h}: it covers the synopsis by its 40 px shortfall ({over:?})");
         }
+    }
+
+    // Fork Nuvio: the generalised constructor is `hero_host` with its keep-clear made explicit —
+    // the hero host is byte-identical through it, and `None` (an episode row's value) grows
+    // top-flush with the anchor's pill, clamped into the safe frame when the anchor stands low.
+    #[test]
+    fn grows_host_is_hero_host_with_an_explicit_keep_clear() {
+        let anchor = [500.0f32, 838.0, 220.0, 56.0].map(f32::to_bits);
+        assert_eq!(
+            hero_host(anchor),
+            grows_host(hero_pill(anchor), Some(838.0 - SYNOPSIS_FOOT_ABOVE_ACTIONS), crate::menu::Morph::FromPill, Some(theme::ACCENT)),
+            "the hero host, unchanged"
+        );
+        // Fork Nuvio: the fill is the caller's — the hero pill's accent white drains INTO a
+        // white pill; a card's drain carries no flat fill (an accent tint over artwork reads
+        // as a blank white blob that blinks out at hand-back).
+        let fill_of = |h: &crate::menu::Host| match h {
+            crate::menu::Host::Grows { fill, .. } => *fill,
+            _ => panic!("a growing host"),
+        };
+        assert_eq!(fill_of(&hero_host(anchor)), Some(theme::ACCENT));
+        assert_eq!(fill_of(&grows_host(hero_pill(anchor), None, crate::menu::Morph::FromRect, None)), None);
+        let low = [500.0f32, 900.0, 420.0, 236.0].map(f32::to_bits);
+        let host = grows_host(hero_pill(low), None, crate::menu::Morph::FromPill, Some(theme::ACCENT));
+        let grown = host.grown((612.0, 300.0)).expect("a growing host");
+        let safe_bottom = crate::consts::SAFE.y + crate::consts::SAFE.h;
+        assert!(grown.y + grown.h <= safe_bottom + 0.01, "a low anchor's panel clamps into the safe frame: {grown:?}");
+        assert_eq!(grown.y, (safe_bottom - 300.0).min(hero_pill(low).y), "top-flush, slid up only by the shortfall");
     }
 
     #[test]

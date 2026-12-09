@@ -866,3 +866,19 @@ fn open_page_stands_on_a_page_from_the_opener_the_host_names() {
     assert!(!m.open_page(Pg::Two, Id::Other, &mut builder(true)), "a page that cannot be built is not stood on");
     assert_eq!(m.depth(), 0);
 }
+
+// Fork Nuvio: `clearer_glass` is default-off — a growing menu wears no override until it opts in,
+// the opt-in lands on its morphing glass only, and a sheet has no glass to carry it.
+#[test]
+fn clearer_glass_is_opt_in_and_only_a_growing_glass_carries_it() {
+    let plain = Mn::new(grows(), Class::Picker, crate::table_screen::BAND_BASE);
+    assert!(plain.glass().and_then(|g| g.frost_face_override()).is_none(), "the shipped faces, by default");
+
+    let clear = Mn::new(grows(), Class::Picker, crate::table_screen::BAND_BASE).clearer_glass();
+    let face = clear.glass().and_then(|g| g.frost_face_override()).expect("the growing glass carries the override");
+    assert_eq!(face.scrim_top, crate::theme::MENU_GLASS_CLEAR_TOP);
+    assert_eq!(face.scrim_bot, crate::theme::MENU_GLASS_CLEAR_BOT);
+
+    let sheet = Mn::new(Host::Sheet { anchor: anchor() }, Class::Picker, crate::table_screen::BAND_BASE).clearer_glass();
+    assert!(sheet.glass().is_none(), "a sheet has no morphing glass to clear");
+}

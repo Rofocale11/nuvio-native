@@ -68,7 +68,7 @@ fn a_detail_panel_parks_across_a_push_and_returns_with_the_same_instance() {
         &mut d,
         host,
         Some((here, "m1")),
-        plx_screens::registry::ContentPanel::AltSources { anchor: [300.0f32, 800.0, 300.0, 60.0].map(f32::to_bits), item: None },
+        plx_screens::registry::ContentPanel::AltSources { anchor: [300.0f32, 800.0, 300.0, 60.0].map(f32::to_bits), item: None, opener: None, grows: false, consume: false }, // Fork Nuvio: no opener — the sheet path.
     );
     run(&mut d, &mut rig, &mut t, detail_arg("m1"), 40);
     let panel = d.nav.modals.surfaces.first().expect("the picker is up").entry.id;
@@ -180,6 +180,9 @@ fn an_alt_sources_anchor_travels_on_its_arg() {
         sid: plx_plex::plex::ServerId::UNSET,
         rk: "m1".into(),
         anchor: [x, y, 300.0, 60.0].map(f32::to_bits),
+        opener: None, // Fork Nuvio: no opener — the sheet path.
+        grows: false,
+        consume: false,
         // Fork Nuvio: the test surface carries the captured Nuvio capability (false here);
         // this fixture only grades the anchor, so no shim is involved.
         nuvio: false,
@@ -440,7 +443,7 @@ impl AltRig {
                 &mut d,
                 host,
                 Some((here, "m1")),
-                plx_screens::registry::ContentPanel::AltSources { anchor: [300.0f32, 800.0, 300.0, 60.0].map(f32::to_bits), item: None },
+                plx_screens::registry::ContentPanel::AltSources { anchor: [300.0f32, 800.0, 300.0, 60.0].map(f32::to_bits), item: None, opener: None, grows: false, consume: false }, // Fork Nuvio: no opener — the sheet path.
             );
             for _ in 0..40 {
                 t += 1;

@@ -1318,7 +1318,11 @@ where
             && (s.motion.appear > 0.0 || s.motion.floor() > 0.0)).unwrap_or(0);
         let (surface, (entry, opener, bar, alpha)) = surfaces[first..].iter().find_map(|s| {
             let screen = &s.entry.inst.as_ref()?.screen;
-            let found = screen.opener().map(|(entry, key)| (entry, key, false, screen.opener_alpha())).or_else(|| {
+            // Fork Nuvio: a tracked-but-not-lifted opener (`opener_lifts() == false` while open:
+            // the episode card under its morphing picker) gets NO lift target then — not left
+            // out of the page pass, not consumed — while `opener_track` below still feeds its
+            // live rect to the morph. Every other surface lifts exactly as before.
+            let found = screen.opener().and_then(|(entry, key)| screen.opener_lifts().then_some((entry, key, false, screen.opener_alpha()))).or_else(|| {
                 let host = self.nav.top_page()?.id;
                 Some((host, Some(FocusKey { entry: host, elem: screen.bar_opener()? }), true, screen.opener_alpha()))
             })?;
@@ -2427,16 +2431,30 @@ where
         // A page element's opener (a header pill) rides the page that carries it: the surface hanging from it is told where the
         // control is DRAWN before every draw, as a bar member's is, so its morph starts and ends on the live control and not on
         // where it stood when the menu opened (`Menu::track_opener`).
-        let page_opener = page_lift.zip(lift_parts.as_ref()).and_then(|((entry, focus), lift_parts)| {
-            let key = focus?;
-            let host = self.nav.tabs.stack.top().filter(|e| e.id == entry)?.inst.as_ref()?;
-            let Split { views, measure, .. } = rig.split();
-            let cx = lift_parts.page_cx::<H>(views, measure, entry, lift_parts.focus.clone(), self.nav.tabs.stack.beneath_id(entry));
-            Some((key, Focusable::<H>::place(&*host.screen, &key.elem, &cx, At::Drawn)?.rect))
-        });
-        if let Some((key, rect)) = page_opener {
+        // Fork Nuvio: the tracked control is read from `opener_track`, not only the lift target,
+        // so a morph whose opener is not lifted while open (the episode card) still starts and
+        // drains on the control's LIVE drawn rect — pop-spring drift included —
+        // instead of the rect captured at press. Lifted openers track exactly as before (their
+        // default `opener_track` is their `opener`).
+        let tracked: Vec<(EntryId, FocusKey<H::Elem>, crate::Rect)> = {
+            let mut out = Vec::new();
+            for s in &self.nav.modals.surfaces {
+                let Some(inst) = s.entry.inst.as_ref() else { continue };
+                let Some((entry, Some(key))) = inst.screen.opener_track() else { continue };
+                if self.nav.tabs.stack.top().map(|e| e.id) != Some(entry) { continue; }
+                let Some(host) = self.nav.tabs.stack.top().and_then(|e| e.inst.as_ref()) else { continue };
+                let parts = self.opener_parts(entry, Some(key));
+                let Split { views, measure, .. } = rig.split();
+                let cx = parts.page_cx::<H>(views, measure, entry, parts.focus.clone(), self.nav.tabs.stack.beneath_id(entry));
+                if let Some(rect) = Focusable::<H>::place(&*host.screen, &key.elem, &cx, At::Drawn).map(|p| p.rect) {
+                    out.push((entry, key, rect));
+                }
+            }
+            out
+        };
+        for (entry, key, rect) in tracked {
             for s in &mut self.nav.modals.surfaces {
-                if let Some(inst) = s.entry.inst.as_mut().filter(|i| i.screen.opener().is_some_and(|(entry, opener)| entry == key.entry && opener == Some(key))) {
+                if let Some(inst) = s.entry.inst.as_mut().filter(|i| i.screen.opener_track().is_some_and(|(e, opener)| e == entry && opener == Some(key))) {
                     inst.screen.opener_rect(rect);
                 }
             }

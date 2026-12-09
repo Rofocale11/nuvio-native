@@ -76,6 +76,19 @@ pub(crate) fn frost_face_at(a: f32) -> GlassFace {
     crate::widgets::chip_face(FROST_FACE, a.clamp(0.0, 1.0))
 }
 
+// Fork Nuvio: the CLEARER frost face — the shipped face's hues and rim at the thinner stops
+// ([`theme::MENU_GLASS_CLEAR_TOP`]/[`theme::MENU_GLASS_CLEAR_BOT`], .24/.30). Worn only by a menu
+// that opted in through `menu::Menu::clearer_glass` (the Detail hero's Streams picker); every
+// other glass keeps [`FROST_FACE`] byte-for-byte, and a glass with no frost wears the shipped
+// field face ([`FACE`]) whatever override it carries, because the field body is uncapped.
+pub const CLEAR_FROST_FACE: GlassFace = GlassFace {
+    scrim_top: theme::MENU_GLASS_CLEAR_TOP,
+    scrim_bot: theme::MENU_GLASS_CLEAR_BOT,
+    rim: theme::GLASS_RIM,
+    rim_lit: theme::GLASS_RIM_LIGHT,
+    rim_w: theme::CARD_SHEEN_W,
+};
+
 /// The face at opacity `a` over the FIELD ground. Only the tint rides the painter's alpha cascade; a [`GlassFace`] does
 /// not, so a panel that fades (appear, close, a route change's page dip) fades its face by hand
 /// the way the hold hint does — otherwise a ~.8-opaque gradient and a full rim stand over rows
@@ -198,6 +211,26 @@ pub fn draw_shadowed(
     shadow: f32,
     morph: plx_gfx::gfx::GlassMorph,
 ) -> bool {
+    // Fork Nuvio: the shipped faces, exactly as before — the override is opt-in per menu.
+    draw_shadowed_with_face(p, r, settled, radius, field, shadow, morph, None)
+}
+
+/// [`draw_shadowed`] with an optional frost-face override ([`CLEAR_FROST_FACE`] for the one menu
+/// that asked). `None` is [`draw_shadowed`] unchanged. The override replaces ONLY the frost face:
+/// with no frost standing the field fallback keeps the shipped heavy [`FACE`], because its body
+/// has no [`theme::FROST_BODY_CEILING`] under it.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_shadowed_with_face(
+    p: Painter,
+    r: Rect,
+    settled: Rect,
+    radius: f32,
+    field: Option<&crate::underlay::UnderlayField>,
+    shadow: f32,
+    morph: plx_gfx::gfx::GlassMorph,
+    face_override: Option<GlassFace>,
+) -> bool {
     // **Never over a bound video plane**: what is behind is a hole GL cannot read, and a frozen picture of the
     // page standing there would be served back over the video. Whatever latched the field or took the frost
     // earlier, this frame is the sheet.
@@ -232,7 +265,16 @@ pub fn draw_shadowed(
         crate::popover::host::defer_ground(true);
     }
     let frost = read.map_or(plx_gfx::gfx::GlassFrost::NONE, |(tex, rect, rev)| frost_of(tex, rect, rev));
-    let face = if frost.tex != 0 { frost_face_at(p.opacity()) } else { face_at(p.opacity()) };
+    // Fork Nuvio: an opted-in clearer face replaces the frost face only; the no-frost fallback
+    // below keeps the shipped heavy field face whatever the override, for the reason above.
+    let face = if frost.tex != 0 {
+        match face_override {
+            Some(face) => crate::widgets::chip_face(face, p.opacity().clamp(0.0, 1.0)),
+            None => frost_face_at(p.opacity()),
+        }
+    } else {
+        face_at(p.opacity())
+    };
     // A JOINED glass takes its shadow first: `shadow_outside` cuts only the PANEL's shape out of
     // the penumbra, so drawn after the glass it would darken the joined shape and the neck; drawn
     // before, the (opaque) glass covers it there.
@@ -735,6 +777,97 @@ pub(crate) mod tests {
         }
         assert!(theme::FROST_BODY_KNEE_AT >= 0.9 - 1e-6, "the knee is the last tenth of the ceiling");
         assert!(cap.cap(1.0) <= ceiling, "and a white body still lands at or under it");
+    }
+
+    // Fork Nuvio: the opted-in clearer face — its tokens, its scaling, and the backdrop it is
+    // graded over. The shipped-token tests above are untouched and still grade `MENU_GLASS_TOP`/
+    // `BOT` against the worst-case frost body at [`theme::FROST_BODY_CEILING`].
+
+    /// **The clear face is the shipped hues a clear step thinner, rim unchanged**: same RGB stops
+    /// as [`FROST_FACE`], alphas .24/.30 against .36/.44, and the tint still rides the painter's
+    /// opacity like every face.
+    #[test]
+    fn the_clear_face_is_the_shipped_hues_a_step_thinner() {
+        assert_eq!(CLEAR_FROST_FACE.scrim_top[3], 0.24);
+        assert_eq!(CLEAR_FROST_FACE.scrim_bot[3], 0.30);
+        assert_eq!(CLEAR_FROST_FACE.scrim_top[..3], FROST_FACE.scrim_top[..3]);
+        assert_eq!(CLEAR_FROST_FACE.scrim_bot[..3], FROST_FACE.scrim_bot[..3]);
+        assert_eq!(CLEAR_FROST_FACE.rim, FROST_FACE.rim);
+        assert_eq!(CLEAR_FROST_FACE.rim_lit, FROST_FACE.rim_lit);
+    }
+
+    /// **The clear face keeps the ink floors over the frost body its one surface stands on.**
+    /// The graded backdrop is the Detail hero chain, not the worst-case body the shipped ceiling
+    /// grades: white art under the hero's mid scrim ([`theme::hero::SCRIM_MID_A`], the least
+    /// shade anywhere a fitting hero panel stands — the pill row itself is deeper), dimmed by the
+    /// picker class's dim ([`theme::underlay::DIM_PANEL`]) with the dim ink the frost bake
+    /// actually applies — `mix(black, field, TINT)` per pixel (`fs_frost_bake.frag`: the ink is
+    /// `u_dim.rgb` times the field texel, and the field texel here is the shaded page, not white),
+    /// then capped. That body (~0.24 grey) is far under the ceiling, and over it the clear face's
+    /// composite lands back on the shipped face's luminance while letting more of the frost's
+    /// variation through. The boundary is pinned too: over the worst-case capped body the clear
+    /// top stop does NOT hold the floors, which is exactly why the shipped tokens keep their own
+    /// test and this face is graded here, per surface, instead of there.
+    #[test]
+    fn the_clear_face_keeps_the_ink_floors_over_the_hero_shaded_frost() {
+        use theme::underlay as u;
+        let page = 1.0 - theme::hero::SCRIM_MID_A;
+        let ink = u::TINT * page;
+        let dimmed = page * (1.0 - u::DIM_PANEL) + ink * u::DIM_PANEL;
+        let cap = frost_of(1, [0.0, 0.0, 8.0, 8.0], 0);
+        let body = cap.cap(dimmed);
+        assert!(body < theme::FROST_BODY_CEILING, "the hero-shaded body {body} sits under the ceiling");
+        assert!(inks_hold(theme::MENU_GLASS_CLEAR_TOP, body), "the clear top keeps the floors over {body}");
+        assert!(inks_hold(theme::MENU_GLASS_CLEAR_BOT, body), "and the clear bottom stop");
+        assert!(
+            !inks_hold(theme::MENU_GLASS_CLEAR_TOP, theme::FROST_BODY_CEILING),
+            "over the worst-case body the clear face does not hold — the graded assumption above is load-bearing"
+        );
+    }
+
+    /// **The clear face keeps the floors over the episode strip's frost body too.** An
+    /// episode-grown panel's frost EXCLUDES the lifted cell (the page leaves it out), so under
+    /// the opener the body is the blurred backdrop behind that cell — page art and ground under
+    /// the hero base scrim — dimmed by the picker class's `DIM_PANEL` with the same per-pixel
+    /// ink. Below the hero the scrim only deepens (mid weight at its knee, foot weight at the
+    /// screen foot), so the least-shaded body the strip presents is the mid-weight one graded
+    /// here (white backdrop under `SCRIM_MID_A`); the foot-weight body is far darker. The
+    /// ungraded remainder, restated for episodes: a panel standing high on screen over bright
+    /// backdrop (shade under the mid weight), the too-tall panel's fallback slide, or a bright
+    /// neighbouring still in the frost can still deliver the capped ceiling body, where the
+    /// clear top stop marginal-fails tertiary (2.88:1) and secondary (4.46:1) — pinned as the
+    /// boundary in the hero test above, not re-asserted here.
+    #[test]
+    fn the_clear_face_keeps_the_ink_floors_over_the_episode_strip() {
+        use theme::underlay as u;
+        let cap = frost_of(1, [0.0, 0.0, 8.0, 8.0], 0);
+        for shade in [theme::hero::SCRIM_MID_A, theme::hero::SCRIM_FOOT_A] {
+            let page = 1.0 - shade;
+            let ink = u::TINT * page;
+            let dimmed = page * (1.0 - u::DIM_PANEL) + ink * u::DIM_PANEL;
+            let body = cap.cap(dimmed);
+            assert!(inks_hold(theme::MENU_GLASS_CLEAR_TOP, body), "clear top over shade {shade} (body {body})");
+            assert!(inks_hold(theme::MENU_GLASS_CLEAR_BOT, body), "clear bottom over shade {shade} (body {body})");
+        }
+    }
+
+    /// **With no frost standing, an opted-in clear face changes nothing**: the fallback still
+    /// wears the shipped heavy field face, because the field body carries no ceiling. (A unit
+    /// host holds no frost snapshot, which is the fallback case; the frost branch's faces are
+    /// graded above, at the painter's opacity.)
+    #[test]
+    fn a_clear_face_without_frost_still_wears_the_shipped_field_face() {
+        let _g = plx_base::testlock::serial();
+        let tex = 9_745;
+        let field = latched(tex);
+        let r = Rect::new(100.0, 100.0, 300.0, 200.0);
+        let p = Painter::root();
+        let sharp = crate::popover::host::page_tex().unwrap_or(0);
+        let drawn = declared_glass(|| {
+            assert!(draw_shadowed_with_face(p, r, r, 24.0, Some(&field), 1.0, plx_gfx::gfx::GlassMorph::NONE, Some(CLEAR_FROST_FACE)));
+        });
+        assert!(drawn[0] == expected(p, r, 24.0, tex, sharp, FACE)[0], "the fallback face is the shipped one");
+        unlatch(tex);
     }
 
     /// The compact-menu dim is the board's 30% scrim.

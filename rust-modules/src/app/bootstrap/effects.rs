@@ -231,7 +231,7 @@ fn content_request(request: &plx_screens::registry::ContentReq) -> Result<Value,
             ContentPanel::Versions { anchor, .. } => json!({"versions":anchor}),
             ContentPanel::PreplayTracks { anchor, .. } => json!({"preplay_tracks":anchor}),
             ContentPanel::Tracks { page } => json!({"tracks":page}),
-            ContentPanel::About => json!("about"),
+            ContentPanel::About { .. } => json!("about"), // Fork Nuvio: variant now carries an optional episode subject.
             ContentPanel::Bio => json!("bio"),
             ContentPanel::CollectionAbout => json!("collection_about"),
             ContentPanel::ChannelEntry { first } => json!({"channel_entry":first}),
@@ -609,10 +609,10 @@ mod tests {
             (ContentReq::ItemMenu, json!("itemmenu")),
             (ContentReq::SelectVersion { sid, rk: "1001".into(), media: plx_plex::plex::MediaId(3086) },
                 json!({"select_version":{"sid":7,"rk":"1001","media":3086}})),
-            (ContentReq::Panel(ContentPanel::AltSources { anchor: [0, 1, u32::MAX, 0x80000000], item: None }),
+            (ContentReq::Panel(ContentPanel::AltSources { anchor: [0, 1, u32::MAX, 0x80000000], item: None, opener: None, grows: false, consume: false }), // Fork Nuvio: no opener — the sheet path.
                 json!({"panel":{"alt_sources":[0,1,u32::MAX,0x80000000_u32]}})),
             (ContentReq::Panel(ContentPanel::Tracks { page: -1 }), json!({"panel":{"tracks":-1}})),
-            (ContentReq::Panel(ContentPanel::About), json!({"panel":"about"})),
+            (ContentReq::Panel(ContentPanel::About { episode: None }), json!({"panel":"about"})), // Fork Nuvio: the page item's sheet.
             (ContentReq::Panel(ContentPanel::Bio), json!({"panel":"bio"})),
             (ContentReq::Panel(ContentPanel::CollectionAbout), json!({"panel":"collection_about"})),
         ];

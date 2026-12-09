@@ -102,6 +102,10 @@ fn panel(host_sid: ServerId, rk: &str) -> AltSourcesScreen {
             sid: host_sid,
             rk: rk.to_string(),
             anchor: [0.0f32, 0.0, 100.0, 40.0].map(f32::to_bits),
+            // Fork Nuvio: no opener — the sheet path this fixture always graded.
+            opener: None,
+            grows: false,
+            consume: false,
             nuvio: false,
         },
         test_store().view(),
@@ -757,6 +761,9 @@ fn the_panel_hangs_off_its_button_and_stays_on_screen() {
             sid: ServerId::UNSET,
             rk: String::new(),
             anchor: [low.x, low.y, low.w, low.h].map(f32::to_bits),
+            opener: None, // Fork Nuvio: no opener — the sheet path.
+            grows: false,
+            consume: false,
             nuvio: false,
         },
         plx_data::stores::metadata::MetadataStore::default().view(),
@@ -920,6 +927,125 @@ pub(crate) mod focus_and_hit {
         // Fork Nuvio: set rows on the shared `plx_ui::menu::Menu`.
         p.menu.form_mut().set(form_for(&held, here, "4"), None);
         (p, here, there)
+    }
+
+    // Fork Nuvio: the grown picker's morph — `versions_panel`'s pattern, on this screen.
+    fn morphing_picker(opener: Option<(EntryId, u32)>, grows: bool, consume: bool) -> AltSourcesScreen {
+        AltSourcesScreen::new(
+            EntryId(3),
+            AltSourcesArg {
+                host: InstanceId(1),
+                sid: sid(1),
+                rk: "42".into(),
+                anchor: [500.0f32, 700.0, 220.0, 56.0].map(f32::to_bits),
+                opener,
+                grows,
+                consume,
+                nuvio: true,
+            },
+            test_store().view(),
+        )
+    }
+
+    fn step_picker(p: &mut AltSourcesScreen, ev: &ScreenEvent<HostFixture>) {
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let mut fx: plx_machine::machine::Effects<'_, HostFixture> =
+            plx_machine::machine::Effects::new(&mut out, plx_machine::machine::MachineId::Input, &mut present);
+        Machine::<HostFixture>::step(p, ev, &fixture_cx(None), &mut fx);
+    }
+
+    fn tick_picker(p: &mut AltSourcesScreen, ms: &mut u32, n: usize) {
+        for _ in 0..n {
+            *ms += 16;
+            step_picker(p, &ScreenEvent::Tick(Tick { ms: *ms, dt_us: 16_667 }));
+        }
+    }
+
+    /// Fork Nuvio: **the Streams picker GROWS out of the hero control that opened it** when the
+    /// argument names one (the hero Alt pill path): the control is the surface's `opener`, the
+    /// panel stands on the glass ground, the morph consumes the control while the panel stands
+    /// and drains back into it on close — `versions_panel`'s contract, unchanged behaviour
+    /// otherwise (rows, levels and the pick are the shared menu's).
+    #[test]
+    fn the_hero_grown_picker_morphs_out_of_its_control_and_drains_back() {
+        let _guard = plx_base::testlock::serial();
+        let mut p = morphing_picker(Some((EntryId(1), 9)), true, true);
+        assert_eq!(
+            Screen::<HostFixture>::opener(&p),
+            Some((EntryId(1), Some(FocusKey { entry: EntryId(1), elem: 9 }))),
+            "the opener is the hero control, on the page"
+        );
+        assert_eq!(p.menu.surface(), plx_ui::menu::Surface::Glass, "a named opener stands on glass");
+        assert!(Screen::<HostFixture>::opener_lifts(&p), "the hero opener lifts for the whole morph, as before");
+        step_picker(&mut p, &ScreenEvent::Mount);
+        assert_eq!(Screen::<HostFixture>::opener_alpha(&p), 1.0, "frame 0 is the control whole");
+        assert!(Screen::<HostFixture>::scrim(&p).ramp.is_some(), "the dim follows the morph");
+        let mut ms = 0;
+        tick_picker(&mut p, &mut ms, 96);
+        assert_eq!(Screen::<HostFixture>::opener_alpha(&p), 0.0, "the control stays consumed while the panel stands");
+        step_picker(&mut p, &ScreenEvent::Closing);
+        tick_picker(&mut p, &mut ms, 96);
+        assert!(Screen::<HostFixture>::handed_back(&p), "the droplet has drained into the control");
+        assert_eq!(Screen::<HostFixture>::opener_alpha(&p), 1.0);
+    }
+
+    /// Fork Nuvio: **an episode-grown picker morphs from the card's rect without consuming it
+    /// while open, and lands as the card on Back**: the panel stands on glass, sized by its
+    /// rows (top-flush with the exact card rect, inside the safe frame); while open
+    /// `opener_lifts()` is `false` — no lift target, the card stays drawn (dimmed), synopsis
+    /// included, not left out or consumed while open. Once Closing begins it lifts (the
+    /// art-only copy fades in over the re-forming blob as the slab drains into the card rect,
+    /// hero-style);
+    /// the morph's `opener_alpha` progress still runs to 0 while open, unread by any lift.
+    #[test]
+    fn an_episode_grown_picker_morphs_without_consuming_the_card() {
+        let _guard = plx_base::testlock::serial();
+        let mut p = morphing_picker(Some((EntryId(1), (1 << 31) + 4)), true, false);
+        assert_eq!(
+            Screen::<HostFixture>::opener(&p),
+            Some((EntryId(1), Some(FocusKey { entry: EntryId(1), elem: (1 << 31) + 4 }))),
+            "the card is the tracked morph anchor"
+        );
+        assert!(!Screen::<HostFixture>::opener_lifts(&p), "but it does not lift while open: no leave-out, no consume");
+        assert_eq!(p.menu.surface(), plx_ui::menu::Surface::Glass, "grows without consuming still stands on glass");
+        let frame = p.frame(&plx_ui::fixture::FixtureMeasure);
+        assert_eq!(frame.y, 700.0, "the panel stands top-flush with the exact card rect (no pill outset)");
+        assert!(
+            frame.y >= plx_ui::consts::SAFE.y && frame.y + frame.h <= plx_ui::consts::SAFE.y + plx_ui::consts::SAFE.h,
+            "the panel stands inside the safe frame: {frame:?}"
+        );
+        // The drain target is the LIVE drawn card rect, handed over by the dispatcher each frame
+        // (`opener_track` → `opener_rect`): the panel (and the morph collecting into it) follows
+        // that rect EXACTLY — no focus-pill outset, no pop-stale capture from press time.
+        Screen::<HostFixture>::opener_rect(&mut p, Rect::new(600.0, 750.0, 420.0, 236.0));
+        assert_eq!(p.frame(&plx_ui::fixture::FixtureMeasure).y, 750.0, "the panel follows the tracked card rect top-exactly");
+        step_picker(&mut p, &ScreenEvent::Mount);
+        assert_eq!(Screen::<HostFixture>::opener_alpha(&p), 1.0, "frame 0 is the card whole");
+        let mut ms = 0;
+        tick_picker(&mut p, &mut ms, 96);
+        assert_eq!(Screen::<HostFixture>::opener_alpha(&p), 0.0, "the morph progress ran; with no lift nothing consumes it");
+        assert!(!Screen::<HostFixture>::opener_lifts(&p), "still no lift while the panel stands");
+        step_picker(&mut p, &ScreenEvent::Closing);
+        assert!(Screen::<HostFixture>::opener_lifts(&p), "the close landing lifts: the cell copy fades in over the blob as it drains into the card");
+        tick_picker(&mut p, &mut ms, 96);
+        assert!(Screen::<HostFixture>::handed_back(&p), "the droplet has drained back to the card's rect");
+        assert_eq!(Screen::<HostFixture>::opener_alpha(&p), 1.0);
+    }
+
+    /// Fork Nuvio: **a picker with no opener keeps the sheet**: no morph, no opener to lift,
+    /// the opener whole throughout.
+    #[test]
+    fn a_picker_with_no_opener_keeps_the_sheet() {
+        let _guard = plx_base::testlock::serial();
+        let mut p = morphing_picker(None, false, false);
+        assert_eq!(p.menu.surface(), plx_ui::menu::Surface::Sheet, "not growing, the sheet ground");
+        step_picker(&mut p, &ScreenEvent::Mount);
+        step_picker(&mut p, &ScreenEvent::Closing);
+        assert_eq!(Screen::<HostFixture>::opener(&p), None);
+        assert_eq!(Screen::<HostFixture>::opener_alpha(&p), 1.0);
+        assert!(!Screen::<HostFixture>::handed_back(&p));
+        assert!(Screen::<HostFixture>::scrim(&p).ramp.is_none());
     }
 
     #[test]
@@ -1144,6 +1270,9 @@ fn streams_menu_keeps_polling_while_addons_are_still_answering() {
         AltSourcesArg {
             host: InstanceId(1), sid: sid(1), rk: "10012".into(),
             anchor: [0.0f32, 0.0, 100.0, 40.0].map(f32::to_bits), nuvio: true,
+            opener: None, // Fork Nuvio: no opener — the sheet path.
+            grows: false,
+            consume: false,
         },
         test_store().view(),
     );
@@ -1184,6 +1313,9 @@ fn a_failed_stream_fetch_offers_a_focusable_retry_row() {
         AltSourcesArg {
             host: InstanceId(1), sid: sid(1), rk: "10013".into(),
             anchor: [0.0f32, 0.0, 100.0, 40.0].map(f32::to_bits), nuvio: true,
+            opener: None, // Fork Nuvio: no opener — the sheet path.
+            grows: false,
+            consume: false,
         },
         test_store().view(),
     );
@@ -1242,6 +1374,9 @@ fn the_first_addon_landing_seats_focus_on_the_opening_row() {
         AltSourcesArg {
             host: InstanceId(1), sid: sid(1), rk: "10012".into(),
             anchor: [0.0f32, 0.0, 100.0, 40.0].map(f32::to_bits), nuvio: true,
+            opener: None, // Fork Nuvio: no opener — the sheet path.
+            grows: false,
+            consume: false,
         },
         test_store().view(),
     );

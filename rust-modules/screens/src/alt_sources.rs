@@ -111,7 +111,7 @@ use plx_ui::Rect;
 pub const SHAPE: [&str; 2] = [
     // Fork Nuvio: the arg carries the captured `nuvio` capability; `streams.req` is the
     // correlation of the one in-flight shim effect (0 = none), replacing the old worker mailbox.
-    "AltSourcesScreen{arg:AltSourcesArg{host:u32,sid:u32,rk:str,anchor:[u32;4],nuvio:bool},rows:[{sid:u32,rk:str,label:str,detail:str,value:opt<str>,badge:opt<str>,checked:bool}],sel:i32,table:TableViewMotion,streams:{mode:bool,pending:bool,error:bool,attempts:u32,req:u32,page:opt<u32>,root:opt<str>,rows:[{index:u32,label:str,detail:str}]}",
+    "AltSourcesScreen{arg:AltSourcesArg{host:u32,sid:u32,rk:str,anchor:[u32;4],opener:Option<{entry:u32,elem:u32}>,grows:bool,consume:bool,nuvio:bool},rows:[{sid:u32,rk:str,label:str,detail:str,value:opt<str>,badge:opt<str>,checked:bool}],sel:i32,table:TableViewMotion,streams:{mode:bool,pending:bool,error:bool,attempts:u32,req:u32,page:opt<u32>,root:opt<str>,rows:[{index:u32,label:str,detail:str}]}",
     TableView::MOTION_SHAPE,
 ];
 
@@ -129,6 +129,24 @@ pub struct AltSourcesArg {
     /// Bit-preserving rest rectangle of the pill that opened it; valid in canonical arguments
     /// without float equality.
     pub anchor: [u32; 4],
+    // Fork Nuvio: the control this picker's glass morphs from and drains back into — the page's
+    // entry and the pressed control's ENGINE element (the `…` button when the menu handed the
+    // hero row over, the Alt pill itself, or an episode still: episodes are interned engine keys,
+    // the hero's are its own locals, and the lift's `FocusKey` is the engine's either way),
+    // exactly as `VersionsArg::opener` rides. Whether it is also CONSUMED through the opener
+    // lift is `consume`'s answer, below.
+    pub opener: Option<(EntryId, u32)>,
+    // Fork Nuvio: whether the panel MORPHS from the anchor's rect (`Host::Grows`) or arrives as
+    // a sheet. The episode still and the hero pill both grow; a mounting with neither (the test
+    // rigs) keeps the sheet.
+    pub grows: bool,
+    // Fork Nuvio: whether the opener is CONSUMED by the morph from the first frame (left out
+    // of the page pass, redrawn above the panel at the morph's alpha — the hero pill's rule,
+    // `Screen::opener_lifts`). The episode still sets it `false`: while OPEN its card is never
+    // consumed or left out — it stays in the page pass under the morph's scrim (synopsis
+    // included) while the glass morphs from its live rect (`opener_track` + `opener_rect`);
+    // it lifts only while CLOSING, so the drain lands as the card (see `opener_lifts`).
+    pub consume: bool,
     // Fork Nuvio: whether this item's server is a Nuvio backend, captured by the application
     // when the surface was presented (see `ContentPanel::surface`). A plain input; no registry read.
     pub nuvio: bool,
@@ -140,6 +158,10 @@ impl LogicalState for AltSourcesArg {
         for value in self.anchor {
             c.u32(value);
         }
+        // Fork Nuvio: the morph's opener, after the anchor it grows from (VersionsArg's order),
+        // then whether it grows and whether that opener is consumed.
+        c.option(self.opener, |c, (entry, elem)| { c.u32(entry.0).u32(elem); });
+        c.bool(self.grows).bool(self.consume);
     }
     fn probe(&self, out: &mut String) {
         out.push_str("alt_sources_arg");
@@ -403,11 +425,44 @@ fn stream_page(
     Some(Page::root(Form::new().section(section)))
 }
 
+/// Fork Nuvio: **the host the picker stands on, chosen by the argument's `grows`/`consume`** —
+/// the hero pill (`consume`) grows through `detail_layout::hero_host` byte-identically (focused
+/// pill, synopsis keep-clear, opener consumed and lifted); the episode still grows from the
+/// card's EXACT anchor rect (`detail_layout::grows_host(rect, None, Morph::FromRect)`) and is
+/// not consumed or lifted WHILE OPEN (it lifts, art-only, while closing — see `opener_lifts`),
+/// so while open card and synopsis stay in the page pass under the morph's scrim while the
+/// panel — sized by its rows like a sheet's — morphs from and drains into the live card rect.
+/// A mounting that does not grow keeps the sheet. Behaviour — rows, the two
+/// levels, the pick — is the shared `Menu`'s either way.
+fn host_of(arg: &AltSourcesArg) -> Host {
+    if !arg.grows {
+        Host::Sheet { anchor: arg.anchor }
+    } else if arg.consume {
+        plx_ui::detail_layout::hero_host(arg.anchor)
+    } else {
+        let [x, y, w, h] = arg.anchor.map(f32::from_bits);
+        // Fork Nuvio: `fill: None` — a card has no flat focused face for the drain blob to
+        // whiten toward; the hero's accent fill here drained as a blank white shape over the
+        // art and blinked out at hand-back (owner TV bug). The blob stays frosted glass.
+        plx_ui::detail_layout::grows_host(Rect::new(x, y, w, h), None, plx_ui::menu::Morph::FromRect, None)
+    }
+}
+
 impl AltSourcesScreen {
     pub fn new(entry: EntryId, arg: AltSourcesArg, meta: plx_data::metadata::MetadataView<'_>) -> Self {
         let stream_mode = arg.nuvio;
-        // Fork Nuvio: a two-level `Menu`; a sheet hung under or above the pill, picker class.
-        let menu = Menu::new(Host::Sheet { anchor: arg.anchor }, Class::Picker, plx_ui::table_screen::BAND_BASE);
+        // Fork Nuvio: a two-level `Menu`, picker class — morphing from its anchor's rect when the
+        // argument says to grow (see `host_of`), else the sheet it always was.
+        let host = host_of(&arg);
+        let grows = matches!(host, Host::Grows { .. });
+        let mut menu = Menu::new(host, Class::Picker, plx_ui::table_screen::BAND_BASE);
+        // Fork Nuvio: a grown picker wears the CLEARER frost face (the owner's call: liquid
+        // glass, a step thinner than the shipped menus) — only on this morphing path (the hero
+        // pill and the episode still alike), so sheets and every other menu keep the shipped
+        // faces. Graded at the tokens.
+        if grows {
+            menu = menu.clearer_glass();
+        }
         let mut screen = Self {
             entry,
             arg,
@@ -803,6 +858,30 @@ impl<H: AppLike<Memory = PageMemory> + crate::registry::MetadataLike> Screen<H> 
     }
     fn crumb(&self, _cx: &Cx<'_, H>) -> Option<Cow<'_, str>> {
         None
+    }
+    // Fork Nuvio: the control the glass morphs from and drains into (the hero Alt pill/`…`
+    // button, or an episode still), when the argument names one. Whether it is also LIFTED
+    // (left out of the page pass, consumed at the morph's alpha) is `opener_lifts`' answer; the
+    // morph machinery itself is the menu's.
+    fn opener(&self) -> Option<(EntryId, Option<FocusKey<u32>>)> {
+        self.arg.opener.map(|(entry, elem)| (entry, Some(FocusKey { entry, elem })))
+    }
+    // Fork Nuvio: the hero pill's opener is lifted/consumed for the whole morph (its panel
+    // covers it whole). The episode still's opener lifts ONLY WHILE CLOSING: while open it
+    // stays drawn by the page pass (dimmed, synopsis included — no leave-out, no consume);
+    // on Back the lift copy (the still row only, live) fades in over the re-forming blob exactly
+    // as the hero pill's does, so the slab visibly LANDS as the card instead of popping out
+    // at hand-back. Row-granular leave-out keeps the synopsis in the page pass throughout.
+    fn opener_lifts(&self) -> bool {
+        self.arg.consume || self.menu.is_closing()
+    }
+    // Fork Nuvio: the tracked rect drives a NON-consumed morph's pill (the card's live drawn
+    // rect, pop drift included) so the drain lands exactly on the card. A consumed (hero)
+    // opener's pill stays as `hero_host` captured it, untouched, as before this tracking existed.
+    fn opener_rect(&mut self, drawn: Rect) {
+        if !self.arg.consume {
+            self.menu.track_opener(drawn);
+        }
     }
     // The shared menu's own (`plx_ui::menu_screen_methods!`): dim, prewarm, pointer hold, draw.
     plx_ui::menu_screen_methods!(H, "dt.alt");

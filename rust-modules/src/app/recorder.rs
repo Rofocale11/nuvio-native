@@ -2899,10 +2899,12 @@ mod tests {
 
         // Fork Nuvio: re-pin the CURRENT V13 producer census for the combined tree. The
         // fork's intentional additions (DetailScreen My List state, AltSourcesArg.nuvio,
-        // AltSourcesScreen.streams.req and the Catalogs grid action) are all in this digest, and
-        // upstream's new shapes join it; the historical identities above stay frozen separately.
+        // AltSourcesScreen.streams.req, the Catalogs grid action, the streams-picker
+        // opener/grows/consume arg fields and the About episode source) are all in this
+        // digest, and upstream's new shapes join it; the historical identities above stay
+        // frozen separately.
         // The committed replay anchors need re-recording before a scenario replay is trusted.
-        assert_eq!(state_fp(), 0x605b_01eb_05f6_7ff0, "current V13 producer census");
+        assert_eq!(state_fp(), 0x575a_6e26_a2a6_3da1, "current V13 producer census");
         assert_ne!(state_fp(), 0x8203_7c2e_b468_11a1, "the census before media deletion");
         assert_ne!(state_fp(), 0xfe55_9a06_f7a0_5802, "the census before Live TV Browse and its filter menu");
         assert_ne!(state_fp(), 0x206d_ac83_c50c_4704, "the census before the Live TV Guide's scope, page and window");

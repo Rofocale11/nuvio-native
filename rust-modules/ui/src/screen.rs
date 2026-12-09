@@ -289,6 +289,24 @@ pub trait Screen<H: Host>: Machine<H, Ev = ScreenEvent<H>> + Focusable<H> {
     fn opener(&self) -> Option<(EntryId, Option<FocusKey<H::Elem>>)> {
         None
     }
+    // Fork Nuvio: **whether this surface's opener is LIFTED** — left out of the page pass and
+    // redrawn above the scrim/panel at [`opener_alpha`](Self::opener_alpha) (the morph CONSUMES
+    // it: gone while the panel stands). `false` while OPEN for a morph whose opener stays drawn
+    // by the page (an episode card under a morphing picker; it may lift only while closing, by
+    // reading its own state here): the dispatcher then hands it no lift target, so nothing is
+    // left out or consumed, while [`opener_track`](Self::opener_track) still feeds its live
+    // rect to the morph. Default `true`: every existing surface consumes.
+    fn opener_lifts(&self) -> bool {
+        true
+    }
+    // Fork Nuvio: **the control whose LIVE rect this surface's morph starts and ends on**,
+    // handed over by [`opener_rect`](Self::opener_rect) before every draw. Defaults to
+    // [`opener`](Self::opener) (the lifted control, tracked exactly as before); a surface whose
+    // opener is not lifted while open overrides this (with `opener_lifts`) to name the tracked
+    // control alone, so its morph still starts and drains on the live rect.
+    fn opener_track(&self) -> Option<(EntryId, Option<FocusKey<H::Elem>>)> {
+        self.opener()
+    }
     /// **The member of the shared top bar this surface hangs from** (the profile chip), for a surface
     /// whose opener is CHROME rather than a page element. It is the same opener rule as
     /// [`opener`](Self::opener) with the host resolved by the dispatcher (the page on top, whose bar
