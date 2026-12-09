@@ -8,9 +8,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// The first ratingKey handed out. Section keys are 1 and 2; keeping items far above them means a
 /// stray `/library/metadata/1` can never alias a section.
@@ -47,7 +47,22 @@ impl Ident {
     }
 }
 
-/// Append-only key table: line N (0-based) is ratingKey `FIRST_KEY + N`.
+/// Append-only key table: slot N (0-based) is ratingKey `FIRST_KEY + N`.
+///
+/// Durable layout is one redb row per key in the `Keys` table — row key
+/// `k<N>` (zero-padded, so row order is slot order) holding that slot's
+/// encoded ident — because rewriting the whole table as one JSON row per new
+/// key made every cold Home render pay O(K) serialization plus a whole-table
+/// commit, O(K^2) over an install's life, all of it serialized behind this
+/// mutex. A new key now persists as a single O(1)-byte row after the mutex
+/// is dropped (see `key_of`). Installs written by the older build hold one
+/// legacy whole-table row (`ids`, a JSON array of the same encoded idents in
+/// slot order); `open` migrates it forward in a single transaction that
+/// writes every per-key row and removes the legacy row together, so existing
+/// keys cannot change and a death mid-migration leaves either the complete
+/// legacy row or the complete per-key table — never a partial one shadowing
+/// the rest. The legacy `keys.tsv` file remains a one-time migration source
+/// when the redb table holds neither form, exactly as before.
 pub struct Keys {
     inner: Mutex<KeysInner>,
 }
@@ -58,52 +73,132 @@ struct KeysInner {
     by_ident: HashMap<Ident, i64>,
 }
 
+/// The redb row key for slot `index`. Zero-padding keeps lexicographic row
+/// order identical to slot order for any plausible table size.
+fn key_row(index: usize) -> String {
+    format!("k{index:012}")
+}
+
+fn parse_key_row(row: &str) -> Option<usize> {
+    row.strip_prefix('k')?.parse().ok()
+}
+
+/// The slot-keeping stand-in for an undecodable stored line: the slot must
+/// survive so every later key keeps its number.
+fn placeholder(index: usize) -> Ident {
+    Ident::Title { type_: String::new(), id: format!("\u{0}{index}") }
+}
+
+impl KeysInner {
+    fn push(&mut self, ident: Ident) {
+        let key = FIRST_KEY + self.by_key.len() as i64;
+        self.by_ident.insert(ident.clone(), key);
+        self.by_key.push(ident);
+    }
+
+    /// Claim a new slot for `ident`. Returns its index and encoded line, the
+    /// pair the caller persists after dropping the lock.
+    fn claim(&mut self, ident: &Ident) -> (usize, String) {
+        let index = self.by_key.len();
+        self.push(ident.clone());
+        (index, ident.encode())
+    }
+}
+
 impl Keys {
     pub fn open(dir: Option<&Path>) -> Keys {
         let mut inner = KeysInner::default();
-        // one JSON row in the single redb file. The slot-for-slot placeholder
-        // rule is unchanged, so a key the app already cached keeps its meaning after migration.
-        let rows = plx_nuvio_store::get()
-            .and_then(|s| s.get(plx_nuvio_store::Table::Keys, "ids"))
-            .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
-            .or_else(|| {
-                let legacy = dir?.join("keys.tsv");
-                let text = std::fs::read_to_string(legacy).ok()?;
-                let rows: Vec<String> = text.lines().map(str::to_string).collect();
-                if let Ok(bytes) = serde_json::to_vec(&rows) {
-                    let _ = plx_nuvio_store::get()?.put(plx_nuvio_store::Table::Keys, "ids", &bytes);
+        let mut loaded = false;
+        if let Some(store) = plx_nuvio_store::get() {
+            // Per-key rows, the current layout. Slots are rebuilt in index
+            // order; a missing slot (only reachable through manual row
+            // surgery — our writes are contiguous) or an undecodable line
+            // keeps its slot as a placeholder so later keys never shift.
+            let mut per_key: Vec<(usize, String)> = store
+                .list(plx_nuvio_store::Table::Keys)
+                .iter()
+                .filter_map(|(row, bytes)| {
+                    let index = parse_key_row(row)?;
+                    let line = std::str::from_utf8(bytes).ok()?;
+                    Some((index, line.to_string()))
+                })
+                .collect();
+            if !per_key.is_empty() {
+                per_key.sort_by_key(|(index, _)| *index);
+                for (index, line) in per_key {
+                    while inner.by_key.len() < index {
+                        let gap = inner.by_key.len();
+                        inner.push(placeholder(gap));
+                    }
+                    if inner.by_key.len() == index {
+                        let ident = Ident::decode(&line).unwrap_or_else(|| placeholder(index));
+                        inner.push(ident);
+                    }
                 }
-                Some(rows)
-            });
-        if let Some(rows) = rows {
-            for line in rows {
-                let ident = Ident::decode(&line).unwrap_or(Ident::Title { type_: String::new(), id: format!("\u{0}{}", inner.by_key.len()) });
-                let key = FIRST_KEY + inner.by_key.len() as i64;
-                inner.by_ident.insert(ident.clone(), key);
-                inner.by_key.push(ident);
+                loaded = true;
+            } else if let Some(bytes) = store.get(plx_nuvio_store::Table::Keys, "ids") {
+                // The legacy whole-table row. Migrated forward verbatim (the
+                // stored lines become the per-key row values unchanged) in
+                // one transaction together with removing the legacy row, so
+                // every existing assignment is preserved exactly.
+                if let Ok(rows) = serde_json::from_slice::<Vec<String>>(&bytes) {
+                    loaded = true;
+                    let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(rows.len());
+                    for (index, line) in rows.iter().enumerate() {
+                        let ident = Ident::decode(line).unwrap_or_else(|| placeholder(index));
+                        inner.push(ident);
+                        batch.push((key_row(index), line.clone().into_bytes()));
+                    }
+                    let _ = store.put_many(plx_nuvio_store::Table::Keys, &batch, &["ids"]);
+                }
+            }
+        }
+        if !loaded {
+            // One-time migration source, as before: the old fork's
+            // append-only keys.tsv is read only when the redb table holds
+            // neither layout (absent or unreadable), then written forward
+            // as per-key rows. (The old code also lost these rows when no
+            // store was installed yet; they are kept in memory regardless.)
+            if let Some(text) = dir.and_then(|d| std::fs::read_to_string(d.join("keys.tsv")).ok()) {
+                let rows: Vec<String> = text.lines().map(str::to_string).collect();
+                let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(rows.len());
+                for (index, line) in rows.iter().enumerate() {
+                    let ident = Ident::decode(line).unwrap_or_else(|| placeholder(index));
+                    inner.push(ident);
+                    batch.push((key_row(index), line.clone().into_bytes()));
+                }
+                if let Some(store) = plx_nuvio_store::get() {
+                    let _ = store.put_many(plx_nuvio_store::Table::Keys, &batch, &[]);
+                }
             }
         }
         Keys { inner: Mutex::new(inner) }
     }
 
-    fn save(g: &KeysInner) {
-        let Some(store) = plx_nuvio_store::get() else { return };
-        let rows: Vec<String> = g.by_key.iter().map(Ident::encode).collect();
-        if let Ok(bytes) = serde_json::to_vec(&rows) {
-            let _ = store.put(plx_nuvio_store::Table::Keys, "ids", &bytes);
-        }
-    }
-
     pub fn key_of(&self, ident: &Ident) -> i64 {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(k) = g.by_ident.get(ident) {
-            return *k;
+        // Claim the slot under the lock (a cheap in-memory insert), then
+        // persist only this key's row AFTER dropping it: the lock must never
+        // be held across serialization or a redb commit, which would
+        // serialize every hub/photo thread behind each new title's commit.
+        // The row is written before the key is returned, so a key handed to a
+        // caller has had its durable write attempted exactly as under the old
+        // whole-table save (whose failures were likewise swallowed). If the
+        // process dies between the claim and the commit landing, that one new
+        // row is absent on the next boot and its ident is simply re-claimed
+        // at the then-tail slot — the same exposure the old code had when its
+        // save failed or had not run; all previously persisted slots, and so
+        // every key a restart can observe, are untouched either way.
+        let (index, encoded) = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = g.by_ident.get(ident) {
+                return *existing;
+            }
+            g.claim(ident)
+        };
+        if let Some(store) = plx_nuvio_store::get() {
+            let _ = store.put(plx_nuvio_store::Table::Keys, &key_row(index), encoded.as_bytes());
         }
-        let key = FIRST_KEY + g.by_key.len() as i64;
-        g.by_ident.insert(ident.clone(), key);
-        g.by_key.push(ident.clone());
-        Self::save(&g);
-        key
+        FIRST_KEY + index as i64
     }
 
     pub fn ident(&self, key: i64) -> Option<Ident> {
@@ -144,7 +239,7 @@ pub struct LastStream {
     pub label: String,
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct WatchFile {
     /// ratingKey (as a string: JSON keys) → state.
@@ -159,9 +254,211 @@ struct WatchFile {
 /// Watch state is a person's viewing record, so each Nuvio profile slot gets its own row in the
 /// one redb file. The legacy single `state` row is migrated as profile 1; content caches stay
 /// shared because they hold no viewer identity.
-pub struct WatchState {
-    inner: Mutex<WatchFile>,
+/// How long a debounced (position-only) watch write may wait for more reports
+/// before the single background saver commits it. Timeline reports arrive every
+/// few seconds during playback and the account push is throttled to 60 s, so a
+/// five-second fixed window coalesces a burst of reports into at most one
+/// whole-file write per window while bounding crash loss to those few seconds
+/// of playback position. Watched flags, scrobbles, removals and account-key
+/// binds never take this path — they flush synchronously (off-lock).
+const WATCH_SAVE_DEBOUNCE: Duration = Duration::from_secs(5);
+
+/// One pulled account resume point plus the identity it binds to, applied by
+/// `merge_remotes_and_bind` in one locked batch and one durable write.
+pub struct RemoteWatchMerge {
+    pub key: i64,
+    pub offset_ms: i64,
+    pub duration_ms: i64,
+    pub last_viewed_at: i64,
+    pub row: Option<serde_json::Value>,
+    pub content_id: String,
+    pub video_id: String,
+}
+
+struct WatchInner {
+    /// Shared so a save snapshot is an `Arc` clone, not a serialize-under-lock:
+    /// mutation goes through `Arc::make_mut`, which copies the file only when
+    /// a snapshot is actually outstanding, then mutates that copy in place.
+    file: Arc<WatchFile>,
+}
+
+struct SaverState {
+    /// The exact snapshot last committed (kept alive so its allocation cannot
+    /// be recycled into a false "clean" pointer match).
+    saved: Option<Arc<WatchFile>>,
+    pending: bool,
+    dirty_since: Option<Instant>,
+    shutdown: bool,
+    /// A profile switch holds `save_mutex` and swaps the file/profile under
+    /// the inner lock; mutators that see this wait and retry on the new file
+    /// instead of landing in the outgoing profile's snapshot.
+    switching: bool,
+}
+
+struct WatchShared {
+    inner: Mutex<WatchInner>,
     profile: AtomicU32,
+    saver_state: Mutex<SaverState>,
+    saver_cond: Condvar,
+    /// Serializes snapshot capture + serialize + redb put. Never held together
+    /// with the inner lock across IO: capture clones the `Arc` and drops the
+    /// inner guard before serializing (see `write_snapshot`).
+    save_mutex: Mutex<()>,
+    /// Durable whole-file writes attempted. Read by tests to pin coalescing;
+    /// the increment itself is the instrumentation.
+    #[allow(dead_code)]
+    writes: AtomicU64,
+    saver_failed: AtomicBool,
+    debounce: Duration,
+}
+
+impl WatchShared {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, WatchInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_saver(&self) -> std::sync::MutexGuard<'_, SaverState> {
+        self.saver_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Inner lock for a mutator: waits out a profile switch so the mutation
+    /// cannot land in the outgoing snapshot or cross into the wrong profile.
+    /// Lock order is always inner -> saver_state -> (condvar wait drops both).
+    fn lock_inner_mutation(&self) -> std::sync::MutexGuard<'_, WatchInner> {
+        loop {
+            let g = self.lock_inner();
+            if !self.lock_saver().switching {
+                return g;
+            }
+            drop(g);
+            let mut st = self.lock_saver();
+            while st.switching {
+                st = match self.saver_cond.wait(st) {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+            }
+        }
+    }
+
+    fn mark_dirty(&self) {
+        {
+            let mut st = self.lock_saver();
+            if !st.pending {
+                st.pending = true;
+                st.dirty_since = Some(Instant::now());
+            }
+        }
+        self.saver_cond.notify_all();
+    }
+
+    /// `(file, generation-profile)` capture: the profile is read under the
+    /// inner lock, and the profile swap also happens under that lock, so the
+    /// pair always names the slot this snapshot belongs to.
+    fn snapshot(&self) -> (Arc<WatchFile>, u32) {
+        let g = self.lock_inner();
+        (Arc::clone(&g.file), self.profile.load(Ordering::SeqCst))
+    }
+
+    /// Serialize + commit one snapshot. Caller must hold `save_mutex`, which
+    /// orders captures: a later capture is never older than an earlier one,
+    /// so an in-flight write can never be overwritten by a staler snapshot.
+    /// The inner lock is NOT held here — hub/detail readers keep moving while
+    /// the flash commit runs. Returns false when the snapshot is already the
+    /// committed one (nothing changed).
+    fn write_snapshot(&self, file: Arc<WatchFile>, profile: u32) -> bool {
+        {
+            let st = self.lock_saver();
+            if st.saved.as_ref().is_some_and(|s| Arc::ptr_eq(s, &file)) {
+                return false;
+            }
+        }
+        let Some(bytes) = serde_json::to_vec(&*file).ok() else { return false };
+        if let Some(store) = plx_nuvio_store::get() {
+            let _ = store.put(plx_nuvio_store::Table::Watch, &watch_key(profile), &bytes);
+            self.writes.fetch_add(1, Ordering::SeqCst);
+        }
+        let current = Arc::clone(&self.lock_inner().file);
+        let mut st = self.lock_saver();
+        st.saved = Some(file.clone());
+        if Arc::ptr_eq(&current, &file) {
+            st.pending = false;
+            st.dirty_since = None;
+        } else if st.pending {
+            // Mutations landed during the write; they are a new dirty window.
+            st.dirty_since = Some(Instant::now());
+        }
+        true
+    }
+
+    fn flush(&self) -> bool {
+        let _g = self.save_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let (file, profile) = self.snapshot();
+        self.write_snapshot(file, profile)
+    }
+}
+
+/// The single background saver for debounced position writes. Exits after a
+/// final flush when `WatchState` is dropped (its `Drop` sets `shutdown` and
+/// joins this thread), which is the graceful-shutdown flush for this store;
+/// a process kill inside the debounce window loses positions only (see
+/// `WATCH_SAVE_DEBOUNCE`).
+fn watch_saver_loop(shared: Arc<WatchShared>) {
+    loop {
+        {
+            let mut st = shared.lock_saver();
+            loop {
+                if st.shutdown && !st.pending {
+                    return;
+                }
+                if st.shutdown {
+                    break;
+                }
+                if !st.pending {
+                    st = match shared.saver_cond.wait(st) {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    continue;
+                }
+                let deadline = st
+                    .dirty_since
+                    .map(|t| t + shared.debounce)
+                    .unwrap_or_else(Instant::now);
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                st = match shared.saver_cond.wait_timeout(st, deadline - now) {
+                    Ok((g, _)) => g,
+                    Err(e) => e.into_inner().0,
+                };
+            }
+        }
+        shared.flush();
+    }
+}
+
+pub struct WatchState {
+    shared: Arc<WatchShared>,
+    saver_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for WatchState {
+    fn drop(&mut self) {
+        let failed = self.shared.saver_failed.load(Ordering::SeqCst);
+        {
+            let mut st = self.shared.lock_saver();
+            st.shutdown = true;
+        }
+        self.shared.saver_cond.notify_all();
+        if let Some(h) = self.saver_handle.take() {
+            let _ = h.join();
+        } else if failed {
+            // No saver thread ever started: flush synchronously on the way out.
+            self.flush();
+        }
+    }
 }
 
 fn watch_key(index: u32) -> String {
@@ -197,9 +494,56 @@ impl WatchState {
                 }
                 Some(parsed)
             });
-        WatchState {
-            inner: Mutex::new(loaded.unwrap_or_default()),
+        let file = Arc::new(loaded.unwrap_or_default());
+        let shared = Arc::new(WatchShared {
+            inner: Mutex::new(WatchInner { file: file.clone() }),
             profile: AtomicU32::new(index),
+            saver_state: Mutex::new(SaverState {
+                saved: Some(file),
+                pending: false,
+                dirty_since: None,
+                shutdown: false,
+                switching: false,
+            }),
+            saver_cond: Condvar::new(),
+            save_mutex: Mutex::new(()),
+            writes: AtomicU64::new(0),
+            saver_failed: AtomicBool::new(false),
+            debounce: WATCH_SAVE_DEBOUNCE,
+        });
+        let saver_handle = {
+            let saver_shared = Arc::clone(&shared);
+            match std::thread::Builder::new().name("pmsshim-watch-save".into()).spawn(move || {
+                watch_saver_loop(saver_shared)
+            }) {
+                Ok(h) => Some(h),
+                Err(_) => {
+                    shared.saver_failed.store(true, Ordering::SeqCst);
+                    None
+                }
+            }
+        };
+        WatchState { shared, saver_handle }
+    }
+
+    /// Commit any pending snapshot now, off the inner lock. Returns whether a
+    /// durable write happened. Synchronous paths (scrobble, watched, removal,
+    /// binds, profile switch) call this before returning so their state is
+    /// never in the debounced loss class.
+    pub(crate) fn flush(&self) -> bool {
+        self.shared.flush()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn durable_writes(&self) -> u64 {
+        self.shared.writes.load(Ordering::SeqCst)
+    }
+
+    fn dirty_or_flush(&self) {
+        if self.shared.saver_failed.load(Ordering::SeqCst) {
+            self.shared.flush();
+        } else {
+            self.shared.mark_dirty();
         }
     }
 
@@ -207,68 +551,186 @@ impl WatchState {
     /// account's resume points are pulled, so a switch never merges one person's progress into
     /// another's. The outgoing state is persisted under its own slot first.
     pub fn set_profile(&self, index: u32) {
-        let old = self.profile.swap(index, Ordering::SeqCst);
+        let old = self.shared.profile.load(Ordering::SeqCst);
         if old == index {
             return;
         }
-        if let (Some(store), Ok(bytes)) = (plx_nuvio_store::get(),
-            serde_json::to_vec(&*self.inner.lock().unwrap_or_else(|e| e.into_inner()))) {
-            let _ = store.put(plx_nuvio_store::Table::Watch, &watch_key(old), &bytes);
-        }
         // A fresh slot, or a legacy single row on profile 1, is the only starting state. The
         // watch.json migration is deliberately NOT repeated here — it belongs to first boot.
+        // Loaded before any lock: a store read for the incoming slot cannot be
+        // affected by the outgoing flush below.
         let loaded = plx_nuvio_store::get()
             .and_then(|s| s.get(plx_nuvio_store::Table::Watch, &watch_key(index))
                 .or_else(|| (index == 1).then(|| s.get(plx_nuvio_store::Table::Watch, "state")).flatten()))
             .and_then(|b| serde_json::from_slice::<WatchFile>(&b).ok())
             .unwrap_or_default();
-        *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
-    }
-
-    fn save(&self, g: &WatchFile) {
-        let Some(store) = plx_nuvio_store::get() else { return };
-        if let Ok(bytes) = serde_json::to_vec(g) {
-            let _ = store.put(plx_nuvio_store::Table::Watch, &watch_key(self.profile.load(Ordering::SeqCst)), &bytes);
+        let loaded = Arc::new(loaded);
+        // Hold save_mutex across the swap so the saver cannot capture the old
+        // file under the new profile (or vice versa). Mutators park on
+        // `switching` and retry on the incoming file.
+        let _save = self.shared.save_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut st = self.shared.lock_saver();
+            st.switching = true;
         }
+        let prev = {
+            let mut inner = self.shared.lock_inner();
+            // Re-check under the locks: another switch may have won the race
+            // while this one waited for save_mutex.
+            let current = self.shared.profile.swap(index, Ordering::SeqCst);
+            if current == index {
+                let mut st = self.shared.lock_saver();
+                st.switching = false;
+                self.shared.saver_cond.notify_all();
+                return;
+            }
+            std::mem::replace(&mut inner.file, Arc::clone(&loaded))
+        };
+        // Serialize + commit the outgoing snapshot off the inner lock.
+        self.shared.write_snapshot(prev, old);
+        {
+            let mut st = self.shared.lock_saver();
+            st.saved = Some(loaded);
+            st.pending = false;
+            st.dirty_since = None;
+            st.switching = false;
+        }
+        self.shared.saver_cond.notify_all();
     }
 
     pub fn get(&self, key: i64) -> Watch {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.items.get(&key.to_string()).cloned().unwrap_or_default()
+        let g = self.shared.lock_inner();
+        g.file.items.get(&key.to_string()).cloned().unwrap_or_default()
+    }
+
+    /// One-lock batch form of [`get`](Self::get) for a loop that already knows its keys:
+    /// episodes of a show, on-deck candidates. Only keys with a stored item appear in the
+    /// map (a missing key reads as `Watch::default()`, exactly what `get` returns).
+    pub fn get_many(&self, keys: &[i64]) -> std::collections::HashMap<i64, Watch> {
+        let g = self.shared.lock_inner();
+        let mut out = std::collections::HashMap::with_capacity(keys.len());
+        for key in keys {
+            if let Some(w) = g.file.items.get(&key.to_string()) {
+                out.insert(*key, w.clone());
+            }
+        }
+        out
+    }
+
+    /// In-progress rows restricted to `keys`, newest first — [`in_progress`](Self::in_progress)
+    /// without cloning every watch row and row snapshot in the table. Only a matching item's
+    /// `Watch` is cloned (its row `Value` is never touched beyond the existence check
+    /// `in_progress` also makes), and the sort sees candidates only.
+    pub fn in_progress_matching(&self, keys: &std::collections::HashSet<i64>) -> Vec<(i64, Watch)> {
+        let g = self.shared.lock_inner();
+        let mut v: Vec<(i64, Watch)> = g
+            .file
+            .items
+            .iter()
+            .filter(|(_, w)| w.offset_ms > 0)
+            .filter_map(|(k, w)| {
+                let key: i64 = k.parse().ok()?;
+                if !keys.contains(&key) || !g.file.rows.contains_key(k) {
+                    return None;
+                }
+                Some((key, w.clone()))
+            })
+            .collect();
+        v.sort_by_key(|(_, w)| -w.last_viewed_at);
+        v
     }
 
     /// A playback position report. Past 90% counts as watched, as PMS does.
+    ///
+    /// A plain position is the debounced class: it only marks the snapshot
+    /// dirty for the single background saver, so a burst of reports costs at
+    /// most one whole-file write per debounce window and never holds the
+    /// inner lock across serialize/commit (the lock is dropped before either
+    /// the dirty mark or — for a watched transition — the synchronous flush).
+    /// Crossing 90% IS a watched transition, so it flushes synchronously:
+    /// a crash must never resurrect a finished title's resume point.
     pub fn progress(&self, key: i64, offset_ms: i64, duration_ms: i64, row: Option<serde_json::Value>) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let w = g.items.entry(key.to_string()).or_default();
-        w.last_viewed_at = now_secs();
-        if duration_ms > 0 {
-            w.duration_ms = duration_ms;
-        }
-        if w.duration_ms > 0 && offset_ms * 10 >= w.duration_ms * 9 {
-            w.view_count += 1;
-            w.offset_ms = 0;
-            w.last_stream = None;
+        let ks = key.to_string();
+        let stamp = now_secs();
+        let outcome = {
+            let mut inner = self.shared.lock_inner_mutation();
+            let cur = inner.file.items.get(&ks).cloned();
+            let new_duration = match &cur {
+                Some(w) if duration_ms <= 0 => w.duration_ms,
+                _ => duration_ms.max(0),
+            };
+            let watched = new_duration > 0 && offset_ms * 10 >= new_duration * 9;
+            let target_offset = if watched { 0 } else { offset_ms.max(0) };
+            let target_view = match &cur {
+                Some(w) if watched => w.view_count + 1,
+                Some(w) => w.view_count,
+                None if watched => 1,
+                None => 0,
+            };
+            let row_changed = match (&row, inner.file.rows.get(&ks)) {
+                (Some(r), Some(old)) => r != old,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            let changed = match &cur {
+                None => true,
+                Some(w) => {
+                    w.offset_ms != target_offset
+                        || w.duration_ms != new_duration
+                        || w.view_count != target_view
+                        || w.last_viewed_at != stamp
+                        || (watched && w.last_stream.is_some())
+                        || row_changed
+                }
+            };
+            if !changed {
+                return;
+            }
+            let file = Arc::make_mut(&mut inner.file);
+            let w = file.items.entry(ks.clone()).or_default();
+            w.last_viewed_at = stamp;
+            w.duration_ms = new_duration;
+            if watched {
+                w.view_count = target_view;
+                w.offset_ms = 0;
+                w.last_stream = None;
+            } else {
+                w.offset_ms = target_offset;
+            }
+            if let Some(r) = row {
+                file.rows.insert(ks, r);
+            }
+            watched
+        };
+        if outcome {
+            self.shared.flush();
         } else {
-            w.offset_ms = offset_ms.max(0);
+            self.dirty_or_flush();
         }
-        if let Some(r) = row {
-            g.rows.insert(key.to_string(), r);
-        }
-        self.save(&g);
     }
 
     /// Remember the source just played for this item, so the next resume
     /// re-selects it while it is still offered. Storage only: a viewer picker
     /// choice updates the fingerprint via the same path the player uses.
+    /// This is a local preference (losing it only re-ranks the next resume),
+    /// so it takes the debounced path like a position.
     pub fn set_last_stream(&self, key: i64, last: LastStream) {
         if last.addon.is_empty() && last.info_hash.is_none() && last.filename.is_none() {
             return;
         }
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let w = g.items.entry(key.to_string()).or_default();
-        w.last_stream = Some(last);
-        self.save(&g);
+        let ks = key.to_string();
+        let changed = {
+            let mut inner = self.shared.lock_inner_mutation();
+            if inner.file.items.get(&ks).and_then(|w| w.last_stream.as_ref()) == Some(&last) {
+                return;
+            }
+            let file = Arc::make_mut(&mut inner.file);
+            file.items.entry(ks).or_default().last_stream = Some(last);
+            true
+        };
+        if changed {
+            self.dirty_or_flush();
+        }
     }
 
     /// The source remembered for this item, if one was played and not cleared.
@@ -279,16 +741,33 @@ impl WatchState {
     /// Forget the remembered source (a finished or removed resume point must
     /// not promote a stale file the viewer no longer wants).
     pub fn clear_last_stream(&self, key: i64) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(w) = g.items.get_mut(&key.to_string()) {
-            w.last_stream = None;
+        let ks = key.to_string();
+        let changed = {
+            let mut inner = self.shared.lock_inner_mutation();
+            let changed = inner
+                .file
+                .items
+                .get(&ks)
+                .is_some_and(|w| w.last_stream.is_some());
+            if changed {
+                let file = Arc::make_mut(&mut inner.file);
+                if let Some(w) = file.items.get_mut(&ks) {
+                    w.last_stream = None;
+                }
+            }
+            changed
+        };
+        if changed {
+            self.shared.flush();
         }
-        self.save(&g);
     }
 
     /// Apply a resume point pulled from the account. The newer side wins: a local report made after
     /// the remote one is the truth, so the merge only lands when `last_viewed_at` is at least the
     /// local stamp. Returns whether anything changed (so a caller can log/report a real merge).
+    /// A landed merge flushes synchronously (off-lock): the pull stamps its
+    /// 15-minute window before merging, so a merely-dirty merge could be
+    /// lost until the next pull while the stamp already claims it landed.
     pub fn merge_remote(
         &self,
         key: i64,
@@ -300,66 +779,211 @@ impl WatchState {
         if offset_ms <= 0 {
             return false;
         }
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let w = g.items.entry(key.to_string()).or_default();
-        if last_viewed_at < w.last_viewed_at {
-            return false;
+        let ks = key.to_string();
+        let changed = {
+            let mut inner = self.shared.lock_inner_mutation();
+            let cur_stamp = inner.file.items.get(&ks).map(|w| w.last_viewed_at).unwrap_or(0);
+            if last_viewed_at < cur_stamp {
+                return false;
+            }
+            let row_changed = match (&row, inner.file.rows.get(&ks)) {
+                (Some(r), Some(old)) => r != old,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            let item_changed = match inner.file.items.get(&ks) {
+                None => true,
+                Some(w) => {
+                    w.offset_ms != offset_ms
+                        || (duration_ms > 0 && w.duration_ms != duration_ms)
+                        || w.last_viewed_at != last_viewed_at
+                }
+            };
+            if !item_changed && !row_changed {
+                return true;
+            }
+            let file = Arc::make_mut(&mut inner.file);
+            let w = file.items.entry(ks.clone()).or_default();
+            w.offset_ms = offset_ms;
+            if duration_ms > 0 {
+                w.duration_ms = duration_ms;
+            }
+            w.last_viewed_at = last_viewed_at;
+            if let Some(r) = row {
+                file.rows.insert(ks, r);
+            }
+            true
+        };
+        if changed {
+            self.shared.flush();
         }
-        w.offset_ms = offset_ms;
-        if duration_ms > 0 {
-            w.duration_ms = duration_ms;
-        }
-        w.last_viewed_at = last_viewed_at;
-        if let Some(r) = row {
-            g.rows.insert(key.to_string(), r);
-        }
-        self.save(&g);
         true
     }
 
+    /// Batch form of `merge_remote` + `bind_account_key` for a whole account
+    /// pull: one locked pass, one synchronous off-lock flush, instead of two
+    /// whole-file writes per merged row. The stamp comparison is re-checked
+    /// here under the lock, so only rows that actually land bind their key.
+    /// Returns how many rows landed.
+    pub fn merge_remotes_and_bind(&self, merges: &[RemoteWatchMerge]) -> usize {
+        let mut applied = 0usize;
+        let mut changed_any = false;
+        {
+            let mut inner = self.shared.lock_inner_mutation();
+            for m in merges {
+                if m.offset_ms <= 0 {
+                    continue;
+                }
+                let ks = m.key.to_string();
+                let cur_stamp = inner.file.items.get(&ks).map(|w| w.last_viewed_at).unwrap_or(0);
+                if m.last_viewed_at < cur_stamp {
+                    continue;
+                }
+                applied += 1;
+                let bind_key = format!("{}|{}", m.content_id, m.video_id);
+                let bind_changed = inner.file.account_keys.get(&bind_key) != Some(&m.key);
+                let row_changed = match (&m.row, inner.file.rows.get(&ks)) {
+                    (Some(r), Some(old)) => r != old,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                let item_changed = match inner.file.items.get(&ks) {
+                    None => true,
+                    Some(w) => {
+                        w.offset_ms != m.offset_ms
+                            || (m.duration_ms > 0 && w.duration_ms != m.duration_ms)
+                            || w.last_viewed_at != m.last_viewed_at
+                    }
+                };
+                if item_changed || row_changed || bind_changed {
+                    changed_any = true;
+                    let file = Arc::make_mut(&mut inner.file);
+                    let w = file.items.entry(ks.clone()).or_default();
+                    w.offset_ms = m.offset_ms;
+                    if m.duration_ms > 0 {
+                        w.duration_ms = m.duration_ms;
+                    }
+                    w.last_viewed_at = m.last_viewed_at;
+                    if let Some(r) = &m.row {
+                        file.rows.insert(ks, r.clone());
+                    }
+                    file.account_keys.insert(bind_key, m.key);
+                }
+            }
+        }
+        if changed_any {
+            self.shared.flush();
+        }
+        applied
+    }
+
     /// Remember which local item an account resume point was pushed under.
+    /// Binding the already-bound key is a no-op with no write at all — the
+    /// push path re-binds on every (throttled) push.
     pub fn bind_account_key(&self, content_id: &str, video_id: &str, key: i64) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.account_keys.insert(format!("{content_id}|{video_id}"), key);
-        self.save(&g);
+        let bind_key = format!("{content_id}|{video_id}");
+        let changed = {
+            let mut inner = self.shared.lock_inner_mutation();
+            if inner.file.account_keys.get(&bind_key) == Some(&key) {
+                return;
+            }
+            let file = Arc::make_mut(&mut inner.file);
+            file.account_keys.insert(bind_key, key);
+            true
+        };
+        if changed {
+            self.shared.flush();
+        }
     }
 
     pub fn account_key(&self, content_id: &str, video_id: &str) -> Option<i64> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.account_keys.get(&format!("{content_id}|{video_id}")).copied()
+        let g = self.shared.lock_inner();
+        g.file.account_keys.get(&format!("{content_id}|{video_id}")).copied()
     }
 
     pub fn scrobble(&self, key: i64, watched: bool) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let w = g.items.entry(key.to_string()).or_default();
-        w.offset_ms = 0;
-        if watched {
-            w.view_count += 1;
-            w.last_viewed_at = now_secs();
-            w.last_stream = None;
-        } else {
-            w.view_count = 0;
+        self.scrobble_many(&[key], watched);
+    }
+
+    /// Scrobble a whole show/season in one locked pass and one synchronous
+    /// off-lock flush — E episodes are O(1) whole-file writes, not E. The
+    /// flush is synchronous because a scrobble is a watched-state transition:
+    /// it must never sit in the debounced loss class.
+    pub fn scrobble_many(&self, keys: &[i64], watched: bool) {
+        let stamp = now_secs();
+        let changed = {
+            let mut inner = self.shared.lock_inner_mutation();
+            let mut changed = false;
+            let mut made_mut = false;
+            for key in keys {
+                let ks = key.to_string();
+                // Watched always increments view_count, so it always changes;
+                // unwatched changes only a live resume point / nonzero count.
+                let item_changed = watched
+                    || match inner.file.items.get(&ks) {
+                        None => true,
+                        Some(w) => w.offset_ms != 0 || w.view_count != 0,
+                    };
+                if !item_changed {
+                    continue;
+                }
+                changed = true;
+                if !made_mut {
+                    let _ = Arc::make_mut(&mut inner.file);
+                    made_mut = true;
+                }
+                let file = Arc::get_mut(&mut inner.file).expect("made unique above");
+                let w = file.items.entry(ks).or_default();
+                w.offset_ms = 0;
+                if watched {
+                    w.view_count += 1;
+                    w.last_viewed_at = stamp;
+                    w.last_stream = None;
+                } else {
+                    w.view_count = 0;
+                }
+            }
+            changed
+        };
+        if changed {
+            self.shared.flush();
         }
-        self.save(&g);
     }
 
     pub fn clear_progress(&self, key: i64) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(w) = g.items.get_mut(&key.to_string()) {
-            w.offset_ms = 0;
-            w.last_stream = None;
+        let ks = key.to_string();
+        let changed = {
+            let mut inner = self.shared.lock_inner_mutation();
+            let changed = inner
+                .file
+                .items
+                .get(&ks)
+                .is_some_and(|w| w.offset_ms != 0 || w.last_stream.is_some());
+            if changed {
+                let file = Arc::make_mut(&mut inner.file);
+                if let Some(w) = file.items.get_mut(&ks) {
+                    w.offset_ms = 0;
+                    w.last_stream = None;
+                }
+            }
+            changed
+        };
+        if changed {
+            // A removal is correctness-critical (the card must not reappear
+            // after a crash), so it flushes synchronously like a scrobble.
+            self.shared.flush();
         }
-        self.save(&g);
     }
 
     /// Items with a resume point, most recent first, with their row snapshots.
     pub fn in_progress(&self) -> Vec<(i64, Watch, serde_json::Value)> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.shared.lock_inner();
         let mut v: Vec<_> = g
+            .file
             .items
             .iter()
             .filter(|(_, w)| w.offset_ms > 0)
-            .filter_map(|(k, w)| Some((k.parse().ok()?, w.clone(), g.rows.get(k)?.clone())))
+            .filter_map(|(k, w)| Some((k.parse().ok()?, w.clone(), g.file.rows.get(k)?.clone())))
             .collect();
         v.sort_by_key(|(_, w, _)| -w.last_viewed_at);
         v
@@ -369,7 +993,7 @@ impl WatchState {
     /// profile's durable redb row. At a switch boundary `set_profile` has not run yet (it waits for
     /// the watch sink, after the addon fetch), so `inner` still describes the outgoing viewer while
     /// the incoming Home is already being painted. This reads the incoming profile's own key
-    /// without touching `self.profile` or `self.inner`, so no person's progress can leak into
+    /// without touching the shared profile/file, so no person's progress can leak into
     /// another's. A missing or corrupt row is an ordinary cache miss — an empty Vec, never an error.
     // watch state is already durable per profile; the switch hold can paint the
     // incoming viewer's Continue Watching from it instead of waiting for the watch sink.
@@ -444,8 +1068,35 @@ fn cache_key(type_: &str, id: &str) -> String {
 /// or the first boot after the switch would lose the warm start.
 // the fork owns both caches and the store; this reads the fork's own two on-disk
 // formats so the TTL envelope switch needs no data migration and cannot drop a still-live title.
-fn decode_cached<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
-    serde_json::from_slice(bytes).ok().or_else(|| serde_json::from_slice(bytes.get(8..)?).ok())
+//
+// The format is told apart by inspection, not by trial parse: both row types
+// are JSON objects, so a raw row starts with `{` and an enveloped row has
+// `{` at offset 8 (the expiry's first byte is a millis timestamp's, never
+// `{`). That makes boot pay one parse per row and tells the caller whether
+// the row still needs its one-time envelope migration, instead of parsing
+// every row again to ask. Anything matching neither shape falls back to the
+// old try-both parse, so an unexpected row is judged exactly as before.
+fn decode_cached<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<(T, bool)> {
+    if bytes.first() == Some(&b'{') {
+        return serde_json::from_slice(bytes).ok().map(|row| (row, false));
+    }
+    if bytes.get(8) == Some(&b'{') {
+        return serde_json::from_slice(bytes.get(8..)?).ok().map(|row| (row, true));
+    }
+    serde_json::from_slice(bytes).ok().map(|row| (row, false))
+        .or_else(|| serde_json::from_slice(bytes.get(8..)?).ok().map(|row| (row, true)))
+}
+
+/// Remove a boot's worth of expired cache rows in ONE store transaction,
+/// instead of one transaction per row.
+fn remove_keys(table: plx_nuvio_store::Table, keys: &[String]) {
+    if keys.is_empty() {
+        return;
+    }
+    if let Some(store) = plx_nuvio_store::get() {
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let _ = store.put_many(table, &[], &refs);
+    }
 }
 
 impl MetaCache {
@@ -470,32 +1121,40 @@ impl MetaCache {
             }
         }
         let legacy_keys: Vec<String> = legacy.iter().map(|r| cache_key(&r.type_, &r.id)).collect();
+        // (key, row, enveloped, from-store): the envelope flag comes from the
+        // parse itself, so boot no longer re-parses every row to learn which
+        // rows still need the one-time envelope migration below.
         let parsed = stored
             .iter()
-            .filter_map(|(key, bytes)| decode_cached::<MetaRow>(bytes).map(|row| (key.clone(), row)))
-            .chain(legacy.into_iter().map(|row| (cache_key(&row.type_, &row.id), row)))
+            .filter_map(|(key, bytes)| {
+                decode_cached::<MetaRow>(bytes).map(|(row, enveloped)| (key.clone(), row, enveloped, true))
+            })
+            .chain(legacy.into_iter().map(|row| (cache_key(&row.type_, &row.id), row, false, false)))
             .collect::<Vec<_>>();
         // only rows still in the OLD plain-JSON format need a write transaction
         // at boot. Rewriting every live row on every launch put O(N) redb commits on the boot path;
         // after this one-time migration the 8-byte TTL envelope is already on disk.
-        let needs_envelope: std::collections::HashSet<String> = stored
+        let needs_envelope: std::collections::HashSet<String> = parsed
             .iter()
-            .filter(|(_, bytes)| serde_json::from_slice::<MetaRow>(bytes).is_ok())
-            .map(|(key, _)| key.clone())
+            .filter(|(_, _, enveloped, _)| !enveloped)
+            .map(|(key, _, _, _)| key.clone())
             .chain(legacy_keys)
             .collect();
-        for (key, row) in parsed {
+        let mut expired_keys: Vec<String> = Vec::new();
+        for (key, row, _enveloped, from_store) in parsed {
             if now.saturating_sub(row.at) >= meta_ttl(&row.type_) {
                 // expired rows used to be skipped in memory but left in the store,
                 // so a title never reopened kept its (large) JSON row forever and the 50 MiB
-                // cleanup mistook it for a far-future row. Delete it here instead.
-                if let Some(store) = plx_nuvio_store::get() {
-                    let _ = store.remove(plx_nuvio_store::Table::MetaCache, &key);
+                // cleanup mistook it for a far-future row. Delete it here instead —
+                // batched into one transaction after the loop, not one per row.
+                if from_store {
+                    expired_keys.push(key);
                 }
                 continue;
             }
             rows.insert((row.type_, row.id), (row.at, Arc::new(row.meta)));
         }
+        remove_keys(plx_nuvio_store::Table::MetaCache, &expired_keys);
         if let Some(store) = plx_nuvio_store::get() {
             for ((type_, id), (at, meta)) in &rows {
                 if !needs_envelope.contains(&cache_key(type_, id)) {
@@ -632,6 +1291,9 @@ pub struct Enrichment {
 }
 
 impl Enrichment {
+    // The per-request clones here are inherent while the cache entry is shared and the
+    // row must own its Values; Arc-sharing the fields would change this struct's serde
+    // persistence shape (it is the durable redb row), so it stays as-is deliberately.
     pub fn apply(&self, row: &mut serde_json::Value) {
         if let Some(roles) = &self.roles {
             row["Role"] = roles.clone();
@@ -683,30 +1345,36 @@ impl EnrichCache {
             }
         }
         let legacy_keys: Vec<String> = legacy.iter().map(|r| cache_key(&r.type_, &r.id)).collect();
+        // (key, row, enveloped, from-store), as in MetaCache::open.
         let parsed = stored
             .iter()
-            .filter_map(|(key, bytes)| decode_cached::<EnrichRow>(bytes).map(|row| (key.clone(), row)))
-            .chain(legacy.into_iter().map(|row| (cache_key(&row.type_, &row.id), row)))
+            .filter_map(|(key, bytes)| {
+                decode_cached::<EnrichRow>(bytes).map(|(row, enveloped)| (key.clone(), row, enveloped, true))
+            })
+            .chain(legacy.into_iter().map(|row| (cache_key(&row.type_, &row.id), row, false, false)))
             .collect::<Vec<_>>();
         // one-time envelope migration, as in MetaCache::open — no per-launch
         // write transaction for rows that already carry their TTL envelope.
-        let needs_envelope: std::collections::HashSet<String> = stored
+        let needs_envelope: std::collections::HashSet<String> = parsed
             .iter()
-            .filter(|(_, bytes)| serde_json::from_slice::<EnrichRow>(bytes).is_ok())
-            .map(|(key, _)| key.clone())
+            .filter(|(_, _, enveloped, _)| !enveloped)
+            .map(|(key, _, _, _)| key.clone())
             .chain(legacy_keys)
             .collect();
-        for (key, row) in parsed {
+        let mut expired_keys: Vec<String> = Vec::new();
+        for (key, row, _enveloped, from_store) in parsed {
             if now.saturating_sub(row.at) >= ENRICH_TTL.as_secs() as i64 {
                 // same cleanup as the meta cache — an enrichment row that is
-                // never reopened must not occupy the 50 MiB budget forever.
-                if let Some(store) = plx_nuvio_store::get() {
-                    let _ = store.remove(plx_nuvio_store::Table::EnrichCache, &key);
+                // never reopened must not occupy the 50 MiB budget forever;
+                // removed in one batched transaction after the loop.
+                if from_store {
+                    expired_keys.push(key);
                 }
                 continue;
             }
             rows.insert((row.type_, row.id), (row.at, Arc::new(row.enrich)));
         }
+        remove_keys(plx_nuvio_store::Table::EnrichCache, &expired_keys);
         if let Some(store) = plx_nuvio_store::get() {
             for ((type_, id), (at, enrich)) in &rows {
                 if !needs_envelope.contains(&cache_key(type_, id)) {
@@ -736,6 +1404,18 @@ impl EnrichCache {
     pub fn insert(self: &Arc<Self>, type_: &str, id: &str, enrich: Enrichment) {
         let at = now_secs();
         let key = (type_.to_string(), id.to_string());
+        // Serialize the durable row by reference BEFORE wrapping: the former code cloned
+        // the whole enrichment twice (once for the `Arc`, once for the row) although the
+        // owned value is dead after this call. Borrowed serialization is byte-identical.
+        #[derive(serde::Serialize)]
+        struct EnrichRowRef<'a> {
+            #[serde(rename = "type")]
+            type_: &'a str,
+            id: &'a str,
+            at: i64,
+            enrich: &'a Enrichment,
+        }
+        let bytes = serde_json::to_vec(&EnrichRowRef { type_, id, at, enrich: &enrich }).ok();
         {
             let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
             if !rows.contains_key(&key) && rows.len() >= ENRICH_ROWS {
@@ -743,10 +1423,9 @@ impl EnrichCache {
                     rows.remove(&oldest);
                 }
             }
-            rows.insert(key, (at, Arc::new(enrich.clone())));
+            rows.insert(key, (at, Arc::new(enrich)));
         }
-        let row = EnrichRow { type_: type_.to_string(), id: id.to_string(), at, enrich: enrich.clone() };
-        if let (Some(store), Ok(bytes)) = (plx_nuvio_store::get(), serde_json::to_vec(&row)) {
+        if let (Some(store), Some(bytes)) = (plx_nuvio_store::get(), bytes) {
             let _ = store.cache_put(
                 plx_nuvio_store::NuvioCache::Enrich,
                 &cache_key(type_, id),
@@ -871,6 +1550,55 @@ mod tests {
         drop(cache);
         let reopened = MetaCache::open(None);
         assert_eq!(reopened.get("movie", "tt-live").unwrap().name, "Live", "the enveloped row reloads");
+    }
+
+    #[test]
+    fn both_row_formats_load_and_expired_rows_of_either_format_leave_the_store() {
+        let _serial = serial();
+        install_test_store();
+        let store = plx_nuvio_store::get().unwrap();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
+        let row = |id: &str, at: i64, name: &str| MetaRow {
+            type_: "movie".into(), id: id.into(), at, meta: meta(id, name),
+        };
+        let old = now_secs() - META_TTL_MOVIE.as_secs() as i64 - 3600;
+        // Raw pre-envelope rows, live and expired.
+        for r in [row("tt-raw", now_secs(), "Raw"), row("tt-raw-old", old, "Raw Old")] {
+            store.put(plx_nuvio_store::Table::MetaCache, &cache_key(&r.type_, &r.id), &serde_json::to_vec(&r).unwrap()).unwrap();
+        }
+        // Enveloped rows (the store's own cache_put), live and expired by `at`.
+        for r in [row("tt-env", now_secs(), "Env"), row("tt-env-old", old, "Env Old")] {
+            store.cache_put(plx_nuvio_store::NuvioCache::Meta, &cache_key(&r.type_, &r.id), META_TTL_MOVIE, &serde_json::to_vec(&r).unwrap()).unwrap();
+        }
+        let cache = MetaCache::open(None);
+        assert_eq!(cache.get("movie", "tt-raw").unwrap().name, "Raw");
+        assert_eq!(cache.get("movie", "tt-env").unwrap().name, "Env");
+        assert!(cache.get("movie", "tt-raw-old").is_none());
+        assert!(cache.get("movie", "tt-env-old").is_none());
+        for id in ["tt-raw-old", "tt-env-old"] {
+            assert!(store.get(plx_nuvio_store::Table::MetaCache, &cache_key("movie", id)).is_none(),
+                "{id} expired in either format must leave the store");
+        }
+        // The raw live row gained its envelope; the enveloped one kept it.
+        for id in ["tt-raw", "tt-env"] {
+            let wrapped = store.get(plx_nuvio_store::Table::MetaCache, &cache_key("movie", id)).unwrap();
+            assert_eq!(wrapped.get(8), Some(&b'{'), "{id} is enveloped after open");
+        }
+
+        // Same two formats through the enrichment cache's decode path.
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::EnrichCache);
+        let erow = |id: &str, at: i64| EnrichRow {
+            type_: "movie".into(), id: id.into(), at, enrich: enrich(id),
+        };
+        let eold = now_secs() - ENRICH_TTL.as_secs() as i64 - 3600;
+        let raw = erow("tt-eraw", now_secs());
+        store.put(plx_nuvio_store::Table::EnrichCache, &cache_key(&raw.type_, &raw.id), &serde_json::to_vec(&raw).unwrap()).unwrap();
+        let env_old = erow("tt-eenv-old", eold);
+        store.cache_put(plx_nuvio_store::NuvioCache::Enrich, &cache_key(&env_old.type_, &env_old.id), ENRICH_TTL, &serde_json::to_vec(&env_old).unwrap()).unwrap();
+        let cache = EnrichCache::open(None);
+        assert!(cache.get("movie", "tt-eraw").is_some());
+        assert!(cache.get("movie", "tt-eenv-old").is_none());
+        assert!(store.get(plx_nuvio_store::Table::EnrichCache, &cache_key("movie", "tt-eenv-old")).is_none());
     }
 
     #[test]
@@ -1030,6 +1758,131 @@ mod tests {
     }
 
     #[test]
+    fn legacy_whole_table_keys_migrate_forward_without_changing_assignments() {
+        let _serial = serial();
+        install_test_store();
+        let store = plx_nuvio_store::get().unwrap();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Keys);
+        // The old on-disk format, exactly as the previous build wrote it: one
+        // `ids` row holding a JSON array of encoded idents in slot order,
+        // including one undecodable line whose slot must survive.
+        let legacy: Vec<String> = [
+            "t\tmovie\ttt1".to_string(),
+            "s\ttt2\t1".to_string(),
+            "e\ttt2\ttt2:1:3".to_string(),
+            "not-an-ident".to_string(),
+        ]
+        .to_vec();
+        store.put(
+            plx_nuvio_store::Table::Keys,
+            "ids",
+            &serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        let k = Keys::open(None);
+        let a = Ident::Title { type_: "movie".into(), id: "tt1".into() };
+        let season = Ident::Season { series: "tt2".into(), n: 1 };
+        let episode = Ident::Episode { series: "tt2".into(), video: "tt2:1:3".into() };
+        assert_eq!(k.key_of(&a), FIRST_KEY);
+        assert_eq!(k.key_of(&season), FIRST_KEY + 1);
+        assert_eq!(k.key_of(&episode), FIRST_KEY + 2);
+        assert_eq!(
+            k.ident(FIRST_KEY + 3),
+            Some(placeholder(3)),
+            "the undecodable slot keeps its number"
+        );
+        assert_eq!(
+            k.key_of(&Ident::Title { type_: "movie".into(), id: "tt-new".into() }),
+            FIRST_KEY + 4,
+            "the next new key continues after the migrated slots"
+        );
+        // Migration consumed the legacy row into per-key rows.
+        assert!(
+            store.get(plx_nuvio_store::Table::Keys, "ids").is_none(),
+            "the legacy whole-table row is gone after migration"
+        );
+        assert_eq!(
+            store.get(plx_nuvio_store::Table::Keys, &key_row(0)).as_deref(),
+            Some(b"t\tmovie\ttt1".as_slice()),
+            "the migrated row carries the legacy line verbatim"
+        );
+        drop(k);
+        let reopened = Keys::open(None);
+        assert_eq!(reopened.key_of(&a), FIRST_KEY);
+        assert_eq!(reopened.key_of(&episode), FIRST_KEY + 2);
+        assert_eq!(reopened.ident(FIRST_KEY + 3), Some(placeholder(3)));
+    }
+
+    #[test]
+    fn concurrent_key_of_claims_unique_sequential_keys_and_loses_nothing() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Keys);
+        let keys = Arc::new(Keys::open(None));
+        const THREADS: i64 = 8;
+        const PER_THREAD: i64 = 25;
+        let shared = Ident::Title { type_: "movie".into(), id: "tt-shared".into() };
+        let claimed: Vec<Vec<(Ident, i64)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let keys = Arc::clone(&keys);
+                    let shared = shared.clone();
+                    scope.spawn(move || {
+                        let mut mine = Vec::new();
+                        for i in 0..PER_THREAD {
+                            let ident = Ident::Title {
+                                type_: "movie".into(),
+                                id: format!("tt{t}-{i}"),
+                            };
+                            let key = keys.key_of(&ident);
+                            mine.push((ident, key));
+                        }
+                        // Every thread also claims the same ident: one key only.
+                        mine.push((shared.clone(), keys.key_of(&shared)));
+                        mine
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut all: Vec<(Ident, i64)> = claimed.into_iter().flatten().collect();
+        let total = THREADS * PER_THREAD + 1;
+        let key_set: std::collections::HashSet<i64> = all.iter().map(|(_, k)| *k).collect();
+        assert_eq!(key_set.len() as i64, total, "every distinct ident got its own key");
+        let expected: std::collections::HashSet<i64> =
+            (FIRST_KEY..FIRST_KEY + total).collect();
+        assert_eq!(key_set, expected, "keys are exactly the sequential range");
+        // The shared ident was claimed once per thread but assigned one key.
+        let shared_keys: std::collections::HashSet<i64> =
+            all.iter().filter(|(ident, _)| *ident == shared).map(|(_, k)| *k).collect();
+        assert_eq!(shared_keys.len(), 1);
+        all.sort_by_key(|(_, k)| *k);
+        all.dedup_by_key(|(ident, _)| ident.clone());
+        // Every concurrent claim is intact in both directions of this
+        // instance's table, and every claimed slot's durable row holds that
+        // ident's encoding — no claim was lost between the threads. (A full
+        // reopen-and-replay assertion would race the other shim tests that
+        // share this process-wide test store and claim from their own `Keys`
+        // snapshots; reopen stability itself is pinned by
+        // `keys_persist_and_are_stable` and the migration test above.)
+        let store = plx_nuvio_store::get().unwrap();
+        for (ident, key) in &all {
+            assert_eq!(keys.ident(*key), Some(ident.clone()));
+            let row = key_row((*key - FIRST_KEY) as usize);
+            assert_eq!(
+                store.get(plx_nuvio_store::Table::Keys, &row).as_deref(),
+                Some(ident.encode().as_bytes()),
+                "durable row for {ident:?} (key {key}) was lost"
+            );
+        }
+        assert_eq!(
+            keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt-after".into() }),
+            FIRST_KEY + total,
+            "no slot was lost or double-claimed across the threads"
+        );
+    }
+
+    #[test]
     fn progress_past_ninety_percent_marks_watched() {
         let _serial = serial();
         install_test_store();
@@ -1041,6 +1894,36 @@ mod tests {
         w.progress(5, 9500, 10_000, None);
         assert_eq!(w.get(5).view_count, 1);
         assert!(w.in_progress().is_empty());
+    }
+
+    #[test]
+    fn get_many_matches_per_key_gets_and_matching_in_progress_filters() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        w.progress(5, 1000, 10_000, Some(serde_json::json!({"ratingKey": "5"})));
+        w.progress(6, 2000, 10_000, Some(serde_json::json!({"ratingKey": "6"})));
+        w.progress(7, 3000, 10_000, None);
+        let many = w.get_many(&[5, 6, 99]);
+        for key in [5i64, 6, 99] {
+            let batched = many.get(&key).cloned().unwrap_or_default();
+            let single = w.get(key);
+            assert_eq!(
+                (batched.offset_ms, batched.view_count, batched.last_viewed_at),
+                (single.offset_ms, single.view_count, single.last_viewed_at),
+                "key {key}"
+            );
+        }
+        let keys: std::collections::HashSet<i64> = [5, 7].into_iter().collect();
+        let matching = w.in_progress_matching(&keys);
+        let matched_keys: Vec<i64> = matching.iter().map(|(k, _)| *k).collect();
+        // 7 has no row snapshot, so `in_progress` drops it too; only 5 survives.
+        assert_eq!(matched_keys, vec![5]);
+        let all: std::collections::HashSet<i64> = [5, 6, 7].into_iter().collect();
+        let matching = w.in_progress_matching(&all);
+        let expect: Vec<i64> = w.in_progress().iter().map(|(k, _, _)| *k).collect();
+        assert_eq!(matching.iter().map(|(k, _)| *k).collect::<Vec<_>>(), expect);
     }
 
     #[test]
@@ -1112,5 +1995,141 @@ mod tests {
         w.scrobble(8, true);
         assert!(w.merge_remote(8, 2000, 10_000, now_secs() + 60, None));
         assert_eq!((w.get(8).view_count, w.get(8).offset_ms), (1, 2000));
+    }
+
+    #[test]
+    fn progress_persists_identically_after_flush_and_reopen() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        w.progress(11, 12_345, 100_000, Some(serde_json::json!({"ratingKey": "11", "name": "Film"})));
+        assert!(w.flush(), "a pending position must write on flush");
+        let reopened = WatchState::open(None);
+        let got = reopened.get(11);
+        assert_eq!((got.offset_ms, got.duration_ms, got.view_count), (12_345, 100_000, 0));
+        assert_eq!(got.last_viewed_at, w.get(11).last_viewed_at);
+        let rows = reopened.in_progress();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 11);
+        assert_eq!(rows[0].2["name"], "Film");
+    }
+
+    #[test]
+    fn rapid_progress_reports_coalesce_to_one_write_per_flush() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        let baseline = w.durable_writes();
+        for i in 0..50 {
+            w.progress(12, 1_000 + i * 100, 1_000_000, None);
+        }
+        assert_eq!(
+            w.durable_writes(),
+            baseline,
+            "50 rapid position reports must not rewrite the file 50 times (debounce window)"
+        );
+        assert!(w.flush(), "the coalesced position must still land");
+        assert_eq!(w.durable_writes(), baseline + 1, "one flush = one whole-file write");
+        assert!(!w.flush(), "a flush with nothing pending writes nothing");
+        assert_eq!(w.durable_writes(), baseline + 1);
+        let reopened = WatchState::open(None);
+        assert_eq!(reopened.get(12).offset_ms, 1_000 + 49 * 100, "the latest position is the durable one");
+    }
+
+    #[test]
+    fn a_pending_position_is_flushed_when_the_state_is_dropped() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        {
+            let w = WatchState::open(None);
+            w.progress(13, 7_500, 100_000, None);
+            assert_eq!(w.durable_writes(), 0, "still inside the debounce window");
+        }
+        let reopened = WatchState::open(None);
+        assert_eq!(reopened.get(13).offset_ms, 7_500, "drop is the graceful-shutdown flush");
+    }
+
+    #[test]
+    fn scrobble_and_watched_transitions_are_durable_without_any_flush() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        // E episodes scrobbled as one batch = exactly one whole-file write.
+        let keys: Vec<i64> = (100..120).collect();
+        let baseline = w.durable_writes();
+        w.scrobble_many(&keys, true);
+        assert_eq!(w.durable_writes(), baseline + 1, "20 scrobbles, one durable write");
+        // No flush()/drain on `w`: a fresh instance reads only the store.
+        let reopened = WatchState::open(None);
+        for k in &keys {
+            assert_eq!(reopened.get(*k).view_count, 1, "key {k} scrobble must be durable at once");
+        }
+        // A progress report crossing 90% is a watched transition: sync too.
+        w.progress(14, 95_000, 100_000, None);
+        let reopened = WatchState::open(None);
+        assert_eq!(reopened.get(14).view_count, 1, "past-90% watched transition must be durable at once");
+        assert_eq!(reopened.get(14).offset_ms, 0);
+    }
+
+    #[test]
+    fn binding_an_already_bound_account_key_writes_nothing() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        let baseline = w.durable_writes();
+        w.bind_account_key("tt0001", "tt0001", 42);
+        assert_eq!(w.durable_writes(), baseline + 1, "a new bind persists");
+        w.bind_account_key("tt0001", "tt0001", 42);
+        w.bind_account_key("tt0001", "tt0001", 42);
+        assert_eq!(w.durable_writes(), baseline + 1, "re-binding the same key must not rewrite the file");
+        assert_eq!(w.account_key("tt0001", "tt0001"), Some(42));
+        w.bind_account_key("tt0001", "tt0001", 43);
+        assert_eq!(w.durable_writes(), baseline + 2, "a DIFFERENT bind persists");
+        assert_eq!(w.account_key("tt0001", "tt0001"), Some(43));
+    }
+
+    #[test]
+    fn a_pull_batch_merges_and_binds_in_one_write() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        let stamp = now_secs() + 60;
+        let batch: Vec<RemoteWatchMerge> = (0..5)
+            .map(|i| RemoteWatchMerge {
+                key: 200 + i,
+                offset_ms: 1_000 * (i + 1),
+                duration_ms: 100_000,
+                last_viewed_at: stamp,
+                row: Some(serde_json::json!({"ratingKey": (200 + i).to_string()})),
+                content_id: format!("tt-batch-{i}"),
+                video_id: format!("tt-batch-{i}"),
+            })
+            .collect();
+        let baseline = w.durable_writes();
+        assert_eq!(w.merge_remotes_and_bind(&batch), 5);
+        assert_eq!(w.durable_writes(), baseline + 1, "5 merges + 5 binds = one write, not ten");
+        for i in 0..5 {
+            assert_eq!(w.account_key(&format!("tt-batch-{i}"), &format!("tt-batch-{i}")), Some(200 + i));
+            assert_eq!(w.get(200 + i).offset_ms, 1_000 * (i + 1));
+        }
+        // A stale row in a later batch loses and binds nothing.
+        let stale = vec![RemoteWatchMerge {
+            key: 200,
+            offset_ms: 9_999,
+            duration_ms: 100_000,
+            last_viewed_at: stamp - 120,
+            row: None,
+            content_id: "tt-stale".into(),
+            video_id: "tt-stale".into(),
+        }];
+        assert_eq!(w.merge_remotes_and_bind(&stale), 0);
+        assert_eq!(w.account_key("tt-stale", "tt-stale"), None);
+        assert_eq!(w.get(200).offset_ms, 1_000);
     }
 }

@@ -81,7 +81,8 @@ impl plx_plex::plex::nuvio::AddonControl for Ctl {
         let k = key.clone();
         plx_base::eventlog::log("nuvio: addon toggle on worker");
         let queued = plx_base::task::spawn("nuvio-addon-toggle", move || {
-            let mut set = backend.snapshot();
+            // Copy-on-write: mutate an owned copy, then replace the shared set with it.
+            let mut set = (*backend.snapshot()).clone();
             let mut found = false;
             for a in set.addons.iter_mut() {
                 if a.transport_url == k {

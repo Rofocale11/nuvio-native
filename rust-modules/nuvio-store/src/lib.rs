@@ -11,8 +11,9 @@
 use plx_base::eventlog::log;
 use plx_base::paths;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// TV-side profile PIN verifiers. Nuvio's public API has no PIN verification call, so a profile
@@ -31,6 +32,24 @@ pub mod erase;
 /// which would destroy the durable records in it. If the non-cache rows alone exceed this, the
 /// store is logged and left intact; no account data is sacrificed to hit a round number.
 pub const BUDGET_BYTES: u64 = 50 * 1024 * 1024;
+
+/// Boot compaction is skipped unless it can plausibly reclaim something: this
+/// session freed rows, the file is still over budget after shedding, or redb
+/// reports at least this much wasted space — at least a quarter of the file —
+/// left by a previous session's deletions. The 1 MiB floor keeps ordinary
+/// page slack in a small file from triggering a rewrite on every launch; the
+/// ratio keeps "mostly live" files out even when they are large.
+const COMPACT_MIN_WASTED_BYTES: u64 = 1024 * 1024;
+
+/// How many over-budget `cache_put`s may arrive between two full budget
+/// enforcements. One put is one meta/enrich/catalog/subtitle insert, so 128
+/// is one heavy browsing burst: a full purge+shed scan costs five table
+/// scans and only returns pages for reuse (deletions never shrink the file;
+/// boot compaction does), so rescanning per put once over budget bought
+/// nothing. The bound this sets: newly expired rows are invisible to
+/// `cache_get` either way and are shed at the next scan, at most 127
+/// over-budget puts later.
+const ENFORCE_PUT_INTERVAL: u64 = 128;
 
 /// The TTL-enveloped tables. `ImdbTmdb` is deliberately absent: its rows never expire and are
 /// expensive to rebuild, so they are durable data, not cache.
@@ -141,6 +160,35 @@ pub struct Store {
     db: Database,
     path: PathBuf,
     budget: u64,
+    // First-seen `addedAt` values memoized in memory, keyed by the same stable
+    // title identity as the `added_at` table. The values are immutable once
+    // written, so a hit here must never pay a redb read: the shim asks per hub
+    // row and per sort comparison. The memo lives on the `Store` (not a global)
+    // so a reopened store starts cold and re-reads redb, and a different file
+    // can never be answered from another file's memo. `added_at_write`
+    // serializes first sightings only: it is held across the one redb
+    // get/put for a new key so concurrent first sightings write at most once
+    // and the memo can never diverge from the durable row, while memo hits
+    // take only `added_at_memo` briefly and never wait on that IO (see
+    // `added_at::first_seen`).
+    pub(crate) added_at_memo: Mutex<HashMap<String, u64>>,
+    pub(crate) added_at_write: Mutex<()>,
+    // Budget-enforcement throttle, instance-scoped like the `addedAt` memo
+    // above: it describes this handle's scans against this handle's file, so
+    // a reopened store must start unthrottled against its own file.
+    enforce: Mutex<EnforceState>,
+}
+
+/// Throttle state for [`Store::enforce_budget`]. `puts_since_run` counts only
+/// puts that arrived while the file was already over budget; `running`
+/// claims the one in-flight scan so concurrent puts skip instead of each
+/// launching their own full scan.
+#[derive(Default)]
+struct EnforceState {
+    puts_since_run: u64,
+    runs: u64,
+    running: bool,
+    last_freed: usize,
 }
 
 impl Store {
@@ -153,7 +201,14 @@ impl Store {
             std::fs::create_dir_all(parent).map_err(|e| format!("cannot create store dir: {e}"))?;
         }
         let db = Database::create(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        Ok(Arc::new(Self { db, path: path.to_path_buf(), budget }))
+        Ok(Arc::new(Self {
+            db,
+            path: path.to_path_buf(),
+            budget,
+            added_at_memo: Mutex::new(HashMap::new()),
+            added_at_write: Mutex::new(()),
+            enforce: Mutex::new(EnforceState::default()),
+        }))
     }
 
     /// The shipping path: the shim's data directory under the fork's data root. Maintenance is
@@ -177,15 +232,43 @@ impl Store {
 
     /// Keep the file's live cache footprint under budget while the app is running. redb reuses
     /// freed pages, so removing rows here stops growth; only the boot pass can return the pages.
+    ///
+    /// A full purge+shed is a scan of every cache table, and deletions do not
+    /// shrink the file — so once over budget, an unthrottled per-put scan
+    /// would repeat forever even when the previous scan shed nothing. The
+    /// first over-budget put scans at once; later scans wait for
+    /// [`ENFORCE_PUT_INTERVAL`] further over-budget puts. Puts arriving
+    /// during a scan skip it (a scan is already claimed) instead of queueing
+    /// their own.
     fn enforce_budget(&self) {
         let Ok(len) = std::fs::metadata(&self.path).map(|m| m.len()) else { return };
         if len <= self.budget { return; }
+        {
+            let mut st = self.enforce.lock().unwrap_or_else(|e| e.into_inner());
+            st.puts_since_run = st.puts_since_run.saturating_add(1);
+            if st.running { return; }
+            if st.runs > 0 && st.puts_since_run < ENFORCE_PUT_INTERVAL { return; }
+            st.running = true;
+            st.runs += 1;
+            st.puts_since_run = 0;
+        }
         let expired = purge_expired(&self.db);
         let after = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(len);
         let shed = if after > self.budget { shed_oldest(&self.db, self.budget, after) } else { 0 };
+        {
+            let mut st = self.enforce.lock().unwrap_or_else(|e| e.into_inner());
+            st.running = false;
+            st.last_freed = expired + shed;
+        }
         if expired + shed > 0 {
             log(&format!("nuvio: store over budget ({len} bytes), purged {expired} expired and shed {shed} cache rows"));
         }
+    }
+
+    /// Full budget enforcements this handle has run; tests pin the throttle.
+    #[cfg(test)]
+    fn enforce_runs(&self) -> u64 {
+        self.enforce.lock().unwrap_or_else(|e| e.into_inner()).runs
     }
 
     /// read a cached value that has not passed its TTL. The envelope is an
@@ -238,6 +321,25 @@ impl Store {
         write.commit().map_err(|e| e.to_string())
     }
 
+    /// Write several rows (and optionally remove others) in ONE transaction.
+    /// Used by the key table's one-time migration from its legacy whole-table
+    /// row to per-key rows: the new rows and the removal of the legacy row
+    /// must land atomically, or a death mid-migration could leave a partial
+    /// per-key table shadowing the complete legacy one.
+    pub fn put_many(&self, table: Table, rows: &[(String, Vec<u8>)], remove: &[&str]) -> Result<(), String> {
+        let write = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut t = write.open_table(table.def()).map_err(|e| e.to_string())?;
+            for (key, value) in rows {
+                t.insert(key.as_str(), value.as_slice()).map_err(|e| e.to_string())?;
+            }
+            for key in remove {
+                t.remove(*key).map_err(|e| e.to_string())?;
+            }
+        }
+        write.commit().map_err(|e| e.to_string())
+    }
+
     pub fn remove(&self, table: Table, key: &str) -> Result<(), String> {
         let write = self.db.begin_write().map_err(|e| e.to_string())?;
         {
@@ -270,12 +372,18 @@ fn expiry_of(value: &[u8]) -> Option<u64> {
 
 /// Remove TTL cache rows whose envelope has expired. `cache_get` only ignores them; this pass
 /// returns their pages to redb. Durable tables are never touched.
+///
+/// All five cache tables are purged in ONE write transaction (each table is
+/// scoped in turn, since a table handle cannot be held across collecting the
+/// next table's keys) instead of one transaction per table. A pass that
+/// finds nothing expired commits nothing, so a clean store's file is left
+/// byte-identical.
 fn purge_expired(db: &Database) -> usize {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64).unwrap_or(u64::MAX);
+    let Ok(write) = db.begin_write() else { return 0 };
     let mut removed = 0;
     for table in CACHE_TABLES {
-        let Ok(write) = db.begin_write() else { continue };
         let expired: Vec<String> = {
             let Ok(t) = write.open_table(table.def()) else { continue };
             let Ok(iter) = t.iter() else { continue };
@@ -285,12 +393,16 @@ fn purge_expired(db: &Database) -> usize {
         };
         if expired.is_empty() { continue; }
         if let Ok(mut t) = write.open_table(table.def()) {
-            for key in &expired { let _ = t.remove(key.as_str()); }
+            for key in &expired {
+                if t.remove(key.as_str()).is_ok() { removed += 1; }
+            }
         }
-        let _ = write.commit();
-        removed += expired.len();
     }
-    removed
+    if removed == 0 { return 0; }
+    match write.commit() {
+        Ok(()) => removed,
+        Err(_) => 0,
+    }
 }
 
 /// Oldest-first cache rows, ordered by expiry. Pure data collection, so the caller can decide
@@ -354,12 +466,47 @@ pub fn maintain(path: &Path) -> Result<Maintenance, String> {
     maintain_with_budget(path, BUDGET_BYTES)
 }
 
+/// Whether boot maintenance should compact. Compacting rewrites the whole
+/// file (up to the 50 MiB budget), so it runs only when it can reclaim
+/// space: this pass freed rows, the file is still over budget after
+/// shedding, or redb reports heavy fragmentation from a previous session's
+/// deletions (see [`COMPACT_MIN_WASTED_BYTES`]). Skipping is never a
+/// deletion — every live row stays exactly where it is.
+///
+/// `wasted` is redb's `fragmented_bytes` (free pages plus in-page slack,
+/// from the pinned redb 4.6 `DatabaseStats`), fetched only when the cheaper
+/// rules do not already fire.
+fn should_compact(freed: usize, file_len: u64, budget: u64, wasted: Option<u64>) -> bool {
+    if freed > 0 || file_len > budget { return true; }
+    wasted.is_some_and(|w| w >= COMPACT_MIN_WASTED_BYTES && w >= file_len / 4)
+}
+
+/// redb's wasted-space figure for this database, via a write transaction's
+/// `stats()` (redb 4.6 exposes stats only there), aborted without committing
+/// so the query itself writes nothing. `None` — the caller then falls back
+/// to the freed/over-budget rules alone — if the stats cannot be read.
+fn wasted_bytes(db: &Database) -> Option<u64> {
+    let write = db.begin_write().ok()?;
+    let wasted = write.stats().ok().map(|s| s.fragmented_bytes());
+    drop(write);
+    wasted
+}
+
 fn maintain_with_budget(path: &Path, budget: u64) -> Result<Maintenance, String> {
     let before = file_len(path);
     let mut db = Database::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let expired = purge_expired(&db);
     let shed = if file_len(path) > budget { shed_oldest(&db, budget, file_len(path)) } else { 0 };
-    let compacted = db.compact().unwrap_or(false);
+    let freed = expired + shed;
+    let len_now = file_len(path);
+    // Fragmentation stats are only needed when nothing was freed and the
+    // file fits the budget: that is exactly the previous-session case.
+    let wasted = if freed == 0 && len_now <= budget { wasted_bytes(&db) } else { None };
+    let compacted = if should_compact(freed, len_now, budget, wasted) {
+        db.compact().unwrap_or(false)
+    } else {
+        false
+    };
     drop(db);
     let after = file_len(path);
     if after > budget {
@@ -387,7 +534,15 @@ pub fn clear_table_in(store: &Store, table: Table) -> Result<(), String> {
             t.remove(k.as_str()).map_err(|e| e.to_string())?;
         }
     }
-    write.commit().map_err(|e| e.to_string())
+    write.commit().map_err(|e| e.to_string())?;
+    // The in-memory `addedAt` memo must not resurrect rows the privacy sweep
+    // just deleted: a cleared table reads as first sightings again.
+    if table == Table::AddedAt {
+        if let Ok(mut memo) = store.added_at_memo.lock() {
+            memo.clear();
+        }
+    }
+    Ok(())
 }
 
 /// drop every row of a table. The addon-set change invalidates the meta and
@@ -579,5 +734,179 @@ mod tests {
         // No expiry: the row outlives every TTL the envelope caches use.
         std::thread::sleep(Duration::from_millis(1));
         assert_eq!(store.get(Table::ImdbTmdb, "movie:tt0133093").unwrap(), 603u64.to_be_bytes());
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+    }
+
+    fn enveloped(expiry: u64, payload: &[u8]) -> Vec<u8> {
+        let mut row = expiry.to_be_bytes().to_vec();
+        row.extend_from_slice(payload);
+        row
+    }
+
+    #[test]
+    fn clean_store_boot_skips_compaction_and_leaves_the_file_unchanged() {
+        let dir = plx_base::testscratch::process_dir("nuvio-store-clean-maintain");
+        let path = dir.join("clean.redb");
+        let budget = 64 * 1024 * 1024;
+        let store = Store::open_at_with_budget(&path, budget).unwrap();
+        store.put(Table::AccountSession, "session", b"token").unwrap();
+        store.cache_put(NuvioCache::Meta, "movie:tt1", Duration::from_secs(3600), b"fresh").unwrap();
+        drop(store);
+        let before = file_len(&path);
+
+        let report = maintain_with_budget(&path, budget).unwrap();
+        assert_eq!((report.expired, report.shed), (0, 0));
+        assert!(!report.compacted, "a clean boot must not rewrite the file");
+        // Length, not bytes: merely opening a redb file stamps its session
+        // token, with or without compaction.
+        assert_eq!(file_len(&path), before, "file size unchanged");
+        assert_eq!(report.after, report.before);
+
+        let store = Store::open_at_with_budget(&path, budget).unwrap();
+        assert_eq!(store.get(Table::AccountSession, "session").unwrap(), b"token");
+        assert_eq!(store.cache_get(NuvioCache::Meta, "movie:tt1").unwrap(), b"fresh");
+    }
+
+    #[test]
+    fn expired_rows_boot_compacts_and_keeps_durable_and_fresh_rows() {
+        let dir = plx_base::testscratch::process_dir("nuvio-store-expired-maintain");
+        let path = dir.join("expired.redb");
+        let budget = 64 * 1024 * 1024;
+        let store = Store::open_at_with_budget(&path, budget).unwrap();
+        store.put(Table::AccountSession, "session", b"token").unwrap();
+        store.put(Table::MetaCache, "fresh", &enveloped(now_ms() + 600_000, b"fresh")).unwrap();
+        // Large expired rows last, so their pages trail the file and
+        // compaction can return them.
+        let payload = vec![7u8; 512 * 1024];
+        for i in 0..6 {
+            store.put(Table::EnrichCache, &format!("movie:tt{i}"), &enveloped(now_ms() - 1000, &payload)).unwrap();
+        }
+        let before = file_len(&path);
+        drop(store);
+
+        let report = maintain_with_budget(&path, budget).unwrap();
+        assert_eq!(report.expired, 6);
+        assert!(report.compacted, "freed rows must trigger compaction");
+        assert!(report.after < before, "compaction returns pages: {} -> {}", before, report.after);
+
+        let store = Store::open_at_with_budget(&path, budget).unwrap();
+        assert_eq!(store.get(Table::AccountSession, "session").unwrap(), b"token");
+        assert!(store.get(Table::MetaCache, "fresh").is_some());
+        for i in 0..6 {
+            assert!(store.get(Table::EnrichCache, &format!("movie:tt{i}")).is_none());
+        }
+    }
+
+    #[test]
+    fn previous_session_deletions_compact_by_fragmentation_without_freeing_anything() {
+        let dir = plx_base::testscratch::process_dir("nuvio-store-fragmented-maintain");
+        let path = dir.join("fragmented.redb");
+        let budget = 64 * 1024 * 1024;
+        let store = Store::open_at_with_budget(&path, budget).unwrap();
+        store.put(Table::AccountSession, "session", b"token").unwrap();
+        let payload = vec![3u8; 512 * 1024];
+        let future = now_ms() + 3_600_000;
+        for i in 0..8 {
+            store.put(Table::EnrichCache, &format!("movie:tt{i}"), &enveloped(future, &payload)).unwrap();
+        }
+        // The previous session's deletions: no rows expire and nothing is
+        // shed at the next boot, but most of the file is now free pages.
+        for i in 2..8 {
+            store.remove(Table::EnrichCache, &format!("movie:tt{i}")).unwrap();
+        }
+        let before = file_len(&path);
+        assert!(before <= budget, "fixture fits the budget: {before}");
+        let wasted_before = wasted_bytes(&store.db);
+        drop(store);
+        assert!(should_compact(0, before, budget, wasted_before), "the rule fires: before={before} wasted={wasted_before:?}");
+        assert!(!should_compact(0, before, budget, Some(1024)), "trivial slack must not fire it");
+
+        let report = maintain_with_budget(&path, budget).unwrap();
+        assert_eq!((report.expired, report.shed), (0, 0), "nothing frees at this boot");
+        // `compacted` keeps redb's meaning (its page-compaction pass made
+        // progress); draining free trailing pages can shrink the file while
+        // redb still reports false, so the reclaim itself is the assertion.
+        assert!(report.after < before, "fragmentation reclaimed: {} -> {}", before, report.after);
+        assert!(report.after < before, "{} -> {}", before, report.after);
+
+        let store = Store::open_at_with_budget(&path, budget).unwrap();
+        assert_eq!(store.get(Table::AccountSession, "session").unwrap(), b"token");
+        assert!(store.get(Table::EnrichCache, "movie:tt0").is_some());
+        assert!(store.get(Table::EnrichCache, "movie:tt1").is_some());
+        assert!(store.get(Table::EnrichCache, "movie:tt7").is_none());
+    }
+
+    #[test]
+    fn purge_expired_removes_exactly_the_expired_rows_from_every_cache_table() {
+        let dir = plx_base::testscratch::process_dir("nuvio-store-purge-all");
+        let path = dir.join("purge.redb");
+        let store = Store::open_at_with_budget(&path, 64 * 1024 * 1024).unwrap();
+        for table in CACHE_TABLES {
+            store.put(table, "old", &enveloped(now_ms() - 1000, b"stale")).unwrap();
+            store.put(table, "fresh", &enveloped(now_ms() + 600_000, b"fresh")).unwrap();
+        }
+        // Durable even though its bytes would read as an old expiry: not a cache table.
+        let durable = (now_ms() - 1000).to_be_bytes();
+        store.put(Table::ImdbTmdb, "movie:tt1", &durable).unwrap();
+
+        assert_eq!(purge_expired(&store.db), CACHE_TABLES.len());
+        for table in CACHE_TABLES {
+            assert!(store.get(table, "old").is_none(), "{table:?} expired row gone");
+            assert!(store.get(table, "fresh").is_some(), "{table:?} fresh row kept");
+        }
+        assert_eq!(store.get(Table::ImdbTmdb, "movie:tt1").unwrap(), durable);
+        assert_eq!(purge_expired(&store.db), 0, "a second pass finds nothing");
+    }
+
+    #[test]
+    fn over_budget_puts_do_not_rescan_every_put() {
+        let dir = plx_base::testscratch::process_dir("nuvio-store-throttle");
+        let path = dir.join("throttle.redb");
+        let budget = 64 * 1024;
+        let store = Store::open_at_with_budget(&path, budget).unwrap();
+        // Over budget on durable rows alone: nothing cache-side can be shed
+        // to fit, which is exactly the old every-put rescan loop.
+        let filler = vec![9u8; 64 * 1024];
+        for i in 0..8 {
+            store.put(Table::Watch, &format!("filler-{i}"), &filler).unwrap();
+        }
+        assert!(file_len(&path) > budget);
+        assert_eq!(store.enforce_runs(), 0);
+
+        for i in 0..200 {
+            store.cache_put(NuvioCache::Enrich, &format!("k{i}"), Duration::from_secs(60), b"v").unwrap();
+        }
+        assert_eq!(store.enforce_runs(), 2, "first over-budget put + one interval scan, not 200");
+
+        for i in 200..300 {
+            store.cache_put(NuvioCache::Enrich, &format!("k{i}"), Duration::from_secs(60), b"v").unwrap();
+        }
+        assert_eq!(store.enforce_runs(), 3, "the next interval scan runs again");
+        assert_eq!(store.get(Table::Watch, "filler-0").unwrap().len(), filler.len());
+    }
+
+    #[test]
+    fn shed_oldest_drops_oldest_expiry_first_and_spares_durable_rows() {
+        let dir = plx_base::testscratch::process_dir("nuvio-store-shed-order");
+        let path = dir.join("shed.redb");
+        let store = Store::open_at_with_budget(&path, 64 * 1024 * 1024).unwrap();
+        let payload = vec![5u8; 64 * 1024];
+        // Inserted newest-first: shedding follows expiry, not insertion.
+        store.put(Table::EnrichCache, "newest", &enveloped(now_ms() + 3_600_000, &payload)).unwrap();
+        store.put(Table::EnrichCache, "middle", &enveloped(now_ms() + 1_800_000, &payload)).unwrap();
+        store.put(Table::EnrichCache, "oldest", &enveloped(now_ms() + 60_000, &payload)).unwrap();
+        store.put(Table::Watch, "durable", b"keep").unwrap();
+        let len = file_len(&path);
+
+        // Need a little more than one row's bytes: exactly the two oldest go.
+        let removed = shed_oldest(&store.db, len - 100_000, len);
+        assert_eq!(removed, 2);
+        assert!(store.get(Table::EnrichCache, "oldest").is_none());
+        assert!(store.get(Table::EnrichCache, "middle").is_none());
+        assert!(store.get(Table::EnrichCache, "newest").is_some());
+        assert_eq!(store.get(Table::Watch, "durable").unwrap(), b"keep");
     }
 }

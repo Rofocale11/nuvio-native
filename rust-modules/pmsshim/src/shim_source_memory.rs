@@ -111,6 +111,7 @@ mod tests {
             stream,
             info: StreamInfo { height, ..Default::default() },
             url: String::new(),
+            index: 0,
         }
     }
 

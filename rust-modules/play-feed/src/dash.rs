@@ -98,16 +98,16 @@ fn dash_fetch_manifest(
 /// googlevideo URL when the proxy is unavailable) as an owned byte-range source through the same
 /// credential-bound transport the rest of the feed uses. Never logs the URL body; only the
 /// transport error.
-fn dash_open_track(
+fn dash_open_track<R: Fn(&str)>(
     label: &str,
     url: &str,
     aq: *mut AuQueue,
-    media: &mut dyn DemuxMedia,
+    record: &R,
     observer: &dyn DemuxObserver,
     transport: &DemuxTransport,
 ) -> Result<(Src, i64), HlsExit> {
     let reservation = transport.range.reserve_open().map_err(|e| {
-        media.record(&format!("dash: {label} track reservation failed: {e:?}"));
+        record(&format!("dash: {label} track reservation failed: {e:?}"));
         if e == range_io::OpenErr::Aborted {
             HlsExit::Aborted
         } else {
@@ -131,7 +131,7 @@ fn dash_open_track(
             if let range_io::OpenErr::Status(st) = e {
                 observer.publish(DemuxCallbackEffect::HttpStatus(st));
             }
-            media.record(&format!("dash: {label} track open failed: {e:?}"));
+            record(&format!("dash: {label} track open failed: {e:?}"));
             if e == range_io::OpenErr::Aborted {
                 HlsExit::Aborted
             } else {
@@ -263,11 +263,66 @@ pub(super) fn dash_demux(ctx: DashContext<'_>) -> Result<(), HlsExit> {
     if let Some(ms) = manifest.duration_ms {
         media.publish(DemuxEffect::DurationNs(ms.saturating_mul(1_000_000)));
     }
-    let (vsrc, vsize) = dash_open_track("video", &manifest.video.base_url, aq, media, observer.as_ref(), transport)?;
-    let (asrc, asize) = dash_open_track("audio", &manifest.audio.base_url, aq, media, observer.as_ref(), transport)?;
-
-    let mut vinput = unsafe { dash_input(vsrc, vsize, aq, Arc::clone(&observer), transport) }?;
-    let mut ainput = unsafe { dash_input(asrc, asize, aq, Arc::clone(&observer), transport) }?;
+    // Open + probe both tracks concurrently: two independent URLs, and the old serial
+    // order paid two TLS opens and two probe windows back-to-back on the preview startup
+    // path. The audio side runs on a scoped thread (joined before this scope exits — a
+    // video failure still waits for it, so nothing leaks past the demux thread); its log
+    // lines are collected and replayed into `media` on this thread after the join.
+    // Error priority is unchanged: a video failure surfaces first when both tracks fail.
+    // Deferred (see audit): the publish-time probe's `find_stream_info` result is not in
+    // hand here — it dies in the shim's trailer publish (row Media fields only), and a
+    // typed hand-off would need a cross-crate registry keyed by MPD plus `DashContext`
+    // plumbing through `ff::demux`; skipping the demux probe without that is not safe.
+    let audio_logs: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    fn open_one<R: Fn(&str)>(
+        label: &str,
+        url: &str,
+        aq: *mut AuQueue,
+        record: &R,
+        observer: &Arc<dyn DemuxObserver>,
+        transport: &DemuxTransport,
+    ) -> Result<HlsInput, HlsExit> {
+        let (src, size) = dash_open_track(label, url, aq, record, observer.as_ref(), transport)?;
+        unsafe { dash_input(src, size, aq, Arc::clone(observer), transport) }
+    }
+    // `HlsInput` is not `Send` (its `Src` holds a `dyn RangeReader`), so the audio result
+    // crosses threads through a slot as a `SendPtr` to a boxed input — the file's existing
+    // hand-off pattern — and is recovered into an owned `Box` on this thread after the join.
+    let audio_slot: Arc<std::sync::Mutex<Option<Result<crate::SendPtr<HlsInput>, HlsExit>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let audio_slot_thread = Arc::clone(&audio_slot);
+    let (vinput, ainput) = std::thread::scope(|scope| {
+        let audio_observer = Arc::clone(&observer);
+        let audio_record = |line: &str| {
+            audio_logs.lock().unwrap_or_else(|e| e.into_inner()).push(line.to_string());
+        };
+        fn aq_of(p: crate::SendPtr<AuQueue>) -> *mut AuQueue { p.0 }
+        let aq_send = crate::SendPtr(aq);
+        let audio_handle = scope.spawn(move || {
+            let result = open_one("audio", &manifest.audio.base_url, aq_of(aq_send), &audio_record, &audio_observer, transport)
+                .map(|input| crate::SendPtr(Box::into_raw(Box::new(input))));
+            *audio_slot_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        });
+        let video_record = |line: &str| media.record(line);
+        let video = open_one("video", &manifest.video.base_url, aq, &video_record, &observer, transport);
+        let _ = audio_handle.join();
+        for line in audio_logs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            media.record(line);
+        }
+        let audio: Result<HlsInput, HlsExit> = match audio_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some(Ok(ptr)) => Ok(*unsafe { Box::from_raw(ptr.0) }),
+            Some(Err(e)) => Err(e),
+            None => Err(HlsExit::Failed("DASH audio open thread panicked")),
+        };
+        // Video error wins over audio error, exactly as the serial order surfaced it.
+        match (video, audio) {
+            (Err(e), _) => Err(e),
+            (Ok(_v), Err(e)) => Err(e),
+            (Ok(v), Ok(a)) => Ok((v, a)),
+        }
+    })?;
+    let mut vinput = vinput;
+    let mut ainput = ainput;
 
     let vstreams = unsafe { (*vinput.fmt).streams };
     let vi = unsafe {
@@ -357,6 +412,8 @@ pub(super) fn dash_demux(ctx: DashContext<'_>) -> Result<(), HlsExit> {
     ));
 
     let mut aubuf: Vec<u8> = Vec::with_capacity(4 * 1024 * 1024);
+    // Reused AAC->ADTS framing scratch (the old code allocated a fresh Vec per audio AU).
+    let mut adts_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut dv_area = DvActiveArea::default();
     let mut video_done = false;
     let mut audio_done = false;
@@ -462,15 +519,16 @@ pub(super) fn dash_demux(ctx: DashContext<'_>) -> Result<(), HlsExit> {
                 let pts = unsafe { pts_ns(ainput.pkt, ast) };
                 let pushed = if let Some((freq_idx, chan_cfg)) = aac_adts {
                     let plen = unsafe { (*ainput.pkt).size.max(0) as usize };
-                    let mut framed = Vec::with_capacity(7 + plen);
-                    framed.extend_from_slice(&adts_header(freq_idx, chan_cfg, plen));
-                    framed.extend_from_slice(unsafe {
-                        std::slice::from_raw_parts((*ainput.pkt).data, plen)
-                    });
+                    dash_adts_frame(
+                        &mut adts_buf,
+                        freq_idx,
+                        chan_cfg,
+                        unsafe { std::slice::from_raw_parts((*ainput.pkt).data, plen) },
+                    );
                     crate::aq::aq_push_with_drain(
                         aqa,
-                        framed.as_ptr(),
-                        framed.len() as c_int,
+                        adts_buf.as_ptr(),
+                        adts_buf.len() as c_int,
                         pts,
                         1,
                         2,
@@ -508,6 +566,14 @@ pub(super) fn dash_demux(ctx: DashContext<'_>) -> Result<(), HlsExit> {
     Ok(())
 }
 
+/// Frame one AAC AU as ADTS into a reused scratch buffer (header + payload, byte-identical
+/// to the former per-AU allocation).
+fn dash_adts_frame(buf: &mut Vec<u8>, freq_idx: u8, chan_cfg: u8, payload: &[u8]) {
+    buf.clear();
+    buf.extend_from_slice(&adts_header(freq_idx, chan_cfg, payload.len()));
+    buf.extend_from_slice(payload);
+}
+
 /// More audio AUs are needed to bring the audio lane's media time up to the video lane's. Kept
 /// pure so the pacing rule — the thing that made trailer audio cut out — is directly testable
 /// without a demux or a television.
@@ -536,6 +602,20 @@ mod pacing_tests {
         assert!(!audio_needs_catch_up(50_000_000, 42_000_000), "audio already ahead");
         assert!(!audio_needs_catch_up(23_219_955, 0), "no video pushed yet");
         assert!(!audio_needs_catch_up(-1, 42_000_000), "unknown audio pts");
+    }
+
+    #[test]
+    fn adts_scratch_frame_is_byte_identical_and_reused() {
+        let mut buf = Vec::with_capacity(64 * 1024);
+        let payload = [0x11u8, 0x22, 0x33];
+        dash_adts_frame(&mut buf, 4, 2, &payload);
+        let mut expected = adts_header(4, 2, payload.len()).to_vec();
+        expected.extend_from_slice(&payload);
+        assert_eq!(buf, expected);
+        let cap = buf.capacity();
+        dash_adts_frame(&mut buf, 4, 2, &payload);
+        assert_eq!(buf.capacity(), cap, "the scratch buffer is reused, not reallocated");
+        assert_eq!(buf, expected);
     }
 
     #[test]

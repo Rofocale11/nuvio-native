@@ -161,7 +161,7 @@ record** — a stable identity of the stream each resume point last played:
 
 ## Verification
 
-Host tests (`make test-crate C=plx_pmsshim`, `C=plx_stremio`, `C=plx_data`, plus the app crate):
+Host tests (`cargo test --lib -p plx_pmsshim` from `rust-modules/`, on the pinned toolchain — `make test-crate` does not accept that crate — `C=plx_stremio`, `C=plx_data` via `make test-crate`, plus the app crate):
 
 - `nuvio::progress_tests` — push body shape and profile scoping, `content_id_sNe` episode keys,
   the 50-row cap, validation before any request, row parsing from both field spellings.

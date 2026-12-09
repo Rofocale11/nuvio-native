@@ -38,7 +38,15 @@ const WATCH_PULL_TTL: Duration = Duration::from_secs(15 * 60);
 /// The real episode is identified by the row's season/episode, not by this string.
 const NUVIO_SYNTHETIC_EPISODE: &str = "__nuvio_episode__:";
 
+/// Test instrumentation: expensive `account_watch_key` resolutions (past the bound-key hit).
+#[cfg(test)]
+static ACCOUNT_WATCH_RESOLVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 const CATALOG_TTL: Duration = Duration::from_secs(15 * 60);
+/// Synthetic-row memo bounds, mirroring the TMDB response cache (`addons_tmdb`) whose
+/// 15-minute TTL already bounds the details answer the row is built from.
+const SYNTHETIC_ROW_TTL: Duration = Duration::from_secs(15 * 60);
+const SYNTHETIC_ROW_MAX: usize = 256;
 /// A failed catalog fill is not retried before this. A dead addon host must not be asked again on
 /// every page read that follows the failure.
 const CATALOG_RETRY: Duration = Duration::from_secs(30);
@@ -267,6 +275,15 @@ fn person_guid(person_id: u64) -> String {
     format!("{PERSON_GUID_PREFIX}{person_id}")
 }
 
+/// Whether a hub JSON is a Continue Watching hub (the whole-server `home.continue` or a
+/// per-section `{tv,movie}.inprogress.{id}`), whose rows `continue_rows` already stamped.
+fn is_continue_hub(hub: &Value) -> bool {
+    let id = hub["hubIdentifier"].as_str().unwrap_or_default();
+    id == "home.continue"
+        || id.contains(".inprogress.")
+        || hub["key"].as_str().is_some_and(|k| k.contains("continueWatching"))
+}
+
 fn person_id_of_guid(guid: &str) -> Option<u64> {
     guid.strip_prefix(PERSON_GUID_PREFIX)?
         .parse()
@@ -432,6 +449,9 @@ fn catalog_year_of(meta: &MetaPreview) -> Option<i32> {
     (1000..=3000).contains(&year).then_some(year)
 }
 
+// Kept as the correctness reference the decorated sort is proved against in tests; the
+// production paths sort through `sort_catalog_rows` instead.
+#[cfg_attr(not(test), allow(dead_code))]
 fn compare_catalog(a: &MetaPreview, b: &MetaPreview, sort: CatalogSort) -> CmpOrdering {
     match sort {
         // The catalog already arrives in its own popularity order; sorting is a no-op.
@@ -451,6 +471,62 @@ fn compare_catalog(a: &MetaPreview, b: &MetaPreview, sort: CatalogSort) -> CmpOr
         },
         CatalogSort::AddedAt => first_seen_added_at(a).cmp(&first_seen_added_at(b)),
     }
+}
+
+/// One element's sort key, computed ONCE per row by [`sort_catalog_rows`]. Mirrors
+/// [`compare_catalog`] exactly, incl. missing rating/date sorting last; computing it per
+/// comparison (the old comparator) lowercased titles, allocated date strings and
+/// formatted AddedAt keys O(n log n) times per page.
+#[derive(Clone, PartialEq)]
+enum CatalogSortKey {
+    Title(String),
+    Rating(Option<f64>),
+    ReleaseDate(Option<String>),
+    AddedAt(u64),
+}
+
+fn catalog_sort_key(meta: &MetaPreview, sort: CatalogSort) -> CatalogSortKey {
+    match sort {
+        CatalogSort::Title => CatalogSortKey::Title(title_sort_key(&meta.name)),
+        CatalogSort::Rating => CatalogSortKey::Rating(catalog_rating_of(meta)),
+        CatalogSort::ReleaseDate => CatalogSortKey::ReleaseDate(catalog_date_of(meta)),
+        CatalogSort::AddedAt => CatalogSortKey::AddedAt(first_seen_added_at(meta)),
+        // Callers filter Popularity out (it is the catalog's own order); keying it as an
+        // equal Title keeps this total if one slips through.
+        CatalogSort::Popularity => CatalogSortKey::Title(String::new()),
+    }
+}
+
+fn cmp_catalog_sort_key(a: &CatalogSortKey, b: &CatalogSortKey) -> CmpOrdering {
+    match (a, b) {
+        (CatalogSortKey::Title(x), CatalogSortKey::Title(y)) => x.cmp(y),
+        (CatalogSortKey::AddedAt(x), CatalogSortKey::AddedAt(y)) => x.cmp(y),
+        (CatalogSortKey::Rating(x), CatalogSortKey::Rating(y)) => match (x, y) {
+            (Some(u), Some(v)) => u.total_cmp(v),
+            (Some(_), None) => CmpOrdering::Less,
+            (None, Some(_)) => CmpOrdering::Greater,
+            (None, None) => CmpOrdering::Equal,
+        },
+        (CatalogSortKey::ReleaseDate(x), CatalogSortKey::ReleaseDate(y)) => match (x, y) {
+            (Some(u), Some(v)) => u.cmp(v),
+            (Some(_), None) => CmpOrdering::Less,
+            (None, Some(_)) => CmpOrdering::Greater,
+            (None, None) => CmpOrdering::Equal,
+        },
+        // Keys are built from one `sort` for the whole page, so mismatched variants
+        // cannot occur; treat them as equal rather than inventing an order.
+        _ => CmpOrdering::Equal,
+    }
+}
+
+/// Decorate-sort-undecorate: each row's key is computed once, the decorated pairs are
+/// STABLY sorted (`Vec::sort_by` is stable — ties keep catalog order, exactly as the old
+/// comparator sort did; `sort_unstable_by` would not), then undecorated.
+fn sort_catalog_rows<'a>(rows: &[&'a MetaPreview], sort: CatalogSort) -> Vec<&'a MetaPreview> {
+    let mut decorated: Vec<(CatalogSortKey, &MetaPreview)> =
+        rows.iter().map(|m| (catalog_sort_key(m, sort), *m)).collect();
+    decorated.sort_by(|a, b| cmp_catalog_sort_key(&a.0, &b.0));
+    decorated.into_iter().map(|(_, m)| m).collect()
 }
 
 /// The comparable release date (`YYYY-MM-DD`, else the year) as a string; missing dates sort last.
@@ -611,11 +687,49 @@ struct SearchSub {
     title: String,
 }
 
+/// Everything `shim_media::rank`'s output depends on besides the slot's raw
+/// streams. A cached ranking is reused only on an exact match of all of it:
+/// `generation`/`len` cover the raw list (see [`SlotState::land_batch`]), and
+/// the rest are the per-call rank parameters. `engine_available` matters
+/// because `playable_url` turns a file-indexed torrent into a `torrent:` marker
+/// only when the engine will serve it; the engine latches via `OnceLock`, so
+/// this is stable after first use, but keying it costs nothing.
+#[derive(Clone, PartialEq)]
+struct RankKey {
+    generation: u64,
+    len: usize,
+    runtime_secs: Option<u32>,
+    torrent_server: Option<String>,
+    engine_available: bool,
+    audio_ok: Vec<String>,
+}
+
+/// The ranked result for one [`RankKey`]. Promotions (selected / remembered
+/// source) are applied by `ranked` AFTER this, per call, so they never enter
+/// or mutate the cache; a hit clones these entries (at most `MAX_STREAMS`,
+/// versus classifying up to ~999 raw streams plus the old O(n²) index
+/// recovery), which is still far below a re-rank.
+struct RankCache {
+    key: RankKey,
+    ranked: Vec<Classified>,
+}
+
 #[derive(Default)]
 struct SlotState {
     /// Arrival order — a Part id names a stream by its position HERE, which never changes while the
     /// slot lives, however the ranking moves as later addons answer.
     streams: Vec<Stream>,
+    /// Bumped only when a batch actually lands in `streams` (see `land_batch`);
+    /// the sole writer paths are the stream thread's batch callback and its
+    /// end-of-fetch fallback, both through `land_batch`. Subs, `selected`,
+    /// `done` and fault flags never touch it — none of them changes the raw
+    /// list the ranking is computed from.
+    generation: u64,
+    /// The last ranking computed for this slot, keyed by [`RankKey`].
+    rank_cache: Option<RankCache>,
+    /// How many rankings this slot has computed (cache misses that stored).
+    #[cfg(test)]
+    rank_computes: usize,
     done: bool,
     /// A stream (arrival index) the user picked; it leads `Media[]`.
     selected: Option<usize>,
@@ -634,6 +748,21 @@ struct SlotState {
     /// When this slot may be re-asked. `Some` for a fault (short backoff) and for a genuine empty
     /// answer (short TTL); `None` for rows that are kept for the full [`STREAM_TTL`].
     retry_at: Option<Instant>,
+}
+
+impl SlotState {
+    /// Land one fetched batch in arrival order, capped at the Part-id space.
+    /// The generation bumps only when at least one stream actually lands: an
+    /// empty batch (or a full slot) leaves the raw list — and any cached
+    /// ranking of it — valid.
+    fn land_batch(&mut self, batch: impl IntoIterator<Item = Stream>) {
+        let room = (PART_STRIDE as usize - 1).saturating_sub(self.streams.len());
+        let before = self.streams.len();
+        self.streams.extend(batch.into_iter().take(room));
+        if self.streams.len() != before {
+            self.generation += 1;
+        }
+    }
 }
 
 /// What a ranked read tells the caller beyond the rows themselves. Faults are a first-class
@@ -688,6 +817,10 @@ pub struct Shim {
     /// When each item's resume point was last mirrored to the Nuvio account, so a playing report
     /// (the app sends one every few seconds) does not become one API call every few seconds.
     watch_pushes: Mutex<HashMap<i64, Instant>>,
+    /// Timeline reports funnel through this ONE worker with latest-wins
+    /// coalescing per ratingKey, instead of a fresh thread per report that
+    /// piled up behind the watch-file locks. The route still answers at once.
+    timeline: Arc<TimelineQueue>,
     /// The addon metas this session has fetched, with the last few hours persisted beside the key
     /// table so a restart does not make the first detail open cold.
     metas: Arc<MetaCache>,
@@ -736,6 +869,18 @@ pub struct Shim {
     installed_subs: Mutex<HashMap<i64, Vec<SearchSub>>>,
     poster_fallbacks: Mutex<HashMap<String, String>>,
     tmdb_fallbacks: Mutex<HashMap<i64, TmdbMovie>>,
+    /// Synthetic TMDB rows already rebuilt this process, by ratingKey. `/photo` for a
+    /// synthetic key rebuilt the whole row (and re-parsed the ~150 KB TMDB details
+    /// answer) on every request; the row is a pure function of that cached answer, so
+    /// memoizing it loses nothing. Bounded like the TMDB response cache it fronts:
+    /// 15-minute TTL, 256 entries (expired shed first, then cleared wholesale).
+    /// Failures are never memoized — a `None` rebuild is retried next request.
+    synthetic_rows: Mutex<HashMap<i64, (Instant, Value)>>,
+    /// Test seam for the synthetic-row fetch: counts fetches and answers a fixed row
+    /// instead of calling TMDB, so a `/photo` test can prove the memo (one fetch per
+    /// ratingKey, however many `/photo` requests).
+    #[cfg(test)]
+    synthetic_tmdb_seam: Mutex<Option<(Arc<std::sync::atomic::AtomicUsize>, Value)>>,
     /// The TMDB franchises a detail page has shown a collection shelf for, by TMDB collection id.
     /// The shelf's linked heading opens a collection PAGE, whose three routes (section listing,
     /// header, children) all read from here — TMDB is the only source, and a page the user just
@@ -766,6 +911,55 @@ pub struct Shim {
     /// Part instead maps `part_id -> MPD XML` in `trailer_dash`; `part()` checks
     /// the DASH map first, then this one.
     trailer_parts: Mutex<HashMap<i64, String>>,
+    /// Published clip rows `clip ratingKey -> row`, built by
+    /// [`build_trailer_row`](Self::build_trailer_row) beside the
+    /// `trailer_dash`/`trailer_parts` entries. The decision read reuses the
+    /// row while either Part map still holds the clip (the same map-miss test
+    /// `part_req` makes) instead of resolving and publishing again per play.
+    trailer_rows: Mutex<HashMap<i64, Value>>,
+    /// TMDB-derived trailer candidates from the live fallback in
+    /// [`trailer_candidates`](Self::trailer_candidates), by `(type, id)`.
+    /// A dedicated cache, not the enrichment row: a synthetic key has no
+    /// `Ident` so `enrich_row` can never insert one, and inserting a
+    /// videos-only fetch into enrichment would fake the `complete` flag its
+    /// consumers (roles/related/logo) rely on. TTLs mirror
+    /// [`TrailerCache`](crate::shim_trailer::TrailerCache): 30 min for a
+    /// non-empty answer, 60 s for an empty one; 256 entries, oldest first.
+    trailer_tmdb_candidates: Mutex<HashMap<(String, String), (Instant, Vec<TrailerCandidate>)>>,
+    /// Test seam for the live TMDB-videos fallback above: replaces the real
+    /// `movie/tv_details_with` fetch and returns `Some(videos)` for a settled
+    /// answer (`videos` itself `None` = details carried no videos block) or
+    /// `None` for "no settled answer" (no key / failed call), exactly the
+    /// production distinction the cache is allowed to store.
+    #[cfg(test)]
+    trailer_tmdb_fetch: Mutex<
+        Option<
+            Arc<
+                dyn Fn(&str, &str, i64, bool)
+                    -> Option<Option<plx_stremio::addons_tmdb::TmdbVideos>>
+                    + Send
+                    + Sync,
+            >,
+        >,
+    >,
+    /// [`prefetch_trailer`](Self::prefetch_trailer) calls in tests, as the
+    /// candidate count passed in — proves the shelf result is handed through
+    /// instead of re-asked. Production spawns the warm thread.
+    #[cfg(test)]
+    trailer_prefetch_lens: Mutex<Vec<usize>>,
+    /// Clip rows built by `build_trailer_row` in tests: the publish counter
+    /// the publish-once decision test pins.
+    #[cfg(test)]
+    trailer_publish_count: std::sync::atomic::AtomicUsize,
+    /// Info hashes whose remembered torrent this process already warmed, so
+    /// repeated detail reads do not spawn a `p2p-warm` thread (and its
+    /// event-log line) per read. Same 64-entry clear-at-cap shape as
+    /// `trailer_warm`.
+    torrent_warm_once: Mutex<std::collections::HashSet<String>>,
+    /// `p2p-warm` threads spawned in tests: the spawn counter the
+    /// warm-dedup test pins (production never reads it).
+    #[cfg(test)]
+    torrent_warm_spawns: std::sync::atomic::AtomicUsize,
     /// Trailer DASH manifests `part_id -> MPD XML` (see [`dash_manifest`]). The
     /// Part itself is `file.mpd` and answers 200 `application/dash+xml`; the
     /// MPD's BaseURLs are the signed googlevideo URLs themselves; the shared
@@ -821,6 +1015,9 @@ pub struct Shim {
     /// for the library must not repaint every Home shelf. The app re-lists a holed section when
     /// this moves ([`Shim::catalog_generation`]).
     catalog_gen: AtomicU64,
+    /// Catalog hub threads spawned by `catalog_hubs` (counted so a test can prove a
+    /// fully-cached repaint spawns none; one relaxed increment per spawn).
+    catalog_spawns: AtomicU64,
     /// Raised at a profile-switch request and cleared only when the incoming addon set lands.
     /// While set, catalog/hub reads may only use the incoming profile's cached data — the live
     /// backend still describes the outgoing profile.
@@ -982,6 +1179,168 @@ fn watch_push_due(last: Option<Instant>, settled: bool, now: Instant) -> bool {
     settled || last.is_none_or(|at| now.duration_since(at) >= WATCH_PUSH_INTERVAL)
 }
 
+/// One playback timeline report waiting for the timeline worker.
+#[derive(Clone)]
+struct TimelineReport {
+    rk: i64,
+    offset_ms: i64,
+    duration_ms: i64,
+    state: String,
+    seq: u64,
+}
+
+struct TimelineQueueState {
+    /// Latest report per ratingKey; a newer report replaces a queued older
+    /// one for the same item (the older position is superseded, never lost
+    /// in any way a viewer could observe: the newest value is what local
+    /// state and the account mirror end at).
+    pending: HashMap<i64, TimelineReport>,
+    next_seq: u64,
+    processing: bool,
+    worker_started: bool,
+    shutdown: bool,
+    // Counters are the instrumentation the coalescing tests assert on; the
+    // increments are unconditional, the reads are test-only.
+    #[allow(dead_code)]
+    submitted: u64,
+    #[allow(dead_code)]
+    coalesced: u64,
+    #[allow(dead_code)]
+    processed: u64,
+    #[allow(dead_code)]
+    workers_spawned: u64,
+}
+
+/// The single timeline worker's queue. One worker thread per `Shim`, spawned
+/// lazily on the first report and holding only a `Weak<Shim>` plus this queue,
+/// so a dropped shim cannot be kept alive by its own reports. `Shim`'s
+/// `Drop` sets `shutdown`; the worker then exits instead of parking forever.
+struct TimelineQueue {
+    state: Mutex<TimelineQueueState>,
+    cond: Condvar,
+}
+
+impl Default for TimelineQueue {
+    fn default() -> Self {
+        TimelineQueue {
+            state: Mutex::new(TimelineQueueState {
+                pending: HashMap::new(),
+                next_seq: 0,
+                processing: false,
+                worker_started: false,
+                shutdown: false,
+                submitted: 0,
+                coalesced: 0,
+                processed: 0,
+                workers_spawned: 0,
+            }),
+            cond: Condvar::new(),
+        }
+    }
+}
+
+impl TimelineQueue {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, TimelineQueueState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queue one report, returning whether the caller must spawn the worker
+    /// (first report ever, or a retry after a failed spawn). Never waits on
+    /// the worker: the timeline route answers immediately, as before.
+    fn enqueue(&self, rk: i64, offset_ms: i64, duration_ms: i64, state: String) -> bool {
+        let spawn = {
+            let mut st = self.lock_state();
+            if st.shutdown {
+                return false;
+            }
+            st.submitted += 1;
+            st.next_seq += 1;
+            let seq = st.next_seq;
+            if st
+                .pending
+                .insert(rk, TimelineReport { rk, offset_ms, duration_ms, state, seq })
+                .is_some()
+            {
+                st.coalesced += 1;
+            }
+            let spawn = !st.worker_started;
+            if spawn {
+                st.worker_started = true;
+            }
+            spawn
+        };
+        self.cond.notify_all();
+        spawn
+    }
+
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
+        self.lock_state().pending.len()
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (u64, u64, u64, u64) {
+        let st = self.lock_state();
+        (st.submitted, st.coalesced, st.processed, st.workers_spawned)
+    }
+}
+
+/// The one timeline worker thread: takes queued reports oldest-first, one at
+/// a time, and applies exactly what the old thread-per-report did — build the
+/// row snapshot, record local progress, then mirror to the account under the
+/// unchanged 60 s playing throttle. Serializing reports on one thread also
+/// removes the old race where two report threads could record out of order.
+fn timeline_worker_loop(queue: Arc<TimelineQueue>, weak: std::sync::Weak<Shim>) {
+    loop {
+        let report = {
+            let mut st = queue.lock_state();
+            loop {
+                if st.shutdown {
+                    return;
+                }
+                let next = st
+                    .pending
+                    .values()
+                    .min_by_key(|r| r.seq)
+                    .map(|r| r.rk)
+                    .and_then(|rk| st.pending.remove(&rk));
+                if let Some(report) = next {
+                    st.processing = true;
+                    break report;
+                }
+                st = match queue.cond.wait(st) {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+            }
+        };
+        if let Some(me) = weak.upgrade() {
+            let row = me.row(report.rk);
+            me.watch.progress(report.rk, report.offset_ms, report.duration_ms, row);
+            me.push_watch_progress(report.rk, report.offset_ms, report.duration_ms, &report.state);
+        }
+        {
+            let mut st = queue.lock_state();
+            st.processing = false;
+            st.processed += 1;
+        }
+        queue.cond.notify_all();
+    }
+}
+
+impl Drop for Shim {
+    fn drop(&mut self) {
+        // Stop the timeline worker; it exits at its next loop check. Any
+        // report it is mid-processing holds an `Arc<Shim>` upgrade, so this
+        // `Drop` cannot run until that report has been applied.
+        {
+            let mut st = self.timeline.lock_state();
+            st.shutdown = true;
+        }
+        self.timeline.cond.notify_all();
+    }
+}
+
 /// The TMDB id behind an addon id. A `tmdb:` or numeric id needs no lookup at all; an IMDb one is
 /// resolved through TMDB, which needs the key and the network — so an install without a TMDB key
 /// syncs only the ids that already are TMDB.
@@ -1034,8 +1393,11 @@ fn episodes_of(meta: &Meta) -> Vec<(u32, u32, &Video)> {
     v
 }
 
-fn seasons_of(meta: &Meta) -> Vec<u32> {
-    let mut s: Vec<u32> = episodes_of(meta).iter().map(|(s, _, _)| *s).collect();
+/// Season numbers in sorted-episode order, deduped consecutively — identical to the
+/// former `seasons_of` (which re-sorted via `episodes_of`), minus the second sort when
+/// the caller already holds the sorted episode references.
+fn seasons_of_eps(eps: &[(u32, u32, &Video)]) -> Vec<u32> {
+    let mut s: Vec<u32> = eps.iter().map(|(s, _, _)| *s).collect();
     s.dedup();
     s
 }
@@ -3244,6 +3606,37 @@ fn load_profile_catalogs(profile: u32) -> Option<ProfileCatalogs> {
     })
 }
 
+/// One track's tail-reach check: head open for the total size, then the last
+/// 64 KiB. `deadline` is passed to the reacher (the production one aborts at
+/// it); the caller also bounds its wait by it (see
+/// `Shim::trailer_tracks_reachable_with`).
+fn trailer_track_reachable(
+    reach: &crate::shim_probe::Reacher,
+    label: &str,
+    url: &str,
+    deadline: Duration,
+) -> bool {
+    let size = match reach(url, 0, deadline) {
+        Ok(size) => size,
+        Err(e) => {
+            plx_base::eventlog::log(&format!("trailer: dash {label} open failed: {e}"));
+            return false;
+        }
+    };
+    if size <= 0 {
+        return true;
+    }
+    let tail = (size - 65_536).max(0);
+    if let Err(e) = reach(url, tail, deadline) {
+        plx_base::eventlog::log(&format!(
+            "trailer: dash {label} throttled — refuses {} of {size}: {e}",
+            tail
+        ));
+        return false;
+    }
+    true
+}
+
 impl Shim {
     pub fn new(backend: Arc<dyn Backend>, cfg: Config) -> Shim {
         let dir = cfg.data_dir.clone();
@@ -3259,6 +3652,7 @@ impl Shim {
             keys: Keys::open(dir.as_deref()),
             watch: WatchState::open(dir.as_deref()),
             watch_pushes: Mutex::new(HashMap::new()),
+            timeline: Arc::new(TimelineQueue::default()),
             cfg,
             metas: MetaCache::open(dir.as_deref()),
             enrich: EnrichCache::open(dir.as_deref()),
@@ -3278,6 +3672,9 @@ impl Shim {
             installed_subs: Mutex::new(HashMap::new()),
             poster_fallbacks: Mutex::new(HashMap::new()),
             tmdb_fallbacks: Mutex::new(HashMap::new()),
+            synthetic_rows: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            synthetic_tmdb_seam: Mutex::new(None),
             collections: Mutex::new(HashMap::new()),
             credit_rows: Mutex::new(Vec::new()),
             next_sub: AtomicI64::new(900_000_000),
@@ -3286,6 +3683,17 @@ impl Shim {
             trailer_reach: Mutex::new(None),
             trailer_reach_verdicts: Mutex::new(HashMap::new()),
             trailer_parts: Mutex::new(HashMap::new()),
+            trailer_rows: Mutex::new(HashMap::new()),
+            trailer_tmdb_candidates: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            trailer_tmdb_fetch: Mutex::new(None),
+            #[cfg(test)]
+            trailer_prefetch_lens: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            trailer_publish_count: std::sync::atomic::AtomicUsize::new(0),
+            torrent_warm_once: Mutex::new(std::collections::HashSet::new()),
+            #[cfg(test)]
+            torrent_warm_spawns: std::sync::atomic::AtomicUsize::new(0),
             trailer_dash: Mutex::new(HashMap::new()),
             trailer_cache: crate::shim_trailer::TrailerCache::new(),
             trailer_flight: crate::shim_flight::Flight::default(),
@@ -3302,6 +3710,7 @@ impl Shim {
             audio_codecs: std::sync::RwLock::new(Vec::new()),
             content_gen: Arc::new(AtomicU64::new(0)),
             catalog_gen: AtomicU64::new(0),
+            catalog_spawns: AtomicU64::new(0),
             profile_switch_in_flight: AtomicBool::new(false),
             switch_override: Mutex::new(None),
             switch_profile: AtomicU32::new(0),
@@ -3398,6 +3807,53 @@ impl Shim {
         }
     }
 
+    /// Queue one timeline report for the single timeline worker. The route
+    /// answers immediately without waiting for the row build or the account
+    /// push, exactly as the old thread-per-report spawn did; a report queued
+    /// behind a busy worker replaces the older queued report for the same
+    /// ratingKey (latest wins), so a slow meta fetch can never pile up
+    /// threads or replay stale positions after newer ones.
+    fn submit_timeline(self: &Arc<Self>, rk: i64, offset_ms: i64, duration_ms: i64, state: String) {
+        if self.timeline.enqueue(rk, offset_ms, duration_ms, state) {
+            self.spawn_timeline_worker();
+        }
+    }
+
+    fn spawn_timeline_worker(self: &Arc<Self>) {
+        let queue = Arc::clone(&self.timeline);
+        let weak = Arc::downgrade(self);
+        match std::thread::Builder::new().name("pmsshim-timeline".into()).spawn(move || {
+            timeline_worker_loop(queue, weak)
+        }) {
+            Ok(_) => {
+                self.timeline.lock_state().workers_spawned += 1;
+            }
+            Err(_) => {
+                // Leave worker_started clear so the next report retries the
+                // spawn instead of queueing into a queue nobody drains.
+                let mut st = self.timeline.lock_state();
+                st.worker_started = false;
+                drop(st);
+                self.timeline.cond.notify_all();
+            }
+        }
+    }
+
+    /// Test latch: wait until the queue is empty and the worker is idle.
+    #[cfg(test)]
+    fn timeline_drain(&self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut st = self.timeline.lock_state();
+        while !(st.pending.is_empty() && !st.processing) {
+            assert!(Instant::now() < deadline, "timeline worker did not drain");
+            let remaining = deadline - Instant::now();
+            st = match self.timeline.cond.wait_timeout(st, remaining) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
+    }
+
     /// Mirror one item's resume point to the account. A paused or stopped report is a real change
     /// and goes at once; a playing one at most once per [`WATCH_PUSH_INTERVAL`].
     fn push_watch_progress(&self, rk: i64, offset_ms: i64, duration_ms: i64, state: &str) {
@@ -3491,7 +3947,12 @@ impl Shim {
                         now_secs().to_string().as_bytes(),
                     );
                 }
-                let mut merged = 0;
+                // Collect the winners first (row snapshots are the expensive
+                // part), then land them all in ONE watch write: the old loop
+                // paid a whole-file merge save plus a separate bind save per
+                // merged row. The stamp is re-checked under the watch lock
+                // in the batch, so a local report racing the pull still wins.
+                let mut batch = Vec::new();
                 for e in entries {
                     // Cheap rejection first: the row snapshot is a meta fetch, so never pay for an
                     // entry the local state already beats.
@@ -3499,20 +3960,20 @@ impl Shim {
                         continue;
                     }
                     let stamp = e.last_watched / 1000;
-                    let Some(rk) = me.account_watch_key(&e) else {
+                    let Some(rk) = me.pull_row_key(&e, stamp) else {
                         continue;
                     };
-                    if me.watch.get(rk).last_viewed_at > stamp {
-                        continue;
-                    }
-                    if me
-                        .watch
-                        .merge_remote(rk, e.position, e.duration, stamp, me.row(rk))
-                    {
-                        me.watch.bind_account_key(&e.content_id, &e.video_id, rk);
-                        merged += 1;
-                    }
+                    batch.push(crate::shim_store::RemoteWatchMerge {
+                        key: rk,
+                        offset_ms: e.position,
+                        duration_ms: e.duration,
+                        last_viewed_at: stamp,
+                        row: me.row(rk),
+                        content_id: e.content_id,
+                        video_id: e.video_id,
+                    });
                 }
+                let merged = me.watch.merge_remotes_and_bind(&batch);
                 me.account_watch_merged(merged);
             });
     }
@@ -3530,6 +3991,25 @@ impl Shim {
         ));
     }
 
+    /// The pull loop's per-row gate, cheap-stamp-first: when this row identity already has a
+    /// bound local key (one map lookup, no identity resolution), a row the local stamp
+    /// already beats (`last_viewed_at > stamp`, strictly — ties still merge, as the batch
+    /// recheck does) is dropped BEFORE any TMDB/meta/key-intern work. Unbound rows resolve
+    /// identity as before and take the same stamp check after resolution. Winner selection
+    /// is unchanged: exactly the rows passing `stamp >= local` here reach the batch lock.
+    fn pull_row_key(&self, e: &plx_stremio::nuvio::WatchProgress, stamp: i64) -> Option<i64> {
+        if let Some(bound) = self.watch.account_key(&e.content_id, &e.video_id) {
+            if self.watch.get(bound).last_viewed_at > stamp {
+                return None;
+            }
+        }
+        let rk = self.account_watch_key(e)?;
+        if self.watch.get(rk).last_viewed_at > stamp {
+            return None;
+        }
+        Some(rk)
+    }
+
     /// The local ratingKey an account resume point belongs to: what this device pushed that item
     /// under, else the key its identity names. Does not bind on a miss — a pull that loses to the
     /// local state must not grow the map.
@@ -3537,6 +4017,8 @@ impl Shim {
         if let Some(key) = self.watch.account_key(&e.content_id, &e.video_id) {
             return Some(key);
         }
+        #[cfg(test)]
+        ACCOUNT_WATCH_RESOLVES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Nuvio names a title by its IMDb id; canonicalise a legacy `tmdb:` row the same way the
         // push does, so a title written once as `tmdb:N` and once as `tt…` is ONE local item (one
         // Continue Watching card) instead of two.
@@ -3716,11 +4198,15 @@ impl Shim {
     /// Declarations alone are not enough: a hub with no rows is dropped, so answering here would
     /// still show the empty state. The read is from durable rows only — no backend is consulted.
     fn hold_has_paintable_shelves(&self) -> bool {
-        let override_ = self
+        // Snapshot the override and drop its lock BEFORE the durable catalog reads: the
+        // cache get is redb IO, and holding `switch_override` across it blocked the
+        // switch installing/clearing the override behind a hub repaint.
+        let snapshot = self
             .switch_override
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(snapshot) = override_.as_ref() else { return false };
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(snapshot) = snapshot.as_ref() else { return false };
         snapshot.home.iter().any(|c| {
             let key =
                 crate::shim_catalog_cache::CatalogCache::key(&snapshot.namespace, &c.key, None);
@@ -4109,7 +4595,7 @@ impl Shim {
             // Sorting must never take the shim down: a non-total comparator (bad data) is
             // caught here and the catalog keeps its original order instead.
             let sort_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                ordered.sort_by(|a, b| compare_catalog(a, b, sort));
+                ordered = sort_catalog_rows(&ordered, sort);
             }));
             if sort_result.is_err() {
                 ordered = c.rows.iter().collect();
@@ -4153,7 +4639,7 @@ impl Shim {
         let mut ordered: Vec<&MetaPreview> = answer.rows.iter().collect();
         if let Some((kind, desc)) = sort.filter(|(kind, _)| *kind != CatalogSort::Popularity) {
             let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                ordered.sort_by(|a, b| compare_catalog(a, b, kind));
+                ordered = sort_catalog_rows(&ordered, kind);
             }));
             if sorted.is_err() {
                 ordered = answer.rows.iter().collect();
@@ -4257,7 +4743,28 @@ impl Shim {
         // a revalidation fetches from page 0 into a separate vector and publishes
         // each page to the entry, so the old rows stay visible until the fresh ones replace them.
         let refreshing = entry.lock().unwrap_or_else(|e| e.into_inner()).refreshing;
-        let mut fresh_rows: Vec<MetaPreview> = Vec::new();
+        // First-wins dedup by id in O(1) per item (was a linear scan of every held row
+        // per fetched item). Refreshing tracks only the fresh rows' ids; a plain fill
+        // seeds the set from the rows already held, once, here.
+        let mut seen: HashSet<String> = if refreshing {
+            HashSet::new()
+        } else {
+            entry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rows
+                .iter()
+                .map(|r| r.id.clone())
+                .collect()
+        };
+        // Refreshing publishes progressively, as before, but without cloning the whole
+        // fresh vector into the entry per page: the first successful page clears the
+        // stale rows under the lock and every page then appends into `c.rows` itself.
+        // A fetch failure before that first page leaves the stale rows untouched; after
+        // it, readers see the fresh-so-far rows, exactly what the per-page clone showed.
+        // The lock is held only for that page's append, never across a fetch.
+        let mut fresh_len = 0usize;
+        let mut published = false;
         let mut failed = false;
         let mut added = false;
         let mut stale = false;
@@ -4270,7 +4777,7 @@ impl Shim {
             let (skip, done) = {
                 let c = entry.lock().unwrap_or_else(|e| e.into_inner());
                 if refreshing {
-                    (fresh_rows.len() as u32, c.exhausted || fresh_rows.len() >= want)
+                    (fresh_len as u32, c.exhausted || fresh_len >= want)
                 } else {
                     (c.rows.len() as u32, c.exhausted || c.rows.len() >= want)
                 }
@@ -4281,43 +4788,34 @@ impl Shim {
             pages += 1;
             match self.backend.catalog_page(&k.0, skip, fetch_genre.as_deref()) {
                 Ok(page) => {
+                    // Genre-filter and dedup outside the entry lock.
+                    let mut incoming: Vec<MetaPreview> = Vec::new();
+                    for p in page {
+                        if match_genre
+                            .as_deref()
+                            .is_some_and(|g| !p.genres.iter().any(|x| genre_matches(x, g)))
+                        {
+                            continue;
+                        }
+                        if seen.insert(p.id.clone()) {
+                            incoming.push(p);
+                        }
+                    }
+                    let gained = !incoming.is_empty();
                     let mut c = entry.lock().unwrap_or_else(|e| e.into_inner());
                     if refreshing {
-                        let before = fresh_rows.len();
-                        for p in page {
-                            if match_genre
-                                .as_deref()
-                                .is_some_and(|g| !p.genres.iter().any(|x| genre_matches(x, g)))
-                            {
-                                continue;
-                            }
-                            if !fresh_rows.iter().any(|r| r.id == p.id) {
-                                fresh_rows.push(p);
-                            }
+                        if !published {
+                            c.rows.clear();
+                            published = true;
                         }
-                        if fresh_rows.len() == before {
-                            c.exhausted = true;
-                        }
-                        added |= fresh_rows.len() > before;
-                        c.rows = fresh_rows.clone();
-                    } else {
-                        let before = c.rows.len();
-                        for p in page {
-                            if match_genre
-                                .as_deref()
-                                .is_some_and(|g| !p.genres.iter().any(|x| genre_matches(x, g)))
-                            {
-                                continue;
-                            }
-                            if !c.rows.iter().any(|r| r.id == p.id) {
-                                c.rows.push(p);
-                            }
-                        }
-                        if c.rows.len() == before {
-                            c.exhausted = true;
-                        }
-                        added |= c.rows.len() > before;
+                        fresh_len += incoming.len();
                     }
+                    let before = c.rows.len();
+                    c.rows.extend(incoming);
+                    if c.rows.len() == before {
+                        c.exhausted = true;
+                    }
+                    added |= gained;
                 }
                 Err(()) => {
                     failed = true;
@@ -4560,11 +5058,25 @@ impl Shim {
         None
     }
 
-    /// IntroDB answer from cache, or start ONE off-path lookup for the kinds the file's chapters
+    /// IntroDB answer from cache, or start ONE lookup for the kinds the file's chapters
     /// did not supply. `skipdb_key` is the shared IMDb join key: a title without one is simply not
-    /// looked up, because guessing an IMDb id would be worse than no answer. The first read warms
-    /// and publishes nothing; a later read of the same item sees the cached hit or settled miss.
-    fn introdb_segments(&self, ident: &Ident, duration_ms: i64) -> Option<crate::shim_introdb::Segments> {
+    /// looked up, because guessing an IMDb id would be worse than no answer.
+    ///
+    /// `sync` is the play-path rule: a decision read (`probe_index.is_some()`)
+    /// blocks once on the bounded GET so THIS read already carries the marker
+    /// (recap/intro/outro) — a playing item's markers are read once, and the
+    /// async ordering once left them empty. A plain detail read warms
+    /// asynchronously (`warm`, like SkipDB beside it) and publishes nothing
+    /// this read; a later read sees the cached hit or settled miss. Cache
+    /// hits and key-less titles log nothing: the per-call lines were pure
+    /// volume on a step that runs per detail open. The one cold-key
+    /// `warming` line and `fetch`'s own outcome line remain.
+    fn introdb_segments(
+        &self,
+        ident: &Ident,
+        duration_ms: i64,
+        sync: bool,
+    ) -> Option<crate::shim_introdb::Segments> {
         if duration_ms <= 0 {
             return None;
         }
@@ -4575,26 +5087,21 @@ impl Shim {
         }
         let (imdb, season, episode) = match self.skipdb_key(ident) {
             Some(k) => k,
-            None => {
-                plx_base::eventlog::log(&format!("introdb: no IMDb key for {ident:?}"));
-                return None;
-            }
+            None => return None,
         };
         let key = format!("{imdb}|{season:?}|{episode:?}");
         if let Some(hit) = self.introdb.get(&key) {
-            plx_base::eventlog::log(&format!("introdb: {key} cached -> {hit:?}"));
             return hit;
         }
         let url = crate::shim_introdb::url(&imdb, season, episode);
         plx_base::eventlog::log(&format!("introdb: {key} warming {url}"));
-        // synchronous-first-read. Block once for the bounded GET so THIS read
-        // already carries the marker (recap/intro/outro); previously a cold key returned `None`
-        // here and only a later re-read saw it, but a playing item's markers are read once. The
-        // conservative `segment()` filtering and `no_*` handling in `fetch`/`parse` are unchanged.
-        self.introdb.warm_sync(key.clone(), url, duration_ms);
-        let hit = self.introdb.get(&key).flatten();
-        plx_base::eventlog::log(&format!("introdb: {key} first-read -> {hit:?}"));
-        hit
+        if sync {
+            // synchronous-first-read (play path only, see the doc comment).
+            self.introdb.warm_sync(key.clone(), url, duration_ms);
+        } else {
+            self.introdb.warm(key.clone(), url, duration_ms);
+        }
+        self.introdb.get(&key).flatten()
     }
 
     fn slot(&self, rk: i64, ident: &Ident) -> Option<Arc<StreamSlot>> {
@@ -4643,15 +5150,14 @@ impl Shim {
             .spawn(move || {
                 let mut on_batch = |b: &[Stream]| {
                     let mut st = s2.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let room = (PART_STRIDE as usize - 1).saturating_sub(st.streams.len());
-                    st.streams.extend(b.iter().take(room).cloned());
+                    st.land_batch(b.iter().cloned());
                     s2.cv.notify_all();
                 };
                 let fetched = backend.streams_fetch(&type_, &translated_id, deadline, &mut on_batch);
                 let mut st = s2.state.lock().unwrap_or_else(|e| e.into_inner());
                 // A backend that only returns at the end (no batches) still lands here.
                 if st.streams.is_empty() && !fetched.rows.is_empty() {
-                    st.streams = fetched.rows.into_iter().take(PART_STRIDE as usize - 1).collect();
+                    st.land_batch(fetched.rows);
                 }
                 st.faulted = fetched.faulted;
                 st.answered = fetched.answered;
@@ -4840,34 +5346,62 @@ impl Shim {
                 selected: false,
             })
             .collect();
-        let indexed: Vec<Stream> = st.streams.clone();
+        // The ranking cache: `rank` classifies every raw stream (the expensive
+        // part) and used to run on every detail/decision/Part/picker read even
+        // though the raw list is frozen between batches. A hit clones the
+        // cached entries — `Classified` now carries its arrival index, so no
+        // equality-scan recovery runs either. Reading `audio_codecs` under the
+        // slot lock is safe: its writers take only that RwLock. An incomplete
+        // slot caches its partial ranking under its CURRENT generation: when
+        // the next batch lands the generation bumps and the next read
+        // re-ranks, and `done`/`subs_done`/fault flags below are still read
+        // fresh per call, so the cache can never make a filling slot look
+        // complete. Alternating rank params (e.g. two runtimes) evict each
+        // other and simply re-rank, exactly as before.
+        let audio = self
+            .audio_codecs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let key = RankKey {
+            generation: st.generation,
+            len: st.streams.len(),
+            runtime_secs,
+            torrent_server: ts_owned.clone(),
+            engine_available: plx_stremio::sbengine::available(),
+            audio_ok: audio.clone(),
+        };
+        let cached = st.rank_cache.as_ref().filter(|e| e.key == key).map(|e| e.ranked.clone());
         let selected = st.selected;
         let done = st.done;
         let subs_done = st.subs_done;
         let subs_faulted = st.subs_faulted;
         let faulted = st.faulted;
         let retry_at = st.retry_at;
+        let raw = if cached.is_none() { Some(st.streams.clone()) } else { None };
         drop(st);
-        let mut out: Vec<(usize, Classified)> = Vec::new();
-        let audio = self
-            .audio_codecs
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        for c in shim_media::rank(&indexed, runtime_secs, ts, &audio) {
-            // `rank` clones; recover the arrival index by identity of the URL + name, which the
-            // addon tag completes — two addons can offer the same file under the same label, and
-            // the index is what `/nuvio/select` and the picker's `addon_name` group address.
-            let i = indexed
-                .iter()
-                .position(|s| {
-                    shim_media::playable_url(s, ts).as_deref() == Some(c.url.as_str())
-                        && s.name == c.stream.name
-                        && s.addon_name == c.stream.addon_name
-                })
-                .unwrap_or(0);
-            out.push((i, c));
-        }
+        let ranked_vec: Vec<Classified> = match cached {
+            Some(c) => c,
+            None => {
+                let computed = shim_media::rank(raw.as_deref().unwrap_or(&[]), runtime_secs, ts, &audio);
+                // A batch may have landed while ranking the snapshot; only
+                // store when the slot still holds that exact generation, so a
+                // stale ranking can never be served for newer raw streams.
+                let mut st2 = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st2.generation == key.generation && st2.streams.len() == key.len {
+                    #[cfg(test)]
+                    {
+                        st2.rank_computes += 1;
+                    }
+                    st2.rank_cache = Some(RankCache { key, ranked: computed.clone() });
+                }
+                computed
+            }
+        };
+        // Arrival indices ride on `Classified` (see `shim_media::rank`); the
+        // tuple is what `/nuvio/select` and the picker's `addon_name` groups
+        // address, unchanged in shape.
+        let mut out: Vec<(usize, Classified)> = ranked_vec.into_iter().map(|c| (c.index, c)).collect();
         if let Some(sel) = selected {
             if let Some(p) = out.iter().position(|(i, _)| *i == sel) {
                 let x = out.remove(p);
@@ -4924,6 +5458,15 @@ impl Shim {
     }
 
     fn preview_row(&self, p: &MetaPreview) -> Value {
+        self.preview_row_card(p, true)
+    }
+
+    /// Build a catalog row. `remember` controls the card cache a later CSV listing read
+    /// answers from: callers whose returned row carries a DIFFERENT ratingKey than the
+    /// preview's (the synthetic TMDB rows, which overwrite `ratingKey`/`key` after the
+    /// call) pass `false` — the card the old code stored under the preview's key was
+    /// never the row handed out, so skipping it changes no answer.
+    fn preview_row_card(&self, p: &MetaPreview, remember: bool) -> Value {
         let rk = self.keys.key_of(&Ident::Title {
             type_: p.type_.clone(),
             id: p.id.clone(),
@@ -5016,7 +5559,9 @@ impl Shim {
         if !series {
             self.watch_fields(&mut row, rk);
         }
-        self.remember_card(rk, &row);
+        if remember {
+            self.remember_card(rk, &row);
+        }
         row
     }
 
@@ -5025,6 +5570,12 @@ impl Shim {
     /// simply re-resolved the old way.
     fn remember_card(&self, rk: i64, row: &Value) {
         let mut cards = self.cards.lock().unwrap_or_else(|e| e.into_inner());
+        // A repaint rebuilds the identical row for every card on the shelf; cloning and
+        // re-inserting it per row per repaint is pure churn. Only an absent or changed
+        // card is stored — the stored content is the same either way.
+        if cards.get(&rk) == Some(row) {
+            return;
+        }
         if cards.len() > 8192 {
             cards.clear();
         }
@@ -5057,12 +5608,16 @@ impl Shim {
             DEFAULT_MOVIE_MS
         }));
         if series {
+            // One sorted pass + one batched watch read for the whole row (was: a sort
+            // for `eps`, a second sort inside `seasons_of`, and a locked `get` per episode).
             let eps = episodes_of(m);
-            let viewed = eps
+            let ep_keys: Vec<i64> = eps.iter().map(|(_, _, v)| self.episode_key(&m.id, &v.id)).collect();
+            let watched = self.watch.get_many(&ep_keys);
+            let viewed = ep_keys
                 .iter()
-                .filter(|(_, _, v)| self.watch.get(self.episode_key(&m.id, &v.id)).view_count > 0)
+                .filter(|k| watched.get(k).is_some_and(|w| w.view_count > 0))
                 .count();
-            row["childCount"] = json!(seasons_of(m).len());
+            row["childCount"] = json!(seasons_of_eps(&eps).len());
             row["leafCount"] = json!(eps.len());
             row["viewedLeafCount"] = json!(viewed);
         }
@@ -5232,14 +5787,120 @@ impl Shim {
         // keep the raw videos beside the rendered Extras. The `/extras` route
         // and the play-time picker ask for trailer ids again on every detail open; without this
         // they re-fetch the SAME TMDB details the enrichment already paid for.
-        learned.videos = videos.clone();
+        // Seed the dedicated TMDB-candidates cache from the answer already in
+        // hand: when `complete` is false the enrichment row below is not
+        // stored, and without this the next trailer ask would pay the same
+        // details call again on its own thread.
+        if let Some(v) = &videos {
+            self.store_tmdb_candidates(&type_, &id, video_candidates(Some(v)));
+        }
         let candidates = self.trailer_candidates_from_videos(rk, videos.as_ref());
         if !candidates.is_empty() {
             row["Extras"] = trailer_extras(rk, &candidates);
+            // `row` keeps its Extras for the reply and `learned` keeps a copy for the
+            // cache: both live after this call, so this one clone cannot be a move.
             learned.extras = row.get("Extras").cloned();
         }
+        // Move (not clone) the videos into the cache row: every reader above borrowed
+        // them, and `videos` is dead after this point.
+        learned.videos = videos;
         if complete {
             self.enrich.insert(&type_, &id, learned);
+        }
+    }
+
+    /// Cached TMDB-derived trailer candidates for `(type, id)`, if a settled
+    /// answer is still inside its TTL (30 min non-empty / 60 s empty, the
+    /// [`TrailerCache`](crate::shim_trailer::TrailerCache) split).
+    fn cached_tmdb_candidates(&self, type_: &str, id: &str) -> Option<Vec<TrailerCandidate>> {
+        let key = (type_.to_string(), id.to_string());
+        let g = self
+            .trailer_tmdb_candidates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (at, candidates) = g.get(&key)?;
+        let ttl = if candidates.is_empty() {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(30 * 60)
+        };
+        (at.elapsed() < ttl).then(|| candidates.clone())
+    }
+
+    /// Store a settled TMDB-videos answer (see
+    /// [`cached_tmdb_candidates`](Self::cached_tmdb_candidates)). Expired
+    /// rows go first, then the oldest, one at a time — never a full clear.
+    fn store_tmdb_candidates(&self, type_: &str, id: &str, candidates: Vec<TrailerCandidate>) {
+        let key = (type_.to_string(), id.to_string());
+        let mut g = self
+            .trailer_tmdb_candidates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        g.retain(|_, (at, rows)| {
+            at.elapsed()
+                < if rows.is_empty() {
+                    Duration::from_secs(60)
+                } else {
+                    Duration::from_secs(30 * 60)
+                }
+        });
+        if !g.contains_key(&key) && g.len() >= 256 {
+            if let Some(oldest) = g.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
+                g.remove(&oldest);
+            }
+        }
+        g.insert(key, (now, candidates));
+    }
+
+    /// The live TMDB `videos` fallback for one title: `Some(videos)` for a
+    /// settled details answer (`videos` is the reply's own block, possibly
+    /// `None`), `None` when there is no settled answer to cache — no client,
+    /// no resolvable TMDB id, a failed call, or (host tests) no seam
+    /// installed. Production is the `DETAIL_APPENDS_ENRICH` details call the
+    /// enrichment row would have paid for; tests swap in a counting fake.
+    fn fetch_tmdb_videos(
+        &self,
+        type_: &str,
+        id: &str,
+        rk: i64,
+        series: bool,
+    ) -> Option<Option<plx_stremio::addons_tmdb::TmdbVideos>> {
+        #[cfg(test)]
+        {
+            let seam = self
+                .trailer_tmdb_fetch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(seam) = seam {
+                return seam(type_, id, rk, series);
+            }
+            return None;
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (type_, id);
+            let client = TmdbClient::from_env()?;
+            let tmdb_id = self
+                .enrich
+                .get(type_, id)
+                .map(|enrich| enrich.tmdb_id)
+                .or_else(|| self.meta(type_, id).and_then(|m| m.moviedb_id))
+                .or_else(|| synthetic_show_tmdb_id(rk))
+                .or_else(|| synthetic_tmdb_id(rk))
+                .or_else(|| tmdb_id(id, series))?;
+            if series {
+                client
+                    .tv_details_with(tmdb_id, DETAIL_APPENDS_ENRICH)
+                    .ok()
+                    .map(|d| d.videos)
+            } else {
+                client
+                    .movie_details_with(tmdb_id, DETAIL_APPENDS_ENRICH)
+                    .ok()
+                    .map(|d| d.videos)
+            }
         }
     }
 
@@ -5293,43 +5954,30 @@ impl Shim {
             // play-time picker both ask for trailer ids on every detail open, and re-fetching the
             // whole details object twice was the main cost of a warm open. This read is local, so
             // unlike the network fallback it runs under test too.
-            let cached_videos = self
-                .enrich
-                .get(&type_, &id)
-                .and_then(|enrich| enrich.videos.clone());
-            let videos = if let Some(videos) = cached_videos {
-                Some(videos)
-            } else if cfg!(test) || meta_named {
+            // Borrow the cached videos out of the shared `Arc<Enrichment>` instead of
+            // cloning the whole TMDB videos answer per trailer ask.
+            let cached_enrich = self.enrich.get(&type_, &id);
+            // The TMDB-derived candidates, from (in order) the enrichment
+            // row, the dedicated candidates cache, or one live fetch whose
+            // settled answer is stored in that cache — so the shelf build,
+            // the prefetch emptiness check, the warm thread and the decision
+            // read do not each pay a full details call for the same title.
+            // A cache read runs even when the meta named a trailer (the
+            // enrichment read always did); only the live fetch stays gated.
+            let from_tmdb = if let Some(videos) = cached_enrich.as_deref().and_then(|e| e.videos.as_ref()) {
+                Some(video_candidates(Some(videos)))
+            } else if let Some(cached) = self.cached_tmdb_candidates(&type_, &id) {
+                Some(cached)
+            } else if meta_named {
                 None
             } else {
-                let mut fetched = None;
-                if let Some(client) = TmdbClient::from_env() {
-                    let tmdb_id = self
-                        .enrich
-                        .get(&type_, &id)
-                        .map(|enrich| enrich.tmdb_id)
-                        .or_else(|| self.meta(&type_, &id).and_then(|m| m.moviedb_id))
-                        .or_else(|| synthetic_show_tmdb_id(rk))
-                        .or_else(|| synthetic_tmdb_id(rk))
-                        .or_else(|| tmdb_id(&id, series));
-                    if let Some(tmdb_id) = tmdb_id {
-                        fetched = if series {
-                            client
-                                .tv_details_with(tmdb_id, DETAIL_APPENDS_ENRICH)
-                                .ok()
-                                .and_then(|d| d.videos)
-                        } else {
-                            client
-                                .movie_details_with(tmdb_id, DETAIL_APPENDS_ENRICH)
-                                .ok()
-                                .and_then(|d| d.videos)
-                        };
-                    }
-                }
-                fetched
+                self.fetch_tmdb_videos(&type_, &id, rk, series).map(|videos| {
+                    let candidates = video_candidates(videos.as_ref());
+                    self.store_tmdb_candidates(&type_, &id, candidates.clone());
+                    candidates
+                })
             };
-            if let Some(videos) = videos {
-                let mut from_tmdb = video_candidates(Some(&videos));
+            if let Some(mut from_tmdb) = from_tmdb {
                 if !from_tmdb.is_empty() {
                     plx_base::eventlog::log(&format!(
                         "trailer: youtube ids from tmdb videos rk={rk} ({})",
@@ -5463,15 +6111,22 @@ impl Shim {
     /// under test so call counts stay
     /// deterministic, and a cheap check of the published maps keeps a cached
     /// page from spawning a thread per open.
-    fn prefetch_trailer(self: &Arc<Self>, parent: i64) {
+    fn prefetch_trailer(self: &Arc<Self>, parent: i64, candidates: &[TrailerCandidate]) {
         #[cfg(test)]
         {
             let _ = parent;
+            self.trailer_prefetch_lens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(candidates.len());
             return;
         }
         #[cfg(not(test))]
         {
-            if self.playable_candidates(parent).is_empty() {
+            // The shelf build already paid for this list on the same
+            // request; re-asking here was a second full candidate pass
+            // (and, before the TMDB-candidates cache, a second live fetch).
+            if candidates.is_empty() {
                 return;
             }
             let dash_pid = trailer_rk_at(parent, 0) * 1000 + 998;
@@ -5527,6 +6182,21 @@ impl Shim {
     /// The two tracks are checked together: each is head→tail on its own, so serialising them
     /// would spend four round trips where two are enough.
     fn trailer_tracks_reachable(&self, video: &str, audio: &str) -> bool {
+        self.trailer_tracks_reachable_with(video, audio, Duration::from_secs(6))
+    }
+
+    /// [`trailer_tracks_reachable`](Self::trailer_tracks_reachable) with the
+    /// per-track deadline explicit. Each track's check runs on its own
+    /// detached thread reporting over a channel; a track that has not
+    /// answered by `deadline` is abandoned (verdict `false`) instead of
+    /// holding the publish open — the opener only ever saw the deadline as
+    /// a hint, so a stalled googlevideo open used to stall the gate until
+    /// the transport's own defaults gave up. The production reacher also
+    /// arms its abort at the same deadline (app boot), so the abandoned
+    /// thread ends promptly there; a fake that ignores it is simply left
+    /// to finish into a dropped channel. The verdict cache is keyed by the
+    /// exact `(video, audio)` pair, timeout verdicts included.
+    fn trailer_tracks_reachable_with(&self, video: &str, audio: &str, deadline: Duration) -> bool {
         let key = (video.to_string(), audio.to_string());
         let ttl = Duration::from_secs(60);
         {
@@ -5546,34 +6216,46 @@ impl Shim {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let Some(reach) = reach else { return true };
-        let deadline = std::time::Duration::from_secs(6);
-        let check = |label: &str, url: &str| -> bool {
-            let size = match reach(url, 0, deadline) {
-                Ok(size) => size,
-                Err(e) => {
-                    plx_base::eventlog::log(&format!("trailer: dash {label} open failed: {e}"));
-                    return false;
+        let (tx, rx) = std::sync::mpsc::channel::<(&'static str, bool)>();
+        let mut expected = 0usize;
+        for (label, url) in [("video", video), ("audio", audio)] {
+            let reach = reach.clone();
+            let sender = tx.clone();
+            let owned = url.to_string();
+            let spawned = std::thread::Builder::new()
+                .name(format!("trailer-reach-{label}"))
+                .spawn(move || {
+                    let ok = trailer_track_reachable(&reach, label, &owned, deadline);
+                    let _ = sender.send((label, ok));
+                });
+            if spawned.is_ok() {
+                expected += 1;
+            }
+        }
+        drop(tx);
+        // Both tracks must answer: a spawn failure is a failed gate, not a pass.
+        let mut ok = expected == 2;
+        let mut answered = 0usize;
+        let until = Instant::now() + deadline;
+        while answered < expected {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                plx_base::eventlog::log("trailer: dash reach timed out — abandoning stalled track");
+                ok = false;
+                break;
+            }
+            match rx.recv_timeout(left) {
+                Ok((_, track_ok)) => {
+                    answered += 1;
+                    ok = ok && track_ok;
                 }
-            };
-            if size <= 0 {
-                return true;
+                Err(_) => {
+                    plx_base::eventlog::log("trailer: dash reach timed out — abandoning stalled track");
+                    ok = false;
+                    break;
+                }
             }
-            let tail = (size - 65_536).max(0);
-            if let Err(e) = reach(url, tail, deadline) {
-                plx_base::eventlog::log(&format!(
-                    "trailer: dash {label} throttled — refuses {} of {size}: {e}",
-                    tail
-                ));
-                return false;
-            }
-            true
-        };
-        let ok = std::thread::scope(|scope| {
-            let v = scope.spawn(|| check("video", video));
-            let a = check("audio", audio);
-            (v.join().unwrap_or(false), a)
-        });
-        let ok = ok.0 && ok.1;
+        }
         {
             let mut g = self
                 .trailer_reach_verdicts
@@ -5808,7 +6490,10 @@ impl Shim {
         } else {
             format!("nuvio://trailer/{parent}/{index}")
         };
-        Some(json!({
+        #[cfg(test)]
+        self.trailer_publish_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let row = json!({
             "ratingKey": clip_rk.to_string(),
             "key": format!("/library/metadata/{clip_rk}"),
             "guid": guid,
@@ -5822,7 +6507,43 @@ impl Shim {
             "librarySectionKey": "/library/sections/1",
             "duration": duration,
             "Media": Value::Array(media),
-        }))
+        });
+        // Remember the row beside its Part entries: a later decision for
+        // this clip reuses it (see `published_trailer_row`) instead of
+        // resolving, probing and rebuilding an identical row per play.
+        self.trailer_rows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(clip_rk, row.clone());
+        Some(row)
+    }
+
+    /// The already-published clip row for one shelf tile, when either Part
+    /// map still holds it — the same map-miss test `part_req` makes before
+    /// resolving. `None` = never published (or its Part entries are gone),
+    /// so the caller resolves exactly as before.
+    fn published_trailer_row(&self, parent: i64, index: usize) -> Option<Value> {
+        let clip_rk = trailer_rk_at(parent, index);
+        let dash_pid = clip_rk * 1000 + 998;
+        let muxed_pid = clip_rk * 1000 + 999;
+        let published = self
+            .trailer_dash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&dash_pid)
+            || self
+                .trailer_parts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&muxed_pid);
+        if !published {
+            return None;
+        }
+        self.trailer_rows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&clip_rk)
+            .cloned()
     }
 
     /// Resolve the BEST trailer for `parent` — the autoplay tile. The first
@@ -6011,12 +6732,23 @@ impl Shim {
     /// open against a 1 s baseline, serialized by the decipher gate. Each clip's
     /// DASH Part key is deterministic, so the shelf advertises all of them
     /// immediately and the player resolves the one it asked for.
+    #[cfg(test)]
     fn trailer_shelf_rows(&self, parent: i64) -> Vec<Value> {
-        self.playable_candidates(parent)
+        self.trailer_shelf_rows_counted(parent).0
+    }
+
+    /// Shelf rows plus the candidate list they were built from, so the
+    /// `/extras` caller can hand that list to
+    /// [`prefetch_trailer`](Self::prefetch_trailer) instead of asking
+    /// `playable_candidates` a second time on the same request.
+    fn trailer_shelf_rows_counted(&self, parent: i64) -> (Vec<Value>, Vec<TrailerCandidate>) {
+        let candidates = self.playable_candidates(parent);
+        let rows = candidates
             .iter()
             .enumerate()
             .map(|(index, candidate)| self.trailer_shelf_row_at(parent, index, candidate))
-            .collect()
+            .collect();
+        (rows, candidates)
     }
 
     fn trailer_shelf_row_at(
@@ -6079,16 +6811,21 @@ impl Shim {
     /// `GET /library/metadata/{rk}/extras` (the shelf: every trailer, no
     /// resolve) and `GET /library/metadata/{rk}/trailer` (the single resolved
     /// clip row the bridge reads).
-    fn trailer_single_response(&self, rk: &str, shelf: bool) -> Response {
+    fn trailer_single_response(
+        &self,
+        rk: &str,
+        shelf: bool,
+    ) -> (Response, Option<Vec<TrailerCandidate>>) {
         let Ok(parent) = rk.parse::<i64>() else {
-            return Response::json(&container(json!({"Metadata": []})));
+            return (Response::json(&container(json!({"Metadata": []}))), None);
         };
-        let rows = if shelf {
-            self.trailer_shelf_rows(parent)
+        let (rows, candidates) = if shelf {
+            let (rows, candidates) = self.trailer_shelf_rows_counted(parent);
+            (rows, Some(candidates))
         } else {
-            self.trailer_row(parent).into_iter().collect()
+            (self.trailer_row(parent).into_iter().collect(), None)
         };
-        Response::json(&container(json!({"Metadata": rows})))
+        (Response::json(&container(json!({"Metadata": rows}))), candidates)
     }
 
     fn related_hub(&self, rk: i64) -> Response {
@@ -6476,7 +7213,7 @@ impl Shim {
             release_info: movie.release_date.clone(),
             ..MetaPreview::default()
         };
-        let mut row = self.preview_row(&preview);
+        let mut row = self.preview_row_card(&preview, false);
         row["ratingKey"] = json!(fallback_key.to_string());
         row["key"] = json!(format!("/library/metadata/{fallback_key}"));
         if let Some(poster) = poster {
@@ -6496,7 +7233,42 @@ impl Shim {
     /// The row of a synthetic related key that the in-memory fallback map no longer holds (a
     /// restart, or a key reached from Continue Watching). One cached TMDB request, as the route
     /// itself makes; `None` when TMDB is unconfigured or the title is gone.
+    ///
+    /// Memoized per ratingKey (see `synthetic_rows`): `/photo` asks for one art field
+    /// of this row repeatedly, and rebuilding it re-parsed the whole details answer
+    /// each time even though the TMDB response cache already held the bytes.
     fn tmdb_synthetic_row(&self, rk: i64) -> Option<Value> {
+        {
+            let rows = self.synthetic_rows.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, row)) = rows.get(&rk) {
+                if at.elapsed() < SYNTHETIC_ROW_TTL {
+                    return Some(row.clone());
+                }
+            }
+        }
+        let row = self.build_tmdb_synthetic_row(rk)?;
+        let mut rows = self.synthetic_rows.lock().unwrap_or_else(|e| e.into_inner());
+        if rows.len() >= SYNTHETIC_ROW_MAX {
+            rows.retain(|_, (at, _)| at.elapsed() < SYNTHETIC_ROW_TTL);
+            if rows.len() >= SYNTHETIC_ROW_MAX {
+                rows.clear();
+            }
+        }
+        rows.insert(rk, (Instant::now(), row.clone()));
+        Some(row)
+    }
+
+    fn build_tmdb_synthetic_row(&self, rk: i64) -> Option<Value> {
+        #[cfg(test)]
+        if let Some((calls, row)) = self
+            .synthetic_tmdb_seam
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Some(row);
+        }
         let client = TmdbClient::from_env()?;
         if let Some(tmdb_id) = synthetic_show_tmdb_id(rk) {
             let details = client.tv_details(tmdb_id).ok()?;
@@ -6548,7 +7320,7 @@ impl Shim {
             release_info: show.first_air_date.clone(),
             ..MetaPreview::default()
         };
-        let mut row = self.preview_row(&preview);
+        let mut row = self.preview_row_card(&preview, false);
         row["ratingKey"] = json!(fallback_key.to_string());
         row["key"] = json!(format!("/library/metadata/{fallback_key}"));
         if let Some(poster) = preview.poster {
@@ -6570,7 +7342,7 @@ impl Shim {
             genres: show.genres.iter().map(|genre| genre.name.clone()).collect(),
             ..MetaPreview::default()
         };
-        let mut row = self.preview_row(&preview);
+        let mut row = self.preview_row_card(&preview, false);
         row["ratingKey"] = json!(rk.to_string());
         row["key"] = json!(format!("/library/metadata/{rk}"));
         set_roles(&mut row, &details.credits.cast);
@@ -6617,7 +7389,7 @@ impl Shim {
                 .collect(),
             ..MetaPreview::default()
         };
-        let mut row = self.preview_row(&preview);
+        let mut row = self.preview_row_card(&preview, false);
         row["ratingKey"] = json!(rk.to_string());
         row["key"] = json!(format!("/library/metadata/{rk}"));
         row["Role"] = Value::Array(
@@ -6880,6 +7652,20 @@ impl Shim {
         cached.or_else(|| self.tmdb_synthetic_row(rk))
     }
 
+    /// `credit_rows` indexed by parsed ratingKey, built ONCE for a batched caption read
+    /// (was: a linear scan re-parsing every row's `ratingKey` string per key). First row
+    /// wins per key, exactly like `person_row`'s `find`.
+    fn person_rows_index(&self) -> std::collections::HashMap<i64, Value> {
+        let rows = self.credit_rows.lock().unwrap_or_else(|e| e.into_inner());
+        let mut index: std::collections::HashMap<i64, Value> = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows.iter() {
+            if let Some(k) = row["ratingKey"].as_str().and_then(|v| v.parse::<i64>().ok()) {
+                index.entry(k).or_insert_with(|| row.clone());
+            }
+        }
+        index
+    }
+
     /// The URL to open for a ranked stream: itself, or — for a torrent marker — a URL the streaming
     /// engine serves (season/episode let it pick the file in a season pack). The in-process C engine
     /// (`libsbengine.so`) is the only streaming engine; there is no Node `server.js` fallback.
@@ -7052,17 +7838,33 @@ impl Shim {
     }
 
     fn season_row(&self, show_rk: i64, m: &Meta, n: u32) -> Value {
-        let rk = self.keys.key_of(&Ident::Season {
-            series: m.id.clone(),
-            n,
-        });
         let eps: Vec<_> = episodes_of(m)
             .into_iter()
             .filter(|(s, _, _)| *s == n)
             .collect();
-        let viewed = eps
+        let ep_keys: Vec<i64> = eps.iter().map(|(_, _, v)| self.episode_key(&m.id, &v.id)).collect();
+        let watched = self.watch.get_many(&ep_keys);
+        self.season_row_eps(show_rk, m, n, &eps, &ep_keys, &watched)
+    }
+
+    /// A season row from already-sorted episode references and an already-fetched watch
+    /// batch: no re-sort and no per-episode watch lock. Output identical to `season_row`.
+    fn season_row_eps(
+        &self,
+        show_rk: i64,
+        m: &Meta,
+        n: u32,
+        eps: &[(u32, u32, &Video)],
+        ep_keys: &[i64],
+        watched: &std::collections::HashMap<i64, Watch>,
+    ) -> Value {
+        let rk = self.keys.key_of(&Ident::Season {
+            series: m.id.clone(),
+            n,
+        });
+        let viewed = ep_keys
             .iter()
-            .filter(|(_, _, v)| self.watch.get(self.episode_key(&m.id, &v.id)).view_count > 0)
+            .filter(|k| watched.get(*k).is_some_and(|w| w.view_count > 0))
             .count();
         json!({
             "ratingKey": rk.to_string(), "key": format!("/library/metadata/{rk}/children"),
@@ -7087,6 +7889,22 @@ impl Shim {
 
     fn episode_row(&self, show_rk: i64, m: &Meta, season: u32, ep: u32, v: &Video) -> Value {
         let rk = self.episode_key(&m.id, &v.id);
+        let w = self.watch.get(rk);
+        self.episode_row_watch(show_rk, m, season, ep, v, rk, &w)
+    }
+
+    /// An episode row with its ratingKey and watch record already resolved (the batch
+    /// paths compute both once per request). Output identical to `episode_row`.
+    fn episode_row_watch(
+        &self,
+        show_rk: i64,
+        m: &Meta,
+        season: u32,
+        ep: u32,
+        v: &Video,
+        rk: i64,
+        w: &Watch,
+    ) -> Value {
         let season_rk = self.keys.key_of(&Ident::Season {
             series: m.id.clone(),
             n: season,
@@ -7134,7 +7952,15 @@ impl Shim {
             row["year"] = json!(year_of(Some(&d)));
             row["originallyAvailableAt"] = json!(d);
         }
-        self.watch_fields(&mut row, rk);
+        if w.offset_ms > 0 {
+            row["viewOffset"] = json!(w.offset_ms);
+        }
+        if w.view_count > 0 {
+            row["viewCount"] = json!(w.view_count);
+        }
+        if w.last_viewed_at > 0 {
+            row["lastViewedAt"] = json!(w.last_viewed_at);
+        }
         row
     }
 
@@ -7165,6 +7991,69 @@ impl Shim {
         Some((rk, m))
     }
 
+    /// `/photo`'s cheap hit: the one art field `kind` names, read straight from the
+    /// cached addon `meta` — no `preview_row` (no `remember_card`, no facts `want`, no
+    /// watch fields) and, for a series, no `episodes_of` sort or per-episode watch
+    /// reads. The field values are exactly the ones `meta_row`/`season_row`/
+    /// `episode_row` stamp, including the asymmetries: a title's `thumb` goes through
+    /// `poster_url` (registration of the provider fallback included, as the row build
+    /// did), a season's `thumb` is the raw poster, and only titles/episodes carry a
+    /// `clearLogo`.
+    ///
+    /// Outer `None` = no cached meta for this key (or this episode is not in the cached
+    /// meta): the caller falls back to the legacy `row()` build, fetch included, so a
+    /// cold cache answers exactly as before. Outer `Some(None)` = the row exists but
+    /// has no such art — the same empty field the row build would have produced.
+    fn photo_art_cheap(&self, rk: i64, kind: &str) -> Option<Option<String>> {
+        let field = |value: Option<String>| value.filter(|v| !v.is_empty());
+        match self.keys.ident(rk)? {
+            Ident::Title { type_, id } => {
+                let m = self.metas.get(&type_, &id)?;
+                Some(match kind {
+                    "thumb" => field(Some(self.poster_url(&m.id, m.poster.as_deref()))),
+                    "art" => field(Some(m.background.clone().unwrap_or_default())),
+                    "clearLogo" => field(m.logo.clone()),
+                    _ => None,
+                })
+            }
+            Ident::Season { series, .. } => {
+                let m = self.metas.get("series", &series)?;
+                Some(match kind {
+                    "thumb" => field(Some(m.poster.clone().unwrap_or_default())),
+                    "art" => field(Some(m.background.clone().unwrap_or_default())),
+                    _ => None,
+                })
+            }
+            Ident::Episode { series, video } => {
+                let m = self.metas.get("series", &series)?;
+                // The same video `row()`'s sorted `episodes_of` find lands on — first in
+                // (season, episode) order, specials last — without sorting the series.
+                let v = m
+                    .videos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.id == video)
+                    .min_by_key(|(i, v)| {
+                        let s = v.season.unwrap_or(1);
+                        (if s == 0 { u32::MAX } else { s }, v.episode.unwrap_or(*i as u32 + 1))
+                    })
+                    .map(|(_, v)| v)?;
+                Some(match kind {
+                    "thumb" => field(Some(
+                        v.thumbnail
+                            .clone()
+                            .map(|thumb| canonical_episode_thumb(&thumb))
+                            .or_else(|| m.background.clone())
+                            .unwrap_or_default(),
+                    )),
+                    "art" => field(Some(m.background.clone().unwrap_or_default())),
+                    "clearLogo" => field(m.logo.clone()),
+                    _ => None,
+                })
+            }
+        }
+    }
+
     /// A list row (no Media) for any ratingKey; `None` when its source is gone.
     fn row(&self, rk: i64) -> Option<Value> {
         match self.keys.ident(rk)? {
@@ -7182,6 +8071,31 @@ impl Shim {
                     .into_iter()
                     .find(|(_, _, v)| v.id == video)?;
                 Some(self.episode_row(show, &m, s, e, v))
+            }
+        }
+    }
+
+    /// Spawn the one background pre-probe thread for a stream, if nobody has
+    /// claimed its probe slot yet (see `ProbeCache::claim_for`). `true` when
+    /// this call claimed and spawned; `false` when a probe is already
+    /// running/claimed, or the spawn failed (claim released for a retry).
+    fn spawn_preprobe(self: &Arc<Self>, marker: String, idx: Option<u32>, url: String) -> bool {
+        if !self.probes.claim_for(&marker, idx, &url) {
+            return false;
+        }
+        let me = Arc::clone(self);
+        let claim_marker = marker.clone();
+        let claim_url = url.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pmsshim-preprobe".into())
+            .spawn(move || {
+                let _ = me.probes.probe_for(&marker, idx, &url);
+            });
+        match spawned {
+            Ok(_) => true,
+            Err(_) => {
+                self.probes.release_claim_for(&claim_marker, idx, &claim_url);
+                false
             }
         }
     }
@@ -7208,7 +8122,14 @@ impl Shim {
         // trailer played the debrid movie" bug.
         if let Some((parent, index)) = trailer_key_parts(rk) {
             let _ = probe_index;
-            let row = self.trailer_row_at(parent, index)?;
+            // Publish-once: a clip the warm thread or an earlier read already
+            // published (its Part entries are in the maps, as `part_req`
+            // checks) reuses that exact row; only a map miss resolves and
+            // publishes again. Re-publishing paid a fresh probe/tail gate
+            // whenever the reach verdict's 60 s had lapsed.
+            let row = self
+                .published_trailer_row(parent, index)
+                .or_else(|| self.trailer_row_at(parent, index))?;
             let media0 = row["Media"][0].clone();
             let container = media0["container"].as_str().unwrap_or("mp4").to_string();
             let vcodec = media0["videoCodec"].as_str().unwrap_or("h264").to_string();
@@ -7305,6 +8226,9 @@ impl Shim {
             let mut has_credits = false;
             // Pre-probe the leading stream once the list is complete, off this request: the play that
             // usually follows a detail page then finds real fields (and a warmed source) waiting.
+            // The claim inside `spawn_preprobe` also covers the in-flight
+            // window (up to the 45 s probe deadline): concurrent detail
+            // reads used to each spawn a thread that queued on the gate.
             if probe_index.is_none() && done && self.probes.has_prober() {
                 if let Some((_, c)) = ranked.first() {
                     let url = self
@@ -7312,15 +8236,12 @@ impl Shim {
                         .unwrap_or_else(|| c.url.clone());
                     if !url.starts_with(shim_media::TORRENT_SCHEME)
                         && self.probes.cached_for(&c.url, c.stream.file_idx, &url).is_none()
+                        && !self.probes.inflight_for(&c.url, c.stream.file_idx, &url)
                     {
                         let marker = c.url.clone();
                         let idx = c.stream.file_idx;
                         if let Some(me) = self.me.get().and_then(std::sync::Weak::upgrade) {
-                            let _ = std::thread::Builder::new()
-                                .name("pmsshim-preprobe".into())
-                                .spawn(move || {
-                                    let _ = me.probes.probe_for(&marker, idx, &url);
-                                });
+                            let _ = me.spawn_preprobe(marker, idx, url);
                         }
                     }
                 }
@@ -7392,6 +8313,7 @@ impl Shim {
                         ..Default::default()
                     },
                     url: String::new(),
+                    index: 0,
                 };
                 media.push(shim_media::media_json(rk, BEST_PART, &pending, dur, &subs));
             }
@@ -7403,16 +8325,15 @@ impl Shim {
                 row["duration"] = json!(d);
             }
             row["Media"] = Value::Array(media);
-            // Fill whatever the file did not name. Both readers warm off the metadata path: the
-            // first read starts ONE bounded GET and publishes nothing, a later read of the same
-            // item gets the cached answer. They publish the same PMS Marker shape as a chapter.
+            // Fill whatever the file did not name. IntroDB on a play read
+            // (`probe_index.is_some()`) is synchronous-first-read so this
+            // read already carries the markers; on a plain detail read it
+            // warms asynchronously and a later read of the same item gets
+            // the cached answer. SkipDB beside it always warms async. They
+            // publish the same PMS Marker shape as a chapter.
             let duration = row["duration"].as_i64().unwrap_or(0);
             if !has_intro || !has_recap || !has_credits {
-                if let Some(seg) = self.introdb_segments(&ident, duration) {
-                    plx_base::eventlog::log(&format!(
-                        "introdb: rk={rk} intro={:?} recap={:?} outro={:?}",
-                        seg.intro, seg.recap, seg.outro
-                    ));
+                if let Some(seg) = self.introdb_segments(&ident, duration, probe_index.is_some()) {
                     // Nuvio offers a distinct "Skip Recap" for the "previously
                     // on" segment. Publish the recap as its own marker rather than folding it into
                     // the intro: `intro.or(recap)` used to DROP the recap on every episode that
@@ -7567,6 +8488,12 @@ impl Shim {
                 .poster_fallbacks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            // The common tt-row case re-derives the same fallback on every repaint;
+            // only an absent or CHANGED mapping pays for the two fresh Strings (and the
+            // at-capacity clear only ever preceded a real insert, as here).
+            if fallbacks.get(poster.as_str()).is_some_and(|v| v.as_str() == original) {
+                return poster;
+            }
             if fallbacks.len() >= 4096 {
                 fallbacks.clear();
             }
@@ -7717,6 +8644,24 @@ impl Shim {
     /// with its `OnDeck` — through [`speak_pms_art`]. One idiom for every surface the app paints a
     /// card or a hero from, so a card and the item's own read name one picture (and Home's dwell
     /// probe warms the key the detail page will draw, instead of fetching the same backdrop twice).
+    /// Stamp a `/hubs` body ONCE: Continue Watching rows were already stamped at
+    /// row-build time (`continue_rows` → `speak_pms_art`), and `speak_pms_art` is
+    /// idempotent (the stamp-twice test pins that), so re-walking those hubs changed
+    /// no byte — it only re-derived every art/logo path. Skip CW hubs here and stamp
+    /// the catalog hubs, whose rows are not stamped at build time.
+    fn stamp_hubs_body(&self, body: &mut Value) {
+        let Some(hubs) = body.get_mut("Hub").and_then(Value::as_array_mut) else {
+            self.stamp_pms_rows(body);
+            return;
+        };
+        for hub in hubs.iter_mut() {
+            if is_continue_hub(hub) {
+                continue;
+            }
+            self.stamp_pms_rows(hub);
+        }
+    }
+
     fn stamp_pms_rows(&self, value: &mut Value) {
         if let Some(rk) = value.get("ratingKey").and_then(Value::as_str).and_then(|rk| rk.parse::<i64>().ok()) {
             self.speak_pms_art(value, rk);
@@ -8053,6 +8998,37 @@ impl Shim {
                "more": total > rows.len() as i64, "size": rows.len(), "totalSize": total, "Metadata": rows})
     }
 
+    /// Whether `catalog_hub` for this catalog can answer from cache IMMEDIATELY —
+    /// `catalog_range` would not wait on a fill. Conservative: covering this hub's
+    /// `count`, or exhausted-and-fresh, in memory; the same in the durable window; or
+    /// any switch-hold read (which serves durable rows without ever filling). A stale
+    /// partial row is NOT complete: the fill worker it would wait on is the spawn's job.
+    fn catalog_hub_cached_complete(&self, c: &CatalogInfo, count: usize) -> bool {
+        if self.switching_profiles() {
+            return true;
+        }
+        let entry = {
+            let g = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(&(c.key.clone(), None)).cloned()
+        };
+        if let Some(entry) = entry {
+            let cache = entry.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.rows.len() >= count {
+                return true;
+            }
+            if cache.exhausted && !cache.filling && cache.at.elapsed() < CATALOG_TTL {
+                return true;
+            }
+        }
+        let ns = self.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let durable_key = crate::shim_catalog_cache::CatalogCache::key(&ns, &c.key, None);
+        self.catalog_cache.get(&durable_key).is_some_and(|answer| {
+            answer.rows.len() >= count
+                || (answer.exhausted
+                    && now_secs().saturating_sub(answer.at) < CATALOG_TTL.as_secs() as i64)
+        })
+    }
+
     fn acquire(&self) {
         let (m, cv) = &self.permits;
         let mut n = m.lock().unwrap_or_else(|e| e.into_inner());
@@ -8110,7 +9086,21 @@ impl Shim {
             None => all,
         };
         let (tx, rx) = std::sync::mpsc::channel::<(usize, Value)>();
+        let mut got: Vec<Option<Value>> = vec![None; cats.len()];
+        let mut spawned = 0usize;
         for (pos, (i, c)) in cats.iter().cloned().enumerate() {
+            // A catalog whose answer is already complete (in-memory or durable window
+            // covering this hub's count, or the switch-hold durable path which never
+            // waits) is built inline: the spawned thread would only call the same
+            // `catalog_hub` and return at once. Anything else keeps the parallel spawn
+            // and the shared budget deadline.
+            if self.catalog_hub_cached_complete(&c, count) {
+                let wait = budget.saturating_sub(Duration::from_millis(100));
+                got[pos] = Some(self.catalog_hub(i, &c, count, pageable, wait));
+                continue;
+            }
+            spawned += 1;
+            self.catalog_spawns.fetch_add(1, Ordering::Relaxed);
             let (me, tx) = (self.clone(), tx.clone());
             let _ = std::thread::Builder::new()
                 .name("pmsshim-catalog".into())
@@ -8125,9 +9115,8 @@ impl Shim {
         }
         drop(tx);
         let deadline = Instant::now() + budget;
-        let mut got: Vec<Option<Value>> = vec![None; cats.len()];
         let mut n = 0;
-        while n < cats.len() {
+        while n < spawned {
             let left = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(left) {
                 Ok((pos, hub)) => {
@@ -8468,6 +9457,9 @@ impl Shim {
                 // back to the addon. Resolving all 12 through addon `meta` + TMDB took ~9 s per row,
                 // and the page reads rows one at a time.
                 let listing = rk.contains(',');
+                // A CSV caption batch indexes the credit rows once instead of scanning
+                // them per key; a single-key read keeps `person_row`'s direct path.
+                let person_index = if listing { self.person_rows_index() } else { std::collections::HashMap::new() };
                 let mut rows: Vec<Value> = rk
                     .split(',')
                     .filter_map(|x| x.parse::<i64>().ok())
@@ -8483,7 +9475,7 @@ impl Shim {
                                 return Some(card);
                             }
                         }
-                        match self.person_row(k) {
+                        match person_index.get(&k).cloned().or_else(|| self.person_row(k)) {
                             Some(row) => Some(row),
                             None => self.item_probed(k, None).map(|(row, _, wait)| {
                                 streams_wait += wait;
@@ -8569,13 +9561,14 @@ impl Shim {
                     .unwrap_or(-1);
                 self.related_hub(key)
             }
-            (_, ["library", "metadata", rk, "trailer"]) => self.trailer_single_response(rk, false),
+            (_, ["library", "metadata", rk, "trailer"]) => self.trailer_single_response(rk, false).0,
             (_, ["library", "metadata", rk, "extras"]) => {
-                let response = self.trailer_single_response(rk, true);
+                let (response, candidates) = self.trailer_single_response(rk, true);
                 // The screen autoplays the first tile after its dwell; resolve
-                // it while the page paints instead of on the click.
-                if let Ok(parent) = rk.parse::<i64>() {
-                    self.prefetch_trailer(parent);
+                // it while the page paints instead of on the click. The
+                // candidate list is the one the shelf above was built from.
+                if let (Ok(parent), Some(candidates)) = (rk.parse::<i64>(), &candidates) {
+                    self.prefetch_trailer(parent, candidates);
                 }
                 response
             }
@@ -8668,7 +9661,7 @@ impl Shim {
                 let mut body = json!({
                     "Hub": hubs, "offset": start, "totalSize": total + lead,
                 });
-                self.stamp_pms_rows(&mut body);
+                self.stamp_hubs_body(&mut body);
                 Response::json(&container(body))
             }
             (_, ["hubs", "continueWatching"]) => {
@@ -8677,7 +9670,7 @@ impl Shim {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(12usize);
                 let mut body = json!({"Hub": [self.continue_hub(count, None)]});
-                self.stamp_pms_rows(&mut body);
+                self.stamp_hubs_body(&mut body);
                 Response::json(&container(body))
             }
             (_, ["hubs", "continueWatching", "items"]) => {
@@ -8737,7 +9730,7 @@ impl Shim {
                 let mut body = json!({
                     "Hub": hubs, "offset": start, "totalSize": total + 1,
                 });
-                self.stamp_pms_rows(&mut body);
+                self.stamp_hubs_body(&mut body);
                 Response::json(&container(body))
             }
             (_, ["hubs", "nuvio", "list"]) => {
@@ -8830,13 +9823,10 @@ impl Shim {
                     let dur = req.q("duration").and_then(|v| v.parse().ok()).unwrap_or(0);
                     let state = req.q("state").unwrap_or("playing").to_string();
                     if t > 0 && state != "stopped" || state == "stopped" && t > 0 {
-                        let me = self.clone();
-                        // The row snapshot may need a meta fetch: never on the reporting request.
-                        std::thread::spawn(move || {
-                            let row = me.row(rk);
-                            me.watch.progress(rk, t, dur, row);
-                            me.push_watch_progress(rk, t, dur, &state);
-                        });
+                        // The row snapshot may need a meta fetch: never on the reporting
+                        // request. One worker, latest-wins per ratingKey — and this
+                        // response still does not wait for the work, as before.
+                        self.submit_timeline(rk, t, dur, state);
                     }
                 }
                 ok_empty()
@@ -8847,7 +9837,11 @@ impl Shim {
                     .and_then(trailing_key)
                     .or_else(|| req.q("ratingKey").and_then(|v| v.parse().ok()))
                 {
-                    self.watch.scrobble(rk, p == "/:/scrobble");
+                    // Collect every key first, then scrobble in ONE locked
+                    // pass with ONE durable write: marking a show/season
+                    // watched used to rewrite the whole watch file once per
+                    // episode.
+                    let mut keys = vec![rk];
                     if let Some(Ident::Title { type_, id }) = self
                         .keys
                         .ident(rk)
@@ -8856,8 +9850,7 @@ impl Shim {
                         // Marking a show watched marks every episode.
                         if let Some(m) = self.meta(&type_, &id) {
                             for (_, _, v) in episodes_of(&m) {
-                                self.watch
-                                    .scrobble(self.episode_key(&id, &v.id), p == "/:/scrobble");
+                                keys.push(self.episode_key(&id, &v.id));
                             }
                         }
                     }
@@ -8865,11 +9858,11 @@ impl Shim {
                         if let Some((_, m)) = self.series_of(&series) {
                             for (_, _, v) in episodes_of(&m).into_iter().filter(|(s, _, _)| *s == n)
                             {
-                                self.watch
-                                    .scrobble(self.episode_key(&series, &v.id), p == "/:/scrobble");
+                                keys.push(self.episode_key(&series, &v.id));
                             }
                         }
                     }
+                    self.watch.scrobble_many(&keys, p == "/:/scrobble");
                 }
                 ok_empty()
             }
@@ -9006,7 +9999,19 @@ impl Shim {
         }
         let ih = hash.to_ascii_lowercase();
         let tag = ih[..12].to_string();
-        std::thread::Builder::new()
+        // Once per info hash per process (the `trailer_warm` insert-if-absent
+        // shape): every detail read of a resumable torrent used to spawn a
+        // `p2p-warm` thread, an engine open and an event-log line, long after
+        // the swarm was already dialling. A repeat is a cheap `true` — the
+        // swarm is warming/warmed — with no spawn and no log line.
+        if !self.claim_torrent_warm(&ih) {
+            return true;
+        }
+        #[cfg(test)]
+        self.torrent_warm_spawns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let claim_key = ih.clone();
+        let spawned = std::thread::Builder::new()
             .name("p2p-warm".into())
             .spawn(move || {
                 // speculative swarm warm has no deadline; the presenting frame
@@ -9021,8 +10026,32 @@ impl Shim {
                         "engine refused"
                     }
                 ));
-            })
-            .is_ok()
+            });
+        match spawned {
+            Ok(_) => true,
+            Err(_) => {
+                self.torrent_warm_once
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&claim_key);
+                false
+            }
+        }
+    }
+
+    /// Claim the one warm for `ih` (full lowercase info hash). `true` for the
+    /// first caller only. Bounded like `trailer_warm`: at 64 remembered
+    /// hashes the set clears (a hash warmed again after that simply re-warms
+    /// once more — the engine open is a no-op for an open swarm).
+    fn claim_torrent_warm(&self, ih: &str) -> bool {
+        let mut g = self.torrent_warm_once.lock().unwrap_or_else(|e| e.into_inner());
+        if g.contains(ih) {
+            return false;
+        }
+        if g.len() > 64 {
+            g.clear();
+        }
+        g.insert(ih.to_string())
     }
 
     fn catalog_listing(
@@ -9410,33 +10439,70 @@ impl Shim {
                 meta = self.meta("series", &format!("tmdb:{tmdb_id}"));
             }
             let Some(m) = meta else { return Vec::new() };
-            return seasons_of(&m)
-                .into_iter()
-                .map(|n| self.season_row(rk, &m, n))
-                .collect();
+            return self.season_rows(rk, &m);
         }
         match self.keys.ident(rk) {
             Some(Ident::Title { type_, id }) if is_series(&type_) => {
                 let Some(m) = self.meta(&type_, &id) else {
                     return Vec::new();
                 };
-                seasons_of(&m)
-                    .into_iter()
-                    .map(|n| self.season_row(rk, &m, n))
-                    .collect()
+                self.season_rows(rk, &m)
             }
             Some(Ident::Season { series, n }) => {
                 let Some((show, m)) = self.series_of(&series) else {
                     return Vec::new();
                 };
-                episodes_of(&m)
+                let eps: Vec<_> = episodes_of(&m)
                     .into_iter()
                     .filter(|(s, _, _)| *s == n)
-                    .map(|(s, e, v)| self.episode_row(show, &m, s, e, v))
+                    .collect();
+                let ep_keys: Vec<i64> = eps.iter().map(|(_, _, v)| self.episode_key(&m.id, &v.id)).collect();
+                let watched = self.watch.get_many(&ep_keys);
+                eps.iter()
+                    .zip(&ep_keys)
+                    .map(|((s, e, v), k)| {
+                        let w = watched.get(k).cloned().unwrap_or_default();
+                        self.episode_row_watch(show, &m, *s, *e, v, *k, &w)
+                    })
                     .collect()
             }
             _ => Vec::new(),
         }
+    }
+
+    /// All season rows for a show from ONE sorted episode pass and ONE watch batch
+    /// (was: a full `episodes_of` sort plus a locked watch `get` per episode, per season).
+    fn season_rows(&self, rk: i64, m: &Meta) -> Vec<Value> {
+        let eps = episodes_of(m);
+        let ep_keys: Vec<i64> = eps.iter().map(|(_, _, v)| self.episode_key(&m.id, &v.id)).collect();
+        let watched = self.watch.get_many(&ep_keys);
+        seasons_of_eps(&eps)
+            .into_iter()
+            .map(|n| {
+                let season_eps: Vec<_> = eps.iter().copied().filter(|(s, _, _)| *s == n).collect();
+                let season_keys: Vec<i64> = eps
+                    .iter()
+                    .zip(&ep_keys)
+                    .filter(|((s, _, _), _)| *s == n)
+                    .map(|(_, k)| *k)
+                    .collect();
+                self.season_row_eps(rk, m, n, &season_eps, &season_keys, &watched)
+            })
+            .collect()
+    }
+
+    /// Episode rows for a sorted episode list with ONE batched watch read (the keys are
+    /// interned once here and reused by every row).
+    fn episode_rows(&self, rk: i64, m: &Meta, eps: Vec<(u32, u32, &Video)>) -> Vec<Value> {
+        let ep_keys: Vec<i64> = eps.iter().map(|(_, _, v)| self.episode_key(&m.id, &v.id)).collect();
+        let watched = self.watch.get_many(&ep_keys);
+        eps.iter()
+            .zip(&ep_keys)
+            .map(|((s, e, v), k)| {
+                let w = watched.get(k).cloned().unwrap_or_default();
+                self.episode_row_watch(rk, m, *s, *e, v, *k, &w)
+            })
+            .collect()
     }
 
     fn leaves(&self, rk: i64) -> Vec<Value> {
@@ -9450,20 +10516,14 @@ impl Shim {
                 meta = self.meta("series", &format!("tmdb:{tmdb_id}"));
             }
             let Some(m) = meta else { return Vec::new() };
-            return episodes_of(&m)
-                .into_iter()
-                .map(|(s, e, v)| self.episode_row(rk, &m, s, e, v))
-                .collect();
+            return self.episode_rows(rk, &m, episodes_of(&m));
         }
         match self.keys.ident(rk) {
             Some(Ident::Title { type_, id }) if is_series(&type_) => {
                 let Some(m) = self.meta(&type_, &id) else {
                     return Vec::new();
                 };
-                episodes_of(&m)
-                    .into_iter()
-                    .map(|(s, e, v)| self.episode_row(rk, &m, s, e, v))
-                    .collect()
+                self.episode_rows(rk, &m, episodes_of(&m))
             }
             Some(Ident::Season { .. }) => self.children(rk),
             _ => Vec::new(),
@@ -9475,17 +10535,34 @@ impl Shim {
         let mut movies: Vec<Value> = Vec::new();
         let mut shows: Vec<Value> = Vec::new();
         if !q.is_empty() {
+            // Count per type DURING dedup and build preview rows only up to the limit:
+            // the old code built every hit (keys/addedAt/cards/facts side effects and
+            // all) and truncated afterwards, so discarded hits paid for rows nobody saw.
+            // The kept rows are the first `limit` deduped of each type — the same rows
+            // the build-then-truncate produced.
+            let limit = limit.max(1);
             let mut seen = std::collections::HashSet::new();
-            for (_, rows) in self.backend.search(q) {
+            'hits: for (_, rows) in self.backend.search(q) {
                 for p in rows {
                     if !seen.insert((p.type_.clone(), p.id.clone())) {
                         continue;
                     }
-                    let row = self.preview_row(&p);
                     if is_series(&p.type_) {
-                        shows.push(row)
+                        if shows.len() >= limit {
+                            if movies.len() >= limit {
+                                break 'hits;
+                            }
+                            continue;
+                        }
+                        shows.push(self.preview_row(&p));
                     } else {
-                        movies.push(row)
+                        if movies.len() >= limit {
+                            if shows.len() >= limit {
+                                break 'hits;
+                            }
+                            continue;
+                        }
+                        movies.push(self.preview_row(&p));
                     }
                 }
             }
@@ -9522,9 +10599,15 @@ impl Shim {
             .min(500);
         let mut rows: Vec<Value> = Vec::new();
         if !q.is_empty() {
+            // As in `search`: stop building preview rows once `limit` wanted hits are
+            // kept. The kept page is the first `limit` deduped wanted hits — byte-for-byte
+            // the old build-everything-then-truncate output, `totalSize` included.
             let mut seen = HashSet::new();
-            for (_, previews) in self.backend.search(&q) {
+            'hits: for (_, previews) in self.backend.search(&q) {
                 for p in previews {
+                    if rows.len() >= limit {
+                        break 'hits;
+                    }
                     if !seen.insert((p.type_.clone(), p.id.clone())) {
                         continue;
                     }
@@ -9988,28 +11071,38 @@ impl Shim {
         let local = source.split('?').next().unwrap_or(source);
         let resolved = match metadata_art(local) {
             Some((rk, kind)) => {
-                // A synthetic related key has no `Ident` in the key table, so `row` alone answers
-                // `None` — and its clearLogo is the one piece of art the app asks for BY PATH
-                // (`logo_key` in `app/adapters/poster.rs` always builds `/library/metadata/{rk}/
-                // clearLogo`), which is why a Related title drew text where a catalog one drew its
-                // logotype. The row is rebuilt from TMDB exactly as `/library/metadata/{rk}` does
-                // (one cached request), and its `clearLogo` URL then takes the proxy path below.
-                let row = rk
-                    .parse()
-                    .ok()
-                    .and_then(|rk| self.row(rk).or_else(|| self.tmdb_synthetic_row(rk)));
-                let Some(row) = row else {
-                    // The metadata row is not ready yet (or its TMDB rebuild answered nothing).
-                    // That is a WAIT, not a missing asset: a 404 here latches in the poster store
-                    // as final, so the tile stays blank even after the row lands. 5xx is the
-                    // store's retryable class; a row that EXISTS with no art still falls through
-                    // to the 404 below.
-                    return Response::bytes(503, "text/plain", Vec::new());
-                };
-                row[kind]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+                // Cheap hit first: a cached meta answers the one field asked for without
+                // building the whole row (`photo_art_cheap`). A cache miss — including a
+                // synthetic key, which has no cached meta — keeps the legacy build below,
+                // addon meta fetch included, so cold-cache answers are unchanged.
+                let cheap = rk.parse::<i64>().ok().and_then(|n| self.photo_art_cheap(n, kind));
+                match cheap {
+                    Some(field) => field,
+                    None => {
+                        // A synthetic related key has no `Ident` in the key table, so `row` alone answers
+                        // `None` — and its clearLogo is the one piece of art the app asks for BY PATH
+                        // (`logo_key` in `app/adapters/poster.rs` always builds `/library/metadata/{rk}/
+                        // clearLogo`), which is why a Related title drew text where a catalog one drew its
+                        // logotype. The row is rebuilt from TMDB exactly as `/library/metadata/{rk}` does
+                        // (one cached request, memoized), and its `clearLogo` URL then takes the proxy path below.
+                        let row = rk
+                            .parse()
+                            .ok()
+                            .and_then(|rk| self.row(rk).or_else(|| self.tmdb_synthetic_row(rk)));
+                        let Some(row) = row else {
+                            // The metadata row is not ready yet (or its TMDB rebuild answered nothing).
+                            // That is a WAIT, not a missing asset: a 404 here latches in the poster store
+                            // as final, so the tile stays blank even after the row lands. 5xx is the
+                            // store's retryable class; a row that EXISTS with no art still falls through
+                            // to the 404 below.
+                            return Response::bytes(503, "text/plain", Vec::new());
+                        };
+                        row[kind]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    }
+                }
             }
             None => None,
         };
@@ -10032,6 +11125,19 @@ impl Shim {
             .get(url)
             .cloned();
         let urls = photo_candidates(sized, url, fallback, box_width);
+        // Baked-logo pre-check, single-candidate requests only: the one URL tried is
+        // the URL `logo_png` would key on after downloading it, so a hit here is the
+        // same crop the old download-then-check flow returned (it discarded the fresh
+        // download on a hit anyway) — without the download. Multi-candidate requests
+        // (a sized rewrite, or a registered poster fallback) keep the old order: which
+        // tier answers decides the key, and only a PNG winner was ever cropped.
+        if urls.len() == 1 {
+            if let Some(rk) = logo_rk {
+                if let Some(cached) = logo_cached(rk, &urls[0], (width, height)) {
+                    return Response::bytes(200, "image/png", cached);
+                }
+            }
+        }
         let mut status = 502;
         for url in urls {
             if let Some(r) = plx_net::net::request(
@@ -10073,6 +11179,26 @@ impl Shim {
 /// before this existed must not be served them as if they were cropped. The identity is the item,
 /// the logo's URL and the requested size — never the pixels — so the second request for a logo,
 /// this run or after a reboot, is one file read.
+/// The baked crop for `(rk, url, size)` if one is cached — the exact key [`logo_png`]
+/// reads after a download, factored out so the photo route can consult it BEFORE
+/// downloading. The photo route only pre-checks single-candidate requests (see there):
+/// with several candidates the winning tier is decided by which download answers, and
+/// each tier has its own key, so a pre-check could serve a higher tier's crop instead
+/// of the live answer the old flow would have taken.
+fn logo_cached(rk: &str, url: &str, size: (u32, u32)) -> Option<Vec<u8>> {
+    use plx_os::imgcache;
+    let key = imgcache::classify_baked(
+        crate::shim_core::MACHINE_ID,
+        "logo-ink-v1",
+        rk,
+        url,
+        size.0.max(1),
+        size.1.max(1),
+    );
+    let generation = imgcache::generation();
+    key.as_ref().and_then(|k| imgcache::read_at(generation, k)).map(|cached| cached.bytes)
+}
+
 fn logo_png(rk: &str, url: &str, size: (u32, u32), bytes: Vec<u8>) -> Vec<u8> {
     use plx_os::imgcache;
     let key = imgcache::classify_baked(
@@ -10084,8 +11210,8 @@ fn logo_png(rk: &str, url: &str, size: (u32, u32), bytes: Vec<u8>) -> Vec<u8> {
         size.1.max(1),
     );
     let generation = imgcache::generation();
-    if let Some(cached) = key.as_ref().and_then(|k| imgcache::read_at(generation, k)) {
-        return cached.bytes;
+    if let Some(cached) = logo_cached(rk, url, size) {
+        return cached;
     }
     let Some(cropped) = crop_ink(&bytes) else {
         // Nothing to cut (no alpha, or the ink already fills the canvas) or bytes that do not
@@ -10802,7 +11928,7 @@ mod playback_regressions {
         );
         // A show row is not playable and must not burn a movie-mode lookup.
         let show = Ident::Title { type_: "series".into(), id: "tt0944947".into() };
-        assert_eq!(shim.introdb_segments(&show, 1_000_000), None);
+        assert_eq!(shim.introdb_segments(&show, 1_000_000, true), None);
     }
 
     #[test]
@@ -11170,6 +12296,383 @@ mod playback_regressions {
         assert_eq!(logo_path_key("/library/metadata/42/clearLogo/soon"), None);
     }
 
+    /// Counts addon `meta` reads and rewrites `tt…` posters (BetterPosters shape), so a
+    /// test can tell a title `thumb` (poster_url) from a season `thumb` (raw poster).
+    struct CountingMetaBackend {
+        calls: std::sync::atomic::AtomicUsize,
+        meta: Meta,
+    }
+
+    impl Backend for CountingMetaBackend {
+        fn catalogs(&self) -> Vec<CatalogInfo> {
+            Vec::new()
+        }
+        fn catalog_page(&self, _key: &str, _skip: u32, _genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+            Ok(Vec::new())
+        }
+        fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
+            Vec::new()
+        }
+        fn meta(&self, _type_: &str, _id_: &str) -> Option<Meta> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(self.meta.clone())
+        }
+        fn poster(&self, id: &str, original: Option<&str>) -> Option<String> {
+            if id.starts_with("tt") {
+                Some(format!("https://rewritten.example/{id}.jpg"))
+            } else {
+                original.map(str::to_string)
+            }
+        }
+        fn streams(&self, _type_: &str, _id: &str, _deadline: Duration, _on_batch: &mut dyn FnMut(&[Stream])) -> Vec<Stream> {
+            Vec::new()
+        }
+        fn subtitles(&self, _type_: &str, _id: &str) -> Vec<plx_stremio::model::Subtitle> {
+            Vec::new()
+        }
+    }
+
+    /// A loopback image server that counts accepts and serves `bytes` to each, up to
+    /// `max_accepts` (or a deadline, for the zero-download assertion).
+    fn counting_image_server(
+        bytes: Vec<u8>,
+        max_accepts: usize,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        plx_net::net::global_init();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&accepts);
+        let worker = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while counter.load(std::sync::atomic::Ordering::SeqCst) < max_accepts && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        let mut buffer = [0; 4096];
+                        let _ = stream.read(&mut buffer);
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(&bytes);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{addr}"), accepts, worker)
+    }
+
+    #[test]
+    fn photo_cheap_hit_matches_row_art_without_building_the_row() {
+        let image = b"\x89PNG\r\n\x1a\nfixture".to_vec();
+        let (base, _accepts, server) = counting_image_server(image.clone(), 1);
+        let meta = Meta {
+            id: "tt-cheap".into(),
+            type_: "movie".into(),
+            name: "Cheap".into(),
+            poster: Some(format!("{base}/poster.png")),
+            background: Some(format!("{base}/art.png")),
+            logo: Some(format!("{base}/logo.png")),
+            ..Default::default()
+        };
+        let backend = Arc::new(CountingMetaBackend {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            meta: meta.clone(),
+        });
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt-cheap".into(),
+        });
+        shim.metas.insert("movie", "tt-cheap", Arc::new(meta));
+
+        for kind in ["thumb", "art", "clearLogo"] {
+            let cheap = shim
+                .photo_art_cheap(rk, kind)
+                .expect("a cached meta is a cheap hit")
+                .expect("the fixture carries every art field");
+            let row = shim.row(rk).expect("the legacy row");
+            assert_eq!(cheap, row[kind].as_str().unwrap(), "{kind} must match the row build");
+        }
+        assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), 0, "no addon fetch on a hit");
+
+        // End-to-end: `/photo` on the local path serves the cached meta's art URL.
+        let shim2_backend = Arc::new(CountingMetaBackend {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            meta: Meta::default(),
+        });
+        let shim2 = Arc::new(Shim::new(shim2_backend.clone(), Config::default()));
+        let rk2 = shim2.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt-cheap".into(),
+        });
+        shim2.metas.insert("movie", "tt-cheap", Arc::new(Meta {
+            id: "tt-cheap".into(),
+            type_: "movie".into(),
+            name: "Cheap".into(),
+            background: Some(format!("{base}/art.png")),
+            ..Default::default()
+        }));
+        let response = shim2.photo(&Request {
+            method: "GET".into(),
+            path: "/photo/:/transcode".into(),
+            query: HashMap::from([("url".into(), format!("/library/metadata/{rk2}/art"))]),
+            headers: HashMap::new(),
+            body: vec![],
+        });
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, image);
+        assert_eq!(shim2_backend.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(shim2.cards.lock().unwrap().is_empty(), "the cheap path must not remember a card");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn photo_cheap_hit_series_thumb_and_season_raw_poster_match_the_rows() {
+        let video = |id: &str, season: u32, episode: u32, thumb: &str| plx_stremio::model::Video {
+            id: id.into(),
+            season: Some(season),
+            episode: Some(episode),
+            thumbnail: Some(thumb.into()),
+            ..Default::default()
+        };
+        let meta = Meta {
+            id: "tt-show".into(),
+            type_: "series".into(),
+            name: "Show".into(),
+            poster: Some("https://cdn.example/poster.jpg".into()),
+            background: Some("https://cdn.example/backdrop.jpg".into()),
+            logo: Some("https://cdn.example/logo.png".into()),
+            // Deliberately out of order: the cheap find must land on episode 1.
+            videos: vec![
+                video("tt-show:1:2", 1, 2, "https://cdn.example/ep2.jpg"),
+                video("tt-show:1:1", 1, 1, "https://cdn.example/ep1.jpg"),
+            ],
+            ..Default::default()
+        };
+        let backend = Arc::new(CountingMetaBackend {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            meta: meta.clone(),
+        });
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        shim.metas.insert("series", "tt-show", Arc::new(meta));
+
+        let ep_rk = shim.keys.key_of(&Ident::Episode {
+            series: "tt-show".into(),
+            video: "tt-show:1:1".into(),
+        });
+        let cheap = shim.photo_art_cheap(ep_rk, "thumb").unwrap().unwrap();
+        assert_eq!(cheap, "https://cdn.example/ep1.jpg");
+        assert_eq!(cheap, shim.row(ep_rk).unwrap()["thumb"].as_str().unwrap());
+        assert_eq!(
+            shim.photo_art_cheap(ep_rk, "clearLogo").unwrap(),
+            Some("https://cdn.example/logo.png".into())
+        );
+
+        let season_rk = shim.keys.key_of(&Ident::Season {
+            series: "tt-show".into(),
+            n: 1,
+        });
+        let cheap_season = shim.photo_art_cheap(season_rk, "thumb").unwrap().unwrap();
+        assert_eq!(cheap_season, "https://cdn.example/poster.jpg", "a season thumb is the raw poster, no poster_url rewrite");
+        assert_eq!(cheap_season, shim.row(season_rk).unwrap()["thumb"].as_str().unwrap());
+        assert_eq!(shim.photo_art_cheap(season_rk, "clearLogo"), Some(None), "a season row carries no clearLogo");
+        assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn photo_cache_miss_keeps_the_legacy_row_build() {
+        let image = b"\x89PNG\r\n\x1a\nfixture".to_vec();
+        let (base, _accepts, server) = counting_image_server(image.clone(), 1);
+        let meta = Meta {
+            id: "tt-cold".into(),
+            type_: "movie".into(),
+            name: "Cold".into(),
+            background: Some(format!("{base}/art.png")),
+            ..Default::default()
+        };
+        let backend = Arc::new(CountingMetaBackend {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            meta,
+        });
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt-cold".into(),
+        });
+        // No seeded meta cache: the cheap path misses and `row()` fetches as before.
+        assert!(shim.photo_art_cheap(rk, "art").is_none(), "a cold cache is not a cheap hit");
+        let response = shim.photo(&Request {
+            method: "GET".into(),
+            path: "/photo/:/transcode".into(),
+            query: HashMap::from([("url".into(), format!("/library/metadata/{rk}/art"))]),
+            headers: HashMap::new(),
+            body: vec![],
+        });
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, image);
+        assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the legacy fetch ran once");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn synthetic_photo_memoizes_the_tmdb_row_per_rating_key() {
+        let image = b"\x89PNG\r\n\x1a\nfixture".to_vec();
+        let (base, _accepts, server) = counting_image_server(image.clone(), 3);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shim = Arc::new(Shim::new(
+            Arc::new(CountingMetaBackend {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                meta: Meta::default(),
+            }),
+            Config::default(),
+        ));
+        *shim.synthetic_tmdb_seam.lock().unwrap() = Some((
+            Arc::clone(&calls),
+            json!({"art": format!("{base}/art.png"), "thumb": format!("{base}/art.png")}),
+        ));
+        let photo = |rk: i64| {
+            shim.photo(&Request {
+                method: "GET".into(),
+                path: "/photo/:/transcode".into(),
+                query: HashMap::from([("url".into(), format!("/library/metadata/{rk}/art"))]),
+                headers: HashMap::new(),
+                body: vec![],
+            })
+        };
+        assert_eq!(photo(1_000_000_603).status, 200);
+        assert_eq!(photo(1_000_000_603).body, image);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the second /photo must hit the memo");
+        assert_eq!(photo(1_000_000_604).status, 200);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "a different key fetches again");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_baked_logo_crop_is_served_without_downloading_the_logo_again() {
+        let padded = encode_rgba(64, 32, |x, y| {
+            ((16..48).contains(&x) && (8..24).contains(&y)).then_some([255, 255, 255, 255])
+        });
+        let (base, accepts, _server) = counting_image_server(padded.clone(), 1);
+        let url = format!("{base}/library/metadata/777001/clearLogo");
+        // Bake the crop exactly as a first download would.
+        let cropped = logo_png("777001", &url, (600, 240), padded);
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
+        let response = shim.photo(&Request {
+            method: "GET".into(),
+            path: "/photo/:/transcode".into(),
+            query: HashMap::from([
+                ("url".into(), url),
+                ("width".into(), "600".into()),
+                ("height".into(), "240".into()),
+            ]),
+            headers: HashMap::new(),
+            body: vec![],
+        });
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, cropped);
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a baked logo must be served without any download"
+        );
+    }
+
+    /// Pages with cross-page duplicates, for the fill dedup/refresh pins.
+    struct DupPageBackend;
+
+    impl Backend for DupPageBackend {
+        fn catalogs(&self) -> Vec<CatalogInfo> {
+            vec![CatalogInfo {
+                key: "dup/movie/all".into(),
+                title: "Dup Movies".into(),
+                type_: "movie".into(),
+                genres: Vec::new(),
+            }]
+        }
+        fn catalog_page(&self, _key: &str, skip: u32, _genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+            let row = |id: &str, name: &str| MetaPreview {
+                id: id.into(),
+                type_: "movie".into(),
+                name: name.into(),
+                ..Default::default()
+            };
+            // Keyed by the fill's skip, which counts held rows: a plain fill with one
+            // held row asks at 1 then 3; a refreshing fill asks at 0 then 2.
+            Ok(match skip {
+                0 | 1 => vec![row("tt-a", "A"), row("tt-b", "B"), row("tt-a", "A dup")],
+                2 | 3 => vec![row("tt-b", "B dup"), row("tt-c", "C")],
+                _ => Vec::new(),
+            })
+        }
+        fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
+            Vec::new()
+        }
+        fn meta(&self, _type_: &str, _id_: &str) -> Option<Meta> {
+            None
+        }
+        fn streams(&self, _type_: &str, _id: &str, _deadline: Duration, _on_batch: &mut dyn FnMut(&[Stream])) -> Vec<Stream> {
+            Vec::new()
+        }
+        fn subtitles(&self, _type_: &str, _id: &str) -> Vec<plx_stremio::model::Subtitle> {
+            Vec::new()
+        }
+    }
+
+    fn dup_fill_entry(rows: Vec<MetaPreview>, refreshing: bool) -> Arc<Mutex<CatalogCache>> {
+        Arc::new(Mutex::new(CatalogCache {
+            at: Instant::now(),
+            rows,
+            exhausted: false,
+            filling: true,
+            refreshing,
+            retry_at: None,
+            cv: Arc::new(Condvar::new()),
+        }))
+    }
+
+    /// Fill dedup is first-wins in arrival order, across pages and against rows a plain
+    /// fill already held — the HashSet must not reorder or drop differently than the
+    /// old linear scan did.
+    #[test]
+    fn catalog_fill_dedup_keeps_first_wins_order() {
+        let shim = Arc::new(Shim::new(Arc::new(DupPageBackend), Config::default()));
+        let k = ("dup/movie/all".to_string(), None);
+        let held = MetaPreview { id: "tt-held".into(), type_: "movie".into(), name: "Held".into(), ..Default::default() };
+        let entry = dup_fill_entry(vec![held], false);
+        shim.catalogs.lock().unwrap().insert(k.clone(), Arc::clone(&entry));
+        shim.fill_catalog(Arc::clone(&entry), k, None, None, 10);
+        let c = entry.lock().unwrap();
+        let ids: Vec<(&str, &str)> = c.rows.iter().map(|r| (r.id.as_str(), r.name.as_str())).collect();
+        assert_eq!(ids, vec![("tt-held", "Held"), ("tt-a", "A"), ("tt-b", "B"), ("tt-c", "C")]);
+        assert!(c.exhausted);
+    }
+
+    /// A refreshing fill replaces the held rows from page zero — after the first page
+    /// lands the stale row is gone, and duplicates within/across fresh pages lose.
+    #[test]
+    fn a_refreshing_fill_replaces_held_rows_without_duplicates() {
+        let shim = Arc::new(Shim::new(Arc::new(DupPageBackend), Config::default()));
+        let k = ("dup/movie/all".to_string(), None);
+        let stale = MetaPreview { id: "tt-stale".into(), type_: "movie".into(), name: "Stale".into(), ..Default::default() };
+        let entry = dup_fill_entry(vec![stale], true);
+        shim.catalogs.lock().unwrap().insert(k.clone(), Arc::clone(&entry));
+        shim.fill_catalog(Arc::clone(&entry), k, None, None, 10);
+        let c = entry.lock().unwrap();
+        let ids: Vec<(&str, &str)> = c.rows.iter().map(|r| (r.id.as_str(), r.name.as_str())).collect();
+        assert_eq!(ids, vec![("tt-a", "A"), ("tt-b", "B"), ("tt-c", "C")]);
+        assert!(!c.refreshing, "the fill clears its refreshing flag");
+    }
+
     #[test]
     fn a_failed_poster_provider_falls_back_to_the_original_artwork() {
         use std::io::{Read, Write};
@@ -11275,6 +12778,66 @@ mod account_progress_tests {
     }
 
     #[test]
+    fn queued_timeline_reports_coalesce_latest_wins_per_rating_key() {
+        let q = TimelineQueue::default();
+        // First enqueue asks the caller to spawn the one worker; the rest don't.
+        assert!(q.enqueue(7, 1_000, 100_000, "playing".into()));
+        for i in 1..20 {
+            assert!(!q.enqueue(7, 1_000 + i * 100, 100_000, "playing".into()));
+        }
+        assert!(!q.enqueue(8, 5_000, 100_000, "paused".into()), "a different key queues beside it");
+        assert_eq!(q.pending_len(), 2, "19 reports for rk 7 collapse to the latest one");
+        let (submitted, coalesced, processed, workers) = q.stats();
+        assert_eq!((submitted, coalesced, processed), (21, 19, 0));
+        assert_eq!(workers, 0, "no worker exists until the caller spawns it");
+        let st = q.lock_state();
+        assert_eq!(st.pending[&7].offset_ms, 1_000 + 19 * 100, "latest wins");
+        assert_eq!(st.pending[&8].state, "paused");
+    }
+
+    #[test]
+    fn concurrent_timeline_reports_end_at_the_latest_position_on_one_worker() {
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
+        // One ratingKey per submitter thread, so each thread's final report
+        // is deterministic; submissions themselves race.
+        let keys: Vec<(i64, i64)> = (0..4)
+            .map(|i| {
+                let rk = shim.keys.key_of(&Ident::Title {
+                    type_: "movie".into(),
+                    id: format!("tt-timeline-{i}"),
+                });
+                (rk, 10_000 * (i + 1))
+            })
+            .collect();
+        let mut handles = Vec::new();
+        for (rk, base) in &keys {
+            let (rk, base) = (*rk, *base);
+            let shim = Arc::clone(&shim);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    shim.submit_timeline(rk, base + i * 100, 1_000_000, "playing".into());
+                }
+                shim.submit_timeline(rk, base + 9_999, 1_000_000, "paused".into());
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        shim.timeline_drain();
+        for (rk, base) in &keys {
+            assert_eq!(
+                shim.watch.get(*rk).offset_ms,
+                base + 9_999,
+                "rk {rk} must end at its latest (paused) report, never a superseded one"
+            );
+        }
+        let (submitted, _coalesced, processed, workers) = shim.timeline.stats();
+        assert_eq!(submitted, 4 * 26);
+        assert_eq!(workers, 1, "exactly one timeline worker for the shim's life, not one per report");
+        assert!(processed >= 4 && processed <= submitted, "processed={processed} of {submitted}");
+    }
+
+    #[test]
     fn an_episode_id_names_its_series() {
         assert_eq!(episode_series_id("tt0944947:1:2", "tmdb:1396"), "tt0944947");
         assert_eq!(episode_series_id("tmdb:1396:3:7", "tmdb:1396"), "tmdb:1396");
@@ -11344,6 +12907,7 @@ mod account_progress_tests {
         stream.addon_name = "Torrentio".into();
         Classified {
             url: url.to_string(),
+            index: 0,
             stream,
             info: plx_stremio::classify::StreamInfo {
                 label: label.to_string(),
@@ -11414,11 +12978,113 @@ mod account_progress_tests {
         assert_eq!(out[0].1.info.label, "best", "an explicit pick beats the memory");
     }
 
+    /// The slot ranking-cache fixture: a done slot holding `streams` in arrival order.
+    fn ranked_cache_fixture(streams: Vec<Stream>) -> (Arc<Shim>, i64, Ident, Arc<StreamSlot>) {
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
+        let ident = Ident::Title { type_: "movie".into(), id: "tt1254207".into() };
+        let rk = shim.keys.key_of(&ident);
+        let slot = Arc::new(StreamSlot {
+            started: Instant::now(),
+            state: Mutex::new(SlotState { streams, done: true, ..Default::default() }),
+            cv: Condvar::new(),
+        });
+        shim.streams.lock().unwrap().insert(rk, slot.clone());
+        (shim, rk, ident, slot)
+    }
+
+    fn cache_stream(name: &str, url: &str) -> Stream {
+        let mut s = Stream { name: Some(name.into()), url: Some(url.into()), ..Default::default() };
+        s.addon_name = "Torrentio".into();
+        s
+    }
+
+    /// **The ranked cache serves repeat reads without re-classifying, and every
+    /// rank-parameter change re-ranks.** `rank_computes` counts stored computations
+    /// on the slot. Selected/last-stream promotion stays OUTSIDE the cache: both
+    /// still steer a cache hit, and mangling a returned list cannot poison it
+    /// (hits hand out clones).
+    #[test]
+    fn ranked_cache_hits_skip_classification_but_promotions_still_apply() {
+        let (shim, rk, ident, slot) = ranked_cache_fixture(vec![
+            cache_stream("720p", "https://x/low.mkv"),
+            cache_stream("4k", "https://x/high.mkv"),
+        ]);
+        let computes = |slot: &Arc<StreamSlot>| slot.state.lock().unwrap().rank_computes;
+
+        let mut r1 = shim.ranked(rk, &ident, None, Duration::ZERO, false);
+        assert_eq!(r1.streams.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1, 0], "4k first; indices are arrival slots");
+        assert_eq!(computes(&slot), 1);
+
+        r1.streams.remove(0); // mutating a returned list must not poison the cache
+        let r2 = shim.ranked(rk, &ident, None, Duration::ZERO, false);
+        assert_eq!(computes(&slot), 1, "second read with same key is a cache hit");
+        assert_eq!(r2.streams.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1, 0]);
+
+        // Selected promotion applies per call on the cached ranking.
+        slot.state.lock().unwrap().selected = Some(0);
+        let r3 = shim.ranked(rk, &ident, None, Duration::ZERO, false);
+        assert_eq!(computes(&slot), 1, "selected is outside the cache key");
+        assert_eq!(r3.streams[0].0, 0, "the pick leads despite the cached order");
+
+        // Last-stream promotion likewise (only when nothing is selected).
+        slot.state.lock().unwrap().selected = None;
+        let last = Shim::last_stream_of(&r2.streams[1].1);
+        shim.watch.set_last_stream(rk, last);
+        let r4 = shim.ranked(rk, &ident, None, Duration::ZERO, false);
+        assert_eq!(computes(&slot), 1);
+        assert_eq!(r4.streams[0].0, 0, "the remembered source promotes over the cache hit");
+
+        // A landing batch bumps the generation and forces a re-rank.
+        slot.state.lock().unwrap().land_batch(vec![cache_stream("1080p", "https://x/mid.mkv")]);
+        let r5 = shim.ranked(rk, &ident, None, Duration::ZERO, false);
+        assert_eq!(computes(&slot), 2, "new batch re-ranks");
+        // (r5 order: last-stream (0) promoted first, then ranked order 1, 2.)
+        assert_eq!(r5.streams.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2]);
+
+        // Each rank parameter is part of the key.
+        let _ = shim.ranked(rk, &ident, Some(5400), Duration::ZERO, false);
+        assert_eq!(computes(&slot), 3, "changed runtime_secs re-ranks");
+        shim.set_audio_codecs(vec!["aac".into()]);
+        let _ = shim.ranked(rk, &ident, Some(5400), Duration::ZERO, false);
+        assert_eq!(computes(&slot), 4, "changed audio_ok re-ranks");
+        // White-box: the public setters clear the slot map, which would drop the
+        // fixture slot; `torrent_server()` reads these two fields directly.
+        shim.p2p_enabled.store(true, Ordering::Relaxed);
+        *shim.torrent_server.write().unwrap() = Some("http://127.0.0.1:11470".into());
+        let _ = shim.ranked(rk, &ident, Some(5400), Duration::ZERO, false);
+        assert_eq!(computes(&slot), 5, "changed torrent_server re-ranks");
+    }
+
+    /// **A Part request (the seek-reopen path) resolves the same first playable
+    /// stream from the cache as a fresh ranking would, every time.** The Part id
+    /// names the arrival index `ranked` minted; `part` must 302 to that stream's
+    /// URL on the first call and on a reopen, without re-classifying.
+    #[test]
+    fn part_requests_resolve_the_cached_first_playable_identically() {
+        let (shim, rk, ident, slot) = ranked_cache_fixture(vec![
+            cache_stream("720p", "https://x/low.mkv"),
+            cache_stream("4k", "https://x/high.mkv"),
+        ]);
+        let ranked = shim.ranked(rk, &ident, None, Duration::ZERO, false);
+        let (first_idx, first) = &ranked.streams[0];
+        assert_eq!(*first_idx, 1);
+        let pid = rk * PART_STRIDE + *first_idx as i64;
+        for _ in 0..2 {
+            // First open and a seek reopen take the same path.
+            let resp = shim.part(pid);
+            assert_eq!(resp.status, 302);
+            let location = resp.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone());
+            assert_eq!(location.as_deref(), Some(first.url.as_str()), "Part resolves the ranked-first stream");
+        }
+        assert_eq!(slot.state.lock().unwrap().rank_computes, 1, "Part reads hit the cache");
+    }
+
     /// A row Nuvio's own app pushed with a synthetic episode video id is placed through the
     /// series meta's season/episode, so it lands on the addon's real episode (and has a row
     /// snapshot Continue Watching can draw); an episode the series does not have is skipped.
     #[test]
     fn a_synthetic_episode_row_is_placed_through_season_and_episode() {
+        let _serial = watch_rows_serial();
         let shim = Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default());
         let series = crate::shim_fake::FAKE_SERIES_ID;
         let found = shim
@@ -11452,6 +13118,42 @@ mod account_progress_tests {
                 last_watched: 3000,
             })
             .is_none());
+    }
+
+    /// A bound row the local stamp already beats is dropped by `pull_row_key` without
+    /// paying identity resolution; a bound row at exactly the local stamp (tie) still
+    /// merges, and an unbound row still resolves.
+    #[test]
+    fn a_bound_losing_pull_row_skips_identity_resolution() {
+        let _serial = watch_rows_serial();
+        let shim = Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default());
+        let entry = plx_stremio::nuvio::WatchProgress {
+            content_id: "tt-pull-stamp".into(),
+            content_type: "movie".into(),
+            video_id: "tt-pull-stamp".into(),
+            season: None,
+            episode: None,
+            position: 1000,
+            duration: 2000,
+            last_watched: 50_000,
+        };
+        // Bind the row identity to a local key whose stamp is newer (50) than the pull (40s→ stamp passed as secs).
+        shim.watch.bind_account_key(&entry.content_id, &entry.video_id, 91_000_777);
+        assert!(shim.watch.merge_remote(91_000_777, 500, 2000, 50, None));
+        let before = ACCOUNT_WATCH_RESOLVES.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(shim.pull_row_key(&entry, 40), None, "newer local stamp wins cheaply");
+        assert_eq!(
+            ACCOUNT_WATCH_RESOLVES.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "a bound losing row performs no identity resolution"
+        );
+        // Tie: stamp == local merges (strictly-greater loses), still with no resolution
+        // beyond the bound hit.
+        assert_eq!(shim.pull_row_key(&entry, 50), Some(91_000_777));
+        // Unbound rows resolve identity (counter moves) and then stamp-check.
+        let unbound = plx_stremio::nuvio::WatchProgress { content_id: "tt-pull-unbound".into(), video_id: "tt-pull-unbound".into(), ..entry.clone() };
+        assert!(shim.pull_row_key(&unbound, 40).is_some());
+        assert!(ACCOUNT_WATCH_RESOLVES.load(std::sync::atomic::Ordering::SeqCst) > before);
     }
 }
 
@@ -13343,7 +15045,7 @@ mod content_generation_tests {
     fn replacing_the_addon_set_asks_home_to_read_again() {
         let (shim, backend) = addon_shim();
         let before = shim.content_generation();
-        let mut set = backend.snapshot();
+        let mut set = (*backend.snapshot()).clone();
         // Cinemeta owns Home catalogs, so this is an observable addon-set change.
         set.addons[0].disabled = true;
         backend.replace(set);
@@ -13364,14 +15066,14 @@ mod content_generation_tests {
         assert!(shim.metas.get("movie", "tt0200400").is_some());
 
         // The first call after boot, and a second one with the same set, are both no-ops.
-        backend.replace(backend.snapshot());
+        backend.replace((*backend.snapshot()).clone());
         shim.addons_changed();
         shim.addons_changed();
         assert_eq!(shim.content_generation(), before);
         assert!(shim.metas.get("movie", "tt0200400").is_some(), "a boot re-apply must keep the warm-started row");
 
         // A genuine change clears, and only once: the new set becomes the baseline.
-        let mut set = backend.snapshot();
+        let mut set = (*backend.snapshot()).clone();
         set.addons[0].disabled = true;
         backend.replace(set);
         shim.addons_changed();
@@ -14198,7 +15900,7 @@ mod trailer_tests {
             dash_part_id
         );
         // `/trailer` single route returns the same clip row.
-        let single = shim.trailer_single_response(&parent.to_string(), false);
+        let single = shim.trailer_single_response(&parent.to_string(), false).0;
         assert_eq!(single.status, 200);
         let sbody: Value = serde_json::from_slice(&single.body).unwrap();
         assert_eq!(
@@ -14870,6 +16572,353 @@ mod trailer_tests {
                 Some("dQw4w9WgXcQ")
             );
         }
+    }
+
+    fn tmdb_videos_fixture(key: &str) -> plx_stremio::addons_tmdb::TmdbVideos {
+        plx_stremio::addons_tmdb::TmdbVideos {
+            results: vec![plx_stremio::addons_tmdb::TmdbVideo {
+                id: "v1".into(),
+                key: key.into(),
+                site: "YouTube".into(),
+                name: "Official Trailer".into(),
+                type_: "Trailer".into(),
+                ..Default::default()
+            }],
+        }
+    }
+
+    fn install_tmdb_fetch_seam(
+        shim: &Shim,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        *shim.trailer_tmdb_fetch.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(
+            move |_type_: &str, _id: &str, _rk: i64, _series: bool| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(Some(tmdb_videos_fixture("AAAAAAAAAAA")))
+            },
+        ));
+    }
+
+    /// Slice 6 A: the live TMDB fallback answer is cached per `(type, id)` —
+    /// the shelf ask, the prefetch check, the warm thread and the decision
+    /// read for the same title must not each pay a details call. A different
+    /// title fetches its own, and a synthetic key (which can never populate
+    /// the enrichment cache) caches exactly like a real one.
+    #[test]
+    fn trailer_tmdb_fallback_is_cached_per_title_including_synthetic_keys() {
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::EnrichCache);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = Arc::new(TrailerMetaBackend {
+            calls: AtomicUsize::new(0),
+            trailer: String::new(),
+        });
+        let shim = Arc::new(Shim::new(backend, Config::default()));
+        install_tmdb_fetch_seam(&shim, calls.clone());
+
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133094".into(),
+        });
+        shim.metas.insert(
+            "movie",
+            "tt0133094",
+            Arc::new(Meta {
+                id: "tt0133094".into(),
+                type_: "movie".into(),
+                name: "No Trailer In Meta".into(),
+                ..Default::default()
+            }),
+        );
+        for alternates in [false, true, false] {
+            let candidates = shim.trailer_candidates(rk, alternates);
+            assert_eq!(
+                candidates.first().map(|c| c.youtube_id.as_str()),
+                Some("AAAAAAAAAAA"),
+                "alternates={alternates}"
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "three asks for one title = one live TMDB fetch"
+        );
+
+        let other = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133095".into(),
+        });
+        shim.metas.insert(
+            "movie",
+            "tt0133095",
+            Arc::new(Meta {
+                id: "tt0133095".into(),
+                type_: "movie".into(),
+                name: "Other Title".into(),
+                ..Default::default()
+            }),
+        );
+        let _ = shim.trailer_candidates(other, true);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "a different title fetches its own");
+
+        let synthetic = TMDB_SHOW_KEY_BASE + 1396;
+        for _ in 0..2 {
+            let candidates = shim.trailer_candidates(synthetic, true);
+            assert_eq!(
+                candidates.first().map(|c| c.youtube_id.as_str()),
+                Some("AAAAAAAAAAA"),
+                "synthetic key answers from its TMDB videos"
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "the synthetic title's fallback is cached too (enrichment can never hold it)"
+        );
+    }
+
+    /// Slice 6 A: `/extras` builds the shelf from one candidate list and
+    /// hands that same list to the prefetch — the prefetch must not re-ask
+    /// `playable_candidates` (a second full pass, pre-cache a second fetch).
+    #[test]
+    fn prefetch_reuses_the_shelf_candidate_list() {
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::EnrichCache);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = Arc::new(TrailerMetaBackend {
+            calls: AtomicUsize::new(0),
+            trailer: String::new(),
+        });
+        let shim = Arc::new(Shim::new(backend, Config::default()));
+        install_tmdb_fetch_seam(&shim, calls.clone());
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133094".into(),
+        });
+        shim.metas.insert(
+            "movie",
+            "tt0133094",
+            Arc::new(Meta {
+                id: "tt0133094".into(),
+                type_: "movie".into(),
+                name: "No Trailer In Meta".into(),
+                ..Default::default()
+            }),
+        );
+        let (rows, candidates) = shim.trailer_shelf_rows_counted(rk);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        shim.prefetch_trailer(rk, &candidates);
+        assert_eq!(
+            *shim.trailer_prefetch_lens.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![1],
+            "prefetch received the shelf's candidate list"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "no second candidate ask (and no second TMDB fetch) for the prefetch"
+        );
+    }
+
+    /// Slice 6 B: a decision for an already-published clip reuses the exact
+    /// published row (one publish, identical MPD); clearing the Part maps
+    /// makes the next decision publish again.
+    #[test]
+    fn a_second_decision_for_a_published_clip_does_not_republish() {
+        let (shim, parent) = parent_with_trailer();
+        let clip = trailer_rk(parent);
+        let dash_part_id = clip * 1000 + 998;
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.trailer_resolver = Box::new(FixedResolver {
+            resolved: Some(dash_resolved()),
+        });
+        shim.probes
+            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mp4", "h264"))));
+        shim.set_trailer_reacher(Arc::new(|_url: &str, _at: i64, _deadline| Ok(42_000_000)));
+        let shim = Arc::new(shim);
+
+        let (row1, _, _) = shim.item_probed(clip, None).expect("first decision publishes");
+        assert_eq!(
+            shim.trailer_publish_count.load(Ordering::Relaxed),
+            1,
+            "first decision published once"
+        );
+        let mpd1 = shim
+            .trailer_dash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&dash_part_id)
+            .cloned()
+            .expect("MPD registered");
+        let (row2, _, _) = shim.item_probed(clip, Some(0)).expect("second decision reuses");
+        assert_eq!(row2, row1, "the reused row is byte-identical");
+        assert_eq!(
+            shim.trailer_publish_count.load(Ordering::Relaxed),
+            1,
+            "second decision did not republish"
+        );
+        assert_eq!(shim.part(dash_part_id).status, 200, "the MPD still serves");
+
+        shim.trailer_dash.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        shim.trailer_parts.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        shim.trailer_rows.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let (row3, _, _) = shim.item_probed(clip, None).expect("map miss publishes again");
+        assert_eq!(row3, row1, "republish rebuilds the same row");
+        assert_eq!(
+            shim.trailer_publish_count.load(Ordering::Relaxed),
+            2,
+            "a map miss still publishes"
+        );
+        assert_eq!(
+            shim.trailer_dash
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&dash_part_id)
+                .cloned(),
+            Some(mpd1),
+            "identical MPD after republish"
+        );
+    }
+
+    /// Slice 6 B: a reacher that stalls past the deadline is abandoned at
+    /// the deadline — the gate answers `false` instead of waiting for the
+    /// opener's own defaults.
+    #[test]
+    fn a_stalled_reacher_is_abandoned_at_the_deadline() {
+        let (shim, _parent) = parent_with_trailer();
+        shim.set_trailer_reacher(Arc::new(|_url: &str, _at: i64, _deadline| {
+            std::thread::sleep(Duration::from_secs(2));
+            Ok(42_000_000)
+        }));
+        let started = Instant::now();
+        let ok = shim.trailer_tracks_reachable_with(
+            "https://cdn.example/video?sig=a",
+            "https://cdn.example/audio?sig=c",
+            Duration::from_millis(150),
+        );
+        assert!(!ok, "a stalled track cannot pass the gate");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the gate waited for the stalled opener ({}s)",
+            started.elapsed().as_secs_f64()
+        );
+    }
+
+    /// Slice 6 C: repeated remembered-torrent warms spawn one `p2p-warm`
+    /// thread per info hash; a different hash warms its own.
+    #[test]
+    fn repeated_torrent_warm_spawns_once_per_info_hash() {
+        let cfg = Config { p2p_enabled: true, ..Config::default() };
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), cfg));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1254207".into(),
+        });
+        shim.watch.progress(rk, 60_000, 3_600_000, None);
+        let hash = "0123456789abcdef0123456789abcdef01234567".to_string();
+        shim.watch.set_last_stream(
+            rk,
+            crate::shim_store::LastStream {
+                addon: "test".into(),
+                info_hash: Some(hash.clone()),
+                ..Default::default()
+            },
+        );
+        assert!(shim.warm_remembered_torrent(rk), "first warm claims");
+        assert!(shim.warm_remembered_torrent(rk), "repeat is a cheap warmed true");
+        assert!(shim.warm_remembered_torrent(rk));
+        assert_eq!(
+            shim.torrent_warm_spawns.load(Ordering::Relaxed),
+            1,
+            "one spawn per info hash"
+        );
+        shim.watch.set_last_stream(
+            rk,
+            crate::shim_store::LastStream {
+                addon: "test".into(),
+                info_hash: Some("fedcba9876543210fedcba9876543210fedcba98".into()),
+                ..Default::default()
+            },
+        );
+        assert!(shim.warm_remembered_torrent(rk));
+        assert_eq!(
+            shim.torrent_warm_spawns.load(Ordering::Relaxed),
+            2,
+            "a different torrent warms its own swarm"
+        );
+        let _ = hash;
+    }
+
+    /// Slice 6 C: a pre-probe claimed while its probe is still in flight
+    /// spawns no second thread; the decision-time probe still serialises
+    /// behind the one running probe.
+    #[test]
+    fn repeated_preprobe_during_inflight_spawns_one_thread() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(Some(release_rx)));
+        let entered = entries.clone();
+        shim.probes.set_prober(Arc::new(move |_url: &str, _deadline| {
+            entered.fetch_add(1, Ordering::SeqCst);
+            let rx = gate.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(rx) = rx {
+                let _ = rx.recv();
+            }
+            Ok(ok_probe("mkv", "h264"))
+        }));
+        let url = "https://cdn.example/stream/file.mkv".to_string();
+        assert!(shim.spawn_preprobe(url.clone(), None, url.clone()), "first claim spawns");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entries.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(entries.load(Ordering::SeqCst), 1, "the probe started");
+        assert!(
+            shim.probes.inflight_for(&url, None, &url),
+            "the in-flight window is visible"
+        );
+        assert!(
+            !shim.spawn_preprobe(url.clone(), None, url.clone()),
+            "a second pre-probe during the window spawns nothing"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(entries.load(Ordering::SeqCst), 1, "still one probe");
+        let _ = release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shim.probes.cached_for(&url, None, &url).is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(shim.probes.cached_for(&url, None, &url).is_some(), "the probe settled");
+        assert_eq!(entries.load(Ordering::SeqCst), 1);
+    }
+
+    /// Slice 6 D: a plain detail read (`sync=false`) does not block on a
+    /// cold IntroDB key — it starts the async warm and publishes nothing
+    /// this read. The play path (`sync=true`) keeps the synchronous
+    /// first-read the marker tests above pin.
+    #[test]
+    fn a_detail_read_does_not_block_on_a_cold_introdb_key() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let ident = Ident::Title {
+            type_: "movie".into(),
+            id: "tt1254207".into(),
+        };
+        let started = Instant::now();
+        let seg = shim.introdb_segments(&ident, 1_260_000, false);
+        assert_eq!(seg, None, "a cold detail read publishes no segments yet");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the detail read blocked on the IntroDB GET ({}s)",
+            started.elapsed().as_secs_f64()
+        );
     }
 }
 
@@ -15898,7 +17947,7 @@ mod addon_role_tests {
     }
 
     fn disable(backend: &Arc<crate::shim_backend::AddonBackend>, url: &str) {
-        let mut set = backend.snapshot();
+        let mut set = (*backend.snapshot()).clone();
         let i = set.addons.iter().position(|a| a.transport_url == url).expect("installed");
         set.addons[i].disabled = true;
         backend.replace(set);
@@ -15956,5 +18005,271 @@ mod addon_role_tests {
         shim.addons_changed();
 
         assert!(shim.metas.get("movie", "tt3").is_some());
+    }
+}
+
+/// Slice-4 pins: warm-path churn guards (A), inline cached hubs + stamp-once (B),
+/// decorated catalog sorts (D) and capped search builds (E). Lock-off-IO (C) is pinned
+/// in `shim_catalog_cache`, `shim_subtitle_cache` and `shim_account`.
+#[cfg(test)]
+mod slice4_tests {
+    use super::*;
+    use plx_stremio::model::Subtitle;
+
+    struct Slice4Backend;
+
+    fn preview(id: &str, type_: &str, name: &str) -> MetaPreview {
+        serde_json::from_value(json!({
+            "id": id, "type": type_, "name": name,
+            "poster": "https://cdn.example/orig.jpg",
+            "background": "https://cdn.example/back.jpg",
+            "runtime": "90 min", "certification": "PG"
+        }))
+        .unwrap()
+    }
+
+    impl Backend for Slice4Backend {
+        fn catalogs(&self) -> Vec<CatalogInfo> {
+            vec![CatalogInfo {
+                key: "a/movie/top".into(),
+                title: "Top Movies".into(),
+                type_: "movie".into(),
+                genres: vec![],
+            }]
+        }
+        fn catalog_page(&self, _key: &str, skip: u32, _genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+            if skip == 0 {
+                Ok((0..3).map(|i| preview(&format!("tt31000{i:02}"), "movie", &format!("Film {i}"))).collect())
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
+            // Interleaved movies/shows with duplicates: dedup keeps the first of each id.
+            let mut hits = Vec::new();
+            for i in 0..15 {
+                hits.push(preview(&format!("tt20000{i:02}"), "movie", &format!("Movie {i}")));
+                hits.push(preview(&format!("tt21000{i:02}"), "series", &format!("Show {i}")));
+            }
+            hits.push(preview("tt2000000", "movie", "Movie 0 duplicate"));
+            vec![(
+                CatalogInfo { key: "s/movie/search".into(), title: "Search".into(), type_: "movie".into(), genres: vec![] },
+                hits,
+            )]
+        }
+        fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
+            Some(Meta { id: id.into(), type_: type_.into(), ..Default::default() })
+        }
+        fn streams(
+            &self,
+            _type_: &str,
+            _id: &str,
+            _deadline: Duration,
+            _on_batch: &mut dyn FnMut(&[Stream]),
+        ) -> Vec<Stream> {
+            Vec::new()
+        }
+        fn subtitles(&self, _type_: &str, _id: &str) -> Vec<Subtitle> {
+            Vec::new()
+        }
+        fn poster(&self, id: &str, _original: Option<&str>) -> Option<String> {
+            Some(format!("https://better.example/{id}.jpg"))
+        }
+    }
+
+    fn slice4_shim() -> Arc<Shim> {
+        Arc::new(Shim::new(Arc::new(Slice4Backend), Config::default()))
+    }
+
+    fn slice4_request(path: &str, query: &[(&str, &str)]) -> Request {
+        Request {
+            method: "GET".into(),
+            path: path.into(),
+            query: query.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    /// (A) A repaint rebuilds the identical row: the card cache and the poster-fallback
+    /// map must be content-identical afterwards (no re-clone/re-insert churn), a CHANGED
+    /// row still replaces its card, and a no-remember build stores nothing.
+    #[test]
+    fn a_repaint_rebuilds_rows_without_card_or_fallback_churn() {
+        let shim = slice4_shim();
+        let p = preview("tt3100099", "movie", "The Film");
+        let row = shim.preview_row(&p);
+        let rk: i64 = row["ratingKey"].as_str().unwrap().parse().unwrap();
+        let cards_after_first = shim.cards.lock().unwrap().clone();
+        let fallbacks_after_first = shim.poster_fallbacks.lock().unwrap().clone();
+        assert_eq!(cards_after_first.len(), 1);
+        assert_eq!(fallbacks_after_first.len(), 1, "the BetterPoster fallback is recorded once");
+
+        let again = shim.preview_row(&p);
+        assert_eq!(again, row);
+        assert_eq!(*shim.cards.lock().unwrap(), cards_after_first, "an identical repaint stores nothing new");
+        assert_eq!(*shim.poster_fallbacks.lock().unwrap(), fallbacks_after_first);
+        assert_eq!(shim.cards.lock().unwrap().get(&rk), Some(&row));
+
+        // A changed row replaces its card (same key, new content).
+        let mut changed = p.clone();
+        changed.name = "The Film: Changed".into();
+        let changed_row = shim.preview_row(&changed);
+        assert_eq!(shim.cards.lock().unwrap().len(), 1);
+        assert_eq!(shim.cards.lock().unwrap().get(&rk), Some(&changed_row));
+
+        // A no-remember build (synthetic TMDB rows) inserts no card at all.
+        let other = preview("tt3100098", "movie", "Other");
+        let _ = shim.preview_row_card(&other, false);
+        assert_eq!(shim.cards.lock().unwrap().len(), 1, "the synthetic build must not remember a card");
+    }
+
+    /// (B) A fully cached catalog hub is built inline — the second `catalog_hubs` spawns
+    /// no thread — and answers byte-identically.
+    #[test]
+    fn cached_complete_hubs_serve_without_a_thread_spawn() {
+        let shim = slice4_shim();
+        let list = shim.backend.catalogs();
+        let first = shim.catalog_hubs(&list, |_| true, 2, true, Duration::from_secs(10), None);
+        assert_eq!(first.0.len(), 1, "the seeded catalog paints one hub: {:?}", first.0);
+        let spawns_after_first = shim.catalog_spawns.load(Ordering::Relaxed);
+        let second = shim.catalog_hubs(&list, |_| true, 2, true, Duration::from_secs(10), None);
+        assert_eq!(
+            shim.catalog_spawns.load(Ordering::Relaxed),
+            spawns_after_first,
+            "a fully cached repaint must not spawn a thread per catalog"
+        );
+        assert_eq!(serde_json::to_string(&second.0).unwrap(), serde_json::to_string(&first.0).unwrap());
+    }
+
+    /// (B) The hub-body stamp leaves Continue Watching hubs byte-identical (their rows
+    /// were stamped at row-build time) while still stamping catalog hub rows.
+    #[test]
+    fn stamp_hubs_body_skips_continue_watching_and_stamps_catalog_rows() {
+        let shim = slice4_shim();
+        let p = preview("tt3100097", "movie", "Catalog Film");
+        let catalog_row = shim.preview_row(&p);
+        let rk = catalog_row["ratingKey"].clone();
+        let cw_hub = json!({
+            "title": "Continue Watching", "type": "mixed", "hubIdentifier": "home.continue",
+            "key": "/hubs/continueWatching", "size": 1,
+            "Metadata": [{
+                "ratingKey": "42", "type": "movie", "title": "Resume Film",
+                "art": "/library/metadata/42/art/12345",
+                "clearLogo": "/library/metadata/42/clearLogo/67890",
+                "Image": [
+                    {"type": "background", "url": "/library/metadata/42/art/12345"},
+                    {"type": "clearLogo", "url": "/library/metadata/42/clearLogo/67890"}
+                ]
+            }]
+        });
+        let mut body = json!({"Hub": [cw_hub.clone(), {"title": "Top", "type": "movie",
+            "hubIdentifier": "show.recentlyadded.nuvio-0", "key": "/hubs/nuvio/0", "size": 1,
+            "Metadata": [catalog_row]}]});
+        shim.stamp_hubs_body(&mut body);
+        assert_eq!(body["Hub"][0], cw_hub, "CW art must appear exactly as the row-build stamp left it");
+        let stamped = &body["Hub"][1]["Metadata"][0];
+        assert_eq!(stamped["ratingKey"], rk);
+        assert_eq!(
+            stamped["art"].as_str().unwrap_or_default().contains("/art/"),
+            true,
+            "catalog rows are still stamped: {stamped}"
+        );
+        assert!(is_continue_hub(&cw_hub));
+        assert!(!is_continue_hub(&body["Hub"][1]));
+    }
+
+    /// (D) The decorated order equals the old per-comparison comparator order on a
+    /// fixture with ties (articles/case, equal ratings/dates), missing ratings/dates
+    /// and AddedAt (no store in tests: every key is the same `now`, so the stable
+    /// input order must survive untouched).
+    #[test]
+    fn decorated_sort_matches_the_comparator_including_ties_and_missing() {
+        let rows: Vec<MetaPreview> = [
+            preview("tt1", "movie", "The Beta"),
+            preview("tt2", "movie", "alpha"),
+            preview("tt3", "movie", "Alpha"),
+            preview("tt4", "movie", "Gamma"),
+            preview("tt5", "movie", "beta"),
+        ]
+        .into_iter()
+        .collect();
+        let mut tweaked = rows.clone();
+        // Ratings/dates: tt1 best+newest, tt2/tt3 tied, tt4 missing, tt5 mid.
+        tweaked[0].imdb_rating = Some("9.0".into());
+        tweaked[0].release_info = Some("2020-05-01".into());
+        tweaked[1].imdb_rating = Some("7.5".into());
+        tweaked[1].release_info = Some("2010-01-01".into());
+        tweaked[2].imdb_rating = Some("7.5".into());
+        tweaked[2].release_info = Some("2010-01-01".into());
+        tweaked[3].imdb_rating = None;
+        tweaked[3].release_info = None;
+        tweaked[4].imdb_rating = Some("8.0".into());
+        tweaked[4].release_info = Some("2015".into());
+        let refs: Vec<&MetaPreview> = tweaked.iter().collect();
+        for sort in [CatalogSort::Title, CatalogSort::Rating, CatalogSort::ReleaseDate, CatalogSort::AddedAt] {
+            let mut want: Vec<&MetaPreview> = refs.clone();
+            want.sort_by(|a, b| compare_catalog(a, b, sort)); // the old stable comparator sort
+            let got = sort_catalog_rows(&refs, sort);
+            let got_ids: Vec<&str> = got.iter().map(|p| p.id.as_str()).collect();
+            let want_ids: Vec<&str> = want.iter().map(|p| p.id.as_str()).collect();
+            assert_eq!(got_ids, want_ids, "decorated order must equal the comparator order for {sort:?}");
+        }
+        // Missing rating/date sorts last; tied tt2/tt3 keep input order.
+        let by_rating = sort_catalog_rows(&refs, CatalogSort::Rating);
+        assert_eq!(by_rating.last().unwrap().id, "tt4", "missing rating last");
+        assert_eq!(by_rating[0].id, "tt2", "7.5 tie keeps input order…");
+        assert_eq!(by_rating[1].id, "tt3", "…tt2 before tt3");
+        assert_eq!(by_rating[2].id, "tt5", "8.0 next (ascending, as the comparator)");
+        assert_eq!(by_rating[3].id, "tt1", "9.0 last of the rated");
+    }
+
+    /// (E) `/hubs/search` keeps exactly the first `limit` deduped hits per type (the old
+    /// build-then-truncate rows) and builds NO preview rows for discarded hits — the
+    /// card cache holds only the kept rows.
+    #[test]
+    fn hubs_search_caps_builds_at_the_per_type_limit() {
+        let shim = slice4_shim();
+        let response = shim.search("film", 10);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let hubs = body["MediaContainer"]["Hub"].as_array().unwrap();
+        let movies = hubs[0]["Metadata"].as_array().unwrap();
+        let shows = hubs[1]["Metadata"].as_array().unwrap();
+        assert_eq!(movies.len(), 10);
+        assert_eq!(shows.len(), 10);
+        let want_movies: Vec<String> = (0..10).map(|i| format!("Movie {i}")).collect();
+        let got_movies: Vec<&str> = movies.iter().map(|r| r["title"].as_str().unwrap()).collect();
+        assert_eq!(got_movies, want_movies.iter().map(String::as_str).collect::<Vec<_>>());
+        let want_shows: Vec<String> = (0..10).map(|i| format!("Show {i}")).collect();
+        let got_shows: Vec<&str> = shows.iter().map(|r| r["title"].as_str().unwrap()).collect();
+        assert_eq!(got_shows, want_shows.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(
+            shim.cards.lock().unwrap().len(),
+            20,
+            "discarded hits (15/type) must produce no card inserts"
+        );
+    }
+
+    /// (E) `typed_search` likewise stops at `limit`: totalSize is the truncated count
+    /// (as before) and only kept hits were built.
+    #[test]
+    fn typed_search_caps_builds_at_the_limit() {
+        let shim = slice4_shim();
+        let response = shim.handle(&slice4_request(
+            "/library/search",
+            &[("query", "film"), ("limit", "5"), ("searchTypes", "movies,tv")],
+        ));
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let results = body["MediaContainer"]["SearchResult"].as_array().unwrap();
+        assert_eq!(body["MediaContainer"]["totalSize"], 5);
+        assert_eq!(results.len(), 5);
+        // Interleaved backend order, deduped: Movie 0, Show 0, Movie 1, Show 1, Movie 2.
+        let titles: Vec<&str> = results
+            .iter()
+            .map(|r| r["Metadata"]["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, vec!["Movie 0", "Show 0", "Movie 1", "Show 1", "Movie 2"]);
+        assert_eq!(shim.cards.lock().unwrap().len(), 5, "only kept hits were built");
     }
 }

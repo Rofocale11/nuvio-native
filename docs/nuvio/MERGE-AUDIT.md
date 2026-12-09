@@ -101,6 +101,10 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
 - `docs/nuvio/MERGE-AUDIT.md` / `docs/nuvio/MERGE-AUDIT-HISTORY.md` — the previous audit rotated
   under its exact range heading, with the landing commit it never recorded; this file is the
   current one.
+- `ci/list-caps.ini` — upstream-owned and its sections carry no inline marker: the fork's
+  synthetic-row memo bound is classed `work` (a shed memo row is rebuilt from the cached TMDB
+  details answer, so nothing reachable is lost), and the engine file-list cap section is re-keyed
+  to the symbol that now holds the 256-entry buffer, keeping its `reach` classification.
 
 ## Gate results on the merged tree
 

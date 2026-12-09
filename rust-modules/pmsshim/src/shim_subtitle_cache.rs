@@ -103,23 +103,43 @@ impl SubtitleCache {
     /// A live answer, from memory or from the durable table. A row past its TTL is dropped, not
     /// returned — the same rule `plx_nuvio_store::cache_get` applies to the on-disk envelope.
     pub fn get(&self, key: &str) -> Option<Arc<Vec<Subtitle>>> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, empty, rows)) = g.rows.get(key) {
-            if at.elapsed() < Self::ttl(*empty) {
-                return Some(Arc::clone(rows));
+        {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, empty, rows)) = g.rows.get(key) {
+                if at.elapsed() < Self::ttl(*empty) {
+                    return Some(Arc::clone(rows));
+                }
+                g.rows.remove(key);
             }
-            g.rows.remove(key);
         }
+        // Durable read + decode outside the lock (redb IO must not block other titles);
+        // publishing re-checks under the lock so a concurrent commit's fresher row wins
+        // over this older durable snapshot instead of being clobbered by it.
         let bytes = self.durable_get(key)?;
         let answer: Answer = serde_json::from_slice(&bytes).ok()?;
         let rows = if answer.empty { Arc::new(Vec::new()) } else { Arc::new(answer.subs) };
+        self.publish(key, Instant::now(), answer.empty, &rows);
+        Some(rows)
+    }
+
+    /// Insert a row under the lock, evicting the oldest past [`MAX_ROWS`]. If a live row
+    /// for `key` already landed (a concurrent commit), it is kept: later reads serve the
+    /// fresher row, so it is never lost to this older durable snapshot. The in-flight
+    /// caller still answers from the durable row it fetched, as the locked version did.
+    fn publish(&self, key: &str, at: Instant, empty: bool, rows: &Arc<Vec<Subtitle>>) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((existing_at, existing_empty, _)) = g.rows.get(key) {
+            if existing_at.elapsed() < Self::ttl(*existing_empty) {
+                return;
+            }
+            g.rows.remove(key);
+        }
         if g.rows.len() >= MAX_ROWS {
             if let Some(oldest) = g.rows.iter().min_by_key(|(_, (at, _, _))| *at).map(|(k, _)| k.clone()) {
                 g.rows.remove(&oldest);
             }
         }
-        g.rows.insert(key.to_string(), (Instant::now(), answer.empty, Arc::clone(&rows)));
-        Some(rows)
+        g.rows.insert(key.to_string(), (at, empty, Arc::clone(rows)));
     }
 
     /// Is this key inside its short post-fault backoff? A `true` means "do not ask again yet",
@@ -213,5 +233,18 @@ mod tests {
         cache.inner.lock().unwrap().faults.remove(&fault_key);
         let recovered = fetch_cached(&cache, &fault_key, || Fetch::ok(vec![row("en")], 1, 1));
         assert!(!recovered.faulted && recovered.rows.len() == 1);
+    }
+
+    /// A durable snapshot decoded while a fresher commit lands must not clobber that
+    /// commit when it publishes (the lock-free window in [`SubtitleCache::get`]).
+    #[test]
+    fn an_older_snapshot_publish_does_not_clobber_a_fresher_commit() {
+        let cache = SubtitleCache::open();
+        let key = SubtitleCache::key("movie", "tt-race");
+        cache.publish(&key, Instant::now(), false, &Arc::new(vec![row("fr")]));
+        // The older snapshot's publish is a no-op against the live row.
+        cache.publish(&key, Instant::now(), false, &Arc::new(vec![row("de")]));
+        let got = cache.get(&key).expect("the committed row is served");
+        assert_eq!(got[0].lang, "fr");
     }
 }

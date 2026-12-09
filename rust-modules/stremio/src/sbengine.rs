@@ -310,20 +310,34 @@ pub fn warm(ih: &str) -> bool {
     unsafe { (a.open)(c_magnet.as_ptr(), c_ih.as_ptr()) == 0 }
 }
 
-/// The torrent's files once metadata is ready. Returns `None` if the engine is
-/// not bound, `Some(Err(msg))` for a failed torrent, and `Some(Ok(files))`
+/// The torrent's files once metadata is ready, written into a caller-owned scratch
+/// buffer so a polling caller reuses one allocation instead of zeroing 256 entries
+/// (~133 KiB) per poll. The buffer is cleared and resized to the 256 cap on entry;
+/// on `Ok(count)` its first `count` entries are the files. Returns `None` if the
+/// engine is not bound, `Some(Err(msg))` for a failed torrent, and `Some(Ok(0))`
 /// (possibly empty while metadata is still in flight) otherwise.
-pub fn files(ih: &str) -> Option<Result<Vec<EngineFile>, String>> {
+/// Grow `buf` once to the 256-entry FFI cap (later calls are no-ops).
+fn ensure_files_cap(buf: &mut Vec<EngineFile>) {
+    if buf.capacity() < 256 {
+        buf.resize(256, EngineFile::default());
+        buf.clear();
+    }
+}
+
+pub fn files_into(ih: &str, buf: &mut Vec<EngineFile>) -> Option<Result<usize, String>> {
     let a = api()?;
     let c_ih = CString::new(ih).unwrap();
-    let mut buf = vec![EngineFile::default(); 256];
-    let n = unsafe { (a.files)(c_ih.as_ptr(), buf.as_mut_ptr(), buf.len() as c_int) };
+    ensure_files_cap(buf);
+    buf.clear();
+    let ptr = buf.spare_capacity_mut()[..256].as_mut_ptr().cast::<EngineFile>();
+    let n = unsafe { (a.files)(c_ih.as_ptr(), ptr, 256) };
     match n {
         x if x >= 0 => {
-            buf.truncate(x as usize);
-            Some(Ok(buf))
+            // SAFETY: the FFI wrote `x` initialized entries into the spare capacity.
+            unsafe { buf.set_len(x as usize) };
+            Some(Ok(x as usize))
         }
-        -1 => Some(Ok(Vec::new())),
+        -1 => Some(Ok(0)),
         _ => Some(Err(error(ih))),
     }
 }
@@ -517,9 +531,10 @@ fn resolve_open(
     // remember() used to run here, before the index was known, which made a
     // same-hash file switch indistinguishable from a retry and left the old episode's payload
     // resident under the shared info hash.
+    let mut scratch: Vec<EngineFile> = Vec::new();
     let files = loop {
-        match files(ih) {
-            Some(Ok(f)) if !f.is_empty() => break f,
+        match files_into(ih, &mut scratch) {
+            Some(Ok(_)) if !scratch.is_empty() => break std::mem::take(&mut scratch),
             Some(Ok(_)) => {}
             Some(Err(e)) => return Err(e),
             None => return Err(error(ih)),
@@ -810,7 +825,7 @@ fn _assert_c_void(_: *mut c_void) {}
 
 #[cfg(test)]
 mod budget_tests {
-    use super::{switch_from, ActiveStream, Switch, DEFAULT_MEM_CACHE_BYTES, DEFAULT_WINDOW_BYTES};
+    use super::{ensure_files_cap, switch_from, ActiveStream, EngineFile, Switch, DEFAULT_MEM_CACHE_BYTES, DEFAULT_WINDOW_BYTES};
 
     /// a season pack's next episode is the same hash with a new file index. That
     /// is a FILE switch, not a retry — retrying the same file is the only case that may keep its
@@ -851,6 +866,18 @@ mod budget_tests {
         let bytes_per_second = 25_000_000 / 8;
         let seconds = DEFAULT_WINDOW_BYTES / bytes_per_second;
         assert!(seconds >= 8, "window holds only {seconds} s at 25 Mbit/s");
+    }
+
+    #[test]
+    fn files_scratch_grows_once_and_reuses_capacity() {
+        let mut buf: Vec<EngineFile> = Vec::new();
+        ensure_files_cap(&mut buf);
+        let cap = buf.capacity();
+        assert!(cap >= 256);
+        buf.clear();
+        ensure_files_cap(&mut buf);
+        assert_eq!(buf.capacity(), cap, "a poll must not reallocate the scratch buffer");
+        assert_eq!(buf.spare_capacity_mut().len() >= 256, true);
     }
 
     /// Hand the URL to the player promptly. The hold-until-3-s gate lives in the player, so a

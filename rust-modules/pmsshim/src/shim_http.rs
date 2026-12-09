@@ -101,6 +101,8 @@ struct ServerState {
     live: AtomicUsize,
     lock: Mutex<()>,
     drained: Condvar,
+    /// Bound address for the shutdown self-connect that wakes a blocking `accept`.
+    addr: Option<std::net::SocketAddr>,
 }
 
 impl Server {
@@ -109,6 +111,11 @@ impl Server {
     pub fn shutdown(mut self) {
         self.stop.stopping.store(true, Ordering::Release);
         self.stop.drained.notify_all();
+        // Wake the blocking accept: a self-connect to our own bound address. Errors are
+        // ignored — the listener may already be gone, and the stopping flag is the authority.
+        if let Some(addr) = self.stop.addr {
+            let _ = TcpStream::connect(addr);
+        }
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
             let _ = thread.join();
@@ -123,8 +130,10 @@ pub fn serve_handle(listener: TcpListener, handler: Arc<Handler>) -> std::io::Re
         live: AtomicUsize::new(0),
         lock: Mutex::new(()),
         drained: Condvar::new(),
+        addr: listener.local_addr().ok(),
     });
-    let _ = listener.set_nonblocking(true);
+    // Blocking accept: no idle wakeups. Shutdown wakes it via the self-connect in
+    // `Server::shutdown`; the stopping flag is re-checked after every accept.
     let stop2 = stop.clone();
     let thread = std::thread::Builder::new().name("pmsshim".into()).spawn(move || {
         loop {
@@ -133,6 +142,9 @@ pub fn serve_handle(listener: TcpListener, handler: Arc<Handler>) -> std::io::Re
             }
             match listener.accept() {
                 Ok((stream, _)) => {
+                    if stop2.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
                     if stop2.live.load(Ordering::Acquire) >= MAX_CONNECTIONS {
                         drop(stream);
                         continue;
@@ -155,10 +167,14 @@ pub fn serve_handle(listener: TcpListener, handler: Arc<Handler>) -> std::io::Re
                         stop2.drained.notify_all();
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::park_timeout(Duration::from_millis(1));
+                Err(_) => {
+                    if stop2.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Transient accept error (e.g. EMFILE under a burst): do not spin hot,
+                    // and do not kill the loop — only shutdown ends serving.
+                    std::thread::park_timeout(Duration::from_millis(10));
                 }
-                Err(_) => break,
             }
         }
         // Holding the same mutex used by connection completion avoids a lost wake-up.
@@ -348,6 +364,22 @@ mod tests {
         let handler: Arc<Handler> = Arc::new(|_| Response::json(&serde_json::json!({"ok": true})));
         let server = serve_handle(listener, handler).unwrap();
         server.shutdown();
+    }
+
+    #[test]
+    fn shutdown_wakes_blocking_accept_with_no_connections() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let handler: Arc<Handler> = Arc::new(|_| Response::json(&serde_json::json!({"ok": true})));
+        let server = serve_handle(listener, handler).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            server.shutdown();
+            done_tx.send(()).unwrap();
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("shutdown must wake the blocking accept promptly with no connections");
+        t.join().unwrap();
     }
 
     #[test]

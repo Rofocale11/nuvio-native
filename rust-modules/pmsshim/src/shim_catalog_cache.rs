@@ -75,6 +75,16 @@ fn now_secs() -> i64 {
 
 /// The store wraps cached values in an 8-byte big-endian expiry. Read the payload with or without
 /// that prefix so a row written by either format can still be served.
+/// Whether `b` is still the same fill as `a` (same fetch time, exhaustion and row
+/// identities). Used to keep a stale-mark from publishing over a fresher concurrent fill;
+/// `MetaPreview` has no `PartialEq`, so identity is compared on the fields a fill changes.
+fn same_catalog_snapshot(a: &CachedCatalog, b: &CachedCatalog) -> bool {
+    a.at == b.at
+        && a.exhausted == b.exhausted
+        && a.rows.len() == b.rows.len()
+        && a.rows.iter().zip(&b.rows).all(|(x, y)| x.type_ == y.type_ && x.id == y.id && x.name == y.name)
+}
+
 fn decode_answer(bytes: &[u8]) -> Option<CachedCatalog> {
     serde_json::from_slice::<CachedCatalog>(bytes)
         .ok()
@@ -135,12 +145,22 @@ impl CatalogCache {
     /// still returned — the caller uses `CachedCatalog::at` to decide whether to revalidate it.
     /// Missing rows (first launch, addon change, or a cleared table) still miss.
     pub fn get(&self, key: &str) -> Option<CachedCatalog> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(answer) = g.rows.get(key) {
-            return Some(answer.clone());
+        {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(answer) = g.rows.get(key) {
+                return Some(answer.clone());
+            }
         }
+        // The durable read and the JSON decode run OUTSIDE the lock: they are redb IO and
+        // CPU work a hub repaint used to pay while every other reader waited. Publishing
+        // re-checks under the lock, so a fill that landed meanwhile (fresher rows) is
+        // served instead of being clobbered by this older snapshot.
         let bytes = self.durable_get(key)?;
         let answer = decode_answer(&bytes)?;
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = g.rows.get(key) {
+            return Some(existing.clone());
+        }
         g.rows.insert(key.to_string(), answer.clone());
         Some(answer)
     }
@@ -158,22 +178,37 @@ impl CatalogCache {
     /// Mark a row stale without dropping it. Used by the explicit Sync action: the rows stay
     /// painted, but the next reader sees an old `at` and revalidates them from the addon.
     pub fn mark_stale(&self, key: &str) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let old = now_secs() - CATALOG_TTL.as_secs() as i64 - 1;
-        if let Some(answer) = g.rows.get_mut(key) {
-            answer.at = old;
-            if let Ok(bytes) = serde_json::to_vec(&*answer) {
-                self.durable_put(key, &bytes);
-            }
-            return;
+        // Snapshot the row to stale under the lock (or off the durable table), then do the
+        // serialize + durable write with no lock held — redb IO must not block readers.
+        let base = {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.rows.get(key).cloned()
         }
-        if let Some(mut answer) = self.durable_get(key).and_then(|bytes| decode_answer(&bytes)) {
-            answer.at = old;
-            if let Ok(bytes) = serde_json::to_vec(&answer) {
-                self.durable_put(key, &bytes);
-            }
-            g.rows.insert(key.to_string(), answer);
+        .or_else(|| self.durable_get(key).and_then(|bytes| decode_answer(&bytes)));
+        let Some(base) = base else { return };
+        let mut marked = base.clone();
+        marked.at = old;
+        if let Ok(bytes) = serde_json::to_vec(&marked) {
+            self.durable_put(key, &bytes);
         }
+        self.publish_marked(key, &base, marked);
+    }
+
+    /// Publish a stale-marked row only if the in-memory row is still the snapshot that was
+    /// marked. A fill that landed meanwhile carries fresher rows/`at` and must not be
+    /// overwritten with the stale-marked older answer (its own durable write already
+    /// landed too, and a marked-stale durable row self-heals through the reader's
+    /// background revalidation). Returns whether the mark was published.
+    fn publish_marked(&self, key: &str, base: &CachedCatalog, marked: CachedCatalog) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = g.rows.get(key) {
+            if !same_catalog_snapshot(current, base) {
+                return false;
+            }
+        }
+        g.rows.insert(key.to_string(), marked);
+        true
     }
 
     /// An addon-set change makes every row's namespace stale. Drop the durable rows too, so the
@@ -265,5 +300,33 @@ mod tests {
 
         test_store::STORE.with(|s| *s.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stale-mark computed from an older snapshot must not publish over a fresher fill
+    /// that landed while the mark was being prepared (the lock-free window in
+    /// [`CatalogCache::mark_stale`]).
+    #[test]
+    fn a_stale_mark_does_not_clobber_a_fresher_fill() {
+        let cache = CatalogCache::open();
+        let key = CatalogCache::key("ns-race", "addon/movie/top", None);
+        cache.put(&key, vec![preview("tt-old")], true);
+        let base = cache.get(&key).unwrap();
+        let mut marked = base.clone();
+        marked.at = now_secs() - CATALOG_TTL.as_secs() as i64 - 1;
+
+        // A fresher fill lands first, as it would from a concurrent revalidation.
+        cache.put(&key, vec![preview("tt-fresh")], true);
+        let fresh_at = cache.get(&key).unwrap().at;
+        assert!(!cache.publish_marked(&key, &base, marked.clone()), "the stale snapshot must be refused");
+        let after = cache.get(&key).unwrap();
+        assert_eq!(after.rows[0].id, "tt-fresh");
+        assert_eq!(after.at, fresh_at);
+
+        // The same mark over the current snapshot still publishes (the Sync action's path).
+        let current = cache.get(&key).unwrap();
+        let mut marked2 = current.clone();
+        marked2.at = now_secs() - CATALOG_TTL.as_secs() as i64 - 1;
+        assert!(cache.publish_marked(&key, &current, marked2));
+        assert!(now_secs().saturating_sub(cache.get(&key).unwrap().at) >= CATALOG_TTL.as_secs() as i64);
     }
 }

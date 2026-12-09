@@ -48,10 +48,19 @@ fn playable_url_with(s: &Stream, torrent_server: Option<&str>, engine_available:
     Some(format!("{TORRENT_SCHEME}{hash}"))
 }
 
+#[derive(Clone)]
 pub struct Classified {
     pub stream: Stream,
     pub info: StreamInfo,
     pub url: String,
+    /// Arrival index in the slot's raw stream list (its position before ranking).
+    /// Carried through `rank` so callers never recover it by equality-scanning the
+    /// raw list — the old recovery mapped every duplicate (same playable URL +
+    /// name + addon) onto the FIRST matching index, so two ranked duplicates
+    /// shared one Part id and a pick of either played the first arrival. Each
+    /// duplicate now names its own arrival, which is what `/nuvio/select` and
+    /// the picker's `addon_name` groups address.
+    pub index: usize,
 }
 
 fn hdr_rank(h: Hdr) -> u8 {
@@ -70,27 +79,31 @@ fn hdr_rank(h: Hdr) -> u8 {
 /// `audio_ok`: the TV's audio codecs; a stream whose label names a codec outside it (DTS, TrueHD on
 /// a CX) ranks after the playable ones of its resolution. Empty = unknown.
 pub fn rank(streams: &[Stream], runtime_secs: Option<u32>, torrent_server: Option<&str>, audio_ok: &[String]) -> Vec<Classified> {
+    // Enumerate BEFORE sorting so each entry carries its arrival index; no
+    // post-sort equality scan (which allocated a lowercased playable URL per
+    // comparison) is needed to recover it.
     let mut v: Vec<Classified> = streams
         .iter()
-        .filter_map(|s| {
+        .enumerate()
+        .filter_map(|(index, s)| {
             let url = playable_url(s, torrent_server)?;
-            Some(Classified { info: classify(s, runtime_secs), stream: s.clone(), url })
+            Some(Classified { info: classify(s, runtime_secs), stream: s.clone(), url, index })
         })
         .collect();
-    v.sort_by(|a, b| {
-        let key = |c: &Classified| {
-            let direct = c.stream.url.is_some() || c.info.cached;
-            let audio_bad = !audio_ok.is_empty() && c.info.audio_codec.as_ref().is_some_and(|a| !audio_ok.iter().any(|x| x == a));
-            (
-                std::cmp::Reverse(direct),
-                std::cmp::Reverse(c.info.height.unwrap_or(0)),
-                audio_bad,
-                std::cmp::Reverse(c.info.seeders.unwrap_or(0)),
-                std::cmp::Reverse(hdr_rank(c.info.hdr)),
-                std::cmp::Reverse(c.info.size_bytes.unwrap_or(0)),
-            )
-        };
-        key(a).cmp(&key(b))
+    // `sort_by_cached_key` computes each element's key once (the old comparator
+    // recomputed both keys on every comparison) and is stable, so equal keys
+    // keep arrival order exactly as `sort_by` did.
+    v.sort_by_cached_key(|c| {
+        let direct = c.stream.url.is_some() || c.info.cached;
+        let audio_bad = !audio_ok.is_empty() && c.info.audio_codec.as_ref().is_some_and(|a| !audio_ok.iter().any(|x| x == a));
+        (
+            std::cmp::Reverse(direct),
+            std::cmp::Reverse(c.info.height.unwrap_or(0)),
+            audio_bad,
+            std::cmp::Reverse(c.info.seeders.unwrap_or(0)),
+            std::cmp::Reverse(hdr_rank(c.info.hdr)),
+            std::cmp::Reverse(c.info.size_bytes.unwrap_or(0)),
+        )
     });
     v.truncate(MAX_STREAMS);
     v
@@ -497,6 +510,79 @@ mod tests {
         assert!(r[5].url.ends_with(&hash(5)));
     }
 
+    /// **Arrival indices ride through `rank`, duplicates included, and the order is the old
+    /// ordering.** The reference below is the pre-fix algorithm verbatim (clone, classify,
+    /// comparator recomputing its key per comparison, stable sort, truncate) minus the
+    /// equality-scan index recovery. Duplicates (same playable URL + name + addon) used to
+    /// ALL recover the first matching index, sharing one Part id; each now carries its own
+    /// arrival index — pinned here as an intentional correctness fix, since a pick of the
+    /// second duplicate previously played the first arrival's stream.
+    #[test]
+    fn rank_carries_arrival_indices_and_preserves_the_old_order() {
+        fn reference_order(v: &[Stream], audio_ok: &[String]) -> Vec<(String, Option<String>)> {
+            let mut c: Vec<Classified> = v
+                .iter()
+                .filter_map(|s| {
+                    let url = playable_url(s, Some("http://10.0.0.2:11470/"))?;
+                    Some(Classified { info: classify(s, None), stream: s.clone(), url, index: 0 })
+                })
+                .collect();
+            c.sort_by(|a, b| {
+                let key = |x: &Classified| {
+                    let direct = x.stream.url.is_some() || x.info.cached;
+                    let audio_bad = !audio_ok.is_empty() && x.info.audio_codec.as_ref().is_some_and(|a| !audio_ok.iter().any(|o| o == a));
+                    (
+                        std::cmp::Reverse(direct),
+                        std::cmp::Reverse(x.info.height.unwrap_or(0)),
+                        audio_bad,
+                        std::cmp::Reverse(x.info.seeders.unwrap_or(0)),
+                        std::cmp::Reverse(hdr_rank(x.info.hdr)),
+                        std::cmp::Reverse(x.info.size_bytes.unwrap_or(0)),
+                    )
+                };
+                key(a).cmp(&key(b))
+            });
+            c.truncate(MAX_STREAMS);
+            c.iter().map(|x| (x.url.clone(), x.stream.name.clone())).collect()
+        }
+
+        let mut dup2 = s("dup 1080p", Some("https://a/dup.mkv"), None);
+        dup2.description = Some("copy two".into());
+        let mut torrent = s("torrent 720p", None, Some("abcdef0123456789abcdef0123456789abcdef01"));
+        torrent.description = Some("seeders 5".into());
+        let v = vec![
+            s("dup 1080p", Some("https://a/dup.mkv"), None),     // 0 — duplicate of 2
+            s("low 720p", Some("https://a/720.mkv"), None),      // 1
+            dup2,                                                 // 2 — duplicate of 0
+            s("big 2160p DTS", Some("https://a/4k.mkv"), None),  // 3
+            Stream { yt_id: Some("x".into()), ..Default::default() }, // 4 — unplayable
+            s("mid 1080p DTS", Some("https://a/dts.mkv"), None), // 5
+            torrent,                                              // 6
+        ];
+        let audio_ok = ["aac".to_string()];
+        let r = rank(&v, None, Some("http://10.0.0.2:11470/"), &audio_ok);
+        let got: Vec<(String, Option<String>)> = r.iter().map(|c| (c.url.clone(), c.stream.name.clone())).collect();
+        assert_eq!(got, reference_order(&v, &audio_ok), "ordering must match the old algorithm exactly");
+        // Every entry names its own arrival slot; unplayable 4 is absent.
+        let idx: Vec<usize> = r.iter().map(|c| c.index).collect();
+        assert!(!idx.contains(&4), "YouTube dropped: {idx:?}");
+        let mut sorted = idx.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, [0, 1, 2, 3, 5, 6], "one distinct arrival index per ranked stream");
+        // The duplicates keep arrival order among themselves (stable sort, equal keys) and
+        // carry DISTINCT indices — the old recovery gave both 0.
+        let dup_positions: Vec<usize> = r.iter().enumerate().filter(|(_, c)| c.stream.name.as_deref() == Some("dup 1080p")).map(|(p, _)| p).collect();
+        assert_eq!(dup_positions.len(), 2);
+        let (a, b) = (r[dup_positions[0]].index, r[dup_positions[1]].index);
+        assert_eq!((a, b), (0, 2), "each duplicate addresses its own arrival");
+        assert_eq!(r[dup_positions[1]].stream.description.as_deref(), Some("copy two"));
+        // 4K leads despite its bad-at-this-TV audio codec: height outranks audio_bad.
+        assert_eq!(r[0].index, 3);
+        // Within 1080p the AAC-listed set demotes the DTS-labelled stream behind the dups.
+        let dts_pos = r.iter().position(|c| c.index == 5).expect("DTS stream ranked");
+        assert!(dts_pos > dup_positions[1], "bad audio ranks after playable 1080p: {dts_pos}");
+    }
+
     /// **A torrent stream is marked for the engine.** `p2p` is what lets the player's diagnostics
     /// panel swap its Plex-model block for live swarm numbers; an addon URL is not engine-fed, so
     /// it must not claim to be.
@@ -506,11 +592,13 @@ mod tests {
             stream: s("direct", Some("https://h/f.mkv"), None),
             info: StreamInfo::default(),
             url: "https://h/f.mkv".into(),
+            index: 0,
         };
         let torrent = Classified {
             stream: s("torrent", None, Some("abcdef0123456789abcdef0123456789abcdef01")),
             info: StreamInfo::default(),
             url: format!("{TORRENT_SCHEME}abcdef0123456789abcdef0123456789abcdef01"),
+            index: 1,
         };
         let d = media_json(10_001, 0, &direct, 0, &[]);
         let t = media_json(10_002, 0, &torrent, 0, &[]);
@@ -522,7 +610,7 @@ mod tests {
     fn media_shape() {
         let mut stream = s("x", Some("https://h/f.mkv?t=1"), None);
         stream.addon_name = "Torrentio".into();
-        let c = Classified { stream, info: StreamInfo { height: Some(2160), hdr: Hdr::DolbyVision { with_hdr10_fallback: true }, size_bytes: Some(60_000_000_000), filename: Some("Some.Release.2024.2160p.mkv".into()), ..Default::default() }, url: "https://h/f.mkv?t=1".into() };
+        let c = Classified { stream, info: StreamInfo { height: Some(2160), hdr: Hdr::DolbyVision { with_hdr10_fallback: true }, size_bytes: Some(60_000_000_000), filename: Some("Some.Release.2024.2160p.mkv".into()), ..Default::default() }, url: "https://h/f.mkv?t=1".into(), index: 3 };
         let m = media_json(10_001, 3, &c, 7_200_000, &[SubRef { id: 9, lang: "eng".into(), title: "Some.Release".into(), selected: false }]);
         assert_eq!(m["videoResolution"], "4k");
         assert_eq!(m["container"], "mkv");

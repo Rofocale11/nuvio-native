@@ -407,7 +407,7 @@ pub(crate) fn boot() {
         let need_server = settings.enable_torrents && settings.torrent_server.is_none();
         let _ = plx_base::task::spawn("nuvio-boot", move || {
             if fresh_import {
-                let mut set = addons.snapshot();
+                let mut set = (*addons.snapshot()).clone();
                 if set.refresh_manifests(std::time::Duration::from_secs(20)) > 0 {
                     let _ = save_addons(&set, &addons_path);
                     addons.replace(set);
@@ -453,12 +453,67 @@ pub(crate) fn boot() {
 /// fork-owned plx_nuvio_probe crate so a merge cannot reintroduce the conflict or a second ABI table.
 /// The shim's view of a trailer track's byte-offset reach: open `url` at `at` with a PRIVATE
 /// transfer (not the one the player's `ACTIVE` holds, so asking never disturbs playback) and
-/// report the total size. The transport's own bounded open/read deadlines apply; the shim's
-/// deadline argument is a policy hint it passes through, not a second clock to run here.
+/// report the total size. The shim's deadline is honoured here, not just hinted: a watchdog
+/// thread arms the open's private abort handle (published before the first byte by
+/// `open_private_with`) and signals it when the deadline passes, so a stalled googlevideo
+/// open ends at the shim's bound instead of the transport's defaults. The transport's own
+/// low-speed bounds still apply beneath it while the open makes progress.
 fn trailer_reacher() -> plx_pmsshim::shim_probe::Reacher {
-    Arc::new(|url: &str, at: i64, _deadline: std::time::Duration| {
-        let (src, _abort) = plx_media::curlio::CurlSource::open_private(url, at)
-            .map_err(|e| format!("{e:?}"))?;
+    Arc::new(|url: &str, at: i64, deadline: std::time::Duration| {
+        use std::sync::{Arc as StdArc, Condvar, Mutex};
+        #[derive(Clone)]
+        enum Arm {
+            Pending,
+            Open(StdArc<plx_media::curlio::Abort>),
+            Done,
+        }
+        let slot = StdArc::new((Mutex::new(Arm::Pending), Condvar::new()));
+        // The deadline is differenced on the base monotonic clock: the one door a
+        // non-main thread may read (app/clock is main-thread only), and the wall
+        // gate forbids the std spelling anywhere in app/.
+        let until_us = plx_base::clock::vclock_us()
+            .saturating_add(u64::try_from(deadline.as_micros()).unwrap_or(u64::MAX));
+        let watchdog = {
+            let slot = StdArc::clone(&slot);
+            std::thread::Builder::new()
+                .name("trailer-reach-deadline".into())
+                .spawn(move || {
+                    let (lock, cvar) = &*slot;
+                    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if matches!(*state, Arm::Done) {
+                            return;
+                        }
+                        let left_us = until_us.saturating_sub(plx_base::clock::vclock_us());
+                        if left_us == 0 {
+                            if let Arm::Open(abort) = &*state {
+                                abort.signal();
+                            }
+                            return;
+                        }
+                        state = cvar
+                            .wait_timeout(state, std::time::Duration::from_micros(left_us))
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
+                })
+                .ok()
+        };
+        let published = StdArc::clone(&slot);
+        let opened = plx_media::curlio::CurlSource::open_private_with(url, at, &|abort| {
+            let (lock, cvar) = &*published;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Arm::Open(StdArc::clone(abort));
+            cvar.notify_all();
+        });
+        {
+            let (lock, cvar) = &*slot;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = Arm::Done;
+            cvar.notify_all();
+        }
+        if let Some(watchdog) = watchdog {
+            let _ = watchdog.join();
+        }
+        let src = opened.map_err(|e| format!("{e:?}"))?;
         Ok(src.size())
     })
 }

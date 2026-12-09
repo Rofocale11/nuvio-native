@@ -430,51 +430,89 @@ impl Account {
     }
 
     /// Read the active account's saved library; failures remain failures, never an empty success.
+    ///
+    /// The `library` lock is held only to snapshot (pid, generation, revision, cached state)
+    /// and to publish. Every RPC and the durable mirror write run with no lock held, so a
+    /// profile switch or a confirmed save is no longer blocked behind this pull's network
+    /// time; publishing re-checks the snapshot, mirroring [`Self::spawn_library_refresh`]'s
+    /// supersession rule (see [`publish_saved_library`]). A switch that lands mid-pull drops
+    /// the publish but never the caller's answer, which was fetched for the pid snapshotted
+    /// at entry.
     pub fn saved_library(&self, refresh: bool) -> plx_stremio::model::Result<Vec<plx_stremio::model::MetaPreview>> {
         let session = self.fresh_session().ok_or(plx_stremio::model::Error::Status(401))?;
-        let mut context = self.library.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.user_id == session.user_id) {
-            return Err(plx_stremio::model::Error::Status(401));
-        }
-        if !refresh {
-            if let Some((at, rows)) = &context.cached {
-                // A durable seed is deliberately stamped old, but it must keep answering until
-                // its background revalidation lands: every reader starting its own pull is the
-                // slow launch this replaces.
-                if at.elapsed() < Duration::from_secs(60) || context.refreshing {
-                    return Ok(rows.clone());
+        let (pid_opt, generation, revision) = {
+            let context = self.library.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.user_id == session.user_id) {
+                return Err(plx_stremio::model::Error::Status(401));
+            }
+            if !refresh {
+                if let Some((at, rows)) = &context.cached {
+                    // A durable seed is deliberately stamped old, but it must keep answering until
+                    // its background revalidation lands: every reader starting its own pull is the
+                    // slow launch this replaces.
+                    if at.elapsed() < Duration::from_secs(60) || context.refreshing {
+                        return Ok(rows.clone());
+                    }
                 }
             }
-        }
-        let pid = match &context.profile {
-            Some(pid) => pid.clone(),
-            None => plx_stremio::nuvio::profiles(&session)?.first().map(|p| p.id.clone()).unwrap_or_else(|| "1".into()),
+            (context.profile.clone(), context.generation, context.revision)
+        };
+        let pid = match pid_opt {
+            Some(pid) => pid,
+            None => {
+                let pid = plx_stremio::nuvio::profiles(&session)?.first().map(|p| p.id.clone()).unwrap_or_else(|| "1".into());
+                let mut context = self.library.lock().unwrap_or_else(|e| e.into_inner());
+                if context.generation == generation && context.profile.is_none() {
+                    context.profile = Some(pid.clone());
+                }
+                pid
+            }
         };
         // A fresh process has no in-memory cache. Paint the profile's durable mirror first and
         // revalidate off-thread, the same stale-while-revalidate contract the catalog cache uses.
         // A missing row still pulls inline — that is a first sign-in, not a relaunch.
-        if !refresh && !context.refreshing {
+        if !refresh {
             if let Some(durable) = load_durable_library_row(&pid) {
                 let stale = Instant::now()
                     .checked_sub(LIBRARY_TTL + Duration::from_secs(1))
                     .unwrap_or_else(Instant::now);
-                context.profile = Some(pid.clone());
-                context.cached = Some((stale, durable.rows.clone()));
-                context.refreshing = true;
-                let generation = context.generation;
-                let revision = context.revision;
-                drop(context);
-                self.spawn_library_refresh(session, pid, generation, revision, "nuvio: My List revalidated");
-                return Ok(durable.rows);
+                let seeded = {
+                    let mut context = self.library.lock().unwrap_or_else(|e| e.into_inner());
+                    if context.generation == generation && context.refreshing {
+                        if let Some((_, rows)) = &context.cached {
+                            return Ok(rows.clone());
+                        }
+                    }
+                    if context.generation == generation && !context.refreshing {
+                        // Another reader may have refreshed while the durable row loaded;
+                        // serve its fresh cache rather than reseeding over it. A stale cache
+                        // still reseeds below, exactly as the single-lock version did.
+                        if let Some((at, rows)) = &context.cached {
+                            if at.elapsed() < Duration::from_secs(60) && context.profile.as_deref() == Some(pid.as_str()) {
+                                return Ok(rows.clone());
+                            }
+                        }
+                        context.profile = Some(pid.clone());
+                        context.cached = Some((stale, durable.rows.clone()));
+                        context.refreshing = true;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if seeded {
+                    self.spawn_library_refresh(session.clone(), pid.clone(), generation, revision, "nuvio: My List revalidated");
+                    return Ok(durable.rows);
+                }
             }
         }
         let rows = plx_stremio::nuvio::saved_library(&session, &pid)?;
         // mirror the successful pull under the profile's key so a later switch can
         // paint this list during the hold, without seeding the in-memory cache with another viewer.
+        // Written with no lock held and keyed by pid, so it is correct for this profile even
+        // if the switch moved on meanwhile.
         store_durable_library(&pid, &rows);
-        context.profile = Some(pid);
-        context.cached = Some((Instant::now(), rows.clone()));
-        context.refreshing = false;
+        publish_saved_library(&self.library, &pid, generation, Some(revision), rows.clone(), false);
         Ok(rows)
     }
 
@@ -497,17 +535,33 @@ impl Account {
     }
 
     /// Explicit save/remove; confirm with a fresh pull before publishing the new state to the UI.
+    ///
+    /// As in [`Self::saved_library`], the lock is held only for the entry snapshot (which
+    /// still clears the cache up front, so a failed save leaves no stale list behind) and
+    /// the final publish; both RPCs and the durable mirror write run unlocked. A profile
+    /// switch landing mid-save drops the publish (the save itself already reached the
+    /// account for the snapshotted pid, and its mirror is keyed by that pid).
     pub fn set_saved(&self, meta: &plx_stremio::model::Meta, saved: bool) -> plx_stremio::model::Result<()> {
         let session = self.fresh_session().ok_or(plx_stremio::model::Error::Status(401))?;
-        let mut context = self.library.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.user_id == session.user_id) {
-            return Err(plx_stremio::model::Error::Status(401));
-        }
-        let pid = match &context.profile {
-            Some(pid) => pid.clone(),
-            None => plx_stremio::nuvio::profiles(&session)?.first().map(|p| p.id.clone()).unwrap_or_else(|| "1".into()),
+        let (pid_opt, generation) = {
+            let mut context = self.library.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.user_id == session.user_id) {
+                return Err(plx_stremio::model::Error::Status(401));
+            }
+            context.cached = None;
+            (context.profile.clone(), context.generation)
         };
-        context.cached = None;
+        let pid = match pid_opt {
+            Some(pid) => pid,
+            None => {
+                let pid = plx_stremio::nuvio::profiles(&session)?.first().map(|p| p.id.clone()).unwrap_or_else(|| "1".into());
+                let mut context = self.library.lock().unwrap_or_else(|e| e.into_inner());
+                if context.generation == generation && context.profile.is_none() {
+                    context.profile = Some(pid.clone());
+                }
+                pid
+            }
+        };
         plx_stremio::nuvio::save_library_item(&session, &pid, meta, saved)?;
         let rows = plx_stremio::nuvio::saved_library(&session, &pid)?;
         if rows.iter().any(|r| r.id == meta.id && r.type_ == meta.type_) != saved {
@@ -516,10 +570,7 @@ impl Account {
         // a confirmed add/remove is the freshest list this profile has; persist it
         // for the next switch hold too.
         store_durable_library(&pid, &rows);
-        context.profile = Some(pid);
-        context.cached = Some((std::time::Instant::now(), rows));
-        context.revision = context.revision.wrapping_add(1);
-        context.refreshing = false;
+        publish_saved_library(&self.library, &pid, generation, None, rows, true);
         plx_stremio::nuvio::log_account_event(if saved { "nuvio: My List add confirmed" } else { "nuvio: My List remove confirmed" });
         Ok(())
     }
@@ -945,25 +996,64 @@ impl Account {
     /// themselves — after the picker, in the user's path.
     fn prime_saved_library(&self) {
         let Some(session) = self.fresh_session() else { return };
-        let (pid, generation, revision) = {
+        // Snapshot under the lock, then DROP it before any RPC: the profiles resolve is a
+        // network call and must never run with `library` held (the S4 pattern). The
+        // generation/revision snapshot still guards the spawned refresh's publish.
+        let (snap_pid, generation, revision) = {
             let c = self.library.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                c.profile.clone()
-                    .or_else(|| {
-                        plx_stremio::nuvio::profiles(&session)
-                            .ok()
-                            .and_then(|p| p.first().map(|p| p.id.clone()))
-                    })
-                    .unwrap_or_else(|| "1".into()),
-                c.generation,
-                c.revision,
-            )
+            (c.profile.clone(), c.generation, c.revision)
         };
+        let pid = prime_pid(snap_pid, || {
+            plx_stremio::nuvio::profiles(&session)
+                .ok()
+                .and_then(|p| p.first().map(|p| p.id.clone()))
+        });
         let library = Arc::clone(&self.library);
         let _ = plx_base::task::spawn("nuvio-signin-library", move || {
             refresh_library_from_account(session, pid, library, generation, revision, "nuvio: sign-in — My List pulled");
         });
     }
+}
+
+/// The profile id a sign-in prime pulls for: the cached one if the snapshot named one,
+/// else the first profile the account resolves (called with no lock held), else `"1"`.
+/// Boot-seed semantics identical to the former locked version.
+fn prime_pid<F: FnOnce() -> Option<String>>(snapshot: Option<String>, resolve: F) -> String {
+    snapshot.or_else(resolve).unwrap_or_else(|| "1".into())
+}
+
+/// Publish one pulled My List into the in-memory cache, only while the profile load that
+/// asked for it is still current: generation unchanged, profile still `pid`, and (when
+/// `revision` is given) no confirmed save has landed since the pull started. This is the
+/// same supersession rule [`refresh_library_from_account`] applies, factored out so the
+/// inline pulls in `saved_library`/`set_saved` can drop the `library` lock across their
+/// RPCs and still never publish one viewer's rows over another's. Returns whether the
+/// rows were published.
+fn publish_saved_library(
+    library: &Mutex<LibraryContext>,
+    pid: &str,
+    generation: u64,
+    revision: Option<u64>,
+    rows: Vec<plx_stremio::model::MetaPreview>,
+    bump_revision: bool,
+) -> bool {
+    let mut context = library.lock().unwrap_or_else(|e| e.into_inner());
+    if context.generation != generation {
+        return false;
+    }
+    if revision.is_some_and(|r| r != context.revision) {
+        return false;
+    }
+    if context.profile.as_deref().is_some_and(|p| p != pid) {
+        return false;
+    }
+    context.profile = Some(pid.to_string());
+    context.cached = Some((Instant::now(), rows));
+    context.refreshing = false;
+    if bump_revision {
+        context.revision = context.revision.wrapping_add(1);
+    }
+    true
 }
 
 /// The shared body of a My List account pull. Writes the durable mirror on success and publishes
@@ -1611,6 +1701,50 @@ mod tests {
 
         let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &key);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prime_pid_uses_snapshot_then_resolve_then_default() {
+        assert_eq!(prime_pid(Some("7".into()), || panic!("snapshot present: no RPC")), "7");
+        assert_eq!(prime_pid(None, || Some("3".into())), "3");
+        assert_eq!(prime_pid(None, || None), "1");
+    }
+
+    /// The lock-free pull publishes through [`publish_saved_library`]: a pull superseded by
+    /// a profile switch (generation moved, or the profile changed) or by a confirmed save
+    /// (revision moved) must leave the current viewer's cache untouched, while a current
+    /// pull publishes exactly as the locked version did.
+    #[test]
+    fn a_superseded_library_publish_is_dropped() {
+        let library = Mutex::new(LibraryContext {
+            profile: Some("2".into()),
+            generation: 7,
+            cached: Some((Instant::now(), Vec::new())),
+            refreshing: true,
+            revision: 3,
+        });
+        let rows = vec![plx_stremio::model::MetaPreview {
+            id: "tt1".into(), type_: "movie".into(), name: "One".into(), ..Default::default()
+        }];
+        // Stale generation (a profile load landed during the pull).
+        assert!(!publish_saved_library(&library, "1", 6, Some(3), rows.clone(), false));
+        // Stale revision (a confirmed save landed during the pull).
+        assert!(!publish_saved_library(&library, "2", 7, Some(2), rows.clone(), false));
+        // Another profile's pid under the current generation.
+        assert!(!publish_saved_library(&library, "1", 7, Some(3), rows.clone(), false));
+        {
+            let ctx = library.lock().unwrap();
+            assert_eq!(ctx.profile.as_deref(), Some("2"));
+            assert!(ctx.cached.as_ref().unwrap().1.is_empty(), "nothing superseded was published");
+            assert!(ctx.refreshing, "a dropped publish must not clear the live refresh flag");
+            assert_eq!(ctx.revision, 3);
+        }
+        // A current pull publishes and (for a confirmed save) bumps the revision.
+        assert!(publish_saved_library(&library, "2", 7, Some(3), rows.clone(), true));
+        let ctx = library.lock().unwrap();
+        assert_eq!(ctx.cached.as_ref().unwrap().1.len(), 1);
+        assert!(!ctx.refreshing);
+        assert_eq!(ctx.revision, 4);
     }
 }
 

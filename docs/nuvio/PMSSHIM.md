@@ -584,7 +584,10 @@ per-key `inflight` map (`shim_probe.rs:194-202`, `:289-318`).
 - trailer candidates, DASH/MUXED publication and cache eviction (`shim_pms.rs:10443-11329`,
   `shim_trailer.rs:950-1131`).
 
-Focused host loops: `make test-crate C=plx_pmsshim` (add `T=<filter>` for a module),
+Focused host loops: `make test-crate` does not accept `plx_pmsshim`/`plx_nuvio_store`, so run
+their suites directly from `rust-modules/` — `cargo test --lib -p plx_pmsshim` and
+`-p plx_nuvio_store` (with `PATH` set to the cargo bin; the pinned toolchain in
+`rust-modules/rust-toolchain.toml` applies) — plus
 `make check-nodef` for the shipping feature set; an ARM `make` is required before claiming the target
 still builds (`docs/nuvio/AGENTS.md:81-90`). The two ignored engine tests run through
 `tools/host-engine-check.sh`. Device results belong to the owner and are recorded in

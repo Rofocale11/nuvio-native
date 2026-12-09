@@ -52,7 +52,11 @@ pub fn tmdb_image_base() -> &'static str {
     }).as_str()
 }
 
-type ResponseCache = Mutex<HashMap<(String, String), (Instant, Value)>>;
+/// Cached responses are shared, never deep-cloned: a hit is an `Arc` pointer copy and
+/// the caller deserializes from the borrowed `Value`. A details payload is ~150 KB, so
+/// the old `Value::clone()` per hit (plus a second clone into the cache on a miss)
+/// dominated the cache-hit path.
+type ResponseCache = Mutex<HashMap<(String, String), (Instant, Arc<Value>)>>;
 
 fn shared_cache() -> Arc<ResponseCache> {
     static CACHE: OnceLock<Arc<ResponseCache>> = OnceLock::new();
@@ -378,8 +382,18 @@ impl TmdbClient {
     /// the old fork's constructor — `None` when no key is configured, so a caller
     /// can skip the lookup entirely instead of checking `configured()`.
     pub fn from_env() -> Option<Self> {
-        let client = Self::new();
-        client.configured().then_some(client)
+        // Resolve the env configuration once per process instead of re-reading the
+        // environment at every one of the shim's ~19 call sites. Safe because nothing
+        // mutates `TMDB_API_KEY`/`TMDB_API_BASE` in-process: production carries the key
+        // at compile time (`option_env!`), the host harness sets the env on the child
+        // before exec, no test writes these vars (tests construct field-direct clients
+        // or call `new()`, which keeps its per-call read), and `tmdb_image_base`
+        // already freezes `TMDB_IMAGE_BASE` the same way.
+        static CLIENT: OnceLock<Option<TmdbClient>> = OnceLock::new();
+        CLIENT.get_or_init(|| {
+            let client = Self::new();
+            client.configured().then_some(client)
+        }).clone()
     }
 
     /// Uses the compiled-in or runtime `TMDB_API_KEY`; an unset or blank key disables every lookup.
@@ -419,7 +433,7 @@ impl TmdbClient {
 
     /// The single door to the cache and the HTTP client. An unconfigured client never reaches the
     /// HTTP door, so an unset key makes no request at all.
-    fn cached(&self, path: &str) -> Result<Value> {
+    fn cached(&self, path: &str) -> Result<Arc<Value>> {
         if !self.configured() {
             return Err(Error::NoAddon);
         }
@@ -432,7 +446,8 @@ impl TmdbClient {
 
     fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
         let body = self.cached(path)?;
-        serde_json::from_value(body).map_err(|error| Error::Parse(error.to_string()))
+        // Deserialize from the borrowed cached `Value` — no deep clone on a hit or a miss.
+        T::deserialize(&*body).map_err(|error| Error::Parse(error.to_string()))
     }
 
     /// `/movie/{id}` with [`DETAIL_APPENDS_TILE`] — one request for the cast, related films, title
@@ -554,7 +569,7 @@ fn cached_json<F>(
     flights: &Flights,
     key: (String, String),
     mut fetch: F,
-) -> Result<Value>
+) -> Result<Arc<Value>>
 where
     F: FnMut() -> Result<Value>,
 {
@@ -565,7 +580,7 @@ where
             .get(&key)
         {
             if at.elapsed() < CACHE_TTL {
-                return Ok(value.clone());
+                return Ok(Arc::clone(value));
             }
         }
 
@@ -593,7 +608,7 @@ where
             continue;
         }
 
-        let result = fetch();
+        let result = fetch().map(Arc::new);
         if let Ok(value) = &result {
             let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
             if cache.len() >= 512 {
@@ -602,7 +617,7 @@ where
                     cache.clear();
                 }
             }
-            cache.insert(key.clone(), (Instant::now(), value.clone()));
+            cache.insert(key.clone(), (Instant::now(), Arc::clone(value)));
         }
         // Retire the key before waking waiters: anyone arriving after this point sees the fresh
         // cache on their first check, or claims a brand-new flight if the fetch failed.
@@ -752,6 +767,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(first, second);
+        assert!(Arc::ptr_eq(&first, &second), "a hit must return the cached Arc, not a deep clone");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 

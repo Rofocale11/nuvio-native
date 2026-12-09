@@ -46,7 +46,10 @@ const IDLE: Duration = Duration::from_secs(3);
 struct FactsFill {
     /// `None` once the queue is full; the receiver owns the worker.
     tx: Mutex<Option<mpsc::SyncSender<(String, String)>>>,
-    seen: Mutex<HashSet<(String, String)>>,
+    // Nested by type so the membership check borrows (`&str` keys) and a repaint of an
+    // already-asked title allocates nothing; the owned tuple set forced two `to_string`s
+    // per row per repaint just to learn the title was already queued.
+    seen: Mutex<std::collections::HashMap<Box<str>, HashSet<Box<str>>>>,
 }
 
 static FILL: OnceLock<FactsFill> = OnceLock::new();
@@ -58,7 +61,7 @@ static FILL: OnceLock<FactsFill> = OnceLock::new();
 pub(crate) fn install(backend: Arc<dyn Backend>, metas: Arc<MetaCache>, content_gen: Arc<AtomicU64>) {
     let (tx, rx) = mpsc::sync_channel::<(String, String)>(QUEUE_MAX);
     Worker::spawn(backend, metas, content_gen, rx);
-    let _ = FILL.set(FactsFill { tx: Mutex::new(Some(tx)), seen: Mutex::new(HashSet::new()) });
+    let _ = FILL.set(FactsFill { tx: Mutex::new(Some(tx)), seen: Mutex::new(std::collections::HashMap::new()) });
 }
 
 /// Forget which titles were asked. Called when the addon set changes and [`MetaCache`] is
@@ -75,21 +78,36 @@ pub(crate) fn reset() {
 /// Ask for one title's facts, at most once per process.
 pub(crate) fn want(type_: &str, id: &str) {
     let Some(fill) = FILL.get() else { return };
+    want_in(fill, type_, id);
+}
+
+/// The queueing half of [`want`], over an explicit fill so a test can observe the queue
+/// without the process-global worker. Returns whether the title was enqueued. The seen
+/// check borrows both strings; allocations happen only for a title asked for the first
+/// time (and, on a full queue, for the job that is then dropped and un-marked).
+fn want_in(fill: &FactsFill, type_: &str, id: &str) -> bool {
     let mut seen = fill.seen.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.len() >= SEEN_MAX {
+    let total: usize = seen.values().map(HashSet::len).sum();
+    if total >= SEEN_MAX {
         seen.clear();
     }
-    if !seen.insert((type_.to_string(), id.to_string())) {
-        return;
+    if seen.get(type_).is_some_and(|ids| ids.contains(id)) {
+        return false;
     }
+    seen.entry(Box::from(type_)).or_default().insert(Box::from(id));
     let mut tx = fill.tx.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tx) = tx.as_ref() {
         // A full queue drops the job; the `seen` entry keeps a repaint from hammering it.
         if tx.try_send((type_.to_string(), id.to_string())).is_err() {
-            seen.remove(&(type_.to_string(), id.to_string()));
+            if let Some(ids) = seen.get_mut(type_) {
+                ids.remove(id);
+            }
+            return false;
         }
+        true
     } else {
         drop(tx.take());
+        false
     }
 }
 
@@ -139,21 +157,18 @@ impl Worker {
     ///
     /// The first provider can be authoritative for a runtime and silent about the certificate
     /// (Cinemeta sends `runtime`, no `certification`), which is exactly the case that left Age
-    /// rating blank. So a meta without a rating is followed by one more query
-    /// ([`Backend::meta_with_rating`]) and the *rated* answer replaces it. An addon that names
-    /// neither fact is not cached, so a later launch may ask once more rather than pinning an
-    /// empty row for a movie's 30-day TTL.
+    /// rating blank. So one candidate pass collects the first answer and the first rated
+    /// answer together ([`Backend::meta_and_rated`]) and the *rated* answer replaces the
+    /// first, as the old second query did — minus the second round of downloads. An addon
+    /// that names neither fact is not cached, so a later launch may ask once more rather
+    /// than pinning an empty row for a movie's 30-day TTL.
     fn fill_one(backend: &dyn Backend, metas: &Arc<MetaCache>, type_: &str, id: &str) -> bool {
         let cached = metas.get(type_, id);
         if cached.as_deref().is_some_and(has_rating) {
             return false;
         }
-        let mut meta = backend.meta(type_, id);
-        if !meta.as_ref().is_some_and(has_rating) {
-            if let Some(rated) = backend.meta_with_rating(type_, id) {
-                meta = Some(rated);
-            }
-        }
+        let (first, rated) = backend.meta_and_rated(type_, id);
+        let meta = rated.or(first);
         let Some(meta) = meta else { return false };
         // Write when there is something the row did not have: a rating, or a runtime where the
         // cached row had none. Re-inserting the same unrated answer every launch is churn.
@@ -208,6 +223,56 @@ mod tests {
         fn meta_with_rating(&self, _type_: &str, _id_: &str) -> Option<Meta> {
             self.rating_calls.fetch_add(1, Ordering::SeqCst);
             self.rated.clone()
+        }
+        fn streams(
+            &self,
+            _type_: &str,
+            _id: &str,
+            _deadline: Duration,
+            _on_batch: &mut dyn FnMut(&[plx_stremio::model::Stream]),
+        ) -> Vec<plx_stremio::model::Stream> {
+            Vec::new()
+        }
+        fn subtitles(&self, _type_: &str, _id: &str) -> Vec<plx_stremio::model::Subtitle> {
+            Vec::new()
+        }
+    }
+
+    /// A backend with the single-pass seam: counts passes, and fails the test if the
+    /// worker falls back to the old two-call shape (`meta` + `meta_with_rating`).
+    struct SinglePass {
+        passes: AtomicUsize,
+        legacy: AtomicUsize,
+        first: Option<Meta>,
+        rated: Option<Meta>,
+    }
+
+    impl Backend for SinglePass {
+        fn catalogs(&self) -> Vec<crate::shim_backend::CatalogInfo> {
+            Vec::new()
+        }
+        fn catalog_page(
+            &self,
+            _key: &str,
+            _skip: u32,
+            _genre: Option<&str>,
+        ) -> Result<Vec<plx_stremio::model::MetaPreview>, ()> {
+            Ok(Vec::new())
+        }
+        fn search(&self, _query: &str) -> Vec<(crate::shim_backend::CatalogInfo, Vec<plx_stremio::model::MetaPreview>)> {
+            Vec::new()
+        }
+        fn meta(&self, _type_: &str, _id_: &str) -> Option<Meta> {
+            self.legacy.fetch_add(1, Ordering::SeqCst);
+            self.first.clone()
+        }
+        fn meta_with_rating(&self, _type_: &str, _id_: &str) -> Option<Meta> {
+            self.legacy.fetch_add(1, Ordering::SeqCst);
+            self.rated.clone()
+        }
+        fn meta_and_rated(&self, _type_: &str, _id_: &str) -> (Option<Meta>, Option<Meta>) {
+            self.passes.fetch_add(1, Ordering::SeqCst);
+            (self.first.clone(), self.rated.clone())
         }
         fn streams(
             &self,
@@ -313,5 +378,72 @@ mod tests {
         assert_eq!(cached.runtime.as_deref(), Some("136 min"));
         assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
         assert_eq!(backend.rating_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// **One pass per title**: the worker asks `meta_and_rated` once — never the legacy
+    /// `meta`/`meta_with_rating` pair — takes the rated answer's certificate, and an
+    /// answer with neither fact (or no answer at all) still caches nothing.
+    #[test]
+    fn one_pass_collects_the_rated_answer_and_caches_nothing_without_a_fact() {
+        let backend = SinglePass {
+            passes: AtomicUsize::new(0),
+            legacy: AtomicUsize::new(0),
+            first: Some(meta(Some("136 min"), None)),
+            rated: Some(meta(Some("136 min"), Some("R"))),
+        };
+        let metas = MetaCache::open(None);
+        assert!(Worker::fill_one(&backend, &metas, "movie", "tt-single"));
+        let cached = metas.get("movie", "tt-single").expect("the rated answer landed");
+        assert_eq!(cached.certification.as_deref(), Some("R"));
+        assert_eq!(backend.passes.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.legacy.load(Ordering::SeqCst), 0, "the two-call shape must not be used");
+
+        let unrated = SinglePass {
+            passes: AtomicUsize::new(0),
+            legacy: AtomicUsize::new(0),
+            first: Some(meta(None, None)),
+            rated: None,
+        };
+        assert!(!Worker::fill_one(&unrated, &metas, "movie", "tt-blank"));
+        assert!(metas.get("movie", "tt-blank").is_none(), "an answer with no fact caches nothing");
+        assert_eq!(unrated.passes.load(Ordering::SeqCst), 1);
+
+        let missing = SinglePass {
+            passes: AtomicUsize::new(0),
+            legacy: AtomicUsize::new(0),
+            first: None,
+            rated: None,
+        };
+        assert!(!Worker::fill_one(&missing, &metas, "movie", "tt-missing"));
+        assert!(metas.get("movie", "tt-missing").is_none(), "a meta-less title is still skipped");
+        assert_eq!(missing.passes.load(Ordering::SeqCst), 1);
+    }
+
+    /// A repaint asks for the same titles again; the borrowed seen-check must enqueue each
+    /// distinct title exactly once and never a second copy.
+    #[test]
+    fn want_enqueues_each_title_exactly_once() {
+        let (tx, rx) = mpsc::sync_channel(8);
+        let fill = FactsFill {
+            tx: Mutex::new(Some(tx)),
+            seen: Mutex::new(std::collections::HashMap::new()),
+        };
+        assert!(want_in(&fill, "movie", "tt1"));
+        assert!(!want_in(&fill, "movie", "tt1"), "a repaint must not re-enqueue");
+        assert!(!want_in(&fill, "movie", "tt1"));
+        assert!(want_in(&fill, "series", "tt1"), "the type is part of the identity");
+        assert!(want_in(&fill, "movie", "tt2"));
+        let mut queued: Vec<(String, String)> = Vec::new();
+        while let Ok(job) = rx.try_recv() {
+            queued.push(job);
+        }
+        assert_eq!(
+            queued,
+            vec![
+                ("movie".to_string(), "tt1".to_string()),
+                ("series".to_string(), "tt1".to_string()),
+                ("movie".to_string(), "tt2".to_string()),
+            ]
+        );
     }
 }

@@ -12,7 +12,8 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -326,15 +327,187 @@ fn content_key_of(key: &str) -> Option<&str> {
     key.strip_prefix(crate::shim_media::TORRENT_SCHEME)
 }
 
+/// Debounce for the background probe-cache saver: a burst of newly probed files
+/// coalesces into one whole-file write. Loss inside this window only costs a
+/// re-probe (the entries are a cache; failures were never persisted), so the
+/// window can be short — one second.
+const PROBE_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
-pub struct ProbeCache {
-    prober: Mutex<Option<Prober>>,
+struct ProbeSaverState {
+    pending: bool,
+    dirty_since: Option<Instant>,
+    shutdown: bool,
+    saved_gen: u64,
+}
+
+/// The shared half of [`ProbeCache`] the background saver thread holds: the same
+/// shape as the watch store's saver (`shim_store::WatchShared`) — state behind
+/// a locker, a condvar, a generation counter, and a save mutex that serializes
+/// snapshot capture + write so a later snapshot is never older than an earlier
+/// one. A second, divergent design would only drift; this mirrors it on the
+/// probe cache's own fields (a `done` map + a file path, not a redb snapshot).
+struct ProbeCore {
     done: Mutex<HashMap<String, (Instant, Result<ProbeInfo, String>)>>,
-    /// One probe per URL at a time: a second asker waits on the first.
-    inflight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Where content-keyed entries persist. `None` (tests, the host bin, an unwritable device)
     /// keeps the cache in RAM only — persistence is an optimisation, never a requirement.
     disk: Mutex<Option<PathBuf>>,
+    saver_state: Mutex<ProbeSaverState>,
+    saver_cond: Condvar,
+    save_mutex: Mutex<()>,
+    gen: AtomicU64,
+    writes: AtomicU64,
+    saver_failed: AtomicBool,
+    /// Debounce window in milliseconds (atomic so a test can widen it after `attach`).
+    debounce_ms: AtomicU64,
+}
+
+impl Default for ProbeCore {
+    fn default() -> Self {
+        ProbeCore {
+            done: Mutex::new(HashMap::new()),
+            disk: Mutex::new(None),
+            saver_state: Mutex::new(ProbeSaverState::default()),
+            saver_cond: Condvar::new(),
+            save_mutex: Mutex::new(()),
+            gen: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            saver_failed: AtomicBool::new(false),
+            debounce_ms: AtomicU64::new(PROBE_SAVE_DEBOUNCE.as_millis() as u64),
+        }
+    }
+}
+
+impl ProbeCore {
+    fn lock_saver(&self) -> std::sync::MutexGuard<'_, ProbeSaverState> {
+        self.saver_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn mark_dirty(&self) {
+        self.gen.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut st = self.lock_saver();
+            if !st.pending {
+                st.pending = true;
+                st.dirty_since = Some(Instant::now());
+            }
+        }
+        self.saver_cond.notify_all();
+    }
+
+    /// Snapshot (under the `done` lock), serialize and atomically replace the file,
+    /// all under `save_mutex` so captures are ordered. Inserts that land during the
+    /// write bump `gen` past `saved_gen`, so they stay pending for the next pass and
+    /// this older snapshot can never resurrect a trimmed entry or drop a newer one:
+    /// it is written whole, then immediately superseded by the newer pending pass.
+    /// Trimmed/evicted entries are simply absent from the snapshot taken after trim.
+    fn save_now(&self) -> bool {
+        let _g = self.save_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let gen = self.gen.load(Ordering::SeqCst);
+        {
+            let st = self.lock_saver();
+            if st.saved_gen >= gen && gen != 0 {
+                return false;
+            }
+        }
+        let Some(path) = self.disk.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return false;
+        };
+        let keep: HashMap<String, ProbeInfo> = {
+            let g = self.done.lock().unwrap_or_else(|e| e.into_inner());
+            g.iter()
+                .filter(|(k, (_, r))| content_key_of(k).is_some() && r.is_ok())
+                .filter_map(|(k, (_, r))| r.as_ref().ok().map(|p| (k.clone(), p.clone())))
+                .collect()
+        };
+        let Ok(bytes) = serde_json::to_vec(&keep) else { return false };
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_err() {
+            return false;
+        }
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            plx_base::eventlog::log(&format!("probe cache: could not save {}: {e}", path.display()));
+            return false;
+        }
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        let mut st = self.lock_saver();
+        st.saved_gen = gen;
+        if self.gen.load(Ordering::SeqCst) == gen {
+            st.pending = false;
+            st.dirty_since = None;
+        } else if st.pending {
+            st.dirty_since = Some(Instant::now());
+        }
+        true
+    }
+}
+
+/// The single background saver (watch-saver shape): wait for the debounce
+/// deadline, flush, repeat; on shutdown flush once more and exit.
+fn probe_saver_loop(core: Arc<ProbeCore>) {
+    loop {
+        {
+            let mut st = core.lock_saver();
+            loop {
+                if st.shutdown && !st.pending {
+                    return;
+                }
+                if st.shutdown {
+                    break;
+                }
+                if !st.pending {
+                    st = match core.saver_cond.wait(st) {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    continue;
+                }
+                let deadline = st
+                    .dirty_since
+                    .map(|t| t + Duration::from_millis(core.debounce_ms.load(Ordering::SeqCst)))
+                    .unwrap_or_else(Instant::now);
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                st = match core.saver_cond.wait_timeout(st, deadline - now) {
+                    Ok((g, _)) => g,
+                    Err(e) => e.into_inner().0,
+                };
+            }
+        }
+        core.save_now();
+    }
+}
+
+#[derive(Default)]
+pub struct ProbeCache {
+    prober: Mutex<Option<Prober>>,
+    core: Arc<ProbeCore>,
+    /// One probe per URL at a time: a second asker waits on the first.
+    inflight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    save_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for ProbeCache {
+    fn drop(&mut self) {
+        {
+            let mut st = self.core.lock_saver();
+            st.shutdown = true;
+        }
+        self.core.saver_cond.notify_all();
+        let handle = self.save_handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match handle {
+            Some(h) => {
+                let _ = h.join();
+            }
+            None => {
+                // No saver ever spawned (never attached, or spawn failed): flush
+                // synchronously on the way out if anything is pending on disk.
+                self.core.save_now();
+            }
+        }
+    }
 }
 
 impl ProbeCache {
@@ -357,7 +530,7 @@ impl ProbeCache {
             .and_then(|b| serde_json::from_slice::<HashMap<String, ProbeInfo>>(&b).ok())
             .unwrap_or_default();
         if !loaded.is_empty() {
-            let mut g = self.done.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.core.done.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             for (k, v) in loaded.into_iter().take(MAX_ENTRIES) {
                 if content_key_of(&k).is_some() {
@@ -366,7 +539,41 @@ impl ProbeCache {
             }
             trim(&mut g, now);
         }
-        *self.disk.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+        *self.core.disk.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+        // Start the single debounced saver now that there is somewhere to write.
+        let mut handle = self.save_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if handle.is_none() && !self.core.saver_failed.load(Ordering::SeqCst) {
+            let core = Arc::clone(&self.core);
+            match std::thread::Builder::new().name("pmsshim-probe-save".into()).spawn(move || {
+                probe_saver_loop(core)
+            }) {
+                Ok(h) => *handle = Some(h),
+                Err(_) => self.core.saver_failed.store(true, Ordering::SeqCst),
+            }
+        }
+    }
+
+    /// Coalesce a newly probed entry into the background saver's next pass
+    /// instead of writing the whole file on the probing thread. Falls back to a
+    /// synchronous save when no saver thread could start.
+    fn schedule_save(&self) {
+        if self.core.saver_failed.load(Ordering::SeqCst) {
+            self.core.gen.fetch_add(1, Ordering::SeqCst);
+            self.core.save_now();
+        } else {
+            self.core.mark_dirty();
+        }
+    }
+
+    /// Flush any pending save now (the saver's own path, and the test seam).
+    #[allow(dead_code)]
+    pub(crate) fn flush_save(&self) -> bool {
+        self.core.save_now()
+    }
+
+    #[cfg(test)]
+    fn durable_writes(&self) -> u64 {
+        self.core.writes.load(Ordering::SeqCst)
     }
 
     /// A cached answer, without probing.
@@ -377,7 +584,7 @@ impl ProbeCache {
     /// A cached answer under an explicit key, without probing. A content key never expires (the
     /// infohash fixes the bytes); a URL key lasts [`PROBE_TTL`].
     pub fn cached_keyed(&self, key: &str) -> Option<Result<ProbeInfo, String>> {
-        let g = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.core.done.lock().unwrap_or_else(|e| e.into_inner());
         g.get(key)
             .filter(|(at, _)| content_key_of(key).is_some() || at.elapsed() < PROBE_TTL)
             .map(|(_, r)| r.clone())
@@ -410,6 +617,55 @@ impl ProbeCache {
         }
     }
 
+    /// The `inflight` key `marker`/`url` probe under (see [`cached_for`](Self::cached_for)).
+    fn inflight_key(&self, marker: &str, file_idx: Option<u32>, url: &str) -> String {
+        match content_key(marker, file_idx) {
+            Some(key) => key,
+            None => cache_key(url),
+        }
+    }
+
+    /// Whether a probe for this stream is already running (or claimed by a
+    /// pre-probe thread that has not started yet). The detail read's
+    /// pre-probe spawn checks this — and [`claim_for`](Self::claim_for) —
+    /// instead of only the `done` cache, because the in-flight window lasts
+    /// up to [`PROBE_DEADLINE`] and every concurrent detail read used to
+    /// spawn another thread that then queued on this key's gate.
+    pub fn inflight_for(&self, marker: &str, file_idx: Option<u32>, url: &str) -> bool {
+        let key = self.inflight_key(marker, file_idx, url);
+        self.inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&key)
+    }
+
+    /// Claim the in-flight slot for this stream if nobody holds it. `true`
+    /// for the one caller that claimed it (which must then probe or
+    /// [`release_claim_for`](Self::release_claim_for) if it cannot), `false`
+    /// when a probe is already running/claimed. The claim only registers the
+    /// per-key gate [`probe_keyed`](Self::probe_keyed) reuses; it does not
+    /// hold the gate lock, so a decision-time probe that finds the gate
+    /// still serialises on the pre-probe thread's probe as before.
+    pub fn claim_for(&self, marker: &str, file_idx: Option<u32>, url: &str) -> bool {
+        let key = self.inflight_key(marker, file_idx, url);
+        let mut g = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if g.contains_key(&key) {
+            return false;
+        }
+        g.insert(key, Arc::new(Mutex::new(())));
+        true
+    }
+
+    /// Drop a claim whose thread never spawned (see
+    /// [`claim_for`](Self::claim_for)).
+    pub fn release_claim_for(&self, marker: &str, file_idx: Option<u32>, url: &str) {
+        let key = self.inflight_key(marker, file_idx, url);
+        self.inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
     /// Probe (or wait for the probe already running). `None` when no prober is installed (host
     /// runs of the bin, tests): the caller keeps the label guesses.
     ///
@@ -440,13 +696,13 @@ impl ProbeCache {
         // would turn a slow start into a permanent one.
         let cacheable = r.is_ok() || (!content && !url.contains("googlevideo.com"));
         if cacheable {
-            let mut g = self.done.lock().unwrap_or_else(|e| e.into_inner());
+            let mut g = self.core.done.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             g.insert(key.to_string(), (now, r.clone()));
             trim(&mut g, now);
             drop(g);
             if content {
-                self.save();
+                self.schedule_save();
             }
         }
         self.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
@@ -457,33 +713,12 @@ impl ProbeCache {
     /// waiting 30 minutes.
     #[cfg(test)]
     fn age(&self, d: Duration) {
-        let mut g = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.core.done.lock().unwrap_or_else(|e| e.into_inner());
         for (at, _) in g.values_mut() {
             *at = at.checked_sub(d).unwrap_or(*at);
         }
     }
 
-    /// Write the content-keyed entries out atomically (temp + rename), so a half-written file is
-    /// never loaded. Called once per newly probed file, not per request.
-    fn save(&self) {
-        let Some(path) = self.disk.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-            return;
-        };
-        let keep: HashMap<String, ProbeInfo> = {
-            let g = self.done.lock().unwrap_or_else(|e| e.into_inner());
-            g.iter()
-                .filter(|(k, (_, r))| content_key_of(k).is_some() && r.is_ok())
-                .filter_map(|(k, (_, r))| r.as_ref().ok().map(|p| (k.clone(), p.clone())))
-                .collect()
-        };
-        let Ok(bytes) = serde_json::to_vec(&keep) else { return };
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            if let Err(e) = std::fs::rename(&tmp, &path) {
-                plx_base::eventlog::log(&format!("probe cache: could not save {}: {e}", path.display()));
-            }
-        }
-    }
 }
 
 /// Hold at most [`MAX_ENTRIES`], dropping the oldest first. Expiry alone never bounded the map: a
@@ -937,6 +1172,41 @@ mod tests {
         assert!(again.probe_for(marker, Some(0), url).is_some());
     }
 
+    #[test]
+    fn probe_saves_coalesce_and_never_resurrect_an_evicted_entry() {
+        let dir = std::env::temp_dir().join(format!("pmsshim-probe-coalesce-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(PROBE_CACHE_FILE);
+        let cache = ProbeCache::default();
+        cache.core.debounce_ms.store(3_600_000, Ordering::SeqCst);
+        cache.attach(path.clone());
+        cache.set_prober(Arc::new(|_u: &str, _d| Ok(ProbeInfo { container: "mkv".into(), ..Default::default() })));
+        for i in 0..8u32 {
+            let marker = format!("torrent:{i:040x}");
+            let _ = cache.probe_for(&marker, Some(0), "http://127.0.0.1:1/stream/aa");
+        }
+        assert_eq!(cache.durable_writes(), 0, "a burst inside the debounce writes nothing yet");
+        assert!(cache.flush_save(), "flush writes the coalesced snapshot once");
+        assert_eq!(cache.durable_writes(), 1);
+        assert!(!cache.flush_save(), "a second flush with no new generation is a no-op");
+        // An insert landing after a snapshot is pending, not lost, and a later
+        // flush carries it (generation check) without resurrecting evictions:
+        // evict the oldest by overflowing, flush, reload — the evicted key stays gone.
+        for i in 8..(MAX_ENTRIES + 4) {
+            let marker = format!("torrent:{i:040x}");
+            let _ = cache.probe_for(&marker, Some(0), "http://127.0.0.1:1/stream/aa");
+        }
+        assert!(cache.flush_save());
+        drop(cache);
+        let again = ProbeCache::default();
+        again.attach(path.clone());
+        let oldest = "torrent:0000000000000000000000000000000000000000";
+        assert!(again.cached_for(oldest, Some(0), "http://127.0.0.1:1/stream/aa").is_none(), "evicted entries are not resurrected");
+        let newest = format!("torrent:{:040x}", MAX_ENTRIES + 3);
+        assert!(again.cached_for(&newest, Some(0), "http://127.0.0.1:1/stream/aa").is_some());
+    }
+
     /// `PROBE_TTL` alone never bounded the map: a long session keeps every entry fresh, so the
     /// ceiling has to evict by age.
     #[test]
@@ -949,7 +1219,7 @@ mod tests {
             let marker = format!("torrent:{i:040x}");
             let _ = cache.probe_for(&marker, Some(0), "http://127.0.0.1:1/stream/aa");
         }
-        let len = cache.done.lock().unwrap().len();
+        let len = cache.core.done.lock().unwrap().len();
         assert_eq!(len, MAX_ENTRIES, "the ceiling holds");
         let oldest = "torrent:0000000000000000000000000000000000000000";
         assert!(cache.cached_for(oldest, Some(0), "http://127.0.0.1:1/stream/aa").is_none(), "oldest evicted");

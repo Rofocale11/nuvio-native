@@ -3,6 +3,7 @@
 //! and for running the simulator with no network.
 
 use plx_stremio::model::{Meta, MetaPreview, Stream, Subtitle};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
@@ -120,6 +121,21 @@ pub trait Backend: Send + Sync {
     fn meta_with_rating(&self, _type_: &str, _id_: &str) -> Option<Meta> {
         None
     }
+    /// One pass for both answers the facts worker needs: the first meta answer and the first
+    /// **rated** answer, in the same candidate order [`Self::meta`] /
+    /// [`Self::meta_with_rating`] walk. The default preserves the two-call behaviour for
+    /// fakes; [`AddonBackend`] overrides it with a single candidate walk, so an unrated first
+    /// answer (Cinemeta carries no certificate) no longer re-downloads every meta a second
+    /// time. When the first answer is itself rated the two are the same meta.
+    fn meta_and_rated(&self, type_: &str, id: &str) -> (Option<Meta>, Option<Meta>) {
+        let first = self.meta(type_, id);
+        let rated = if first.as_ref().is_some_and(has_rating) {
+            first.clone()
+        } else {
+            self.meta_with_rating(type_, id)
+        };
+        (first, rated)
+    }
     /// Poster provider; fake/other backends retain their supplied artwork.
     fn poster(&self, _id: &str, original: Option<&str>) -> Option<String> { original.map(str::to_string) }
     /// Streams for a movie (`id`) or an episode (the video id), progressively through `on_batch`.
@@ -177,7 +193,47 @@ pub fn apply_addon_overrides(
 /// The user's addons. Swappable at run time ([`AddonBackend::replace`]) so Settings can install,
 /// remove or re-import addons without restarting the shim.
 pub struct AddonBackend {
-    set: RwLock<plx_stremio::addons::AddonSet>,
+    // Shared, not cloned per operation: a snapshot is an `Arc` pointer copy, and a
+    // replace installs a whole new set (copy-on-write at the replace boundary — every
+    // mutation path already built a fresh owned set and called `replace`).
+    set: RwLock<Arc<plx_stremio::addons::AddonSet>>,
+}
+
+fn has_rating(meta: &Meta) -> bool {
+    meta.certification.as_deref().is_some_and(|c| !c.trim().is_empty())
+}
+
+/// First answer and first rated answer from one lazy walk of candidate answers (`None` =
+/// the candidate failed). Stops at the first rated answer: that is exactly the union of
+/// `AddonSet::meta` (stops at the first answer) and the rated walk (stops at the first
+/// rated one), without re-asking the candidates the first walk already downloaded.
+fn first_and_rated_from(answers: impl IntoIterator<Item = Option<Meta>>) -> (Option<Meta>, Option<Meta>) {
+    let mut first: Option<Meta> = None;
+    for answer in answers {
+        let Some(meta) = answer else { continue };
+        if first.is_none() {
+            if has_rating(&meta) {
+                let rated = meta.clone();
+                return (Some(meta), Some(rated));
+            }
+            first = Some(meta);
+        } else if has_rating(&meta) {
+            return (first, Some(meta));
+        }
+    }
+    (first, None)
+}
+
+fn first_and_rated_in(
+    set: &plx_stremio::addons::AddonSet,
+    type_: &str,
+    id: &str,
+) -> (Option<Meta>, Option<Meta>) {
+    first_and_rated_from(
+        set.meta_candidates(type_, id)
+            .into_iter()
+            .map(|(i, t)| set.meta_from(i, &t, id).ok()),
+    )
 }
 
 /// The last-resort metadata providers, tried only after **every installed addon** failed to answer
@@ -203,17 +259,7 @@ fn rated_meta(
     type_: &str,
     id: &str,
 ) -> Option<Meta> {
-    for (i, t) in set.meta_candidates(type_, id) {
-        let Ok(meta) = set.meta_from(i, &t, id) else { continue };
-        if meta
-            .certification
-            .as_deref()
-            .is_some_and(|c| !c.trim().is_empty())
-        {
-            return Some(meta);
-        }
-    }
-    None
+    first_and_rated_in(set, type_, id).1
 }
 
 fn fallback_set() -> &'static plx_stremio::addons::AddonSet {
@@ -249,17 +295,21 @@ fn log_search_fallback_once() {
 
 impl AddonBackend {
     pub fn new(set: plx_stremio::addons::AddonSet) -> AddonBackend {
-        AddonBackend { set: RwLock::new(set) }
+        AddonBackend { set: RwLock::new(Arc::new(set)) }
     }
     pub fn replace(&self, set: plx_stremio::addons::AddonSet) {
-        *self.set.write().unwrap_or_else(|e| e.into_inner()) = set;
+        *self.set.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(set);
     }
-    pub fn snapshot(&self) -> plx_stremio::addons::AddonSet {
+    /// The live set, shared. Callers that need to mutate (install/remove/refresh) clone
+    /// the pointee into an owned set, mutate that, and `replace` it — the copy-on-write
+    /// boundary every mutation path already used — so a snapshot a reader holds is never
+    /// mutated under it.
+    pub fn snapshot(&self) -> Arc<plx_stremio::addons::AddonSet> {
         self.set.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn apply_overrides(&self, overrides: &serde_json::Map<String, serde_json::Value>) -> bool {
-        let mut set = self.snapshot();
+        let mut set = (*self.snapshot()).clone();
         if apply_addon_overrides(&mut set, overrides) {
             self.replace(set);
             true
@@ -337,11 +387,11 @@ impl Backend for AddonBackend {
     }
 
     fn catalogs(&self) -> Vec<CatalogInfo> {
-        let set = self.set.read().unwrap_or_else(|e| e.into_inner());
+        let set = self.snapshot();
         set.home_catalogs().iter().map(|c| info(&set, c)).collect()
     }
     fn all_catalogs(&self) -> Vec<CatalogInfo> {
-        let set = self.set.read().unwrap_or_else(|e| e.into_inner());
+        let set = self.snapshot();
         set.browse_catalogs().iter().map(|c| info(&set, c)).collect()
     }
     fn catalog_page(&self, key: &str, skip: u32, genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
@@ -394,6 +444,32 @@ impl Backend for AddonBackend {
                 .then(|| rated_meta(fallback_set(), type_, id))
                 .flatten()
         })
+    }
+    fn meta_and_rated(&self, type_: &str, id: &str) -> (Option<Meta>, Option<Meta>) {
+        let set = self.snapshot();
+        let (first, rated) = first_and_rated_in(&set, type_, id);
+        if rated.is_some() {
+            return (first, rated);
+        }
+        // No installed rated answer. The two old calls reached the baked providers from
+        // here in two different shapes, and both are preserved in one fallback walk:
+        // `meta` used it only when no installed addon answered at all (its first answer
+        // becomes `first`), while `meta_with_rating` used it whenever the installed set
+        // had no rated answer (its first rated answer becomes `rated`) — so an installed
+        // unrated first answer keeps its place AND can still be upgraded by a builtin.
+        if !(id.starts_with("tt") || id.starts_with("tmdb:")) {
+            return (first, rated);
+        }
+        let (fallback_first, fallback_rated) = first_and_rated_in(fallback_set(), type_, id);
+        match first {
+            Some(first) => (Some(first), fallback_rated),
+            None => {
+                if fallback_first.is_some() {
+                    log_fallback_once(type_, id);
+                }
+                (fallback_first, fallback_rated)
+            }
+        }
     }
     fn poster(&self, id: &str, original: Option<&str>) -> Option<String> {
         if id.strip_prefix("tt").is_some_and(|digits| digits.len() >= 7 && digits.bytes().all(|b| b.is_ascii_digit())) {
@@ -532,6 +608,30 @@ mod override_tests {
 }
 
 #[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    /// A snapshot is a pointer copy of the shared set: two snapshots are the same
+    /// allocation until `replace` installs a new one, and a held snapshot keeps
+    /// answering for the set it captured after a replace.
+    #[test]
+    fn snapshots_share_one_allocation_until_replaced() {
+        let backend = AddonBackend::new(plx_stremio::addons::AddonSet::defaults());
+        let one = backend.snapshot();
+        let two = backend.snapshot();
+        assert!(Arc::ptr_eq(&one, &two), "a snapshot must not deep-clone the set");
+        let mut set = (*backend.snapshot()).clone();
+        set.addons[0].disabled = true;
+        backend.replace(set);
+        let three = backend.snapshot();
+        assert!(!Arc::ptr_eq(&one, &three), "replace installs a new allocation");
+        assert!(Arc::ptr_eq(&three, &backend.snapshot()));
+        assert!(!one.addons[0].disabled, "the held snapshot keeps the set it captured");
+        assert!(three.addons[0].disabled, "install/remove/refresh is reflected after replace");
+    }
+}
+
+#[cfg(test)]
 mod rated_meta_tests {
     use super::*;
 
@@ -550,6 +650,57 @@ mod rated_meta_tests {
             ids.contains(&"com.nuvio.tmdb.catalogs"),
             "the baked Nuvio Catalog is a meta candidate: {ids:?}"
         );
+    }
+
+    fn rated_meta_of(runtime: Option<&str>, cert: Option<&str>, provider: &str) -> Meta {
+        Meta {
+            id: "tt1".into(),
+            runtime: runtime.map(str::to_string),
+            certification: cert.map(str::to_string),
+            provider: Some(provider.into()),
+            ..Default::default()
+        }
+    }
+
+    /// **One pass, both answers**: an unrated first candidate and a rated later one are
+    /// collected in a single walk that stops at the rated answer — the candidates after
+    /// it are never asked (the old second walk re-downloaded the ones before it).
+    #[test]
+    fn one_walk_collects_the_first_and_the_first_rated_answer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = AtomicUsize::new(0);
+        let candidates = [
+            None,
+            Some(rated_meta_of(Some("136 min"), None, "cinemeta")),
+            Some(rated_meta_of(Some("140 min"), Some("R"), "nuvio")),
+            Some(rated_meta_of(Some("150 min"), Some("PG"), "never-asked")),
+        ];
+        let (first, rated) = first_and_rated_from(candidates.iter().cloned().map(|c| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            c
+        }));
+        assert_eq!(first.unwrap().provider.as_deref(), Some("cinemeta"));
+        assert_eq!(rated.unwrap().provider.as_deref(), Some("nuvio"));
+        assert_eq!(asked.load(Ordering::SeqCst), 3, "the walk stops at the first rated answer");
+    }
+
+    /// A rated first answer is both answers, and nothing after it is asked; an all-unrated
+    /// walk yields the first answer and no rated one (the unrated result is unchanged).
+    #[test]
+    fn a_rated_first_answer_ends_the_walk_and_unrated_stays_unrated() {
+        let (first, rated) = first_and_rated_from([
+            Some(rated_meta_of(None, Some("PG-13"), "first")),
+            Some(rated_meta_of(None, Some("R"), "second")),
+        ]);
+        assert_eq!(first.as_ref().unwrap().provider.as_deref(), Some("first"));
+        assert_eq!(rated.as_ref().unwrap().provider.as_deref(), Some("first"));
+
+        let (first, rated) = first_and_rated_from([
+            None,
+            Some(rated_meta_of(Some("90 min"), None, "only")),
+        ]);
+        assert_eq!(first.unwrap().provider.as_deref(), Some("only"));
+        assert!(rated.is_none());
     }
 
     /// Network check, run by hand (`cargo test -p plx_pmsshim --lib rated_meta -- --ignored`),
