@@ -139,6 +139,147 @@ pub fn playable_url(stream: &Stream, streaming_server: Option<&str>) -> Option<S
     Some(playback_url(server, &hash, idx, &peer_sources(stream, &hash)))
 }
 
+/// Lowercased ASCII bytes for the filename scan below. Non-ASCII bytes pass
+/// through unchanged (they are never ASCII digits or pattern letters), so a
+/// UTF-8 path is scanned byte-wise without a lossy decode.
+fn ascii_lower_bytes(path: &str) -> Vec<u8> {
+    path.bytes().map(|b| b.to_ascii_lowercase()).collect()
+}
+
+/// Parse the ASCII digits at `start`, returning `(value, next_index)`. At most
+/// six digits: a longer run is a year/resolution-shaped number, not a season
+/// or episode a caller asks for, and capping the length keeps the value far
+/// from overflow.
+fn parse_digits(b: &[u8], start: usize) -> Option<(i64, usize)> {
+    let mut value: i64 = 0;
+    let mut i = start;
+    while i < b.len() && b[i].is_ascii_digit() {
+        value = value.checked_mul(10)?.checked_add(i64::from(b[i] - b'0'))?;
+        i += 1;
+    }
+    if i == start || i - start > 6 {
+        return None;
+    }
+    Some((value, i))
+}
+
+/// Skip the separators scene names put around a season/episode marker (`.`,
+/// `_`, `-`, space).
+fn skip_seps(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b'.' | b'_' | b'-' | b' ') {
+        i += 1;
+    }
+    i
+}
+
+/// A pattern may start at `i` only at a token boundary: the byte before it is
+/// not alphanumeric, so the `s` of "Shows" or a digit inside "1080p" cannot
+/// start a match.
+fn at_boundary(b: &[u8], i: usize) -> bool {
+    i == 0 || !b[i - 1].is_ascii_alphanumeric()
+}
+
+/// Does `path` name exactly this season and episode? The shared filename
+/// patterns for both torrent paths: the Node streaming server gets the pair
+/// as `guessFileIdx` (see [`resolve`]) and guesses on its side, while the
+/// in-process engine applies these same spellings locally via
+/// `sbengine::pick_file` — one implementation so the two paths cannot drift
+/// on what counts as the wanted episode. Recognised spellings:
+///
+/// * `S01E02` / `s1e2` (separators around the `e` allowed, e.g. `S01 E02`),
+/// * `Season 1 Episode 2` (and `Season 1 E2`),
+/// * `1x02`.
+///
+/// A negative season or episode never matches.
+pub fn file_matches_season_episode(path: &str, season: i64, episode: i64) -> bool {
+    if season < 0 || episode < 0 {
+        return false;
+    }
+    let b = ascii_lower_bytes(path);
+    for i in 0..b.len() {
+        if !at_boundary(&b, i) {
+            continue;
+        }
+        // `S<season><sep*><e><episode>`, and the `Season <n> Episode <n>` wording.
+        if b[i] == b's' {
+            if let Some((s, j)) = parse_digits(&b, skip_seps(&b, i + 1)) {
+                if s == season {
+                    let k = skip_seps(&b, j);
+                    if k < b.len() && b[k] == b'e' {
+                        if let Some((e, _)) = parse_digits(&b, skip_seps(&b, k + 1)) {
+                            if e == episode {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            if b[i..].starts_with(b"season") {
+                if let Some((s, j)) = parse_digits(&b, skip_seps(&b, i + 6)) {
+                    if s == season {
+                        let mut k = skip_seps(&b, j);
+                        if b[k..].starts_with(b"episode") {
+                            k += 7;
+                        } else if k < b.len() && b[k] == b'e' {
+                            k += 1;
+                        } else {
+                            continue;
+                        }
+                        if let Some((e, _)) = parse_digits(&b, skip_seps(&b, k)) {
+                            if e == episode {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // `<season>x<episode>`.
+        if b[i].is_ascii_digit() {
+            if let Some((s, j)) = parse_digits(&b, i) {
+                if s == season && j < b.len() && b[j] == b'x' {
+                    if let Some((e, _)) = parse_digits(&b, j + 1) {
+                        if e == episode {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Does `path` name this episode without a season (the `E02`, `EP02` or
+/// `Episode 2` spellings)? The fallback tier for a pack whose files name no
+/// season at all: [`file_matches_season_episode`] is tried first, so an
+/// `S01E02` in the same pack still wins over this looser reading. A negative
+/// episode never matches.
+pub fn file_matches_episode(path: &str, episode: i64) -> bool {
+    if episode < 0 {
+        return false;
+    }
+    let b = ascii_lower_bytes(path);
+    for i in 0..b.len() {
+        if b[i] != b'e' || !at_boundary(&b, i) {
+            continue;
+        }
+        let digits_at = if b[i..].starts_with(b"episode") {
+            i + 7
+        } else if b[i..].starts_with(b"ep") {
+            i + 2
+        } else {
+            i + 1
+        };
+        if let Some((e, _)) = parse_digits(&b, skip_seps(&b, digits_at)) {
+            if e == episode {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Resolve a torrent stream on a streaming server: always `POST /{hash}/create` first (the engine
 /// must exist before `GET /{hash}/{idx}` can stream), then the playback URL. `season`/`episode`
 /// let the server guess the episode file in a season pack. This is the only path that yields a
@@ -272,6 +413,33 @@ mod tests {
         let (_, request) = create_against("{}", &s);
         assert!(request.contains("\"infoHash\""), "the create names the torrent: {request}");
         assert!(request.contains("\"guessFileIdx\":false"), "a known idx guesses nothing: {request}");
+    }
+
+    #[test]
+    fn season_episode_filename_patterns_are_the_shared_spellings() {
+        // The spellings sbengine::pick_file and this module's Node-side guess agree on.
+        for p in [
+            "Show.S01E02.1080p.mkv",
+            "show.s1e2.mkv",
+            "Show.S01 E02.mkv",
+            "Show.1x02.mkv",
+            "Season 1/Show Season 1 Episode 2.mkv",
+            "Show Season 01 E02.mkv",
+        ] {
+            assert!(file_matches_season_episode(p, 1, 2), "S1E2 spelling: {p}");
+            assert!(!file_matches_season_episode(p, 1, 3), "wrong episode: {p}");
+            assert!(!file_matches_season_episode(p, 2, 2), "wrong season: {p}");
+        }
+        assert!(!file_matches_season_episode("Show.S02E02.mkv", 1, 2));
+        assert!(!file_matches_season_episode("movie.2024.1080p.mkv", 1, 2));
+        assert!(!file_matches_season_episode("Show.S01E02.mkv", -1, 2));
+        assert!(!file_matches_season_episode("Show.S01E02.mkv", 1, -2));
+        // Episode-only spellings, for packs whose files name no season.
+        assert!(file_matches_episode("Show.E02.mkv", 2));
+        assert!(file_matches_episode("Show.EP02.mkv", 2));
+        assert!(file_matches_episode("Show Episode 2.mkv", 2));
+        assert!(!file_matches_episode("Show.E03.mkv", 2));
+        assert!(!file_matches_episode("Show.E02.mkv", -2));
     }
 
     #[test]

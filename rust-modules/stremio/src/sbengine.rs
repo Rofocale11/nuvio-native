@@ -386,15 +386,75 @@ pub fn url_trim(buf: &[u8]) -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
+/// Pick which file of `files` to stream. Pure, so the season-pack rule is
+/// testable without the engine:
+///
+/// 1. an explicit `preferred_idx` (the stream's own `fileIdx`) wins when it is
+///    a valid index into `files`;
+/// 2. else, when the caller knows the wanted episode, the file whose path
+///    names that season+episode — then, for packs whose files name no season,
+///    the file whose path names that episode alone (the spellings are shared
+///    with the Node-side guesser in `crate::torrent`); among matches the
+///    largest wins, the same tiebreak the fallback below uses;
+/// 3. else the largest file (the usual season-pack heuristic for a pack whose
+///    files name no episode at all).
+///
+/// `None` only for an empty `files`. Negative season/episode values name no
+/// file and fall through to the largest-file rule, as does an out-of-range
+/// `preferred_idx`.
+pub fn pick_file(
+    files: &[EngineFile],
+    preferred_idx: Option<u32>,
+    season: Option<i64>,
+    episode: Option<i64>,
+) -> Option<usize> {
+    if files.is_empty() {
+        return None;
+    }
+    if let Some(i) = preferred_idx {
+        if (i as usize) < files.len() {
+            return Some(i as usize);
+        }
+    }
+    let paths: Vec<String> = files.iter().map(EngineFile::path_string).collect();
+    let largest_matching = |pred: &dyn Fn(&str) -> bool| {
+        files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| pred(&paths[*i]))
+            .max_by_key(|(_, f)| f.size)
+            .map(|(i, _)| i)
+    };
+    if let (Some(s), Some(e)) = (season, episode) {
+        if s >= 0 && e >= 0 {
+            if let Some(i) = largest_matching(&|p: &str| crate::torrent::file_matches_season_episode(p, s, e)) {
+                return Some(i);
+            }
+        }
+    }
+    if let Some(e) = episode {
+        if e >= 0 {
+            if let Some(i) = largest_matching(&|p: &str| crate::torrent::file_matches_episode(p, e)) {
+                return Some(i);
+            }
+        }
+    }
+    files
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, f)| f.size)
+        .map(|(i, _)| i)
+}
+
 /// Poll for a ready stream URL: `open` once, then `files` until metadata, then
 /// pick the file, then `stream` until `1`, then a short prebuffer wait until the
 /// engine has data to serve (so the probe does not outrun the torrent).
 /// Bounded (default 30 s); empty-polling sleeps 100 ms. Returns the engine-served
 /// loopback URL, or an error string.
 ///
-/// File pick: `stream.file_idx` wins; else the largest file (the usual season-pack
-/// heuristic — callers with `(season, episode)` should pre-pick via `torrent.rs`);
-/// else the first file.
+/// File pick (see [`pick_file`]): `stream.file_idx` wins; else a
+/// season/episode filename match when the caller supplies one
+/// ([`resolve_stream_with_season`]); else the largest file.
 pub fn resolve_stream(magnet: &str, ih: &str, preferred_idx: Option<u32>, timeout_ms: u64) -> Result<String, String> {
     resolve_stream_with_hint(magnet, ih, preferred_idx, timeout_ms, false)
 }
@@ -409,6 +469,23 @@ pub fn resolve_stream_with_hint(
     timeout_ms: u64,
     skip_prebuffer: bool,
 ) -> Result<String, String> {
+    resolve_stream_with_season(magnet, ih, preferred_idx, None, None, timeout_ms, skip_prebuffer)
+}
+
+/// `resolve_stream_with_hint`, threading the wanted episode into the file
+/// pick: `season`/`episode` name the episode in a season pack (the caller's
+/// `i64` pair; negative values name nothing), so [`pick_file`] can choose
+/// that episode's file instead of the largest. `(None, None)` — what the
+/// older entries pass — is exactly the previous largest-file behaviour.
+pub fn resolve_stream_with_season(
+    magnet: &str,
+    ih: &str,
+    preferred_idx: Option<u32>,
+    season: Option<i64>,
+    episode: Option<i64>,
+    timeout_ms: u64,
+    skip_prebuffer: bool,
+) -> Result<String, String> {
     // do NOT reset the engine here. Letting the vendored engine replace the old
     // file's stream is the only path that reliably resolves; an explicit reset before the switch
     // failed on the very first handoff with an empty resolve error. The transient EAGAIN on a
@@ -418,7 +495,7 @@ pub fn resolve_stream_with_hint(
     if !open(magnet, ih) {
         return Err(error(ih));
     }
-    resolve_open(ih, preferred_idx, timeout_ms, skip_prebuffer)
+    resolve_open(ih, preferred_idx, season, episode, timeout_ms, skip_prebuffer)
 }
 
 /// The file stream the shim last resolved. The engine keeps every opened torrent alive, still
@@ -547,6 +624,8 @@ fn was_restored(ih: &str) -> bool {
 fn resolve_open(
     ih: &str,
     preferred_idx: Option<u32>,
+    season: Option<i64>,
+    episode: Option<i64>,
     timeout_ms: u64,
     skip_prebuffer_hint: bool,
 ) -> Result<String, String> {
@@ -571,15 +650,10 @@ fn resolve_open(
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
     let metadata_wait = started.elapsed();
-    let idx = match preferred_idx {
-        Some(i) if (i as usize) < files.len() => i,
-        _ => files
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, f)| f.size)
-            .map(|(i, _)| i as u32)
-            .unwrap_or(0),
-    };
+    // `files` is non-empty here (the metadata loop above only breaks on a
+    // non-empty list), so the `unwrap_or(0)` is unreachable belt-and-braces
+    // keeping the previous first-file fallback spelling.
+    let idx = pick_file(&files, preferred_idx, season, episode).map(|i| i as u32).unwrap_or(0);
     // Evict/release BEFORE taking the baseline. `EngineStats::downloaded` is engine-wide, so
     // while the old stream or torrent is still live its bytes keep arriving during the
     // prebuffer wait and fill the delta with stale bytes: the gate passed instantly, the URL
@@ -852,7 +926,15 @@ fn _assert_c_void(_: *mut c_void) {}
 
 #[cfg(test)]
 mod budget_tests {
-    use super::{c_string, c_string_or_empty, clamp_file_count, ensure_files_cap, switch_from, ActiveStream, EngineFile, Switch, DEFAULT_MEM_CACHE_BYTES, DEFAULT_WINDOW_BYTES};
+    use super::{c_string, c_string_or_empty, clamp_file_count, ensure_files_cap, pick_file, switch_from, ActiveStream, EngineFile, Switch, DEFAULT_MEM_CACHE_BYTES, DEFAULT_WINDOW_BYTES};
+
+    fn engine_file(path: &str, size: u64) -> EngineFile {
+        let mut f = EngineFile { size, ..EngineFile::default() };
+        for (slot, b) in f.path.iter_mut().zip(path.bytes()) {
+            *slot = b as std::os::raw::c_char;
+        }
+        f
+    }
 
     /// a season pack's next episode is the same hash with a new file index. That
     /// is a FILE switch, not a retry — retrying the same file is the only case that may keep its
@@ -930,6 +1012,67 @@ mod budget_tests {
         ensure_files_cap(&mut buf);
         assert_eq!(buf.capacity(), cap, "a poll must not reallocate the scratch buffer");
         assert_eq!(buf.spare_capacity_mut().len() >= 256, true);
+    }
+
+    #[test]
+    fn pick_file_preferred_idx_wins() {
+        let files = [
+            engine_file("Show.S01E02.mkv", 300),
+            engine_file("Show.S01E01.mkv", 100),
+        ];
+        // The stream's own fileIdx beats both the season/episode match and size.
+        assert_eq!(pick_file(&files, Some(1), Some(1), Some(2)), Some(1));
+        assert_eq!(pick_file(&files, Some(0), None, None), Some(0));
+    }
+
+    #[test]
+    fn pick_file_season_episode_match_beats_largest() {
+        let files = [
+            engine_file("Show.S01E01.1080p.mkv", 900),
+            engine_file("Show.S01E02.720p.mkv", 100),
+            engine_file("Show.S02E02.1080p.mkv", 950),
+        ];
+        assert_eq!(pick_file(&files, None, Some(1), Some(2)), Some(1));
+        // An out-of-range preferred index does not block the match either.
+        assert_eq!(pick_file(&files, Some(99), Some(1), Some(2)), Some(1));
+        // Among matches for the same episode, the largest wins.
+        let dupes = [
+            engine_file("Show.S01E02.720p.mkv", 100),
+            engine_file("Show.S01E02.1080p.mkv", 900),
+        ];
+        assert_eq!(pick_file(&dupes, None, Some(1), Some(2)), Some(1));
+    }
+
+    #[test]
+    fn pick_file_episode_only_match_beats_largest() {
+        // A pack whose files name no season: the episode spelling still picks.
+        let files = [
+            engine_file("Show.E02.mkv", 10),
+            engine_file("Show.E03.mkv", 999),
+        ];
+        assert_eq!(pick_file(&files, None, Some(1), Some(2)), Some(0));
+        assert_eq!(pick_file(&files, None, None, Some(2)), Some(0));
+    }
+
+    #[test]
+    fn pick_file_nonmatching_names_fall_back_to_largest() {
+        let files = [
+            engine_file("a.mkv", 10),
+            engine_file("b.mkv", 999),
+            engine_file("c.mkv", 50),
+        ];
+        assert_eq!(pick_file(&files, None, Some(1), Some(2)), Some(1));
+        // The (None, None) the older entries pass is the previous behaviour.
+        assert_eq!(pick_file(&files, None, None, None), Some(1));
+        assert_eq!(pick_file(&files, Some(99), None, None), Some(1));
+        assert_eq!(pick_file(&files, None, Some(-1), Some(2)), Some(1));
+    }
+
+    #[test]
+    fn pick_file_empty_is_none() {
+        let files: [EngineFile; 0] = [];
+        assert_eq!(pick_file(&files, Some(0), Some(1), Some(2)), None);
+        assert_eq!(pick_file(&files, None, None, None), None);
     }
 
     /// Hand the URL to the player promptly. The hold-until-3-s gate lives in the player, so a
