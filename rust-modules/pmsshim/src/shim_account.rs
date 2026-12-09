@@ -324,8 +324,7 @@ impl Account {
         let file = dir.map(|d| d.join("nuvio-session.json"));
         let stored = read_session_doc(store.as_deref()).or_else(|| {
             // One-time migration of the old session file into redb.
-            let bytes = std::fs::read(file.as_ref()?).ok()?;
-            let value = serde_json::from_slice::<Value>(&bytes).ok()?;
+            let value = crate::legacy::session_json(file.as_ref()?)?;
             let _ = write_session_doc(store.as_deref(), &value);
             Some(value)
         });

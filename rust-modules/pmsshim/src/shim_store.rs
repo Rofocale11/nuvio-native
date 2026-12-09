@@ -174,8 +174,7 @@ impl Keys {
             // neither layout (absent or unreadable), then written forward
             // as per-key rows. (The old code also lost these rows when no
             // store was installed yet; they are kept in memory regardless.)
-            if let Some(text) = dir.and_then(|d| std::fs::read_to_string(d.join("keys.tsv")).ok()) {
-                let rows: Vec<String> = text.lines().map(str::to_string).collect();
+            if let Some(rows) = crate::legacy::keys_tsv(dir) {
                 let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(rows.len());
                 for (index, line) in rows.iter().enumerate() {
                     let ident = Ident::decode(line).unwrap_or_else(|| placeholder(index));
@@ -638,7 +637,7 @@ impl WatchState {
                 .or_else(|| (index == 1).then(|| s.get(plx_nuvio_store::Table::Watch, "state")).flatten()))
             .and_then(|b| serde_json::from_slice::<WatchFile>(&b).ok())
             .or_else(|| {
-                let bytes = std::fs::read(dir?.join("watch.json")).ok()?;
+                let bytes = crate::legacy::watch_json_bytes(dir)?;
                 let parsed = serde_json::from_slice::<WatchFile>(&bytes).ok()?;
                 if let Ok(encoded) = serde_json::to_vec(&parsed) {
                     let _ = store.as_deref()?.put(plx_nuvio_store::Table::Watch, &watch_key(1), &encoded);
@@ -2023,7 +2022,7 @@ const META_ROWS: usize = 400;
 /// Rewrite the log once it passes this, down to about [`META_COMPACT`] bytes.
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct MetaRow {
+pub(crate) struct MetaRow {
     #[serde(rename = "type")]
     type_: String,
     id: String,
@@ -2151,16 +2150,9 @@ impl MetaCache {
         let (stamp_stored, stored): (Vec<_>, Vec<_>) =
             stored.into_iter().partition(|(key, _)| key.starts_with(FACTS_STAMP_PREFIX));
         if stored.is_empty() {
-            if let Some(dir) = dir {
-                if let Ok(text) = std::fs::read_to_string(dir.join("meta-cache.jsonl")) {
-                    for line in text.lines() {
-                        match serde_json::from_str::<MetaRow>(line) {
-                            Ok(row) => legacy.push(row),
-                            Err(_) => skipped += 1,
-                        }
-                    }
-                }
-            }
+            let (rows, skipped_lines) = crate::legacy::meta_jsonl(dir);
+            legacy = rows;
+            skipped += skipped_lines;
         }
         let legacy_keys: Vec<String> = legacy.iter().map(|r| cache_key(&r.type_, &r.id)).collect();
         // (key, row, enveloped, from-store): the envelope flag comes from the
@@ -2557,7 +2549,7 @@ pub fn merge_tmdb_rating(row: &mut serde_json::Value, score: Option<f64>) {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct EnrichRow {
+pub(crate) struct EnrichRow {
     #[serde(rename = "type")]
     type_: String,
     id: String,
@@ -2588,15 +2580,7 @@ impl EnrichCache {
             .map(|s| s.list(plx_nuvio_store::Table::EnrichCache))
             .unwrap_or_default();
         if stored.is_empty() {
-            if let Some(dir) = dir {
-                if let Ok(text) = std::fs::read_to_string(dir.join("enrich-cache.jsonl")) {
-                    for line in text.lines() {
-                        if let Ok(row) = serde_json::from_str::<EnrichRow>(line) {
-                            legacy.push(row);
-                        }
-                    }
-                }
-            }
+            legacy = crate::legacy::enrich_jsonl(dir);
         }
         let legacy_keys: Vec<String> = legacy.iter().map(|r| cache_key(&r.type_, &r.id)).collect();
         // (key, row, enveloped, from-store), as in MetaCache::open_with_store.

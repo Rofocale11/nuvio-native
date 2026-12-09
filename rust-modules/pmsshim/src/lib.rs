@@ -32,6 +32,9 @@ pub mod shim_on_deck;
 pub mod shim_pms;
 pub mod shim_probe;
 pub mod shim_store;
+/// One-time pre-redb migration readers (keys.tsv, watch.json, JSONL caches, session file),
+/// collected so their removal gate is one file. See the module doc.
+pub(crate) mod legacy;
 pub mod shim_subtitle_cache;
 pub mod shim_subs;
 pub mod shim_trailer;
