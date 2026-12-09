@@ -34,6 +34,10 @@ const WATCH_PUSH_INTERVAL: Duration = Duration::from_secs(60);
 /// next drain (a pull, or the next successful timeline push); the bound caps the RPC
 /// work one pass adds to its worker thread, never the pending set itself.
 const WATCH_OUTBOX_DRAIN_BATCH: usize = 16;
+/// Worker threads building account-pull row snapshots in parallel (see the pull worker):
+/// the meta fetches are the pull's long pole at ~119 winners, and four bounds the extra
+/// concurrent addon/TMDB load the same way the catalog parallelism is bounded.
+const PULL_ROW_WORKERS: usize = 4;
 /// How long a successful account watch-progress pull stays useful on disk. The pull has no
 /// "changed since" signal in the API, so a relaunch inside this window paints from the local redb
 /// rows and skips the RPC; a longer gap re-pulls before merging, as before.
@@ -4725,7 +4729,10 @@ impl Shim {
                 // paid a whole-file merge save plus a separate bind save per
                 // merged row. The stamp is re-checked under the watch lock
                 // in the batch, so a local report racing the pull still wins.
-                let mut batch = Vec::new();
+                // Resolution stays serial on this thread (the scan is single-threaded by
+                // design and key interning is order-sensitive); only the row snapshots —
+                // the expensive meta fetches — fan out below.
+                let mut winners: Vec<(i64, i64, i64, i64, String, String)> = Vec::new();
                 let now = now_secs();
                 for e in entries {
                     // Cheap rejection first: the row snapshot is a meta fetch, so never pay for an
@@ -4737,14 +4744,43 @@ impl Shim {
                     let Some(rk) = me.pull_row_key(profile, &e, stamp, &scan) else {
                         continue;
                     };
+                    winners.push((rk, e.position, e.duration, stamp, e.content_id, e.video_id));
+                }
+                // Build the winners' row snapshots in parallel (bounded): `row()` is a meta
+                // fetch over thread-safe caches and the single-flight gate, and a pull can
+                // carry ~119 winners. A worker that panics rebuilds its chunk serially
+                // here, so alignment with `winners` can never shift.
+                let rows: Vec<Option<serde_json::Value>> = if winners.len() <= 1 {
+                    winners.iter().map(|w| me.row(w.0)).collect()
+                } else {
+                    let workers = PULL_ROW_WORKERS.min(winners.len());
+                    let chunk = winners.len().div_ceil(workers);
+                    let parts: Vec<Vec<Option<serde_json::Value>>> = std::thread::scope(|scope| {
+                        winners
+                            .chunks(chunk)
+                            .map(|chunk| {
+                                let handle = scope.spawn(|| chunk.iter().map(|w| me.row(w.0)).collect::<Vec<_>>());
+                                match handle.join() {
+                                    Ok(rows) => rows,
+                                    Err(_) => chunk.iter().map(|w| me.row(w.0)).collect(),
+                                }
+                            })
+                            .collect()
+                    });
+                    parts.into_iter().flatten().collect()
+                };
+                let mut batch = Vec::with_capacity(winners.len());
+                for ((rk, offset_ms, duration_ms, stamp, content_id, video_id), row) in
+                    winners.into_iter().zip(rows)
+                {
                     batch.push(crate::shim_store::RemoteWatchMerge {
                         key: rk,
-                        offset_ms: e.position,
-                        duration_ms: e.duration,
+                        offset_ms,
+                        duration_ms,
                         last_viewed_at: stamp,
-                        row: me.row(rk),
-                        content_id: e.content_id,
-                        video_id: e.video_id,
+                        row,
+                        content_id,
+                        video_id,
                     });
                 }
                 let merged = me.watch.merge_remotes_and_bind_for(profile, &batch);
