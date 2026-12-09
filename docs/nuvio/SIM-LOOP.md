@@ -121,6 +121,17 @@ port to "fix" that line — it would break when the shim falls back to a free po
 without it playback refuses. Nothing in this mode writes to a Nuvio account, a Plex account or the
 household install.
 
+A `nuviolive` boot also starts with a **fake account's Continue Watching**: nine seeded resume
+points (well-known Cinemeta movies and series episodes, all mid-progress) in the private store,
+painting eight cards — two episodes of one series group to one card, as real playback would.
+The boot log line `nuvio: SYNTHETIC fake account — seeded 9 resume point(s)…` confirms the seed
+landed; the cards are the first shelf on Home (Breaking Bad, The Matrix, Game of Thrones, Pulp
+Fiction, Stranger Things, The Dark Knight, Chernobyl, Forrest Gump). The seed is synthetic-only and
+idempotent: it runs only when the watch state holds no resume point yet, so progress an agent
+makes in a kept session (`--keep`, or the TV loop's persistent session) is never clobbered, and
+no account session or network account call is involved. To count them, read the Home snapshot
+(`tools/a11y.py state`) or look for the `home.continue` hub with size 8.
+
 To change the addon set, edit the tracked `tests/nuvio-public-addons.json` (account-free https
 manifest URLs) or pass `--addons PATH`. Debrid/configured URLs belong in a local override, never in
 the tracked file. The app reads the list from `plxnative-nuvioaddons` in the instance root.

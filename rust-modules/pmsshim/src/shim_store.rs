@@ -975,6 +975,14 @@ impl WatchState {
         }
     }
 
+    /// Whether any item carries a resume point, row snapshot or not. The synthetic
+    /// Continue Watching seed's emptiness guard: an existing resume point — agent-made
+    /// or otherwise — means the store is somebody's watch state, never a blank slate.
+    pub fn has_resume_points(&self) -> bool {
+        let g = self.shared.lock_inner();
+        g.file.items.values().any(|w| w.offset_ms > 0)
+    }
+
     /// Items with a resume point, most recent first, with their row snapshots.
     pub fn in_progress(&self) -> Vec<(i64, Watch, serde_json::Value)> {
         let g = self.shared.lock_inner();

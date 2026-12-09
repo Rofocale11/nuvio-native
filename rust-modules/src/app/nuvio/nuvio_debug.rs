@@ -167,6 +167,9 @@ pub(super) fn config(mut cfg: plx_pmsshim::Config, mode: Mode) -> plx_pmsshim::C
         }
         Mode::Live => {
             cfg.synthetic = true;
+            // the sealed live profile boots with a fake account's Continue Watching shelf;
+            // the Fake boot's fixed catalog has no such rows to seed.
+            cfg.seed_synthetic_continue_watching = true;
         }
         Mode::Normal => {}
     }

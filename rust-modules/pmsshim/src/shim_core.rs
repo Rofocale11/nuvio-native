@@ -35,6 +35,11 @@ pub struct Config {
     /// or write the Nuvio account (watch progress included), even when a household session is
     /// stored on the same TV. Off by default; set only by the app's devtrig-gated boot path.
     pub synthetic: bool,
+    /// Seed the sealed profile's private store with a fake account's Continue Watching
+    /// resume points at boot. Meaningful only with `synthetic` (the seed refuses to run
+    /// without it); set by the app's `nuviolive` boot path alone — never by `nuviofake`,
+    /// never by a normal or shipping boot.
+    pub seed_synthetic_continue_watching: bool,
 }
 
 impl Default for Config {
@@ -48,6 +53,7 @@ impl Default for Config {
             token: "nuvionative-local".into(),
             catalog_wait: Duration::from_secs(3),
             synthetic: false,
+            seed_synthetic_continue_watching: false,
         }
     }
 }
@@ -88,6 +94,7 @@ pub fn start_on(backend: Arc<dyn Backend>, cfg: Config, host: &str, port: u16) -
     let token = cfg.token.clone();
     // the synthetic decision is captured before `cfg` moves into the Shim.
     let synthetic = cfg.synthetic;
+    let seed_synthetic_cw = cfg.seed_synthetic_continue_watching;
     let shim = Arc::new(crate::shim_pms::Shim::new(backend.clone(), cfg));
     shim.bind_self();
     shim.account.set_origin(&format!("http://127.0.0.1:{port}"));
@@ -120,6 +127,22 @@ pub fn start_on(backend: Arc<dyn Backend>, cfg: Config, host: &str, port: u16) -
             }
         }));
         shim.pull_account_watch();
+    }
+    // The sealed `nuviolive` profile boots with a fake account's Continue Watching so an
+    // agent session starts with a testable resume shelf. Off the listener path like the
+    // account pull: each seeded row's snapshot is one meta fetch, and the seed bumps the
+    // content generation when it lands so a Home that already read the empty shelf re-reads.
+    if synthetic && seed_synthetic_cw {
+        let s4 = shim.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pmsshim-synthetic-cw".into())
+            .spawn(move || {
+                s4.seed_synthetic_continue_watching();
+            })
+            .is_ok();
+        if !spawned {
+            shim.seed_synthetic_continue_watching();
+        }
     }
     let s2 = shim.clone();
     let handler: Arc<crate::shim_http::Handler> = Arc::new(move |req: &crate::shim_http::Request| s2.handle(req));

@@ -76,7 +76,9 @@ the finding matters. If a run is interrupted, `stop` clears it; the lease also e
 ### Why `detail` is a verb, not a boot screen
 
 Every synthetic live boot rebuilds its private key table, so numeric `ratingKey`s are **not stable
-across boots**. A key read from a previous run resolves to nothing: the page shows only a title and
+across boots**. The same boot seeds the fake account's eight Continue Watching cards (see
+`SIM-LOOP.md`); like the keys, they are rebuilt from scratch every boot and never clobber
+resume points already in the session's store. A key read from a previous run resolves to nothing: the page shows only a title and
 a blank wash. `detail` avoids this by reading the current Home snapshot and pressing a shelf card
 into Detail inside the same boot. `--screen detail=<rk>` in the one-shot form is only safe with a
 key obtained during that same run; the tool fails loudly on a `no metadata` answer.

@@ -38,6 +38,33 @@ const WATCH_PULL_TTL: Duration = Duration::from_secs(15 * 60);
 /// The real episode is identified by the row's season/episode, not by this string.
 const NUVIO_SYNTHETIC_EPISODE: &str = "__nuvio_episode__:";
 
+/// One resume point of the fake account the sealed `nuviolive` boot starts with.
+/// `permille` is the mid-progress position as thousandths of the row's duration —
+/// never near the end, so no seeded point reads as watched.
+#[derive(Clone, Copy, Debug)]
+enum SyntheticContinueWatchingSeed {
+    Movie { id: &'static str, permille: i64 },
+    Episode { series: &'static str, season: u32, episode: u32, permille: i64 },
+}
+
+/// The fake account's watch history, newest first (the seed stamps each entry one hour
+/// older than the one before, so Continue Watching's order is stable). Nine resume
+/// points paint eight cards: the two Breaking Bad episodes are one series and group to
+/// the newest, exactly as real playback would. Ids are the public addons' own IMDb ids;
+/// each row's art/title come from that addon's meta at seed time, the same fetch the
+/// account pull pays per resume point.
+const SYNTHETIC_CONTINUE_WATCHING_SEED: &[SyntheticContinueWatchingSeed] = &[
+    SyntheticContinueWatchingSeed::Episode { series: "tt0903747", season: 1, episode: 2, permille: 420 },
+    SyntheticContinueWatchingSeed::Episode { series: "tt0903747", season: 1, episode: 1, permille: 610 },
+    SyntheticContinueWatchingSeed::Movie { id: "tt0133093", permille: 350 },
+    SyntheticContinueWatchingSeed::Episode { series: "tt0944947", season: 1, episode: 1, permille: 280 },
+    SyntheticContinueWatchingSeed::Movie { id: "tt0110912", permille: 540 },
+    SyntheticContinueWatchingSeed::Episode { series: "tt4574334", season: 1, episode: 1, permille: 460 },
+    SyntheticContinueWatchingSeed::Movie { id: "tt0468569", permille: 300 },
+    SyntheticContinueWatchingSeed::Episode { series: "tt7366338", season: 1, episode: 1, permille: 510 },
+    SyntheticContinueWatchingSeed::Movie { id: "tt0109830", permille: 390 },
+];
+
 /// Test instrumentation: expensive `account_watch_key` resolutions (past the bound-key hit).
 #[cfg(test)]
 static ACCOUNT_WATCH_RESOLVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3989,6 +4016,93 @@ impl Shim {
         plx_stremio::nuvio::log_account_event(&format!(
             "nuvio account: merged {merged} resume point(s)"
         ));
+    }
+
+    /// Seed the sealed profile's private store with a fake account's resume points, so a
+    /// `nuviolive` agent session boots with a testable Continue Watching shelf (8 cards
+    /// from 9 resume points: two episodes of one series group to its newest). This is the
+    /// account-pull merge path with synthetic rows instead of RPC rows — same `row()`
+    /// snapshots the timeline worker stores, same one-batch durable `WatchState` write,
+    /// same content-generation bump — minus the account: no session record is created
+    /// (nothing on the local Continue Watching read consults one), nothing is pushed or
+    /// pulled, and `push_watch_progress`/`pull_account_watch` stay refused in synthetic
+    /// mode, so the fake identity can never reach the network.
+    ///
+    /// Runs only when the boot armed it (`Config::seed_synthetic_continue_watching` on a
+    /// synthetic config — the `nuviolive` Live path alone sets it) AND the active watch
+    /// state holds no resume point yet. The second condition is the idempotence and
+    /// no-clobber guard in one: a second call this boot, or any boot over a store an
+    /// agent already made progress in, seeds nothing.
+    pub fn seed_synthetic_continue_watching(&self) -> usize {
+        if !self.cfg.synthetic || !self.cfg.seed_synthetic_continue_watching {
+            return 0;
+        }
+        if self.watch.has_resume_points() {
+            plx_base::eventlog::log(
+                "nuvio: synthetic Continue Watching seed skipped — resume points already present",
+            );
+            return 0;
+        }
+        let base = now_secs();
+        let mut batch: Vec<crate::shim_store::RemoteWatchMerge> = Vec::new();
+        for (index, entry) in SYNTHETIC_CONTINUE_WATCHING_SEED.iter().enumerate() {
+            let stamp = base - (index as i64) * 3600;
+            let resolved = match entry {
+                SyntheticContinueWatchingSeed::Movie { id, .. } => {
+                    let rk = self.keys.key_of(&Ident::Title {
+                        type_: "movie".into(),
+                        id: (*id).into(),
+                    });
+                    self.row(rk)
+                        .map(|row| (rk, (*id).to_string(), (*id).to_string(), row))
+                }
+                SyntheticContinueWatchingSeed::Episode { series, season, episode, .. } => {
+                    let meta = self.meta("series", series);
+                    meta.and_then(|m| {
+                        episodes_of(&m)
+                            .into_iter()
+                            .find(|(s, e, _)| s == season && e == episode)
+                            .map(|(_, _, v)| v.id.clone())
+                    })
+                    .and_then(|video_id| {
+                        let rk = self.episode_key(series, &video_id);
+                        self.row(rk)
+                            .map(|row| (rk, (*series).to_string(), video_id, row))
+                    })
+                }
+            };
+            let Some((rk, content_id, video_id, row)) = resolved else {
+                plx_base::eventlog::log(&format!(
+                    "nuvio: synthetic Continue Watching seed skipped {entry:?} — no meta/row",
+                ));
+                continue;
+            };
+            let duration_ms = row["duration"]
+                .as_i64()
+                .filter(|d| *d > 0)
+                .unwrap_or(DEFAULT_MOVIE_MS);
+            let permille = match entry {
+                SyntheticContinueWatchingSeed::Movie { permille, .. } => *permille,
+                SyntheticContinueWatchingSeed::Episode { permille, .. } => *permille,
+            };
+            batch.push(crate::shim_store::RemoteWatchMerge {
+                key: rk,
+                offset_ms: (duration_ms * permille / 1000).max(1),
+                duration_ms,
+                last_viewed_at: stamp,
+                row: Some(row),
+                content_id,
+                video_id,
+            });
+        }
+        let applied = self.watch.merge_remotes_and_bind(&batch);
+        if applied > 0 {
+            self.bump_content();
+            plx_base::eventlog::log(&format!(
+                "nuvio: SYNTHETIC fake account — seeded {applied} resume point(s) into the private store (no account session, no account network call)",
+            ));
+        }
+        applied
     }
 
     /// The pull loop's per-row gate, cheap-stamp-first: when this row identity already has a
@@ -17686,6 +17800,178 @@ mod watch_pull_window_tests {
         assert!(Shim::watch_pull_due(1000 + ttl, Some(1000), ttl));
         assert!(!Shim::watch_pull_due(1000, Some(1000 + ttl), ttl), "a future stamp is not due");
         assert_eq!(Shim::watch_pull_stamp_key(3), "account_watch_pulled_at:3");
+    }
+}
+
+#[cfg(test)]
+mod synthetic_continue_watching_seed_tests {
+    use super::*;
+
+    fn armed() -> Config {
+        Config {
+            synthetic: true,
+            seed_synthetic_continue_watching: true,
+            ..Default::default()
+        }
+    }
+
+    /// A shim whose meta cache already answers every seeded id, so the seed builds its
+    /// row snapshots without the network: the same cache `row()` reads before fetching.
+    fn shim_with_seed_metas() -> Arc<Shim> {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            armed(),
+        ));
+        for (id, name) in [
+            ("tt0133093", "The Matrix"),
+            ("tt0110912", "Pulp Fiction"),
+            ("tt0468569", "The Dark Knight"),
+            ("tt0109830", "Forrest Gump"),
+        ] {
+            shim.metas.insert(
+                "movie",
+                id,
+                Arc::new(Meta {
+                    id: id.into(),
+                    type_: "movie".into(),
+                    name: name.into(),
+                    poster: Some(format!("https://poster.example/{id}.jpg")),
+                    background: Some(format!("https://poster.example/{id}-bg.jpg")),
+                    logo: Some(format!("https://poster.example/{id}-logo.jpg")),
+                    ..Default::default()
+                }),
+            );
+        }
+        for (series, name, eps) in [
+            ("tt0903747", "Breaking Bad", vec![(1u32, 1u32, "Pilot"), (1, 2, "Cat Dip")]),
+            ("tt0944947", "Game of Thrones", vec![(1, 1, "Winter Is Coming")]),
+            ("tt4574334", "Stranger Things", vec![(1, 1, "Chapter One")]),
+            ("tt7366338", "Chernobyl", vec![(1, 1, "Secrets")]),
+        ] {
+            shim.metas.insert(
+                "series",
+                series,
+                Arc::new(Meta {
+                    id: series.into(),
+                    type_: "series".into(),
+                    name: name.into(),
+                    poster: Some(format!("https://poster.example/{series}.jpg")),
+                    background: Some(format!("https://poster.example/{series}-bg.jpg")),
+                    logo: Some(format!("https://poster.example/{series}-logo.jpg")),
+                    videos: eps
+                        .into_iter()
+                        .map(|(season, episode, title)| Video {
+                            id: format!("{series}:{season}:{episode}"),
+                            title: Some(title.into()),
+                            season: Some(season),
+                            episode: Some(episode),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }),
+            );
+        }
+        shim
+    }
+
+    /// The ratingKeys the seed interns, so the test can leave the shared store clean.
+    fn seeded_keys(shim: &Shim) -> Vec<i64> {
+        let mut keys = Vec::new();
+        for entry in SYNTHETIC_CONTINUE_WATCHING_SEED {
+            match entry {
+                SyntheticContinueWatchingSeed::Movie { id, .. } => {
+                    keys.push(shim.keys.key_of(&Ident::Title {
+                        type_: "movie".into(),
+                        id: (*id).into(),
+                    }));
+                }
+                SyntheticContinueWatchingSeed::Episode { series, season, episode, .. } => {
+                    keys.push(shim.episode_key(series, &format!("{series}:{season}:{episode}")));
+                }
+            }
+        }
+        keys
+    }
+
+    struct Clean(Arc<Shim>, Vec<i64>);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            for rk in &self.1 {
+                self.0.watch.scrobble(*rk, false);
+            }
+        }
+    }
+
+    /// The seed is synthetic-boot-only: neither flag alone (or absent) may write a
+    /// resume point into any store.
+    #[test]
+    fn seeding_requires_the_synthetic_seed_gate() {
+        let _serial = watch_rows_serial();
+        for cfg in [
+            Config { synthetic: false, seed_synthetic_continue_watching: true, ..Default::default() },
+            Config { synthetic: true, seed_synthetic_continue_watching: false, ..Default::default() },
+            Config::default(),
+        ] {
+            let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), cfg));
+            assert_eq!(shim.seed_synthetic_continue_watching(), 0);
+            assert!(shim.watch.in_progress().is_empty(), "a refused seed wrote progress");
+        }
+    }
+
+    /// Nine seeded resume points paint eight distinct cards (the two Breaking Bad
+    /// episodes group to one), every point mid-progress and never watched, stamps
+    /// strictly staggered — and a second seed over the same store is a no-op.
+    #[test]
+    fn the_seed_paints_eight_grouped_cards_once_and_never_watched() {
+        let _serial = watch_rows_serial();
+        let store = test_global_store();
+        let _ = store.remove(plx_nuvio_store::Table::Watch, "state:1");
+        let _ = store.remove(plx_nuvio_store::Table::Watch, "state");
+        let shim = shim_with_seed_metas();
+        let keys = seeded_keys(&shim);
+        let _clean = Clean(Arc::clone(&shim), keys);
+
+        assert_eq!(
+            shim.seed_synthetic_continue_watching(),
+            SYNTHETIC_CONTINUE_WATCHING_SEED.len(),
+        );
+        assert_eq!(shim.content_generation(), 1, "a landed seed bumps Home's re-read once");
+
+        let points = shim.watch.in_progress();
+        assert_eq!(points.len(), SYNTHETIC_CONTINUE_WATCHING_SEED.len());
+        for (_, w, _) in &points {
+            assert!(w.offset_ms > 0 && w.duration_ms > 0, "seeded point needs a position");
+            assert!(
+                w.offset_ms * 10 < w.duration_ms * 9,
+                "seeded point at {} of {} must stay short of watched",
+                w.offset_ms, w.duration_ms,
+            );
+            assert_eq!(w.view_count, 0, "a seeded resume point is not a viewing");
+        }
+        let stamps: Vec<i64> = points.iter().map(|(_, w, _)| w.last_viewed_at).collect();
+        assert!(
+            stamps.windows(2).all(|pair| pair[0] > pair[1]),
+            "stamps must stagger newest-first: {stamps:?}",
+        );
+
+        let cards = shim.continue_rows(None);
+        assert_eq!(cards.len(), 8, "9 resume points must paint 8 cards");
+        let distinct: std::collections::HashSet<&str> = cards
+            .iter()
+            .map(|c| c["ratingKey"].as_str().expect("card key"))
+            .collect();
+        assert_eq!(distinct.len(), 8, "cards must be distinct items");
+        let breaking_bad = cards
+            .iter()
+            .filter(|c| c["grandparentTitle"] == "Breaking Bad")
+            .count();
+        assert_eq!(breaking_bad, 1, "two episodes of one show group to its newest card");
+
+        assert_eq!(shim.seed_synthetic_continue_watching(), 0, "reseeding must be a no-op");
+        assert_eq!(shim.watch.in_progress().len(), points.len());
+        assert_eq!(shim.continue_rows(None).len(), 8);
+        assert_eq!(shim.content_generation(), 1, "a refused reseed must not repaint Home");
     }
 }
 
