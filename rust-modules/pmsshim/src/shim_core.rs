@@ -95,11 +95,14 @@ impl Handle {
         format!("http://127.0.0.1:{}", self.port)
     }
 
-    /// Stop accepting connections, drain in-flight HTTP requests, and join the listener.
-    /// Inner addon/account workers are not joined. Sign-out is separate (`POST /nuvio/sign-out`);
-    /// shutdown does not silently erase account data.
+    /// Stop accepting connections, drain in-flight HTTP requests, and join the listener;
+    /// then drain the shim's detached workers (pulls, fills, warms, account loads)
+    /// bounded at 5 s via [`Shim::shutdown_workers`](crate::shim_pms::Shim::shutdown_workers).
+    /// Sign-out is separate (`POST /nuvio/sign-out`); shutdown does not silently erase
+    /// account data.
     pub fn shutdown(self) {
         self.server.shutdown();
+        self.shim.shutdown_workers();
     }
 }
 

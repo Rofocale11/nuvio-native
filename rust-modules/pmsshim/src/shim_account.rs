@@ -156,6 +156,9 @@ pub struct Account {
     /// memory-only degradation for a shim built without one. Every durable read/write below
     /// goes through this field — never a process global.
     store: Option<Arc<plx_nuvio_store::Store>>,
+    /// Live count of this account's detached workers (profile loads, library
+    /// revalidations), drained (bounded) by `Shim::shutdown_workers`.
+    workers: Arc<crate::shim_store::WorkerCount>,
     session: Mutex<Option<plx_stremio::nuvio::Session>>,
     pins: Mutex<HashMap<i64, PendingPin>>,
     /// The selected profile and library cache share a lock: profile switches cannot race a write.
@@ -346,6 +349,7 @@ impl Account {
             .unwrap_or_default();
         Account {
             store,
+            workers: crate::shim_store::WorkerCount::new(),
             session: Mutex::new(session),
             pins: Mutex::new(HashMap::new()),
             library: Arc::new(Mutex::new(LibraryContext { profile, ..Default::default() })),
@@ -432,6 +436,11 @@ impl Account {
     /// the app writes it to `/api/v2/user/profile`), or `None` when the viewer never set one.
     /// It is what the subtitle tracks are ranked against when a part is built — see
     /// `shim_media::apply_subtitle_preference`.
+    /// The live-worker count this account's detached threads hold (see the field).
+    pub(crate) fn workers(&self) -> Arc<crate::shim_store::WorkerCount> {
+        Arc::clone(&self.workers)
+    }
+
     pub fn subtitle_language(&self) -> Option<String> {
         let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
         let lang = prefs.default_subtitle_language.trim();
@@ -662,7 +671,9 @@ impl Account {
         let watching = Arc::clone(&self.library);
         let watching_pid = pid.clone();
         let store = self.store.clone();
+        let worker_guard = crate::shim_store::WorkerGuard::new(&self.workers);
         let spawned = plx_base::task::spawn("nuvio-library-revalidate", move || {
+            let _guard = worker_guard;
             refresh_library_from_account(store, session, pid, library, generation, revision, label);
         });
         if spawned.is_none() {
@@ -1208,7 +1219,9 @@ impl Account {
             watch_sink.clone(),
             hold_arm.clone(),
         );
+        let worker_guard = crate::shim_store::WorkerGuard::new(&self.workers);
         let spawned = std::thread::Builder::new().name("pmsshim-profile".into()).spawn(move || {
+            let _guard = worker_guard;
             run_profile_load(
                 spawn_session, spawn_profile, previous, generation, explicit,
                 spawn_library, spawn_prefs, spawn_write_lock, spawn_store, spawn_sink, spawn_watch_sink, spawn_hold_arm,
@@ -1244,7 +1257,9 @@ impl Account {
         });
         let library = Arc::clone(&self.library);
         let store = self.store.clone();
+        let worker_guard = crate::shim_store::WorkerGuard::new(&self.workers);
         let _ = plx_base::task::spawn("nuvio-signin-library", move || {
+            let _guard = worker_guard;
             refresh_library_from_account(store, session, pid, library, generation, revision, "nuvio: sign-in — My List pulled");
         });
     }

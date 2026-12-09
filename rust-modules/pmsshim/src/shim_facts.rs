@@ -73,9 +73,11 @@ impl FactsFill {
         backend: Arc<dyn Backend>,
         metas: Arc<MetaCache>,
         content_gen: Arc<AtomicU64>,
+        workers: Option<Arc<crate::shim_store::WorkerCount>>,
     ) -> Arc<Self> {
         let (tx, rx) = mpsc::sync_channel::<(String, String)>(QUEUE_MAX);
-        Worker::spawn(backend, metas, content_gen, rx);
+        let guard = workers.map(|count| crate::shim_store::WorkerGuard::new(&count));
+        Worker::spawn(backend, metas, content_gen, rx, guard);
         Arc::new(FactsFill {
             tx: Mutex::new(Some(tx)),
             seen: Mutex::new(std::collections::HashMap::new()),
@@ -101,6 +103,13 @@ impl FactsFill {
     /// would leave every card blank until the app restarted).
     pub(crate) fn reset(&self) {
         self.seen.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Drop the queue sender: the worker drains queued jobs, then sees the
+    /// disconnect and exits. Called by `Shim::shutdown_workers`; dropping the
+    /// handle at Shim drop does the same thing.
+    pub(crate) fn close(&self) {
+        let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
     /// Ask for one title's facts, at most once per shim. Returns whether the
@@ -151,8 +160,10 @@ impl Worker {
         metas: Arc<MetaCache>,
         content_gen: Arc<AtomicU64>,
         rx: mpsc::Receiver<(String, String)>,
+        guard: Option<crate::shim_store::WorkerGuard>,
     ) {
         std::thread::spawn(move || {
+            let _guard = guard;
             let mut filled_in_batch = 0usize;
             loop {
                 // Wait for the first job of a batch. A timeout ends the batch: Home is repainted
@@ -468,7 +479,7 @@ mod tests {
         let metas = MetaCache::open_with_store(Some(crate::shim_store::test_store()), None);
         let gen = Arc::new(AtomicU64::new(7));
         let (tx, rx) = mpsc::sync_channel(QUEUE_MAX);
-        Worker::spawn(Arc::clone(&backend) as Arc<dyn Backend>, Arc::clone(&metas), Arc::clone(&gen), rx);
+        Worker::spawn(Arc::clone(&backend) as Arc<dyn Backend>, Arc::clone(&metas), Arc::clone(&gen), rx, None);
         tx.send(("movie".into(), "tt1".into())).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while metas.get("movie", "tt1").is_none() && Instant::now() < deadline {

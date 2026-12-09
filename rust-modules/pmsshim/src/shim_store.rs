@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -625,6 +625,64 @@ fn stored_profile(store: Option<&plx_nuvio_store::Store>) -> u32 {
 
 pub fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Counts live detached worker threads so shutdown can drain them instead of
+/// abandoning them holding `Arc<Shim>`/`Arc<Account>` clones (the HTTP server's
+/// `LiveGuard` shape): `WorkerGuard` increments at spawn and decrements +
+/// notifies on Drop, unwind included. `wait_drained` is bounded by the caller.
+pub(crate) struct WorkerCount {
+    live: AtomicUsize,
+    lock: Mutex<()>,
+    drained: Condvar,
+}
+
+impl WorkerCount {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(WorkerCount {
+            live: AtomicUsize::new(0),
+            lock: Mutex::new(()),
+            drained: Condvar::new(),
+        })
+    }
+
+    /// Wait until no guarded worker is live or `deadline` passes. Returns
+    /// whether the count reached zero.
+    pub(crate) fn wait_drained(&self, deadline: Instant) -> bool {
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while self.live.load(Ordering::SeqCst) > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            guard = self
+                .drained
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+}
+
+/// One guarded worker's hold on a [`WorkerCount`]. Created before the thread
+/// spawns and moved into its closure, so a refused spawn drops it with the
+/// closure and the count never leaks.
+pub(crate) struct WorkerGuard(Arc<WorkerCount>);
+
+impl WorkerGuard {
+    pub(crate) fn new(count: &Arc<WorkerCount>) -> Self {
+        count.live.fetch_add(1, Ordering::SeqCst);
+        WorkerGuard(Arc::clone(count))
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::SeqCst);
+        let _guard = self.0.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.drained.notify_all();
+    }
 }
 
 impl WatchState {
@@ -3646,6 +3704,33 @@ mod tests {
         // Rolling back a slot that is no longer the ident's mapping is a no-op for the mapping.
         inner.rollback_claim(index, &ident);
         assert_eq!(inner.by_ident.get(&ident), Some(&(FIRST_KEY + reclaimed as i64)));
+    }
+
+    /// The worker count behind `Shim::shutdown_workers`: guards count up at
+    /// spawn and down on drop — including a panicking thread's unwind — and
+    /// `wait_drained` reports the deadline honestly instead of hanging.
+    #[test]
+    fn worker_guards_count_and_drain_including_panic_unwind() {
+        let count = WorkerCount::new();
+        assert!(count.wait_drained(Instant::now()));
+        let guard = WorkerGuard::new(&count);
+        assert_eq!(count.live.load(Ordering::SeqCst), 1);
+        assert!(
+            !count.wait_drained(Instant::now() + Duration::from_millis(30)),
+            "a live guard holds the drain open past the deadline"
+        );
+        drop(guard);
+        assert_eq!(count.live.load(Ordering::SeqCst), 0);
+        assert!(count.wait_drained(Instant::now()));
+
+        let panicking = Arc::clone(&count);
+        let thread = std::thread::spawn(move || {
+            let _guard = WorkerGuard::new(&panicking);
+            panic!("worker boom");
+        });
+        assert!(thread.join().is_err());
+        assert_eq!(count.live.load(Ordering::SeqCst), 0, "unwind released the guard");
+        assert!(count.wait_drained(Instant::now()));
     }
 
     /// The write-failure branch of `write_snapshot`, exercised through the one failure the

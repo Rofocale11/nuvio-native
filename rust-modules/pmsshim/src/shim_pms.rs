@@ -1051,6 +1051,10 @@ pub struct Shim {
     /// coalescing per ratingKey, instead of a fresh thread per report that
     /// piled up behind the watch-file locks. The route still answers at once.
     timeline: Arc<TimelineQueue>,
+    /// Live count of this shim's detached worker threads (pulls, fills, hubs,
+    /// warms, the timeline and facts workers), drained bounded by
+    /// [`Shim::shutdown_workers`] at `Handle::shutdown`.
+    workers: Arc<crate::shim_store::WorkerCount>,
     /// The addon metas this session has fetched, with the last few hours persisted beside the key
     /// table so a restart does not make the first detail open cold.
     metas: Arc<MetaCache>,
@@ -1623,16 +1627,49 @@ fn timeline_worker_loop(queue: Arc<TimelineQueue>, weak: std::sync::Weak<Shim>) 
     }
 }
 
-impl Drop for Shim {
-    fn drop(&mut self) {
-        // Stop the timeline worker; it exits at its next loop check. Any
-        // report it is mid-processing holds an `Arc<Shim>` upgrade, so this
-        // `Drop` cannot run until that report has been applied.
+impl Shim {
+    /// Stop the timeline worker; it exits at its next loop check. Any report
+    /// it is mid-processing holds an `Arc<Shim>` upgrade, so Shim `Drop`
+    /// cannot run until that report has been applied. Called by `Drop` and by
+    /// [`Shim::shutdown_workers`].
+    fn stop_timeline(&self) {
         {
             let mut st = self.timeline.lock_state();
             st.shutdown = true;
         }
         self.timeline.cond.notify_all();
+    }
+
+    /// A guard holding one live-worker count for a thread the shim is about
+    /// to spawn (see `WorkerCount`).
+    fn worker_guard(&self) -> crate::shim_store::WorkerGuard {
+        crate::shim_store::WorkerGuard::new(&self.workers)
+    }
+
+    /// Drain this shim's detached workers, bounded: stop the timeline worker,
+    /// close the facts fill's queue, then wait (up to 5 s in total) for every
+    /// guarded thread — pulls, fills, hub builds, warms, and the account's
+    /// profile/library workers — to finish. Called by `Handle::shutdown`
+    /// after the HTTP server has drained, so no new work can be spawned
+    /// through routes. A worker still live at the deadline is logged, not
+    /// blocked on: its `Arc<Shim>` keeps the shim alive until it does finish.
+    pub fn shutdown_workers(&self) {
+        self.stop_timeline();
+        self.facts.close();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let shim_drained = self.workers.wait_drained(deadline);
+        let account_drained = self.account.workers().wait_drained(deadline);
+        if !shim_drained || !account_drained {
+            plx_base::eventlog::log(&format!(
+                "pmsshim: worker drain timed out after 5s (shim_drained={shim_drained} account_drained={account_drained})"
+            ));
+        }
+    }
+}
+
+impl Drop for Shim {
+    fn drop(&mut self) {
+        self.stop_timeline();
     }
 }
 
@@ -3901,11 +3938,13 @@ impl Shim {
         // `shim_facts::tests`), so no test ever shares this thread or backend.
         let metas = MetaCache::open_with_store(store.clone(), dir.as_deref());
         let content_gen = Arc::new(AtomicU64::new(0));
+        let workers = crate::shim_store::WorkerCount::new();
         #[cfg(not(test))]
         let facts = crate::shim_facts::FactsFill::spawn(
             Arc::clone(&backend),
             Arc::clone(&metas),
             Arc::clone(&content_gen),
+            Some(Arc::clone(&workers)),
         );
         #[cfg(test)]
         let facts = crate::shim_facts::FactsFill::disabled();
@@ -3916,6 +3955,7 @@ impl Shim {
             watch_pushes: Mutex::new(HashMap::new()),
             watch_outbox: WatchOutbox::open_with_store(store.clone()),
             timeline: Arc::new(TimelineQueue::default()),
+            workers,
             cfg,
             metas,
             enrich: EnrichCache::open_with_store(store.clone(), dir.as_deref()),
@@ -4124,7 +4164,9 @@ impl Shim {
     fn spawn_timeline_worker(self: &Arc<Self>) {
         let queue = Arc::clone(&self.timeline);
         let weak = Arc::downgrade(self);
+        let guard = self.worker_guard();
         match std::thread::Builder::new().name("pmsshim-timeline".into()).spawn(move || {
+            let _guard = guard;
             timeline_worker_loop(queue, weak)
         }) {
             Ok(_) => {
@@ -4685,6 +4727,7 @@ impl Shim {
         let spawned = std::thread::Builder::new()
             .name("pmsshim-watch".into())
             .spawn(move || {
+                let _guard = me.worker_guard();
                 // Replay pending failed pushes first, on this worker thread: a drain
                 // that lands before the pulls below converges with the rows about to
                 // be merged (the merge's stamp checks treat the echo exactly like a
@@ -5555,6 +5598,7 @@ impl Shim {
     fn arm_switch_hold_watchdog(self: &Arc<Self>, gen: u64) {
         let me = Arc::clone(self);
         let _ = plx_base::task::spawn("pmsshim-switch-hold", move || {
+            let _guard = me.worker_guard();
             std::thread::sleep(PROFILE_SWITCH_HOLD_TIMEOUT);
             if me.clear_switch_hold_if_current(gen) {
                 plx_stremio::nuvio::log_account_event(
@@ -5873,6 +5917,7 @@ impl Shim {
         let spawned = std::thread::Builder::new()
             .name("pmsshim-catalog-fill".into())
             .spawn(move || {
+                let _guard = me.worker_guard();
                 // A backend that panics must not leave the catalog claimed: the waiter would then
                 // sit out every budget, and no later read could ever fill it.
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -6328,9 +6373,11 @@ impl Shim {
         let (st, sid) = (type_.clone(), translated_id.clone());
         // Subtitles ride beside the streams, never in front of them.
         let slot_subs = slot.clone();
+        let guard = self.worker_guard();
         let started = std::thread::Builder::new()
             .name("pmsshim-streams".into())
             .spawn(move || {
+                let _guard = guard;
                 let mut on_batch = |b: &[Stream]| {
                     let mut st = s2.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.land_batch(b.iter().cloned());
@@ -6364,9 +6411,11 @@ impl Shim {
             st.retry_at = Some(Instant::now() + STREAM_RETRY);
             slot.cv.notify_all();
         }
+        let guard = self.worker_guard();
         let subs_spawned = std::thread::Builder::new()
             .name("pmsshim-subs".into())
             .spawn(move || {
+                let _guard = guard;
                 let key = crate::shim_subtitle_cache::SubtitleCache::key(&st, &sid);
                 let subs = crate::shim_subtitle_cache::fetch_cached(
                     &sub_cache, &key, || subs_backend.subtitles_fetch(&st, &sid),
@@ -7368,6 +7417,7 @@ impl Shim {
             let spawned = std::thread::Builder::new()
                 .name("trailer-warm".into())
                 .spawn(move || {
+                    let _guard = me.worker_guard();
                     let _ = me.trailer_row_at(parent, 0);
                     me.trailer_warm
                         .lock()
@@ -7432,9 +7482,11 @@ impl Shim {
             let reach = reach.clone();
             let sender = tx.clone();
             let owned = url.to_string();
+            let guard = self.worker_guard();
             let spawned = std::thread::Builder::new()
                 .name(format!("trailer-reach-{label}"))
                 .spawn(move || {
+                    let _guard = guard;
                     let ok = trailer_track_reachable(&reach, label, &owned, deadline);
                     let _ = sender.send((label, ok));
                 });
@@ -9298,6 +9350,7 @@ impl Shim {
         let spawned = std::thread::Builder::new()
             .name("pmsshim-preprobe".into())
             .spawn(move || {
+                let _guard = me.worker_guard();
                 let _ = me.probes.probe_for(&marker, idx, &url);
             });
         match spawned {
@@ -10311,6 +10364,7 @@ impl Shim {
             let _ = std::thread::Builder::new()
                 .name("pmsshim-catalog".into())
                 .spawn(move || {
+                    let _guard = me.worker_guard();
                     // The fill worker takes the parallelism permit; holding one here while the
                     // hub waits on the cache would only starve the fill that has to answer it.
                     // A hair under the receiver's deadline, which still has to build and send.
@@ -10351,6 +10405,7 @@ impl Shim {
         let _ = std::thread::Builder::new()
             .name("pmsshim-warm".into())
             .spawn(move || {
+                let _guard = me.worker_guard();
                 // speculative addon fan-out. Let the frame thread win the cores
                 // whenever they contend — this runs at boot and after every addon toggle.
                 plx_base::task::yield_to_frame_thread();
@@ -11235,9 +11290,11 @@ impl Shim {
         self.torrent_warm_spawns
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let claim_key = ih.clone();
+        let guard = self.worker_guard();
         let spawned = std::thread::Builder::new()
             .name("p2p-warm".into())
             .spawn(move || {
+                let _guard = guard;
                 // speculative swarm warm has no deadline; the presenting frame
                 // does. Same policy as the shim's request and poster workers.
                 plx_base::task::yield_to_frame_thread();
@@ -17281,6 +17338,31 @@ mod image_sizing_tests {
             canonical_episode_thumb("https://example.invalid/still.jpg"),
             "https://example.invalid/still.jpg"
         );
+    }
+}
+
+/// `shutdown_workers` (the `Handle::shutdown` tail) waits — bounded — for a
+/// guarded worker to finish instead of abandoning it holding an `Arc<Shim>`.
+#[cfg(test)]
+mod worker_shutdown_tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_workers_waits_for_a_live_worker_to_finish() {
+        let shim = Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default());
+        let guard = shim.worker_guard();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_in_thread = Arc::clone(&done);
+        let thread = std::thread::spawn(move || {
+            let _guard = guard;
+            std::thread::sleep(Duration::from_millis(120));
+            done_in_thread.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        shim.shutdown_workers();
+        assert!(done.load(Ordering::SeqCst), "shutdown returned before the worker finished");
+        assert!(started.elapsed() < Duration::from_secs(5), "the drain is bounded");
+        thread.join().unwrap();
     }
 }
 

@@ -84,8 +84,10 @@ profile: a relaunch inside that window reuses the durable watch rows instead of 
 again (`WATCH_PULL_TTL` in `shim_pms.rs`).
 
 **`Handle::shutdown`** stops accepting connections, drains in-flight HTTP requests, and joins
-the listener thread. Connections otherwise end on close or a 30 s idle timeout. Inner addon/account
-workers remain **detached** and are not joined; full worker draining is still open, see §15.
+the listener thread; then it drains the shim's detached workers (pulls, fills, hub builds, warms,
+the timeline and facts workers, and the account's profile/library threads, all counted by
+`WorkerGuard`) bounded at 5 s — see §15 item 7. Connections otherwise end on close or a 30 s idle
+timeout.
 
 ## 3. HTTP transport and dispatch
 
@@ -670,9 +672,11 @@ are not reused. Remaining cleanup still needs a product call before anyone edits
    commits the same slot selection (`shim_pms.rs:7881-7897`), pinned by a regression test.
 6. Unmatched paths return 200 with an empty container rather than 404 (§3). **Resolved:** unmatched
    routes now return `Response::not_found()`; intentionally-empty known routes remain explicit.
-7. `Handle::shutdown` stops the listener and drains HTTP connections, but inner workers are still
-   detached threads for process lifetime (§2). Full worker draining is still open; this is not
-   claimed by the current HTTP shutdown.
+7. `Handle::shutdown` stops the listener and drains HTTP connections, but inner workers were
+   detached threads for process lifetime (§2). **Resolved:** every shim/account spawn now holds a
+   `WorkerGuard` on the owner's `WorkerCount`, and shutdown stops the timeline worker, closes the
+   facts queue, and waits bounded (5 s) for both counts to drain, logging a timeout instead of
+   blocking forever.
 8. `Account::sign_out` clears the in-memory account, canonical session, preferences, TV PINs and
    any armed PIN reset. **Resolved:** the application-level sign-out now calls it on the session
    adapter's erase worker once `clear_for_erase` is durable (a shim failure joins the erase
