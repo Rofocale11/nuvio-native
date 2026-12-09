@@ -138,10 +138,13 @@ conflict surface is in `MERGE-AUDIT-HISTORY.md`.
   refresh ran before any client existed and published an empty roster), and again after each write.
   A landing refresh keeps the row under the cursor instead of re-seating focus on profile 1. The
   rows that raise the TV keyboard (Rename, Set/Clear TV PIN) are the FIRST section so the keyboard
-  cannot cover the field; Add and Delete show a small inline spinner on the affected row until the
-  worker's refreshed snapshot lands. A roster write keeps the row that triggered it (Avatar, Share
-  main addons, Rename), and confirming a delete seats the neighbouring profile rather than slot 1;
-  slot 1 is never deletable and its Delete row is inert. The shim's `/api/v2/user` answers the
+  cannot cover the field; every write shows a small inline spinner on the affected row until the
+  worker's refreshed snapshot lands, and a refused write is reported on the page instead of
+  silently reverting. A roster write keeps the row that triggered it (Avatar, Share
+  main addons, Rename). Slot 1 and the profile in use on this TV are never deletable — their
+  Delete rows are disabled with the reason beside them — and a delete asks through the shared
+  confirmation alert before it seats the neighbouring profile rather than slot 1. The shim's
+  `/api/v2/user` answers the
   seated profile's `id`/`uuid`, so upstream's account-preference identity check resolves and
   Settings > Audio & subtitles reads the profile's own values.
 - Settings: Addons lists the installed addons and flips one through the boot-registered

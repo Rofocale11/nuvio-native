@@ -1335,8 +1335,11 @@ impl SessionSnapshot {
             && self.plaintext == *state.plaintext
             && self.account.as_deref() == partition.readout_account()
             && self.switch_refused == partition.switch_refused()
+            // Fork Nuvio: the read-out's Back pill must promise only what BACK will do — a
+            // stored slot with a TV PIN verifier in redb is not resumed (see `auth::resumable`).
             && self.readout_back_resumes == (partition.roster_readout_up() && partition.roster_dead_end()
-                && partition.dead_end_resumes())
+                && partition.dead_end_resumes() && !plx_plex::plex::nuvio_profiles::tv_pin_locked(
+                    &partition.stored_user_uuid()))
             && self.picker == partition.attempt.picker_data().picker
             && self.dev_session == partition.dev_session()
             && match (&self.profile, state.active_profile) {
@@ -1376,8 +1379,10 @@ impl SessionSnapshot {
             plaintext: (*state.plaintext).clone(),
             account: partition.readout_account().map(Arc::from),
             switch_refused: partition.switch_refused(),
+            // Fork Nuvio: same TV-PIN guard as the equality check above.
             readout_back_resumes: partition.roster_readout_up() && partition.roster_dead_end()
-                && partition.dead_end_resumes(),
+                && partition.dead_end_resumes() && !plx_plex::plex::nuvio_profiles::tv_pin_locked(
+                    &partition.stored_user_uuid()),
             picker: partition.attempt.picker_data().picker,
             dev_session: partition.dev_session() }
     }
@@ -2926,7 +2931,10 @@ let (reply,): (ReplyTo,) = (*reply,);
         // Change-profile picker is a root, so BACK cannot skip a PIN) has no boundary to guard.
         // Only "is there a session to go back to" remains — `dead_end_resumes`, the same answer
         // the read-out publishes so its *Back* control is offered exactly when this resumes.
-        let resumable = if dead_end { self.view().dead_end_resumes() } else { super::resumable(&stored, self.state
+        // Fork Nuvio: the dead-end resume is a resume like any other — a stored slot with a
+        // TV PIN verifier in redb must not be resumed on a stale roster cache. The pure
+        // projection stays pure; the verifier read lives here in the live handler.
+        let resumable = if dead_end { self.view().dead_end_resumes() && !plx_plex::plex::nuvio_profiles::tv_pin_locked(&stored.user.uuid) } else { super::resumable(&stored, self.state
             .picker_data().picker) };
         if !resumable || self.common.epoch.checked_add(1).is_none() {
             fx.push(SessionFx::BackReply { to: reply, resumed: false });

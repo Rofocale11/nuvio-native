@@ -56,7 +56,7 @@ pub struct Account {
     sign_in_gate: Mutex<Option<SignInGate>>,
     /// A forgotten TV PIN: the slot whose verifier is cleared once the QR sign-in that follows is
     /// approved. The QR is the account owner's phone, not a code typed on the remote.
-    pin_reset: Mutex<Option<u32>>,
+    pin_reset: Mutex<Option<(u32, i64)>>,
     /// The token handed to the app in place of a plex.tv account token.
     token: String,
     origin: Mutex<String>,
@@ -68,6 +68,11 @@ pub struct Account {
 /// A durable row stays paintable this long before a reader asks the account again. Same contract as
 /// the catalog cache: a launch paints from redb and revalidates in the background.
 const LIBRARY_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// How long an armed forgot-PIN reset stays live. The QR flow it arms is a here-and-now
+/// recovery; an arm left behind by an abandoned flow must expire instead of lying in wait
+/// for the next QR approval — which might belong to a PIN set long after the arm.
+const PIN_RESET_TTL_SECS: i64 = 15 * 60;
 
 #[derive(Default)]
 struct LibraryContext {
@@ -122,6 +127,14 @@ fn load_durable_library_row(pid: &str) -> Option<DurableLibrary> {
     plx_nuvio_store::get()
         .and_then(|s| s.get(plx_nuvio_store::Table::InstallPrefs, &durable_library_key(pid)))
         .and_then(|b| serde_json::from_slice::<DurableLibrary>(&b).ok())
+}
+
+/// Forget one profile's durable My List mirror. A deleted slot's rows must not survive to be
+/// painted for whoever next occupies the slot — the mirror is keyed by slot, not by person.
+pub(crate) fn remove_durable_library(pid: &str) {
+    if let Some(store) = plx_nuvio_store::get() {
+        let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &durable_library_key(pid));
+    }
 }
 
 /// Read one profile's durable My List. A missing or corrupt row is a cache miss, never an error:
@@ -751,8 +764,13 @@ impl Account {
         // A QR approval proves the account owner is present. Only then does a pending
         // forgot-PIN reset clear the verifier — scanning an unrelated QR cannot do it.
         let approved_same_account = seated_user.is_none_or(|old| old == session.user_id);
-        if let Some(index) = self.pin_reset.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            if approved_same_account {
+        if let Some((index, armed_at)) = self.pin_reset.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if crate::shim_store::now_secs() - armed_at > PIN_RESET_TTL_SECS {
+                // An arm left over from an abandoned QR flow must not silently eat a PIN set
+                // afterwards; the viewer re-arms from Settings when they actually need it.
+                plx_stremio::nuvio::log_account_event(
+                    "nuvio: TV PIN reset refused — the QR reset arm had expired");
+            } else if approved_same_account {
                 if let Some(store) = plx_nuvio_store::get() {
                     let _ = plx_nuvio_store::pins::remove(store, index);
                 }
@@ -922,14 +940,23 @@ impl Account {
             return Err("invalid profile index".into());
         }
         let Some(store) = plx_nuvio_store::get() else { return Err("the single store is not open".into()) };
-        match pin {
+        let result = match pin {
             Some(p) => {
                 let verifier = plx_nuvio_store::pins::PinVerifier::new(p)
                     .ok_or_else(|| "PIN must be four digits".to_string())?;
                 plx_nuvio_store::pins::put(store, index, &verifier)
             },
             None => plx_nuvio_store::pins::remove(store, index),
+        };
+        // A PIN deliberately set or cleared in Settings supersedes any armed forgot-PIN
+        // reset for the same slot: the next QR approval must not quietly undo this change.
+        if result.is_ok() {
+            let mut reset = self.pin_reset.lock().unwrap_or_else(|e| e.into_inner());
+            if reset.is_some_and(|(armed, _)| armed == index) {
+                *reset = None;
+            }
         }
+        result
     }
 
     /// Arm a forgotten-PIN reset for one slot. The verifier is removed only when the QR sign-in
@@ -938,7 +965,8 @@ impl Account {
         if !(1..=plx_stremio::nuvio::MAX_PROFILES).contains(&index) {
             return Err("invalid profile index".into());
         }
-        *self.pin_reset.lock().unwrap_or_else(|e| e.into_inner()) = Some(index);
+        *self.pin_reset.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((index, crate::shim_store::now_secs()));
         Ok(())
     }
 
@@ -1366,6 +1394,32 @@ mod tests {
         account.set_pin(2, None).unwrap();
         assert!(account.pin_allows(2, Some("anything")));
         assert!(account.set_pin(7, Some("1234")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A PIN deliberately set (or cleared) after arming supersedes the arm: the next QR
+    /// approval must not quietly undo the change the viewer just made in Settings.
+    #[test]
+    fn setting_a_pin_disarms_an_armed_reset_for_the_same_slot() {
+        let _serial = serial();
+        install_test_store();
+        let dir = temp_dir();
+        let account = super::Account::new(Some(&dir), "tok");
+        account.set_pin(2, Some("4821")).unwrap();
+        account.arm_pin_reset(2).unwrap();
+        account.set_pin(2, Some("9357")).unwrap();
+        assert!(
+            account.pin_reset.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "the deliberate change disarmed the pending reset"
+        );
+        assert!(account.pin_allows(2, Some("9357")));
+        // Arming a DIFFERENT slot is untouched by a set on this one.
+        account.arm_pin_reset(3).unwrap();
+        account.set_pin(2, Some("4821")).unwrap();
+        assert!(
+            account.pin_reset.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(i, _)| i == 3),
+            "a set on slot 2 does not disarm slot 3's recovery"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -103,6 +103,7 @@ pub fn bare(pad: Pad) -> ProfilesScreen {
         entry: EntryId(0),
         roster_seated: false,
         row: AvatarRow::new(),
+        name_clock: plx_ui::marquee::Clock::new(),
         footer_pop: CtlPop::new(),
         spin_ms: 0.0,
         spin_phase: plx_machine::motion::Phase::default(),

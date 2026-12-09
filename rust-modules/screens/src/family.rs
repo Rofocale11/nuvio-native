@@ -74,6 +74,9 @@ pub enum SettingsPage {
     // Fork Nuvio: Settings > Profiles manages the Nuvio account's 1..=6 profile slots.
     // A separate page (and ScreenId) keeps its stack entry distinct from Addons and the root.
     NuvioProfiles,
+    // Fork Nuvio: Settings > Profiles > Avatar — the catalog avatar choice list for one slot,
+    // with a live picture of the focused avatar. Carries the slot being edited.
+    NuvioAvatarPicker(u32),
     /// The Player HUD page: the installed packages, the drop folder and the chosen HUD (`hud_settings`).
     PlayerHud,
     HudGallery,
@@ -158,6 +161,7 @@ impl SettingsPage {
             | SettingsPage::Diagnostics
             | SettingsPage::Addons
             | SettingsPage::NuvioProfiles
+            | SettingsPage::NuvioAvatarPicker(_)
             | SettingsPage::PlayerHud
             | SettingsPage::HudGallery
             | SettingsPage::HudDetail(_)
@@ -178,6 +182,8 @@ impl SettingsPage {
             SettingsPage::Picker(kind) => vec![SettingsPage::Root, kind.parent(), self],
             SettingsPage::PlayerHud => vec![SettingsPage::Root, SettingsPage::Playback, self],
             SettingsPage::UnderPostersDetails(_) => vec![SettingsPage::Root, SettingsPage::UnderPosters, self],
+            // Fork Nuvio: the avatar picker is pushed from the profiles page, over the root.
+            SettingsPage::NuvioAvatarPicker(_) => vec![SettingsPage::Root, SettingsPage::NuvioProfiles, self],
             page => vec![page],
         }
     }
@@ -227,6 +233,8 @@ impl ScreenArg for SettingsPage {
             SettingsPage::Addons => 124,
             // Fork Nuvio: forward id, never reuse an upstream page's number.
             SettingsPage::NuvioProfiles => 125,
+            // Fork Nuvio: the avatar picker's own forward id.
+            SettingsPage::NuvioAvatarPicker(..) => 126,
         })
     }
     fn title(&self) -> Option<&str> {
@@ -277,6 +285,8 @@ impl LogicalState for SettingsPage {
             | SettingsPage::NuvioProfiles
             | SettingsPage::About => 0,
             SettingsPage::Document(i) | SettingsPage::Preview(i) | SettingsPage::ConsentStage(i) => *i,
+            // Fork Nuvio: the avatar picker's slot is its payload.
+            SettingsPage::NuvioAvatarPicker(slot) => *slot as u8,
             SettingsPage::Picker(kind) => *kind as u8,
             SettingsPage::UnderPostersDetails(kind) => *kind as u8,
             SettingsPage::HudDetail(..) | SettingsPage::HudAbout(..) | SettingsPage::HudPreview(..) => unreachable!("written above"),
@@ -309,6 +319,7 @@ impl LogicalState for SettingsPage {
             SettingsPage::Diagnostics => "diagnostics",
             SettingsPage::Addons => "addons",
             SettingsPage::NuvioProfiles => "nuvio-profiles",
+            SettingsPage::NuvioAvatarPicker(_) => "nuvio-avatar-picker",
         });
         if let SettingsPage::Document(i) | SettingsPage::Preview(i) | SettingsPage::ConsentStage(i) = self {
             out.push_str(&format!("[{i}]"));
@@ -318,6 +329,9 @@ impl LogicalState for SettingsPage {
         }
         if let SettingsPage::UnderPostersDetails(kind) = self {
             out.push_str(&format!("[{}]", *kind as u8));
+        }
+        if let SettingsPage::NuvioAvatarPicker(slot) = self {
+            out.push_str(&format!("[{slot}]"));
         }
     }
 }
@@ -502,6 +516,7 @@ mod tests {
             SettingsPage::Diagnostics,
             SettingsPage::Addons,
             SettingsPage::NuvioProfiles,
+            SettingsPage::NuvioAvatarPicker(1),
             SettingsPage::HudGallery,
             SettingsPage::HudDetail(plx_data::hudpacks::Sha::of(b"test")),
             SettingsPage::HudAbout(plx_data::hudpacks::Sha::of(b"test")),

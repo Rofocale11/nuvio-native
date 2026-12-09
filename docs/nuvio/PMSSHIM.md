@@ -194,7 +194,9 @@ redb row, not the legacy `nuvio-session.json`, despite stale comments in that fi
 (`nuvio-store/src/pins.rs:15-32`, `:96-110`). A **Sign out** in the app now clears every verifier in
 that table through the session layer's `clear_for_erase` (`plex/session.rs:5565-5571`,
 `session/nuvio_signout.rs:1-46`), but only after the canonical credential clear is confirmed durable —
-so a failed sign-out cannot let a remote-holder drop a profile lock. Re-signing in with the phone as
+so a failed sign-out cannot let a remote-holder drop a profile lock. The same erase worker then
+calls the shim's own `sign_out`, so the in-memory account session, preferences and armed PIN reset
+go with it in the same verdict. Re-signing in with the phone as
 the same account is the documented recovery for a forgotten PIN; PINs cannot be recovered from a
 sign-out alone.
 
@@ -665,9 +667,11 @@ are not reused. Remaining cleanup still needs a product call before anyone edits
 7. `Handle::shutdown` stops the listener and drains HTTP connections, but inner workers are still
    detached threads for process lifetime (§2). Full worker draining is still open; this is not
    claimed by the current HTTP shutdown.
-8. `Account::sign_out` has a checked `POST /nuvio/sign-out` route and clears canonical session,
-   preferences and TV PINs. **Resolved:** no longer dead code. Full `plx_plex::plex::session::clear_for_erase`
-   remains the application-level sign-out path; this shim route is separate.
+8. `Account::sign_out` clears the in-memory account, canonical session, preferences, TV PINs and
+   any armed PIN reset. **Resolved:** the application-level sign-out now calls it on the session
+   adapter's erase worker once `clear_for_erase` is durable (a shim failure joins the erase
+   retry instead of leaving the split-brain behind a complete verdict), so the app and the shim
+   sign out together — the checked `POST /nuvio/sign-out` route remains for tests and tooling.
 
 ## 16. Corrections made to the other documents
 

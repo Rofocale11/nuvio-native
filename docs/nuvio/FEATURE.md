@@ -136,9 +136,10 @@ decode — are named in the last section and are not counted as fork additions.
   on — with Auto Sign In off, a multi-profile account still opens the picker — while a
   TV-locked profile or an unloaded snapshot always opens it. Settings > Who's
   watching? adds, renames and deletes slots, picks an avatar, shares profile 1's main addons with
-  a child profile, and sets or clears a TV PIN. Slot 1 cannot be deleted. Writes send the complete
-  roster with `p_client_max_profiles: 6`; a refresh keeps the row under the cursor and an affected
-  row shows a spinner until the new snapshot lands.
+  a child profile, and sets or clears a TV PIN. Slot 1 and the profile in use cannot be deleted,
+  and a delete asks for confirmation first. Writes send the complete
+  roster with `p_client_max_profiles: 6`; a refresh keeps the row under the cursor, an affected
+  row shows a spinner until the new snapshot lands, and a refused write is reported on the page.
 - **TV PINs lock this television, not the account.** The account's `pin_enabled` flag is read-only
   and advisory; a tile is locked only when a PBKDF2 verifier exists locally. The first PIN is set
   without a gate, and changing or clearing one requires the current PIN. **Forgot PIN? Scan QR**

@@ -2222,6 +2222,30 @@ def uri_product_files(case, url_base, pms, extra=()):
     return files
 
 
+def _configured_pms_is_quad(config):
+    """Whether `config`'s PMS_HOST, when the config defines one, is a canonical dotted quad.
+    Fork Nuvio: on a host whose local config names the server by mDNS hostname (the owner's
+    Mac), the dev-route cases below cannot pin an origin at all — they must SKIP with that
+    reason, not reach `uri_dev_pms` and fail (then retry) on every run. An absent define is
+    not a hostname: the resolvers keep their previous behaviour for it (a config that merely
+    exists), which `MockRouteSideReader` pins."""
+    try:
+        with open(config, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return True
+    m = re.search(r'#define\s+PMS_HOST\s+"([^"]*)"', text)
+    if m is None:
+        return True
+    host = m.group(1)
+    if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host):
+        return False
+    try:
+        return str(ipaddress.IPv4Address(host)) == host
+    except ValueError:
+        return False
+
+
 def _resolve_uri_product(cases, root, flavour=None, config=None):
     """The skip channel for product cases: they need the debug install (the dev route is compiled out of
     a release), the configured PMS address (`src/config.local.h`, where the mock must listen), and the
@@ -2239,6 +2263,11 @@ def _resolve_uri_product(cases, root, flavour=None, config=None):
             c["skip"] = f"carrier {carrier!r} must be a plain file name inside the pack"
         elif not os.path.isfile(config):
             c["skip"] = f"needs {config} for PMS_HOST and PMS_PORT: the mock listens at the configured address"
+        elif not _configured_pms_is_quad(config):
+            # Fork Nuvio: a hostname PMS_HOST cannot be pinned by origin on this host (see
+            # `_configured_pms_is_quad`): skip here rather than fail in `uri_dev_pms`.
+            c["skip"] = (f"PMS_HOST in {config} is not a canonical dotted quad: the dev route "
+                         f"pins the server by origin, so this case cannot run against a hostname")
         elif not os.path.isfile(path):
             c["skip"] = f"no carrier clip {carrier!r} in {root} -- run `make fixtures-pipeline`"
         elif any(os.path.isfile(os.path.splitext(path)[0] + ext) for ext in (".srt", ".ass", ".ssa", ".vtt")):
@@ -2297,6 +2326,10 @@ def _resolve_mock_route(cases, root, flavour=None, config=None):
             c["skip"] = f"carrier {carrier!r} must be a plain file name inside the pack"
         elif not os.path.isfile(config):
             c["skip"] = f"needs {config} for PMS_HOST and PMS_PORT: the mock listens at the configured address"
+        elif not _configured_pms_is_quad(config):
+            # Fork Nuvio: same hostname skip as `_resolve_uri_product` above.
+            c["skip"] = (f"PMS_HOST in {config} is not a canonical dotted quad: the dev route "
+                         f"pins the server by origin, so this case cannot run against a hostname")
         elif not os.path.isfile(path):
             c["skip"] = f"no carrier clip {carrier!r} in {root} -- run `make fixtures-pipeline`"
         elif any(os.path.isfile(os.path.splitext(path)[0] + ext) for ext in (".srt", ".ass", ".ssa", ".vtt")):

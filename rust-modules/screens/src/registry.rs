@@ -2144,6 +2144,8 @@ pub mod word {
     pub const ADDONS: &str = "addons";
     // Fork Nuvio: Settings > Profiles' route/heartbeat word.
     pub const NUVIO_PROFILES: &str = "nuvio-profiles";
+    // Fork Nuvio: Settings > Profiles > Avatar's route/heartbeat word.
+    pub const NUVIO_AVATAR_PICKER: &str = "nuvio-avatar-picker";
     pub const LIBRARY_ORDER: &str = "library-order";
     pub const UNDER_POSTERS: &str = "under-posters";
     pub const UNDER_POSTERS_MOVIE: &str = "under-posters-movie";
@@ -4040,6 +4042,8 @@ mod a11y_coverage_tests {
                 // Fork Nuvio: the Addons page is mounted like any other Settings page.
                 SettingsPage::Addons => Covered("Settings::Addons", || surface(SettingsPage::Addons)),
                 SettingsPage::NuvioProfiles => Covered("Settings::NuvioProfiles", || surface(SettingsPage::NuvioProfiles)),
+                // Fork Nuvio: the avatar picker is mounted like any other Settings page.
+                SettingsPage::NuvioAvatarPicker(_) => Covered("Settings::NuvioAvatarPicker", || surface(SettingsPage::NuvioAvatarPicker(1))),
                 SettingsPage::PlayerHud => Covered("Settings::PlayerHud", || surface(SettingsPage::PlayerHud)),
                 SettingsPage::HudGallery => Covered("Settings::HudGallery", || surface(SettingsPage::HudGallery)),
                 SettingsPage::HudDetail(_) => Covered("Settings::HudDetail", crate::hud_settings::tests::hud_detail_conforms),
@@ -4051,10 +4055,11 @@ mod a11y_coverage_tests {
     }
 
     /// How many leaf arms the combined table has: 22 flat `AppArg` arms (upstream's Live TV arm
-    /// included), 5 `ContentArg`, 24 `SettingsPage` (Fork Nuvio: + Addons, + NuvioProfiles)
+    /// included), 5 `ContentArg`, 25 `SettingsPage` (Fork Nuvio: + Addons, + NuvioProfiles,
+    /// + NuvioAvatarPicker)
     /// and `FirstRunConsent`. A new arm fails [`coverage`] to compile, and then this to pass until
     /// the census below holds it too.
-    const ARMS: usize = 56;
+    const ARMS: usize = 57;
 
     /// **A value of every leaf arm** the table names: the registry's own page and surface censuses, plus
     /// the arms those leave out (Filmography and every Settings page).
@@ -4088,6 +4093,7 @@ mod a11y_coverage_tests {
                 SettingsPage::Diagnostics,
                 SettingsPage::Addons,
                 SettingsPage::NuvioProfiles,
+                SettingsPage::NuvioAvatarPicker(1),
                 SettingsPage::PlayerHud,
                 SettingsPage::HudGallery,
                 SettingsPage::HudDetail(sha),

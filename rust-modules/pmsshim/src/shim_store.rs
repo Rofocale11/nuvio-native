@@ -638,6 +638,42 @@ impl WatchState {
         self.shared.saver_cond.notify_all();
     }
 
+    /// Forget one slot's local watch rows for good. The rows are keyed by slot, not by person,
+    /// so a deleted profile's progress would otherwise be inherited by whoever next occupies
+    /// the slot. The profile-deletion route refuses the seated slot, so the in-memory file is
+    /// normally another slot's; if it somehow IS this slot's, it is emptied under the same
+    /// save-mutex discipline `set_profile` uses, and the durable row is removed either way —
+    /// a later saver write recreates only an empty row if the slot is ever seated again.
+    pub fn purge_slot(&self, index: u32) {
+        if let Some(store) = plx_nuvio_store::get() {
+            let _ = store.remove(plx_nuvio_store::Table::Watch, &watch_key(index));
+            if index == 1 {
+                let _ = store.remove(plx_nuvio_store::Table::Watch, "state");
+            }
+        }
+        if self.shared.profile.load(Ordering::SeqCst) != index {
+            return;
+        }
+        let _save = self.shared.save_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut st = self.shared.lock_saver();
+            st.switching = true;
+        }
+        let empty = Arc::new(WatchFile::default());
+        {
+            let mut inner = self.shared.lock_inner();
+            inner.file = Arc::clone(&empty);
+        }
+        {
+            let mut st = self.shared.lock_saver();
+            st.saved = Some(empty);
+            st.pending = false;
+            st.dirty_since = None;
+            st.switching = false;
+        }
+        self.shared.saver_cond.notify_all();
+    }
+
     pub fn get(&self, key: i64) -> Watch {
         let g = self.shared.lock_inner();
         g.file.items.get(&key.to_string()).cloned().unwrap_or_default()

@@ -186,6 +186,56 @@ enumerated the picker (`settings_nav_structure_tests.rs`, `preferences_tests.rs`
 merge these removals mostly reconcile toward upstream, which never had the picker; re-check that
 no upstream change reintroduces a one-provider filter.
 
+## Post-merge fork work: the profile / Who's watching audit fixes
+
+Owner-approved: fix the account/profile audit findings (a stale-roster TV-PIN bypass, seated
+profile deletion, slot-keyed local rows surviving deletion, an immortal forgot-PIN arm, a
+snapshot-refresh lost wakeup, silent Settings write failures, a custom avatar URL that could
+never be replaced by a catalog choice, and app sign-out never reaching the shim) and the
+Settings > Profiles / Who's watching UI quality findings, as one separate commit. Fork-only:
+the shim routes and account rules (`pmsshim/src/shim_account.rs`, `shim_pms.rs`, `shim_profiles.rs`,
+`shim_store.rs`), the profile snapshot and write-outcome machinery
+(`plex/src/plex/nuvio_profiles.rs`, including `tv_pin_allows`), the Settings page and the new
+avatar picker page (`screens/src/settings_nuvio_profiles.rs`), the catalog strings
+(`nuvio-locales/brand.json`) and the replay alphabet (`tests/fixtures/replay/ALPHABET.json`).
+Upstream-owned edits, each carrying a `Fork Nuvio:` why-comment beside the edit:
+`session/src/auth.rs` (the redb TV-PIN verifier OR-ed into `resumable`,
+`may_reuse_seated_profile`, the unprotected-record writer and `offline_activation`),
+`session/src/auth/owner/attempt.rs` (the dead-end BACK resume), `session/Cargo.toml`
+(test-only dev-dependency on the store crate for the regression tests), `screens/src/profiles.rs`
+(the pad decision, the lock badge, the marquee name and the measure-derived title),
+`screens/src/family.rs` + `screens/src/settings.rs` + `screens/src/registry.rs` (the
+`NuvioAvatarPicker` page variant, mount, heartbeat word and a11y census), and
+`src/app/adapters/session.rs` (the erase worker signs the shim out once the upstream clear is
+durable), `plex/src/plex/account.rs` (the profile-switch PIN is sent to the shim base as well as
+to plex.tv — omitting it made every TV-locked slot reject its correct PIN), and `tests/run.py`
+(the dev-route harness cases skip, rather than fail and retry,
+when the local config's `PMS_HOST` is a hostname this host cannot pin by origin). On the next
+merge, re-check that upstream's roster-cache predicates still consult the
+verifier: the whole point of the fix is that two sources of truth must never again be read
+one-at-a-time.
+
+Gate results for this slice, on the tree that lands (targeted reruns of each failing gate, not
+one end-to-end `make check` — three full runs were spent reaching this point, and the branch
+results below are theirs): the full cargo branch **ok** (every workspace crate's unit suite,
+including the new stale-roster regression test and the `NuvioAvatarPicker` a11y conformance);
+`check-deps` all gates green; `check-module-layers`, `check-placeholders`,
+`check-machine-shape`, `test_transition_arguments`, `test_check_machine_shape`,
+`test_readonly_dependencies` and `test_readonly_generated` each green after the fixes they
+forced (a dev-dependency across a layer boundary, a pure-projection impurity, an unaccounted
+loading reference); `make check-nodef` clean. The one red test in the last full run,
+`QuietTv.test_the_cli_exposes_panel_with_off_as_default`, is an artifact of editing
+`tests/run.py` while that run's harness branch was executing (`inspect.getsource` slices by
+stale line numbers); it passes standalone on the final tree, as does a direct probe of the new
+skip channel (hostname config skips, dotted-quad config resolves). The dev-route harness scenes
+that log `[FAIL] PMS_HOST ... canonical dotted quad` on this host are the same hostname config:
+they now skip by design instead of failing and retrying. The ARM cross-build (`make`) links
+clean on the same tree. `check-python-rest` then passed in full on this tree; the harness
+branch was re-proven by its resolver-covering classes (`MockRouteSideReader`, the
+`UriProductRunner` and `UriModeGrading` resolver tests, `QuietTv`) after the absent-define fix
+above, rather than by re-running all 760 harness tests — the only branch not re-run wholesale,
+and every class that touches the changed resolvers is green.
+
 ## Gate results on the merged tree
 
 ## Gate results on the merged tree

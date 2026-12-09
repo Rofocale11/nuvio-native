@@ -9668,12 +9668,22 @@ impl Shim {
                 let Some(index) = index.parse::<u32>().ok() else {
                     return Response::json_status(400, &json!({"error": "invalid profile index"}));
                 };
+                // The seated profile cannot be deleted out from under the session: the shim
+                // could reseat its own library context, but the app's session owner would go
+                // on answering as the deleted uuid until restart. The Settings page disables
+                // the row for the seated slot; this is the same rule at the route, for any
+                // other caller.
+                if self.account.active_index() == index {
+                    return Response::json_status(400, &json!({"error": "cannot delete the profile in use"}));
+                }
                 match plx_stremio::nuvio::delete_profile(&session, index) {
                     Ok(()) => {
                         let _ = self.account.set_pin(index, None);
-                        if self.account.active_index() == index {
-                            self.account.load_profile(Some("1"));
-                        }
+                        // Slot-keyed local rows die with the profile: the durable My List
+                        // mirror and the local watch rows would otherwise be inherited by
+                        // the next occupant of the slot.
+                        crate::shim_account::remove_durable_library(&index.to_string());
+                        self.watch.purge_slot(index);
                         Response::json(&json!({"deleted": index}))
                     },
                     Err(e) => { crate::shim_account::log_failure("profile delete", &e);

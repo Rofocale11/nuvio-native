@@ -875,7 +875,22 @@ impl SessionAdapter {
                 plx_plex::plex::session::ClearOutcome::Durable { legacy_swept: true });
             // A sign-out that could not retain the language retries, carrying it; delete-all
             // reports a language it could not reset among its leftovers instead.
-            let complete = cleared && (all_local || erasure.preference_failures.is_empty());
+            let mut complete = cleared && (all_local || erasure.preference_failures.is_empty());
+            // Fork Nuvio: the in-process shim keeps its own account session, preferences and
+            // armed PIN reset — in memory and in redb rows upstream's clear does not know
+            // about. Sign the shim out on this worker too, but only once the upstream clear
+            // is durable: an incomplete clear retries whole, and must not strand the shim
+            // signed out underneath a session that is still live. A shim failure joins the
+            // same retry instead of leaving the split-brain behind a "complete" verdict.
+            if complete {
+                if let Some(handle) = crate::app::nuvio::handle() {
+                    if let Err(error) = handle.shim.account.sign_out() {
+                        plx_base::eventlog::log(&format!(
+                            "session: nuvio shim sign-out failed, retrying the erase: {error}"));
+                        complete = false;
+                    }
+                }
+            }
             if !complete {
                 plx_base::eventlog::log("session: queued clear incomplete; retaining revocation and retrying");
             }

@@ -367,12 +367,22 @@ fn detaches_active_profile(from: Picker) -> bool {
 /// invalidating the flow rather than after — which is the difference between a swallowed key press
 /// and a dead sign-in.
 fn resumable(sess: &Session, from: Picker) -> bool {
-    sess.can_go_local() && may_resume(from, sess.active_profile_is_protected())
+    // Fork Nuvio: a Nuvio slot's TV PIN verifier lives in the one redb store, but the cached
+    // roster's `protected` flag is only rewritten by a successful roster refresh — and the
+    // shim deliberately keeps the cached roster when the backend is unreachable. Trusting the
+    // cache alone let BACK resume a profile whose TV PIN was set after the cache was written,
+    // with no PIN asked. The verifier is the truth; the cache is a hint.
+    let tv_locked = plx_plex::plex::nuvio_profiles::tv_pin_locked(&sess.user.uuid);
+    sess.can_go_local() && may_resume(from, sess.active_profile_is_protected() || tv_locked)
 }
 
 fn may_reuse_seated_profile(sess: &Session, tile: &UserTile, pin: Option<&str>) -> bool {
+    // Fork Nuvio: same stale-cache hole as `resumable` — a tile seeded from the cached roster
+    // can say `protected == false` for a slot that has since gained a TV PIN verifier.
+    // Reusing the seated credentials would skip the shim's PIN check entirely.
     pin.is_none() && !tile.protected && !sess.user.uuid.is_empty()
         && tile.uuid == sess.user.uuid && !sess.pms_token().is_empty()
+        && !plx_plex::plex::nuvio_profiles::tv_pin_locked(&tile.uuid)
 }
 
 /// Why a resume was refused, for the event log — the file users send us.
@@ -405,9 +415,12 @@ fn remember_unprotected_active(sess: &mut Session) {
     // An existing record (protected or not) follows the session; only a MISSING record for an
     // unprotected profile is created here.
     sess.refresh_profile_record();
+    // Fork Nuvio: a slot with a TV PIN verifier must never gain a PIN-free cache record —
+    // `offline_activation` seats such a record on the pick alone.
     if sess.user.uuid.is_empty()
         || sess.pms_token().is_empty()
         || sess.active_profile_is_protected()
+        || plx_plex::plex::nuvio_profiles::tv_pin_locked(&sess.user.uuid)
         || sess.cached_profile(&sess.user.uuid).is_some()
     {
         return;
@@ -3794,6 +3807,12 @@ fn offline_activation(stored: &Session, tile: &UserTile, pin: Option<&str>) -> O
     let Some(cached) = stored.cached_profile(&tile.uuid) else {
         return OfflineSwitch::NoCache;
     };
+    // Fork Nuvio: a Nuvio slot with a TV PIN verifier in redb is seated offline only on that
+    // PIN, whatever a stale cached roster says about `tile.protected` — the record this
+    // function seats from may predate the PIN being set.
+    if !plx_plex::plex::nuvio_profiles::tv_pin_allows(&tile.uuid, pin) {
+        return OfflineSwitch::PinDenied;
+    }
     if tile.protected {
         let Some(verifier) = &cached.pin else {
             return OfflineSwitch::NoCache;

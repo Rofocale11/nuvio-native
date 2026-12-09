@@ -512,7 +512,9 @@ fn mount_page(
         // Fork Nuvio: the Addons page is mounted from its own root row, like Diagnostics.
         SettingsPage::Addons => Box::new(addons::AddonsPage::new(entry)),
         // Fork Nuvio: profile management, reached from its own Settings root row.
-        SettingsPage::NuvioProfiles => Box::new(nuvio_profiles::ProfilesPage::new(entry)),
+        SettingsPage::NuvioProfiles => Box::new(nuvio_profiles::ProfilesPage::new(entry, &cx.views.inputs)),
+        // Fork Nuvio: the avatar choice list pushed from the profiles page.
+        SettingsPage::NuvioAvatarPicker(slot) => Box::new(nuvio_profiles::AvatarPickerPage::new(entry, slot, &cx.views.inputs)),
         page @ (SettingsPage::HudGallery | SettingsPage::HudDetail(..) | SettingsPage::HudAbout(..) | SettingsPage::HudPreview(..)) =>
             Box::new(super::hud_settings::HudPage::at(entry, page)),
     }

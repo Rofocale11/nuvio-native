@@ -732,16 +732,22 @@ impl AccountClient {
     /// a distinct domain failure path rather than projecting a local policy failure to offline.
     pub fn switch_user(&self, uuid: &str, pin: Option<&str>) -> SwitchOutcome {
         let base = plex_tv();
-        let url = switch_user_url(&base, uuid, pin);
+        // Fork Nuvio: when the in-process shim is the account base, it IS the PIN verifier —
+        // the shim's switch route checks the TV PIN itself, so the PIN must travel to it
+        // exactly as it would to plex.tv. Omitting it made every TV-locked slot unopenable.
+        let pin_to_shim = plx_base::local_server::get().is_some();
+        let url = switch_user_url(&base, uuid, pin, pin_to_shim);
         switch_response(&url, self.post_raw(&url))
             .expect("uncapped account request cannot report a local body limit")
     }
 }
 
-fn switch_user_url(base: &str, uuid: &str, pin: Option<&str>) -> String {
+fn switch_user_url(base: &str, uuid: &str, pin: Option<&str>, pin_to_shim: bool) -> String {
     // The mock matches the user UUID and does not require a real Plex Home PIN.
+    // Fork Nuvio: `pin_to_shim` — the base is the in-process shim, which verifies the TV PIN
+    // itself — sends it on the same terms as plex.tv.
     let q = match pin {
-        Some(p) if base == PLEX_TV && !p.is_empty() => format!("?pin={p}"),
+        Some(p) if (base == PLEX_TV || pin_to_shim) && !p.is_empty() => format!("?pin={p}"),
         _ => String::new(),
     };
     format!("{base}/api/v2/home/users/{uuid}/switch{q}")
@@ -1915,16 +1921,22 @@ mod tests {
     #[test]
     fn switch_user_url_omits_pin_for_non_plex_tv_bases() {
         assert_eq!(
-            super::switch_user_url(super::PLEX_TV, "u1", Some("1234")),
+            super::switch_user_url(super::PLEX_TV, "u1", Some("1234"), false),
             format!("{}/api/v2/home/users/u1/switch?pin=1234", super::PLEX_TV)
         );
         assert_eq!(
-            super::switch_user_url(super::PLEX_TV, "u1", Some("")),
+            super::switch_user_url(super::PLEX_TV, "u1", Some(""), false),
             format!("{}/api/v2/home/users/u1/switch", super::PLEX_TV)
         );
         assert_eq!(
-            super::switch_user_url("http://127.0.0.1:41999", "u1", Some("1234")),
+            super::switch_user_url("http://127.0.0.1:41999", "u1", Some("1234"), false),
             "http://127.0.0.1:41999/api/v2/home/users/u1/switch"
+        );
+        // Fork Nuvio: the in-process shim is the PIN verifier, so a locked slot's PIN must
+        // travel to it — omitting it rejected every correct TV PIN as wrong.
+        assert_eq!(
+            super::switch_user_url("http://127.0.0.1:32420", "nuvio-profile-2", Some("1234"), true),
+            "http://127.0.0.1:32420/api/v2/home/users/nuvio-profile-2/switch?pin=1234"
         );
     }
 

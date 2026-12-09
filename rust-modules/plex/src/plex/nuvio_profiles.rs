@@ -130,6 +130,43 @@ static SNAPSHOT: std::sync::RwLock<Snapshot> = std::sync::RwLock::new(Snapshot {
 });
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A refresh was asked for while one was already in flight. The in-flight fetch may have read
+/// state from before the ask (a write landing mid-fetch), so dropping the ask ships stale rows
+/// until something else refreshes — and a page mount does not. The worker loops while this is
+/// set instead of publishing once and going quiet.
+static REFRESH_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Which kind of write the Settings screens last asked the control to run — the screen reads
+/// [`write_outcome`] after the refresh that follows a write lands, so a refusal (a wrong
+/// current PIN, a rejected roster) can be told from success instead of looking identical.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteKind {
+    Save,
+    Delete,
+    Pin,
+    ForgotPin,
+    /// The two entries of a new PIN disagreed — decided locally on the screen, never by the
+    /// control, so no write was attempted.
+    PinMismatch,
+}
+
+static WRITE_STATE: std::sync::Mutex<(u64, Option<WriteKind>)> = std::sync::Mutex::new((0, None));
+
+fn note_write(kind: WriteKind, ok: bool) {
+    if let Ok(mut slot) = WRITE_STATE.lock() {
+        slot.0 += 1;
+        slot.1 = if ok { None } else { Some(kind) };
+    }
+}
+
+/// The write sequence and the kind of the last write when it FAILED (`None` after a success
+/// or before any write). Peeking, not taking: a refresh can publish twice for one write (the
+/// dirty-flag refetch), and taking on the first would let the second publish clear a failure
+/// the screen never got to show. The screen compares the sequence against the one it last
+/// consumed, so each outcome is shown exactly once.
+pub fn write_outcome() -> (u64, Option<WriteKind>) {
+    WRITE_STATE.lock().map(|slot| *slot).unwrap_or((0, None))
+}
 
 fn publish(profiles: Vec<ProfileView>, avatars: Vec<AvatarView>) {
     if let Ok(mut snap) = SNAPSHOT.write() {
@@ -155,64 +192,128 @@ pub fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Ask for a fresh snapshot on a worker. At most one refresh is in flight; a second caller while
-/// one is running is harmless. Never call the control directly from a screen or a tick.
-pub fn refresh() {
-    let Some(control) = CONTROL.get().cloned() else { return };
-    if REFRESHING.compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel,
-        std::sync::atomic::Ordering::Relaxed).is_err() { return; }
-    let spawned = plx_base::task::spawn("nuvio-profiles", move || {
-        let profiles = control.profiles();
-        let avatars = control.avatars();
-        publish(profiles, avatars);
-        REFRESHING.store(false, std::sync::atomic::Ordering::Release);
-    }).is_some();
-    if !spawned { REFRESHING.store(false, std::sync::atomic::Ordering::Release); }
+/// Whether a snapshot has ever been published. A screen that reads an empty roster before the
+/// first publish cannot tell "still loading" from "the account has no profiles to show", and
+/// the writes that page offers are full-roster replacements — so it must treat empty as
+/// not-yet-loaded and keep its writes disabled until this answers true.
+pub fn loaded() -> bool {
+    generation() > 0
 }
 
-/// Run one write off the frame, then refresh the snapshot so a later tick shows the result.
-fn write<F>(job: F) -> bool
-where F: FnOnce(&std::sync::Arc<dyn ProfileControl>) + Send + 'static {
+/// Ask for a fresh snapshot on a worker. At most one refresh is in flight; a caller that
+/// arrives while one runs sets [`REFRESH_DIRTY`] so the worker fetches once more before it
+/// publishes its final answer instead of dropping the ask. Never call the control directly
+/// from a screen or a tick.
+pub fn refresh() {
+    let Some(control) = CONTROL.get().cloned() else { return };
+    use std::sync::atomic::Ordering;
+    if REFRESHING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+        REFRESH_DIRTY.store(true, Ordering::Release);
+        return;
+    }
+    let spawned = plx_base::task::spawn("nuvio-profiles", move || {
+        loop {
+            REFRESH_DIRTY.store(false, Ordering::Release);
+            let profiles = control.profiles();
+            let avatars = control.avatars();
+            publish(profiles, avatars);
+            if !REFRESH_DIRTY.load(Ordering::Acquire) { break; }
+        }
+        REFRESHING.store(false, Ordering::Release);
+        // A caller that raced the store above set the dirty flag after the worker's last
+        // check; without this re-ask its refresh would be lost exactly as before.
+        if REFRESH_DIRTY.swap(false, Ordering::AcqRel) { refresh(); }
+    }).is_some();
+    if !spawned {
+        REFRESHING.store(false, Ordering::Release);
+        REFRESH_DIRTY.store(false, Ordering::Release);
+    }
+}
+
+/// Run one write off the frame, record whether the control accepted it, then refresh the
+/// snapshot so a later tick shows the result (or the error).
+fn write<F>(kind: WriteKind, job: F) -> bool
+where F: FnOnce(&std::sync::Arc<dyn ProfileControl>) -> bool + Send + 'static {
     let Some(control) = CONTROL.get().cloned() else { return false };
     plx_base::task::spawn("nuvio-profiles-write", move || {
-        job(&control);
+        let ok = job(&control);
+        note_write(kind, ok);
         refresh();
     }).is_some()
 }
 
 pub fn save(rows: &[ProfileEditView]) -> bool {
     let rows = rows.to_vec();
-    write(move |control| { control.save(&rows); })
+    write(WriteKind::Save, move |control| control.save(&rows))
 }
 
 pub fn delete(index: u32) -> bool {
-    write(move |control| { control.delete(index); })
+    write(WriteKind::Delete, move |control| control.delete(index))
 }
 
 pub fn set_pin(index: u32, pin: Option<&str>, current: Option<&str>) -> bool {
     let pin = pin.map(str::to_string);
     let current = current.map(str::to_string);
-    write(move |control| { control.set_pin(index, pin.as_deref(), current.as_deref()); })
+    write(WriteKind::Pin, move |control| control.set_pin(index, pin.as_deref(), current.as_deref()))
 }
 
 /// Arm the QR reset on a worker, then the caller opens the existing QR sign-in screen. The
 /// verifier is cleared only after that QR is approved by the account.
 pub fn forgot_pin(index: u32) -> bool {
-    write(move |control| { control.forgot_pin(index); })
+    write(WriteKind::ForgotPin, move |control| control.forgot_pin(index))
+}
+
+/// The slot a stored Nuvio profile uuid names (`nuvio-profile-<n>`), or `None` for any other
+/// identity — non-Nuvio profiles simply have no TV PIN on this fork.
+fn slot_of(uuid: &str) -> Option<u32> {
+    uuid.strip_prefix("nuvio-profile-").and_then(|s| s.parse::<u32>().ok())
 }
 
 /// True when a durable TV PIN verifier exists for the slot named by a stored Nuvio profile.
 /// Unlike upstream's auto-sign-in decision this does NOT depend on `boot_shows_picker`, which is
 /// false when auto sign-in is on — that combination used to walk straight into a locked profile.
 fn tv_pin_locked_in(store: Option<&plx_nuvio_store::Store>, uuid: &str) -> bool {
-    let Some(index) = uuid.strip_prefix("nuvio-profile-").and_then(|s| s.parse::<u32>().ok()) else {
-        return false;
-    };
+    let Some(index) = slot_of(uuid) else { return false };
     store.is_some_and(|s| plx_nuvio_store::pins::get(s, index).is_some())
 }
 
 pub fn tv_pin_locked(uuid: &str) -> bool {
     tv_pin_locked_in(plx_nuvio_store::get(), uuid)
+}
+
+/// Test-support: open (or reuse) the process store at `dir` and seed a TV PIN verifier for
+/// the slot `uuid` names, so another crate's tests can exercise the stale-roster predicates
+/// without depending on the store crate across a layer boundary.
+#[cfg(any(test, feature = "test-support"))]
+pub fn seed_tv_pin_for_test(dir: &std::path::Path, uuid: &str, pin: &str) -> bool {
+    let Some(index) = slot_of(uuid) else { return false };
+    let Ok(opened) = plx_nuvio_store::Store::open_at(&dir.join("t.redb")) else { return false };
+    let store = match plx_nuvio_store::install(opened.clone()) {
+        Ok(()) => opened,
+        Err(existing) => existing,
+    };
+    let Some(verifier) = plx_nuvio_store::pins::PinVerifier::new(pin) else { return false };
+    plx_nuvio_store::pins::put(&store, index, &verifier).is_ok()
+}
+
+/// Test-support: remove the verifier [`seed_tv_pin_for_test`] seeded for `uuid`'s slot.
+#[cfg(any(test, feature = "test-support"))]
+pub fn clear_tv_pin_for_test(uuid: &str) -> bool {
+    let (Some(index), Some(store)) = (slot_of(uuid), plx_nuvio_store::get()) else { return false };
+    plx_nuvio_store::pins::remove(store, index).is_ok()
+}
+
+/// Does `pin` open the slot named by `uuid`? A slot with no verifier accepts anything — there
+/// is nothing to check — which mirrors the shim's own `pin_allows`. The session layer's
+/// offline activation asks this so a stale cached roster cannot seat a TV-locked slot on the
+/// pick alone.
+pub fn tv_pin_allows(uuid: &str, pin: Option<&str>) -> bool {
+    let Some(index) = slot_of(uuid) else { return true };
+    let Some(store) = plx_nuvio_store::get() else { return true };
+    match plx_nuvio_store::pins::get(store, index) {
+        None => true,
+        Some(verifier) => pin.is_some_and(|p| verifier.verify(p)),
+    }
 }
 
 /// The boot gate: force the who's-watching picker only for a Nuvio slot with a TV PIN verifier.

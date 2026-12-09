@@ -133,6 +133,12 @@ const ROW_Y: f32 = 384.0;
 const NAME_DY: f32 = AvatarRow::STYLE.h
     + AvatarRow::STYLE.h * (AvatarRow::STYLE.focus_scale - 1.0) * 0.5
     + theme::space::MD;
+/// Air between the title's line box and the avatar row's top. The title's Y is derived from
+/// the measured HERO line height (`picker_title_y`), so a type-size change moves the title
+/// with the rhythm instead of off a raw literal.
+const TITLE_AIR: f32 = 130.0;
+/// The PIN badge disc's diameter on a protected tile (see `draw_lock_badge`).
+const LOCK_BADGE_D: f32 = 44.0;
 const PIN_LEN: usize = 4;
 const FOOTER_Y: f32 = 780.0;
 const FOOTER_H: f32 = 60.0;
@@ -349,6 +355,13 @@ impl Pad {
 /// remainder) so a rejected PIN is red on the very frame it is rejected, at any duration.
 fn pin_flash(error_s: f32) -> Option<bool> {
     (error_s > 0.0).then(|| (((PIN_ERR_S - error_s) / PIN_ERR_HALF_S) as i32) % 2 == 0)
+}
+
+/// The title's draw Y: the avatar row's top less the measured HERO line height and
+/// [`TITLE_AIR`] of air — derived from `Measure` like `pad_geom`, so the title's place is a
+/// function of the type, not a literal that silently rots when the row moves.
+fn picker_title_y(measure: &dyn Measure) -> f32 {
+    ROW_Y - measure.line_h(theme::size::HERO) - TITLE_AIR
 }
 
 /// Avatar-row geometry: (first tile's left x before scroll, per-tile stride). Centred when the
@@ -730,6 +743,9 @@ pub struct ProfilesScreen {
     /// Its margin is this frame's centring offset (`row_geom`'s `start_x`), refreshed every
     /// `tick` and at construction.
     row: AvatarRow,
+    /// The shared marquee clock for a focused tile's overflowing name (render cache, like
+    /// `row`: the engine owns which tile is focused, this owns how its long name glides).
+    name_clock: plx_ui::marquee::Clock,
     /// The controls' focus pop — slot 0 the footer (or the read-out's primary), slots 1 and 2 the
     /// read-out's second and third control (*Try again*, *Back*, *Sign out* in row order, or the
     /// shorter row [`readout_elems`] answers) — owned rather than `ui/profiles.rs`'s `static mut FOOTER_POP`.
@@ -783,6 +799,7 @@ impl ProfilesScreen {
             seated: Arc::clone(&snapshot.seated),
             roster_seated: false,
             row: AvatarRow::new(),
+            name_clock: plx_ui::marquee::Clock::new(),
             footer_pop: CtlPop::new(),
             spin_ms: 0.0,
             spin_phase: plx_machine::motion::Phase::default(),
@@ -1051,7 +1068,13 @@ impl ProfilesScreen {
         if self.pending_selection.is_some_and(PendingSelection::pad) {
             return;
         }
-        let protected = self.users.get(idx).map(|u| u.protected).unwrap_or(false);
+        // Fork Nuvio: a tile seeded from the cached roster can call a slot unprotected while
+        // its TV PIN verifier already exists in redb (the cache is rewritten only by a
+        // successful refresh, and the shim keeps it when the backend is down). The verifier
+        // decides, so the pad opens here too — not just in the session predicates behind it.
+        let protected = self.users.get(idx).map(|u| {
+            u.protected || plx_plex::plex::nuvio_profiles::tv_pin_locked(&u.uuid)
+        }).unwrap_or(false);
         if protected {
             // Opening another avatar's pad replaces the local unprotected choice immediately.
             // Its late ACK must not settle this fresh pad; Session remains the flow owner.
@@ -1293,7 +1316,43 @@ impl ProfilesScreen {
         fx.push(Fx::App(AppFx::Session(auth::SessionCmd::StartSwitch(self.picker))));
     }
 
+    /// The lock badge a protected tile wears at its lower-right rim: a filled disc carrying
+    /// the shared lock glyph, riding the tile's own rect so it follows the focus pop.
+    /// Fork Nuvio: the mark is drawn for either source of truth — the tile's `protected`
+    /// flag or a TV PIN verifier in redb (a stale tile can still say unprotected).
+    fn draw_lock_badge(p: Painter, u: &auth::UserTile, rect: Rect) {
+        if !u.protected && !plx_plex::plex::nuvio_profiles::tv_pin_locked(&u.uuid) {
+            return;
+        }
+        let r = rect.w.min(rect.h) * 0.5;
+        if r <= 0.0 { return; }
+        let cx = rect.x + rect.w * 0.5;
+        let cy = rect.y + rect.h * 0.5;
+        // On the circle's rim at 45°, so the disc half-overlaps the avatar's edge.
+        let edge = r * std::f32::consts::FRAC_1_SQRT_2;
+        let disc = Rect::new(
+            cx + edge - LOCK_BADGE_D * 0.5,
+            cy + edge - LOCK_BADGE_D * 0.5,
+            LOCK_BADGE_D,
+            LOCK_BADGE_D,
+        );
+        p.rect(disc, LOCK_BADGE_D * 0.5, theme::CONTROL_IDLE_FILL, theme::CONTROL_IDLE_FILL, 0.0);
+        let glyph = LOCK_BADGE_D * 0.62;
+        icons::draw(
+            p,
+            icons::Icon::LockBadgeAlert,
+            Rect::new(
+                disc.x + (LOCK_BADGE_D - glyph) * 0.5,
+                disc.y + (LOCK_BADGE_D - glyph) * 0.5,
+                glyph,
+                glyph,
+            ),
+            theme::TEXT_PRIMARY,
+        );
+    }
+
     fn draw_name(
+        &self,
         p: Painter,
         u: &auth::UserTile,
         cx: f32,
@@ -1305,9 +1364,42 @@ impl ProfilesScreen {
         } else {
             theme::TEXT_SECONDARY
         };
+        let budget = AvatarRow::STYLE.w + AvatarRow::STYLE.gap - 12.0;
+        // Fork Nuvio: focused text that does not fit marquees through the one shared
+        // `Marquee` — it never ends in an ellipsis while focused. The unfocused name still
+        // elides and stays still; a focused name that fits releases the shared clock.
+        if focused {
+            let run_w = measure.width_str(&u.title, theme::size::LABEL, true);
+            if run_w > budget {
+                if let Ok(c) = CString::new(u.title.clone()) {
+                    use plx_ui::label::{HAlign, Label, VAlign};
+                    let top = ROW_Y + NAME_DY;
+                    let cap_top = top + (measure.line_h(theme::size::LABEL)
+                        - measure.cap_h(theme::size::LABEL)) * 0.5;
+                    let frame = Rect::new(cx - budget * 0.5, cap_top, budget,
+                        theme::size::LABEL as f32 + theme::space::XS);
+                    let label = Label::new(c.as_ptr(), theme::size::LABEL, col)
+                        .bold().h(HAlign::Left).v(VAlign::CapTop);
+                    // `MARQUEE_AIR` in `card_row` — the clip's descender allowance.
+                    const AIR: f32 = 6.0;
+                    plx_ui::marquee::TITLE.glide(
+                        &self.name_clock,
+                        p,
+                        u.title.as_str(),
+                        run_w,
+                        Rect::new(frame.x, frame.y - AIR, frame.w, frame.h + 2.0 * AIR),
+                        plx_gfx::text::is_rtl_paragraph(&u.title),
+                        |dx| { label.draw(p, Rect::new(frame.x + dx, frame.y, frame.w, frame.h)); },
+                    );
+                    return;
+                }
+            } else {
+                self.name_clock.release();
+            }
+        }
         let name = plx_gfx::text::elide_by(
             &u.title,
-            AvatarRow::STYLE.w + AvatarRow::STYLE.gap - 12.0,
+            budget,
             false,
             |t| measure.width_str(t, theme::size::LABEL, focused),
         );
@@ -1882,7 +1974,7 @@ impl<H: AuthLike> Screen<H> for ProfilesScreen {
             p.text(
                 t.as_ptr(),
                 SCR_W as f32 * 0.5,
-                168.0,
+                picker_title_y(f.measure),
                 theme::size::HERO,
                 theme::TEXT_PRIMARY,
                 1,
@@ -1914,7 +2006,8 @@ impl<H: AuthLike> Screen<H> for ProfilesScreen {
                 continue; // draw the focused tile last (ring over neighbours)
             }
             let rect = self.row.draw(p, i, base, Self::avatar_art(u, H::screen_inputs(f.cx).current_server), false, f.measure, &f.press, &plx_machine::machine::FocusKey { entry: self.entry, elem: i as u32 });
-            Self::draw_name(p, u, cx_, false, f.measure);
+            Self::draw_lock_badge(p, u, rect);
+            self.draw_name(p, u, cx_, false, f.measure);
             f.stop(
                 p,
                 Stop {
@@ -1939,9 +2032,10 @@ impl<H: AuthLike> Screen<H> for ProfilesScreen {
                 AvatarRow::STYLE.w,
                 AvatarRow::STYLE.h,
             );
-            Self::draw_name(p, u, cx_, true, f.measure);
+            self.draw_name(p, u, cx_, true, f.measure);
             // the click dip folds into the focused avatar's pop (1.0 when idle)
             let rect = self.row.draw(p, i, base, Self::avatar_art(u, H::screen_inputs(f.cx).current_server), true, f.measure, &f.press, &plx_machine::machine::FocusKey { entry: self.entry, elem: i as u32 });
+            Self::draw_lock_badge(p, u, rect);
             f.stop(
                 p,
                 Stop {

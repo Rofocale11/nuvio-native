@@ -84,7 +84,11 @@ pub fn profile_edits_from_json(v: &Value) -> Option<Vec<ProfileEdit>> {
             name,
             uses_primary_addons: r.get("uses_primary_addons").and_then(Value::as_bool).unwrap_or(false),
             avatar_id: text("avatar_id"),
-            avatar_url: text("avatar_url"),
+            // Unlike the other optional fields, an explicitly EMPTY avatar_url is a command,
+            // not an absence: the Settings avatar picker sends "" when it chooses a catalog
+            // avatar for a profile that carries a custom URL, and `avatar_url(..)` already
+            // falls through an empty custom URL to the catalog. Absent still means "keep".
+            avatar_url: r.get("avatar_url").and_then(Value::as_str).map(str::to_string),
             avatar_color_hex: text("avatar_color_hex"),
         })
     }).collect()
@@ -176,6 +180,30 @@ mod tests {
         assert!(edits[1].uses_primary_addons);
         assert!(profile_edits_from_json(&json!({"profiles": [{"name": "no index"}]})).is_none());
         assert!(profile_edits_from_json(&json!({"profiles": "not an array"})).is_none());
+    }
+
+    #[test]
+    fn an_explicit_empty_avatar_url_is_a_clear_not_an_absence() {
+        let payload = json!({"profiles": [
+            {"profile_index": 1, "name": "Main", "uses_primary_addons": false,
+             "avatar_id": "avatar_lalo", "avatar_url": ""},
+            {"profile_index": 2, "name": "Kids", "uses_primary_addons": true,
+             "avatar_id": "avatar_lalo"}
+        ]});
+        let edits = profile_edits_from_json(&payload).unwrap();
+        assert_eq!(edits[0].avatar_url.as_deref(), Some(""),
+            "the picker sends \"\" to clear a custom URL in favour of the catalog avatar");
+        assert_eq!(edits[1].avatar_url, None, "absent still means keep what the account holds");
+        // And the cleared form resolves through the catalog, never to the empty string.
+        let mut p = profile(1, "Main");
+        p.avatar_url = Some(String::new());
+        p.avatar_id = Some("avatar_lalo".into());
+        let catalog = vec![Avatar {
+            id: "avatar_lalo".into(), display_name: "Bram".into(),
+            storage_path: "animals/bram.png".into(), bg_color: None, is_active: true,
+        }];
+        assert_eq!(avatar_url("https://api.nuvio.tv", &p, &catalog),
+            "https://api.nuvio.tv/storage/v1/object/public/avatars/animals/bram.png");
     }
 
     #[test]

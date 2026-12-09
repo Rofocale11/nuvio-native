@@ -312,10 +312,10 @@
       "de": "Press again", "hu": "Press again", "ru": "Press again", "pl": "Press again", "nl": "Press again", "hr": "Press again", "sq": "Press again"
     },
     "nuvio.profiles.detail": {
-      "description": "Settings row sentence and page subtitle for Nuvio Native profile management: what the page is for.",
-      "en": "Add, rename, lock and switch profiles", "es": "Añade, renombra, bloquea y cambia de perfil", "be": "Дадайце, перайначуйце, заблакуйце і змяніце профілі",
-      "ca": "Add, rename, lock and switch profiles", "fr": "Add, rename, lock and switch profiles", "it": "Add, rename, lock and switch profiles", "pt": "Add, rename, lock and switch profiles",
-      "de": "Add, rename, lock and switch profiles", "hu": "Add, rename, lock and switch profiles", "ru": "Add, rename, lock and switch profiles", "pl": "Add, rename, lock and switch profiles", "nl": "Add, rename, lock and switch profiles", "hr": "Add, rename, lock and switch profiles", "sq": "Add, rename, lock and switch profiles"
+      "description": "Settings row sentence and page subtitle for Nuvio Native profile management: what the page is for. Switching profiles happens on the Who's watching picker, not here.",
+      "en": "Add, rename and lock profiles", "es": "Añade, renombra y bloquea perfiles", "be": "Дадайце, перайначуйце і заблакуйце профілі",
+      "ca": "Add, rename and lock profiles", "fr": "Add, rename and lock profiles", "it": "Add, rename and lock profiles", "pt": "Add, rename and lock profiles",
+      "de": "Add, rename and lock profiles", "hu": "Add, rename and lock profiles", "ru": "Add, rename and lock profiles", "pl": "Add, rename and lock profiles", "nl": "Add, rename and lock profiles", "hr": "Add, rename and lock profiles", "sq": "Add, rename and lock profiles"
     },
     "nuvio.profiles.add": {
       "description": "Nuvio profile management row.",
@@ -330,7 +330,7 @@
       "de": "Rename", "hu": "Rename", "ru": "Rename", "pl": "Rename", "nl": "Rename", "hr": "Rename", "sq": "Rename"
     },
     "nuvio.profiles.avatar": {
-      "description": "Nuvio profile management row: cycle the selected profile's avatar.",
+      "description": "Nuvio profile management row: open the avatar picker for the selected profile.",
       "en": "Avatar", "es": "Avatar", "be": "Аватар",
       "ca": "Avatar", "fr": "Avatar", "it": "Avatar", "pt": "Avatar",
       "de": "Avatar", "hu": "Avatar", "ru": "Avatar", "pl": "Avatar", "nl": "Avatar", "hr": "Avatar", "sq": "Avatar"
@@ -364,6 +364,96 @@
       "en": "Forgot PIN? Scan QR", "es": "¿Olvidó el PIN? Escanee QR", "be": "Забылі PIN? Сканіруйце QR",
       "ca": "Forgot PIN? Scan QR", "fr": "Forgot PIN? Scan QR", "it": "Forgot PIN? Scan QR", "pt": "Forgot PIN? Scan QR",
       "de": "Forgot PIN? Scan QR", "hu": "Forgot PIN? Scan QR", "ru": "Forgot PIN? Scan QR", "pl": "Forgot PIN? Scan QR", "nl": "Forgot PIN? Scan QR", "hr": "Forgot PIN? Scan QR", "sq": "Forgot PIN? Scan QR"
+    },
+    "nuvio.profiles.section_edit": {
+      "description": "Section header over the rows that edit the selected Nuvio profile's name and TV PIN.",
+      "en": "Edit selected profile", "es": "Editar perfil seleccionado", "be": "Рэдагаваць выбраны профіль",
+      "ca": "Edit selected profile", "fr": "Edit selected profile", "it": "Edit selected profile", "pt": "Edit selected profile",
+      "de": "Edit selected profile", "hu": "Edit selected profile", "ru": "Edit selected profile", "pl": "Edit selected profile", "nl": "Edit selected profile", "hr": "Edit selected profile", "sq": "Edit selected profile"
+    },
+    "nuvio.profiles.section_profiles": {
+      "description": "Section header over the Nuvio profile list.",
+      "en": "Profiles", "es": "Perfiles", "be": "Профілі",
+      "ca": "Profiles", "fr": "Profiles", "it": "Profiles", "pt": "Profiles",
+      "de": "Profiles", "hu": "Profiles", "ru": "Profiles", "pl": "Profiles", "nl": "Profiles", "hr": "Profiles", "sq": "Profiles"
+    },
+    "nuvio.profiles.section_manage": {
+      "description": "Section header over the rows that manage the selected Nuvio profile (add, avatar, addons, PIN recovery, delete).",
+      "en": "Manage", "es": "Gestionar", "be": "Кіраванне",
+      "ca": "Manage", "fr": "Manage", "it": "Manage", "pt": "Manage",
+      "de": "Manage", "hu": "Manage", "ru": "Manage", "pl": "Manage", "nl": "Manage", "hr": "Manage", "sq": "Manage"
+    },
+    "nuvio.profiles.loading": {
+      "description": "Read-out shown on the profile management page while the roster has not loaded; writes stay disabled until it does.",
+      "en": "Profiles not loaded yet", "es": "Los perfiles aún no se han cargado", "be": "Профілі яшчэ не загружаны",
+      "ca": "Profiles not loaded yet", "fr": "Profiles not loaded yet", "it": "Profiles not loaded yet", "pt": "Profiles not loaded yet",
+      "de": "Profiles not loaded yet", "hu": "Profiles not loaded yet", "ru": "Profiles not loaded yet", "pl": "Profiles not loaded yet", "nl": "Profiles not loaded yet", "hr": "Profiles not loaded yet", "sq": "Profiles not loaded yet"
+    },
+    "nuvio.profiles.in_use": {
+      "description": "Trailing read-out marking the Nuvio profile currently seated on this TV.",
+      "en": "In use", "es": "En uso", "be": "Выкарыстоўваецца",
+      "ca": "In use", "fr": "In use", "it": "In use", "pt": "In use",
+      "de": "In use", "hu": "In use", "ru": "In use", "pl": "In use", "nl": "In use", "hr": "In use", "sq": "In use"
+    },
+    "nuvio.profiles.no_pin": {
+      "description": "Trailing read-out on the disabled Clear TV PIN and Forgot PIN rows: there is no PIN on the selected profile to clear or recover.",
+      "en": "No PIN set", "es": "Sin PIN", "be": "PIN не ўсталяваны",
+      "ca": "No PIN set", "fr": "No PIN set", "it": "No PIN set", "pt": "No PIN set",
+      "de": "No PIN set", "hu": "No PIN set", "ru": "No PIN set", "pl": "No PIN set", "nl": "No PIN set", "hr": "No PIN set", "sq": "No PIN set"
+    },
+    "nuvio.profiles.delete_seated": {
+      "description": "Trailing read-out on the disabled Delete row when the selected profile is the one in use on this TV.",
+      "en": "Switch first", "es": "Cambie primero", "be": "Спачатку пераключыцеся",
+      "ca": "Switch first", "fr": "Switch first", "it": "Switch first", "pt": "Switch first",
+      "de": "Switch first", "hu": "Switch first", "ru": "Switch first", "pl": "Switch first", "nl": "Switch first", "hr": "Switch first", "sq": "Switch first"
+    },
+    "nuvio.profiles.delete_question": {
+      "description": "Title of the confirmation alert before a Nuvio profile is deleted.",
+      "en": "Delete this profile?", "es": "¿Eliminar este perfil?", "be": "Выдаліць гэты профіль?",
+      "ca": "Delete this profile?", "fr": "Delete this profile?", "it": "Delete this profile?", "pt": "Delete this profile?",
+      "de": "Delete this profile?", "hu": "Delete this profile?", "ru": "Delete this profile?", "pl": "Delete this profile?", "nl": "Delete this profile?", "hr": "Delete this profile?", "sq": "Delete this profile?"
+    },
+    "nuvio.profiles.delete_body": {
+      "description": "Body of the confirmation alert before a Nuvio profile is deleted: what goes away and that it cannot be undone.",
+      "en": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "es": "El perfil y su historial local en este TV se eliminarán. Esto no se puede deshacer.", "be": "Профіль і яго лакальная гісторыя на гэтым тэлевізары будуць выдалены. Гэта нельга адмяніць.",
+      "ca": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "fr": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "it": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "pt": "The profile and its local watch history on this TV will be removed. This cannot be undone.",
+      "de": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "hu": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "ru": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "pl": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "nl": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "hr": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "sq": "The profile and its local watch history on this TV will be removed. This cannot be undone."
+    },
+    "nuvio.profiles.write_failed": {
+      "description": "Read-out shown when a profile change could not be saved.",
+      "en": "That change couldn't be saved. Try again.", "es": "No se pudo guardar el cambio. Inténtelo de nuevo.", "be": "Змены не ўдалося захаваць. Паспрабуйце яшчэ раз.",
+      "ca": "That change couldn't be saved. Try again.", "fr": "That change couldn't be saved. Try again.", "it": "That change couldn't be saved. Try again.", "pt": "That change couldn't be saved. Try again.",
+      "de": "That change couldn't be saved. Try again.", "hu": "That change couldn't be saved. Try again.", "ru": "That change couldn't be saved. Try again.", "pl": "That change couldn't be saved. Try again.", "nl": "That change couldn't be saved. Try again.", "hr": "That change couldn't be saved. Try again.", "sq": "That change couldn't be saved. Try again."
+    },
+    "nuvio.profiles.pin_wrong": {
+      "description": "Read-out shown when the current TV PIN entered on the profile page did not match.",
+      "en": "Wrong PIN — nothing was changed.", "es": "PIN incorrecto: no se cambió nada.", "be": "Няправільны PIN — нічога не зменена.",
+      "ca": "Wrong PIN — nothing was changed.", "fr": "Wrong PIN — nothing was changed.", "it": "Wrong PIN — nothing was changed.", "pt": "Wrong PIN — nothing was changed.",
+      "de": "Wrong PIN — nothing was changed.", "hu": "Wrong PIN — nothing was changed.", "ru": "Wrong PIN — nothing was changed.", "pl": "Wrong PIN — nothing was changed.", "nl": "Wrong PIN — nothing was changed.", "hr": "Wrong PIN — nothing was changed.", "sq": "Wrong PIN — nothing was changed."
+    },
+    "nuvio.profiles.avatar_none": {
+      "description": "Read-out on the avatar picker page when the avatar catalog could not be loaded.",
+      "en": "No avatars available", "es": "No hay avatares disponibles", "be": "Аватараў няма",
+      "ca": "No avatars available", "fr": "No avatars available", "it": "No avatars available", "pt": "No avatars available",
+      "de": "No avatars available", "hu": "No avatars available", "ru": "No avatars available", "pl": "No avatars available", "nl": "No avatars available", "hr": "No avatars available", "sq": "No avatars available"
+    },
+    "nuvio.profiles.primary_detail": {
+      "description": "Sub-line under the Share main addons toggle: what sharing the main profile's addons means.",
+      "en": "Use profile 1's addons instead of this profile's own", "es": "Usar los addons del perfil 1", "be": "Выкарыстоўваць дадаткі профілю 1 замест уласных",
+      "ca": "Use profile 1's addons instead of this profile's own", "fr": "Use profile 1's addons instead of this profile's own", "it": "Use profile 1's addons instead of this profile's own", "pt": "Use profile 1's addons instead of this profile's own",
+      "de": "Use profile 1's addons instead of this profile's own", "hu": "Use profile 1's addons instead of this profile's own", "ru": "Use profile 1's addons instead of this profile's own", "pl": "Use profile 1's addons instead of this profile's own", "nl": "Use profile 1's addons instead of this profile's own", "hr": "Use profile 1's addons instead of this profile's own", "sq": "Use profile 1's addons instead of this profile's own"
+    },
+    "nuvio.profiles.retry": {
+      "description": "Button on the profile management page while the roster has not loaded: ask for it again.",
+      "en": "Try again", "es": "Intentar de nuevo", "be": "Паспрабаваць яшчэ раз",
+      "ca": "Try again", "fr": "Try again", "it": "Try again", "pt": "Try again",
+      "de": "Try again", "hu": "Try again", "ru": "Try again", "pl": "Try again", "nl": "Try again", "hr": "Try again", "sq": "Try again"
+    },
+    "nuvio.profiles.pin_mismatch": {
+      "description": "Read-out shown when the two entries of a new TV PIN do not match.",
+      "en": "Those PINs didn't match — nothing was changed.", "es": "Los PIN no coinciden: no se cambió nada.", "be": "PIN не супадаюць — нічога не зменена.",
+      "ca": "Those PINs didn't match — nothing was changed.", "fr": "Those PINs didn't match — nothing was changed.", "it": "Those PINs didn't match — nothing was changed.", "pt": "Those PINs didn't match — nothing was changed.",
+      "de": "Those PINs didn't match — nothing was changed.", "hu": "Those PINs didn't match — nothing was changed.", "ru": "Those PINs didn't match — nothing was changed.", "pl": "Those PINs didn't match — nothing was changed.", "nl": "Those PINs didn't match — nothing was changed.", "hr": "Those PINs didn't match — nothing was changed.", "sq": "Those PINs didn't match — nothing was changed."
     },
     "nuvio.profiles.pin_confirm": {
       "description": "Prompt for the second entry of a new TV PIN.",

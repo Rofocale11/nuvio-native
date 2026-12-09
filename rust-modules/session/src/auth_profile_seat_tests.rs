@@ -157,6 +157,76 @@ fn seating_an_unprotected_active_profile_records_it_and_a_protected_one_is_left_
     );
 }
 
+/// **Fork Nuvio: a stale cached roster must not talk the session out of a TV PIN.** The PIN
+/// verifier lives in redb and is written the moment a PIN is set in Settings; the cached
+/// roster's `protected` flag is rewritten only by a successful roster refresh, and the shim
+/// keeps the cached roster while the backend is unreachable. So the sequence "seat the slot
+/// while unlocked → set its TV PIN → reopen the picker" used to end with the seated-profile
+/// reuse and the Boot BACK-resume both trusting the stale `protected == false`. Now the
+/// verifier wins in every predicate that can seat or resume without asking the shim.
+#[test]
+fn a_tv_locked_slot_is_neither_reused_resumed_nor_seated_offline_on_a_stale_cache() {
+    let _serial = plx_base::testlock::serial();
+    let dir = std::env::temp_dir().join(format!("nuvio-session-pin-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The stale shape: seated as slot 2, cached roster still calling it unprotected.
+    let mut sess = signed_in_as("nuvio-profile-2");
+    sess.home_users = vec![session::HomeUserRef {
+        uuid: "nuvio-profile-2".into(),
+        protected: false,
+        ..Default::default()
+    }];
+    assert!(!sess.active_profile_is_protected(), "the stale cache really says unprotected");
+    let stale_tile = tile("nuvio-profile-2", false);
+    assert!(may_reuse_seated_profile(&sess, &stale_tile, None),
+        "control: with no verifier the seated profile is reused, as upstream intends");
+    assert!(resumable(&sess, Picker::Boot));
+
+    assert!(plx_plex::plex::nuvio_profiles::seed_tv_pin_for_test(&dir, "nuvio-profile-2", "4821"));
+
+    assert!(!may_reuse_seated_profile(&sess, &stale_tile, None),
+        "the verifier must defeat the seated-profile reuse");
+    assert!(!resumable(&sess, Picker::Boot),
+        "the verifier must defeat the Boot BACK-resume");
+    assert!(!resumable(&sess, Picker::ChangeProfile));
+
+    // Offline seating from a pre-PIN cache record: only the TV PIN itself opens it.
+    sess.profiles.push(ProfileCreds {
+        uuid: "nuvio-profile-2".into(),
+        user: sess.user.clone(),
+        server: sess.server.clone(),
+        sources: Vec::new(),
+        pin: None,
+        extensions: Default::default(),
+    });
+    assert!(matches!(
+        offline_activation(&sess, &stale_tile, None),
+        OfflineSwitch::PinDenied
+    ));
+    assert!(matches!(
+        offline_activation(&sess, &stale_tile, Some("0000")),
+        OfflineSwitch::PinDenied
+    ));
+    assert!(matches!(
+        offline_activation(&sess, &stale_tile, Some("4821")),
+        OfflineSwitch::Seat(_)
+    ));
+
+    // And no PIN-free cache record is (re)written for the locked slot.
+    let mut unrecorded = signed_in_as("nuvio-profile-2");
+    unrecorded.home_users = sess.home_users.clone();
+    unrecorded.profiles.clear();
+    remember_unprotected_active(&mut unrecorded);
+    assert!(unrecorded.profiles.is_empty(),
+        "a TV-locked slot must not gain an unprotected cache record");
+
+    assert!(plx_plex::plex::nuvio_profiles::clear_tv_pin_for_test("nuvio-profile-2"));
+    assert!(may_reuse_seated_profile(&sess, &stale_tile, None),
+        "clearing the verifier restores the ordinary unprotected path");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn picker_policy_defaults_detachment_and_refusal_reasons_remain_exact() {
     for (picker, protected, allowed) in [
