@@ -876,6 +876,8 @@ struct HoldSnapshot {
     /// Carried for completeness (the armed pull's generation is `pull_gen`); read by tests.
     #[allow(dead_code)]
     hold_gen: u64,
+    /// The armed pull's generation; read by tests (production reads `HoldState` directly).
+    #[allow(dead_code)]
     pull_gen: u64,
 }
 
