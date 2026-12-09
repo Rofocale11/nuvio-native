@@ -1369,13 +1369,7 @@ impl TrailerCache {
             // threw away every still-valid 30-minute answer after ~21 titles (12 trailers
             // each), so browsing back paid a fresh Node spawn for each trailer.
             if g.len() >= MAX_ENTRIES {
-                if let Some(oldest) = g
-                    .iter()
-                    .min_by_key(|(_, (at, _))| *at)
-                    .map(|(id, _)| id.clone())
-                {
-                    g.remove(&oldest);
-                }
+                let _ = crate::shim_store::evict_oldest_by_stamp(&mut g, |(at, _)| *at);
             }
         }
         g.insert(youtube_id.to_string(), (now, answer));
