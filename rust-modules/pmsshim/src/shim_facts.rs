@@ -510,6 +510,27 @@ mod tests {
         assert_eq!(backend.rating_calls.load(Ordering::SeqCst), 1);
     }
 
+    /// The audience-bearing containers lend whole, like every other blank field: a base meta
+    /// with no `ratings`/`mdbListRatings` gains the rated answer's popcorn score, so the
+    /// detail row built from the cached base can emit it (the emission pin lives in
+    /// `shim_pms.rs`'s rating tests).
+    #[test]
+    fn a_rated_fill_lends_the_audience_containers_to_a_base_without_them() {
+        let mut rated = meta(Some("136 min"), Some("R"));
+        rated.mdb_list_ratings = serde_json::json!({"popcorn": 95});
+        let backend = Arc::new(OneMeta {
+            calls: AtomicUsize::new(0),
+            meta: Some(meta(Some("136 min"), None)),
+            rated: Some(rated),
+            rating_calls: AtomicUsize::new(0),
+        });
+        let metas = MetaCache::open(None);
+        assert!(Worker::fill_one(backend.as_ref(), &metas, "movie", "tt-aud"));
+        let cached = metas.get("movie", "tt-aud").expect("the rated answer upgraded the thin one");
+        assert_eq!(cached.mdb_list_ratings["popcorn"], 95, "the popcorn container lent whole");
+        assert_eq!(cached.certification.as_deref(), Some("R"));
+    }
+
     /// **Pin the first provider's art**: the rated provider lends only the certificate (and any
     /// field the first answer lacks). Wholesale-replacing the first meta with the rated one made
     /// a backdrop flip MetaHub → TMDB mid-paint — CW/detail stamping prefers the current cached

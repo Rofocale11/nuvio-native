@@ -5906,16 +5906,36 @@ impl Shim {
             row["audienceRating"] = json!(r);
             row["audienceRatingImage"] = json!("imdb://image.rating");
         }
-        if let Some(score) = tomato_score(p) {
-            let image = if score >= 60.0 {
-                "rottentomatoes://image.rating.ripe"
-            } else {
-                "rottentomatoes://image.rating.rotten"
-            };
-            row["rating"] = json!(score / 10.0);
-            row["ratingImage"] = json!(image);
-            let mut ratings =
-                vec![json!({"type": "critic", "value": score / 10.0, "image": image})];
+        // Rotten Tomatoes as the addon supplied it: the critic score keeps its flat pair, and
+        // the audience (popcorn) score rides `Rating[]` beside it — never instead of the
+        // array, which the converter prefers wholesale (replacing it would drop IMDb). An
+        // audience-only meta still gets the array (popcorn + IMDb), with no critic flat pair.
+        // The upright/spilled state is the one place a threshold is chosen here: a bare
+        // percent carries no bucket state (a real PMS names the state itself — upstream's
+        // fixtures carry a spilled bucket at 8.5), so the shim mirrors its own critic cutoff
+        // (>= 60 percent reads as the standing bucket) rather than inventing a second rule.
+        let critic = tomato_score(p);
+        let audience = audience_score(p);
+        if critic.is_some() || audience.is_some() {
+            let mut ratings = Vec::new();
+            if let Some(score) = critic {
+                let image = if score >= 60.0 {
+                    "rottentomatoes://image.rating.ripe"
+                } else {
+                    "rottentomatoes://image.rating.rotten"
+                };
+                row["rating"] = json!(score / 10.0);
+                row["ratingImage"] = json!(image);
+                ratings.push(json!({"type": "critic", "value": score / 10.0, "image": image}));
+            }
+            if let Some(score) = audience {
+                let image = if score >= 60.0 {
+                    "rottentomatoes://image.rating.upright"
+                } else {
+                    "rottentomatoes://image.rating.spilled"
+                };
+                ratings.push(json!({"type": "audience", "value": score / 10.0, "image": image}));
+            }
             if let Some(imdb) = rating_of(p.imdb_rating.as_deref()) {
                 ratings.push(
                     json!({"type": "audience", "value": imdb, "image": "imdb://image.rating"}),
@@ -6046,7 +6066,10 @@ impl Shim {
             // it as incomplete and refresh it, so an upgraded install converges after one open.
             // a row written before the raw `videos` were kept is incomplete too —
             // refresh it once so the trailer shelf stops paying TMDB again on every later open.
-            if cached.related.is_some() && cached.videos.is_some() {
+            // a row written before the TMDB vote was kept has `score_fetched` false and is
+            // incomplete the same way; a fetched-without-vote row is complete (see
+            // `Enrichment::is_complete`), so the refresh happens once, never per open.
+            if cached.is_complete() {
                 cached.apply(row);
                 return;
             }
@@ -6106,6 +6129,8 @@ impl Shim {
                     );
                     learned.roles = row.get("Role").cloned();
                     learned.related = Some(RelatedSource::Shows(details.recommendations.results));
+                    learned.score = details.show.vote_average;
+                    learned.score_fetched = true;
                     details.videos
                 }
                 Err(_) => {
@@ -6126,6 +6151,8 @@ impl Shim {
                     );
                     learned.roles = row.get("Role").cloned();
                     learned.related = Some(RelatedSource::Movies(details.recommendations.results));
+                    learned.score = details.movie.vote_average;
+                    learned.score_fetched = true;
                     learned.collection_ref = details.movie.belongs_to_collection;
                     details.videos
                 }
@@ -6171,6 +6198,9 @@ impl Shim {
         // Move (not clone) the videos into the cache row: every reader above borrowed
         // them, and `videos` is dead after this point.
         learned.videos = videos;
+        // The vote rides the same completed answer: publish it beside the IMDb/RT entries
+        // `preview_row` already put on this row (a no-vote answer emits nothing).
+        crate::shim_store::merge_tmdb_rating(row, learned.score);
         if complete {
             self.enrich.insert(&type_, &id, learned);
         }
@@ -7728,6 +7758,8 @@ impl Shim {
         if let Some(logo) = tmdb_logo(details.images.as_ref()) {
             row["clearLogo"] = json!(logo);
         }
+        // A synthetic row has no addon meta behind it, so TMDB's own vote is its audience score.
+        crate::shim_store::merge_tmdb_rating(&mut row, show.vote_average);
         // Synthetic keys never reach `enrich_row` (no `Ident`), so their
         // trailer `Extras` come from the details just parsed — TMDB `videos`
         // is the only source a related show has.
@@ -7787,6 +7819,8 @@ impl Shim {
         if let Some(logo) = tmdb_logo(details.images.as_ref()) {
             row["clearLogo"] = json!(logo);
         }
+        // A synthetic row has no addon meta behind it, so TMDB's own vote is its audience score.
+        crate::shim_store::merge_tmdb_rating(&mut row, movie.vote_average);
         let candidates = self.trailer_candidates_from_videos(rk, details.videos.as_ref());
         if !candidates.is_empty() {
             row["Extras"] = trailer_extras(rk, &candidates);
@@ -11958,6 +11992,9 @@ mod enrich_cache_tests {
                 // raw videos are part of a complete row now — the trailer shelf
                 // reads them instead of re-fetching TMDB on every detail open.
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                // the vote was asked for and kept too: a complete row, score included.
+                score: Some(8.4),
+                score_fetched: true,
                 ..Default::default()
             },
         );
@@ -11965,6 +12002,8 @@ mod enrich_cache_tests {
         shim.enrich_row(rk, &mut row);
         assert_eq!(row["Role"][0]["name"], "Cached Actor");
         assert_eq!(row["Extras"]["Video"][0]["title"], "Cached Trailer");
+        assert_eq!(row["Rating"][0]["image"], "themoviedb://image.rating");
+        assert_eq!(row["Rating"][0]["value"], 8.4);
     }
 
     /// A row written before the related shelf was kept is treated as incomplete: applying it and
@@ -11993,6 +12032,61 @@ mod enrich_cache_tests {
             row.get("Role").is_none(),
             "the old-shape entry was not taken as the answer"
         );
+    }
+
+    /// A row written before the TMDB vote was kept (`score_fetched` false, the serde default
+    /// for every pre-existing stored row) is incomplete even when its shelf and videos are
+    /// present: it is refreshed once so the vote lands, not applied as the final answer.
+    #[test]
+    fn an_enrichment_written_before_the_vote_was_kept_is_refreshed() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt4".into() });
+        shim.metas.insert(
+            "movie",
+            "tt4",
+            Arc::new(Meta { id: "tt4".into(), type_: "movie".into(), name: "Title".into(), ..Default::default() }),
+        );
+        shim.enrich.insert(
+            "movie",
+            "tt4",
+            Enrichment {
+                roles: Some(json!([{"name": "Legacy Actor"}])),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                ..Default::default()
+            },
+        );
+        let mut row = json!({"ratingKey": rk});
+        shim.enrich_row(rk, &mut row);
+        assert!(row.get("Role").is_none(), "the pre-vote row was refreshed, not applied");
+    }
+
+    /// A completed fetch that found no TMDB vote (`score_fetched`, no score) is complete: it
+    /// is applied as cached and must not refetch on every detail open.
+    #[test]
+    fn a_fetched_enrichment_without_a_vote_is_complete_and_not_refetched() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt5".into() });
+        shim.metas.insert(
+            "movie",
+            "tt5",
+            Arc::new(Meta { id: "tt5".into(), type_: "movie".into(), name: "Title".into(), ..Default::default() }),
+        );
+        shim.enrich.insert(
+            "movie",
+            "tt5",
+            Enrichment {
+                roles: Some(json!([{"name": "Voteless Actor"}])),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let mut row = json!({"ratingKey": rk});
+        shim.enrich_row(rk, &mut row);
+        assert_eq!(row["Role"][0]["name"], "Voteless Actor", "the cached row answered");
+        assert!(row.get("Rating").is_none(), "no vote, no TMDB entry");
     }
 
     /// The `More Like This` shelf comes from the same persisted entry: a fresh fetch would need
@@ -13095,27 +13189,88 @@ mod playback_regressions {
     }
 }
 
-/// Preserve the source's percent scale, and reject missing/invalid scores.
+/// A provider percent score: a JSON number, or a `"NN%"` (or bare numeric) string, validated
+/// to the 0–100 range the provider publishes. Shared by the critic and audience readers so
+/// both containers validate a value exactly the same way. Preserve the source's percent scale,
+/// and reject missing/invalid scores.
+fn percent_score(v: &Value) -> Option<f64> {
+    let score = v
+        .as_f64()
+        .or_else(|| v.as_str()?.trim().trim_end_matches('%').parse().ok())?;
+    (score.is_finite() && (0.0..=100.0).contains(&score)).then_some(score)
+}
+
+/// The critic score aliases the MDBList-client shapes use for the tomatoes entry. An entry
+/// typed `audience` behind one of these sources is the crowd score, not the critic one —
+/// `tomato_score` skips it and `audience_score` takes it, so neither reader double-counts
+/// the other's entry.
+const CRITIC_RATING_SOURCES: [&str; 3] = ["tomatoes", "rottentomatoes", "rotten tomatoes"];
+
+/// The audience aliases: the recorded MDBList-client spellings (`popcorn`,
+/// `tomatoesaudience`) plus the spaced forms built the same way as the critic aliases above
+/// (`tomatoes audience`, `rotten tomatoes audience`, `rottentomatoes audience`). A bare
+/// `audience` source is deliberately NOT one of them — it names no provider, and an audience
+/// score behind any provider (IMDb included) would otherwise be misread as Rotten Tomatoes'.
+const AUDIENCE_RATING_SOURCES: [&str; 5] = [
+    "popcorn",
+    "tomatoesaudience",
+    "tomatoes audience",
+    "rottentomatoes audience",
+    "rotten tomatoes audience",
+];
+
+fn rating_entry_type(r: &Value) -> Option<String> {
+    r["type"].as_str().map(|t| t.trim().to_ascii_lowercase())
+}
+
 fn tomato_score(meta: &MetaPreview) -> Option<f64> {
-    fn percent(v: &Value) -> Option<f64> {
-        let score = v
-            .as_f64()
-            .or_else(|| v.as_str()?.trim().trim_end_matches('%').parse().ok())?;
-        (score.is_finite() && (0.0..=100.0).contains(&score)).then_some(score)
-    }
     meta.rotten_tomatoes_rating
         .as_deref()
-        .and_then(|v| percent(&json!(v)))
-        .or_else(|| percent(&meta.mdb_list_ratings["tomatoes"]))
+        .and_then(|v| percent_score(&json!(v)))
+        .or_else(|| percent_score(&meta.mdb_list_ratings["tomatoes"]))
         .or_else(|| {
             meta.ratings.as_array()?.iter().find_map(|r| {
-                let source = r["source"].as_str()?.to_ascii_lowercase();
-                matches!(
-                    source.as_str(),
-                    "tomatoes" | "rottentomatoes" | "rotten tomatoes"
-                )
-                .then(|| percent(&r["value"]))
-                .flatten()
+                if rating_entry_type(r).as_deref() == Some("audience") {
+                    return None; // the crowd entry: `audience_score`'s, never the critic's
+                }
+                let source = r["source"].as_str()?.trim().to_ascii_lowercase();
+                CRITIC_RATING_SOURCES
+                    .contains(&source.as_str())
+                    .then(|| percent_score(&r["value"]))
+                    .flatten()
+            })
+        })
+}
+
+/// The Rotten Tomatoes **audience** (popcorn) score an addon supplied, in percent, read from
+/// the same two containers the critic score uses — `mdbListRatings["popcorn"]` /
+/// `["tomatoesaudience"]`, then `ratings[]` entries with an audience alias (or typed
+/// `audience` behind a critic alias). No new top-level Meta field mirrors
+/// `rottenTomatoesRating`: no addon shape in evidence sends the audience score that way,
+/// while both containers already ride `Meta`/`MetaPreview` whole and are lent whole by the
+/// facts fill, so a new field would add model surface for no recorded wire shape.
+///
+/// A zero percent is rejected here (the critic reader lets 0 through to the converter, which
+/// drops it): an audience entry is only ever emitted from this reader, so "no entry" is the
+/// honest shape for a non-positive score.
+fn audience_score(meta: &MetaPreview) -> Option<f64> {
+    let positive = |score: f64| (score > 0.0).then_some(score);
+    percent_score(&meta.mdb_list_ratings["popcorn"])
+        .and_then(positive)
+        .or_else(|| percent_score(&meta.mdb_list_ratings["tomatoesaudience"]).and_then(positive))
+        .or_else(|| {
+            meta.ratings.as_array()?.iter().find_map(|r| {
+                let ty = rating_entry_type(r);
+                if ty.as_deref() == Some("critic") {
+                    return None; // a critic-typed entry is never the crowd score
+                }
+                let source = r["source"].as_str()?.trim().to_ascii_lowercase();
+                let is_audience = AUDIENCE_RATING_SOURCES.contains(&source.as_str())
+                    || (ty.as_deref() == Some("audience")
+                        && CRITIC_RATING_SOURCES.contains(&source.as_str()));
+                is_audience
+                    .then(|| percent_score(&r["value"]).and_then(positive))
+                    .flatten()
             })
         })
 }
@@ -13134,6 +13289,204 @@ mod rating_tests {
         assert_eq!(tomato_score(&MetaPreview::default()), None);
         let m: MetaPreview = serde_json::from_value(json!({"rottenTomatoesRating":101})).unwrap();
         assert_eq!(tomato_score(&m), None);
+    }
+
+    /// The TMDB vote merges into the `Rating[]` `preview_row` already built (RT critic first,
+    /// IMDb audience behind it) without clobbering either: all three providers ride one row.
+    #[test]
+    fn the_tmdb_vote_merges_beside_rt_and_imdb_without_clobbering() {
+        let mut row = json!({
+            "rating": 9.4, "ratingImage": "rottentomatoes://image.rating.ripe",
+            "audienceRating": 8.7, "audienceRatingImage": "imdb://image.rating",
+            "Rating": [
+                {"type": "critic", "value": 9.4, "image": "rottentomatoes://image.rating.ripe"},
+                {"type": "audience", "value": 8.7, "image": "imdb://image.rating"},
+            ],
+        });
+        crate::shim_store::merge_tmdb_rating(&mut row, Some(8.4));
+        let images: Vec<&str> = row["Rating"].as_array().unwrap().iter()
+            .map(|r| r["image"].as_str().unwrap()).collect();
+        assert_eq!(images, vec![
+            "rottentomatoes://image.rating.ripe", "imdb://image.rating", "themoviedb://image.rating",
+        ]);
+        assert_eq!(row["Rating"][2]["type"], "audience");
+        assert_eq!(row["Rating"][2]["value"], 8.4);
+        // Idempotent: merging again replaces the TMDB entry instead of duplicating it.
+        crate::shim_store::merge_tmdb_rating(&mut row, Some(8.5));
+        assert_eq!(row["Rating"].as_array().unwrap().len(), 3);
+        assert_eq!(row["Rating"][2]["value"], 8.5);
+    }
+
+    /// With no `Rating[]` yet (the flat IMDb-only row), the flat pair is promoted first, so
+    /// creating the array for TMDB cannot drop the IMDb score the converter would have read.
+    #[test]
+    fn the_tmdb_vote_promotes_the_flat_imdb_pair_instead_of_dropping_it() {
+        let mut row = json!({"audienceRating": 8.7, "audienceRatingImage": "imdb://image.rating"});
+        crate::shim_store::merge_tmdb_rating(&mut row, Some(8.4));
+        let images: Vec<&str> = row["Rating"].as_array().unwrap().iter()
+            .map(|r| r["image"].as_str().unwrap()).collect();
+        assert_eq!(images, vec!["imdb://image.rating", "themoviedb://image.rating"]);
+        assert_eq!(row["Rating"][0]["value"], 8.7);
+    }
+
+    /// No vote (or a non-positive one) emits no TMDB entry and invents no array.
+    #[test]
+    fn a_missing_or_zero_vote_emits_no_tmdb_entry() {
+        for score in [None, Some(0.0), Some(-1.0)] {
+            let mut row = json!({"audienceRating": 8.7, "audienceRatingImage": "imdb://image.rating"});
+            crate::shim_store::merge_tmdb_rating(&mut row, score);
+            assert!(row.get("Rating").is_none(), "score {score:?} emitted an entry");
+        }
+    }
+
+    fn preview_of(fields: Value) -> MetaPreview {
+        let mut base = json!({"id": "tt1", "type": "movie", "name": "Film"});
+        base.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        serde_json::from_value(base).unwrap()
+    }
+
+    /// The audience score reads from the same containers as the critic, in the MDBList-client
+    /// shapes: `ratings[]` popcorn percent, `mdbListRatings` popcorn / tomatoesaudience, a
+    /// `"NN%"` string — and an entry typed `audience` behind a critic alias is the crowd
+    /// score, never also the critic's.
+    #[test]
+    fn an_addon_audience_score_reads_from_the_critic_containers() {
+        let m = preview_of(json!({"ratings": [{"source": "popcorn", "value": 95}]}));
+        assert_eq!(audience_score(&m), Some(95.0));
+        assert_eq!(tomato_score(&m), None);
+        let m = preview_of(json!({"mdbListRatings": {"popcorn": 87}}));
+        assert_eq!(audience_score(&m), Some(87.0));
+        let m = preview_of(json!({"mdbListRatings": {"tomatoesaudience": "63%"}}));
+        assert_eq!(audience_score(&m), Some(63.0));
+        // Typed audience behind a critic alias: audience takes it, critic must not double-count.
+        let m = preview_of(json!({"ratings": [{"source": "tomatoes", "type": "audience", "value": 88}]}));
+        assert_eq!(audience_score(&m), Some(88.0));
+        assert_eq!(tomato_score(&m), None, "a typed-audience entry is not the critic score");
+        // Critic-typed and untyped critic entries are never the crowd score.
+        let m = preview_of(json!({"ratings": [
+            {"source": "tomatoes", "type": "critic", "value": 91},
+            {"source": "popcorn", "value": 95},
+        ]}));
+        assert_eq!(tomato_score(&m), Some(91.0));
+        assert_eq!(audience_score(&m), Some(95.0));
+        let m = preview_of(json!({"ratings": [{"source": "tomatoes", "value": 94}]}));
+        assert_eq!(audience_score(&m), None);
+        // Spaced audience spellings of the critic aliases.
+        let m = preview_of(json!({"ratings": [{"source": "Rotten Tomatoes Audience", "value": "72%"}]}));
+        assert_eq!(audience_score(&m), Some(72.0));
+    }
+
+    /// Garbage audience values emit nothing: zero, negative, over-range and non-numeric.
+    #[test]
+    fn a_garbage_audience_score_reads_as_none() {
+        for value in [json!(0), json!(-3), json!(101), json!("abc")] {
+            let m = preview_of(json!({"mdbListRatings": {"popcorn": value}}));
+            assert_eq!(audience_score(&m), None);
+        }
+        let m = preview_of(json!({"ratings": [{"source": "popcorn", "value": 0}]}));
+        assert_eq!(audience_score(&m), None);
+    }
+
+    /// `preview_row` puts critic, popcorn and IMDb in one `Rating[]` (the converter prefers
+    /// the array wholesale, so none may replace it), keeps the critic flat pair, and an
+    /// audience-only meta still gets the array with IMDb and no critic flat pair.
+    #[test]
+    fn preview_row_emits_critic_popcorn_and_imdb_together() {
+        let shim = Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default());
+        let p = preview_of(json!({
+            "imdbRating": "8.7",
+            "ratings": [{"source": "tomatoes", "value": 94}, {"source": "popcorn", "value": 95}],
+        }));
+        let row = shim.preview_row(&p);
+        let images: Vec<&str> = row["Rating"].as_array().unwrap().iter()
+            .map(|r| r["image"].as_str().unwrap()).collect();
+        assert_eq!(images, vec![
+            "rottentomatoes://image.rating.ripe",
+            "rottentomatoes://image.rating.upright",
+            "imdb://image.rating",
+        ]);
+        assert_eq!(row["Rating"][1]["type"], "audience");
+        assert_eq!(row["Rating"][1]["value"], 9.5);
+        assert_eq!(row["rating"], 9.4, "the critic flat pair stays");
+
+        let p = preview_of(json!({
+            "id": "tt2", "imdbRating": "8.7", "mdbListRatings": {"popcorn": "41%"},
+        }));
+        let row = shim.preview_row(&p);
+        let images: Vec<&str> = row["Rating"].as_array().unwrap().iter()
+            .map(|r| r["image"].as_str().unwrap()).collect();
+        assert_eq!(images, vec!["rottentomatoes://image.rating.spilled", "imdb://image.rating"]);
+        assert_eq!(row["Rating"][0]["value"], 4.1);
+        assert!(row.get("rating").is_none(), "no critic score, no critic flat pair");
+        assert_eq!(row["audienceRating"], 8.7, "the flat IMDb pair stays for flat readers");
+    }
+
+    /// The bucket boundary mirrors the critic cutoff: 59 percent spills, 60 stands.
+    #[test]
+    fn the_popcorn_bucket_boundary_is_sixty_percent() {
+        let shim = Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default());
+        for (id, value, image) in [
+            ("tt59", 59, "rottentomatoes://image.rating.spilled"),
+            ("tt60", 60, "rottentomatoes://image.rating.upright"),
+        ] {
+            let p = preview_of(json!({"id": id, "mdbListRatings": {"popcorn": value}}));
+            let row = shim.preview_row(&p);
+            assert_eq!(row["Rating"][0]["image"], image, "{value}% lands in its bucket");
+        }
+        // An out-of-range audience value emits no popcorn entry at all.
+        let p = preview_of(json!({"id": "tt101", "imdbRating": "8.7", "mdbListRatings": {"popcorn": 101}}));
+        let row = shim.preview_row(&p);
+        assert!(row.get("Rating").is_none(), "garbage audience emits no array");
+        assert_eq!(row["audienceRating"], 8.7);
+    }
+
+    /// All four providers coexist on one detail row: preview emits IMDb + RT critic + RT
+    /// audience, the TMDB enrichment merge adds TMDB as the fourth, and re-merging (a second
+    /// open of the same row) replaces rather than duplicates it.
+    #[test]
+    fn tmdb_merges_beside_imdb_critic_and_popcorn_without_dropping_any() {
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
+        let p = preview_of(json!({
+            "id": "tt9", "imdbRating": "8.7",
+            "ratings": [{"source": "tomatoes", "value": 94}, {"source": "popcorn", "value": 95}],
+        }));
+        let mut row = shim.preview_row(&p);
+        let rk: i64 = row["ratingKey"].as_str().unwrap().parse().unwrap();
+        shim.enrich.insert("movie", "tt9", Enrichment {
+            related: Some(RelatedSource::Movies(Vec::new())),
+            videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+            score: Some(8.4),
+            score_fetched: true,
+            ..Default::default()
+        });
+        shim.enrich_row(rk, &mut row);
+        let mut images: Vec<&str> = row["Rating"].as_array().unwrap().iter()
+            .map(|r| r["image"].as_str().unwrap()).collect();
+        images.sort();
+        assert_eq!(images, vec![
+            "imdb://image.rating",
+            "rottentomatoes://image.rating.ripe",
+            "rottentomatoes://image.rating.upright",
+            "themoviedb://image.rating",
+        ], "all four providers ride one row");
+        // Idempotent: a fresh row through the same cached enrichment merges TMDB once.
+        let mut again = shim.preview_row(&p);
+        shim.enrich_row(rk, &mut again);
+        assert_eq!(again["Rating"].as_array().unwrap().len(), 4);
+    }
+
+    /// A synthetic TMDB detail row carries TMDB's own vote as its audience score.
+    #[test]
+    fn a_synthetic_tmdb_detail_row_carries_its_vote() {
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
+        let details = TmdbMovieDetails {
+            movie: TmdbMovie { id: 157336, title: "Interstellar".into(), vote_average: Some(8.4), ..Default::default() },
+            ..Default::default()
+        };
+        let row = shim.tmdb_details_row(&details, 1_000_157_336);
+        assert_eq!(row["Rating"][0]["image"], "themoviedb://image.rating");
+        assert_eq!(row["Rating"][0]["value"], 8.4);
+        assert_eq!(row["Rating"][0]["type"], "audience");
     }
 }
 

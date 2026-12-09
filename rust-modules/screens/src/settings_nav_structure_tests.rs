@@ -121,16 +121,15 @@ fn every_playback_field_pushes_its_picker() {
     let _sess = seated_scratch_session("nav-structure-playback");
     let items = super::super::preferences::nav_items_for_test(super::super::preferences::Kind::Playback, None);
     assert_eq!(items.iter().map(|(_, d)| *d).collect::<Vec<_>>(),
-        // Fork Nuvio: RatingSource is the Nuvio IMDb/Rotten Tomatoes picker and is listed at
-        // the end of the Playback page's Video group; upstream's reordered groups are kept. The
-        // Quality / Direct Play / Uri Engine rows are hidden on this fork (no shim transcoder),
-        // and so is RemoteControl (the companion surface is not offered on Nuvio content).
+        // Fork Nuvio: the rating-source picker was removed (every provider shows together);
+        // upstream's reordered groups are kept. The Quality / Direct Play / Uri Engine rows
+        // are hidden on this fork (no shim transcoder), and so is RemoteControl (the companion
+        // surface is not offered on Nuvio content).
         [SettingsPage::Picker(PickerKind::DolbyVision),
-         SettingsPage::Picker(PickerKind::RatingSource),
          SettingsPage::Picker(PickerKind::SkipInterval), SettingsPage::Picker(PickerKind::InstantDpadSeeking), SettingsPage::Picker(PickerKind::HdrOverlay),
          SettingsPage::PlayerHud,
          SettingsPage::Picker(PickerKind::NextEpisode), SettingsPage::Picker(PickerKind::DeckPress)],
-        "Video: Dolby Vision, rating source. Player: skip interval, D-pad seeking, HDR overlay, the HUD page. Up next: next episode, continue watching");
+        "Video: Dolby Vision. Player: skip interval, D-pad seeking, HDR overlay, the HUD page. Up next: next episode, continue watching");
     assert_every_nav_item_pushes_exactly_its_dest("playback", &items, &|| consent_opened(SettingsPage::Playback));
 }
 
@@ -313,18 +312,13 @@ struct PlaybackCells {
     dolby_vision: plx_plex::plex::session::DolbyVisionMode,
     deck_press: plx_media::route::DeckPress,
     skip: plx_media::route::SkipInterval,
-    // Fork Nuvio: the Nuvio IMDb/Rotten Tomatoes picker is a local Playback picker with its
-    // own canonical-session cell, so it is restored alongside upstream's live settings.
-    rating_source: plx_plex::plex::session::RatingSource,
 }
 impl PlaybackCells {
     fn capture() -> Self {
         use plx_media::route as r;
         PlaybackCells { quality: r::quality(), direct_play: r::direct_play_mode(), size: r::subtitle_size(),
             position: r::subtitle_position(), tone: plx_media::player::subtitle_tone(), hdr: r::hdr_overlay_brightness(), next_episode: r::next_episode_mode(), instant_dpad_seeking: r::instant_dpad_seeking(), remote_control: r::remote_control(), uri_engine: r::uri_engine(),
-            dolby_vision: r::dolby_vision_mode(), deck_press: r::deck_press(), skip: r::skip_interval(),
-            // Fork Nuvio: see the field above.
-            rating_source: plx_plex::plex::nuvio::rating_source() }
+            dolby_vision: r::dolby_vision_mode(), deck_press: r::deck_press(), skip: r::skip_interval() }
     }
 }
 impl Drop for PlaybackCells {
@@ -335,8 +329,6 @@ impl Drop for PlaybackCells {
         plx_media::player::restore_subtitle_tone(self.tone);
         r::restore_hdr_overlay_brightness(self.hdr); r::restore_next_episode_mode(self.next_episode); r::restore_instant_dpad_seeking(self.instant_dpad_seeking); r::restore_remote_control(self.remote_control); r::restore_uri_engine(self.uri_engine);
         r::restore_dolby_vision_mode(self.dolby_vision); r::restore_deck_press(self.deck_press); r::restore_skip_interval(self.skip);
-        // Fork Nuvio: see the field above.
-        let _ = plx_plex::plex::nuvio::set_rating_source(self.rating_source);
     }
 }
 
@@ -391,10 +383,6 @@ fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
     r::restore_remote_control(*ses::RemoteControl::LADDER.last().unwrap());
     r::restore_uri_engine(*ses::UriEngine::LADDER.last().unwrap());
     r::restore_dolby_vision_mode(*ses::DolbyVisionMode::LADDER.last().unwrap());
-    // Fork Nuvio: seat the Nuvio rating-source picker on its last line (Rotten Tomatoes), as
-    // the other pickers above are seated on their last rung, so the checked-line walk cannot pass
-    // merely by landing on the first row.
-    let _ = plx_plex::plex::nuvio::set_rating_source(plx_plex::plex::session::RatingSource::RottenTomatoes);
     let captured = ses::ProfilePrefs {
         playback_quality: Some(quality), direct_play_mode: Some(r::DirectPlayMode::Disabled),
         subtitle_size: ses::SubtitleSize::LADDER.last().copied(), subtitle_position: ses::SubtitlePosition::LADDER.last().copied(),
@@ -419,15 +407,13 @@ fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
         PickerKind::RemoteControl => ladder_last(ses::RemoteControl::LADDER.len()),
         PickerKind::UriEngine => ladder_last(ses::UriEngine::LADDER.len()),
         PickerKind::DolbyVision => ladder_last(ses::DolbyVisionMode::LADDER.len()),
-        // Fork Nuvio: the Nuvio IMDb/Rotten Tomatoes picker is a local Playback picker too.
-        PickerKind::RatingSource => 1,
         other => panic!("{other:?} is not a local picker"),
     };
     let playback = super::super::preferences::nav_items_for_test(super::super::preferences::Kind::Playback, None);
-    // Fork Nuvio: RatingSource (the Nuvio rating-provider picker) joins the visible Playback
-    // rows; upstream's RemoteControl row is hidden like Quality, Direct Play and Playback Engine,
-    // so the count is 8: five pickers, the HUD page and two Up-next pickers.
-    assert_eq!(playback.len(), 8, "every visible Playback picker and the Player HUD page are in the table: {playback:?}");
+    // Fork Nuvio: upstream's RemoteControl row is hidden like Quality, Direct Play and Playback
+    // Engine, and there is no rating-source picker any more, so the count is 7: four pickers,
+    // the HUD page and two Up-next pickers.
+    assert_eq!(playback.len(), 7, "every visible Playback picker and the Player HUD page are in the table: {playback:?}");
     assert_eq!(playback.iter().filter(|(_, d)| *d == SettingsPage::PlayerHud).count(), 1, "the Player HUD row is the one that is not a picker");
     for &(row, dest) in playback.iter().filter(|(_, d)| *d != SettingsPage::PlayerHud) {
         let SettingsPage::Picker(kind) = dest else { panic!("a Playback row pushes a picker: {dest:?}") };

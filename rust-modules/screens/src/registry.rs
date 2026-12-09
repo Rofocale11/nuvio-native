@@ -300,11 +300,8 @@ pub enum PreferenceCmd {
         update: plx_plex::plex::account::PreferenceUpdate,
         reply: std::sync::mpsc::Sender<AccountPreferenceReply>,
     },
-    // Fork Nuvio: the rating-source pick writes the Nuvio canonical session record (IMDb vs
-    // Rotten Tomatoes detail scores); it has no `plx_media::route::Choice` because a rating
-    // provider is not a live player setting. Upstream's unified `Choose` supersedes the fork's
-    // other per-setting variants, so only RatingSource is retained alongside it.
-    RatingSource { source: plx_plex::plex::session::RatingSource, reply: std::sync::mpsc::Sender<bool> },
+    // Fork Nuvio: the old fork-only `PreferenceCmd::RatingSource` write command was removed
+    // with the rating-source picker — no preference names one provider any more.
     // Fork Nuvio: the P2P switch writes the shim's own install policy, not a Plex preference or
     // a live `Choice`; the app executes this through the same transaction/reply machinery local
     // toggles use and answers `reply` with whether the write was durable.

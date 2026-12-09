@@ -5562,6 +5562,61 @@ fn a_ratings_group_that_would_overflow_the_margin_is_not_drawn() {
     assert!(painted_x(&runs, "TMDB").is_some(), "a group that fits is drawn");
 }
 
+/// Fork Nuvio: **the full row paints: IMDb caption + number, the Rotten Tomatoes caption with
+/// its critic and crowd marks, and the TMDB caption + percentage.** The RT scores are a synthetic
+/// fixture (no live addon invented them): the marks themselves are upstream's own drawings
+/// behind `captions::rating_mark`, pinned non-empty here so a provider we emit can never
+/// silently lose its mark, while IMDb/TMDB are text captions with empty mark lists.
+#[test]
+fn the_ratings_row_paints_imdb_rt_critic_crowd_and_tmdb_with_their_marks() {
+    use plx_data::metadata::{Rating, RatingArt};
+    let _guard = plx_base::testlock::serial();
+    // Marks: tomato and crowd carry icon layers; IMDb/TMDB are captions only.
+    assert!(!rating_mark(RatingArt::TomatoFresh).is_empty(), "the critic tomato mark exists");
+    assert!(!rating_mark(RatingArt::PopcornUpright).is_empty(), "the crowd mark exists");
+    assert!(rating_mark(RatingArt::Imdb).is_empty() && rating_mark(RatingArt::Tmdb).is_empty());
+    let screen = bare_held(ServerId::UNSET, "rk");
+    let d = Detail {
+        ratings: vec![
+            Rating { art: RatingArt::Imdb, value: 8.7, critic: false },
+            Rating { art: RatingArt::TomatoFresh, value: 9.4, critic: true },
+            Rating { art: RatingArt::PopcornUpright, value: 9.5, critic: false },
+            Rating { art: RatingArt::Tmdb, value: 8.4, critic: false },
+        ],
+        ..Default::default()
+    };
+    let m = &plx_base::fontcov::advances::ShippedMeasure;
+    let runs = plx_ui::draw_census::capture_runs(|| screen.draw_ratings(plx_ui::Painter::recording(), &d, 600.0, m));
+    for caption in ["IMDb", "ROTTEN TOMATOES", "TMDB"] {
+        assert!(painted_x(&runs, caption).is_some(), "{caption} caption painted: {runs:?}");
+    }
+    for value in ["8.7", "94%", "95%", "84%"] {
+        assert!(painted_x(&runs, value).is_some(), "{value} painted beside its mark: {runs:?}");
+    }
+}
+
+/// Fork Nuvio: the spilled crowd bucket paints its percent beside the muted crowd mark — the
+/// bucket the shim emits below its 60% cutoff for an addon-supplied audience score.
+#[test]
+fn the_spilled_crowd_bucket_paints_its_percent_beside_the_crowd_mark() {
+    use plx_data::metadata::{Rating, RatingArt};
+    let _guard = plx_base::testlock::serial();
+    assert!(!rating_mark(RatingArt::PopcornSpilled).is_empty(), "the spilled crowd mark exists");
+    let screen = bare_held(ServerId::UNSET, "rk");
+    let d = Detail {
+        ratings: vec![
+            Rating { art: RatingArt::TomatoRotten, value: 4.0, critic: true },
+            Rating { art: RatingArt::PopcornSpilled, value: 4.1, critic: false },
+        ],
+        ..Default::default()
+    };
+    let m = &plx_base::fontcov::advances::ShippedMeasure;
+    let runs = plx_ui::draw_census::capture_runs(|| screen.draw_ratings(plx_ui::Painter::recording(), &d, 600.0, m));
+    assert!(painted_x(&runs, "ROTTEN TOMATOES").is_some(), "the RT caption painted: {runs:?}");
+    assert!(painted_x(&runs, "40%").is_some(), "the critic percent painted: {runs:?}");
+    assert!(painted_x(&runs, "41%").is_some(), "the spilled crowd percent painted beside its mark: {runs:?}");
+}
+
 fn identity_detail(parts_empty: bool) -> Detail {
     use plx_data::metadata::Stream;
     let mut d = Detail {

@@ -47,8 +47,8 @@ fails a whole response. The fields are exactly:
   `Role[]` rows from it); `id` is TMDB's person id — the synthetic person key
   (`TMDB_PERSON_KEY_BASE + id`) is made downstream in the shim.
 - `TmdbCredit { id, name, title, overview, poster_path, backdrop_path, release_date, first_air_date, character, job, department, profile_path, media_type }` — one combined-credit row. `TmdbCredit::movie()` / `::show()` turn it into the WORK the person appeared in, so a filmography row shows that title's poster, synopsis and year rather than the person's face.
-- `TmdbGenre { id, name }`, `TmdbCollectionRef { id, name }`, `TmdbMovie { id, title, overview, release_date, runtime, backdrop_path, poster_path, genres, belongs_to_collection }`, `TmdbCollection { id, name, overview, poster_path, backdrop_path, parts }`.
-- `TmdbShow { id, name, overview, first_air_date, backdrop_path, poster_path, genres }` — a show spells a movie's `title`/`release_date` as `name`/`first_air_date`.
+- `TmdbGenre { id, name }`, `TmdbCollectionRef { id, name }`, `TmdbMovie { id, title, overview, release_date, runtime, backdrop_path, poster_path, genres, vote_average, belongs_to_collection }`, `TmdbCollection { id, name, overview, poster_path, backdrop_path, parts }`.
+- `TmdbShow { id, name, overview, first_air_date, backdrop_path, poster_path, genres, vote_average }` — a show spells a movie's `title`/`release_date` as `name`/`first_air_date`. `vote_average` is TMDB's audience score on the 0–10 scale (`None` when TMDB publishes no vote); the shim merges it into a detail row's `Rating[]` as the `themoviedb://image.rating` audience entry, which the shared renderer prints as a percentage beside the IMDb/RT entries — detail rows only, never a hub row.
 - `TmdbPerson { id, name, biography, birthday, deathday, place_of_birth, known_for_department, profile_path }`.
 - `TmdbVideo { id, key, site, name, type_ }` (`type_` is the wire `type`), `TmdbVideos { results }`.
 - `TmdbCredits { cast: Vec<TmdbCast>, crew: Vec<TmdbCredit> }` — cast rows carry the character,
@@ -92,6 +92,9 @@ The other half of the rule is `shim_pms.rs::tmdb_fill`: the same response fills 
 addon left **blank** — `summary` from `overview`, `thumb` from `poster_path`, `art` from
 `backdrop_path`, `clearLogo` from `images.logos` — and those fills are written back into the meta
 cache, so a later open needs no TMDB call for them. A field the addon supplied is never overwritten.
+The vote is not a blank-fill: it is kept in the enrichment row (`score`, with `score_fetched`
+marking that a completed fetch asked for it) and merged into the row's `Rating[]` on every detail
+read, promoting the flat IMDb pair first when the row has no array yet, so no addon score is lost.
 
 Do not add separate `/credits`, `/recommendations`, `/images` or `/videos` calls — trailers ride in
 the same append and are the only source a synthetic related-show key has. `/collection/{id}` is the
@@ -121,7 +124,9 @@ and keep it only when it starts with `tt`.
 ## Where TMDB is allowed (owner's rule)
 
 TMDB is **only** for the detail page and its children: cast, title logo (`clearLogo`), landscape
-`art`, trailers, More Like This, and franchise collections. It is never used while building a hub.
+`art`, trailers, More Like This, franchise collections, and the audience-score entry (`vote_average`
+as `themoviedb://image.rating`, merged into the detail row's `Rating[]` beside any IMDb/RT entries
+the addon sent; a missing or zero vote emits no entry). It is never used while building a hub.
 
 No TMDB image is used for a **real catalog or Home** hub row. The one exception is the synthetic
 related/collection fallback row (`tmdb_fallback_row`), which may publish a TMDB `thumb`/`art` for a

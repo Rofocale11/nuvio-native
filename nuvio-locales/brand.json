@@ -640,66 +640,6 @@
       "ru": "On",
       "pl": "On",
       "nl": "On", "hr": "On", "sq": "On"
-    },
-    "settings.ratings.copy": {
-      "description": "Nuvio rating provider preference.",
-      "en": "Posters use BetterPosters with Rotten Tomatoes scores. This setting changes detail scores when supplied by your metadata addon.",
-      "es": "Los carteles usan BetterPosters con Rotten Tomatoes. Este ajuste cambia las puntuaciones de detalle cuando las proporciona el addon.",
-      "be": "Постары BetterPosters паказваюць Rotten Tomatoes. Гэта налада змяняе ацэнкі ў звестках, калі іх дае дадатак.",
-      "ca": "Posters use BetterPosters with Rotten Tomatoes scores. This setting changes detail scores when supplied by your metadata addon.",
-      "fr": "Posters use BetterPosters with Rotten Tomatoes scores. This setting changes detail scores when supplied by your metadata addon.",
-      "it": "Posters use BetterPosters with Rotten Tomatoes scores. This setting changes detail scores when supplied by your metadata addon.",
-      "pt": "Posters use BetterPosters with Rotten Tomatoes scores. This setting changes detail scores when supplied by your metadata addon.",
-      "de": "Posters use BetterPosters with Rotten Tomatoes scores. This setting changes detail scores when supplied by your metadata addon.",
-      "hu": "Posters use BetterPosters with Rotten Tomatoes scores. This setting changes detail scores when supplied by your metadata addon.",
-      "ru": "Posters use BetterPosters with Rotten Tomatoes scores. This setting changes detail scores when supplied by your metadata addon.",
-      "pl": "Posters use BetterPosters with Rotten Tomatoes scores. This setting changes detail scores when supplied by your metadata addon.",
-      "nl": "Posters use BetterPosters with Rotten Tomatoes scores. This setting changes detail scores when supplied by your metadata addon.", "hr": "Posters use BetterPosters with Rotten Tomatoes scores. This setting changes detail scores when supplied by your metadata addon.", "sq": "Posters use BetterPosters with Rotten Tomatoes scores. This setting changes detail scores when supplied by your metadata addon."
-    },
-    "settings.ratings.imdb": {
-      "description": "Rating provider brand.",
-      "en": "IMDb",
-      "es": "IMDb",
-      "be": "IMDb",
-      "ca": "IMDb",
-      "fr": "IMDb",
-      "it": "IMDb",
-      "pt": "IMDb",
-      "de": "IMDb",
-      "hu": "IMDb",
-      "ru": "IMDb",
-      "pl": "IMDb",
-      "nl": "IMDb", "hr": "IMDb", "sq": "IMDb"
-    },
-    "settings.ratings.title": {
-      "description": "Nuvio rating provider preference.",
-      "en": "Rating source",
-      "es": "Fuente de valoración",
-      "be": "Крыніца ацэнак",
-      "ca": "Rating source",
-      "fr": "Rating source",
-      "it": "Rating source",
-      "pt": "Rating source",
-      "de": "Rating source",
-      "hu": "Rating source",
-      "ru": "Rating source",
-      "pl": "Rating source",
-      "nl": "Rating source", "hr": "Rating source", "sq": "Rating source"
-    },
-    "settings.ratings.tomatoes": {
-      "description": "Rating provider brand.",
-      "en": "Rotten Tomatoes",
-      "es": "Rotten Tomatoes",
-      "be": "Rotten Tomatoes",
-      "ca": "Rotten Tomatoes",
-      "fr": "Rotten Tomatoes",
-      "it": "Rotten Tomatoes",
-      "pt": "Rotten Tomatoes",
-      "de": "Rotten Tomatoes",
-      "hu": "Rotten Tomatoes",
-      "ru": "Rotten Tomatoes",
-      "pl": "Rotten Tomatoes",
-      "nl": "Rotten Tomatoes", "hr": "Rotten Tomatoes", "sq": "Rotten Tomatoes"
     }
   }
 }

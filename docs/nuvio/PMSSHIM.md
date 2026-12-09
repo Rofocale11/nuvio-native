@@ -305,10 +305,13 @@ A detail read is built from addon metadata plus an optional TMDB enrichment: `Me
 row per `(type,id)` (series 6 h, movie 30 d, 400 in-memory rows) and `EnrichCache` holds cast,
 extras, videos, related and collection rows for 30 d with 800 in-memory rows
 (`shim_store.rs:369-397`, `:408-482`, `:495-535`, `:548-632`). Enrichment is refreshed if an older
-row lacks the related shelf (`shim_pms.rs:4178-4187`). Single-flight gates prevent a prefetch and
-the click that warmed it from issuing two addon/TMDB fetches (`shim_flight.rs:1-25`;
+row lacks the related shelf, the raw videos, or the TMDB vote (`Enrichment::is_complete`: a row
+written before the vote was kept has `score_fetched` false and refreshes once, while a
+fetched-without-vote row is complete and never refetches per open). Single-flight gates prevent a
+prefetch and the click that warmed it from issuing two addon/TMDB fetches (`shim_flight.rs:1-25`;
 `shim_pms.rs:8415`). TMDB is used **only** on detail pages and their children: cast, title logo,
-landscape `art`, trailers, More Like This and franchise collections (`TMDB.md:83-101`).
+landscape `art`, trailers, More Like This, franchise collections and the audience score
+(`TMDB.md:83-101`).
 
 Related and franchise-shelf cards are rendered from **TMDB alone**: `tmdb_recommendation_row` /
 `tmdb_show_recommendation_row` build each card from the TMDB answer the route already holds and never
@@ -340,7 +343,20 @@ viewer's own text.
 The TMDB enrichment asks for what the addon's meta cannot fill — `credits`, `recommendations` and
 `videos` always (an addon names one trailer; TMDB names a set), `images` only when it supplied no
 wordmark — and fills the fields the addon left blank (`tmdb_fill`), writing them back into
-the meta cache. `TMDB.md` states the contract.
+the meta cache. The same completed answer's `vote_average` is kept in the enrichment row and
+merged into the detail row's `Rating[]` as the `themoviedb://image.rating` audience entry
+(`merge_tmdb_rating`), beside the IMDb entry and any addon-supplied Rotten Tomatoes critic entry
+`preview_row` emitted — never instead of them, and never on a hub row. Synthetic TMDB detail rows
+carry the vote the same way. No setting picks one provider: the detail ratings row (`shown_ratings`)
+shows every provider the row carries, like upstream, and there is no rating-source preference or
+picker. Rotten Tomatoes data is only ever what an addon sent: the critic score from
+`rottenTomatoesRating`, `mdbListRatings["tomatoes"]`, or a `ratings[]` tomatoes entry, and the
+audience (popcorn) score from `mdbListRatings["popcorn"]`/`["tomatoesaudience"]` or a typed/
+aliased audience `ratings[]` entry, emitted as the upright bucket at 60% and above and the spilled
+bucket below it, beside the critic and IMDb entries — an audience-typed entry is never also read
+as the critic score. No addon in the default set sends an audience score today, so that path is
+fixture-pinned, not live-proven. TMDB publishes no RT data and no RT score is derived from the
+TMDB vote. `TMDB.md` states the contract.
 
 This is the actual artwork behavior in the shipped code, which is narrower than some older prose:
 

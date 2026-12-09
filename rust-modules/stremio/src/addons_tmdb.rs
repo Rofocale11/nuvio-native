@@ -198,6 +198,10 @@ pub struct TmdbMovie {
     pub poster_path: Option<String>,
     /// Genre tags on a TMDB-only recommendation row.
     pub genres: Vec<TmdbGenre>,
+    /// TMDB's audience `vote_average` on the 0–10 scale, as the details payload spells it. The
+    /// shim publishes it on a detail row as the `themoviedb://image.rating` audience score, which
+    /// the shared renderer prints as a percentage. Missing/null stays `None`: no vote, no entry.
+    pub vote_average: Option<f64>,
     pub belongs_to_collection: Option<TmdbCollectionRef>,
 }
 
@@ -224,6 +228,8 @@ pub struct TmdbShow {
     pub backdrop_path: Option<String>,
     pub poster_path: Option<String>,
     pub genres: Vec<TmdbGenre>,
+    /// TMDB's audience `vote_average` on the 0–10 scale; see `TmdbMovie::vote_average`.
+    pub vote_average: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

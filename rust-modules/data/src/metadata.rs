@@ -1907,21 +1907,11 @@ pub struct Detail {
     pub version_parts: Vec<VersionPart>,
 }
 impl Detail {
-    /// Choose at presentation time so cached details reflect a changed preference immediately.
-    pub fn shown_ratings(&self) -> &[Rating] {
-        if !self.guid.starts_with("nuvio://") { return &self.ratings; }
-        self.ratings_for_source(plx_plex::plex::nuvio::rating_source())
-    }
-    fn ratings_for_source(&self, source: plx_plex::plex::session::RatingSource) -> &[Rating] {
-        let accepts = |r: &Rating| match source {
-            plx_plex::plex::session::RatingSource::Imdb => r.art == RatingArt::Imdb,
-            plx_plex::plex::session::RatingSource::RottenTomatoes => matches!(r.art, RatingArt::TomatoFresh | RatingArt::TomatoCertified | RatingArt::TomatoRotten),
-        };
-        match self.ratings.iter().position(accepts) {
-            Some(i) => &self.ratings[i..i + 1],
-            None => &[],
-        }
-    }
+    // Fork Nuvio: a Nuvio detail row shows EVERY provider it carries (IMDb, Rotten Tomatoes
+    // and TMDB together, like upstream), so there is no rating-source pick to apply at
+    // presentation time. The old fork filter truncated a `nuvio://` item to the one preferred
+    // provider and could not match TMDB at all; `shown_ratings` stays as the one callers use.
+    pub fn shown_ratings(&self) -> &[Rating] { &self.ratings }
 }
 
 
@@ -7612,24 +7602,27 @@ mod credits_tests;
 mod demo_fixture_tests;
 
 #[cfg(test)]
-// Fork Nuvio: NuvioNative keeps IMDb and Rotten Tomatoes scores together on a cached detail
-// and lets the native canonical session record pick the rating provider, without substituting IMDb
-// for a missing RT detail score; upstream has no per-provider rating view and its test list cannot
-// express this. Kept beside upstream's added test modules — both are independent #[cfg(test)] items.
-mod nuvio_rating_preference_tests {
+// Fork Nuvio: a Nuvio detail shows every rating provider together — IMDb, Rotten Tomatoes
+// critic and TMDB side by side on a `nuvio://` item — with no preference filtering one out and
+// no substitution when a provider is absent. Upstream has no per-provider view to express this.
+mod nuvio_ratings_row_tests {
     use super::*;
     #[test]
-    fn a_cached_detail_can_switch_provider_without_substituting_imdb() {
+    fn a_nuvio_detail_shows_imdb_rt_and_tmdb_together() {
         let mut detail = Detail::default();
         detail.guid = "nuvio://movie/tt1".into();
         detail.ratings = vec![
-            Rating { art: RatingArt::Imdb, value: 8.1, critic: false },
+            Rating { art: RatingArt::Imdb, value: 8.7, critic: false },
             Rating { art: RatingArt::TomatoFresh, value: 9.4, critic: true },
+            Rating { art: RatingArt::Tmdb, value: 8.4, critic: false },
         ];
-        assert_eq!(detail.ratings_for_source(plx_plex::plex::session::RatingSource::Imdb)[0].art, RatingArt::Imdb);
-        assert_eq!(detail.ratings_for_source(plx_plex::plex::session::RatingSource::RottenTomatoes)[0].value, 9.4);
-        detail.ratings.truncate(1);
-        assert!(detail.ratings_for_source(plx_plex::plex::session::RatingSource::RottenTomatoes).is_empty());
+        let arts: Vec<RatingArt> = detail.shown_ratings().iter().map(|r| r.art).collect();
+        assert_eq!(arts, vec![RatingArt::Imdb, RatingArt::TomatoFresh, RatingArt::Tmdb]);
+        assert_eq!(detail.shown_ratings()[2].value, 8.4);
+        // A provider the row does not carry is simply absent — nothing is substituted for it.
+        detail.ratings.retain(|r| r.art != RatingArt::TomatoFresh);
+        let arts: Vec<RatingArt> = detail.shown_ratings().iter().map(|r| r.art).collect();
+        assert_eq!(arts, vec![RatingArt::Imdb, RatingArt::Tmdb]);
     }
 }
 

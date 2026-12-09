@@ -592,10 +592,9 @@ fn video_and_playback_lists_video_player_and_up_next() {
     let granted = MarkerPrefsView { scope: 1, intro_granted: true, credits_granted: true, ..Default::default() };
     let all = FieldListInputs { marker_prefs: granted, ..inputs_of(Kind::Playback, None) };
     assert_eq!(fields_of(&all), vec![
-        // Fork Nuvio: NuvioNative adds the IMDb/Rotten Tomatoes rating-source picker to the
-        // Playback page; upstream's expected field list has no such kind. Quality / Direct Play /
-        // Uri Engine are hidden (no shim transcoder), so they are absent here.
-        PickerKind::DolbyVision, PickerKind::RatingSource,
+        // Fork Nuvio: Quality / Direct Play / Uri Engine are hidden (no shim transcoder), so
+        // they are absent here; there is no rating-source picker any more.
+        PickerKind::DolbyVision,
         PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::HdrOverlay, PickerKind::IntroSkip, PickerKind::CreditsSkip,
         PickerKind::NextEpisode, PickerKind::DeckPress,
     ]);
@@ -628,7 +627,7 @@ fn fork_hides_only_quality_direct_play_and_uri_engine_rows() {
         assert!(!field_options(hidden, Quality::Original, DirectPlayMode::Auto, None).is_empty(), "{hidden:?} picker is retained");
         assert_eq!(hidden.parent(), SettingsPage::Playback);
     }
-    for visible in [PickerKind::DolbyVision, PickerKind::RatingSource, PickerKind::SkipInterval,
+    for visible in [PickerKind::DolbyVision, PickerKind::SkipInterval,
         PickerKind::InstantDpadSeeking, PickerKind::HdrOverlay, PickerKind::IntroSkip,
         PickerKind::CreditsSkip, PickerKind::NextEpisode, PickerKind::DeckPress] {
         assert!(fields.contains(&visible), "{visible:?} must still be listed");
@@ -672,9 +671,9 @@ fn intro_and_credits_skip_rows_follow_their_grants_in_the_player_group() {
     let _serial = plx_base::testlock::serial();
     let none = inputs_of(Kind::Playback, None);
     assert_eq!(fields_of(&none), vec![
-        // Fork Nuvio: NuvioNative's IMDb/Rotten Tomatoes rating-source picker is a Playback
-        // field; upstream's expected list predates it. Quality / Direct Play / Uri Engine are hidden.
-        PickerKind::DolbyVision, PickerKind::RatingSource,
+        // Fork Nuvio: Quality / Direct Play / Uri Engine are hidden; there is no rating-source
+        // picker any more.
+        PickerKind::DolbyVision,
         PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::HdrOverlay, PickerKind::NextEpisode, PickerKind::DeckPress]);
     let intro = FieldListInputs { marker_prefs: MarkerPrefsView { scope: 2, intro_granted: true, ..Default::default() }, ..inputs_of(Kind::Playback, None) };
     assert_eq!(fields_of(&intro).iter().filter(|f| matches!(f, PickerKind::IntroSkip | PickerKind::CreditsSkip)).collect::<Vec<_>>(), [&PickerKind::IntroSkip]);

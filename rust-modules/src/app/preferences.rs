@@ -93,18 +93,8 @@ pub(super) fn execute(command: PreferenceCmd) {
                 plx_machine::present::wake_from_worker();
             });
         }
-        // Fork Nuvio: Nuvio Native has no plex.tv account-preference surface; the rating-source
-        // pick is written to its own account backend via `nuvio::set_rating_source`, so upstream's
-        // generic `Choose` door (which only covers plex.tv-backed player settings) cannot carry it.
-        // Keep the fork's dedicated command and writer, now woken through upstream's owned present
-        // gate (`plx_machine::idle` was removed by upstream's refactor). The fork's old `Quality`
-        // command is deliberately dropped: upstream replaced it with the single `Choose` door below.
-        PreferenceCmd::RatingSource { source, reply } => {
-            let _ = plx_base::storage_worker::submit_retained(move || {
-                let _ = reply.send(plx_plex::plex::nuvio::set_rating_source(source));
-                plx_machine::present::wake_from_worker();
-            });
-        }
+        // Fork Nuvio: the old fork-only rating-source write arm was removed with its picker —
+        // every rating provider shows together, so no write door is needed for it.
         // Every live setting saves through the one write door, in `choose_setting`.
         PreferenceCmd::Choose(choice, reply) => choose_setting(choice, reply),
         PreferenceCmd::AutoSignIn { on, reply } => {
@@ -121,7 +111,7 @@ pub(super) fn execute(command: PreferenceCmd) {
         }
         // Fork Nuvio: Nuvio's P2P Streaming row is not a plex.tv/session preference. It lives
         // in the one redb LocalSettings record and is applied to the running shim by the fork-owned
-        // app adapter, so it needs its own retained write like RatingSource/AutoSignIn above. Runs
+        // app adapter, so it needs its own retained write like AutoSignIn above. Runs
         // off the frame thread; the present gate wakes the idle screen on the durable receipt.
         PreferenceCmd::P2pEnabled { on, reply } => {
             let _ = plx_base::storage_worker::submit_retained(move || {

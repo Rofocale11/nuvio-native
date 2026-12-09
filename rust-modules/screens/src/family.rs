@@ -102,10 +102,9 @@ pub enum PickerKind {
     SubtitleMode,
     SubtitleLanguage,
     ForcedSubtitles,
-    // Fork Nuvio: RatingSource is the Nuvio setting that chooses IMDb vs Rotten Tomatoes for
-    // detail scores; it is a Playback picker. Upstream's new picker kinds below are independent
-    // settings, so both vocabularies must coexist.
-    RatingSource,
+    // Fork Nuvio: there is no rating-source picker any more — the detail ratings row shows
+    // every provider together, so the fork's old `RatingSource` picker kind was removed here
+    // rather than left as a dead setting.
     /// Settings > System > Interface resolution (install-wide; pushed from the Settings root).
     UiResolution,
     DetailAutoplay,
@@ -188,10 +187,7 @@ impl PickerKind {
     /// The page that lists this field (its picker is pushed from there and returns there).
     pub fn parent(self) -> SettingsPage {
         match self {
-            // Fork Nuvio: RatingSource stays under Playback — the Nuvio rating-source
-            // preference is a detail-presentation setting; upstream's other pickers keep their
-            // own parents (Subtitle Size/Position/Color moved to Audio & subtitles upstream).
-            PickerKind::Quality | PickerKind::DirectPlay | PickerKind::HdrOverlay | PickerKind::NextEpisode | PickerKind::DeckPress | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::RemoteControl | PickerKind::UriEngine | PickerKind::DolbyVision | PickerKind::IntroSkip | PickerKind::CreditsSkip | PickerKind::RatingSource => SettingsPage::Playback,
+            PickerKind::Quality | PickerKind::DirectPlay | PickerKind::HdrOverlay | PickerKind::NextEpisode | PickerKind::DeckPress | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::RemoteControl | PickerKind::UriEngine | PickerKind::DolbyVision | PickerKind::IntroSkip | PickerKind::CreditsSkip => SettingsPage::Playback,
             PickerKind::AudioLanguage | PickerKind::SubtitleMode | PickerKind::SubtitleLanguage | PickerKind::ForcedSubtitles | PickerKind::SubtitleSize | PickerKind::SubtitlePosition | PickerKind::SubtitleColor => SettingsPage::AudioSubtitles,
             PickerKind::UiResolution | PickerKind::DetailAutoplay => SettingsPage::Root,
         }

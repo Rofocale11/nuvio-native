@@ -163,6 +163,29 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
   details answer, so nothing reachable is lost), and the engine file-list cap section is re-keyed
   to the symbol that now holds the 256-entry buffer, keeping its `reach` classification.
 
+## Post-merge fork work: TMDB % score and the full ratings row (uncommitted slice)
+
+Owner-approved: show every rating provider together on a Nuvio detail row (IMDb, RT critic when an
+addon sends it, TMDB %), with TMDB's vote emitted by the shim and the fork's one-provider
+`RatingSource` filter/picker removed. Fork-only: `TmdbMovie`/`TmdbShow.vote_average`
+(`stremio/src/addons_tmdb.rs`), the persisted `Enrichment.score`/`score_fetched` + `merge_tmdb_rating`
+(`pmsshim/src/shim_store.rs`), its merge into addon-backed and synthetic detail rows and the
+cached-row completeness gate (`pmsshim/src/shim_pms.rs`), the addon-supplied RT audience
+(popcorn) reader and emission in the same file (its containers are lent whole by
+`pmsshim/src/shim_facts.rs`), `rating_source()` accessors
+(`plex/src/plex/nuvio.rs`), and the dead `settings.ratings.*` catalog entries
+(`nuvio-locales/brand.json`). Upstream-owned edits, each carrying a `Fork Nuvio:` why-comment:
+`data/src/metadata.rs` (`shown_ratings` returns all ratings; multi-provider pin),
+`plex/src/plex/session.rs` (typed `rating_source`/`RatingSource` removed; a legacy key parses as
+ignored opaque data, pinned), `screens/src/family.rs` + `screens/src/preferences.rs` +
+`screens/src/preferences/picker.rs` + `screens/src/registry.rs` (picker kind, value, command,
+field-list row and options removed), `src/app/preferences.rs` (write arm removed),
+`src/dev/scenarios.rs` (`picker-ratings` boot target removed), and the screens test suites that
+enumerated the picker (`settings_nav_structure_tests.rs`, `preferences_tests.rs`,
+`preferences_text_fit_tests.rs`, plus a full-row painted pin in `detail/tests.rs`). On the next
+merge these removals mostly reconcile toward upstream, which never had the picker; re-check that
+no upstream change reintroduces a one-provider filter.
+
 ## Gate results on the merged tree
 
 ## Gate results on the merged tree

@@ -628,14 +628,10 @@ pub struct Session {
     /// Soft-parsed like every list in this struct: an entry costs itself, never the credentials.
     #[serde(default, deserialize_with = "de_profile_cache")]
     pub profiles: Vec<ProfileCreds>,
-    // Fork Nuvio: Nuvio Native keeps the rating-source preference (IMDb vs Rotten Tomatoes)
-    // in the canonical session record. Upstream's `Preferences` refactor has no such key and no
-    // plex.tv rating source it could carry, so keep this fork-only field on `Session` itself while
-    // every other preference takes upstream's flattened `prefs`. Dropping it would lose the setting
-    // and break the existing `Session::rating_source`/`with_rating_source` accessors and the DB8
-    // canonical round-trip below.
-    #[serde(default, deserialize_with = "de_soft_rating_source", skip_serializing_if = "is_default_rating_source")]
-    pub rating_source: RatingSource,
+    // Fork Nuvio: the old fork-only `rating_source` key is deliberately NOT modelled here any
+    // more — Nuvio detail rows show every rating provider together, so there is no pick to keep.
+    // A legacy record's key lands in `extensions` below as an ignored opaque value (it never
+    // crashes the parse and is never read).
     /// Every preference key but `language` (`ui_resolution`, `hold_hint_taught`, `profile_prefs`, the per-profile home of playback
     /// and display settings, and those settings' frozen top-level keys every profile
     /// falls back to (`trailer_autoplay` among them), `auto_sign_in`,
@@ -671,11 +667,6 @@ struct CanonicalSessionAuth {
 struct CanonicalSessionPreferences {
     #[serde(default)]
     language: plx_os::i18n::Preference,
-    // Fork Nuvio: the rating-source preference must survive the canonical DB8 round-trip.
-    // Upstream's flattened `Preferences` has no rating-source key (there is no plex.tv rating
-    // source), so keep this fork-only top-level key here; otherwise a pick would be lost on reload.
-    #[serde(default, deserialize_with = "de_soft_rating_source", skip_serializing_if = "is_default_rating_source")]
-    rating_source: RatingSource,
     /// Every flattened preference key (playback and display settings, the A5 rows and every memory-door list:
     /// `track_memory`, `subtitle_offsets`, `version_choices`, `recent_channels`), flattened ahead of `extensions` so a flattened struct takes its keys first and
     /// `extensions` still sees only unknown ones.
@@ -699,10 +690,6 @@ impl Default for CanonicalSessionPreferences {
     fn default() -> Self {
         Self {
             language: plx_os::i18n::Preference::System,
-            // Fork Nuvio: keep the fork's IMDb default for its rating-source preference —
-            // upstream's `Preferences` has no such field, so this default must be supplied here
-            // for the canonical record whose `rating_source` key the fork owns.
-            rating_source: RatingSource::Imdb,
             prefs: Preferences { trailer_autoplay: true, ..Preferences::default() },
             extensions: BTreeMap::new(),
         }
@@ -739,10 +726,6 @@ pub fn split_canonical(
 fn split_public(session: &Session) -> Result<plx_os::storage::state::PublicPayload, ()> {
     let mut preferences = serde_json::to_value(CanonicalSessionPreferences {
         language: session.language,
-        // Fork Nuvio: carry the fork's rating-source preference into the canonical public
-        // record — upstream's `prefs` clone does not include it, so without this explicit line a
-        // Nuvio rating-source pick would never be persisted to DB8.
-        rating_source: session.rating_source,
         prefs: session.prefs.clone(),
         extensions: BTreeMap::new(),
     })
@@ -810,10 +793,6 @@ pub fn join_canonical(
         home_pins,
         recent_searches,
         language: preferences.language,
-        // Fork Nuvio: restore the fork's rating-source preference from the canonical record —
-        // upstream's `prefs` field does not carry it, so without this line the Nuvio rating-source
-        // pick would reset to IMDb every time the session is reloaded from DB8.
-        rating_source: preferences.rating_source,
         prefs: preferences.prefs,
         profiles,
         extensions: auth.extensions,
@@ -831,10 +810,6 @@ fn public_session(public: &plx_os::storage::state::PublicPayload) -> Session {
     Session {
         client_id: public.client_id.clone().unwrap_or_default(),
         language: preferences.language,
-        // Fork Nuvio: restore the fork's rating-source preference from the canonical record —
-        // upstream's `prefs` field does not carry it, so without this line the Nuvio rating-source
-        // pick would reset to IMDb every time the session is reloaded from DB8.
-        rating_source: preferences.rating_source,
         prefs: preferences.prefs,
         home_pins, recent_searches,
         ..Default::default()
@@ -1316,23 +1291,9 @@ impl DeckPress {
     }
 }
 
-// Fork Nuvio: Nuvio Native's rating-source preference (IMDb vs Rotten Tomatoes) is a
-// fork-only setting stored in the canonical session record; upstream has no plex.tv rating source
-// and defines no `RatingSource` type. Keep the fork's enum and its soft-parsers, and also keep all
-// of upstream's new setting enums below them.
-/// The score provider shown by Nuvio Native. Missing scores stay absent.
-#[derive(Serialize, Deserialize, Clone, Copy, Default, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RatingSource {
-    #[default]
-    Imdb,
-    RottenTomatoes,
-}
-fn de_soft_rating_source<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RatingSource, D::Error> {
-    let value = Value::deserialize(d)?;
-    Ok(serde_json::from_value(value).unwrap_or_default())
-}
-fn is_default_rating_source(source: &RatingSource) -> bool { *source == RatingSource::Imdb }
+// Fork Nuvio: the fork-only `RatingSource` enum that used to pick ONE detail-score provider
+// is gone — the ratings row now shows every provider the row carries, like upstream, so no
+// provider preference exists to model. Upstream's setting enums below are unchanged.
 
 /// **The retired single-choice ladder** the Details setting was before it became a set of parts
 /// (Under posters v3): kept only to READ an older profile's record and to WRITE the nearest rung
@@ -2885,11 +2846,6 @@ impl Session {
 
     pub fn skip_interval(&self) -> SkipInterval {
         self.prefs.skip_interval
-    }
-
-    pub fn rating_source(&self) -> RatingSource { self.rating_source }
-    pub fn with_rating_source(&self, source: RatingSource) -> Self {
-        let mut next = self.clone(); next.rating_source = source; next
     }
 
     pub fn deck_press(&self) -> DeckPress {
@@ -7079,21 +7035,30 @@ mod server_key_pin_tests {
     }
 }
 
-// Fork Nuvio: Nuvio Native's rating-source preference (IMDb vs Rotten Tomatoes) is a fork-only
-// canonical-session setting with no plex.tv equivalent; keep its DB8 split round-trip regression
-// test alongside upstream's new screen-input-revision tests below.
+// Fork Nuvio: the rating-source preference is removed (every provider shows together), so its
+// canonical-split test becomes the legacy-compat pin: a record still carrying the old key
+// ("rotten_tomatoes", an unknown future spelling, or no key at all) must parse and round-trip
+// with the typed field gone.
 #[cfg(test)]
-mod rating_source_tests {
+mod rating_source_legacy_tests {
     use super::*;
     #[test]
-    fn rating_preference_survives_the_public_private_db8_split() {
-        let session = Session::default().with_rating_source(RatingSource::RottenTomatoes);
-        let (public, protected) = split_canonical(&session).unwrap();
-        assert_eq!(join_canonical(&public, &protected).unwrap().rating_source(), RatingSource::RottenTomatoes);
-        assert_eq!(public_session(&public).rating_source(), RatingSource::RottenTomatoes);
-        assert!(!serde_json::to_string(&Session::default()).unwrap().contains("rating_source"));
-        let unknown: Session = serde_json::from_value(serde_json::json!({"rating_source":"future"})).unwrap();
-        assert_eq!(unknown.rating_source(), RatingSource::Imdb);
+    fn a_legacy_rating_source_key_is_ignored_not_fatal() {
+        // The DB8 split still round-trips, and the default record carries no typed key.
+        let (public, protected) = split_canonical(&Session::default()).unwrap();
+        assert!(join_canonical(&public, &protected).is_ok());
+        assert!(!serde_json::to_string(&Session::default()).unwrap().contains("\"rating_source\":"));
+        assert!(!public.preferences.to_string().contains("rating_source"));
+        // A legacy file-shaped record parses: the key is opaque extension data now.
+        for legacy in ["rotten_tomatoes", "imdb", "future"] {
+            let session: Session = serde_json::from_value(serde_json::json!({"rating_source": legacy})).unwrap();
+            let _ = session;
+        }
+        // A legacy canonical public payload (key inside `preferences`) joins the same way.
+        let mut legacy_public = public.clone();
+        legacy_public.preferences = serde_json::json!({"rating_source": "rotten_tomatoes"});
+        assert!(join_canonical(&legacy_public, &protected).is_ok());
+        let _ = public_session(&legacy_public);
     }
 }
 

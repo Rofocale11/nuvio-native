@@ -1594,6 +1594,16 @@ pub struct Enrichment {
     pub collection_ref: Option<plx_stremio::addons_tmdb::TmdbCollectionRef>,
     /// The franchise's films, attached by the related route once it has fetched them.
     pub collection: Option<plx_stremio::addons_tmdb::TmdbCollection>,
+    /// TMDB's audience `vote_average` (0–10) from the same details answer, published on the
+    /// detail row as the `themoviedb://image.rating` audience score. `None` is only meaningful
+    /// together with `score_fetched`: a completed fetch for a title TMDB has no vote for.
+    pub score: Option<f64>,
+    /// Whether a completed TMDB fetch was ever asked for the vote. Rows written before the
+    /// score was kept deserialize with this `false` (the container default), so the detail
+    /// read treats them as incomplete and refreshes once — exactly like a row missing its
+    /// related shelf — while a fetched-without-vote row (`score_fetched`, no score) is
+    /// complete and never refetches on every open.
+    pub score_fetched: bool,
 }
 
 impl Enrichment {
@@ -1606,6 +1616,63 @@ impl Enrichment {
         }
         if let Some(extras) = &self.extras {
             row["Extras"] = extras.clone();
+        }
+        merge_tmdb_rating(row, self.score);
+    }
+
+    /// Whether this row answers a detail open without another TMDB fetch: the related shelf
+    /// and the raw videos are kept, and the vote was asked for at least once (see
+    /// `score_fetched` for why a voteless answer still counts as complete).
+    pub fn is_complete(&self) -> bool {
+        self.related.is_some() && self.videos.is_some() && self.score_fetched
+    }
+}
+
+/// Merge TMDB's audience vote into a row's `Rating[]` as
+/// `{type:"audience", value:<vote_average>, image:"themoviedb://image.rating"}` — the shape the
+/// shared converter already ranks and prints as a percentage — without clobbering the IMDb /
+/// Rotten Tomatoes entries `preview_row` emitted. A missing or non-positive vote emits no
+/// entry: PMS omits a score it does not have, and 0 means absent downstream.
+///
+/// When the row has no `Rating[]` yet, the flat critic/audience pair (the only scores such a
+/// row carries) is promoted into entries first, so creating the array cannot silently drop
+/// the flat IMDb audience score the converter would otherwise have read.
+pub fn merge_tmdb_rating(row: &mut serde_json::Value, score: Option<f64>) {
+    let Some(score) = score.filter(|score| score.is_finite() && *score > 0.0) else {
+        return;
+    };
+    let entry = serde_json::json!({
+        "type": "audience",
+        "value": score,
+        "image": "themoviedb://image.rating",
+    });
+    match row["Rating"].as_array_mut() {
+        Some(ratings) => {
+            if let Some(existing) = ratings
+                .iter_mut()
+                .find(|r| r["image"] == "themoviedb://image.rating")
+            {
+                existing["value"] = serde_json::json!(score);
+            } else {
+                ratings.push(entry);
+            }
+        }
+        None => {
+            let mut ratings = Vec::new();
+            if let Some(value) = row["rating"].as_f64().filter(|v| *v > 0.0) {
+                if let Some(image) = row["ratingImage"].as_str().filter(|i| !i.is_empty()) {
+                    ratings.push(serde_json::json!({"type": "critic", "value": value, "image": image}));
+                }
+            }
+            if let Some(value) = row["audienceRating"].as_f64().filter(|v| *v > 0.0) {
+                let image = row["audienceRatingImage"]
+                    .as_str()
+                    .filter(|i| !i.is_empty())
+                    .unwrap_or("imdb://image.rating");
+                ratings.push(serde_json::json!({"type": "audience", "value": value, "image": image}));
+            }
+            ratings.push(entry);
+            row["Rating"] = serde_json::Value::Array(ratings);
         }
     }
 }
@@ -2048,6 +2115,28 @@ mod tests {
             extras: Some(serde_json::json!({"Video": [{"title": tag}]})),
             ..Default::default()
         }
+    }
+
+    /// A stored row from before the vote was kept has no `score`/`score_fetched` keys: it
+    /// deserializes with neither, reads as incomplete (so the next detail open refreshes it
+    /// once), and a fetched-without-vote row reads as complete.
+    #[test]
+    fn a_pre_vote_enrichment_row_deserializes_incomplete() {
+        let legacy: Enrichment = serde_json::from_value(serde_json::json!({
+            "tmdb_id": 157336,
+            "related": {"Movies": []},
+            "videos": {"results": []},
+        })).unwrap();
+        assert_eq!(legacy.score, None);
+        assert!(!legacy.score_fetched);
+        assert!(!legacy.is_complete(), "a pre-vote row refreshes once");
+        let fetched: Enrichment = serde_json::from_value(serde_json::json!({
+            "tmdb_id": 157336,
+            "related": {"Movies": []},
+            "videos": {"results": []},
+            "score_fetched": true,
+        })).unwrap();
+        assert!(fetched.is_complete(), "fetched-without-vote is complete, not a refetch loop");
     }
 
     #[test]
