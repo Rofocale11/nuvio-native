@@ -491,6 +491,49 @@ pub fn opensubtitles_candidates(type_: &str, id: &str, deadline: Duration) -> Op
     Some(subs)
 }
 
+/// Most addon workers `fan_out`/`fan_out_reported` will run at once. Named without a cap word
+/// (like the TMDB cache budget): it bounds in-flight workers, not a list anyone browses. A user
+/// can install a long addon list, and one thread per addon with no ceiling is bounded only by
+/// that list; `plx_base::task` has no semaphore or pool to borrow, so the window lives here.
+const FAN_OUT_IN_FLIGHT: usize = 8;
+
+/// Spawn one fan-out job on a small-stack worker, handing it `left` — the caller's budget
+/// remaining at spawn time, not the whole deadline — so a job spawned late cannot outlive the
+/// deadline its caller is honouring. `false` = the OS refused the thread and the job was
+/// dropped unrun.
+fn spawn_fan_job<T: Send + 'static>(
+    tx: mpsc::Sender<(usize, T)>,
+    i: usize,
+    job: Box<dyn FnOnce(Duration) -> T + Send>,
+    left: Duration,
+) -> bool {
+    plx_base::task::spawn_small("stremio-addon", move || {
+        let _ = tx.send((i, job(left)));
+    })
+}
+
+/// Fill the in-flight window up to [`FAN_OUT_IN_FLIGHT`] from `jobs`. A refused spawn drops
+/// that one job and the window moves on to the next; `fan_out_reported` still reports the slot
+/// as failed, because nothing was ever delivered for it.
+fn refill_fan_window<T: Send + 'static>(
+    jobs: &mut impl Iterator<Item = (usize, Box<dyn FnOnce(Duration) -> T + Send>)>,
+    tx: &mpsc::Sender<(usize, T)>,
+    pending: &mut usize,
+    start: Instant,
+    deadline: Duration,
+) {
+    while *pending < FAN_OUT_IN_FLIGHT {
+        let Some((i, job)) = jobs.next() else { break };
+        let left = deadline.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        if spawn_fan_job(tx.clone(), i, job, left) {
+            *pending += 1;
+        }
+    }
+}
+
 /// Run `jobs` (one per addon index) on worker threads — or serially if libcurl's TLS is not
 /// thread-safe here — delivering results in completion order until `deadline`.
 fn fan_out<T: Send + 'static>(
@@ -513,17 +556,15 @@ fn fan_out<T: Send + 'static>(
         return;
     }
     let (tx, rx) = mpsc::channel::<(usize, T)>();
+    let mut tx = Some(tx);
+    let mut jobs = jobs.into_iter().peekable();
     let mut pending = 0usize;
-    for (i, job) in jobs {
-        let tx = tx.clone();
-        let spawned = plx_base::task::spawn_small("stremio-addon", move || {
-            let _ = tx.send((i, job(deadline)));
-        });
-        if spawned {
-            pending += 1;
-        }
+    refill_fan_window(&mut jobs, tx.as_ref().expect("just created"), &mut pending, start, deadline);
+    if jobs.peek().is_none() {
+        // Nothing left to spawn: dropping our sender lets a dead worker's disconnect surface
+        // as a channel error instead of a wait until the deadline.
+        drop(tx.take());
     }
-    drop(tx);
     while pending > 0 {
         let left = deadline.saturating_sub(start.elapsed());
         if left.is_zero() {
@@ -533,6 +574,12 @@ fn fan_out<T: Send + 'static>(
             Ok((i, r)) => {
                 pending -= 1;
                 on_result(i, r);
+                if let Some(sender) = tx.clone() {
+                    refill_fan_window(&mut jobs, &sender, &mut pending, start, deadline);
+                    if jobs.peek().is_none() {
+                        drop(tx.take());
+                    }
+                }
             }
             Err(_) => break,
         }
@@ -568,17 +615,13 @@ fn fan_out_reported<T: Send + 'static>(
         }
     } else {
         let (tx, rx) = mpsc::channel::<(usize, Option<T>)>();
+        let mut tx = Some(tx);
+        let mut jobs = jobs.into_iter().peekable();
         let mut pending = 0usize;
-        for (i, job) in jobs {
-            let tx = tx.clone();
-            let spawned = plx_base::task::spawn_small("stremio-addon", move || {
-                let _ = tx.send((i, job(deadline)));
-            });
-            if spawned {
-                pending += 1;
-            }
+        refill_fan_window(&mut jobs, tx.as_ref().expect("just created"), &mut pending, start, deadline);
+        if jobs.peek().is_none() {
+            drop(tx.take());
         }
-        drop(tx);
         while pending > 0 {
             let left = deadline.saturating_sub(start.elapsed());
             if left.is_zero() {
@@ -589,6 +632,12 @@ fn fan_out_reported<T: Send + 'static>(
                     delivered[i] = true;
                     on_result(i, r);
                     pending -= 1;
+                    if let Some(sender) = tx.clone() {
+                        refill_fan_window(&mut jobs, &sender, &mut pending, start, deadline);
+                        if jobs.peek().is_none() {
+                            drop(tx.take());
+                        }
+                    }
                 }
                 Err(_) => break,
             }
@@ -641,11 +690,18 @@ impl AddonSet {
 
     /// Fetch one addon's manifest.
     pub fn fetch_manifest(url: &str) -> Result<Manifest> {
+        Self::fetch_manifest_with(url, http::CONTROL)
+    }
+
+    /// [`fetch_manifest`](Self::fetch_manifest) under explicit timeouts, so a caller working to
+    /// a deadline (`refresh_manifests`) hands each fetch only its remaining budget instead of
+    /// the fixed CONTROL ceiling, which would let a worker outlive that deadline.
+    fn fetch_manifest_with(url: &str, t: plx_net::net::Timeouts) -> Result<Manifest> {
         let base = canonicalize_url(url);
         if base.is_empty() {
             return Err(Error::Parse("empty addon URL".into()));
         }
-        let v = http::get_json(&manifest_url(&base), http::CONTROL)?;
+        let v = http::get_json(&manifest_url(&base), t)?;
         parse_manifest(v).ok_or_else(|| Error::Parse("not a Stremio manifest".into()))
     }
 
@@ -685,7 +741,7 @@ impl AddonSet {
             .enumerate()
             .map(|(i, a)| {
                 let url = a.transport_url.clone();
-                (i, Box::new(move |_left: Duration| AddonSet::fetch_manifest(&url)) as Box<dyn FnOnce(Duration) -> _ + Send>)
+                (i, Box::new(move |left: Duration| AddonSet::fetch_manifest_with(&url, http::within_ms(left.as_millis() as u64))) as Box<dyn FnOnce(Duration) -> _ + Send>)
             })
             .collect();
         let mut n = 0;
@@ -1110,6 +1166,39 @@ mod tests {
         assert_eq!(seen.len(), 3, "every slot gets an answer, including the failed one: {seen:?}");
         assert!(seen.iter().any(|(_, a)| a.as_deref() == Some(&[][..])), "an empty answer is Some(empty)");
         assert!(seen.iter().any(|(_, a)| a.is_none()), "a failed provider is None");
+    }
+
+    #[test]
+    fn fan_out_runs_no_more_than_the_in_flight_window() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let jobs: Vec<Job<u32>> = (0..20)
+            .map(|i| {
+                let in_flight = Arc::clone(&in_flight);
+                let peak = Arc::clone(&peak);
+                (
+                    i,
+                    Box::new(move |_| {
+                        let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(20));
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        i as u32
+                    }) as Box<dyn FnOnce(Duration) -> u32 + Send>,
+                )
+            })
+            .collect();
+        let mut seen = Vec::new();
+        fan_out(jobs, Duration::from_secs(5), &mut |_, r| seen.push(r));
+        seen.sort_unstable();
+        assert_eq!(seen, (0..20).collect::<Vec<u32>>(), "every job still delivers, in window-sized waves");
+        assert!(
+            peak.load(Ordering::SeqCst) <= FAN_OUT_IN_FLIGHT,
+            "peak in-flight was {}",
+            peak.load(Ordering::SeqCst)
+        );
     }
 
     #[test]

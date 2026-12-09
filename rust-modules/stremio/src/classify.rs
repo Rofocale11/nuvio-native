@@ -77,24 +77,89 @@ impl StreamInfo {
 /// spaces, small capitals / super- and subscripts become their letters and digits
 /// (`79.4 ᴹᵇᵖˢ` → `79.4 Mbps`, `s₀₁·ᴇ₀₁` → `s01·e01`).
 pub fn fold(text: &str) -> String {
-    const MAP: &[(char, char)] = &[
-        ('ᴀ', 'a'), ('ʙ', 'b'), ('ᴄ', 'c'), ('ᴅ', 'd'), ('ᴇ', 'e'), ('ꜰ', 'f'), ('ɢ', 'g'), ('ʜ', 'h'),
-        ('ɪ', 'i'), ('ᴊ', 'j'), ('ᴋ', 'k'), ('ʟ', 'l'), ('ᴍ', 'm'), ('ɴ', 'n'), ('ᴏ', 'o'), ('ᴘ', 'p'),
-        ('ǫ', 'q'), ('ʀ', 'r'), ('ꜱ', 's'), ('ᴛ', 't'), ('ᴜ', 'u'), ('ᴠ', 'v'), ('ᴡ', 'w'), ('ʏ', 'y'),
-        ('ᴢ', 'z'), ('ᴬ', 'A'), ('ᴮ', 'B'), ('ᴰ', 'D'), ('ᴱ', 'E'), ('ᴳ', 'G'), ('ᴴ', 'H'), ('ᴵ', 'I'),
-        ('ᴶ', 'J'), ('ᴷ', 'K'), ('ᴸ', 'L'), ('ᴹ', 'M'), ('ᴺ', 'N'), ('ᴼ', 'O'), ('ᴾ', 'P'), ('ᴿ', 'R'),
-        ('ᵀ', 'T'), ('ᵁ', 'U'), ('ⱽ', 'V'), ('ᵂ', 'W'), ('ᵃ', 'a'), ('ᵇ', 'b'), ('ᶜ', 'c'), ('ᵈ', 'd'),
-        ('ᵉ', 'e'), ('ᶠ', 'f'), ('ᵍ', 'g'), ('ʰ', 'h'), ('ⁱ', 'i'), ('ʲ', 'j'), ('ᵏ', 'k'), ('ˡ', 'l'),
-        ('ᵐ', 'm'), ('ⁿ', 'n'), ('ᵒ', 'o'), ('ᵖ', 'p'), ('ʳ', 'r'), ('ˢ', 's'), ('ᵗ', 't'), ('ᵘ', 'u'),
-        ('ᵛ', 'v'), ('ʷ', 'w'), ('ˣ', 'x'), ('ʸ', 'y'), ('ᶻ', 'z'), ('⁰', '0'), ('¹', '1'), ('²', '2'),
-        ('³', '3'), ('⁴', '4'), ('⁵', '5'), ('⁶', '6'), ('⁷', '7'), ('⁸', '8'), ('⁹', '9'), ('₀', '0'),
-        ('₁', '1'), ('₂', '2'), ('₃', '3'), ('₄', '4'), ('₅', '5'), ('₆', '6'), ('₇', '7'), ('₈', '8'),
-        ('₉', '9'), ('\u{a0}', ' '), ('\u{2007}', ' '), ('\u{202f}', ' '),
-    ];
     text.chars()
         .filter(|c| !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}' | '\u{fe0e}'))
-        .map(|c| MAP.iter().find(|(k, _)| *k == c).map(|(_, v)| *v).unwrap_or(c))
+        .map(fold_char)
         .collect()
+}
+
+/// One [`fold`] mapping. A match (lowered to range checks, not a scan) instead of the linear
+/// search of a pair table per character: decorative letters make up whole AIOStreams lines, so
+/// the scan was the classifier's hot spot. The contiguous runs advance their output byte with
+/// the codepoint; every other arm spells the literal pair the table held, and the test below
+/// pins the whole alphabet, digits and spaces, so the folded text is byte-identical.
+fn fold_char(c: char) -> char {
+    match c {
+        'ᴳ'..='ᴺ' => (b'G' + (c as u32 - 'ᴳ' as u32) as u8) as char,
+        '²'..='³' => (b'2' + (c as u32 - '²' as u32) as u8) as char,
+        '⁴'..='⁹' => (b'4' + (c as u32 - '⁴' as u32) as u8) as char,
+        '₀'..='₉' => (b'0' + (c as u32 - '₀' as u32) as u8) as char,
+        '\u{a0}' | '\u{2007}' | '\u{202f}' => ' ',
+        'ᴀ' => 'a',
+        'ʙ' => 'b',
+        'ᴄ' => 'c',
+        'ᴅ' => 'd',
+        'ᴇ' => 'e',
+        'ꜰ' => 'f',
+        'ɢ' => 'g',
+        'ʜ' => 'h',
+        'ɪ' => 'i',
+        'ᴊ' => 'j',
+        'ᴋ' => 'k',
+        'ʟ' => 'l',
+        'ᴍ' => 'm',
+        'ɴ' => 'n',
+        'ᴏ' => 'o',
+        'ᴘ' => 'p',
+        'ǫ' => 'q',
+        'ʀ' => 'r',
+        'ꜱ' => 's',
+        'ᴛ' => 't',
+        'ᴜ' => 'u',
+        'ᴠ' => 'v',
+        'ᴡ' => 'w',
+        'ʏ' => 'y',
+        'ᴢ' => 'z',
+        'ᴬ' => 'A',
+        'ᴮ' => 'B',
+        'ᴰ' => 'D',
+        'ᴱ' => 'E',
+        'ᴼ' => 'O',
+        'ᴾ' => 'P',
+        'ᴿ' => 'R',
+        'ᵀ' => 'T',
+        'ᵁ' => 'U',
+        'ⱽ' => 'V',
+        'ᵂ' => 'W',
+        'ᵃ' => 'a',
+        'ᵇ' => 'b',
+        'ᶜ' => 'c',
+        'ᵈ' => 'd',
+        'ᵉ' => 'e',
+        'ᶠ' => 'f',
+        'ᵍ' => 'g',
+        'ʰ' => 'h',
+        'ⁱ' => 'i',
+        'ʲ' => 'j',
+        'ᵏ' => 'k',
+        'ˡ' => 'l',
+        'ᵐ' => 'm',
+        'ⁿ' => 'n',
+        'ᵒ' => 'o',
+        'ᵖ' => 'p',
+        'ʳ' => 'r',
+        'ˢ' => 's',
+        'ᵗ' => 't',
+        'ᵘ' => 'u',
+        'ᵛ' => 'v',
+        'ʷ' => 'w',
+        'ˣ' => 'x',
+        'ʸ' => 'y',
+        'ᶻ' => 'z',
+        '⁰' => '0',
+        '¹' => '1',
+        other => other,
+    }
 }
 
 /// An explicitly stated bitrate: `79.4 Mbps`, `25 Mb/s`, `8000 kbps`.
@@ -533,6 +598,17 @@ mod tests {
         assert!(!has_token("addon", "dd"));
         assert!(has_token("a 7.1 b", "7.1"));
         assert!(!has_token("dvdrip", "dv"));
+    }
+
+    #[test]
+    fn fold_maps_the_whole_decorative_alphabet() {
+        // Every character the old pair table held, in its groups, so the table-to-match
+        // rewrite is pinned byte-identical rather than spot-checked.
+        assert_eq!(fold("ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡʏᴢ"), "abcdefghijklmnopqrstuvwyz");
+        assert_eq!(fold("ᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂ"), "ABDEGHIJKLMNOPRTUVW");
+        assert_eq!(fold("ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ"), "abcdefghijklmnoprstuvwxyz");
+        assert_eq!(fold("⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉"), "01234567890123456789");
+        assert_eq!(fold("a\u{a0}b\u{2007}c\u{202f}d"), "a b c d");
     }
 
     #[test]

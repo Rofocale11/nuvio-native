@@ -132,6 +132,32 @@ fn shared_flights() -> Arc<Flights> {
     FLIGHTS.get_or_init(|| Arc::new(Mutex::new(HashMap::new()))).clone()
 }
 
+/// The leader's hold on one flight key, mirroring `pmsshim`'s `shim_flight::Claim`: dropping it
+/// retires the key and wakes the waiters, who then re-check the cache (or claim a fresh flight
+/// when the fetch produced nothing). The drop runs on the normal return and on unwind out of a
+/// panicking `fetch()` alike — without it a panicking leader would leave `done` false forever
+/// and every waiter would hang on the Condvar (the wait has no timeout).
+struct FlightClaim<'a> {
+    flights: &'a Flights,
+    flight_key: String,
+    flight: Arc<Flight>,
+}
+
+impl Drop for FlightClaim<'_> {
+    fn drop(&mut self) {
+        // Retire the key before waking: anyone arriving after this point sees the fresh cache
+        // on their first check, or claims a brand-new flight if the fetch failed.
+        {
+            let mut map = self.flights.lock().unwrap_or_else(|error| error.into_inner());
+            if map.get(&self.flight_key).is_some_and(|cur| Arc::ptr_eq(cur, &self.flight)) {
+                map.remove(&self.flight_key);
+            }
+        }
+        *self.flight.done.lock().unwrap_or_else(|error| error.into_inner()) = true;
+        self.flight.wake.notify_all();
+    }
+}
+
 /// A cached TMDB client. `Clone` shares the cache and the single-flight table across clones.
 /// `Debug` never prints the API key: these clients can be captured in diagnostics.
 #[derive(Clone)]
@@ -667,21 +693,18 @@ where
             continue;
         }
 
+        // The claim owns retiring the key and waking the waiters, so both happen on the normal
+        // return below and on unwind out of `fetch()`: a panicking leader releases its waiters
+        // to retry instead of parking them on the Condvar forever.
+        let claim = FlightClaim { flights, flight_key, flight };
         let result = fetch().map(Arc::new);
         if let Ok(value) = &result {
             let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
             insert_cached(&mut cache, key.clone(), Arc::clone(value), CACHE_TOTAL_BYTES);
         }
-        // Retire the key before waking waiters: anyone arriving after this point sees the fresh
-        // cache on their first check, or claims a brand-new flight if the fetch failed.
-        {
-            let mut map = flights.lock().unwrap_or_else(|error| error.into_inner());
-            if map.get(&flight_key).is_some_and(|cur| Arc::ptr_eq(cur, &flight)) {
-                map.remove(&flight_key);
-            }
-        }
-        *flight.done.lock().unwrap_or_else(|error| error.into_inner()) = true;
-        flight.wake.notify_all();
+        // The cache insert above lands before this drop wakes the waiters, so a waiter that
+        // re-checks on waking finds the fresh entry rather than fetching again.
+        drop(claim);
         return result;
     }
 }
@@ -848,6 +871,48 @@ mod tests {
             }
         });
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_panicking_leader_releases_its_waiters_to_retry() {
+        // Before the FlightClaim guard, a panic inside the leader's fetch left `done` false and
+        // the key in the map, so this waiter would have hung on the Condvar forever.
+        let cache = ResponseCache::default();
+        let flights = Flights::default();
+        let key = cache_key(API_BASE, "/movie/603");
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        // `Receiver` is not `Sync`, so the leader thread borrows it through a Mutex.
+        let release_rx = Mutex::new(release_rx);
+        let waiter_calls = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cached_json(&cache, &flights, key.clone(), || {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.lock().unwrap_or_else(|error| error.into_inner()).recv();
+                        panic!("leader fetch panicked");
+                    })
+                }))
+            });
+            started_rx.recv().unwrap();
+            let waiter = scope.spawn(|| {
+                cached_json(&cache, &flights, key.clone(), || {
+                    waiter_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(serde_json::json!({"id": 603}))
+                })
+            });
+            // Let the waiter reach the gate while the leader is still inside fetch(), then let
+            // the leader panic: unwinding drops the claim, which wakes the waiter to retry.
+            std::thread::sleep(Duration::from_millis(50));
+            release_tx.send(()).unwrap();
+            let leader_result = leader.join().unwrap();
+            assert!(leader_result.is_err(), "the leader's fetch panicked");
+            let waited = waiter.join().unwrap().expect("a released waiter retries and succeeds");
+            assert_eq!(waited["id"], 603);
+        });
+        assert_eq!(waiter_calls.load(Ordering::SeqCst), 1, "the released waiter becomes the next leader");
+        assert!(flights.lock().unwrap().is_empty(), "the panicked flight must not linger");
     }
 
     #[test]
