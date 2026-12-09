@@ -588,8 +588,9 @@ each with a direct MP4 and a fake torrent infohash (`shim_fake.rs:1-8`, `:20-33`
 are two ways to use it, plus the live agent profile beside it:
 
 - `pmsshim-serve --fake` (`bin/serve.rs`) is a host-only dev binary. It swaps the backend but
-  leaves `Config::synthetic = false` and installs **no** redb store; keys/watch fall back to memory.
-  `--data DIR` is a legacy migration directory, not a durable store location. `--host` chooses the
+  leaves `Config::synthetic = false`; it injects the private ephemeral redb via `Config.store`
+  (deleted at every start), so keys/watch are real redb state for the run and never the household
+  file. `--data DIR` is a legacy migration directory, not a durable store location. `--host` chooses the
   bind interface; its advertised origin is still `http://127.0.0.1:{port}`. No TV packaging reference
   for this binary was found in the checkout; its host usage is summarized in `bin/serve.rs`.
 - `plxnative-nuviofake` is a full synthetic boot (compiled out of release): a private empty
@@ -661,9 +662,9 @@ are not reused. Remaining cleanup still needs a product call before anyone edits
    directory (§11). **Resolved:** the field comment now says durable state lives in process-wide
    `nuvio.redb`; no rename is required for correctness.
 4. `pmsshim-serve --data` installs no store and `--host` still advertises loopback (§12).
-   **Resolved as truthful host-tool behavior:** `--data` is documented as legacy migration only,
-   `--host` chooses the bind interface, and advertised origin stays `http://127.0.0.1`. A real
-   standalone durable store would be separate host-tool work, not needed to correct the docs.
+   **Resolved:** the binary now opens the private ephemeral store and injects it via
+   `Config.store` (§12); `--data` stays documented as legacy migration only, `--host` chooses
+   the bind interface, and advertised origin stays `http://127.0.0.1`.
 5. `PUT /library/parts` was a no-op 200 while the pick was committed only by `/nuvio/select` (§9).
    **Resolved 2026-11-26:** the PMS route now decodes the Part id's ratingKey and arrival index and
    commits the same slot selection (`shim_pms.rs:7881-7897`), pinned by a regression test.

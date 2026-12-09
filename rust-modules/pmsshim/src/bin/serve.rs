@@ -3,9 +3,12 @@
 //!     cargo run -p plx_pmsshim --bin pmsshim-serve -- --port 32400 [--fake] [--host 127.0.0.1]
 //!         [--data DIR] [--addons FILE] [--torrent-server http://host:11470]
 //!
-//! `--data DIR` is a legacy migration directory; this host binary does not open a durable redb
-//! store. `--host` chooses the bind interface; the advertised origin remains `http://127.0.0.1`.
-//! Without `--fake` it serves the addons saved in `--addons` (plx_stremio's JSON), or the defaults.
+//! `--data DIR` is a legacy migration directory. The binary opens the private ephemeral redb
+//! (`install_ephemeral`, deleted at every start) and injects it via `Config.store`, so keys,
+//! watch state and caches are real redb-backed state for the run without ever touching a
+//! household store. `--host` chooses the bind interface; the advertised origin remains
+//! `http://127.0.0.1`. Without `--fake` it serves the addons saved in `--addons`
+//! (plx_stremio's JSON), or the defaults.
 
 use std::sync::Arc;
 
@@ -14,7 +17,10 @@ fn main() {
     let val = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let port: u16 = val("--port").and_then(|v| v.parse().ok()).unwrap_or(32400);
     let host = val("--host").unwrap_or_else(|| "127.0.0.1".into());
-    let mut cfg = plx_pmsshim::Config { data_dir: val("--data").map(Into::into), torrent_server: val("--torrent-server"), ..Default::default() };
+    // A real private store for the run (never the household file): components inject it via
+    // Config.store instead of falling back to memory-only state.
+    let store = plx_nuvio_store::install_ephemeral().ok();
+    let mut cfg = plx_pmsshim::Config { data_dir: val("--data").map(Into::into), torrent_server: val("--torrent-server"), store, ..Default::default() };
     if let Some(t) = val("--token") {
         cfg.token = t;
     }
