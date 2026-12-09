@@ -1453,8 +1453,557 @@ impl WatchState {
     }
 }
 
+/// Pending account-watch pushes, kept durably in the one redb file (`Table::WatchOutbox`)
+/// so a failed mirror RPC converges on a later drain instead of silently diverging until
+/// some unrelated push happens to re-send that item. The typed encoding lives here, with
+/// the rest of the watch state that owns it: `plx_nuvio_store` is deliberately schema-free
+/// (opaque bytes, no serde) and this file already owns the `WatchFile` JSON encoding and
+/// the injected `Arc<Store>` handle, so a `pins.rs`-style module there would have to grow
+/// a hand-rolled text encoding for a payload this file can simply serde.
+///
+/// Semantics are deliberately narrow — outbox delivery is best-effort convergence, NOT a
+/// new correctness leg. The local tombstone floor (`remote_stamps`, above) stays the
+/// backstop that stops a stale account row resurrecting a removed/finished item even if
+/// every delete below is dropped past its bounds; the outbox only makes the common case
+/// (a transient failure) converge without waiting for the next report of that item.
+///
+/// Coalescing is latest-wins per (family, profile, key): one pending progress op (upsert
+/// XOR delete) per `progress_key`, and separately one pending watched op (push XOR
+/// delete) per leaf key. The two families are kept apart because a scrobble issues BOTH
+/// a watched push/delete AND a progress delete for the same leaf — those are not
+/// substitutes, and coalescing across them would drop one of the two RPCs the immediate
+/// path makes today. Profile is part of the row key because the push targets the active
+/// profile's account history (watch state itself is per profile slot): an op enqueued
+/// under one viewer must never be delivered under another, so drain only attempts rows
+/// whose profile is still the active one and leaves the rest for that viewer's return.
+pub const WATCH_OUTBOX_MAX_OPS: usize = 512;
+/// Drain attempts per op before it is dropped. Between attempts the op backs off
+/// (`watch_outbox_backoff_ms`), and the 24-hour age bound below usually fires first for
+/// an account that fails every time; this bound only exists so a permanently failing
+/// account cannot keep an op alive on retries alone either.
+pub const WATCH_OUTBOX_MAX_ATTEMPTS: u32 = 8;
+/// How long an op may pend before it is dropped as stale, measured from its FIRST
+/// enqueue (coalescing refreshes keep the original stamp, so a stream of failing
+/// reports for one item cannot keep an op alive forever by refreshing its payload).
+const WATCH_OUTBOX_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+/// First retry delay after a failed drain, doubled per attempt up to the ceiling.
+const WATCH_OUTBOX_BACKOFF_BASE_MS: i64 = 60_000;
+const WATCH_OUTBOX_BACKOFF_CEILING_MS: i64 = 60 * 60 * 1000;
+
+/// The exponential retry delay after `attempts` failed drain attempts (attempts >= 1):
+/// 60 s, 120 s, 240 s, … capped at one hour. Pure, so the schedule is pinnable in tests.
+fn watch_outbox_backoff_ms(attempts: u32) -> i64 {
+    let shift = attempts.saturating_sub(1).min(16);
+    WATCH_OUTBOX_BACKOFF_BASE_MS
+        .saturating_mul(1_i64 << shift)
+        .min(WATCH_OUTBOX_BACKOFF_CEILING_MS)
+}
+
+/// Which account RPC a pending op replays. The payload fields below are the union of the
+/// four RPCs' shapes; fields a kind does not use stay at their zero/`None`/empty defaults,
+/// exactly as the immediate call sites leave them unset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WatchOutboxKind {
+    /// `sync_push_watch_progress` for one entry.
+    ProgressUpsert,
+    /// `sync_delete_watch_progress` for one `progress_key`.
+    ProgressDelete,
+    /// `sync_push_watched_items` for one item.
+    WatchedPush,
+    /// `sync_delete_watched_items` for one leaf key.
+    WatchedDelete,
+}
+
+impl WatchOutboxKind {
+    /// The coalescing family letter in the row key: progress ops coalesce against
+    /// progress ops, watched ops against watched ops, never across (see the module
+    /// note above on why the families must not merge).
+    fn family(self) -> char {
+        match self {
+            Self::ProgressUpsert | Self::ProgressDelete => 'p',
+            Self::WatchedPush | Self::WatchedDelete => 'w',
+        }
+    }
+
+    /// Whether this op moves a resume point (the kind the scrobble-generation guard
+    /// applies to at drain: a queued upsert predating a scrobble must not resurrect
+    /// the position the viewer just ended).
+    fn is_progress_upsert(self) -> bool {
+        matches!(self, Self::ProgressUpsert)
+    }
+}
+
+impl Default for WatchOutboxKind {
+    fn default() -> Self {
+        Self::ProgressUpsert
+    }
+}
+
+/// One pending account-watch push. Mirrors the corresponding `plx_stremio::nuvio` wire
+/// row field-for-field, captured at enqueue time from the identity the immediate push
+/// bound — so a later identity change (a TMDB id resolving differently) cannot rewrite
+/// what this device already failed to send, and drain replays bytes the wire contract
+/// already accepted once. Times are unix milliseconds, like the RPCs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct WatchOutboxOp {
+    pub kind: WatchOutboxKind,
+    /// The profile slot active when the push failed; drain only delivers under it.
+    pub profile: u32,
+    /// The coalescing key inside its family: the `progress_key`
+    /// (`content_id`, or `content_id_s{season}e{episode}`) for progress ops, and the
+    /// same derivation from the leaf's content/season/episode for watched ops (the
+    /// documented watched-delete key shape), so both families name one leaf alike.
+    pub key: String,
+    pub content_id: String,
+    /// `"movie"` | `"series"` for the push kinds; empty for deletes, whose RPCs take
+    /// no content type (watched delete) or no entry at all (progress delete).
+    pub content_type: String,
+    /// The film's own id or the episode's addon id (progress upserts only).
+    pub video_id: String,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    /// Watched-push rows only; the shim's immediate pushes leave it unset today.
+    pub title: Option<String>,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub last_watched_ms: i64,
+    pub watched_at_ms: i64,
+    /// The watch state's scrobble generation when this op was enqueued. A progress
+    /// upsert whose generation has since moved is dropped at drain (see
+    /// `WatchOutboxKind::is_progress_upsert`), matching the timeline worker's refusal
+    /// to apply a report queued before a scrobble.
+    pub scrobble_gen: u64,
+    /// Failed DRAIN attempts so far (the immediate failure that enqueued the op is not
+    /// counted; coalescing refreshes keep this count).
+    pub attempts: u32,
+    /// First-enqueue stamp (unix ms); coalescing refreshes preserve it.
+    pub enqueued_at_ms: i64,
+    /// Earliest unix-ms stamp at which drain may attempt this op again.
+    pub next_attempt_at_ms: i64,
+}
+
+fn watch_outbox_row_key(family: char, profile: u32, key: &str) -> String {
+    format!("{family}:{profile}:{key}")
+}
+
+impl WatchOutboxOp {
+    fn fresh(
+        kind: WatchOutboxKind,
+        profile: u32,
+        content_id: String,
+        content_type: String,
+        video_id: String,
+        season: Option<i64>,
+        episode: Option<i64>,
+        scrobble_gen: u64,
+        now_ms: i64,
+    ) -> Self {
+        let key = plx_stremio::nuvio::watch_progress_key(&content_id, season, episode);
+        WatchOutboxOp {
+            kind,
+            profile,
+            key,
+            content_id,
+            content_type,
+            video_id,
+            season,
+            episode,
+            scrobble_gen,
+            enqueued_at_ms: now_ms,
+            next_attempt_at_ms: now_ms,
+            ..Default::default()
+        }
+    }
+
+    pub fn progress_upsert(
+        profile: u32,
+        content_id: String,
+        content_type: String,
+        video_id: String,
+        season: Option<i64>,
+        episode: Option<i64>,
+        position_ms: i64,
+        duration_ms: i64,
+        last_watched_ms: i64,
+        scrobble_gen: u64,
+        now_ms: i64,
+    ) -> Self {
+        let mut op = Self::fresh(
+            WatchOutboxKind::ProgressUpsert,
+            profile,
+            content_id,
+            content_type,
+            video_id,
+            season,
+            episode,
+            scrobble_gen,
+            now_ms,
+        );
+        op.position_ms = position_ms;
+        op.duration_ms = duration_ms;
+        op.last_watched_ms = last_watched_ms;
+        op
+    }
+
+    pub fn progress_delete(
+        profile: u32,
+        content_id: String,
+        season: Option<i64>,
+        episode: Option<i64>,
+        scrobble_gen: u64,
+        now_ms: i64,
+    ) -> Self {
+        Self::fresh(
+            WatchOutboxKind::ProgressDelete,
+            profile,
+            content_id,
+            String::new(),
+            String::new(),
+            season,
+            episode,
+            scrobble_gen,
+            now_ms,
+        )
+    }
+
+    pub fn watched_push(
+        profile: u32,
+        content_id: String,
+        content_type: String,
+        title: Option<String>,
+        season: Option<i64>,
+        episode: Option<i64>,
+        watched_at_ms: i64,
+        scrobble_gen: u64,
+        now_ms: i64,
+    ) -> Self {
+        let mut op = Self::fresh(
+            WatchOutboxKind::WatchedPush,
+            profile,
+            content_id,
+            content_type,
+            String::new(),
+            season,
+            episode,
+            scrobble_gen,
+            now_ms,
+        );
+        op.title = title;
+        op.watched_at_ms = watched_at_ms;
+        op
+    }
+
+    pub fn watched_delete(
+        profile: u32,
+        content_id: String,
+        season: Option<i64>,
+        episode: Option<i64>,
+        scrobble_gen: u64,
+        now_ms: i64,
+    ) -> Self {
+        Self::fresh(
+            WatchOutboxKind::WatchedDelete,
+            profile,
+            content_id,
+            String::new(),
+            String::new(),
+            season,
+            episode,
+            scrobble_gen,
+            now_ms,
+        )
+    }
+
+    /// The durable row key: family, profile slot, coalescing key.
+    pub fn row_key(&self) -> String {
+        watch_outbox_row_key(self.kind.family(), self.profile, &self.key)
+    }
+
+    /// Whether this op has outlived its bounds at `now_ms`: older than the TTL from
+    /// its first enqueue, or out of drain attempts. A clock behind the enqueue stamp
+    /// (negative age) is not expiry — the op simply is not due yet.
+    fn is_spent(&self, now_ms: i64) -> bool {
+        self.attempts >= WATCH_OUTBOX_MAX_ATTEMPTS
+            || now_ms.saturating_sub(self.enqueued_at_ms) > WATCH_OUTBOX_TTL_MS
+    }
+}
+
+/// What one drain pass did. `dropped` counts ops removed without a successful replay
+/// (expired/attempts-spent pruned before the pass, progress upserts whose scrobble
+/// generation moved, and ops whose final failed attempt spent them); those spent by a
+/// failure are counted in BOTH `failed` and `dropped`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WatchOutboxDrainReport {
+    pub attempted: usize,
+    pub delivered: usize,
+    pub failed: usize,
+    pub dropped: usize,
+}
+
+/// The durable account-watch outbox over the injected store (`None` keeps the
+/// memory-only degradation: enqueue is a no-op and drain attempts nothing, exactly
+/// like the watch saver with no store installed).
+pub struct WatchOutbox {
+    store: Option<Arc<plx_nuvio_store::Store>>,
+}
+
+impl WatchOutbox {
+    pub fn open_with_store(store: Option<Arc<plx_nuvio_store::Store>>) -> Self {
+        WatchOutbox { store }
+    }
+
+    fn store(&self) -> Option<&plx_nuvio_store::Store> {
+        self.store.as_deref()
+    }
+
+    fn decode(bytes: &[u8]) -> Option<WatchOutboxOp> {
+        serde_json::from_slice(bytes).ok()
+    }
+
+    /// Every decodable row, in row-key order. An undecodable row (a hand edit or a
+    /// newer build's future shape) is removed best-effort and skipped: it can never be
+    /// replayed safely, and leaving it would wedge the cap accounting forever. The
+    /// tombstone floor still covers the local side of such an op.
+    fn load_all(&self) -> Vec<(String, WatchOutboxOp)> {
+        let Some(store) = self.store() else { return Vec::new() };
+        store
+            .list(plx_nuvio_store::Table::WatchOutbox)
+            .into_iter()
+            .filter_map(|(row_key, bytes)| match Self::decode(&bytes) {
+                Some(op) => Some((row_key, op)),
+                None => {
+                    let _ = store.remove(plx_nuvio_store::Table::WatchOutbox, &row_key);
+                    plx_base::eventlog::log(&format!(
+                        "pmsshim watch outbox: dropped unreadable row {row_key}"
+                    ));
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn put(&self, op: &WatchOutboxOp) {
+        let Some(store) = self.store() else { return };
+        match serde_json::to_vec(op) {
+            Ok(bytes) => {
+                if let Err(error) = store.put(plx_nuvio_store::Table::WatchOutbox, &op.row_key(), &bytes) {
+                    plx_base::eventlog::log(&format!(
+                        "pmsshim watch outbox: durable put failed for {}: {error}",
+                        op.row_key()
+                    ));
+                }
+            }
+            Err(error) => {
+                plx_base::eventlog::log(&format!(
+                    "pmsshim watch outbox: serialize failed for {}: {error}",
+                    op.row_key()
+                ));
+            }
+        }
+    }
+
+    /// Remove every spent op at `now_ms`, returning how many were dropped. Called at
+    /// the head of enqueue and drain so expiry is enforced on the paths that already
+    /// touch the table, not by a timer.
+    fn prune_spent(&self, now_ms: i64) -> usize {
+        let mut dropped = 0usize;
+        for (row_key, op) in self.load_all() {
+            if op.is_spent(now_ms) {
+                if let Some(store) = self.store() {
+                    let _ = store.remove(plx_nuvio_store::Table::WatchOutbox, &row_key);
+                }
+                dropped += 1;
+            }
+        }
+        if dropped > 0 {
+            plx_base::eventlog::log(&format!(
+                "pmsshim watch outbox: dropped {dropped} spent op(s) (age bound or attempts bound)"
+            ));
+        }
+        dropped
+    }
+
+    /// Queue `op` for a later drain, latest-wins per (family, profile, key): a pending
+    /// op for the same row is replaced by the new payload/kind, but its first-enqueue
+    /// stamp, attempt count and backoff deadline carry over — a repeated failure of the
+    /// same item must neither extend the op's life nor make it due sooner than the
+    /// backoff already scheduled. Expired ops are pruned first (freeing cap room), and
+    /// a NEW row beyond [`WATCH_OUTBOX_MAX_OPS`] drops the oldest pending ops (with a
+    /// log line) so a permanently failing account cannot grow the table without bound;
+    /// coalescing keeps the table far below the cap in every ordinary failure burst.
+    pub fn enqueue(&self, mut op: WatchOutboxOp) {
+        let Some(store) = self.store() else { return };
+        self.prune_spent(op.enqueued_at_ms);
+        let row_key = op.row_key();
+        let existing = store
+            .get(plx_nuvio_store::Table::WatchOutbox, &row_key)
+            .and_then(|bytes| Self::decode(&bytes));
+        match existing {
+            Some(old) => {
+                op.enqueued_at_ms = old.enqueued_at_ms;
+                op.attempts = old.attempts;
+                op.next_attempt_at_ms = old.next_attempt_at_ms;
+            }
+            None => {
+                let mut rows = self.load_all();
+                if rows.len() >= WATCH_OUTBOX_MAX_OPS {
+                    rows.sort_by(|a, b| {
+                        a.1.enqueued_at_ms
+                            .cmp(&b.1.enqueued_at_ms)
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                    let excess = rows.len() - WATCH_OUTBOX_MAX_OPS + 1;
+                    let mut dropped_keys = Vec::new();
+                    for (victim_key, _) in rows.iter().take(excess) {
+                        let _ = store.remove(plx_nuvio_store::Table::WatchOutbox, victim_key);
+                        dropped_keys.push(victim_key.clone());
+                    }
+                    plx_base::eventlog::log(&format!(
+                        "pmsshim watch outbox: at the {}-op cap, dropped {} oldest op(s): {}",
+                        WATCH_OUTBOX_MAX_OPS,
+                        excess,
+                        dropped_keys.join(", ")
+                    ));
+                }
+            }
+        }
+        self.put(&op);
+    }
+
+    /// Forget any pending progress op for one key (an immediate push/delete for it
+    /// just succeeded, superseding whatever is queued — replaying the queued payload
+    /// afterwards would regress the account row to the older position).
+    pub fn remove_progress(&self, profile: u32, key: &str) {
+        self.remove_row(&watch_outbox_row_key('p', profile, key));
+    }
+
+    /// Forget any pending watched op for one leaf key (see [`Self::remove_progress`]).
+    pub fn remove_watched(&self, profile: u32, key: &str) {
+        self.remove_row(&watch_outbox_row_key('w', profile, key));
+    }
+
+    fn remove_row(&self, row_key: &str) {
+        if let Some(store) = self.store() {
+            let _ = store.remove(plx_nuvio_store::Table::WatchOutbox, row_key);
+        }
+    }
+
+    /// The pending op count; used by callers/tests that pin enqueue/refusal behavior.
+    pub fn pending_len(&self) -> usize {
+        self.load_all().len()
+    }
+
+    /// Remove `row_key` only if it still holds exactly `expected` — a coalescing
+    /// refresh that landed while an RPC was in flight is a NEWER op and must survive
+    /// this drain's success/failure bookkeeping. Returns whether the row was removed.
+    fn remove_if_unchanged(&self, row_key: &str, expected: &WatchOutboxOp) -> bool {
+        let Some(store) = self.store() else { return false };
+        let current = store
+            .get(plx_nuvio_store::Table::WatchOutbox, row_key)
+            .and_then(|bytes| Self::decode(&bytes));
+        if current.as_ref() != Some(expected) {
+            return false;
+        }
+        self.remove_row(row_key);
+        true
+    }
+
+    /// One bounded drain pass: prune spent ops, then attempt at most `batch` due ops
+    /// for `profile` (oldest first, so per-key order is the coalesced latest payload
+    /// and cross-key order is enqueue order), replaying each through `apply`. `apply`
+    /// runs with no store lock held and performs the one account RPC for the op; the
+    /// caller supplies it (a closure over the account), which keeps this pass testable
+    /// over a temp store and keeps every thread/cache policy in the caller. On success
+    /// the row is removed (only if unchanged since the snapshot); on failure its
+    /// attempts increment and its next attempt is backed off, or it is dropped when
+    /// spent. A progress upsert whose scrobble generation moved since enqueue is
+    /// dropped without an attempt. This function itself never refuses on
+    /// synthetic/signed-out grounds — that gate belongs to the caller, exactly as it
+    /// does for the immediate pushes — but a store-less outbox attempts nothing.
+    pub fn drain_due<F>(
+        &self,
+        now_ms: i64,
+        profile: u32,
+        scrobble_gen: u64,
+        batch: usize,
+        apply: &mut F,
+    ) -> WatchOutboxDrainReport
+    where
+        F: FnMut(&WatchOutboxOp) -> Result<(), ()>,
+    {
+        let mut report = WatchOutboxDrainReport::default();
+        if self.store().is_none() || batch == 0 {
+            return report;
+        }
+        report.dropped += self.prune_spent(now_ms);
+        let mut due: Vec<WatchOutboxOp> = self
+            .load_all()
+            .into_iter()
+            .map(|(_, op)| op)
+            .filter(|op| op.profile == profile && op.next_attempt_at_ms <= now_ms)
+            .collect();
+        due.sort_by(|a, b| {
+            a.enqueued_at_ms
+                .cmp(&b.enqueued_at_ms)
+                .then_with(|| a.row_key().cmp(&b.row_key()))
+        });
+        for op in due {
+            if report.attempted >= batch {
+                break;
+            }
+            if op.kind.is_progress_upsert() && op.scrobble_gen != scrobble_gen {
+                if self.remove_if_unchanged(&op.row_key(), &op) {
+                    report.dropped += 1;
+                }
+                continue;
+            }
+            // Re-read before spending the attempt: an immediate success (or a fresher
+            // coalesced enqueue) may have superseded this snapshot while earlier ops
+            // were in flight; the newer row is that newer op's own next drain.
+            let current = self
+                .store()
+                .and_then(|s| s.get(plx_nuvio_store::Table::WatchOutbox, &op.row_key()))
+                .and_then(|bytes| Self::decode(&bytes));
+            if current.as_ref() != Some(&op) {
+                continue;
+            }
+            report.attempted += 1;
+            match apply(&op) {
+                Ok(()) => {
+                    self.remove_if_unchanged(&op.row_key(), &op);
+                    report.delivered += 1;
+                }
+                Err(()) => {
+                    report.failed += 1;
+                    let mut updated = op.clone();
+                    updated.attempts = op.attempts.saturating_add(1);
+                    if updated.is_spent(now_ms) {
+                        if self.remove_if_unchanged(&op.row_key(), &op) {
+                            report.dropped += 1;
+                        }
+                    } else {
+                        updated.next_attempt_at_ms =
+                            now_ms.saturating_add(watch_outbox_backoff_ms(updated.attempts));
+                        // Write back only over the snapshotted row: a fresher coalesced
+                        // payload that landed during the RPC keeps its own bookkeeping.
+                        let unchanged = self
+                            .store()
+                            .and_then(|s| s.get(plx_nuvio_store::Table::WatchOutbox, &op.row_key()))
+                            .and_then(|bytes| Self::decode(&bytes));
+                        if unchanged.as_ref() == Some(&op) {
+                            self.put(&updated);
+                        }
+                    }
+                }
+            }
+        }
+        report
+    }
+}
+
 /// How long a series' meta stays usable — in memory and in the persisted log. Its `videos` array
-/// IS the episode list (`seasons_of`/`episodes_of` read it), so it has to refresh as episodes air.
+/// IS the episode list (`episodes_of` read it), so it has to refresh as episodes air.
 pub const META_TTL_SERIES: Duration = Duration::from_secs(6 * 3600);
 /// A movie's meta does not change once released, so the warm start may keep it far longer.
 pub const META_TTL_MOVIE: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -3206,5 +3755,255 @@ mod tests {
         assert_eq!(w.merge_remotes_and_bind(&stale), 0);
         assert_eq!(w.account_key("tt-stale", "tt-stale"), None);
         assert_eq!(w.get(200).offset_ms, 1_000);
+    }
+
+    // ---- account-watch outbox -------------------------------------------------
+
+    fn outbox_progress(content_id: &str, position_ms: i64, gen: u64, now_ms: i64) -> WatchOutboxOp {
+        WatchOutboxOp::progress_upsert(
+            1,
+            content_id.into(),
+            "movie".into(),
+            content_id.into(),
+            None,
+            None,
+            position_ms,
+            100_000,
+            now_ms,
+            gen,
+            now_ms,
+        )
+    }
+
+    fn outbox_only_op(store: &plx_nuvio_store::Store) -> WatchOutboxOp {
+        let rows = store.list(plx_nuvio_store::Table::WatchOutbox);
+        assert_eq!(rows.len(), 1, "expected exactly one pending op");
+        WatchOutbox::decode(&rows[0].1).expect("the pending row decodes")
+    }
+
+    #[test]
+    fn watch_outbox_coalesces_latest_wins_per_family_and_profile() {
+        let _serial = serial();
+        let store = test_store();
+        let outbox = WatchOutbox::open_with_store(Some(store.clone()));
+        outbox.enqueue(outbox_progress("tt0001", 100, 3, 1_000_000));
+        // One failed drain: attempts=1 and the first backoff deadline is set.
+        let mut fail = |_: &WatchOutboxOp| -> Result<(), ()> { Err(()) };
+        let report = outbox.drain_due(1_000_000, 1, 3, 16, &mut fail);
+        assert_eq!((report.attempted, report.delivered, report.failed), (1, 0, 1));
+        let op = outbox_only_op(&store);
+        assert_eq!(op.attempts, 1);
+        assert_eq!(op.next_attempt_at_ms, 1_000_000 + 60_000);
+
+        // A fresher failing report for the same item replaces the payload but keeps
+        // the first-enqueue stamp, the attempt count and the backoff deadline.
+        outbox.enqueue(outbox_progress("tt0001", 200, 3, 1_010_000));
+        let op = outbox_only_op(&store);
+        assert_eq!(op.kind, WatchOutboxKind::ProgressUpsert);
+        assert_eq!(op.position_ms, 200, "latest payload wins");
+        assert_eq!(op.enqueued_at_ms, 1_000_000, "the age bound runs from the first failure");
+        assert_eq!(op.attempts, 1);
+        assert_eq!(op.next_attempt_at_ms, 1_060_000);
+
+        // A progress delete for the same key supersedes the upsert in the same row.
+        outbox.enqueue(WatchOutboxOp::progress_delete(1, "tt0001".into(), None, None, 3, 1_020_000));
+        let op = outbox_only_op(&store);
+        assert_eq!(op.kind, WatchOutboxKind::ProgressDelete);
+
+        // The watched family is a SEPARATE row for the same leaf: a scrobble issues
+        // both RPCs, so neither may coalesce the other away.
+        outbox.enqueue(WatchOutboxOp::watched_push(
+            1, "tt0001".into(), "movie".into(), None, None, None, 1_020_000, 3, 1_020_000,
+        ));
+        assert_eq!(outbox.pending_len(), 2, "progress delete + watched push coexist");
+        outbox.enqueue(WatchOutboxOp::watched_delete(1, "tt0001".into(), None, None, 3, 1_030_000));
+        assert_eq!(outbox.pending_len(), 2, "watched delete replaces the watched push only");
+        let watched = WatchOutbox::decode(
+            &store.get(plx_nuvio_store::Table::WatchOutbox, "w:1:tt0001").expect("watched row"),
+        )
+        .expect("decodes");
+        assert_eq!(watched.kind, WatchOutboxKind::WatchedDelete);
+
+        // A different profile's op for the same title is its own row.
+        outbox.enqueue(WatchOutboxOp::progress_upsert(
+            2, "tt0001".into(), "movie".into(), "tt0001".into(), None, None, 300, 100_000, 1_030_000,
+            3, 1_030_000,
+        ));
+        assert_eq!(outbox.pending_len(), 3);
+
+        // The rows are durable bytes in the one store: a fresh handle reads them back.
+        let reopened = WatchOutbox::open_with_store(Some(store.clone()));
+        assert_eq!(reopened.pending_len(), 3);
+    }
+
+    #[test]
+    fn watch_outbox_drain_delivers_removes_and_backs_off_on_failure() {
+        let _serial = serial();
+        let store = test_store();
+        let outbox = WatchOutbox::open_with_store(Some(store.clone()));
+        outbox.enqueue(outbox_progress("tt-a", 100, 0, 5_000_000));
+        outbox.enqueue(WatchOutboxOp::watched_push(
+            1, "tt-b".into(), "movie".into(), None, None, None, 5_000_000, 0, 5_000_001,
+        ));
+
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut apply = |op: &WatchOutboxOp| -> Result<(), ()> {
+            seen.borrow_mut().push(op.clone());
+            if op.kind == WatchOutboxKind::ProgressUpsert { Ok(()) } else { Err(()) }
+        };
+        let report = outbox.drain_due(5_000_100, 1, 0, 16, &mut apply);
+        assert_eq!((report.attempted, report.delivered, report.failed, report.dropped), (2, 1, 1, 0));
+        let applied = seen.borrow();
+        assert_eq!(applied.len(), 2, "both due ops were attempted, oldest first");
+        assert_eq!(applied[0].content_id, "tt-a");
+        assert_eq!(applied[0].position_ms, 100, "the replayed payload is the queued entry");
+        drop(applied);
+
+        assert_eq!(outbox.pending_len(), 1, "the delivered op is gone, the failed one remains");
+        let remaining = outbox_only_op(&store);
+        assert_eq!(remaining.kind, WatchOutboxKind::WatchedPush);
+        assert_eq!(remaining.attempts, 1);
+        assert_eq!(remaining.next_attempt_at_ms, 5_000_100 + 60_000, "first backoff is 60 s");
+
+        // Not due yet: a drain before the deadline attempts nothing.
+        let mut succeed = |_: &WatchOutboxOp| -> Result<(), ()> { Ok(()) };
+        let report = outbox.drain_due(5_000_200, 1, 0, 16, &mut succeed);
+        assert_eq!(report.attempted, 0);
+
+        // Due at the deadline: it lands and the outbox empties.
+        let report = outbox.drain_due(5_060_100, 1, 0, 16, &mut succeed);
+        assert_eq!((report.attempted, report.delivered), (1, 1));
+        assert_eq!(outbox.pending_len(), 0);
+    }
+
+    #[test]
+    fn watch_outbox_drops_a_progress_upsert_whose_scrobble_generation_moved() {
+        let _serial = serial();
+        let store = test_store();
+        let outbox = WatchOutbox::open_with_store(Some(store.clone()));
+        outbox.enqueue(outbox_progress("tt-gen", 100, 7, 9_000_000));
+        let mut succeed = |_: &WatchOutboxOp| -> Result<(), ()> { Ok(()) };
+        // A scrobble (generation 8) landed after the enqueue: the queued position
+        // predates the viewer's decision and is dropped without an attempt.
+        let report = outbox.drain_due(9_000_100, 1, 8, 16, &mut succeed);
+        assert_eq!((report.attempted, report.delivered, report.dropped), (0, 0, 1));
+        assert_eq!(outbox.pending_len(), 0);
+
+        // A progress DELETE is not a stale position: the generation guard does not
+        // apply to it, so it still replays after any later scrobble.
+        outbox.enqueue(WatchOutboxOp::progress_delete(1, "tt-gen".into(), None, None, 7, 9_001_000));
+        let report = outbox.drain_due(9_001_100, 1, 99, 16, &mut succeed);
+        assert_eq!((report.attempted, report.delivered, report.dropped), (1, 1, 0));
+        assert_eq!(outbox.pending_len(), 0);
+    }
+
+    #[test]
+    fn watch_outbox_drops_spent_ops_by_age_and_by_attempts() {
+        let _serial = serial();
+        let store = test_store();
+        let outbox = WatchOutbox::open_with_store(Some(store.clone()));
+        let mut succeed = |_: &WatchOutboxOp| -> Result<(), ()> { Ok(()) };
+
+        // Age bound: enqueued just over 24 h ago, pruned before any attempt.
+        outbox.enqueue(outbox_progress("tt-old", 100, 0, 10_000_000));
+        let report = outbox.drain_due(10_000_000 + WATCH_OUTBOX_TTL_MS + 1, 1, 0, 16, &mut succeed);
+        assert_eq!((report.attempted, report.dropped), (0, 1));
+        assert_eq!(outbox.pending_len(), 0);
+
+        // Attempts bound: an op already at the attempt ceiling is spent on sight.
+        let mut spent = outbox_progress("tt-tried", 100, 0, 20_000_000);
+        spent.attempts = WATCH_OUTBOX_MAX_ATTEMPTS;
+        outbox.enqueue(spent);
+        // Enqueue prunes spent ops first, but this row became spent only as written;
+        // the drain's prune is what removes it.
+        let report = outbox.drain_due(20_000_100, 1, 0, 16, &mut succeed);
+        assert_eq!((report.attempted, report.dropped), (0, 1));
+        assert_eq!(outbox.pending_len(), 0);
+
+        // The backoff schedule itself: doubling from 60 s to a one-hour ceiling.
+        assert_eq!(watch_outbox_backoff_ms(1), 60_000);
+        assert_eq!(watch_outbox_backoff_ms(2), 120_000);
+        assert_eq!(watch_outbox_backoff_ms(3), 240_000);
+        assert_eq!(watch_outbox_backoff_ms(50), WATCH_OUTBOX_BACKOFF_CEILING_MS);
+    }
+
+    #[test]
+    fn watch_outbox_drains_only_the_active_profile_and_only_one_batch() {
+        let _serial = serial();
+        let store = test_store();
+        let outbox = WatchOutbox::open_with_store(Some(store.clone()));
+        outbox.enqueue(outbox_progress("tt-p1-a", 100, 0, 30_000_000));
+        outbox.enqueue(WatchOutboxOp::progress_upsert(
+            2, "tt-p2".into(), "movie".into(), "tt-p2".into(), None, None, 100, 100_000, 30_000_001,
+            0, 30_000_001,
+        ));
+        outbox.enqueue(outbox_progress("tt-p1-b", 100, 0, 30_000_002));
+        let mut succeed = |_: &WatchOutboxOp| -> Result<(), ()> { Ok(()) };
+        let report = outbox.drain_due(30_000_100, 1, 0, 16, &mut succeed);
+        assert_eq!(report.delivered, 2, "both profile-1 ops land");
+        assert_eq!(outbox.pending_len(), 1, "profile 2's op is left for its own viewer");
+
+        // The batch bound: three more profile-1 ops, a batch of two attempts two.
+        for (i, id) in ["tt-p1-c", "tt-p1-d", "tt-p1-e"].into_iter().enumerate() {
+            outbox.enqueue(outbox_progress(id, 100, 0, 30_100_000 + i as i64));
+        }
+        let report = outbox.drain_due(30_200_000, 1, 0, 2, &mut succeed);
+        assert_eq!((report.attempted, report.delivered), (2, 2));
+        assert_eq!(outbox.pending_len(), 2, "profile 2's op + one profile-1 op remain");
+        let report = outbox.drain_due(30_200_100, 1, 0, 16, &mut succeed);
+        assert_eq!(report.delivered, 1);
+        assert_eq!(outbox.pending_len(), 1, "only profile 2's op is left");
+    }
+
+    #[test]
+    fn watch_outbox_cap_drops_the_oldest_and_coalescing_never_grows() {
+        let _serial = serial();
+        let store = test_store();
+        let outbox = WatchOutbox::open_with_store(Some(store.clone()));
+        let row_key = |id: &str| outbox_progress(id, 100, 0, 0).row_key();
+        for i in 0..WATCH_OUTBOX_MAX_OPS {
+            outbox.enqueue(outbox_progress(&format!("tt-cap-{i}"), 100, 0, 40_000_000 + i as i64));
+        }
+        assert_eq!(outbox.pending_len(), WATCH_OUTBOX_MAX_OPS);
+
+        // Refreshing an existing key at the cap coalesces in place: nothing dropped.
+        outbox.enqueue(outbox_progress("tt-cap-0", 999, 0, 40_001_000));
+        assert_eq!(outbox.pending_len(), WATCH_OUTBOX_MAX_OPS);
+        assert!(store.get(plx_nuvio_store::Table::WatchOutbox, &row_key("tt-cap-0")).is_some());
+
+        // A NEW key past the cap drops the oldest pending op (tt-cap-0's row advanced
+        // its payload but kept its first-enqueue stamp, so it is still the oldest).
+        outbox.enqueue(outbox_progress("tt-cap-new", 100, 0, 40_002_000));
+        assert_eq!(outbox.pending_len(), WATCH_OUTBOX_MAX_OPS);
+        assert!(
+            store.get(plx_nuvio_store::Table::WatchOutbox, &row_key("tt-cap-0")).is_none(),
+            "the oldest op was dropped for the new key"
+        );
+        assert!(store.get(plx_nuvio_store::Table::WatchOutbox, &row_key("tt-cap-new")).is_some());
+        assert!(store.get(plx_nuvio_store::Table::WatchOutbox, &row_key("tt-cap-1")).is_some());
+    }
+
+    #[test]
+    fn watch_outbox_immediate_success_forget_only_its_own_family() {
+        let _serial = serial();
+        let store = test_store();
+        let outbox = WatchOutbox::open_with_store(Some(store.clone()));
+        outbox.enqueue(outbox_progress("tt0009", 100, 0, 50_000_000));
+        outbox.enqueue(WatchOutboxOp::watched_push(
+            1, "tt0009".into(), "movie".into(), None, None, None, 50_000_000, 0, 50_000_000,
+        ));
+        assert_eq!(outbox.pending_len(), 2);
+        // A landed immediate progress push supersedes only the progress row; the
+        // queued watched push for the same leaf still has to replay.
+        outbox.remove_progress(1, "tt0009");
+        assert_eq!(outbox.pending_len(), 1);
+        let remaining = outbox_only_op(&store);
+        assert_eq!(remaining.kind, WatchOutboxKind::WatchedPush);
+        outbox.remove_watched(1, "tt0009");
+        assert_eq!(outbox.pending_len(), 0);
+        // Forgetting an absent key/profile is a no-op, not an error.
+        outbox.remove_progress(2, "tt0009");
+        outbox.remove_watched(1, "tt-absent");
+        assert_eq!(outbox.pending_len(), 0);
     }
 }

@@ -166,6 +166,11 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
   `not-a-list`: it clamps accepted clock skew and truncates no list. The catalog cache's in-memory
   bound (`MAX_CATALOG_ROWS`, 128 pages, oldest-inserted evicted to the durable redb row) and the
   subtitle fault map's bound (`MAX_FAULTS`, 256, oldest dropped) are likewise classed `work`.
+  The durable account-watch outbox's bounds (`WATCH_OUTBOX_MAX_OPS`, 512 pending ops with the
+  oldest dropped and logged, classed `work`; `WATCH_OUTBOX_MAX_ATTEMPTS`, 8 drain attempts,
+  classed `not-a-list` as a retry bound) are classified the same way: a dropped op's item
+  stays locally reachable and re-derivable on its next report or scrobble, and the watch
+  tombstone floor covers a dropped scrobble op meanwhile.
 
 ## Post-merge fork work: TMDB % score and the full ratings row (uncommitted slice)
 

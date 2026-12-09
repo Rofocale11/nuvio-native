@@ -14,11 +14,12 @@ use std::path::Path;
 
 /// every table in the one file. A new durable record must be added here as well
 /// as to `Table`, or a privacy erase would silently leave it behind.
-pub const ALL_TABLES: [Table; 14] = [
+pub const ALL_TABLES: [Table; 15] = [
     Table::HelperObjects,
     Table::HelperKeys,
     Table::LocalSettings,
     Table::Watch,
+    Table::WatchOutbox,
     Table::Keys,
     Table::AccountSession,
     Table::InstallPrefs,

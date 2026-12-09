@@ -99,15 +99,15 @@ A season row and a whole-series row report nothing: neither has a single positio
 
 The timeline thread already wrote local progress off the reporting request. It now also calls
 `push_watch_progress` after that write, so the account never sees a report the local state did not.
-`watch_push_due` allows one push per item per 60 s while `state=playing`, and lets `paused` or
-`stopped` through at once — that is the position a person returns to and the last report of a
-session. The throttle map is capped at 512 items and cleared wholesale on overflow.
+`watch_push_due` allows one landed push per item per 60 s while `state=playing`, and lets
+`paused` or `stopped` through at once — that is the position a person returns to and the last
+report of a session. The throttle map is capped at 512 items and cleared wholesale on overflow.
 
 `removeFromContinueWatching` deletes the account row outright
 (`sync_delete_watch_progress`, keyed by the same `progress_key` the push used) and stamps a
 local tombstone (see Scrobble stamps below), so the card cannot come back even if that delete
 fails or a pre-removal pull is already in flight. The local clear stands regardless of the
-delete's outcome; failure is log-only, like the progress push.
+delete's outcome; a failed delete queues in the watch outbox below, like the progress push.
 
 A manual scrobble is pushed to the account's watched history from exactly the identity the
 progress push binds: mark-watched upserts `sync_push_watched_items`, mark-unwatched deletes
@@ -118,8 +118,26 @@ account's resume row for the leaf (`sync_delete_watch_progress`): the local scro
 resume point in both directions, and leaving the server row in place made the next pull its
 only defence — a stamp comparison across clocks that a skewed stamp lost, resurrecting the
 card or the resume point after relaunch. A timeline report past the ≥90% watched rule deletes
-the account resume row the same way instead of pushing it; a failed delete is log-only and the
-tombstone floor below still beats the pre-mark row.
+the account resume row the same way instead of pushing it; a failed delete queues in the
+outbox and the tombstone floor below still beats the pre-mark row meanwhile.
+
+A failed account push is no longer log-only. Each of the three pushes
+(`sync_push_watch_progress`, the watched push/delete, and both progress deletes) keeps its
+immediate RPC exactly as before, but on failure the op is queued in a durable watch outbox in
+the same `nuvio.redb` (`Table::WatchOutbox`, typed in `shim_store.rs`): one pending op per
+(family, profile, progress/leaf key), latest-wins — a progress upsert and a progress delete
+for one key coalesce to the newer, while the watched op for the same leaf is a separate row
+because a scrobble issues both RPCs. The 60-second playing throttle is now stamped only on a
+landed push, so a failed report may retry sooner through drain rather than waiting out a
+window earned by a call that never landed. Drain runs on worker threads only — at the head of
+`pull_account_watch`'s `pmsshim-watch` thread and in a bounded batch after each successful
+timeline push — replaying the queued payload through the same account calls (same
+synthetic/signed-out refusal, same wire shapes), removing the row on success and backing off
+(60 s doubling to an hour) on failure; ops drop after 24 hours from first enqueue or 8
+attempts, the oldest drop past 512 pending ops, a queued progress upsert whose scrobble
+generation has moved is dropped unreplayed, and a landed immediate push clears the pending op
+it superseded. This is best-effort convergence, not a new correctness leg: the
+`remote_stamps` tombstone floor below remains the backstop for anything the outbox drops.
 
 ## Pull
 

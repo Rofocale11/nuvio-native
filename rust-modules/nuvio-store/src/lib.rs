@@ -83,6 +83,10 @@ pub const SUBTITLE_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("s
 pub const CATALOG_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("catalog_cache");
 /// Local first-seen timestamps for addon content; durable, not a cache.
 pub const ADDED_AT: TableDefinition<&str, &[u8]> = TableDefinition::new("added_at");
+/// Pending account-watch pushes that failed their immediate RPC and await a later drain,
+/// one row per (family, profile, key) — the typed encoding is the shim watch store's, this
+/// crate only holds the opaque bytes like every other table.
+pub const WATCH_OUTBOX: TableDefinition<&str, &[u8]> = TableDefinition::new("watch_outbox");
 
 /// The tables of the single file. A new feature that needs durable state adds one here rather
 /// than a second file or a new DB8 kind.
@@ -94,6 +98,8 @@ pub enum Table {
     HelperKeys,
     LocalSettings,
     Watch,
+    /// Failed account-watch pushes awaiting redelivery (see `WATCH_OUTBOX`).
+    WatchOutbox,
     Keys,
     AccountSession,
     InstallPrefs,
@@ -130,6 +136,7 @@ impl Table {
             Self::HelperKeys => HELPER_KEYS,
             Self::LocalSettings => LOCAL_SETTINGS,
             Self::Watch => WATCH,
+            Self::WatchOutbox => WATCH_OUTBOX,
             Self::Keys => KEYS,
             Self::AccountSession => ACCOUNT_SESSION,
             Self::InstallPrefs => INSTALL_PREFS,
