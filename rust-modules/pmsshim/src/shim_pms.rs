@@ -6309,10 +6309,14 @@ impl Shim {
     /// format string is `matroska,webm`), so a `webm`-only allow-list refused
     /// every 4K pair and demoted the shelf to the 360p muxed file.
     fn trailer_probe_dash_logged(&self, url: &str) -> Option<bool> {
+        // Timing instrumentation (uncommitted, for owner review): how much the
+        // publish-time probe costs vs the demux-time re-probe in play-feed.
+        let probe_started = Instant::now();
         let res = self.probes.probe(url)?;
+        let probe_ms = probe_started.elapsed().as_millis();
         match res {
             Err(e) => {
-                plx_base::eventlog::log(&format!("trailer: dash probe failed: {e}"));
+                plx_base::eventlog::log(&format!("trailer: dash probe failed ms={probe_ms}: {e}"));
                 Some(false)
             }
             Ok(p) => {
@@ -6322,7 +6326,7 @@ impl Shim {
                         .is_some_and(|v| v.codec == "h264" || v.codec == "vp9" || v.codec == "av1")
                     && p.video_decodable;
                 plx_base::eventlog::log(&format!(
-                    "trailer: dash probe ok={ok} container={} vcodec={}",
+                    "trailer: dash probe ok={ok} container={} vcodec={} ms={probe_ms}",
                     p.container,
                     p.video.as_ref().map(|v| v.codec.as_str()).unwrap_or("-")
                 ));

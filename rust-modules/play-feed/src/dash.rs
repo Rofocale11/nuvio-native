@@ -143,43 +143,11 @@ fn dash_open_track<R: Fn(&str)>(
     Ok((Src::Curl(cs), size))
 }
 
-/// A seekable progressive fMP4 input (init + segments contiguous): the same AVIO construction as
-/// the progressive open, with `seek_cb` so the `mov` demuxer can reach the `sidx`/moov like any
-/// seekable MP4.
-unsafe fn dash_input(
-    src: Src,
-    size: i64,
-    aq: *mut AuQueue,
-    observer: Arc<dyn DemuxObserver>,
-    transport: &DemuxTransport,
-) -> Result<HlsInput, HlsExit> {
-    let reserve_deadline = ReserveDeadlineState::new(None, false, Arc::clone(&observer));
-    let mut input = HlsInput {
-        state: Box::new(AvioState {
-            src,
-            range: Arc::clone(&transport.range),
-            credential_gate: transport.credential_gate,
-            observer,
-            aq,
-            off: 0,
-            size,
-            io_failed: false,
-            body_active_us: 0,
-            body_bytes: 0,
-            first_byte_at: None,
-            reserve_deadline,
-            transport_watchdog: None,
-            acquisition: None,
-            bounce: Vec::new(),
-            bounce_pos: 0,
-            parked_at_end: false,
-            body_silence: BODY_SILENCE,
-            heal: HealBudget::default(),
-        }),
-        avio: std::ptr::null_mut(),
-        fmt: std::ptr::null_mut(),
-        pkt: std::ptr::null_mut(),
-    };
+/// Allocate the AVIO + format context on `input` and open it (the header read
+/// `avformat_open_input` performs). Factored out of `dash_input` so the
+/// bounded-probe fallback reopens a fresh context by the identical steps —
+/// no bounded limit can leak from pass one into the full pass.
+unsafe fn dash_alloc_and_open(input: &mut HlsInput, aq: *mut AuQueue) -> Result<(), HlsExit> {
     let buf = av_malloc(65536) as *mut u8;
     if buf.is_null() {
         return Err(HlsExit::Failed("DASH AVIO buffer allocation failed"));
@@ -215,9 +183,232 @@ unsafe fn dash_input(
         plx_base::eventlog::log(&open_input_failure_note(opened, crate::aq::aq_is_aborted(aq)));
         return Err(HlsExit::Failed("DASH track open/probe failed"));
     }
+    Ok(())
+}
+
+/// Byte budget for the bounded first probe pass (see `dash_input`). 16 KiB is
+/// far past a mov/WebM header (already fully read by `avformat_open_input`)
+/// and far under the 5 MiB default whose packet analysis measured ~320 ms on
+/// the sim's video track; anything the header cannot settle falls back full.
+/// (Sim candidates measured: 64 KiB/1 s -> 102 ms, 4 KiB/50 ms and this pair
+/// -> 18 ms per video demux; this pair keeps the most header headroom of the
+/// equally fast candidates.)
+const DASH_BOUNDED_PROBESIZE_BYTES: &std::ffi::CStr = c"16384";
+/// Duration budget for the bounded pass, in AV_TIME_BASE units (microseconds
+/// as `av_opt_set` passes the raw int64): 0.25 s of media instead of the 10 s
+/// default. A track whose stream parameters need more than that fails
+/// validation and takes the full fallback.
+const DASH_BOUNDED_ANALYZEDURATION_US: &std::ffi::CStr = c"250000";
+
+/// The fields of one discovered stream the demux actually consumes after
+/// `avformat_find_stream_info` (codec_id/raster/extradata via codecpar, pts
+/// conversion via the stream time_base), copied out of FFmpeg memory so the
+/// sufficiency check runs as pure logic on owned values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DashStreamFacts {
+    codec_type: c_int,
+    codec_id: c_int,
+    width: c_int,
+    height: c_int,
+    sample_rate: c_int,
+    time_base_num: c_int,
+    time_base_den: c_int,
+}
+
+unsafe fn dash_stream_facts(fmt: *const AVFormatContext) -> Vec<DashStreamFacts> {
+    let mut facts = Vec::with_capacity((*fmt).nb_streams as usize);
+    let streams = (*fmt).streams;
+    if streams.is_null() {
+        return facts;
+    }
+    for i in 0..(*fmt).nb_streams {
+        let st = *streams.add(i as usize);
+        if st.is_null() {
+            continue;
+        }
+        let cp = stream_codecpar(st);
+        if cp.is_null() {
+            continue;
+        }
+        let tb = stream_time_base(st);
+        facts.push(DashStreamFacts {
+            codec_type: (*cp).codec_type,
+            codec_id: (*cp).codec_id,
+            width: (*cp).width,
+            height: (*cp).height,
+            sample_rate: (*cp).sample_rate,
+            time_base_num: tb.num,
+            time_base_den: tb.den,
+        });
+    }
+    facts
+}
+
+/// Is a bounded probe's result enough to demux this track? Pure, so the
+/// fallback rule is unit-testable without FFmpeg. Deliberately the exact
+/// fields `dash_demux` consumes next: a real codec id (not `AV_CODEC_ID_NONE`
+/// = 0), a raster for video, a sample rate for audio, and a usable
+/// time_base (pts conversion divides by it). Anything missing — probe too
+/// small to identify the stream, a container that needs packet analysis —
+/// returns false and the caller runs the full probe.
+fn bounded_streams_sufficient(label: &str, streams: &[DashStreamFacts]) -> bool {
+    let usable_tb = |s: &DashStreamFacts| s.time_base_num > 0 && s.time_base_den > 0;
+    match label {
+        "video" => streams.iter().any(|s| {
+            s.codec_type == AVMEDIA_TYPE_VIDEO
+                && s.codec_id != 0
+                && s.width > 0
+                && s.height > 0
+                && usable_tb(s)
+        }),
+        "audio" => streams.iter().any(|s| {
+            s.codec_type == AVMEDIA_TYPE_AUDIO
+                && s.codec_id != 0
+                && s.sample_rate > 0
+                && usable_tb(s)
+        }),
+        _ => false,
+    }
+}
+
+/// First probe pass with `probesize`/`analyzeduration` bounded via the format
+/// context's own AVOptions (no new FFI binding: `av_opt_set` is already in
+/// the avutil table). Returns true only when the call succeeded AND the
+/// discovered streams validate for `label`; every other outcome — option
+/// absent, call failure, insufficient streams — returns false so the caller
+/// reopens fresh and probes unbounded, exactly as before this hand-off.
+unsafe fn dash_find_stream_info_bounded(input: &mut HlsInput, label: &str) -> bool {
+    let fmt = input.fmt as *mut c_void;
+    let r_probesize = av_opt_set(
+        fmt,
+        c"probesize".as_ptr(),
+        DASH_BOUNDED_PROBESIZE_BYTES.as_ptr(),
+        0,
+    );
+    let r_duration = av_opt_set(
+        fmt,
+        c"analyzeduration".as_ptr(),
+        DASH_BOUNDED_ANALYZEDURATION_US.as_ptr(),
+        0,
+    );
+    if r_probesize < 0 || r_duration < 0 {
+        plx_base::eventlog::log(&format!(
+            "dash: {label} find_stream_info bounded opts refused probesize_rc={r_probesize} analyzeduration_rc={r_duration}"
+        ));
+        return false;
+    }
+    let probe_started = std::time::Instant::now();
+    let probe_rc = avformat_find_stream_info(input.fmt, std::ptr::null_mut());
+    plx_base::eventlog::log(&format!(
+        "dash: {label} find_stream_info ms={} ok={} mode=bounded",
+        probe_started.elapsed().as_millis(),
+        probe_rc >= 0
+    ));
+    if probe_rc < 0 {
+        return false;
+    }
     input.state.io_failed = false;
-    if avformat_find_stream_info(input.fmt, std::ptr::null_mut()) < 0 {
-        return Err(HlsExit::Failed("DASH track stream discovery failed"));
+    bounded_streams_sufficient(label, &dash_stream_facts(input.fmt))
+}
+
+/// A seekable progressive fMP4 input (init + segments contiguous): the same AVIO construction as
+/// the progressive open, with `seek_cb` so the `mov` demuxer can reach the `sidx`/moov like any
+/// seekable MP4.
+unsafe fn dash_input(
+    label: &str,
+    src: Src,
+    size: i64,
+    aq: *mut AuQueue,
+    observer: Arc<dyn DemuxObserver>,
+    transport: &DemuxTransport,
+) -> Result<HlsInput, HlsExit> {
+    let reserve_deadline = ReserveDeadlineState::new(None, false, Arc::clone(&observer));
+    let mut input = HlsInput {
+        state: Box::new(AvioState {
+            src,
+            range: Arc::clone(&transport.range),
+            credential_gate: transport.credential_gate,
+            observer,
+            aq,
+            off: 0,
+            size,
+            io_failed: false,
+            body_active_us: 0,
+            body_bytes: 0,
+            first_byte_at: None,
+            reserve_deadline,
+            transport_watchdog: None,
+            acquisition: None,
+            bounce: Vec::new(),
+            bounce_pos: 0,
+            parked_at_end: false,
+            body_silence: BODY_SILENCE,
+            heal: HealBudget::default(),
+        }),
+        avio: std::ptr::null_mut(),
+        fmt: std::ptr::null_mut(),
+        pkt: std::ptr::null_mut(),
+    };
+    dash_alloc_and_open(&mut input, aq)?;
+    input.state.io_failed = false;
+    // The publish-time probe in the shim already proved this URL decodes, but its
+    // result (`ProbeInfo`) carries no extradata/time_base, and this demux reads
+    // codecpar (codec_id, raster, extradata) and the stream time_base after
+    // discovery — so the probe cannot simply be skipped. Instead the first pass
+    // here is BOUNDED (`probesize`/`analyzeduration` via `av_opt_set` on the
+    // format context, whose header `avformat_open_input` already read, moov /
+    // EBML included): for the fMP4/WebM tracks `publish_trailer` admits,
+    // codecpar is complete from the header, and full packet analysis is the
+    // measured ~320 ms this trims. If the bounded pass fails or leaves no
+    // stream that validates (see `bounded_streams_sufficient`), the fallback
+    // below reopens a FRESH context and runs today's unbounded
+    // `avformat_find_stream_info` unchanged — a miss never falls through to a
+    // half-probed demux. Timing instrumentation (uncommitted, for owner
+    // review) keeps the per-track `ms=` line for both passes.
+    if !dash_find_stream_info_bounded(&mut input, label) {
+        plx_base::eventlog::log(&format!(
+            "dash: {label} find_stream_info bounded-insufficient fallback=full"
+        ));
+        if crate::aq::aq_is_aborted(aq) {
+            return Err(HlsExit::Aborted);
+        }
+        // Fresh context, exactly as the first open built it: close+free the
+        // bounded one (the sequence `HlsInput::drop` proves), reset the AVIO
+        // cursor state, then reopen so no bounded limit survives into the
+        // full pass. The `src` itself is untouched inside `state`.
+        avformat_close_input(&mut input.fmt);
+        free_avio(input.avio);
+        input.avio = std::ptr::null_mut();
+        // Rewind the BYTE SOURCE, not just the logical cursor: `read_cb`
+        // streams sequentially from the curl source's current position, so
+        // resetting `state.off` alone left the reopen reading mid-file
+        // (measured: `open_input failed r=-1094995529` INVALIDDATA).
+        // `seek_cb(SEEK_SET, 0)` is the transport's own reposition — it
+        // clears the bounce, reopens the source at byte 0 (refusing a 200
+        // that is not byte 0) and resets `off`/`io_failed` itself.
+        let rewound = seek_cb(&mut *input.state as *mut AvioState as *mut c_void, 0, SEEK_SET);
+        if rewound < 0 {
+            return Err(HlsExit::Failed("DASH track stream discovery failed"));
+        }
+        input.state.body_active_us = 0;
+        input.state.body_bytes = 0;
+        input.state.first_byte_at = None;
+        input.state.heal = HealBudget::default();
+        dash_alloc_and_open(&mut input, aq)?;
+        if crate::aq::aq_is_aborted(aq) {
+            return Err(HlsExit::Aborted);
+        }
+        input.state.io_failed = false;
+        let probe_started = std::time::Instant::now();
+        let probe_rc = avformat_find_stream_info(input.fmt, std::ptr::null_mut());
+        plx_base::eventlog::log(&format!(
+            "dash: {label} find_stream_info ms={} ok={} mode=full",
+            probe_started.elapsed().as_millis(),
+            probe_rc >= 0
+        ));
+        if probe_rc < 0 {
+            return Err(HlsExit::Failed("DASH track stream discovery failed"));
+        }
     }
     input.state.io_failed = false;
     input.pkt = av_packet_alloc();
@@ -269,10 +460,10 @@ pub(super) fn dash_demux(ctx: DashContext<'_>) -> Result<(), HlsExit> {
     // video failure still waits for it, so nothing leaks past the demux thread); its log
     // lines are collected and replayed into `media` on this thread after the join.
     // Error priority is unchanged: a video failure surfaces first when both tracks fail.
-    // Deferred (see audit): the publish-time probe's `find_stream_info` result is not in
-    // hand here — it dies in the shim's trailer publish (row Media fields only), and a
-    // typed hand-off would need a cross-crate registry keyed by MPD plus `DashContext`
-    // plumbing through `ff::demux`; skipping the demux probe without that is not safe.
+    // The publish-time probe's result is still not handed here (it carries no
+    // extradata/time_base, and the demux reads both from this context's own
+    // codecpar) — instead `dash_input` bounds its first probe pass and falls
+    // back to the full unbounded probe on any miss; see there.
     let audio_logs: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     fn open_one<R: Fn(&str)>(
         label: &str,
@@ -283,7 +474,7 @@ pub(super) fn dash_demux(ctx: DashContext<'_>) -> Result<(), HlsExit> {
         transport: &DemuxTransport,
     ) -> Result<HlsInput, HlsExit> {
         let (src, size) = dash_open_track(label, url, aq, record, observer.as_ref(), transport)?;
-        unsafe { dash_input(src, size, aq, Arc::clone(observer), transport) }
+        unsafe { dash_input(label, src, size, aq, Arc::clone(observer), transport) }
     }
     // `HlsInput` is not `Send` (its `Src` holds a `dyn RangeReader`), so the audio result
     // crosses threads through a slot as a `SendPtr` to a boxed input — the file's existing
@@ -621,5 +812,58 @@ mod pacing_tests {
     #[test]
     fn the_catch_up_budget_is_bounded() {
         assert_eq!(MAX_AUDIO_AUS_PER_TICK, 12);
+    }
+
+    fn fact(codec_type: c_int, codec_id: c_int, width: c_int, height: c_int, sample_rate: c_int) -> DashStreamFacts {
+        DashStreamFacts { codec_type, codec_id, width, height, sample_rate, time_base_num: 1, time_base_den: 90000 }
+    }
+
+    #[test]
+    fn bounded_limits_are_small_and_parse() {
+        // The whole point of the bounded pass: the header is already read, so
+        // these only need to cover packet-level identification, not the
+        // default 5 MiB / 10 s analysis the full probe pays per demux.
+        let probesize: i64 = DASH_BOUNDED_PROBESIZE_BYTES.to_str().unwrap().parse().unwrap();
+        let duration: i64 = DASH_BOUNDED_ANALYZEDURATION_US.to_str().unwrap().parse().unwrap();
+        assert_eq!(probesize, 16384);
+        assert_eq!(duration, 250_000);
+        assert!(probesize < 5_000_000, "must be far under the default probesize");
+        assert!(duration < 10_000_000, "must be far under the default analyzeduration");
+    }
+
+    #[test]
+    fn header_complete_video_stream_passes_bounded_validation() {
+        // mp4/mov + WebM headers (`avformat_open_input`) already carry codec,
+        // raster and time_base: this is the shape that skips the full probe.
+        let streams = [fact(AVMEDIA_TYPE_VIDEO, 27, 1920, 1080, 0)];
+        assert!(bounded_streams_sufficient("video", &streams));
+        // ...but not as an audio pass: labels are not interchangeable.
+        assert!(!bounded_streams_sufficient("audio", &streams));
+    }
+
+    #[test]
+    fn header_complete_audio_stream_passes_bounded_validation() {
+        let streams = [fact(AVMEDIA_TYPE_AUDIO, 86018, 0, 0, 48000)];
+        assert!(bounded_streams_sufficient("audio", &streams));
+        assert!(!bounded_streams_sufficient("video", &streams));
+    }
+
+    #[test]
+    fn incomplete_streams_fall_back_to_the_full_probe() {
+        // No streams at all (probe too small to identify anything).
+        assert!(!bounded_streams_sufficient("video", &[]));
+        assert!(!bounded_streams_sufficient("audio", &[]));
+        // Unknown codec id: identification did not finish.
+        assert!(!bounded_streams_sufficient("video", &[fact(AVMEDIA_TYPE_VIDEO, 0, 1920, 1080, 0)]));
+        // Video with no raster yet (needs packet analysis to settle).
+        assert!(!bounded_streams_sufficient("video", &[fact(AVMEDIA_TYPE_VIDEO, 27, 0, 0, 0)]));
+        // Audio with no sample rate yet.
+        assert!(!bounded_streams_sufficient("audio", &[fact(AVMEDIA_TYPE_AUDIO, 86018, 0, 0, 0)]));
+        // A zero time_base would divide-by-zero pts conversion downstream.
+        let mut bad_tb = fact(AVMEDIA_TYPE_VIDEO, 27, 1920, 1080, 0);
+        bad_tb.time_base_den = 0;
+        assert!(!bounded_streams_sufficient("video", &[bad_tb]));
+        // Unknown labels never validate.
+        assert!(!bounded_streams_sufficient("subtitle", &[fact(AVMEDIA_TYPE_VIDEO, 27, 1920, 1080, 0)]));
     }
 }
