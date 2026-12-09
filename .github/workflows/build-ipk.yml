@@ -125,7 +125,7 @@ jobs:
           path: |
             vendor/downloads
             build/sbengine/deps
-          key: sbengine-deps-${{ runner.arch }}-${{ hashFiles('ci/dependencies.json', 'ci/build-sbengine.sh', 'vendor/engine-sources/engine.patch', 'vendor/engine-sources/nuvio-engine/cmake/Dependencies.cmake') }}
+          key: sbengine-deps-${{ runner.arch }}-${{ hashFiles('ci/dependencies.json', 'ci/build-sbengine.sh', 'vendor/engine-sources/nuvio-engine/cmake/Dependencies.cmake') }}
 
       - name: Cache the static OpenSSL prefix
         # ci/build-openssl.sh installs libssl.a/libcrypto.a here; ci/build-sbengine.sh rebuilds it

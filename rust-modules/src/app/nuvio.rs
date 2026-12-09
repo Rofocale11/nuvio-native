@@ -31,7 +31,6 @@ mod nuvio_debug;
 const PORT: u16 = 32_420;
 
 static HANDLE: OnceLock<plx_pmsshim::Handle> = OnceLock::new();
-static BACKEND: OnceLock<Arc<dyn plx_pmsshim::Backend>> = OnceLock::new();
 /// Latched by `boot()` so the boot gate can ask ONCE without a second trigger read.
 static SYNTHETIC: AtomicBool = AtomicBool::new(false);
 
@@ -414,7 +413,6 @@ pub(crate) fn boot() {
         // Fill the settings snapshot on a worker; a screen must never do this HTTP itself.
         plx_plex::plex::nuvio_profiles::refresh();
     }
-    let _ = BACKEND.set(backend.clone());
     let _ = HANDLE.set(handle);
     shim.warm();
     // the refresh/fingerprint/torrent worker is account work. A synthetic boot

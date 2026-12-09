@@ -32,14 +32,13 @@ Boost 1.86 headers, OpenSSL **1.1.1w** from `ci/build-openssl.sh`, NDK
 TV's libstdc++ lacks three NDK symbols and its libssl is 1.0.x / 1.1 / 3 depending on release.
 `tools/fwcompat.py` grades the one `.so` OK across its inventory (webOS 1.2–11.2).
 
-`vendor/engine-sources/engine.patch` is a **historical artifact, not a build input**:
-`ci/build-sbengine.sh` never applies it. Its changes are already baked into the checked-in
-vendored tree — `nuvio-engine/CMakeLists.txt` compiles `src/storage/streaming_window.cpp`, and
-`cmake/Dependencies.cmake` applies the `nuvio-drop-piece` and `nuvio-forget-all` libtorrent
-patches that the patch added. The only live references are `hashFiles(...)` cache keys in the two
-GitHub workflows, so editing it invalidates a dependency cache but changes no source. It is also
-no longer applicable as-is (`git apply --check --reverse` reports a corrupt patch at line 2154);
-treat the vendored source as authoritative.
+The vendored tree is authoritative: an old `engine.patch` that once carried these changes was
+**deleted, not a build input** — `ci/build-sbengine.sh` never applied it. Its changes are baked
+into the checked-in tree — `nuvio-engine/CMakeLists.txt` compiles
+`src/storage/streaming_window.cpp`, and `cmake/Dependencies.cmake` applies the
+`nuvio-drop-piece` and `nuvio-forget-all` libtorrent patches. The patch file itself had rotted
+(`git apply --check --reverse` reported it corrupt) and only the workflows' `hashFiles(...)`
+cache keys still named it; both references are gone with the file.
 
 `make ipk` / `make deploy` stage the `.so` beside the binary as `libsbengine.so`; a missing
 artifact is a packaging note, not a build error. `plx_stremio::sbengine::available()` (over the
