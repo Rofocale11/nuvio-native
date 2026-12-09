@@ -1,6 +1,7 @@
 //! Streams → PMS `Media[]`. One Media per playable stream, best first, because the front end plays
 //! `Media[0]` (it has no version picker); `/nuvio/streams` and `/nuvio/select` let a picker reorder.
 
+use crate::rating_key::RatingKey;
 use plx_stremio::classify::Hdr;
 use plx_stremio::classify::StreamInfo;
 use plx_stremio::model::Stream;
@@ -344,8 +345,8 @@ pub(crate) fn lang_key(lang: &str) -> String {
 }
 
 /// The Media block for stream `idx` of item `rk`.
-pub fn media_json(rk: i64, idx: usize, c: &Classified, duration_ms: i64, subs: &[SubRef]) -> Value {
-    let part_id = rk * PART_STRIDE + idx as i64;
+pub fn media_json(rk: RatingKey, idx: usize, c: &Classified, duration_ms: i64, subs: &[SubRef]) -> Value {
+    let part_id = rk.0 * PART_STRIDE + idx as i64;
     let height = c.info.height.unwrap_or(0) as i64;
     let width = match height {
         0 => 0,
@@ -600,8 +601,8 @@ mod tests {
             url: format!("{TORRENT_SCHEME}abcdef0123456789abcdef0123456789abcdef01"),
             index: 1,
         };
-        let d = media_json(10_001, 0, &direct, 0, &[]);
-        let t = media_json(10_002, 0, &torrent, 0, &[]);
+        let d = media_json(RatingKey(10_001), 0, &direct, 0, &[]);
+        let t = media_json(RatingKey(10_002), 0, &torrent, 0, &[]);
         assert_eq!(d["p2p"], false, "an addon URL plays without the engine");
         assert_eq!(t["p2p"], true, "an info-hash stream is the engine's to fetch");
     }
@@ -611,7 +612,7 @@ mod tests {
         let mut stream = s("x", Some("https://h/f.mkv?t=1"), None);
         stream.addon_name = "Torrentio".into();
         let c = Classified { stream, info: StreamInfo { height: Some(2160), hdr: Hdr::DolbyVision { with_hdr10_fallback: true }, size_bytes: Some(60_000_000_000), filename: Some("Some.Release.2024.2160p.mkv".into()), ..Default::default() }, url: "https://h/f.mkv?t=1".into(), index: 3 };
-        let m = media_json(10_001, 3, &c, 7_200_000, &[SubRef { id: 9, lang: "eng".into(), title: "Some.Release".into(), selected: false }]);
+        let m = media_json(RatingKey(10_001), 3, &c, 7_200_000, &[SubRef { id: 9, lang: "eng".into(), title: "Some.Release".into(), selected: false }]);
         assert_eq!(m["videoResolution"], "4k");
         assert_eq!(m["container"], "mkv");
         assert_eq!(m["addon_name"], "Torrentio", "the picker groups by addon");

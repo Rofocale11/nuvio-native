@@ -34,6 +34,7 @@
 //!   `{"ok":false}` is `None`, never an error string with a URL body: the
 //!   caller degrades to thumbnail-only. The URL itself is never logged.
 
+use crate::rating_key::RatingKey;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
@@ -117,7 +118,7 @@ pub(crate) struct TrailerState {
     pub(crate) reach: Mutex<Option<crate::shim_probe::Reacher>>,
     pub(crate) reach_verdicts: Mutex<HashMap<(String, String), (Instant, bool)>>,
     pub(crate) parts: Mutex<HashMap<i64, String>>,
-    pub(crate) rows: Mutex<HashMap<i64, serde_json::Value>>,
+    pub(crate) rows: Mutex<HashMap<RatingKey, serde_json::Value>>,
     pub(crate) tmdb_candidates: Mutex<HashMap<(String, String), (Instant, Vec<TrailerCandidate>)>>,
     pub(crate) dash: Mutex<HashMap<i64, String>>,
     /// `youtubeId -> resolved candidate` (the `TrailerCache` TTL split).
@@ -126,7 +127,7 @@ pub(crate) struct TrailerState {
     /// click that follows spawn one Node child, not two.
     pub(crate) flight: crate::shim_flight::Flight,
     #[cfg(not(test))]
-    pub(crate) warm: Mutex<std::collections::HashSet<i64>>,
+    pub(crate) warm: Mutex<std::collections::HashSet<RatingKey>>,
     /// The decipher seam. Production is the Node child; tests swap in a fake.
     pub(crate) resolver: Box<dyn TrailerResolver>,
     /// Test seam for the live TMDB-videos fallback `fetch_tmdb_videos` on
@@ -139,7 +140,7 @@ pub(crate) struct TrailerState {
     pub(crate) trailer_tmdb_fetch: Mutex<
         Option<
             Arc<
-                dyn Fn(&str, &str, i64, bool)
+                dyn Fn(&str, &str, RatingKey, bool)
                     -> Option<Option<plx_stremio::addons_tmdb::TmdbVideos>>
                     + Send
                     + Sync,
@@ -373,15 +374,15 @@ impl TrailerState {
     /// or a muxed refusal. The DASH manifest carries the raw googlevideo URLs.
     pub(crate) fn build_trailer_row(
         &self,
-        parent: i64,
+        parent: RatingKey,
         index: usize,
         resolved: &TrailerResolved,
         youtube_id: &str,
         title: &str,
     ) -> Option<Value> {
-        let clip_rk = crate::shim_pms::trailer_rk_at(parent, index);
-        let dash_part_id = clip_rk * 1000 + 998;
-        let muxed_part_id = clip_rk * 1000 + 999;
+        let clip_rk = crate::rating_key::trailer_rk_at(parent, index);
+        let dash_part_id = clip_rk.0 * 1000 + 998;
+        let muxed_part_id = clip_rk.0 * 1000 + 999;
         // i64 guard: ~5e9 * 1000 + 999 << i64::MAX, so the stranded part ids
         // can never wrap into another title's range.
         debug_assert!(dash_part_id < i64::MAX && muxed_part_id < i64::MAX);
@@ -552,10 +553,10 @@ impl TrailerState {
     /// map still holds it — the same map-miss test `part_req` makes before
     /// resolving. `None` = never published (or its Part entries are gone),
     /// so the caller resolves exactly as before.
-    pub(crate) fn published_row(&self, parent: i64, index: usize) -> Option<Value> {
-        let clip_rk = crate::shim_pms::trailer_rk_at(parent, index);
-        let dash_pid = clip_rk * 1000 + 998;
-        let muxed_pid = clip_rk * 1000 + 999;
+    pub(crate) fn published_row(&self, parent: RatingKey, index: usize) -> Option<Value> {
+        let clip_rk = crate::rating_key::trailer_rk_at(parent, index);
+        let dash_pid = clip_rk.0 * 1000 + 998;
+        let muxed_pid = clip_rk.0 * 1000 + 999;
         let published = self
             .dash
             .lock()
@@ -593,7 +594,7 @@ impl TrailerState {
     pub(crate) fn best_row(
         &self,
         d: &TrailerDeps,
-        parent: i64,
+        parent: RatingKey,
         candidates: &[TrailerCandidate],
     ) -> Option<Value> {
         let max_height = self.resolver.max_height();
@@ -654,7 +655,7 @@ impl TrailerState {
     pub(crate) fn row_at(
         &self,
         d: &TrailerDeps,
-        parent: i64,
+        parent: RatingKey,
         index: usize,
         candidates: &[TrailerCandidate],
     ) -> Option<Value> {
@@ -679,7 +680,7 @@ impl TrailerState {
     pub(crate) fn publish_trailer(
         &self,
         d: &TrailerDeps,
-        parent: i64,
+        parent: RatingKey,
         index: usize,
         resolved: TrailerResolved,
         candidate: &TrailerCandidate,
@@ -762,12 +763,12 @@ impl TrailerState {
 
     pub(crate) fn shelf_row_at(
         &self,
-        parent: i64,
+        parent: RatingKey,
         index: usize,
         candidate: &TrailerCandidate,
     ) -> Value {
-        let clip_rk = crate::shim_pms::trailer_rk_at(parent, index);
-        let dash_part_id = clip_rk * 1000 + 998;
+        let clip_rk = crate::rating_key::trailer_rk_at(parent, index);
+        let dash_part_id = clip_rk.0 * 1000 + 998;
         let guid = if index == 0 {
             format!("nuvio://trailer/{parent}")
         } else {

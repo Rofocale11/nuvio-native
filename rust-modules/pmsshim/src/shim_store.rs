@@ -5,6 +5,7 @@
 // every durable record lives in the one redb file (`plx_nuvio_store`). The old
 // fork's keys.tsv / watch.json / meta-cache.jsonl / enrich-cache.jsonl are migrated once on first
 // open and never written again.
+use crate::rating_key::RatingKey;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -72,7 +73,7 @@ pub struct Keys {
 #[derive(Default)]
 struct KeysInner {
     by_key: Vec<Ident>,
-    by_ident: HashMap<Ident, i64>,
+    by_ident: HashMap<Ident, RatingKey>,
 }
 
 /// The redb row key for slot `index`. Zero-padding keeps lexicographic row
@@ -93,7 +94,7 @@ fn placeholder(index: usize) -> Ident {
 
 impl KeysInner {
     fn push(&mut self, ident: Ident) {
-        let key = FIRST_KEY + self.by_key.len() as i64;
+        let key = RatingKey(FIRST_KEY + self.by_key.len() as i64);
         self.by_ident.insert(ident.clone(), key);
         self.by_key.push(ident);
     }
@@ -114,7 +115,7 @@ impl KeysInner {
         if self.by_key.get(index) == Some(ident) {
             self.by_key[index] = placeholder(index);
         }
-        if self.by_ident.get(ident) == Some(&(FIRST_KEY + index as i64)) {
+        if self.by_ident.get(ident) == Some(&RatingKey(FIRST_KEY + index as i64)) {
             self.by_ident.remove(ident);
         }
     }
@@ -189,7 +190,7 @@ impl Keys {
         Keys { inner: Mutex::new(inner), store }
     }
 
-    pub fn key_of(&self, ident: &Ident) -> i64 {
+    pub fn key_of(&self, ident: &Ident) -> RatingKey {
         // Claim the slot under the lock (a cheap in-memory insert), then
         // persist only this key's row AFTER dropping it: the lock must never
         // be held across serialization or a redb commit, which would
@@ -218,10 +219,10 @@ impl Keys {
                 g.claim(ident)
             };
             let Some(store) = self.store.as_deref() else {
-                return FIRST_KEY + index as i64;
+                return RatingKey(FIRST_KEY + index as i64);
             };
             match store.put(plx_nuvio_store::Table::Keys, &key_row(index), encoded.as_bytes()) {
-                Ok(()) => return FIRST_KEY + index as i64,
+                Ok(()) => return RatingKey(FIRST_KEY + index as i64),
                 Err(e) => {
                     attempts += 1;
                     {
@@ -239,16 +240,16 @@ impl Keys {
                             }
                             g.claim(ident)
                         };
-                        return FIRST_KEY + index as i64;
+                        return RatingKey(FIRST_KEY + index as i64);
                     }
                 }
             }
         }
     }
 
-    pub fn ident(&self, key: i64) -> Option<Ident> {
+    pub fn ident(&self, key: RatingKey) -> Option<Ident> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let i = usize::try_from(key - FIRST_KEY).ok()?;
+        let i = usize::try_from(key.0 - FIRST_KEY).ok()?;
         g.by_key.get(i).cloned()
     }
 
@@ -256,7 +257,7 @@ impl Keys {
     /// account pull uses this (plus the snapshot below) to reuse the local key
     /// a title was first interned under instead of interning a second key for
     /// the same title in its other id form (`tmdb:…` vs `tt…`).
-    pub fn existing_key_of(&self, ident: &Ident) -> Option<i64> {
+    pub fn existing_key_of(&self, ident: &Ident) -> Option<RatingKey> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.by_ident.get(ident).copied()
     }
@@ -265,12 +266,12 @@ impl Keys {
     /// the account pull's canonical-equivalence scan reads this, off the
     /// request path; the snapshot is cloned so no lock is held while the
     /// caller canonicalises idents (which can resolve through TMDB).
-    pub fn existing_idents(&self) -> Vec<(i64, Ident)> {
+    pub fn existing_idents(&self) -> Vec<(RatingKey, Ident)> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.by_key
             .iter()
             .enumerate()
-            .map(|(i, ident)| (FIRST_KEY + i as i64, ident.clone()))
+            .map(|(i, ident)| (RatingKey(FIRST_KEY + i as i64), ident.clone()))
             .collect()
     }
 }
@@ -343,7 +344,7 @@ const WATCH_SAVE_DEBOUNCE: Duration = Duration::from_secs(5);
 /// One pulled account resume point plus the identity it binds to, applied by
 /// `merge_remotes_and_bind` in one locked batch and one durable write.
 pub struct RemoteWatchMerge {
-    pub key: i64,
+    pub key: RatingKey,
     pub offset_ms: i64,
     pub duration_ms: i64,
     pub last_viewed_at: i64,
@@ -356,7 +357,7 @@ pub struct RemoteWatchMerge {
 /// in one locked batch and one durable write. A watched row carries no
 /// position: landing it ends any local resume point for the key.
 pub struct RemoteWatchedMerge {
-    pub key: i64,
+    pub key: RatingKey,
     /// The account's `watched_at` in unix seconds.
     pub last_viewed_at: i64,
     pub content_id: String,
@@ -850,7 +851,7 @@ impl WatchState {
         self.shared.saver_cond.notify_all();
     }
 
-    pub fn get(&self, key: i64) -> Watch {
+    pub fn get(&self, key: RatingKey) -> Watch {
         let g = self.shared.lock_inner();
         g.file.items.get(&key.to_string()).cloned().unwrap_or_default()
     }
@@ -858,7 +859,7 @@ impl WatchState {
     /// One-lock batch form of [`get`](Self::get) for a loop that already knows its keys:
     /// episodes of a show, on-deck candidates. Only keys with a stored item appear in the
     /// map (a missing key reads as `Watch::default()`, exactly what `get` returns).
-    pub fn get_many(&self, keys: &[i64]) -> std::collections::HashMap<i64, Watch> {
+    pub fn get_many(&self, keys: &[RatingKey]) -> std::collections::HashMap<RatingKey, Watch> {
         let g = self.shared.lock_inner();
         let mut out = std::collections::HashMap::with_capacity(keys.len());
         for key in keys {
@@ -873,15 +874,15 @@ impl WatchState {
     /// without cloning every watch row and row snapshot in the table. Only a matching item's
     /// `Watch` is cloned (its row `Value` is never touched beyond the existence check
     /// `in_progress` also makes), and the sort sees candidates only.
-    pub fn in_progress_matching(&self, keys: &std::collections::HashSet<i64>) -> Vec<(i64, Watch)> {
+    pub fn in_progress_matching(&self, keys: &std::collections::HashSet<RatingKey>) -> Vec<(RatingKey, Watch)> {
         let g = self.shared.lock_inner();
-        let mut v: Vec<(i64, Watch)> = g
+        let mut v: Vec<(RatingKey, Watch)> = g
             .file
             .items
             .iter()
             .filter(|(_, w)| w.offset_ms > 0)
             .filter_map(|(k, w)| {
-                let key: i64 = k.parse().ok()?;
+                let key: RatingKey = k.parse().ok()?;
                 if !keys.contains(&key) || !g.file.rows.contains_key(k) {
                     return None;
                 }
@@ -901,7 +902,7 @@ impl WatchState {
     /// the dirty mark or — for a watched transition — the synchronous flush).
     /// Crossing 90% IS a watched transition, so it flushes synchronously:
     /// a crash must never resurrect a finished title's resume point.
-    pub fn progress(&self, key: i64, offset_ms: i64, duration_ms: i64, row: Option<serde_json::Value>) {
+    pub fn progress(&self, key: RatingKey, offset_ms: i64, duration_ms: i64, row: Option<serde_json::Value>) {
         let ks = key.to_string();
         let stamp = now_secs();
         let outcome = {
@@ -980,7 +981,7 @@ impl WatchState {
     /// choice updates the fingerprint via the same path the player uses.
     /// This is a local preference (losing it only re-ranks the next resume),
     /// so it takes the debounced path like a position.
-    pub fn set_last_stream(&self, key: i64, last: LastStream) {
+    pub fn set_last_stream(&self, key: RatingKey, last: LastStream) {
         if last.addon.is_empty() && last.info_hash.is_none() && last.filename.is_none() {
             return;
         }
@@ -1000,13 +1001,13 @@ impl WatchState {
     }
 
     /// The source remembered for this item, if one was played and not cleared.
-    pub fn last_stream(&self, key: i64) -> Option<LastStream> {
+    pub fn last_stream(&self, key: RatingKey) -> Option<LastStream> {
         self.get(key).last_stream
     }
 
     /// Forget the remembered source (a finished or removed resume point must
     /// not promote a stale file the viewer no longer wants).
-    pub fn clear_last_stream(&self, key: i64) {
+    pub fn clear_last_stream(&self, key: RatingKey) {
         let ks = key.to_string();
         let changed = {
             let mut inner = self.shared.lock_inner_mutation();
@@ -1038,7 +1039,7 @@ impl WatchState {
     #[cfg(test)]
     pub fn merge_remote(
         &self,
-        key: i64,
+        key: RatingKey,
         offset_ms: i64,
         duration_ms: i64,
         last_viewed_at: i64,
@@ -1145,7 +1146,7 @@ impl WatchState {
                 }
                 applied += 1;
                 let bind_key = format!("{}|{}", m.content_id, m.video_id);
-                let bind_changed = inner.file.account_keys.get(&bind_key) != Some(&m.key);
+                let bind_changed = inner.file.account_keys.get(&bind_key) != Some(&m.key.0);
                 let row_changed = match (&m.row, inner.file.rows.get(&ks)) {
                     (Some(r), Some(old)) => r != old,
                     (Some(_), None) => true,
@@ -1171,7 +1172,7 @@ impl WatchState {
                     if let Some(r) = &m.row {
                         file.rows.insert(ks, r.clone());
                     }
-                    file.account_keys.insert(bind_key, m.key);
+                    file.account_keys.insert(bind_key, m.key.0);
                 }
             }
         }
@@ -1219,7 +1220,7 @@ impl WatchState {
                 }
                 applied += 1;
                 let bind_key = format!("{}|{}", m.content_id, m.video_id);
-                let bind_changed = inner.file.account_keys.get(&bind_key) != Some(&m.key);
+                let bind_changed = inner.file.account_keys.get(&bind_key) != Some(&m.key.0);
                 let item_changed = match inner.file.items.get(&ks) {
                     None => true,
                     Some(w) => {
@@ -1239,7 +1240,7 @@ impl WatchState {
                     }
                     w.last_viewed_at = m.last_viewed_at;
                     w.last_stream = None;
-                    file.account_keys.insert(bind_key, m.key);
+                    file.account_keys.insert(bind_key, m.key.0);
                 }
             }
         }
@@ -1259,7 +1260,7 @@ impl WatchState {
     /// position write: a kill inside the window loses the record, and the
     /// tombstone it would have floored degrades to the pre-floor behaviour
     /// rather than losing the mark itself (marks flush synchronously).
-    pub fn note_remote_stamp(&self, key: i64, stamp: i64) {
+    pub fn note_remote_stamp(&self, key: RatingKey, stamp: i64) {
         self.note_remote_stamp_for(self.profile_index(), key, stamp);
     }
 
@@ -1270,7 +1271,7 @@ impl WatchState {
     /// loop notes stamps for rows its cheap gate rejected, outside the profile-guarded batch
     /// merges; without the check a switch landing mid-loop floored the incoming viewer's
     /// tombstones with the outgoing viewer's account stamps.
-    pub fn note_remote_stamp_for(&self, profile: u32, key: i64, stamp: i64) {
+    pub fn note_remote_stamp_for(&self, profile: u32, key: RatingKey, stamp: i64) {
         let ks = key.to_string();
         let changed = {
             let mut inner = self.shared.lock_inner_mutation();
@@ -1294,15 +1295,15 @@ impl WatchState {
     /// Remember which local item an account resume point was pushed under.
     /// Binding the already-bound key is a no-op with no write at all — the
     /// push path re-binds on every (throttled) push.
-    pub fn bind_account_key(&self, content_id: &str, video_id: &str, key: i64) {
+    pub fn bind_account_key(&self, content_id: &str, video_id: &str, key: RatingKey) {
         let bind_key = format!("{content_id}|{video_id}");
         let changed = {
             let mut inner = self.shared.lock_inner_mutation();
-            if inner.file.account_keys.get(&bind_key) == Some(&key) {
+            if inner.file.account_keys.get(&bind_key) == Some(&key.0) {
                 return;
             }
             let file = Arc::make_mut(&mut inner.file);
-            file.account_keys.insert(bind_key, key);
+            file.account_keys.insert(bind_key, key.0);
             true
         };
         if changed {
@@ -1313,14 +1314,14 @@ impl WatchState {
     /// Batch form of [`bind_account_key`](Self::bind_account_key): one locked
     /// pass over every `(content_id, video_id, key)` bind and at most one
     /// synchronous flush, for a whole-season scrobble's account push.
-    pub fn bind_account_keys(&self, binds: &[(String, String, i64)]) {
+    pub fn bind_account_keys(&self, binds: &[(String, String, RatingKey)]) {
         let changed = {
             let mut inner = self.shared.lock_inner_mutation();
             let mut changed = false;
             let mut made_mut = false;
             for (content_id, video_id, key) in binds {
                 let bind_key = format!("{content_id}|{video_id}");
-                if inner.file.account_keys.get(&bind_key) == Some(key) {
+                if inner.file.account_keys.get(&bind_key) == Some(&key.0) {
                     continue;
                 }
                 changed = true;
@@ -1329,7 +1330,7 @@ impl WatchState {
                     made_mut = true;
                 }
                 let file = Arc::get_mut(&mut inner.file).expect("made unique above");
-                file.account_keys.insert(bind_key, *key);
+                file.account_keys.insert(bind_key, key.0);
             }
             changed
         };
@@ -1338,9 +1339,9 @@ impl WatchState {
         }
     }
 
-    pub fn account_key(&self, content_id: &str, video_id: &str) -> Option<i64> {
+    pub fn account_key(&self, content_id: &str, video_id: &str) -> Option<RatingKey> {
         let g = self.shared.lock_inner();
-        g.file.account_keys.get(&format!("{content_id}|{video_id}")).copied()
+        g.file.account_keys.get(&format!("{content_id}|{video_id}")).copied().map(RatingKey)
     }
 
     /// The current resume-point-ending generation (see `WatchShared::scrobble_gen`).
@@ -1354,7 +1355,7 @@ impl WatchState {
         self.shared.scrobble_gen.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub fn scrobble(&self, key: i64, watched: bool) {
+    pub fn scrobble(&self, key: RatingKey, watched: bool) {
         self.scrobble_many(&[key], watched);
     }
 
@@ -1362,7 +1363,7 @@ impl WatchState {
     /// off-lock flush — E episodes are O(1) whole-file writes, not E. The
     /// flush is synchronous because a scrobble is a watched-state transition:
     /// it must never sit in the debounced loss class.
-    pub fn scrobble_many(&self, keys: &[i64], watched: bool) {
+    pub fn scrobble_many(&self, keys: &[RatingKey], watched: bool) {
         let stamp = now_secs();
         let changed = {
             let mut inner = self.shared.lock_inner_mutation();
@@ -1424,7 +1425,7 @@ impl WatchState {
         }
     }
 
-    pub fn clear_progress(&self, key: i64) {
+    pub fn clear_progress(&self, key: RatingKey) {
         let ks = key.to_string();
         let changed = {
             let mut inner = self.shared.lock_inner_mutation();
@@ -1471,7 +1472,7 @@ impl WatchState {
     }
 
     /// Items with a resume point, most recent first, with their row snapshots.
-    pub fn in_progress(&self) -> Vec<(i64, Watch, serde_json::Value)> {
+    pub fn in_progress(&self) -> Vec<(RatingKey, Watch, serde_json::Value)> {
         let g = self.shared.lock_inner();
         let mut v: Vec<_> = g
             .file
@@ -1492,7 +1493,7 @@ impl WatchState {
     /// another's. A missing or corrupt row is an ordinary cache miss — an empty Vec, never an error.
     // watch state is already durable per profile; the switch hold can paint the
     // incoming viewer's Continue Watching from it instead of waiting for the watch sink.
-    pub fn in_progress_for(&self, profile: u32) -> Vec<(i64, Watch, serde_json::Value)> {
+    pub fn in_progress_for(&self, profile: u32) -> Vec<(RatingKey, Watch, serde_json::Value)> {
         let file = self.shared.store.as_deref()
             .and_then(|s| {
                 s.get(plx_nuvio_store::Table::Watch, &watch_key(profile))
@@ -3305,11 +3306,11 @@ mod tests {
             let k = Keys::open_with_store(Some(store.clone()), Some(&dir));
             (k.key_of(&a), k.key_of(&b))
         };
-        assert_eq!(ka, FIRST_KEY);
+        assert_eq!(ka, RatingKey(FIRST_KEY));
         let k = Keys::open_with_store(Some(store.clone()), Some(&dir));
         assert_eq!(k.key_of(&b), kb);
         assert_eq!(k.ident(ka), Some(a));
-        assert_eq!(k.key_of(&Ident::Season { series: "tt2".into(), n: 1 }), FIRST_KEY + 2);
+        assert_eq!(k.key_of(&Ident::Season { series: "tt2".into(), n: 1 }), RatingKey(FIRST_KEY + 2));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3338,17 +3339,17 @@ mod tests {
         let a = Ident::Title { type_: "movie".into(), id: "tt1".into() };
         let season = Ident::Season { series: "tt2".into(), n: 1 };
         let episode = Ident::Episode { series: "tt2".into(), video: "tt2:1:3".into() };
-        assert_eq!(k.key_of(&a), FIRST_KEY);
-        assert_eq!(k.key_of(&season), FIRST_KEY + 1);
-        assert_eq!(k.key_of(&episode), FIRST_KEY + 2);
+        assert_eq!(k.key_of(&a), RatingKey(FIRST_KEY));
+        assert_eq!(k.key_of(&season), RatingKey(FIRST_KEY + 1));
+        assert_eq!(k.key_of(&episode), RatingKey(FIRST_KEY + 2));
         assert_eq!(
-            k.ident(FIRST_KEY + 3),
+            k.ident(RatingKey(FIRST_KEY + 3)),
             Some(placeholder(3)),
             "the undecodable slot keeps its number"
         );
         assert_eq!(
             k.key_of(&Ident::Title { type_: "movie".into(), id: "tt-new".into() }),
-            FIRST_KEY + 4,
+            RatingKey(FIRST_KEY + 4),
             "the next new key continues after the migrated slots"
         );
         // Migration consumed the legacy row into per-key rows.
@@ -3363,9 +3364,9 @@ mod tests {
         );
         drop(k);
         let reopened = Keys::open_with_store(Some(store.clone()), None);
-        assert_eq!(reopened.key_of(&a), FIRST_KEY);
-        assert_eq!(reopened.key_of(&episode), FIRST_KEY + 2);
-        assert_eq!(reopened.ident(FIRST_KEY + 3), Some(placeholder(3)));
+        assert_eq!(reopened.key_of(&a), RatingKey(FIRST_KEY));
+        assert_eq!(reopened.key_of(&episode), RatingKey(FIRST_KEY + 2));
+        assert_eq!(reopened.ident(RatingKey(FIRST_KEY + 3)), Some(placeholder(3)));
     }
 
     #[test]
@@ -3377,7 +3378,7 @@ mod tests {
         const THREADS: i64 = 8;
         const PER_THREAD: i64 = 25;
         let shared = Ident::Title { type_: "movie".into(), id: "tt-shared".into() };
-        let claimed: Vec<Vec<(Ident, i64)>> = std::thread::scope(|scope| {
+        let claimed: Vec<Vec<(Ident, RatingKey)>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..THREADS)
                 .map(|t| {
                     let keys = Arc::clone(&keys);
@@ -3400,15 +3401,15 @@ mod tests {
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        let mut all: Vec<(Ident, i64)> = claimed.into_iter().flatten().collect();
+        let mut all: Vec<(Ident, RatingKey)> = claimed.into_iter().flatten().collect();
         let total = THREADS * PER_THREAD + 1;
-        let key_set: std::collections::HashSet<i64> = all.iter().map(|(_, k)| *k).collect();
+        let key_set: std::collections::HashSet<RatingKey> = all.iter().map(|(_, k)| *k).collect();
         assert_eq!(key_set.len() as i64, total, "every distinct ident got its own key");
-        let expected: std::collections::HashSet<i64> =
-            (FIRST_KEY..FIRST_KEY + total).collect();
+        let expected: std::collections::HashSet<RatingKey> =
+            (FIRST_KEY..FIRST_KEY + total).map(RatingKey).collect();
         assert_eq!(key_set, expected, "keys are exactly the sequential range");
         // The shared ident was claimed once per thread but assigned one key.
-        let shared_keys: std::collections::HashSet<i64> =
+        let shared_keys: std::collections::HashSet<RatingKey> =
             all.iter().filter(|(ident, _)| *ident == shared).map(|(_, k)| *k).collect();
         assert_eq!(shared_keys.len(), 1);
         all.sort_by_key(|(_, k)| *k);
@@ -3422,7 +3423,7 @@ mod tests {
         // `keys_persist_and_are_stable` and the migration test above.)
         for (ident, key) in &all {
             assert_eq!(keys.ident(*key), Some(ident.clone()));
-            let row = key_row((*key - FIRST_KEY) as usize);
+            let row = key_row((key.0 - FIRST_KEY) as usize);
             assert_eq!(
                 store.get(plx_nuvio_store::Table::Keys, &row).as_deref(),
                 Some(ident.encode().as_bytes()),
@@ -3431,7 +3432,7 @@ mod tests {
         }
         assert_eq!(
             keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt-after".into() }),
-            FIRST_KEY + total,
+            RatingKey(FIRST_KEY + total),
             "no slot was lost or double-claimed across the threads"
         );
     }
@@ -3442,11 +3443,11 @@ mod tests {
         let store = test_store();
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         let w = WatchState::open_with_store(Some(store.clone()), None);
-        w.progress(5, 1000, 10_000, Some(serde_json::json!({"ratingKey": "5"})));
-        assert_eq!(w.get(5).offset_ms, 1000);
+        w.progress(RatingKey(5), 1000, 10_000, Some(serde_json::json!({"ratingKey": "5"})));
+        assert_eq!(w.get(RatingKey(5)).offset_ms, 1000);
         assert_eq!(w.in_progress().len(), 1);
-        w.progress(5, 9500, 10_000, None);
-        assert_eq!(w.get(5).view_count, 1);
+        w.progress(RatingKey(5), 9500, 10_000, None);
+        assert_eq!(w.get(RatingKey(5)).view_count, 1);
         assert!(w.in_progress().is_empty());
     }
 
@@ -3456,11 +3457,11 @@ mod tests {
         let store = test_store();
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         let w = WatchState::open_with_store(Some(store.clone()), None);
-        w.progress(5, 1000, 10_000, Some(serde_json::json!({"ratingKey": "5"})));
-        w.progress(6, 2000, 10_000, Some(serde_json::json!({"ratingKey": "6"})));
-        w.progress(7, 3000, 10_000, None);
-        let many = w.get_many(&[5, 6, 99]);
-        for key in [5i64, 6, 99] {
+        w.progress(RatingKey(5), 1000, 10_000, Some(serde_json::json!({"ratingKey": "5"})));
+        w.progress(RatingKey(6), 2000, 10_000, Some(serde_json::json!({"ratingKey": "6"})));
+        w.progress(RatingKey(7), 3000, 10_000, None);
+        let many = w.get_many(&[RatingKey(5), RatingKey(6), RatingKey(99)]);
+        for key in [RatingKey(5), RatingKey(6), RatingKey(99)] {
             let batched = many.get(&key).cloned().unwrap_or_default();
             let single = w.get(key);
             assert_eq!(
@@ -3469,14 +3470,14 @@ mod tests {
                 "key {key}"
             );
         }
-        let keys: std::collections::HashSet<i64> = [5, 7].into_iter().collect();
+        let keys: std::collections::HashSet<RatingKey> = [RatingKey(5), RatingKey(7)].into_iter().collect();
         let matching = w.in_progress_matching(&keys);
-        let matched_keys: Vec<i64> = matching.iter().map(|(k, _)| *k).collect();
+        let matched_keys: Vec<RatingKey> = matching.iter().map(|(k, _)| *k).collect();
         // 7 has no row snapshot, so `in_progress` drops it too; only 5 survives.
-        assert_eq!(matched_keys, vec![5]);
-        let all: std::collections::HashSet<i64> = [5, 6, 7].into_iter().collect();
+        assert_eq!(matched_keys, vec![RatingKey(5)]);
+        let all: std::collections::HashSet<RatingKey> = [RatingKey(5), RatingKey(6), RatingKey(7)].into_iter().collect();
         let matching = w.in_progress_matching(&all);
-        let expect: Vec<i64> = w.in_progress().iter().map(|(k, _, _)| *k).collect();
+        let expect: Vec<RatingKey> = w.in_progress().iter().map(|(k, _, _)| *k).collect();
         assert_eq!(matching.iter().map(|(k, _)| *k).collect::<Vec<_>>(), expect);
     }
 
@@ -3499,16 +3500,16 @@ mod tests {
         };
         {
             let w = WatchState::open_with_store(Some(store.clone()), Some(&dir));
-            w.progress(5, 1000, 10_000, None);
-            w.set_last_stream(5, last.clone());
+            w.progress(RatingKey(5), 1000, 10_000, None);
+            w.set_last_stream(RatingKey(5), last.clone());
         }
         let reopened = WatchState::open_with_store(Some(store.clone()), Some(&dir));
-        assert_eq!(reopened.last_stream(5), Some(last));
+        assert_eq!(reopened.last_stream(RatingKey(5)), Some(last));
         // Empty identity records nothing; a finished title clears its pick.
-        reopened.set_last_stream(6, LastStream::default());
-        assert_eq!(reopened.last_stream(6), None);
-        reopened.progress(5, 9500, 10_000, None);
-        assert_eq!(reopened.last_stream(5), None, "watched clears the source pick");
+        reopened.set_last_stream(RatingKey(6), LastStream::default());
+        assert_eq!(reopened.last_stream(RatingKey(6)), None);
+        reopened.progress(RatingKey(5), 9500, 10_000, None);
+        assert_eq!(reopened.last_stream(RatingKey(5)), None, "watched clears the source pick");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3518,13 +3519,13 @@ mod tests {
         let store = test_store();
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         let w = WatchState::open_with_store(Some(store.clone()), None);
-        w.progress(5, 1000, 10_000, None);
+        w.progress(RatingKey(5), 1000, 10_000, None);
         w.set_profile(2);
-        assert_eq!(w.get(5).offset_ms, 0, "profile 2 must not inherit profile 1's position");
-        w.progress(6, 2000, 10_000, None);
+        assert_eq!(w.get(RatingKey(5)).offset_ms, 0, "profile 2 must not inherit profile 1's position");
+        w.progress(RatingKey(6), 2000, 10_000, None);
         w.set_profile(1);
-        assert_eq!(w.get(5).offset_ms, 1000, "profile 1's row comes back unchanged");
-        assert_eq!(w.get(6).offset_ms, 0);
+        assert_eq!(w.get(RatingKey(5)).offset_ms, 1000, "profile 1's row comes back unchanged");
+        assert_eq!(w.get(RatingKey(6)).offset_ms, 0);
     }
 
     #[test]
@@ -3533,22 +3534,22 @@ mod tests {
         let store = test_store();
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         let w = WatchState::open_with_store(Some(store.clone()), None);
-        w.progress(7, 1000, 10_000, None);
-        let local_stamp = w.get(7).last_viewed_at;
+        w.progress(RatingKey(7), 1000, 10_000, None);
+        let local_stamp = w.get(RatingKey(7)).last_viewed_at;
         // Older than the local report: ignored.
-        assert!(!w.merge_remote(7, 4000, 10_000, local_stamp - 60, None));
-        assert_eq!(w.get(7).offset_ms, 1000);
+        assert!(!w.merge_remote(RatingKey(7), 4000, 10_000, local_stamp - 60, None));
+        assert_eq!(w.get(RatingKey(7)).offset_ms, 1000);
         // Newer: lands, and its row snapshot becomes the Continue Watching row.
-        assert!(w.merge_remote(7, 4000, 20_000, local_stamp + 60, Some(serde_json::json!({"ratingKey": "7"}))));
-        let got = w.get(7);
+        assert!(w.merge_remote(RatingKey(7), 4000, 20_000, local_stamp + 60, Some(serde_json::json!({"ratingKey": "7"}))));
+        let got = w.get(RatingKey(7));
         assert_eq!((got.offset_ms, got.duration_ms, got.last_viewed_at), (4000, 20_000, local_stamp + 60));
         assert_eq!(w.in_progress().len(), 1);
         // No resume point: nothing to merge.
-        assert!(!w.merge_remote(7, 0, 20_000, local_stamp + 120, None));
+        assert!(!w.merge_remote(RatingKey(7), 0, 20_000, local_stamp + 120, None));
         // A finished title keeps its view count but accepts a resume point.
-        w.scrobble(8, true);
-        assert!(w.merge_remote(8, 2000, 10_000, now_secs() + 60, None));
-        assert_eq!((w.get(8).view_count, w.get(8).offset_ms), (1, 2000));
+        w.scrobble(RatingKey(8), true);
+        assert!(w.merge_remote(RatingKey(8), 2000, 10_000, now_secs() + 60, None));
+        assert_eq!((w.get(RatingKey(8)).view_count, w.get(RatingKey(8)).offset_ms), (1, 2000));
     }
 
     /// Regression: `progress(7, 40%)` is pushed to the account with the local stamp as its
@@ -3562,11 +3563,11 @@ mod tests {
         let store = test_store();
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         let w = WatchState::open_with_store(Some(store.clone()), None);
-        w.progress(7, 4000, 10_000, Some(serde_json::json!({"ratingKey": "7"})));
-        let push_stamp = w.get(7).last_viewed_at;
+        w.progress(RatingKey(7), 4000, 10_000, Some(serde_json::json!({"ratingKey": "7"})));
+        let push_stamp = w.get(RatingKey(7)).last_viewed_at;
         assert_eq!(w.in_progress().len(), 1);
-        w.scrobble(7, false);
-        let tombstone = w.get(7);
+        w.scrobble(RatingKey(7), false);
+        let tombstone = w.get(RatingKey(7));
         assert_eq!((tombstone.offset_ms, tombstone.view_count), (0, 0));
         assert!(
             tombstone.last_viewed_at > push_stamp,
@@ -3577,8 +3578,8 @@ mod tests {
         );
         assert!(w.in_progress().is_empty());
         // The pre-scrobble push comes back at its own stamp: it must not re-enter.
-        let _ = w.merge_remote(7, 4000, 10_000, push_stamp, None);
-        assert_eq!(w.get(7).offset_ms, 0, "the stale push must not resurrect the resume point");
+        let _ = w.merge_remote(RatingKey(7), 4000, 10_000, push_stamp, None);
+        assert_eq!(w.get(RatingKey(7)).offset_ms, 0, "the stale push must not resurrect the resume point");
         assert!(w.in_progress().is_empty(), "key 7 must stay out of Continue Watching");
     }
 
@@ -3589,11 +3590,11 @@ mod tests {
         let store = test_store();
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         let w = WatchState::open_with_store(Some(store.clone()), None);
-        w.progress(7, 4000, 10_000, Some(serde_json::json!({"ratingKey": "7"})));
-        let push_stamp = w.get(7).last_viewed_at;
-        w.scrobble(7, false);
+        w.progress(RatingKey(7), 4000, 10_000, Some(serde_json::json!({"ratingKey": "7"})));
+        let push_stamp = w.get(RatingKey(7)).last_viewed_at;
+        w.scrobble(RatingKey(7), false);
         let applied = w.merge_remotes_and_bind(&[RemoteWatchMerge {
-            key: 7,
+            key: RatingKey(7),
             offset_ms: 4000,
             duration_ms: 10_000,
             last_viewed_at: push_stamp,
@@ -3602,7 +3603,7 @@ mod tests {
             video_id: "tt0133093".into(),
         }]);
         assert_eq!(applied, 0, "the pre-scrobble push loses to the tombstone");
-        assert_eq!(w.get(7).offset_ms, 0);
+        assert_eq!(w.get(RatingKey(7)).offset_ms, 0);
         assert!(w.in_progress().is_empty());
     }
 
@@ -3614,17 +3615,17 @@ mod tests {
         let store = test_store();
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         let w = WatchState::open_with_store(Some(store.clone()), None);
-        w.progress(9, 4000, 10_000, Some(serde_json::json!({"ratingKey": "9"})));
-        let push_stamp = w.get(9).last_viewed_at;
-        w.scrobble(9, true);
-        assert_eq!((w.get(9).view_count, w.get(9).offset_ms), (1, 0));
+        w.progress(RatingKey(9), 4000, 10_000, Some(serde_json::json!({"ratingKey": "9"})));
+        let push_stamp = w.get(RatingKey(9)).last_viewed_at;
+        w.scrobble(RatingKey(9), true);
+        assert_eq!((w.get(RatingKey(9)).view_count, w.get(RatingKey(9)).offset_ms), (1, 0));
         // The pre-scrobble push at its own stamp does not resurrect the finished title either:
         // the watched transition supersedes it exactly like the unwatched tombstone.
-        let _ = w.merge_remote(9, 4000, 10_000, push_stamp, None);
-        assert_eq!(w.get(9).offset_ms, 0, "the watched transition beats its own pre-scrobble push");
+        let _ = w.merge_remote(RatingKey(9), 4000, 10_000, push_stamp, None);
+        assert_eq!(w.get(RatingKey(9)).offset_ms, 0, "the watched transition beats its own pre-scrobble push");
         // But a newer remote row is a later viewing decision and still lands.
-        assert!(w.merge_remote(9, 2000, 10_000, push_stamp + 3600, None));
-        assert_eq!((w.get(9).view_count, w.get(9).offset_ms), (1, 2000));
+        assert!(w.merge_remote(RatingKey(9), 2000, 10_000, push_stamp + 3600, None));
+        assert_eq!((w.get(RatingKey(9)).view_count, w.get(RatingKey(9)).offset_ms), (1, 2000));
     }
 
     /// Clock-skew resurrection (seen on device): an account stamp minted by a clock
@@ -3641,7 +3642,7 @@ mod tests {
         let w = WatchState::open_with_store(Some(store.clone()), None);
         let profile = w.profile_index();
         let ahead = now_secs() + 10_000;
-        let batch = |key: i64, stamp: i64| {
+        let batch = |key: RatingKey, stamp: i64| {
             vec![RemoteWatchMerge {
                 key,
                 offset_ms: 5_000,
@@ -3653,35 +3654,35 @@ mod tests {
             }]
         };
         // Mark-unwatched path.
-        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8801, ahead)), 1);
-        w.scrobble(8801, false);
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(RatingKey(8801), ahead)), 1);
+        w.scrobble(RatingKey(8801), false);
         assert!(
-            w.get(8801).last_viewed_at > ahead,
+            w.get(RatingKey(8801)).last_viewed_at > ahead,
             "unwatched tombstone must clear the ahead-clock stamp"
         );
-        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8801, ahead)), 0,
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(RatingKey(8801), ahead)), 0,
             "the pre-mark row must not resurrect after mark-unwatched");
-        assert_eq!(w.get(8801).offset_ms, 0);
+        assert_eq!(w.get(RatingKey(8801)).offset_ms, 0);
         // Remove-from-Continue-Watching path.
-        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8802, ahead)), 1);
-        w.clear_progress(8802);
-        assert!(w.get(8802).last_viewed_at > ahead);
-        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8802, ahead)), 0,
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(RatingKey(8802), ahead)), 1);
+        w.clear_progress(RatingKey(8802));
+        assert!(w.get(RatingKey(8802)).last_viewed_at > ahead);
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(RatingKey(8802), ahead)), 0,
             "the pre-removal row must not resurrect");
-        assert_eq!(w.get(8802).offset_ms, 0);
+        assert_eq!(w.get(RatingKey(8802)).offset_ms, 0);
         // Mark-watched path.
-        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8803, ahead)), 1);
-        w.scrobble(8803, true);
-        assert!(w.get(8803).last_viewed_at > ahead);
-        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8803, ahead)), 0,
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(RatingKey(8803), ahead)), 1);
+        w.scrobble(RatingKey(8803), true);
+        assert!(w.get(RatingKey(8803)).last_viewed_at > ahead);
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(RatingKey(8803), ahead)), 0,
             "the pre-mark resume row must not resurrect a watched title into CW");
         // Natural finish path (timeline progress crossing ≥90%).
-        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8804, ahead)), 1);
-        w.progress(8804, 95_000, 100_000, None);
-        assert_eq!(w.get(8804).offset_ms, 0);
-        assert!(w.get(8804).last_viewed_at > ahead,
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(RatingKey(8804), ahead)), 1);
+        w.progress(RatingKey(8804), 95_000, 100_000, None);
+        assert_eq!(w.get(RatingKey(8804)).offset_ms, 0);
+        assert!(w.get(RatingKey(8804)).last_viewed_at > ahead,
             "the finish stamp must clear the ahead-clock stamp");
-        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8804, ahead)), 0);
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(RatingKey(8804), ahead)), 0);
     }
 
     /// A stamp the pull loop noted without merging (its cheap gate rejected the
@@ -3693,9 +3694,9 @@ mod tests {
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         let w = WatchState::open_with_store(Some(store.clone()), None);
         let ahead = now_secs() + 10_000;
-        w.note_remote_stamp(8805, ahead);
-        w.scrobble(8805, false);
-        assert!(w.get(8805).last_viewed_at > ahead,
+        w.note_remote_stamp(RatingKey(8805), ahead);
+        w.scrobble(RatingKey(8805), false);
+        assert!(w.get(RatingKey(8805)).last_viewed_at > ahead,
             "the tombstone must clear a noted-but-unmerged account stamp");
     }
 
@@ -3713,13 +3714,13 @@ mod tests {
         inner.rollback_claim(index, &ident);
         assert_eq!(inner.by_key[index], placeholder(index), "the failed slot is a placeholder, not a shift");
         assert!(!inner.by_ident.contains_key(&ident), "the ident mapping is rolled back");
-        assert_eq!(inner.by_ident.get(&other), Some(&(FIRST_KEY + kept_index as i64)), "later claims are untouched");
+        assert_eq!(inner.by_ident.get(&other), Some(&RatingKey(FIRST_KEY + kept_index as i64)), "later claims are untouched");
         let (reclaimed, _) = inner.claim(&ident);
         assert_eq!(reclaimed, kept_index + 1, "the ident re-claims at the tail");
         assert_eq!(inner.by_key[reclaimed], ident);
         // Rolling back a slot that is no longer the ident's mapping is a no-op for the mapping.
         inner.rollback_claim(index, &ident);
-        assert_eq!(inner.by_ident.get(&ident), Some(&(FIRST_KEY + reclaimed as i64)));
+        assert_eq!(inner.by_ident.get(&ident), Some(&RatingKey(FIRST_KEY + reclaimed as i64)));
     }
 
     /// The worker count behind `Shim::shutdown_workers`: guards count up at
@@ -3757,11 +3758,11 @@ mod tests {
     #[test]
     fn a_write_with_no_store_stays_pending_instead_of_being_stamped_saved() {
         let w = WatchState::open_with_store(None, None);
-        w.progress(17, 1234, 100_000, Some(serde_json::json!({"ratingKey": "17"})));
+        w.progress(RatingKey(17), 1234, 100_000, Some(serde_json::json!({"ratingKey": "17"})));
         assert!(!w.flush(), "an absent store is a failed write, not a committed one");
         assert_eq!(w.durable_writes(), 0, "no put was attempted against a store");
         assert!(w.shared.lock_saver().pending, "the snapshot stays pending for retry");
-        assert_eq!(w.get(17).offset_ms, 1234, "the in-memory position is unaffected");
+        assert_eq!(w.get(RatingKey(17)).offset_ms, 1234, "the in-memory position is unaffected");
     }
 
     /// `note_remote_stamp_for` with a profile that is not seated records nothing (a pull
@@ -3775,16 +3776,16 @@ mod tests {
         let w = WatchState::open_with_store(Some(store.clone()), None);
         let seated = w.profile_index();
         let ahead = now_secs() + 10_000;
-        w.note_remote_stamp_for(seated + 100, 8806, ahead);
-        w.scrobble(8806, false);
+        w.note_remote_stamp_for(seated + 100, RatingKey(8806), ahead);
+        w.scrobble(RatingKey(8806), false);
         assert!(
-            w.get(8806).last_viewed_at < ahead,
+            w.get(RatingKey(8806)).last_viewed_at < ahead,
             "an unseated profile's stamp note floored the seated profile's tombstone"
         );
-        w.note_remote_stamp_for(seated, 8807, ahead);
-        w.scrobble(8807, false);
+        w.note_remote_stamp_for(seated, RatingKey(8807), ahead);
+        w.scrobble(RatingKey(8807), false);
         assert!(
-            w.get(8807).last_viewed_at > ahead,
+            w.get(RatingKey(8807)).last_viewed_at > ahead,
             "the seated profile's stamp note still floors its tombstone"
         );
     }
@@ -3797,16 +3798,16 @@ mod tests {
         let store = test_store();
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         let w = WatchState::open_with_store(Some(store.clone()), None);
-        w.progress(10, 4000, 10_000, Some(serde_json::json!({"ratingKey": "10"})));
-        let push_stamp = w.get(10).last_viewed_at;
-        w.clear_progress(10);
+        w.progress(RatingKey(10), 4000, 10_000, Some(serde_json::json!({"ratingKey": "10"})));
+        let push_stamp = w.get(RatingKey(10)).last_viewed_at;
+        w.clear_progress(RatingKey(10));
         assert!(
-            w.get(10).last_viewed_at > push_stamp,
+            w.get(RatingKey(10)).last_viewed_at > push_stamp,
             "the removal tombstone must be strictly newer than the push it supersedes"
         );
         assert!(w.in_progress().is_empty());
-        let _ = w.merge_remote(10, 4000, 10_000, push_stamp, None);
-        assert_eq!(w.get(10).offset_ms, 0, "the pre-removal push must not bring the card back");
+        let _ = w.merge_remote(RatingKey(10), 4000, 10_000, push_stamp, None);
+        assert_eq!(w.get(RatingKey(10)).offset_ms, 0, "the pre-removal push must not bring the card back");
         assert!(w.in_progress().is_empty());
     }
 
@@ -3819,36 +3820,36 @@ mod tests {
         let store = test_store();
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         let w = WatchState::open_with_store(Some(store.clone()), None);
-        w.progress(20, 4000, 10_000, Some(serde_json::json!({"ratingKey": "20"})));
-        let local_stamp = w.get(20).last_viewed_at;
+        w.progress(RatingKey(20), 4000, 10_000, Some(serde_json::json!({"ratingKey": "20"})));
+        let local_stamp = w.get(RatingKey(20)).last_viewed_at;
         // Equal stamp: not strictly newer, does not land.
         let equal = vec![RemoteWatchedMerge {
-            key: 20, last_viewed_at: local_stamp,
+            key: RatingKey(20), last_viewed_at: local_stamp,
             content_id: "tt-rw".into(), video_id: "tt-rw".into(),
         }];
         assert_eq!(w.merge_watched_remotes(&equal), 0, "a tie does not land a watched row");
-        assert_eq!(w.get(20).offset_ms, 4000);
+        assert_eq!(w.get(RatingKey(20)).offset_ms, 4000);
         // Strictly newer: lands, clears the resume point, view_count at least 1, binds.
         let newer = vec![RemoteWatchedMerge {
-            key: 20, last_viewed_at: local_stamp + 3600,
+            key: RatingKey(20), last_viewed_at: local_stamp + 3600,
             content_id: "tt-rw".into(), video_id: "tt-rw".into(),
         }];
         assert_eq!(w.merge_watched_remotes(&newer), 1);
-        let got = w.get(20);
+        let got = w.get(RatingKey(20));
         assert_eq!((got.view_count, got.offset_ms, got.last_viewed_at), (1, 0, local_stamp + 3600));
         assert!(w.in_progress().is_empty());
-        assert_eq!(w.account_key("tt-rw", "tt-rw"), Some(20));
+        assert_eq!(w.account_key("tt-rw", "tt-rw"), Some(RatingKey(20)));
 
         // A local unwatched tombstone beats an older remote watched row.
-        w.progress(21, 4000, 10_000, Some(serde_json::json!({"ratingKey": "21"})));
-        let push_stamp = w.get(21).last_viewed_at;
-        w.scrobble(21, false);
+        w.progress(RatingKey(21), 4000, 10_000, Some(serde_json::json!({"ratingKey": "21"})));
+        let push_stamp = w.get(RatingKey(21)).last_viewed_at;
+        w.scrobble(RatingKey(21), false);
         let older = vec![RemoteWatchedMerge {
-            key: 21, last_viewed_at: push_stamp,
+            key: RatingKey(21), last_viewed_at: push_stamp,
             content_id: "tt-older".into(), video_id: "tt-older".into(),
         }];
         assert_eq!(w.merge_watched_remotes(&older), 0, "the tombstone beats the older watched row");
-        assert_eq!(w.get(21).view_count, 0);
+        assert_eq!(w.get(RatingKey(21)).view_count, 0);
         assert_eq!(w.account_key("tt-older", "tt-older"), None, "a losing row binds nothing");
     }
 
@@ -3858,15 +3859,15 @@ mod tests {
         let store = test_store();
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         let w = WatchState::open_with_store(Some(store.clone()), None);
-        w.progress(11, 12_345, 100_000, Some(serde_json::json!({"ratingKey": "11", "name": "Film"})));
+        w.progress(RatingKey(11), 12_345, 100_000, Some(serde_json::json!({"ratingKey": "11", "name": "Film"})));
         assert!(w.flush(), "a pending position must write on flush");
         let reopened = WatchState::open_with_store(Some(store.clone()), None);
-        let got = reopened.get(11);
+        let got = reopened.get(RatingKey(11));
         assert_eq!((got.offset_ms, got.duration_ms, got.view_count), (12_345, 100_000, 0));
-        assert_eq!(got.last_viewed_at, w.get(11).last_viewed_at);
+        assert_eq!(got.last_viewed_at, w.get(RatingKey(11)).last_viewed_at);
         let rows = reopened.in_progress();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].0, 11);
+        assert_eq!(rows[0].0, RatingKey(11));
         assert_eq!(rows[0].2["name"], "Film");
     }
 
@@ -3878,7 +3879,7 @@ mod tests {
         let w = WatchState::open_with_store(Some(store.clone()), None);
         let baseline = w.durable_writes();
         for i in 0..50 {
-            w.progress(12, 1_000 + i * 100, 1_000_000, None);
+            w.progress(RatingKey(12), 1_000 + i * 100, 1_000_000, None);
         }
         assert_eq!(
             w.durable_writes(),
@@ -3890,7 +3891,7 @@ mod tests {
         assert!(!w.flush(), "a flush with nothing pending writes nothing");
         assert_eq!(w.durable_writes(), baseline + 1);
         let reopened = WatchState::open_with_store(Some(store.clone()), None);
-        assert_eq!(reopened.get(12).offset_ms, 1_000 + 49 * 100, "the latest position is the durable one");
+        assert_eq!(reopened.get(RatingKey(12)).offset_ms, 1_000 + 49 * 100, "the latest position is the durable one");
     }
 
     #[test]
@@ -3900,11 +3901,11 @@ mod tests {
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         {
             let w = WatchState::open_with_store(Some(store.clone()), None);
-            w.progress(13, 7_500, 100_000, None);
+            w.progress(RatingKey(13), 7_500, 100_000, None);
             assert_eq!(w.durable_writes(), 0, "still inside the debounce window");
         }
         let reopened = WatchState::open_with_store(Some(store.clone()), None);
-        assert_eq!(reopened.get(13).offset_ms, 7_500, "drop is the graceful-shutdown flush");
+        assert_eq!(reopened.get(RatingKey(13)).offset_ms, 7_500, "drop is the graceful-shutdown flush");
     }
 
     #[test]
@@ -3914,7 +3915,7 @@ mod tests {
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         let w = WatchState::open_with_store(Some(store.clone()), None);
         // E episodes scrobbled as one batch = exactly one whole-file write.
-        let keys: Vec<i64> = (100..120).collect();
+        let keys: Vec<RatingKey> = (100..120).map(RatingKey).collect();
         let baseline = w.durable_writes();
         w.scrobble_many(&keys, true);
         assert_eq!(w.durable_writes(), baseline + 1, "20 scrobbles, one durable write");
@@ -3924,10 +3925,10 @@ mod tests {
             assert_eq!(reopened.get(*k).view_count, 1, "key {k} scrobble must be durable at once");
         }
         // A progress report crossing 90% is a watched transition: sync too.
-        w.progress(14, 95_000, 100_000, None);
+        w.progress(RatingKey(14), 95_000, 100_000, None);
         let reopened = WatchState::open_with_store(Some(store.clone()), None);
-        assert_eq!(reopened.get(14).view_count, 1, "past-90% watched transition must be durable at once");
-        assert_eq!(reopened.get(14).offset_ms, 0);
+        assert_eq!(reopened.get(RatingKey(14)).view_count, 1, "past-90% watched transition must be durable at once");
+        assert_eq!(reopened.get(RatingKey(14)).offset_ms, 0);
     }
 
     /// The pull-merge race seen on device: a pull fetched for profile 1 lands after the
@@ -3941,7 +3942,7 @@ mod tests {
         let w = WatchState::open_with_store(Some(store.clone()), None);
         let stamp = now_secs() + 60;
         let batch = vec![RemoteWatchMerge {
-            key: 300,
+            key: RatingKey(300),
             offset_ms: 5_000,
             duration_ms: 100_000,
             last_viewed_at: stamp,
@@ -3954,22 +3955,22 @@ mod tests {
         assert_eq!(w.profile_index(), 2);
         assert_eq!(w.merge_remotes_and_bind_for(1, &batch), 0,
             "the outgoing profile's pull must not merge into the incoming viewer's file");
-        assert_eq!(w.get(300).offset_ms, 0);
+        assert_eq!(w.get(RatingKey(300)).offset_ms, 0);
         assert_eq!(w.account_key("tt-race", "tt-race"), None);
         // The same batch for the seated profile lands normally.
         assert_eq!(w.merge_remotes_and_bind_for(2, &batch), 1);
-        assert_eq!(w.get(300).offset_ms, 5_000);
+        assert_eq!(w.get(RatingKey(300)).offset_ms, 5_000);
         // Watched-history merges carry the same guard.
         let watched = vec![RemoteWatchedMerge {
-            key: 301,
+            key: RatingKey(301),
             last_viewed_at: stamp,
             content_id: "tt-race-w".into(),
             video_id: "tt-race-w".into(),
         }];
         assert_eq!(w.merge_watched_remotes_for(1, &watched), 0);
-        assert_eq!(w.get(301).view_count, 0);
+        assert_eq!(w.get(RatingKey(301)).view_count, 0);
         assert_eq!(w.merge_watched_remotes_for(2, &watched), 1);
-        assert_eq!(w.get(301).view_count, 1);
+        assert_eq!(w.get(RatingKey(301)).view_count, 1);
     }
 
     #[test]
@@ -3979,15 +3980,15 @@ mod tests {
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         let w = WatchState::open_with_store(Some(store.clone()), None);
         let baseline = w.durable_writes();
-        w.bind_account_key("tt0001", "tt0001", 42);
+        w.bind_account_key("tt0001", "tt0001", RatingKey(42));
         assert_eq!(w.durable_writes(), baseline + 1, "a new bind persists");
-        w.bind_account_key("tt0001", "tt0001", 42);
-        w.bind_account_key("tt0001", "tt0001", 42);
+        w.bind_account_key("tt0001", "tt0001", RatingKey(42));
+        w.bind_account_key("tt0001", "tt0001", RatingKey(42));
         assert_eq!(w.durable_writes(), baseline + 1, "re-binding the same key must not rewrite the file");
-        assert_eq!(w.account_key("tt0001", "tt0001"), Some(42));
-        w.bind_account_key("tt0001", "tt0001", 43);
+        assert_eq!(w.account_key("tt0001", "tt0001"), Some(RatingKey(42)));
+        w.bind_account_key("tt0001", "tt0001", RatingKey(43));
         assert_eq!(w.durable_writes(), baseline + 2, "a DIFFERENT bind persists");
-        assert_eq!(w.account_key("tt0001", "tt0001"), Some(43));
+        assert_eq!(w.account_key("tt0001", "tt0001"), Some(RatingKey(43)));
     }
 
     #[test]
@@ -3999,7 +4000,7 @@ mod tests {
         let stamp = now_secs() + 60;
         let batch: Vec<RemoteWatchMerge> = (0..5)
             .map(|i| RemoteWatchMerge {
-                key: 200 + i,
+                key: RatingKey(200 + i),
                 offset_ms: 1_000 * (i + 1),
                 duration_ms: 100_000,
                 last_viewed_at: stamp,
@@ -4012,12 +4013,12 @@ mod tests {
         assert_eq!(w.merge_remotes_and_bind(&batch), 5);
         assert_eq!(w.durable_writes(), baseline + 1, "5 merges + 5 binds = one write, not ten");
         for i in 0..5 {
-            assert_eq!(w.account_key(&format!("tt-batch-{i}"), &format!("tt-batch-{i}")), Some(200 + i));
-            assert_eq!(w.get(200 + i).offset_ms, 1_000 * (i + 1));
+            assert_eq!(w.account_key(&format!("tt-batch-{i}"), &format!("tt-batch-{i}")), Some(RatingKey(200 + i)));
+            assert_eq!(w.get(RatingKey(200 + i)).offset_ms, 1_000 * (i + 1));
         }
         // A stale row in a later batch loses and binds nothing.
         let stale = vec![RemoteWatchMerge {
-            key: 200,
+            key: RatingKey(200),
             offset_ms: 9_999,
             duration_ms: 100_000,
             last_viewed_at: stamp - 120,
@@ -4027,7 +4028,7 @@ mod tests {
         }];
         assert_eq!(w.merge_remotes_and_bind(&stale), 0);
         assert_eq!(w.account_key("tt-stale", "tt-stale"), None);
-        assert_eq!(w.get(200).offset_ms, 1_000);
+        assert_eq!(w.get(RatingKey(200)).offset_ms, 1_000);
     }
 
     // ---- account-watch outbox -------------------------------------------------

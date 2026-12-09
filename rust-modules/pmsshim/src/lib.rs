@@ -17,6 +17,9 @@
 //! Side API for the front end's own Nuvio screens (not PMS): `/nuvio/streams?ratingKey=` lists
 //! the classified streams, `/nuvio/select?ratingKey=&index=` moves one to `Media[0]`.
 
+/// The ratingKey newtype and the synthetic key space (TMDB bases, trailer
+/// clips). Declared first so every other module names keys through it.
+pub mod rating_key;
 pub mod shim_account;
 /// Pure profile-roster, avatar and settings rules behind both the Plex dialect and the Nuvio
 /// management routes.
