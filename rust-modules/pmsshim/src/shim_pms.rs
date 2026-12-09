@@ -1083,6 +1083,90 @@ struct StoredPlayQueue {
     selected_item_id: i64,
 }
 
+/// Shim-built rows and maps handed out by one request for a following
+/// request to re-read cheaply, grouped: the last card built per ratingKey
+/// (a listing read re-asks for it instead of resolving addon `meta` + TMDB
+/// per card), the last play queues a POST published (the windowed GET
+/// echoes the same queue identity), the rows of the last filmography
+/// served (the batched caption read follows it), and the proxy-poster ->
+/// original fallbacks `/photo` reads (written beside the cards in the
+/// preview path). All bounded session memos — a cleared or evicted entry
+/// is simply re-resolved the old way. Methods stay on `Shim` this slice;
+/// this struct owns only state.
+struct HandoffState {
+    cards: Mutex<HashMap<i64, Value>>,
+    play_queues: Mutex<HashMap<i64, StoredPlayQueue>>,
+    credit_rows: Mutex<Vec<Value>>,
+    poster_fallbacks: Mutex<HashMap<String, String>>,
+}
+
+impl HandoffState {
+    fn new() -> Self {
+        HandoffState {
+            cards: Mutex::new(HashMap::new()),
+            play_queues: Mutex::new(HashMap::new()),
+            credit_rows: Mutex::new(Vec::new()),
+            poster_fallbacks: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+/// TMDB-sourced session caches, grouped: TMDB recommendation movies kept
+/// under their synthetic fallback keys (sequence-bounded; a hit refreshes
+/// the entry's sequence via the shared `map_seq`, an evicted entry is
+/// rebuilt by `tmdb_synthetic_row` on its next ask), the memoized rebuilds
+/// of synthetic TMDB rows (15-minute TTL, 256 entries, failures never
+/// memoized) and its test seam, the TMDB franchises a detail page showed
+/// a collection shelf for (its page's three routes read from here), and
+/// the settled `tmdb:` -> IMDb-id answers (`None` is a settled miss).
+/// Methods stay on `Shim` this slice; this struct owns only state.
+struct TmdbState {
+    tmdb_fallbacks: Mutex<HashMap<i64, (u64, TmdbMovie)>>,
+    synthetic_rows: Mutex<HashMap<i64, (Instant, Value)>>,
+    /// Test seam for the synthetic-row fetch: counts fetches and answers a
+    /// fixed row instead of calling TMDB, so a `/photo` test can prove the
+    /// memo (one fetch per ratingKey, however many `/photo` requests).
+    #[cfg(test)]
+    synthetic_tmdb_seam: Mutex<Option<(Arc<std::sync::atomic::AtomicUsize>, Value)>>,
+    collections: Mutex<HashMap<u64, TmdbCollection>>,
+    imdb_ids: Mutex<HashMap<(String, String), Option<String>>>,
+}
+
+impl TmdbState {
+    fn new() -> Self {
+        TmdbState {
+            tmdb_fallbacks: Mutex::new(HashMap::new()),
+            synthetic_rows: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            synthetic_tmdb_seam: Mutex::new(None),
+            collections: Mutex::new(HashMap::new()),
+            imdb_ids: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+/// Torrent-warm dedup state, grouped: info hashes whose remembered torrent
+/// this process already warmed (repeated detail reads must not spawn a
+/// `p2p-warm` thread per read; 64-entry clear-at-cap shape) and, in tests,
+/// the spawn counter the dedup test pins. Methods stay on `Shim` this
+/// slice; this struct owns only state.
+struct TorrentWarmState {
+    torrent_warm_once: Mutex<std::collections::HashSet<String>>,
+    /// `p2p-warm` threads spawned in tests (production never reads it).
+    #[cfg(test)]
+    torrent_warm_spawns: std::sync::atomic::AtomicUsize,
+}
+
+impl TorrentWarmState {
+    fn new() -> Self {
+        TorrentWarmState {
+            torrent_warm_once: Mutex::new(std::collections::HashSet::new()),
+            #[cfg(test)]
+            torrent_warm_spawns: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
 pub struct Shim {
     backend: Arc<dyn Backend>,
     cfg: Config,
@@ -1120,49 +1204,19 @@ pub struct Shim {
     /// Catalog windows, durable pages, namespace and browse/shelf lists
     /// (see `CatalogState`).
     catalog_state: CatalogState,
-    /// The last card the shim built for a rating key, by `ratingKey`. A LISTING read
-    /// (`/library/metadata/{rk1},{rk2},…`) is a row of cards the shim itself just handed out, so
-    /// answering it from here costs nothing; resolving it through the addon's `meta` + TMDB costs
-    /// ~0.7 s a card, which is what made a Recommended page fill in one row a minute. A detail
-    /// read (one key) never uses this.
-    cards: Mutex<HashMap<i64, Value>>,
-    /// The last queues this process created, by `playQueueID`. Only one play is active at a time,
-    /// but a bounded map keeps a long session from growing without limit.
-    play_queues: Mutex<HashMap<i64, StoredPlayQueue>>,
+    /// Cards, play queues, filmography rows and poster fallbacks handed out
+    /// by one request for the next to re-read (see `HandoffState`).
+    handoff_state: HandoffState,
     /// Stream slots, subtitle URLs/candidates and resolved torrent markers
     /// (see `StreamState`).
     stream_state: StreamState,
-    poster_fallbacks: Mutex<HashMap<String, String>>,
-    /// TMDB recommendation movies by their synthetic fallback key, bounded à
-    /// [`TMDB_FALLBACK_MAX`]. A hit refreshes the entry's sequence; an evicted entry is
-    /// rebuilt by `tmdb_synthetic_row` on its next ask.
-    tmdb_fallbacks: Mutex<HashMap<i64, (u64, TmdbMovie)>>,
-    /// Synthetic TMDB rows already rebuilt this process, by ratingKey. `/photo` for a
-    /// synthetic key rebuilt the whole row (and re-parsed the ~150 KB TMDB details
-    /// answer) on every request; the row is a pure function of that cached answer, so
-    /// memoizing it loses nothing. Bounded like the TMDB response cache it fronts:
-    /// 15-minute TTL, 256 entries (expired shed first, then cleared wholesale).
-    /// Failures are never memoized — a `None` rebuild is retried next request.
-    synthetic_rows: Mutex<HashMap<i64, (Instant, Value)>>,
-    /// Test seam for the synthetic-row fetch: counts fetches and answers a fixed row
-    /// instead of calling TMDB, so a `/photo` test can prove the memo (one fetch per
-    /// ratingKey, however many `/photo` requests).
-    #[cfg(test)]
-    synthetic_tmdb_seam: Mutex<Option<(Arc<std::sync::atomic::AtomicUsize>, Value)>>,
-    /// The TMDB franchises a detail page has shown a collection shelf for, by TMDB collection id.
-    /// The shelf's linked heading opens a collection PAGE, whose three routes (section listing,
-    /// header, children) all read from here — TMDB is the only source, and a page the user just
-    /// saw must not answer "unavailable" because nothing was kept.
-    collections: Mutex<HashMap<u64, TmdbCollection>>,
-    /// The rows of the last filmography served. A person page follows its
-    /// `/library/people/{id}/media` answer with ONE batched `/library/metadata/{csv}` for the
-    /// character captions; without this every key in it would cost a TMDB lookup (and a stream
-    /// slot) — 48 of each for a prolific actor. One list because one person page is open at a
-    /// time, which also keeps the caption right: the same film has a different part per person.
-    credit_rows: Mutex<Vec<Value>>,
+    /// TMDB-sourced session caches (see `TmdbState`).
+    tmdb_state: TmdbState,
     /// One monotonic counter stamping every bounded session map's entries (`sub_urls`,
     /// `tmdb_fallbacks`, `resolved`): each map only orders its OWN entries, so one shared
-    /// sequence suffices and no per-map counter can drift.
+    /// sequence suffices and no per-map counter can drift. It stays on `Shim` because it
+    /// stamps maps in both `StreamState` and `TmdbState`; either owner would make the
+    /// other group's inserts reach across.
     map_seq: AtomicU64,
     permits: (Mutex<usize>, Condvar),
     /// Real stream metadata from the app's FFmpeg (installed at boot; absent on the host bin).
@@ -1196,18 +1250,9 @@ pub struct Shim {
     /// the publish-once decision test pins.
     #[cfg(test)]
     trailer_publish_count: std::sync::atomic::AtomicUsize,
-    /// Info hashes whose remembered torrent this process already warmed, so
-    /// repeated detail reads do not spawn a `p2p-warm` thread (and its
-    /// event-log line) per read. Same 64-entry clear-at-cap shape as
-    /// `trailer_warm`.
-    torrent_warm_once: Mutex<std::collections::HashSet<String>>,
-    /// `p2p-warm` threads spawned in tests: the spawn counter the
-    /// warm-dedup test pins (production never reads it).
-    #[cfg(test)]
-    torrent_warm_spawns: std::sync::atomic::AtomicUsize,
-    /// `tmdb:` content ids already asked of TMDB's `/external_ids`, by `(type, content id)`.
-    /// `None` is a settled miss: addons get the catalog's own id, exactly as before.
-    imdb_ids: Mutex<HashMap<(String, String), Option<String>>>,
+    /// Torrent-warm dedup set and its test spawn counter (see
+    /// `TorrentWarmState`).
+    torrent_warm_state: TorrentWarmState,
     /// SkipDB outro timestamps, warmed off the metadata path and cached for the
     /// process. A chapter from the file always wins; this is the fallback for chapter-less rips.
     skipdb: crate::shim_credits::CreditsCache,
@@ -3963,16 +4008,9 @@ impl Shim {
             addons_fp: Mutex::new(Some(initial_fp)),
             meta_flight: crate::shim_flight::Flight::default(),
             catalog_state: CatalogState::new(store.clone(), initial_ns),
-            cards: Mutex::new(HashMap::new()),
-            play_queues: Mutex::new(HashMap::new()),
+            handoff_state: HandoffState::new(),
             stream_state: StreamState::new(),
-            poster_fallbacks: Mutex::new(HashMap::new()),
-            tmdb_fallbacks: Mutex::new(HashMap::new()),
-            synthetic_rows: Mutex::new(HashMap::new()),
-            #[cfg(test)]
-            synthetic_tmdb_seam: Mutex::new(None),
-            collections: Mutex::new(HashMap::new()),
-            credit_rows: Mutex::new(Vec::new()),
+            tmdb_state: TmdbState::new(),
             map_seq: AtomicU64::new(0),
             permits: (Mutex::new(CATALOG_PARALLEL), Condvar::new()),
             probes: crate::shim_probe::ProbeCache::default(),
@@ -3983,10 +4021,7 @@ impl Shim {
             trailer_prefetch_lens: Mutex::new(Vec::new()),
             #[cfg(test)]
             trailer_publish_count: std::sync::atomic::AtomicUsize::new(0),
-            torrent_warm_once: Mutex::new(std::collections::HashSet::new()),
-            #[cfg(test)]
-            torrent_warm_spawns: std::sync::atomic::AtomicUsize::new(0),
-            imdb_ids: Mutex::new(HashMap::new()),
+            torrent_warm_state: TorrentWarmState::new(),
             skipdb: crate::shim_credits::CreditsCache::default(),
             introdb: crate::shim_introdb::SegmentsCache::default(),
             torrent_server: std::sync::RwLock::new(cfg_ts),
@@ -4203,7 +4238,7 @@ impl Shim {
     /// entry at [`TMDB_FALLBACK_MAX`].
     fn insert_tmdb_fallback(&self, key: i64, movie: TmdbMovie) {
         let seq = self.next_map_seq();
-        let mut fallbacks = self.tmdb_fallbacks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fallbacks = self.tmdb_state.tmdb_fallbacks.lock().unwrap_or_else(|e| e.into_inner());
         insert_bounded(&mut fallbacks, TMDB_FALLBACK_MAX, key, movie, seq);
     }
 
@@ -5507,7 +5542,7 @@ impl Shim {
         }
         // Artwork choices are memory-only and depend on whichever addon supplied the art, so they
         // go on any set change; the image cache on disk is keyed by URL and is untouched.
-        self.poster_fallbacks
+        self.handoff_state.poster_fallbacks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -6184,7 +6219,7 @@ impl Shim {
 
     /// The IMDb id behind a content id, resolved through TMDB when it is a `tmdb:<id>` (`type_`
     /// decides movie vs. series). An `tt…` id is already the answer; anything else (kitsu, …) has
-    /// none. Cached with [`Shim::imdb_ids`], whose negative answers are cached too: a title TMDB
+    /// none. Cached with `tmdb_state.imdb_ids`, whose negative answers are cached too: a title TMDB
     /// has no IMDb id for is not retried on every request.
     fn imdb_base(&self, type_: &str, base: &str) -> Option<String> {
         if is_imdb_id(base) {
@@ -6192,7 +6227,7 @@ impl Shim {
         }
         let tmdb_id = tmdb_content_number(base)?;
         let key = (type_.to_string(), base.to_string());
-        if let Some(hit) = self
+        if let Some(hit) = self.tmdb_state
             .imdb_ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -6210,7 +6245,7 @@ impl Shim {
                 }
             })
             .filter(|imdb| is_imdb_id(imdb));
-        let mut g = self.imdb_ids.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.tmdb_state.imdb_ids.lock().unwrap_or_else(|e| e.into_inner());
         if g.len() > 512 {
             g.clear();
         }
@@ -6798,7 +6833,7 @@ impl Shim {
     /// TMDB. Bounded: a huge library clears rather than grows without limit, and a cleared card is
     /// simply re-resolved the old way.
     fn remember_card(&self, rk: i64, row: &Value) {
-        let mut cards = self.cards.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cards = self.handoff_state.cards.lock().unwrap_or_else(|e| e.into_inner());
         // A repaint rebuilds the identical row for every card on the shelf; cloning and
         // re-inserting it per row per repaint is pure churn. Only an absent or changed
         // card is stored — the stored content is the same either way.
@@ -8230,7 +8265,7 @@ impl Shim {
     /// recommendation, so each one is a clickable, playable key.
     ///
     /// The hub's `key` names the collection by `tagId` (its TMDB id), which is the identity the
-    /// app's collection store resolves; the franchise itself is kept in [`Shim::collections`] so
+    /// app's collection store resolves; the franchise itself is kept in `tmdb_state.collections` so
     /// the heading's page (`/library/sections/{s}/collections` → header → children) answers
     /// without a second TMDB round trip.
     fn collection_hub(
@@ -8294,7 +8329,7 @@ impl Shim {
     /// Keep a franchise the shim has served, so its own page answers without another TMDB read.
     /// Bounded like every other in-memory cache here; an evicted franchise is simply fetched again.
     fn remember_collection(&self, collection: &TmdbCollection) {
-        let mut map = self
+        let mut map = self.tmdb_state
             .collections
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -8306,7 +8341,7 @@ impl Shim {
 
     /// A franchise by TMDB id: the one a detail page just showed, else one cached TMDB request.
     fn tmdb_collection(&self, id: u64) -> Option<TmdbCollection> {
-        if let Some(collection) = self
+        if let Some(collection) = self.tmdb_state
             .collections
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -8454,7 +8489,7 @@ impl Shim {
     }
 
     fn tmdb_fallback_movie(&self, rk: i64) -> Option<TmdbMovie> {
-        let mut fallbacks = self.tmdb_fallbacks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fallbacks = self.tmdb_state.tmdb_fallbacks.lock().unwrap_or_else(|e| e.into_inner());
         let movie = fallbacks.get(&rk).map(|(_, movie)| movie.clone())?;
         // A hit is a detail/part read of this very title: refresh its sequence so the
         // bounded map evicts stale shelves before the one being opened.
@@ -8472,7 +8507,7 @@ impl Shim {
     /// each time even though the TMDB response cache already held the bytes.
     fn tmdb_synthetic_row(&self, rk: i64) -> Option<Value> {
         {
-            let rows = self.synthetic_rows.lock().unwrap_or_else(|e| e.into_inner());
+            let rows = self.tmdb_state.synthetic_rows.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((at, row)) = rows.get(&rk) {
                 if at.elapsed() < SYNTHETIC_ROW_TTL {
                     return Some(row.clone());
@@ -8480,7 +8515,7 @@ impl Shim {
             }
         }
         let row = self.build_tmdb_synthetic_row(rk)?;
-        let mut rows = self.synthetic_rows.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows = self.tmdb_state.synthetic_rows.lock().unwrap_or_else(|e| e.into_inner());
         if rows.len() >= SYNTHETIC_ROW_MAX {
             rows.retain(|_, (at, _)| at.elapsed() < SYNTHETIC_ROW_TTL);
             if rows.len() >= SYNTHETIC_ROW_MAX {
@@ -8493,7 +8528,7 @@ impl Shim {
 
     fn build_tmdb_synthetic_row(&self, rk: i64) -> Option<Value> {
         #[cfg(test)]
-        if let Some((calls, row)) = self
+        if let Some((calls, row)) = self.tmdb_state
             .synthetic_tmdb_seam
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -8863,7 +8898,7 @@ impl Shim {
         // The page's next request is a batched `/library/metadata/{csv}` for the captions, whose
         // keys are exactly these rows'. Holding them keeps that request free — the whole list is
         // replaced rather than merged, because the same film has a different part per person.
-        *self.credit_rows.lock().unwrap_or_else(|e| e.into_inner()) = rows.clone();
+        *self.handoff_state.credit_rows.lock().unwrap_or_else(|e| e.into_inner()) = rows.clone();
         rows
     }
 
@@ -8874,7 +8909,7 @@ impl Shim {
     /// character under the same synthetic id — so the caption is still right, at one cached request.
     /// Answering nothing would leave the batch 404ing and the store retrying it forever.
     fn person_row(&self, rk: i64) -> Option<Value> {
-        let cached = self
+        let cached = self.handoff_state
             .credit_rows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -8893,7 +8928,7 @@ impl Shim {
     /// (was: a linear scan re-parsing every row's `ratingKey` string per key). First row
     /// wins per key, exactly like `person_row`'s `find`.
     fn person_rows_index(&self) -> std::collections::HashMap<i64, Value> {
-        let rows = self.credit_rows.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = self.handoff_state.credit_rows.lock().unwrap_or_else(|e| e.into_inner());
         let mut index: std::collections::HashMap<i64, Value> = std::collections::HashMap::with_capacity(rows.len());
         for row in rows.iter() {
             if let Some(k) = row["ratingKey"].as_str().and_then(|v| v.parse::<i64>().ok()) {
@@ -9726,7 +9761,7 @@ impl Shim {
     fn poster_url(&self, id: &str, original: Option<&str>) -> String {
         let poster = self.backend.poster(id, original).unwrap_or_default();
         if let Some(original) = original.filter(|u| *u != poster) {
-            let mut fallbacks = self
+            let mut fallbacks = self.handoff_state
                 .poster_fallbacks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
@@ -10716,7 +10751,7 @@ impl Shim {
                     .filter_map(|x| x.parse::<i64>().ok())
                     .filter_map(|k| {
                         if listing {
-                            if let Some(card) = self
+                            if let Some(card) = self.handoff_state
                                 .cards
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -11267,7 +11302,7 @@ impl Shim {
             return true;
         }
         #[cfg(test)]
-        self.torrent_warm_spawns
+        self.torrent_warm_state.torrent_warm_spawns
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let claim_key = ih.clone();
         let guard = self.worker_guard();
@@ -11291,7 +11326,7 @@ impl Shim {
         match spawned {
             Ok(_) => true,
             Err(_) => {
-                self.torrent_warm_once
+                self.torrent_warm_state.torrent_warm_once
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&claim_key);
@@ -11305,7 +11340,7 @@ impl Shim {
     /// hashes the set clears (a hash warmed again after that simply re-warms
     /// once more — the engine open is a no-op for an open swarm).
     fn claim_torrent_warm(&self, ih: &str) -> bool {
-        let mut g = self.torrent_warm_once.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.torrent_warm_state.torrent_warm_once.lock().unwrap_or_else(|e| e.into_inner());
         if g.contains(ih) {
             return false;
         }
@@ -11667,7 +11702,7 @@ impl Shim {
             // Ordered by id so a page's `start` means the same rows twice.
             ["collections"] => {
                 let (start, size) = page_params(req);
-                let mut known: Vec<TmdbCollection> = self
+                let mut known: Vec<TmdbCollection> = self.tmdb_state
                     .collections
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -11898,7 +11933,7 @@ impl Shim {
     }
 
     fn remember_play_queue(&self, rows: Vec<Value>, selected_item_id: i64) {
-        let mut queues = self.play_queues.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queues = self.handoff_state.play_queues.lock().unwrap_or_else(|e| e.into_inner());
         if queues.len() > 16 {
             queues.clear();
         }
@@ -11909,7 +11944,7 @@ impl Shim {
     /// ones the POST built, so the id and the selected row the client checks always agree.
     fn play_queue_window(&self, req: &Request, id: &str) -> Response {
         let Ok(id) = id.parse::<i64>() else { return ok_empty() };
-        let Some(queue) = self
+        let Some(queue) = self.handoff_state
             .play_queues
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -12370,7 +12405,7 @@ impl Shim {
         let height: u32 = req.q("height").and_then(|v| v.parse().ok()).unwrap_or(0);
         let box_width = width.max(height.saturating_mul(2) / 3);
         let sized = sized_image_url(url, box_width);
-        let fallback = self
+        let fallback = self.handoff_state
             .poster_fallbacks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -13741,7 +13776,7 @@ mod playback_regressions {
         assert_eq!(response.status, 200);
         assert_eq!(response.body, image);
         assert_eq!(shim2_backend.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(shim2.cards.lock().unwrap().is_empty(), "the cheap path must not remember a card");
+        assert!(shim2.handoff_state.cards.lock().unwrap().is_empty(), "the cheap path must not remember a card");
         server.join().unwrap();
     }
 
@@ -13845,7 +13880,7 @@ mod playback_regressions {
             }),
             Config::default(),
         ));
-        *shim.synthetic_tmdb_seam.lock().unwrap() = Some((
+        *shim.tmdb_state.synthetic_tmdb_seam.lock().unwrap() = Some((
             Arc::clone(&calls),
             json!({"art": format!("{base}/art.png"), "thumb": format!("{base}/art.png")}),
         ));
@@ -14047,7 +14082,7 @@ mod playback_regressions {
         });
         let shim = Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default());
         let provider = format!("http://{addr}/provider");
-        shim.poster_fallbacks
+        shim.handoff_state.poster_fallbacks
             .lock()
             .unwrap()
             .insert(provider.clone(), format!("http://{addr}/original"));
@@ -14870,7 +14905,7 @@ mod account_progress_tests {
         let _serial = watch_rows_serial();
         let shim = Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default());
         {
-            let mut cache = shim.imdb_ids.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = shim.tmdb_state.imdb_ids.lock().unwrap_or_else(|e| e.into_inner());
             cache.insert(("movie".into(), "tmdb:990005".into()), Some("tt9900005".into()));
         }
         let scan = shim.pull_key_scan();
@@ -14896,7 +14931,7 @@ mod account_progress_tests {
         let _serial = watch_rows_serial();
         let shim = Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default());
         {
-            let mut cache = shim.imdb_ids.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = shim.tmdb_state.imdb_ids.lock().unwrap_or_else(|e| e.into_inner());
             cache.insert(("movie".into(), "tmdb:990001".into()), Some("tt9900001".into()));
             cache.insert(("movie".into(), "tmdb:990002".into()), Some("tt9900002".into()));
         }
@@ -14969,7 +15004,7 @@ mod account_progress_tests {
         let _serial = watch_rows_serial();
         let shim = Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default());
         {
-            let mut cache = shim.imdb_ids.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = shim.tmdb_state.imdb_ids.lock().unwrap_or_else(|e| e.into_inner());
             cache.insert(("movie".into(), "tmdb:990003".into()), Some("tt9900003".into()));
         }
         let rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tmdb:990003".into() });
@@ -17367,7 +17402,7 @@ mod session_map_cap_tests {
             );
         }
         assert_eq!(
-            shim.tmdb_fallbacks.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            shim.tmdb_state.tmdb_fallbacks.lock().unwrap_or_else(|e| e.into_inner()).len(),
             TMDB_FALLBACK_MAX
         );
         shim.insert_tmdb_fallback(
@@ -17375,7 +17410,7 @@ mod session_map_cap_tests {
             TmdbMovie { id: TMDB_FALLBACK_MAX as u64, title: "Newest".into(), ..Default::default() },
         );
         assert_eq!(
-            shim.tmdb_fallbacks.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            shim.tmdb_state.tmdb_fallbacks.lock().unwrap_or_else(|e| e.into_inner()).len(),
             TMDB_FALLBACK_MAX,
             "the map holds at its cap"
         );
@@ -19006,7 +19041,7 @@ mod trailer_tests {
         assert!(shim.warm_remembered_torrent(rk), "repeat is a cheap warmed true");
         assert!(shim.warm_remembered_torrent(rk));
         assert_eq!(
-            shim.torrent_warm_spawns.load(Ordering::Relaxed),
+            shim.torrent_warm_state.torrent_warm_spawns.load(Ordering::Relaxed),
             1,
             "one spawn per info hash"
         );
@@ -19020,7 +19055,7 @@ mod trailer_tests {
         );
         assert!(shim.warm_remembered_torrent(rk));
         assert_eq!(
-            shim.torrent_warm_spawns.load(Ordering::Relaxed),
+            shim.torrent_warm_state.torrent_warm_spawns.load(Ordering::Relaxed),
             2,
             "a different torrent warms its own swarm"
         );
@@ -20472,28 +20507,28 @@ mod slice4_tests {
         let p = preview("tt3100099", "movie", "The Film");
         let row = shim.preview_row(&p);
         let rk: i64 = row["ratingKey"].as_str().unwrap().parse().unwrap();
-        let cards_after_first = shim.cards.lock().unwrap().clone();
-        let fallbacks_after_first = shim.poster_fallbacks.lock().unwrap().clone();
+        let cards_after_first = shim.handoff_state.cards.lock().unwrap().clone();
+        let fallbacks_after_first = shim.handoff_state.poster_fallbacks.lock().unwrap().clone();
         assert_eq!(cards_after_first.len(), 1);
         assert_eq!(fallbacks_after_first.len(), 1, "the BetterPoster fallback is recorded once");
 
         let again = shim.preview_row(&p);
         assert_eq!(again, row);
-        assert_eq!(*shim.cards.lock().unwrap(), cards_after_first, "an identical repaint stores nothing new");
-        assert_eq!(*shim.poster_fallbacks.lock().unwrap(), fallbacks_after_first);
-        assert_eq!(shim.cards.lock().unwrap().get(&rk), Some(&row));
+        assert_eq!(*shim.handoff_state.cards.lock().unwrap(), cards_after_first, "an identical repaint stores nothing new");
+        assert_eq!(*shim.handoff_state.poster_fallbacks.lock().unwrap(), fallbacks_after_first);
+        assert_eq!(shim.handoff_state.cards.lock().unwrap().get(&rk), Some(&row));
 
         // A changed row replaces its card (same key, new content).
         let mut changed = p.clone();
         changed.name = "The Film: Changed".into();
         let changed_row = shim.preview_row(&changed);
-        assert_eq!(shim.cards.lock().unwrap().len(), 1);
-        assert_eq!(shim.cards.lock().unwrap().get(&rk), Some(&changed_row));
+        assert_eq!(shim.handoff_state.cards.lock().unwrap().len(), 1);
+        assert_eq!(shim.handoff_state.cards.lock().unwrap().get(&rk), Some(&changed_row));
 
         // A no-remember build (synthetic TMDB rows) inserts no card at all.
         let other = preview("tt3100098", "movie", "Other");
         let _ = shim.preview_row_card(&other, false);
-        assert_eq!(shim.cards.lock().unwrap().len(), 1, "the synthetic build must not remember a card");
+        assert_eq!(shim.handoff_state.cards.lock().unwrap().len(), 1, "the synthetic build must not remember a card");
     }
 
     /// (B) A fully cached catalog hub is built inline — the second `catalog_hubs` spawns
@@ -20616,7 +20651,7 @@ mod slice4_tests {
         let got_shows: Vec<&str> = shows.iter().map(|r| r["title"].as_str().unwrap()).collect();
         assert_eq!(got_shows, want_shows.iter().map(String::as_str).collect::<Vec<_>>());
         assert_eq!(
-            shim.cards.lock().unwrap().len(),
+            shim.handoff_state.cards.lock().unwrap().len(),
             20,
             "discarded hits (15/type) must produce no card inserts"
         );
@@ -20642,6 +20677,6 @@ mod slice4_tests {
             .map(|r| r["Metadata"]["title"].as_str().unwrap())
             .collect();
         assert_eq!(titles, vec!["Movie 0", "Show 0", "Movie 1", "Show 1", "Movie 2"]);
-        assert_eq!(shim.cards.lock().unwrap().len(), 5, "only kept hits were built");
+        assert_eq!(shim.handoff_state.cards.lock().unwrap().len(), 5, "only kept hits were built");
     }
 }
