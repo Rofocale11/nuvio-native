@@ -255,7 +255,14 @@ unsafe fn audio_stream_matching(fmt: *mut AVFormatContext, want: &str) -> Option
     for i in 0..(*fmt).nb_streams {
         let cp = stream_codecpar(*streams.add(i as usize));
         if (*cp).codec_type == AVMEDIA_TYPE_AUDIO {
-            let name = std::ffi::CStr::from_ptr(avcodec_get_name((*cp).codec_id)).to_string_lossy();
+            // Fork Nuvio: avcodec_get_name returns NULL for an id with no name in this build, and
+            // CStr::from_ptr(NULL) is UB; a nameless track cannot be the wanted codec, so skip it
+            // rather than synthesise a name that could spuriously match.
+            let name_ptr = avcodec_get_name((*cp).codec_id);
+            if name_ptr.is_null() {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr(name_ptr).to_string_lossy();
             if audio_name_matches(&name, want) {
                 return Some(i as c_int);
             }
@@ -4168,7 +4175,15 @@ unsafe fn log_hls_video_change(fmt: *mut AVFormatContext, duration_ns: i64) {
         if HLS_LAST_VIDEO.swap(key, Ordering::Relaxed) == key {
             return;
         }
-        let cname = std::ffi::CStr::from_ptr(avcodec_get_name(id)).to_string_lossy();
+        // Fork Nuvio: avcodec_get_name can return NULL for an id this build does not name, and
+        // CStr::from_ptr(NULL) is UB; answer "unknown" because this line's codec token is parsed
+        // as \S+ downstream (tests/run.py RE_CODEC), so an empty answer would break its shape.
+        let name_ptr = avcodec_get_name(id);
+        let cname = if name_ptr.is_null() {
+            std::borrow::Cow::Borrowed("unknown")
+        } else {
+            std::ffi::CStr::from_ptr(name_ptr).to_string_lossy()
+        };
         plx_base::eventlog::log(&format!(
             "ff: v=#0 codec={cname} codec_id={id} {w}x{h} trc={} pri={} spc={} a=#1 dur_ns={}",
             (*cp).color_trc,
@@ -4608,13 +4623,29 @@ pub unsafe fn hls_demux_segment(
     }
     let vst = *streams.add(vi as usize);
     let vcp = stream_codecpar(vst);
-    let vcodec = std::ffi::CStr::from_ptr(avcodec_get_name((*vcp).codec_id)).to_string_lossy();
+    // Fork Nuvio: avcodec_get_name can return NULL for an unnamed id, and CStr::from_ptr(NULL)
+    // is UB; "" fails hls_accepts_codecs closed (not H.264) without synthesising a name this
+    // codec gate could ever pass.
+    let vcodec_ptr = avcodec_get_name((*vcp).codec_id);
+    let vcodec = if vcodec_ptr.is_null() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        std::ffi::CStr::from_ptr(vcodec_ptr).to_string_lossy()
+    };
     if !plx_playback_contract::demux::hls_accepts_codecs(&vcodec, None) {
         return Err(HlsExit::Failed("HLS segment video is not H.264"));
     }
     let aac_adts = if ai >= 0 {
         let acp = stream_codecpar(*streams.add(ai as usize));
-        let acodec = std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id)).to_string_lossy();
+        // Fork Nuvio: avcodec_get_name can return NULL for an unnamed id, and
+        // CStr::from_ptr(NULL) is UB; "" fails hls_accepts_codecs closed (not AAC) without
+        // synthesising a name this codec gate could ever pass.
+        let acodec_ptr = avcodec_get_name((*acp).codec_id);
+        let acodec = if acodec_ptr.is_null() {
+            std::borrow::Cow::Borrowed("")
+        } else {
+            std::ffi::CStr::from_ptr(acodec_ptr).to_string_lossy()
+        };
         if !plx_playback_contract::demux::hls_accepts_codecs(&vcodec, Some(&acodec)) {
             return Err(HlsExit::Failed("HLS segment audio is not AAC"));
         }
@@ -7482,9 +7513,16 @@ pub fn demux(
                 };
                 // Native DTS: the set's own decoder takes the core. Not when the Load declared the lossy PCM,
                 // which is the app decoding DTS itself (`pcm_dec` below, `Caps::app_decodes_lossy_track`).
-                let dts_audio = ai >= 0 && !pcm_lossy() && std::ffi::CStr::from_ptr(avcodec_get_name(
-                    (*stream_codecpar(*streams.add(ai as usize))).codec_id
-                )).to_bytes() == b"dts";
+                // Fork Nuvio: avcodec_get_name can return NULL for an unnamed id, and
+                // CStr::from_ptr(NULL) is UB; a nameless track is not DTS, so this wanted-codec
+                // test fails closed without synthesising a name it could match.
+                let dts_audio = ai >= 0 && !pcm_lossy() && {
+                    let name_ptr = avcodec_get_name(
+                        (*stream_codecpar(*streams.add(ai as usize))).codec_id
+                    );
+                    !name_ptr.is_null()
+                        && std::ffi::CStr::from_ptr(name_ptr).to_bytes() == b"dts"
+                };
                 if dts_audio {
                     session.media().record("ff: DTS core extraction on (DTS-HD extensions discarded)");
                 }
@@ -7498,9 +7536,17 @@ pub fn demux(
                 // speed decoder's own PCM (`engine::app_pcm_for_rate`), `SpeedDecoder` below decodes
                 // it too, and the two must never both decode one stream.
                 let app_decoded = if ai >= 0 {
-                    let name = std::ffi::CStr::from_ptr(avcodec_get_name(
+                    // Fork Nuvio: avcodec_get_name can return NULL for an unnamed id, and
+                    // CStr::from_ptr(NULL) is UB; "" matches no app-decoded entry, so a nameless
+                    // track simply has no app decoder instead of synthesising a matchable name.
+                    let name_ptr = avcodec_get_name(
                         (*stream_codecpar(*streams.add(ai as usize))).codec_id
-                    )).to_string_lossy();
+                    );
+                    let name: std::borrow::Cow<'_, str> = if name_ptr.is_null() {
+                        std::borrow::Cow::Borrowed("")
+                    } else {
+                        std::ffi::CStr::from_ptr(name_ptr).to_string_lossy()
+                    };
                     // A lossy codec is the app's only when the Load declared PCM for it (the attempt
                     // decodes it in the app); otherwise it is native audio and the set's decoder takes it.
                     plx_os::devcaps::app_decoded_by_ffmpeg_name(&name)
@@ -7515,9 +7561,17 @@ pub fn demux(
                 if ai >= 0 && pcm_load_feeds_raw(
                     pcm_out().is_some(), FEED_AUDIO.load(Ordering::Relaxed), app_decoded.is_some(),
                 ) {
-                    let name = std::ffi::CStr::from_ptr(avcodec_get_name(
+                    // Fork Nuvio: avcodec_get_name can return NULL for an unnamed id, and
+                    // CStr::from_ptr(NULL) is UB; "unknown" keeps this refusal sentence readable,
+                    // where the empty no-name spelling would leave a blank codec in it.
+                    let name_ptr = avcodec_get_name(
                         (*stream_codecpar(*streams.add(ai as usize))).codec_id
-                    )).to_string_lossy();
+                    );
+                    let name = if name_ptr.is_null() {
+                        std::borrow::Cow::Borrowed("unknown")
+                    } else {
+                        std::ffi::CStr::from_ptr(name_ptr).to_string_lossy()
+                    };
                     session.media().record(&format!(
                         "ff: {name} refused — the Load declared PCM but the app has no {name} decoder"
                     ));
@@ -7593,8 +7647,16 @@ pub fn demux(
                 session.media().publish(DemuxEffect::VideoRaster {
                     width: (*vcp).width, height: (*vcp).height,
                 });
-                let cname =
-                    std::ffi::CStr::from_ptr(avcodec_get_name((*vcp).codec_id)).to_string_lossy();
+                // Fork Nuvio: avcodec_get_name can return NULL for an id this build does not
+                // name, and CStr::from_ptr(NULL) is UB; cname is only logged (the no-framing,
+                // mismatch and ff: v= lines all parse codec=\S+ downstream), so answer
+                // "unknown" rather than a blank codec token.
+                let name_ptr = avcodec_get_name((*vcp).codec_id);
+                let cname = if name_ptr.is_null() {
+                    std::borrow::Cow::Borrowed("unknown")
+                } else {
+                    std::ffi::CStr::from_ptr(name_ptr).to_string_lossy()
+                };
                 // Refuse a stream the pipeline cannot be fed, BEFORE anything else is opened for it
                 // (subtitle decoders, ASS sources): the exit then has the same shape as the "no video
                 // stream" one above, with nothing to release but the input and its AVIO.
@@ -7665,16 +7727,25 @@ pub fn demux(
                 let declared_a = session.observer().declared_audio_code().unwrap_or(0);
                 let (actual_a, a_name) = if declared_a != 0 && ai >= 0 {
                     let acp = stream_codecpar(*streams.add(ai as usize));
-                    let aname = std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id));
+                    // Fork Nuvio: avcodec_get_name can return NULL for an unnamed id, and
+                    // CStr::from_ptr(NULL) is UB; "" is this site's existing no-name spelling
+                    // (the else arm below yields String::new(), logged as "—"), and it matches
+                    // no declared-audio code instead of a synthesised name doing so.
+                    let name_ptr = avcodec_get_name((*acp).codec_id);
+                    let aname: std::borrow::Cow<'_, str> = if name_ptr.is_null() {
+                        std::borrow::Cow::Borrowed("")
+                    } else {
+                        std::ffi::CStr::from_ptr(name_ptr).to_string_lossy()
+                    };
                     (
-                        match aname.to_bytes() {
+                        match aname.as_bytes() {
                             b"ac3" => 1,
                             b"eac3" => 2,
                             b"aac" => 3,
                             b"dts" => 4,
                             _ => 0,
                         },
-                        aname.to_string_lossy().into_owned(),
+                        aname.into_owned(),
                     )
                 } else {
                     (0, String::new())
@@ -7706,9 +7777,16 @@ pub fn demux(
                 // or running off 1x speed, so app-decoded DTS never triggers a native decoder refusal.
                 if ai >= 0 {
                     let acp = stream_codecpar(*streams.add(ai as usize));
-                    let aname = std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id))
-                        .to_string_lossy()
-                        .into_owned();
+                    // Fork Nuvio: avcodec_get_name can return NULL for an unnamed id, and
+                    // CStr::from_ptr(NULL) is UB; "" is a proven non-match for
+                    // native_audio_fed_for (its tests name "" explicitly), so a nameless track
+                    // is simply not fed natively instead of synthesising a matchable name.
+                    let name_ptr = avcodec_get_name((*acp).codec_id);
+                    let aname = if name_ptr.is_null() {
+                        String::new()
+                    } else {
+                        std::ffi::CStr::from_ptr(name_ptr).to_string_lossy().into_owned()
+                    };
                     if let Some(kind) = native_audio_fed_for(
                         &aname,
                         FEED_AUDIO.load(Ordering::Relaxed),

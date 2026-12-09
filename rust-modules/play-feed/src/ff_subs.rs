@@ -181,10 +181,21 @@ impl SubTracks {
             let st = *streams.add(i as usize);
             let cp = stream_codecpar(st);
             if (*cp).codec_type == AVMEDIA_TYPE_SUBTITLE {
+                // Fork Nuvio: avcodec_get_name can return NULL for an id this build does not
+                // name, and CStr::from_ptr(NULL) is UB; the track must still occupy its
+                // file-order slot (the ordinal join), so answer "unknown" — downstream
+                // framing/plan lookups treat any unrecognised name alike (PerPacket /
+                // Bitmap), and no synthesised name can match a real codec such as
+                // hdmv_pgs_subtitle.
+                let name_ptr = avcodec_get_name((*cp).codec_id);
+                let codec_name = if name_ptr.is_null() {
+                    "unknown".to_string()
+                } else {
+                    std::ffi::CStr::from_ptr(name_ptr).to_string_lossy().into_owned()
+                };
                 infos.push(TrackInfo {
                     stream_index: i as c_int,
-                    codec_name: std::ffi::CStr::from_ptr(avcodec_get_name((*cp).codec_id))
-                        .to_string_lossy().into_owned(),
+                    codec_name,
                     language: stream_language(st),
                 });
             }

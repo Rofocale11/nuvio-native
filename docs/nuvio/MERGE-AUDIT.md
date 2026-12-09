@@ -171,6 +171,20 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
   classed `not-a-list` as a retry bound) are classified the same way: a dropped op's item
   stays locally reachable and re-derivable on its next report or scrobble, and the watch
   tombstone floor covers a dropped scrobble op meanwhile.
+- `play-feed/src/ff.rs` and `play-feed/src/ff_subs.rs` — upstream-owned: every
+  `CStr::from_ptr(avcodec_get_name(...))` site now null-checks the name pointer first, because
+  this FFmpeg build returns NULL for an id it does not name and `CStr::from_ptr(NULL)` is UB.
+  The track-matching scan (`audio_stream_matching`) skips a nameless track instead of
+  synthesising a matchable name; the wanted-codec gates (HLS codec acceptance, the DTS/app-decoded/
+  declared-audio/native-audio tests) fail closed on `""`, this file's existing no-name spelling;
+  and the pure log answers (`ff: v=#0 codec=…`, the PCM refusal line, the no-framing/mismatch
+  `ff: v=…` line, and the subtitle `TrackInfo.codec_name`) answer `"unknown"`: the log lines
+  are parsed as `codec=\S+` downstream, so a blank token would break their shape, and an
+  unrecognised `TrackInfo` name already falls through to the PerPacket/Bitmap defaults. Each
+  edit carries a `Fork Nuvio:` why-comment; no struct layout, ABI table or FFI signature changed.
+  The already-guarded `av_dict_get` value read in `ff.rs` is unchanged. Unguarded name lookups
+  found by the same sweep in `play-feed/src/ff_pcm.rs` and the fork-only `dash.rs` were left for
+  their own lanes and are not part of this edit.
 
 ## Post-merge fork work: TMDB % score and the full ratings row (uncommitted slice)
 
