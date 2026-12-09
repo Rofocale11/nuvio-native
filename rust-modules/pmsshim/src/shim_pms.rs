@@ -1214,6 +1214,11 @@ struct TimelineReport {
     duration_ms: i64,
     state: String,
     seq: u64,
+    /// The watch state's scrobble generation when this report was submitted.
+    /// A scrobble/removal between submit and processing bumps it, and the
+    /// worker then drops this report instead of resurrecting the position
+    /// the viewer just ended.
+    gen: u64,
 }
 
 struct TimelineQueueState {
@@ -1274,7 +1279,7 @@ impl TimelineQueue {
     /// Queue one report, returning whether the caller must spawn the worker
     /// (first report ever, or a retry after a failed spawn). Never waits on
     /// the worker: the timeline route answers immediately, as before.
-    fn enqueue(&self, rk: i64, offset_ms: i64, duration_ms: i64, state: String) -> bool {
+    fn enqueue(&self, rk: i64, offset_ms: i64, duration_ms: i64, state: String, gen: u64) -> bool {
         let spawn = {
             let mut st = self.lock_state();
             if st.shutdown {
@@ -1285,7 +1290,7 @@ impl TimelineQueue {
             let seq = st.next_seq;
             if st
                 .pending
-                .insert(rk, TimelineReport { rk, offset_ms, duration_ms, state, seq })
+                .insert(rk, TimelineReport { rk, offset_ms, duration_ms, state, seq, gen })
                 .is_some()
             {
                 st.coalesced += 1;
@@ -1342,9 +1347,15 @@ fn timeline_worker_loop(queue: Arc<TimelineQueue>, weak: std::sync::Weak<Shim>) 
             }
         };
         if let Some(me) = weak.upgrade() {
-            let row = me.row(report.rk);
-            me.watch.progress(report.rk, report.offset_ms, report.duration_ms, row);
-            me.push_watch_progress(report.rk, report.offset_ms, report.duration_ms, &report.state);
+            // A scrobble/removal landed after this report was queued: its
+            // position predates the viewer's decision, so neither the local
+            // resume point nor the account mirror may take it. The next
+            // playing report (submitted after the scrobble) applies normally.
+            if report.gen == me.watch.scrobble_generation() {
+                let row = me.row(report.rk);
+                me.watch.progress(report.rk, report.offset_ms, report.duration_ms, row);
+                me.push_watch_progress(report.rk, report.offset_ms, report.duration_ms, &report.state);
+            }
         }
         {
             let mut st = queue.lock_state();
@@ -3841,7 +3852,7 @@ impl Shim {
     /// ratingKey (latest wins), so a slow meta fetch can never pile up
     /// threads or replay stale positions after newer ones.
     fn submit_timeline(self: &Arc<Self>, rk: i64, offset_ms: i64, duration_ms: i64, state: String) {
-        if self.timeline.enqueue(rk, offset_ms, duration_ms, state) {
+        if self.timeline.enqueue(rk, offset_ms, duration_ms, state, self.watch.scrobble_generation()) {
             self.spawn_timeline_worker();
         }
     }
@@ -3928,6 +3939,94 @@ impl Shim {
         }
     }
 
+    /// Mirror a manual scrobble to the account's watched history: mark-watched
+    /// pushes `sync_push_watched_items`, mark-unwatched deletes them. Built
+    /// from exactly the identity the progress push binds
+    /// (`nuvio_watch_identity`), so a title is never sent in a raw local id
+    /// form when its IMDb id resolves — and the same account-key bind lands,
+    /// so a later pull in either id form finds this key first. The local
+    /// scrobble has already landed when this runs; a failure is log-only,
+    /// like the progress push. A whole series/season scrobble arrives as its
+    /// leaf episode keys and pushes one item per episode.
+    fn push_watched_state(&self, keys: &[i64], watched: bool) {
+        // Same synthetic/signed-out refusal as the progress push: a synthetic
+        // boot never writes the household's viewing record.
+        if self.cfg.synthetic || !self.account.signed_in() {
+            return;
+        }
+        let mut items: Vec<plx_stremio::nuvio::WatchedItem> = Vec::new();
+        let mut delete_keys: Vec<plx_stremio::nuvio::WatchedKey> = Vec::new();
+        let mut binds: Vec<(String, String, i64)> = Vec::new();
+        for rk in keys {
+            let Some(identity) = self.nuvio_watch_identity(*rk) else {
+                continue;
+            };
+            binds.push((identity.content_id.clone(), identity.video_id.clone(), *rk));
+            if watched {
+                items.push(plx_stremio::nuvio::WatchedItem {
+                    content_id: identity.content_id,
+                    content_type: identity.content_type.into(),
+                    title: None,
+                    season: identity.season,
+                    episode: identity.episode,
+                    watched_at: now_secs() * 1000,
+                });
+            } else {
+                delete_keys.push(plx_stremio::nuvio::WatchedKey {
+                    content_id: identity.content_id,
+                    season: identity.season,
+                    episode: identity.episode,
+                });
+            }
+        }
+        if binds.is_empty() {
+            return;
+        }
+        self.watch.bind_account_keys(&binds);
+        let (result, what) = if watched {
+            (self.account.push_watched_items(&items), "watched push")
+        } else {
+            (self.account.delete_watched_items(&delete_keys), "watched delete")
+        };
+        if let Err(error) = result {
+            let status = match error {
+                plx_stremio::model::Error::Status(s) => s,
+                _ => 0,
+            };
+            plx_stremio::nuvio::log_account_event(&format!(
+                "nuvio account: {what} failed status={status}"
+            ));
+        }
+    }
+
+    /// Delete one resume point from the account (Continue Watching removal).
+    /// The local clear and its tombstone stamp have already landed and stand
+    /// regardless of this call's outcome; a failure is log-only, like the
+    /// progress push, and the tombstone still stops the stale pull row. The
+    /// progress key is built from the same identity the push used.
+    fn delete_account_progress(&self, rk: i64) {
+        if self.cfg.synthetic || !self.account.signed_in() {
+            return;
+        }
+        let Some(identity) = self.nuvio_watch_identity(rk) else {
+            return;
+        };
+        let progress_key = plx_stremio::nuvio::watch_progress_key(
+            &identity.content_id,
+            identity.season,
+            identity.episode,
+        );
+        if let Err(error) = self.account.delete_watch_progress(&[progress_key]) {
+            let status = match error {
+                plx_stremio::model::Error::Status(s) => s,
+                _ => 0,
+            };
+            plx_stremio::nuvio::log_account_event(&format!(
+                "nuvio account: progress delete failed status={status}"
+            ));
+        }
+    }
+
     /// Whether a profile's account pull is due. Pure so the boot window policy can be pinned
     /// without a live account: a missing or corrupt stamp is always due; a future stamp is not.
     fn watch_pull_due(now: i64, last: Option<i64>, ttl_secs: i64) -> bool {
@@ -3964,6 +4063,31 @@ impl Shim {
         let _ = std::thread::Builder::new()
             .name("pmsshim-watch".into())
             .spawn(move || {
+                // Watched history pulls first, on its own: its failure must not
+                // gate the resume points below, and theirs must not gate it.
+                // Each merge re-checks stamps under the watch lock, so the
+                // order cannot resurrect anything either side means to end.
+                if let Ok(watched_entries) = me.account.pull_watched_items() {
+                    let mut batch = Vec::new();
+                    for w in &watched_entries {
+                        let stamp = w.watched_at / 1000;
+                        if let Some((rk, video_id)) = me.watched_row_key(w, stamp) {
+                            batch.push(crate::shim_store::RemoteWatchedMerge {
+                                key: rk,
+                                last_viewed_at: stamp,
+                                content_id: w.content_id.clone(),
+                                video_id,
+                            });
+                        }
+                    }
+                    let applied = me.watch.merge_watched_remotes(&batch);
+                    if applied > 0 {
+                        me.bump_content();
+                        plx_stremio::nuvio::log_account_event(&format!(
+                            "nuvio account: merged {applied} watched row(s)"
+                        ));
+                    }
+                }
                 let Ok(entries) = me.account.pull_watch_progress() else {
                     return;
                 };
@@ -4105,6 +4229,143 @@ impl Shim {
         applied
     }
 
+    /// The account-canonical form of a content id: its IMDb id when one
+    /// resolves (the form `nuvio_watch_identity` pushes), else its `tmdb:<n>`
+    /// form when it carries a TMDB number, else `None`. Two local idents that
+    /// canonicalise alike are the same title in two id forms (`tmdb:550` from
+    /// a catalog, `tt0133093` from the account) — the equivalence the pull
+    /// dedup below relies on. Without a TMDB resolution neither form proves
+    /// the other, and dedup simply finds nothing.
+    fn canonical_account_id(&self, type_: &str, id: &str) -> Option<String> {
+        let base = split_content_id(id).0;
+        if let Some(imdb) = self.imdb_base(type_, base) {
+            return Some(imdb);
+        }
+        tmdb_id(id, is_series(type_)).map(|n| format!("tmdb:{n}"))
+    }
+
+    /// The account-canonical form of an episode video id: its series base in
+    /// IMDb form (when resolvable) with the `:S:E` tail kept, else the id as-is.
+    fn canonical_video_id(&self, video: &str) -> String {
+        let (video_base, _) = split_content_id(video);
+        match self.imdb_base("series", video_base) {
+            Some(base) => format!("{base}{}", &video[video_base.len()..]),
+            None => video.to_string(),
+        }
+    }
+
+    /// The already-interned local key for a title whose account-canonical id
+    /// is `canonical_id`, in whichever id form it was first interned under —
+    /// or `None` when no local key represents it yet. Reusing this key (and
+    /// its local stamp) is what stops an account row in the other id form
+    /// from interning a duplicate key with a stamp of 0 that bypasses the
+    /// scrobbled key's tombstone. The scan runs only on a canonical miss and
+    /// only canonicalises the snapshot it took, never under the Keys lock.
+    /// Stored Keys rows are never rewritten: this only declines to intern.
+    fn existing_title_key(&self, type_: &str, canonical_id: &str) -> Option<i64> {
+        if let Some(k) = self.keys.existing_key_of(&Ident::Title {
+            type_: type_.into(),
+            id: canonical_id.into(),
+        }) {
+            return Some(k);
+        }
+        for (key, ident) in self.keys.existing_idents() {
+            if let Ident::Title { type_: t, id } = &ident {
+                if is_series(t) == is_series(type_)
+                    && self.canonical_account_id(t, id).as_deref() == Some(canonical_id)
+                {
+                    return Some(key);
+                }
+            }
+        }
+        None
+    }
+
+    /// The local key an account title row belongs to: the canonical-equivalent
+    /// key already interned, else a fresh key under the canonical id (the
+    /// pre-existing behaviour for a title this device has never seen).
+    fn title_key_for_account_row(&self, type_: &str, content_id: &str) -> i64 {
+        let candidate = self
+            .imdb_base(type_, split_content_id(content_id).0)
+            .unwrap_or_else(|| content_id.to_string());
+        self.existing_title_key(type_, &candidate).unwrap_or_else(|| {
+            self.keys.key_of(&Ident::Title {
+                type_: type_.into(),
+                id: candidate,
+            })
+        })
+    }
+
+    /// The episode form of [`title_key_for_account_row`](Self::title_key_for_account_row):
+    /// an existing episode key matches when its series canonicalises to the
+    /// same account series id and it names the same episode — by `:S:E` tail
+    /// when both ids carry one, else by canonical video id.
+    fn episode_key_for_account_row(&self, series: &str, video: &str) -> i64 {
+        let candidate = Ident::Episode {
+            series: series.into(),
+            video: video.into(),
+        };
+        if let Some(k) = self.keys.existing_key_of(&candidate) {
+            return k;
+        }
+        let numbers = episode_numbers(video);
+        for (key, ident) in self.keys.existing_idents() {
+            if let Ident::Episode { series: s2, video: v2 } = &ident {
+                if self.canonical_account_id("series", s2).as_deref() != Some(series) {
+                    continue;
+                }
+                let same = if numbers.0.is_some() {
+                    episode_numbers(v2) == numbers
+                } else {
+                    self.canonical_video_id(v2) == video
+                };
+                if same {
+                    return key;
+                }
+            }
+        }
+        self.keys.key_of(&candidate)
+    }
+
+    /// The local key a pulled watched-history row belongs to, plus the video
+    /// id to bind it under — or `None` when the local stamp already beats the
+    /// row (the watched merge requires a STRICTLY newer remote stamp, so a
+    /// tie loses here too). Films resolve by canonical title key; an episode
+    /// by its season/episode through the series meta (a watched row carries
+    /// no video id), exactly as a synthetic progress row is placed. A
+    /// whole-series watched row names no leaf and is skipped.
+    fn watched_row_key(
+        &self,
+        w: &plx_stremio::nuvio::WatchedItem,
+        stamp: i64,
+    ) -> Option<(i64, String)> {
+        if w.content_type != "series" {
+            if let Some(bound) = self.watch.account_key(&w.content_id, &w.content_id) {
+                if self.watch.get(bound).last_viewed_at >= stamp {
+                    return None;
+                }
+            }
+            let rk = self.title_key_for_account_row("movie", &w.content_id);
+            if self.watch.get(rk).last_viewed_at >= stamp {
+                return None;
+            }
+            return Some((rk, w.content_id.clone()));
+        }
+        let (season, episode) = (w.season?, w.episode?);
+        let content_id = self
+            .imdb_base("series", &w.content_id)
+            .unwrap_or_else(|| w.content_id.clone());
+        let (_, meta) = self.series_of(&content_id)?;
+        let (_, _, video) = episodes_of(&meta)
+            .into_iter()
+            .find(|(s, n, _)| i64::from(*s) == season && i64::from(*n) == episode)?;
+        let rk = self.episode_key_for_account_row(&content_id, &video.id);
+        if self.watch.get(rk).last_viewed_at >= stamp {
+            return None;
+        }
+        Some((rk, video.id.clone()))
+    }
+
     /// The pull loop's per-row gate, cheap-stamp-first: when this row identity already has a
     /// bound local key (one map lookup, no identity resolution), a row the local stamp
     /// already beats (`last_viewed_at > stamp`, strictly — ties still merge, as the batch
@@ -4137,13 +4398,9 @@ impl Shim {
         // push does, so a title written once as `tmdb:N` and once as `tt…` is ONE local item (one
         // Continue Watching card) instead of two.
         if e.content_type != "series" {
-            let id = self
-                .imdb_base("movie", &e.content_id)
-                .unwrap_or_else(|| e.content_id.clone());
-            return Some(self.keys.key_of(&Ident::Title {
-                type_: "movie".into(),
-                id,
-            }));
+            // Reuse the key this title already has locally (in either id form)
+            // before interning the canonical form as a duplicate.
+            return Some(self.title_key_for_account_row("movie", &e.content_id));
         }
         let content_id = self
             .imdb_base("series", &e.content_id)
@@ -4162,18 +4419,14 @@ impl Shim {
             let (_, _, video) = episodes_of(&meta)
                 .into_iter()
                 .find(|(s, n, _)| i64::from(*s) == season && i64::from(*n) == episode)?;
-            return Some(self.episode_key(&content_id, &video.id));
+            return Some(self.episode_key_for_account_row(&content_id, &video.id));
         }
         let raw_series = episode_series_id(&e.video_id, &e.content_id);
         let series = self
             .imdb_base("series", raw_series)
             .unwrap_or_else(|| raw_series.to_string());
-        let (video_base, _) = split_content_id(&e.video_id);
-        let video = match self.imdb_base("series", video_base) {
-            Some(base) => format!("{base}{}", &e.video_id[video_base.len()..]),
-            None => e.video_id.clone(),
-        };
-        Some(self.keys.key_of(&Ident::Episode { series, video }))
+        let video = self.canonical_video_id(&e.video_id);
+        Some(self.episode_key_for_account_row(&series, &video))
     }
 
     /// The Stremio-compatible streaming server torrents play through, if any. `None` whenever P2P
@@ -9980,17 +10233,23 @@ impl Shim {
                             }
                         }
                     }
-                    self.watch.scrobble_many(&keys, p == "/:/scrobble");
+                    let watched = p == "/:/scrobble";
+                    self.watch.scrobble_many(&keys, watched);
+                    // Mirror the manual mark to the account's watched history
+                    // (per leaf key, from the identity the progress push binds).
+                    // The local scrobble already landed; failure is log-only.
+                    self.push_watched_state(&keys, watched);
                 }
                 ok_empty()
             }
             (_, ["actions", "removeFromContinueWatching"]) => {
                 if let Some(rk) = req.q("ratingKey").and_then(|v| v.parse().ok()) {
                     self.watch.clear_progress(rk);
-                    // A cleared resume point must not come back on the next pull: overwrite the
-                    // account's copy with a zero position, which `merge_remote` ignores on the way
-                    // back. ponytail: Nuvio's RPC has no delete verb, so the row stays at 0.
-                    self.push_watch_progress(rk, 0, 0, "stopped");
+                    // Delete the account's resume point outright. The local
+                    // clear and its tombstone stamp stand regardless of the
+                    // outcome (failure is log-only), and the tombstone beats
+                    // the pre-removal push if the delete did not land.
+                    self.delete_account_progress(rk);
                 }
                 ok_empty()
             }
@@ -12899,11 +13158,11 @@ mod account_progress_tests {
     fn queued_timeline_reports_coalesce_latest_wins_per_rating_key() {
         let q = TimelineQueue::default();
         // First enqueue asks the caller to spawn the one worker; the rest don't.
-        assert!(q.enqueue(7, 1_000, 100_000, "playing".into()));
+        assert!(q.enqueue(7, 1_000, 100_000, "playing".into(), 0));
         for i in 1..20 {
-            assert!(!q.enqueue(7, 1_000 + i * 100, 100_000, "playing".into()));
+            assert!(!q.enqueue(7, 1_000 + i * 100, 100_000, "playing".into(), 0));
         }
-        assert!(!q.enqueue(8, 5_000, 100_000, "paused".into()), "a different key queues beside it");
+        assert!(!q.enqueue(8, 5_000, 100_000, "paused".into(), 0), "a different key queues beside it");
         assert_eq!(q.pending_len(), 2, "19 reports for rk 7 collapse to the latest one");
         let (submitted, coalesced, processed, workers) = q.stats();
         assert_eq!((submitted, coalesced, processed), (21, 19, 0));
@@ -13272,6 +13531,129 @@ mod account_progress_tests {
         let unbound = plx_stremio::nuvio::WatchProgress { content_id: "tt-pull-unbound".into(), video_id: "tt-pull-unbound".into(), ..entry.clone() };
         assert!(shim.pull_row_key(&unbound, 40).is_some());
         assert!(ACCOUNT_WATCH_RESOLVES.load(std::sync::atomic::Ordering::SeqCst) > before);
+    }
+
+    /// The duplicate-id-form bug, both directions: a title interned locally in
+    /// one id form (`tmdb:…` from a catalog, `tt…` from an addon) and pulled
+    /// back in the other must resolve to the SAME local key — the scrobbled
+    /// one, tombstone stamp and all — never a fresh key stamped 0. The TMDB
+    /// resolution is seeded into the identity cache so the test needs no
+    /// network; on a device the same cache is filled by TMDB itself.
+    #[test]
+    fn a_pulled_row_in_the_other_id_form_reuses_the_scrobbled_key() {
+        let _serial = watch_rows_serial();
+        let shim = Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default());
+        {
+            let mut cache = shim.imdb_ids.lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(("movie".into(), "tmdb:990001".into()), Some("tt9900001".into()));
+            cache.insert(("movie".into(), "tmdb:990002".into()), Some("tt9900002".into()));
+        }
+        // tmdb-local, tt-pulled: a catalog key mark-watched, the account row in tt form.
+        let rk_a = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tmdb:990001".into() });
+        shim.watch.progress(rk_a, 4000, 10_000, None);
+        let push_a = shim.watch.get(rk_a).last_viewed_at;
+        shim.watch.scrobble(rk_a, true);
+        let tomb_a = shim.watch.get(rk_a).last_viewed_at;
+        let tt_row = plx_stremio::nuvio::WatchProgress {
+            content_id: "tt9900001".into(), content_type: "movie".into(), video_id: "tt9900001".into(),
+            season: None, episode: None, position: 4000, duration: 10_000, last_watched: tomb_a * 1000,
+        };
+        assert_eq!(shim.pull_row_key(&tt_row, tomb_a), Some(rk_a),
+            "the tt-form row resolves to the tmdb-form scrobbled key, not a duplicate");
+        assert_eq!(
+            shim.keys.existing_key_of(&Ident::Title { type_: "movie".into(), id: "tt9900001".into() }),
+            None, "no tt-form duplicate was interned"
+        );
+        // And the pre-scrobble push at its own stamp loses on that key.
+        assert!(!shim.watch.merge_remote(rk_a, 4000, 10_000, push_a, None));
+        assert_eq!((shim.watch.get(rk_a).view_count, shim.watch.get(rk_a).offset_ms), (1, 0));
+
+        // tt-local, tmdb-pulled: an addon key mark-unwatched, the row in tmdb form.
+        let rk_b = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt9900002".into() });
+        shim.watch.progress(rk_b, 4000, 10_000, None);
+        let push_b = shim.watch.get(rk_b).last_viewed_at;
+        shim.watch.scrobble(rk_b, false);
+        let tomb_b = shim.watch.get(rk_b).last_viewed_at;
+        let tmdb_row = plx_stremio::nuvio::WatchProgress {
+            content_id: "tmdb:990002".into(), content_type: "movie".into(), video_id: "tmdb:990002".into(),
+            season: None, episode: None, position: 4000, duration: 10_000, last_watched: tomb_b * 1000,
+        };
+        assert_eq!(shim.pull_row_key(&tmdb_row, tomb_b), Some(rk_b),
+            "the tmdb-form row resolves to the tt-form scrobbled key, not a duplicate");
+        assert_eq!(
+            shim.keys.existing_key_of(&Ident::Title { type_: "movie".into(), id: "tmdb:990002".into() }),
+            None, "no tmdb-form duplicate was interned"
+        );
+        assert!(!shim.watch.merge_remote(rk_b, 4000, 10_000, push_b, None));
+        assert_eq!((shim.watch.get(rk_b).view_count, shim.watch.get(rk_b).offset_ms), (0, 0));
+    }
+
+    /// A timeline report queued before a scrobble but processed after it must
+    /// not re-apply its stale position — neither locally nor to the account.
+    /// Deterministic: the report is enqueued with no worker running, the
+    /// scrobble lands, then the worker starts.
+    #[test]
+    fn a_timeline_report_queued_before_a_scrobble_does_not_reapply() {
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt-timeline-gen".into() });
+        shim.watch.progress(rk, 1000, 100_000, None);
+        let gen = shim.watch.scrobble_generation();
+        assert!(shim.timeline.enqueue(rk, 5000, 100_000, "paused".into(), gen));
+        shim.watch.scrobble(rk, false);
+        shim.spawn_timeline_worker();
+        shim.timeline_drain();
+        assert_eq!(shim.watch.get(rk).offset_ms, 0, "the stale queued report was dropped");
+        // A report submitted after the scrobble applies normally.
+        shim.submit_timeline(rk, 7000, 100_000, "paused".into());
+        shim.timeline_drain();
+        assert_eq!(shim.watch.get(rk).offset_ms, 7000);
+    }
+
+    /// Pulled watched rows resolve through the same canonical keys as resume
+    /// points, lose to a newer local tombstone, and name episodes by
+    /// season/episode. A whole-series row names no leaf and is skipped.
+    #[test]
+    fn a_watched_row_resolves_to_the_canonical_local_key() {
+        let _serial = watch_rows_serial();
+        let shim = Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default());
+        {
+            let mut cache = shim.imdb_ids.lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(("movie".into(), "tmdb:990003".into()), Some("tt9900003".into()));
+        }
+        let rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tmdb:990003".into() });
+        shim.watch.progress(rk, 4000, 10_000, None);
+        let push_stamp = shim.watch.get(rk).last_viewed_at;
+        shim.watch.scrobble(rk, false);
+        let older = plx_stremio::nuvio::WatchedItem {
+            content_id: "tt9900003".into(), content_type: "movie".into(), title: None,
+            season: None, episode: None, watched_at: push_stamp * 1000,
+        };
+        assert_eq!(shim.watched_row_key(&older, push_stamp), None,
+            "an older watched row loses to the unwatched tombstone on the deduped key");
+        assert_eq!(
+            shim.keys.existing_key_of(&Ident::Title { type_: "movie".into(), id: "tt9900003".into() }),
+            None, "resolving the losing row interned no duplicate"
+        );
+        let newer_stamp = push_stamp + 3600;
+        let newer = plx_stremio::nuvio::WatchedItem { watched_at: newer_stamp * 1000, ..older.clone() };
+        assert_eq!(shim.watched_row_key(&newer, newer_stamp), Some((rk, "tt9900003".into())));
+
+        // An episode watched row resolves through the series meta to the episode key.
+        let series = crate::shim_fake::FAKE_SERIES_ID;
+        let ep_rk = shim.episode_key(series, &format!("{series}:1:2"));
+        shim.watch.progress(ep_rk, 1000, 100_000, None);
+        let ep_stamp = shim.watch.get(ep_rk).last_viewed_at;
+        let ep_row = plx_stremio::nuvio::WatchedItem {
+            content_id: series.into(), content_type: "series".into(), title: None,
+            season: Some(1), episode: Some(2), watched_at: (ep_stamp + 60) * 1000,
+        };
+        assert_eq!(
+            shim.watched_row_key(&ep_row, ep_stamp + 60),
+            Some((ep_rk, format!("{series}:1:2")))
+        );
+        // A whole-series watched row names no leaf key.
+        let whole = plx_stremio::nuvio::WatchedItem { season: None, episode: None, ..ep_row.clone() };
+        assert_eq!(shim.watched_row_key(&whole, ep_stamp + 60), None);
     }
 }
 

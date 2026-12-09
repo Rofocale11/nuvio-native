@@ -992,10 +992,18 @@ pub struct WatchProgress {
 impl WatchProgress {
     /// Nuvio keys a film by its `content_id` and an episode by `content_id_s{season}e{episode}`.
     pub fn progress_key(&self) -> String {
-        match (self.season, self.episode) {
-            (Some(s), Some(e)) => format!("{}_s{}e{}", self.content_id, s, e),
-            _ => self.content_id.clone(),
-        }
+        watch_progress_key(&self.content_id, self.season, self.episode)
+    }
+}
+
+/// The `progress_key` Nuvio keys a resume point by: the film's `content_id`, or
+/// `content_id_s{season}e{episode}` for an episode. The delete RPC takes this
+/// key rather than the entry fields, so callers build it from the same
+/// identity they pushed the entry under.
+pub fn watch_progress_key(content_id: &str, season: Option<i64>, episode: Option<i64>) -> String {
+    match (season, episode) {
+        (Some(s), Some(e)) => format!("{content_id}_s{s}e{e}"),
+        _ => content_id.to_string(),
     }
 }
 
@@ -1051,6 +1059,143 @@ fn opt_i64_field(v: &Value, keys: &[&str]) -> Option<i64> {
         Value::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }))
+}
+
+/// One watched-history row. `watched_at` is unix milliseconds, as
+/// `sync_push_watched_items` takes it and `sync_pull_watched_items` returns
+/// it. A series episode carries its season/episode; a film carries neither.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WatchedItem {
+    pub content_id: String,
+    pub content_type: String, // "movie" | "series"
+    pub title: Option<String>,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub watched_at: i64,
+}
+
+/// The identity a watched-history delete names: a film by `content_id`, an
+/// episode by `content_id` plus season/episode (the documented key shape
+/// carries no `content_type`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WatchedKey {
+    pub content_id: String,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+}
+
+pub fn push_watched_items(session: &Session, profile: &str, items: &[WatchedItem]) -> Result<()> {
+    if items.is_empty() { return Ok(()); }
+    let c = require_config()?;
+    let (path, payload) = watched_push_body(profile, items)?;
+    ok(call(&c, "POST", path, Some(&session.access_token), Some(&payload))?)?;
+    Ok(())
+}
+
+fn watched_push_body(profile: &str, items: &[WatchedItem]) -> Result<(&'static str, Value)> {
+    let pid = library_profile(profile)?;
+    if items.len() > 50 { return Err(Error::Parse("watched items batch too large".into())); }
+    let mut rows = Vec::with_capacity(items.len());
+    for it in items {
+        if !matches!(it.content_type.as_str(), "movie" | "series") || !watch_id_ok(&it.content_id) {
+            return Err(Error::Parse("invalid watched item".into()));
+        }
+        // The documented examples omit `title`/`season`/`episode` when they do
+        // not apply (a film has no season), so absent fields stay absent.
+        let mut row = json!({
+            "content_id":it.content_id,"content_type":it.content_type,"watched_at":it.watched_at
+        });
+        if let Some(title) = &it.title { row["title"] = json!(title); }
+        if let Some(s) = it.season { row["season"] = json!(s); }
+        if let Some(e) = it.episode { row["episode"] = json!(e); }
+        rows.push(row);
+    }
+    Ok(("/rest/v1/rpc/sync_push_watched_items", json!({"p_profile_id":pid,"p_items":rows})))
+}
+
+pub fn delete_watched_items(session: &Session, profile: &str, keys: &[WatchedKey]) -> Result<()> {
+    if keys.is_empty() { return Ok(()); }
+    let c = require_config()?;
+    let (path, payload) = watched_delete_body(profile, keys)?;
+    ok(call(&c, "POST", path, Some(&session.access_token), Some(&payload))?)?;
+    Ok(())
+}
+
+fn watched_delete_body(profile: &str, keys: &[WatchedKey]) -> Result<(&'static str, Value)> {
+    let pid = library_profile(profile)?;
+    if keys.len() > 50 { return Err(Error::Parse("watched keys batch too large".into())); }
+    let mut rows = Vec::with_capacity(keys.len());
+    for k in keys {
+        if !watch_id_ok(&k.content_id) {
+            return Err(Error::Parse("invalid watched key".into()));
+        }
+        let mut row = json!({"content_id":k.content_id});
+        if let Some(s) = k.season { row["season"] = json!(s); }
+        if let Some(e) = k.episode { row["episode"] = json!(e); }
+        rows.push(row);
+    }
+    Ok(("/rest/v1/rpc/sync_delete_watched_items", json!({"p_profile_id":pid,"p_keys":rows})))
+}
+
+/// Delete resume points by `progress_key` (see [`watch_progress_key`]). One key
+/// uses the documented single shape (`p_progress_key`); more use `p_keys`.
+pub fn delete_watch_progress(session: &Session, profile: &str, progress_keys: &[String]) -> Result<()> {
+    if progress_keys.is_empty() { return Ok(()); }
+    let c = require_config()?;
+    let (path, payload) = delete_progress_body(profile, progress_keys)?;
+    ok(call(&c, "POST", path, Some(&session.access_token), Some(&payload))?)?;
+    Ok(())
+}
+
+fn delete_progress_body(profile: &str, progress_keys: &[String]) -> Result<(&'static str, Value)> {
+    let pid = library_profile(profile)?;
+    if progress_keys.len() > 50 { return Err(Error::Parse("watch progress delete batch too large".into())); }
+    if progress_keys.iter().any(|k| !watch_id_ok(k)) {
+        return Err(Error::Parse("invalid watch progress key".into()));
+    }
+    let body = if progress_keys.len() == 1 {
+        json!({"p_profile_id":pid,"p_progress_key":progress_keys[0]})
+    } else {
+        json!({"p_profile_id":pid,"p_keys":progress_keys})
+    };
+    Ok(("/rest/v1/rpc/sync_delete_watch_progress", body))
+}
+
+/// The profile's watched history, newest first. Pages of 500 until a short
+/// page; the page count is bounded so a pathological history cannot keep a
+/// boot pull going forever — the newest pages are the ones that matter.
+pub fn pull_watched_items(session: &Session, profile: &str) -> Result<Vec<WatchedItem>> {
+    let c = require_config()?;
+    let pid = library_profile(profile)?;
+    let mut out = Vec::new();
+    for page in 1..=20u32 {
+        let v = ok(call(&c, "POST", "/rest/v1/rpc/sync_pull_watched_items", Some(&session.access_token),
+            Some(&json!({"p_profile_id":pid,"p_page":page,"p_page_size":500})))?)?;
+        // A non-array is a backend change, not an empty history (as for progress).
+        if !v.is_array() { return Err(Error::Parse("invalid watched items page".into())); }
+        let rows = v.as_array().into_iter().flatten();
+        let mut page_len = 0usize;
+        for r in rows {
+            page_len += 1;
+            if let Some(item) = watched_item_row(r) { out.push(item); }
+        }
+        if page_len < 500 { break; }
+    }
+    Ok(out)
+}
+
+fn watched_item_row(v: &Value) -> Option<WatchedItem> {
+    let content_id = str_field(v, &["content_id", "contentId"]);
+    let content_type = str_field(v, &["content_type", "contentType"]);
+    if content_id.is_empty() || !matches!(content_type.as_str(), "movie" | "series") { return None; }
+    let title = str_field(v, &["title"]);
+    Some(WatchedItem {
+        content_id, content_type,
+        title: (!title.is_empty()).then_some(title),
+        season: opt_i64_field(v, &["season", "season_number"]),
+        episode: opt_i64_field(v, &["episode", "episode_number"]),
+        watched_at: i64_field(v, &["watched_at", "watchedAt"]),
+    })
 }
 
 fn watch_progress_row(v: &Value) -> Option<WatchProgress> {
@@ -1130,6 +1275,89 @@ mod progress_tests {
                 season:Some(1), episode:Some(2), position:4000, duration:5000, last_watched:6000 },
         ]);
         assert!(i64_field(&json!({"lastWatched":"6000"}), &["last_watched","lastWatched"]) == 6000);
+    }
+    fn watched() -> WatchedItem {
+        WatchedItem { content_id:"tt0133093".into(), content_type:"movie".into(), title:None,
+            season:None, episode:None, watched_at:1_700_000_000_000 }
+    }
+    #[test]
+    fn watched_push_body_is_profile_scoped_and_omits_absent_fields() {
+        let (path, body) = watched_push_body("2", &[watched()]).unwrap();
+        assert_eq!(path, "/rest/v1/rpc/sync_push_watched_items");
+        assert_eq!(body["p_profile_id"], 2);
+        assert_eq!(body["p_items"][0], json!({
+            "content_id":"tt0133093","content_type":"movie","watched_at":1_700_000_000_000i64
+        }));
+        let ep = WatchedItem { content_id:"tt0944947".into(), content_type:"series".into(),
+            title:Some("Winter Is Coming".into()), season:Some(1), episode:Some(2),
+            watched_at:1_700_000_000_000 };
+        let (_, body) = watched_push_body("2", &[ep]).unwrap();
+        assert_eq!(body["p_items"][0], json!({
+            "content_id":"tt0944947","content_type":"series","title":"Winter Is Coming",
+            "season":1,"episode":2,"watched_at":1_700_000_000_000i64
+        }));
+    }
+    #[test]
+    fn watched_bodies_refuse_bad_rows_and_oversized_batches_before_any_request() {
+        let session = Session { access_token:String::new(), refresh_token:String::new(), user_id:String::new(), expires_at_unix:0 };
+        assert!(push_watched_items(&session, "not-a-profile", &[]).is_ok());
+        assert!(delete_watched_items(&session, "not-a-profile", &[]).is_ok());
+        assert!(delete_watch_progress(&session, "not-a-profile", &[]).is_ok());
+        assert!(matches!(watched_push_body("0", &[watched()]), Err(Error::Parse(_))));
+        let mut it = watched(); it.content_type = "episode".into();
+        assert!(matches!(watched_push_body("1", &[it]), Err(Error::Parse(_))));
+        let mut it = watched(); it.content_id = String::new();
+        assert!(matches!(watched_push_body("1", &[it]), Err(Error::Parse(_))));
+        assert!(matches!(watched_push_body("1", &vec![watched(); 51]), Err(Error::Parse(_))));
+        assert!(watched_push_body("1", &vec![watched(); 50]).is_ok());
+        let bad_key = WatchedKey { content_id: "a\u{7}".into(), season: None, episode: None };
+        assert!(matches!(watched_delete_body("1", &[bad_key]), Err(Error::Parse(_))));
+        let key = WatchedKey { content_id: "tt0944947".into(), season: Some(1), episode: Some(2) };
+        assert!(matches!(watched_delete_body("1", &vec![key; 51]), Err(Error::Parse(_))));
+    }
+    #[test]
+    fn watched_delete_body_names_episodes_by_season_and_episode() {
+        let keys = vec![
+            WatchedKey { content_id:"tt0133093".into(), season:None, episode:None },
+            WatchedKey { content_id:"tt0944947".into(), season:Some(1), episode:Some(2) },
+        ];
+        let (path, body) = watched_delete_body("3", &keys).unwrap();
+        assert_eq!(path, "/rest/v1/rpc/sync_delete_watched_items");
+        assert_eq!(body["p_profile_id"], 3);
+        assert_eq!(body["p_keys"], json!([
+            {"content_id":"tt0133093"},
+            {"content_id":"tt0944947","season":1,"episode":2}
+        ]));
+    }
+    #[test]
+    fn delete_progress_body_uses_the_single_key_shape_for_one_key() {
+        let (path, body) = delete_progress_body("1", &["tt0944947_s1e2".into()]).unwrap();
+        assert_eq!(path, "/rest/v1/rpc/sync_delete_watch_progress");
+        assert_eq!(body, json!({"p_profile_id":1,"p_progress_key":"tt0944947_s1e2"}));
+        let (path, body) = delete_progress_body("1", &["tt0133093".into(), "tt0944947_s1e2".into()]).unwrap();
+        assert_eq!(path, "/rest/v1/rpc/sync_delete_watch_progress");
+        assert_eq!(body, json!({"p_profile_id":1,"p_keys":["tt0133093","tt0944947_s1e2"]}));
+        assert!(matches!(delete_progress_body("0", &["tt0133093".into()]), Err(Error::Parse(_))));
+        assert!(matches!(delete_progress_body("1", &[String::new()]), Err(Error::Parse(_))));
+        assert!(matches!(delete_progress_body("1", &vec!["tt0133093".to_string(); 51]), Err(Error::Parse(_))));
+        assert_eq!(watch_progress_key("tt0944947", Some(1), Some(2)), "tt0944947_s1e2");
+        assert_eq!(watch_progress_key("tt0133093", None, None), "tt0133093");
+    }
+    #[test]
+    fn watched_rows_map_both_spellings_and_drop_malformed_rows() {
+        let page = json!([
+            {"content_id":"tt0133093","content_type":"movie","title":"The Matrix","watched_at":3000},
+            {"contentId":"tt0944947","contentType":"series","season":1,"episode":2,"watchedAt":"6000"},
+            {"content_id":"","content_type":"movie","watched_at":1},
+            {"content_id":"tt1","content_type":"episode","watched_at":1}
+        ]);
+        let rows: Vec<_> = page.as_array().unwrap().iter().filter_map(watched_item_row).collect();
+        assert_eq!(rows, vec![
+            WatchedItem { content_id:"tt0133093".into(), content_type:"movie".into(),
+                title:Some("The Matrix".into()), season:None, episode:None, watched_at:3000 },
+            WatchedItem { content_id:"tt0944947".into(), content_type:"series".into(),
+                title:None, season:Some(1), episode:Some(2), watched_at:6000 },
+        ]);
     }
 }
 

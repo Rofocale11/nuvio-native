@@ -206,6 +206,28 @@ impl Keys {
         let i = usize::try_from(key - FIRST_KEY).ok()?;
         g.by_key.get(i).cloned()
     }
+
+    /// The key already interned for `ident`, without claiming a new slot. The
+    /// account pull uses this (plus the snapshot below) to reuse the local key
+    /// a title was first interned under instead of interning a second key for
+    /// the same title in its other id form (`tmdb:…` vs `tt…`).
+    pub fn existing_key_of(&self, ident: &Ident) -> Option<i64> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.by_ident.get(ident).copied()
+    }
+
+    /// A snapshot of every interned `(key, ident)` pair, in slot order. Only
+    /// the account pull's canonical-equivalence scan reads this, off the
+    /// request path; the snapshot is cloned so no lock is held while the
+    /// caller canonicalises idents (which can resolve through TMDB).
+    pub fn existing_idents(&self) -> Vec<(i64, Ident)> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.by_key
+            .iter()
+            .enumerate()
+            .map(|(i, ident)| (FIRST_KEY + i as i64, ident.clone()))
+            .collect()
+    }
 }
 
 /// One item's watch state. Times in ms, stamps in unix seconds.
@@ -275,6 +297,17 @@ pub struct RemoteWatchMerge {
     pub video_id: String,
 }
 
+/// One pulled account watched-history row, applied by `merge_watched_remotes`
+/// in one locked batch and one durable write. A watched row carries no
+/// position: landing it ends any local resume point for the key.
+pub struct RemoteWatchedMerge {
+    pub key: i64,
+    /// The account's `watched_at` in unix seconds.
+    pub last_viewed_at: i64,
+    pub content_id: String,
+    pub video_id: String,
+}
+
 struct WatchInner {
     /// Shared so a save snapshot is an `Arc` clone, not a serialize-under-lock:
     /// mutation goes through `Arc::make_mut`, which copies the file only when
@@ -310,6 +343,12 @@ struct WatchShared {
     writes: AtomicU64,
     saver_failed: AtomicBool,
     debounce: Duration,
+    /// Bumped by every transition that ends a resume point (scrobble either
+    /// way, Continue Watching removal, a landed remote watched row). A
+    /// timeline report queued before the bump but processed after it must not
+    /// re-apply its now-stale position; the timeline worker compares the
+    /// generation it captured at submit time against this counter.
+    scrobble_gen: AtomicU64,
 }
 
 impl WatchShared {
@@ -510,6 +549,7 @@ impl WatchState {
             writes: AtomicU64::new(0),
             saver_failed: AtomicBool::new(false),
             debounce: WATCH_SAVE_DEBOUNCE,
+            scrobble_gen: AtomicU64::new(0),
         });
         let saver_handle = {
             let saver_shared = Arc::clone(&shared);
@@ -877,6 +917,58 @@ impl WatchState {
         applied
     }
 
+    /// Batch-apply pulled watched-history rows: one locked pass, one
+    /// synchronous off-lock flush, mirroring `merge_remotes_and_bind`. The
+    /// guard is stricter than the resume-point merge — a remote watched row
+    /// lands only when its stamp is STRICTLY newer than the local stamp, so a
+    /// local mark-unwatched/removal tombstone (stamped when the viewer acted)
+    /// always beats an older account watched row, and a landed row mirrors
+    /// the local >=90% rule: `view_count` at least 1, no resume point left.
+    /// Only rows that land bind their account key. Returns how many landed.
+    pub fn merge_watched_remotes(&self, merges: &[RemoteWatchedMerge]) -> usize {
+        let mut applied = 0usize;
+        let mut changed_any = false;
+        {
+            let mut inner = self.shared.lock_inner_mutation();
+            for m in merges {
+                let ks = m.key.to_string();
+                let cur_stamp = inner.file.items.get(&ks).map(|w| w.last_viewed_at).unwrap_or(0);
+                if m.last_viewed_at <= cur_stamp {
+                    continue;
+                }
+                applied += 1;
+                let bind_key = format!("{}|{}", m.content_id, m.video_id);
+                let bind_changed = inner.file.account_keys.get(&bind_key) != Some(&m.key);
+                let item_changed = match inner.file.items.get(&ks) {
+                    None => true,
+                    Some(w) => {
+                        w.offset_ms != 0
+                            || w.view_count < 1
+                            || w.last_viewed_at != m.last_viewed_at
+                            || w.last_stream.is_some()
+                    }
+                };
+                if item_changed || bind_changed {
+                    changed_any = true;
+                    let file = Arc::make_mut(&mut inner.file);
+                    let w = file.items.entry(ks).or_default();
+                    w.offset_ms = 0;
+                    if w.view_count < 1 {
+                        w.view_count = 1;
+                    }
+                    w.last_viewed_at = m.last_viewed_at;
+                    w.last_stream = None;
+                    file.account_keys.insert(bind_key, m.key);
+                }
+            }
+        }
+        if changed_any {
+            self.bump_scrobble_generation();
+            self.shared.flush();
+        }
+        applied
+    }
+
     /// Remember which local item an account resume point was pushed under.
     /// Binding the already-bound key is a no-op with no write at all — the
     /// push path re-binds on every (throttled) push.
@@ -896,9 +988,48 @@ impl WatchState {
         }
     }
 
+    /// Batch form of [`bind_account_key`](Self::bind_account_key): one locked
+    /// pass over every `(content_id, video_id, key)` bind and at most one
+    /// synchronous flush, for a whole-season scrobble's account push.
+    pub fn bind_account_keys(&self, binds: &[(String, String, i64)]) {
+        let changed = {
+            let mut inner = self.shared.lock_inner_mutation();
+            let mut changed = false;
+            let mut made_mut = false;
+            for (content_id, video_id, key) in binds {
+                let bind_key = format!("{content_id}|{video_id}");
+                if inner.file.account_keys.get(&bind_key) == Some(key) {
+                    continue;
+                }
+                changed = true;
+                if !made_mut {
+                    let _ = Arc::make_mut(&mut inner.file);
+                    made_mut = true;
+                }
+                let file = Arc::get_mut(&mut inner.file).expect("made unique above");
+                file.account_keys.insert(bind_key, *key);
+            }
+            changed
+        };
+        if changed {
+            self.shared.flush();
+        }
+    }
+
     pub fn account_key(&self, content_id: &str, video_id: &str) -> Option<i64> {
         let g = self.shared.lock_inner();
         g.file.account_keys.get(&format!("{content_id}|{video_id}")).copied()
+    }
+
+    /// The current resume-point-ending generation (see `WatchShared::scrobble_gen`).
+    /// The timeline worker drops a queued report whose captured generation no
+    /// longer matches, instead of resurrecting the position it carried.
+    pub fn scrobble_generation(&self) -> u64 {
+        self.shared.scrobble_gen.load(Ordering::SeqCst)
+    }
+
+    fn bump_scrobble_generation(&self) {
+        self.shared.scrobble_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn scrobble(&self, key: i64, watched: bool) {
@@ -928,6 +1059,8 @@ impl WatchState {
                     continue;
                 }
                 changed = true;
+                let prev_stamp =
+                    inner.file.items.get(&ks).map(|w| w.last_viewed_at).unwrap_or(0);
                 if !made_mut {
                     let _ = Arc::make_mut(&mut inner.file);
                     made_mut = true;
@@ -935,17 +1068,28 @@ impl WatchState {
                 let file = Arc::get_mut(&mut inner.file).expect("made unique above");
                 let w = file.items.entry(ks).or_default();
                 w.offset_ms = 0;
+                // The transition stamp must be strictly newer than the stamp of the
+                // resume point the account last saw from this device: merge ties go
+                // to the remote side, so a mark made in the same second as that push
+                // would otherwise lose to the push's own echo and the title would
+                // re-enter Continue Watching. `now` alone ties in that second, hence
+                // the `prev + 1` floor. The row carries no resume point any more
+                // (`offset_ms == 0` above), so this stamp never affects the
+                // Continue Watching ordering, which only sorts live resume points.
+                let transition_stamp = stamp.max(prev_stamp.saturating_add(1));
                 if watched {
                     w.view_count += 1;
-                    w.last_viewed_at = stamp;
+                    w.last_viewed_at = transition_stamp;
                     w.last_stream = None;
                 } else {
                     w.view_count = 0;
+                    w.last_viewed_at = transition_stamp;
                 }
             }
             changed
         };
         if changed {
+            self.bump_scrobble_generation();
             self.shared.flush();
         }
     }
@@ -964,11 +1108,19 @@ impl WatchState {
                 if let Some(w) = file.items.get_mut(&ks) {
                     w.offset_ms = 0;
                     w.last_stream = None;
+                    // Removal tombstone, as in `scrobble_many`: strictly newer
+                    // than the stamp of the resume point being removed, so the
+                    // account's pre-removal push loses the merge tie instead of
+                    // bringing the card back. The row is out of Continue
+                    // Watching (`offset_ms == 0`), so the ordering is unaffected.
+                    let prev_stamp = w.last_viewed_at;
+                    w.last_viewed_at = now_secs().max(prev_stamp.saturating_add(1));
                 }
             }
             changed
         };
         if changed {
+            self.bump_scrobble_generation();
             // A removal is correctness-critical (the card must not reappear
             // after a crash), so it flushes synchronously like a scrobble.
             self.shared.flush();
@@ -2003,6 +2155,145 @@ mod tests {
         w.scrobble(8, true);
         assert!(w.merge_remote(8, 2000, 10_000, now_secs() + 60, None));
         assert_eq!((w.get(8).view_count, w.get(8).offset_ms), (1, 2000));
+    }
+
+    /// Regression: `progress(7, 40%)` is pushed to the account with the local stamp as its
+    /// `last_watched`; a later manual mark-unwatched must supersede that push, so the pull of
+    /// the pre-scrobble row at exactly that stamp cannot resurrect key 7 into Continue Watching.
+    /// The tie is the point: merge ties go to the remote side, so the unwatched tombstone has
+    /// to carry a stamp strictly newer than the push it supersedes, even in the same second.
+    #[test]
+    fn an_unwatched_tombstone_beats_the_pre_scrobble_push_at_the_same_stamp() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        w.progress(7, 4000, 10_000, Some(serde_json::json!({"ratingKey": "7"})));
+        let push_stamp = w.get(7).last_viewed_at;
+        assert_eq!(w.in_progress().len(), 1);
+        w.scrobble(7, false);
+        let tombstone = w.get(7);
+        assert_eq!((tombstone.offset_ms, tombstone.view_count), (0, 0));
+        assert!(
+            tombstone.last_viewed_at > push_stamp,
+            "the unwatched tombstone must be strictly newer than the push it supersedes \
+             (stamp {} vs push {})",
+            tombstone.last_viewed_at,
+            push_stamp
+        );
+        assert!(w.in_progress().is_empty());
+        // The pre-scrobble push comes back at its own stamp: it must not re-enter.
+        let _ = w.merge_remote(7, 4000, 10_000, push_stamp, None);
+        assert_eq!(w.get(7).offset_ms, 0, "the stale push must not resurrect the resume point");
+        assert!(w.in_progress().is_empty(), "key 7 must stay out of Continue Watching");
+    }
+
+    /// Same tie, through the batch pull merge (`merge_remotes_and_bind`) the account pull uses.
+    #[test]
+    fn an_unwatched_tombstone_beats_the_pre_scrobble_push_in_the_batch_merge() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        w.progress(7, 4000, 10_000, Some(serde_json::json!({"ratingKey": "7"})));
+        let push_stamp = w.get(7).last_viewed_at;
+        w.scrobble(7, false);
+        let applied = w.merge_remotes_and_bind(&[RemoteWatchMerge {
+            key: 7,
+            offset_ms: 4000,
+            duration_ms: 10_000,
+            last_viewed_at: push_stamp,
+            row: None,
+            content_id: "tt0133093".into(),
+            video_id: "tt0133093".into(),
+        }]);
+        assert_eq!(applied, 0, "the pre-scrobble push loses to the tombstone");
+        assert_eq!(w.get(7).offset_ms, 0);
+        assert!(w.in_progress().is_empty());
+    }
+
+    /// Control for the tombstone: a watched scrobble still stamps at once and a genuinely
+    /// newer remote resume point still lands on the finished title, keeping its view count.
+    #[test]
+    fn a_watched_scrobble_keeps_existing_merge_semantics_for_newer_rows() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        w.progress(9, 4000, 10_000, Some(serde_json::json!({"ratingKey": "9"})));
+        let push_stamp = w.get(9).last_viewed_at;
+        w.scrobble(9, true);
+        assert_eq!((w.get(9).view_count, w.get(9).offset_ms), (1, 0));
+        // The pre-scrobble push at its own stamp does not resurrect the finished title either:
+        // the watched transition supersedes it exactly like the unwatched tombstone.
+        let _ = w.merge_remote(9, 4000, 10_000, push_stamp, None);
+        assert_eq!(w.get(9).offset_ms, 0, "the watched transition beats its own pre-scrobble push");
+        // But a newer remote row is a later viewing decision and still lands.
+        assert!(w.merge_remote(9, 2000, 10_000, push_stamp + 3600, None));
+        assert_eq!((w.get(9).view_count, w.get(9).offset_ms), (1, 2000));
+    }
+
+    /// Remove-from-Continue-Watching control: `clear_progress` at the same stamp as the
+    /// pre-removal push must win the tie, or the removed card comes back on the next pull.
+    #[test]
+    fn a_cleared_resume_point_beats_its_pre_removal_push_at_the_same_stamp() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        w.progress(10, 4000, 10_000, Some(serde_json::json!({"ratingKey": "10"})));
+        let push_stamp = w.get(10).last_viewed_at;
+        w.clear_progress(10);
+        assert!(
+            w.get(10).last_viewed_at > push_stamp,
+            "the removal tombstone must be strictly newer than the push it supersedes"
+        );
+        assert!(w.in_progress().is_empty());
+        let _ = w.merge_remote(10, 4000, 10_000, push_stamp, None);
+        assert_eq!(w.get(10).offset_ms, 0, "the pre-removal push must not bring the card back");
+        assert!(w.in_progress().is_empty());
+    }
+
+    /// A strictly newer remote watched row ends a stale local resume point (the
+    /// >=90% local rule mirrored); an older or equal one — in particular one
+    /// older than a local unwatched tombstone — lands nothing and binds nothing.
+    #[test]
+    fn a_remote_watched_row_needs_a_strictly_newer_stamp_to_land() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        w.progress(20, 4000, 10_000, Some(serde_json::json!({"ratingKey": "20"})));
+        let local_stamp = w.get(20).last_viewed_at;
+        // Equal stamp: not strictly newer, does not land.
+        let equal = vec![RemoteWatchedMerge {
+            key: 20, last_viewed_at: local_stamp,
+            content_id: "tt-rw".into(), video_id: "tt-rw".into(),
+        }];
+        assert_eq!(w.merge_watched_remotes(&equal), 0, "a tie does not land a watched row");
+        assert_eq!(w.get(20).offset_ms, 4000);
+        // Strictly newer: lands, clears the resume point, view_count at least 1, binds.
+        let newer = vec![RemoteWatchedMerge {
+            key: 20, last_viewed_at: local_stamp + 3600,
+            content_id: "tt-rw".into(), video_id: "tt-rw".into(),
+        }];
+        assert_eq!(w.merge_watched_remotes(&newer), 1);
+        let got = w.get(20);
+        assert_eq!((got.view_count, got.offset_ms, got.last_viewed_at), (1, 0, local_stamp + 3600));
+        assert!(w.in_progress().is_empty());
+        assert_eq!(w.account_key("tt-rw", "tt-rw"), Some(20));
+
+        // A local unwatched tombstone beats an older remote watched row.
+        w.progress(21, 4000, 10_000, Some(serde_json::json!({"ratingKey": "21"})));
+        let push_stamp = w.get(21).last_viewed_at;
+        w.scrobble(21, false);
+        let older = vec![RemoteWatchedMerge {
+            key: 21, last_viewed_at: push_stamp,
+            content_id: "tt-older".into(), video_id: "tt-older".into(),
+        }];
+        assert_eq!(w.merge_watched_remotes(&older), 0, "the tombstone beats the older watched row");
+        assert_eq!(w.get(21).view_count, 0);
+        assert_eq!(w.account_key("tt-older", "tt-older"), None, "a losing row binds nothing");
     }
 
     #[test]

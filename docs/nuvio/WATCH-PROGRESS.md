@@ -30,10 +30,14 @@ the account as a second store behind those two endpoints.
 | boot pull and sink installation | `rust-modules/pmsshim/src/shim_core.rs` |
 | Home's re-read and deck adoption | `rust-modules/src/app/{nuvio,boot,run}.rs`, `rust-modules/data/src/stores/deck.rs` |
 
-## The two RPCs
+## The RPCs
 
-Both are Supabase functions on the same backend as My List, and both take `p_profile_id`, parsed by
+All are Supabase functions on the same backend as My List, and all take `p_profile_id`, parsed by
 the same `library_profile` guard, so a malformed profile is refused before a request is made.
+Schemas below are the server API's documented shapes (`docs/server-api` on nuvio.tv); its
+examples name content by `tmdb:` ids throughout, so a `tmdb:` string is an opaque content id the
+server accepts — the shim still prefers the IMDb form whenever one resolves (see Identity) and
+keeps the `tmdb:` fallback identical across every RPC rather than inventing a per-RPC rule.
 
 - `sync_push_watch_progress` takes `p_entries`, at most 50 rows: `content_id`, `content_type`
   (`movie` | `series`), `video_id`, `season`, `episode`, `position`, `duration`, `last_watched`
@@ -43,6 +47,15 @@ the same `library_profile` guard, so a malformed profile is refused before a req
   in both `snake_case` and `camelCase` because the function's return type is not pinned to one.
   A reply that is not an array is a parse error, not an empty history — silently calling a backend
   change "nothing watched" would hide it.
+- `sync_push_watched_items` takes `p_items`, at most 50 rows (the shim account layer chunks a
+  whole-season mark into 50-row calls): `content_id`, `content_type`, `watched_at` (ms), and
+  `title`/`season`/`episode` only when they apply. Upsert-only, non-destructive.
+- `sync_delete_watched_items` takes `p_keys`: `content_id` plus `season`/`episode` for an episode.
+- `sync_delete_watch_progress` takes one `p_progress_key`, or `p_keys` for a batch. This is the
+  Continue Watching removal delete — no zero-position row is left behind.
+- `sync_pull_watched_items` takes `p_page`/`p_page_size` (500), newest `watched_at` first, and
+  returns `content_id`, `content_type`, `title`, `season`, `episode`, `watched_at`. The shim
+  pages to a short page (bounded — see the pull section).
 
 No response body is ever logged: these rows are a household's viewing record. A failed push logs
 only its status code (`nuvio account: progress push failed status=N`) and changes nothing locally —
@@ -58,6 +71,15 @@ as good as missing. A local `tmdb:` catalog id is resolved through `TmdbClient` 
 `video_id` is the film's own id or the episode's addon id (`tt0903747:1:2`). Nuvio also keys an
 episode by `content_id_s{season}e{episode}`, so season and episode are sent as their own fields and
 in `progress_key` — without them every episode of the series overwrites the same row.
+
+The same canonicalisation guards the local key table, in both directions: before the pull
+interns the canonical (`tt…`) form of a title, it looks for a key already interned under the
+other form (`tmdb:…`) whose id canonicalises to the same account id — and reuses that key,
+tombstone and all, instead of interning a duplicate stamped 0 that would bypass the scrobbled
+key's stamp. The scan runs only on a canonical miss, reads a snapshot (no lock held while ids
+resolve through TMDB), and never rewrites a stored Keys row — it only declines to intern.
+Where neither form resolves to the other (no TMDB answer), the duplicate can still be
+interned; that needs a TMDB verdict by construction, not a guess.
 
 A row from another Nuvio client may name its episode synthetically
 (`__nuvio_episode__:S:E`) when the playback carried no addon episode id. The pull places it through
@@ -81,10 +103,17 @@ The timeline thread already wrote local progress off the reporting request. It n
 `stopped` through at once — that is the position a person returns to and the last report of a
 session. The throttle map is capped at 512 items and cleared wholesale on overflow.
 
-`removeFromContinueWatching` pushes a zero position. `merge_remote` ignores zero, so the card does
-not come back on the next pull. Nuvio has a `sync_delete_watch_progress` RPC; this shim still
-writes zero instead, so the row remains at 0 on the account — worth knowing before anyone "fixes"
-the pull to treat zero as authoritative. A scrobble is not pushed: the RPC pair has no watched flag.
+`removeFromContinueWatching` deletes the account row outright
+(`sync_delete_watch_progress`, keyed by the same `progress_key` the push used) and stamps a
+local tombstone (see Scrobble stamps below), so the card cannot come back even if that delete
+fails or a pre-removal pull is already in flight. The local clear stands regardless of the
+delete's outcome; failure is log-only, like the progress push.
+
+A manual scrobble is pushed to the account's watched history from exactly the identity the
+progress push binds: mark-watched upserts `sync_push_watched_items`, mark-unwatched deletes
+(`sync_delete_watched_items`), one row per leaf key a whole show/season mark expands to. The
+watched-history rows carry no position, so they never touch Continue Watching directly — they
+drive the per-title watched flag the pull below merges back.
 
 ## Pull
 
@@ -104,8 +133,29 @@ call deadlocked on the first switch. A superseded load still installs neither ad
 Each row is filtered cheapest-first: a zero position is dropped, the local stamp is compared before
 any row snapshot is fetched, and only a merge that lands pays for `me.row(rk)` and a bind.
 `WatchState::merge_remote` lets the newer side win, comparing `last_viewed_at` in seconds (the
-account's milliseconds divided by 1000). `view_count` is never touched — Nuvio knows nothing about
-our scrobbles, so a finished title can take a resume point without being un-finished.
+account's milliseconds divided by 1000). `view_count` is never touched by a progress merge — a
+finished title can take a resume point without being un-finished.
+
+**Scrobble stamps.** Merge ties go to the remote side, so a local mark-unwatched or
+Continue Watching removal stamps its row strictly newer than the stamp of the resume point it
+ends (`max(now, previous_stamp + 1)` — `now` alone ties the push it supersedes when the viewer
+acts in the same second). The pre-scrobble push therefore loses on the next pull instead of
+resurrecting the card. The stamped row carries no resume point (`offset_ms == 0`), so the stamp
+never enters Continue Watching ordering, which sorts only live resume points. A report queued
+on the timeline worker before a scrobble is dropped the same way: submitting captures the
+watch state's scrobble generation, every resume-point-ending transition bumps it, and the
+worker refuses a report whose generation moved.
+
+**Watched pull.** The same thread first pulls `sync_pull_watched_items` (pages of 500 to a
+short page, bounded at 20 pages — newest first, so the bound keeps the rows that matter) and
+merges it separately, before the progress pull, each on its own failure: a watched failure
+never gates resume points and theirs never gate it. A watched row lands only when its
+`watched_at` seconds are **strictly newer** than the local stamp — so a local unwatched
+tombstone above beats an older account watched row, while a newer watched row ends a stale
+local resume point exactly like the local >=90% rule (`view_count` at least 1, `offset_ms`
+cleared). Episodes resolve by season/episode through the series meta (a watched row carries
+no video id); a whole-series row names no leaf and is skipped. Episode grouping is unchanged:
+a series still surfaces through its newest episode.
 
 **The pull also tells the client when it changed something.** A non-zero merge bumps
 `Shim::content_generation`; the app polls that count once per frame and re-reads Home's hubs (and
@@ -153,7 +203,11 @@ record** — a stable identity of the stream each resume point last played:
   fallback is `/tmp`). The boot pull still refreshes positions from the account.
 - A row whose identity no local addon can resolve to a meta has no row snapshot and stays off
   Continue Watching.
-- Deletions are a zero position, not a row delete (see Push).
+- A zero-position progress row from another client is ignored on pull (it is not a tombstone
+  the shim wrote — removals are real deletes now, see Push).
+- Delta/cursor pull variants (`sync_pull_*_delta`, delta cursors), `get_sync_overview` and the
+  home-catalog-settings and collections syncs are not wired; the snapshot pulls above cover
+  bootstrap and the 15-minute re-pull window.
 - Nothing is pushed while signed out. Host tests validate the RPC shapes; the push/pull contract
   follows Nuvio's own clients (WebOS `js/core/profile/watchProgressSyncService.js`, Android
   `core/sync/WatchProgressSyncService.kt`). Later (2026-11-25): owner verified it against a live
@@ -167,6 +221,16 @@ Host tests (`cargo test --lib -p plx_pmsshim` from `rust-modules/`, on the pinne
   the 50-row cap, validation before any request, row parsing from both field spellings.
 - `shim_store::tests::merge_remote_takes_only_the_newer_side` (the never-binds-a-key half is
   `merge_remote`'s code path — it never calls `bind_account_key` — not a separate test).
+- `shim_store::tests::an_unwatched_tombstone_beats_the_pre_scrobble_push_at_the_same_stamp`,
+  `..._in_the_batch_merge`, `a_watched_scrobble_keeps_existing_merge_semantics_for_newer_rows`,
+  `a_cleared_resume_point_beats_its_pre_removal_push_at_the_same_stamp` and
+  `a_remote_watched_row_needs_a_strictly_newer_stamp_to_land` — the tombstone stamps and the
+  watched-merge guard.
+- `shim_pms::account_progress_tests::a_pulled_row_in_the_other_id_form_reuses_the_scrobbled_key`
+  (both id-form directions), `a_timeline_report_queued_before_a_scrobble_does_not_reapply`,
+  and `a_watched_row_resolves_to_the_canonical_local_key`.
+- `nuvio::progress_tests` also pins the watched push/delete and progress-delete body shapes,
+  batch refusal, and watched-row parsing.
 - `shim_pms::account_progress_tests` — IMDb naming for a film and an episode, the throttle,
   synthetic-episode placement through season/episode, and bumping only on a real merge.
 - `shim_account::tests::a_profile_load_installs_its_addons_before_it_pulls_watch`.

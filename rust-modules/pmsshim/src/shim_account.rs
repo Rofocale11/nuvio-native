@@ -587,6 +587,58 @@ impl Account {
         plx_stremio::nuvio::push_watch_progress(&session, &pid, entries)
     }
 
+    /// Report watched history to the account, for the active profile. Batches
+    /// are capped at 50 rows by the RPC body builder, so a whole-season mark
+    /// is chunked here rather than refused.
+    pub fn push_watched_items(&self, items: &[plx_stremio::nuvio::WatchedItem]) -> plx_stremio::model::Result<()> {
+        let session = self.fresh_session().ok_or(plx_stremio::model::Error::Status(401))?;
+        if !self.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.user_id == session.user_id) {
+            return Err(plx_stremio::model::Error::Status(401));
+        }
+        let pid = self.profile_id(&session)?;
+        for chunk in items.chunks(50) {
+            plx_stremio::nuvio::push_watched_items(&session, &pid, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Remove watched-history rows from the account, for the active profile.
+    pub fn delete_watched_items(&self, keys: &[plx_stremio::nuvio::WatchedKey]) -> plx_stremio::model::Result<()> {
+        let session = self.fresh_session().ok_or(plx_stremio::model::Error::Status(401))?;
+        if !self.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.user_id == session.user_id) {
+            return Err(plx_stremio::model::Error::Status(401));
+        }
+        let pid = self.profile_id(&session)?;
+        for chunk in keys.chunks(50) {
+            plx_stremio::nuvio::delete_watched_items(&session, &pid, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Delete resume points from the account by progress key (a cleared
+    /// Continue Watching card must not come back on the next pull).
+    pub fn delete_watch_progress(&self, progress_keys: &[String]) -> plx_stremio::model::Result<()> {
+        let session = self.fresh_session().ok_or(plx_stremio::model::Error::Status(401))?;
+        if !self.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.user_id == session.user_id) {
+            return Err(plx_stremio::model::Error::Status(401));
+        }
+        let pid = self.profile_id(&session)?;
+        for chunk in progress_keys.chunks(50) {
+            plx_stremio::nuvio::delete_watch_progress(&session, &pid, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// The account's watched history for the active profile.
+    pub fn pull_watched_items(&self) -> plx_stremio::model::Result<Vec<plx_stremio::nuvio::WatchedItem>> {
+        let session = self.fresh_session().ok_or(plx_stremio::model::Error::Status(401))?;
+        if !self.session.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.user_id == session.user_id) {
+            return Err(plx_stremio::model::Error::Status(401));
+        }
+        let pid = self.profile_id(&session)?;
+        plx_stremio::nuvio::pull_watched_items(&session, &pid)
+    }
+
     /// The account's resume points for the active profile.
     pub fn pull_watch_progress(&self) -> plx_stremio::model::Result<Vec<plx_stremio::nuvio::WatchProgress>> {
         let session = self.fresh_session().ok_or(plx_stremio::model::Error::Status(401))?;
