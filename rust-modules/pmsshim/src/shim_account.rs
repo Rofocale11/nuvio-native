@@ -44,6 +44,114 @@ pub type SignInGate = Arc<dyn Fn(u32) + Send + Sync>;
 /// merged Continue Watching. Installed once at boot, like the other sinks.
 pub type HoldArm = Arc<dyn Fn() + Send + Sync>;
 
+/// The account preferences document, typed. The five fields Settings reads/writes plus the
+/// session-scoped addon enable overrides are named; every other key the account blob or a
+/// stored doc carries survives opaquely in `extra` (the blob merge is key-based and must not
+/// drop keys this build does not know). Reads stay as tolerant as the old stringly map:
+/// a wrong-typed stored value reads as the default instead of failing the whole document,
+/// and serialization stays sparse (defaults skipped) so an unset key remains absent —
+/// sparseness is load-bearing for the boot blob merge, where an explicit default from this
+/// TV must not shadow a remote value the way a present key would.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct AccountPrefs {
+    #[serde(rename = "autoSelectAudio", default, deserialize_with = "lenient_bool", skip_serializing_if = "is_false")]
+    auto_select_audio: bool,
+    #[serde(rename = "defaultAudioLanguage", default, deserialize_with = "lenient_string", skip_serializing_if = "str_is_empty")]
+    default_audio_language: String,
+    #[serde(rename = "defaultSubtitleLanguage", default, deserialize_with = "lenient_string", skip_serializing_if = "str_is_empty")]
+    default_subtitle_language: String,
+    #[serde(rename = "autoSelectSubtitle", default, deserialize_with = "lenient_i64", skip_serializing_if = "i64_is_zero")]
+    auto_select_subtitle: i64,
+    #[serde(rename = "defaultSubtitleForced", default, deserialize_with = "lenient_i64", skip_serializing_if = "i64_is_zero")]
+    default_subtitle_forced: i64,
+    #[serde(rename = "addonEnabled", default, deserialize_with = "lenient_addon_map", skip_serializing_if = "map_is_empty")]
+    addon_enabled: HashMap<String, bool>,
+    /// Keys this build does not name (future/other-client preferences in the account blob).
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
+}
+
+fn is_false(v: &bool) -> bool { !*v }
+fn str_is_empty(v: &String) -> bool { v.is_empty() }
+fn i64_is_zero(v: &i64) -> bool { *v == 0 }
+fn map_is_empty(v: &HashMap<String, bool>) -> bool { v.is_empty() }
+
+fn lenient_bool<'de, D>(d: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(<Value as serde::Deserialize>::deserialize(d)
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false))
+}
+
+fn lenient_i64<'de, D>(d: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(<Value as serde::Deserialize>::deserialize(d)
+        .ok()
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0))
+}
+
+fn lenient_string<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(<Value as serde::Deserialize>::deserialize(d)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default())
+}
+
+fn lenient_addon_map<'de, D>(d: D) -> Result<HashMap<String, bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut out = HashMap::new();
+    if let Ok(Value::Object(map)) = <Value as serde::Deserialize>::deserialize(d) {
+        for (k, v) in map {
+            if let Some(b) = v.as_bool() {
+                out.insert(k, b);
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl AccountPrefs {
+    fn from_map(map: &serde_json::Map<String, Value>) -> Self {
+        serde_json::from_value(Value::Object(map.clone())).unwrap_or_default()
+    }
+
+    fn to_map(&self) -> serde_json::Map<String, Value> {
+        match serde_json::to_value(self) {
+            Ok(Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.auto_select_audio
+            && self.default_audio_language.is_empty()
+            && self.default_subtitle_language.is_empty()
+            && self.auto_select_subtitle == 0
+            && self.default_subtitle_forced == 0
+            && self.addon_enabled.is_empty()
+            && self.extra.is_empty()
+    }
+
+    /// The addon enable overrides as the install helper consumes them.
+    fn addon_overrides_map(&self) -> serde_json::Map<String, Value> {
+        self.addon_enabled
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::Bool(*v)))
+            .collect()
+    }
+}
+
 pub struct Account {
     /// The shim's injected store (a clone of the `Arc` the boot seam resolved); `None` is the
     /// memory-only degradation for a shim built without one. Every durable read/write below
@@ -54,7 +162,7 @@ pub struct Account {
     pins: Mutex<HashMap<i64, PendingPin>>,
     /// The selected profile and library cache share a lock: profile switches cannot race a write.
     library: Arc<Mutex<LibraryContext>>,
-    prefs: Arc<Mutex<serde_json::Map<String, Value>>>,
+    prefs: Arc<Mutex<AccountPrefs>>,
     /// Serializes every write of the session document row in the one redb file (see
     /// [`Account::write_prefs`]). The `nuvio-session.json` path in `file` is only the legacy
     /// migration source read once at open.
@@ -235,7 +343,11 @@ impl Account {
         let file = dir.map(|d| d.join("nuvio-session.json"));
         let session = stored.as_ref().and_then(session_from_json);
         let profile = stored.as_ref().and_then(|v| v["profile_id"].as_str()).filter(|s| s.parse::<u32>().is_ok_and(|n| n > 0)).map(str::to_string);
-        let prefs = stored.as_ref().and_then(|v| v.get("preferences").and_then(|p| p.as_object()).cloned()).unwrap_or_default();
+        let prefs = stored
+            .as_ref()
+            .and_then(|v| v.get("preferences").and_then(|p| p.as_object()))
+            .map(AccountPrefs::from_map)
+            .unwrap_or_default();
         Account {
             store,
             file,
@@ -334,12 +446,8 @@ impl Account {
     /// `shim_media::apply_subtitle_preference`.
     pub fn subtitle_language(&self) -> Option<String> {
         let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        prefs
-            .get("defaultSubtitleLanguage")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+        let lang = prefs.default_subtitle_language.trim();
+        (!lang.is_empty()).then(|| lang.to_string())
     }
 
     /// The viewer's Audio > Language choice, in the shape the probe needs. "Original" arrives as
@@ -348,14 +456,11 @@ impl Account {
     /// container's original track. Only a non-empty code overrides it.
     pub fn audio_language(&self) -> crate::shim_probe::AudioLanguage {
         let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        match prefs
-            .get("defaultAudioLanguage")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(lang) => crate::shim_probe::AudioLanguage::Named(lang.to_string()),
-            None => crate::shim_probe::AudioLanguage::Original,
+        let lang = prefs.default_audio_language.trim();
+        if lang.is_empty() {
+            crate::shim_probe::AudioLanguage::Original
+        } else {
+            crate::shim_probe::AudioLanguage::Named(lang.to_string())
         }
     }
 
@@ -365,14 +470,14 @@ impl Account {
     /// share the rank path.
     pub fn subtitle_auto_mode(&self) -> i64 {
         let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        let v = prefs.get("autoSelectSubtitle").and_then(Value::as_i64).unwrap_or(0);
+        let v = prefs.auto_select_subtitle;
         if (0..=2).contains(&v) { v } else { 0 }
     }
 
     /// Local (session-scoped) enable/disable override for an addon, keyed by transport URL.
     pub fn addon_enabled_override(&self, key: &str) -> Option<bool> {
         let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
-        prefs.get("addonEnabled").and_then(Value::as_object).and_then(|m| m.get(key)).and_then(Value::as_bool)
+        prefs.addon_enabled.get(key).copied()
     }
 
     /// the whole map for the boot install. The durable addon set carries no
@@ -381,20 +486,14 @@ impl Account {
         self.prefs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get("addonEnabled")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default()
+            .addon_overrides_map()
     }
 
     /// Persist a local enable/disable override for an addon into the session document.
     pub fn set_addon_enabled(&self, key: &str, enabled: bool) {
         {
             let mut prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
-            let map = prefs.entry("addonEnabled".to_string()).or_insert_with(|| Value::Object(serde_json::Map::new()));
-            if let Value::Object(m) = map {
-                m.insert(key.to_string(), Value::Bool(enabled));
-            }
+            prefs.addon_enabled.insert(key.to_string(), enabled);
         }
         if let Err(e) = self.write_prefs() {
             log_prefs_error(&e);
@@ -881,11 +980,11 @@ impl Account {
             // plan with no language at all, so Subtitles > Search defaulted to English even when
             // the seated profile had saved Spanish. Mirror the same five fields here.
             "profile": {
-                "autoSelectAudio":         prefs.get("autoSelectAudio").and_then(|v| v.as_bool()).unwrap_or(false),
-                "defaultAudioLanguage":    prefs.get("defaultAudioLanguage").and_then(|v| v.as_str()).unwrap_or(""),
-                "defaultSubtitleLanguage": prefs.get("defaultSubtitleLanguage").and_then(|v| v.as_str()).unwrap_or(""),
-                "autoSelectSubtitle":      prefs.get("autoSelectSubtitle").and_then(|v| v.as_i64()).unwrap_or(0),
-                "defaultSubtitleForced":   prefs.get("defaultSubtitleForced").and_then(|v| v.as_i64()).unwrap_or(0),
+                "autoSelectAudio":         prefs.auto_select_audio,
+                "defaultAudioLanguage":    prefs.default_audio_language,
+                "defaultSubtitleLanguage": prefs.default_subtitle_language,
+                "autoSelectSubtitle":      prefs.auto_select_subtitle,
+                "defaultSubtitleForced":   prefs.default_subtitle_forced,
             }
         }))
     }
@@ -898,11 +997,11 @@ impl Account {
                 Response::json(&json!({
                     "id": index, "uuid": shim_profiles::uuid(index), "title": "Nuvio Native", "email": "",
                     "thumb": "", "authToken": self.token,
-                    "autoSelectAudio":         prefs.get("autoSelectAudio").and_then(|v| v.as_bool()).unwrap_or(false),
-                    "defaultAudioLanguage":    prefs.get("defaultAudioLanguage").and_then(|v| v.as_str()).unwrap_or(""),
-                    "defaultSubtitleLanguage": prefs.get("defaultSubtitleLanguage").and_then(|v| v.as_str()).unwrap_or(""),
-                    "autoSelectSubtitle":      prefs.get("autoSelectSubtitle").and_then(|v| v.as_i64()).unwrap_or(0),
-                    "defaultSubtitleForced":   prefs.get("defaultSubtitleForced").and_then(|v| v.as_i64()).unwrap_or(0),
+                    "autoSelectAudio":         prefs.auto_select_audio,
+                    "defaultAudioLanguage":    prefs.default_audio_language,
+                    "defaultSubtitleLanguage": prefs.default_subtitle_language,
+                    "autoSelectSubtitle":      prefs.auto_select_subtitle,
+                    "defaultSubtitleForced":   prefs.default_subtitle_forced,
                 }))
             }
             "PUT" => {
@@ -910,12 +1009,18 @@ impl Account {
                     let mut prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
                     for (k, v) in req.query.iter() {
                         match k.as_str() {
-                            "autoSelectAudio" => { prefs.insert(k.clone(), Value::Bool(v.as_str() == "true")); }
-                            "autoSelectSubtitle" | "defaultSubtitleForced" => {
-                                if let Ok(n) = v.parse::<i64>() { prefs.insert(k.clone(), json!(n)); }
+                            "autoSelectAudio" => { prefs.auto_select_audio = v.as_str() == "true"; }
+                            "autoSelectSubtitle" => {
+                                if let Ok(n) = v.parse::<i64>() { prefs.auto_select_subtitle = n; }
                             }
-                            "defaultAudioLanguage" | "defaultSubtitleLanguage" => {
-                                prefs.insert(k.clone(), Value::String(v.trim().to_string()));
+                            "defaultSubtitleForced" => {
+                                if let Ok(n) = v.parse::<i64>() { prefs.default_subtitle_forced = n; }
+                            }
+                            "defaultAudioLanguage" => {
+                                prefs.default_audio_language = v.trim().to_string();
+                            }
+                            "defaultSubtitleLanguage" => {
+                                prefs.default_subtitle_language = v.trim().to_string();
                             }
                             _ => {}
                         }
@@ -1171,7 +1276,7 @@ fn run_profile_load(
     generation: u64,
     explicit: bool,
     library: Arc<Mutex<LibraryContext>>,
-    prefs: Arc<Mutex<serde_json::Map<String, Value>>>,
+    prefs: Arc<Mutex<AccountPrefs>>,
     write_lock: Arc<Mutex<()>>,
     store: Option<Arc<plx_nuvio_store::Store>>,
     sink: AddonSink,
@@ -1192,7 +1297,9 @@ fn run_profile_load(
     // Same write lock as `write_prefs`: a preference saved while the profile resolves
     // must not be overwritten by a snapshot taken before it.
     let _writing = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let p = incoming.unwrap_or_else(|| prefs.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let p = incoming
+        .map(|m| AccountPrefs::from_map(&m))
+        .unwrap_or_else(|| prefs.lock().unwrap_or_else(|e| e.into_inner()).clone());
     *prefs.lock().unwrap_or_else(|e| e.into_inner()) = p.clone();
     if let Err(e) = save_session_file(store.as_deref(), Some(&session), Some(&pid), &p) {
         log_prefs_error(&e);
@@ -1286,9 +1393,9 @@ fn refresh_library_from_account(
 /// Publish one profile's prefs as its native settings blob. Best effort: a transport fault leaves
 /// the local copy authoritative for this run, and the next switch or preference edit retries.
 fn sync_settings_out(session: &plx_stremio::nuvio::Session, index: u32,
-    prefs: &Arc<Mutex<serde_json::Map<String, Value>>>) {
+    prefs: &Arc<Mutex<AccountPrefs>>) {
     let snapshot = prefs.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Err(e) = plx_stremio::nuvio::put_profile_settings(session, index, &snapshot) {
+    if let Err(e) = plx_stremio::nuvio::put_profile_settings(session, index, &snapshot.to_map()) {
         log_failure("settings push", &e);
     }
 }
@@ -1296,11 +1403,11 @@ fn sync_settings_out(session: &plx_stremio::nuvio::Session, index: u32,
 /// Pull one profile's native settings blob. `fresh` starts from an empty map for a real switch so
 /// one profile's prefs never leak into another; a boot/sign-in keeps local-only keys.
 fn sync_settings_in(session: &plx_stremio::nuvio::Session, index: u32, fresh: bool,
-    prefs: &Arc<Mutex<serde_json::Map<String, Value>>>) -> Option<serde_json::Map<String, Value>> {
+    prefs: &Arc<Mutex<AccountPrefs>>) -> Option<serde_json::Map<String, Value>> {
     match plx_stremio::nuvio::profile_settings(session, index) {
         Ok(remote) => {
             let base = if fresh { serde_json::Map::new() }
-                else { prefs.lock().unwrap_or_else(|e| e.into_inner()).clone() };
+                else { prefs.lock().unwrap_or_else(|e| e.into_inner()).to_map() };
             Some(shim_profiles::merge_settings(&remote, &base))
         },
         Err(e) => { log_failure("settings pull", &e); None },
@@ -1330,7 +1437,7 @@ fn activate_loaded_profile<F>(
     library: &Mutex<LibraryContext>,
     generation: u64,
     index: u32,
-    prefs: &Mutex<serde_json::Map<String, Value>>,
+    prefs: &Mutex<AccountPrefs>,
     sink: &AddonSink,
     watch_sink: Option<WatchSink>,
     arm: Option<HoldArm>,
@@ -1371,10 +1478,7 @@ fn activate_loaded_profile<F>(
             let overrides = prefs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get("addonEnabled")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+                .addon_overrides_map();
             crate::shim_backend::apply_addon_overrides(&mut set, &overrides);
             plx_stremio::nuvio::log_account_event("nuvio: profile addons installed");
             if !armed {
@@ -1680,6 +1784,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Typed prefs stay as tolerant as the old stringly map: a wrong-typed stored
+    /// value reads as the default (never fails the document), a non-bool addon
+    /// override is dropped, unknown keys survive in `extra`, and serialization
+    /// stays sparse so boot blob merges keep their absent-vs-set meaning.
+    #[test]
+    fn typed_prefs_are_tolerant_sparse_and_keep_unknown_keys() {
+        let map: serde_json::Map<String, Value> = serde_json::from_value(json!({
+            "autoSelectAudio": "yes",
+            "defaultAudioLanguage": 3,
+            "autoSelectSubtitle": "2",
+            "defaultSubtitleForced": 2,
+            "addonEnabled": {"https://a.example/manifest.json": true, "https://b.example/manifest.json": "off"},
+            "futurePreference": {"nested": [1, 2]},
+        }))
+        .unwrap();
+        let prefs = AccountPrefs::from_map(&map);
+        assert!(!prefs.auto_select_audio, "a non-bool reads as the default");
+        assert_eq!(prefs.default_audio_language, "", "a non-string reads as the default");
+        assert_eq!(prefs.auto_select_subtitle, 0, "a stringly number reads as the default");
+        assert_eq!(prefs.default_subtitle_forced, 2);
+        assert_eq!(prefs.addon_enabled.len(), 1, "a non-bool override is dropped, not fatal");
+        assert_eq!(prefs.extra.get("futurePreference"), Some(&json!({"nested": [1, 2]})));
+        let round = prefs.to_map();
+        assert!(!round.contains_key("autoSelectAudio"), "defaults serialize absent (sparse)");
+        assert!(!round.contains_key("autoSelectSubtitle"));
+        assert_eq!(round.get("defaultSubtitleForced"), Some(&json!(2)));
+        assert!(round.contains_key("futurePreference"), "unknown keys round-trip");
+        assert!(AccountPrefs::default().is_empty());
+        assert!(!prefs.is_empty());
+    }
+
     #[test]
     fn user_profile_put_persists_prefs_without_session() {
         let _serial = serial();
@@ -1736,7 +1871,7 @@ mod tests {
             .prefs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert("defaultSubtitleLanguage".into(), serde_json::json!("es"));
+            .default_subtitle_language = "es".to_string();
         let req = Request {
             method: "GET".into(),
             path: "/api/v2/user".into(),
@@ -1761,13 +1896,13 @@ mod tests {
         assert_eq!(account.audio_language(), crate::shim_probe::AudioLanguage::Original);
         {
             let mut prefs = account.prefs.lock().unwrap_or_else(|e| e.into_inner());
-            prefs.insert("autoSelectAudio".into(), serde_json::json!(true));
-            prefs.insert("defaultAudioLanguage".into(), serde_json::json!(""));
+            prefs.auto_select_audio = true;
+            prefs.default_audio_language = String::new();
         }
         assert_eq!(account.audio_language(), crate::shim_probe::AudioLanguage::Original);
         {
             let mut prefs = account.prefs.lock().unwrap_or_else(|e| e.into_inner());
-            prefs.insert("defaultAudioLanguage".into(), serde_json::json!("es"));
+            prefs.default_audio_language = "es".to_string();
         }
         assert_eq!(
             account.audio_language(),
@@ -1842,7 +1977,7 @@ mod tests {
     fn a_profile_load_installs_its_addons_before_it_pulls_watch() {
         let order = Arc::new(Mutex::new(Vec::new()));
         let library = Mutex::new(LibraryContext { profile: Some("1".into()), generation: 7, cached: None, ..Default::default() });
-        let prefs = Mutex::new(serde_json::Map::new());
+        let prefs = Mutex::new(AccountPrefs::default());
         let sink_order = Arc::clone(&order);
         let sink: AddonSink = Arc::new(move |_set| sink_order.lock().unwrap().push("addons"));
         let watch_order = Arc::clone(&order);
@@ -1863,7 +1998,7 @@ mod tests {
     fn an_empty_addon_answer_still_pulls_watch() {
         let order = Arc::new(Mutex::new(Vec::new()));
         let library = Mutex::new(LibraryContext { profile: None, generation: 7, cached: None, ..Default::default() });
-        let prefs = Mutex::new(serde_json::Map::new());
+        let prefs = Mutex::new(AccountPrefs::default());
         let sink_order = Arc::clone(&order);
         let sink: AddonSink = Arc::new(move |_set| sink_order.lock().unwrap().push("addons"));
         let watch_order = Arc::clone(&order);
@@ -1883,7 +2018,7 @@ mod tests {
     fn a_superseded_profile_load_fetches_nothing() {
         let order = Arc::new(Mutex::new(Vec::new()));
         let library = Mutex::new(LibraryContext { profile: None, generation: 8, cached: None, ..Default::default() });
-        let prefs = Mutex::new(serde_json::Map::new());
+        let prefs = Mutex::new(AccountPrefs::default());
         let sink_order = Arc::clone(&order);
         let sink: AddonSink = Arc::new(move |_set| sink_order.lock().unwrap().push("addons"));
         let watch_order = Arc::clone(&order);
@@ -1903,7 +2038,7 @@ mod tests {
     fn a_profile_superseded_while_fetching_installs_and_pulls_nothing() {
         let order = Arc::new(Mutex::new(Vec::new()));
         let library = Arc::new(Mutex::new(LibraryContext { profile: Some("1".into()), generation: 7, cached: None, ..Default::default() }));
-        let prefs = Mutex::new(serde_json::Map::new());
+        let prefs = Mutex::new(AccountPrefs::default());
         let sink_order = Arc::clone(&order);
         let sink: AddonSink = Arc::new(move |_set| sink_order.lock().unwrap().push("addons"));
         let watch_order = Arc::clone(&order);
@@ -2035,7 +2170,7 @@ fn save_session_file(
     store: Option<&plx_nuvio_store::Store>,
     session: Option<&plx_stremio::nuvio::Session>,
     profile: Option<&str>,
-    prefs: &serde_json::Map<String, Value>,
+    prefs: &AccountPrefs,
 ) -> Result<(), String> {
     match session {
         Some(session) => {
@@ -2047,7 +2182,7 @@ fn save_session_file(
                 read_session_doc(store)?.get("profile_id").and_then(Value::as_str).map(str::to_string)
             });
             value["profile_id"] = json!(stored_profile);
-            value["preferences"] = Value::Object(prefs.clone());
+            value["preferences"] = Value::Object(prefs.to_map());
             write_session_doc(store, &value)
         }
         None if prefs.is_empty() => {
@@ -2059,7 +2194,7 @@ fn save_session_file(
         }
         None => {
             let mut value = serde_json::Map::new();
-            value.insert("preferences".to_string(), Value::Object(prefs.clone()));
+            value.insert("preferences".to_string(), Value::Object(prefs.to_map()));
             write_session_doc(store, &Value::Object(value))
         }
     }
