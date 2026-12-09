@@ -904,6 +904,39 @@ struct Ranked {
     retry_after_ms: u32,
 }
 
+/// Stream/subtitle session state, grouped: the per-title stream slots, the
+/// bounded subtitle-URL and resolved-marker maps (sequence-stamped, hits
+/// refresh so the playing item is never the eviction victim), the Search
+/// page's handed-out candidates and installed sidecar subtitles, and the
+/// subtitle id counter. Session-scoped by design — nothing here persists.
+/// Methods stay on `Shim` this slice; this struct owns only state.
+struct StreamState {
+    streams: Mutex<HashMap<i64, Arc<StreamSlot>>>,
+    /// Subtitle stream id -> download URL, bounded à [`SUB_URL_MAX`].
+    sub_urls: Mutex<HashMap<i64, (u64, String)>>,
+    /// The candidates the Search page has handed out, by the id their key names.
+    search_subs: Mutex<HashMap<i64, SearchSub>>,
+    /// Subtitles the viewer installed from the Search page, by rating key.
+    installed_subs: Mutex<HashMap<i64, Vec<SearchSub>>>,
+    /// Torrent markers resolved on a streaming server (`/create`), by marker +
+    /// ratingKey, bounded à [`RESOLVED_URL_MAX`].
+    resolved: Mutex<HashMap<(i64, String), (u64, String)>>,
+    next_sub: AtomicI64,
+}
+
+impl StreamState {
+    fn new() -> Self {
+        StreamState {
+            streams: Mutex::new(HashMap::new()),
+            sub_urls: Mutex::new(HashMap::new()),
+            search_subs: Mutex::new(HashMap::new()),
+            installed_subs: Mutex::new(HashMap::new()),
+            resolved: Mutex::new(HashMap::new()),
+            next_sub: AtomicI64::new(900_000_000),
+        }
+    }
+}
+
 struct StreamSlot {
     started: Instant,
     state: Mutex<SlotState>,
@@ -1096,16 +1129,9 @@ pub struct Shim {
     /// The last queues this process created, by `playQueueID`. Only one play is active at a time,
     /// but a bounded map keeps a long session from growing without limit.
     play_queues: Mutex<HashMap<i64, StoredPlayQueue>>,
-    streams: Mutex<HashMap<i64, Arc<StreamSlot>>>,
-    /// Subtitle stream id -> download URL, bounded à [`SUB_URL_MAX`] (see the constant and
-    /// [`insert_bounded`]). A hit in `subtitle` refreshes the entry's sequence.
-    sub_urls: Mutex<HashMap<i64, (u64, String)>>,
-    /// The candidates the Search page has handed out, by the id their key names ([`SearchSub`]).
-    search_subs: Mutex<HashMap<i64, SearchSub>>,
-    /// Subtitles the viewer installed from the Search page, by rating key. They are sidecars of
-    /// the item from then on — `ranked` merges them beside the addons' own — for this process:
-    /// nothing here persists, unlike the key table and watch state.
-    installed_subs: Mutex<HashMap<i64, Vec<SearchSub>>>,
+    /// Stream slots, subtitle URLs/candidates and resolved torrent markers
+    /// (see `StreamState`).
+    stream_state: StreamState,
     poster_fallbacks: Mutex<HashMap<String, String>>,
     /// TMDB recommendation movies by their synthetic fallback key, bounded à
     /// [`TMDB_FALLBACK_MAX`]. A hit refreshes the entry's sequence; an evicted entry is
@@ -1138,7 +1164,6 @@ pub struct Shim {
     /// `tmdb_fallbacks`, `resolved`): each map only orders its OWN entries, so one shared
     /// sequence suffices and no per-map counter can drift.
     map_seq: AtomicU64,
-    next_sub: AtomicI64,
     permits: (Mutex<usize>, Condvar),
     /// Real stream metadata from the app's FFmpeg (installed at boot; absent on the host bin).
     pub probes: crate::shim_probe::ProbeCache,
@@ -1180,10 +1205,6 @@ pub struct Shim {
     /// warm-dedup test pins (production never reads it).
     #[cfg(test)]
     torrent_warm_spawns: std::sync::atomic::AtomicUsize,
-    /// Torrent markers resolved on a streaming server (`/create`), by marker + ratingKey,
-    /// bounded à [`RESOLVED_URL_MAX`]. A hit refreshes the entry's sequence, so the playing
-    /// item's resolve stays newest while the player re-reads its Part.
-    resolved: Mutex<HashMap<(i64, String), (u64, String)>>,
     /// `tmdb:` content ids already asked of TMDB's `/external_ids`, by `(type, content id)`.
     /// `None` is a settled miss: addons get the catalog's own id, exactly as before.
     imdb_ids: Mutex<HashMap<(String, String), Option<String>>>,
@@ -3447,7 +3468,7 @@ mod tmdb_metadata_tests {
         );
         // The slot exists in the shim's map: `/nuvio/streams` now polls a running fetch
         // instead of creating one.
-        assert!(shim.streams.lock().unwrap().contains_key(&1_000_000_603));
+        assert!(shim.stream_state.streams.lock().unwrap().contains_key(&1_000_000_603));
         // A repeat detail open reuses the slot — no second worker pair.
         shim.warm_synthetic_streams(1_000_000_603);
         std::thread::sleep(Duration::from_millis(20));
@@ -3503,7 +3524,7 @@ mod tmdb_metadata_tests {
         let rk = 1_000_000_603i64;
         shim.warm_synthetic_streams(rk);
         for _ in 0..200 {
-            let done = shim.streams.lock().unwrap().get(&rk)
+            let done = shim.stream_state.streams.lock().unwrap().get(&rk)
                 .is_some_and(|s| s.state.lock().unwrap().done);
             if done { break; }
             std::thread::sleep(Duration::from_millis(5));
@@ -3529,7 +3550,7 @@ mod tmdb_metadata_tests {
         // The viewer's Retry bypasses the backoff and starts a fresh fan-out.
         let _ = shim.handle(&request(true));
         for _ in 0..200 {
-            let done = shim.streams.lock().unwrap().get(&rk)
+            let done = shim.stream_state.streams.lock().unwrap().get(&rk)
                 .is_some_and(|s| s.state.lock().unwrap().done);
             if done { break; }
             std::thread::sleep(Duration::from_millis(5));
@@ -3944,10 +3965,7 @@ impl Shim {
             catalog_state: CatalogState::new(store.clone(), initial_ns),
             cards: Mutex::new(HashMap::new()),
             play_queues: Mutex::new(HashMap::new()),
-            streams: Mutex::new(HashMap::new()),
-            sub_urls: Mutex::new(HashMap::new()),
-            search_subs: Mutex::new(HashMap::new()),
-            installed_subs: Mutex::new(HashMap::new()),
+            stream_state: StreamState::new(),
             poster_fallbacks: Mutex::new(HashMap::new()),
             tmdb_fallbacks: Mutex::new(HashMap::new()),
             synthetic_rows: Mutex::new(HashMap::new()),
@@ -3956,7 +3974,6 @@ impl Shim {
             collections: Mutex::new(HashMap::new()),
             credit_rows: Mutex::new(Vec::new()),
             map_seq: AtomicU64::new(0),
-            next_sub: AtomicI64::new(900_000_000),
             permits: (Mutex::new(CATALOG_PARALLEL), Condvar::new()),
             probes: crate::shim_probe::ProbeCache::default(),
             trailers: crate::shim_trailer::TrailerState::new(),
@@ -3969,7 +3986,6 @@ impl Shim {
             torrent_warm_once: Mutex::new(std::collections::HashSet::new()),
             #[cfg(test)]
             torrent_warm_spawns: std::sync::atomic::AtomicUsize::new(0),
-            resolved: Mutex::new(HashMap::new()),
             imdb_ids: Mutex::new(HashMap::new()),
             skipdb: crate::shim_credits::CreditsCache::default(),
             introdb: crate::shim_introdb::SegmentsCache::default(),
@@ -4194,7 +4210,7 @@ impl Shim {
     /// The URL behind a subtitle stream id (see `sub_urls`), refreshing its sequence so a
     /// subtitle the player is serving stays newest in the map.
     fn sub_url(&self, sid: i64) -> Option<String> {
-        let mut urls = self.sub_urls.lock().unwrap_or_else(|e| e.into_inner());
+        let mut urls = self.stream_state.sub_urls.lock().unwrap_or_else(|e| e.into_inner());
         let url = urls.get(&sid).map(|(_, url)| url.clone())?;
         let seq = self.next_map_seq();
         urls.insert(sid, (seq, url.clone()));
@@ -4205,7 +4221,7 @@ impl Shim {
     /// [`SUB_URL_MAX`].
     fn insert_sub_url(&self, sid: i64, url: String) {
         let seq = self.next_map_seq();
-        let mut urls = self.sub_urls.lock().unwrap_or_else(|e| e.into_inner());
+        let mut urls = self.stream_state.sub_urls.lock().unwrap_or_else(|e| e.into_inner());
         insert_bounded(&mut urls, SUB_URL_MAX, sid, url, seq);
     }
 
@@ -4213,7 +4229,7 @@ impl Shim {
     /// [`RESOLVED_URL_MAX`].
     fn insert_resolved(&self, key: (i64, String), url: String) {
         let seq = self.next_map_seq();
-        let mut resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
+        let mut resolved = self.stream_state.resolved.lock().unwrap_or_else(|e| e.into_inner());
         insert_bounded(&mut resolved, RESOLVED_URL_MAX, key, url, seq);
     }
 
@@ -5214,7 +5230,7 @@ impl Shim {
             .map(|u| u.trim().to_owned())
             .filter(|u| !u.is_empty());
         // The lists that were ranked under the old policy no longer answer it.
-        self.streams
+        self.stream_state.streams
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -5231,7 +5247,7 @@ impl Shim {
             .torrent_server
             .write()
             .unwrap_or_else(|e| e.into_inner()) = server;
-        self.streams
+        self.stream_state.streams
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -5484,7 +5500,7 @@ impl Shim {
             *self.catalog_state.browse.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         if previous.stream != roles.stream {
-            self.streams
+            self.stream_state.streams
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
@@ -5531,7 +5547,7 @@ impl Shim {
             .clear();
         *self.catalog_state.list.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.catalog_state.browse.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.streams
+        self.stream_state.streams
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -6303,7 +6319,7 @@ impl Shim {
         // same translation, so Torrentio and the subtitle addons get the IMDb id they index by.
         let addon_id = translate_to_stremio_id(rk).unwrap_or(id);
         let translated_id = self.addon_id_for(&type_, &addon_id);
-        let mut g = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.stream_state.streams.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = g.get(&rk) {
             let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
             // A slot still filling is shared, never duplicated. A failed or genuinely empty slot
@@ -6420,7 +6436,7 @@ impl Shim {
     /// woken by `ranked` on the next read, which sees the replacement slot.
     pub fn retry_streams(&self, rk: i64) -> bool {
         let Some(ident) = self.keys.ident(rk).or_else(|| synthetic_ident(rk)) else { return false };
-        self.streams.lock().unwrap_or_else(|e| e.into_inner()).remove(&rk);
+        self.stream_state.streams.lock().unwrap_or_else(|e| e.into_inner()).remove(&rk);
         self.slot(rk, &ident).is_some()
     }
 
@@ -6501,7 +6517,7 @@ impl Shim {
         }
         // Assign subtitle ids once, registering their URLs for `/library/streams/{id}`.
         for s in st.subs.iter_mut().filter(|s| s.id == 0) {
-            let id = self.next_sub.fetch_add(1, Ordering::Relaxed);
+            let id = self.stream_state.next_sub.fetch_add(1, Ordering::Relaxed);
             if let Some((lang, url)) = s.lang.split_once('\u{0}') {
                 self.insert_sub_url(id, url.to_string());
                 s.lang = lang.to_string();
@@ -6513,7 +6529,7 @@ impl Shim {
         // it. The auto rank against the stream that plays happens below; an install still
         // overrides that pick.
         let installed = self
-            .installed_subs
+            .stream_state.installed_subs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&rk)
@@ -8931,7 +8947,7 @@ impl Shim {
     fn cached_open_url(&self, rk: i64, marker: &str) -> Option<String> {
         let key = (rk, marker.to_string());
         let cached = self
-            .resolved
+            .stream_state.resolved
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
@@ -8939,7 +8955,7 @@ impl Shim {
         if plx_stremio::sbengine::available()
             && !engine_url_is_current(marker, plx_stremio::sbengine::active_hash().as_deref())
         {
-            self.resolved
+            self.stream_state.resolved
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&key);
@@ -8948,7 +8964,7 @@ impl Shim {
         // A usable hit is a read of the title being opened or played: refresh its
         // sequence so the bounded map evicts stale resolves before the live one.
         {
-            let mut resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
+            let mut resolved = self.stream_state.resolved.lock().unwrap_or_else(|e| e.into_inner());
             if resolved.get(&key).is_some_and(|(_, url)| *url == cached) {
                 let seq = self.next_map_seq();
                 resolved.insert(key, (seq, cached.clone()));
@@ -11175,7 +11191,7 @@ impl Shim {
                     .unwrap_or(-1);
                 let idx: Option<usize> = req.q("index").and_then(|v| v.parse().ok());
                 match (
-                    self.streams
+                    self.stream_state.streams
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .get(&rk),
@@ -12025,7 +12041,7 @@ impl Shim {
             return ok_empty();
         }
         let (rk, idx) = (pid / PART_STRIDE, (pid % PART_STRIDE) as usize);
-        let Some(slot) = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&rk).cloned() else {
+        let Some(slot) = self.stream_state.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&rk).cloned() else {
             return Response::json_status(404, &json!({"ok": false}));
         };
         let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -12106,7 +12122,7 @@ impl Shim {
             ranked.first().map(|(_, c)| c.stream.clone())
         } else {
             let slot = self
-                .streams
+                .stream_state.streams
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&rk)
@@ -12209,11 +12225,11 @@ impl Shim {
             if streams.len() >= SUBTITLE_SEARCH_MAX {
                 break;
             }
-            let sid = self.next_sub.fetch_add(1, Ordering::Relaxed);
+            let sid = self.stream_state.next_sub.fetch_add(1, Ordering::Relaxed);
             let title = sub.release_title();
             let provider = sub.provider.clone().unwrap_or_else(|| "Subtitles".into());
             self.insert_sub_url(sid, sub.url);
-            let mut known = self.search_subs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut known = self.stream_state.search_subs.lock().unwrap_or_else(|e| e.into_inner());
             if known.len() > 4096 {
                 known.clear();
             }
@@ -12254,13 +12270,13 @@ impl Shim {
             return ok_empty();
         };
         let known = self
-            .search_subs
+            .stream_state.search_subs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&sid)
             .cloned();
         let Some(sub) = known else { return ok_empty() };
-        let mut installed = self.installed_subs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut installed = self.stream_state.installed_subs.lock().unwrap_or_else(|e| e.into_inner());
         if installed.len() > INSTALLED_SUB_ITEMS {
             installed.clear();
         }
@@ -13234,7 +13250,7 @@ mod playback_regressions {
             type_: "movie".into(),
             id: "tt1254207".into(),
         });
-        shim.streams.lock().unwrap().insert(
+        shim.stream_state.streams.lock().unwrap().insert(
             rk,
             Arc::new(StreamSlot {
                 started: Instant::now() - Duration::from_secs(90),
@@ -13268,7 +13284,7 @@ mod playback_regressions {
             type_: "movie".into(),
             id: "tt1254207".into(),
         });
-        shim.streams.lock().unwrap().insert(
+        shim.stream_state.streams.lock().unwrap().insert(
             rk,
             Arc::new(StreamSlot {
                 started: Instant::now(),
@@ -13292,7 +13308,7 @@ mod playback_regressions {
             body: Vec::new(),
         };
         assert_eq!(shim.handle(&put).status, 200);
-        let slot = shim.streams.lock().unwrap().get(&rk).unwrap().clone();
+        let slot = shim.stream_state.streams.lock().unwrap().get(&rk).unwrap().clone();
         assert_eq!(slot.state.lock().unwrap().selected, Some(1), "the PUT must commit the pick");
 
         // The fork-owned route addresses the same slot by ratingKey and arrival index.
@@ -13320,7 +13336,7 @@ mod playback_regressions {
             type_: "movie".into(),
             id: "tt1254207".into(),
         });
-        shim.streams.lock().unwrap().insert(
+        shim.stream_state.streams.lock().unwrap().insert(
             rk,
             Arc::new(StreamSlot {
                 started: Instant::now(),
@@ -14678,7 +14694,7 @@ mod account_progress_tests {
             state: Mutex::new(SlotState { streams, done: true, ..Default::default() }),
             cv: Condvar::new(),
         });
-        shim.streams.lock().unwrap().insert(rk, slot.clone());
+        shim.stream_state.streams.lock().unwrap().insert(rk, slot.clone());
         (shim, rk, ident, slot)
     }
 
@@ -15720,7 +15736,7 @@ mod catalog_selector_tests {
             Some((Instant::now(), stale_list.clone()));
         *shim.catalog_state.browse.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((Instant::now(), stale_list));
-        shim.streams.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        shim.stream_state.streams.lock().unwrap_or_else(|e| e.into_inner()).insert(
             1,
             Arc::new(StreamSlot {
                 started: Instant::now(),
@@ -15772,7 +15788,7 @@ mod catalog_selector_tests {
             "the outgoing profile's browse list is still cached"
         );
         assert!(
-            shim.streams.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            shim.stream_state.streams.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
             "the outgoing profile's stream slots are still cached"
         );
 
@@ -17387,7 +17403,7 @@ mod session_map_cap_tests {
         }
         shim.insert_sub_url(SUB_URL_MAX as i64, "https://subs.example/new.srt".into());
         assert_eq!(
-            shim.sub_urls.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            shim.stream_state.sub_urls.lock().unwrap_or_else(|e| e.into_inner()).len(),
             SUB_URL_MAX,
             "the map holds at its cap"
         );
@@ -17415,7 +17431,7 @@ mod session_map_cap_tests {
             "https://engine.example/new".into(),
         );
         assert_eq!(
-            shim.resolved.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            shim.stream_state.resolved.lock().unwrap_or_else(|e| e.into_inner()).len(),
             RESOLVED_URL_MAX,
             "the map holds at its cap"
         );
@@ -20186,7 +20202,7 @@ mod proxy_headers_tests {
             },
             ..Default::default()
         };
-        shim.streams.lock().unwrap().insert(rk, Arc::new(StreamSlot {
+        shim.stream_state.streams.lock().unwrap().insert(rk, Arc::new(StreamSlot {
             started: Instant::now(),
             state: Mutex::new(SlotState { streams: vec![stream], done: true, ..Default::default() }),
             cv: Condvar::new(),
@@ -20228,7 +20244,7 @@ mod proxy_headers_tests {
     fn ordinary_part_stays_redirect_without_proxy_headers() {
         let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
         let rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt1254207".into() });
-        shim.streams.lock().unwrap().insert(rk, Arc::new(StreamSlot {
+        shim.stream_state.streams.lock().unwrap().insert(rk, Arc::new(StreamSlot {
             started: Instant::now(),
             state: Mutex::new(SlotState { streams: vec![Stream { url: Some("https://example.invalid/a.mkv".into()), ..Default::default() }], done: true, ..Default::default() }),
             cv: Condvar::new(),
