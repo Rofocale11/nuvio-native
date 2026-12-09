@@ -638,6 +638,11 @@ impl WatchState {
         self.shared.saver_cond.notify_all();
     }
 
+    /// The slot whose watch file is seated in memory right now.
+    pub fn profile_index(&self) -> u32 {
+        self.shared.profile.load(Ordering::SeqCst)
+    }
+
     /// Forget one slot's local watch rows for good. The rows are keyed by slot, not by person,
     /// so a deleted profile's progress would otherwise be inherited by whoever next occupies
     /// the slot. The profile-deletion route refuses the seated slot, so the in-memory file is
@@ -902,10 +907,23 @@ impl WatchState {
     /// here under the lock, so only rows that actually land bind their key.
     /// Returns how many rows landed.
     pub fn merge_remotes_and_bind(&self, merges: &[RemoteWatchMerge]) -> usize {
+        self.merge_remotes_and_bind_for(self.profile_index(), merges)
+    }
+
+    /// [`merge_remotes_and_bind`] for one named profile slot: the batch lands only if that
+    /// slot is STILL the seated watch profile when the mutation lock is taken (checked under
+    /// the lock, after parking out any switch, so a switch cannot interleave between the
+    /// check and the merge). A pull that fetched one viewer's resume points and lands after
+    /// the viewer switched must drop them — merging them into the incoming viewer's file is
+    /// how the primary's progress appeared under a child profile. Returns 0 on a mismatch.
+    pub fn merge_remotes_and_bind_for(&self, profile: u32, merges: &[RemoteWatchMerge]) -> usize {
         let mut applied = 0usize;
         let mut changed_any = false;
         {
             let mut inner = self.shared.lock_inner_mutation();
+            if self.shared.profile.load(Ordering::SeqCst) != profile {
+                return 0;
+            }
             for m in merges {
                 if m.offset_ms <= 0 {
                     continue;
@@ -962,10 +980,19 @@ impl WatchState {
     /// the local >=90% rule: `view_count` at least 1, no resume point left.
     /// Only rows that land bind their account key. Returns how many landed.
     pub fn merge_watched_remotes(&self, merges: &[RemoteWatchedMerge]) -> usize {
+        self.merge_watched_remotes_for(self.profile_index(), merges)
+    }
+
+    /// [`merge_watched_remotes`] for one named profile slot — the same seated-profile guard
+    /// as [`merge_remotes_and_bind_for`], for the same reason.
+    pub fn merge_watched_remotes_for(&self, profile: u32, merges: &[RemoteWatchedMerge]) -> usize {
         let mut applied = 0usize;
         let mut changed_any = false;
         {
             let mut inner = self.shared.lock_inner_mutation();
+            if self.shared.profile.load(Ordering::SeqCst) != profile {
+                return 0;
+            }
             for m in merges {
                 let ks = m.key.to_string();
                 let cur_stamp = inner.file.items.get(&ks).map(|w| w.last_viewed_at).unwrap_or(0);
@@ -2729,6 +2756,48 @@ mod tests {
         let reopened = WatchState::open(None);
         assert_eq!(reopened.get(14).view_count, 1, "past-90% watched transition must be durable at once");
         assert_eq!(reopened.get(14).offset_ms, 0);
+    }
+
+    /// The pull-merge race seen on device: a pull fetched for profile 1 lands after the
+    /// viewer switched to profile 2, and without the seated-profile guard its rows merge
+    /// into profile 2's file — the primary's whole Continue Watching under a child profile.
+    #[test]
+    fn a_pull_merge_for_the_outgoing_profile_lands_nothing_after_a_switch() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        let stamp = now_secs() + 60;
+        let batch = vec![RemoteWatchMerge {
+            key: 300,
+            offset_ms: 5_000,
+            duration_ms: 100_000,
+            last_viewed_at: stamp,
+            row: Some(serde_json::json!({"ratingKey": "300"})),
+            content_id: "tt-race".into(),
+            video_id: "tt-race".into(),
+        }];
+        // Fetched for slot 1, but the seated watch profile is now slot 2: nothing lands.
+        w.set_profile(2);
+        assert_eq!(w.profile_index(), 2);
+        assert_eq!(w.merge_remotes_and_bind_for(1, &batch), 0,
+            "the outgoing profile's pull must not merge into the incoming viewer's file");
+        assert_eq!(w.get(300).offset_ms, 0);
+        assert_eq!(w.account_key("tt-race", "tt-race"), None);
+        // The same batch for the seated profile lands normally.
+        assert_eq!(w.merge_remotes_and_bind_for(2, &batch), 1);
+        assert_eq!(w.get(300).offset_ms, 5_000);
+        // Watched-history merges carry the same guard.
+        let watched = vec![RemoteWatchedMerge {
+            key: 301,
+            last_viewed_at: stamp,
+            content_id: "tt-race-w".into(),
+            video_id: "tt-race-w".into(),
+        }];
+        assert_eq!(w.merge_watched_remotes_for(1, &watched), 0);
+        assert_eq!(w.get(301).view_count, 0);
+        assert_eq!(w.merge_watched_remotes_for(2, &watched), 1);
+        assert_eq!(w.get(301).view_count, 1);
     }
 
     #[test]

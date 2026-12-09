@@ -4080,7 +4080,9 @@ impl Shim {
                             });
                         }
                     }
-                    let applied = me.watch.merge_watched_remotes(&batch);
+                    // For the profile captured at spawn only: a switch mid-flight must not
+                    // land this viewer's watched rows in the incoming viewer's file.
+                    let applied = me.watch.merge_watched_remotes_for(profile, &batch);
                     if applied > 0 {
                         me.bump_content();
                         plx_stremio::nuvio::log_account_event(&format!(
@@ -4091,6 +4093,15 @@ impl Shim {
                 let Ok(entries) = me.account.pull_watch_progress() else {
                     return;
                 };
+                // The viewer may have switched while the RPC was out. Merging this
+                // profile's points into the incoming viewer's file carries one person's
+                // progress into another's shelf (seen on device: the primary's whole
+                // Continue Watching under a child profile after a fast switch), and
+                // stamping would then suppress the correct pull. Drop both; the next
+                // switch or boot re-pulls for the then-current profile.
+                if me.watch.profile_index() != profile {
+                    return;
+                }
                 if let Some(store) = plx_nuvio_store::get() {
                     let _ = store.put(
                         plx_nuvio_store::Table::InstallPrefs,
@@ -4124,7 +4135,7 @@ impl Shim {
                         video_id: e.video_id,
                     });
                 }
-                let merged = me.watch.merge_remotes_and_bind(&batch);
+                let merged = me.watch.merge_remotes_and_bind_for(profile, &batch);
                 me.account_watch_merged(merged);
             });
     }
