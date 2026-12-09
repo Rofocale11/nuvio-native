@@ -436,6 +436,9 @@ pub fn parse_dovi_conf(bytes: &[u8]) -> Option<AVDOVIDecoderConfigurationRecord>
 /// box, `matroska` from the `DolbyVisionConfiguration` block-additions element. So this answers
 /// "what is this file really" for every container the app direct-plays, without decoding a frame.
 pub unsafe fn dovi_conf(cp: *const AVCodecParameters) -> Option<AVDOVIDecoderConfigurationRecord> {
+    if cp.is_null() {
+        return None;
+    }
     let (list, n) = ((*cp).coded_side_data, (*cp).nb_coded_side_data);
     if list.is_null() || n <= 0 {
         return None;
@@ -444,6 +447,9 @@ pub unsafe fn dovi_conf(cp: *const AVCodecParameters) -> Option<AVDOVIDecoderCon
         let sd = &*list.add(i);
         if sd.type_ != AV_PKT_DATA_DOVI_CONF || sd.data.is_null() {
             continue;
+        }
+        if sd.size < 9 {
+            return None;
         }
         return parse_dovi_conf(std::slice::from_raw_parts(sd.data, sd.size));
     }
@@ -459,6 +465,9 @@ pub unsafe fn dovi_conf(cp: *const AVCodecParameters) -> Option<AVDOVIDecoderCon
 /// The returned `String` is a COPY. The entry points into the stream's dictionary, which
 /// `avformat_close_input` frees.
 pub unsafe fn stream_name(s: *mut AVStream) -> String {
+    if s.is_null() {
+        return String::new();
+    }
     let dict = *((s as *const u8).add(OFF_STREAM_METADATA) as *const *const AVDictionary);
     if dict.is_null() {
         return String::new();
@@ -523,7 +532,14 @@ pub unsafe fn audio_stream_matching(fmt: *mut AVFormatContext, want: &str) -> Op
     for i in 0..(*fmt).nb_streams {
         let cp = stream_codecpar(*streams.add(i as usize));
         if (*cp).codec_type == AVMEDIA_TYPE_AUDIO {
-            let name = std::ffi::CStr::from_ptr(avcodec_get_name((*cp).codec_id)).to_string_lossy();
+            // avcodec_get_name returns NULL for an id with no name in this
+            // build; such a track cannot be the wanted codec, so skip it
+            // rather than CStr::from_ptr(NULL).
+            let name_ptr = avcodec_get_name((*cp).codec_id);
+            if name_ptr.is_null() {
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr(name_ptr).to_string_lossy();
             if name.eq_ignore_ascii_case(want) {
                 return Some(i as c_int);
             }

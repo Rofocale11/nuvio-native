@@ -261,6 +261,9 @@ unsafe fn dict_str(dict: *const AVDictionary, key: &std::ffi::CStr) -> String {
 }
 
 unsafe fn dict_value(s: *mut AVStream, key: &std::ffi::CStr) -> String {
+    if s.is_null() {
+        return String::new();
+    }
     let dict = *((s as *const u8).add(OFF_STREAM_METADATA) as *const *const AVDictionary);
     dict_str(dict, key)
 }
@@ -283,6 +286,9 @@ fn chapter_ms(value: i64, tb: AVRational) -> i64 {
 /// Deliberately NOT `handler_name`: MP4 sets it to a constant per media type, so it is the same
 /// string on every track and reading it would give the picker nine identical sub-lines.
 unsafe fn stream_name(s: *mut AVStream) -> String {
+    if s.is_null() {
+        return String::new();
+    }
     let dict = *((s as *const u8).add(OFF_STREAM_METADATA) as *const *const AVDictionary);
     if dict.is_null() {
         return String::new();
@@ -304,9 +310,15 @@ unsafe fn stream_name(s: *mut AVStream) -> String {
 }
 
 unsafe fn codec_name(id: c_int) -> String {
-    std::ffi::CStr::from_ptr(avcodec_get_name(id))
-        .to_string_lossy()
-        .into_owned()
+    // avcodec_get_name returns NULL for an id with no name in this build
+    // (AV_CODEC_ID_NONE, or an id the demuxer met but this libavcodec does
+    // not know); CStr::from_ptr(NULL) is UB, so fall back to the same
+    // "unknown" spelling container() uses.
+    let name = avcodec_get_name(id);
+    if name.is_null() {
+        return "unknown".to_string();
+    }
+    std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned()
 }
 
 /// The Dolby Vision configuration record attached to this stream, if the demuxer found one.
@@ -314,6 +326,9 @@ unsafe fn codec_name(id: c_int) -> String {
 /// from the `dvcC`/`dvvC` box, matroska from the `DolbyVisionConfiguration` block. Reading it needs
 /// no frame decode. Nine plain bytes, so this is a zero-risk read on any target.
 unsafe fn dovi_conf(cp: *const AVCodecParameters) -> Option<AVDOVIDecoderConfigurationRecord> {
+    if cp.is_null() {
+        return None;
+    }
     let (list, n) = ((*cp).coded_side_data, (*cp).nb_coded_side_data);
     if list.is_null() || n <= 0 {
         return None;
@@ -323,10 +338,10 @@ unsafe fn dovi_conf(cp: *const AVCodecParameters) -> Option<AVDOVIDecoderConfigu
         if sd.type_ != AV_PKT_DATA_DOVI_CONF || sd.data.is_null() {
             continue;
         }
-        let bytes = std::slice::from_raw_parts(sd.data, sd.size);
-        if bytes.len() < 9 {
+        if sd.size < 9 {
             return None;
         }
+        let bytes = std::slice::from_raw_parts(sd.data, sd.size);
         return Some(AVDOVIDecoderConfigurationRecord {
             dv_version_major: bytes[0],
             dv_version_minor: bytes[1],
