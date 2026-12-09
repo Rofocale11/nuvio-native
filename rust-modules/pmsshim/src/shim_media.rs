@@ -73,7 +73,7 @@ fn hdr_rank(h: Hdr) -> u8 {
 }
 
 /// Keep the playable streams, classify, and order best first: debrid-cached/direct HTTP before
-/// torrents, then the [`StreamInfo::rank`] key — resolution, then seeders, then HDR, then size
+/// torrents, then the rank key — resolution, then seeders, then HDR, then size
 /// (bigger is higher bitrate for the same title). Seeders matters only among torrents: a cached
 /// stream has no seeder count to compare, and in any case the direct flag floats it ahead outright.
 /// `audio_ok`: the TV's audio codecs; a stream whose label names a codec outside it (DTS, TrueHD on

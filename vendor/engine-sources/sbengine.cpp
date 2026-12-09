@@ -147,8 +147,9 @@ int files(const char *ih, sbe_file *out, int max) {
   auto it = torrents.find(lower(ih)); if (it == torrents.end()) return -2;
   if (!it->second.error.empty()) return -2;
   if (!it->second.metadata) return -1;
+  if (max <= 0) return 0;
   int n = 0; for (auto &f : it->second.files) { if (n < max) out[n] = f; n++; }
-  return n;
+  return n < max ? n : max;
 }
 int restored(const char *ih) {
   std::lock_guard<std::mutex> lock(mu);

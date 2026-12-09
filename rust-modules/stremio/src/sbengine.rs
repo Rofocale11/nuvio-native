@@ -240,6 +240,32 @@ pub fn version() -> String {
     }
 }
 
+/// Fallible `CString` construction for every FFI entry below. An interior NUL
+/// (a corrupted info hash or path from an addon row) is `None`, never a panic:
+/// each caller maps it to its own failure sentinel (false / None / Err / "").
+fn c_string(s: &str) -> Option<CString> {
+    CString::new(s).ok()
+}
+
+/// `start_engine`'s deliberate swallow-to-empty spelling of `c_string`: the C
+/// side refuses an empty directory with `INVALID_ARGUMENT`, so a NUL-bearing
+/// path fails the start cleanly instead of taking the boot path down.
+fn c_string_or_empty(s: &str) -> CString {
+    c_string(s).unwrap_or_default()
+}
+
+/// Clamp the C `files()` return count to the caller buffer. `None` for any
+/// negative return (the caller distinguishes -1 "not ready" from errors);
+/// a count above `capacity` is cut to `capacity`, because the C side wrote at
+/// most that many entries and `set_len` past the buffer would be UB.
+fn clamp_file_count(n: c_int, capacity: usize) -> Option<usize> {
+    if n < 0 {
+        None
+    } else {
+        Some((n as usize).min(capacity))
+    }
+}
+
 /// Start the engine. `state_dir` holds the engine's session state; `cache_dir`
 /// holds the streaming-window payload. Both must be real, non-empty, pre-created
 /// directories: `nuvio_engine_create` returns `INVALID_ARGUMENT` for an empty or
@@ -247,8 +273,8 @@ pub fn version() -> String {
 /// callers must not pass `""`.
 pub fn start_engine(state_dir: &str, cache_dir: &str) -> bool {
     let Some(a) = api() else { return false };
-    let c_state = CString::new(state_dir).unwrap_or_else(|_| CString::new("").unwrap());
-    let c_cache = CString::new(cache_dir).unwrap_or_else(|_| CString::new("").unwrap());
+    let c_state = c_string_or_empty(state_dir);
+    let c_cache = c_string_or_empty(cache_dir);
     let ok = unsafe {
         (a.start)(
             c_state.as_ptr(),
@@ -287,8 +313,7 @@ pub fn stop_engine() {
 /// `ih` the 40-character lowercase info hash.
 pub fn open(magnet: &str, ih: &str) -> bool {
     let Some(a) = api() else { return false };
-    let c_magnet = CString::new(magnet).unwrap();
-    let c_ih = CString::new(ih).unwrap();
+    let (Some(c_magnet), Some(c_ih)) = (c_string(magnet), c_string(ih)) else { return false };
     unsafe { (a.open)(c_magnet.as_ptr(), c_ih.as_ptr()) == 0 }
 }
 
@@ -305,8 +330,7 @@ pub fn open(magnet: &str, ih: &str) -> bool {
 pub fn warm(ih: &str) -> bool {
     let Some(a) = api() else { return false };
     let magnet = format!("magnet:?xt=urn:btih:{ih}");
-    let c_magnet = CString::new(magnet).unwrap();
-    let c_ih = CString::new(ih).unwrap();
+    let (Some(c_magnet), Some(c_ih)) = (c_string(&magnet), c_string(ih)) else { return false };
     unsafe { (a.open)(c_magnet.as_ptr(), c_ih.as_ptr()) == 0 }
 }
 
@@ -326,19 +350,21 @@ fn ensure_files_cap(buf: &mut Vec<EngineFile>) {
 
 pub fn files_into(ih: &str, buf: &mut Vec<EngineFile>) -> Option<Result<usize, String>> {
     let a = api()?;
-    let c_ih = CString::new(ih).unwrap();
+    let c_ih = c_string(ih)?;
     ensure_files_cap(buf);
     buf.clear();
     let ptr = buf.spare_capacity_mut()[..256].as_mut_ptr().cast::<EngineFile>();
     let n = unsafe { (a.files)(c_ih.as_ptr(), ptr, 256) };
-    match n {
-        x if x >= 0 => {
-            // SAFETY: the FFI wrote `x` initialized entries into the spare capacity.
-            unsafe { buf.set_len(x as usize) };
-            Some(Ok(x as usize))
+    match clamp_file_count(n, 256) {
+        Some(count) => {
+            // SAFETY: the FFI wrote at most `count` initialized entries into the spare
+            // capacity, and `count` is clamped to the 256-entry buffer above, so
+            // `set_len(count)` never exposes entries past what the FFI wrote.
+            unsafe { buf.set_len(count) };
+            Some(Ok(count))
         }
-        -1 => Some(Ok(0)),
-        _ => Some(Err(error(ih))),
+        None if n == -1 => Some(Ok(0)),
+        None => Some(Err(error(ih))),
     }
 }
 
@@ -348,7 +374,7 @@ pub fn files_into(ih: &str, buf: &mut Vec<EngineFile>) -> Option<Result<usize, S
 /// `0`) to get the address.
 pub fn stream(ih: &str, idx: u32, url: &mut Vec<u8>) -> Option<c_int> {
     let a = api()?;
-    let c_ih = CString::new(ih).unwrap();
+    let c_ih = c_string(ih)?;
     url.resize(4096, 0);
     let rv = unsafe { (a.stream)(c_ih.as_ptr(), idx, url.as_mut_ptr() as *mut c_char, url.len() as c_int) };
     Some(rv)
@@ -500,7 +526,7 @@ fn remember(ih: &str, idx: u32) -> bool {
 /// from "definitely cold" by the caller.
 pub fn is_restored(ih: &str) -> Option<bool> {
     let a = api()?;
-    let c_ih = CString::new(ih).unwrap();
+    let c_ih = c_string(ih)?;
     Some(unsafe { (a.restored)(c_ih.as_ptr()) } != 0)
 }
 
@@ -608,7 +634,7 @@ fn resolve_open(
 pub fn error(ih: &str) -> String {
     match api() {
         Some(a) => {
-            let c_ih = CString::new(ih).unwrap();
+            let Some(c_ih) = c_string(ih) else { return String::new() };
             let p = unsafe { (a.error)(c_ih.as_ptr()) };
             if p.is_null() {
                 let p2 = unsafe { (a.error)(null_mut()) };
@@ -726,8 +752,9 @@ pub fn stats() -> Option<EngineStats> {
 /// Remove one torrent and its payload.
 pub fn remove(ih: &str) {
     if let Some(a) = api() {
-        let c_ih = CString::new(ih).unwrap();
-        unsafe { (a.remove)(c_ih.as_ptr()) };
+        if let Some(c_ih) = c_string(ih) {
+            unsafe { (a.remove)(c_ih.as_ptr()) };
+        }
     }
 }
 
@@ -738,7 +765,7 @@ pub fn remove(ih: &str) {
 /// error right after the re-add.
 pub fn stop_stream(ih: &str, idx: u32) -> Result<(), String> {
     let a = api().ok_or_else(|| "engine unavailable".to_string())?;
-    let c_ih = CString::new(ih).map_err(|_| "invalid info hash".to_string())?;
+    let c_ih = c_string(ih).ok_or_else(|| "invalid info hash".to_string())?;
     let rc = unsafe { (a.stop_stream)(c_ih.as_ptr(), idx) };
     if rc == 0 { Ok(()) } else { Err(error(ih)) }
 }
@@ -798,10 +825,10 @@ pub fn window(bytes: u64) {
 /// Apply one libtorrent setting by name (int or bool); 0 == applied.
 pub fn setting(name: &str, value: c_int) -> bool {
     match api() {
-        Some(a) => {
-            let c_name = CString::new(name).unwrap();
-            unsafe { (a.setting)(c_name.as_ptr(), value) == 0 }
-        }
+        Some(a) => match c_string(name) {
+            Some(c_name) => unsafe { (a.setting)(c_name.as_ptr(), value) == 0 },
+            None => false,
+        },
         None => false,
     }
 }
@@ -809,10 +836,10 @@ pub fn setting(name: &str, value: c_int) -> bool {
 /// Point the payload at another folder (0 == queued). Streams keep their address.
 pub fn relocate(cache_dir: &str, segment_bytes: u64) -> bool {
     match api() {
-        Some(a) => {
-            let c_dir = CString::new(cache_dir).unwrap();
-            unsafe { (a.relocate)(c_dir.as_ptr(), segment_bytes) == 0 }
-        }
+        Some(a) => match c_string(cache_dir) {
+            Some(c_dir) => unsafe { (a.relocate)(c_dir.as_ptr(), segment_bytes) == 0 },
+            None => false,
+        },
         None => false,
     }
 }
@@ -825,7 +852,7 @@ fn _assert_c_void(_: *mut c_void) {}
 
 #[cfg(test)]
 mod budget_tests {
-    use super::{ensure_files_cap, switch_from, ActiveStream, EngineFile, Switch, DEFAULT_MEM_CACHE_BYTES, DEFAULT_WINDOW_BYTES};
+    use super::{c_string, c_string_or_empty, clamp_file_count, ensure_files_cap, switch_from, ActiveStream, EngineFile, Switch, DEFAULT_MEM_CACHE_BYTES, DEFAULT_WINDOW_BYTES};
 
     /// a season pack's next episode is the same hash with a new file index. That
     /// is a FILE switch, not a retry — retrying the same file is the only case that may keep its
@@ -866,6 +893,31 @@ mod budget_tests {
         let bytes_per_second = 25_000_000 / 8;
         let seconds = DEFAULT_WINDOW_BYTES / bytes_per_second;
         assert!(seconds >= 8, "window holds only {seconds} s at 25 Mbit/s");
+    }
+
+    #[test]
+    fn file_count_is_clamped_to_the_buffer_and_negatives_are_not_counts() {
+        assert_eq!(clamp_file_count(0, 256), Some(0));
+        assert_eq!(clamp_file_count(5, 256), Some(5));
+        assert_eq!(clamp_file_count(256, 256), Some(256));
+        // A buggy or newer C side returning more than the buffer held must not
+        // become `set_len` past the allocation (UB): it is cut to the buffer.
+        assert_eq!(clamp_file_count(257, 256), Some(256));
+        assert_eq!(clamp_file_count(10_000, 256), Some(256));
+        assert_eq!(clamp_file_count(3, 2), Some(2));
+        assert_eq!(clamp_file_count(-1, 256), None);
+        assert_eq!(clamp_file_count(-2, 256), None);
+    }
+
+    #[test]
+    fn interior_nul_is_a_failure_not_a_panic() {
+        assert!(c_string("abc").is_some());
+        assert_eq!(c_string("a\0b"), None);
+        assert_eq!(c_string("\0"), None);
+        // start_engine's swallow-to-empty: an invalid path becomes "", which
+        // the C side refuses cleanly, instead of panicking at boot.
+        assert_eq!(c_string_or_empty("a\0b").to_bytes(), b"");
+        assert_eq!(c_string_or_empty("/tmp/x").to_bytes(), b"/tmp/x");
     }
 
     #[test]

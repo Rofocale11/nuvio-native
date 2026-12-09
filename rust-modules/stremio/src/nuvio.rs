@@ -151,17 +151,78 @@ fn require_config() -> Result<Config> {
 
 // --- transport ----------------------------------------------------------------------------------
 
-/// One call against the backend, retried once on the fallback host when the primary is
-/// unreachable or answers a gateway error (Nuvio's `fetchSupabaseAuth`).
-fn call(c: &Config, verb: &str, path: &str, bearer: Option<&str>, body: Option<&Value>) -> Result<(u16, Value)> {
+/// Gateway/timeout statuses where the fallback host may answer instead.
+fn retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 500 | 502 | 503 | 504 | 520..=526 | 530)
+}
+
+/// Full-replace pushes: replaying the identical request replaces the same
+/// complete state, so it cannot double-apply. The profile roster and the
+/// profile-settings blob are the only such pushes this client sends.
+fn is_full_replace_push(path: &str) -> bool {
+    let endpoint = path.split('?').next().unwrap_or(path);
+    matches!(
+        endpoint,
+        "/rest/v1/rpc/sync_push_profiles" | "/rest/v1/rpc/sync_push_profile_settings_blob"
+    )
+}
+
+/// Which requests may be replayed on the fallback host at all: GETs and
+/// full-replace pushes only. One-time exchanges (`tv-logins-exchange`),
+/// deletes (`sync_delete_*`), single-item library writes, token minting /
+/// refresh, and incremental push/pull RPCs are never replayed by `call`.
+fn retry_safe_classification(verb: &str, path: &str) -> bool {
+    verb.eq_ignore_ascii_case("GET") || is_full_replace_push(path)
+}
+
+fn effective_retry_safe(requested: bool, verb: &str, path: &str) -> bool {
+    requested && retry_safe_classification(verb, path)
+}
+
+/// Body of one HTTP answer. An empty (whitespace-only) body is `Null` (204s
+/// and friends). A non-empty non-JSON body on a 2xx is a `Parse` error — a
+/// proxy error page wearing a 200 must not masquerade as an empty success.
+/// On a non-2xx the status carries the failure, so the body stays `Null`.
+fn body_value(status: u16, raw: &[u8]) -> Result<Value> {
+    if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(Value::Null);
+    }
+    match serde_json::from_slice(raw) {
+        Ok(v) => Ok(v),
+        Err(_) if (200..300).contains(&status) => {
+            Err(Error::Parse("invalid JSON response body".into()))
+        }
+        Err(_) => Ok(Value::Null),
+    }
+}
+
+/// One call against the backend, retried once on the fallback host when the
+/// primary is unreachable or answers a gateway error (Nuvio's
+/// `fetchSupabaseAuth`) — but only when `retry_safe` says replaying this
+/// exact request is harmless, and `retry_safe_classification` agrees (GETs
+/// and full-replace pushes). The first HTTP outcome wins over a later
+/// transport error on the fallback host: a recorded status (or a 2xx parse
+/// failure) is never overwritten by `Err(Network)` from the second try.
+fn call(
+    c: &Config,
+    verb: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&Value>,
+    retry_safe: bool,
+) -> Result<(u16, Value)> {
     let mut headers = vec![format!("apikey: {}", c.publishable_key)];
     headers.push(format!("Authorization: Bearer {}", bearer.unwrap_or(&c.publishable_key)));
     let bytes = body.map(|b| serde_json::to_vec(b).unwrap_or_default());
     let mut hosts = vec![c.backend_url.as_str()];
-    if !c.fallback_url.is_empty() && !c.fallback_url.eq_ignore_ascii_case(&c.backend_url) {
+    if effective_retry_safe(retry_safe, verb, path)
+        && !c.fallback_url.is_empty()
+        && !c.fallback_url.eq_ignore_ascii_case(&c.backend_url)
+    {
         hosts.push(c.fallback_url.as_str());
     }
     let mut last = Err(Error::Network);
+    let mut have_http_outcome = false;
     for host in hosts {
         let url = format!("{host}{path}");
         match http::request_status(&url, verb, &headers, bytes.as_deref(), http::CONTROL) {
@@ -170,14 +231,29 @@ fn call(c: &Config, verb: &str, path: &str, bearer: Option<&str>, body: Option<&
                     let endpoint = path.split('?').next().unwrap_or("/unknown");
                     plx_base::eventlog::log(&format!("nuvio account: {verb} {endpoint} status={status}"));
                 }
-                let retryable = matches!(status, 408 | 500 | 502 | 503 | 504 | 520..=526 | 530);
-                let v = serde_json::from_slice(&raw).unwrap_or(Value::Null);
-                last = Ok((status, v));
-                if !retryable {
-                    break;
+                let retryable = retryable_status(status);
+                have_http_outcome = true;
+                match body_value(status, &raw) {
+                    Ok(v) => {
+                        last = Ok((status, v));
+                        if !retryable {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        // 2xx with a non-JSON body: a Parse error, but a
+                        // retry-safe request may still get a clean answer
+                        // from the fallback host (the loop only continues
+                        // there when one was included above).
+                        last = Err(e);
+                    }
                 }
             }
-            Err(e) => last = Err(e),
+            Err(e) => {
+                if !have_http_outcome {
+                    last = Err(e);
+                }
+            }
         }
     }
     last
@@ -281,7 +357,7 @@ fn nonce() -> String {
 // --- device login -------------------------------------------------------------------------------
 
 fn anonymous_session(c: &Config) -> Result<Session> {
-    let signup = call(c, "POST", "/auth/v1/signup", None, Some(&json!({"data": {"tv_client": "webos-native"}})));
+    let signup = call(c, "POST", "/auth/v1/signup", None, Some(&json!({"data": {"tv_client": "webos-native"}})), false);
     if let Ok((s, v)) = &signup {
         if (200..300).contains(s) {
             if let Some(sess) = session_from(v) {
@@ -289,7 +365,7 @@ fn anonymous_session(c: &Config) -> Result<Session> {
             }
         }
     }
-    let v = ok(call(c, "POST", "/auth/v1/token?grant_type=anonymous", None, Some(&json!({})))?)?;
+    let v = ok(call(c, "POST", "/auth/v1/token?grant_type=anonymous", None, Some(&json!({})), false)?)?;
     session_from(&v).ok_or_else(|| Error::Parse("anonymous auth returned no session".into()))
 }
 
@@ -312,7 +388,7 @@ pub fn start_login() -> Result<DeviceLogin> {
         "p_device_type": "tv",
         "p_device_name": "LG webOS TV (Nuvio Native)",
     });
-    let (status, v) = call(&c, "POST", "/rest/v1/rpc/start_device_login_session", Some(&anon.access_token), Some(&body))?;
+    let (status, v) = call(&c, "POST", "/rest/v1/rpc/start_device_login_session", Some(&anon.access_token), Some(&body), false)?;
     let (code, user_code, qr_url, interval) = if (200..300).contains(&status) {
         let row = first_row(v);
         (
@@ -325,7 +401,7 @@ pub fn start_login() -> Result<DeviceLogin> {
         // Older backends only have the TV-specific RPC.
         let legacy_redirect = if c.tv_login_base_url.is_empty() { redirect.clone() } else { c.tv_login_base_url.clone() };
         let body = json!({"p_device_nonce": device_nonce, "p_redirect_base_url": legacy_redirect, "p_device_name": "LG webOS TV (Nuvio Native)"});
-        let row = first_row(ok(call(&c, "POST", "/rest/v1/rpc/start_tv_login_session", Some(&anon.access_token), Some(&body))?)?);
+        let row = first_row(ok(call(&c, "POST", "/rest/v1/rpc/start_tv_login_session", Some(&anon.access_token), Some(&body), false)?)?);
         (
             str_field(&row, &["device_code", "deviceCode", "code"]),
             str_field(&row, &["user_code", "userCode", "code"]),
@@ -353,12 +429,12 @@ pub fn poll_login(login: &DeviceLogin) -> Result<Option<Session>> {
     let h: Handle = serde_json::from_str(&login.handle).map_err(|e| Error::Parse(e.to_string()))?;
     let mut bearer = h.anon_access.clone();
     let body = json!({"p_code": h.code, "p_device_nonce": h.nonce});
-    let mut res = call(&c, "POST", "/rest/v1/rpc/poll_tv_login_session", Some(&bearer), Some(&body))?;
+    let mut res = call(&c, "POST", "/rest/v1/rpc/poll_tv_login_session", Some(&bearer), Some(&body), false)?;
     if res.0 == 401 {
         // The anonymous token lapsed; refresh it and retry once.
         let anon = Session { access_token: h.anon_access.clone(), refresh_token: h.anon_refresh.clone(), user_id: String::new(), expires_at_unix: 0 };
         bearer = refresh(&anon)?.access_token;
-        res = call(&c, "POST", "/rest/v1/rpc/poll_tv_login_session", Some(&bearer), Some(&body))?;
+        res = call(&c, "POST", "/rest/v1/rpc/poll_tv_login_session", Some(&bearer), Some(&body), false)?;
     }
     let row = first_row(ok(res)?);
     match str_field(&row, &["status"]).as_str() {
@@ -370,13 +446,13 @@ pub fn poll_login(login: &DeviceLogin) -> Result<Option<Session>> {
             return Err(Error::Parse(format!("login {state}")));
         },
     }
-    let v = ok(call(&c, "POST", "/functions/v1/tv-logins-exchange", Some(&bearer), Some(&json!({"code": h.code, "device_nonce": h.nonce})))?)?;
+    let v = ok(call(&c, "POST", "/functions/v1/tv-logins-exchange", Some(&bearer), Some(&json!({"code": h.code, "device_nonce": h.nonce})), false)?)?;
     session_from(&v).map(Some).ok_or_else(|| Error::Parse("login exchange returned no session".into()))
 }
 
 pub fn refresh(session: &Session) -> Result<Session> {
     let c = require_config()?;
-    let v = ok(call(&c, "POST", "/auth/v1/token?grant_type=refresh_token", None, Some(&json!({"refresh_token": session.refresh_token})))?)?;
+    let v = ok(call(&c, "POST", "/auth/v1/token?grant_type=refresh_token", None, Some(&json!({"refresh_token": session.refresh_token})), false)?)?;
     let mut s = session_from(&v).ok_or_else(|| Error::Parse("refresh returned no session".into()))?;
     if s.user_id.is_empty() {
         s.user_id = session.user_id.clone();
@@ -396,7 +472,7 @@ pub fn fresh(session: &Session) -> Result<Session> {
 // --- profiles and addons ------------------------------------------------------------------------
 
 fn owner_id(c: &Config, s: &Session) -> Result<String> {
-    let v = ok(call(c, "POST", "/rest/v1/rpc/get_sync_owner", Some(&s.access_token), Some(&json!({})))?)?;
+    let v = ok(call(c, "POST", "/rest/v1/rpc/get_sync_owner", Some(&s.access_token), Some(&json!({})), false)?)?;
     match v {
         Value::String(id) if !id.is_empty() => Ok(id),
         other => {
@@ -410,14 +486,16 @@ fn owner_id(c: &Config, s: &Session) -> Result<String> {
     }
 }
 
-fn map_profile(row: &Value) -> Profile {
+fn map_profile(row: &Value) -> Option<Profile> {
     let idx = str_field(row, &["profile_index", "profileIndex", "id"]);
-    let idx = idx.parse::<u32>().ok().filter(|n| (1..=MAX_PROFILES).contains(n)).unwrap_or(1);
+    // Out-of-range (or unparseable) rows are dropped, never collapsed onto
+    // slot 1: a bogus row must not become a real, writable profile.
+    let idx = idx.parse::<u32>().ok().filter(|n| (1..=MAX_PROFILES).contains(n))?;
     let name = str_field(row, &["name"]);
     let optional = |keys: &[&str]| -> Option<String> {
         keys.iter().find_map(|k| row.get(*k).and_then(Value::as_str)).filter(|s| !s.is_empty()).map(str::to_string)
     };
-    Profile {
+    Some(Profile {
         id: idx.to_string(),
         name: if name.is_empty() { format!("Profile {idx}") } else { name },
         uses_primary_addons: bool_field(row, &["uses_primary_addons", "usesPrimaryAddons"], false),
@@ -427,21 +505,21 @@ fn map_profile(row: &Value) -> Profile {
         avatar_color_hex: optional(&["avatar_color_hex", "avatarColorHex"]),
         pin_enabled: bool_field(row, &["pin_enabled", "pinEnabled"], false),
         pin_locked_until: optional(&["pin_locked_until", "pinLockedUntil"]),
-    }
+    })
 }
 
 pub fn profiles(session: &Session) -> Result<Vec<Profile>> {
     let c = require_config()?;
-    let rows = match call(&c, "POST", "/rest/v1/rpc/sync_pull_profiles", Some(&session.access_token), Some(&json!({})))? {
+    let rows = match call(&c, "POST", "/rest/v1/rpc/sync_pull_profiles", Some(&session.access_token), Some(&json!({})), false)? {
         (s, v) if (200..300).contains(&s) => v,
         (404, _) => {
             let owner = owner_id(&c, session)?;
             let q = format!("/rest/v1/profiles?user_id=eq.{}&select=*&order=profile_index.asc", http::encode_component(&owner));
-            ok(call(&c, "GET", &q, Some(&session.access_token), None)?)?
+            ok(call(&c, "GET", &q, Some(&session.access_token), None, true)?)?
         }
         (s, _) => return Err(Error::Status(s)),
     };
-    let mut out: Vec<Profile> = rows.as_array().map(|a| a.iter().map(map_profile).collect()).unwrap_or_default();
+    let mut out: Vec<Profile> = rows.as_array().map(|a| a.iter().filter_map(map_profile).collect()).unwrap_or_default();
     out.sort_by_key(|p| p.id.parse::<u32>().unwrap_or(u32::MAX));
     out.dedup_by(|a, b| a.id == b.id);
     if out.is_empty() {
@@ -487,7 +565,7 @@ fn profiles_body(profiles: &[ProfileEdit]) -> Result<Value> {
 pub fn push_profiles(session: &Session, profiles: &[ProfileEdit]) -> Result<()> {
     let c = require_config()?;
     let body = profiles_body(profiles)?;
-    ok(call(&c, "POST", "/rest/v1/rpc/sync_push_profiles", Some(&session.access_token), Some(&body))?)?;
+    ok(call(&c, "POST", "/rest/v1/rpc/sync_push_profiles", Some(&session.access_token), Some(&body), true)?)?;
     Ok(())
 }
 
@@ -499,14 +577,14 @@ pub fn delete_profile(session: &Session, index: u32) -> Result<()> {
     }
     let c = require_config()?;
     ok(call(&c, "POST", "/rest/v1/rpc/sync_delete_profile_data", Some(&session.access_token),
-        Some(&json!({"p_profile_id": index})))?)?;
+        Some(&json!({"p_profile_id": index})), false)?)?;
     Ok(())
 }
 
 /// The public avatar catalog. No account token is needed — only the publishable key.
 pub fn avatar_catalog() -> Result<Vec<Avatar>> {
     let c = require_config()?;
-    let v = ok(call(&c, "POST", "/rest/v1/rpc/get_avatar_catalog", None, Some(&json!({})))?)?;
+    let v = ok(call(&c, "POST", "/rest/v1/rpc/get_avatar_catalog", None, Some(&json!({})), false)?)?;
     let rows = v.as_array().ok_or_else(|| Error::Parse("invalid avatar catalog".into()))?;
     Ok(rows.iter().filter_map(|r| {
         let id = str_field(r, &["id"]);
@@ -547,7 +625,7 @@ pub fn profile_settings(session: &Session, index: u32) -> Result<serde_json::Map
     if !(1..=MAX_PROFILES).contains(&index) { return Err(Error::Parse("invalid profile index".into())); }
     let c = require_config()?;
     let v = ok(call(&c, "POST", "/rest/v1/rpc/sync_pull_profile_settings_blob", Some(&session.access_token),
-        Some(&json!({"p_profile_id": index, "p_platform": SETTINGS_PLATFORM})))?)?;
+        Some(&json!({"p_profile_id": index, "p_platform": SETTINGS_PLATFORM})), false)?)?;
     let row = first_row(v);
     match row.get("settings_json") {
         Some(Value::Object(m)) => Ok(m.clone()),
@@ -570,7 +648,7 @@ fn settings_body(index: u32, settings: &serde_json::Map<String, Value>) -> Resul
 pub fn put_profile_settings(session: &Session, index: u32, settings: &serde_json::Map<String, Value>) -> Result<()> {
     let c = require_config()?;
     let body = settings_body(index, settings)?;
-    ok(call(&c, "POST", "/rest/v1/rpc/sync_push_profile_settings_blob", Some(&session.access_token), Some(&body))?)?;
+    ok(call(&c, "POST", "/rest/v1/rpc/sync_push_profile_settings_blob", Some(&session.access_token), Some(&body), true)?)?;
     Ok(())
 }
 
@@ -642,7 +720,7 @@ pub fn addon_set_fingerprint(addons: &[crate::model::Addon]) -> String {
 pub fn addons_fingerprint(session: &Session, profile_id: &str) -> Result<String> {
     let c = require_config()?;
     let s = fresh(session)?;
-    let mut index = profile_id.trim().parse::<u32>().ok().filter(|n| *n > 0).unwrap_or(1);
+    let mut index = library_profile(profile_id)?;
     if index != 1 {
         if let Ok(ps) = profiles(&s) {
             if ps.iter().any(|p| p.id == index.to_string() && p.uses_primary_addons) {
@@ -660,7 +738,7 @@ fn fetch_rows(c: &Config, s: &Session, profile_index: u32) -> Result<Value> {
     // extra `get_sync_owner` RPC) is needed. Pushes are the RPC side (`sync_push_addons`), which
     // this client never calls: it is a full replace that deletes omitted addons.
     let q = format!("/rest/v1/addons?select=*&profile_id=eq.{profile_index}&order=sort_order");
-    match call(c, "GET", &q, Some(&s.access_token), None)? {
+    match call(c, "GET", &q, Some(&s.access_token), None, true)? {
         (st, v) if (200..300).contains(&st) => return Ok(v),
         (404, _) => {}
         (st, _) => return Err(Error::Status(st)),
@@ -670,12 +748,12 @@ fn fetch_rows(c: &Config, s: &Session, profile_index: u32) -> Result<Value> {
     let owner = owner_id(c, s)?;
     let owner_q = http::encode_component(&owner);
     let q = format!("/rest/v1/tv_addons?owner_id=eq.{owner_q}&select=*&order=position.asc");
-    match call(c, "GET", &q, Some(&s.access_token), None)? {
+    match call(c, "GET", &q, Some(&s.access_token), None, true)? {
         (st, v) if (200..300).contains(&st) => return Ok(v),
         (404, _) => {}
         (st, _) => return Err(Error::Status(st)),
     }
-    ok(call(c, "POST", "/rest/v1/rpc/sync_pull_addons", Some(&s.access_token), Some(&json!({"p_profile_id": profile_index})))?)
+    ok(call(c, "POST", "/rest/v1/rpc/sync_pull_addons", Some(&s.access_token), Some(&json!({"p_profile_id": profile_index})), false)?)
 }
 
 /// Turn rows into addons, fetching manifests in parallel. A row whose manifest cannot be fetched
@@ -719,7 +797,7 @@ fn host_of(url: &str) -> String {
 pub fn addons(session: &Session, profile_id: &str) -> Result<Vec<Addon>> {
     let c = require_config()?;
     let s = fresh(session)?;
-    let mut index = profile_id.trim().parse::<u32>().ok().filter(|n| *n > 0).unwrap_or(1);
+    let mut index = library_profile(profile_id)?;
     if index != 1 {
         if let Ok(ps) = profiles(&s) {
             if ps.iter().any(|p| p.id == index.to_string() && p.uses_primary_addons) {
@@ -796,10 +874,12 @@ mod tests {
 
     #[test]
     fn profiles_map() {
-        let p = map_profile(&json!({"profile_index": 2, "name": "Kids", "uses_primary_addons": "true"}));
+        let p = map_profile(&json!({"profile_index": 2, "name": "Kids", "uses_primary_addons": "true"})).unwrap();
         assert_eq!((p.id.as_str(), p.name.as_str(), p.uses_primary_addons), ("2", "Kids", true));
-        let p = map_profile(&json!({}));
-        assert_eq!((p.id.as_str(), p.name.as_str()), ("1", "Profile 1"));
+        // Deliberately changed pin: a row with no usable slot is dropped
+        // (None), not collapsed onto slot 1 as "Profile 1".
+        assert!(map_profile(&json!({})).is_none());
+        assert!(map_profile(&json!({"profile_index": 0})).is_none());
     }
 
     #[test]
@@ -809,14 +889,68 @@ mod tests {
             "uses_primary_addons": true, "avatar_id": "avatar_lalo",
             "avatar_url": null, "avatar_color_hex": "#F45392",
             "pin_enabled": true, "pin_locked_until": null
-        }));
+        })).unwrap();
         assert_eq!((p.id.as_str(), p.index, p.name.as_str()), ("2", 2, "Kids"));
         assert!(p.uses_primary_addons && p.pin_enabled);
         assert_eq!(p.avatar_id.as_deref(), Some("avatar_lalo"));
         assert_eq!(p.avatar_color_hex.as_deref(), Some("#F45392"));
         assert!(p.avatar_url.is_none() && p.pin_locked_until.is_none());
-        // an out-of-range slot is never allowed to become a real account profile
-        assert_eq!(map_profile(&json!({"profile_index": 9})).index, 1);
+        // Deliberately changed pin: an out-of-range slot is dropped outright,
+        // never allowed to become slot 1 (or any real account profile).
+        assert!(map_profile(&json!({"profile_index": 9})).is_none());
+        assert!(map_profile(&json!({"profile_index": 7})).is_none());
+    }
+
+    #[test]
+    fn retry_is_only_for_gets_and_full_replace_pushes() {
+        assert!(retry_safe_classification("GET", "/rest/v1/addons?select=*"));
+        assert!(retry_safe_classification("get", "/rest/v1/profiles?user_id=eq.x"));
+        assert!(retry_safe_classification("POST", "/rest/v1/rpc/sync_push_profiles"));
+        assert!(retry_safe_classification("POST", "/rest/v1/rpc/sync_push_profile_settings_blob"));
+        // Never replayed on the fallback host: the one-time exchange, every
+        // delete, single-item library writes, incremental pushes/pulls, and
+        // token minting/refresh.
+        for path in [
+            "/functions/v1/tv-logins-exchange",
+            "/rest/v1/rpc/sync_delete_profile_data",
+            "/rest/v1/rpc/sync_delete_library_items",
+            "/rest/v1/rpc/sync_delete_watched_items",
+            "/rest/v1/rpc/sync_delete_watch_progress",
+            "/rest/v1/rpc/sync_push_library_items",
+            "/rest/v1/rpc/sync_push_watch_progress",
+            "/rest/v1/rpc/sync_push_watched_items",
+            "/rest/v1/rpc/sync_pull_library",
+            "/rest/v1/rpc/poll_tv_login_session",
+            "/auth/v1/signup",
+            "/auth/v1/token?grant_type=refresh_token",
+        ] {
+            assert!(!retry_safe_classification("POST", path), "{path} must not be replayed");
+        }
+        // The call-site flag can only narrow the classification, never widen it.
+        assert!(!effective_retry_safe(true, "POST", "/functions/v1/tv-logins-exchange"));
+        assert!(!effective_retry_safe(false, "GET", "/rest/v1/addons"));
+        assert!(effective_retry_safe(true, "GET", "/rest/v1/addons"));
+    }
+
+    #[test]
+    fn non_json_2xx_body_is_a_parse_error_not_null() {
+        assert_eq!(body_value(200, b"").unwrap(), Value::Null);
+        assert_eq!(body_value(204, b"  \n").unwrap(), Value::Null);
+        assert_eq!(body_value(200, br#"{"a":1}"#).unwrap(), json!({"a": 1}));
+        assert!(matches!(body_value(200, b"<html>oops</html>"), Err(Error::Parse(_))));
+        assert!(matches!(body_value(201, b"not json"), Err(Error::Parse(_))));
+        // Non-2xx: the status carries the failure, so the body stays Null.
+        assert_eq!(body_value(500, b"<html>oops</html>").unwrap(), Value::Null);
+        assert_eq!(body_value(404, b"").unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn library_profile_rejects_garbage_instead_of_defaulting_to_one() {
+        assert_eq!(library_profile("1").unwrap(), 1);
+        assert_eq!(library_profile(" 2 ").unwrap(), 2);
+        for bad in ["", "0", "nope", "2x"] {
+            assert!(matches!(library_profile(bad), Err(Error::Parse(_))), "{bad:?}");
+        }
     }
 
     fn edit(index: u32, name: &str) -> ProfileEdit {
@@ -902,9 +1036,12 @@ pub fn saved_library(session: &Session, profile: &str) -> Result<Vec<crate::mode
     let c = require_config()?;
     let pid = library_profile(profile)?;
     let mut items = Vec::new();
-    for offset in (0..100_000).step_by(500) {
+    // Explicit page cap: a server that always returns a full page must not
+    // keep this pull looping (200 pages x 500 rows bounds the walk).
+    for page in 0u32..200 {
+        let offset = page * 500;
         let v = ok(call(&c, "POST", "/rest/v1/rpc/sync_pull_library", Some(&session.access_token),
-            Some(&json!({"p_profile_id":pid,"p_limit":500,"p_offset":offset})))?)?;
+            Some(&json!({"p_profile_id":pid,"p_limit":500,"p_offset":offset})), false)?)?;
         let rows = v.as_array().ok_or_else(|| Error::Parse("invalid saved library page".into()))?;
         items.extend(rows.iter().filter_map(library_preview));
         if rows.len() < 500 { return Ok(items); }
@@ -913,7 +1050,7 @@ pub fn saved_library(session: &Session, profile: &str) -> Result<Vec<crate::mode
 }
 
 fn library_profile(profile: &str) -> Result<u32> {
-    profile.parse::<u32>().ok().filter(|n| *n > 0)
+    profile.trim().parse::<u32>().ok().filter(|n| *n > 0)
         .ok_or_else(|| Error::Parse("invalid library profile".into()))
 }
 
@@ -946,7 +1083,7 @@ fn library_preview(v: &Value) -> Option<crate::model::MetaPreview> {
 pub fn save_library_item(session: &Session, profile: &str, meta: &crate::model::Meta, saved: bool) -> Result<()> {
     let c = require_config()?;
     let (path, payload) = library_write(profile, meta, saved)?;
-    ok(call(&c, "POST", path, Some(&session.access_token), Some(&payload))?)?;
+    ok(call(&c, "POST", path, Some(&session.access_token), Some(&payload), false)?)?;
     Ok(())
 }
 
@@ -1011,7 +1148,7 @@ pub fn push_watch_progress(session: &Session, profile: &str, entries: &[WatchPro
     if entries.is_empty() { return Ok(()); }
     let c = require_config()?;
     let (path, payload) = watch_push_body(profile, entries)?;
-    ok(call(&c, "POST", path, Some(&session.access_token), Some(&payload))?)?;
+    ok(call(&c, "POST", path, Some(&session.access_token), Some(&payload), false)?)?;
     Ok(())
 }
 
@@ -1041,7 +1178,7 @@ pub fn pull_watch_progress(session: &Session, profile: &str) -> Result<Vec<Watch
     let c = require_config()?;
     let pid = library_profile(profile)?;
     let v = ok(call(&c, "POST", "/rest/v1/rpc/sync_pull_watch_progress", Some(&session.access_token),
-        Some(&json!({"p_profile_id":pid,"p_limit":200})))?)?;
+        Some(&json!({"p_profile_id":pid,"p_limit":200})), false)?)?;
     // A non-array is a backend change, not an empty history — treating it as empty would silently
     // erase a person's resume points on the next merge.
     if !v.is_array() { return Err(Error::Parse("invalid watch progress page".into())); }
@@ -1088,7 +1225,7 @@ pub fn push_watched_items(session: &Session, profile: &str, items: &[WatchedItem
     if items.is_empty() { return Ok(()); }
     let c = require_config()?;
     let (path, payload) = watched_push_body(profile, items)?;
-    ok(call(&c, "POST", path, Some(&session.access_token), Some(&payload))?)?;
+    ok(call(&c, "POST", path, Some(&session.access_token), Some(&payload), false)?)?;
     Ok(())
 }
 
@@ -1117,7 +1254,7 @@ pub fn delete_watched_items(session: &Session, profile: &str, keys: &[WatchedKey
     if keys.is_empty() { return Ok(()); }
     let c = require_config()?;
     let (path, payload) = watched_delete_body(profile, keys)?;
-    ok(call(&c, "POST", path, Some(&session.access_token), Some(&payload))?)?;
+    ok(call(&c, "POST", path, Some(&session.access_token), Some(&payload), false)?)?;
     Ok(())
 }
 
@@ -1143,7 +1280,7 @@ pub fn delete_watch_progress(session: &Session, profile: &str, progress_keys: &[
     if progress_keys.is_empty() { return Ok(()); }
     let c = require_config()?;
     let (path, payload) = delete_progress_body(profile, progress_keys)?;
-    ok(call(&c, "POST", path, Some(&session.access_token), Some(&payload))?)?;
+    ok(call(&c, "POST", path, Some(&session.access_token), Some(&payload), false)?)?;
     Ok(())
 }
 
@@ -1170,7 +1307,7 @@ pub fn pull_watched_items(session: &Session, profile: &str) -> Result<Vec<Watche
     let mut out = Vec::new();
     for page in 1..=20u32 {
         let v = ok(call(&c, "POST", "/rest/v1/rpc/sync_pull_watched_items", Some(&session.access_token),
-            Some(&json!({"p_profile_id":pid,"p_page":page,"p_page_size":500})))?)?;
+            Some(&json!({"p_profile_id":pid,"p_page":page,"p_page_size":500})), false)?)?;
         // A non-array is a backend change, not an empty history (as for progress).
         if !v.is_array() { return Err(Error::Parse("invalid watched items page".into())); }
         let rows = v.as_array().into_iter().flatten();

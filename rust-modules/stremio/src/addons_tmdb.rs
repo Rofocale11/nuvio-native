@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 
 const API_BASE: &str = "https://api.themoviedb.org/3";
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+/// Serialized-size budget for the shared TMDB response cache (~16 MiB of JSON
+/// payload, measured with `serde_json::to_vec` on insert; oldest entries are
+/// evicted first). Named without a cap word: it bounds cached bytes (memory
+/// work), never a list a viewer browses.
+const CACHE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 /// The append set a **synthetic** TMDB detail row needs (`tmdb_details_row`,
 /// `tmdb_show_details_row`). `images` is here for its `logos`: a synthetic key has no addon `meta`
@@ -56,7 +61,55 @@ pub fn tmdb_image_base() -> &'static str {
 /// the caller deserializes from the borrowed `Value`. A details payload is ~150 KB, so
 /// the old `Value::clone()` per hit (plus a second clone into the cache on a miss)
 /// dominated the cache-hit path.
-type ResponseCache = Mutex<HashMap<(String, String), (Instant, Arc<Value>)>>;
+type CacheKey = (String, String);
+/// `(inserted at, value, serialized byte len, insertion sequence)`. The sequence
+/// makes oldest-first eviction deterministic even for inserts in the same tick.
+type CacheEntry = (Instant, Arc<Value>, usize, u64);
+type ResponseCache = Mutex<HashMap<CacheKey, CacheEntry>>;
+
+/// The cache key for one lookup: `(api_base, path)`. The base is part of the
+/// key because a hermetic harness can point `api_base` at a loopback fixture
+/// whose body for a path differs from TMDB's. The plaintext API key is
+/// deliberately never part of the key (or of the single-flight key derived
+/// from it): these keys can linger in the map and in diagnostics, and a
+/// cached TMDB body is public data that does not vary with which valid key
+/// fetched it.
+fn cache_key(api_base: &str, path: &str) -> CacheKey {
+    (api_base.to_string(), path.to_string())
+}
+
+/// Insert into the cache map under a serialized-byte budget, evicting the
+/// oldest entries (never a clear-all) until the new entry fits. Expired
+/// entries are dropped first. Returns `false` (and caches nothing) when the
+/// single new entry alone exceeds the budget. Replacing the same key frees
+/// its old bytes and makes it the newest entry.
+fn insert_cached(
+    cache: &mut HashMap<CacheKey, CacheEntry>,
+    key: CacheKey,
+    value: Arc<Value>,
+    budget_bytes: usize,
+) -> bool {
+    let bytes = serde_json::to_vec(&*value).map(|v| v.len()).unwrap_or(0);
+    if bytes > budget_bytes {
+        return false;
+    }
+    cache.retain(|_, (at, _, _, _)| at.elapsed() < CACHE_TTL);
+    cache.remove(&key);
+    let mut total: usize = cache.values().map(|e| e.2).sum();
+    let mut oldest: Vec<(u64, CacheKey)> = cache.iter().map(|(k, e)| (e.3, k.clone())).collect();
+    oldest.sort_by_key(|(seq, _)| *seq);
+    for (_, oldest_key) in oldest {
+        if total + bytes <= budget_bytes {
+            break;
+        }
+        if let Some(evicted) = cache.remove(&oldest_key) {
+            total = total.saturating_sub(evicted.2);
+        }
+    }
+    let seq = cache.values().map(|e| e.3).max().map(|m| m + 1).unwrap_or(0);
+    cache.insert(key, (Instant::now(), value, bytes, seq));
+    true
+}
 
 fn shared_cache() -> Arc<ResponseCache> {
     static CACHE: OnceLock<Arc<ResponseCache>> = OnceLock::new();
@@ -443,7 +496,7 @@ impl TmdbClient {
         if !self.configured() {
             return Err(Error::NoAddon);
         }
-        let key = (self.api_key.clone(), path.to_string());
+        let key = cache_key(&self.api_base, path);
         let url = self.url(path);
         cached_json(&self.cache, &self.flights, key, || {
             addon_http::get_json(&url, addon_http::ADDON)
@@ -573,14 +626,14 @@ impl TmdbClient {
 fn cached_json<F>(
     cache: &ResponseCache,
     flights: &Flights,
-    key: (String, String),
+    key: CacheKey,
     mut fetch: F,
 ) -> Result<Arc<Value>>
 where
     F: FnMut() -> Result<Value>,
 {
     loop {
-        if let Some((at, value)) = cache
+        if let Some((at, value, _, _)) = cache
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(&key)
@@ -617,13 +670,7 @@ where
         let result = fetch().map(Arc::new);
         if let Ok(value) = &result {
             let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
-            if cache.len() >= 512 {
-                cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
-                if cache.len() >= 512 {
-                    cache.clear();
-                }
-            }
-            cache.insert(key.clone(), (Instant::now(), Arc::clone(value)));
+            insert_cached(&mut cache, key.clone(), Arc::clone(value), CACHE_TOTAL_BYTES);
         }
         // Retire the key before waking waiters: anyone arriving after this point sees the fresh
         // cache on their first check, or claims a brand-new flight if the fetch failed.
@@ -761,7 +808,7 @@ mod tests {
     fn cache_serves_the_second_call_without_a_second_fetch() {
         let cache = ResponseCache::default();
         let flights = Flights::default();
-        let key = ("test-key".to_string(), "/movie/603".to_string());
+        let key = cache_key(API_BASE, "/movie/603");
         let calls = AtomicUsize::new(0);
         let first = cached_json(&cache, &flights, key.clone(), || {
             calls.fetch_add(1, Ordering::SeqCst);
@@ -782,7 +829,7 @@ mod tests {
         let cache = ResponseCache::default();
         let flights = Flights::default();
         let calls = AtomicUsize::new(0);
-        let key = ("test-key".to_string(), "/movie/603".to_string());
+        let key = cache_key(API_BASE, "/movie/603");
         let barrier = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
             for _ in 0..4 {
@@ -801,5 +848,54 @@ mod tests {
             }
         });
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cache_key_names_the_base_never_the_api_key() {
+        let real = cache_key(API_BASE, "/movie/603");
+        let fixture = cache_key("http://127.0.0.1:9/3", "/movie/603");
+        assert_ne!(real, fixture, "the same path on a different origin is a different entry");
+        assert_eq!(real.0, API_BASE);
+        // By construction there is no key material to leak: changing only the
+        // client's api_key cannot change the key a lookup is stored under.
+        let other_key_same_base = cache_key(API_BASE, "/movie/603");
+        assert_eq!(real, other_key_same_base);
+    }
+
+    #[test]
+    fn byte_budget_evicts_oldest_first_instead_of_clearing_all() {
+        // {"v":"a"} serializes to 9 bytes; a 27-byte budget holds exactly three.
+        let mut cache: HashMap<CacheKey, CacheEntry> = HashMap::new();
+        let val = |s: &str| Arc::new(serde_json::json!({"v": s}));
+        for (path, s) in [("/1", "a"), ("/2", "b"), ("/3", "c")] {
+            assert!(insert_cached(&mut cache, cache_key(API_BASE, path), val(s), 27));
+        }
+        assert_eq!(cache.len(), 3);
+        // The fourth insert evicts only the oldest entry, not the whole cache.
+        assert!(insert_cached(&mut cache, cache_key(API_BASE, "/4"), val("d"), 27));
+        assert!(!cache.contains_key(&cache_key(API_BASE, "/1")), "oldest must be evicted");
+        for path in ["/2", "/3", "/4"] {
+            assert!(cache.contains_key(&cache_key(API_BASE, path)), "{path} must survive");
+        }
+        assert!(cache.values().map(|e| e.2).sum::<usize>() <= 27);
+    }
+
+    #[test]
+    fn byte_budget_rejects_one_oversized_entry_and_refreshes_replaced_keys() {
+        let mut cache: HashMap<CacheKey, CacheEntry> = HashMap::new();
+        let val = |s: &str| Arc::new(serde_json::json!({"v": s}));
+        assert!(insert_cached(&mut cache, cache_key(API_BASE, "/1"), val("a"), 27));
+        assert!(insert_cached(&mut cache, cache_key(API_BASE, "/2"), val("b"), 27));
+        assert!(insert_cached(&mut cache, cache_key(API_BASE, "/3"), val("c"), 27));
+        // Re-inserting /1 makes it newest, so the next insert evicts /2.
+        assert!(insert_cached(&mut cache, cache_key(API_BASE, "/1"), val("a"), 27));
+        assert!(insert_cached(&mut cache, cache_key(API_BASE, "/4"), val("d"), 27));
+        assert!(!cache.contains_key(&cache_key(API_BASE, "/2")));
+        assert!(cache.contains_key(&cache_key(API_BASE, "/1")));
+        // A single entry bigger than the whole budget is returned to its caller
+        // by cached_json but never stored.
+        let big = Arc::new(serde_json::json!({"v": "x".repeat(100)}));
+        assert!(!insert_cached(&mut cache, cache_key(API_BASE, "/big"), big, 27));
+        assert!(!cache.contains_key(&cache_key(API_BASE, "/big")));
     }
 }

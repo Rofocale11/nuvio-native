@@ -68,17 +68,6 @@ impl StreamInfo {
             None => String::new(),
         }
     }
-
-    /// A sort key: higher is better (resolution, then DV/HDR, then cached, then size).
-    pub fn rank(&self) -> (u32, u8, bool, u64) {
-        let hdr = match self.hdr {
-            Hdr::DolbyVision { .. } => 3,
-            Hdr::Hdr10Plus => 2,
-            Hdr::Hdr10 | Hdr::Hlg => 1,
-            Hdr::Sdr => 0,
-        };
-        (self.height.unwrap_or(0), hdr, self.cached, self.size_bytes.unwrap_or(0))
-    }
 }
 
 // --- text normalisation -------------------------------------------------------------------------
