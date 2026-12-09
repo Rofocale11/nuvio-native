@@ -113,16 +113,27 @@ A manual scrobble is pushed to the account's watched history from exactly the id
 progress push binds: mark-watched upserts `sync_push_watched_items`, mark-unwatched deletes
 (`sync_delete_watched_items`), one row per leaf key a whole show/season mark expands to. The
 watched-history rows carry no position, so they never touch Continue Watching directly — they
-drive the per-title watched flag the pull below merges back.
+drive the per-title watched flag the pull below merges back. Either mark also deletes the
+account's resume row for the leaf (`sync_delete_watch_progress`): the local scrobble clears the
+resume point in both directions, and leaving the server row in place made the next pull its
+only defence — a stamp comparison across clocks that a skewed stamp lost, resurrecting the
+card or the resume point after relaunch. A timeline report past the ≥90% watched rule deletes
+the account resume row the same way instead of pushing it; a failed delete is log-only and the
+tombstone floor below still beats the pre-mark row.
 
 ## Pull
 
 `pull_account_watch` runs on its own `pmsshim-watch` thread from two places: at boot, right after the
 sink is installed (`shim_core::start_on`), and whenever a profile is selected (a profile's history
 is its own). The RPC has no "changed since" parameter, so a successful pull stamps
-`account_watch_pulled_at:<profile>` in `InstallPrefs`; a relaunch inside the 15-minute window paints
-the already-durable watch rows and skips the pull, while a longer gap re-pulls as before. A failed
-pull leaves the stamp alone so the next launch retries.
+`account_watch_pulled_at:<profile>` in `InstallPrefs` — only after its merge has landed (stamping
+before the row snapshots were collected meant a kill in that window left the stamp claiming a pull
+whose rows never landed, and Continue Watching stayed missing until the window expired); a relaunch
+inside the 15-minute window paints the already-durable watch rows and skips the pull, while a longer
+gap re-pulls as before. A failed pull leaves the stamp alone so the next launch retries. A pull
+fetched for one profile lands only in that profile's watch file: the merge re-checks the seated
+slot under the watch lock, so a fast switch inside the pull window drops the rows (and the stamp)
+instead of carrying one viewer's progress into another's shelf.
 
 **The profile's addons are installed before that pull fires** (`Account::load_profile`). The pull
 builds each resume point's row through the addon backend (`Shim::row`), and `WatchState::in_progress`
@@ -145,6 +156,17 @@ never enters Continue Watching ordering, which sorts only live resume points. A 
 on the timeline worker before a scrobble is dropped the same way: submitting captures the
 watch state's scrobble generation, every resume-point-ending transition bumps it, and the
 worker refuses a report whose generation moved.
+
+That floor was not enough on device: account stamps are minted by other clocks (the viewer's
+phone/web client), so a tombstone computed from this TV's clock alone could sit *below* a
+pre-mark row whose stamp merely came from a clock ahead of the TV's, and the next pull
+resurrected it — watched and unwatched marks alike came back after relaunch. The watch record
+now keeps `remote_stamps`, the highest account stamp ever pulled for each key (landed or
+rejected, in both merges and in the pull loop's cheap gate), and every resume-ending
+transition — mark-unwatched, mark-watched, Continue Watching removal, and the ≥90% natural
+finish — floors its stamp above that maximum too (`max(now, prev + 1, seen + 1)`), so the
+pre-mark row loses by construction whatever clock minted it. A genuinely newer account row
+(stamp above the floor) still lands, as before.
 
 **Watched pull.** The same thread first pulls `sync_pull_watched_items` (pages of 500 to a
 short page, bounded at 20 pages — newest first, so the bound keeps the rows that matter) and

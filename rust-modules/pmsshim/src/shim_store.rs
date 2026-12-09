@@ -271,6 +271,16 @@ struct WatchFile {
     /// `content_id|video_id` → the ratingKey this device pushed it under, so a resume point pulled
     /// back from the account lands on the same item instead of a duplicate keyed by its TMDB id.
     account_keys: HashMap<String, i64>,
+    /// ratingKey (as a string) → the highest account stamp (unix seconds) a pull has ever
+    /// presented for that key, landed or rejected. Account stamps are minted by other clocks
+    /// (the viewer's phone/web client, or the backend), so a local tombstone computed from
+    /// this TV's clock alone — `max(now, prev + 1)` — can lose to a pre-mark account row
+    /// whose stamp merely came from a clock ahead of this TV's, resurrecting the card or
+    /// the watched flag on the next pull (seen on device). Flooring every resume-ending
+    /// transition above the highest stamp actually seen makes the pre-mark row lose by
+    /// construction, whatever clock minted it. A genuinely newer account row (stamp above
+    /// the floor) still lands, exactly as before.
+    remote_stamps: HashMap<String, i64>,
 }
 
 /// Watch state is a person's viewing record, so each Nuvio profile slot gets its own row in the
@@ -768,8 +778,22 @@ impl WatchState {
                 return;
             }
             let file = Arc::make_mut(&mut inner.file);
+            // A watched crossing ends the resume point, so it takes the same tombstone
+            // floor as a manual scrobble: strictly above the previous local stamp and
+            // above every account stamp this device has pulled for the key. `now` alone
+            // ties the echo of the ≥90% report's own account push (merge ties go to the
+            // remote side), which would put the finished title back in Continue Watching
+            // on the next pull.
+            let seen_stamp = file.remote_stamps.get(&ks).copied().unwrap_or(0);
+            let prev_stamp = cur.as_ref().map(|c| c.last_viewed_at).unwrap_or(0);
             let w = file.items.entry(ks.clone()).or_default();
-            w.last_viewed_at = stamp;
+            w.last_viewed_at = if watched {
+                stamp
+                    .max(prev_stamp.saturating_add(1))
+                    .max(seen_stamp.saturating_add(1))
+            } else {
+                stamp
+            };
             w.duration_ms = new_duration;
             if watched {
                 w.view_count = target_view;
@@ -847,8 +871,9 @@ impl WatchState {
     /// the remote one is the truth, so the merge only lands when `last_viewed_at` is at least the
     /// local stamp. Returns whether anything changed (so a caller can log/report a real merge).
     /// A landed merge flushes synchronously (off-lock): the pull stamps its
-    /// 15-minute window before merging, so a merely-dirty merge could be
-    /// lost until the next pull while the stamp already claims it landed.
+    /// 15-minute window only after the merge lands, so a merely-dirty merge
+    /// could otherwise be lost until the next pull while the stamp already
+    /// claims it landed.
     pub fn merge_remote(
         &self,
         key: i64,
@@ -863,8 +888,22 @@ impl WatchState {
         let ks = key.to_string();
         let changed = {
             let mut inner = self.shared.lock_inner_mutation();
+            // Record the stamp as seen before any reject below: a later local tombstone
+            // floors itself above it (see `remote_stamps`). The reject path flushes it
+            // synchronously before returning, so the record survives the relaunch whose
+            // pull must lose to that tombstone.
+            let seen_new = last_viewed_at > inner.file.remote_stamps.get(&ks).copied().unwrap_or(0);
+            if seen_new {
+                Arc::make_mut(&mut inner.file)
+                    .remote_stamps
+                    .insert(ks.clone(), last_viewed_at);
+            }
             let cur_stamp = inner.file.items.get(&ks).map(|w| w.last_viewed_at).unwrap_or(0);
             if last_viewed_at < cur_stamp {
+                if seen_new {
+                    drop(inner);
+                    self.shared.flush();
+                }
                 return false;
             }
             let row_changed = match (&row, inner.file.rows.get(&ks)) {
@@ -929,6 +968,15 @@ impl WatchState {
                     continue;
                 }
                 let ks = m.key.to_string();
+                // Seen-stamp record before the reject below (see `remote_stamps`): a
+                // rejected row's stamp still floors a later local tombstone. Recording
+                // marks the batch changed so the record flushes with it, synchronously.
+                if m.last_viewed_at > inner.file.remote_stamps.get(&ks).copied().unwrap_or(0) {
+                    changed_any = true;
+                    Arc::make_mut(&mut inner.file)
+                        .remote_stamps
+                        .insert(ks.clone(), m.last_viewed_at);
+                }
                 let cur_stamp = inner.file.items.get(&ks).map(|w| w.last_viewed_at).unwrap_or(0);
                 if m.last_viewed_at < cur_stamp {
                     continue;
@@ -995,6 +1043,14 @@ impl WatchState {
             }
             for m in merges {
                 let ks = m.key.to_string();
+                // Seen-stamp record before the reject below — the same floor source as
+                // the resume merge (see `remote_stamps`).
+                if m.last_viewed_at > inner.file.remote_stamps.get(&ks).copied().unwrap_or(0) {
+                    changed_any = true;
+                    Arc::make_mut(&mut inner.file)
+                        .remote_stamps
+                        .insert(ks.clone(), m.last_viewed_at);
+                }
                 let cur_stamp = inner.file.items.get(&ks).map(|w| w.last_viewed_at).unwrap_or(0);
                 if m.last_viewed_at <= cur_stamp {
                     continue;
@@ -1030,6 +1086,33 @@ impl WatchState {
             self.shared.flush();
         }
         applied
+    }
+
+    /// Remember an account stamp the pull loop saw but rejected on its cheap
+    /// stamp gate, before the batch merge could record it (see `remote_stamps`).
+    /// A row rejected there is already beaten by the local stamp of the key it
+    /// resolved to, but when that key is the bound key it need not be the key a
+    /// later local mark lands on — recording it under the bound key keeps the
+    /// tombstone floor honest for the identity either way. Debounced like a
+    /// position write: a kill inside the window loses the record, and the
+    /// tombstone it would have floored degrades to the pre-floor behaviour
+    /// rather than losing the mark itself (marks flush synchronously).
+    pub fn note_remote_stamp(&self, key: i64, stamp: i64) {
+        let ks = key.to_string();
+        let changed = {
+            let mut inner = self.shared.lock_inner_mutation();
+            if stamp > inner.file.remote_stamps.get(&ks).copied().unwrap_or(0) {
+                Arc::make_mut(&mut inner.file)
+                    .remote_stamps
+                    .insert(ks, stamp);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.dirty_or_flush();
+        }
     }
 
     /// Remember which local item an account resume point was pushed under.
@@ -1124,6 +1207,7 @@ impl WatchState {
                 changed = true;
                 let prev_stamp =
                     inner.file.items.get(&ks).map(|w| w.last_viewed_at).unwrap_or(0);
+                let seen_stamp = inner.file.remote_stamps.get(&ks).copied().unwrap_or(0);
                 if !made_mut {
                     let _ = Arc::make_mut(&mut inner.file);
                     made_mut = true;
@@ -1136,10 +1220,17 @@ impl WatchState {
                 // to the remote side, so a mark made in the same second as that push
                 // would otherwise lose to the push's own echo and the title would
                 // re-enter Continue Watching. `now` alone ties in that second, hence
-                // the `prev + 1` floor. The row carries no resume point any more
-                // (`offset_ms == 0` above), so this stamp never affects the
-                // Continue Watching ordering, which only sorts live resume points.
-                let transition_stamp = stamp.max(prev_stamp.saturating_add(1));
+                // the `prev + 1` floor. It must also clear every account stamp this
+                // device has ever pulled for the key (`remote_stamps`): those were
+                // minted by other clocks, and a TV clock behind theirs would
+                // otherwise stamp the tombstone below a pre-mark row that the next
+                // pull then resurrects (seen on device). The row carries no resume
+                // point any more (`offset_ms == 0` above), so this stamp never
+                // affects the Continue Watching ordering, which only sorts live
+                // resume points.
+                let transition_stamp = stamp
+                    .max(prev_stamp.saturating_add(1))
+                    .max(seen_stamp.saturating_add(1));
                 if watched {
                     w.view_count += 1;
                     w.last_viewed_at = transition_stamp;
@@ -1168,6 +1259,9 @@ impl WatchState {
                 .is_some_and(|w| w.offset_ms != 0 || w.last_stream.is_some());
             if changed {
                 let file = Arc::make_mut(&mut inner.file);
+                // As in `scrobble_many`: floor above every account stamp seen for
+                // the key, not just above the local stamp and this TV's clock.
+                let seen_stamp = file.remote_stamps.get(&ks).copied().unwrap_or(0);
                 if let Some(w) = file.items.get_mut(&ks) {
                     w.offset_ms = 0;
                     w.last_stream = None;
@@ -1177,7 +1271,9 @@ impl WatchState {
                     // bringing the card back. The row is out of Continue
                     // Watching (`offset_ms == 0`), so the ordering is unaffected.
                     let prev_stamp = w.last_viewed_at;
-                    w.last_viewed_at = now_secs().max(prev_stamp.saturating_add(1));
+                    w.last_viewed_at = now_secs()
+                        .max(prev_stamp.saturating_add(1))
+                        .max(seen_stamp.saturating_add(1));
                 }
             }
             changed
@@ -2615,6 +2711,78 @@ mod tests {
         // But a newer remote row is a later viewing decision and still lands.
         assert!(w.merge_remote(9, 2000, 10_000, push_stamp + 3600, None));
         assert_eq!((w.get(9).view_count, w.get(9).offset_ms), (1, 2000));
+    }
+
+    /// Clock-skew resurrection (seen on device): an account stamp minted by a clock
+    /// ahead of this TV's lands, the viewer then ends the resume point (unwatched,
+    /// removal, watched, or a natural ≥90% finish), and the next pull presents the
+    /// SAME pre-mark row. Every resume-ending transition floors its stamp above the
+    /// highest account stamp ever pulled for the key, so the row loses however far
+    /// ahead its clock was — `max(now, prev + 1)` on this TV's clock alone loses.
+    #[test]
+    fn a_resume_ending_mark_floors_above_ahead_clock_account_stamps() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        let profile = w.profile_index();
+        let ahead = now_secs() + 10_000;
+        let batch = |key: i64, stamp: i64| {
+            vec![RemoteWatchMerge {
+                key,
+                offset_ms: 5_000,
+                duration_ms: 100_000,
+                last_viewed_at: stamp,
+                row: Some(serde_json::json!({"ratingKey": key.to_string()})),
+                content_id: format!("tt-floor-{key}"),
+                video_id: format!("tt-floor-{key}"),
+            }]
+        };
+        // Mark-unwatched path.
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8801, ahead)), 1);
+        w.scrobble(8801, false);
+        assert!(
+            w.get(8801).last_viewed_at > ahead,
+            "unwatched tombstone must clear the ahead-clock stamp"
+        );
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8801, ahead)), 0,
+            "the pre-mark row must not resurrect after mark-unwatched");
+        assert_eq!(w.get(8801).offset_ms, 0);
+        // Remove-from-Continue-Watching path.
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8802, ahead)), 1);
+        w.clear_progress(8802);
+        assert!(w.get(8802).last_viewed_at > ahead);
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8802, ahead)), 0,
+            "the pre-removal row must not resurrect");
+        assert_eq!(w.get(8802).offset_ms, 0);
+        // Mark-watched path.
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8803, ahead)), 1);
+        w.scrobble(8803, true);
+        assert!(w.get(8803).last_viewed_at > ahead);
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8803, ahead)), 0,
+            "the pre-mark resume row must not resurrect a watched title into CW");
+        // Natural finish path (timeline progress crossing ≥90%).
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8804, ahead)), 1);
+        w.progress(8804, 95_000, 100_000, None);
+        assert_eq!(w.get(8804).offset_ms, 0);
+        assert!(w.get(8804).last_viewed_at > ahead,
+            "the finish stamp must clear the ahead-clock stamp");
+        assert_eq!(w.merge_remotes_and_bind_for(profile, &batch(8804, ahead)), 0);
+    }
+
+    /// A stamp the pull loop noted without merging (its cheap gate rejected the
+    /// row) floors a later tombstone exactly like a merged stamp does.
+    #[test]
+    fn a_noted_remote_stamp_floors_a_later_tombstone() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        let ahead = now_secs() + 10_000;
+        w.note_remote_stamp(8805, ahead);
+        w.scrobble(8805, false);
+        assert!(w.get(8805).last_viewed_at > ahead,
+            "the tombstone must clear a noted-but-unmerged account stamp");
     }
 
     /// Remove-from-Continue-Watching control: `clear_progress` at the same stamp as the

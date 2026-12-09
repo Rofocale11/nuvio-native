@@ -1061,6 +1061,16 @@ pub struct Shim {
     // serve the incoming profile's durable rows during the switch, never the
     // outgoing profile's in-memory state.
     switch_profile: AtomicU32,
+    /// The catalog generation whose hold release the account watch pull still owes
+    /// (`u64::MAX` = none pending). The profile-load worker arms it (through the account's
+    /// hold-arm hook) immediately before the addon sink installs; `addons_changed` then
+    /// leaves the hold up and the pull's finish releases it, so the first Home paint of a
+    /// sign-in or switch already carries the merged Continue Watching instead of painting
+    /// durable rows and repainting when the merge lands (the late-CW pop-in seen on
+    /// device). This extends the one existing hold — raise, generation, watchdog and
+    /// `release_switch_hold` are unchanged; only the addons-landed release gains a second
+    /// condition. The 30 s watchdog still bounds the wait and disarms it.
+    hold_pull_gen: AtomicU64,
     /// Paired with `profile_switch_in_flight` so a `/hubs` reader can sleep until the hold clears
     /// without polling. [`Shim::release_switch_hold`] is the one place that signals it.
     switch_hold_gate: (Mutex<()>, Condvar),
@@ -3752,6 +3762,7 @@ impl Shim {
             profile_switch_in_flight: AtomicBool::new(false),
             switch_override: Mutex::new(None),
             switch_profile: AtomicU32::new(0),
+            hold_pull_gen: AtomicU64::new(u64::MAX),
             switch_hold_gate: (Mutex::new(()), Condvar::new()),
             me: std::sync::OnceLock::new(),
             // synthetic boots must not load a stored account session from redb;
@@ -3915,6 +3926,30 @@ impl Shim {
         };
         self.watch
             .bind_account_key(&identity.content_id, &identity.video_id, rk);
+        // A report at or past the ≥90% watched rule finishes the title locally
+        // (`WatchState::progress` clears its resume point). Mirroring it as a
+        // progress push would leave a live resume row on the account whose
+        // stamp ties or beats the local finish stamp, and the next pull would
+        // land it straight back in Continue Watching. Delete the account row
+        // instead, as a manual mark-watched does; the local tombstone floor
+        // covers a delete that fails or has not landed when the pull runs.
+        if duration_ms > 0 && offset_ms * 10 >= duration_ms * 9 {
+            let progress_key = plx_stremio::nuvio::watch_progress_key(
+                &identity.content_id,
+                identity.season,
+                identity.episode,
+            );
+            if let Err(error) = self.account.delete_watch_progress(&[progress_key]) {
+                let status = match error {
+                    plx_stremio::model::Error::Status(s) => s,
+                    _ => 0,
+                };
+                plx_stremio::nuvio::log_account_event(&format!(
+                    "nuvio account: finished-title progress delete failed status={status}"
+                ));
+            }
+            return;
+        }
         let entry = plx_stremio::nuvio::WatchProgress {
             content_id: identity.content_id,
             content_type: identity.content_type.into(),
@@ -3948,6 +3983,16 @@ impl Shim {
     /// scrobble has already landed when this runs; a failure is log-only,
     /// like the progress push. A whole series/season scrobble arrives as its
     /// leaf episode keys and pushes one item per episode.
+    ///
+    /// Either mark also deletes the account's resume row for the leaf: the
+    /// local scrobble clears the resume point (`offset_ms == 0`) in both
+    /// directions, and leaving the server row in place made the next pull
+    /// its only defence — a stamp comparison across clocks that a skewed
+    /// stamp lost, resurrecting the card (mark-watched) or the resume point
+    /// (mark-unwatched) after relaunch. The delete is arrival-ordered on the
+    /// server, so only a genuinely later push from another device recreates
+    /// the row. A failed delete is log-only; the local tombstone floor
+    /// (`remote_stamps`) still beats the pre-mark row's stamp.
     fn push_watched_state(&self, keys: &[i64], watched: bool) {
         // Same synthetic/signed-out refusal as the progress push: a synthetic
         // boot never writes the household's viewing record.
@@ -3956,12 +4001,18 @@ impl Shim {
         }
         let mut items: Vec<plx_stremio::nuvio::WatchedItem> = Vec::new();
         let mut delete_keys: Vec<plx_stremio::nuvio::WatchedKey> = Vec::new();
+        let mut progress_keys: Vec<String> = Vec::new();
         let mut binds: Vec<(String, String, i64)> = Vec::new();
         for rk in keys {
             let Some(identity) = self.nuvio_watch_identity(*rk) else {
                 continue;
             };
             binds.push((identity.content_id.clone(), identity.video_id.clone(), *rk));
+            progress_keys.push(plx_stremio::nuvio::watch_progress_key(
+                &identity.content_id,
+                identity.season,
+                identity.episode,
+            ));
             if watched {
                 items.push(plx_stremio::nuvio::WatchedItem {
                     content_id: identity.content_id,
@@ -3995,6 +4046,17 @@ impl Shim {
             };
             plx_stremio::nuvio::log_account_event(&format!(
                 "nuvio account: {what} failed status={status}"
+            ));
+        }
+        // End the account resume rows too (see the fn doc): one delete per leaf
+        // key, chunked by the account call, log-only on failure.
+        if let Err(error) = self.account.delete_watch_progress(&progress_keys) {
+            let status = match error {
+                plx_stremio::model::Error::Status(s) => s,
+                _ => 0,
+            };
+            plx_stremio::nuvio::log_account_event(&format!(
+                "nuvio account: scrobble progress delete failed status={status}"
             ));
         }
     }
@@ -4040,12 +4102,19 @@ impl Shim {
     /// Pull the account's resume points and merge them into the local watch state, so Continue
     /// Watching draws what another device played. Runs off the caller's thread.
     pub fn pull_account_watch(&self) {
+        // The generation whose deferred hold release this pull owes (armed before the
+        // addon sink installed): every exit below finishes it, so the hold cannot
+        // outlive the pull. `u64::MAX` when nothing armed it (the boot pull), and
+        // finishing that is a no-op.
+        let hold_gen = self.hold_pull_gen.load(Ordering::Relaxed);
         // defense in depth for the synthetic mode — the boot path already skips
         // the watch sink, but a profile route must not be able to start a pull either.
         if self.cfg.synthetic {
+            self.finish_hold_pull(hold_gen);
             return;
         }
         let Some(me) = self.me.get().and_then(|w| w.upgrade()) else {
+            self.finish_hold_pull(hold_gen);
             return;
         };
         // The local watch rows are already durable; a relaunch inside the pull window paints them
@@ -4058,9 +4127,11 @@ impl Shim {
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|s| s.parse::<i64>().ok());
         if !Self::watch_pull_due(now_secs(), last, WATCH_PULL_TTL.as_secs() as i64) {
+            self.finish_hold_pull(hold_gen);
             return;
         }
-        let _ = std::thread::Builder::new()
+        let me_finish = me.clone();
+        let spawned = std::thread::Builder::new()
             .name("pmsshim-watch".into())
             .spawn(move || {
                 // Watched history pulls first, on its own: its failure must not
@@ -4091,6 +4162,7 @@ impl Shim {
                     }
                 }
                 let Ok(entries) = me.account.pull_watch_progress() else {
+                    me.finish_hold_pull(hold_gen);
                     return;
                 };
                 // The viewer may have switched while the RPC was out. Merging this
@@ -4100,15 +4172,14 @@ impl Shim {
                 // stamping would then suppress the correct pull. Drop both; the next
                 // switch or boot re-pulls for the then-current profile.
                 if me.watch.profile_index() != profile {
+                    me.finish_hold_pull(hold_gen);
                     return;
                 }
-                if let Some(store) = plx_nuvio_store::get() {
-                    let _ = store.put(
-                        plx_nuvio_store::Table::InstallPrefs,
-                        &stamp_key,
-                        now_secs().to_string().as_bytes(),
-                    );
-                }
+                // The pull-window stamp is written only after the merge below lands
+                // (see the end of this worker): stamping before the row snapshots are
+                // collected meant a kill in that window left the stamp claiming a
+                // pull whose rows never landed, and Continue Watching stayed missing
+                // until the window expired.
                 // Collect the winners first (row snapshots are the expensive
                 // part), then land them all in ONE watch write: the old loop
                 // paid a whole-file merge save plus a separate bind save per
@@ -4137,7 +4208,20 @@ impl Shim {
                 }
                 let merged = me.watch.merge_remotes_and_bind_for(profile, &batch);
                 me.account_watch_merged(merged);
+                if me.watch.profile_index() == profile {
+                    if let Some(store) = plx_nuvio_store::get() {
+                        let _ = store.put(
+                            plx_nuvio_store::Table::InstallPrefs,
+                            &stamp_key,
+                            now_secs().to_string().as_bytes(),
+                        );
+                    }
+                }
+                me.finish_hold_pull(hold_gen);
             });
+        if spawned.is_err() {
+            me_finish.finish_hold_pull(hold_gen);
+        }
     }
 
     /// The end of an account pull: a real merge changes what Continue Watching should show, and
@@ -4353,11 +4437,15 @@ impl Shim {
         if w.content_type != "series" {
             if let Some(bound) = self.watch.account_key(&w.content_id, &w.content_id) {
                 if self.watch.get(bound).last_viewed_at >= stamp {
+                    // Seen, if rejected: floors a later local tombstone (see
+                    // `WatchFile::remote_stamps`).
+                    self.watch.note_remote_stamp(bound, stamp);
                     return None;
                 }
             }
             let rk = self.title_key_for_account_row("movie", &w.content_id);
             if self.watch.get(rk).last_viewed_at >= stamp {
+                self.watch.note_remote_stamp(rk, stamp);
                 return None;
             }
             return Some((rk, w.content_id.clone()));
@@ -4372,6 +4460,7 @@ impl Shim {
             .find(|(s, n, _)| i64::from(*s) == season && i64::from(*n) == episode)?;
         let rk = self.episode_key_for_account_row(&content_id, &video.id);
         if self.watch.get(rk).last_viewed_at >= stamp {
+            self.watch.note_remote_stamp(rk, stamp);
             return None;
         }
         Some((rk, video.id.clone()))
@@ -4386,11 +4475,16 @@ impl Shim {
     fn pull_row_key(&self, e: &plx_stremio::nuvio::WatchProgress, stamp: i64) -> Option<i64> {
         if let Some(bound) = self.watch.account_key(&e.content_id, &e.video_id) {
             if self.watch.get(bound).last_viewed_at > stamp {
+                // Seen, if rejected: floors a later local tombstone (see
+                // `WatchFile::remote_stamps`) even though this row never reaches
+                // the batch merge that would record it.
+                self.watch.note_remote_stamp(bound, stamp);
                 return None;
             }
         }
         let rk = self.account_watch_key(e)?;
         if self.watch.get(rk).last_viewed_at > stamp {
+            self.watch.note_remote_stamp(rk, stamp);
             return None;
         }
         Some(rk)
@@ -4554,6 +4648,47 @@ impl Shim {
         cv.notify_all();
     }
 
+    /// Whether the watch pull armed for the current hold generation is still outstanding:
+    /// `/hubs` reads then wait for it (bounded per read by [`HUBS_SWITCH_WAIT`]) instead of
+    /// answering from paintable-but-unmerged durable rows.
+    fn hold_pull_pending(&self) -> bool {
+        let pending = self.hold_pull_gen.load(Ordering::Relaxed);
+        pending != u64::MAX && pending == self.catalog_gen.load(Ordering::Relaxed)
+    }
+
+    /// Arm the deferred hold release for the current catalog generation. Called by the
+    /// profile-load worker (through the account's hold-arm hook) immediately before the
+    /// addon sink installs, so the release `addons_changed` is about to make is deferred
+    /// until that worker's watch pull finishes (see [`finish_hold_pull`]).
+    pub(crate) fn arm_hold_pull(&self) {
+        self.hold_pull_gen
+            .store(self.catalog_gen.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// [`release_switch_hold`] unless a watch pull for this generation is still pending —
+    /// that pull's finish releases instead (see [`finish_hold_pull`]).
+    fn release_hold_unless_pull_pending(&self) {
+        if self.hold_pull_gen.load(Ordering::Relaxed) != u64::MAX {
+            return;
+        }
+        self.release_switch_hold();
+    }
+
+    /// The watch pull armed for `gen` finished (every exit of `pull_account_watch` calls
+    /// this): disarm and release that generation's hold if it is still current. A newer
+    /// switch owns a newer generation and is untouched; the compare-exchange means a
+    /// stale pull can never disarm a newer hold's pending release.
+    fn finish_hold_pull(&self, gen: u64) {
+        if gen != u64::MAX
+            && self
+                .hold_pull_gen
+                .compare_exchange(gen, u64::MAX, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.clear_switch_hold_if_current(gen);
+        }
+    }
+
     /// Release the switch hold only if it is still the one raised for `expected_gen`. Both the
     /// timeout watchdog and the test use this: a newer switch bumps the generation, so a watchdog
     /// armed for an older one can never release the newer switch's hold. Returns whether it fired.
@@ -4568,6 +4703,15 @@ impl Shim {
         if self.catalog_gen.load(Ordering::Relaxed) != expected_gen {
             return false;
         }
+        // Releasing this generation settles its pending-pull release too (the watchdog
+        // path): a late pull finish must not find a stale arm to release a newer hold
+        // with. Compare-exchange, so a newer hold's arm is never cleared here.
+        let _ = self.hold_pull_gen.compare_exchange(
+            expected_gen,
+            u64::MAX,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
         self.release_switch_hold();
         true
     }
@@ -4600,7 +4744,15 @@ impl Shim {
     /// switch RESPONSE itself is never delayed — only this read waits, and only up to
     /// [`HUBS_SWITCH_WAIT`]. If the bound expires the route answers normally (empty).
     fn await_switch_hold_for_hubs(&self) {
-        if !self.switching_profiles() || self.hold_has_paintable_shelves() {
+        // A pending watch pull also holds the read in flight — even with paintable
+        // shelves — so the first paint of a sign-in/switch waits for the merged
+        // Continue Watching instead of painting durable rows and repainting when
+        // the merge lands. The wait stays bounded by [`HUBS_SWITCH_WAIT`] per read
+        // (well inside the client's read budget); a pull that outlasts it answers
+        // from durable rows and the merge's content bump re-reads, as before.
+        if !self.switching_profiles()
+            || (!self.hold_pull_pending() && self.hold_has_paintable_shelves())
+        {
             return;
         }
         let (gate, cv) = &self.switch_hold_gate;
@@ -4645,7 +4797,7 @@ impl Shim {
             // still needs its own snapshot for the next switch away from it.
             let ns = self.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
             self.record_active_profile_catalogs(ns);
-            self.release_switch_hold();
+            self.release_hold_unless_pull_pending();
             return;
         };
 
@@ -4697,7 +4849,7 @@ impl Shim {
         // The new set is fully applied: only now may catalog/hub reads touch the backend again.
         let ns = self.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
         self.record_active_profile_catalogs(ns);
-        self.release_switch_hold();
+        self.release_hold_unless_pull_pending();
     }
 
     /// Persist the catalog view the just-installed addon set gave the ACTIVE profile. The account
@@ -15155,6 +15307,43 @@ mod profile_switch_cache_tests {
         assert_eq!(shim.switch_profile.load(AOrdering::Relaxed), 0,
             "the target profile must be cleared with the hold");
         assert!(shim.switch_override.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    }
+
+    /// The armed hold outlives the addon sink: `addons_changed` no longer releases it while
+    /// the profile's watch pull is still owed, so the first paint carries the merged
+    /// Continue Watching instead of painting durable rows and repainting when the merge
+    /// lands. The pull's finish is the release; a stale pull's finish must never release a
+    /// newer hold (its generation compare-exchange fails).
+    #[test]
+    fn an_armed_hold_waits_for_the_watch_pull_to_finish() {
+        let _store = TestStore::open();
+        let backend = Arc::new(CountingBackend::new(
+            vec![cat("out/movie/top")], vec![cat("out/movie/top")],
+        ));
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        shim.begin_sign_in_hold(2);
+        assert!(shim.switching_profiles());
+        assert!(!shim.hold_pull_pending(), "no pull armed yet");
+
+        shim.arm_hold_pull();
+        assert!(shim.hold_pull_pending());
+        let gen = shim.catalog_generation();
+
+        shim.addons_changed(); // the account addon set landed
+        assert!(shim.switching_profiles(),
+            "addons landed but the watch pull is still owed: the hold must stay");
+
+        shim.finish_hold_pull(gen);
+        assert!(!shim.switching_profiles(), "the pull finish must release the hold");
+        assert!(!shim.hold_pull_pending());
+
+        shim.begin_sign_in_hold(2);
+        let gen2 = shim.catalog_generation();
+        shim.arm_hold_pull();
+        shim.finish_hold_pull(gen);
+        assert!(shim.switching_profiles(), "a stale pull finish released the newer hold");
+        shim.finish_hold_pull(gen2);
+        assert!(!shim.switching_profiles());
     }
 
     /// Cached declarations alone are not shelves: a hub with no rows is dropped, so `/hubs` must

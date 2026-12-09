@@ -138,9 +138,13 @@ origin, the upstream account client's `create_pin`, `poll_pin`, `resources`, `ho
 URL (`shim_account.rs:417-423`, `:788-812`; `screens/src/login.rs:1807-1814`).
 
 At a switch request the shim drops the outgoing profile's in-memory catalog rows and holds
-catalog/hub reads until the incoming addon set lands (`Shim::invalidate_for_profile_switch`), so
-Home cannot repaint the old profile's shelves during the manifest-fetch window. A 30-second,
-generation-stamped watchdog releases the hold if the addon sink never fires.
+catalog/hub reads until the incoming addon set lands and the profile's account watch pull has
+finished (`Shim::invalidate_for_profile_switch`; the load worker arms that second condition
+through the account's hold-arm hook just before the sink installs, and the pull's finish
+releases it), so Home cannot repaint the old profile's shelves during the manifest-fetch window
+and the first paint of a switch or sign-in already carries the merged Continue Watching instead
+of painting durable rows and repainting when the merge lands. A 30-second, generation-stamped
+watchdog releases the hold if the addon sink or the pull never fires.
 
 On QR approval the shim pulls the signed-in account immediately — settings, addons and resume
 points through `load_profile(None)`, plus My List through `prime_saved_library()`. A fresh install
@@ -161,8 +165,9 @@ switch installs the incoming profile's snapshot as an override: `catalog_list()`
 answer its declarations and `catalog_range()` serves its durable rows (marked stale for
 background revalidation) without ever touching the still-live outgoing backend. `addons_changed()`
 no longer clears the whole durable catalog cache, so another profile's rows survive an addon
-change. When no cached shelves exist, `/hubs` itself stays in flight for at most 8 s so Home shows
-Loading instead of `browse.home.empty`; the app's own switch request is never delayed.
+change. When no cached shelves exist — or while the armed watch pull is still outstanding —
+`/hubs` itself stays in flight for at most 8 s per read so Home shows Loading instead of
+`browse.home.empty` or an unmerged Continue Watching; the app's own switch request is never delayed.
 
 Continue Watching and My List now paint from durable per-profile rows too. `continue_rows()` reads
 the target profile's `WatchState` (`Table::Watch`, key `state:<id>`) through

@@ -126,6 +126,15 @@ pub fn start_on(backend: Arc<dyn Backend>, cfg: Config, host: &str, port: u16) -
                 shim.begin_sign_in_hold(profile);
             }
         }));
+        // Defer the hold's release until the profile's watch pull finishes (see
+        // `Shim::arm_hold_pull`): the load worker arms it right before the addon sink
+        // installs, so the first paint already carries the merged Continue Watching.
+        let weak = Arc::downgrade(&shim);
+        shim.account.set_hold_arm(Arc::new(move || {
+            if let Some(shim) = weak.upgrade() {
+                shim.arm_hold_pull();
+            }
+        }));
         shim.pull_account_watch();
     }
     // The sealed `nuviolive` profile boots with a fake account's Continue Watching so an

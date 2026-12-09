@@ -38,6 +38,12 @@ pub type WatchSink = Arc<dyn Fn(u32) + Send + Sync>;
 // arrived; the hold raises at the same boundary the profile-switch hold uses.
 pub type SignInGate = Arc<dyn Fn(u32) + Send + Sync>;
 
+/// Fired by the profile-load worker immediately before the addon sink installs (and, when
+/// no set installs, before the watch pull), so the shim can defer its switch/sign-in hold
+/// release until the account watch pull finishes and the first paint already carries the
+/// merged Continue Watching. Installed once at boot, like the other sinks.
+pub type HoldArm = Arc<dyn Fn() + Send + Sync>;
+
 pub struct Account {
     file: Option<PathBuf>,
     session: Mutex<Option<plx_stremio::nuvio::Session>>,
@@ -54,6 +60,8 @@ pub struct Account {
     /// the account pull starts, so a `/hubs` read cannot land the local addon set as Ready first.
     // sign-in must reuse the switch hold instead of blocking the PIN response.
     sign_in_gate: Mutex<Option<SignInGate>>,
+    /// Fired in `activate_loaded_profile` before the addon sink (see [`HoldArm`]).
+    hold_arm: Mutex<Option<HoldArm>>,
     /// A forgotten TV PIN: the slot whose verifier is cleared once the QR sign-in that follows is
     /// approved. The QR is the account owner's phone, not a code typed on the remote.
     pin_reset: Mutex<Option<(u32, i64)>>,
@@ -233,6 +241,7 @@ impl Account {
             sink: Mutex::new(None),
             watch_sink: Mutex::new(None),
             sign_in_gate: Mutex::new(None),
+            hold_arm: Mutex::new(None),
             pin_reset: Mutex::new(None),
             token: token.to_string(),
             origin: Mutex::new(String::new()),
@@ -279,6 +288,12 @@ impl Account {
     /// never calls it; production raises the profile-switch-style hold before pulling addons.
     pub fn set_sign_in_gate(&self, gate: SignInGate) {
         *self.sign_in_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
+    }
+
+    /// Install the hold-arm hook at boot (see [`HoldArm`]). Never installed on a synthetic
+    /// boot, which raises no hold and pulls no account watch state.
+    pub fn set_hold_arm(&self, arm: HoldArm) {
+        *self.hold_arm.lock().unwrap_or_else(|e| e.into_inner()) = Some(arm);
     }
 
     pub fn set_origin(&self, origin: &str) {
@@ -1026,6 +1041,7 @@ impl Account {
         };
         plx_stremio::nuvio::log_account_event(&format!("nuvio: profile load started — {profile:?}"));
         let watch_sink = self.watch_sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let hold_arm = self.hold_arm.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let profile = profile.map(str::to_string);
         let previous = self.active_index();
         let library = self.library.clone();
@@ -1065,7 +1081,7 @@ impl Account {
             // drop the guard first or the two deadlock.
             drop(context);
             activate_loaded_profile(
-                &library, generation, index, &prefs, &sink, watch_sink,
+                &library, generation, index, &prefs, &sink, watch_sink, hold_arm,
                 || plx_stremio::nuvio::addons(&session, &pid),
             );
         });
@@ -1204,6 +1220,15 @@ fn sync_settings_in(session: &plx_stremio::nuvio::Session, index: u32, fresh: bo
 /// and `WatchState::in_progress` drops an entry whose row snapshot is missing. Pulling first
 /// stored the position with no row, so Continue Watching stayed empty until a restart ran the
 /// pull against the real addons.
+///
+/// `arm` (when installed) fires immediately before the sink installs — or, on the paths
+/// where nothing installs (empty answer, failed fetch), before the watch pull below — so
+/// the shim's hold defers its release until that pull finishes: the first paint then
+/// carries the merged Continue Watching instead of painting durable rows and repainting
+/// when the merge lands. Arming is a no-op when no hold is up.
+// Eight injected seams, each graded by the tests below; bundling them into a struct
+// would hide the ordering this fn exists to pin.
+#[allow(clippy::too_many_arguments)]
 fn activate_loaded_profile<F>(
     library: &Mutex<LibraryContext>,
     generation: u64,
@@ -1211,10 +1236,12 @@ fn activate_loaded_profile<F>(
     prefs: &Mutex<serde_json::Map<String, Value>>,
     sink: &AddonSink,
     watch_sink: Option<WatchSink>,
+    arm: Option<HoldArm>,
     fetch: F,
 ) where
     F: FnOnce() -> plx_stremio::model::Result<Vec<plx_stremio::model::Addon>>,
 {
+    let mut armed = false;
     if library.lock().unwrap_or_else(|e| e.into_inner()).generation != generation {
         return;
     }
@@ -1253,6 +1280,12 @@ fn activate_loaded_profile<F>(
                 .unwrap_or_default();
             crate::shim_backend::apply_addon_overrides(&mut set, &overrides);
             plx_stremio::nuvio::log_account_event("nuvio: profile addons installed");
+            if !armed {
+                if let Some(arm) = &arm {
+                    arm();
+                }
+                armed = true;
+            }
             sink(set);
         } else {
             plx_stremio::nuvio::log_account_event(
@@ -1261,6 +1294,13 @@ fn activate_loaded_profile<F>(
     }
     if library.lock().unwrap_or_else(|e| e.into_inner()).generation != generation {
         return;
+    }
+    // No set installed (empty answer or failed fetch): arm here so the pull's finish
+    // still releases the hold instead of leaving it to the watchdog.
+    if !armed {
+        if let Some(arm) = &arm {
+            arm();
+        }
     }
     if let Some(watch) = watch_sink {
         watch(index);
@@ -1686,10 +1726,14 @@ mod tests {
         let sink: AddonSink = Arc::new(move |_set| sink_order.lock().unwrap().push("addons"));
         let watch_order = Arc::clone(&order);
         let watch: WatchSink = Arc::new(move |_| watch_order.lock().unwrap().push("watch"));
+        let arm_order = Arc::clone(&order);
+        let arm: HoldArm = Arc::new(move || arm_order.lock().unwrap().push("arm"));
 
-        activate_loaded_profile(&library, 7, 1, &prefs, &sink, Some(watch), || Ok(vec![test_addon()]));
+        activate_loaded_profile(&library, 7, 1, &prefs, &sink, Some(watch), Some(arm), || Ok(vec![test_addon()]));
 
-        assert_eq!(*order.lock().unwrap(), ["addons", "watch"]);
+        // Arm first: the sink's hold release is deferred until the pull that follows
+        // this install finishes, so the first paint carries the merged CW.
+        assert_eq!(*order.lock().unwrap(), ["arm", "addons", "watch"]);
     }
 
     /// An account with no addons still has a watch history to merge, so an empty answer installs
@@ -1703,10 +1747,14 @@ mod tests {
         let sink: AddonSink = Arc::new(move |_set| sink_order.lock().unwrap().push("addons"));
         let watch_order = Arc::clone(&order);
         let watch: WatchSink = Arc::new(move |_| watch_order.lock().unwrap().push("watch"));
+        let arm_order = Arc::clone(&order);
+        let arm: HoldArm = Arc::new(move || arm_order.lock().unwrap().push("arm"));
 
-        activate_loaded_profile(&library, 7, 1, &prefs, &sink, Some(watch), || Ok(Vec::new()));
+        activate_loaded_profile(&library, 7, 1, &prefs, &sink, Some(watch), Some(arm), || Ok(Vec::new()));
 
-        assert_eq!(*order.lock().unwrap(), ["watch"]);
+        // Nothing installed, but the arm still fires before the pull so its finish
+        // releases the hold instead of the watchdog.
+        assert_eq!(*order.lock().unwrap(), ["arm", "watch"]);
     }
 
     /// A newer profile load wins even when it lands before this worker fetches anything.
@@ -1720,7 +1768,7 @@ mod tests {
         let watch_order = Arc::clone(&order);
         let watch: WatchSink = Arc::new(move |_| watch_order.lock().unwrap().push("watch"));
 
-        activate_loaded_profile(&library, 7, 1, &prefs, &sink, Some(watch),
+        activate_loaded_profile(&library, 7, 1, &prefs, &sink, Some(watch), None,
             || -> plx_stremio::model::Result<Vec<plx_stremio::model::Addon>> {
                 panic!("a superseded load must not fetch")
             });
@@ -1741,7 +1789,7 @@ mod tests {
         let watch: WatchSink = Arc::new(move |_| watch_order.lock().unwrap().push("watch"));
         let newer = Arc::clone(&library);
 
-        activate_loaded_profile(&library, 7, 1, &prefs, &sink, Some(watch), move || {
+        activate_loaded_profile(&library, 7, 1, &prefs, &sink, Some(watch), None, move || {
             newer.lock().unwrap().generation = 8;
             Ok(vec![test_addon()])
         });
