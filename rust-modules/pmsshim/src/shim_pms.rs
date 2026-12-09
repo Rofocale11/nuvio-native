@@ -249,13 +249,13 @@ const MAX_TRAILERS: usize = 12;
 /// second candidate, so two buys the quality without turning the detail open's
 /// background warm into a batch job. The scan also stops early on a candidate
 /// at the device's own ceiling (`TrailerResolver::max_height`).
-const TRAILER_QUALITY_SCAN: usize = 2;
+pub(crate) const TRAILER_QUALITY_SCAN: usize = 2;
 
 /// The rendition rung a trailer raster belongs to — the same thresholds the
 /// clip row declares (`4k`/`1080`/`720`/`576`/`sd`). WIDTH counts because a
 /// widescreen 4K trailer is 3840x1600: its height is below 2000, but it is
 /// still a 4K rendition and must both rank above 1080p and settle the scan.
-fn trailer_rung(width: i64, height: i64) -> i64 {
+pub(crate) fn trailer_rung(width: i64, height: i64) -> i64 {
     if height >= 2000 || width >= 3800 {
         2160
     } else if height >= 1000 || width >= 1900 {
@@ -270,7 +270,7 @@ fn trailer_rung(width: i64, height: i64) -> i64 {
 }
 
 /// The clip key for trailer `index` of `parent`.
-fn trailer_rk_at(parent: i64, index: usize) -> i64 {
+pub(crate) fn trailer_rk_at(parent: i64, index: usize) -> i64 {
     TRAILER_KEY_BASE + parent + index as i64 * TRAILER_KEY_SPAN
 }
 
@@ -1225,31 +1225,6 @@ pub struct Shim {
     /// caches, resolver). See `shim_trailer::TrailerState` for the per-field
     /// rationale that used to live here.
     trailers: crate::shim_trailer::TrailerState,
-    /// Test seam for the live TMDB-videos fallback above: replaces the real
-    /// `movie/tv_details_with` fetch and returns `Some(videos)` for a settled
-    /// answer (`videos` itself `None` = details carried no videos block) or
-    /// `None` for "no settled answer" (no key / failed call), exactly the
-    /// production distinction the cache is allowed to store.
-    #[cfg(test)]
-    trailer_tmdb_fetch: Mutex<
-        Option<
-            Arc<
-                dyn Fn(&str, &str, i64, bool)
-                    -> Option<Option<plx_stremio::addons_tmdb::TmdbVideos>>
-                    + Send
-                    + Sync,
-            >,
-        >,
-    >,
-    /// [`prefetch_trailer`](Self::prefetch_trailer) calls in tests, as the
-    /// candidate count passed in — proves the shelf result is handed through
-    /// instead of re-asked. Production spawns the warm thread.
-    #[cfg(test)]
-    trailer_prefetch_lens: Mutex<Vec<usize>>,
-    /// Clip rows built by `build_trailer_row` in tests: the publish counter
-    /// the publish-once decision test pins.
-    #[cfg(test)]
-    trailer_publish_count: std::sync::atomic::AtomicUsize,
     /// Torrent-warm dedup set and its test spawn counter (see
     /// `TorrentWarmState`).
     torrent_warm_state: TorrentWarmState,
@@ -2066,7 +2041,7 @@ fn xml_escape(s: &str) -> String {
 /// which opens each track's BaseURL as a seekable progressive fMP4 source
 /// through the bundled `mov` demuxer — no FFmpeg `dash` demuxer (it is not
 /// in the build), no new C library.
-fn dash_manifest(
+pub(crate) fn dash_manifest(
     d: &crate::shim_trailer::DashInfo,
     video_url: Option<&str>,
     audio_url: Option<&str>,
@@ -3936,8 +3911,8 @@ fn profile_catalogs_key(profile: u32) -> String {
 /// One track's tail-reach check: head open for the total size, then the last
 /// 64 KiB. `deadline` is passed to the reacher (the production one aborts at
 /// it); the caller also bounds its wait by it (see
-/// `Shim::trailer_tracks_reachable_with`).
-fn trailer_track_reachable(
+/// `TrailerState::tracks_reachable_with`).
+pub(crate) fn trailer_track_reachable(
     reach: &crate::shim_probe::Reacher,
     label: &str,
     url: &str,
@@ -4015,12 +3990,6 @@ impl Shim {
             permits: (Mutex::new(CATALOG_PARALLEL), Condvar::new()),
             probes: crate::shim_probe::ProbeCache::default(),
             trailers: crate::shim_trailer::TrailerState::new(),
-            #[cfg(test)]
-            trailer_tmdb_fetch: Mutex::new(None),
-            #[cfg(test)]
-            trailer_prefetch_lens: Mutex::new(Vec::new()),
-            #[cfg(test)]
-            trailer_publish_count: std::sync::atomic::AtomicUsize::new(0),
             torrent_warm_state: TorrentWarmState::new(),
             skipdb: crate::shim_credits::CreditsCache::default(),
             introdb: crate::shim_introdb::SegmentsCache::default(),
@@ -7143,6 +7112,7 @@ impl Shim {
         #[cfg(test)]
         {
             let seam = self
+                .trailers
                 .trailer_tmdb_fetch
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -7368,9 +7338,18 @@ impl Shim {
             .collect()
     }
 
+    /// The beside-state deps the trailer publish path on `TrailerState`
+    /// needs from this shim: its probe cache and its worker count.
+    fn trailer_deps(&self) -> crate::shim_trailer::TrailerDeps<'_> {
+        crate::shim_trailer::TrailerDeps {
+            probes: &self.probes,
+            workers: &self.workers,
+        }
+    }
+
     /// Install the byte-offset reach used to gate DASH on its whole file (boot does this).
     pub fn set_trailer_reacher(&self, r: crate::shim_probe::Reacher) {
-        *self.trailers.reach.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        self.trailers.set_reacher(r);
     }
 
     /// Start resolving the first trailer in the background as soon as the
@@ -7389,7 +7368,7 @@ impl Shim {
         #[cfg(test)]
         {
             let _ = parent;
-            self.trailer_prefetch_lens
+            self.trailers.trailer_prefetch_lens
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(candidates.len());
@@ -7448,469 +7427,45 @@ impl Shim {
         }
     }
 
-    /// Can the whole DASH pair be fetched? googlevideo grants most anonymous client identities
-    /// only the first 60 s of a trailer's adaptive track — the head answers and every later range
-    /// is `403`, so the track starts and never finishes. Ask for the last 64 KiB of each track and
-    /// publish the DASH row only when both answer. `true` when no reacher is installed (host bin,
-    /// tests), where the probe alone decides exactly as before.
-    ///
-    /// The two tracks are checked together: each is head→tail on its own, so serialising them
-    /// would spend four round trips where two are enough.
+    /// Shim wrapper delegating to `TrailerState::tracks_reachable` (see
+    /// there for the full gate contract).
+    #[allow(dead_code)] // kept as the Shim-surface name; the publish path calls the impl directly
     fn trailer_tracks_reachable(&self, video: &str, audio: &str) -> bool {
-        self.trailer_tracks_reachable_with(video, audio, Duration::from_secs(6))
+        self.trailers
+            .tracks_reachable(&self.trailer_deps(), video, audio)
     }
 
-    /// [`trailer_tracks_reachable`](Self::trailer_tracks_reachable) with the
-    /// per-track deadline explicit. Each track's check runs on its own
-    /// detached thread reporting over a channel; a track that has not
-    /// answered by `deadline` is abandoned (verdict `false`) instead of
-    /// holding the publish open — the opener only ever saw the deadline as
-    /// a hint, so a stalled googlevideo open used to stall the gate until
-    /// the transport's own defaults gave up. The production reacher also
-    /// arms its abort at the same deadline (app boot), so the abandoned
-    /// thread ends promptly there; a fake that ignores it is simply left
-    /// to finish into a dropped channel. The verdict cache is keyed by the
-    /// exact `(video, audio)` pair, timeout verdicts included.
+    /// Shim wrapper delegating to `TrailerState::tracks_reachable_with`
+    /// (see there); kept for the explicit-deadline seam the tests drive.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn trailer_tracks_reachable_with(&self, video: &str, audio: &str, deadline: Duration) -> bool {
-        let key = (video.to_string(), audio.to_string());
-        let ttl = Duration::from_secs(60);
-        {
-            let mut g = self
-                .trailers.reach_verdicts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            g.retain(|_, (at, _)| now.duration_since(*at) < ttl);
-            if let Some((_, ok)) = g.get(&key) {
-                return *ok;
-            }
-        }
-        let reach = self
-            .trailers.reach
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let Some(reach) = reach else { return true };
-        let (tx, rx) = std::sync::mpsc::channel::<(&'static str, bool)>();
-        let mut expected = 0usize;
-        for (label, url) in [("video", video), ("audio", audio)] {
-            let reach = reach.clone();
-            let sender = tx.clone();
-            let owned = url.to_string();
-            let guard = self.worker_guard();
-            let spawned = std::thread::Builder::new()
-                .name(format!("trailer-reach-{label}"))
-                .spawn(move || {
-                    let _guard = guard;
-                    let ok = trailer_track_reachable(&reach, label, &owned, deadline);
-                    let _ = sender.send((label, ok));
-                });
-            if spawned.is_ok() {
-                expected += 1;
-            }
-        }
-        drop(tx);
-        // Both tracks must answer: a spawn failure is a failed gate, not a pass.
-        let mut ok = expected == 2;
-        let mut answered = 0usize;
-        let until = Instant::now() + deadline;
-        while answered < expected {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                plx_base::eventlog::log("trailer: dash reach timed out — abandoning stalled track");
-                ok = false;
-                break;
-            }
-            match rx.recv_timeout(left) {
-                Ok((_, track_ok)) => {
-                    answered += 1;
-                    ok = ok && track_ok;
-                }
-                Err(_) => {
-                    plx_base::eventlog::log("trailer: dash reach timed out — abandoning stalled track");
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        {
-            let mut g = self
-                .trailers.reach_verdicts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            g.insert(key, (Instant::now(), ok));
-        }
-        if ok {
-            plx_base::eventlog::log("trailer: dash pair served to its end");
-        }
-        ok
+        self.trailers
+            .tracks_reachable_with(&self.trailer_deps(), video, audio, deadline)
     }
 
-    /// Muxed trailer probe: `mp4`/`mov` + `h264` + decodable `aac`. Hard-gated
-    /// (the muxed `Media` is only served when true); logs the verdict.
-    fn trailer_probe_ok_muxed_logged(&self, url: &str) -> bool {
-        let Some(res) = self.probes.probe(url) else {
-            plx_base::eventlog::log("trailer: muxed probe no prober");
-            return false;
-        };
-        match res {
-            Err(e) => {
-                plx_base::eventlog::log(&format!("trailer: muxed probe failed: {e}"));
-                false
-            }
-            Ok(p) => {
-                let ok = (p.container == "mp4" || p.container == "mov")
-                    && p.video.as_ref().is_some_and(|v| v.codec == "h264")
-                    && p.video_decodable
-                    && p.audio.iter().any(|a| a.codec == "aac" && a.decodable);
-                plx_base::eventlog::log(&format!(
-                    "trailer: muxed probe ok={ok} container={} vcodec={} aac={}",
-                    p.container,
-                    p.video.as_ref().map(|v| v.codec.as_str()).unwrap_or("-"),
-                    p.audio.iter().any(|a| a.codec == "aac")
-                ));
-                ok
-            }
-        }
-    }
-
-    /// DASH video-track probe: `mp4`/`mov`/`mkv` + `h264`/`vp9`/`av1` +
-    /// decodable video. Probes the raw video-track URL the player will actually open.
-    /// `None` = no prober (unverified: the caller publishes the DASH as
-    /// before); `Some(false)` = a known refusal (e.g. a 403 on the
-    /// video-only URL), which must not ship as a playable `Media`.
-    ///
-    /// `mkv` is the WebM arm: YouTube serves VP9/AV1 DASH tracks in a Matroska
-    /// container, and `MediaProbe::container()` names that family `mkv` (its
-    /// format string is `matroska,webm`), so a `webm`-only allow-list refused
-    /// every 4K pair and demoted the shelf to the 360p muxed file.
-    fn trailer_probe_dash_logged(&self, url: &str) -> Option<bool> {
-        // Timing instrumentation (uncommitted, for owner review): how much the
-        // publish-time probe costs vs the demux-time re-probe in play-feed.
-        let probe_started = Instant::now();
-        let res = self.probes.probe(url)?;
-        let probe_ms = probe_started.elapsed().as_millis();
-        match res {
-            Err(e) => {
-                plx_base::eventlog::log(&format!("trailer: dash probe failed ms={probe_ms}: {e}"));
-                Some(false)
-            }
-            Ok(p) => {
-                let ok = matches!(p.container.as_str(), "mp4" | "mov" | "webm" | "mkv")
-                    && p.video
-                        .as_ref()
-                        .is_some_and(|v| v.codec == "h264" || v.codec == "vp9" || v.codec == "av1")
-                    && p.video_decodable;
-                plx_base::eventlog::log(&format!(
-                    "trailer: dash probe ok={ok} container={} vcodec={} ms={probe_ms}",
-                    p.container,
-                    p.video.as_ref().map(|v| v.codec.as_str()).unwrap_or("-")
-                ));
-                Some(ok)
-            }
-        }
-    }
-
-    /// The trailer clip row for one shelf tile: own `ratingKey`
-    /// (`trailer_rk_at(parent, index)`), own `Media[]` (DASH idx0 when its
-    /// probe passed, muxed idx1) and a Part in each map. `None` = no candidate
-    /// or a muxed refusal. The DASH manifest carries the raw googlevideo URLs.
-    fn build_trailer_row(
-        &self,
-        parent: i64,
-        index: usize,
-        resolved: &crate::shim_trailer::TrailerResolved,
-        youtube_id: &str,
-        title: &str,
-    ) -> Option<Value> {
-        let clip_rk = trailer_rk_at(parent, index);
-        let dash_part_id = clip_rk * 1000 + 998;
-        let muxed_part_id = clip_rk * 1000 + 999;
-        // i64 guard: ~5e9 * 1000 + 999 << i64::MAX, so the stranded part ids
-        // can never wrap into another title's range.
-        debug_assert!(dash_part_id < i64::MAX && muxed_part_id < i64::MAX);
-        let mut media: Vec<Value> = Vec::new();
-        if let Some(d) = &resolved.dash {
-            let vmime = d.video_mime.to_ascii_lowercase();
-            let is_vp9 = vmime.contains("vp9");
-            let is_av1 = vmime.contains("av01") || vmime.contains("av1");
-            let (container, vcodec) = if is_vp9 {
-                ("webm", "vp9")
-            } else if is_av1 {
-                ("mp4", "av1")
-            } else {
-                ("mp4", "h264")
-            };
-            let duration = d.duration_ms;
-            let bitrate_kbps = ((d.video_bitrate.max(0) + d.audio_bitrate.max(0)) / 1000) as i64;
-            let mpd = dash_manifest(d, None, None);
-            self.trailers.dash
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(dash_part_id, mpd);
-            let frame = if d.fps >= 49 {
-                "60p"
-            } else if d.fps >= 29 {
-                "NTSC"
-            } else {
-                "24p"
-            };
-            let res = match trailer_rung(d.width, d.height) {
-                2160 => "4k",
-                1080 => "1080",
-                720 => "720",
-                576 => "576",
-                _ => "sd",
-            };
-            media.push(json!({
-                "id": dash_part_id,
-                "duration": duration,
-                "bitrate": bitrate_kbps,
-                "width": d.width,
-                "height": d.height,
-                "videoResolution": res,
-                "container": container,
-                "videoCodec": vcodec,
-                "audioCodec": "aac",
-                "audioChannels": 2,
-                "videoProfile": "",
-                "videoFrameRate": frame,
-                "title": format!("Trailer ({}p)", d.height),
-                "addon_name": "YouTube",
-                "Part": [{
-                    "id": dash_part_id,
-                    "key": format!("/library/parts/{dash_part_id}/0/file.mpd"),
-                    "duration": duration,
-                    "file": "",
-                    "size": 0,
-                    "container": container,
-                    "Stream": [
-                        {"id": dash_part_id * 10 + 1, "streamType": 1, "codec": vcodec, "index": 0,
-                         "width": d.width, "height": d.height, "frameRate": d.fps as f64,
-                         "bitDepth": 8, "displayTitle": format!("{} ({})", res.to_uppercase(), vcodec.to_uppercase()),
-                         "selected": true, "default": true},
-                        {"id": dash_part_id * 10 + 2, "streamType": 2, "codec": "aac", "index": 1,
-                         "channels": 2, "language": "en", "languageCode": "en",
-                         "title": "AAC", "displayTitle": "en (AAC 2ch)",
-                         "selected": true, "default": true},
-                    ],
-                }],
-            }));
-        }
-        if let Some(muxed_url) = &resolved.muxed_url {
-            let duration = resolved.dash.as_ref().map(|d| d.duration_ms).unwrap_or(0);
-            let height = resolved.muxed_height;
-            let width = match height {
-                0 => 0,
-                h if h >= 2000 => 3840,
-                h if h >= 1000 => 1920,
-                h if h >= 700 => 1280,
-                h => h * 16 / 9,
-            };
-            let res = if height >= 1000 || width >= 1900 {
-                "1080"
-            } else if height >= 700 || width >= 1260 {
-                "720"
-            } else if height >= 560 {
-                "576"
-            } else {
-                "sd"
-            };
-            self.trailers.parts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(muxed_part_id, muxed_url.clone());
-            media.push(json!({
-                "id": muxed_part_id,
-                "duration": duration,
-                "bitrate": 0,
-                "width": width,
-                "height": height,
-                "videoResolution": res,
-                "container": "mp4",
-                "videoCodec": "h264",
-                "audioCodec": "aac",
-                "audioChannels": 2,
-                "videoProfile": "",
-                "videoFrameRate": "24p",
-                "title": format!("Trailer ({}p)", height),
-                "addon_name": "YouTube",
-                "Part": [{
-                    "id": muxed_part_id,
-                    "key": format!("/library/parts/{muxed_part_id}/0/file.mp4"),
-                    "duration": duration,
-                    "file": "",
-                    "size": 0,
-                    "container": "mp4",
-                    "Stream": [
-                        {"id": muxed_part_id * 10 + 1, "streamType": 1, "codec": "h264", "index": 0,
-                         "width": width, "height": height, "frameRate": 24.0,
-                         "bitDepth": 8, "displayTitle": format!("{} (H264)", res.to_uppercase()),
-                         "selected": true, "default": true},
-                        {"id": muxed_part_id * 10 + 2, "streamType": 2, "codec": "aac", "index": 1,
-                         "channels": 2, "language": "en", "languageCode": "en",
-                         "title": "AAC", "displayTitle": "en (AAC 2ch)",
-                         "selected": true, "default": true},
-                    ],
-                }],
-            }));
-        }
-        if media.is_empty() {
-            return None;
-        }
-        let duration = media[0]["duration"].as_i64().unwrap_or(0);
-        let guid = if index == 0 {
-            format!("nuvio://trailer/{parent}")
-        } else {
-            format!("nuvio://trailer/{parent}/{index}")
-        };
-        #[cfg(test)]
-        self.trailer_publish_count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let row = json!({
-            "ratingKey": clip_rk.to_string(),
-            "key": format!("/library/metadata/{clip_rk}"),
-            "guid": guid,
-            "type": "clip",
-            "subtype": "trailer",
-            "extraType": 1,
-            "title": title,
-            "summary": "",
-            "thumb": format!("https://img.youtube.com/vi/{youtube_id}/hqdefault.jpg"),
-            "librarySectionID": 1,
-            "librarySectionKey": "/library/sections/1",
-            "duration": duration,
-            "Media": Value::Array(media),
-        });
-        // Remember the row beside its Part entries: a later decision for
-        // this clip reuses it (see `published_trailer_row`) instead of
-        // resolving, probing and rebuilding an identical row per play.
-        self.trailers.rows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(clip_rk, row.clone());
-        Some(row)
-    }
-
-    /// The already-published clip row for one shelf tile, when either Part
-    /// map still holds it — the same map-miss test `part_req` makes before
-    /// resolving. `None` = never published (or its Part entries are gone),
-    /// so the caller resolves exactly as before.
+    /// Shim wrapper delegating to `TrailerState::published_row` (see there).
     fn published_trailer_row(&self, parent: i64, index: usize) -> Option<Value> {
-        let clip_rk = trailer_rk_at(parent, index);
-        let dash_pid = clip_rk * 1000 + 998;
-        let muxed_pid = clip_rk * 1000 + 999;
-        let published = self
-            .trailers.dash
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&dash_pid)
-            || self
-                .trailers.parts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&muxed_pid);
-        if !published {
-            return None;
-        }
-        self.trailers.rows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&clip_rk)
-            .cloned()
+        self.trailers.published_row(parent, index)
     }
 
-    /// Resolve the BEST trailer for `parent` — the autoplay tile. The first
-    /// candidate is not necessarily the best one: TMDB routinely lists a 1080p
-    /// cut first and the 2160p VP9/AV1 rendition later, and picking candidate
-    /// 0 pinned autoplay to that 1080p trailer. So the scan resolves up to
-    /// [`TRAILER_QUALITY_SCAN`] candidates (stopping at the device's ceiling)
-    /// and publishes the tallest DASH pair, trying the next-tallest if the
-    /// probe/tail gate refuses one. The first verified muxed row is kept only
-    /// when no DASH candidate survives. The result is published at index 0, so
-    /// the shelf's autoplay tile and `GET /library/metadata/{rk}/trailer`
-    /// agree.
-    ///
-    /// This never runs on a detail open: `/extras` answers the shelf rows from
-    /// `trailer_shelf_rows`, and the resolve happens on the player's first Part
-    /// request (`part`) or in the background warm that request then finds.
+    /// Shim wrapper delegating to `TrailerState::best_row` with this
+    /// shim's playable candidates (see there for the scan contract).
     fn trailer_row(&self, parent: i64) -> Option<Value> {
         let candidates = self.playable_candidates(parent);
-        let max_height = self.trailers.resolver.max_height();
-        let ceiling_rung = if max_height > 0 {
-            trailer_rung(0, max_height)
-        } else {
-            0
-        };
-        let mut dash: Vec<((i64, i64), usize, crate::shim_trailer::TrailerResolved)> = Vec::new();
-        let mut muxed_only: Option<(usize, crate::shim_trailer::TrailerResolved)> = None;
-        let mut tried = 0usize;
-        for (index, candidate) in candidates.iter().enumerate() {
-            if tried >= TRAILER_QUALITY_SCAN {
-                break;
-            }
-            tried += 1;
-            let Some(resolved) = crate::shim_trailer::resolve_cached(
-                self.trailers.resolver.as_ref(),
-                &self.trailers.cache,
-                &self.trailers.flight,
-                &candidate.youtube_id,
-            ) else {
-                continue;
-            };
-            match &resolved.dash {
-                Some(d) => {
-                    let rank = (trailer_rung(d.width, d.height), d.height);
-                    dash.push((rank, index, resolved));
-                    if ceiling_rung > 0 && rank.0 >= ceiling_rung {
-                        break;
-                    }
-                }
-                None => {
-                    if muxed_only.is_none() {
-                        muxed_only = Some((index, resolved));
-                    }
-                }
-            }
-        }
-        dash.sort_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
-        for (_, index, resolved) in dash {
-            if let Some(row) = self.publish_trailer(parent, 0, resolved, &candidates[index]) {
-                return Some(row);
-            }
-        }
-        let (index, resolved) = muxed_only?;
-        self.publish_trailer(parent, 0, resolved, &candidates[index])
+        self.trailers
+            .best_row(&self.trailer_deps(), parent, &candidates)
     }
 
-    /// Resolve the trailer at `index` exactly — the tile the viewer clicked,
-    /// not whichever candidate answers best. `None` leaves that Part 404 rather
-    /// than silently playing a different trailer.
-    ///
-    /// Index 0 is the AUTOPLAY tile, and it is deliberately not "candidate 0":
-    /// it is the title's best-resolved trailer ([`Self::trailer_row`]), so the
-    /// background warm and the player's first Part request pick the same 4K
-    /// rendition the shelf cannot promise without resolving.
+    /// Shim wrapper delegating to `TrailerState::row_at` with this shim's
+    /// playable candidates (see there).
     fn trailer_row_at(&self, parent: i64, index: usize) -> Option<Value> {
-        if index == 0 {
-            return self.trailer_row(parent);
-        }
         let candidates = self.playable_candidates(parent);
-        let candidate = candidates.get(index)?;
-        let resolved = crate::shim_trailer::resolve_cached(
-            self.trailers.resolver.as_ref(),
-            &self.trailers.cache,
-            &self.trailers.flight,
-            &candidate.youtube_id,
-        )?;
-        // The viewer pressed THIS tile; a refusal leaves it 404 rather than
-        // silently playing a different trailer.
-        self.publish_trailer(parent, index, resolved, candidate)
+        self.trailers
+            .row_at(&self.trailer_deps(), parent, index, &candidates)
     }
 
-    /// Probe/tail-gate one resolved candidate and build its clip row, or
-    /// `None` when it must not be served. `index` names the shelf tile this
-    /// candidate belongs to, so its clip key and Part ids are that tile's.
+    /// Shim wrapper delegating to `TrailerState::publish_trailer` (see there).
+    #[allow(dead_code)] // kept as the Shim-surface name; best_row/row_at call the impl directly
     fn publish_trailer(
         &self,
         parent: i64,
@@ -7918,79 +7473,12 @@ impl Shim {
         resolved: crate::shim_trailer::TrailerResolved,
         candidate: &TrailerCandidate,
     ) -> Option<Value> {
-        let youtube_id = candidate.youtube_id.as_str();
-        if let Some(dash) = &resolved.dash {
-            // Direct googlevideo bytes: the manifest carries the signed https
-            // BaseURLs, and `curlio` states the bounded window those URLs
-            // require (no UA override, no proxy hop).
-            let probe_url = &dash.video_url;
-            // Probe picks the codec; reach proves the file's END. A throttled
-            // pair passes the probe and then fails mid-playback, which is worse
-            // than a consistent 360p row. Both asks are independent network
-            // reads — run them together so the gate costs one round trip, not
-            // two, on the autoplay path.
-            let (reachable, probed) = std::thread::scope(|scope| {
-                let reach =
-                    scope.spawn(|| self.trailer_tracks_reachable(&dash.video_url, &dash.audio_url));
-                let probe = self.trailer_probe_dash_logged(probe_url);
-                (reach.join().unwrap_or(false), probe)
-            });
-            match probed.map(|ok| ok && reachable) {
-                Some(false) => {
-                    // Known-bad DASH (e.g. a 403 on the video-only URL):
-                    // fall back to the verified muxed row so autoplay still
-                    // plays 360p instead of erroring on idx0.
-                    let muxed_url = resolved
-                        .muxed_url
-                        .clone()
-                        .unwrap_or_else(|| resolved.url.clone());
-                    if muxed_url.is_empty() {
-                        return None;
-                    }
-                    if !self.trailer_probe_ok_muxed_logged(&muxed_url) {
-                        plx_base::eventlog::log(&format!(
-                            "trailer: muxed probe refusal rk={parent} (dash fallback)"
-                        ));
-                        return None;
-                    }
-                    let mut muxed_only = resolved.clone();
-                    muxed_only.dash = None;
-                    return self.build_trailer_row(
-                        parent,
-                        index,
-                        &muxed_only,
-                        youtube_id,
-                        &candidate.title,
-                    );
-                }
-                Some(true) | None => {
-                    return self.build_trailer_row(
-                        parent,
-                        index,
-                        &resolved,
-                        youtube_id,
-                        &candidate.title,
-                    );
-                }
-            }
-        }
-        let muxed_url = resolved
-            .muxed_url
-            .clone()
-            .unwrap_or_else(|| resolved.url.clone());
-        if muxed_url.is_empty() {
-            return None;
-        }
-        if !self.trailer_probe_ok_muxed_logged(&muxed_url) {
-            plx_base::eventlog::log(&format!("trailer: muxed probe refusal rk={parent}"));
-            return None;
-        }
-        self.build_trailer_row(
+        self.trailers.publish_trailer(
+            &self.trailer_deps(),
             parent,
             index,
-            &resolved,
-            youtube_id,
-            &candidate.title,
+            resolved,
+            candidate,
         )
     }
 
@@ -8015,66 +7503,9 @@ impl Shim {
         let rows = candidates
             .iter()
             .enumerate()
-            .map(|(index, candidate)| self.trailer_shelf_row_at(parent, index, candidate))
+            .map(|(index, candidate)| self.trailers.shelf_row_at(parent, index, candidate))
             .collect();
         (rows, candidates)
-    }
-
-    fn trailer_shelf_row_at(
-        &self,
-        parent: i64,
-        index: usize,
-        candidate: &TrailerCandidate,
-    ) -> Value {
-        let clip_rk = trailer_rk_at(parent, index);
-        let dash_part_id = clip_rk * 1000 + 998;
-        let guid = if index == 0 {
-            format!("nuvio://trailer/{parent}")
-        } else {
-            format!("nuvio://trailer/{parent}/{index}")
-        };
-        json!({
-            "ratingKey": clip_rk.to_string(),
-            "key": format!("/library/metadata/{clip_rk}"),
-            "guid": guid,
-            "type": "clip",
-            "subtype": "trailer",
-            "extraType": 1,
-            "title": candidate.title,
-            "summary": "",
-            "thumb": format!(
-                "https://img.youtube.com/vi/{}/hqdefault.jpg",
-                candidate.youtube_id
-            ),
-            "librarySectionID": 1,
-            "librarySectionKey": "/library/sections/1",
-            "duration": 0,
-            "Media": [{
-                "id": dash_part_id,
-                "duration": 0,
-                "bitrate": 0,
-                "width": 1920,
-                "height": 1080,
-                "videoResolution": "1080",
-                "container": "mp4",
-                "videoCodec": "h264",
-                "audioCodec": "aac",
-                "audioChannels": 2,
-                "videoProfile": "",
-                "videoFrameRate": "24p",
-                "title": "Trailer",
-                "addon_name": "YouTube",
-                "Part": [{
-                    "id": dash_part_id,
-                    "key": format!("/library/parts/{dash_part_id}/0/file.mpd"),
-                    "duration": 0,
-                    "file": "",
-                    "size": 0,
-                    "container": "mp4",
-                    "Stream": [],
-                }],
-            }],
-        })
     }
 
     /// `GET /library/metadata/{rk}/extras` (the shelf: every trailer, no
@@ -18807,7 +18238,7 @@ mod trailer_tests {
         shim: &Shim,
         calls: Arc<std::sync::atomic::AtomicUsize>,
     ) {
-        *shim.trailer_tmdb_fetch.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(
+        *shim.trailers.trailer_tmdb_fetch.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(
             move |_type_: &str, _id: &str, _rk: i64, _series: bool| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Some(Some(tmdb_videos_fixture("AAAAAAAAAAA")))
@@ -18922,7 +18353,7 @@ mod trailer_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         shim.prefetch_trailer(rk, &candidates);
         assert_eq!(
-            *shim.trailer_prefetch_lens.lock().unwrap_or_else(|e| e.into_inner()),
+            *shim.trailers.trailer_prefetch_lens.lock().unwrap_or_else(|e| e.into_inner()),
             vec![1],
             "prefetch received the shelf's candidate list"
         );
@@ -18952,7 +18383,7 @@ mod trailer_tests {
 
         let (row1, _, _) = shim.item_probed(clip, None).expect("first decision publishes");
         assert_eq!(
-            shim.trailer_publish_count.load(Ordering::Relaxed),
+            shim.trailers.trailer_publish_count.load(Ordering::Relaxed),
             1,
             "first decision published once"
         );
@@ -18966,7 +18397,7 @@ mod trailer_tests {
         let (row2, _, _) = shim.item_probed(clip, Some(0)).expect("second decision reuses");
         assert_eq!(row2, row1, "the reused row is byte-identical");
         assert_eq!(
-            shim.trailer_publish_count.load(Ordering::Relaxed),
+            shim.trailers.trailer_publish_count.load(Ordering::Relaxed),
             1,
             "second decision did not republish"
         );
@@ -18978,7 +18409,7 @@ mod trailer_tests {
         let (row3, _, _) = shim.item_probed(clip, None).expect("map miss publishes again");
         assert_eq!(row3, row1, "republish rebuilds the same row");
         assert_eq!(
-            shim.trailer_publish_count.load(Ordering::Relaxed),
+            shim.trailers.trailer_publish_count.load(Ordering::Relaxed),
             2,
             "a map miss still publishes"
         );
