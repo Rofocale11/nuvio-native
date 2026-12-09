@@ -965,6 +965,55 @@ impl HoldState {
     }
 }
 
+/// One account pull's key-table snapshot + canonicalisation memo (see
+/// `Shim::pull_key_scan`): idents cloned once per pull instead of once per
+/// unbound row, each distinct id canonicalised at most once per pull, and
+/// keys interned mid-pull registered so later rows in the other id form
+/// still find them. Single-threaded by construction (the pull worker owns
+/// it); the RefCells are borrow discipline, not synchronization.
+struct PullKeyScan {
+    idents: std::cell::RefCell<Vec<(i64, Ident)>>,
+    title_canon: std::cell::RefCell<HashMap<(String, String), Option<String>>>,
+    video_canon: std::cell::RefCell<HashMap<String, String>>,
+}
+
+impl PullKeyScan {
+    fn new(idents: Vec<(i64, Ident)>) -> Self {
+        PullKeyScan {
+            idents: std::cell::RefCell::new(idents),
+            title_canon: std::cell::RefCell::new(HashMap::new()),
+            video_canon: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn note_interned(&self, key: i64, ident: Ident) {
+        self.idents.borrow_mut().push((key, ident));
+    }
+
+    fn with_idents<R>(&self, f: impl FnOnce(&[(i64, Ident)]) -> R) -> R {
+        f(&self.idents.borrow())
+    }
+
+    fn title_canon(&self, shim: &Shim, type_: &str, id: &str) -> Option<String> {
+        let memo_key = (type_.to_string(), id.to_string());
+        if let Some(hit) = self.title_canon.borrow().get(&memo_key) {
+            return hit.clone();
+        }
+        let value = shim.canonical_account_id(type_, id);
+        self.title_canon.borrow_mut().insert(memo_key, value.clone());
+        value
+    }
+
+    fn video_canon(&self, shim: &Shim, video: &str) -> String {
+        if let Some(hit) = self.video_canon.borrow().get(video) {
+            return hit.clone();
+        }
+        let value = shim.canonical_video_id(video);
+        self.video_canon.borrow_mut().insert(video.to_string(), value.clone());
+        value
+    }
+}
+
 /// A PlayQueue the shim handed out, kept so `GET /playQueues/{id}` can answer the windowed
 /// predecessor read the player makes when a queue starts at the selected row. Rows already carry
 /// their `playQueueItemID`; the selected id is kept beside them so the GET can echo the same queue
@@ -4619,6 +4668,11 @@ impl Shim {
                 // off by the outbox — gates neither pull, mirroring their own
                 // independence. The synthetic/signed-out refusal is the drain's own.
                 me.drain_watch_outbox();
+                // Identity resolution for both loops below shares one key-table snapshot
+                // and one canonicalisation memo (see `PullKeyScan`): the old per-row
+                // clone-and-scan was O(rows × keys) with a possible TMDB lookup per
+                // ident per row, all serial on this thread.
+                let scan = me.pull_key_scan();
                 // Watched history pulls first, on its own: its failure must not
                 // gate the resume points below, and theirs must not gate it.
                 // Each merge re-checks stamps under the watch lock, so the
@@ -4628,7 +4682,7 @@ impl Shim {
                     let now = now_secs();
                     for w in &watched_entries {
                         let stamp = Shim::clamp_pull_stamp(w.watched_at / 1000, now);
-                        if let Some((rk, video_id)) = me.watched_row_key(profile, w, stamp) {
+                        if let Some((rk, video_id)) = me.watched_row_key(profile, w, stamp, &scan) {
                             batch.push(crate::shim_store::RemoteWatchedMerge {
                                 key: rk,
                                 last_viewed_at: stamp,
@@ -4680,7 +4734,7 @@ impl Shim {
                         continue;
                     }
                     let stamp = Shim::clamp_pull_stamp(e.last_watched / 1000, now);
-                    let Some(rk) = me.pull_row_key(profile, &e, stamp) else {
+                    let Some(rk) = me.pull_row_key(profile, &e, stamp, &scan) else {
                         continue;
                     };
                     batch.push(crate::shim_store::RemoteWatchMerge {
@@ -4811,6 +4865,19 @@ impl Shim {
         applied
     }
 
+    /// One pull's view of the key table for identity resolution: the ident
+    /// snapshot cloned ONCE per pull (the helpers used to clone the whole
+    /// table per unbound row — O(rows × keys) clones plus a fresh
+    /// canonicalisation, with its possible TMDB lookup, per ident per row),
+    /// with canonicalisation memoized per distinct id for the pull's life.
+    /// Keys interned mid-pull register themselves via `note_interned`, so a
+    /// later row in the other id form still finds them. Pull-scoped and
+    /// single-threaded by construction; the RefCells are borrow discipline,
+    /// not synchronization.
+    fn pull_key_scan(&self) -> PullKeyScan {
+        PullKeyScan::new(self.keys.existing_idents())
+    }
+
     /// The account-canonical form of a content id: its IMDb id when one
     /// resolves (the form `nuvio_watch_identity` pushes), else its `tmdb:<n>`
     /// form when it carries a TMDB number, else `None`. Two local idents that
@@ -4844,45 +4911,51 @@ impl Shim {
     /// scrobbled key's tombstone. The scan runs only on a canonical miss and
     /// only canonicalises the snapshot it took, never under the Keys lock.
     /// Stored Keys rows are never rewritten: this only declines to intern.
-    fn existing_title_key(&self, type_: &str, canonical_id: &str) -> Option<i64> {
+    fn existing_title_key(&self, scan: &PullKeyScan, type_: &str, canonical_id: &str) -> Option<i64> {
         if let Some(k) = self.keys.existing_key_of(&Ident::Title {
             type_: type_.into(),
             id: canonical_id.into(),
         }) {
             return Some(k);
         }
-        for (key, ident) in self.keys.existing_idents() {
-            if let Ident::Title { type_: t, id } = &ident {
-                if is_series(t) == is_series(type_)
-                    && self.canonical_account_id(t, id).as_deref() == Some(canonical_id)
-                {
-                    return Some(key);
+        scan.with_idents(|idents| {
+            for (key, ident) in idents {
+                if let Ident::Title { type_: t, id } = ident {
+                    if is_series(t) == is_series(type_)
+                        && scan.title_canon(self, t, id).as_deref() == Some(canonical_id)
+                    {
+                        return Some(*key);
+                    }
                 }
             }
-        }
-        None
+            None
+        })
     }
 
     /// The local key an account title row belongs to: the canonical-equivalent
     /// key already interned, else a fresh key under the canonical id (the
     /// pre-existing behaviour for a title this device has never seen).
-    fn title_key_for_account_row(&self, type_: &str, content_id: &str) -> i64 {
+    fn title_key_for_account_row(&self, scan: &PullKeyScan, type_: &str, content_id: &str) -> i64 {
         let candidate = self
             .imdb_base(type_, split_content_id(content_id).0)
             .unwrap_or_else(|| content_id.to_string());
-        self.existing_title_key(type_, &candidate).unwrap_or_else(|| {
-            self.keys.key_of(&Ident::Title {
-                type_: type_.into(),
-                id: candidate,
-            })
-        })
+        if let Some(k) = self.existing_title_key(scan, type_, &candidate) {
+            return k;
+        }
+        let ident = Ident::Title {
+            type_: type_.into(),
+            id: candidate,
+        };
+        let key = self.keys.key_of(&ident);
+        scan.note_interned(key, ident);
+        key
     }
 
     /// The episode form of [`title_key_for_account_row`](Self::title_key_for_account_row):
     /// an existing episode key matches when its series canonicalises to the
     /// same account series id and it names the same episode — by `:S:E` tail
     /// when both ids carry one, else by canonical video id.
-    fn episode_key_for_account_row(&self, series: &str, video: &str) -> i64 {
+    fn episode_key_for_account_row(&self, scan: &PullKeyScan, series: &str, video: &str) -> i64 {
         let candidate = Ident::Episode {
             series: series.into(),
             video: video.into(),
@@ -4891,22 +4964,30 @@ impl Shim {
             return k;
         }
         let numbers = episode_numbers(video);
-        for (key, ident) in self.keys.existing_idents() {
-            if let Ident::Episode { series: s2, video: v2 } = &ident {
-                if self.canonical_account_id("series", s2).as_deref() != Some(series) {
-                    continue;
-                }
-                let same = if numbers.0.is_some() {
-                    episode_numbers(v2) == numbers
-                } else {
-                    self.canonical_video_id(v2) == video
-                };
-                if same {
-                    return key;
+        let found = scan.with_idents(|idents| {
+            for (key, ident) in idents {
+                if let Ident::Episode { series: s2, video: v2 } = ident {
+                    if scan.title_canon(self, "series", s2).as_deref() != Some(series) {
+                        continue;
+                    }
+                    let same = if numbers.0.is_some() {
+                        episode_numbers(v2) == numbers
+                    } else {
+                        scan.video_canon(self, v2) == video
+                    };
+                    if same {
+                        return Some(*key);
+                    }
                 }
             }
+            None
+        });
+        if let Some(k) = found {
+            return k;
         }
-        self.keys.key_of(&candidate)
+        let key = self.keys.key_of(&candidate);
+        scan.note_interned(key, candidate);
+        key
     }
 
     /// The local key a pulled watched-history row belongs to, plus the video
@@ -4921,6 +5002,7 @@ impl Shim {
         profile: u32,
         w: &plx_stremio::nuvio::WatchedItem,
         stamp: i64,
+        scan: &PullKeyScan,
     ) -> Option<(i64, String)> {
         if w.content_type != "series" {
             if let Some(bound) = self.watch.account_key(&w.content_id, &w.content_id) {
@@ -4932,7 +5014,7 @@ impl Shim {
                     return None;
                 }
             }
-            let rk = self.title_key_for_account_row("movie", &w.content_id);
+            let rk = self.title_key_for_account_row(scan, "movie", &w.content_id);
             if self.watch.get(rk).last_viewed_at >= stamp {
                 self.watch.note_remote_stamp_for(profile, rk, stamp);
                 return None;
@@ -4947,7 +5029,7 @@ impl Shim {
         let (_, _, video) = episodes_of(&meta)
             .into_iter()
             .find(|(s, n, _)| i64::from(*s) == season && i64::from(*n) == episode)?;
-        let rk = self.episode_key_for_account_row(&content_id, &video.id);
+        let rk = self.episode_key_for_account_row(scan, &content_id, &video.id);
         if self.watch.get(rk).last_viewed_at >= stamp {
             self.watch.note_remote_stamp_for(profile, rk, stamp);
             return None;
@@ -4961,7 +5043,7 @@ impl Shim {
     /// recheck does) is dropped BEFORE any TMDB/meta/key-intern work. Unbound rows resolve
     /// identity as before and take the same stamp check after resolution. Winner selection
     /// is unchanged: exactly the rows passing `stamp >= local` here reach the batch lock.
-    fn pull_row_key(&self, profile: u32, e: &plx_stremio::nuvio::WatchProgress, stamp: i64) -> Option<i64> {
+    fn pull_row_key(&self, profile: u32, e: &plx_stremio::nuvio::WatchProgress, stamp: i64, scan: &PullKeyScan) -> Option<i64> {
         if let Some(bound) = self.watch.account_key(&e.content_id, &e.video_id) {
             if self.watch.get(bound).last_viewed_at > stamp {
                 // Seen, if rejected: floors a later local tombstone (see
@@ -4972,7 +5054,7 @@ impl Shim {
                 return None;
             }
         }
-        let rk = self.account_watch_key(e)?;
+        let rk = self.account_watch_key(e, scan)?;
         if self.watch.get(rk).last_viewed_at > stamp {
             self.watch.note_remote_stamp_for(profile, rk, stamp);
             return None;
@@ -4983,7 +5065,7 @@ impl Shim {
     /// The local ratingKey an account resume point belongs to: what this device pushed that item
     /// under, else the key its identity names. Does not bind on a miss — a pull that loses to the
     /// local state must not grow the map.
-    fn account_watch_key(&self, e: &plx_stremio::nuvio::WatchProgress) -> Option<i64> {
+    fn account_watch_key(&self, e: &plx_stremio::nuvio::WatchProgress, scan: &PullKeyScan) -> Option<i64> {
         if let Some(key) = self.watch.account_key(&e.content_id, &e.video_id) {
             return Some(key);
         }
@@ -4995,7 +5077,7 @@ impl Shim {
         if e.content_type != "series" {
             // Reuse the key this title already has locally (in either id form)
             // before interning the canonical form as a duplicate.
-            return Some(self.title_key_for_account_row("movie", &e.content_id));
+            return Some(self.title_key_for_account_row(scan, "movie", &e.content_id));
         }
         let content_id = self
             .imdb_base("series", &e.content_id)
@@ -5014,14 +5096,14 @@ impl Shim {
             let (_, _, video) = episodes_of(&meta)
                 .into_iter()
                 .find(|(s, n, _)| i64::from(*s) == season && i64::from(*n) == episode)?;
-            return Some(self.episode_key_for_account_row(&content_id, &video.id));
+            return Some(self.episode_key_for_account_row(scan, &content_id, &video.id));
         }
         let raw_series = episode_series_id(&e.video_id, &e.content_id);
         let series = self
             .imdb_base("series", raw_series)
             .unwrap_or_else(|| raw_series.to_string());
-        let video = self.canonical_video_id(&e.video_id);
-        Some(self.episode_key_for_account_row(&series, &video))
+        let video = scan.video_canon(self, &e.video_id);
+        Some(self.episode_key_for_account_row(scan, &series, &video))
     }
 
     /// The Stremio-compatible streaming server torrents play through, if any. `None` whenever P2P
@@ -14630,7 +14712,7 @@ mod account_progress_tests {
                 position: 1000,
                 duration: 2000,
                 last_watched: 3000,
-            })
+            }, &shim.pull_key_scan())
             .expect("season 1 episode 2 exists");
         assert_eq!(
             shim.keys.ident(found),
@@ -14649,7 +14731,7 @@ mod account_progress_tests {
                 position: 1000,
                 duration: 2000,
                 last_watched: 3000,
-            })
+            }, &shim.pull_key_scan())
             .is_none());
     }
 
@@ -14674,7 +14756,7 @@ mod account_progress_tests {
         shim.watch.bind_account_key(&entry.content_id, &entry.video_id, 91_000_777);
         assert!(shim.watch.merge_remote(91_000_777, 500, 2000, 50, None));
         let before = ACCOUNT_WATCH_RESOLVES.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &entry, 40), None, "newer local stamp wins cheaply");
+        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &entry, 40, &shim.pull_key_scan()), None, "newer local stamp wins cheaply");
         assert_eq!(
             ACCOUNT_WATCH_RESOLVES.load(std::sync::atomic::Ordering::SeqCst),
             before,
@@ -14682,11 +14764,34 @@ mod account_progress_tests {
         );
         // Tie: stamp == local merges (strictly-greater loses), still with no resolution
         // beyond the bound hit.
-        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &entry, 50), Some(91_000_777));
+        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &entry, 50, &shim.pull_key_scan()), Some(91_000_777));
         // Unbound rows resolve identity (counter moves) and then stamp-check.
         let unbound = plx_stremio::nuvio::WatchProgress { content_id: "tt-pull-unbound".into(), video_id: "tt-pull-unbound".into(), ..entry.clone() };
-        assert!(shim.pull_row_key(shim.watch.profile_index(), &unbound, 40).is_some());
+        assert!(shim.pull_row_key(shim.watch.profile_index(), &unbound, 40, &shim.pull_key_scan()).is_some());
         assert!(ACCOUNT_WATCH_RESOLVES.load(std::sync::atomic::Ordering::SeqCst) > before);
+    }
+
+    /// A key interned mid-pull (registered into the scan) is found by a later
+    /// row in the other id form — the scan snapshot alone would miss it and
+    /// intern a duplicate stamped 0.
+    #[test]
+    fn a_key_interned_mid_pull_is_found_by_a_later_row_in_the_other_id_form() {
+        let _serial = watch_rows_serial();
+        let shim = Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default());
+        {
+            let mut cache = shim.imdb_ids.lock().unwrap_or_else(|e| e.into_inner());
+            cache.insert(("movie".into(), "tmdb:990005".into()), Some("tt9900005".into()));
+        }
+        let scan = shim.pull_key_scan();
+        // Interned after the snapshot, as a pull row earlier in the same pull would.
+        let ident = Ident::Title { type_: "movie".into(), id: "tmdb:990005".into() };
+        let rk = shim.keys.key_of(&ident);
+        scan.note_interned(rk, ident);
+        assert_eq!(
+            shim.existing_title_key(&scan, "movie", "tt9900005"),
+            Some(rk),
+            "the mid-pull interned key resolves in its other id form"
+        );
     }
 
     /// The duplicate-id-form bug, both directions: a title interned locally in
@@ -14714,7 +14819,7 @@ mod account_progress_tests {
             content_id: "tt9900001".into(), content_type: "movie".into(), video_id: "tt9900001".into(),
             season: None, episode: None, position: 4000, duration: 10_000, last_watched: tomb_a * 1000,
         };
-        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &tt_row, tomb_a), Some(rk_a),
+        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &tt_row, tomb_a, &shim.pull_key_scan()), Some(rk_a),
             "the tt-form row resolves to the tmdb-form scrobbled key, not a duplicate");
         assert_eq!(
             shim.keys.existing_key_of(&Ident::Title { type_: "movie".into(), id: "tt9900001".into() }),
@@ -14734,7 +14839,7 @@ mod account_progress_tests {
             content_id: "tmdb:990002".into(), content_type: "movie".into(), video_id: "tmdb:990002".into(),
             season: None, episode: None, position: 4000, duration: 10_000, last_watched: tomb_b * 1000,
         };
-        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &tmdb_row, tomb_b), Some(rk_b),
+        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &tmdb_row, tomb_b, &shim.pull_key_scan()), Some(rk_b),
             "the tmdb-form row resolves to the tt-form scrobbled key, not a duplicate");
         assert_eq!(
             shim.keys.existing_key_of(&Ident::Title { type_: "movie".into(), id: "tmdb:990002".into() }),
@@ -14784,7 +14889,7 @@ mod account_progress_tests {
             content_id: "tt9900003".into(), content_type: "movie".into(), title: None,
             season: None, episode: None, watched_at: push_stamp * 1000,
         };
-        assert_eq!(shim.watched_row_key(shim.watch.profile_index(), &older, push_stamp), None,
+        assert_eq!(shim.watched_row_key(shim.watch.profile_index(), &older, push_stamp, &shim.pull_key_scan()), None,
             "an older watched row loses to the unwatched tombstone on the deduped key");
         assert_eq!(
             shim.keys.existing_key_of(&Ident::Title { type_: "movie".into(), id: "tt9900003".into() }),
@@ -14792,7 +14897,7 @@ mod account_progress_tests {
         );
         let newer_stamp = push_stamp + 3600;
         let newer = plx_stremio::nuvio::WatchedItem { watched_at: newer_stamp * 1000, ..older.clone() };
-        assert_eq!(shim.watched_row_key(shim.watch.profile_index(), &newer, newer_stamp), Some((rk, "tt9900003".into())));
+        assert_eq!(shim.watched_row_key(shim.watch.profile_index(), &newer, newer_stamp, &shim.pull_key_scan()), Some((rk, "tt9900003".into())));
 
         // An episode watched row resolves through the series meta to the episode key.
         let series = crate::shim_fake::FAKE_SERIES_ID;
@@ -14804,12 +14909,12 @@ mod account_progress_tests {
             season: Some(1), episode: Some(2), watched_at: (ep_stamp + 60) * 1000,
         };
         assert_eq!(
-            shim.watched_row_key(shim.watch.profile_index(), &ep_row, ep_stamp + 60),
+            shim.watched_row_key(shim.watch.profile_index(), &ep_row, ep_stamp + 60, &shim.pull_key_scan()),
             Some((ep_rk, format!("{series}:1:2")))
         );
         // A whole-series watched row names no leaf key.
         let whole = plx_stremio::nuvio::WatchedItem { season: None, episode: None, ..ep_row.clone() };
-        assert_eq!(shim.watched_row_key(shim.watch.profile_index(), &whole, ep_stamp + 60), None);
+        assert_eq!(shim.watched_row_key(shim.watch.profile_index(), &whole, ep_stamp + 60, &shim.pull_key_scan()), None);
     }
 }
 
