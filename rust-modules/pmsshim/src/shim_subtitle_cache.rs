@@ -32,6 +32,11 @@ pub const FAULT_BACKOFF: Duration = Duration::from_secs(30);
 
 const MAX_ROWS: usize = 512;
 const MAX_CANDIDATES: usize = 80;
+/// Distinct titles whose post-fault backoff is remembered. A fault entry is tiny (a key and an
+/// `Instant`) and only matters for [`FAULT_BACKOFF`]; 256 is far above the titles that can fault
+/// inside overlapping backoff windows. Past it the oldest fault is dropped, which merely lets
+/// that provider be asked again sooner — a dropped fault is never read as an empty answer.
+const MAX_FAULTS: usize = 256;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Answer {
@@ -107,6 +112,17 @@ impl SubtitleCache {
         Some(rows)
     }
 
+    /// Evict the oldest row when the map is full, so an insert never grows it past
+    /// [`MAX_ROWS`]. The evicted title's candidates stay in the redb table (or are
+    /// re-fetched), so no title becomes unreachable. Caller holds the lock.
+    fn evict_oldest_row(rows: &mut HashMap<String, (Instant, bool, Arc<Vec<Subtitle>>)>) {
+        if rows.len() >= MAX_ROWS {
+            if let Some(oldest) = rows.iter().min_by_key(|(_, (at, _, _))| *at).map(|(k, _)| k.clone()) {
+                rows.remove(&oldest);
+            }
+        }
+    }
+
     /// Insert a row under the lock, evicting the oldest past [`MAX_ROWS`]. If a live row
     /// for `key` already landed (a concurrent commit), it is kept: later reads serve the
     /// fresher row, so it is never lost to this older durable snapshot. The in-flight
@@ -119,11 +135,7 @@ impl SubtitleCache {
             }
             g.rows.remove(key);
         }
-        if g.rows.len() >= MAX_ROWS {
-            if let Some(oldest) = g.rows.iter().min_by_key(|(_, (at, _, _))| *at).map(|(k, _)| k.clone()) {
-                g.rows.remove(&oldest);
-            }
-        }
+        Self::evict_oldest_row(&mut g.rows);
         g.rows.insert(key.to_string(), (at, empty, Arc::clone(rows)));
     }
 
@@ -135,7 +147,16 @@ impl SubtitleCache {
     }
 
     fn note_fault(&self, key: &str) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).faults.insert(key.to_string(), Instant::now());
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Past [`MAX_FAULTS`] drop the oldest fault: its backoff simply ends early and the
+        // provider is asked again on the next try. Re-noting a remembered fault only
+        // refreshes its timestamp and evicts nobody.
+        if !g.faults.contains_key(key) && g.faults.len() >= MAX_FAULTS {
+            if let Some(oldest) = g.faults.iter().min_by_key(|(_, at)| *at).map(|(k, _)| k.clone()) {
+                g.faults.remove(&oldest);
+            }
+        }
+        g.faults.insert(key.to_string(), Instant::now());
     }
 
     fn commit(&self, key: &str, fetched: &Fetch<Subtitle>) {
@@ -146,11 +167,7 @@ impl SubtitleCache {
         }
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.faults.remove(key);
-        if g.rows.len() >= MAX_ROWS {
-            if let Some(oldest) = g.rows.iter().min_by_key(|(_, (at, _, _))| *at).map(|(k, _)| k.clone()) {
-                g.rows.remove(&oldest);
-            }
-        }
+        Self::evict_oldest_row(&mut g.rows);
         g.rows.insert(key.to_string(), (Instant::now(), empty, Arc::new(answer.subs)));
     }
 
@@ -233,5 +250,37 @@ mod tests {
         cache.publish(&key, Instant::now(), false, &Arc::new(vec![row("de")]));
         let got = cache.get(&key).expect("the committed row is served");
         assert_eq!(got[0].lang, "fr");
+    }
+
+    /// Past [`MAX_FAULTS`] the oldest fault is dropped; re-noting a remembered fault at
+    /// the cap refreshes it and evicts nobody. A dropped fault ends the backoff only —
+    /// the next ask goes to the provider, it does not read as an empty answer.
+    #[test]
+    fn the_fault_map_is_capped_oldest_first() {
+        let cache = SubtitleCache::open(None);
+        let key = |id: &str| SubtitleCache::key("movie", id);
+        for i in 0..MAX_FAULTS {
+            cache.note_fault(&key(&format!("tt-fault-{i}")));
+        }
+        assert!(cache.faulted(&key("tt-fault-0")), "at the cap the oldest fault still backs off");
+
+        let extra = key("tt-fault-extra");
+        cache.note_fault(&extra);
+        assert!(!cache.faulted(&key("tt-fault-0")), "the oldest fault is dropped past the cap");
+        assert!(cache.faulted(&extra));
+        assert!(cache.faulted(&key("tt-fault-1")), "only the oldest fault leaves");
+
+        cache.note_fault(&key("tt-fault-1"));
+        assert!(cache.faulted(&key("tt-fault-1")), "re-noting refreshes the same fault");
+        assert!(cache.faulted(&key("tt-fault-2")), "a refresh at the cap evicts nobody");
+
+        // The dropped fault is asked again — the three-state contract survives the cap.
+        let mut calls = 0;
+        let got = fetch_cached(&cache, &key("tt-fault-0"), || {
+            calls += 1;
+            Fetch::ok(vec![row("en")], 1, 1)
+        });
+        assert_eq!(calls, 1, "a dropped fault re-asks the provider instead of answering empty");
+        assert!(!got.faulted && got.rows.len() == 1);
     }
 }

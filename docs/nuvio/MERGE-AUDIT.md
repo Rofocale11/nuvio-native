@@ -163,7 +163,9 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
   details answer, so nothing reachable is lost), and the engine file-list cap section is re-keyed
   to the symbol that now holds the 256-entry buffer, keeping its `reach` classification. The
   inbound account-stamp skew bound `MAX_PULL_STAMP_SKEW_SECS` (7 days, `shim_pms.rs`) is classed
-  `not-a-list`: it clamps accepted clock skew and truncates no list.
+  `not-a-list`: it clamps accepted clock skew and truncates no list. The catalog cache's in-memory
+  bound (`MAX_CATALOG_ROWS`, 128 pages, oldest-inserted evicted to the durable redb row) and the
+  subtitle fault map's bound (`MAX_FAULTS`, 256, oldest dropped) are likewise classed `work`.
 
 ## Post-merge fork work: TMDB % score and the full ratings row (uncommitted slice)
 

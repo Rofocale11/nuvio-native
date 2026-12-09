@@ -32,6 +32,14 @@ pub const CATALOG_TTL: Duration = Duration::from_secs(15 * 60);
 /// the reader. The row carries its real fetch time in `CachedCatalog::at`.
 const CATALOG_DURABLE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
+/// In-memory ceiling on the catalog answers held at once. Each entry is a whole catalog page
+/// (~100 previews), so 128 bounds memory at ~12,800 previews worst-case while staying comfortably
+/// above the shelves one launch paints (a few dozen); genre-by-genre browsing past it is the
+/// unbounded tail this cuts off. Past the ceiling the oldest-inserted answer is evicted from
+/// memory ONLY — its durable redb row stays, so the next paint re-reads the store (the `get`
+/// path's existing lock-free decode) instead of re-fetching from the addon.
+const MAX_CATALOG_ROWS: usize = 128;
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct CachedCatalog {
     pub rows: Vec<MetaPreview>,
@@ -43,7 +51,28 @@ pub struct CachedCatalog {
 
 #[derive(Default)]
 struct Inner {
-    rows: HashMap<String, CachedCatalog>,
+    /// `(insertion sequence, answer)` per key. The sequence — not `CachedCatalog::at`, which is
+    /// the fetch time and ties within a second — makes oldest-first eviction deterministic.
+    rows: HashMap<String, (u64, CachedCatalog)>,
+    next_seq: u64,
+}
+
+impl Inner {
+    /// Insert or refresh an in-memory answer, evicting the oldest-inserted entry past
+    /// [`MAX_CATALOG_ROWS`]. Memory only: the durable row is left untouched and remains the
+    /// backstop. Refreshing an existing key evicts nobody.
+    fn insert(&mut self, key: String, answer: CachedCatalog) {
+        if !self.rows.contains_key(&key) && self.rows.len() >= MAX_CATALOG_ROWS {
+            if let Some(oldest) =
+                self.rows.iter().min_by_key(|(_, (seq, _))| *seq).map(|(k, _)| k.clone())
+            {
+                self.rows.remove(&oldest);
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.rows.insert(key, (seq, answer));
+    }
 }
 
 pub struct CatalogCache {
@@ -111,7 +140,7 @@ impl CatalogCache {
     pub fn get(&self, key: &str) -> Option<CachedCatalog> {
         {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(answer) = g.rows.get(key) {
+            if let Some((_, answer)) = g.rows.get(key) {
                 return Some(answer.clone());
             }
         }
@@ -122,10 +151,10 @@ impl CatalogCache {
         let bytes = self.durable_get(key)?;
         let answer = decode_answer(&bytes)?;
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = g.rows.get(key) {
+        if let Some((_, existing)) = g.rows.get(key) {
             return Some(existing.clone());
         }
-        g.rows.insert(key.to_string(), answer.clone());
+        g.insert(key.to_string(), answer.clone());
         Some(answer)
     }
 
@@ -135,8 +164,7 @@ impl CatalogCache {
         if let Ok(bytes) = serde_json::to_vec(&answer) {
             self.durable_put(key, &bytes);
         }
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
-            .rows.insert(key.to_string(), answer);
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_string(), answer);
     }
 
     /// Mark a row stale without dropping it. Used by the explicit Sync action: the rows stay
@@ -147,7 +175,7 @@ impl CatalogCache {
         // serialize + durable write with no lock held — redb IO must not block readers.
         let base = {
             let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.rows.get(key).cloned()
+            g.rows.get(key).map(|(_, answer)| answer.clone())
         }
         .or_else(|| self.durable_get(key).and_then(|bytes| decode_answer(&bytes)));
         let Some(base) = base else { return };
@@ -166,12 +194,12 @@ impl CatalogCache {
     /// background revalidation). Returns whether the mark was published.
     fn publish_marked(&self, key: &str, base: &CachedCatalog, marked: CachedCatalog) -> bool {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(current) = g.rows.get(key) {
+        if let Some((_, current)) = g.rows.get(key) {
             if !same_catalog_snapshot(current, base) {
                 return false;
             }
         }
-        g.rows.insert(key.to_string(), marked);
+        g.insert(key.to_string(), marked);
         true
     }
 
@@ -290,5 +318,45 @@ mod tests {
         marked2.at = now_secs() - CATALOG_TTL.as_secs() as i64 - 1;
         assert!(cache.publish_marked(&key, &current, marked2));
         assert!(now_secs().saturating_sub(cache.get(&key).unwrap().at) >= CATALOG_TTL.as_secs() as i64);
+    }
+
+    /// Past [`MAX_CATALOG_ROWS`] the oldest-inserted answer leaves memory; refreshing an
+    /// existing key at the cap evicts nobody. Memory-only here, so eviction reads as a miss.
+    #[test]
+    fn the_in_memory_catalog_map_is_capped_oldest_first() {
+        let cache = CatalogCache::open(None);
+        let key = |name: &str| CatalogCache::key("cap-ns", name, None);
+        for i in 0..MAX_CATALOG_ROWS {
+            cache.put(&key(&format!("cat-{i}")), vec![preview("tt")], true);
+        }
+        assert!(cache.get(&key("cat-0")).is_some(), "at the cap nothing is evicted yet");
+        let extra = key("cat-extra");
+        cache.put(&extra, vec![preview("tt-new")], true);
+        assert!(cache.get(&key("cat-0")).is_none(), "the oldest-inserted answer is evicted");
+        assert!(cache.get(&extra).is_some());
+        assert!(cache.get(&key("cat-1")).is_some(), "only the oldest leaves");
+
+        cache.put(&key("cat-1"), vec![preview("tt-updated")], true);
+        let refreshed = cache.get(&key("cat-1")).expect("the refreshed answer stays");
+        assert_eq!(refreshed.rows[0].id, "tt-updated");
+        assert!(cache.get(&key("cat-2")).is_some(), "a refresh at the cap evicts nobody");
+    }
+
+    /// Memory eviction must not delete the durable row: an evicted shelf is re-read from
+    /// redb on its next paint (the backstop), never re-fetched from the addon.
+    #[test]
+    fn memory_eviction_leaves_the_durable_catalog_row_in_place() {
+        let dir = std::env::temp_dir().join(format!("nuvio-catalog-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("t.redb");
+        let store = plx_nuvio_store::Store::open_at(&path).unwrap();
+        let cache = CatalogCache::open(Some(store));
+        let key = |name: &str| CatalogCache::key("cap-durable-ns", name, None);
+        for i in 0..=MAX_CATALOG_ROWS {
+            cache.put(&key(&format!("cat-{i}")), vec![preview(&format!("tt-{i}"))], true);
+        }
+        let got = cache.get(&key("cat-0")).expect("the evicted shelf still answers from redb");
+        assert_eq!(got.rows[0].id, "tt-0");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
