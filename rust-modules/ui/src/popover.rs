@@ -548,6 +548,16 @@ impl Popover {
         self.opener_fill = Some(fill);
         self
     }
+    // Fork Nuvio: **the opener's own corner radius**, for a morph whose opener is not a capsule
+    // pill (an episode still, radius 12 on a 420x236 card): the close's blob and slab take
+    // THIS radius instead of the lens (half the smaller side), and the landing copy tracks the
+    // blob's re-form — see `Morph::set_opener_radius`. A pill opener never calls this and
+    // keeps the fitted capsule close exactly. Stored on the morph (surviving its `reset`, as
+    // `opener_fill` survives on the popover) because `frame` is the morph's.
+    pub fn opener_radius(mut self, radius: f32) -> Self {
+        self.morph.set_opener_radius(radius);
+        self
+    }
     // Fork Nuvio: **wear `face` over this popover's frost instead of the shipped frost face**,
     // at the painter's opacity like every face. Opt-in and default-off: a popover that never
     // calls this draws the shipped faces byte-for-byte, and a popover with no frost standing

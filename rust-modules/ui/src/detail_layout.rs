@@ -103,7 +103,8 @@ pub fn hero_host(anchor: [u32; 4]) -> super::menu::Host {
 /// pill ([`hero_pill`], through [`hero_host`] above, byte-identical), or an episode card's
 /// EXACT drawn rect (the anchor itself, no pill outset — the drain must land on the silhouette
 /// the page pass is drawing, which the live `track_opener` rect keeps exact). `morph` is the
-/// entrance's own rule ([`super::menu::Morph::FromRect`] for a card that stays drawn).
+/// entrance's own rule ([`super::menu::Morph::FromRect`] for a card that stays drawn, carrying
+/// the card's own corner radius so its close lands as the card, not as a capsule).
 /// `fill` is the opener's focused face the close's re-forming blob whitens toward: the hero
 /// pill's accent white through [`hero_host`]; `None` for a card (artwork has no flat fill —
 /// an accent tint there drains as a blank white blob over the art and blinks out at hand-back).
@@ -207,7 +208,7 @@ mod tests {
             _ => panic!("a growing host"),
         };
         assert_eq!(fill_of(&hero_host(anchor)), Some(theme::ACCENT));
-        assert_eq!(fill_of(&grows_host(hero_pill(anchor), None, crate::menu::Morph::FromRect, None)), None);
+        assert_eq!(fill_of(&grows_host(hero_pill(anchor), None, crate::menu::Morph::FromRect { radius: 12.0 }, None)), None);
         let low = [500.0f32, 900.0, 420.0, 236.0].map(f32::to_bits);
         let host = grows_host(hero_pill(low), None, crate::menu::Morph::FromPill, Some(theme::ACCENT));
         let grown = host.grown((612.0, 300.0)).expect("a growing host");

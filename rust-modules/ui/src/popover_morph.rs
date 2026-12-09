@@ -494,6 +494,15 @@ pub struct Morph {
     lag: f32,
     /// A close has begun (and its [`BULGE_KICK_W`]/[`BULGE_KICK_H`] have been given); an open ends it.
     closing: bool,
+    // Fork Nuvio: the opener's OWN corner radius when it is not a capsule pill (an episode
+    // still: radius 12 on a 420x236 card). `None` keeps the fitted pill behaviour exactly — the
+    // lens radius (half the smaller side) IS a pill's corner. `Some` only re-shapes the CLOSE:
+    // the slab travels to the opener's own rect (not the drain below it) and takes this radius
+    // instead of ballooning to a capsule around a card, the blob wears it scaled, and the
+    // landing copy's alpha tracks the travel + re-form instead of waiting for the fold's tail
+    // (see `Morph::frame`). Survives `reset`, like `Popover`'s opener fill, which is also the
+    // caller's fact about its opener, not motion state.
+    opener_corner: Option<f32>,
 }
 
 impl Morph {
@@ -508,12 +517,24 @@ impl Morph {
             fold: Spring::at(0.0),
             lag: WIDTH_LAG,
             closing: false,
+            opener_corner: None,
         }
+    }
+
+    // Fork Nuvio: name the opener's own corner radius (see the field). Set once by the popover
+    // that owns this morph, from its host's morph rule; never motion state, so `reset` keeps it.
+    pub fn set_opener_radius(&mut self, radius: f32) {
+        self.opener_corner = Some(radius);
     }
 
     /// Back to the pill, with no motion in between.
     pub fn reset(&mut self) {
+        // Fork Nuvio: the opener's corner is the caller's fact about its opener, not motion:
+        // a reset (every `Popover::open`) must not forget it, or the SECOND close from the
+        // same opener would drain as a capsule again.
+        let opener_corner = self.opener_corner;
         *self = Morph::new();
+        self.opener_corner = opener_corner;
     }
 
     /// Advance one frame toward the open (`true`) or closed (`false`) end.
@@ -664,6 +685,20 @@ impl Morph {
         let drain = drain_rect(f);
         // where the slab's travel starts from: the opener's rect on an open, the drain rect on a close
         let start = lerp_rect(f, drain, c);
+        // Fork Nuvio: on a close into a non-capsule opener (a card) the slab travels to the
+        // OPENER'S OWN RECT, not the drain rect below it: blended by `c` from the drain start
+        // above to `f` itself, so the panel rect interpolates panel -> card continuously and
+        // arrives AS the card (the owner's v1 verdict: the panel morphed to a card-sized
+        // shape 253 px BELOW the card, folded to a sliver there, and only the frost blob at
+        // the card crossfaded into the art — "morphing but not animating to the card shape";
+        // a pill's drain sits 8 px under a 38 px pill, so the same path reads as landing on
+        // the pill). `pw_raw`/`ph_raw` are already clamped at 0, so the travelled rect stops
+        // exactly on `f` with no overshoot past it, and stays there while the blob and
+        // landing copy complete the hand-back (the fold shrink below is skipped for cards).
+        let start = match self.opener_corner {
+            Some(_) => lerp_rect(start, f, c),
+            None => start,
+        };
         let travelled = rect_at_xy(Some(start), panel, pw_raw, ph_raw);
         let sa = 1.0 - fold;
         // The merge shape B: the opener's rect shrinking about its own centre on an open; on a close
@@ -674,24 +709,64 @@ impl Morph {
         let reform = merge_scale_at(progress);
         let closed_b = if reform > 0.0 { lerp(lerp(BLOB_BORN, REFORM_FROM, reform), 1.0, fold) } else { 0.0 };
         let sb = lerp(reform, closed_b, c);
+        // Fork Nuvio: a non-capsule opener's own corner, blended in by `c` so an open (c = 0)
+        // is bit-identical to the pill morph: on a close the blob B is the opener scaled down
+        // WITH ITS OWN radius, not a capsule of half its smaller side — a 420x236 card's blob
+        // at radius 118 x sb is a frosted oval over the art (the owner's "glob"), at radius
+        // 12 x sb it is the card in miniature, the shape the landing copy then sharpens into.
+        let blob_radius = match self.opener_corner {
+            Some(corner) => lerp(pill_radius, corner, c) * sb,
+            None => pill_radius * sb,
+        };
         let merge = (sb > 0.0).then(|| {
             let (w, h) = (f.w * sb, f.h * sb);
             // the centre-anchored top on an open, the bottom-anchored top on a close (bit-exact at c = 0)
             let top = lerp(f.cy() - h * 0.5, f.y + f.h - h, c);
             // whitened only on a close: an open's shape sits INSIDE the growing glass and is gone by
             // `MERGE_END_AT`, and its face fades as the opener's does (a cross-fade, no hand-over)
-            Merge { rect: Rect::new(f.cx() - w * 0.5, top, w, h), radius: pill_radius * sb, k: MERGE_K, tint: blob_tint(reform, fold) * c }
+            Merge { rect: Rect::new(f.cx() - w * 0.5, top, w, h), radius: blob_radius, k: MERGE_K, tint: blob_tint(reform, fold) * c }
         });
         // the fold narrows A linearly and drains its height with the SQUARE of the fold, so the slab
         // keeps its height while the fold takes hold and the drawn series follows the table's tail
-        let rect = shrink_to_top_centre(travelled, sa, 1.0 - fold * fold);
+        // Fork Nuvio: EXCEPT on a card close: there the fold must not shrink the slab off the
+        // card rect, because the fold releases at progress 0.2 — before the travel arrives —
+        // and a shrinking slab would never land ON the card (measured: closest approach was
+        // the 20%-of-travel point, then the fold pulled it away). The travelled rect instead
+        // completes panel -> card under the fold, and by then the landing art is whole above
+        // it: the blob re-forms and the alpha completes the hand-back underneath opaque art,
+        // the frost slab itself never visible shrinking anywhere.
+        let rect = match self.opener_corner {
+            Some(_) => travelled,
+            None => shrink_to_top_centre(travelled, sa, 1.0 - fold * fold),
+        };
         // The round LENS: half the smaller side while the glass is small (and again as a close shrinks
         // it), easing to the caller's radius as it nears rest (the shape spring)
         let settle = self.shape.pos.clamp(0.0, 1.0);
         let lens = rect.w.min(rect.h) * 0.5;
-        let radius = radius_at(lens, panel_radius, settle);
+        // Fork Nuvio: on a close into a non-capsule opener the slab's corner eases from the
+        // panel's radius to the OPENER's own (the shape spring's travel, `settle` 1 -> 0)
+        // instead of rounding back to the lens: a card-sized slab at lens radius is a capsule
+        // the width of the card, and it handed back to a radius-12 card in one frame. Blended
+        // by `c`, so the open's lens is untouched; `None` (every pill) is the fitted curve.
+        let radius = match self.opener_corner {
+            Some(corner) => lerp(radius_at(lens, panel_radius, settle), lerp(corner, panel_radius, settle).min(lens), c),
+            None => radius_at(lens, panel_radius, settle),
+        };
         // a close's slab is glass all the way into the opener; an open's is the one fill ramp
         let ground_alpha = lerp(fill_at(ph), 1.0, c);
+        // Fork Nuvio: on a close into a non-capsule opener with NO fill to whiten toward (a
+        // card has no flat face; the hero pill's blob becomes the pill while its face is still
+        // gone, so the fold-tail return reads smooth), the landing copy is the only thing that
+        // can carry the opener through the re-form: its alpha tracks BOTH the blob's growth
+        // (`sb`, born at [`BLOB_BORN`] to whole at the hand-back) and the slab's travel
+        // (`1 - progress`: the art strengthens as the travelling rect converges onto the card
+        // rect, and is whole when the rect arrives there) instead of waiting for the fold's
+        // last fifth — three frames at 60 fps, which is the owner's blink. The blob's first
+        // frame is still alpha 0 (it is born as glass, over the still-covered card).
+        let close_alpha = match self.opener_corner {
+            Some(_) => smooth(fold, OPENER_BACK_FROM, 1.0).max(smooth(sb, BLOB_BORN, 1.0)).max(smooth(1.0 - progress, 0.25, 1.0)),
+            None => smooth(fold, OPENER_BACK_FROM, 1.0),
+        };
         Frame {
             rect,
             radius,
@@ -702,7 +777,9 @@ impl Morph {
             rows_scale: if panel.h > 0.0 { lerp(self.lens.pos, rect.h / panel.h, c) } else { 1.0 },
             // the open's fade hands over to the close's return by `out`, steeply: the blend's residual
             // while `out` is still closing on 1 must not read as the face flickering back
-            opener_alpha: lerp(opener_alpha_at(progress), smooth(fold, OPENER_BACK_FROM, 1.0), smooth(c, 0.0, 0.9)),
+            // Fork Nuvio: `close_alpha` (see above) is the fold-tail return, widened for a
+            // non-capsule opener; for every pill it is the fitted curve, unchanged.
+            opener_alpha: lerp(opener_alpha_at(progress), close_alpha, smooth(c, 0.0, 0.9)),
             merge,
             dim,
         }
@@ -1664,6 +1741,108 @@ mod tests {
                 assert!(sd_box(c, f.rect, f.radius) <= -0.5, "a row corner {c:?} is cut at the settle: {f:?}");
             }
         }
+    }
+
+    /// Fork Nuvio: **a close into a non-capsule opener (an episode still, 420x236 at radius
+    /// 12) lands AS THE CARD, not as a glob that blinks into the art** (owner TV report: Back
+    /// from the Streams picker showed a glob, then the card art blinked in — while the hero
+    /// pill's Back drained smoothly). Measured on the tree before the fix, this geometry gave
+    /// a blob of radius 35 -> 118 (the lens, half the card's height) with the landing copy's
+    /// alpha at exactly 0 for every frame it re-formed, then 0 -> 0.32 -> 0.86 -> 1 across the
+    /// fold's last three frames. With the opener's corner named, the blob is the card in
+    /// miniature (radius 12 x its scale, inside the card rect on every frame), the slab's
+    /// corner eases panel -> card instead of ballooning capsule-wide, and the landing alpha
+    /// tracks the re-form, reaching whole with the hand-back — no frame where the target art
+    /// is absent under its own blob, no capsule at the hand-back.
+    ///
+    /// Revised after the owner's TV verdict on that first fix ("morphing but not animating
+    /// to the card shape"): the radius/alpha pins held on synthetic geometry, but driven
+    /// through the real Menu path the SLAB was travelling panel -> the drain rect below the
+    /// card (card-sized, translated +253 px down) and folding to a sliver there — the right
+    /// corner at the wrong destination. The stronger pins below therefore assert the
+    /// destination itself: the slab rect converges panel -> CARD rect monotonically (no
+    /// late snap), ARRIVES on the card rect at the
+    /// card's corner with the landing art whole, and no alpha step exceeds 0.35.
+    #[test]
+    fn a_close_into_a_card_opener_lands_as_the_card_not_a_glob() {
+        const CARD: Rect = Rect::new(200.0, 300.0, 420.0, 236.0);
+        const CARD_PANEL: Rect = Rect::new(180.0, 300.0, 560.0, 340.0);
+        const CARD_RADIUS: f32 = 12.0;
+        let mut m = Morph::new();
+        m.set_opener_radius(CARD_RADIUS);
+        for _ in 0..120 {
+            m.step(true, DT);
+        }
+        let mut close: Vec<Frame> = Vec::new();
+        for _ in 0..120 {
+            m.step(false, DT);
+            close.push(m.frame(Some(CARD), CARD_PANEL, RAD));
+            if m.closed() {
+                break;
+            }
+        }
+        assert!(m.closed(), "the close lands");
+        let (hand_back, drawn) = close.split_last().expect("frames");
+        assert_eq!((hand_back.rect, hand_back.opener_alpha, hand_back.ground_alpha), (CARD, 1.0, 0.0), "the hand-back is the card whole: {hand_back:?}");
+        // The DESTINATION: the slab rect itself converges panel -> CARD rect. It arrives
+        // (edge distance ~0) at the card's corner with the art whole, its edge distance
+        // falls monotonically after the bulge (no late snap) — the pre-rework drain
+        // destination plateaued a card-height below the card and never arrived at all.
+        let edge_dist = |r: Rect| {
+            (r.x - CARD.x).abs() + (r.y - CARD.y).abs() + ((r.x + r.w) - (CARD.x + CARD.w)).abs() + ((r.y + r.h) - (CARD.y + CARD.h)).abs()
+        };
+        let arrival = drawn
+            .iter()
+            .position(|f| f.ground_alpha > 0.0 && edge_dist(f.rect) <= 2.0)
+            .expect("the slab arrives ON the card rect and stays there through the fold");
+        let arrived = &drawn[arrival];
+        assert!((arrived.radius - CARD_RADIUS).abs() <= 1.0, "the corner at arrival is the card's {CARD_RADIUS}: {arrived:?}");
+        assert!(arrived.opener_alpha >= 0.9, "the landing art is whole when the shape arrives: {arrived:?}");
+        let mut prev = f32::INFINITY;
+        for (i, f) in drawn.iter().enumerate().take(arrival + 1) {
+            if i >= 2 {
+                let d = edge_dist(f.rect);
+                assert!(d <= prev + 0.01, "frame {i}: edge distance to the card falls monotonically ({d} after {prev})");
+                prev = d;
+            }
+        }
+        // No blink signature anywhere in the close: alpha steps bounded, never falls back.
+        let mut prev_alpha = drawn.first().map_or(1.0, |f| f.opener_alpha);
+        for f in &drawn[1..] {
+            assert!((f.opener_alpha - prev_alpha).abs() <= 0.35, "alpha steps {prev_alpha} -> {} between frames", f.opener_alpha);
+            assert!(f.opener_alpha >= prev_alpha - 0.01, "alpha does not fall back during the close");
+            prev_alpha = f.opener_alpha;
+        }
+        // The blob is the card in miniature on every frame it exists: inside the card rect,
+        // at the card's own corner scaled with it — never the lens capsule (radius 118 x sb).
+        let mut uncovered = 0;
+        for f in drawn.iter().filter(|f| f.ground_alpha > 0.0) {
+            if let Some(b) = f.merge {
+                assert!(
+                    b.rect.x >= CARD.x - 0.01 && b.rect.y >= CARD.y - 0.01
+                        && b.rect.x + b.rect.w <= CARD.x + CARD.w + 0.01
+                        && b.rect.y + b.rect.h <= CARD.y + CARD.h + 0.01,
+                    "the blob stays inside the card it lands as: {b:?}"
+                );
+                assert!(
+                    (b.radius - CARD_RADIUS * (b.rect.w / CARD.w)).abs() <= 0.6,
+                    "the blob wears the card's corner at its scale, not the lens capsule: {b:?}"
+                );
+                assert!(f.radius <= RAD + 0.01 || f.progress > 0.9, "once the slab travels, its corner never balloons past the panel's: {f:?}");
+                if f.opener_alpha == 0.0 {
+                    uncovered += 1;
+                }
+            }
+        }
+        assert!(uncovered <= 1, "at most the blob's born frame lacks the landing copy, got {uncovered} uncovered frames");
+        // The landing copy is substantially present while the blob is still re-forming
+        // (half its final size), not only in the fold's tail.
+        let reforming = drawn.iter().find(|f| f.merge.is_some_and(|b| b.rect.w > 0.65 * CARD.w)).expect("the blob re-forms");
+        assert!(reforming.opener_alpha > 0.45, "the art is landing over the re-forming blob: {reforming:?}");
+        // And it is whole (within a frame's step) while glass still draws: no blink at hand-back.
+        let last_drawn = drawn.last().expect("drawn frames");
+        assert!(last_drawn.opener_alpha > 0.95, "the last glass frame already wears the art whole: {last_drawn:?}");
+        assert!(last_drawn.merge.is_some(), "the blob is there to hand back on the last drawn frame");
     }
 
     /// The glass the painter receives on a close frame: the slab A (`Frame::rect`) joined to the opener's

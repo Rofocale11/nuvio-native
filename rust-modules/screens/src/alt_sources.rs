@@ -428,7 +428,7 @@ fn stream_page(
 /// Fork Nuvio: **the host the picker stands on, chosen by the argument's `grows`/`consume`** —
 /// the hero pill (`consume`) grows through `detail_layout::hero_host` byte-identically (focused
 /// pill, synopsis keep-clear, opener consumed and lifted); the episode still grows from the
-/// card's EXACT anchor rect (`detail_layout::grows_host(rect, None, Morph::FromRect)`) and is
+/// card's EXACT anchor rect (`detail_layout::grows_host(rect, None, Morph::FromRect { radius })`) and is
 /// not consumed or lifted WHILE OPEN (it lifts, art-only, while closing — see `opener_lifts`),
 /// so while open card and synopsis stay in the page pass under the morph's scrim while the
 /// panel — sized by its rows like a sheet's — morphs from and drains into the live card rect.
@@ -444,7 +444,11 @@ fn host_of(arg: &AltSourcesArg) -> Host {
         // Fork Nuvio: `fill: None` — a card has no flat focused face for the drain blob to
         // whiten toward; the hero's accent fill here drained as a blank white shape over the
         // art and blinked out at hand-back (owner TV bug). The blob stays frosted glass.
-        plx_ui::detail_layout::grows_host(Rect::new(x, y, w, h), None, plx_ui::menu::Morph::FromRect, None)
+        // Fork Nuvio: `radius` is the still's own corner (`theme::STILL_RADIUS`, the value the
+        // episode strip draws its cards with): on Back the panel travels panel -> THIS card
+        // rect at this corner (not the drain below it) and the art copy lands over the blob's
+        // re-form, so the slab visibly becomes the card instead of a capsule glob below it.
+        plx_ui::detail_layout::grows_host(Rect::new(x, y, w, h), None, plx_ui::menu::Morph::FromRect { radius: plx_ui::theme::STILL_RADIUS }, None)
     }
 }
 
@@ -869,9 +873,11 @@ impl<H: AppLike<Memory = PageMemory> + crate::registry::MetadataLike> Screen<H> 
     // Fork Nuvio: the hero pill's opener is lifted/consumed for the whole morph (its panel
     // covers it whole). The episode still's opener lifts ONLY WHILE CLOSING: while open it
     // stays drawn by the page pass (dimmed, synopsis included — no leave-out, no consume);
-    // on Back the lift copy (the still row only, live) fades in over the re-forming blob exactly
-    // as the hero pill's does, so the slab visibly LANDS as the card instead of popping out
-    // at hand-back. Row-granular leave-out keeps the synopsis in the page pass throughout.
+    // on Back the lift copy (the still row only, live) fades in over the re-forming blob —
+    // tracking the blob's growth (`Morph::FromRect`'s radius, `host_of`), where the hero
+    // pill's blob whitens toward its fill instead — so the slab visibly LANDS as the card
+    // instead of popping out at hand-back. Row-granular leave-out keeps the synopsis in the
+    // page pass throughout.
     fn opener_lifts(&self) -> bool {
         self.arg.consume || self.menu.is_closing()
     }

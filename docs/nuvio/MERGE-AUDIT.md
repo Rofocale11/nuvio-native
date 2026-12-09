@@ -100,7 +100,21 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
   labels likewise stay dimmed in the page pass instead of lifting sharp with the card — the
   held-still test contract states exactly that. The static morph carries NO opener fill
   (`grows_host(…, fill: None)`): the hero host's accent fill tinted the re-forming drain blob
-  blank white over the card art, blinking out at hand-back (owner TV bug, fixed). The TEXT row expands that episode's synopsis IN PLACE:
+  blank white over the card art, blinking out at hand-back (owner TV bug, fixed). Follow-up
+  round (owner TV report: Back from the episode picker showed a glob, then the art blinked
+  in): `Morph::FromRect` now carries the still's own corner (`theme::STILL_RADIUS`) through
+  `Menu` → `Popover::opener_radius` → `Morph::set_opener_radius`, and on CLOSE ONLY (blended
+  by the morph's own close factor, so the open is unchanged) the blob and slab take that
+  radius instead of the lens capsule, and the landing copy's alpha tracks the blob's
+  re-form instead of the fold's tail — a pill opener never sets it and keeps the fitted
+  capsule close. Pinned in `popover_morph` and `alt_sources` tests. Second round (owner TV
+  verdict on the first: "morphing but not animating to the card shape" — frame tables
+  through the real Menu path showed the slab travelling panel → the drain rect below the
+  card and folding there, the right corner at the wrong destination): the FromRect close
+  now targets the opener rect ITSELF — slab rect interpolates panel → card and stays there
+  through the fold (which completes blob/alpha underneath the landing art), corner travels
+  panel → card corner, landing alpha tracks the travel; pills untouched. Pinned by
+  destination/convergence assertions in `popover_morph`, `menu_tests` and `alt_sources`. The TEXT row expands that episode's synopsis IN PLACE:
   the shared About sheet over the episode (`ContentPanel::About{episode: Some(rk)}` →
   `AboutSource::Episode`, synopsis read from the landed show detail) — the fork's reroute of
   this row to the picker (streams-picker restoration) was the owner's reported pre-existing
@@ -113,7 +127,7 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
   Upstream-owned surface (each edit carries a `Fork Nuvio:` why-comment):
   `screens/src/detail/mod.rs`, `screens/src/detail/episodes.rs`, `screens/src/registry.rs`,
   `screens/src/alt_sources.rs`, `screens/src/about_panel.rs`, `ui/src/theme.rs`,
-  `ui/src/popover.rs`, `ui/src/popover_glass.rs`, `ui/src/widgets.rs`, `ui/src/menu.rs`,
+  `ui/src/popover.rs`, `ui/src/popover_morph.rs`, `ui/src/popover_glass.rs`, `ui/src/widgets.rs`, `ui/src/menu.rs`,
   `ui/src/screen.rs`, `ui/src/dispatch.rs`, `ui/src/detail_layout.rs`, plus fixture/test
   sites in `screens/src/alt_sources_tests.rs`, `screens/src/detail/tests.rs`,
   `ui/src/menu_tests.rs`, `ui/src/popover_host_tests.rs`, `src/app/detail_panel_tests.rs`,

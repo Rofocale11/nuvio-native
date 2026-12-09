@@ -1028,6 +1028,48 @@ pub(crate) mod focus_and_hit {
         assert!(!Screen::<HostFixture>::opener_lifts(&p), "still no lift while the panel stands");
         step_picker(&mut p, &ScreenEvent::Closing);
         assert!(Screen::<HostFixture>::opener_lifts(&p), "the close landing lifts: the cell copy fades in over the blob as it drains into the card");
+        // Fork Nuvio: the close TRAVELS ONTO the card (owner TV verdict on the first fix —
+        // "morphing but not animating to the card shape": the slab morphed to a card-sized
+        // rect BELOW the card and folded there). Through this real screen: the travelling
+        // slab rect converges panel -> the tracked card rect,
+        // arriving on it at the card's corner with the landing art whole, the alpha rising
+        // with the travel in steps under 0.35 — no frost-only card area, no late snap.
+        let card = Rect::new(600.0, 750.0, 420.0, 236.0);
+        let edge_dist = |r: Rect| {
+            (r.x - card.x).abs() + (r.y - card.y).abs() + ((r.x + r.w) - (card.x + card.w)).abs() + ((r.y + r.h) - (card.y + card.h)).abs()
+        };
+        let mut travelled: Vec<(Rect, f32, f32)> = Vec::new();
+        for _ in 0..40 {
+            tick_picker(&mut p, &mut ms, 1);
+            if Screen::<HostFixture>::handed_back(&p) {
+                break;
+            }
+            if let Some((rect, radius)) = p.menu.travelling_rect(&plx_ui::fixture::FixtureMeasure) {
+                travelled.push((rect, radius, Screen::<HostFixture>::opener_alpha(&p)));
+            }
+        }
+        assert!(!travelled.is_empty(), "the close draws travelling frames");
+        let arrival = travelled
+            .iter()
+            .position(|(r, _, _)| edge_dist(*r) <= 2.0)
+            .expect("the slab arrives ON the tracked card rect");
+        let (_, arrived_radius, arrived_alpha) = travelled[arrival];
+        assert!(
+            (arrived_radius - plx_ui::theme::STILL_RADIUS).abs() <= 1.0,
+            "the corner at arrival is the card's still radius, got {arrived_radius}"
+        );
+        assert!(arrived_alpha >= 0.9, "the landing art is whole when the shape arrives: {arrived_alpha}");
+        let mut prev = f32::INFINITY;
+        let mut prev_alpha = travelled[0].2;
+        for (i, (r, _, a)) in travelled.iter().enumerate().take(arrival + 1).skip(1) {
+            if i >= 2 {
+                let d = edge_dist(*r);
+                assert!(d <= prev + 0.01, "tick {i}: edge distance to the card falls monotonically ({d} after {prev})");
+                prev = d;
+            }
+            assert!((a - prev_alpha).abs() <= 0.35, "tick {i}: alpha steps {prev_alpha} -> {a}");
+            prev_alpha = *a;
+        }
         tick_picker(&mut p, &mut ms, 96);
         assert!(Screen::<HostFixture>::handed_back(&p), "the droplet has drained back to the card's rect");
         assert_eq!(Screen::<HostFixture>::opener_alpha(&p), 1.0);
