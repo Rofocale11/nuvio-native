@@ -105,6 +105,26 @@ struct ServerState {
     addr: Option<std::net::SocketAddr>,
 }
 
+/// One in-flight connection's hold on `live`. Dropping it — on the normal
+/// return path AND while unwinding a panic out of `connection` (a streaming
+/// body's `Read` can panic inside `write_response`'s copy, outside the
+/// handler's `catch_unwind`) — decrements the count and wakes the drain
+/// wait. Held for the whole connection; created inside the spawned thread,
+/// so the accept loop's spawn-failure path keeps its own decrement (no
+/// guard was ever constructed there). The decrement happens before the
+/// lock is taken and the notify is made under it, the same order the
+/// hand-written completion used, so a waiter either is already parked
+/// (and is woken) or has not checked yet (and sees the lowered count).
+struct LiveGuard(Arc<ServerState>);
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::AcqRel);
+        let _guard = self.0.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.drained.notify_all();
+    }
+}
+
 impl Server {
     /// Stop accepting new connections, drain in-flight requests, and join the listener thread.
     /// This does not join inner addon/account workers.
@@ -152,14 +172,14 @@ pub fn serve_handle(listener: TcpListener, handler: Arc<Handler>) -> std::io::Re
                     stop2.live.fetch_add(1, Ordering::AcqRel);
                     let (h, live2) = (handler.clone(), stop2.clone());
                     let spawned = std::thread::Builder::new().name("pmsshim-conn".into()).stack_size(1024 * 1024).spawn(move || {
+                        // Released on Drop, including while unwinding a panic
+                        // out of `connection` — see `LiveGuard`.
+                        let _live_guard = LiveGuard(live2.clone());
                         // Every addon fetch, TMDB round trip and artwork GET is answered on one of these. They
                         // are pure speculation from the frame thread's point of view — a slower answer is
                         // invisible, a starved frame is not — so they run below it (`yield_to_frame_thread`).
                         plx_base::task::yield_to_frame_thread();
                         connection(stream, &*h);
-                        live2.live.fetch_sub(1, Ordering::AcqRel);
-                        let _guard = live2.lock.lock().unwrap_or_else(|e| e.into_inner());
-                        live2.drained.notify_all();
                     });
                     if spawned.is_err() {
                         stop2.live.fetch_sub(1, Ordering::AcqRel);
@@ -410,6 +430,40 @@ mod tests {
         client.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK"), "in-flight response was truncated: {response}");
         assert!(response.ends_with(r#"{"ok":true}"#), "in-flight body was truncated: {response}");
+    }
+
+    /// A streaming body's `Read` panics inside `write_response`'s copy —
+    /// outside the handler `catch_unwind` — and unwinds the connection
+    /// thread. The live count must still be released (by `LiveGuard`'s
+    /// Drop) or shutdown's drain waits forever and the slot is eaten.
+    #[test]
+    fn panic_in_a_stream_body_still_releases_the_live_slot() {
+        struct PanicReader;
+        impl Read for PanicReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                panic!("stream reader boom");
+            }
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler: Arc<Handler> =
+            Arc::new(|_| Response::stream(200, "text/plain", Vec::new(), Box::new(PanicReader)));
+        let server = serve_handle(listener, handler).unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(b"GET /boom HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        // The head goes out, the copy panics, and the socket closing is
+        // what ends this read — the connection thread is already unwinding.
+        let mut response = String::new();
+        let read = client.read_to_string(&mut response);
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "response head was lost: {response} ({read:?})");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let shutdown = std::thread::spawn(move || { server.shutdown(); done_tx.send(()).unwrap(); });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("shutdown drained despite the panicked connection thread");
+        shutdown.join().unwrap();
     }
 
     #[test]

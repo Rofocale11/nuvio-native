@@ -369,17 +369,21 @@ fn run_node(
         "trailer: node spawning (youtube={youtube_id} node={node} script={})",
         script.display()
     ));
+    // Drain both pipes from the start, on their own threads. Reading them
+    // only after the child exits deadlocks a chatty child: past the ~64 KiB
+    // pipe buffer its stderr write blocks until it is killed at the deadline
+    // and every diagnostic is lost. The readers keep draining past the kept
+    // prefix (discarding the rest) so the child can never block on a full
+    // pipe, and a timed-out child's capped excerpts still reach the log.
+    let out_reader = child.stdout.take().map(spawn_pipe_reader);
+    let err_reader = child.stderr.take().map(spawn_pipe_reader);
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait().map_err(|e| format!("wait: {e}"))? {
-            let mut out = String::new();
-            if let Some(mut pipe) = child.stdout.take() {
-                let _ = pipe.read_to_string(&mut out);
-            }
-            let mut err = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = pipe.read_to_string(&mut err);
-            }
+            // The child is down, so both pipes are at EOF and the readers
+            // finish; joining them collects what they kept.
+            let out = join_pipe_reader(out_reader);
+            let err = join_pipe_reader(err_reader);
             let status_s = status.to_string();
             if !status.success() {
                 return Err(format!(
@@ -393,10 +397,54 @@ fn run_node(
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("timeout after {}s", timeout.as_secs()));
+            let out = join_pipe_reader(out_reader);
+            let err = join_pipe_reader(err_reader);
+            return Err(format!(
+                "timeout after {}s out={} stderr={}",
+                timeout.as_secs(),
+                log_excerpt(&out),
+                log_excerpt(&err)
+            ));
         }
         std::thread::sleep(Duration::from_millis(15));
     }
+}
+
+/// Bytes of a Node child's stdout/stderr kept for the log and the parse.
+/// Past this the reader drains and discards (see `spawn_pipe_reader`); the
+/// decipher answer is one JSON line, so this is generous headroom, not a
+/// bound on any list the viewer reaches.
+const NODE_PIPE_KEEP_BYTES: usize = 1024 * 1024;
+
+/// Spawn the thread that drains one child pipe to EOF, keeping the first
+/// `NODE_PIPE_KEEP_BYTES` and discarding the rest. Discarding (not stopping)
+/// matters: a reader that stopped at the kept prefix would refill the pipe
+/// buffer and block the child exactly as having no reader does.
+fn spawn_pipe_reader<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut kept: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = NODE_PIPE_KEEP_BYTES.saturating_sub(kept.len());
+                    let take = room.min(n);
+                    if take > 0 {
+                        kept.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&kept).into_owned()
+    })
+}
+
+fn join_pipe_reader(reader: Option<std::thread::JoinHandle<String>>) -> String {
+    reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default()
 }
 
 /// Truncate a child output excerpt for the event log: control runs collapse,
@@ -851,7 +899,10 @@ fn spawn_proxy_child(node: &str, script: &PathBuf) -> Result<Child, String> {
     cmd.arg(script)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        // stderr is nulled, not piped: nobody reads this child's stderr, so
+        // a piped-but-undrained pipe would block the proxy forever once it
+        // wrote past the pipe buffer. Its diagnostics were never surfaced.
+        .stderr(Stdio::null())
         .env_remove("LD_PRELOAD");
     #[cfg(unix)]
     {
@@ -1125,6 +1176,39 @@ mod tests {
         // The same signed URL reuses its id, so the probe cache key is stable.
         let (video2, audio2) = proxy.dash_urls(&dash_info()).expect("cached proxy urls");
         assert_eq!((video, audio), (video2, audio2));
+    }
+
+    #[test]
+    fn pipe_reader_keeps_only_the_first_mib() {
+        let flood = vec![b'x'; NODE_PIPE_KEEP_BYTES + 4096];
+        let reader = spawn_pipe_reader(std::io::Cursor::new(flood));
+        let kept = reader.join().expect("pipe reader thread");
+        assert_eq!(kept.len(), NODE_PIPE_KEEP_BYTES);
+        assert!(kept.bytes().all(|b| b == b'x'));
+    }
+
+    /// Regression: a child writing more than the ~64 KiB pipe buffer must
+    /// not block just because nobody reads until it exits. The writer
+    /// thread here can only finish (and so can the reader, at EOF) when
+    /// `spawn_pipe_reader` drains concurrently.
+    #[cfg(unix)]
+    #[test]
+    fn pipe_reader_drains_a_writer_past_the_pipe_buffer() {
+        use std::os::unix::io::FromRawFd;
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let mut write_end = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        let read_end = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let reader = spawn_pipe_reader(read_end);
+        let writer = std::thread::spawn(move || {
+            let _ = write_end.write_all(&vec![b'e'; 256 * 1024]);
+        });
+        writer.join().expect("writer past the pipe buffer");
+        // The writer's end closed when its thread vanished, so the reader
+        // sees EOF and returns everything it kept.
+        let kept = reader.join().expect("pipe reader thread");
+        assert_eq!(kept.len(), 256 * 1024);
+        assert!(kept.bytes().all(|b| b == b'e'));
     }
 
     #[test]
