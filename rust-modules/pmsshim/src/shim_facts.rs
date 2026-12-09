@@ -14,12 +14,12 @@
 //!
 //! Home re-reads its hubs when `content_gen` moves, so the worker bumps it in small batches: the
 //! rating/length appears within a few seconds of a cold Home, and at once for every later launch.
-//! A queued title is asked once per process (`seen`), so a shelf repainted before the answer lands
+//! A queued title is asked once per shim (`seen`), so a shelf repainted before the answer lands
 //! cannot flood the queue, and a failed read is not retried until the next launch.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use plx_stremio::model::Meta;
@@ -33,17 +33,24 @@ use crate::shim_store::MetaCache;
 const BUMP_EVERY: usize = 12;
 
 /// Bounded queue: a viewer scrolling a huge catalog must not grow it without limit. A dropped job
-/// is simply asked again by a later paint (the process `seen` set is cleared at [`SEEN_MAX`]).
+/// is simply asked again by a later paint (the shim's `seen` set is cleared at [`SEEN_MAX`]).
 const QUEUE_MAX: usize = 1024;
 
-/// The process `seen` set is cleared past this many titles, so a long session does not keep every
+/// The shim's `seen` set is cleared past this many titles, so a long session does not keep every
 /// id it has ever asked.
 const SEEN_MAX: usize = 8192;
 
 /// How long the worker idles before treating a batch as finished.
 const IDLE: Duration = Duration::from_secs(3);
 
-struct FactsFill {
+/// One shim's facts-fill queue and worker handle. Owned by the `Shim` that
+/// spawned it (`Shim::new` constructs one per shim, with that shim's own
+/// backend, meta cache and content generation), so a second shim in one
+/// process can never silently fill the first shim's caches through a
+/// process-global, and dropping the shim drops the sender and ends its
+/// worker. Tests inject a [`FactsFill::disabled`] handle instead, so no test
+/// shim shares a thread or a backend with another.
+pub(crate) struct FactsFill {
     /// `None` once the queue is full; the receiver owns the worker.
     tx: Mutex<Option<mpsc::SyncSender<(String, String)>>>,
     // Nested by type so the membership check borrows (`&str` keys) and a repaint of an
@@ -52,37 +59,57 @@ struct FactsFill {
     seen: Mutex<std::collections::HashMap<Box<str>, HashSet<Box<str>>>>,
 }
 
-static FILL: OnceLock<FactsFill> = OnceLock::new();
+impl FactsFill {
+    /// Spawn this shim's one worker and return its handle. Called from
+    /// [`Shim::new`](crate::shim_pms::Shim::new) on the TV; host tests never
+    /// spawn it (see [`FactsFill::disabled`]), so no test shares a thread or
+    /// a backend. The worker captures the passed backend/metas/generation
+    /// directly — never a global — so each shim's fill lands in its own
+    /// caches, and it exits once this handle's sender is dropped.
+    #[cfg(not(test))]
+    pub(crate) fn spawn(
+        backend: Arc<dyn Backend>,
+        metas: Arc<MetaCache>,
+        content_gen: Arc<AtomicU64>,
+    ) -> Arc<Self> {
+        let (tx, rx) = mpsc::sync_channel::<(String, String)>(QUEUE_MAX);
+        Worker::spawn(backend, metas, content_gen, rx);
+        Arc::new(FactsFill {
+            tx: Mutex::new(Some(tx)),
+            seen: Mutex::new(std::collections::HashMap::new()),
+        })
+    }
 
-/// Install the one worker for this process. Called from [`Shim::new`](crate::shim_pms::Shim::new)
-/// on the TV; a host test builds [`Worker`] directly instead, so tests never share a thread or a
-/// backend.
-#[cfg(not(test))]
-pub(crate) fn install(backend: Arc<dyn Backend>, metas: Arc<MetaCache>, content_gen: Arc<AtomicU64>) {
-    let (tx, rx) = mpsc::sync_channel::<(String, String)>(QUEUE_MAX);
-    Worker::spawn(backend, metas, content_gen, rx);
-    let _ = FILL.set(FactsFill { tx: Mutex::new(Some(tx)), seen: Mutex::new(std::collections::HashMap::new()) });
-}
+    /// A handle with no worker and no queue: a title is never enqueued.
+    /// Test shims carry this so `preview_row_card`'s missing-facts ask is a
+    /// no-op exactly as it was when the fill was a process global a test
+    /// never installed.
+    #[cfg(test)]
+    pub(crate) fn disabled() -> Arc<Self> {
+        Arc::new(FactsFill {
+            tx: Mutex::new(None),
+            seen: Mutex::new(std::collections::HashMap::new()),
+        })
+    }
 
-/// Forget which titles were asked. Called when the addon set changes and [`MetaCache`] is
-/// cleared with it: the answers those titles were queued for are gone, and a new provider may now
-/// be the one that has a fact the old set did not (the case a viewer sees after turning a metadata
-/// addon off — the certified rows were cached, then cleared, and a per-process "already asked" set
-/// would leave every card blank until the app restarted).
-pub(crate) fn reset() {
-    if let Some(fill) = FILL.get() {
-        fill.seen.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    /// Forget which titles were asked. Called when the addon set changes and [`MetaCache`] is
+    /// cleared with it: the answers those titles were queued for are gone, and a new provider may now
+    /// be the one that has a fact the old set did not (the case a viewer sees after turning a metadata
+    /// addon off — the certified rows were cached, then cleared, and a per-shim "already asked" set
+    /// would leave every card blank until the app restarted).
+    pub(crate) fn reset(&self) {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Ask for one title's facts, at most once per shim. Returns whether the
+    /// title was enqueued.
+    pub(crate) fn want(&self, type_: &str, id: &str) -> bool {
+        want_in(self, type_, id)
     }
 }
 
-/// Ask for one title's facts, at most once per process.
-pub(crate) fn want(type_: &str, id: &str) {
-    let Some(fill) = FILL.get() else { return };
-    want_in(fill, type_, id);
-}
-
-/// The queueing half of [`want`], over an explicit fill so a test can observe the queue
-/// without the process-global worker. Returns whether the title was enqueued. The seen
+/// The queueing half of [`FactsFill::want`], over an explicit fill so a test can observe the queue
+/// without a spawned worker. Returns whether the title was enqueued. The seen
 /// check borrows both strings; allocations happen only for a title asked for the first
 /// time (and, on a full queue, for the job that is then dropped and un-marked).
 fn want_in(fill: &FactsFill, type_: &str, id: &str) -> bool {
@@ -767,15 +794,19 @@ mod tests {
     #[test]
     fn want_enqueues_each_title_exactly_once() {
         let (tx, rx) = mpsc::sync_channel(8);
-        let fill = FactsFill {
+        let fill = Arc::new(FactsFill {
             tx: Mutex::new(Some(tx)),
             seen: Mutex::new(std::collections::HashMap::new()),
-        };
-        assert!(want_in(&fill, "movie", "tt1"));
-        assert!(!want_in(&fill, "movie", "tt1"), "a repaint must not re-enqueue");
-        assert!(!want_in(&fill, "movie", "tt1"));
-        assert!(want_in(&fill, "series", "tt1"), "the type is part of the identity");
-        assert!(want_in(&fill, "movie", "tt2"));
+        });
+        assert!(fill.want("movie", "tt1"));
+        assert!(!fill.want("movie", "tt1"), "a repaint must not re-enqueue");
+        assert!(!fill.want("movie", "tt1"));
+        assert!(fill.want("series", "tt1"), "the type is part of the identity");
+        assert!(fill.want("movie", "tt2"));
+        // `reset` (the addon-change path) forgets the seen set, so a title
+        // cleared with its cached row is asked again under the new set.
+        fill.reset();
+        assert!(fill.want("movie", "tt1"), "reset re-asks a title once");
         let mut queued: Vec<(String, String)> = Vec::new();
         while let Ok(job) = rx.try_recv() {
             queued.push(job);
@@ -786,7 +817,18 @@ mod tests {
                 ("movie".to_string(), "tt1".to_string()),
                 ("series".to_string(), "tt1".to_string()),
                 ("movie".to_string(), "tt2".to_string()),
+                ("movie".to_string(), "tt1".to_string()),
             ]
         );
+    }
+
+    /// The handle a test shim carries: no worker behind it, so a missing-facts
+    /// ask enqueues nothing and no backend is ever called from a test shim.
+    #[test]
+    fn a_disabled_fill_enqueues_nothing() {
+        let fill = FactsFill::disabled();
+        assert!(!fill.want("movie", "tt1"), "no worker, no enqueue");
+        fill.reset();
+        assert!(!fill.want("movie", "tt1"), "reset does not conjure a queue");
     }
 }

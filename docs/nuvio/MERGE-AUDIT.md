@@ -170,7 +170,10 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
   oldest dropped and logged, classed `work`; `WATCH_OUTBOX_MAX_ATTEMPTS`, 8 drain attempts,
   classed `not-a-list` as a retry bound) are classified the same way: a dropped op's item
   stays locally reachable and re-derivable on its next report or scrobble, and the watch
-  tombstone floor covers a dropped scrobble op meanwhile.
+  tombstone floor covers a dropped scrobble op meanwhile. The bounded session maps
+  (`TMDB_FALLBACK_MAX` 512, `SUB_URL_MAX` 1024, `RESOLVED_URL_MAX` 512 in `shim_pms.rs`) are
+  classed `work` the same way: hits refresh an entry's sequence so the playing item is never
+  the eviction victim, and every eviction cost is a rebuild, a re-search, or a re-resolve.
 - `play-feed/src/ff.rs` and `play-feed/src/ff_subs.rs` — upstream-owned: every
   `CStr::from_ptr(avcodec_get_name(...))` site now null-checks the name pointer first, because
   this FFmpeg build returns NULL for an id it does not name and `CStr::from_ptr(NULL)` is UB.

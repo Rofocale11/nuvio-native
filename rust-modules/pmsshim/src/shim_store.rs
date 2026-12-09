@@ -2111,6 +2111,31 @@ fn remove_keys(store: Option<&plx_nuvio_store::Store>, table: plx_nuvio_store::T
     }
 }
 
+/// Trim a just-loaded cache map to `cap` rows, oldest `at` first, and return
+/// the evicted keys (oldest first). Ties on `at` (rows fetched within the same
+/// second) break on the key itself, so the trim is deterministic however the
+/// hash map happened to iterate. In-memory eviction on insert never deleted
+/// the durable row, so without this the cap re-expanded on every restart():
+/// every evicted row was still in redb and reloaded. Callers delete the
+/// returned rows from the store in the same batched pass as expired rows;
+/// in memory-only mode `remove_keys` is a no-op and only this trim applies.
+fn trim_to_cap<K, V>(rows: &mut HashMap<K, (i64, V)>, cap: usize) -> Vec<K>
+where
+    K: Clone + Eq + std::hash::Hash + Ord,
+{
+    if rows.len() <= cap {
+        return Vec::new();
+    }
+    let mut by_at: Vec<(i64, K)> = rows.iter().map(|(key, (at, _))| (*at, key.clone())).collect();
+    by_at.sort();
+    let excess = rows.len() - cap;
+    let evicted: Vec<K> = by_at.into_iter().take(excess).map(|(_, key)| key).collect();
+    for key in &evicted {
+        rows.remove(key);
+    }
+    evicted
+}
+
 impl MetaCache {
     pub fn open_with_store(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&Path>) -> Arc<MetaCache> {
         let now = now_secs();
@@ -2172,6 +2197,16 @@ impl MetaCache {
             rows.insert((row.type_, row.id), (row.at, Arc::new(row.meta)));
         }
         remove_keys(store.as_deref(), plx_nuvio_store::Table::MetaCache, &expired_keys);
+        // Trim to the in-memory cap, oldest `at` first, and delete the trimmed
+        // rows durably — insert-time eviction is memory-only, so a durable row
+        // past the cap would otherwise reload here on every boot and the cap
+        // would never survive a restart. Trimming before the envelope
+        // migration below means a trimmed row is never migrated-then-deleted;
+        // kept rows migrate exactly as before.
+        let trimmed = trim_to_cap(&mut rows, META_ROWS);
+        let trimmed_keys: Vec<String> =
+            trimmed.iter().map(|(type_, id)| cache_key(type_, id)).collect();
+        remove_keys(store.as_deref(), plx_nuvio_store::Table::MetaCache, &trimmed_keys);
         // Facts stamps: keep the ones still inside the retry window, delete the rest in the
         // same batched pass. A meta row written before stamps existed simply has no stamp
         // row and loads as never attempted.
@@ -2188,6 +2223,20 @@ impl MetaCache {
             }
         }
         remove_keys(store.as_deref(), plx_nuvio_store::Table::MetaCache, &expired_stamp_keys);
+        // A trimmed meta row takes its facts stamp with it, exactly as an
+        // insert-time eviction drops the evicted row's stamp (see `insert`):
+        // the stamp recorded a gain-nothing answer against that row's
+        // provider, and keeping it would throttle a fresh fetch of a title
+        // the cache no longer holds. Stamps for titles that never had a meta
+        // row (a blank facts answer) are untouched.
+        if !trimmed.is_empty() {
+            for key in &trimmed {
+                facts_tried.remove(key);
+            }
+            let stamp_keys: Vec<String> =
+                trimmed.iter().map(|(type_, id)| facts_stamp_key(type_, id)).collect();
+            remove_keys(store.as_deref(), plx_nuvio_store::Table::MetaCache, &stamp_keys);
+        }
         if let Some(store) = store.as_deref() {
             for ((type_, id), (at, meta)) in &rows {
                 if !needs_envelope.contains(&cache_key(type_, id)) {
@@ -2580,6 +2629,16 @@ impl EnrichCache {
             rows.insert((row.type_, row.id), (row.at, Arc::new(row.enrich)));
         }
         remove_keys(store.as_deref(), plx_nuvio_store::Table::EnrichCache, &expired_keys);
+        // Trim to the in-memory cap, oldest `at` first, and delete the trimmed
+        // rows durably — as in `MetaCache::open_with_store`, insert-time
+        // eviction is memory-only, so without this every evicted row would
+        // reload here and the cap would never survive a restart. Trimming
+        // before the envelope migration below means a trimmed row is never
+        // migrated-then-deleted; kept rows migrate exactly as before.
+        let trimmed = trim_to_cap(&mut rows, ENRICH_ROWS);
+        let trimmed_keys: Vec<String> =
+            trimmed.iter().map(|(type_, id)| cache_key(type_, id)).collect();
+        remove_keys(store.as_deref(), plx_nuvio_store::Table::EnrichCache, &trimmed_keys);
         if let Some(store) = store.as_deref() {
             for ((type_, id), (at, enrich)) in &rows {
                 if !needs_envelope.contains(&cache_key(type_, id)) {
@@ -2804,6 +2863,143 @@ mod tests {
         assert!(cache.get("movie", "tt-eraw").is_some());
         assert!(cache.get("movie", "tt-eenv-old").is_none());
         assert!(store.get(plx_nuvio_store::Table::EnrichCache, &cache_key("movie", "tt-eenv-old")).is_none());
+    }
+
+    /// **The durable cap survives a restart.** Insert-time eviction is
+    /// memory-only, so rows past [`META_ROWS`] used to stay in redb and reload
+    /// on every boot. Opening now trims oldest-`at` first AND deletes the
+    /// trimmed rows, so the store itself is back at the cap; kept (raw,
+    /// pre-envelope) rows still gain their envelope exactly as before.
+    #[test]
+    fn meta_rows_past_the_cap_are_trimmed_oldest_first_and_deleted_from_the_store() {
+        let _serial = serial();
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::MetaCache);
+        let total = META_ROWS + 3;
+        let now = now_secs();
+        let seeded: Vec<(String, Vec<u8>)> = (0..total)
+            .map(|i| {
+                let id = format!("tt-trim-{i:04}");
+                let row = MetaRow {
+                    type_: "movie".into(),
+                    id: id.clone(),
+                    at: now - (total as i64 - i as i64),
+                    meta: meta(&id, "Trim"),
+                };
+                (cache_key("movie", &id), serde_json::to_vec(&row).unwrap())
+            })
+            .collect();
+        store.put_many(plx_nuvio_store::Table::MetaCache, &seeded, &[]).unwrap();
+
+        let cache = MetaCache::open_with_store(Some(store.clone()), None);
+        assert_eq!(
+            cache.rows.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            META_ROWS,
+            "the loaded cache is trimmed to the cap"
+        );
+        for i in 0..3 {
+            let id = format!("tt-trim-{i:04}");
+            assert!(cache.get("movie", &id).is_none(), "{id} is among the oldest and trimmed");
+            assert!(
+                store.get(plx_nuvio_store::Table::MetaCache, &cache_key("movie", &id)).is_none(),
+                "{id} trimmed at open must leave the store, not just memory"
+            );
+        }
+        let newest = format!("tt-trim-{:04}", total - 1);
+        assert!(cache.get("movie", &newest).is_some(), "the newest row survives the trim");
+        assert_eq!(
+            store.list(plx_nuvio_store::Table::MetaCache).len(),
+            META_ROWS,
+            "the durable table itself is back at the cap after one open"
+        );
+        let wrapped = store.get(plx_nuvio_store::Table::MetaCache, &cache_key("movie", &newest)).unwrap();
+        assert_eq!(wrapped.get(8), Some(&b'{'), "a kept raw row still gains its envelope at open");
+        drop(cache);
+
+        let reopened = MetaCache::open_with_store(Some(store.clone()), None);
+        assert_eq!(
+            reopened.rows.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            META_ROWS,
+            "a second open starts at the cap, not back over it"
+        );
+        assert!(reopened.get("movie", "tt-trim-0000").is_none(), "the trimmed row stays gone");
+    }
+
+    /// Memory-only open (no injected store) trims the in-memory cap the same
+    /// way, from the legacy log; there is simply no durable row to delete.
+    #[test]
+    fn a_memory_only_meta_cache_trims_to_the_cap_at_open() {
+        let _serial = serial();
+        let dir = meta_scratch("trim-memory");
+        let total = META_ROWS + 1;
+        let now = now_secs();
+        let text = (0..total)
+            .map(|i| {
+                let id = format!("tt-mtrim-{i:04}");
+                serde_json::to_string(&MetaRow {
+                    type_: "movie".into(),
+                    id: id.clone(),
+                    at: now - (total as i64 - i as i64),
+                    meta: meta(&id, "Trim"),
+                })
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.join("meta-cache.jsonl"), text).unwrap();
+        let cache = MetaCache::open_with_store(None, Some(&dir));
+        assert_eq!(cache.rows.lock().unwrap_or_else(|e| e.into_inner()).len(), META_ROWS);
+        assert!(cache.get("movie", "tt-mtrim-0000").is_none(), "the oldest row is trimmed");
+        assert!(
+            cache.get("movie", &format!("tt-mtrim-{:04}", total - 1)).is_some(),
+            "the newest row survives"
+        );
+    }
+
+    /// The enrichment counterpart of the meta trim pin: past [`ENRICH_ROWS`]
+    /// the oldest rows leave both memory and the store at open.
+    #[test]
+    fn enrich_rows_past_the_cap_are_trimmed_oldest_first_and_deleted_from_the_store() {
+        let _serial = serial();
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::EnrichCache);
+        let total = ENRICH_ROWS + 3;
+        let now = now_secs();
+        let seeded: Vec<(String, Vec<u8>)> = (0..total)
+            .map(|i| {
+                let id = format!("tt-etrim-{i:04}");
+                let row = EnrichRow {
+                    type_: "movie".into(),
+                    id: id.clone(),
+                    at: now - (total as i64 - i as i64),
+                    enrich: enrich(&id),
+                };
+                (cache_key("movie", &id), serde_json::to_vec(&row).unwrap())
+            })
+            .collect();
+        store.put_many(plx_nuvio_store::Table::EnrichCache, &seeded, &[]).unwrap();
+
+        let cache = EnrichCache::open_with_store(Some(store.clone()), None);
+        assert_eq!(
+            cache.rows.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            ENRICH_ROWS,
+            "the loaded cache is trimmed to the cap"
+        );
+        for i in 0..3 {
+            let id = format!("tt-etrim-{i:04}");
+            assert!(cache.get("movie", &id).is_none(), "{id} is among the oldest and trimmed");
+            assert!(
+                store.get(plx_nuvio_store::Table::EnrichCache, &cache_key("movie", &id)).is_none(),
+                "{id} trimmed at open must leave the store, not just memory"
+            );
+        }
+        let newest = format!("tt-etrim-{:04}", total - 1);
+        assert!(cache.get("movie", &newest).is_some(), "the newest row survives the trim");
+        assert_eq!(
+            store.list(plx_nuvio_store::Table::EnrichCache).len(),
+            ENRICH_ROWS,
+            "the durable table itself is back at the cap after one open"
+        );
     }
 
     #[test]

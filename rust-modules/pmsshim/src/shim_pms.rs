@@ -86,6 +86,27 @@ const CATALOG_TTL: Duration = Duration::from_secs(15 * 60);
 /// 15-minute TTL already bounds the details answer the row is built from.
 const SYNTHETIC_ROW_TTL: Duration = Duration::from_secs(15 * 60);
 const SYNTHETIC_ROW_MAX: usize = 256;
+/// Session-map bounds for the small per-item records below (`tmdb_fallbacks`, `sub_urls`,
+/// `resolved`). Each entry is one small string or one TMDB movie record, but a session that
+/// never restarts (the app stays resident on the TV) inserted them without limit: a related
+/// shelf minted ~10–20 fallback entries per detail open, a subtitle search up to
+/// `SUBTITLE_SEARCH_MAX` (60) per ask, and a torrent resolve one per played or probed item.
+/// Eviction is oldest-sequence-first (see [`insert_bounded`]): a hit refreshes an entry's
+/// sequence, so the record of the item in active use — the playing item's resolved URL and
+/// subtitle URLs, just inserted by the `ranked`/`part` read that started playback — is the
+/// newest in its map and cannot be evicted from under playback: evicting it would take more
+/// newer entries than the player-owning screen can mint (continuous play pre-loads at most
+/// one next item's handful). What eviction costs when it does happen is bounded and off the
+/// playing path: a fallback row is rebuilt from the TMDB details answer (`tmdb_synthetic_row`,
+/// and its ident from `synthetic_ident` — the same recovery a restart already relied on), a
+/// subtitle search candidate is re-minted by searching again, and a torrent marker is
+/// re-resolved against the engine. Sizes mirror the neighbouring session maps
+/// (`watch_pushes` at 512, `synthetic_rows` at 256): 512 fallback movies cover dozens of
+/// shelf opens, 1024 subtitle URLs cover ~17 searches or ~25 ranked items' sidecars, and 512
+/// resolved URLs cover far more plays/probes than one session makes.
+const TMDB_FALLBACK_MAX: usize = 512;
+const SUB_URL_MAX: usize = 1024;
+const RESOLVED_URL_MAX: usize = 512;
 /// A failed catalog fill is not retried before this. A dead addon host must not be asked again on
 /// every page read that follows the failure.
 const CATALOG_RETRY: Duration = Duration::from_secs(30);
@@ -149,6 +170,31 @@ fn engine_url_is_current(marker: &str, active: Option<&str>) -> bool {
         return true;
     };
     active.is_some_and(|a| a.eq_ignore_ascii_case(hash))
+}
+
+/// Insert into a sequence-stamped session map, evicting oldest-sequence entries first while
+/// at `cap` (only for a NEW key: replacing a key refreshes its sequence and needs no room).
+/// The sequence is handed in by the caller from the shim's one monotonic counter, so entries
+/// order deterministically with no clock ties — an `Instant` stamp could tie on a coarse
+/// clock and evict an arbitrary entry instead of the oldest.
+fn insert_bounded<K, V>(
+    map: &mut HashMap<K, (u64, V)>,
+    cap: usize,
+    key: K,
+    value: V,
+    seq: u64,
+) where
+    K: Eq + std::hash::Hash + Clone,
+{
+    if !map.contains_key(&key) {
+        while map.len() >= cap {
+            let Some(oldest) = map.iter().min_by_key(|(_, (seq, _))| *seq).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, (seq, value));
 }
 
 fn synthetic_tmdb_id(rk: i64) -> Option<u64> {
@@ -957,6 +1003,11 @@ pub struct Shim {
     /// the `More Like This`/franchise data `related_hub` builds — persisted so a restart does not
     /// pay for it again.
     enrich: Arc<EnrichCache>,
+    /// This shim's own facts-fill handle (see `shim_facts::FactsFill`): card rows ask it for
+    /// a missing runtime/rating off the request path, and `addons_changed` resets its seen
+    /// set. Owned per shim — there is no process-global worker — and under `cfg(test)` a
+    /// disabled handle, so no test shim spawns a thread or calls a backend from the fill.
+    facts: Arc<crate::shim_facts::FactsFill>,
     /// subtitle candidates, cached in the one store. Faults stay in memory so a
     /// provider outage is never persisted as "no subtitles for this title".
     subtitle_cache: Arc<crate::shim_subtitle_cache::SubtitleCache>,
@@ -989,7 +1040,9 @@ pub struct Shim {
     /// but a bounded map keeps a long session from growing without limit.
     play_queues: Mutex<HashMap<i64, StoredPlayQueue>>,
     streams: Mutex<HashMap<i64, Arc<StreamSlot>>>,
-    sub_urls: Mutex<HashMap<i64, String>>,
+    /// Subtitle stream id -> download URL, bounded à [`SUB_URL_MAX`] (see the constant and
+    /// [`insert_bounded`]). A hit in `subtitle` refreshes the entry's sequence.
+    sub_urls: Mutex<HashMap<i64, (u64, String)>>,
     /// The candidates the Search page has handed out, by the id their key names ([`SearchSub`]).
     search_subs: Mutex<HashMap<i64, SearchSub>>,
     /// Subtitles the viewer installed from the Search page, by rating key. They are sidecars of
@@ -997,7 +1050,10 @@ pub struct Shim {
     /// nothing here persists, unlike the key table and watch state.
     installed_subs: Mutex<HashMap<i64, Vec<SearchSub>>>,
     poster_fallbacks: Mutex<HashMap<String, String>>,
-    tmdb_fallbacks: Mutex<HashMap<i64, TmdbMovie>>,
+    /// TMDB recommendation movies by their synthetic fallback key, bounded à
+    /// [`TMDB_FALLBACK_MAX`]. A hit refreshes the entry's sequence; an evicted entry is
+    /// rebuilt by `tmdb_synthetic_row` on its next ask.
+    tmdb_fallbacks: Mutex<HashMap<i64, (u64, TmdbMovie)>>,
     /// Synthetic TMDB rows already rebuilt this process, by ratingKey. `/photo` for a
     /// synthetic key rebuilt the whole row (and re-parsed the ~150 KB TMDB details
     /// answer) on every request; the row is a pure function of that cached answer, so
@@ -1021,6 +1077,10 @@ pub struct Shim {
     /// slot) — 48 of each for a prolific actor. One list because one person page is open at a
     /// time, which also keeps the caption right: the same film has a different part per person.
     credit_rows: Mutex<Vec<Value>>,
+    /// One monotonic counter stamping every bounded session map's entries (`sub_urls`,
+    /// `tmdb_fallbacks`, `resolved`): each map only orders its OWN entries, so one shared
+    /// sequence suffices and no per-map counter can drift.
+    map_seq: AtomicU64,
     next_sub: AtomicI64,
     permits: (Mutex<usize>, Condvar),
     /// Real stream metadata from the app's FFmpeg (installed at boot; absent on the host bin).
@@ -1109,8 +1169,10 @@ pub struct Shim {
     /// tests swap in a fake. A `Box<dyn>` keeps the spawn machinery behind one
     /// trait so the shim stays testable without Node.
     trailer_resolver: Box<dyn crate::shim_trailer::TrailerResolver>,
-    /// Torrent markers resolved on a streaming server (`/create`), by marker + ratingKey.
-    resolved: Mutex<HashMap<(i64, String), String>>,
+    /// Torrent markers resolved on a streaming server (`/create`), by marker + ratingKey,
+    /// bounded à [`RESOLVED_URL_MAX`]. A hit refreshes the entry's sequence, so the playing
+    /// item's resolve stays newest while the player re-reads its Part.
+    resolved: Mutex<HashMap<(i64, String), (u64, String)>>,
     /// `tmdb:` content ids already asked of TMDB's `/external_ids`, by `(type, content id)`.
     /// `None` is a settled miss: addons get the catalog's own id, exactly as before.
     imdb_ids: Mutex<HashMap<(String, String), Option<String>>>,
@@ -3763,6 +3825,22 @@ impl Shim {
         let store = cfg.store.clone();
         let initial_fp = backend.addon_roles();
         let initial_ns = catalog_namespace(backend.as_ref());
+        // A card with no runtime asks the title's own meta for it once; the answer lands in
+        // the same `MetaCache` `preview_row` reads and Home is told to repaint. The fill is
+        // this shim's own handle, spawned here with this shim's backend, metas and content
+        // generation — never a process-global whose worker a second shim would silently
+        // inherit. Host tests carry a disabled handle instead (and build the worker directly in
+        // `shim_facts::tests`), so no test ever shares this thread or backend.
+        let metas = MetaCache::open_with_store(store.clone(), dir.as_deref());
+        let content_gen = Arc::new(AtomicU64::new(0));
+        #[cfg(not(test))]
+        let facts = crate::shim_facts::FactsFill::spawn(
+            Arc::clone(&backend),
+            Arc::clone(&metas),
+            Arc::clone(&content_gen),
+        );
+        #[cfg(test)]
+        let facts = crate::shim_facts::FactsFill::disabled();
         let shim = Shim {
             backend,
             keys: Keys::open_with_store(store.clone(), dir.as_deref()),
@@ -3771,8 +3849,9 @@ impl Shim {
             watch_outbox: WatchOutbox::open_with_store(store.clone()),
             timeline: Arc::new(TimelineQueue::default()),
             cfg,
-            metas: MetaCache::open_with_store(store.clone(), dir.as_deref()),
+            metas,
             enrich: EnrichCache::open_with_store(store.clone(), dir.as_deref()),
+            facts,
             subtitle_cache: crate::shim_subtitle_cache::SubtitleCache::open(store.clone()),
             addons_fp: Mutex::new(Some(initial_fp)),
             meta_flight: crate::shim_flight::Flight::default(),
@@ -3794,6 +3873,7 @@ impl Shim {
             synthetic_tmdb_seam: Mutex::new(None),
             collections: Mutex::new(HashMap::new()),
             credit_rows: Mutex::new(Vec::new()),
+            map_seq: AtomicU64::new(0),
             next_sub: AtomicI64::new(900_000_000),
             permits: (Mutex::new(CATALOG_PARALLEL), Condvar::new()),
             probes: crate::shim_probe::ProbeCache::default(),
@@ -3824,7 +3904,7 @@ impl Shim {
             torrent_server: std::sync::RwLock::new(cfg_ts),
             p2p_enabled: AtomicBool::new(cfg_p2p),
             audio_codecs: std::sync::RwLock::new(Vec::new()),
-            content_gen: Arc::new(AtomicU64::new(0)),
+            content_gen,
             catalog_gen: AtomicU64::new(0),
             catalog_spawns: AtomicU64::new(0),
             hold_state: Mutex::new(HoldState::default()),
@@ -3838,15 +3918,6 @@ impl Shim {
                 crate::shim_account::Account::new(store.clone(), dir.as_deref(), &cfg_token)
             },
         };
-        // A card with no runtime asks the title's own meta for it once; the answer lands in the
-        // same `MetaCache` `preview_row` reads and Home is told to repaint. Host tests build the
-        // worker directly (`shim_facts::tests`), so no test ever shares this thread or backend.
-        #[cfg(not(test))]
-        crate::shim_facts::install(
-            Arc::clone(&shim.backend),
-            Arc::clone(&shim.metas),
-            Arc::clone(&shim.content_gen),
-        );
         shim
     }
 
@@ -4026,6 +4097,45 @@ impl Shim {
             pushes.clear();
         }
         pushes.insert(rk, Instant::now());
+    }
+
+    /// Next sequence stamp for a bounded session map (see `map_seq`).
+    fn next_map_seq(&self) -> u64 {
+        self.map_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Record a TMDB fallback movie (see `tmdb_fallbacks`), evicting the oldest-sequence
+    /// entry at [`TMDB_FALLBACK_MAX`].
+    fn insert_tmdb_fallback(&self, key: i64, movie: TmdbMovie) {
+        let seq = self.next_map_seq();
+        let mut fallbacks = self.tmdb_fallbacks.lock().unwrap_or_else(|e| e.into_inner());
+        insert_bounded(&mut fallbacks, TMDB_FALLBACK_MAX, key, movie, seq);
+    }
+
+    /// The URL behind a subtitle stream id (see `sub_urls`), refreshing its sequence so a
+    /// subtitle the player is serving stays newest in the map.
+    fn sub_url(&self, sid: i64) -> Option<String> {
+        let mut urls = self.sub_urls.lock().unwrap_or_else(|e| e.into_inner());
+        let url = urls.get(&sid).map(|(_, url)| url.clone())?;
+        let seq = self.next_map_seq();
+        urls.insert(sid, (seq, url.clone()));
+        Some(url)
+    }
+
+    /// Record a subtitle stream id's URL (see `sub_urls`), evicting oldest-first at
+    /// [`SUB_URL_MAX`].
+    fn insert_sub_url(&self, sid: i64, url: String) {
+        let seq = self.next_map_seq();
+        let mut urls = self.sub_urls.lock().unwrap_or_else(|e| e.into_inner());
+        insert_bounded(&mut urls, SUB_URL_MAX, sid, url, seq);
+    }
+
+    /// Record a torrent marker's resolved URL (see `resolved`), evicting oldest-first at
+    /// [`RESOLVED_URL_MAX`].
+    fn insert_resolved(&self, key: (i64, String), url: String) {
+        let seq = self.next_map_seq();
+        let mut resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
+        insert_bounded(&mut resolved, RESOLVED_URL_MAX, key, url, seq);
     }
 
     fn outbox_now_ms() -> i64 {
@@ -5209,7 +5319,7 @@ impl Shim {
                     "addons: dropped {dropped} cached metadata rows whose provider left"
                 ));
             }
-            crate::shim_facts::reset();
+            self.facts.reset();
         }
         if previous.subtitles != roles.subtitles {
             // a provider that was down under the old set must be asked at once under the new one.
@@ -6240,10 +6350,7 @@ impl Shim {
         for s in st.subs.iter_mut().filter(|s| s.id == 0) {
             let id = self.next_sub.fetch_add(1, Ordering::Relaxed);
             if let Some((lang, url)) = s.lang.split_once('\u{0}') {
-                self.sub_urls
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(id, url.to_string());
+                self.insert_sub_url(id, url.to_string());
                 s.lang = lang.to_string();
             }
             s.id = id;
@@ -6431,7 +6538,7 @@ impl Shim {
         // carry (Nuvio's TMDB catalogs send neither; Cinemeta sends a runtime but no certificate).
         // Ask for what is missing once, off the request path; the next paint reads the answer.
         if runtime.is_none() || certification.is_none() {
-            crate::shim_facts::want(&p.type_, &p.id);
+            self.facts.want(&p.type_, &p.id);
         }
         let mut row = json!({
             "ratingKey": rk.to_string(),
@@ -8143,10 +8250,7 @@ impl Shim {
     /// meta then.
     fn tmdb_recommendation_row(&self, movie: &TmdbMovie) -> Value {
         let fallback_key = TMDB_FALLBACK_KEY_BASE + movie.id as i64;
-        self.tmdb_fallbacks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(fallback_key, movie.clone());
+        self.insert_tmdb_fallback(fallback_key, movie.clone());
         self.tmdb_fallback_row(movie, fallback_key)
     }
 
@@ -8178,11 +8282,13 @@ impl Shim {
     }
 
     fn tmdb_fallback_movie(&self, rk: i64) -> Option<TmdbMovie> {
-        self.tmdb_fallbacks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(&rk)
-            .cloned()
+        let mut fallbacks = self.tmdb_fallbacks.lock().unwrap_or_else(|e| e.into_inner());
+        let movie = fallbacks.get(&rk).map(|(_, movie)| movie.clone())?;
+        // A hit is a detail/part read of this very title: refresh its sequence so the
+        // bounded map evicts stale shelves before the one being opened.
+        let seq = self.next_map_seq();
+        fallbacks.insert(rk, (seq, movie.clone()));
+        Some(movie)
     }
 
     /// The row of a synthetic related key that the in-memory fallback map no longer holds (a
@@ -8651,17 +8757,11 @@ impl Shim {
         // The C engine serves its own 127.0.0.1 Range URLs so no server prefix is required;
         // there is no Node fallback to dial when it cannot load.
         if let Some(u) = self.resolve_with_sbengine(stream, season, episode) {
-            self.resolved
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, u.clone());
+            self.insert_resolved(key, u.clone());
             return Some(u);
         }
         let u = plx_stremio::torrent::resolve(server, stream, season, episode).ok()?;
-        self.resolved
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, u.clone());
+        self.insert_resolved(key, u.clone());
         Some(u)
     }
 
@@ -8679,7 +8779,7 @@ impl Shim {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
-            .cloned()?;
+            .map(|(_, url)| url.clone())?;
         if plx_stremio::sbengine::available()
             && !engine_url_is_current(marker, plx_stremio::sbengine::active_hash().as_deref())
         {
@@ -8688,6 +8788,15 @@ impl Shim {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&key);
             return None;
+        }
+        // A usable hit is a read of the title being opened or played: refresh its
+        // sequence so the bounded map evicts stale resolves before the live one.
+        {
+            let mut resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
+            if resolved.get(&key).is_some_and(|(_, url)| *url == cached) {
+                let seq = self.next_map_seq();
+                resolved.insert(key, (seq, cached.clone()));
+            }
         }
         Some(cached)
     }
@@ -11943,10 +12052,7 @@ impl Shim {
             let sid = self.next_sub.fetch_add(1, Ordering::Relaxed);
             let title = sub.release_title();
             let provider = sub.provider.clone().unwrap_or_else(|| "Subtitles".into());
-            self.sub_urls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(sid, sub.url);
+            self.insert_sub_url(sid, sub.url);
             let mut known = self.search_subs.lock().unwrap_or_else(|e| e.into_inner());
             if known.len() > 4096 {
                 known.clear();
@@ -12010,13 +12116,7 @@ impl Shim {
     }
 
     fn subtitle(&self, sid: i64) -> Response {
-        let Some(url) = self
-            .sub_urls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&sid)
-            .cloned()
-        else {
+        let Some(url) = self.sub_url(sid) else {
             return Response::not_found();
         };
         match plx_net::net::request(
@@ -17025,6 +17125,113 @@ mod image_sizing_tests {
     }
 }
 
+/// The bounded session maps of the constants block: each cap holds at its
+/// constant, the oldest-sequence entry is the one evicted, and a hit refreshes
+/// an entry so the item in active use is never the one evicted.
+#[cfg(test)]
+mod session_map_cap_tests {
+    use super::*;
+
+    fn shim() -> Arc<Shim> {
+        Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()))
+    }
+
+    #[test]
+    fn tmdb_fallbacks_evict_oldest_first_and_a_hit_refreshes() {
+        let shim = shim();
+        for i in 0..TMDB_FALLBACK_MAX as i64 {
+            shim.insert_tmdb_fallback(
+                i,
+                TmdbMovie { id: i as u64, title: format!("Film {i}"), ..Default::default() },
+            );
+        }
+        assert_eq!(
+            shim.tmdb_fallbacks.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            TMDB_FALLBACK_MAX
+        );
+        shim.insert_tmdb_fallback(
+            TMDB_FALLBACK_MAX as i64,
+            TmdbMovie { id: TMDB_FALLBACK_MAX as u64, title: "Newest".into(), ..Default::default() },
+        );
+        assert_eq!(
+            shim.tmdb_fallbacks.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            TMDB_FALLBACK_MAX,
+            "the map holds at its cap"
+        );
+        assert!(shim.tmdb_fallback_movie(0).is_none(), "the oldest fallback is evicted");
+        assert_eq!(shim.tmdb_fallback_movie(1).map(|m| m.id), Some(1));
+        assert_eq!(
+            shim.tmdb_fallback_movie(TMDB_FALLBACK_MAX as i64).map(|m| m.id),
+            Some(TMDB_FALLBACK_MAX as u64),
+            "the newest fallback is kept"
+        );
+        // The hit on 1 above refreshed it: the next insert evicts 2, not 1.
+        shim.insert_tmdb_fallback(
+            TMDB_FALLBACK_MAX as i64 + 1,
+            TmdbMovie { id: (TMDB_FALLBACK_MAX + 1) as u64, title: "Later".into(), ..Default::default() },
+        );
+        assert!(shim.tmdb_fallback_movie(1).is_some(), "a refreshed entry survives");
+        assert!(shim.tmdb_fallback_movie(2).is_none(), "the next-oldest is evicted instead");
+    }
+
+    #[test]
+    fn sub_urls_evict_oldest_first_and_a_hit_refreshes() {
+        let shim = shim();
+        for i in 0..SUB_URL_MAX as i64 {
+            shim.insert_sub_url(i, format!("https://subs.example/{i}.srt"));
+        }
+        shim.insert_sub_url(SUB_URL_MAX as i64, "https://subs.example/new.srt".into());
+        assert_eq!(
+            shim.sub_urls.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            SUB_URL_MAX,
+            "the map holds at its cap"
+        );
+        assert!(shim.sub_url(0).is_none(), "the oldest subtitle URL is evicted");
+        assert_eq!(shim.sub_url(1).as_deref(), Some("https://subs.example/1.srt"));
+        assert_eq!(
+            shim.sub_url(SUB_URL_MAX as i64).as_deref(),
+            Some("https://subs.example/new.srt"),
+            "the newest subtitle URL is kept"
+        );
+        // The hit on 1 above refreshed it: the next insert evicts 2, not 1.
+        shim.insert_sub_url(SUB_URL_MAX as i64 + 1, "https://subs.example/later.srt".into());
+        assert!(shim.sub_url(1).is_some(), "a refreshed entry survives");
+        assert!(shim.sub_url(2).is_none(), "the next-oldest is evicted instead");
+    }
+
+    #[test]
+    fn resolved_urls_evict_oldest_first_and_a_hit_refreshes() {
+        let shim = shim();
+        for i in 0..RESOLVED_URL_MAX as i64 {
+            shim.insert_resolved((i, format!("marker-{i}")), format!("https://engine.example/{i}"));
+        }
+        shim.insert_resolved(
+            (RESOLVED_URL_MAX as i64, format!("marker-{RESOLVED_URL_MAX}")),
+            "https://engine.example/new".into(),
+        );
+        assert_eq!(
+            shim.resolved.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            RESOLVED_URL_MAX,
+            "the map holds at its cap"
+        );
+        assert!(shim.cached_open_url(0, "marker-0").is_none(), "the oldest resolve is evicted");
+        assert_eq!(shim.cached_open_url(1, "marker-1").as_deref(), Some("https://engine.example/1"));
+        assert_eq!(
+            shim.cached_open_url(RESOLVED_URL_MAX as i64, &format!("marker-{RESOLVED_URL_MAX}"))
+                .as_deref(),
+            Some("https://engine.example/new"),
+            "the newest resolve is kept"
+        );
+        // The hit on 1 above refreshed it: the next insert evicts 2, not 1.
+        shim.insert_resolved(
+            (RESOLVED_URL_MAX as i64 + 1, format!("marker-{}", RESOLVED_URL_MAX + 1)),
+            "https://engine.example/later".into(),
+        );
+        assert!(shim.cached_open_url(1, "marker-1").is_some(), "a refreshed entry survives");
+        assert!(shim.cached_open_url(2, "marker-2").is_none(), "the next-oldest is evicted instead");
+    }
+}
+
 #[cfg(test)]
 mod resolved_url_cache_tests {
     use super::{engine_url_is_current, shim_media};
@@ -18772,7 +18979,7 @@ mod subtitle_search_tests {
         assert!(key.starts_with("/library/streams/") && key.ends_with(".srt"), "{key}");
         let sid: i64 = key.trim_start_matches("/library/streams/").trim_end_matches(".srt").parse().unwrap();
         assert_eq!(
-            shim.sub_urls.lock().unwrap().get(&sid).map(String::as_str),
+            shim.sub_url(sid).as_deref(),
             Some("https://subs.example/en.srt"),
             "the key's id is how the install finds the URL"
         );
