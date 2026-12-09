@@ -15353,6 +15353,117 @@ mod continue_watching_paging_tests {
         assert_eq!(hub, once, "stamping a response twice changes nothing");
     }
 
+    /// **A facts fill must not re-key a resume card's art.** Cinemeta (the first meta provider)
+    /// answers with a runtime and MetaHub art but no certificate; the rated provider (Nuvio
+    /// Catalog) answers the same title with a certificate and TMDB art. The fill used to insert
+    /// the rated meta wholesale, so a fill landing after the card's first paint flipped the
+    /// card's stamped backdrop MetaHub → TMDB (the stamp prefers the current cached meta over
+    /// the snapshot). Now the first meta keeps its art and provider and merely borrows the
+    /// certificate: the stamped `art` is byte-identical before and after the real fill, and the
+    /// detail row names that same stamp while carrying the lent rating. The fill runs through
+    /// `shim_facts::Worker::fill_one` against this shim's own `metas` — the test lives here
+    /// because `continue_rows`/`row`/`metas` are this module's privates, and widening only
+    /// `Worker` (crate-visible) is a far smaller seam than widening all of those.
+    #[test]
+    fn the_facts_fill_does_not_rekey_a_resume_cards_art() {
+        struct ArtPinBackend {
+            first: Meta,
+            rated: Meta,
+        }
+        impl Backend for ArtPinBackend {
+            fn catalogs(&self) -> Vec<CatalogInfo> { Vec::new() }
+            fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+                Ok(Vec::new())
+            }
+            fn search(&self, _: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
+            fn meta(&self, _: &str, _: &str) -> Option<Meta> { Some(self.first.clone()) }
+            fn meta_and_rated(&self, _: &str, _: &str) -> (Option<Meta>, Option<Meta>) {
+                (Some(self.first.clone()), Some(self.rated.clone()))
+            }
+            fn streams(
+                &self,
+                _: &str,
+                _: &str,
+                _: Duration,
+                _: &mut dyn FnMut(&[Stream]),
+            ) -> Vec<Stream> {
+                Vec::new()
+            }
+            fn subtitles(&self, _: &str, _: &str) -> Vec<plx_stremio::model::Subtitle> { Vec::new() }
+        }
+
+        let _watch_rows = watch_rows_serial();
+        let id = "tt1254207";
+        let art = "https://images.metahub.space/background/medium/tt1254207/img";
+        let logo = "https://images.metahub.space/logo/medium/tt1254207/img";
+        let first = Meta {
+            id: id.into(),
+            type_: "movie".into(),
+            name: "Big Buck Bunny".into(),
+            runtime: Some("10 min".into()),
+            background: Some(art.into()),
+            logo: Some(logo.into()),
+            provider: Some(plx_stremio::addons::CINEMETA_URL.into()),
+            ..Default::default()
+        };
+        let rated = Meta {
+            id: id.into(),
+            type_: "movie".into(),
+            name: "Big Buck Bunny".into(),
+            runtime: Some("9 min".into()),
+            certification: Some("R".into()),
+            background: Some("https://image.tmdb.org/t/p/original/rated-backdrop.jpg".into()),
+            logo: Some("https://image.tmdb.org/t/p/original/rated-logo.png".into()),
+            provider: Some(plx_stremio::addons::NUVIO_CATALOG_URL.into()),
+            ..Default::default()
+        };
+        let backend: Arc<dyn Backend> = Arc::new(ArtPinBackend { first: first.clone(), rated });
+        let shim = Arc::new(Shim::new(Arc::clone(&backend), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: id.into(),
+        });
+        // The first meta is already cached, exactly as `Shim::meta` caches the first answer.
+        shim.metas.insert("movie", id, Arc::new(first));
+        shim.watch.progress(
+            rk,
+            60_000,
+            7_200_000,
+            Some(json!({
+                "ratingKey": rk.to_string(), "type": "movie", "title": "Big Buck Bunny",
+                "librarySectionID": 1,
+                "art": art,
+                "clearLogo": logo,
+            })),
+        );
+        let _clean = ClearSeeded(Arc::clone(&shim), vec![rk]);
+
+        let before = shim.continue_rows(None);
+        assert_eq!(before.len(), 1);
+        let art_before = before[0]["art"].clone();
+        let want_art = format!("/library/metadata/{rk}/art/{}", fnv1a(art));
+        assert_eq!(
+            art_before.as_str(),
+            Some(want_art.as_str()),
+            "before the fill the card stamps the first provider's MetaHub art"
+        );
+
+        assert!(
+            crate::shim_facts::Worker::fill_one(backend.as_ref(), &shim.metas, "movie", id),
+            "the real facts fill lands the rating"
+        );
+
+        let after = shim.continue_rows(None);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0]["art"], art_before, "the stamped art is byte-identical after the fill");
+        assert_eq!(after[0]["clearLogo"], before[0]["clearLogo"], "…and so is the stamped clear logo");
+
+        let mut detail = shim.row(rk).expect("the item's own row");
+        shim.speak_pms_art(&mut detail, rk);
+        assert_eq!(detail["art"], art_before, "the detail row names the same stamp as the card");
+        assert_eq!(detail["contentRating"], "R", "the lent certificate reaches the detail row");
+    }
+
     /// An episode's deck art is its SHOW's, stamped under the show's key — including    /// for a snapshot stored before episode rows carried the show's logo, whose logo
     /// is read from the meta cache the snapshot was built from, never fetched.
     #[test]

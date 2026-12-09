@@ -111,7 +111,10 @@ fn want_in(fill: &FactsFill, type_: &str, id: &str) -> bool {
     }
 }
 
-struct Worker;
+// Crate-visible (never public API) so a `shim_pms` test can run the real fill against a
+// `Shim`'s own `metas` beside the Continue Watching rows it stamps; testing from here
+// instead would mean widening `Shim`'s private fields and row builders to reach the same rows.
+pub(crate) struct Worker;
 
 impl Worker {
     fn spawn(
@@ -158,22 +161,125 @@ impl Worker {
     /// The first provider can be authoritative for a runtime and silent about the certificate
     /// (Cinemeta sends `runtime`, no `certification`), which is exactly the case that left Age
     /// rating blank. So one candidate pass collects the first answer and the first rated
-    /// answer together ([`Backend::meta_and_rated`]) and the *rated* answer replaces the
-    /// first, as the old second query did — minus the second round of downloads. An addon
+    /// answer together ([`Backend::meta_and_rated`]), and the merged row is built on the
+    /// *first* provider's meta — the cached row if there is one, else the first answer —
+    /// borrowing from the rated answer only the certificate and any field the base lacks,
+    /// never overwriting a non-empty base field. Replacing the first meta wholesale with
+    /// the rated one flipped a title's backdrop Cinemeta → Nuvio Catalog when the fill
+    /// landed after first paint, because CW/detail stamping prefers the current cached meta
+    /// over the stored snapshot. `provider` is never borrowed, so provenance (and the
+    /// addon-change retention accounting that reads it) stays the base provider's. An addon
     /// that names neither fact is not cached, so a later launch may ask once more rather
-    /// than pinning an empty row for a movie's 30-day TTL.
-    fn fill_one(backend: &dyn Backend, metas: &Arc<MetaCache>, type_: &str, id: &str) -> bool {
+    /// than pinning an empty row for a movie's 30-day TTL. Rows an older build already
+    /// cached wholesale (rated, other provider's art) early-return untouched above and
+    /// converge only at TTL expiry or an addon change.
+    pub(crate) fn fill_one(backend: &dyn Backend, metas: &Arc<MetaCache>, type_: &str, id: &str) -> bool {
         let cached = metas.get(type_, id);
         if cached.as_deref().is_some_and(has_rating) {
             return false;
         }
         let (first, rated) = backend.meta_and_rated(type_, id);
-        let meta = rated.or(first);
-        let Some(meta) = meta else { return false };
-        // Write when there is something the row did not have: a rating, or a runtime where the
-        // cached row had none. Re-inserting the same unrated answer every launch is churn.
-        let had_runtime = cached.as_ref().and_then(|m| m.runtime.as_deref()).is_some();
-        if !(has_rating(&meta) || (!had_runtime && meta.runtime.is_some())) {
+        let Some(mut meta) = cached.as_deref().cloned().or(first).or(rated.clone()) else { return false };
+        let had_rating = cached.as_deref().is_some_and(has_rating);
+        let had_runtime = cached
+            .as_deref()
+            .is_some_and(|m| m.runtime.as_deref().is_some_and(|r| !r.trim().is_empty()));
+        // Borrow from the rated answer ONLY into fields the base lacks — its certificate
+        // first and foremost, then any other blank scalar/option/vector. A non-empty base
+        // field (art included) is never overwritten, and `provider` is never borrowed.
+        if let Some(rated) = &rated {
+            let blank_str = |v: &str| v.trim().is_empty();
+            let blank_opt = |v: Option<&String>| v.is_none_or(|v| v.trim().is_empty());
+            let blank_value = |v: &serde_json::Value| {
+                v.is_null() || v.as_object().is_some_and(|o| o.is_empty()) || v.as_array().is_some_and(|a| a.is_empty())
+            };
+            if blank_str(&meta.id) && !blank_str(&rated.id) {
+                meta.id.clone_from(&rated.id);
+            }
+            if blank_str(&meta.type_) && !blank_str(&rated.type_) {
+                meta.type_.clone_from(&rated.type_);
+            }
+            if blank_str(&meta.name) && !blank_str(&rated.name) {
+                meta.name.clone_from(&rated.name);
+            }
+            if blank_opt(meta.poster.as_ref()) && !blank_opt(rated.poster.as_ref()) {
+                meta.poster.clone_from(&rated.poster);
+            }
+            if blank_opt(meta.background.as_ref()) && !blank_opt(rated.background.as_ref()) {
+                meta.background.clone_from(&rated.background);
+            }
+            if blank_opt(meta.logo.as_ref()) && !blank_opt(rated.logo.as_ref()) {
+                meta.logo.clone_from(&rated.logo);
+            }
+            if blank_opt(meta.description.as_ref()) && !blank_opt(rated.description.as_ref()) {
+                meta.description.clone_from(&rated.description);
+            }
+            if blank_opt(meta.release_info.as_ref()) && !blank_opt(rated.release_info.as_ref()) {
+                meta.release_info.clone_from(&rated.release_info);
+            }
+            if blank_opt(meta.released.as_ref()) && !blank_opt(rated.released.as_ref()) {
+                meta.released.clone_from(&rated.released);
+            }
+            if blank_opt(meta.imdb_rating.as_ref()) && !blank_opt(rated.imdb_rating.as_ref()) {
+                meta.imdb_rating.clone_from(&rated.imdb_rating);
+            }
+            if blank_value(&meta.ratings) && !blank_value(&rated.ratings) {
+                meta.ratings.clone_from(&rated.ratings);
+            }
+            if blank_value(&meta.mdb_list_ratings) && !blank_value(&rated.mdb_list_ratings) {
+                meta.mdb_list_ratings.clone_from(&rated.mdb_list_ratings);
+            }
+            if blank_opt(meta.rotten_tomatoes_rating.as_ref()) && !blank_opt(rated.rotten_tomatoes_rating.as_ref()) {
+                meta.rotten_tomatoes_rating.clone_from(&rated.rotten_tomatoes_rating);
+            }
+            if blank_opt(meta.runtime.as_ref()) && !blank_opt(rated.runtime.as_ref()) {
+                meta.runtime.clone_from(&rated.runtime);
+            }
+            if blank_opt(meta.certification.as_ref()) && !blank_opt(rated.certification.as_ref()) {
+                meta.certification.clone_from(&rated.certification);
+            }
+            if meta.genres.is_empty() && !rated.genres.is_empty() {
+                meta.genres.clone_from(&rated.genres);
+            }
+            if meta.cast.is_empty() && !rated.cast.is_empty() {
+                meta.cast.clone_from(&rated.cast);
+            }
+            if meta.director.is_empty() && !rated.director.is_empty() {
+                meta.director.clone_from(&rated.director);
+            }
+            if meta.writer.is_empty() && !rated.writer.is_empty() {
+                meta.writer.clone_from(&rated.writer);
+            }
+            if blank_opt(meta.country.as_ref()) && !blank_opt(rated.country.as_ref()) {
+                meta.country.clone_from(&rated.country);
+            }
+            if meta.videos.is_empty() && !rated.videos.is_empty() {
+                meta.videos.clone_from(&rated.videos);
+            }
+            if blank_opt(meta.imdb_id.as_ref()) && !blank_opt(rated.imdb_id.as_ref()) {
+                meta.imdb_id.clone_from(&rated.imdb_id);
+            }
+            if meta.moviedb_id.is_none() {
+                meta.moviedb_id = rated.moviedb_id;
+            }
+            if meta.trailers.is_empty() && !rated.trailers.is_empty() {
+                meta.trailers.clone_from(&rated.trailers);
+            }
+            if meta.trailer_streams.is_empty() && !rated.trailer_streams.is_empty() {
+                meta.trailer_streams.clone_from(&rated.trailer_streams);
+            }
+            if meta.links.is_empty() && !rated.links.is_empty() {
+                meta.links.clone_from(&rated.links);
+            }
+            if blank_value(&meta.behavior_hints) && !blank_value(&rated.behavior_hints) {
+                meta.behavior_hints.clone_from(&rated.behavior_hints);
+            }
+        }
+        // Write only on a gain over the cached row: a rating the cache lacked, or a runtime
+        // where it had none. Re-inserting the same unrated merged answer every launch is churn.
+        let gained_rating = !had_rating && has_rating(&meta);
+        let gained_runtime = !had_runtime && meta.runtime.as_deref().is_some_and(|r| !r.trim().is_empty());
+        if !gained_rating && !gained_runtime {
             return false;
         }
         metas.insert(type_, id, Arc::new(meta));
@@ -361,8 +467,9 @@ mod tests {
     }
 
     /// **The Age rating case**: Cinemeta answers the meta with a runtime and no certificate. The
-    /// runtime alone must not end the fill — the rated provider is asked once and its answer
-    /// replaces the unrated row.
+    /// runtime alone must not end the fill — the rated provider is asked once and lends the
+    /// unrated row its certificate (the row itself, art and provider included, stays the first
+    /// provider's; `a_rated_fill_keeps_the_first_providers_art_and_provider` pins that).
     #[test]
     fn a_runtime_only_answer_is_upgraded_by_the_rating() {
         let backend = Arc::new(OneMeta {
@@ -373,11 +480,72 @@ mod tests {
         });
         let metas = MetaCache::open(None);
         assert!(Worker::fill_one(backend.as_ref(), &metas, "movie", "tt3"));
-        let cached = metas.get("movie", "tt3").expect("the rated answer replaced the thin one");
+        let cached = metas.get("movie", "tt3").expect("the rated answer upgraded the thin one");
         assert_eq!(cached.certification.as_deref(), Some("R"));
         assert_eq!(cached.runtime.as_deref(), Some("136 min"));
         assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
         assert_eq!(backend.rating_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// **Pin the first provider's art**: the rated provider lends only the certificate (and any
+    /// field the first answer lacks). Wholesale-replacing the first meta with the rated one made
+    /// a backdrop flip MetaHub → TMDB mid-paint — CW/detail stamping prefers the current cached
+    /// meta over the stored snapshot, so the fill landing after first paint re-keyed the art.
+    /// Holds with an empty cache (base = first) and with the first meta pre-seeded exactly as
+    /// `Shim::meta` seeds it (base = cached), and `provider` stays the first provider's so the
+    /// addon-change retention accounting keeps naming the row truthfully.
+    #[test]
+    fn a_rated_fill_keeps_the_first_providers_art_and_provider() {
+        let id = "tt-artpin";
+        let first = Meta {
+            id: id.into(),
+            type_: "movie".into(),
+            name: "Film".into(),
+            runtime: Some("136 min".into()),
+            poster: Some("https://images.metahub.space/poster/medium/tt0068646/img".into()),
+            background: Some("https://images.metahub.space/background/medium/tt0068646/img".into()),
+            provider: Some(plx_stremio::addons::CINEMETA_URL.into()),
+            ..Default::default()
+        };
+        let rated = Meta {
+            id: id.into(),
+            type_: "movie".into(),
+            name: "Film".into(),
+            runtime: Some("140 min".into()),
+            certification: Some("R".into()),
+            poster: Some("https://image.tmdb.org/t/p/w500/rated-poster.jpg".into()),
+            background: Some("https://image.tmdb.org/t/p/original/rated-backdrop.jpg".into()),
+            logo: Some("https://image.tmdb.org/t/p/original/rated-logo.png".into()),
+            provider: Some(plx_stremio::addons::NUVIO_CATALOG_URL.into()),
+            ..Default::default()
+        };
+        let backend = SinglePass {
+            passes: AtomicUsize::new(0),
+            legacy: AtomicUsize::new(0),
+            first: Some(first.clone()),
+            rated: Some(rated),
+        };
+        let check = |cached: &Meta, case: &str| {
+            assert_eq!(cached.background.as_deref(), first.background.as_deref(), "{case}: background stays the first provider's");
+            assert_eq!(cached.poster.as_deref(), first.poster.as_deref(), "{case}: poster stays the first provider's");
+            assert_eq!(cached.provider.as_deref(), Some(plx_stremio::addons::CINEMETA_URL), "{case}: provider stays the first provider's");
+            assert_eq!(cached.certification.as_deref(), Some("R"), "{case}: the certificate is lent by the rated answer");
+            assert_eq!(cached.runtime.as_deref(), Some("136 min"), "{case}: a non-empty runtime is never overwritten");
+            assert_eq!(cached.logo.as_deref(), Some("https://image.tmdb.org/t/p/original/rated-logo.png"), "{case}: a field the base lacks is blank-filled");
+        };
+
+        // Empty cache: the base is the first answer.
+        let metas = MetaCache::open(None);
+        assert!(Worker::fill_one(&backend, &metas, "movie", id));
+        let cached = metas.get("movie", id).expect("the merged answer landed in the cache");
+        check(&cached, "empty cache");
+
+        // Pre-seeded with the first answer, as `Shim::meta` caches it: the base is the cached row.
+        let metas = MetaCache::open(None);
+        metas.insert("movie", id, Arc::new(first.clone()));
+        assert!(Worker::fill_one(&backend, &metas, "movie", id));
+        let cached = metas.get("movie", id).expect("the merged answer replaced the seeded one");
+        check(&cached, "pre-seeded cache");
     }
 
     /// **One pass per title**: the worker asks `meta_and_rated` once — never the legacy

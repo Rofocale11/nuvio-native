@@ -249,9 +249,15 @@ Cinemeta + OpenSubtitles (`stremio/src/addons.rs:553-558`). A catalog page is a 
   read only); when a fact is still missing, the title is queued for `shim_facts` and ONE background
   worker fills it (bounded queue, deduped per process), writing the answer into the same `MetaCache`
   a detail open reads and bumping `content_gen` every 12 titles so Home repaints. A meta that names a
-  runtime but **no certificate** (Cinemeta answers exactly that) is followed by
-  `Backend::meta_with_rating`, which asks the remaining providers for the first rating — Nuvio
-  Catalog's `ageRating` is the one that answers — and the rated meta replaces the thin one. An addon
+  runtime but **no certificate** (Cinemeta answers exactly that) is followed by one
+  `Backend::meta_and_rated` pass, which asks the remaining providers for the first rating — Nuvio
+  Catalog's `ageRating` is the one that answers. The merged row is built on the **first**
+  provider's meta (the cached row if there is one, else the first answer): the rated answer lends
+  only the certificate and any field the base lacks, never overwriting a non-empty base field, so
+  the first provider keeps its art and `provider` and a fill landing after first paint cannot flip
+  a backdrop between providers. Rows cached wholesale-rated by an older build are not rewritten
+  (a rated cache row short-circuits the fill) and converge only at TTL expiry or an addon change.
+An addon
   that sent neither fact leaves both off rather than drawing a zero. A **meta** role change drops
   only the cached rows whose provider is gone (a row is stamped with the transport URL that answered
   it, and the baked providers always count as reachable) and resets the process dedupe set, so the
