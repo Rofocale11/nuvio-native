@@ -65,6 +65,8 @@ impl Ident {
 /// when the redb table holds neither form, exactly as before.
 pub struct Keys {
     inner: Mutex<KeysInner>,
+    /// The injected store; `None` is the memory-only degradation (no durable rows).
+    store: Option<Arc<plx_nuvio_store::Store>>,
 }
 
 #[derive(Default)]
@@ -119,10 +121,17 @@ impl KeysInner {
 }
 
 impl Keys {
+    /// Memory-only open (no store): the legacy-migration file is still read, but nothing is
+    /// durable. Retained for host tests outside the shim's boot path; production opens through
+    /// [`Keys::open_with_store`] with the shim's injected store.
     pub fn open(dir: Option<&Path>) -> Keys {
+        Keys::open_with_store(None, dir)
+    }
+
+    pub fn open_with_store(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&Path>) -> Keys {
         let mut inner = KeysInner::default();
         let mut loaded = false;
-        if let Some(store) = plx_nuvio_store::get() {
+        if let Some(store) = store.as_deref() {
             // Per-key rows, the current layout. Slots are rebuilt in index
             // order; a missing slot (only reachable through manual row
             // surgery — our writes are contiguous) or an undecodable line
@@ -180,12 +189,12 @@ impl Keys {
                     inner.push(ident);
                     batch.push((key_row(index), line.clone().into_bytes()));
                 }
-                if let Some(store) = plx_nuvio_store::get() {
+                if let Some(store) = store.as_deref() {
                     let _ = store.put_many(plx_nuvio_store::Table::Keys, &batch, &[]);
                 }
             }
         }
-        Keys { inner: Mutex::new(inner) }
+        Keys { inner: Mutex::new(inner), store }
     }
 
     pub fn key_of(&self, ident: &Ident) -> i64 {
@@ -216,7 +225,7 @@ impl Keys {
                 }
                 g.claim(ident)
             };
-            let Some(store) = plx_nuvio_store::get() else {
+            let Some(store) = self.store.as_deref() else {
                 return FIRST_KEY + index as i64;
             };
             match store.put(plx_nuvio_store::Table::Keys, &key_row(index), encoded.as_bytes()) {
@@ -386,6 +395,9 @@ struct SaverState {
 }
 
 struct WatchShared {
+    /// The injected store the saver writes to; `None` keeps snapshots pending (the old
+    /// no-store-installed degradation) instead of ever consulting a process global.
+    store: Option<Arc<plx_nuvio_store::Store>>,
     inner: Mutex<WatchInner>,
     profile: AtomicU32,
     saver_state: Mutex<SaverState>,
@@ -505,7 +517,7 @@ impl WatchShared {
         // Only a committed put may stamp the snapshot saved (and clear its pending flag):
         // stamping first meant a failed or absent-store write was remembered as durable, so
         // the saver never retried it and the next flush short-circuited on the pointer match.
-        let result = match plx_nuvio_store::get() {
+        let result = match self.store.as_deref() {
             Some(store) => {
                 let result = store.put(plx_nuvio_store::Table::Watch, &watch_key(profile), &bytes);
                 self.writes.fetch_add(1, Ordering::SeqCst);
@@ -611,8 +623,8 @@ fn watch_key(index: u32) -> String {
     format!("state:{index}")
 }
 
-fn stored_profile() -> u32 {
-    plx_nuvio_store::get()
+fn stored_profile(store: Option<&plx_nuvio_store::Store>) -> u32 {
+    store
         .and_then(|s| s.get(plx_nuvio_store::Table::AccountSession, "session"))
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .and_then(|v| v["profile_id"].as_str().and_then(|s| s.parse::<u32>().ok()).filter(|n| (1..=6).contains(n)))
@@ -624,11 +636,17 @@ pub fn now_secs() -> i64 {
 }
 
 impl WatchState {
+    /// Memory-only open (no store): retained for host tests outside the shim's boot path.
+    /// Production opens through [`WatchState::open_with_store`] with the injected store.
     pub fn open(dir: Option<&Path>) -> WatchState {
+        WatchState::open_with_store(None, dir)
+    }
+
+    pub fn open_with_store(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&Path>) -> WatchState {
         // watch state moved from watch.json to the one redb file. The JSON document is unchanged;
         // the old single row is profile 1's state, and the old file is a one-time migration source.
-        let index = stored_profile();
-        let loaded = plx_nuvio_store::get()
+        let index = stored_profile(store.as_deref());
+        let loaded = store.as_deref()
             .and_then(|s| s.get(plx_nuvio_store::Table::Watch, &watch_key(index))
                 .or_else(|| (index == 1).then(|| s.get(plx_nuvio_store::Table::Watch, "state")).flatten()))
             .and_then(|b| serde_json::from_slice::<WatchFile>(&b).ok())
@@ -636,12 +654,13 @@ impl WatchState {
                 let bytes = std::fs::read(dir?.join("watch.json")).ok()?;
                 let parsed = serde_json::from_slice::<WatchFile>(&bytes).ok()?;
                 if let Ok(encoded) = serde_json::to_vec(&parsed) {
-                    let _ = plx_nuvio_store::get()?.put(plx_nuvio_store::Table::Watch, &watch_key(1), &encoded);
+                    let _ = store.as_deref()?.put(plx_nuvio_store::Table::Watch, &watch_key(1), &encoded);
                 }
                 Some(parsed)
             });
         let file = Arc::new(loaded.unwrap_or_default());
         let shared = Arc::new(WatchShared {
+            store,
             inner: Mutex::new(WatchInner { file: file.clone() }),
             profile: AtomicU32::new(index),
             saver_state: Mutex::new(SaverState {
@@ -707,7 +726,7 @@ impl WatchState {
         // watch.json migration is deliberately NOT repeated here — it belongs to first boot.
         // Loaded before any lock: a store read for the incoming slot cannot be
         // affected by the outgoing flush below.
-        let loaded = plx_nuvio_store::get()
+        let loaded = self.shared.store.as_deref()
             .and_then(|s| s.get(plx_nuvio_store::Table::Watch, &watch_key(index))
                 .or_else(|| (index == 1).then(|| s.get(plx_nuvio_store::Table::Watch, "state")).flatten()))
             .and_then(|b| serde_json::from_slice::<WatchFile>(&b).ok())
@@ -758,7 +777,7 @@ impl WatchState {
     /// save-mutex discipline `set_profile` uses, and the durable row is removed either way —
     /// a later saver write recreates only an empty row if the slot is ever seated again.
     pub fn purge_slot(&self, index: u32) {
-        if let Some(store) = plx_nuvio_store::get() {
+        if let Some(store) = self.shared.store.as_deref() {
             let _ = store.remove(plx_nuvio_store::Table::Watch, &watch_key(index));
             if index == 1 {
                 let _ = store.remove(plx_nuvio_store::Table::Watch, "state");
@@ -1429,7 +1448,7 @@ impl WatchState {
     // watch state is already durable per profile; the switch hold can paint the
     // incoming viewer's Continue Watching from it instead of waiting for the watch sink.
     pub fn in_progress_for(&self, profile: u32) -> Vec<(i64, Watch, serde_json::Value)> {
-        let file = plx_nuvio_store::get()
+        let file = self.shared.store.as_deref()
             .and_then(|s| {
                 s.get(plx_nuvio_store::Table::Watch, &watch_key(profile))
                     .or_else(|| (profile == 1).then(|| s.get(plx_nuvio_store::Table::Watch, "state")).flatten())
@@ -1487,6 +1506,8 @@ struct MetaRow {
 /// one row per title in the one redb file. The old append-only JSONL log and its
 /// compaction machinery are gone; `plx_nuvio_store::NuvioCache` supplies the TTL envelope.
 pub struct MetaCache {
+    /// The injected store; `None` is memory-only.
+    store: Option<Arc<plx_nuvio_store::Store>>,
     rows: Mutex<HashMap<(String, String), (i64, Arc<plx_stremio::model::Meta>)>>,
     /// When the facts fill last completed for a title with a deterministic answer that
     /// gained it nothing (the age rating TMDB has no answer for). Kept apart from `rows` so
@@ -1544,23 +1565,29 @@ fn decode_cached<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<(T, boo
 
 /// Remove a boot's worth of expired cache rows in ONE store transaction,
 /// instead of one transaction per row.
-fn remove_keys(table: plx_nuvio_store::Table, keys: &[String]) {
+fn remove_keys(store: Option<&plx_nuvio_store::Store>, table: plx_nuvio_store::Table, keys: &[String]) {
     if keys.is_empty() {
         return;
     }
-    if let Some(store) = plx_nuvio_store::get() {
+    if let Some(store) = store {
         let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
         let _ = store.put_many(table, &[], &refs);
     }
 }
 
 impl MetaCache {
+    /// Memory-only open (no store): retained for host tests outside the shim's boot path.
+    /// Production opens through [`MetaCache::open_with_store`] with the injected store.
     pub fn open(dir: Option<&Path>) -> Arc<MetaCache> {
+        MetaCache::open_with_store(None, dir)
+    }
+
+    pub fn open_with_store(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&Path>) -> Arc<MetaCache> {
         let now = now_secs();
         let mut rows = HashMap::new();
         let mut skipped = 0;
         let mut legacy = Vec::new();
-        let stored = plx_nuvio_store::get()
+        let stored = store.as_deref()
             .map(|s| s.list(plx_nuvio_store::Table::MetaCache))
             .unwrap_or_default();
         // Facts stamps share this table under their own key prefix; they load into their own
@@ -1614,7 +1641,7 @@ impl MetaCache {
             }
             rows.insert((row.type_, row.id), (row.at, Arc::new(row.meta)));
         }
-        remove_keys(plx_nuvio_store::Table::MetaCache, &expired_keys);
+        remove_keys(store.as_deref(), plx_nuvio_store::Table::MetaCache, &expired_keys);
         // Facts stamps: keep the ones still inside the retry window, delete the rest in the
         // same batched pass. A meta row written before stamps existed simply has no stamp
         // row and loads as never attempted.
@@ -1630,8 +1657,8 @@ impl MetaCache {
                 facts_tried.insert((type_.to_string(), id.to_string()), row.at);
             }
         }
-        remove_keys(plx_nuvio_store::Table::MetaCache, &expired_stamp_keys);
-        if let Some(store) = plx_nuvio_store::get() {
+        remove_keys(store.as_deref(), plx_nuvio_store::Table::MetaCache, &expired_stamp_keys);
+        if let Some(store) = store.as_deref() {
             for ((type_, id), (at, meta)) in &rows {
                 if !needs_envelope.contains(&cache_key(type_, id)) {
                     continue;
@@ -1650,7 +1677,7 @@ impl MetaCache {
             }
         }
         let _ = skipped;
-        Arc::new(MetaCache { rows: Mutex::new(rows), facts_tried: Mutex::new(facts_tried) })
+        Arc::new(MetaCache { store, rows: Mutex::new(rows), facts_tried: Mutex::new(facts_tried) })
     }
 
     pub fn get(&self, type_: &str, id: &str) -> Option<Arc<plx_stremio::model::Meta>> {
@@ -1676,7 +1703,7 @@ impl MetaCache {
             evicted
         };
         let row = MetaRow { type_: type_.to_string(), id: id.to_string(), at, meta: (*meta).clone() };
-        if let (Some(store), Ok(bytes)) = (plx_nuvio_store::get(), serde_json::to_vec(&row)) {
+        if let (Some(store), Ok(bytes)) = (self.store.as_deref(), serde_json::to_vec(&row)) {
             let _ = store.cache_put(
                 plx_nuvio_store::NuvioCache::Meta,
                 &cache_key(type_, id),
@@ -1698,7 +1725,7 @@ impl MetaCache {
             stamp_drops.push(key);
         }
         if !stamp_drops.is_empty() {
-            if let Some(store) = plx_nuvio_store::get() {
+            if let Some(store) = self.store.as_deref() {
                 for (t, i) in &stamp_drops {
                     let _ = store.remove(plx_nuvio_store::Table::MetaCache, &facts_stamp_key(t, i));
                 }
@@ -1756,7 +1783,7 @@ impl MetaCache {
             tried.insert(key, at);
             pruned
         };
-        if let Some(store) = plx_nuvio_store::get() {
+        if let Some(store) = self.store.as_deref() {
             if let Ok(bytes) = serde_json::to_vec(&FactsStampRow { at }) {
                 let _ = store.cache_put(
                     plx_nuvio_store::NuvioCache::Meta,
@@ -1777,7 +1804,9 @@ impl MetaCache {
     pub fn clear(self: &Arc<Self>) {
         self.rows.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.facts_tried.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
+        if let Some(store) = self.store.as_deref() {
+            let _ = plx_nuvio_store::clear_table_in(store, plx_nuvio_store::Table::MetaCache);
+        }
     }
 
     /// Drop only the rows a provider set can no longer answer, and keep everything still
@@ -1811,7 +1840,7 @@ impl MetaCache {
                 tried.remove(key);
             }
         }
-        if let Some(store) = plx_nuvio_store::get() {
+        if let Some(store) = self.store.as_deref() {
             for (type_, id) in &dropped {
                 let _ = store.remove(plx_nuvio_store::Table::MetaCache, &cache_key(type_, id));
                 let _ = store.remove(plx_nuvio_store::Table::MetaCache, &facts_stamp_key(type_, id));
@@ -1966,15 +1995,23 @@ struct EnrichRow {
 /// one row per title in the one redb file. The old append-only JSONL log and its
 /// compaction machinery are gone; `plx_nuvio_store::NuvioCache` supplies the TTL envelope.
 pub struct EnrichCache {
+    /// The injected store; `None` is memory-only.
+    store: Option<Arc<plx_nuvio_store::Store>>,
     rows: Mutex<HashMap<(String, String), (i64, Arc<Enrichment>)>>,
 }
 
 impl EnrichCache {
+    /// Memory-only open (no store): retained for host tests outside the shim's boot path.
+    /// Production opens through [`EnrichCache::open_with_store`] with the injected store.
     pub fn open(dir: Option<&Path>) -> Arc<EnrichCache> {
+        EnrichCache::open_with_store(None, dir)
+    }
+
+    pub fn open_with_store(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&Path>) -> Arc<EnrichCache> {
         let now = now_secs();
         let mut rows = HashMap::new();
         let mut legacy = Vec::new();
-        let stored = plx_nuvio_store::get()
+        let stored = store.as_deref()
             .map(|s| s.list(plx_nuvio_store::Table::EnrichCache))
             .unwrap_or_default();
         if stored.is_empty() {
@@ -2018,8 +2055,8 @@ impl EnrichCache {
             }
             rows.insert((row.type_, row.id), (row.at, Arc::new(row.enrich)));
         }
-        remove_keys(plx_nuvio_store::Table::EnrichCache, &expired_keys);
-        if let Some(store) = plx_nuvio_store::get() {
+        remove_keys(store.as_deref(), plx_nuvio_store::Table::EnrichCache, &expired_keys);
+        if let Some(store) = store.as_deref() {
             for ((type_, id), (at, enrich)) in &rows {
                 if !needs_envelope.contains(&cache_key(type_, id)) {
                     continue;
@@ -2036,7 +2073,7 @@ impl EnrichCache {
                 }
             }
         }
-        Arc::new(EnrichCache { rows: Mutex::new(rows) })
+        Arc::new(EnrichCache { store, rows: Mutex::new(rows) })
     }
 
     pub fn get(&self, type_: &str, id: &str) -> Option<Arc<Enrichment>> {
@@ -2069,7 +2106,7 @@ impl EnrichCache {
             }
             rows.insert(key, (at, Arc::new(enrich)));
         }
-        if let (Some(store), Some(bytes)) = (plx_nuvio_store::get(), bytes) {
+        if let (Some(store), Some(bytes)) = (self.store.as_deref(), bytes) {
             let _ = store.cache_put(
                 plx_nuvio_store::NuvioCache::Enrich,
                 &cache_key(type_, id),
@@ -2100,7 +2137,9 @@ impl EnrichCache {
     /// Forget everything — the addon set changed, so a type and id may now name other content.
     pub fn clear(self: &Arc<Self>) {
         self.rows.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::EnrichCache);
+        if let Some(store) = self.store.as_deref() {
+            let _ = plx_nuvio_store::clear_table_in(store, plx_nuvio_store::Table::EnrichCache);
+        }
     }
 
     /// Writes are synchronous redb commits now; kept so the old cache's tests still compile.
@@ -2117,16 +2156,15 @@ mod tests {
     }
     use std::path::PathBuf;
 
-    /// the old tests gave each case its own files. The one redb store is
-    /// process-wide, so take the shared serial lock and clear the table under test instead.
-    fn install_test_store() {
-        static STORE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        STORE.get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("nuvio-shim-test-store-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            let store = plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap();
-            let _ = plx_nuvio_store::install(store);
-        });
+    /// Each test gets its own temp store and passes it in: no process-wide install, so a
+    /// test's rows can never answer another test's cache. The shared serial lock is kept
+    /// in the callers that already took it (they also guard the saver threads' timing).
+    fn test_store() -> Arc<plx_nuvio_store::Store> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("nuvio-shim-test-store-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap()
     }
 
     fn meta(id: &str, name: &str) -> plx_stremio::model::Meta {
@@ -2143,14 +2181,14 @@ mod tests {
     #[test]
     fn a_fetched_meta_is_there_after_a_restart() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::MetaCache);
         let dir = meta_scratch("restart");
-        let cache = MetaCache::open(Some(&dir));
+        let cache = MetaCache::open_with_store(Some(store.clone()), Some(&dir));
         cache.insert("movie", "tt1", Arc::new(meta("tt1", "Kept")));
         cache.flush_for_test();
         drop(cache);
-        let reopened = MetaCache::open(Some(&dir));
+        let reopened = MetaCache::open_with_store(Some(store.clone()), Some(&dir));
         let got = reopened.get("movie", "tt1").expect("the row survived the restart");
         assert_eq!(got.name, "Kept");
     }
@@ -2158,9 +2196,8 @@ mod tests {
     #[test]
     fn meta_rows_get_a_ttl_envelope_and_expired_ones_leave_the_store() {
         let _serial = serial();
-        install_test_store();
-        let store = plx_nuvio_store::get().unwrap();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::MetaCache);
         let expired = MetaRow {
             type_: "movie".into(),
             id: "tt-expired".into(),
@@ -2181,7 +2218,7 @@ mod tests {
                 &serde_json::to_vec(row).unwrap(),
             ).unwrap();
         }
-        let cache = MetaCache::open(None);
+        let cache = MetaCache::open_with_store(Some(store.clone()), None);
         assert!(cache.get("movie", "tt-expired").is_none());
         assert!(store.get(plx_nuvio_store::Table::MetaCache, &cache_key("movie", "tt-expired")).is_none(),
             "an expired row must be deleted, not merely ignored");
@@ -2192,16 +2229,15 @@ mod tests {
         assert!(now_ms < expiry && expiry <= now_ms + META_TTL_MOVIE.as_millis() as u64 + 60_000,
             "the live row must carry a real TTL envelope");
         drop(cache);
-        let reopened = MetaCache::open(None);
+        let reopened = MetaCache::open_with_store(Some(store.clone()), None);
         assert_eq!(reopened.get("movie", "tt-live").unwrap().name, "Live", "the enveloped row reloads");
     }
 
     #[test]
     fn both_row_formats_load_and_expired_rows_of_either_format_leave_the_store() {
         let _serial = serial();
-        install_test_store();
-        let store = plx_nuvio_store::get().unwrap();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::MetaCache);
         let row = |id: &str, at: i64, name: &str| MetaRow {
             type_: "movie".into(), id: id.into(), at, meta: meta(id, name),
         };
@@ -2214,7 +2250,7 @@ mod tests {
         for r in [row("tt-env", now_secs(), "Env"), row("tt-env-old", old, "Env Old")] {
             store.cache_put(plx_nuvio_store::NuvioCache::Meta, &cache_key(&r.type_, &r.id), META_TTL_MOVIE, &serde_json::to_vec(&r).unwrap()).unwrap();
         }
-        let cache = MetaCache::open(None);
+        let cache = MetaCache::open_with_store(Some(store.clone()), None);
         assert_eq!(cache.get("movie", "tt-raw").unwrap().name, "Raw");
         assert_eq!(cache.get("movie", "tt-env").unwrap().name, "Env");
         assert!(cache.get("movie", "tt-raw-old").is_none());
@@ -2230,7 +2266,7 @@ mod tests {
         }
 
         // Same two formats through the enrichment cache's decode path.
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::EnrichCache);
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::EnrichCache);
         let erow = |id: &str, at: i64| EnrichRow {
             type_: "movie".into(), id: id.into(), at, enrich: enrich(id),
         };
@@ -2239,7 +2275,7 @@ mod tests {
         store.put(plx_nuvio_store::Table::EnrichCache, &cache_key(&raw.type_, &raw.id), &serde_json::to_vec(&raw).unwrap()).unwrap();
         let env_old = erow("tt-eenv-old", eold);
         store.cache_put(plx_nuvio_store::NuvioCache::Enrich, &cache_key(&env_old.type_, &env_old.id), ENRICH_TTL, &serde_json::to_vec(&env_old).unwrap()).unwrap();
-        let cache = EnrichCache::open(None);
+        let cache = EnrichCache::open_with_store(Some(store.clone()), None);
         assert!(cache.get("movie", "tt-eraw").is_some());
         assert!(cache.get("movie", "tt-eenv-old").is_none());
         assert!(store.get(plx_nuvio_store::Table::EnrichCache, &cache_key("movie", "tt-eenv-old")).is_none());
@@ -2248,8 +2284,8 @@ mod tests {
     #[test]
     fn a_series_expires_in_hours_and_a_movie_keeps_for_a_month() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::MetaCache);
         let dir = meta_scratch("expiry");
         let hours_ago = META_TTL_SERIES.as_secs() as i64 + 3600;
         let months_ago = META_TTL_MOVIE.as_secs() as i64 + 3600;
@@ -2272,7 +2308,7 @@ mod tests {
         .collect::<Vec<_>>()
         .join("\n");
         std::fs::write(dir.join("meta-cache.jsonl"), text).unwrap();
-        let cache = MetaCache::open(Some(&dir));
+        let cache = MetaCache::open_with_store(Some(store.clone()), Some(&dir));
         assert!(cache.get("series", "tt1").is_none(), "a series past its hours");
         assert_eq!(cache.get("movie", "tt2").unwrap().name, "Old Movie", "a movie keeps for a month");
         assert!(cache.get("movie", "tt3").is_none(), "a movie past its month");
@@ -2282,15 +2318,15 @@ mod tests {
     #[test]
     fn clearing_the_cache_forgets_the_file_too() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::MetaCache);
         let dir = meta_scratch("clear");
-        let cache = MetaCache::open(Some(&dir));
+        let cache = MetaCache::open_with_store(Some(store.clone()), Some(&dir));
         cache.insert("movie", "tt5", Arc::new(meta("tt5", "Gone")));
         cache.flush_for_test();
         cache.clear();
         assert!(cache.get("movie", "tt5").is_none());
-        assert!(plx_nuvio_store::get().and_then(|s| s.get(plx_nuvio_store::Table::MetaCache, &cache_key("movie", "tt5"))).is_none(),
+        assert!(store.get(plx_nuvio_store::Table::MetaCache, &cache_key("movie", "tt5")).is_none(),
             "the redb row is gone with the memory");
     }
 
@@ -2304,9 +2340,9 @@ mod tests {
     #[test]
     fn a_facts_stamp_survives_a_reopen_without_touching_the_meta_row() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
-        let cache = MetaCache::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::MetaCache);
+        let cache = MetaCache::open_with_store(Some(store.clone()), None);
         let mut m = meta("tt-stampkeep", "Kept");
         m.provider = Some("https://v3-cinemeta.strem.io".into());
         m.background = Some("https://images.metahub.space/background/medium/tt0068646/img".into());
@@ -2318,7 +2354,7 @@ mod tests {
         assert_eq!(row_at(&cache, "movie", "tt-stampkeep"), at_before, "stamping kept the meta row's clock");
         drop(cache);
 
-        let reopened = MetaCache::open(None);
+        let reopened = MetaCache::open_with_store(Some(store.clone()), None);
         assert_eq!(reopened.facts_attempt_at("movie", "tt-stampkeep"), Some(stamp), "the stamp survived the restart");
         assert!(reopened.facts_recently_tried("movie", "tt-stampkeep"));
         assert_eq!(row_at(&reopened, "movie", "tt-stampkeep"), at_before);
@@ -2333,16 +2369,15 @@ mod tests {
     #[test]
     fn a_meta_row_written_before_facts_stamps_loads_as_never_tried() {
         let _serial = serial();
-        install_test_store();
-        let store = plx_nuvio_store::get().unwrap();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::MetaCache);
         let row = MetaRow { type_: "movie".into(), id: "tt-oldrow".into(), at: now_secs(), meta: meta("tt-oldrow", "Old") };
         store.put(
             plx_nuvio_store::Table::MetaCache,
             &cache_key(&row.type_, &row.id),
             &serde_json::to_vec(&row).unwrap(),
         ).unwrap();
-        let cache = MetaCache::open(None);
+        let cache = MetaCache::open_with_store(Some(store.clone()), None);
         assert_eq!(cache.get("movie", "tt-oldrow").unwrap().name, "Old");
         assert_eq!(cache.facts_attempt_at("movie", "tt-oldrow"), None);
         assert!(!cache.facts_recently_tried("movie", "tt-oldrow"));
@@ -2355,10 +2390,9 @@ mod tests {
     #[test]
     fn facts_stamps_prune_yield_to_a_gain_and_clear_with_the_cache() {
         let _serial = serial();
-        install_test_store();
-        let store = plx_nuvio_store::get().unwrap();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
-        let cache = MetaCache::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::MetaCache);
+        let cache = MetaCache::open_with_store(Some(store.clone()), None);
 
         cache.stamp_facts_attempt_at("movie", "tt-pruned", now_secs() - FACTS_RETRY_SECS - 3600);
         assert_eq!(cache.facts_attempt_at("movie", "tt-pruned").map(|at| at < now_secs()), Some(true));
@@ -2413,14 +2447,14 @@ mod tests {
     #[test]
     fn an_enrichment_is_there_after_a_restart() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::EnrichCache);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::EnrichCache);
         let dir = meta_scratch("enrich-restart");
-        let cache = EnrichCache::open(Some(&dir));
+        let cache = EnrichCache::open_with_store(Some(store.clone()), Some(&dir));
         cache.insert("movie", "tt1", enrich("Kept Actor"));
         cache.flush_for_test();
         drop(cache);
-        let reopened = EnrichCache::open(Some(&dir));
+        let reopened = EnrichCache::open_with_store(Some(store.clone()), Some(&dir));
         let got = reopened.get("movie", "tt1").expect("the enrichment survived the restart");
         assert_eq!(got.roles.as_ref().unwrap()[0]["name"], "Kept Actor");
         assert_eq!(got.extras.as_ref().unwrap()["Video"][0]["title"], "Kept Actor");
@@ -2429,8 +2463,8 @@ mod tests {
     #[test]
     fn an_enrichment_expires_after_its_month() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::EnrichCache);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::EnrichCache);
         let dir = meta_scratch("enrich-expiry");
         let row = |id: &str, at: i64| EnrichRow {
             type_: "movie".into(),
@@ -2448,7 +2482,7 @@ mod tests {
         .collect::<Vec<_>>()
         .join("\n");
         std::fs::write(dir.join("enrich-cache.jsonl"), text).unwrap();
-        let cache = EnrichCache::open(Some(&dir));
+        let cache = EnrichCache::open_with_store(Some(store.clone()), Some(&dir));
         assert!(cache.get("movie", "tt1").is_none(), "past the month");
         assert!(cache.get("movie", "tt2").is_some(), "within it");
     }
@@ -2456,9 +2490,8 @@ mod tests {
     #[test]
     fn enrich_rows_get_a_ttl_envelope_and_expired_ones_leave_the_store() {
         let _serial = serial();
-        install_test_store();
-        let store = plx_nuvio_store::get().unwrap();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::EnrichCache);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::EnrichCache);
         let expired = EnrichRow {
             type_: "movie".into(), id: "tt-expired".into(),
             at: now_secs() - ENRICH_TTL.as_secs() as i64 - 3600,
@@ -2475,7 +2508,7 @@ mod tests {
                 &serde_json::to_vec(row).unwrap(),
             ).unwrap();
         }
-        let cache = EnrichCache::open(None);
+        let cache = EnrichCache::open_with_store(Some(store.clone()), None);
         assert!(cache.get("movie", "tt-expired").is_none());
         assert!(store.get(plx_nuvio_store::Table::EnrichCache, &cache_key("movie", "tt-expired")).is_none(),
             "an expired enrichment must be deleted, not merely ignored");
@@ -2490,19 +2523,19 @@ mod tests {
     #[test]
     fn keys_persist_and_are_stable() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Keys);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Keys);
         let dir = std::env::temp_dir().join(format!("pmsshim-keys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let a = Ident::Title { type_: "movie".into(), id: "tt1".into() };
         let b = Ident::Episode { series: "tt2".into(), video: "tt2:1:3".into() };
         let (ka, kb) = {
-            let k = Keys::open(Some(&dir));
+            let k = Keys::open_with_store(Some(store.clone()), Some(&dir));
             (k.key_of(&a), k.key_of(&b))
         };
         assert_eq!(ka, FIRST_KEY);
-        let k = Keys::open(Some(&dir));
+        let k = Keys::open_with_store(Some(store.clone()), Some(&dir));
         assert_eq!(k.key_of(&b), kb);
         assert_eq!(k.ident(ka), Some(a));
         assert_eq!(k.key_of(&Ident::Season { series: "tt2".into(), n: 1 }), FIRST_KEY + 2);
@@ -2512,9 +2545,8 @@ mod tests {
     #[test]
     fn legacy_whole_table_keys_migrate_forward_without_changing_assignments() {
         let _serial = serial();
-        install_test_store();
-        let store = plx_nuvio_store::get().unwrap();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Keys);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Keys);
         // The old on-disk format, exactly as the previous build wrote it: one
         // `ids` row holding a JSON array of encoded idents in slot order,
         // including one undecodable line whose slot must survive.
@@ -2531,7 +2563,7 @@ mod tests {
             &serde_json::to_vec(&legacy).unwrap(),
         )
         .unwrap();
-        let k = Keys::open(None);
+        let k = Keys::open_with_store(Some(store.clone()), None);
         let a = Ident::Title { type_: "movie".into(), id: "tt1".into() };
         let season = Ident::Season { series: "tt2".into(), n: 1 };
         let episode = Ident::Episode { series: "tt2".into(), video: "tt2:1:3".into() };
@@ -2559,7 +2591,7 @@ mod tests {
             "the migrated row carries the legacy line verbatim"
         );
         drop(k);
-        let reopened = Keys::open(None);
+        let reopened = Keys::open_with_store(Some(store.clone()), None);
         assert_eq!(reopened.key_of(&a), FIRST_KEY);
         assert_eq!(reopened.key_of(&episode), FIRST_KEY + 2);
         assert_eq!(reopened.ident(FIRST_KEY + 3), Some(placeholder(3)));
@@ -2568,9 +2600,9 @@ mod tests {
     #[test]
     fn concurrent_key_of_claims_unique_sequential_keys_and_loses_nothing() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Keys);
-        let keys = Arc::new(Keys::open(None));
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Keys);
+        let keys = Arc::new(Keys::open_with_store(Some(store.clone()), None));
         const THREADS: i64 = 8;
         const PER_THREAD: i64 = 25;
         let shared = Ident::Title { type_: "movie".into(), id: "tt-shared".into() };
@@ -2617,7 +2649,6 @@ mod tests {
         // share this process-wide test store and claim from their own `Keys`
         // snapshots; reopen stability itself is pinned by
         // `keys_persist_and_are_stable` and the migration test above.)
-        let store = plx_nuvio_store::get().unwrap();
         for (ident, key) in &all {
             assert_eq!(keys.ident(*key), Some(ident.clone()));
             let row = key_row((*key - FIRST_KEY) as usize);
@@ -2637,9 +2668,9 @@ mod tests {
     #[test]
     fn progress_past_ninety_percent_marks_watched() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         w.progress(5, 1000, 10_000, Some(serde_json::json!({"ratingKey": "5"})));
         assert_eq!(w.get(5).offset_ms, 1000);
         assert_eq!(w.in_progress().len(), 1);
@@ -2651,9 +2682,9 @@ mod tests {
     #[test]
     fn get_many_matches_per_key_gets_and_matching_in_progress_filters() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         w.progress(5, 1000, 10_000, Some(serde_json::json!({"ratingKey": "5"})));
         w.progress(6, 2000, 10_000, Some(serde_json::json!({"ratingKey": "6"})));
         w.progress(7, 3000, 10_000, None);
@@ -2681,8 +2712,8 @@ mod tests {
     #[test]
     fn last_stream_survives_a_reopen_and_clears_with_the_resume_point() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         let dir = std::env::temp_dir().join(format!("pmsshim-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -2696,11 +2727,11 @@ mod tests {
             label: "4K DV Torrentio".into(),
         };
         {
-            let w = WatchState::open(Some(&dir));
+            let w = WatchState::open_with_store(Some(store.clone()), Some(&dir));
             w.progress(5, 1000, 10_000, None);
             w.set_last_stream(5, last.clone());
         }
-        let reopened = WatchState::open(Some(&dir));
+        let reopened = WatchState::open_with_store(Some(store.clone()), Some(&dir));
         assert_eq!(reopened.last_stream(5), Some(last));
         // Empty identity records nothing; a finished title clears its pick.
         reopened.set_last_stream(6, LastStream::default());
@@ -2713,9 +2744,9 @@ mod tests {
     #[test]
     fn a_profile_switch_does_not_share_one_persons_resume_with_another() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         w.progress(5, 1000, 10_000, None);
         w.set_profile(2);
         assert_eq!(w.get(5).offset_ms, 0, "profile 2 must not inherit profile 1's position");
@@ -2728,9 +2759,9 @@ mod tests {
     #[test]
     fn merge_remote_takes_only_the_newer_side() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         w.progress(7, 1000, 10_000, None);
         let local_stamp = w.get(7).last_viewed_at;
         // Older than the local report: ignored.
@@ -2757,9 +2788,9 @@ mod tests {
     #[test]
     fn an_unwatched_tombstone_beats_the_pre_scrobble_push_at_the_same_stamp() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         w.progress(7, 4000, 10_000, Some(serde_json::json!({"ratingKey": "7"})));
         let push_stamp = w.get(7).last_viewed_at;
         assert_eq!(w.in_progress().len(), 1);
@@ -2784,9 +2815,9 @@ mod tests {
     #[test]
     fn an_unwatched_tombstone_beats_the_pre_scrobble_push_in_the_batch_merge() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         w.progress(7, 4000, 10_000, Some(serde_json::json!({"ratingKey": "7"})));
         let push_stamp = w.get(7).last_viewed_at;
         w.scrobble(7, false);
@@ -2809,9 +2840,9 @@ mod tests {
     #[test]
     fn a_watched_scrobble_keeps_existing_merge_semantics_for_newer_rows() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         w.progress(9, 4000, 10_000, Some(serde_json::json!({"ratingKey": "9"})));
         let push_stamp = w.get(9).last_viewed_at;
         w.scrobble(9, true);
@@ -2834,9 +2865,9 @@ mod tests {
     #[test]
     fn a_resume_ending_mark_floors_above_ahead_clock_account_stamps() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         let profile = w.profile_index();
         let ahead = now_secs() + 10_000;
         let batch = |key: i64, stamp: i64| {
@@ -2887,9 +2918,9 @@ mod tests {
     #[test]
     fn a_noted_remote_stamp_floors_a_later_tombstone() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         let ahead = now_secs() + 10_000;
         w.note_remote_stamp(8805, ahead);
         w.scrobble(8805, false);
@@ -2920,15 +2951,30 @@ mod tests {
         assert_eq!(inner.by_ident.get(&ident), Some(&(FIRST_KEY + reclaimed as i64)));
     }
 
+    /// The write-failure branch of `write_snapshot`, exercised through the one failure the
+    /// injected-store seam can honestly produce without a fault-injecting redb (the concrete
+    /// `Store` has no failure hook, and `nuvio-store` is outside this lane): no store at all.
+    /// The Err result must NOT stamp the snapshot saved — it stays pending for the saver's
+    /// retry, no durable write is counted, and the in-memory position is untouched.
+    #[test]
+    fn a_write_with_no_store_stays_pending_instead_of_being_stamped_saved() {
+        let w = WatchState::open(None);
+        w.progress(17, 1234, 100_000, Some(serde_json::json!({"ratingKey": "17"})));
+        assert!(!w.flush(), "an absent store is a failed write, not a committed one");
+        assert_eq!(w.durable_writes(), 0, "no put was attempted against a store");
+        assert!(w.shared.lock_saver().pending, "the snapshot stays pending for retry");
+        assert_eq!(w.get(17).offset_ms, 1234, "the in-memory position is unaffected");
+    }
+
     /// `note_remote_stamp_for` with a profile that is not seated records nothing (a pull
     /// loop's rejected-row notes must not floor the incoming viewer's tombstones after a
     /// mid-loop switch); with the seated profile it records exactly like the plain note.
     #[test]
     fn a_remote_stamp_note_for_an_unseated_profile_records_nothing() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         let seated = w.profile_index();
         let ahead = now_secs() + 10_000;
         w.note_remote_stamp_for(seated + 100, 8806, ahead);
@@ -2950,9 +2996,9 @@ mod tests {
     #[test]
     fn a_cleared_resume_point_beats_its_pre_removal_push_at_the_same_stamp() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         w.progress(10, 4000, 10_000, Some(serde_json::json!({"ratingKey": "10"})));
         let push_stamp = w.get(10).last_viewed_at;
         w.clear_progress(10);
@@ -2972,9 +3018,9 @@ mod tests {
     #[test]
     fn a_remote_watched_row_needs_a_strictly_newer_stamp_to_land() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         w.progress(20, 4000, 10_000, Some(serde_json::json!({"ratingKey": "20"})));
         let local_stamp = w.get(20).last_viewed_at;
         // Equal stamp: not strictly newer, does not land.
@@ -3011,12 +3057,12 @@ mod tests {
     #[test]
     fn progress_persists_identically_after_flush_and_reopen() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         w.progress(11, 12_345, 100_000, Some(serde_json::json!({"ratingKey": "11", "name": "Film"})));
         assert!(w.flush(), "a pending position must write on flush");
-        let reopened = WatchState::open(None);
+        let reopened = WatchState::open_with_store(Some(store.clone()), None);
         let got = reopened.get(11);
         assert_eq!((got.offset_ms, got.duration_ms, got.view_count), (12_345, 100_000, 0));
         assert_eq!(got.last_viewed_at, w.get(11).last_viewed_at);
@@ -3029,9 +3075,9 @@ mod tests {
     #[test]
     fn rapid_progress_reports_coalesce_to_one_write_per_flush() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         let baseline = w.durable_writes();
         for i in 0..50 {
             w.progress(12, 1_000 + i * 100, 1_000_000, None);
@@ -3045,43 +3091,43 @@ mod tests {
         assert_eq!(w.durable_writes(), baseline + 1, "one flush = one whole-file write");
         assert!(!w.flush(), "a flush with nothing pending writes nothing");
         assert_eq!(w.durable_writes(), baseline + 1);
-        let reopened = WatchState::open(None);
+        let reopened = WatchState::open_with_store(Some(store.clone()), None);
         assert_eq!(reopened.get(12).offset_ms, 1_000 + 49 * 100, "the latest position is the durable one");
     }
 
     #[test]
     fn a_pending_position_is_flushed_when_the_state_is_dropped() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
         {
-            let w = WatchState::open(None);
+            let w = WatchState::open_with_store(Some(store.clone()), None);
             w.progress(13, 7_500, 100_000, None);
             assert_eq!(w.durable_writes(), 0, "still inside the debounce window");
         }
-        let reopened = WatchState::open(None);
+        let reopened = WatchState::open_with_store(Some(store.clone()), None);
         assert_eq!(reopened.get(13).offset_ms, 7_500, "drop is the graceful-shutdown flush");
     }
 
     #[test]
     fn scrobble_and_watched_transitions_are_durable_without_any_flush() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         // E episodes scrobbled as one batch = exactly one whole-file write.
         let keys: Vec<i64> = (100..120).collect();
         let baseline = w.durable_writes();
         w.scrobble_many(&keys, true);
         assert_eq!(w.durable_writes(), baseline + 1, "20 scrobbles, one durable write");
         // No flush()/drain on `w`: a fresh instance reads only the store.
-        let reopened = WatchState::open(None);
+        let reopened = WatchState::open_with_store(Some(store.clone()), None);
         for k in &keys {
             assert_eq!(reopened.get(*k).view_count, 1, "key {k} scrobble must be durable at once");
         }
         // A progress report crossing 90% is a watched transition: sync too.
         w.progress(14, 95_000, 100_000, None);
-        let reopened = WatchState::open(None);
+        let reopened = WatchState::open_with_store(Some(store.clone()), None);
         assert_eq!(reopened.get(14).view_count, 1, "past-90% watched transition must be durable at once");
         assert_eq!(reopened.get(14).offset_ms, 0);
     }
@@ -3092,9 +3138,9 @@ mod tests {
     #[test]
     fn a_pull_merge_for_the_outgoing_profile_lands_nothing_after_a_switch() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         let stamp = now_secs() + 60;
         let batch = vec![RemoteWatchMerge {
             key: 300,
@@ -3131,9 +3177,9 @@ mod tests {
     #[test]
     fn binding_an_already_bound_account_key_writes_nothing() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         let baseline = w.durable_writes();
         w.bind_account_key("tt0001", "tt0001", 42);
         assert_eq!(w.durable_writes(), baseline + 1, "a new bind persists");
@@ -3149,9 +3195,9 @@ mod tests {
     #[test]
     fn a_pull_batch_merges_and_binds_in_one_write() {
         let _serial = serial();
-        install_test_store();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
-        let w = WatchState::open(None);
+        let store = test_store();
+        let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::Watch);
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         let stamp = now_secs() + 60;
         let batch: Vec<RemoteWatchMerge> = (0..5)
             .map(|i| RemoteWatchMerge {

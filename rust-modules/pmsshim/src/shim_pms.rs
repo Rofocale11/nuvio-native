@@ -486,7 +486,7 @@ fn catalog_year_of(meta: &MetaPreview) -> Option<i32> {
 // Kept as the correctness reference the decorated sort is proved against in tests; the
 // production paths sort through `sort_catalog_rows` instead.
 #[cfg_attr(not(test), allow(dead_code))]
-fn compare_catalog(a: &MetaPreview, b: &MetaPreview, sort: CatalogSort) -> CmpOrdering {
+fn compare_catalog(a: &MetaPreview, b: &MetaPreview, sort: CatalogSort, store: Option<&plx_nuvio_store::Store>) -> CmpOrdering {
     match sort {
         // The catalog already arrives in its own popularity order; sorting is a no-op.
         CatalogSort::Popularity => CmpOrdering::Equal,
@@ -503,7 +503,7 @@ fn compare_catalog(a: &MetaPreview, b: &MetaPreview, sort: CatalogSort) -> CmpOr
             (None, Some(_)) => CmpOrdering::Greater,
             (None, None) => CmpOrdering::Equal,
         },
-        CatalogSort::AddedAt => first_seen_added_at(a).cmp(&first_seen_added_at(b)),
+        CatalogSort::AddedAt => first_seen_added_at(store, a).cmp(&first_seen_added_at(store, b)),
     }
 }
 
@@ -519,12 +519,12 @@ enum CatalogSortKey {
     AddedAt(u64),
 }
 
-fn catalog_sort_key(meta: &MetaPreview, sort: CatalogSort) -> CatalogSortKey {
+fn catalog_sort_key(meta: &MetaPreview, sort: CatalogSort, store: Option<&plx_nuvio_store::Store>) -> CatalogSortKey {
     match sort {
         CatalogSort::Title => CatalogSortKey::Title(title_sort_key(&meta.name)),
         CatalogSort::Rating => CatalogSortKey::Rating(catalog_rating_of(meta)),
         CatalogSort::ReleaseDate => CatalogSortKey::ReleaseDate(catalog_date_of(meta)),
-        CatalogSort::AddedAt => CatalogSortKey::AddedAt(first_seen_added_at(meta)),
+        CatalogSort::AddedAt => CatalogSortKey::AddedAt(first_seen_added_at(store, meta)),
         // Callers filter Popularity out (it is the catalog's own order); keying it as an
         // equal Title keeps this total if one slips through.
         CatalogSort::Popularity => CatalogSortKey::Title(String::new()),
@@ -556,9 +556,9 @@ fn cmp_catalog_sort_key(a: &CatalogSortKey, b: &CatalogSortKey) -> CmpOrdering {
 /// Decorate-sort-undecorate: each row's key is computed once, the decorated pairs are
 /// STABLY sorted (`Vec::sort_by` is stable — ties keep catalog order, exactly as the old
 /// comparator sort did; `sort_unstable_by` would not), then undecorated.
-fn sort_catalog_rows<'a>(rows: &[&'a MetaPreview], sort: CatalogSort) -> Vec<&'a MetaPreview> {
+fn sort_catalog_rows<'a>(rows: &[&'a MetaPreview], sort: CatalogSort, store: Option<&plx_nuvio_store::Store>) -> Vec<&'a MetaPreview> {
     let mut decorated: Vec<(CatalogSortKey, &MetaPreview)> =
-        rows.iter().map(|m| (catalog_sort_key(m, sort), *m)).collect();
+        rows.iter().map(|m| (catalog_sort_key(m, sort, store), *m)).collect();
     decorated.sort_by(|a, b| cmp_catalog_sort_key(&a.0, &b.0));
     decorated.into_iter().map(|(_, m)| m).collect()
 }
@@ -568,10 +568,10 @@ fn added_at_key(meta: &MetaPreview) -> String {
     format!("{}:{}", meta.type_, meta.id)
 }
 
-fn first_seen_added_at(meta: &MetaPreview) -> u64 {
+fn first_seen_added_at(store: Option<&plx_nuvio_store::Store>, meta: &MetaPreview) -> u64 {
     let key = added_at_key(meta);
     let now = now_secs().max(0) as u64;
-    match plx_nuvio_store::get() {
+    match store {
         Some(store) => plx_nuvio_store::added_at::first_seen(store, &key, now),
         None => now,
     }
@@ -3398,7 +3398,10 @@ mod tmdb_metadata_tests {
     #[test]
     fn a_relaunch_reads_catalog_pages_from_the_durable_window() {
         let backend = Arc::new(CountingCatalogBackend::default());
-        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        let shim = Arc::new(Shim::new(
+            backend.clone(),
+            Config { store: Some(temp_test_store()), ..Config::default() },
+        ));
         let ns = shim.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone();
         let key = crate::shim_catalog_cache::CatalogCache::key(&ns, "a/movie/top", None);
         shim.catalog_cache.put(&key, vec![MetaPreview {
@@ -3687,74 +3690,15 @@ fn catalog_namespace(backend: &dyn Backend) -> String {
     format!("{:?}|{:?}", backend.addon_roles().catalog, decls)
 }
 
-// per-profile catalog snapshots go in the one redb file's `InstallPrefs` table.
-// A missing key is an ordinary cache miss — an older install simply has no snapshot for that
-// profile until its addon set lands again. The cfg(test) seam mirrors the one the catalog page
-// cache uses, so tests can seed the durable path without touching the install's real store.
+// per-profile catalog snapshots go in the one redb file's `InstallPrefs` table, through the
+// Shim's injected store (see `Shim::profile_pref_get`). A missing key is an ordinary cache miss
+// — an older install simply has no snapshot for that profile until its addon set lands again.
 fn profile_ns_key(profile: u32) -> String {
     format!("profile_ns:{profile}")
 }
 
 fn profile_catalogs_key(profile: u32) -> String {
     format!("profile_catalogs:{profile}")
-}
-
-fn profile_pref_get(key: &str) -> Option<Vec<u8>> {
-    #[cfg(test)]
-    {
-        return crate::shim_catalog_cache::test_store::STORE.with(|s| {
-            s.borrow().as_ref().and_then(|store| {
-                store.get(plx_nuvio_store::Table::InstallPrefs, key)
-            })
-        });
-    }
-    #[cfg(not(test))]
-    {
-        plx_nuvio_store::get()?.get(plx_nuvio_store::Table::InstallPrefs, key)
-    }
-}
-
-fn profile_pref_put(key: &str, value: &[u8]) {
-    #[cfg(test)]
-    {
-        crate::shim_catalog_cache::test_store::STORE.with(|s| {
-            if let Some(store) = s.borrow().as_ref() {
-                let _ = store.put(plx_nuvio_store::Table::InstallPrefs, key, value);
-            }
-        });
-        return;
-    }
-    #[cfg(not(test))]
-    {
-        if let Some(store) = plx_nuvio_store::get() {
-            let _ = store.put(plx_nuvio_store::Table::InstallPrefs, key, value);
-        }
-    }
-}
-
-/// Record what this profile's addon set installed. Both keys are written on every real addon-set
-/// change, so the namespace and the declarations can never come from different installs.
-fn store_profile_catalogs(profile: u32, snapshot: &ProfileCatalogs) {
-    profile_pref_put(&profile_ns_key(profile), snapshot.namespace.as_bytes());
-    if let Ok(bytes) = serde_json::to_vec(snapshot) {
-        profile_pref_put(&profile_catalogs_key(profile), &bytes);
-    }
-}
-
-/// The target profile's cached view at a switch. An install that only has the namespace key (or
-/// neither) still reads as a miss for declarations, never as an error.
-fn load_profile_catalogs(profile: u32) -> Option<ProfileCatalogs> {
-    if let Some(bytes) = profile_pref_get(&profile_catalogs_key(profile)) {
-        if let Some(snapshot) = serde_json::from_slice::<ProfileCatalogs>(&bytes).ok() {
-            return Some(snapshot);
-        }
-    }
-    let namespace = String::from_utf8(profile_pref_get(&profile_ns_key(profile))?).ok()?;
-    Some(ProfileCatalogs {
-        namespace,
-        home: Vec::new(),
-        browse: Vec::new(),
-    })
 }
 
 /// One track's tail-reach check: head open for the total size, then the last
@@ -3796,22 +3740,25 @@ impl Shim {
         let cfg_token = cfg.token.clone();
         // captured with the other Config fields before `cfg` moves into the Shim.
         let cfg_synthetic = cfg.synthetic;
+        // the injected store every durable component below owns a clone of; `cfg` itself
+        // (kept on the Shim) owns the Arc the components were opened with.
+        let store = cfg.store.clone();
         let initial_fp = backend.addon_roles();
         let initial_ns = catalog_namespace(backend.as_ref());
         let shim = Shim {
             backend,
-            keys: Keys::open(dir.as_deref()),
-            watch: WatchState::open(dir.as_deref()),
+            keys: Keys::open_with_store(store.clone(), dir.as_deref()),
+            watch: WatchState::open_with_store(store.clone(), dir.as_deref()),
             watch_pushes: Mutex::new(HashMap::new()),
             timeline: Arc::new(TimelineQueue::default()),
             cfg,
-            metas: MetaCache::open(dir.as_deref()),
-            enrich: EnrichCache::open(dir.as_deref()),
-            subtitle_cache: crate::shim_subtitle_cache::SubtitleCache::open(),
+            metas: MetaCache::open_with_store(store.clone(), dir.as_deref()),
+            enrich: EnrichCache::open_with_store(store.clone(), dir.as_deref()),
+            subtitle_cache: crate::shim_subtitle_cache::SubtitleCache::open(store.clone()),
             addons_fp: Mutex::new(Some(initial_fp)),
             meta_flight: crate::shim_flight::Flight::default(),
             catalogs: Mutex::new(HashMap::new()),
-            catalog_cache: crate::shim_catalog_cache::CatalogCache::open(),
+            catalog_cache: crate::shim_catalog_cache::CatalogCache::open(store.clone()),
             catalog_ns: std::sync::RwLock::new(initial_ns),
             catalog_list: Mutex::new(None),
             browse_list: Mutex::new(None),
@@ -3868,9 +3815,9 @@ impl Shim {
             // synthetic boots must not load a stored account session from redb;
             // they have no account at all. `new_synthetic` keeps the same routes but starts signed out.
             account: if cfg_synthetic {
-                crate::shim_account::Account::new_synthetic(dir.as_deref(), &cfg_token)
+                crate::shim_account::Account::new_synthetic(store.clone(), dir.as_deref(), &cfg_token)
             } else {
-                crate::shim_account::Account::new(dir.as_deref(), &cfg_token)
+                crate::shim_account::Account::new(store.clone(), dir.as_deref(), &cfg_token)
             },
         };
         // A card with no runtime asks the title's own meta for it once; the answer lands in the
@@ -3887,6 +3834,53 @@ impl Shim {
 
     pub fn bind_self(self: &Arc<Self>) {
         let _ = self.me.set(Arc::downgrade(self));
+    }
+
+    /// The injected store this shim was opened with (`cfg.store`, resolved at the boot
+    /// boundary in `shim_core::start_on` or passed by the app); `None` only for a directly
+    /// built shim with no store, whose components are memory-only.
+    fn store(&self) -> Option<&plx_nuvio_store::Store> {
+        self.cfg.store.as_deref()
+    }
+
+    fn store_arc(&self) -> Option<Arc<plx_nuvio_store::Store>> {
+        self.cfg.store.clone()
+    }
+
+    fn profile_pref_get(&self, key: &str) -> Option<Vec<u8>> {
+        self.store()?.get(plx_nuvio_store::Table::InstallPrefs, key)
+    }
+
+    fn profile_pref_put(&self, key: &str, value: &[u8]) {
+        if let Some(store) = self.store() {
+            let _ = store.put(plx_nuvio_store::Table::InstallPrefs, key, value);
+        }
+    }
+
+    /// Record what this profile's addon set installed. Both keys are written on every real
+    /// addon-set change, so the namespace and the declarations can never come from different
+    /// installs.
+    fn store_profile_catalogs(&self, profile: u32, snapshot: &ProfileCatalogs) {
+        self.profile_pref_put(&profile_ns_key(profile), snapshot.namespace.as_bytes());
+        if let Ok(bytes) = serde_json::to_vec(snapshot) {
+            self.profile_pref_put(&profile_catalogs_key(profile), &bytes);
+        }
+    }
+
+    /// The target profile's cached view at a switch. An install that only has the namespace
+    /// key (or neither) still reads as a miss for declarations, never as an error.
+    fn load_profile_catalogs(&self, profile: u32) -> Option<ProfileCatalogs> {
+        if let Some(bytes) = self.profile_pref_get(&profile_catalogs_key(profile)) {
+            if let Some(snapshot) = serde_json::from_slice::<ProfileCatalogs>(&bytes).ok() {
+                return Some(snapshot);
+            }
+        }
+        let namespace = String::from_utf8(self.profile_pref_get(&profile_ns_key(profile))?).ok()?;
+        Some(ProfileCatalogs {
+            namespace,
+            home: Vec::new(),
+            browse: Vec::new(),
+        })
     }
 
     // ---- account watch progress ------------------------------------------------------------
@@ -4232,7 +4226,7 @@ impl Shim {
         // retries rather than treating a failed pull as a successful one.
         let profile = self.account.active_index();
         let stamp_key = Self::watch_pull_stamp_key(profile);
-        let last = plx_nuvio_store::get()
+        let last = self.store()
             .and_then(|s| s.get(plx_nuvio_store::Table::InstallPrefs, &stamp_key))
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|s| s.parse::<i64>().ok());
@@ -4321,7 +4315,7 @@ impl Shim {
                 let merged = me.watch.merge_remotes_and_bind_for(profile, &batch);
                 me.account_watch_merged(merged);
                 if me.watch.profile_index() == profile {
-                    if let Some(store) = plx_nuvio_store::get() {
+                    if let Some(store) = me.store() {
                         let _ = store.put(
                             plx_nuvio_store::Table::InstallPrefs,
                             &stamp_key,
@@ -4991,7 +4985,7 @@ impl Shim {
     /// releases it, and this is the set that has just landed.
     fn record_active_profile_catalogs(&self, namespace: String) {
         let profile = self.account.active_index();
-        store_profile_catalogs(profile, &ProfileCatalogs {
+        self.store_profile_catalogs(profile, &ProfileCatalogs {
             namespace,
             home: self.backend.catalogs(),
             browse: self.backend.all_catalogs(),
@@ -5059,7 +5053,7 @@ impl Shim {
     /// lands.
     pub fn invalidate_for_profile_switch(self: &Arc<Self>, uuid: &str) {
         let profile = shim_profiles::index_of(uuid).or_else(|| (uuid == "nuvio").then_some(1));
-        let snapshot = profile.and_then(load_profile_catalogs);
+        let snapshot = profile.and_then(|p| self.load_profile_catalogs(p));
         let gen = self.raise_switch_hold(
             profile.unwrap_or(0), snapshot, "nuvio: profile switch — stale catalogs dropped");
         self.arm_switch_hold_watchdog(gen);
@@ -5073,7 +5067,7 @@ impl Shim {
     pub(crate) fn begin_sign_in_hold(&self, profile: u32) {
         let gen = self.raise_switch_hold(
             profile,
-            load_profile_catalogs(profile),
+            self.load_profile_catalogs(profile),
             "nuvio: sign-in — holding Home until account data lands");
         // `start_on` binds the Arc before the gate can fire. A unit shim that never bound itself
         // simply skips the watchdog — there is no HTTP client waiting on Home in that case.
@@ -5261,7 +5255,7 @@ impl Shim {
             // Sorting must never take the shim down: a non-total comparator (bad data) is
             // caught here and the catalog keeps its original order instead.
             let sort_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                ordered = sort_catalog_rows(&ordered, sort);
+                ordered = sort_catalog_rows(&ordered, sort, self.store());
             }));
             if sort_result.is_err() {
                 ordered = c.rows.iter().collect();
@@ -5305,7 +5299,7 @@ impl Shim {
         let mut ordered: Vec<&MetaPreview> = answer.rows.iter().collect();
         if let Some((kind, desc)) = sort.filter(|(kind, _)| *kind != CatalogSort::Popularity) {
             let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                ordered = sort_catalog_rows(&ordered, kind);
+                ordered = sort_catalog_rows(&ordered, kind, self.store());
             }));
             if sorted.is_err() {
                 ordered = answer.rows.iter().collect();
@@ -6181,7 +6175,7 @@ impl Shim {
             "thumb": poster,
             "art": p.background.clone().unwrap_or_default(),
             // Addons carry no reliable addedAt; persist local first-seen time in nuvio.redb.
-            "addedAt": first_seen_added_at(p), "updatedAt": 0,
+            "addedAt": first_seen_added_at(self.store(), p), "updatedAt": 0,
             "Genre": tags(&p.genres, false),
             "UltraBlurColors": blur_colors(&poster),
         });
@@ -6389,7 +6383,7 @@ impl Shim {
         // an IMDb id maps to one TMDB id forever; persist any `/find` answer so a
         // later open (or a restart) never pays that call again. The moviedb_id fast path and the
         // fallback order inside the resolvers are unchanged.
-        let persistent = crate::shim_tmdb_ids::PersistentIdLookup::new(&client);
+        let persistent = crate::shim_tmdb_ids::PersistentIdLookup::new(&client, self.store_arc());
         let tmdb_id = match if series {
             resolve_tmdb_series_id(&persistent, &id, meta.imdb_id.as_deref(), meta.moviedb_id)
         } else {
@@ -7851,7 +7845,7 @@ impl Shim {
         let imdb_id = meta.as_ref().and_then(|meta| meta.imdb_id.clone());
         let moviedb_id = meta.as_ref().and_then(|meta| meta.moviedb_id);
         // the related shelf follows the same permanent mapping as enrich_row.
-        let persistent = crate::shim_tmdb_ids::PersistentIdLookup::new(client);
+        let persistent = crate::shim_tmdb_ids::PersistentIdLookup::new(client, self.store_arc());
         resolve_tmdb_movie_id(&persistent, &id, imdb_id.as_deref(), moviedb_id)
     }
 
@@ -7874,7 +7868,7 @@ impl Shim {
         let imdb_id = meta.as_ref().and_then(|meta| meta.imdb_id.clone());
         let moviedb_id = meta.as_ref().and_then(|meta| meta.moviedb_id);
         // the related shelf follows the same permanent mapping as enrich_row.
-        let persistent = crate::shim_tmdb_ids::PersistentIdLookup::new(client);
+        let persistent = crate::shim_tmdb_ids::PersistentIdLookup::new(client, self.store_arc());
         resolve_tmdb_series_id(&persistent, &id, imdb_id.as_deref(), moviedb_id)
     }
 
@@ -9464,8 +9458,8 @@ impl Shim {
         let hold = self.hold_snapshot();
         if hold.in_flight {
             let pid = hold.profile.to_string();
-            let rows = crate::shim_account::load_durable_library(&pid);
-            crate::shim_account::mark_durable_library_stale(&pid);
+            let rows = crate::shim_account::load_durable_library(self.store(), &pid);
+            crate::shim_account::mark_durable_library_stale(self.store(), &pid);
             return Ok(rows.iter().map(|p| self.my_list_entry(p)).collect());
         }
         let items = self.account.saved_library(refresh)?;
@@ -9981,7 +9975,7 @@ impl Shim {
                         // Slot-keyed local rows die with the profile: the durable My List
                         // mirror and the local watch rows would otherwise be inherited by
                         // the next occupant of the slot.
-                        crate::shim_account::remove_durable_library(&index.to_string());
+                        crate::shim_account::remove_durable_library(self.store(), &index.to_string());
                         self.watch.purge_slot(index);
                         Response::json(&json!({"deleted": index}))
                     },
@@ -10456,8 +10450,8 @@ impl Shim {
                 let hold = self.hold_snapshot();
                 if hold.in_flight {
                     let pid = hold.profile.to_string();
-                    let items = crate::shim_account::load_durable_library(&pid);
-                    crate::shim_account::mark_durable_library_stale(&pid);
+                    let items = crate::shim_account::load_durable_library(self.store(), &pid);
+                    crate::shim_account::mark_durable_library_stale(self.store(), &pid);
                     let rows: Vec<_> = items
                         .iter()
                         .skip(start)
@@ -10818,7 +10812,7 @@ impl Shim {
             );
             let filtered: Vec<MetaPreview> = all_rows
                 .into_iter()
-                .filter(|p| added_at_min_keeps(Some(min_added_at), first_seen_added_at(p)))
+                .filter(|p| added_at_min_keeps(Some(min_added_at), first_seen_added_at(self.store(), p)))
                 .collect();
             let total = filtered.len() as i64;
             let rows = filtered
@@ -11080,7 +11074,7 @@ impl Shim {
                     // `catalog_range` already filtered genres; `addedAt` and watch state are PMS terms.
                     let mut rows: Vec<Value> = rows
                         .into_iter()
-                        .filter(|p| added_at_min_keeps(added_at_min, first_seen_added_at(p)))
+                        .filter(|p| added_at_min_keeps(added_at_min, first_seen_added_at(self.store(), p)))
                         .map(|p| self.preview_row(&p))
                         .collect();
                     rows.retain(|row| {
@@ -14494,23 +14488,21 @@ fn watch_rows_serial() -> std::sync::MutexGuard<'static, ()> {
     WATCH_ROWS_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The one process-wide redb store the switch tests seed with another profile's durable rows. All
-/// store-opening tests share the same path; whoever installs first wins, so take whichever store is
-/// already published (and install one only if nobody has).
+/// A fresh temp store for one test, passed into the shim/watch it exercises: no
+/// process-wide install, so a test's seeded rows can never answer another test.
 #[cfg(test)]
-fn test_global_store() -> &'static plx_nuvio_store::Store {
-    if plx_nuvio_store::get().is_none() {
-        let dir = std::env::temp_dir().join(format!("nuvio-shim-test-store-{}", std::process::id()));
-        let _ = plx_nuvio_store::install(
-            plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap(),
-        );
-    }
-    plx_nuvio_store::get().unwrap()
+fn temp_test_store() -> Arc<plx_nuvio_store::Store> {
+    static SEQ: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("nuvio-shim-test-store-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap()
 }
 
 /// Seed one profile's durable watch row (`state:<profile>`), the exact shape `WatchFile` reads.
 #[cfg(test)]
-fn seed_watch_rows(profile: u32, key: &str, offset_ms: i64, title: &str) {
+fn seed_watch_rows(store: &plx_nuvio_store::Store, profile: u32, key: &str, offset_ms: i64, title: &str) {
     let file = json!({
         "items": {
             key: {
@@ -14521,7 +14513,7 @@ fn seed_watch_rows(profile: u32, key: &str, offset_ms: i64, title: &str) {
         "rows": { key: { "ratingKey": key, "title": title, "type": "movie", "librarySectionID": 1 } },
         "account_keys": {}
     });
-    test_global_store()
+    store
         .put(
             plx_nuvio_store::Table::Watch,
             &format!("state:{profile}"),
@@ -14774,34 +14766,34 @@ mod catalog_selector_tests {
         let a = meta("Alpha", Some("7.1"), Some("2001-01-01"), &["Action"]);
         let b = meta("beta", Some("8.4"), Some("2020-01-01"), &["Drama"]);
         assert_eq!(
-            compare_catalog(&a, &b, CatalogSort::Title),
+            compare_catalog(&a, &b, CatalogSort::Title, None),
             CmpOrdering::Less
         );
         assert_eq!(
-            compare_catalog(&a, &b, CatalogSort::Rating),
+            compare_catalog(&a, &b, CatalogSort::Rating, None),
             CmpOrdering::Less
         );
         assert_eq!(
-            compare_catalog(&a, &b, CatalogSort::ReleaseDate),
+            compare_catalog(&a, &b, CatalogSort::ReleaseDate, None),
             CmpOrdering::Less
         );
         assert_eq!(
-            compare_catalog(&b, &a, CatalogSort::Rating),
+            compare_catalog(&b, &a, CatalogSort::Rating, None),
             CmpOrdering::Greater
         );
         // Popularity is the catalog's own order: never a re-sort.
         assert_eq!(
-            compare_catalog(&a, &b, CatalogSort::Popularity),
+            compare_catalog(&a, &b, CatalogSort::Popularity, None),
             CmpOrdering::Equal
         );
         // Missing scores/dates sort last rather than pretending to be zero.
         let missing = meta("Gamma", None, None, &[]);
         assert_eq!(
-            compare_catalog(&a, &missing, CatalogSort::Rating),
+            compare_catalog(&a, &missing, CatalogSort::Rating, None),
             CmpOrdering::Less
         );
         assert_eq!(
-            compare_catalog(&missing, &a, CatalogSort::ReleaseDate),
+            compare_catalog(&missing, &a, CatalogSort::ReleaseDate, None),
             CmpOrdering::Greater
         );
     }
@@ -15308,8 +15300,8 @@ mod catalog_selector_tests {
 }
 
 #[cfg(test)]
-// per-profile catalog reuse is durable, so these tests need an isolated redb.
-// The thread-local keeps them off the install's real store, like the catalog-cache restart test.
+// per-profile catalog reuse is durable, so these tests need an isolated redb: each test
+// opens its own temp store and passes it into its shim's Config (no thread-local seam).
 mod profile_switch_cache_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering as AOrdering};
@@ -15318,6 +15310,7 @@ mod profile_switch_cache_tests {
 
     struct TestStore {
         dir: std::path::PathBuf,
+        store: Arc<plx_nuvio_store::Store>,
     }
 
     impl TestStore {
@@ -15329,15 +15322,16 @@ mod profile_switch_cache_tests {
             ));
             let _ = std::fs::remove_dir_all(&dir);
             let store = plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap();
-            crate::shim_catalog_cache::test_store::STORE
-                .with(|s| *s.borrow_mut() = Some(store));
-            TestStore { dir }
+            TestStore { dir, store }
+        }
+
+        fn cfg(&self) -> Config {
+            Config { store: Some(self.store.clone()), ..Config::default() }
         }
     }
 
     impl Drop for TestStore {
         fn drop(&mut self) {
-            crate::shim_catalog_cache::test_store::STORE.with(|s| *s.borrow_mut() = None);
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -15410,14 +15404,14 @@ mod profile_switch_cache_tests {
     /// catalog pages or its recorded namespace/declarations. Both are reused on a later switch.
     #[test]
     fn another_profiles_durable_rows_survive_an_addon_change() {
-        let _store = TestStore::open();
+        let store = TestStore::open();
         let backend = Arc::new(CountingBackend::new(vec![cat("a/movie/top")], vec![cat("a/movie/top")]));
-        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        let shim = Arc::new(Shim::new(backend.clone(), store.cfg()));
         shim.addons_changed(); // records the active profile's first snapshot
 
         let other_key = crate::shim_catalog_cache::CatalogCache::key("ns-other", "b/movie/top", None);
         shim.catalog_cache.put(&other_key, vec![preview("tt-other")], true);
-        store_profile_catalogs(2, &ProfileCatalogs {
+        shim.store_profile_catalogs(2, &ProfileCatalogs {
             namespace: "ns-other".into(),
             home: vec![cat("b/movie/top")],
             browse: vec![cat("b/movie/top")],
@@ -15429,10 +15423,10 @@ mod profile_switch_cache_tests {
 
         let kept = shim.catalog_cache.get(&other_key).expect("another profile's rows were wiped");
         assert_eq!(kept.rows[0].id, "tt-other");
-        let other = load_profile_catalogs(2).expect("another profile's snapshot was wiped");
+        let other = shim.load_profile_catalogs(2).expect("another profile's snapshot was wiped");
         assert_eq!(other.namespace, "ns-other");
         assert_eq!(other.home[0].key, "b/movie/top");
-        let active = load_profile_catalogs(1).expect("the active profile was not recorded");
+        let active = shim.load_profile_catalogs(1).expect("the active profile was not recorded");
         assert_eq!(
             active.namespace,
             shim.catalog_ns.read().unwrap_or_else(|e| e.into_inner()).clone(),
@@ -15444,13 +15438,13 @@ mod profile_switch_cache_tests {
     /// NOTHING is read from the backend that still describes the outgoing profile.
     #[test]
     fn the_hold_serves_the_target_profiles_cached_catalogs_without_touching_the_backend() {
-        let _store = TestStore::open();
+        let store = TestStore::open();
         let backend = Arc::new(CountingBackend::new(
             vec![cat("out/movie/top")],
             vec![cat("out/movie/top")],
         ));
-        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
-        store_profile_catalogs(2, &ProfileCatalogs {
+        let shim = Arc::new(Shim::new(backend.clone(), store.cfg()));
+        shim.store_profile_catalogs(2, &ProfileCatalogs {
             namespace: "ns-target".into(),
             home: vec![cat("in/movie/top")],
             browse: vec![cat("in/movie/top")],
@@ -15491,11 +15485,11 @@ mod profile_switch_cache_tests {
     // pin that sign-in reuses the switch hold and its addon-sink release.
     #[test]
     fn sign_in_hold_is_raised_for_the_resolved_profile_and_cleared_by_addons_changed() {
-        let _store = TestStore::open();
+        let store = TestStore::open();
         let backend = Arc::new(CountingBackend::new(
             vec![cat("out/movie/top")], vec![cat("out/movie/top")],
         ));
-        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        let shim = Arc::new(Shim::new(backend.clone(), store.cfg()));
         let before = shim.catalog_generation();
         shim.catalogs
             .lock()
@@ -15546,11 +15540,11 @@ mod profile_switch_cache_tests {
     /// newer hold (its generation compare-exchange fails).
     #[test]
     fn an_armed_hold_waits_for_the_watch_pull_to_finish() {
-        let _store = TestStore::open();
+        let store = TestStore::open();
         let backend = Arc::new(CountingBackend::new(
             vec![cat("out/movie/top")], vec![cat("out/movie/top")],
         ));
-        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        let shim = Arc::new(Shim::new(backend.clone(), store.cfg()));
         shim.begin_sign_in_hold(2);
         assert!(shim.switching_profiles());
         assert!(!shim.hold_pull_pending(), "no pull armed yet");
@@ -15584,11 +15578,11 @@ mod profile_switch_cache_tests {
     /// compare failed forever) and let the countdown release ride on fill traffic.
     #[test]
     fn a_catalog_fill_during_the_hold_does_not_stale_the_armed_pull() {
-        let _store = TestStore::open();
+        let store = TestStore::open();
         let backend = Arc::new(CountingBackend::new(
             vec![cat("out/movie/top")], vec![cat("out/movie/top")],
         ));
-        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        let shim = Arc::new(Shim::new(backend.clone(), store.cfg()));
         shim.begin_sign_in_hold(2);
         shim.arm_hold_pull();
         assert!(shim.hold_pull_pending());
@@ -15628,12 +15622,12 @@ mod profile_switch_cache_tests {
     /// still wait rather than landing the empty state.
     #[test]
     fn declarations_without_durable_rows_are_not_paintable() {
-        let _store = TestStore::open();
+        let store = TestStore::open();
         let shim = Arc::new(Shim::new(
             Arc::new(CountingBackend::new(Vec::new(), Vec::new())),
-            Config::default(),
+            store.cfg(),
         ));
-        store_profile_catalogs(2, &ProfileCatalogs {
+        shim.store_profile_catalogs(2, &ProfileCatalogs {
             namespace: "ns-empty".into(),
             home: vec![cat("in/movie/top")],
             browse: vec![cat("in/movie/top")],
@@ -15649,10 +15643,10 @@ mod profile_switch_cache_tests {
     /// landing a successful empty answer that the app would show as "Nothing on this server yet".
     #[test]
     fn a_hubs_read_waits_for_the_hold_and_is_released_when_it_clears() {
-        let _store = TestStore::open();
+        let store = TestStore::open();
         let shim = Arc::new(Shim::new(
             Arc::new(CountingBackend::new(Vec::new(), Vec::new())),
-            Config::default(),
+            store.cfg(),
         ));
         shim.invalidate_for_profile_switch("nuvio-profile-2");
         let (tx, rx) = std::sync::mpsc::channel();
@@ -15684,10 +15678,10 @@ mod profile_switch_cache_tests {
     /// answer, and the timeout does not release the switch hold itself.
     #[test]
     fn a_hubs_read_gives_up_at_the_bounded_switch_deadline() {
-        let _store = TestStore::open();
+        let store = TestStore::open();
         let shim = Arc::new(Shim::new(
             Arc::new(CountingBackend::new(Vec::new(), Vec::new())),
-            Config::default(),
+            store.cfg(),
         ));
         shim.invalidate_for_profile_switch("nuvio-profile-2");
         let (tx, rx) = std::sync::mpsc::channel();
@@ -15770,10 +15764,10 @@ mod switch_durable_rows_tests {
     #[test]
     fn in_progress_for_reads_another_profiles_rows_without_switching_the_active_one() {
         let _watch_rows = watch_rows_serial();
-        let store = test_global_store();
+        let store = temp_test_store();
         let _ = store.remove(plx_nuvio_store::Table::Watch, "state:2");
-        seed_watch_rows(2, "77", 120_000, "Profile 2 resume");
-        let w = WatchState::open(None);
+        seed_watch_rows(&store, 2, "77", 120_000, "Profile 2 resume");
+        let w = WatchState::open_with_store(Some(store.clone()), None);
         let before = (w.get(77).offset_ms, w.in_progress().len());
 
         let rows = w.in_progress_for(2);
@@ -15795,11 +15789,11 @@ mod switch_durable_rows_tests {
     #[test]
     fn the_hold_serves_the_target_profiles_resume_rows_without_a_backend_fetch() {
         let _watch_rows = watch_rows_serial();
-        let store = test_global_store();
+        let store = temp_test_store();
         let _ = store.remove(plx_nuvio_store::Table::Watch, "state:2");
-        seed_watch_rows(2, "77", 120_000, "Profile 2 resume");
+        seed_watch_rows(&store, 2, "77", 120_000, "Profile 2 resume");
         let backend = backend();
-        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        let shim = Arc::new(Shim::new(backend.clone(), Config { store: Some(store.clone()), ..Config::default() }));
         shim.invalidate_for_profile_switch("nuvio-profile-2");
         assert!(shim.switching_profiles());
         let pages_before = backend.pages.load(Ordering::SeqCst);
@@ -15825,12 +15819,12 @@ mod switch_durable_rows_tests {
     #[test]
     fn the_hold_serves_only_the_target_profiles_durable_my_list() {
         let _watch_rows = watch_rows_serial();
-        let store = test_global_store();
+        let store = temp_test_store();
         let key2 = crate::shim_account::durable_library_key("2");
         let key1 = crate::shim_account::durable_library_key("1");
         let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &key2);
         let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &key1);
-        let shim = Arc::new(Shim::new(backend(), Config::default()));
+        let shim = Arc::new(Shim::new(backend(), Config { store: Some(store.clone()), ..Config::default() }));
         shim.invalidate_for_profile_switch("nuvio-profile-2");
 
         // Nothing durable for profile 2: the hold answers empty so the network pull can happen.
@@ -15845,7 +15839,7 @@ mod switch_durable_rows_tests {
             id: "tt-other".into(), type_: "movie".into(), name: "Other profile".into(),
             ..Default::default()
         };
-        crate::shim_account::store_durable_library("1", &[other]);
+        crate::shim_account::store_durable_library(Some(store.as_ref()), "1", &[other]);
         let matrix = MetaPreview {
             id: "tt0133093".into(),
             type_: "movie".into(),
@@ -15855,7 +15849,7 @@ mod switch_durable_rows_tests {
             imdb_rating: Some("8.7".into()),
             ..Default::default()
         };
-        crate::shim_account::store_durable_library("2", &[matrix]);
+        crate::shim_account::store_durable_library(Some(store.as_ref()), "2", &[matrix]);
 
         let entries = shim.my_list_entries(false).unwrap();
         assert_eq!(entries.len(), 1, "only the target profile's row may be served");
@@ -17897,10 +17891,8 @@ mod trailer_tests {
 
     #[test]
     fn synthetic_movie_show_extras_nonempty_from_live_fetch() {
-        // the one redb store is process-wide, so an unrelated test's cached meta
-        // for the same synthetic id must not shadow this fixture's live answer.
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::EnrichCache);
+        // This shim's caches are its own (no store passed), so no other test's cached meta
+        // for the same synthetic id can shadow this fixture's live answer.
         // Synthetic keys have no `Ident` and never populate `metas`, so the
         // live `meta()` fetch is the only way the trailer id is found.
         let backend = Arc::new(TrailerMetaBackend {
@@ -18058,8 +18050,6 @@ mod trailer_tests {
     /// the enrichment cache) caches exactly like a real one.
     #[test]
     fn trailer_tmdb_fallback_is_cached_per_title_including_synthetic_keys() {
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::EnrichCache);
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let backend = Arc::new(TrailerMetaBackend {
             calls: AtomicUsize::new(0),
@@ -18134,8 +18124,6 @@ mod trailer_tests {
     /// `playable_candidates` (a second full pass, pre-cache a second fetch).
     #[test]
     fn prefetch_reuses_the_shelf_candidate_list() {
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::EnrichCache);
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let backend = Arc::new(TrailerMetaBackend {
             calls: AtomicUsize::new(0),
@@ -19285,9 +19273,6 @@ mod synthetic_continue_watching_seed_tests {
     #[test]
     fn the_seed_paints_eight_grouped_cards_once_and_never_watched() {
         let _serial = watch_rows_serial();
-        let store = test_global_store();
-        let _ = store.remove(plx_nuvio_store::Table::Watch, "state:1");
-        let _ = store.remove(plx_nuvio_store::Table::Watch, "state");
         let shim = shim_with_seed_metas();
         let keys = seeded_keys(&shim);
         let _clean = Clean(Arc::clone(&shim), keys);
@@ -19859,14 +19844,14 @@ mod slice4_tests {
         let refs: Vec<&MetaPreview> = tweaked.iter().collect();
         for sort in [CatalogSort::Title, CatalogSort::Rating, CatalogSort::ReleaseDate, CatalogSort::AddedAt] {
             let mut want: Vec<&MetaPreview> = refs.clone();
-            want.sort_by(|a, b| compare_catalog(a, b, sort)); // the old stable comparator sort
-            let got = sort_catalog_rows(&refs, sort);
+            want.sort_by(|a, b| compare_catalog(a, b, sort, None)); // the old stable comparator sort
+            let got = sort_catalog_rows(&refs, sort, None);
             let got_ids: Vec<&str> = got.iter().map(|p| p.id.as_str()).collect();
             let want_ids: Vec<&str> = want.iter().map(|p| p.id.as_str()).collect();
             assert_eq!(got_ids, want_ids, "decorated order must equal the comparator order for {sort:?}");
         }
         // Missing rating/date sorts last; tied tt2/tt3 keep input order.
-        let by_rating = sort_catalog_rows(&refs, CatalogSort::Rating);
+        let by_rating = sort_catalog_rows(&refs, CatalogSort::Rating, None);
         assert_eq!(by_rating.last().unwrap().id, "tt4", "missing rating last");
         assert_eq!(by_rating[0].id, "tt2", "7.5 tie keeps input order…");
         assert_eq!(by_rating[1].id, "tt3", "…tt2 before tt3");

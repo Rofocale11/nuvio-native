@@ -11,14 +11,17 @@
 
 use super::shim_pms::TmdbIdLookup;
 use plx_nuvio_store::Table;
+use std::sync::Arc;
 
 pub(crate) struct PersistentIdLookup<'a, L> {
     inner: &'a L,
+    /// The injected store; `None` is memory-only (no permanent rows read or written).
+    store: Option<Arc<plx_nuvio_store::Store>>,
 }
 
 impl<'a, L> PersistentIdLookup<'a, L> {
-    pub(crate) fn new(inner: &'a L) -> Self {
-        Self { inner }
+    pub(crate) fn new(inner: &'a L, store: Option<Arc<plx_nuvio_store::Store>>) -> Self {
+        Self { inner, store }
     }
 
     /// A permanent row is only meaningful for an IMDb-shaped id. Addon-local ids are not stable
@@ -27,7 +30,7 @@ impl<'a, L> PersistentIdLookup<'a, L> {
         if !id.starts_with("tt") {
             return None;
         }
-        let store = plx_nuvio_store::get()?;
+        let store = self.store.as_deref()?;
         let bytes = store.get(Table::ImdbTmdb, &format!("{prefix}:{id}"))?;
         Some(u64::from_be_bytes(bytes.try_into().ok()?))
     }
@@ -37,7 +40,7 @@ impl<'a, L> PersistentIdLookup<'a, L> {
             return;
         }
         // A durable store failure must never turn a resolved id into a failed detail open.
-        if let Some(store) = plx_nuvio_store::get() {
+        if let Some(store) = self.store.as_deref() {
             let _ = store.put(Table::ImdbTmdb, &format!("{prefix}:{id}"), &tmdb_id.to_be_bytes());
         }
     }
@@ -77,17 +80,16 @@ mod tests {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The global store is empty in most host tests: install the same one-shim-store fixture the
-    /// other persistent-cache tests use. A different test winning the OnceLock is fine — every
-    /// key below is unique to this module.
-    fn install_test_store() {
-        static STORE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        STORE.get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("nuvio-tmdb-ids-test-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            let store = plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap();
-            let _ = plx_nuvio_store::install(store);
-        });
+    /// Each test builds its own temp store and passes it into the lookup it exercises.
+    fn test_store() -> Arc<plx_nuvio_store::Store> {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nuvio-tmdb-ids-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap()
     }
 
     #[derive(Default)]
@@ -116,9 +118,9 @@ mod tests {
     #[test]
     fn an_imdb_id_is_looked_up_once_and_a_different_id_again() {
         let _guard = serial();
-        install_test_store();
+        let store = test_store();
         let lookup = CountingLookup::default();
-        let persistent = PersistentIdLookup::new(&lookup);
+        let persistent = PersistentIdLookup::new(&lookup, Some(store.clone()));
         assert_eq!(persistent.movie_id("tt9900001").unwrap(), Some(1001));
         assert_eq!(persistent.movie_id("tt9900001").unwrap(), Some(1001));
         assert_eq!(lookup.movies.load(Ordering::Relaxed), 1, "the second answer must come from the durable store");
@@ -132,25 +134,23 @@ mod tests {
     #[test]
     fn a_new_wrapper_reads_the_same_permanent_row() {
         let _guard = serial();
-        install_test_store();
+        let store = test_store();
         let lookup = CountingLookup::default();
-        assert_eq!(PersistentIdLookup::new(&lookup).movie_id("tt9900004").unwrap(), Some(1004));
-        assert_eq!(PersistentIdLookup::new(&lookup).movie_id("tt9900004").unwrap(), Some(1004));
+        assert_eq!(PersistentIdLookup::new(&lookup, Some(store.clone())).movie_id("tt9900004").unwrap(), Some(1004));
+        assert_eq!(PersistentIdLookup::new(&lookup, Some(store.clone())).movie_id("tt9900004").unwrap(), Some(1004));
         assert_eq!(lookup.movies.load(Ordering::Relaxed), 1);
-        let Some(store) = plx_nuvio_store::get() else { panic!("the test store is installed") };
         assert_eq!(store.get(Table::ImdbTmdb, "movie:tt9900004").unwrap(), 1004u64.to_be_bytes());
     }
 
     #[test]
     fn a_non_imdb_id_is_never_cached() {
         let _guard = serial();
-        install_test_store();
+        let store = test_store();
         let lookup = CountingLookup::default();
-        let persistent = PersistentIdLookup::new(&lookup);
+        let persistent = PersistentIdLookup::new(&lookup, Some(store.clone()));
         assert_eq!(persistent.movie_id("local:9900003").unwrap(), Some(2003));
         assert_eq!(persistent.movie_id("local:9900003").unwrap(), Some(2003));
         assert_eq!(lookup.movies.load(Ordering::Relaxed), 2, "addon-local ids must not become permanent rows");
-        let Some(store) = plx_nuvio_store::get() else { panic!("the test store is installed") };
         assert_eq!(store.get(Table::ImdbTmdb, "movie:local:9900003"), None);
     }
 }

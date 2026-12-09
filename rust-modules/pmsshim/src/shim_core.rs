@@ -9,10 +9,16 @@ use std::time::Duration;
 /// The PMS machine identifier the shim advertises; stable so the app's per-server caches survive.
 pub const MACHINE_ID: &str = "nuvionative-pmsshim-0001";
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
+    /// The one `nuvio.redb` store this shim owns. The app passes the store it installed at boot;
+    /// `start_on` resolves it at that boot boundary when absent (synthetic boots get the private
+    /// ephemeral store; a normal boot reuses the already-installed store). `None` means no durable
+    /// store was resolved, and every component degrades to in-memory only, as it did when the
+    /// process-wide store had never been installed.
+    pub store: Option<Arc<plx_nuvio_store::Store>>,
     /// Legacy migration directory for old `keys.tsv` / `watch.json` / cache files. Durable state
-    /// lives in the process-wide one `nuvio.redb` store; `None` uses no legacy migration directory.
+    /// lives in the one `nuvio.redb` store above; `None` uses no legacy migration directory.
     pub data_dir: Option<PathBuf>,
     /// A Stremio-compatible streaming server (`http://host:11470`) for `infoHash` streams.
     pub torrent_server: Option<String>,
@@ -42,9 +48,27 @@ pub struct Config {
     pub seed_synthetic_continue_watching: bool,
 }
 
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("store", &self.store.as_ref().map(|_| "<store>"))
+            .field("data_dir", &self.data_dir)
+            .field("torrent_server", &self.torrent_server)
+            .field("p2p_enabled", &self.p2p_enabled)
+            .field("stream_deadline", &self.stream_deadline)
+            .field("stream_grace", &self.stream_grace)
+            .field("token", &self.token)
+            .field("catalog_wait", &self.catalog_wait)
+            .field("synthetic", &self.synthetic)
+            .field("seed_synthetic_continue_watching", &self.seed_synthetic_continue_watching)
+            .finish()
+    }
+}
+
 impl Default for Config {
     fn default() -> Config {
         Config {
+            store: None,
             data_dir: None,
             torrent_server: None,
             p2p_enabled: false,
@@ -85,7 +109,19 @@ pub fn start(backend: Arc<dyn Backend>, cfg: Config, port: u16) -> std::io::Resu
 }
 
 /// [`start`] on an explicit interface (the host bin's `--host`, e.g. to serve a TV on the LAN).
-pub fn start_on(backend: Arc<dyn Backend>, cfg: Config, host: &str, port: u16) -> std::io::Result<Handle> {
+pub fn start_on(backend: Arc<dyn Backend>, mut cfg: Config, host: &str, port: u16) -> std::io::Result<Handle> {
+    // The boot boundary is the one place the process-wide store may be consulted: a caller that
+    // already installed (and passed) its store wins; a synthetic boot gets the private ephemeral
+    // store (installing it if the app's earlier prepare step did not); a normal boot reuses the
+    // already-installed store without opening a second file here. Library code below this seam
+    // only ever sees the injected `Arc`.
+    if cfg.store.is_none() {
+        cfg.store = if cfg.synthetic {
+            plx_nuvio_store::install_ephemeral().ok()
+        } else {
+            plx_nuvio_store::get_arc()
+        };
+    }
     if let Some(d) = &cfg.data_dir {
         std::fs::create_dir_all(d)?;
     }

@@ -19,23 +19,10 @@
 //! written; the caller's existing 30 s backoff governs retries.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plx_stremio::model::MetaPreview;
-
-/// A test-owned store: the ordinary tests must not touch the install's real redb, but a restart
-/// test has to exercise the real durable path. A thread-local keeps that one case isolated.
-// the shim's per-profile catalog snapshots live in `InstallPrefs` beside these
-// rows, and the switch tests have to seed both in the same isolated store.
-#[cfg(test)]
-pub(crate) mod test_store {
-    use std::cell::RefCell;
-    use std::sync::Arc;
-    thread_local! {
-        pub static STORE: RefCell<Option<Arc<plx_nuvio_store::Store>>> = const { RefCell::new(None) };
-    }
-}
 
 /// When a row counts as fresh. Past this age a reader still serves it but revalidates it.
 pub const CATALOG_TTL: Duration = Duration::from_secs(15 * 60);
@@ -60,12 +47,14 @@ struct Inner {
 }
 
 pub struct CatalogCache {
+    /// The injected store; `None` is memory-only.
+    store: Option<Arc<plx_nuvio_store::Store>>,
     inner: Mutex<Inner>,
 }
 
 impl Default for CatalogCache {
     fn default() -> Self {
-        CatalogCache { inner: Mutex::new(Inner::default()) }
+        CatalogCache { store: None, inner: Mutex::new(Inner::default()) }
     }
 }
 
@@ -92,8 +81,8 @@ fn decode_answer(bytes: &[u8]) -> Option<CachedCatalog> {
 }
 
 impl CatalogCache {
-    pub fn open() -> CatalogCache {
-        CatalogCache::default()
+    pub fn open(store: Option<Arc<plx_nuvio_store::Store>>) -> CatalogCache {
+        CatalogCache { store, inner: Mutex::new(Inner::default()) }
     }
 
     /// The key includes the namespace so a configuration change cannot read stale rows, and the
@@ -105,39 +94,14 @@ impl CatalogCache {
     /// Read the raw table, NOT `cache_get`: the envelope's expiry is a maintenance hint, not a
     /// reason to blank a shelf. Freshness is the caller's decision, made from `CachedCatalog::at`.
     fn durable_get(&self, key: &str) -> Option<Vec<u8>> {
-        #[cfg(test)]
-        {
-            return test_store::STORE.with(|s| {
-                s.borrow().as_ref().and_then(|store| {
-                    store.get(plx_nuvio_store::Table::CatalogCache, key)
-                })
-            });
-        }
-        #[cfg(not(test))]
-        {
-            plx_nuvio_store::get()?.get(plx_nuvio_store::Table::CatalogCache, key)
-        }
+        self.store.as_deref()?.get(plx_nuvio_store::Table::CatalogCache, key)
     }
 
     fn durable_put(&self, key: &str, bytes: &[u8]) {
-        #[cfg(test)]
-        {
-            test_store::STORE.with(|s| {
-                if let Some(store) = s.borrow().as_ref() {
-                    let _ = store.cache_put(
-                        plx_nuvio_store::NuvioCache::Catalogs, key, CATALOG_DURABLE_TTL, bytes,
-                    );
-                }
-            });
-            return;
-        }
-        #[cfg(not(test))]
-        {
-            if let Some(store) = plx_nuvio_store::get() {
-                let _ = store.cache_put(
-                    plx_nuvio_store::NuvioCache::Catalogs, key, CATALOG_DURABLE_TTL, bytes,
-                );
-            }
+        if let Some(store) = self.store.as_deref() {
+            let _ = store.cache_put(
+                plx_nuvio_store::NuvioCache::Catalogs, key, CATALOG_DURABLE_TTL, bytes,
+            );
         }
     }
 
@@ -215,7 +179,9 @@ impl CatalogCache {
     /// 50 MiB budget is not spent on answers that can never be read again.
     pub fn clear(&self) {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).rows.clear();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::CatalogCache);
+        if let Some(store) = self.store.as_deref() {
+            let _ = plx_nuvio_store::clear_table_in(store, plx_nuvio_store::Table::CatalogCache);
+        }
     }
 }
 
@@ -229,7 +195,7 @@ mod tests {
 
     #[test]
     fn a_seeded_catalog_is_served_without_touching_the_addon() {
-        let cache = CatalogCache::open();
+        let cache = CatalogCache::open(None);
         let key = CatalogCache::key("ns-1", "addon/movie/top", None);
         assert!(cache.get(&key).is_none());
         cache.put(&key, vec![preview("tt1"), preview("tt2")], true);
@@ -259,16 +225,13 @@ mod tests {
         let key = CatalogCache::key("restart-ns", "addon/movie/top", None);
 
         let store = plx_nuvio_store::Store::open_at(&path).unwrap();
-        test_store::STORE.with(|s| *s.borrow_mut() = Some(store.clone()));
-        let before = CatalogCache::open();
+        let before = CatalogCache::open(Some(store.clone()));
         before.put(&key, vec![preview("tt-persisted")], true);
         drop(before);
         drop(store);
-        test_store::STORE.with(|s| *s.borrow_mut() = None);
 
         let reopened_store = plx_nuvio_store::Store::open_at(&path).unwrap();
-        test_store::STORE.with(|s| *s.borrow_mut() = Some(reopened_store.clone()));
-        let after = CatalogCache::open();
+        let after = CatalogCache::open(Some(reopened_store.clone()));
         let got = after.get(&key).expect("the shelf survived a full store reopen");
         assert_eq!(got.rows[0].id, "tt-persisted");
         assert!(got.exhausted);
@@ -298,7 +261,6 @@ mod tests {
         assert_eq!(marked.rows[0].id, "tt-persisted");
         assert!(now_secs().saturating_sub(marked.at) >= CATALOG_TTL.as_secs() as i64);
 
-        test_store::STORE.with(|s| *s.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -307,7 +269,7 @@ mod tests {
     /// [`CatalogCache::mark_stale`]).
     #[test]
     fn a_stale_mark_does_not_clobber_a_fresher_fill() {
-        let cache = CatalogCache::open();
+        let cache = CatalogCache::open(None);
         let key = CatalogCache::key("ns-race", "addon/movie/top", None);
         cache.put(&key, vec![preview("tt-old")], true);
         let base = cache.get(&key).unwrap();

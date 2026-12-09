@@ -45,6 +45,10 @@ pub type SignInGate = Arc<dyn Fn(u32) + Send + Sync>;
 pub type HoldArm = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Account {
+    /// The shim's injected store (a clone of the `Arc` the boot seam resolved); `None` is the
+    /// memory-only degradation for a shim built without one. Every durable read/write below
+    /// goes through this field — never a process global.
+    store: Option<Arc<plx_nuvio_store::Store>>,
     file: Option<PathBuf>,
     session: Mutex<Option<plx_stremio::nuvio::Session>>,
     pins: Mutex<HashMap<i64, PendingPin>>,
@@ -122,8 +126,8 @@ pub(crate) fn durable_library_key(pid: &str) -> String {
 /// must never turn a successful network pull into a failed request.
 // the switch reads this row; without it a profile pick would always show an empty
 // Watchlist until the network pull landed.
-pub(crate) fn store_durable_library(pid: &str, rows: &[plx_stremio::model::MetaPreview]) {
-    let Some(store) = plx_nuvio_store::get() else { return };
+pub(crate) fn store_durable_library(store: Option<&plx_nuvio_store::Store>, pid: &str, rows: &[plx_stremio::model::MetaPreview]) {
+    let Some(store) = store else { return };
     let Ok(bytes) = serde_json::to_vec(&DurableLibrary {
         at: crate::shim_store::now_secs(),
         rows: rows.to_vec(),
@@ -133,31 +137,31 @@ pub(crate) fn store_durable_library(pid: &str, rows: &[plx_stremio::model::MetaP
 
 /// Read one profile's durable My List envelope, including its real pull time. The boot path needs
 /// the stamp to seed a stale in-memory entry; the switch hold only needs the rows.
-fn load_durable_library_row(pid: &str) -> Option<DurableLibrary> {
-    plx_nuvio_store::get()
+fn load_durable_library_row(store: Option<&plx_nuvio_store::Store>, pid: &str) -> Option<DurableLibrary> {
+    store
         .and_then(|s| s.get(plx_nuvio_store::Table::InstallPrefs, &durable_library_key(pid)))
         .and_then(|b| serde_json::from_slice::<DurableLibrary>(&b).ok())
 }
 
 /// Forget one profile's durable My List mirror. A deleted slot's rows must not survive to be
 /// painted for whoever next occupies the slot — the mirror is keyed by slot, not by person.
-pub(crate) fn remove_durable_library(pid: &str) {
-    if let Some(store) = plx_nuvio_store::get() {
+pub(crate) fn remove_durable_library(store: Option<&plx_nuvio_store::Store>, pid: &str) {
+    if let Some(store) = store {
         let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &durable_library_key(pid));
     }
 }
 
 /// Read one profile's durable My List. A missing or corrupt row is a cache miss, never an error:
 /// when there is no row the switch answers empty and the normal read pulls fresh after the hold.
-pub(crate) fn load_durable_library(pid: &str) -> Vec<plx_stremio::model::MetaPreview> {
-    load_durable_library_row(pid).map(|d| d.rows).unwrap_or_default()
+pub(crate) fn load_durable_library(store: Option<&plx_nuvio_store::Store>, pid: &str) -> Vec<plx_stremio::model::MetaPreview> {
+    load_durable_library_row(store, pid).map(|d| d.rows).unwrap_or_default()
 }
 
 /// Mark a durable row stale after serving it during a switch hold. The rows stay paintable, but the
 /// next normal read revalidates them from the account. `LibraryContext::cached` is deliberately
 /// untouched: the post-hold read must still pull fresh.
-pub(crate) fn mark_durable_library_stale(pid: &str) {
-    let Some(store) = plx_nuvio_store::get() else { return };
+pub(crate) fn mark_durable_library_stale(store: Option<&plx_nuvio_store::Store>, pid: &str) {
+    let Some(store) = store else { return };
     let key = durable_library_key(pid);
     let Some(bytes) = store.get(plx_nuvio_store::Table::InstallPrefs, &key) else { return };
     let Ok(mut durable) = serde_json::from_slice::<DurableLibrary>(&bytes) else { return };
@@ -195,44 +199,45 @@ fn sign_in_profile_slot(roster: Option<&[plx_stremio::nuvio::Profile]>, active: 
 
 /// the whole session document (token, profile, preferences) is one row in the
 /// single redb file, never a second JSON file.
-fn read_session_doc() -> Option<Value> {
-    plx_nuvio_store::get()?
+fn read_session_doc(store: Option<&plx_nuvio_store::Store>) -> Option<Value> {
+    store?
         .get(plx_nuvio_store::Table::AccountSession, "session")
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
 }
 
-fn write_session_doc(value: &Value) -> Result<(), String> {
-    let store = plx_nuvio_store::get().ok_or_else(|| "the single redb store is not open".to_string())?;
+fn write_session_doc(store: Option<&plx_nuvio_store::Store>, value: &Value) -> Result<(), String> {
+    let store = store.ok_or_else(|| "the single redb store is not open".to_string())?;
     let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     store.put(plx_nuvio_store::Table::AccountSession, "session", &bytes)
 }
 
 impl Account {
-    pub fn new(dir: Option<&std::path::Path>, token: &str) -> Account {
+    pub fn new(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&std::path::Path>, token: &str) -> Account {
         let file = dir.map(|d| d.join("nuvio-session.json"));
-        let stored = read_session_doc().or_else(|| {
+        let stored = read_session_doc(store.as_deref()).or_else(|| {
             // One-time migration of the old session file into redb.
             let bytes = std::fs::read(file.as_ref()?).ok()?;
             let value = serde_json::from_slice::<Value>(&bytes).ok()?;
-            let _ = write_session_doc(&value);
+            let _ = write_session_doc(store.as_deref(), &value);
             Some(value)
         });
-        Self::from_stored(dir, token, stored, false)
+        Self::from_stored(store, dir, token, stored, false)
     }
 
     /// a synthetic boot must start signed out even when this TV has a real
     /// household session in the single store. It answers the same local routes but never reads
     /// that session, never writes the prefs/PIN tables and never starts a Nuvio login.
-    pub fn new_synthetic(dir: Option<&std::path::Path>, token: &str) -> Account {
-        Self::from_stored(dir, token, None, true)
+    pub fn new_synthetic(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&std::path::Path>, token: &str) -> Account {
+        Self::from_stored(store, dir, token, None, true)
     }
 
-    fn from_stored(dir: Option<&std::path::Path>, token: &str, stored: Option<Value>, synthetic: bool) -> Account {
+    fn from_stored(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&std::path::Path>, token: &str, stored: Option<Value>, synthetic: bool) -> Account {
         let file = dir.map(|d| d.join("nuvio-session.json"));
         let session = stored.as_ref().and_then(session_from_json);
         let profile = stored.as_ref().and_then(|v| v["profile_id"].as_str()).filter(|s| s.parse::<u32>().is_ok_and(|n| n > 0)).map(str::to_string);
         let prefs = stored.as_ref().and_then(|v| v.get("preferences").and_then(|p| p.as_object()).cloned()).unwrap_or_default();
         Account {
+            store,
             file,
             session: Mutex::new(session),
             pins: Mutex::new(HashMap::new()),
@@ -268,7 +273,7 @@ impl Account {
         let session = self.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let profile = self.library.lock().unwrap_or_else(|e| e.into_inner()).profile.clone();
         let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        save_session_file(session.as_ref(), profile.as_deref(), &prefs)
+        save_session_file(self.store.as_deref(), session.as_ref(), profile.as_deref(), &prefs)
     }
 
     /// Publish the active profile's prefs as its native settings blob.
@@ -403,7 +408,7 @@ impl Account {
         let _writing = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let profile = if s.is_some() { self.library.lock().unwrap_or_else(|e| e.into_inner()).profile.clone() } else { None };
         let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        save_session_file(s, profile.as_deref(), &prefs)
+        save_session_file(self.store.as_deref(), s, profile.as_deref(), &prefs)
     }
 
     fn save(&self, s: Option<&plx_stremio::nuvio::Session>) {
@@ -449,7 +454,7 @@ impl Account {
         // Recovery for a forgotten TV PIN: signing out clears every local verifier. Re-signing
         // in still needs the account's QR approval on a phone, so a person holding only the TV
         // remote cannot remove a lock this way; the account owner can always get back in.
-        if let Some(store) = plx_nuvio_store::get() {
+        if let Some(store) = self.store.as_deref() {
             for index in 1..=plx_stremio::nuvio::MAX_PROFILES {
                 plx_nuvio_store::pins::remove(store, index)?;
             }
@@ -510,7 +515,7 @@ impl Account {
         // revalidate off-thread, the same stale-while-revalidate contract the catalog cache uses.
         // A missing row still pulls inline — that is a first sign-in, not a relaunch.
         if !refresh {
-            if let Some(durable) = load_durable_library_row(&pid) {
+            if let Some(durable) = load_durable_library_row(self.store.as_deref(), &pid) {
                 let stale = Instant::now()
                     .checked_sub(LIBRARY_TTL + Duration::from_secs(1))
                     .unwrap_or_else(Instant::now);
@@ -549,7 +554,7 @@ impl Account {
         // paint this list during the hold, without seeding the in-memory cache with another viewer.
         // Written with no lock held and keyed by pid, so it is correct for this profile even
         // if the switch moved on meanwhile.
-        store_durable_library(&pid, &rows);
+        store_durable_library(self.store.as_deref(), &pid, &rows);
         publish_saved_library(&self.library, &pid, generation, Some(revision), rows.clone(), false);
         Ok(rows)
     }
@@ -569,8 +574,9 @@ impl Account {
         let library = Arc::clone(&self.library);
         let watching = Arc::clone(&self.library);
         let watching_pid = pid.clone();
+        let store = self.store.clone();
         let spawned = plx_base::task::spawn("nuvio-library-revalidate", move || {
-            refresh_library_from_account(session, pid, library, generation, revision, label);
+            refresh_library_from_account(store, session, pid, library, generation, revision, label);
         });
         if spawned.is_none() {
             // The OS refused the thread (`task::spawn` has already logged the refusal): the
@@ -624,7 +630,7 @@ impl Account {
         }
         // a confirmed add/remove is the freshest list this profile has; persist it
         // for the next switch hold too.
-        store_durable_library(&pid, &rows);
+        store_durable_library(self.store.as_deref(), &pid, &rows);
         publish_saved_library(&self.library, &pid, generation, None, rows, true);
         plx_stremio::nuvio::log_account_event(if saved { "nuvio: My List add confirmed" } else { "nuvio: My List remove confirmed" });
         Ok(())
@@ -823,7 +829,7 @@ impl Account {
                 plx_stremio::nuvio::log_account_event(
                     "nuvio: TV PIN reset refused — the QR reset arm had expired");
             } else if approved_same_account {
-                if let Some(store) = plx_nuvio_store::get() {
+                if let Some(store) = self.store.as_deref() {
                     let _ = plx_nuvio_store::pins::remove(store, index);
                 }
                 plx_stremio::nuvio::log_account_event(&format!(
@@ -969,7 +975,7 @@ impl Account {
         };
         let catalog = plx_stremio::nuvio::avatar_catalog().unwrap_or_default();
         let base = plx_stremio::nuvio::config().backend_url;
-        let store = plx_nuvio_store::get();
+        let store = self.store.as_deref();
         let body = shim_profiles::home_users(&profiles, &catalog, &base, &self.token, &|index| {
             store.and_then(|s| plx_nuvio_store::pins::get(s, index)).is_some()
         });
@@ -991,7 +997,7 @@ impl Account {
         if !(1..=plx_stremio::nuvio::MAX_PROFILES).contains(&index) {
             return Err("invalid profile index".into());
         }
-        let Some(store) = plx_nuvio_store::get() else { return Err("the single store is not open".into()) };
+        let Some(store) = self.store.as_deref() else { return Err("the single store is not open".into()) };
         let result = match pin {
             Some(p) => {
                 let verifier = plx_nuvio_store::pins::PinVerifier::new(p)
@@ -1023,13 +1029,13 @@ impl Account {
     }
 
     pub fn pin_locked(&self, index: u32) -> bool {
-        plx_nuvio_store::get().and_then(|s| plx_nuvio_store::pins::get(s, index)).is_some()
+        self.store.as_deref().and_then(|s| plx_nuvio_store::pins::get(s, index)).is_some()
     }
 
     /// Does this PIN open the slot? A slot with no verifier accepts any digits — there is nothing
     /// to check, and the account's advisory flag must never lock the only profile out.
     pub fn pin_allows(&self, index: u32, pin: Option<&str>) -> bool {
-        match plx_nuvio_store::get().and_then(|s| plx_nuvio_store::pins::get(s, index)) {
+        match self.store.as_deref().and_then(|s| plx_nuvio_store::pins::get(s, index)) {
             None => true,
             Some(verifier) => pin.is_some_and(|p| verifier.verify(p)),
         }
@@ -1098,12 +1104,13 @@ impl Account {
         // `shim_core` start_on fallback pattern): the generation above has already been
         // armed, so silently dropping the worker would leave this load unresolved until
         // some later route happened to re-trigger it.
-        let (spawn_session, spawn_profile, spawn_library, spawn_prefs, spawn_write_lock, spawn_sink, spawn_watch_sink, spawn_hold_arm) = (
+        let (spawn_session, spawn_profile, spawn_library, spawn_prefs, spawn_write_lock, spawn_store, spawn_sink, spawn_watch_sink, spawn_hold_arm) = (
             session.clone(),
             profile.clone(),
             Arc::clone(&library),
             Arc::clone(&prefs),
             Arc::clone(&write_lock),
+            self.store.clone(),
             Arc::clone(&sink),
             watch_sink.clone(),
             hold_arm.clone(),
@@ -1111,7 +1118,7 @@ impl Account {
         let spawned = std::thread::Builder::new().name("pmsshim-profile".into()).spawn(move || {
             run_profile_load(
                 spawn_session, spawn_profile, previous, generation, explicit,
-                spawn_library, spawn_prefs, spawn_write_lock, spawn_sink, spawn_watch_sink, spawn_hold_arm,
+                spawn_library, spawn_prefs, spawn_write_lock, spawn_store, spawn_sink, spawn_watch_sink, spawn_hold_arm,
             );
         });
         if let Err(e) = spawned {
@@ -1120,7 +1127,7 @@ impl Account {
             ));
             run_profile_load(
                 session, profile, previous, generation, explicit,
-                library, prefs, write_lock, sink, watch_sink, hold_arm,
+                library, prefs, write_lock, self.store.clone(), sink, watch_sink, hold_arm,
             );
         }
     }
@@ -1143,8 +1150,9 @@ impl Account {
                 .and_then(|p| p.first().map(|p| p.id.clone()))
         });
         let library = Arc::clone(&self.library);
+        let store = self.store.clone();
         let _ = plx_base::task::spawn("nuvio-signin-library", move || {
-            refresh_library_from_account(session, pid, library, generation, revision, "nuvio: sign-in — My List pulled");
+            refresh_library_from_account(store, session, pid, library, generation, revision, "nuvio: sign-in — My List pulled");
         });
     }
 }
@@ -1165,6 +1173,7 @@ fn run_profile_load(
     library: Arc<Mutex<LibraryContext>>,
     prefs: Arc<Mutex<serde_json::Map<String, Value>>>,
     write_lock: Arc<Mutex<()>>,
+    store: Option<Arc<plx_nuvio_store::Store>>,
     sink: AddonSink,
     watch_sink: Option<WatchSink>,
     hold_arm: Option<HoldArm>,
@@ -1185,14 +1194,14 @@ fn run_profile_load(
     let _writing = write_lock.lock().unwrap_or_else(|e| e.into_inner());
     let p = incoming.unwrap_or_else(|| prefs.lock().unwrap_or_else(|e| e.into_inner()).clone());
     *prefs.lock().unwrap_or_else(|e| e.into_inner()) = p.clone();
-    if let Err(e) = save_session_file(Some(&session), Some(&pid), &p) {
+    if let Err(e) = save_session_file(store.as_deref(), Some(&session), Some(&pid), &p) {
         log_prefs_error(&e);
     }
     // The sink's merge path pulls the account's resume points, which wants `library`:
     // drop the guard first or the two deadlock.
     drop(context);
     activate_loaded_profile(
-        &library, generation, index, &prefs, &sink, watch_sink, hold_arm,
+        store.as_deref(), &library, generation, index, &prefs, &sink, watch_sink, hold_arm,
         || plx_stremio::nuvio::addons(&session, &pid),
     );
 }
@@ -1242,6 +1251,7 @@ fn publish_saved_library(
 /// the rows to the in-memory cache only while the profile load that asked for them is still the
 /// current one. `label` is logged on success; faults go through the account's failure logger.
 fn refresh_library_from_account(
+    store: Option<Arc<plx_nuvio_store::Store>>,
     session: plx_stremio::nuvio::Session,
     pid: String,
     library: Arc<Mutex<LibraryContext>>,
@@ -1252,7 +1262,7 @@ fn refresh_library_from_account(
     match plx_stremio::nuvio::saved_library(&session, &pid) {
         Ok(rows) => {
             // Persist first: this is the mirror a later boot or switch paints from.
-            store_durable_library(&pid, &rows);
+            store_durable_library(store.as_deref(), &pid, &rows);
             let mut c = library.lock().unwrap_or_else(|e| e.into_inner());
             if c.generation != generation || c.revision != revision
                 || c.profile.as_deref() != Some(pid.as_str())
@@ -1316,6 +1326,7 @@ fn sync_settings_in(session: &plx_stremio::nuvio::Session, index: u32, fresh: bo
 // would hide the ordering this fn exists to pin.
 #[allow(clippy::too_many_arguments)]
 fn activate_loaded_profile<F>(
+    store: Option<&plx_nuvio_store::Store>,
     library: &Mutex<LibraryContext>,
     generation: u64,
     index: u32,
@@ -1350,7 +1361,7 @@ fn activate_loaded_profile<F>(
         // overrides are applied. The boot probe reads the account's rows and must compare like
         // with like, or a viewer's local toggle would force a full account re-fetch every launch.
         let account_fp = plx_stremio::nuvio::addon_set_fingerprint(&addons);
-        if let Some(store) = plx_nuvio_store::get() {
+        if let Some(store) = store {
             let _ = store.put(plx_nuvio_store::Table::InstallPrefs, "account_addons_fp", account_fp.as_bytes());
         }
         let mut set = plx_stremio::addons::AddonSet { addons };
@@ -1428,16 +1439,14 @@ mod tests {
     }
     use std::sync::atomic::AtomicU64;
 
-    /// the old tests gave each case its own files. The one redb store is
-    /// process-wide, so take the shared serial lock and clear the table under test instead.
-    fn install_test_store() {
-        static STORE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        STORE.get_or_init(|| {
-            let dir = std::env::temp_dir().join(format!("nuvio-shim-test-store-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            let store = plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap();
-            let _ = plx_nuvio_store::install(store);
-        });
+    /// Each test passes its own temp store into the account it builds: no process-wide
+    /// install, so one test's session/PIN rows can never leak into another's account.
+    fn test_store() -> Arc<plx_nuvio_store::Store> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("nuvio-account-test-store-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap()
     }
 
     /// A directory of this test's own: the process id alone is shared by every test in the
@@ -1461,8 +1470,9 @@ mod tests {
     /// inherit that identity, start a login, or push progress to it.
     #[test]
     fn synthetic_account_is_signed_out_and_cannot_write_account_state() {
+        let store = test_store();
         let dir = temp_dir();
-        let account = super::Account::new_synthetic(Some(&dir), "tok");
+        let account = super::Account::new_synthetic(Some(store.clone()), Some(&dir), "tok");
         assert!(!account.signed_in(), "synthetic boots never inherit a stored session");
         assert!(account.push_watch_progress(&[]).is_err(), "no session means no account push");
 
@@ -1482,8 +1492,9 @@ mod tests {
     /// appeared and the app used the single default profile.
     #[test]
     fn home_users_answers_the_wrapper_object_the_client_parses() {
+        let store = test_store();
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         let req = crate::shim_http::Request {
             method: "GET".into(),
             path: "/api/v2/home/users".into(),
@@ -1506,9 +1517,9 @@ mod tests {
     #[test]
     fn only_a_tv_verifier_locks_a_profile() {
         let _serial = serial();
-        install_test_store();
+        let store = test_store();
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         assert!(account.pin_allows(1, None));
         assert!(account.pin_allows(1, Some("whatever")));
         assert!(!account.pin_locked(1));
@@ -1528,9 +1539,9 @@ mod tests {
     #[test]
     fn setting_a_pin_disarms_an_armed_reset_for_the_same_slot() {
         let _serial = serial();
-        install_test_store();
+        let store = test_store();
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         account.set_pin(2, Some("4821")).unwrap();
         account.arm_pin_reset(2).unwrap();
         account.set_pin(2, Some("9357")).unwrap();
@@ -1553,9 +1564,9 @@ mod tests {
     #[test]
     fn arming_a_pin_reset_keeps_the_lock_until_qr_approval() {
         let _serial = serial();
-        install_test_store();
+        let store = test_store();
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         account.set_pin(2, Some("4821")).unwrap();
         assert!(account.arm_pin_reset(2).is_ok());
         assert!(account.pin_locked(2), "a link to a QR is not proof of account ownership");
@@ -1565,8 +1576,9 @@ mod tests {
 
     #[test]
     fn a_switch_uuid_outside_slots_one_to_six_is_refused() {
+        let store = test_store();
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         let req = crate::shim_http::Request {
             method: "POST".into(),
             path: "/api/v2/home/users/nuvio-profile-7/switch".into(),
@@ -1609,11 +1621,10 @@ mod tests {
     #[test]
     fn qr_approval_fires_the_sign_in_gate_once_with_the_resolved_profile_slot() {
         let _serial = serial();
-        install_test_store();
-        let store = plx_nuvio_store::get().unwrap();
+        let store = test_store();
         let _ = store.remove(plx_nuvio_store::Table::AccountSession, "session");
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         account.library.lock().unwrap_or_else(|e| e.into_inner()).profile = Some("3".into());
         let calls = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&calls);
@@ -1652,30 +1663,30 @@ mod tests {
     #[test]
     fn try_save_persists_the_session_row() {
         let _serial = serial();
-        install_test_store();
-        let _ = plx_nuvio_store::get().unwrap().remove(plx_nuvio_store::Table::AccountSession, "session");
+        let store = test_store();
+        let _ = store.remove(plx_nuvio_store::Table::AccountSession, "session");
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         let session = plx_stremio::nuvio::Session {
             access_token: "tok-try".into(), refresh_token: "refresh".into(), user_id: "u".into(),
             expires_at_unix: (crate::shim_store::now_secs() + 3600) as u64,
         };
         account.try_save(Some(&session)).expect("the session row must persist");
-        let bytes = plx_nuvio_store::get().unwrap().get(plx_nuvio_store::Table::AccountSession, "session").expect("session row should be written");
+        let bytes = store.get(plx_nuvio_store::Table::AccountSession, "session").expect("session row should be written");
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["access_token"], "tok-try");
         // Leave the shared store as found: later tests open accounts over this same row.
-        let _ = plx_nuvio_store::get().unwrap().remove(plx_nuvio_store::Table::AccountSession, "session");
+        let _ = store.remove(plx_nuvio_store::Table::AccountSession, "session");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn user_profile_put_persists_prefs_without_session() {
         let _serial = serial();
-        install_test_store();
-        let _ = plx_nuvio_store::get().unwrap().remove(plx_nuvio_store::Table::AccountSession, "session");
+        let store = test_store();
+        let _ = store.remove(plx_nuvio_store::Table::AccountSession, "session");
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         let req = crate::shim_http::Request {
             method: "PUT".into(),
             path: "/api/v2/user/profile".into(),
@@ -1685,7 +1696,7 @@ mod tests {
         };
         // segs passed via handle path; call user_profile directly through handle dispatch.
         let _ = account.handle(&req, &["user", "profile"]);
-        let bytes = plx_nuvio_store::get().unwrap().get(plx_nuvio_store::Table::AccountSession, "session").expect("session row should be written");
+        let bytes = store.get(plx_nuvio_store::Table::AccountSession, "session").expect("session row should be written");
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["preferences"]["defaultAudioLanguage"], "fr");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1696,9 +1707,9 @@ mod tests {
     #[test]
     fn the_account_user_answers_the_seated_profiles_identity() {
         let _serial = serial();
-        install_test_store();
+        let store = test_store();
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         account.library.lock().unwrap_or_else(|e| e.into_inner()).profile = Some("3".into());
         let req = Request {
             method: "GET".into(), path: "/api/v2/user".into(),
@@ -1718,9 +1729,9 @@ mod tests {
     #[test]
     fn the_account_user_mirrors_the_subtitle_language_into_the_playback_profile() {
         let _serial = serial();
-        install_test_store();
+        let store = test_store();
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         account
             .prefs
             .lock()
@@ -1744,9 +1755,9 @@ mod tests {
     #[test]
     fn no_named_audio_language_means_original() {
         let _serial = serial();
-        install_test_store();
+        let store = test_store();
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         assert_eq!(account.audio_language(), crate::shim_probe::AudioLanguage::Original);
         {
             let mut prefs = account.prefs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1770,9 +1781,9 @@ mod tests {
     #[test]
     fn the_features_route_grants_only_the_two_markers_we_publish() {
         let _serial = serial();
-        install_test_store();
+        let store = test_store();
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         let req = Request {
             method: "GET".into(),
             path: "/api/v2/features".into(),
@@ -1798,17 +1809,17 @@ mod tests {
     #[test]
     fn signing_out_removes_the_session_file_and_its_preferences() {
         let _serial = serial();
-        install_test_store();
-        let _ = plx_nuvio_store::get().unwrap().remove(plx_nuvio_store::Table::AccountSession, "session");
+        let store = test_store();
+        let _ = store.remove(plx_nuvio_store::Table::AccountSession, "session");
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         account.set_addon_enabled("https://addon.example/manifest.json", false);
         account.set_pin(2, Some("4821")).unwrap();
         assert!(account.pin_locked(2), "the lock must exist before sign-out");
-        assert!(plx_nuvio_store::get().unwrap().get(plx_nuvio_store::Table::AccountSession, "session").is_some(), "the write must land first");
+        assert!(store.get(plx_nuvio_store::Table::AccountSession, "session").is_some(), "the write must land first");
         account.sign_out().unwrap();
         assert!(
-            plx_nuvio_store::get().unwrap().get(plx_nuvio_store::Table::AccountSession, "session").is_none(),
+            store.get(plx_nuvio_store::Table::AccountSession, "session").is_none(),
             "a signed-out install keeps no preferences"
         );
         assert!(!account.pin_locked(2), "sign-out is the forgotten-PIN recovery path");
@@ -1839,7 +1850,7 @@ mod tests {
         let arm_order = Arc::clone(&order);
         let arm: HoldArm = Arc::new(move || arm_order.lock().unwrap().push("arm"));
 
-        activate_loaded_profile(&library, 7, 1, &prefs, &sink, Some(watch), Some(arm), || Ok(vec![test_addon()]));
+        activate_loaded_profile(None, &library, 7, 1, &prefs, &sink, Some(watch), Some(arm), || Ok(vec![test_addon()]));
 
         // Arm first: the sink's hold release is deferred until the pull that follows
         // this install finishes, so the first paint carries the merged CW.
@@ -1860,7 +1871,7 @@ mod tests {
         let arm_order = Arc::clone(&order);
         let arm: HoldArm = Arc::new(move || arm_order.lock().unwrap().push("arm"));
 
-        activate_loaded_profile(&library, 7, 1, &prefs, &sink, Some(watch), Some(arm), || Ok(Vec::new()));
+        activate_loaded_profile(None, &library, 7, 1, &prefs, &sink, Some(watch), Some(arm), || Ok(Vec::new()));
 
         // Nothing installed, but the arm still fires before the pull so its finish
         // releases the hold instead of the watchdog.
@@ -1878,7 +1889,7 @@ mod tests {
         let watch_order = Arc::clone(&order);
         let watch: WatchSink = Arc::new(move |_| watch_order.lock().unwrap().push("watch"));
 
-        activate_loaded_profile(&library, 7, 1, &prefs, &sink, Some(watch), None,
+        activate_loaded_profile(None, &library, 7, 1, &prefs, &sink, Some(watch), None,
             || -> plx_stremio::model::Result<Vec<plx_stremio::model::Addon>> {
                 panic!("a superseded load must not fetch")
             });
@@ -1899,7 +1910,7 @@ mod tests {
         let watch: WatchSink = Arc::new(move |_| watch_order.lock().unwrap().push("watch"));
         let newer = Arc::clone(&library);
 
-        activate_loaded_profile(&library, 7, 1, &prefs, &sink, Some(watch), None, move || {
+        activate_loaded_profile(None, &library, 7, 1, &prefs, &sink, Some(watch), None, move || {
             newer.lock().unwrap().generation = 8;
             Ok(vec![test_addon()])
         });
@@ -1913,14 +1924,14 @@ mod tests {
     #[test]
     fn a_saved_addon_disable_survives_a_restart() {
         let _serial = serial();
-        install_test_store();
+        let store = test_store();
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         account.set_addon_enabled(plx_stremio::addons::OPENSUBTITLES_URL, false);
 
         let backend = Arc::new(crate::shim_backend::AddonBackend::new(plx_stremio::addons::AddonSet::defaults()));
         assert!(!backend.snapshot().addons[1].disabled, "the durable set starts enabled");
-        let _handle = crate::shim_core::start(backend.clone(), crate::shim_core::Config::default(), 0)
+        let _handle = crate::shim_core::start(backend.clone(), crate::shim_core::Config { store: Some(store.clone()), ..crate::shim_core::Config::default() }, 0)
             .expect("bind loopback");
 
         assert!(
@@ -1936,12 +1947,11 @@ mod tests {
     #[test]
     fn a_relaunch_paints_my_list_from_the_durable_row_without_an_account_read() {
         let _serial = serial();
-        install_test_store();
-        let store = plx_nuvio_store::get().unwrap();
+        let store = test_store();
         let key = durable_library_key("1");
         let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &key);
         let dir = temp_dir();
-        let account = super::Account::new(Some(&dir), "tok");
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
         let session = plx_stremio::nuvio::Session {
             access_token: "tok".into(), refresh_token: "refresh".into(), user_id: "u".into(),
             expires_at_unix: (crate::shim_store::now_secs() + 3600) as u64,
@@ -1949,7 +1959,7 @@ mod tests {
         account.save(Some(&session));
         *account.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
         account.library.lock().unwrap_or_else(|e| e.into_inner()).profile = Some("1".into());
-        store_durable_library("1", &[plx_stremio::model::MetaPreview {
+        store_durable_library(Some(store.as_ref()), "1", &[plx_stremio::model::MetaPreview {
             id: "tt-durable".into(), type_: "movie".into(), name: "Durable".into(),
             ..Default::default()
         }]);
@@ -2022,6 +2032,7 @@ pub(crate) fn log_failure(stage: &str, error: &plx_stremio::model::Error) {
 /// the session document is one row in the single redb file. The JSON shape is
 /// unchanged, so a session migrated from the old file means exactly what it did before.
 fn save_session_file(
+    store: Option<&plx_nuvio_store::Store>,
     session: Option<&plx_stremio::nuvio::Session>,
     profile: Option<&str>,
     prefs: &serde_json::Map<String, Value>,
@@ -2033,14 +2044,14 @@ fn save_session_file(
             // Never write `null` over the id already in redb: the next boot would reset the
             // account to profile 1 after nothing but a language change.
             let stored_profile = profile.map(str::to_string).or_else(|| {
-                read_session_doc()?.get("profile_id").and_then(Value::as_str).map(str::to_string)
+                read_session_doc(store)?.get("profile_id").and_then(Value::as_str).map(str::to_string)
             });
             value["profile_id"] = json!(stored_profile);
             value["preferences"] = Value::Object(prefs.clone());
-            write_session_doc(&value)
+            write_session_doc(store, &value)
         }
         None if prefs.is_empty() => {
-            if let Some(store) = plx_nuvio_store::get() {
+            if let Some(store) = store {
                 store.remove(plx_nuvio_store::Table::AccountSession, "session")
             } else {
                 Ok(())
@@ -2049,7 +2060,7 @@ fn save_session_file(
         None => {
             let mut value = serde_json::Map::new();
             value.insert("preferences".to_string(), Value::Object(prefs.clone()));
-            write_session_doc(&Value::Object(value))
+            write_session_doc(store, &Value::Object(value))
         }
     }
 }

@@ -257,16 +257,32 @@ pub(crate) fn boot() {
     // shim's key table, watch state and account session land in the SAME file as the canonical
     // session record (the storage backend opens it lazily on its first call).
     // a synthetic boot already has a private empty store; never open the real one.
-    if synthetic {
+    // The Arc returned here is the one the shim is opened with (below): the boot
+    // seam resolves the store once and hands ownership to the shim, instead of the
+    // shim re-reading the process-wide handle per component.
+    let store: Option<Arc<plx_nuvio_store::Store>> = if synthetic {
         log("nuvio: synthetic store in use — no household records opened");
+        match plx_nuvio_store::install_ephemeral() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                log(&format!("nuvio: synthetic store unavailable: {e}"));
+                None
+            }
+        }
     } else {
         match plx_nuvio_store::install_default() {
-            Ok(_) => log("nuvio: single redb store opened"),
-            Err(e) => log(&format!("nuvio: redb store unavailable: {e}")),
+            Ok(s) => {
+                log("nuvio: single redb store opened");
+                Some(s)
+            }
+            Err(e) => {
+                log(&format!("nuvio: redb store unavailable: {e}"));
+                None
+            }
         }
-    }
+    };
     let settings_path = data.join("settings.json");
-    let settings: Settings = plx_nuvio_store::get()
+    let settings: Settings = store.as_deref()
         .and_then(|s| s.get(plx_nuvio_store::Table::LocalSettings, "settings"))
         .and_then(|b| serde_json::from_slice(&b).ok())
         .or_else(|| {
@@ -274,15 +290,16 @@ pub(crate) fn boot() {
             // settings file. `config()` below forces P2P off regardless.
             if synthetic { return None; }
             let from_file = std::fs::read(&settings_path).ok().and_then(|b| serde_json::from_slice(&b).ok());
-            if let (Some(store), Some(value)) = (plx_nuvio_store::get(), from_file.as_ref()) {
+            if let (Some(s), Some(value)) = (store.as_deref(), from_file.as_ref()) {
                 if let Ok(bytes) = serde_json::to_vec(value) {
-                    let _ = store.put(plx_nuvio_store::Table::LocalSettings, "settings", &bytes);
+                    let _ = s.put(plx_nuvio_store::Table::LocalSettings, "settings", &bytes);
                 }
             }
             from_file
         })
         .unwrap_or_default();
     let cfg = plx_pmsshim::Config {
+        store: store.clone(),
         data_dir: Some(data.join("shim")),
         torrent_server: settings.torrent_server.clone(),
         // the persisted Settings switch is now authoritative, but the engine is
@@ -405,6 +422,7 @@ pub(crate) fn boot() {
     if let Some(addons) = addons {
         // Off the boot path: manifests an import could not carry, and a streaming server on this TV.
         let need_server = settings.enable_torrents && settings.torrent_server.is_none();
+        let boot_store = store.clone();
         let _ = plx_base::task::spawn("nuvio-boot", move || {
             if fresh_import {
                 let mut set = (*addons.snapshot()).clone();
@@ -421,13 +439,13 @@ pub(crate) fn boot() {
             // path a sign-in or profile pick uses, which clears the caches and re-warms Home.
             if shim.account.signed_in() {
                 if let Some(fp) = shim.account.account_addons_fingerprint() {
-                    match plx_nuvio_store::get()
+                    match boot_store.as_deref()
                         .and_then(|s| s.get(plx_nuvio_store::Table::InstallPrefs, "account_addons_fp"))
                     {
                         None => {
                             // First run of this feature: seed the baseline from the set we booted with.
-                            if let Some(store) = plx_nuvio_store::get() {
-                                let _ = store.put(plx_nuvio_store::Table::InstallPrefs, "account_addons_fp", fp.as_bytes());
+                            if let Some(s) = boot_store.as_deref() {
+                                let _ = s.put(plx_nuvio_store::Table::InstallPrefs, "account_addons_fp", fp.as_bytes());
                             }
                         }
                         Some(old) if old != fp.as_bytes() => {

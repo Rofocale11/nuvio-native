@@ -48,19 +48,22 @@ struct Inner {
 /// One cache for the whole shim. Rows are shared as `Arc<Vec<_>>` so a reader never copies a list
 /// under the lock; the redb table does the persistence and applies the 50 MiB budget's shedding.
 pub struct SubtitleCache {
+    /// The injected store; `None` is memory-only (the tests that pass `None` stay isolated
+    /// from every other test's durable rows by construction, not by a cfg(test) fork).
+    store: Option<Arc<plx_nuvio_store::Store>>,
     inner: Mutex<Inner>,
     flight: crate::shim_flight::Flight,
 }
 
 impl Default for SubtitleCache {
     fn default() -> Self {
-        SubtitleCache { inner: Mutex::new(Inner::default()), flight: crate::shim_flight::Flight::default() }
+        SubtitleCache { store: None, inner: Mutex::new(Inner::default()), flight: crate::shim_flight::Flight::default() }
     }
 }
 
 impl SubtitleCache {
-    pub fn open() -> Arc<SubtitleCache> {
-        Arc::new(SubtitleCache::default())
+    pub fn open(store: Option<Arc<plx_nuvio_store::Store>>) -> Arc<SubtitleCache> {
+        Arc::new(SubtitleCache { store, ..SubtitleCache::default() })
     }
 
     /// The redb key for one item. The type is part of it: a movie and a show can share an id.
@@ -72,31 +75,13 @@ impl SubtitleCache {
         if empty { EMPTY_TTL } else { CANDIDATE_TTL }
     }
 
-    /// The process-wide redb store is shared by every unit test in this crate, so a row one test
-    /// writes would silently answer another test's shim. Unit tests therefore keep the cache in
-    /// memory only; the production build reads and writes the durable table.
     fn durable_get(&self, key: &str) -> Option<Vec<u8>> {
-        #[cfg(test)]
-        {
-            let _ = key;
-            None
-        }
-        #[cfg(not(test))]
-        {
-            plx_nuvio_store::get()?.cache_get(plx_nuvio_store::NuvioCache::Subtitles, key)
-        }
+        self.store.as_deref()?.cache_get(plx_nuvio_store::NuvioCache::Subtitles, key)
     }
 
     fn durable_put(&self, key: &str, bytes: &[u8], ttl: Duration) {
-        #[cfg(test)]
-        {
-            let _ = (key, bytes, ttl);
-        }
-        #[cfg(not(test))]
-        {
-            if let Some(store) = plx_nuvio_store::get() {
-                let _ = store.cache_put(plx_nuvio_store::NuvioCache::Subtitles, key, ttl, bytes);
-            }
+        if let Some(store) = self.store.as_deref() {
+            let _ = store.cache_put(plx_nuvio_store::NuvioCache::Subtitles, key, ttl, bytes);
         }
     }
 
@@ -174,7 +159,9 @@ impl SubtitleCache {
     pub fn clear(&self) {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).faults.clear();
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).rows.clear();
-        plx_nuvio_store::clear_table(plx_nuvio_store::Table::SubtitleCache);
+        if let Some(store) = self.store.as_deref() {
+            let _ = plx_nuvio_store::clear_table_in(store, plx_nuvio_store::Table::SubtitleCache);
+        }
     }
 }
 
@@ -215,7 +202,7 @@ mod tests {
 
     #[test]
     fn an_empty_answer_is_cached_but_a_fault_is_not() {
-        let cache = SubtitleCache::open();
+        let cache = SubtitleCache::open(None);
         let key = SubtitleCache::key("movie", "tt-empty");
         let first = fetch_cached(&cache, &key, || Fetch::ok(Vec::new(), 1, 1));
         assert!(!first.faulted && first.rows.is_empty());
@@ -239,7 +226,7 @@ mod tests {
     /// commit when it publishes (the lock-free window in [`SubtitleCache::get`]).
     #[test]
     fn an_older_snapshot_publish_does_not_clobber_a_fresher_commit() {
-        let cache = SubtitleCache::open();
+        let cache = SubtitleCache::open(None);
         let key = SubtitleCache::key("movie", "tt-race");
         cache.publish(&key, Instant::now(), false, &Arc::new(vec![row("fr")]));
         // The older snapshot's publish is a no-op against the live row.
