@@ -1421,9 +1421,13 @@ impl Default for TimelineQueue {
                 processing: false,
                 worker_started: false,
                 shutdown: false,
+                #[cfg(test)]
                 submitted: 0,
+                #[cfg(test)]
                 coalesced: 0,
+                #[cfg(test)]
                 processed: 0,
+                #[cfg(test)]
                 workers_spawned: 0,
             }),
             cond: Condvar::new(),
