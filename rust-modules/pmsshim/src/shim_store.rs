@@ -2194,6 +2194,27 @@ where
     evicted
 }
 
+/// Evict exactly ONE entry from `map`: the one with the minimum stamp, as
+/// extracted by `stamp` from its value. Ties keep `HashMap::iter().min_by_key`
+/// semantics (first minimum in iteration order wins) — deliberately not the
+/// key tie-break [`trim_to_cap`] uses for its batch boot trim. The caller
+/// owns the trigger (cap reached, new key only, …) and any durable-row
+/// deletion paired with the eviction; this removes only the in-memory entry
+/// and returns its key so a caller that needs it (a paired stamp drop) can
+/// act on it. An empty map evicts nothing.
+pub(crate) fn evict_oldest_by_stamp<K, V, S>(
+    map: &mut HashMap<K, V>,
+    stamp: impl Fn(&V) -> S,
+) -> Option<K>
+where
+    K: Clone + Eq + std::hash::Hash,
+    S: Ord,
+{
+    let oldest = map.iter().min_by_key(|(_, v)| stamp(v)).map(|(k, _)| k.clone())?;
+    map.remove(&oldest);
+    Some(oldest)
+}
+
 impl MetaCache {
     pub fn open_with_store(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&Path>) -> Arc<MetaCache> {
         let now = now_secs();
@@ -2322,13 +2343,10 @@ impl MetaCache {
         let evicted = {
             let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
             let evicted = if !rows.contains_key(&key) && rows.len() >= META_ROWS {
-                rows.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone())
+                evict_oldest_by_stamp(&mut rows, |(at, _)| *at)
             } else {
                 None
             };
-            if let Some(oldest) = &evicted {
-                rows.remove(oldest);
-            }
             rows.insert(key.clone(), (at, Arc::clone(&meta)));
             evicted
         };
@@ -2723,9 +2741,7 @@ impl EnrichCache {
         {
             let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
             if !rows.contains_key(&key) && rows.len() >= ENRICH_ROWS {
-                if let Some(oldest) = rows.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
-                    rows.remove(&oldest);
-                }
+                let _ = evict_oldest_by_stamp(&mut rows, |(at, _)| *at);
             }
             rows.insert(key, (at, Arc::new(enrich)));
         }

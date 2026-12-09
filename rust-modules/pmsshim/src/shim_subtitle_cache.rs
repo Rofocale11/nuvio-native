@@ -117,9 +117,7 @@ impl SubtitleCache {
     /// re-fetched), so no title becomes unreachable. Caller holds the lock.
     fn evict_oldest_row(rows: &mut HashMap<String, (Instant, bool, Arc<Vec<Subtitle>>)>) {
         if rows.len() >= MAX_ROWS {
-            if let Some(oldest) = rows.iter().min_by_key(|(_, (at, _, _))| *at).map(|(k, _)| k.clone()) {
-                rows.remove(&oldest);
-            }
+            let _ = crate::shim_store::evict_oldest_by_stamp(rows, |(at, _, _)| *at);
         }
     }
 
@@ -152,9 +150,7 @@ impl SubtitleCache {
         // provider is asked again on the next try. Re-noting a remembered fault only
         // refreshes its timestamp and evicts nobody.
         if !g.faults.contains_key(key) && g.faults.len() >= MAX_FAULTS {
-            if let Some(oldest) = g.faults.iter().min_by_key(|(_, at)| *at).map(|(k, _)| k.clone()) {
-                g.faults.remove(&oldest);
-            }
+            let _ = crate::shim_store::evict_oldest_by_stamp(&mut g.faults, |at| *at);
         }
         g.faults.insert(key.to_string(), Instant::now());
     }
