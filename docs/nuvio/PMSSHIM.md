@@ -257,7 +257,15 @@ Cinemeta + OpenSubtitles (`stremio/src/addons.rs:553-558`). A catalog page is a 
   the first provider keeps its art and `provider` and a fill landing after first paint cannot flip
   a backdrop between providers. Rows cached wholesale-rated by an older build are not rewritten
   (a rated cache row short-circuits the fill) and converge only at TTL expiry or an addon change.
-An addon
+  One pass asks a provider at most once: the installed walk and the baked fallback walk share a
+  tried set keyed on manifest id or canonical transport URL, so a Cinemeta-only install asks
+  Cinemeta installed, then Nuvio Catalog baked — never Cinemeta twice (distinct addons still
+  each get asked, and the Cinemeta-before-Nuvio order for `tt…` is unchanged). A completed pass
+  whose answers gained neither fact — the cert-less title TMDB has no `ageRating` for — stamps
+  the attempt in `MetaCache` (a small row beside the meta row, pruned after seven days) and the
+  next fill inside that window makes no backend call at all; the meta row's own TTL clock is
+  untouched, a gain write (or an addon change) clears the stamp, and a pass with no answer at
+  all is never stamped, so provider failures still retry at the next encounter. An addon
   that sent neither fact leaves both off rather than drawing a zero. A **meta** role change drops
   only the cached rows whose provider is gone (a row is stamped with the transport URL that answered
   it, and the baked providers always count as reachable) and resets the process dedupe set, so the

@@ -1217,6 +1217,30 @@ struct MetaRow {
 /// compaction machinery are gone; `plx_nuvio_store::NuvioCache` supplies the TTL envelope.
 pub struct MetaCache {
     rows: Mutex<HashMap<(String, String), (i64, Arc<plx_stremio::model::Meta>)>>,
+    /// When the facts fill last completed for a title with a deterministic answer that
+    /// gained it nothing (the age rating TMDB has no answer for). Kept apart from `rows` so
+    /// a title with no cached meta at all can still be throttled without pinning a blank
+    /// meta row, and so stamping never rewrites the (possibly ~65 KB) meta row or its `at`.
+    facts_tried: Mutex<HashMap<(String, String), i64>>,
+}
+
+/// How long a gain-nothing facts fill suppresses the next one for the same title. Past it
+/// the fill asks again, so a rating a provider publishes later still lands within a week.
+pub(crate) const FACTS_RETRY_SECS: i64 = 7 * 24 * 3600;
+
+/// Row-key prefix distinguishing a facts stamp from a meta row inside the one MetaCache
+/// table. A meta key is `{type}\t{id}` for the types this cache serves (`movie`/`series`),
+/// so a stamp key can never collide with one.
+const FACTS_STAMP_PREFIX: &str = "facts-tried\t";
+
+fn facts_stamp_key(type_: &str, id: &str) -> String {
+    format!("{FACTS_STAMP_PREFIX}{type_}\t{id}")
+}
+
+/// One facts stamp row: when a gain-nothing fill completed, in unix seconds.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FactsStampRow {
+    at: i64,
 }
 
 fn cache_key(type_: &str, id: &str) -> String {
@@ -1268,6 +1292,11 @@ impl MetaCache {
         let stored = plx_nuvio_store::get()
             .map(|s| s.list(plx_nuvio_store::Table::MetaCache))
             .unwrap_or_default();
+        // Facts stamps share this table under their own key prefix; they load into their own
+        // map below and must not be read as meta rows (or taken for a reason to skip the
+        // legacy migration under them).
+        let (stamp_stored, stored): (Vec<_>, Vec<_>) =
+            stored.into_iter().partition(|(key, _)| key.starts_with(FACTS_STAMP_PREFIX));
         if stored.is_empty() {
             if let Some(dir) = dir {
                 if let Ok(text) = std::fs::read_to_string(dir.join("meta-cache.jsonl")) {
@@ -1315,6 +1344,22 @@ impl MetaCache {
             rows.insert((row.type_, row.id), (row.at, Arc::new(row.meta)));
         }
         remove_keys(plx_nuvio_store::Table::MetaCache, &expired_keys);
+        // Facts stamps: keep the ones still inside the retry window, delete the rest in the
+        // same batched pass. A meta row written before stamps existed simply has no stamp
+        // row and loads as never attempted.
+        let mut facts_tried: HashMap<(String, String), i64> = HashMap::new();
+        let mut expired_stamp_keys: Vec<String> = Vec::new();
+        for (key, bytes) in stamp_stored {
+            let Some((row, _)) = decode_cached::<FactsStampRow>(&bytes) else { continue };
+            let Some(rest) = key.strip_prefix(FACTS_STAMP_PREFIX) else { continue };
+            let Some((type_, id)) = rest.split_once('\t') else { continue };
+            if now.saturating_sub(row.at) >= FACTS_RETRY_SECS {
+                expired_stamp_keys.push(key);
+            } else {
+                facts_tried.insert((type_.to_string(), id.to_string()), row.at);
+            }
+        }
+        remove_keys(plx_nuvio_store::Table::MetaCache, &expired_stamp_keys);
         if let Some(store) = plx_nuvio_store::get() {
             for ((type_, id), (at, meta)) in &rows {
                 if !needs_envelope.contains(&cache_key(type_, id)) {
@@ -1334,7 +1379,7 @@ impl MetaCache {
             }
         }
         let _ = skipped;
-        Arc::new(MetaCache { rows: Mutex::new(rows) })
+        Arc::new(MetaCache { rows: Mutex::new(rows), facts_tried: Mutex::new(facts_tried) })
     }
 
     pub fn get(&self, type_: &str, id: &str) -> Option<Arc<plx_stremio::model::Meta>> {
@@ -1346,15 +1391,19 @@ impl MetaCache {
     pub fn insert(self: &Arc<Self>, type_: &str, id: &str, meta: Arc<plx_stremio::model::Meta>) {
         let at = now_secs();
         let key = (type_.to_string(), id.to_string());
-        {
+        let evicted = {
             let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
-            if !rows.contains_key(&key) && rows.len() >= META_ROWS {
-                if let Some(oldest) = rows.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) {
-                    rows.remove(&oldest);
-                }
+            let evicted = if !rows.contains_key(&key) && rows.len() >= META_ROWS {
+                rows.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone())
+            } else {
+                None
+            };
+            if let Some(oldest) = &evicted {
+                rows.remove(oldest);
             }
-            rows.insert(key, (at, Arc::clone(&meta)));
-        }
+            rows.insert(key.clone(), (at, Arc::clone(&meta)));
+            evicted
+        };
         let row = MetaRow { type_: type_.to_string(), id: id.to_string(), at, meta: (*meta).clone() };
         if let (Some(store), Ok(bytes)) = (plx_nuvio_store::get(), serde_json::to_vec(&row)) {
             let _ = store.cache_put(
@@ -1364,11 +1413,99 @@ impl MetaCache {
                 &bytes,
             );
         }
+        // A fresh write supersedes any gain-nothing stamp for the title (and an evicted
+        // row takes its stamp with it): the next fill asks again instead of honouring a
+        // throttle recorded against the older answer. The stamp row is removed only when
+        // one was actually present, so an ordinary insert stays one store transaction.
+        let mut stamp_drops: Vec<(String, String)> = Vec::new();
+        if let Some(evicted) = &evicted {
+            if self.take_facts_stamp(evicted) {
+                stamp_drops.push(evicted.clone());
+            }
+        }
+        if self.take_facts_stamp(&key) {
+            stamp_drops.push(key);
+        }
+        if !stamp_drops.is_empty() {
+            if let Some(store) = plx_nuvio_store::get() {
+                for (t, i) in &stamp_drops {
+                    let _ = store.remove(plx_nuvio_store::Table::MetaCache, &facts_stamp_key(t, i));
+                }
+            }
+        }
+    }
+
+    fn take_facts_stamp(&self, key: &(String, String)) -> bool {
+        self.facts_tried.lock().unwrap_or_else(|e| e.into_inner()).remove(key).is_some()
+    }
+
+    /// When the facts fill last completed for this title with a deterministic answer that
+    /// gained it nothing, if it did within the retry window's memory.
+    pub(crate) fn facts_attempt_at(&self, type_: &str, id: &str) -> Option<i64> {
+        self.facts_tried
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(type_.to_string(), id.to_string()))
+            .copied()
+    }
+
+    /// Whether a gain-nothing fill for this title completed less than
+    /// [`FACTS_RETRY_SECS`] ago, so asking again now would only re-download the answers
+    /// that already gained nothing.
+    pub(crate) fn facts_recently_tried(&self, type_: &str, id: &str) -> bool {
+        match self.facts_attempt_at(type_, id) {
+            Some(at) => now_secs().saturating_sub(at) < FACTS_RETRY_SECS,
+            None => false,
+        }
+    }
+
+    /// Stamp a gain-nothing facts fill for this title at the current time.
+    pub(crate) fn stamp_facts_attempt(self: &Arc<Self>, type_: &str, id: &str) {
+        self.stamp_facts_attempt_at(type_, id, now_secs());
+    }
+
+    /// Stamp a gain-nothing facts fill for this title at `at`, durably, in one locked pass
+    /// that also prunes every other stamp older than the retry window (and removes their
+    /// rows). Only the tiny stamp row is written — the meta row, its `at` clock included,
+    /// is untouched, so the title's meta still expires on its original schedule. The stamp
+    /// row carries the window as its TTL envelope, so the store's own purge drops it once
+    /// the window passes even if the title is never asked again.
+    pub(crate) fn stamp_facts_attempt_at(self: &Arc<Self>, type_: &str, id: &str, at: i64) {
+        let key = (type_.to_string(), id.to_string());
+        let pruned: Vec<(String, String)> = {
+            let mut tried = self.facts_tried.lock().unwrap_or_else(|e| e.into_inner());
+            let pruned: Vec<(String, String)> = tried
+                .iter()
+                .filter(|(_, stamp)| at.saturating_sub(**stamp) >= FACTS_RETRY_SECS)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in &pruned {
+                tried.remove(k);
+            }
+            tried.insert(key, at);
+            pruned
+        };
+        if let Some(store) = plx_nuvio_store::get() {
+            if let Ok(bytes) = serde_json::to_vec(&FactsStampRow { at }) {
+                let _ = store.cache_put(
+                    plx_nuvio_store::NuvioCache::Meta,
+                    &facts_stamp_key(type_, id),
+                    Duration::from_secs(FACTS_RETRY_SECS as u64),
+                    &bytes,
+                );
+            }
+            for (t, i) in &pruned {
+                let _ = store.remove(plx_nuvio_store::Table::MetaCache, &facts_stamp_key(t, i));
+            }
+        }
     }
 
     /// Forget everything — the addon set changed, so the metas may describe other content.
+    /// Facts stamps go with the rows: a provider set that just changed may now be the one
+    /// that has the fact a gain-nothing stamp recorded against the old set.
     pub fn clear(self: &Arc<Self>) {
         self.rows.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.facts_tried.lock().unwrap_or_else(|e| e.into_inner()).clear();
         plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
     }
 
@@ -1395,9 +1532,18 @@ impl MetaCache {
             }
             gone
         };
+        // A dropped row's gain-nothing stamp goes with it; a retained row keeps its stamp,
+        // recorded against the providers that are still reachable.
+        {
+            let mut tried = self.facts_tried.lock().unwrap_or_else(|e| e.into_inner());
+            for key in &dropped {
+                tried.remove(key);
+            }
+        }
         if let Some(store) = plx_nuvio_store::get() {
             for (type_, id) in &dropped {
                 let _ = store.remove(plx_nuvio_store::Table::MetaCache, &cache_key(type_, id));
+                let _ = store.remove(plx_nuvio_store::Table::MetaCache, &facts_stamp_key(type_, id));
             }
         }
         dropped.len()
@@ -1808,6 +1954,92 @@ mod tests {
         assert!(cache.get("movie", "tt5").is_none());
         assert!(plx_nuvio_store::get().and_then(|s| s.get(plx_nuvio_store::Table::MetaCache, &cache_key("movie", "tt5"))).is_none(),
             "the redb row is gone with the memory");
+    }
+
+    fn row_at(cache: &MetaCache, type_: &str, id: &str) -> i64 {
+        cache.rows.lock().unwrap_or_else(|e| e.into_inner())[&(type_.to_string(), id.to_string())].0
+    }
+
+    /// **A facts stamp is durable and touches nothing else.** Stamping a gain-nothing fill
+    /// must not rewrite the meta row: its `at` (the 30-day clock), art and provider are
+    /// exactly as inserted, in memory and after a reopen — only the stamp survives beside it.
+    #[test]
+    fn a_facts_stamp_survives_a_reopen_without_touching_the_meta_row() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
+        let cache = MetaCache::open(None);
+        let mut m = meta("tt-stampkeep", "Kept");
+        m.provider = Some("https://v3-cinemeta.strem.io".into());
+        m.background = Some("https://images.metahub.space/background/medium/tt0068646/img".into());
+        cache.insert("movie", "tt-stampkeep", Arc::new(m));
+        let at_before = row_at(&cache, "movie", "tt-stampkeep");
+
+        cache.stamp_facts_attempt("movie", "tt-stampkeep");
+        let stamp = cache.facts_attempt_at("movie", "tt-stampkeep").expect("the stamp landed");
+        assert_eq!(row_at(&cache, "movie", "tt-stampkeep"), at_before, "stamping kept the meta row's clock");
+        drop(cache);
+
+        let reopened = MetaCache::open(None);
+        assert_eq!(reopened.facts_attempt_at("movie", "tt-stampkeep"), Some(stamp), "the stamp survived the restart");
+        assert!(reopened.facts_recently_tried("movie", "tt-stampkeep"));
+        assert_eq!(row_at(&reopened, "movie", "tt-stampkeep"), at_before);
+        let got = reopened.get("movie", "tt-stampkeep").expect("the meta row is unchanged");
+        assert_eq!(got.provider.as_deref(), Some("https://v3-cinemeta.strem.io"));
+        assert_eq!(got.background.as_deref(), Some("https://images.metahub.space/background/medium/tt0068646/img"));
+    }
+
+    /// **Rows written before facts stamps existed load as never attempted.** The stamp is a
+    /// separate row beside the meta row, so an older row (plain JSON, exactly as the previous
+    /// build wrote it) has no stamp beside it and the fill asks as it always did.
+    #[test]
+    fn a_meta_row_written_before_facts_stamps_loads_as_never_tried() {
+        let _serial = serial();
+        install_test_store();
+        let store = plx_nuvio_store::get().unwrap();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
+        let row = MetaRow { type_: "movie".into(), id: "tt-oldrow".into(), at: now_secs(), meta: meta("tt-oldrow", "Old") };
+        store.put(
+            plx_nuvio_store::Table::MetaCache,
+            &cache_key(&row.type_, &row.id),
+            &serde_json::to_vec(&row).unwrap(),
+        ).unwrap();
+        let cache = MetaCache::open(None);
+        assert_eq!(cache.get("movie", "tt-oldrow").unwrap().name, "Old");
+        assert_eq!(cache.facts_attempt_at("movie", "tt-oldrow"), None);
+        assert!(!cache.facts_recently_tried("movie", "tt-oldrow"));
+    }
+
+    /// **Stamps prune by age, yield to a gain write, and clear with the cache.** Writing a
+    /// fresh stamp drops every stamp older than the window (memory and store alike); a meta
+    /// write for a stamped title clears its stamp; clearing the cache (an addon change)
+    /// clears them all, so a new provider set is asked at once.
+    #[test]
+    fn facts_stamps_prune_yield_to_a_gain_and_clear_with_the_cache() {
+        let _serial = serial();
+        install_test_store();
+        let store = plx_nuvio_store::get().unwrap();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::MetaCache);
+        let cache = MetaCache::open(None);
+
+        cache.stamp_facts_attempt_at("movie", "tt-pruned", now_secs() - FACTS_RETRY_SECS - 3600);
+        assert_eq!(cache.facts_attempt_at("movie", "tt-pruned").map(|at| at < now_secs()), Some(true));
+        cache.stamp_facts_attempt("movie", "tt-fresh");
+        assert_eq!(cache.facts_attempt_at("movie", "tt-pruned"), None, "the older stamp pruned on write");
+        assert!(store.get(plx_nuvio_store::Table::MetaCache, &facts_stamp_key("movie", "tt-pruned")).is_none(),
+            "its durable row went with it");
+        assert!(!cache.facts_recently_tried("movie", "tt-pruned"));
+
+        cache.insert("movie", "tt-fresh", Arc::new(meta("tt-fresh", "Gained")));
+        assert_eq!(cache.facts_attempt_at("movie", "tt-fresh"), None, "a gain write clears the stamp");
+        assert!(store.get(plx_nuvio_store::Table::MetaCache, &facts_stamp_key("movie", "tt-fresh")).is_none());
+
+        cache.stamp_facts_attempt("movie", "tt-fresh");
+        cache.stamp_facts_attempt("series", "tt-fresh-show");
+        cache.clear();
+        assert_eq!(cache.facts_attempt_at("movie", "tt-fresh"), None);
+        assert_eq!(cache.facts_attempt_at("series", "tt-fresh-show"), None);
+        assert!(store.get(plx_nuvio_store::Table::MetaCache, &facts_stamp_key("series", "tt-fresh-show")).is_none());
     }
 
     fn enrich(tag: &str) -> Enrichment {

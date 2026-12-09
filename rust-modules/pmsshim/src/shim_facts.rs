@@ -173,12 +173,26 @@ impl Worker {
     /// than pinning an empty row for a movie's 30-day TTL. Rows an older build already
     /// cached wholesale (rated, other provider's art) early-return untouched above and
     /// converge only at TTL expiry or an addon change.
+    ///
+    /// A completed pass whose answers gained neither fact is a deterministic dead end —
+    /// the cert-less film TMDB has no `ageRating` for is re-asked every launch otherwise —
+    /// so it is stamped ([`MetaCache::stamp_facts_attempt`]) and the next fill within the
+    /// retry window returns before any backend call. The stamp never refreshes the meta
+    /// row's own clock and is cleared by the next gain write; a pass with no answer at all
+    /// is a provider failure, never stamped, so the next encounter retries it at once.
     pub(crate) fn fill_one(backend: &dyn Backend, metas: &Arc<MetaCache>, type_: &str, id: &str) -> bool {
         let cached = metas.get(type_, id);
         if cached.as_deref().is_some_and(has_rating) {
             return false;
         }
+        if metas.facts_recently_tried(type_, id) {
+            return false;
+        }
         let (first, rated) = backend.meta_and_rated(type_, id);
+        // Whether any provider actually answered this pass. A deterministic answer that
+        // gains nothing is stamped below; no answer at all is a (possibly transient)
+        // failure and must not be.
+        let answered = first.is_some() || rated.is_some();
         let Some(mut meta) = cached.as_deref().cloned().or(first).or(rated.clone()) else { return false };
         let had_rating = cached.as_deref().is_some_and(has_rating);
         let had_runtime = cached
@@ -280,6 +294,14 @@ impl Worker {
         let gained_rating = !had_rating && has_rating(&meta);
         let gained_runtime = !had_runtime && meta.runtime.as_deref().is_some_and(|r| !r.trim().is_empty());
         if !gained_rating && !gained_runtime {
+            // Deterministic dead end: providers answered and the merged row has nothing
+            // new. Stamp the attempt so the next launch's fill is a cache check, not
+            // another pass over the same providers; the meta row itself is not rewritten
+            // (its `at`, art and provider stay exactly as they were) and no repaint is
+            // owed, so `content_gen` does not move. No answer at all stamps nothing.
+            if answered {
+                metas.stamp_facts_attempt(type_, id);
+            }
             return false;
         }
         metas.insert(type_, id, Arc::new(meta));
@@ -296,6 +318,7 @@ fn has_rating(meta: &Meta) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shim_store::{now_secs, FACTS_RETRY_SECS};
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
@@ -585,6 +608,137 @@ mod tests {
         assert!(!Worker::fill_one(&missing, &metas, "movie", "tt-missing"));
         assert!(metas.get("movie", "tt-missing").is_none(), "a meta-less title is still skipped");
         assert_eq!(missing.passes.load(Ordering::SeqCst), 1);
+    }
+
+    fn thin_meta(id: &str) -> Meta {
+        Meta {
+            id: id.into(),
+            type_: "movie".into(),
+            name: "Film".into(),
+            runtime: Some("136 min".into()),
+            poster: Some("https://images.metahub.space/poster/medium/tt0068646/img".into()),
+            background: Some("https://images.metahub.space/background/medium/tt0068646/img".into()),
+            provider: Some(plx_stremio::addons::CINEMETA_URL.into()),
+            ..Default::default()
+        }
+    }
+
+    /// **The cert-less title stops being re-asked every launch.** Cinemeta's cached meta has
+    /// a runtime and no certificate; the rated answer has no certificate either (TMDB has no
+    /// `ageRating` for this film), so the fill gains nothing. It stamps the attempt instead
+    /// of leaving the title to be re-asked next launch: the next fill makes zero backend
+    /// calls, the cached meta is byte-for-byte the row it was, and only once the stamp is
+    /// older than the retry window does a fill ask again (and re-stamp).
+    #[test]
+    fn a_gain_nothing_fill_is_throttled_for_seven_days() {
+        let id = "tt-throttle";
+        let cached = thin_meta(id);
+        let backend = SinglePass {
+            passes: AtomicUsize::new(0),
+            legacy: AtomicUsize::new(0),
+            first: Some(cached.clone()),
+            rated: Some(cached.clone()),
+        };
+        let metas = MetaCache::open(None);
+        metas.insert("movie", id, Arc::new(cached.clone()));
+
+        assert!(!Worker::fill_one(&backend, &metas, "movie", id), "nothing was gained");
+        assert_eq!(backend.passes.load(Ordering::SeqCst), 1);
+        assert!(metas.facts_recently_tried("movie", id), "the gain-nothing attempt was stamped");
+        let after = metas.get("movie", id).expect("the cached meta is still there");
+        assert_eq!(after.runtime.as_deref(), cached.runtime.as_deref());
+        assert_eq!(after.background.as_deref(), cached.background.as_deref());
+        assert_eq!(after.poster.as_deref(), cached.poster.as_deref());
+        assert_eq!(after.provider.as_deref(), cached.provider.as_deref());
+        assert!(after.certification.is_none(), "stamping changed no fact");
+
+        assert!(!Worker::fill_one(&backend, &metas, "movie", id));
+        assert_eq!(backend.passes.load(Ordering::SeqCst), 1, "the stamped fill asks nobody");
+
+        metas.stamp_facts_attempt_at("movie", id, now_secs() - FACTS_RETRY_SECS - 3600);
+        assert!(!Worker::fill_one(&backend, &metas, "movie", id));
+        assert_eq!(backend.passes.load(Ordering::SeqCst), 2, "past the window the fill asks again");
+        assert!(metas.facts_recently_tried("movie", id), "and the new dead end re-stamps");
+        assert!(!Worker::fill_one(&backend, &metas, "movie", id));
+        assert_eq!(backend.passes.load(Ordering::SeqCst), 2);
+    }
+
+    /// **A blank answer is throttled without caching anything.** No provider names either
+    /// fact and there is no cached row: nothing is pinned for the meta TTL, but the attempt
+    /// is still stamped, so the title is not re-asked until the window passes.
+    #[test]
+    fn an_answer_with_no_fact_is_throttled_without_caching_anything() {
+        let backend = SinglePass {
+            passes: AtomicUsize::new(0),
+            legacy: AtomicUsize::new(0),
+            first: Some(meta(None, None)),
+            rated: None,
+        };
+        let metas = MetaCache::open(None);
+        assert!(!Worker::fill_one(&backend, &metas, "movie", "tt-blankstamp"));
+        assert!(metas.get("movie", "tt-blankstamp").is_none(), "no empty row is pinned");
+        assert!(metas.facts_recently_tried("movie", "tt-blankstamp"));
+        assert!(!Worker::fill_one(&backend, &metas, "movie", "tt-blankstamp"));
+        assert_eq!(backend.passes.load(Ordering::SeqCst), 1);
+    }
+
+    /// **No answer at all is never throttled.** A pass where every provider fails says
+    /// nothing about what the providers know — the next encounter must ask again, with or
+    /// without a cached row beside it.
+    #[test]
+    fn a_total_provider_failure_is_not_throttled() {
+        let backend = SinglePass {
+            passes: AtomicUsize::new(0),
+            legacy: AtomicUsize::new(0),
+            first: None,
+            rated: None,
+        };
+        let metas = MetaCache::open(None);
+        assert!(!Worker::fill_one(&backend, &metas, "movie", "tt-failnone"));
+        assert!(metas.facts_attempt_at("movie", "tt-failnone").is_none());
+        assert!(!Worker::fill_one(&backend, &metas, "movie", "tt-failnone"));
+        assert_eq!(backend.passes.load(Ordering::SeqCst), 2, "the next fill still asks");
+
+        let cached = thin_meta("tt-failcached");
+        metas.insert("movie", "tt-failcached", Arc::new(cached));
+        assert!(!Worker::fill_one(&backend, &metas, "movie", "tt-failcached"));
+        assert!(metas.facts_attempt_at("movie", "tt-failcached").is_none(), "a failure beside a cached row stamps nothing");
+        assert!(!Worker::fill_one(&backend, &metas, "movie", "tt-failcached"));
+        assert_eq!(backend.passes.load(Ordering::SeqCst), 4);
+    }
+
+    /// **A rating published inside the window lands after it.** With the stamp backdated
+    /// past the window, a rated answer gains the certificate onto the cached (first
+    /// provider's) row — art and provider stay the base's, per the art-pin merge — and the
+    /// gain write clears the stamp.
+    #[test]
+    fn a_rating_found_after_the_window_lands_with_the_base_art() {
+        let id = "tt-latecert";
+        let cached = thin_meta(id);
+        let rated = Meta {
+            certification: Some("R".into()),
+            poster: Some("https://image.tmdb.org/t/p/w500/rated-poster.jpg".into()),
+            background: Some("https://image.tmdb.org/t/p/original/rated-backdrop.jpg".into()),
+            provider: Some(plx_stremio::addons::NUVIO_CATALOG_URL.into()),
+            ..cached.clone()
+        };
+        let backend = SinglePass {
+            passes: AtomicUsize::new(0),
+            legacy: AtomicUsize::new(0),
+            first: Some(cached.clone()),
+            rated: Some(rated),
+        };
+        let metas = MetaCache::open(None);
+        metas.insert("movie", id, Arc::new(cached.clone()));
+        metas.stamp_facts_attempt_at("movie", id, now_secs() - FACTS_RETRY_SECS - 3600);
+
+        assert!(Worker::fill_one(&backend, &metas, "movie", id));
+        let after = metas.get("movie", id).expect("the upgraded meta landed");
+        assert_eq!(after.certification.as_deref(), Some("R"));
+        assert_eq!(after.background.as_deref(), cached.background.as_deref(), "art stays the base provider's");
+        assert_eq!(after.poster.as_deref(), cached.poster.as_deref());
+        assert_eq!(after.provider.as_deref(), Some(plx_stremio::addons::CINEMETA_URL));
+        assert!(metas.facts_attempt_at("movie", id).is_none(), "the gain write cleared the stamp");
     }
 
     /// A repaint asks for the same titles again; the borrowed seen-check must enqueue each

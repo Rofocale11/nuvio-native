@@ -224,13 +224,56 @@ fn first_and_rated_from(answers: impl IntoIterator<Item = Option<Meta>>) -> (Opt
     (first, None)
 }
 
+/// A provider's dedup identity: its manifest id and the canonical key of its transport URL.
+/// Installed and baked copies of one provider present as the same provider under either half —
+/// a reinstalled Cinemeta may carry the old `cinemeta-v3` host (which `url_key` canonicalizes
+/// onto the baked URL) while keeping the manifest id, or keep the URL under a forked manifest
+/// id — so a provider counts as tried when EITHER half matches a tried provider's.
+fn provider_key(addon: &plx_stremio::model::Addon) -> (String, String) {
+    (addon.manifest.id.clone(), plx_stremio::addons::url_key(&addon.transport_url))
+}
+
+fn provider_tried(seen: &[(String, String)], addon: &plx_stremio::model::Addon) -> bool {
+    let (id, url) = provider_key(addon);
+    seen.iter().any(|(seen_id, seen_url)| {
+        (!id.is_empty() && *seen_id == id) || (!url.is_empty() && *seen_url == url)
+    })
+}
+
+/// The meta candidates of `set` whose provider no earlier walk of this pass has tried,
+/// marking each kept candidate's provider tried as it is kept. One pass asks a provider at
+/// most once: the installed walk and the baked fallback walk share the `seen` set, so a
+/// Cinemeta-only install asks Cinemeta (installed) and then Nuvio Catalog (baked) — never
+/// Cinemeta twice. A set that repeats a provider (two entries for one addon) is deduped the
+/// same way within its own walk. Distinct providers (different manifest id AND different
+/// URL) are each kept.
+fn dedup_candidates(
+    set: &plx_stremio::addons::AddonSet,
+    type_: &str,
+    id: &str,
+    seen: &mut Vec<(String, String)>,
+) -> Vec<(usize, String)> {
+    set.meta_candidates(type_, id)
+        .into_iter()
+        .filter(|(i, _)| {
+            let Some(addon) = set.addons.get(*i) else { return true };
+            if provider_tried(seen, addon) {
+                return false;
+            }
+            seen.push(provider_key(addon));
+            true
+        })
+        .collect()
+}
+
 fn first_and_rated_in(
     set: &plx_stremio::addons::AddonSet,
     type_: &str,
     id: &str,
+    seen: &mut Vec<(String, String)>,
 ) -> (Option<Meta>, Option<Meta>) {
     first_and_rated_from(
-        set.meta_candidates(type_, id)
+        dedup_candidates(set, type_, id, seen)
             .into_iter()
             .map(|(i, t)| set.meta_from(i, &t, id).ok()),
     )
@@ -258,8 +301,9 @@ fn rated_meta(
     set: &plx_stremio::addons::AddonSet,
     type_: &str,
     id: &str,
+    seen: &mut Vec<(String, String)>,
 ) -> Option<Meta> {
-    first_and_rated_in(set, type_, id).1
+    first_and_rated_in(set, type_, id, seen).1
 }
 
 fn fallback_set() -> &'static plx_stremio::addons::AddonSet {
@@ -437,17 +481,26 @@ impl Backend for AddonBackend {
     }
     fn meta_with_rating(&self, type_: &str, id: &str) -> Option<Meta> {
         let set = self.snapshot();
-        rated_meta(&set, type_, id).or_else(|| {
+        // One `seen` across both walks: a provider the installed walk already asked for its
+        // rating is not asked again under its baked twin — only a provider not yet tried can
+        // be the rated answer this call is looking for.
+        let mut seen = Vec::new();
+        rated_meta(&set, type_, id, &mut seen).or_else(|| {
             // The same last-resort set `meta` uses. Nuvio Catalog is the one builtin that sends
             // TMDB's `ageRating`, so an install without it still answers a rating here.
             (id.starts_with("tt") || id.starts_with("tmdb:"))
-                .then(|| rated_meta(fallback_set(), type_, id))
+                .then(|| rated_meta(fallback_set(), type_, id, &mut seen))
                 .flatten()
         })
     }
     fn meta_and_rated(&self, type_: &str, id: &str) -> (Option<Meta>, Option<Meta>) {
         let set = self.snapshot();
-        let (first, rated) = first_and_rated_in(&set, type_, id);
+        // Providers already tried, shared by the installed walk and the fallback walk below:
+        // the pass never pays twice for one provider's answer (a Cinemeta-only install used
+        // to download Cinemeta's unrated meta, then the same meta again from the baked
+        // Cinemeta, then Nuvio Catalog's — three sequential requests for one title).
+        let mut seen = Vec::new();
+        let (first, rated) = first_and_rated_in(&set, type_, id, &mut seen);
         if rated.is_some() {
             return (first, rated);
         }
@@ -460,7 +513,7 @@ impl Backend for AddonBackend {
         if !(id.starts_with("tt") || id.starts_with("tmdb:")) {
             return (first, rated);
         }
-        let (fallback_first, fallback_rated) = first_and_rated_in(fallback_set(), type_, id);
+        let (fallback_first, fallback_rated) = first_and_rated_in(fallback_set(), type_, id, &mut seen);
         match first {
             Some(first) => (Some(first), fallback_rated),
             None => {
@@ -652,6 +705,86 @@ mod rated_meta_tests {
         );
     }
 
+    /// **One provider, one call per pass**: the installed walk and the baked fallback walk
+    /// share the tried set, so an install that already has Cinemeta asks it once and then
+    /// Nuvio Catalog — the old pass downloaded Cinemeta's unrated answer twice. The filtered
+    /// candidate list is exactly the list `meta_from` is called on, in order, so counting
+    /// the kept candidates' providers counts the pass's requests per provider. Distinct
+    /// providers (different manifest id AND URL) are each still asked, and a provider
+    /// repeated inside one set is asked once. The routing order (Cinemeta before Nuvio
+    /// Catalog for a `tt…` id) is the pinned fallback test's, unchanged.
+    #[test]
+    fn a_provider_is_asked_once_across_the_installed_and_fallback_walks() {
+        use plx_stremio::addons::AddonSet;
+        let manifest_ids = |set: &AddonSet, cands: &[(usize, String)]| -> Vec<String> {
+            cands.iter().map(|(i, _)| set.addons[*i].manifest.id.clone()).collect()
+        };
+
+        // Cinemeta installed, then the baked fallback would re-offer it: skipped there,
+        // Nuvio Catalog kept — exactly one Cinemeta call in the whole pass.
+        let installed = AddonSet { addons: vec![plx_stremio::addons::builtin_cinemeta()] };
+        let mut seen = Vec::new();
+        let cands = dedup_candidates(&installed, "movie", "tt0133093", &mut seen);
+        assert_eq!(manifest_ids(&installed, &cands), ["com.linvo.cinemeta"]);
+        let fb = dedup_candidates(fallback_set(), "movie", "tt0133093", &mut seen);
+        assert_eq!(
+            manifest_ids(fallback_set(), &fb),
+            ["com.nuvio.tmdb.catalogs"],
+            "the baked Cinemeta is not re-asked; Nuvio Catalog still is"
+        );
+
+        // A distinct second addon (different id and URL) is still asked, in the installed
+        // walk and again as the baked Nuvio Catalog in the fallback walk.
+        let mut other = plx_stremio::addons::builtin_nuvio_catalog();
+        other.transport_url = "https://other.example".into();
+        other.manifest.id = "com.example.other".into();
+        let installed = AddonSet { addons: vec![plx_stremio::addons::builtin_cinemeta(), other] };
+        let mut seen = Vec::new();
+        let cands = dedup_candidates(&installed, "movie", "tt0133093", &mut seen);
+        assert_eq!(manifest_ids(&installed, &cands), ["com.linvo.cinemeta", "com.example.other"]);
+        let fb = dedup_candidates(fallback_set(), "movie", "tt0133093", &mut seen);
+        assert_eq!(manifest_ids(fallback_set(), &fb), ["com.nuvio.tmdb.catalogs"]);
+
+        // The same provider twice inside one set: asked once.
+        let dup = AddonSet {
+            addons: vec![plx_stremio::addons::builtin_cinemeta(), plx_stremio::addons::builtin_cinemeta()],
+        };
+        let mut seen = Vec::new();
+        let cands = dedup_candidates(&dup, "movie", "tt0133093", &mut seen);
+        assert_eq!(manifest_ids(&dup, &cands), ["com.linvo.cinemeta"]);
+
+        // Duplicates present by manifest id alone (a mirror URL under the same id) and by
+        // canonical URL alone (the old Cinemeta host, or a forked id on the same URL) are
+        // both recognized as the baked Cinemeta and not re-asked.
+        for twin in [
+            {
+                let mut a = plx_stremio::addons::builtin_cinemeta();
+                a.transport_url = "https://mirror.example".into();
+                a
+            },
+            {
+                let mut a = plx_stremio::addons::builtin_cinemeta();
+                a.transport_url = "https://cinemeta-v3.strem.io".into();
+                a
+            },
+            {
+                let mut a = plx_stremio::addons::builtin_cinemeta();
+                a.manifest.id = "com.example.cinemeta-fork".into();
+                a
+            },
+        ] {
+            let installed = AddonSet { addons: vec![twin] };
+            let mut seen = Vec::new();
+            let _ = dedup_candidates(&installed, "movie", "tt0133093", &mut seen);
+            let fb = dedup_candidates(fallback_set(), "movie", "tt0133093", &mut seen);
+            assert_eq!(
+                manifest_ids(fallback_set(), &fb),
+                ["com.nuvio.tmdb.catalogs"],
+                "the installed twin already counts as the baked Cinemeta"
+            );
+        }
+    }
+
     fn rated_meta_of(runtime: Option<&str>, cert: Option<&str>, provider: &str) -> Meta {
         Meta {
             id: "tt1".into(),
@@ -708,7 +841,7 @@ mod rated_meta_tests {
     #[test]
     #[ignore]
     fn live_fallback_answers_a_rating() {
-        let meta = rated_meta(fallback_set(), "movie", "tt0133093").expect("a rated meta");
+        let meta = rated_meta(fallback_set(), "movie", "tt0133093", &mut Vec::new()).expect("a rated meta");
         assert!(meta.certification.as_deref().is_some_and(|c| !c.trim().is_empty()));
     }
 }
