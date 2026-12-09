@@ -1,7 +1,7 @@
 //! A fixed, network-free library for host tests and for running the simulator without addons:
 //! the Blender open movies (CC-BY) with their public sample-video URLs, and one synthetic series.
 
-use crate::shim_backend::{Backend, CatalogInfo};
+use crate::shim_backend::{Backend, CatalogInfo, Fetch};
 use plx_stremio::model::{Meta, MetaPreview, Stream, Subtitle, Video};
 use std::time::Duration;
 
@@ -105,14 +105,14 @@ impl Backend for FakeBackend {
             CatalogInfo { key: "fake/series/top".into(), title: "Popular Series".into(), type_: "series".into(), genres: vec![] },
         ]
     }
-    fn catalog_page(&self, key: &str, skip: u32, genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+    fn catalog_page(&self, key: &str, skip: u32, genre: Option<&str>) -> Fetch<MetaPreview> {
         if skip > 0 {
-            return Ok(Vec::new());
+            return crate::shim_backend::Fetch::ok(Vec::new(), 1, 1);
         }
         match key {
-            "fake/movie/top" => Ok(FILMS.iter().filter(|f| genre.map_or(true, |g| f.genre == g)).map(preview).collect()),
-            "fake/series/top" => Ok(vec![series_preview()]),
-            _ => Err(()),
+            "fake/movie/top" => Fetch::ok(FILMS.iter().filter(|f| genre.map_or(true, |g| f.genre == g)).map(preview).collect(), 1, 1),
+            "fake/series/top" => Fetch::ok(vec![series_preview()], 1, 1),
+            _ => Fetch::with_fault(Vec::new(), 0, 1),
         }
     }
     fn search(&self, query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
@@ -122,25 +122,27 @@ impl Backend for FakeBackend {
         let series = [series_preview()].into_iter().filter(|s| s.name.to_lowercase().contains(&q)).collect();
         vec![(cats[0].clone(), movies), (cats[1].clone(), series)]
     }
-    fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
+    fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
         if type_ == "series" && id == FAKE_SERIES_ID {
             let p = series_preview();
-            return Some(Meta {
+            return Fetch::ok(vec![Meta {
                 id: p.id, type_: p.type_, name: p.name, poster: p.poster, background: p.background,
                 description: p.description, release_info: p.release_info, imdb_rating: p.imdb_rating,
                 runtime: Some("12 min".into()), genres: p.genres, cast: vec!["Blender Studio".into()],
                 videos: episodes(), ..Default::default()
-            });
+            }], 1, 1);
         }
-        let f = FILMS.iter().find(|f| f.id == id)?;
+        let Some(f) = FILMS.iter().find(|f| f.id == id) else {
+            return Fetch::ok(Vec::new(), 0, 1);
+        };
         let p = preview(f);
-        Some(Meta {
+        Fetch::ok(vec![Meta {
             id: p.id, type_: p.type_, name: p.name, poster: p.poster, background: p.background, logo: p.logo,
             description: p.description, release_info: p.release_info, imdb_rating: p.imdb_rating,
             released: Some(format!("{}-01-01T00:00:00.000Z", f.year)), runtime: Some(f.runtime.into()),
             genres: p.genres, cast: vec!["Blender Studio".into()], director: vec!["Blender Foundation".into()],
             ..Default::default()
-        })
+        }], 1, 1)
     }
     fn streams(&self, _type_: &str, id: &str, _deadline: Duration, on_batch: &mut dyn FnMut(&[Stream])) -> Vec<Stream> {
         let Some(f) = film_of(id) else { return Vec::new() };

@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use plx_stremio::model::Meta;
 
-use crate::shim_backend::Backend;
+use crate::shim_backend::{Backend, Fetch};
 use crate::shim_store::MetaCache;
 
 /// Titles per `content_gen` bump while a batch is being filled. Home re-reads its cached hubs on
@@ -366,15 +366,15 @@ mod tests {
             _key: &str,
             _skip: u32,
             _genre: Option<&str>,
-        ) -> Result<Vec<plx_stremio::model::MetaPreview>, ()> {
-            Ok(Vec::new())
+        ) -> Fetch<plx_stremio::model::MetaPreview> {
+            crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
         }
         fn search(&self, _query: &str) -> Vec<(crate::shim_backend::CatalogInfo, Vec<plx_stremio::model::MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, _type_: &str, _id_: &str) -> Option<Meta> {
+        fn meta(&self, _type_: &str, _id_: &str) -> Fetch<Meta> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.meta.clone()
+            self.meta.clone().map(|m| Fetch::ok(vec![m], 1, 1)).unwrap_or_else(|| Fetch::ok(Vec::new(), 0, 1))
         }
         fn meta_with_rating(&self, _type_: &str, _id_: &str) -> Option<Meta> {
             self.rating_calls.fetch_add(1, Ordering::SeqCst);
@@ -412,15 +412,15 @@ mod tests {
             _key: &str,
             _skip: u32,
             _genre: Option<&str>,
-        ) -> Result<Vec<plx_stremio::model::MetaPreview>, ()> {
-            Ok(Vec::new())
+        ) -> Fetch<plx_stremio::model::MetaPreview> {
+            crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
         }
         fn search(&self, _query: &str) -> Vec<(crate::shim_backend::CatalogInfo, Vec<plx_stremio::model::MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, _type_: &str, _id_: &str) -> Option<Meta> {
+        fn meta(&self, _type_: &str, _id_: &str) -> Fetch<Meta> {
             self.legacy.fetch_add(1, Ordering::SeqCst);
-            self.first.clone()
+            self.first.clone().map(|m| Fetch::ok(vec![m], 1, 1)).unwrap_or_else(|| Fetch::ok(Vec::new(), 0, 1))
         }
         fn meta_with_rating(&self, _type_: &str, _id_: &str) -> Option<Meta> {
             self.legacy.fetch_add(1, Ordering::SeqCst);

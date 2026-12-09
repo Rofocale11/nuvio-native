@@ -2,7 +2,7 @@
 //! are not invented when a strict PMS consumer needs an honest absence. Nuvio-only controls live on
 //! `/nuvio/*`, and documented app-only extensions are additive.
 
-use crate::shim_backend::{Backend, CatalogInfo};
+use crate::shim_backend::{Backend, CatalogInfo, Fetch};
 use crate::shim_core::{Config, MACHINE_ID};
 use crate::shim_http::{pct_encode, Request, Response};
 use crate::shim_media::{self, Classified, SubRef, PART_STRIDE};
@@ -2232,22 +2232,26 @@ mod tmdb_metadata_tests {
             _key: &str,
             _skip: u32,
             _genre: Option<&str>,
-        ) -> Result<Vec<MetaPreview>, ()> {
-            Ok(Vec::new())
+        ) -> Fetch<MetaPreview> {
+            crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
         }
 
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
         }
 
-        fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
-            (type_ == "movie" && id == "tmdb:603").then(|| Meta {
-                id: id.into(),
-                type_: type_.into(),
-                name: "The Matrix".into(),
-                poster: Some("https://image.tmdb.org/t/p/w300/matrix.jpg".into()),
-                ..Default::default()
-            })
+        fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
+            if type_ == "movie" && id == "tmdb:603" {
+                Fetch::ok(vec![Meta {
+                    id: id.into(),
+                    type_: type_.into(),
+                    name: "The Matrix".into(),
+                    poster: Some("https://image.tmdb.org/t/p/w300/matrix.jpg".into()),
+                    ..Default::default()
+                }], 1, 1)
+            } else {
+                Fetch::ok(Vec::new(), 0, 1)
+            }
         }
 
         fn streams(
@@ -3070,14 +3074,14 @@ mod tmdb_metadata_tests {
             _key: &str,
             _skip: u32,
             _genre: Option<&str>,
-        ) -> Result<Vec<MetaPreview>, ()> {
-            Ok(Vec::new())
+        ) -> Fetch<MetaPreview> {
+            crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, _type_: &str, _id_: &str) -> Option<Meta> {
-            None
+        fn meta(&self, _type_: &str, _id_: &str) -> Fetch<Meta> {
+            Fetch::ok(Vec::new(), 0, 1)
         }
         fn streams(
             &self,
@@ -3154,9 +3158,9 @@ mod tmdb_metadata_tests {
             key: &str,
             skip: u32,
             _genre: Option<&str>,
-        ) -> Result<Vec<MetaPreview>, ()> {
+        ) -> Fetch<MetaPreview> {
             if skip == 0 {
-                Ok(vec![MetaPreview {
+                Fetch::ok(vec![MetaPreview {
                     id: format!("tt{key}"),
                     type_: "movie".into(),
                     name: format!("Movie for {key}"),
@@ -3172,18 +3176,18 @@ mod tmdb_metadata_tests {
                     genres: vec![],
                     runtime: None,
                     certification: None,
-                }])
+                }], 1, 1)
             } else {
-                Ok(Vec::new())
+                crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
             }
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, _type_: &str, _id: &str) -> Option<Meta> {
+        fn meta(&self, _type_: &str, _id: &str) -> Fetch<Meta> {
             self.meta_reads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            None
+            Fetch::ok(Vec::new(), 0, 1)
         }
         fn streams(
             &self,
@@ -3446,9 +3450,9 @@ mod tmdb_metadata_tests {
 
     impl Backend for FaultStreamBackend {
         fn catalogs(&self) -> Vec<CatalogInfo> { Vec::new() }
-        fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Result<Vec<MetaPreview>, ()> { Ok(Vec::new()) }
+        fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Fetch<MetaPreview> { crate::shim_backend::Fetch::ok(Vec::new(), 1, 1) }
         fn search(&self, _: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
-        fn meta(&self, _: &str, _: &str) -> Option<Meta> { None }
+        fn meta(&self, _: &str, _: &str) -> Fetch<Meta> { crate::shim_backend::Fetch::ok(Vec::new(), 0, 1) }
         fn streams(&self, _: &str, _: &str, _: Duration, _: &mut dyn FnMut(&[Stream])) -> Vec<Stream> { Vec::new() }
         fn subtitles(&self, _: &str, _: &str) -> Vec<plx_stremio::model::Subtitle> { Vec::new() }
         fn streams_fetch(
@@ -3518,12 +3522,12 @@ mod tmdb_metadata_tests {
                 type_: "movie".into(), genres: vec![],
             }]
         }
-        fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+        fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Fetch<MetaPreview> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(vec![MetaPreview { id: "tt-fresh".into(), type_: "movie".into(), name: "Fresh".into(), ..Default::default() }])
+            Fetch::ok(vec![MetaPreview { id: "tt-fresh".into(), type_: "movie".into(), name: "Fresh".into(), ..Default::default() }], 1, 1)
         }
         fn search(&self, _: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
-        fn meta(&self, _: &str, _: &str) -> Option<Meta> { None }
+        fn meta(&self, _: &str, _: &str) -> Fetch<Meta> { crate::shim_backend::Fetch::ok(Vec::new(), 0, 1) }
         fn streams(&self, _: &str, _: &str, _: Duration, _: &mut dyn FnMut(&[Stream])) -> Vec<Stream> { Vec::new() }
         fn subtitles(&self, _: &str, _: &str) -> Vec<plx_stremio::model::Subtitle> { Vec::new() }
     }
@@ -3647,11 +3651,11 @@ mod tmdb_metadata_tests {
         impl Backend for OneSidecarBackend {
             fn catalogs(&self) -> Vec<CatalogInfo> { Vec::new() }
             fn all_catalogs(&self) -> Vec<CatalogInfo> { Vec::new() }
-            fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
-                Ok(Vec::new())
+            fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Fetch<MetaPreview> {
+                crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
             }
             fn search(&self, _: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
-            fn meta(&self, _: &str, _: &str) -> Option<Meta> { None }
+            fn meta(&self, _: &str, _: &str) -> Fetch<Meta> { crate::shim_backend::Fetch::ok(Vec::new(), 0, 1) }
             fn streams(
                 &self,
                 _: &str,
@@ -5949,8 +5953,10 @@ impl Shim {
                 break;
             }
             pages += 1;
-            match self.backend.catalog_page(&k.0, skip, fetch_genre.as_deref()) {
-                Ok(page) => {
+            let fetch = self.backend.catalog_page(&k.0, skip, fetch_genre.as_deref());
+            match fetch.faulted {
+                false => {
+                    let page = fetch.rows;
                     // Genre-filter and dedup outside the entry lock.
                     let mut incoming: Vec<MetaPreview> = Vec::new();
                     for p in page {
@@ -5980,7 +5986,7 @@ impl Shim {
                     }
                     added |= gained;
                 }
-                Err(()) => {
+                true => {
                     failed = true;
                     break;
                 }
@@ -6031,7 +6037,7 @@ impl Shim {
             let Some(_turn) = self.meta_flight.claim(&gate) else {
                 continue;
             };
-            let m = Arc::new(self.backend.meta(type_, id)?);
+            let m = Arc::new(self.backend.meta(type_, id).rows.into_iter().next()?);
             self.metas.insert(type_, id, Arc::clone(&m));
             return Some(m);
         }
@@ -12650,21 +12656,21 @@ mod meta_flight_tests {
             _key: &str,
             _skip: u32,
             _genre: Option<&str>,
-        ) -> Result<Vec<MetaPreview>, ()> {
-            Ok(Vec::new())
+        ) -> Fetch<MetaPreview> {
+            crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
+        fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(150));
-            Some(Meta {
+            Fetch::ok(vec![Meta {
                 id: id.into(),
                 type_: type_.into(),
                 name: "Slow Meta".into(),
                 ..Default::default()
-            })
+            }], 1, 1)
         }
         fn streams(
             &self,
@@ -12724,14 +12730,14 @@ mod enrich_cache_tests {
             _key: &str,
             _skip: u32,
             _genre: Option<&str>,
-        ) -> Result<Vec<MetaPreview>, ()> {
-            Ok(Vec::new())
+        ) -> Fetch<MetaPreview> {
+            crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, _type_: &str, _id: &str) -> Option<Meta> {
-            None
+        fn meta(&self, _type_: &str, _id: &str) -> Fetch<Meta> {
+            Fetch::ok(Vec::new(), 0, 1)
         }
         fn streams(
             &self,
@@ -12921,20 +12927,24 @@ mod playback_regressions {
             _key: &str,
             _skip: u32,
             _genre: Option<&str>,
-        ) -> Result<Vec<MetaPreview>, ()> {
-            Ok(Vec::new())
+        ) -> Fetch<MetaPreview> {
+            crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
-            (type_ == "movie" && id == "slow-movie").then(|| Meta {
-                id: id.into(),
-                type_: type_.into(),
-                name: "Slow Movie".into(),
-                runtime: Some("2 h".into()),
-                ..Default::default()
-            })
+        fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
+            if type_ == "movie" && id == "slow-movie" {
+                Fetch::ok(vec![Meta {
+                    id: id.into(),
+                    type_: type_.into(),
+                    name: "Slow Movie".into(),
+                    runtime: Some("2 h".into()),
+                    ..Default::default()
+                }], 1, 1)
+            } else {
+                Fetch::ok(Vec::new(), 0, 1)
+            }
         }
         fn streams(
             &self,
@@ -13563,15 +13573,15 @@ mod playback_regressions {
         fn catalogs(&self) -> Vec<CatalogInfo> {
             Vec::new()
         }
-        fn catalog_page(&self, _key: &str, _skip: u32, _genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
-            Ok(Vec::new())
+        fn catalog_page(&self, _key: &str, _skip: u32, _genre: Option<&str>) -> Fetch<MetaPreview> {
+            crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, _type_: &str, _id_: &str) -> Option<Meta> {
+        fn meta(&self, _type_: &str, _id_: &str) -> Fetch<Meta> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Some(self.meta.clone())
+            Fetch::ok(vec![self.meta.clone()], 1, 1)
         }
         fn poster(&self, id: &str, original: Option<&str>) -> Option<String> {
             if id.starts_with("tt") {
@@ -13855,7 +13865,7 @@ mod playback_regressions {
                 genres: Vec::new(),
             }]
         }
-        fn catalog_page(&self, _key: &str, skip: u32, _genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+        fn catalog_page(&self, _key: &str, skip: u32, _genre: Option<&str>) -> Fetch<MetaPreview> {
             let row = |id: &str, name: &str| MetaPreview {
                 id: id.into(),
                 type_: "movie".into(),
@@ -13864,17 +13874,17 @@ mod playback_regressions {
             };
             // Keyed by the fill's skip, which counts held rows: a plain fill with one
             // held row asks at 1 then 3; a refreshing fill asks at 0 then 2.
-            Ok(match skip {
+            Fetch::ok(match skip {
                 0 | 1 => vec![row("tt-a", "A"), row("tt-b", "B"), row("tt-a", "A dup")],
                 2 | 3 => vec![row("tt-b", "B dup"), row("tt-c", "C")],
                 _ => Vec::new(),
-            })
+            }, 1, 1)
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, _type_: &str, _id_: &str) -> Option<Meta> {
-            None
+        fn meta(&self, _type_: &str, _id_: &str) -> Fetch<Meta> {
+            Fetch::ok(Vec::new(), 0, 1)
         }
         fn streams(&self, _type_: &str, _id: &str, _deadline: Duration, _on_batch: &mut dyn FnMut(&[Stream])) -> Vec<Stream> {
             Vec::new()
@@ -13936,11 +13946,11 @@ mod playback_regressions {
         fn catalogs(&self) -> Vec<CatalogInfo> {
             vec![CatalogInfo { key: "panic/movie/all".into(), title: "Panic".into(), type_: "movie".into(), genres: Vec::new() }]
         }
-        fn catalog_page(&self, _key: &str, _skip: u32, _genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+        fn catalog_page(&self, _key: &str, _skip: u32, _genre: Option<&str>) -> Fetch<MetaPreview> {
             panic!("addon exploded mid-fill");
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
-        fn meta(&self, _type_: &str, _id_: &str) -> Option<Meta> { None }
+        fn meta(&self, _type_: &str, _id_: &str) -> Fetch<Meta> { crate::shim_backend::Fetch::ok(Vec::new(), 0, 1) }
         fn streams(&self, _type_: &str, _id: &str, _deadline: Duration, _on_batch: &mut dyn FnMut(&[Stream])) -> Vec<Stream> { Vec::new() }
         fn subtitles(&self, _type_: &str, _id: &str) -> Vec<plx_stremio::model::Subtitle> { Vec::new() }
     }
@@ -14442,13 +14452,13 @@ mod account_progress_tests {
 
     impl Backend for PanicMetaBackend {
         fn catalogs(&self) -> Vec<CatalogInfo> { crate::shim_fake::FakeBackend.catalogs() }
-        fn catalog_page(&self, key: &str, skip: u32, genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+        fn catalog_page(&self, key: &str, skip: u32, genre: Option<&str>) -> Fetch<MetaPreview> {
             crate::shim_fake::FakeBackend.catalog_page(key, skip, genre)
         }
         fn search(&self, query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             crate::shim_fake::FakeBackend.search(query)
         }
-        fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
+        fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
             if id == "tt-timeline-panic" {
                 panic!("meta fetch exploded");
             }
@@ -15105,19 +15115,19 @@ mod catalog_selector_tests {
             _key: &str,
             _skip: u32,
             _genre: Option<&str>,
-        ) -> Result<Vec<MetaPreview>, ()> {
-            Ok(vec![meta(
+        ) -> Fetch<MetaPreview> {
+            Fetch::ok(vec![meta(
                 "Alpha",
                 Some("8.0"),
                 Some("2020-01-02"),
                 &["Science Fiction"],
-            )])
+            )], 1, 1)
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, _type_: &str, _id: &str) -> Option<Meta> {
-            None
+        fn meta(&self, _type_: &str, _id: &str) -> Fetch<Meta> {
+            Fetch::ok(Vec::new(), 0, 1)
         }
         fn streams(
             &self,
@@ -15172,31 +15182,31 @@ mod catalog_selector_tests {
             key: &str,
             skip: u32,
             _genre: Option<&str>,
-        ) -> Result<Vec<MetaPreview>, ()> {
+        ) -> Fetch<MetaPreview> {
             if skip > 0 {
-                return Ok(Vec::new());
+                return crate::shim_backend::Fetch::ok(Vec::new(), 1, 1);
             }
             match key {
-                "addon/movie/top" => Ok(vec![meta(
+                "addon/movie/top" => Fetch::ok(vec![meta(
                     "Popular One",
                     Some("8.0"),
                     Some("2020-01-02"),
                     &[],
-                )]),
-                "addon/movie/nfx" => Ok(vec![meta(
+                )], 1, 1),
+                "addon/movie/nfx" => Fetch::ok(vec![meta(
                     "Netflix One",
                     Some("7.0"),
                     Some("2021-01-02"),
                     &[],
-                )]),
-                _ => Err(()),
+                )], 1, 1),
+                _ => Fetch::with_fault(Vec::new(), 0, 1),
             }
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, _type_: &str, _id: &str) -> Option<Meta> {
-            None
+        fn meta(&self, _type_: &str, _id: &str) -> Fetch<Meta> {
+            Fetch::ok(Vec::new(), 0, 1)
         }
         fn streams(
             &self,
@@ -15495,12 +15505,12 @@ mod catalog_selector_tests {
             key: &str,
             skip: u32,
             _genre: Option<&str>,
-        ) -> Result<Vec<MetaPreview>, ()> {
+        ) -> Fetch<MetaPreview> {
             if key != "slow/movie/all" {
-                return Err(());
+                return Fetch::with_fault(Vec::new(), 0, 1);
             }
             if skip == 0 {
-                return Ok((0..12).map(|i| meta(&format!("Warm {i}"), Some("7.0"), Some("2020-01-01"), &[])).collect());
+                return Fetch::ok((0..12).map(|i| meta(&format!("Warm {i}"), Some("7.0"), Some("2020-01-01"), &[])).collect(), 1, 1);
             }
             self.second_page_reads
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -15513,16 +15523,16 @@ mod catalog_selector_tests {
                 .unwrap_or_else(|e| e.into_inner());
             released = guard;
             if !*released {
-                return Err(());
+                return Fetch::with_fault(Vec::new(), 0, 1);
             }
             drop(released);
-            Ok((12..112).map(|i| meta(&format!("Late {i}"), Some("7.0"), Some("2020-01-01"), &[])).collect())
+            Fetch::ok((12..112).map(|i| meta(&format!("Late {i}"), Some("7.0"), Some("2020-01-01"), &[])).collect(), 1, 1)
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, _type_: &str, _id: &str) -> Option<Meta> {
-            None
+        fn meta(&self, _type_: &str, _id: &str) -> Fetch<Meta> {
+            Fetch::ok(Vec::new(), 0, 1)
         }
         fn streams(
             &self,
@@ -15625,13 +15635,13 @@ mod catalog_selector_tests {
                 _key: &str,
                 _skip: u32,
                 _genre: Option<&str>,
-            ) -> Result<Vec<MetaPreview>, ()> {
-                Ok(vec![meta("Fresh row", Some("8.0"), Some("2021-01-01"), &[])])
+            ) -> Fetch<MetaPreview> {
+                Fetch::ok(vec![meta("Fresh row", Some("8.0"), Some("2021-01-01"), &[])], 1, 1)
             }
             fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
                 Vec::new()
             }
-            fn meta(&self, _type_: &str, _id: &str) -> Option<Meta> { None }
+            fn meta(&self, _type_: &str, _id: &str) -> Fetch<Meta> { crate::shim_backend::Fetch::ok(Vec::new(), 0, 1) }
             fn streams(
                 &self,
                 _: &str,
@@ -15940,12 +15950,12 @@ mod profile_switch_cache_tests {
             self.decl_calls.fetch_add(1, AOrdering::SeqCst);
             self.browse.lock().unwrap_or_else(|e| e.into_inner()).clone()
         }
-        fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+        fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Fetch<MetaPreview> {
             self.page_calls.fetch_add(1, AOrdering::SeqCst);
-            Ok(Vec::new())
+            crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
         }
         fn search(&self, _: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
-        fn meta(&self, _: &str, _: &str) -> Option<Meta> { None }
+        fn meta(&self, _: &str, _: &str) -> Fetch<Meta> { crate::shim_backend::Fetch::ok(Vec::new(), 0, 1) }
         fn streams(&self, _: &str, _: &str, _: Duration, _: &mut dyn FnMut(&[Stream])) -> Vec<Stream> {
             Vec::new()
         }
@@ -16292,12 +16302,12 @@ mod switch_durable_rows_tests {
             self.decls.fetch_add(1, Ordering::SeqCst);
             Vec::new()
         }
-        fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+        fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Fetch<MetaPreview> {
             self.pages.fetch_add(1, Ordering::SeqCst);
-            Ok(Vec::new())
+            crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
         }
         fn search(&self, _: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
-        fn meta(&self, _: &str, _: &str) -> Option<Meta> { None }
+        fn meta(&self, _: &str, _: &str) -> Fetch<Meta> { crate::shim_backend::Fetch::ok(Vec::new(), 0, 1) }
         fn streams(&self, _: &str, _: &str, _: Duration, _: &mut dyn FnMut(&[Stream])) -> Vec<Stream> {
             Vec::new()
         }
@@ -16759,11 +16769,11 @@ mod continue_watching_paging_tests {
         }
         impl Backend for ArtPinBackend {
             fn catalogs(&self) -> Vec<CatalogInfo> { Vec::new() }
-            fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
-                Ok(Vec::new())
+            fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Fetch<MetaPreview> {
+                crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
             }
             fn search(&self, _: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
-            fn meta(&self, _: &str, _: &str) -> Option<Meta> { Some(self.first.clone()) }
+            fn meta(&self, _: &str, _: &str) -> Fetch<Meta> { crate::shim_backend::Fetch::ok(vec![self.first.clone()], 1, 1) }
             fn meta_and_rated(&self, _: &str, _: &str) -> (Option<Meta>, Option<Meta>) {
                 (Some(self.first.clone()), Some(self.rated.clone()))
             }
@@ -17419,15 +17429,15 @@ mod trailer_tests {
             _key: &str,
             _skip: u32,
             _genre: Option<&str>,
-        ) -> Result<Vec<MetaPreview>, ()> {
-            Ok(Vec::new())
+        ) -> Fetch<MetaPreview> {
+            crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
+        fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Some(Meta {
+            Fetch::ok(vec![Meta {
                 id: id.into(),
                 type_: type_.into(),
                 name: "Trailer Host".into(),
@@ -17436,7 +17446,7 @@ mod trailer_tests {
                     self.trailer
                 ))],
                 ..Default::default()
-            })
+            }], 1, 1)
         }
         fn streams(
             &self,
@@ -19040,14 +19050,14 @@ mod subtitle_search_tests {
         fn catalogs(&self) -> Vec<CatalogInfo> {
             Vec::new()
         }
-        fn catalog_page(&self, _key: &str, _skip: u32, _genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
-            Ok(Vec::new())
+        fn catalog_page(&self, _key: &str, _skip: u32, _genre: Option<&str>) -> Fetch<MetaPreview> {
+            crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
-            Some(Meta { id: id.into(), type_: type_.into(), name: "Test Title".into(), ..Default::default() })
+        fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
+            Fetch::ok(vec![Meta { id: id.into(), type_: type_.into(), name: "Test Title".into(), ..Default::default() }], 1, 1)
         }
         fn streams(&self, _type_: &str, _id_: &str, _deadline: Duration, _on_batch: &mut dyn FnMut(&[Stream])) -> Vec<Stream> {
             vec![Stream { url: Some("https://example.com/f.mkv".into()), name: Some("Source".into()), ..Default::default() }]
@@ -19250,20 +19260,24 @@ mod host_c_engine {
         fn catalogs(&self) -> Vec<CatalogInfo> {
             Vec::new()
         }
-        fn catalog_page(&self, _key: &str, _skip: u32, _genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
-            Ok(Vec::new())
+        fn catalog_page(&self, _key: &str, _skip: u32, _genre: Option<&str>) -> Fetch<MetaPreview> {
+            crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
         }
-        fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
-            (type_ == "movie" && id == self.id).then(|| Meta {
-                id: id.into(),
-                type_: type_.into(),
-                name: "Host Movie".into(),
-                runtime: Some("2 h".into()),
-                ..Default::default()
-            })
+        fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
+            if type_ == "movie" && id == self.id {
+                Fetch::ok(vec![Meta {
+                    id: id.into(),
+                    type_: type_.into(),
+                    name: "Host Movie".into(),
+                    runtime: Some("2 h".into()),
+                    ..Default::default()
+                }], 1, 1)
+            } else {
+                Fetch::ok(Vec::new(), 0, 1)
+            }
         }
         fn streams(
             &self,
@@ -19516,7 +19530,7 @@ mod compatibility_surface_tests {
             _key: &str,
             skip: u32,
             _genre: Option<&str>,
-        ) -> Result<Vec<MetaPreview>, ()> {
+        ) -> Fetch<MetaPreview> {
             let all = ["Watched One", "Unwatched Two"]
                 .into_iter()
                 .enumerate()
@@ -19527,7 +19541,7 @@ mod compatibility_surface_tests {
                     ..Default::default()
                 })
                 .collect::<Vec<_>>();
-            Ok(all.into_iter().skip(skip as usize).collect())
+            Fetch::ok(all.into_iter().skip(skip as usize).collect(), 1, 1)
         }
         fn search(&self, query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             if query != "film" {
@@ -19545,7 +19559,7 @@ mod compatibility_surface_tests {
                 .collect();
             vec![(self.catalogs().remove(0), rows)]
         }
-        fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
+        fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
             if type_ == "series" && id == "show-1" {
                 let videos = (1..=3)
                     .map(|n| Video {
@@ -19556,16 +19570,16 @@ mod compatibility_surface_tests {
                         ..Default::default()
                     })
                     .collect();
-                return Some(Meta {
+                return Fetch::ok(vec![Meta {
                     id: id.into(),
                     type_: type_.into(),
                     name: "Test Show".into(),
                     videos,
                     runtime: Some("45 min".into()),
                     ..Default::default()
-                });
+                }], 1, 1);
             }
-            None
+            Fetch::ok(Vec::new(), 0, 1)
         }
         fn streams(
             &self,
@@ -20327,11 +20341,11 @@ mod slice4_tests {
                 genres: vec![],
             }]
         }
-        fn catalog_page(&self, _key: &str, skip: u32, _genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+        fn catalog_page(&self, _key: &str, skip: u32, _genre: Option<&str>) -> Fetch<MetaPreview> {
             if skip == 0 {
-                Ok((0..3).map(|i| preview(&format!("tt31000{i:02}"), "movie", &format!("Film {i}"))).collect())
+                Fetch::ok((0..3).map(|i| preview(&format!("tt31000{i:02}"), "movie", &format!("Film {i}"))).collect(), 1, 1)
             } else {
-                Ok(Vec::new())
+                crate::shim_backend::Fetch::ok(Vec::new(), 1, 1)
             }
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
@@ -20347,8 +20361,8 @@ mod slice4_tests {
                 hits,
             )]
         }
-        fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
-            Some(Meta { id: id.into(), type_: type_.into(), ..Default::default() })
+        fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
+            Fetch::ok(vec![Meta { id: id.into(), type_: type_.into(), ..Default::default() }], 1, 1)
         }
         fn streams(
             &self,

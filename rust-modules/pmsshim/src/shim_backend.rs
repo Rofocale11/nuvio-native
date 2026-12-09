@@ -109,10 +109,10 @@ pub trait Backend: Send + Sync {
         self.catalogs()
     }
     /// One page of a catalog. `Err` is a failure (shown as an empty page, not cached).
-    fn catalog_page(&self, key: &str, skip: u32, genre: Option<&str>) -> Result<Vec<MetaPreview>, ()>;
+    fn catalog_page(&self, key: &str, skip: u32, genre: Option<&str>) -> Fetch<MetaPreview>;
     /// Search across every search-capable catalog.
     fn search(&self, query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)>;
-    fn meta(&self, type_: &str, id: &str) -> Option<Meta>;
+    fn meta(&self, type_: &str, id: &str) -> Fetch<Meta>;
     /// The first meta answer that carries a **content rating**, when the first answer does not.
     /// A provider can be authoritative for a runtime and silent about the certificate (Cinemeta
     /// sends `runtime`, no `certification`); a poster's Age rating line needs the latter, so a
@@ -128,7 +128,7 @@ pub trait Backend: Send + Sync {
     /// answer (Cinemeta carries no certificate) no longer re-downloads every meta a second
     /// time. When the first answer is itself rated the two are the same meta.
     fn meta_and_rated(&self, type_: &str, id: &str) -> (Option<Meta>, Option<Meta>) {
-        let first = self.meta(type_, id);
+        let first = self.meta(type_, id).rows.into_iter().next();
         let rated = if first.as_ref().is_some_and(has_rating) {
             first.clone()
         } else {
@@ -438,12 +438,17 @@ impl Backend for AddonBackend {
         let set = self.snapshot();
         set.browse_catalogs().iter().map(|c| info(&set, c)).collect()
     }
-    fn catalog_page(&self, key: &str, skip: u32, genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+    fn catalog_page(&self, key: &str, skip: u32, genre: Option<&str>) -> Fetch<MetaPreview> {
         let set = self.snapshot();
         let mut all = set.browse_catalogs();
         all.extend(set.search_catalogs());
-        let cat = all.into_iter().find(|c| c.key(&set) == key).ok_or(())?;
-        set.catalog(&cat, skip, genre).map_err(|_| ())
+        let Some(cat) = all.into_iter().find(|c| c.key(&set) == key) else {
+            return Fetch::with_fault(Vec::new(), 0, 1);
+        };
+        match set.catalog(&cat, skip, genre) {
+            Ok(rows) => Fetch::ok(rows, 1, 1),
+            Err(_) => Fetch::with_fault(Vec::new(), 0, 1),
+        }
     }
     fn search(&self, query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
         let set = self.snapshot();
@@ -464,20 +469,25 @@ impl Backend for AddonBackend {
         }
         rows
     }
-    fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
+    fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
         if let Ok(meta) = self.snapshot().meta(type_, id) {
-            return Some(meta);
+            return Fetch::ok(vec![meta], 1, 1);
         }
         // Neither builtin serves an id scheme it does not declare (`kitsu:…`, `tvdb:…`), so do not
-        // pay two doomed requests on the way to the same `None`.
+        // pay two doomed requests on the way to the same miss. The installed walk already
+        // faulted, so the miss is reported faulted: no provider answered this title.
         if !(id.starts_with("tt") || id.starts_with("tmdb:")) {
-            return None;
+            return Fetch::with_fault(Vec::new(), 0, 1);
         }
         // Last resort only: an installed provider that answered has already returned above, so a
         // user with Cinemeta / Nuvio Catalog / any `meta` addon never reaches these.
-        let meta = fallback_set().meta(type_, id).ok()?;
-        log_fallback_once(type_, id);
-        Some(meta)
+        match fallback_set().meta(type_, id) {
+            Ok(meta) => {
+                log_fallback_once(type_, id);
+                Fetch::ok(vec![meta], 1, 1)
+            }
+            Err(_) => Fetch::with_fault(Vec::new(), 0, 1),
+        }
     }
     fn meta_with_rating(&self, type_: &str, id: &str) -> Option<Meta> {
         let set = self.snapshot();
