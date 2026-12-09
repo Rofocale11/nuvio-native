@@ -13,6 +13,7 @@ use crate::shim_store::{
     WatchOutbox, WatchOutboxKind, WatchOutboxOp, WatchState,
 };
 use crate::shim_profiles;
+use crate::shim_trailer::TrailerCandidate;
 // name the image-origin helper through the registered `addons_tmdb` module;
 // the layer gate classifies a bare `plx_stremio::` root item as [app], which [pmsshim] may not use.
 use plx_stremio::addons_tmdb::{
@@ -309,14 +310,6 @@ fn trailer_part_at(pid: i64) -> Option<(i64, usize)> {
         return None;
     }
     trailer_key_parts(clip)
-}
-
-/// One trailer the shim can offer: the YouTube id and the name TMDB/Cinemeta
-/// gave it ("Official Trailer", "Teaser 2", …).
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TrailerCandidate {
-    youtube_id: String,
-    title: String,
 }
 
 /// Append a candidate unless its id is already listed. An empty title reads as
@@ -1144,36 +1137,10 @@ pub struct Shim {
     permits: (Mutex<usize>, Condvar),
     /// Real stream metadata from the app's FFmpeg (installed at boot; absent on the host bin).
     pub probes: crate::shim_probe::ProbeCache,
-    /// Byte-offset reach (installed at boot; absent on the host bin). Proves a DASH pair can be
-    /// fetched to its END before the DASH `Media` is published — see
-    /// [`trailer_tracks_reachable`](Self::trailer_tracks_reachable).
-    trailer_reach: Mutex<Option<crate::shim_probe::Reacher>>,
-    /// Short-lived tail-reach verdicts `(video, audio) -> (at, ok)` for the DASH gate. The detail
-    /// publish and the player's Part request ask the same pair seconds apart; without this the
-    /// second one repeats four googlevideo round trips (`dash pair served to its end` twice in
-    /// the device log). The TTL is deliberately short: the gate exists to catch a URL that starts
-    /// throttling, so a pass must be re-earned within a minute.
-    trailer_reach_verdicts: Mutex<HashMap<(String, String), (Instant, bool)>>,
-    /// Trailer Part targets `part_id -> resolved CDN URL` (the 360p muxed fallback
-    /// beside a DASH pair, and the muxed row when there is no DASH pair). A DASH
-    /// Part instead maps `part_id -> MPD XML` in `trailer_dash`; `part()` checks
-    /// the DASH map first, then this one.
-    trailer_parts: Mutex<HashMap<i64, String>>,
-    /// Published clip rows `clip ratingKey -> row`, built by
-    /// [`build_trailer_row`](Self::build_trailer_row) beside the
-    /// `trailer_dash`/`trailer_parts` entries. The decision read reuses the
-    /// row while either Part map still holds the clip (the same map-miss test
-    /// `part_req` makes) instead of resolving and publishing again per play.
-    trailer_rows: Mutex<HashMap<i64, Value>>,
-    /// TMDB-derived trailer candidates from the live fallback in
-    /// [`trailer_candidates`](Self::trailer_candidates), by `(type, id)`.
-    /// A dedicated cache, not the enrichment row: a synthetic key has no
-    /// `Ident` so `enrich_row` can never insert one, and inserting a
-    /// videos-only fetch into enrichment would fake the `complete` flag its
-    /// consumers (roles/related/logo) rely on. TTLs mirror
-    /// [`TrailerCache`](crate::shim_trailer::TrailerCache): 30 min for a
-    /// non-empty answer, 60 s for an empty one; 256 entries, oldest first.
-    trailer_tmdb_candidates: Mutex<HashMap<(String, String), (Instant, Vec<TrailerCandidate>)>>,
+    /// All trailer publish/resolve state (reach, parts, rows, dash manifests,
+    /// caches, resolver). See `shim_trailer::TrailerState` for the per-field
+    /// rationale that used to live here.
+    trailers: crate::shim_trailer::TrailerState,
     /// Test seam for the live TMDB-videos fallback above: replaces the real
     /// `movie/tv_details_with` fetch and returns `Some(videos)` for a settled
     /// answer (`videos` itself `None` = details carried no videos block) or
@@ -1208,26 +1175,6 @@ pub struct Shim {
     /// warm-dedup test pins (production never reads it).
     #[cfg(test)]
     torrent_warm_spawns: std::sync::atomic::AtomicUsize,
-    /// Trailer DASH manifests `part_id -> MPD XML` (see [`dash_manifest`]). The
-    /// Part itself is `file.mpd` and answers 200 `application/dash+xml`; the
-    /// MPD's BaseURLs are the signed googlevideo URLs themselves; the shared
-    /// HTTPS Range transport fetches them directly.
-    trailer_dash: Mutex<HashMap<i64, String>>,
-    /// `youtubeId -> resolved candidate` for [`crate::shim_trailer::resolve_cached`],
-    /// with the 30-min/60-s TTL split [`crate::shim_trailer::TrailerCache`] owns.
-    trailer_cache: crate::shim_trailer::TrailerCache,
-    /// Single-flight gate for the same resolve: the `meta()` loop shape, so a
-    /// focus prefetch and the click that follows spawn one Node child, not two.
-    trailer_flight: crate::shim_flight::Flight,
-    /// Parents whose first trailer a background thread is resolving right now.
-    /// The detail page's 2 s autoplay dwell is that thread's budget; without
-    /// this set a burst of `/extras` reads would queue N waiters on the flight.
-    #[cfg(not(test))]
-    trailer_warm: Mutex<std::collections::HashSet<i64>>,
-    /// The decipher seam. Production is the Node child (`NodeTrailerResolver`);
-    /// tests swap in a fake. A `Box<dyn>` keeps the spawn machinery behind one
-    /// trait so the shim stays testable without Node.
-    trailer_resolver: Box<dyn crate::shim_trailer::TrailerResolver>,
     /// Torrent markers resolved on a streaming server (`/create`), by marker + ratingKey,
     /// bounded à [`RESOLVED_URL_MAX`]. A hit refreshes the entry's sequence, so the playing
     /// item's resolve stays newest while the player re-reads its Part.
@@ -3985,11 +3932,7 @@ impl Shim {
             next_sub: AtomicI64::new(900_000_000),
             permits: (Mutex::new(CATALOG_PARALLEL), Condvar::new()),
             probes: crate::shim_probe::ProbeCache::default(),
-            trailer_reach: Mutex::new(None),
-            trailer_reach_verdicts: Mutex::new(HashMap::new()),
-            trailer_parts: Mutex::new(HashMap::new()),
-            trailer_rows: Mutex::new(HashMap::new()),
-            trailer_tmdb_candidates: Mutex::new(HashMap::new()),
+            trailers: crate::shim_trailer::TrailerState::new(),
             #[cfg(test)]
             trailer_tmdb_fetch: Mutex::new(None),
             #[cfg(test)]
@@ -3999,12 +3942,6 @@ impl Shim {
             torrent_warm_once: Mutex::new(std::collections::HashSet::new()),
             #[cfg(test)]
             torrent_warm_spawns: std::sync::atomic::AtomicUsize::new(0),
-            trailer_dash: Mutex::new(HashMap::new()),
-            trailer_cache: crate::shim_trailer::TrailerCache::new(),
-            trailer_flight: crate::shim_flight::Flight::default(),
-            #[cfg(not(test))]
-            trailer_warm: Mutex::new(std::collections::HashSet::new()),
-            trailer_resolver: Box::new(crate::shim_trailer::NodeTrailerResolver::default_paths()),
             resolved: Mutex::new(HashMap::new()),
             imdb_ids: Mutex::new(HashMap::new()),
             skipdb: crate::shim_credits::CreditsCache::default(),
@@ -7074,7 +7011,7 @@ impl Shim {
     fn cached_tmdb_candidates(&self, type_: &str, id: &str) -> Option<Vec<TrailerCandidate>> {
         let key = (type_.to_string(), id.to_string());
         let g = self
-            .trailer_tmdb_candidates
+            .trailers.tmdb_candidates
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (at, candidates) = g.get(&key)?;
@@ -7092,7 +7029,7 @@ impl Shim {
     fn store_tmdb_candidates(&self, type_: &str, id: &str, candidates: Vec<TrailerCandidate>) {
         let key = (type_.to_string(), id.to_string());
         let mut g = self
-            .trailer_tmdb_candidates
+            .trailers.tmdb_candidates
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -7348,14 +7285,14 @@ impl Shim {
     fn playable_candidates(&self, parent: i64) -> Vec<TrailerCandidate> {
         self.trailer_candidates(parent, true)
             .into_iter()
-            .filter(|candidate| !self.trailer_resolver.blocked(&candidate.youtube_id))
+            .filter(|candidate| !self.trailers.resolver.blocked(&candidate.youtube_id))
             .take(MAX_TRAILERS)
             .collect()
     }
 
     /// Install the byte-offset reach used to gate DASH on its whole file (boot does this).
     pub fn set_trailer_reacher(&self, r: crate::shim_probe::Reacher) {
-        *self.trailer_reach.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        *self.trailers.reach.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
     }
 
     /// Start resolving the first trailer in the background as soon as the
@@ -7391,12 +7328,12 @@ impl Shim {
             let dash_pid = trailer_rk_at(parent, 0) * 1000 + 998;
             let muxed_pid = trailer_rk_at(parent, 0) * 1000 + 999;
             let already = self
-                .trailer_dash
+                .trailers.dash
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&dash_pid)
                 || self
-                    .trailer_parts
+                    .trailers.parts
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .contains_key(&muxed_pid);
@@ -7404,7 +7341,7 @@ impl Shim {
                 return;
             }
             {
-                let mut warm = self.trailer_warm.lock().unwrap_or_else(|e| e.into_inner());
+                let mut warm = self.trailers.warm.lock().unwrap_or_else(|e| e.into_inner());
                 if !warm.insert(parent) {
                     return;
                 }
@@ -7419,13 +7356,13 @@ impl Shim {
                 .spawn(move || {
                     let _guard = me.worker_guard();
                     let _ = me.trailer_row_at(parent, 0);
-                    me.trailer_warm
+                    me.trailers.warm
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&parent);
                 });
             if spawned.is_err() {
-                self.trailer_warm
+                self.trailers.warm
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&parent);
@@ -7461,7 +7398,7 @@ impl Shim {
         let ttl = Duration::from_secs(60);
         {
             let mut g = self
-                .trailer_reach_verdicts
+                .trailers.reach_verdicts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
@@ -7471,7 +7408,7 @@ impl Shim {
             }
         }
         let reach = self
-            .trailer_reach
+            .trailers.reach
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -7520,7 +7457,7 @@ impl Shim {
         }
         {
             let mut g = self
-                .trailer_reach_verdicts
+                .trailers.reach_verdicts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             g.insert(key, (Instant::now(), ok));
@@ -7629,7 +7566,7 @@ impl Shim {
             let duration = d.duration_ms;
             let bitrate_kbps = ((d.video_bitrate.max(0) + d.audio_bitrate.max(0)) / 1000) as i64;
             let mpd = dash_manifest(d, None, None);
-            self.trailer_dash
+            self.trailers.dash
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(dash_part_id, mpd);
@@ -7701,7 +7638,7 @@ impl Shim {
             } else {
                 "sd"
             };
-            self.trailer_parts
+            self.trailers.parts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(muxed_part_id, muxed_url.clone());
@@ -7770,7 +7707,7 @@ impl Shim {
         // Remember the row beside its Part entries: a later decision for
         // this clip reuses it (see `published_trailer_row`) instead of
         // resolving, probing and rebuilding an identical row per play.
-        self.trailer_rows
+        self.trailers.rows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(clip_rk, row.clone());
@@ -7786,19 +7723,19 @@ impl Shim {
         let dash_pid = clip_rk * 1000 + 998;
         let muxed_pid = clip_rk * 1000 + 999;
         let published = self
-            .trailer_dash
+            .trailers.dash
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&dash_pid)
             || self
-                .trailer_parts
+                .trailers.parts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&muxed_pid);
         if !published {
             return None;
         }
-        self.trailer_rows
+        self.trailers.rows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&clip_rk)
@@ -7821,7 +7758,7 @@ impl Shim {
     /// request (`part`) or in the background warm that request then finds.
     fn trailer_row(&self, parent: i64) -> Option<Value> {
         let candidates = self.playable_candidates(parent);
-        let max_height = self.trailer_resolver.max_height();
+        let max_height = self.trailers.resolver.max_height();
         let ceiling_rung = if max_height > 0 {
             trailer_rung(0, max_height)
         } else {
@@ -7836,9 +7773,9 @@ impl Shim {
             }
             tried += 1;
             let Some(resolved) = crate::shim_trailer::resolve_cached(
-                self.trailer_resolver.as_ref(),
-                &self.trailer_cache,
-                &self.trailer_flight,
+                self.trailers.resolver.as_ref(),
+                &self.trailers.cache,
+                &self.trailers.flight,
                 &candidate.youtube_id,
             ) else {
                 continue;
@@ -7883,9 +7820,9 @@ impl Shim {
         let candidates = self.playable_candidates(parent);
         let candidate = candidates.get(index)?;
         let resolved = crate::shim_trailer::resolve_cached(
-            self.trailer_resolver.as_ref(),
-            &self.trailer_cache,
-            &self.trailer_flight,
+            self.trailers.resolver.as_ref(),
+            &self.trailers.cache,
+            &self.trailers.flight,
             &candidate.youtube_id,
         )?;
         // The viewer pressed THIS tile; a refusal leaves it 404 rather than
@@ -12087,12 +12024,12 @@ impl Shim {
         // here — on the player's own thread — then fall through to the tables.
         if let Some((parent, index)) = trailer_part_at(pid) {
             if !self
-                .trailer_dash
+                .trailers.dash
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&pid)
                 && !self
-                    .trailer_parts
+                    .trailers.parts
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .contains_key(&pid)
@@ -12103,7 +12040,7 @@ impl Shim {
         // Trailer Parts answer before any stream ranking: DASH manifests
         // 200, muxed trailers 302.
         if let Some(mpd) = self
-            .trailer_dash
+            .trailers.dash
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&pid)
@@ -12112,7 +12049,7 @@ impl Shim {
             return Response::bytes(200, "application/dash+xml", mpd.into_bytes());
         }
         if let Some(url) = self
-            .trailer_parts
+            .trailers.parts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&pid)
@@ -17808,7 +17745,7 @@ mod trailer_tests {
         let (shim, parent) = parent_with_trailers(&["AAAAAAAAAAA", "BBBBBBBBBBB"]);
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
         let calls = Arc::new(AtomicUsize::new(0));
-        shim.trailer_resolver = Box::new(DimsResolver {
+        shim.trailers.resolver = Box::new(DimsResolver {
             dims: HashMap::from([
                 ("AAAAAAAAAAA".to_string(), (1920, 1080)),
                 ("BBBBBBBBBBB".to_string(), (3840, 1600)),
@@ -17831,7 +17768,7 @@ mod trailer_tests {
         let (shim, parent) = parent_with_trailers(&["BBBBBBBBBBB", "AAAAAAAAAAA"]);
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
         let calls = Arc::new(AtomicUsize::new(0));
-        shim.trailer_resolver = Box::new(DimsResolver {
+        shim.trailers.resolver = Box::new(DimsResolver {
             dims: HashMap::from([
                 ("AAAAAAAAAAA".to_string(), (1920, 1080)),
                 ("BBBBBBBBBBB".to_string(), (3840, 1600)),
@@ -17855,7 +17792,7 @@ mod trailer_tests {
             parent_with_trailers(&["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"]);
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
         let calls = Arc::new(AtomicUsize::new(0));
-        shim.trailer_resolver = Box::new(MapResolver {
+        shim.trailers.resolver = Box::new(MapResolver {
             heights: HashMap::from([
                 ("AAAAAAAAAAA".to_string(), 1080),
                 ("BBBBBBBBBBB".to_string(), 1080),
@@ -17881,7 +17818,7 @@ mod trailer_tests {
             parent_with_trailers(&["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"]);
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
         let calls = Arc::new(AtomicUsize::new(0));
-        shim.trailer_resolver = Box::new(MapResolver {
+        shim.trailers.resolver = Box::new(MapResolver {
             heights: HashMap::from([
                 ("AAAAAAAAAAA".to_string(), 1080),
                 ("BBBBBBBBBBB".to_string(), 2160),
@@ -17919,7 +17856,7 @@ mod trailer_tests {
     fn the_autoplay_part_resolves_to_the_tallest_trailer() {
         let (shim, parent) = parent_with_trailers(&["AAAAAAAAAAA", "BBBBBBBBBBB"]);
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
-        shim.trailer_resolver = Box::new(MapResolver {
+        shim.trailers.resolver = Box::new(MapResolver {
             heights: HashMap::from([
                 ("AAAAAAAAAAA".to_string(), 1080),
                 ("BBBBBBBBBBB".to_string(), 2160),
@@ -17947,7 +17884,7 @@ mod trailer_tests {
         let (shim, parent) = parent_with_trailers(&["AAAAAAAAAAA", "BBBBBBBBBBB"]);
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
         let calls = Arc::new(AtomicUsize::new(0));
-        shim.trailer_resolver = Box::new(MapResolver {
+        shim.trailers.resolver = Box::new(MapResolver {
             heights: HashMap::from([
                 ("AAAAAAAAAAA".to_string(), 1080),
                 ("BBBBBBBBBBB".to_string(), 2160),
@@ -17985,7 +17922,7 @@ mod trailer_tests {
         assert_eq!(trailer_parent_rk(clip), Some(parent));
         // Replace the Node resolver with a muxed fake and install a good prober.
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
-        shim.trailer_resolver = Box::new(FixedResolver {
+        shim.trailers.resolver = Box::new(FixedResolver {
             resolved: Some(muxed_resolved()),
         });
         shim.probes.set_prober(Arc::new(|url: &str, _deadline| {
@@ -18026,7 +17963,7 @@ mod trailer_tests {
         let dash_part_id = clip * 1000 + 998;
         let muxed_part_id = clip * 1000 + 999;
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
-        shim.trailer_resolver = Box::new(FixedResolver {
+        shim.trailers.resolver = Box::new(FixedResolver {
             resolved: Some(dash_resolved()),
         });
         shim.probes.set_prober(Arc::new(|_url: &str, _deadline| {
@@ -18035,7 +17972,7 @@ mod trailer_tests {
         let shim = Arc::new(shim);
         // MPD shape matches the dash.rs parser contract verbatim.
         let mpd = super::dash_manifest(
-            shim.trailer_resolver
+            shim.trailers.resolver
                 .resolve("x")
                 .as_ref()
                 .unwrap()
@@ -18121,7 +18058,7 @@ mod trailer_tests {
         let dash_part_id = clip * 1000 + 998;
         let muxed_part_id = clip * 1000 + 999;
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
-        shim.trailer_resolver = Box::new(FixedResolver {
+        shim.trailers.resolver = Box::new(FixedResolver {
             resolved: Some(dash_resolved()),
         });
         // Video-track probe refuses (e.g. a 403 on the video-only URL): the
@@ -18158,7 +18095,7 @@ mod trailer_tests {
         let clip = trailer_rk(parent);
         let dash_part_id = clip * 1000 + 998;
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
-        shim.trailer_resolver = Box::new(FixedResolver {
+        shim.trailers.resolver = Box::new(FixedResolver {
             resolved: Some(dash_4k_resolved()),
         });
         shim.probes
@@ -18185,7 +18122,7 @@ mod trailer_tests {
         let clip = trailer_rk(parent);
         let dash_part_id = clip * 1000 + 998;
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
-        shim.trailer_resolver = Box::new(FixedResolver {
+        shim.trailers.resolver = Box::new(FixedResolver {
             resolved: Some(dash_resolved()),
         });
         let probed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -18230,7 +18167,7 @@ mod trailer_tests {
         let clip = trailer_rk(parent);
         let dash_part_id = clip * 1000 + 998;
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
-        shim.trailer_resolver = Box::new(FixedResolver {
+        shim.trailers.resolver = Box::new(FixedResolver {
             resolved: Some(dash_resolved()),
         });
         shim.probes
@@ -18262,7 +18199,7 @@ mod trailer_tests {
         let clip = trailer_rk(parent);
         let dash_part_id = clip * 1000 + 998;
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
-        shim.trailer_resolver = Box::new(FixedResolver {
+        shim.trailers.resolver = Box::new(FixedResolver {
             resolved: Some(dash_resolved()),
         });
         shim.probes
@@ -18281,7 +18218,7 @@ mod trailer_tests {
     fn a_second_publish_of_the_same_pair_reuses_the_reach_verdict() {
         let (shim, parent) = parent_with_trailer();
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
-        shim.trailer_resolver = Box::new(FixedResolver {
+        shim.trailers.resolver = Box::new(FixedResolver {
             resolved: Some(dash_resolved()),
         });
         shim.probes
@@ -18319,7 +18256,7 @@ mod trailer_tests {
             d.height = 2160;
         }
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
-        shim.trailer_resolver = Box::new(FixedResolver {
+        shim.trailers.resolver = Box::new(FixedResolver {
             resolved: Some(resolved),
         });
         shim.probes
@@ -18370,7 +18307,7 @@ mod trailer_tests {
         let clip = trailer_rk(parent);
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
         let calls = Arc::new(AtomicUsize::new(0));
-        shim.trailer_resolver = Box::new(CountingResolver {
+        shim.trailers.resolver = Box::new(CountingResolver {
             resolved: Some(dash_resolved()),
             calls: calls.clone(),
         });
@@ -18421,7 +18358,7 @@ mod trailer_tests {
             }),
         );
         let calls = Arc::new(AtomicUsize::new(0));
-        shim.trailer_resolver = Box::new(FirstBlocked {
+        shim.trailers.resolver = Box::new(FirstBlocked {
             blocked: "BBBBBBBBBBB".into(),
             resolved: dash_resolved(),
             calls: calls.clone(),
@@ -18516,7 +18453,7 @@ mod trailer_tests {
             }
         }
         let seen = Arc::new(Mutex::new(Vec::new()));
-        shim.trailer_resolver = Box::new(Recorder { seen: seen.clone() });
+        shim.trailers.resolver = Box::new(Recorder { seen: seen.clone() });
         shim.probes.set_prober(Arc::new(|_url: &str, _deadline| {
             Ok(ok_probe("mp4", "h264"))
         }));
@@ -18563,7 +18500,7 @@ mod trailer_tests {
         let (shim, parent) = parent_with_trailer();
         let clip = trailer_rk(parent);
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
-        shim.trailer_resolver = Box::new(FixedResolver {
+        shim.trailers.resolver = Box::new(FixedResolver {
             resolved: Some(dash_resolved()),
         });
         shim.probes.set_prober(Arc::new(|_url: &str, _deadline| {
@@ -18624,7 +18561,7 @@ mod trailer_tests {
         // round-trip. The Parts answer 404 only when the player asks for bytes.
         let (shim2, parent2) = parent_with_trailer();
         let mut shim2 = Arc::try_unwrap(shim2).ok().expect("single owner");
-        shim2.trailer_resolver = Box::new(FixedResolver { resolved: None });
+        shim2.trailers.resolver = Box::new(FixedResolver { resolved: None });
         let shim2 = Arc::new(shim2);
         let shelf = shim2.handle(&Request {
             method: "GET".into(),
@@ -18927,7 +18864,7 @@ mod trailer_tests {
         let clip = trailer_rk(parent);
         let dash_part_id = clip * 1000 + 998;
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
-        shim.trailer_resolver = Box::new(FixedResolver {
+        shim.trailers.resolver = Box::new(FixedResolver {
             resolved: Some(dash_resolved()),
         });
         shim.probes
@@ -18942,7 +18879,7 @@ mod trailer_tests {
             "first decision published once"
         );
         let mpd1 = shim
-            .trailer_dash
+            .trailers.dash
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&dash_part_id)
@@ -18957,9 +18894,9 @@ mod trailer_tests {
         );
         assert_eq!(shim.part(dash_part_id).status, 200, "the MPD still serves");
 
-        shim.trailer_dash.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        shim.trailer_parts.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        shim.trailer_rows.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        shim.trailers.dash.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        shim.trailers.parts.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        shim.trailers.rows.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let (row3, _, _) = shim.item_probed(clip, None).expect("map miss publishes again");
         assert_eq!(row3, row1, "republish rebuilds the same row");
         assert_eq!(
@@ -18968,7 +18905,7 @@ mod trailer_tests {
             "a map miss still publishes"
         );
         assert_eq!(
-            shim.trailer_dash
+            shim.trailers.dash
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&dash_part_id)

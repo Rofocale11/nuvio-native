@@ -83,6 +83,68 @@ pub struct DashInfo {
     pub duration_ms: i64,
 }
 
+/// One trailer the shim can offer: the YouTube id and the name TMDB/Cinemeta
+/// gave it ("Official Trailer", "Teaser 2", …).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrailerCandidate {
+    pub(crate) youtube_id: String,
+    pub(crate) title: String,
+}
+
+/// All trailer state the shim publishes and resolves through, grouped so the
+/// `Shim` no longer carries ten trailer fields inline. The methods that build
+/// and publish clip rows stay on `Shim` (they need its meta/backend/cards);
+/// this struct owns only the state they share. Per-field rationale that used
+/// to live on the `Shim` fields is condensed here:
+///
+/// - `reach`: byte-offset reach installed at boot (absent on the host bin);
+///   proves a DASH pair can be fetched to its END before publishing.
+/// - `reach_verdicts`: short-lived tail-reach verdicts so the detail publish
+///   and the player's Part request don't each repeat four googlevideo trips.
+/// - `parts`: `part_id -> resolved CDN URL` for muxed fallbacks; DASH parts
+///   live in `dash` instead and `part()` checks that map first.
+/// - `rows`: published clip rows, reused by the decision read while either
+///   Part map still holds the clip.
+/// - `tmdb_candidates`: TMDB-derived candidates by `(type, id)` with the
+///   `TrailerCache` TTL split (30 min hit / 60 s empty, 256 entries).
+/// - `warm`: parents whose first trailer a background thread is resolving
+///   (production only; tests resolve inline through the fake).
+pub(crate) struct TrailerState {
+    pub(crate) reach: Mutex<Option<crate::shim_probe::Reacher>>,
+    pub(crate) reach_verdicts: Mutex<HashMap<(String, String), (Instant, bool)>>,
+    pub(crate) parts: Mutex<HashMap<i64, String>>,
+    pub(crate) rows: Mutex<HashMap<i64, serde_json::Value>>,
+    pub(crate) tmdb_candidates: Mutex<HashMap<(String, String), (Instant, Vec<TrailerCandidate>)>>,
+    pub(crate) dash: Mutex<HashMap<i64, String>>,
+    /// `youtubeId -> resolved candidate` (the `TrailerCache` TTL split).
+    pub(crate) cache: TrailerCache,
+    /// Single-flight gate for the same resolve, so a focus prefetch and the
+    /// click that follows spawn one Node child, not two.
+    pub(crate) flight: crate::shim_flight::Flight,
+    #[cfg(not(test))]
+    pub(crate) warm: Mutex<std::collections::HashSet<i64>>,
+    /// The decipher seam. Production is the Node child; tests swap in a fake.
+    pub(crate) resolver: Box<dyn TrailerResolver>,
+}
+
+impl TrailerState {
+    pub(crate) fn new() -> Self {
+        TrailerState {
+            reach: Mutex::new(None),
+            reach_verdicts: Mutex::new(HashMap::new()),
+            parts: Mutex::new(HashMap::new()),
+            rows: Mutex::new(HashMap::new()),
+            tmdb_candidates: Mutex::new(HashMap::new()),
+            dash: Mutex::new(HashMap::new()),
+            cache: TrailerCache::new(),
+            flight: crate::shim_flight::Flight::default(),
+            #[cfg(not(test))]
+            warm: Mutex::new(std::collections::HashSet::new()),
+            resolver: Box::new(NodeTrailerResolver::default_paths()),
+        }
+    }
+}
+
 /// The decipher seam. `None` = no playable trailer (thumbnail-only).
 pub trait TrailerResolver: Send + Sync {
     fn resolve(&self, youtube_id: &str) -> Option<TrailerResolved>;
