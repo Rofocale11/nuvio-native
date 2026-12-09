@@ -3980,8 +3980,10 @@ impl Shim {
 
     /// The injected store this shim was opened with (`cfg.store`, resolved at the boot
     /// boundary in `shim_core::start_on` or passed by the app); `None` only for a directly
-    /// built shim with no store, whose components are memory-only.
-    fn store(&self) -> Option<&plx_nuvio_store::Store> {
+    /// built shim with no store, whose components are memory-only. Public so the app's
+    /// boot-adjacent seams (P2P persistence, addon-sync fingerprint) read through the same
+    /// injected handle instead of the process-global store.
+    pub fn store(&self) -> Option<&plx_nuvio_store::Store> {
         self.cfg.store.as_deref()
     }
 

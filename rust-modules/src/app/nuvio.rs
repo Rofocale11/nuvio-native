@@ -85,7 +85,10 @@ pub(crate) fn p2p_enabled() -> bool {
 /// keep their on-disk shape while an install without `p2pEnabled` gains the ON default. The reply
 /// is the durability of the write: an applied-but-unwritten toggle is never reported as saved.
 pub(crate) fn set_p2p_enabled(on: bool) -> bool {
-    let Some(store) = plx_nuvio_store::get() else { return false; };
+    // Through the running shim's injected store (the boot boundary resolved the same
+    // Arc), never the process global: pre-boot there is no handle and the write refuses,
+    // exactly as when no store was installed.
+    let Some(store) = handle().and_then(|h| h.shim.store()) else { return false; };
     let mut settings: Settings = store
         .get(plx_nuvio_store::Table::LocalSettings, "settings")
         .as_deref()

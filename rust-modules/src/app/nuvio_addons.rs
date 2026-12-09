@@ -16,7 +16,7 @@
 //!
 //! Recorded in `docs/nuvio/MERGE-AUDIT.md`.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use plx_base::eventlog::log;
 
@@ -32,11 +32,16 @@ fn view_of(set: &plx_stremio::AddonSet) -> Vec<Row> {
         .collect()
 }
 
-static VIEW: OnceLock<Arc<Mutex<Vec<Row>>>> = OnceLock::new();
+/// The registered control's view, replaceable at `register`: the old OnceLock
+/// silently ignored a second registration, leaving `refresh` writing the first
+/// control's view while the live control read its own — a permanently stale
+/// Settings > Addons list. Replace-on-register keeps exactly one current view.
+static VIEW: Mutex<Option<Arc<Mutex<Vec<Row>>>>> = Mutex::new(None);
 
 /// Refresh the frame-safe view after an off-frame replacement of the whole set (account sink).
 pub(crate) fn refresh(set: &plx_stremio::AddonSet) {
-    if let Some(view) = VIEW.get() {
+    let view = VIEW.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(view) = view {
         if let Ok(mut rows) = view.lock() {
             *rows = view_of(set);
         }
@@ -47,7 +52,7 @@ pub(crate) fn refresh(set: &plx_stremio::AddonSet) {
 /// snapshot here is boot work, not frame work.
 pub(crate) fn register(backend: Arc<plx_pmsshim::AddonBackend>, shim: Arc<plx_pmsshim::shim_pms::Shim>) {
     let view = Arc::new(Mutex::new(view_of(&backend.snapshot())));
-    let _ = VIEW.set(Arc::clone(&view));
+    *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&view));
     plx_plex::plex::nuvio::register_addon_control(Arc::new(Ctl { backend, shim, view }));
 }
 
@@ -132,7 +137,7 @@ impl plx_plex::plex::nuvio::AddonControl for Ctl {
                 );
                 return;
             };
-            let changed = plx_nuvio_store::get()
+            let changed = shim.store()
                 .and_then(|s| s.get(plx_nuvio_store::Table::InstallPrefs, "account_addons_fp"))
                 .is_some_and(|old| old != fp.as_bytes());
             if changed {
