@@ -1400,6 +1400,25 @@ pub(crate) struct WatchSync {
     timeline: Arc<TimelineQueue>,
 }
 
+/// Beside-own-state dependencies the watch-mirror path on `WatchSync` needs
+/// from the `Shim`: the account it mirrors to (`active_index` feeds every
+/// outbox op, the account calls themselves ride on it), whether this boot
+/// is synthetic (the synthetic/signed-out refusal every push and drain
+/// re-checks), and the content generation a merged pull bumps.
+/// Identity resolution (`Shim::nuvio_watch_identity`) stays on the Shim:
+/// the wrappers for `push_watched_state`/`delete_account_progress` resolve
+/// it past that same refusal and pass it in, so no `&Shim` reaches this
+/// state. `push_watch_progress` stays on the Shim for the same reason in
+/// mirror image: its identity call sits behind the WatchSync throttle
+/// check, so supplying it eagerly would re-run identity resolution (a
+/// possible TMDB lookup) on every throttled report, and lazily would
+/// duplicate that throttle in the wrapper.
+pub(crate) struct WatchSyncDeps<'a> {
+    pub account: &'a crate::shim_account::Account,
+    pub synthetic: bool,
+    pub content_gen: &'a AtomicU64,
+}
+
 impl WatchSync {
     fn new(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&std::path::Path>) -> Self {
         WatchSync {
@@ -1407,6 +1426,381 @@ impl WatchSync {
             pushes: Mutex::new(HashMap::new()),
             outbox: WatchOutbox::open_with_store(store),
             timeline: Arc::new(TimelineQueue::default()),
+        }
+    }
+}
+
+impl WatchSync {
+    /// Stamp the playing-report throttle for one item (the 512-entry wholesale clear
+    /// is unchanged). Called only once a mirror has LANDED — see the field note on
+    /// `watch_pushes` — plus the one no-identity branch in `push_watch_progress`,
+    /// where there is no RPC to fail and no payload to queue, only an identity
+    /// resolution (possibly a TMDB lookup) that must not repeat every few seconds.
+    fn stamp_watch_push(&self, rk: RatingKey) {
+        let mut pushes = self.pushes.lock().unwrap_or_else(|e| e.into_inner());
+        if pushes.len() >= 512 {
+            pushes.clear();
+        }
+        pushes.insert(rk, Instant::now());
+    }
+
+    fn outbox_now_ms() -> i64 {
+        now_secs().saturating_mul(1000)
+    }
+
+    /// Queue a failed progress upsert for a later outbox drain, captured from the
+    /// exact entry the immediate push already validated and tried to send.
+    fn enqueue_outbox_progress(&self, d: &WatchSyncDeps, entry: &plx_stremio::nuvio::WatchProgress) {
+        self.outbox.enqueue(WatchOutboxOp::progress_upsert(
+            d.account.active_index(),
+            entry.content_id.clone(),
+            entry.content_type.clone(),
+            entry.video_id.clone(),
+            entry.season,
+            entry.episode,
+            entry.position,
+            entry.duration,
+            entry.last_watched,
+            self.watch.scrobble_generation(),
+            Self::outbox_now_ms(),
+        ));
+    }
+
+    fn enqueue_outbox_progress_delete(
+        &self,
+        d: &WatchSyncDeps,
+        content_id: &str,
+        season: Option<i64>,
+        episode: Option<i64>,
+    ) {
+        self.outbox.enqueue(WatchOutboxOp::progress_delete(
+            d.account.active_index(),
+            content_id.to_string(),
+            season,
+            episode,
+            self.watch.scrobble_generation(),
+            Self::outbox_now_ms(),
+        ));
+    }
+
+    fn enqueue_outbox_watched_push(&self, d: &WatchSyncDeps, item: &plx_stremio::nuvio::WatchedItem) {
+        self.outbox.enqueue(WatchOutboxOp::watched_push(
+            d.account.active_index(),
+            item.content_id.clone(),
+            item.content_type.clone(),
+            item.title.clone(),
+            item.season,
+            item.episode,
+            item.watched_at,
+            self.watch.scrobble_generation(),
+            Self::outbox_now_ms(),
+        ));
+    }
+
+    fn enqueue_outbox_watched_delete(&self, d: &WatchSyncDeps, key: &plx_stremio::nuvio::WatchedKey) {
+        self.outbox.enqueue(WatchOutboxOp::watched_delete(
+            d.account.active_index(),
+            key.content_id.clone(),
+            key.season,
+            key.episode,
+            self.watch.scrobble_generation(),
+            Self::outbox_now_ms(),
+        ));
+    }
+
+    /// Replay a bounded batch of pending outbox ops through the same account calls
+    /// the immediate pushes make, with the same synthetic/signed-out refusal. Runs
+    /// only on worker threads (the pull's `pmsshim-watch` thread and the timeline
+    /// worker after a landed push) — never on an HTTP or frame thread; the drain
+    /// itself holds no locks across the RPCs (see `WatchOutbox::drain_due`). Delivery
+    /// is best-effort convergence: the `remote_stamps` tombstone floor stays the
+    /// backstop for anything dropped past the outbox bounds.
+    fn drain_watch_outbox(&self, d: &WatchSyncDeps) {
+        // Same synthetic/signed-out refusal as every immediate push: a synthetic boot
+        // never writes the household's viewing record, signed out there is no account.
+        if d.synthetic || !d.account.signed_in() {
+            return;
+        }
+        let profile = d.account.active_index();
+        let gen = self.watch.scrobble_generation();
+        let account = d.account;
+        let mut apply = |op: &WatchOutboxOp| -> Result<(), ()> {
+            let result = match op.kind {
+                WatchOutboxKind::ProgressUpsert => {
+                    account.push_watch_progress(&[plx_stremio::nuvio::WatchProgress {
+                        content_id: op.content_id.clone(),
+                        content_type: op.content_type.clone(),
+                        video_id: op.video_id.clone(),
+                        season: op.season,
+                        episode: op.episode,
+                        position: op.position_ms,
+                        duration: op.duration_ms,
+                        last_watched: op.last_watched_ms,
+                    }])
+                }
+                WatchOutboxKind::ProgressDelete => {
+                    account.delete_watch_progress(&[op.key.clone()])
+                }
+                WatchOutboxKind::WatchedPush => {
+                    account.push_watched_items(&[plx_stremio::nuvio::WatchedItem {
+                        content_id: op.content_id.clone(),
+                        content_type: op.content_type.clone(),
+                        title: op.title.clone(),
+                        season: op.season,
+                        episode: op.episode,
+                        watched_at: op.watched_at_ms,
+                    }])
+                }
+                WatchOutboxKind::WatchedDelete => {
+                    account.delete_watched_items(&[plx_stremio::nuvio::WatchedKey {
+                        content_id: op.content_id.clone(),
+                        season: op.season,
+                        episode: op.episode,
+                    }])
+                }
+            };
+            match result {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let status = match error {
+                        plx_stremio::model::Error::Status(s) => s,
+                        _ => 0,
+                    };
+                    plx_stremio::nuvio::log_account_event(&format!(
+                        "nuvio account: watch outbox {:?} replay failed status={status}",
+                        op.kind
+                    ));
+                    Err(())
+                }
+            }
+        };
+        let report = self.outbox.drain_due(
+            Self::outbox_now_ms(),
+            profile,
+            gen,
+            WATCH_OUTBOX_DRAIN_BATCH,
+            &mut apply,
+        );
+        if report.delivered > 0 {
+            plx_stremio::nuvio::log_account_event(&format!(
+                "nuvio account: watch outbox delivered {} op(s) ({} attempted, {} failed, {} dropped)",
+                report.delivered, report.attempted, report.failed, report.dropped
+            ));
+        }
+    }
+
+    /// Mirror a manual scrobble to the account's watched history: mark-watched
+    /// pushes `sync_push_watched_items`, mark-unwatched deletes them. Built
+    /// from exactly the identity the progress push binds
+    /// (`nuvio_watch_identity`), so a title is never sent in a raw local id
+    /// form when its IMDb id resolves — and the same account-key bind lands,
+    /// so a later pull in either id form finds this key first. The local
+    /// scrobble has already landed when this runs; a failure queues in the
+    /// watch outbox for a later drain, like the progress push. A whole
+    /// series/season scrobble arrives as its leaf episode keys and pushes
+    /// one item per episode.
+    ///
+    /// Either mark also deletes the account's resume row for the leaf: the
+    /// local scrobble clears the resume point (`offset_ms == 0`) in both
+    /// directions, and leaving the server row in place made the next pull
+    /// its only defence — a stamp comparison across clocks that a skewed
+    /// stamp lost, resurrecting the card (mark-watched) or the resume point
+    /// (mark-unwatched) after relaunch. The delete is arrival-ordered on the
+    /// server, so only a genuinely later push from another device recreates
+    /// the row. A failed delete queues in the outbox; the local tombstone floor
+    /// (`remote_stamps`) still beats the pre-mark row's stamp meanwhile.
+    /// `keys` and `identities` are aligned: the Shim wrapper resolves each
+    /// key's identity (past the same synthetic/signed-out refusal re-checked
+    /// here) and passes it in, so identity resolution stays on the Shim.
+    fn push_watched_state(
+        &self,
+        d: &WatchSyncDeps,
+        keys: &[RatingKey],
+        identities: Vec<Option<AccountIdentity>>,
+        watched: bool,
+    ) {
+        // Same synthetic/signed-out refusal as the progress push: a synthetic
+        // boot never writes the household's viewing record.
+        if d.synthetic || !d.account.signed_in() {
+            return;
+        }
+        let mut items: Vec<plx_stremio::nuvio::WatchedItem> = Vec::new();
+        let mut delete_keys: Vec<plx_stremio::nuvio::WatchedKey> = Vec::new();
+        let mut progress_keys: Vec<String> = Vec::new();
+        // The (content_id, season, episode) behind each progress key, so a failed
+        // batch delete can queue one outbox op per leaf with its full identity.
+        let mut progress_identities: Vec<(String, Option<i64>, Option<i64>)> = Vec::new();
+        let mut binds: Vec<(String, String, RatingKey)> = Vec::new();
+        for (rk, identity) in keys.iter().copied().zip(identities) {
+            let Some(identity) = identity else {
+                continue;
+            };
+            binds.push((identity.content_id.clone(), identity.video_id.clone(), rk));
+            progress_keys.push(plx_stremio::nuvio::watch_progress_key(
+                &identity.content_id,
+                identity.season,
+                identity.episode,
+            ));
+            progress_identities.push((identity.content_id.clone(), identity.season, identity.episode));
+            if watched {
+                items.push(plx_stremio::nuvio::WatchedItem {
+                    content_id: identity.content_id,
+                    content_type: identity.content_type.into(),
+                    title: None,
+                    season: identity.season,
+                    episode: identity.episode,
+                    watched_at: now_secs() * 1000,
+                });
+            } else {
+                delete_keys.push(plx_stremio::nuvio::WatchedKey {
+                    content_id: identity.content_id,
+                    season: identity.season,
+                    episode: identity.episode,
+                });
+            }
+        }
+        if binds.is_empty() {
+            return;
+        }
+        self.watch.bind_account_keys(&binds);
+        let profile = d.account.active_index();
+        let (result, what) = if watched {
+            (d.account.push_watched_items(&items), "watched push")
+        } else {
+            (d.account.delete_watched_items(&delete_keys), "watched delete")
+        };
+        match result {
+            Ok(()) => {
+                // Landed: any queued watched op for these leaves is superseded.
+                if watched {
+                    for item in &items {
+                        let key = plx_stremio::nuvio::watch_progress_key(
+                            &item.content_id,
+                            item.season,
+                            item.episode,
+                        );
+                        self.outbox.remove_watched(profile, &key);
+                    }
+                } else {
+                    for key in &delete_keys {
+                        let watched_key = plx_stremio::nuvio::watch_progress_key(
+                            &key.content_id,
+                            key.season,
+                            key.episode,
+                        );
+                        self.outbox.remove_watched(profile, &watched_key);
+                    }
+                }
+            }
+            Err(error) => {
+                let status = match error {
+                    plx_stremio::model::Error::Status(s) => s,
+                    _ => 0,
+                };
+                plx_stremio::nuvio::log_account_event(&format!(
+                    "nuvio account: {what} failed status={status}"
+                ));
+                if watched {
+                    for item in &items {
+                        self.enqueue_outbox_watched_push(d, item);
+                    }
+                } else {
+                    for key in &delete_keys {
+                        self.enqueue_outbox_watched_delete(d, key);
+                    }
+                }
+            }
+        }
+        // End the account resume rows too (see the fn doc): one delete per leaf
+        // key, chunked by the account call, queued in the outbox on failure.
+        match d.account.delete_watch_progress(&progress_keys) {
+            Ok(()) => {
+                for progress_key in &progress_keys {
+                    self.outbox.remove_progress(profile, progress_key);
+                }
+            }
+            Err(error) => {
+                let status = match error {
+                    plx_stremio::model::Error::Status(s) => s,
+                    _ => 0,
+                };
+                plx_stremio::nuvio::log_account_event(&format!(
+                    "nuvio account: scrobble progress delete failed status={status}"
+                ));
+                for (content_id, season, episode) in &progress_identities {
+                    self.enqueue_outbox_progress_delete(d, content_id, *season, *episode);
+                }
+            }
+        }
+    }
+
+    /// Delete one resume point from the account (Continue Watching removal).
+    /// The local clear and its tombstone stamp have already landed and stand
+    /// regardless of this call's outcome; a failure queues in the watch outbox
+    /// for a later drain, and the tombstone still stops the stale pull row
+    /// meanwhile. The progress key is built from the same identity the push used.
+    fn delete_account_progress(
+        &self,
+        d: &WatchSyncDeps,
+        identity: Option<AccountIdentity>,
+    ) {
+        if d.synthetic || !d.account.signed_in() {
+            return;
+        }
+        let Some(identity) = identity else {
+            return;
+        };
+        let progress_key = plx_stremio::nuvio::watch_progress_key(
+            &identity.content_id,
+            identity.season,
+            identity.episode,
+        );
+        let profile = d.account.active_index();
+        match d.account.delete_watch_progress(&[progress_key.clone()]) {
+            Ok(()) => {
+                self.outbox.remove_progress(profile, &progress_key);
+            }
+            Err(error) => {
+                let status = match error {
+                    plx_stremio::model::Error::Status(s) => s,
+                    _ => 0,
+                };
+                plx_stremio::nuvio::log_account_event(&format!(
+                    "nuvio account: progress delete failed status={status}"
+                ));
+                self.enqueue_outbox_progress_delete(
+                    d,
+                    &identity.content_id,
+                    identity.season,
+                    identity.episode,
+                );
+            }
+        }
+    }
+
+    /// The end of an account pull: a real merge changes what Continue Watching should show, and
+    /// the client's first hub read may already have landed with the empty row. A pull that
+    /// changed nothing says nothing, so a steady-state boot does not make Home read twice.
+    fn account_watch_merged(&self, d: &WatchSyncDeps, merged: usize) {
+        if merged == 0 {
+            return;
+        }
+        d.content_gen.fetch_add(1, Ordering::Relaxed);
+        plx_stremio::nuvio::log_account_event(&format!(
+            "nuvio account: merged {merged} resume point(s)"
+        ));
+    }
+
+    fn watch_fields(&self, row: &mut Value, rk: RatingKey) {
+        let w: Watch = self.watch.get(rk);
+        if w.offset_ms > 0 {
+            row["viewOffset"] = json!(w.offset_ms);
+        }
+        if w.view_count > 0 {
+            row["viewCount"] = json!(w.view_count);
+        }
+        if w.last_viewed_at > 0 {
+            row["lastViewedAt"] = json!(w.last_viewed_at);
         }
     }
 }
@@ -4121,17 +4515,20 @@ impl Shim {
         }
     }
 
-    /// Stamp the playing-report throttle for one item (the 512-entry wholesale clear
-    /// is unchanged). Called only once a mirror has LANDED — see the field note on
-    /// `watch_pushes` — plus the one no-identity branch in `push_watch_progress`,
-    /// where there is no RPC to fail and no payload to queue, only an identity
-    /// resolution (possibly a TMDB lookup) that must not repeat every few seconds.
-    fn stamp_watch_push(&self, rk: RatingKey) {
-        let mut pushes = self.watch_sync.pushes.lock().unwrap_or_else(|e| e.into_inner());
-        if pushes.len() >= 512 {
-            pushes.clear();
+    /// The beside-state deps the watch-mirror path on `WatchSync` needs
+    /// from this shim: its account, its synthetic flag and its content
+    /// generation counter.
+    fn watch_sync_deps(&self) -> WatchSyncDeps<'_> {
+        WatchSyncDeps {
+            account: &self.account,
+            synthetic: self.cfg.synthetic,
+            content_gen: &*self.content_gen,
         }
-        pushes.insert(rk, Instant::now());
+    }
+
+    /// Shim wrapper delegating to `WatchSync::stamp_watch_push` (see there).
+    fn stamp_watch_push(&self, rk: RatingKey) {
+        self.watch_sync.stamp_watch_push(rk);
     }
 
     /// Next sequence stamp for a bounded session map (see `map_seq`).
@@ -4173,26 +4570,10 @@ impl Shim {
         insert_bounded(&mut resolved, RESOLVED_URL_MAX, key, url, seq);
     }
 
-    fn outbox_now_ms() -> i64 {
-        now_secs().saturating_mul(1000)
-    }
-
-    /// Queue a failed progress upsert for a later outbox drain, captured from the
-    /// exact entry the immediate push already validated and tried to send.
+    /// Shim wrapper delegating to `WatchSync::enqueue_outbox_progress` (see there).
     fn enqueue_outbox_progress(&self, entry: &plx_stremio::nuvio::WatchProgress) {
-        self.watch_sync.outbox.enqueue(WatchOutboxOp::progress_upsert(
-            self.account.active_index(),
-            entry.content_id.clone(),
-            entry.content_type.clone(),
-            entry.video_id.clone(),
-            entry.season,
-            entry.episode,
-            entry.position,
-            entry.duration,
-            entry.last_watched,
-            self.watch_sync.watch.scrobble_generation(),
-            Self::outbox_now_ms(),
-        ));
+        self.watch_sync
+            .enqueue_outbox_progress(&self.watch_sync_deps(), entry);
     }
 
     fn enqueue_outbox_progress_delete(
@@ -4201,119 +4582,31 @@ impl Shim {
         season: Option<i64>,
         episode: Option<i64>,
     ) {
-        self.watch_sync.outbox.enqueue(WatchOutboxOp::progress_delete(
-            self.account.active_index(),
-            content_id.to_string(),
+        self.watch_sync.enqueue_outbox_progress_delete(
+            &self.watch_sync_deps(),
+            content_id,
             season,
             episode,
-            self.watch_sync.watch.scrobble_generation(),
-            Self::outbox_now_ms(),
-        ));
-    }
-
-    fn enqueue_outbox_watched_push(&self, item: &plx_stremio::nuvio::WatchedItem) {
-        self.watch_sync.outbox.enqueue(WatchOutboxOp::watched_push(
-            self.account.active_index(),
-            item.content_id.clone(),
-            item.content_type.clone(),
-            item.title.clone(),
-            item.season,
-            item.episode,
-            item.watched_at,
-            self.watch_sync.watch.scrobble_generation(),
-            Self::outbox_now_ms(),
-        ));
-    }
-
-    fn enqueue_outbox_watched_delete(&self, key: &plx_stremio::nuvio::WatchedKey) {
-        self.watch_sync.outbox.enqueue(WatchOutboxOp::watched_delete(
-            self.account.active_index(),
-            key.content_id.clone(),
-            key.season,
-            key.episode,
-            self.watch_sync.watch.scrobble_generation(),
-            Self::outbox_now_ms(),
-        ));
-    }
-
-    /// Replay a bounded batch of pending outbox ops through the same account calls
-    /// the immediate pushes make, with the same synthetic/signed-out refusal. Runs
-    /// only on worker threads (the pull's `pmsshim-watch` thread and the timeline
-    /// worker after a landed push) — never on an HTTP or frame thread; the drain
-    /// itself holds no locks across the RPCs (see `WatchOutbox::drain_due`). Delivery
-    /// is best-effort convergence: the `remote_stamps` tombstone floor stays the
-    /// backstop for anything dropped past the outbox bounds.
-    fn drain_watch_outbox(&self) {
-        // Same synthetic/signed-out refusal as every immediate push: a synthetic boot
-        // never writes the household's viewing record, signed out there is no account.
-        if self.cfg.synthetic || !self.account.signed_in() {
-            return;
-        }
-        let profile = self.account.active_index();
-        let gen = self.watch_sync.watch.scrobble_generation();
-        let mut apply = |op: &WatchOutboxOp| -> Result<(), ()> {
-            let result = match op.kind {
-                WatchOutboxKind::ProgressUpsert => {
-                    self.account.push_watch_progress(&[plx_stremio::nuvio::WatchProgress {
-                        content_id: op.content_id.clone(),
-                        content_type: op.content_type.clone(),
-                        video_id: op.video_id.clone(),
-                        season: op.season,
-                        episode: op.episode,
-                        position: op.position_ms,
-                        duration: op.duration_ms,
-                        last_watched: op.last_watched_ms,
-                    }])
-                }
-                WatchOutboxKind::ProgressDelete => {
-                    self.account.delete_watch_progress(&[op.key.clone()])
-                }
-                WatchOutboxKind::WatchedPush => {
-                    self.account.push_watched_items(&[plx_stremio::nuvio::WatchedItem {
-                        content_id: op.content_id.clone(),
-                        content_type: op.content_type.clone(),
-                        title: op.title.clone(),
-                        season: op.season,
-                        episode: op.episode,
-                        watched_at: op.watched_at_ms,
-                    }])
-                }
-                WatchOutboxKind::WatchedDelete => {
-                    self.account.delete_watched_items(&[plx_stremio::nuvio::WatchedKey {
-                        content_id: op.content_id.clone(),
-                        season: op.season,
-                        episode: op.episode,
-                    }])
-                }
-            };
-            match result {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    let status = match error {
-                        plx_stremio::model::Error::Status(s) => s,
-                        _ => 0,
-                    };
-                    plx_stremio::nuvio::log_account_event(&format!(
-                        "nuvio account: watch outbox {:?} replay failed status={status}",
-                        op.kind
-                    ));
-                    Err(())
-                }
-            }
-        };
-        let report = self.watch_sync.outbox.drain_due(
-            Self::outbox_now_ms(),
-            profile,
-            gen,
-            WATCH_OUTBOX_DRAIN_BATCH,
-            &mut apply,
         );
-        if report.delivered > 0 {
-            plx_stremio::nuvio::log_account_event(&format!(
-                "nuvio account: watch outbox delivered {} op(s) ({} attempted, {} failed, {} dropped)",
-                report.delivered, report.attempted, report.failed, report.dropped
-            ));
-        }
+    }
+
+    /// Shim wrapper delegating to `WatchSync::enqueue_outbox_watched_push` (see there).
+    #[allow(dead_code)] // kept as the Shim-surface name; push_watched_state calls the impl directly
+    fn enqueue_outbox_watched_push(&self, item: &plx_stremio::nuvio::WatchedItem) {
+        self.watch_sync
+            .enqueue_outbox_watched_push(&self.watch_sync_deps(), item);
+    }
+
+    /// Shim wrapper delegating to `WatchSync::enqueue_outbox_watched_delete` (see there).
+    #[allow(dead_code)] // kept as the Shim-surface name; push_watched_state calls the impl directly
+    fn enqueue_outbox_watched_delete(&self, key: &plx_stremio::nuvio::WatchedKey) {
+        self.watch_sync
+            .enqueue_outbox_watched_delete(&self.watch_sync_deps(), key);
+    }
+
+    /// Shim wrapper delegating to `WatchSync::drain_watch_outbox` (see there).
+    fn drain_watch_outbox(&self) {
+        self.watch_sync.drain_watch_outbox(&self.watch_sync_deps());
     }
 
     /// Mirror one item's resume point to the account. A paused or stopped report is a real change
@@ -4417,179 +4710,28 @@ impl Shim {
         }
     }
 
-    /// Mirror a manual scrobble to the account's watched history: mark-watched
-    /// pushes `sync_push_watched_items`, mark-unwatched deletes them. Built
-    /// from exactly the identity the progress push binds
-    /// (`nuvio_watch_identity`), so a title is never sent in a raw local id
-    /// form when its IMDb id resolves — and the same account-key bind lands,
-    /// so a later pull in either id form finds this key first. The local
-    /// scrobble has already landed when this runs; a failure queues in the
-    /// watch outbox for a later drain, like the progress push. A whole
-    /// series/season scrobble arrives as its leaf episode keys and pushes
-    /// one item per episode.
-    ///
-    /// Either mark also deletes the account's resume row for the leaf: the
-    /// local scrobble clears the resume point (`offset_ms == 0`) in both
-    /// directions, and leaving the server row in place made the next pull
-    /// its only defence — a stamp comparison across clocks that a skewed
-    /// stamp lost, resurrecting the card (mark-watched) or the resume point
-    /// (mark-unwatched) after relaunch. The delete is arrival-ordered on the
-    /// server, so only a genuinely later push from another device recreates
-    /// the row. A failed delete queues in the outbox; the local tombstone floor
-    /// (`remote_stamps`) still beats the pre-mark row's stamp meanwhile.
+    /// Shim wrapper delegating to `WatchSync::push_watched_state` (see there):
+    /// resolves the identities the moved body needs, past the same
+    /// synthetic/signed-out refusal the body re-checks.
     fn push_watched_state(&self, keys: &[RatingKey], watched: bool) {
-        // Same synthetic/signed-out refusal as the progress push: a synthetic
-        // boot never writes the household's viewing record.
         if self.cfg.synthetic || !self.account.signed_in() {
             return;
         }
-        let mut items: Vec<plx_stremio::nuvio::WatchedItem> = Vec::new();
-        let mut delete_keys: Vec<plx_stremio::nuvio::WatchedKey> = Vec::new();
-        let mut progress_keys: Vec<String> = Vec::new();
-        // The (content_id, season, episode) behind each progress key, so a failed
-        // batch delete can queue one outbox op per leaf with its full identity.
-        let mut progress_identities: Vec<(String, Option<i64>, Option<i64>)> = Vec::new();
-        let mut binds: Vec<(String, String, RatingKey)> = Vec::new();
-        for rk in keys {
-            let Some(identity) = self.nuvio_watch_identity(*rk) else {
-                continue;
-            };
-            binds.push((identity.content_id.clone(), identity.video_id.clone(), *rk));
-            progress_keys.push(plx_stremio::nuvio::watch_progress_key(
-                &identity.content_id,
-                identity.season,
-                identity.episode,
-            ));
-            progress_identities.push((identity.content_id.clone(), identity.season, identity.episode));
-            if watched {
-                items.push(plx_stremio::nuvio::WatchedItem {
-                    content_id: identity.content_id,
-                    content_type: identity.content_type.into(),
-                    title: None,
-                    season: identity.season,
-                    episode: identity.episode,
-                    watched_at: now_secs() * 1000,
-                });
-            } else {
-                delete_keys.push(plx_stremio::nuvio::WatchedKey {
-                    content_id: identity.content_id,
-                    season: identity.season,
-                    episode: identity.episode,
-                });
-            }
-        }
-        if binds.is_empty() {
-            return;
-        }
-        self.watch_sync.watch.bind_account_keys(&binds);
-        let profile = self.account.active_index();
-        let (result, what) = if watched {
-            (self.account.push_watched_items(&items), "watched push")
-        } else {
-            (self.account.delete_watched_items(&delete_keys), "watched delete")
-        };
-        match result {
-            Ok(()) => {
-                // Landed: any queued watched op for these leaves is superseded.
-                if watched {
-                    for item in &items {
-                        let key = plx_stremio::nuvio::watch_progress_key(
-                            &item.content_id,
-                            item.season,
-                            item.episode,
-                        );
-                        self.watch_sync.outbox.remove_watched(profile, &key);
-                    }
-                } else {
-                    for key in &delete_keys {
-                        let watched_key = plx_stremio::nuvio::watch_progress_key(
-                            &key.content_id,
-                            key.season,
-                            key.episode,
-                        );
-                        self.watch_sync.outbox.remove_watched(profile, &watched_key);
-                    }
-                }
-            }
-            Err(error) => {
-                let status = match error {
-                    plx_stremio::model::Error::Status(s) => s,
-                    _ => 0,
-                };
-                plx_stremio::nuvio::log_account_event(&format!(
-                    "nuvio account: {what} failed status={status}"
-                ));
-                if watched {
-                    for item in &items {
-                        self.enqueue_outbox_watched_push(item);
-                    }
-                } else {
-                    for key in &delete_keys {
-                        self.enqueue_outbox_watched_delete(key);
-                    }
-                }
-            }
-        }
-        // End the account resume rows too (see the fn doc): one delete per leaf
-        // key, chunked by the account call, queued in the outbox on failure.
-        match self.account.delete_watch_progress(&progress_keys) {
-            Ok(()) => {
-                for progress_key in &progress_keys {
-                    self.watch_sync.outbox.remove_progress(profile, progress_key);
-                }
-            }
-            Err(error) => {
-                let status = match error {
-                    plx_stremio::model::Error::Status(s) => s,
-                    _ => 0,
-                };
-                plx_stremio::nuvio::log_account_event(&format!(
-                    "nuvio account: scrobble progress delete failed status={status}"
-                ));
-                for (content_id, season, episode) in &progress_identities {
-                    self.enqueue_outbox_progress_delete(content_id, *season, *episode);
-                }
-            }
-        }
+        let identities = keys.iter().map(|rk| self.nuvio_watch_identity(*rk)).collect();
+        self.watch_sync
+            .push_watched_state(&self.watch_sync_deps(), keys, identities, watched);
     }
 
-    /// Delete one resume point from the account (Continue Watching removal).
-    /// The local clear and its tombstone stamp have already landed and stand
-    /// regardless of this call's outcome; a failure queues in the watch outbox
-    /// for a later drain, and the tombstone still stops the stale pull row
-    /// meanwhile. The progress key is built from the same identity the push used.
+    /// Shim wrapper delegating to `WatchSync::delete_account_progress` (see
+    /// there): resolves the identity the moved body needs, past the same
+    /// synthetic/signed-out refusal the body re-checks.
     fn delete_account_progress(&self, rk: RatingKey) {
         if self.cfg.synthetic || !self.account.signed_in() {
             return;
         }
-        let Some(identity) = self.nuvio_watch_identity(rk) else {
-            return;
-        };
-        let progress_key = plx_stremio::nuvio::watch_progress_key(
-            &identity.content_id,
-            identity.season,
-            identity.episode,
-        );
-        let profile = self.account.active_index();
-        match self.account.delete_watch_progress(&[progress_key.clone()]) {
-            Ok(()) => {
-                self.watch_sync.outbox.remove_progress(profile, &progress_key);
-            }
-            Err(error) => {
-                let status = match error {
-                    plx_stremio::model::Error::Status(s) => s,
-                    _ => 0,
-                };
-                plx_stremio::nuvio::log_account_event(&format!(
-                    "nuvio account: progress delete failed status={status}"
-                ));
-                self.enqueue_outbox_progress_delete(
-                    &identity.content_id,
-                    identity.season,
-                    identity.episode,
-                );
-            }
-        }
+        let identity = self.nuvio_watch_identity(rk);
+        self.watch_sync
+            .delete_account_progress(&self.watch_sync_deps(), identity);
     }
 
     /// Whether a profile's account pull is due. Pure so the boot window policy can be pinned
@@ -4784,17 +4926,10 @@ impl Shim {
         }
     }
 
-    /// The end of an account pull: a real merge changes what Continue Watching should show, and
-    /// the client's first hub read may already have landed with the empty row. A pull that
-    /// changed nothing says nothing, so a steady-state boot does not make Home read twice.
+    /// Shim wrapper delegating to `WatchSync::account_watch_merged` (see there).
     fn account_watch_merged(&self, merged: usize) {
-        if merged == 0 {
-            return;
-        }
-        self.bump_content();
-        plx_stremio::nuvio::log_account_event(&format!(
-            "nuvio account: merged {merged} resume point(s)"
-        ));
+        self.watch_sync
+            .account_watch_merged(&self.watch_sync_deps(), merged);
     }
 
     /// Seed the sealed profile's private store with a fake account's resume points, so a
@@ -6593,17 +6728,9 @@ impl Shim {
 
     // ---- rows -------------------------------------------------------------------------------
 
+    /// Shim wrapper delegating to `WatchSync::watch_fields` (see there).
     fn watch_fields(&self, row: &mut Value, rk: RatingKey) {
-        let w: Watch = self.watch_sync.watch.get(rk);
-        if w.offset_ms > 0 {
-            row["viewOffset"] = json!(w.offset_ms);
-        }
-        if w.view_count > 0 {
-            row["viewCount"] = json!(w.view_count);
-        }
-        if w.last_viewed_at > 0 {
-            row["lastViewedAt"] = json!(w.last_viewed_at);
-        }
+        self.watch_sync.watch_fields(row, rk);
     }
 
     fn preview_row(&self, p: &MetaPreview) -> Value {
