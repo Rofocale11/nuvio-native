@@ -59,18 +59,16 @@ mod tests {
 
     #[test]
     fn pick_prefers_resume_then_next_unwatched() {
-        // No durable store installed in this unit: `WatchState::open(None)` reads the
-        // process test store if one exists, else an empty file — either way the keys
+        // This test's own temp store: no sibling test's rows can answer here, and the keys
         // below are fresh, large, and only ever written by this test.
-        let watch = WatchState::open(None);
+        let watch = WatchState::open_with_store(Some(crate::shim_store::test_store()), None);
         let (v1, v2, v3) = (video("tt-x:1:1"), video("tt-x:1:2"), video("tt-x:1:3"));
         let cands = vec![
             Candidate { season: 1, episode: 1, rating_key: 91_000_001, video: &v1 },
             Candidate { season: 1, episode: 2, rating_key: 91_000_002, video: &v2 },
             Candidate { season: 1, episode: 3, rating_key: 91_000_003, video: &v3 },
         ];
-        // The watch table is process-wide and sibling tests clear it; re-stamp until
-        // the pick lands instead of assuming exclusivity.
+        // Re-stamp until the pick lands instead of assuming the first seed stuck.
         let seed = |resume: bool| {
             watch.progress(91_000_001, 9500, 10_000, Some(serde_json::json!({"ratingKey": "1"})));
             watch.progress(91_000_002, 9500, 10_000, Some(serde_json::json!({"ratingKey": "2"})));

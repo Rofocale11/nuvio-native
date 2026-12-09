@@ -121,13 +121,6 @@ impl KeysInner {
 }
 
 impl Keys {
-    /// Memory-only open (no store): the legacy-migration file is still read, but nothing is
-    /// durable. Retained for host tests outside the shim's boot path; production opens through
-    /// [`Keys::open_with_store`] with the shim's injected store.
-    pub fn open(dir: Option<&Path>) -> Keys {
-        Keys::open_with_store(None, dir)
-    }
-
     pub fn open_with_store(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&Path>) -> Keys {
         let mut inner = KeysInner::default();
         let mut loaded = false;
@@ -636,12 +629,6 @@ pub fn now_secs() -> i64 {
 }
 
 impl WatchState {
-    /// Memory-only open (no store): retained for host tests outside the shim's boot path.
-    /// Production opens through [`WatchState::open_with_store`] with the injected store.
-    pub fn open(dir: Option<&Path>) -> WatchState {
-        WatchState::open_with_store(None, dir)
-    }
-
     pub fn open_with_store(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&Path>) -> WatchState {
         // watch state moved from watch.json to the one redb file. The JSON document is unchanged;
         // the old single row is profile 1's state, and the old file is a one-time migration source.
@@ -1576,12 +1563,6 @@ fn remove_keys(store: Option<&plx_nuvio_store::Store>, table: plx_nuvio_store::T
 }
 
 impl MetaCache {
-    /// Memory-only open (no store): retained for host tests outside the shim's boot path.
-    /// Production opens through [`MetaCache::open_with_store`] with the injected store.
-    pub fn open(dir: Option<&Path>) -> Arc<MetaCache> {
-        MetaCache::open_with_store(None, dir)
-    }
-
     pub fn open_with_store(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&Path>) -> Arc<MetaCache> {
         let now = now_secs();
         let mut rows = HashMap::new();
@@ -2001,12 +1982,6 @@ pub struct EnrichCache {
 }
 
 impl EnrichCache {
-    /// Memory-only open (no store): retained for host tests outside the shim's boot path.
-    /// Production opens through [`EnrichCache::open_with_store`] with the injected store.
-    pub fn open(dir: Option<&Path>) -> Arc<EnrichCache> {
-        EnrichCache::open_with_store(None, dir)
-    }
-
     pub fn open_with_store(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&Path>) -> Arc<EnrichCache> {
         let now = now_secs();
         let mut rows = HashMap::new();
@@ -2026,7 +2001,7 @@ impl EnrichCache {
             }
         }
         let legacy_keys: Vec<String> = legacy.iter().map(|r| cache_key(&r.type_, &r.id)).collect();
-        // (key, row, enveloped, from-store), as in MetaCache::open.
+        // (key, row, enveloped, from-store), as in MetaCache::open_with_store.
         let parsed = stored
             .iter()
             .filter_map(|(key, bytes)| {
@@ -2034,7 +2009,7 @@ impl EnrichCache {
             })
             .chain(legacy.into_iter().map(|row| (cache_key(&row.type_, &row.id), row, false, false)))
             .collect::<Vec<_>>();
-        // one-time envelope migration, as in MetaCache::open — no per-launch
+        // one-time envelope migration, as in MetaCache::open_with_store — no per-launch
         // write transaction for rows that already carry their TTL envelope.
         let needs_envelope: std::collections::HashSet<String> = parsed
             .iter()
@@ -2147,6 +2122,18 @@ impl EnrichCache {
     fn flush_for_test(&self) {}
 }
 
+/// Each test gets its own temp store and passes it in: no process-wide install, so a
+/// test's rows can never answer another test's cache. Shared by the `shim_store`,
+/// `shim_facts` and `shim_on_deck` tests so there is one temp-store helper, not one per file.
+#[cfg(test)]
+pub(crate) fn test_store() -> Arc<plx_nuvio_store::Store> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("nuvio-shim-test-store-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2155,17 +2142,6 @@ mod tests {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
     }
     use std::path::PathBuf;
-
-    /// Each test gets its own temp store and passes it in: no process-wide install, so a
-    /// test's rows can never answer another test's cache. The shared serial lock is kept
-    /// in the callers that already took it (they also guard the saver threads' timing).
-    fn test_store() -> Arc<plx_nuvio_store::Store> {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("nuvio-shim-test-store-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap()
-    }
 
     fn meta(id: &str, name: &str) -> plx_stremio::model::Meta {
         plx_stremio::model::Meta { id: id.into(), type_: "movie".into(), name: name.into(), ..Default::default() }
@@ -2958,7 +2934,7 @@ mod tests {
     /// retry, no durable write is counted, and the in-memory position is untouched.
     #[test]
     fn a_write_with_no_store_stays_pending_instead_of_being_stamped_saved() {
-        let w = WatchState::open(None);
+        let w = WatchState::open_with_store(None, None);
         w.progress(17, 1234, 100_000, Some(serde_json::json!({"ratingKey": "17"})));
         assert!(!w.flush(), "an absent store is a failed write, not a committed one");
         assert_eq!(w.durable_writes(), 0, "no put was attempted against a store");

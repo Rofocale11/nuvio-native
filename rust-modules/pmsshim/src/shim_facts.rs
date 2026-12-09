@@ -436,7 +436,7 @@ mod tests {
             rated: None,
             rating_calls: AtomicUsize::new(0),
         });
-        let metas = MetaCache::open(None);
+        let metas = MetaCache::open_with_store(Some(crate::shim_store::test_store()), None);
         let gen = Arc::new(AtomicU64::new(7));
         let (tx, rx) = mpsc::sync_channel(QUEUE_MAX);
         Worker::spawn(Arc::clone(&backend) as Arc<dyn Backend>, Arc::clone(&metas), Arc::clone(&gen), rx);
@@ -466,7 +466,7 @@ mod tests {
             rated: None,
             rating_calls: AtomicUsize::new(0),
         });
-        let metas = MetaCache::open(None);
+        let metas = MetaCache::open_with_store(Some(crate::shim_store::test_store()), None);
         assert!(!Worker::fill_one(backend.as_ref(), &metas, "movie", "tt9"));
         assert!(metas.get("movie", "tt9").is_none());
         assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
@@ -481,7 +481,7 @@ mod tests {
             rated: None,
             rating_calls: AtomicUsize::new(0),
         });
-        let metas = MetaCache::open(None);
+        let metas = MetaCache::open_with_store(Some(crate::shim_store::test_store()), None);
         metas.insert("movie", "tt2", Arc::new(meta(Some("101 min"), Some("PG-13"))));
         assert!(!Worker::fill_one(backend.as_ref(), &metas, "movie", "tt2"));
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
@@ -501,7 +501,7 @@ mod tests {
             rated: Some(meta(Some("136 min"), Some("R"))),
             rating_calls: AtomicUsize::new(0),
         });
-        let metas = MetaCache::open(None);
+        let metas = MetaCache::open_with_store(Some(crate::shim_store::test_store()), None);
         assert!(Worker::fill_one(backend.as_ref(), &metas, "movie", "tt3"));
         let cached = metas.get("movie", "tt3").expect("the rated answer upgraded the thin one");
         assert_eq!(cached.certification.as_deref(), Some("R"));
@@ -524,7 +524,7 @@ mod tests {
             rated: Some(rated),
             rating_calls: AtomicUsize::new(0),
         });
-        let metas = MetaCache::open(None);
+        let metas = MetaCache::open_with_store(Some(crate::shim_store::test_store()), None);
         assert!(Worker::fill_one(backend.as_ref(), &metas, "movie", "tt-aud"));
         let cached = metas.get("movie", "tt-aud").expect("the rated answer upgraded the thin one");
         assert_eq!(cached.mdb_list_ratings["popcorn"], 95, "the popcorn container lent whole");
@@ -579,13 +579,13 @@ mod tests {
         };
 
         // Empty cache: the base is the first answer.
-        let metas = MetaCache::open(None);
+        let metas = MetaCache::open_with_store(Some(crate::shim_store::test_store()), None);
         assert!(Worker::fill_one(&backend, &metas, "movie", id));
         let cached = metas.get("movie", id).expect("the merged answer landed in the cache");
         check(&cached, "empty cache");
 
         // Pre-seeded with the first answer, as `Shim::meta` caches it: the base is the cached row.
-        let metas = MetaCache::open(None);
+        let metas = MetaCache::open_with_store(Some(crate::shim_store::test_store()), None);
         metas.insert("movie", id, Arc::new(first.clone()));
         assert!(Worker::fill_one(&backend, &metas, "movie", id));
         let cached = metas.get("movie", id).expect("the merged answer replaced the seeded one");
@@ -603,7 +603,7 @@ mod tests {
             first: Some(meta(Some("136 min"), None)),
             rated: Some(meta(Some("136 min"), Some("R"))),
         };
-        let metas = MetaCache::open(None);
+        let metas = MetaCache::open_with_store(Some(crate::shim_store::test_store()), None);
         assert!(Worker::fill_one(&backend, &metas, "movie", "tt-single"));
         let cached = metas.get("movie", "tt-single").expect("the rated answer landed");
         assert_eq!(cached.certification.as_deref(), Some("R"));
@@ -660,7 +660,7 @@ mod tests {
             first: Some(cached.clone()),
             rated: Some(cached.clone()),
         };
-        let metas = MetaCache::open(None);
+        let metas = MetaCache::open_with_store(Some(crate::shim_store::test_store()), None);
         metas.insert("movie", id, Arc::new(cached.clone()));
 
         assert!(!Worker::fill_one(&backend, &metas, "movie", id), "nothing was gained");
@@ -695,7 +695,7 @@ mod tests {
             first: Some(meta(None, None)),
             rated: None,
         };
-        let metas = MetaCache::open(None);
+        let metas = MetaCache::open_with_store(Some(crate::shim_store::test_store()), None);
         assert!(!Worker::fill_one(&backend, &metas, "movie", "tt-blankstamp"));
         assert!(metas.get("movie", "tt-blankstamp").is_none(), "no empty row is pinned");
         assert!(metas.facts_recently_tried("movie", "tt-blankstamp"));
@@ -714,7 +714,7 @@ mod tests {
             first: None,
             rated: None,
         };
-        let metas = MetaCache::open(None);
+        let metas = MetaCache::open_with_store(Some(crate::shim_store::test_store()), None);
         assert!(!Worker::fill_one(&backend, &metas, "movie", "tt-failnone"));
         assert!(metas.facts_attempt_at("movie", "tt-failnone").is_none());
         assert!(!Worker::fill_one(&backend, &metas, "movie", "tt-failnone"));
@@ -749,7 +749,7 @@ mod tests {
             first: Some(cached.clone()),
             rated: Some(rated),
         };
-        let metas = MetaCache::open(None);
+        let metas = MetaCache::open_with_store(Some(crate::shim_store::test_store()), None);
         metas.insert("movie", id, Arc::new(cached.clone()));
         metas.stamp_facts_attempt_at("movie", id, now_secs() - FACTS_RETRY_SECS - 3600);
 
