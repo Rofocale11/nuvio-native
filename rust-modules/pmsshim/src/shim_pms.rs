@@ -8490,10 +8490,9 @@ impl Shim {
             .probes
             .cached_for(&marker, preferred, &magnet)
             .is_some_and(|r| r.is_ok());
-        // season/episode currently only feed the Node-side file guesser; the
-        // engine picks the largest file when `preferred_idx` is None, which
-        // matches that heuristic for season packs.
-        let _ = (season, episode);
+        // Season/episode now reach the engine pick too: with no preferred
+        // index it matches the episode filename, falling back to the
+        // largest file only when no name matches (see sbengine::pick_file).
         // a consecutive season-pack file switch can hit a transient engine
         // EAGAIN while the previous file's stream is still winding down. Re-opening the torrent
         // resets the wrapper's error entry and re-activates the handle; one bounded retry has
@@ -8504,10 +8503,12 @@ impl Shim {
             let remaining = 30_000u64
                 .saturating_sub(started.elapsed().as_millis() as u64)
                 .max(1);
-            match plx_stremio::sbengine::resolve_stream_with_hint(
+            match plx_stremio::sbengine::resolve_stream_with_season(
                 &magnet,
                 &hash,
                 preferred,
+                season.map(i64::from),
+                episode.map(i64::from),
                 remaining,
                 skip_prebuffer,
             ) {
@@ -8517,7 +8518,7 @@ impl Shim {
                     plx_base::eventlog::log(&format!(
                         "sbengine: serving {} via engine (file {})",
                         &hash[..hash.len().min(12)],
-                        preferred.map_or("largest".to_string(), |i| i.to_string())
+                        preferred.map_or("auto".to_string(), |i| i.to_string())
                     ));
                     return Some(u);
                 }
