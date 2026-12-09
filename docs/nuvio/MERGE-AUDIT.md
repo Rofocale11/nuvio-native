@@ -185,6 +185,16 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
   The already-guarded `av_dict_get` value read in `ff.rs` is unchanged. Unguarded name lookups
   found by the same sweep in `play-feed/src/ff_pcm.rs` and the fork-only `dash.rs` were left for
   their own lanes and are not part of this edit.
+- `play-feed/src/ff_pcm.rs` and `media-codecs/src/subtitle_extract.rs` — upstream-owned: the
+  remaining `CStr::from_ptr(avcodec_get_name(...))` sites from that sweep now null-check the
+  name pointer first, for the same UB reason. `PcmDecoder::open` answers `"unknown"`: it
+  misses the app-decoded lookup exactly as `""` would, but keeps the refusal sentences that
+  embed the name readable. The subtitle side reader's inventory answers `"unknown"` and still
+  pushes the track, because its caller joins decode kinds to tracks by position and any
+  unrecognised name already falls through to the Bitmap default (the same answer `ff_subs.rs`
+  gives its `TrackInfo`s). Each edit carries a `Fork Nuvio:` why-comment; no struct layout,
+  ABI table or FFI signature changed. (The sweep's fork-only `dash.rs` log sites were guarded
+  in the same lane with plain why-comments and no marker.)
 
 ## Post-merge fork work: TMDB % score and the full ratings row (uncommitted slice)
 

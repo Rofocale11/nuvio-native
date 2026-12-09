@@ -544,8 +544,16 @@ pub(super) fn dash_demux(ctx: DashContext<'_>) -> Result<(), HlsExit> {
     };
 
     let Some(framing) = VideoFraming::of_codec_id(unsafe { (*vcp).codec_id }) else {
+        // avcodec_get_name can return NULL for an id this build does not name, and
+        // CStr::from_ptr(NULL) is UB; cname is only logged here, so answer "unknown"
+        // rather than a blank codec token.
         let cname = unsafe {
-            std::ffi::CStr::from_ptr(avcodec_get_name((*vcp).codec_id)).to_string_lossy()
+            let name_ptr = avcodec_get_name((*vcp).codec_id);
+            if name_ptr.is_null() {
+                std::borrow::Cow::Borrowed("unknown")
+            } else {
+                std::ffi::CStr::from_ptr(name_ptr).to_string_lossy()
+            }
         };
         media.record(&format!(
             "dash: no framing for video codec {cname} (codec_id={}); refusing the stream",
@@ -591,8 +599,16 @@ pub(super) fn dash_demux(ctx: DashContext<'_>) -> Result<(), HlsExit> {
         width: unsafe { (*vcp).width },
         height: unsafe { (*vcp).height },
     });
+    // avcodec_get_name can return NULL for an id this build does not name, and
+    // CStr::from_ptr(NULL) is UB; cname is only logged (codec=\S+ downstream yet),
+    // so answer "unknown" rather than a blank codec token.
     let cname = unsafe {
-        std::ffi::CStr::from_ptr(avcodec_get_name((*vcp).codec_id)).to_string_lossy()
+        let name_ptr = avcodec_get_name((*vcp).codec_id);
+        if name_ptr.is_null() {
+            std::borrow::Cow::Borrowed("unknown")
+        } else {
+            std::ffi::CStr::from_ptr(name_ptr).to_string_lossy()
+        }
     };
     media.record(&format!(
         "dash: v=#{vi} codec={cname} codec_id={} {}x{} a=#{ai} dur_ns={}",

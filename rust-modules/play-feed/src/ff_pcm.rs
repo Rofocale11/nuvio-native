@@ -62,7 +62,16 @@ impl PcmDecoder {
     /// Open the FFmpeg decoder for `par`'s codec, refusing a stream that is not the declared shape
     /// or whose codec is not one of the app-decoded set.
     pub unsafe fn open(par: *const AVCodecParameters, out: PcmOut) -> Result<PcmDecoder, String> {
-        let name = std::ffi::CStr::from_ptr(plx_media_codecs::ffi::avcodec_get_name((*par).codec_id)).to_string_lossy();
+        // Fork Nuvio: avcodec_get_name can return NULL for an id this build does not name, and
+        // CStr::from_ptr(NULL) is UB; "unknown" misses the app-decoded lookup below (no such
+        // entry) exactly as "" would, but keeps the refusal sentences that embed `name` readable
+        // instead of leaving a blank codec in them.
+        let name_ptr = plx_media_codecs::ffi::avcodec_get_name((*par).codec_id);
+        let name = if name_ptr.is_null() {
+            std::borrow::Cow::Borrowed("unknown")
+        } else {
+            std::ffi::CStr::from_ptr(name_ptr).to_string_lossy()
+        };
         let Some(entry) = plx_os::devcaps::app_decoded_by_ffmpeg_name(&name) else {
             return Err(format!("{name} is not an app-decoded codec"));
         };

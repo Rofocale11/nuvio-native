@@ -391,8 +391,18 @@ impl Job {
                     job.video_index = i as c_int;
                 }
                 if inspect_subtitles && (*cp).codec_type == ffi::AVMEDIA_TYPE_SUBTITLE {
-                    let name = std::ffi::CStr::from_ptr(ffi::avcodec_get_name((*cp).codec_id))
-                        .to_string_lossy().into_owned();
+                    // Fork Nuvio: avcodec_get_name can return NULL for an id this build does
+                    // not name, and CStr::from_ptr(NULL) is UB; the track must still occupy
+                    // its slot (the caller's configure() joins kinds to tracks by position),
+                    // so answer "unknown" — downstream classification treats any
+                    // unrecognised name alike (Bitmap), and no synthesised name can match a
+                    // real text codec. Same answer ff_subs.rs gives its TrackInfos.
+                    let name_ptr = ffi::avcodec_get_name((*cp).codec_id);
+                    let name = if name_ptr.is_null() {
+                        "unknown".to_string()
+                    } else {
+                        std::ffi::CStr::from_ptr(name_ptr).to_string_lossy().into_owned()
+                    };
                     job.tracks.push(TrackInfo {
                         stream_index: i as c_int,
                         codec_name: name,
