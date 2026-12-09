@@ -26,10 +26,10 @@ TMDB videos / Cinemeta meta
 
 There is no third-party trailer proxy in the byte path and no UA spoof for googlevideo. The
 signed URLs are handed to the transport as they came from YouTube; the shared HTTPS Range
-transport fetches the MPD's byte ranges. `js-service/trailer-proxy.js` and
-`shim_trailer::TrailerProxy` are still in the tree but are **unused for track bytes** —
-`publish_trailer` passes no BaseURL overrides and `dash_urls()` has no production caller. Do not
-"fix" a 403 by reintroducing a proxy hop.
+transport fetches the MPD's byte ranges. The old Node trailer-proxy child
+(`js-service/trailer-proxy.js` / `shim_trailer::TrailerProxy`) has been **removed** —
+`publish_trailer` passes no BaseURL overrides and the direct googlevideo path is the only
+one. Do not "fix" a 403 by reintroducing a proxy hop.
 
 ## 1. Finding the trailer ids
 
@@ -151,7 +151,7 @@ silently playing a different trailer.
 
 ## 5. The clip row and the MPD
 
-`build_trailer_row(parent, index, resolved, youtube_id, title, dash_urls)` emits a `type: "clip"`,
+`build_trailer_row(parent, index, resolved, youtube_id, title)` emits a `type: "clip"`,
 `subtype: "trailer"`, `extraType: 1` row with a YouTube `hqdefault.jpg` thumb, its own duration,
 and one `Media` per surviving rendition:
 

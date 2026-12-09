@@ -1,5 +1,4 @@
-//! YouTube trailer resolution via the Node children (`js-service/trailer-decipher.js`
-//! and `js-service/trailer-proxy.js`).
+//! YouTube trailer resolution via the Node child (`js-service/trailer-decipher.js`).
 //!
 //! The shim owns the HTTP dialect; this module owns only the decipher seam:
 //! `youtubeId` → a candidate DASH pair (or the muxed MP4 fallback). It never
@@ -18,9 +17,8 @@
 //! The DASH pair's bytes come straight from the signed googlevideo URLs; there
 //! is no proxy hop and no UA override. The MPD's BaseURLs are those URLs and the
 //! shared HTTPS Range transport fetches their byte ranges; the manifest needs no
-//! rewriting. [`TrailerProxy`] and `js-service/trailer-proxy.js` stay in the
-//! tree, unused for track bytes: `publish_trailer` passes no BaseURL overrides
-//! and `TrailerProxy::dash_urls` has no production caller.
+//! rewriting. The direct googlevideo path is the only one: `publish_trailer`
+//! passes no BaseURL overrides.
 //!
 //! Design notes (docs/nuvio/ARCHITECTURE.md trailer rule, Node `v16.20.2` floor):
 //! - Dependency-injected as `TrailerResolver` so tests use a fake and never
@@ -37,11 +35,10 @@
 //!   caller degrades to thumbnail-only. The URL itself is never logged.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Read, Write};
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A deciphered candidate. The shim re-validates it with `ProbeCache`
@@ -672,314 +669,6 @@ pub fn resolve_cached(
     }
 }
 
-/// One persistent Node proxy child (`js-service/trailer-proxy.js`): the DASH
-/// pair's `http://127.0.0.1:<port>/track/<id>` BaseURLs. Spawned lazily on the
-/// first DASH trailer and kept for the process lifetime (a trailer autoplay
-/// re-registers the same pair on every detail/focus prefetch; a per-request or
-/// per-track spawn would pay a Node cold start per seek). The child dies with
-/// the shim (`PR_SET_PDEATHSIG` from a supervisor thread that lives as long as
-/// the proxy — the `boot.rs` P2P shape) or on `TrailerProxy` drop.
-///
-/// When it cannot start (no Node, missing script, port never announced) every
-/// method answers `None` and the caller falls back to the raw googlevideo
-/// BaseURLs — degraded autoplay, never an empty shelf.
-pub struct TrailerProxy {
-    node: String,
-    script: PathBuf,
-    state: Mutex<ProxyState>,
-    cache: Mutex<HashMap<String, String>>,
-    next_id: AtomicU64,
-    fixed_base: Option<String>,
-}
-
-enum ProxyState {
-    NotStarted,
-    Ready(ProxyInner),
-    Failed,
-}
-
-struct ProxyInner {
-    port: u16,
-    pid: i32,
-    supervisor: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Drop for ProxyInner {
-    fn drop(&mut self) {
-        // SIGTERM, not SIGKILL: the child has no shutdown hook, but SIGTERM
-        // is enough for a backend that just streams. The supervisor is parked
-        // in `child.wait()`; killing makes it exit so the join returns.
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(self.pid, libc::SIGTERM);
-        }
-        #[cfg(not(unix))]
-        {}
-        if let Some(sup) = self.supervisor.take() {
-            let _ = sup.join();
-        }
-    }
-}
-
-impl TrailerProxy {
-    pub fn new(node: String, script: PathBuf) -> TrailerProxy {
-        TrailerProxy {
-            node,
-            script,
-            state: Mutex::new(ProxyState::NotStarted),
-            cache: Mutex::new(HashMap::new()),
-            next_id: AtomicU64::new(0),
-            fixed_base: None,
-        }
-    }
-
-    /// Production paths: the same discovery `NodeTrailerResolver` uses, for
-    /// `trailer-proxy.js` beside the shipped decipher script.
-    pub fn default_paths() -> TrailerProxy {
-        let node = if std::path::Path::new("/usr/bin/node").is_file() {
-            "/usr/bin/node".to_string()
-        } else {
-            "node".to_string()
-        };
-        let script = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|p| p.join("js-service/trailer-proxy.js")))
-            .filter(|p| p.is_file())
-            .unwrap_or_else(|| PathBuf::from("js-service/trailer-proxy.js"));
-        TrailerProxy::new(node, script)
-    }
-
-    /// Tests: loopback URLs are synthesised without spawning anything, so a
-    /// shim test can prove the manifest/probe carry proxy BaseURLs.
-    #[cfg(test)]
-    pub fn fixed_base(base: String) -> TrailerProxy {
-        TrailerProxy {
-            node: String::new(),
-            script: PathBuf::new(),
-            state: Mutex::new(ProxyState::Failed),
-            cache: Mutex::new(HashMap::new()),
-            next_id: AtomicU64::new(0),
-            fixed_base: Some(base),
-        }
-    }
-
-    /// The two proxy track URLs for a DASH pair, or `None` when the proxy is
-    /// unavailable (caller then uses the raw googlevideo URLs).
-    pub fn dash_urls(&self, d: &DashInfo) -> Option<(String, String)> {
-        let video = self.track_url(&d.video_url)?;
-        let audio = self.track_url(&d.audio_url)?;
-        Some((video, audio))
-    }
-
-    fn track_url(&self, google_url: &str) -> Option<String> {
-        {
-            let g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(p) = g.get(google_url) {
-                return Some(p.clone());
-            }
-        }
-        let proxy = if let Some(base) = &self.fixed_base {
-            let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-            format!("{base}/track/{id}")
-        } else {
-            let port = self.ensure_port()?;
-            let id = post_register(port, google_url, "ios")?;
-            plx_base::eventlog::log(&format!("trailer-proxy: registered track id={id} ua=ios"));
-            format!("http://127.0.0.1:{port}/track/{id}")
-        };
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(google_url.to_string(), proxy.clone());
-        Some(proxy)
-    }
-
-    /// The live port, spawning on first use. A spawn failure is sticky
-    /// (`Failed`): retrying every trailer would re-log the same missing binary.
-    fn ensure_port(&self) -> Option<u16> {
-        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match &*g {
-            ProxyState::Ready(inner) => return Some(inner.port),
-            ProxyState::Failed => return None,
-            ProxyState::NotStarted => {}
-        }
-        let (tx, rx) = mpsc::channel();
-        let node = self.node.clone();
-        let script = self.script.clone();
-        let supervisor = std::thread::spawn(move || {
-            let mut child = match spawn_proxy_child(&node, &script) {
-                Ok(child) => child,
-                Err(reason) => {
-                    let _ = tx.send(Err(reason));
-                    return;
-                }
-            };
-            let pid = child.id() as i32;
-            let Some(out) = child.stdout.take() else {
-                let _ = tx.send(Err("no stdout pipe".to_string()));
-                let _ = child.kill();
-                let _ = child.wait();
-                return;
-            };
-            let mut first_line = String::new();
-            let mut reader = std::io::BufReader::new(out);
-            let read = (&mut reader).take(4096).read_line(&mut first_line);
-            match read.and_then(|_| {
-                if first_line.is_empty() {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "child exited before port line",
-                    ))
-                } else {
-                    Ok(())
-                }
-            }) {
-                Ok(()) => match parse_port_line(&first_line) {
-                    Ok((port, version)) => {
-                        let _ = tx.send(Ok((port, pid, version)));
-                        let _ = child.wait();
-                    }
-                    Err(reason) => {
-                        let _ = tx.send(Err(reason));
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                },
-                Err(e) => {
-                    let _ = tx.send(Err(format!("read port line: {e}")));
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-        });
-        match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok((port, pid, version))) => {
-                plx_base::eventlog::log(&format!(
-                    "trailer-proxy: spawned node {version} pid={pid} port={port} (floor v16.20.2)"
-                ));
-                *g = ProxyState::Ready(ProxyInner {
-                    port,
-                    pid,
-                    supervisor: Some(supervisor),
-                });
-                Some(port)
-            }
-            Ok(Err(reason)) => {
-                plx_base::eventlog::log(&format!(
-                    "trailer-proxy: unavailable ({reason}) — DASH falls back to direct googlevideo"
-                ));
-                // The supervisor already exited on Err; join so its pid is reaped.
-                let _ = supervisor.join();
-                *g = ProxyState::Failed;
-                None
-            }
-            Err(_) => {
-                plx_base::eventlog::log(
-                    "trailer-proxy: unavailable (port line timeout) — DASH falls back to direct googlevideo",
-                );
-                // Do not join: the supervisor is still parked on the child's
-                // stdout. Detached, it finishes when the child exits; the
-                // pdeathsig takes the child with the process.
-                std::mem::forget(supervisor);
-                *g = ProxyState::Failed;
-                None
-            }
-        }
-    }
-}
-
-/// Spawn the proxy child. The supervisor thread reads its first stdout line
-/// (the port announcement). Logs nothing itself — `ensure_port` logs the
-/// verdict once.
-fn spawn_proxy_child(node: &str, script: &PathBuf) -> Result<Child, String> {
-    if !script.is_file() {
-        return Err(format!("script missing {}", script.display()));
-    }
-    let mut cmd = Command::new(node);
-    cmd.arg(script)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        // stderr is nulled, not piped: nobody reads this child's stderr, so
-        // a piped-but-undrained pipe would block the proxy forever once it
-        // wrote past the pipe buffer. Its diagnostics were never surfaced.
-        .stderr(Stdio::null())
-        .env_remove("LD_PRELOAD");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let expected_ppid = std::process::id() as libc::pid_t;
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::getppid() != expected_ppid {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        "parent died",
-                    ));
-                }
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn {node} {}: {e}", script.display()))?;
-    plx_base::eventlog::log(&format!(
-        "trailer-proxy: spawning (node={node} script={})",
-        script.display()
-    ));
-    Ok(child)
-}
-
-/// `{"port":N,"node":"vX.Y.Z"}` → (port, version for the floor log).
-fn parse_port_line(line: &str) -> Result<(u16, String), String> {
-    let value: serde_json::Value =
-        serde_json::from_str(line.trim()).map_err(|_| "bad port line".to_string())?;
-    let port = value
-        .get("port")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| "bad port line".to_string())?;
-    let port = u16::try_from(port).map_err(|_| "bad port line".to_string())?;
-    if port == 0 {
-        return Err("bad port line".to_string());
-    }
-    let version = value
-        .get("node")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    Ok((port, version))
-}
-
-/// `POST /register {"u":…,"ua":"ios"}` → track id. Plain `TcpStream` on
-/// purpose: the whole request is loopback, so `plx_net`'s TLS ladder would be
-/// dead weight. The product User-Agent is still sent, like every other
-/// hand-built request. The registered URL is never logged.
-fn post_register(port: u16, google_url: &str, ua: &str) -> Option<u64> {
-    let body = serde_json::json!({"u": google_url, "ua": ua}).to_string();
-    let request = format!(
-        "POST /register HTTP/1.1\r\nHost: 127.0.0.1\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        plx_net::net::user_agent_header_line(),
-        body.len(),
-        body
-    );
-    let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
-    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-    stream.write_all(request.as_bytes()).ok()?;
-    let mut response: Vec<u8> = Vec::new();
-    stream.take(64 * 1024).read_to_end(&mut response).ok()?;
-    let text = String::from_utf8_lossy(&response);
-    let (_head, body) = text.split_once("\r\n\r\n")?;
-    let value: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
-    if value.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        return None;
-    }
-    value.get("id").and_then(|v| v.as_u64())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1136,48 +825,6 @@ mod tests {
         assert!(log_excerpt(&long).len() <= 310);
     }
 
-    fn dash_info() -> DashInfo {
-        DashInfo {
-            video_url: "https://rr1.googlevideo.com/videoplayback?sig=a".into(),
-            audio_url: "https://rr1.googlevideo.com/videoplayback?sig=c".into(),
-            video_itag: 137,
-            audio_itag: 140,
-            width: 1920,
-            height: 1080,
-            fps: 24,
-            video_mime: "video/mp4".into(),
-            audio_mime: "audio/mp4".into(),
-            video_bitrate: 5_000_000,
-            audio_bitrate: 128_000,
-            video_init: (0, 999),
-            video_index: (1000, 2000),
-            audio_init: (2001, 2999),
-            audio_index: (3000, 4000),
-            duration_ms: 145_000,
-        }
-    }
-
-    #[test]
-    fn proxy_fixed_base_synthesizes_stable_loopback_urls() {
-        let proxy = TrailerProxy::fixed_base("http://127.0.0.1:18080".into());
-        let (video, audio) = proxy.dash_urls(&dash_info()).expect("fixed proxy urls");
-        assert!(
-            video.starts_with("http://127.0.0.1:18080/track/"),
-            "{video}"
-        );
-        assert!(
-            audio.starts_with("http://127.0.0.1:18080/track/"),
-            "{audio}"
-        );
-        assert_ne!(
-            video, audio,
-            "each track has its own id (ProbeCache key + Range)"
-        );
-        // The same signed URL reuses its id, so the probe cache key is stable.
-        let (video2, audio2) = proxy.dash_urls(&dash_info()).expect("cached proxy urls");
-        assert_eq!((video, audio), (video2, audio2));
-    }
-
     #[test]
     fn pipe_reader_keeps_only_the_first_mib() {
         let flood = vec![b'x'; NODE_PIPE_KEEP_BYTES + 4096];
@@ -1194,6 +841,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pipe_reader_drains_a_writer_past_the_pipe_buffer() {
+        use std::io::Write;
         use std::os::unix::io::FromRawFd;
         let mut fds = [0; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
@@ -1211,14 +859,4 @@ mod tests {
         assert!(kept.bytes().all(|b| b == b'e'));
     }
 
-    #[test]
-    fn parse_port_line_only_accepts_valid_ports() {
-        assert_eq!(
-            parse_port_line(r#"{"port":18765,"node":"v16.20.2"}"#).map(|(p, _)| p),
-            Ok(18765)
-        );
-        assert!(parse_port_line(r#"{"port":0,"node":"v16.20.2"}"#).is_err());
-        assert!(parse_port_line(r#"{"port":70000}"#).is_err());
-        assert!(parse_port_line("not json").is_err());
-    }
 }

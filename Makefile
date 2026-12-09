@@ -2263,7 +2263,7 @@ STAGE       := ipkroot/data/usr/palm/applications/$(APPID)
 # Fork Nuvio: the trailer decipher/proxy children run under system Node, spawned per-resolve
 # from `paths::app_dir()/js-service`. The P2P `server.js` is retired — the in-process C engine is
 # the only streaming path. Trailer JS stays because the trailer resolver still needs it.
-JS_SERVICE_FILES = js-service/trailer-decipher.js js-service/trailer-proxy.js
+JS_SERVICE_FILES = js-service/trailer-decipher.js
 # Fork Nuvio: libsbengine.so is a CMake artifact beside the binary, dlopened by
 # `plx_stremio::sbengine`. Missing is not a build error; it means torrents are unavailable.
 SBENGINE_SO ?= build/sbengine/libsbengine.so
