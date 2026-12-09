@@ -21,7 +21,7 @@ use plx_stremio::model::{Meta, MetaPreview, Stream, Video};
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,13 @@ const WATCH_PUSH_INTERVAL: Duration = Duration::from_secs(60);
 /// "changed since" signal in the API, so a relaunch inside this window paints from the local redb
 /// rows and skips the RPC; a longer gap re-pulls before merging, as before.
 const WATCH_PULL_TTL: Duration = Duration::from_secs(15 * 60);
+/// How far ahead of this TV's clock an inbound account stamp may sit and still be taken at face
+/// value. Account stamps are minted by other clocks (the viewer's phone/web client), and the
+/// ahead-clock tests pin stamps a few hours out landing intact — but a stamp days or years out
+/// (a corrupt row, a wildly wrong client clock) would floor every later local tombstone above
+/// `stamp + 1` and suppress the pull window indefinitely. Inbound pull stamps are clamped to
+/// `now + MAX_PULL_STAMP_SKEW_SECS`; 7 days keeps every plausible skew at face value.
+const MAX_PULL_STAMP_SKEW_SECS: i64 = 7 * 24 * 60 * 60;
 
 /// The `video_id` Nuvio's own clients write for an episode whose addon id they did not have.
 /// The real episode is identified by the row's season/episode, not by this string.
@@ -697,6 +704,20 @@ struct CatalogCache {
     cv: Arc<Condvar>,
 }
 
+/// RAII turn of the catalog-fill parallelism permits ([`Shim::acquire`]): dropping it — normally
+/// at the fill's publish point, or by unwinding out of a panicking backend fetch — returns the
+/// permit, exactly as `shim_flight::Flight::Claim` releases its key on drop. Without the guard a
+/// backend panic leaked one of the eight permits; eight panics wedged every later fill.
+struct CatalogPermit<'a> {
+    shim: &'a Shim,
+}
+
+impl Drop for CatalogPermit<'_> {
+    fn drop(&mut self) {
+        self.shim.release();
+    }
+}
+
 /// Rows a subtitle search may return. The page's language filter usually leaves far fewer; the
 /// cap keeps one answer from minting thousands of `/library/streams/{id}` keys.
 const SUBTITLE_SEARCH_MAX: usize = 60;
@@ -823,6 +844,72 @@ struct ProfileCatalogs {
     namespace: String,
     home: Vec<CatalogInfo>,
     browse: Vec<CatalogInfo>,
+}
+
+/// The profile-switch/sign-in hold's one locked state: whether it is up, the target profile slot
+/// it serves, its cached catalog override, and the two generations that identify it. Readers take
+/// one [`HoldSnapshot`] under this lock instead of reading a flag and then a profile/override —
+/// the old flag-then-profile reads could pair a live flag with the NEXT hold's target (or a
+/// just-cleared zero) when a release and re-raise landed between the two loads.
+///
+/// `hold_gen` is the hold's own identity: bumped only when a hold is raised, it is what the
+/// watchdog, the armed watch-pull release, and `finish_hold_pull` compare. It is deliberately
+/// separate from `catalog_gen`, which keeps its client-visibility meaning (every fill landing
+/// moves it, hold or not): a fill landing mid-hold must never stale an armed pull or let an old
+/// watchdog release a newer hold. `pull_gen` is the `hold_gen` whose deferred release the
+/// account watch pull still owes (`u64::MAX` = none pending).
+struct HoldState {
+    in_flight: bool,
+    profile: u32,
+    override_catalogs: Option<ProfileCatalogs>,
+    hold_gen: u64,
+    pull_gen: u64,
+}
+
+/// One locked copy of [`HoldState`] (the override cloned so no lock is held across the durable
+/// reads or row builds that consume it).
+#[derive(Clone, Default)]
+struct HoldSnapshot {
+    in_flight: bool,
+    profile: u32,
+    override_catalogs: Option<ProfileCatalogs>,
+    /// Carried for completeness (the armed pull's generation is `pull_gen`); read by tests.
+    #[allow(dead_code)]
+    hold_gen: u64,
+    pull_gen: u64,
+}
+
+impl Default for HoldState {
+    fn default() -> Self {
+        HoldState {
+            in_flight: false,
+            profile: 0,
+            override_catalogs: None,
+            hold_gen: 0,
+            pull_gen: u64::MAX,
+        }
+    }
+}
+
+impl HoldState {
+    fn snapshot(&self) -> HoldSnapshot {
+        HoldSnapshot {
+            in_flight: self.in_flight,
+            profile: self.profile,
+            override_catalogs: self.override_catalogs.clone(),
+            hold_gen: self.hold_gen,
+            pull_gen: self.pull_gen,
+        }
+    }
+
+    /// End the hold in place: no target, no override, no pull owed. The generation is left
+    /// untouched — the next raise moves it, which is what makes a stale watchdog inert.
+    fn clear(&mut self) {
+        self.in_flight = false;
+        self.profile = 0;
+        self.override_catalogs = None;
+        self.pull_gen = u64::MAX;
+    }
 }
 
 /// A PlayQueue the shim handed out, kept so `GET /playQueues/{id}` can answer the windowed
@@ -1045,33 +1132,20 @@ pub struct Shim {
     /// Catalog hub threads spawned by `catalog_hubs` (counted so a test can prove a
     /// fully-cached repaint spawns none; one relaxed increment per spawn).
     catalog_spawns: AtomicU64,
-    /// Raised at a profile-switch request and cleared only when the incoming addon set lands.
-    /// While set, catalog/hub reads may only use the incoming profile's cached data — the live
-    /// backend still describes the outgoing profile.
-    profile_switch_in_flight: AtomicBool,
-    /// The target profile's catalog view, captured from redb at the switch request. `None` means
-    /// nothing cached for that profile: hub reads then wait for the hold to clear (see
-    /// [`Shim::await_switch_hold_for_hubs`]) instead of answering a successful empty page.
-    switch_override: Mutex<Option<ProfileCatalogs>>,
-    /// The slot resolved from the switch uuid. `WatchState::set_profile` runs only in the watch
-    /// sink, after the addon fetch, so until then the active watch state and library cache still
-    /// describe the outgoing viewer. Profile-scoped reads during the hold use this target instead:
-    /// resume rows come from `WatchState::in_progress_for`, My List from the profile's durable row.
-    /// Zero means "no target" and keeps every hold read empty. Cleared with the hold itself.
-    // serve the incoming profile's durable rows during the switch, never the
-    // outgoing profile's in-memory state.
-    switch_profile: AtomicU32,
-    /// The catalog generation whose hold release the account watch pull still owes
-    /// (`u64::MAX` = none pending). The profile-load worker arms it (through the account's
-    /// hold-arm hook) immediately before the addon sink installs; `addons_changed` then
-    /// leaves the hold up and the pull's finish releases it, so the first Home paint of a
-    /// sign-in or switch already carries the merged Continue Watching instead of painting
-    /// durable rows and repainting when the merge lands (the late-CW pop-in seen on
-    /// device). This extends the one existing hold — raise, generation, watchdog and
-    /// `release_switch_hold` are unchanged; only the addons-landed release gains a second
-    /// condition. The 30 s watchdog still bounds the wait and disarms it.
-    hold_pull_gen: AtomicU64,
-    /// Paired with `profile_switch_in_flight` so a `/hubs` reader can sleep until the hold clears
+    /// The profile-switch/sign-in hold as one locked state (see [`HoldState`]): raised at a
+    /// switch/sign-in request and cleared only when the incoming addon set lands. While up,
+    /// catalog/hub reads may only use the incoming profile's cached data — the live backend
+    /// still describes the outgoing profile. The hold's `hold_gen` is its own identity for the
+    /// watchdog and the deferred watch-pull release; `catalog_gen` above keeps its separate
+    /// client-visibility meaning. The target profile's catalog view inside the state is
+    /// captured from redb at the switch request (`None` = nothing cached: hub reads then wait
+    /// for the hold to clear, see [`Shim::await_switch_hold_for_hubs`], instead of answering a
+    /// successful empty page). Profile-scoped reads during the hold use the state's target
+    /// slot instead of the still-outgoing active watch state: resume rows come from
+    /// `WatchState::in_progress_for`, My List from the profile's durable row. Zero means "no
+    /// target" and keeps every hold read empty. Cleared with the hold itself.
+    hold_state: Mutex<HoldState>,
+    /// Paired with the hold state so a `/hubs` reader can sleep until the hold clears
     /// without polling. [`Shim::release_switch_hold`] is the one place that signals it.
     switch_hold_gate: (Mutex<()>, Condvar),
     /// Set by [`Shim::bind_self`]: background work started from a `&self` method.
@@ -1327,6 +1401,26 @@ impl TimelineQueue {
     }
 }
 
+/// Marks one timeline report in flight for exactly its processing turn: dropping it — normally
+/// after the report lands, or by unwinding out of a panicking row build — clears `processing`,
+/// counts the report processed, and wakes any drain waiter. Without the guard a panic in the
+/// report body killed the one worker with `processing` still set, wedging every later report
+/// behind a queue nobody drains.
+struct TimelineProcessingGuard {
+    queue: Arc<TimelineQueue>,
+}
+
+impl Drop for TimelineProcessingGuard {
+    fn drop(&mut self) {
+        {
+            let mut st = self.queue.lock_state();
+            st.processing = false;
+            st.processed += 1;
+        }
+        self.queue.cond.notify_all();
+    }
+}
+
 /// The one timeline worker thread: takes queued reports oldest-first, one at
 /// a time, and applies exactly what the old thread-per-report did — build the
 /// row snapshot, record local progress, then mirror to the account under the
@@ -1356,23 +1450,30 @@ fn timeline_worker_loop(queue: Arc<TimelineQueue>, weak: std::sync::Weak<Shim>) 
                 };
             }
         };
-        if let Some(me) = weak.upgrade() {
-            // A scrobble/removal landed after this report was queued: its
-            // position predates the viewer's decision, so neither the local
-            // resume point nor the account mirror may take it. The next
-            // playing report (submitted after the scrobble) applies normally.
-            if report.gen == me.watch.scrobble_generation() {
-                let row = me.row(report.rk);
-                me.watch.progress(report.rk, report.offset_ms, report.duration_ms, row);
-                me.push_watch_progress(report.rk, report.offset_ms, report.duration_ms, &report.state);
+        // The guard clears `processing` even if the body below panics; the catch keeps that
+        // panic to this one report so the worker survives and keeps draining the queue.
+        let _processing = TimelineProcessingGuard { queue: Arc::clone(&queue) };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(me) = weak.upgrade() {
+                // A scrobble/removal landed after this report was queued: its
+                // position predates the viewer's decision, so neither the local
+                // resume point nor the account mirror may take it. The next
+                // playing report (submitted after the scrobble) applies normally.
+                if report.gen == me.watch.scrobble_generation() {
+                    let row = me.row(report.rk);
+                    me.watch.progress(report.rk, report.offset_ms, report.duration_ms, row);
+                    me.push_watch_progress(report.rk, report.offset_ms, report.duration_ms, &report.state);
+                }
             }
+        }))
+        .is_err();
+        if panicked {
+            plx_base::eventlog::log(&format!(
+                "pmsshim timeline: report for ratingKey {} panicked — worker continues with the next report",
+                report.rk
+            ));
         }
-        {
-            let mut st = queue.lock_state();
-            st.processing = false;
-            st.processed += 1;
-        }
-        queue.cond.notify_all();
+        drop(_processing);
     }
 }
 
@@ -3759,10 +3860,7 @@ impl Shim {
             content_gen: Arc::new(AtomicU64::new(0)),
             catalog_gen: AtomicU64::new(0),
             catalog_spawns: AtomicU64::new(0),
-            profile_switch_in_flight: AtomicBool::new(false),
-            switch_override: Mutex::new(None),
-            switch_profile: AtomicU32::new(0),
-            hold_pull_gen: AtomicU64::new(u64::MAX),
+            hold_state: Mutex::new(HoldState::default()),
             switch_hold_gate: (Mutex::new(()), Condvar::new()),
             me: std::sync::OnceLock::new(),
             // synthetic boots must not load a stored account session from redb;
@@ -4090,9 +4188,19 @@ impl Shim {
     }
 
     /// Whether a profile's account pull is due. Pure so the boot window policy can be pinned
-    /// without a live account: a missing or corrupt stamp is always due; a future stamp is not.
+    /// without a live account: a missing or corrupt stamp is always due, and so is a FUTURE
+    /// stamp — a stamp ahead of this TV's clock (written by a clock that was ahead when it
+    /// stamped a successful pull, or a corrupt row) would otherwise suppress every pull until
+    /// this TV's clock catches up to it, however far out it sits.
     fn watch_pull_due(now: i64, last: Option<i64>, ttl_secs: i64) -> bool {
-        last.is_none_or(|at| now.saturating_sub(at) >= ttl_secs)
+        last.is_none_or(|at| at > now || now.saturating_sub(at) >= ttl_secs)
+    }
+
+    /// Clamp one inbound account stamp to `now + MAX_PULL_STAMP_SKEW_SECS` (see the constant):
+    /// plausible ahead-clock stamps pass through untouched, absurd ones stop flooring local
+    /// tombstones years into the future. Pure, like [`watch_pull_due`](Self::watch_pull_due).
+    fn clamp_pull_stamp(stamp: i64, now: i64) -> i64 {
+        stamp.min(now.saturating_add(MAX_PULL_STAMP_SKEW_SECS))
     }
 
     fn watch_pull_stamp_key(profile: u32) -> String {
@@ -4106,7 +4214,7 @@ impl Shim {
         // addon sink installed): every exit below finishes it, so the hold cannot
         // outlive the pull. `u64::MAX` when nothing armed it (the boot pull), and
         // finishing that is a no-op.
-        let hold_gen = self.hold_pull_gen.load(Ordering::Relaxed);
+        let hold_gen = self.armed_hold_pull_gen();
         // defense in depth for the synthetic mode — the boot path already skips
         // the watch sink, but a profile route must not be able to start a pull either.
         if self.cfg.synthetic {
@@ -4140,9 +4248,10 @@ impl Shim {
                 // order cannot resurrect anything either side means to end.
                 if let Ok(watched_entries) = me.account.pull_watched_items() {
                     let mut batch = Vec::new();
+                    let now = now_secs();
                     for w in &watched_entries {
-                        let stamp = w.watched_at / 1000;
-                        if let Some((rk, video_id)) = me.watched_row_key(w, stamp) {
+                        let stamp = Shim::clamp_pull_stamp(w.watched_at / 1000, now);
+                        if let Some((rk, video_id)) = me.watched_row_key(profile, w, stamp) {
                             batch.push(crate::shim_store::RemoteWatchedMerge {
                                 key: rk,
                                 last_viewed_at: stamp,
@@ -4186,14 +4295,15 @@ impl Shim {
                 // merged row. The stamp is re-checked under the watch lock
                 // in the batch, so a local report racing the pull still wins.
                 let mut batch = Vec::new();
+                let now = now_secs();
                 for e in entries {
                     // Cheap rejection first: the row snapshot is a meta fetch, so never pay for an
                     // entry the local state already beats.
                     if e.position <= 0 {
                         continue;
                     }
-                    let stamp = e.last_watched / 1000;
-                    let Some(rk) = me.pull_row_key(&e, stamp) else {
+                    let stamp = Shim::clamp_pull_stamp(e.last_watched / 1000, now);
+                    let Some(rk) = me.pull_row_key(profile, &e, stamp) else {
                         continue;
                     };
                     batch.push(crate::shim_store::RemoteWatchMerge {
@@ -4431,6 +4541,7 @@ impl Shim {
     /// whole-series watched row names no leaf and is skipped.
     fn watched_row_key(
         &self,
+        profile: u32,
         w: &plx_stremio::nuvio::WatchedItem,
         stamp: i64,
     ) -> Option<(i64, String)> {
@@ -4438,14 +4549,15 @@ impl Shim {
             if let Some(bound) = self.watch.account_key(&w.content_id, &w.content_id) {
                 if self.watch.get(bound).last_viewed_at >= stamp {
                     // Seen, if rejected: floors a later local tombstone (see
-                    // `WatchFile::remote_stamps`).
-                    self.watch.note_remote_stamp(bound, stamp);
+                    // `WatchFile::remote_stamps`). For the pull's captured profile only:
+                    // a switch mid-loop must not floor the incoming viewer's file.
+                    self.watch.note_remote_stamp_for(profile, bound, stamp);
                     return None;
                 }
             }
             let rk = self.title_key_for_account_row("movie", &w.content_id);
             if self.watch.get(rk).last_viewed_at >= stamp {
-                self.watch.note_remote_stamp(rk, stamp);
+                self.watch.note_remote_stamp_for(profile, rk, stamp);
                 return None;
             }
             return Some((rk, w.content_id.clone()));
@@ -4460,7 +4572,7 @@ impl Shim {
             .find(|(s, n, _)| i64::from(*s) == season && i64::from(*n) == episode)?;
         let rk = self.episode_key_for_account_row(&content_id, &video.id);
         if self.watch.get(rk).last_viewed_at >= stamp {
-            self.watch.note_remote_stamp(rk, stamp);
+            self.watch.note_remote_stamp_for(profile, rk, stamp);
             return None;
         }
         Some((rk, video.id.clone()))
@@ -4472,19 +4584,20 @@ impl Shim {
     /// recheck does) is dropped BEFORE any TMDB/meta/key-intern work. Unbound rows resolve
     /// identity as before and take the same stamp check after resolution. Winner selection
     /// is unchanged: exactly the rows passing `stamp >= local` here reach the batch lock.
-    fn pull_row_key(&self, e: &plx_stremio::nuvio::WatchProgress, stamp: i64) -> Option<i64> {
+    fn pull_row_key(&self, profile: u32, e: &plx_stremio::nuvio::WatchProgress, stamp: i64) -> Option<i64> {
         if let Some(bound) = self.watch.account_key(&e.content_id, &e.video_id) {
             if self.watch.get(bound).last_viewed_at > stamp {
                 // Seen, if rejected: floors a later local tombstone (see
                 // `WatchFile::remote_stamps`) even though this row never reaches
-                // the batch merge that would record it.
-                self.watch.note_remote_stamp(bound, stamp);
+                // the batch merge that would record it. For the pull's captured
+                // profile only, like the watched loop's notes.
+                self.watch.note_remote_stamp_for(profile, bound, stamp);
                 return None;
             }
         }
         let rk = self.account_watch_key(e)?;
         if self.watch.get(rk).last_viewed_at > stamp {
-            self.watch.note_remote_stamp(rk, stamp);
+            self.watch.note_remote_stamp_for(profile, rk, stamp);
             return None;
         }
         Some(rk)
@@ -4623,11 +4736,22 @@ impl Shim {
         self.catalog_gen.load(Ordering::Relaxed)
     }
 
+    /// One locked copy of the hold state. Every hold reader that needs more than the flag —
+    /// the target profile, the catalog override, either generation — takes this snapshot so the
+    /// pieces always describe the same hold.
+    fn hold_snapshot(&self) -> HoldSnapshot {
+        self.hold_state.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
+    }
+
+    fn lock_hold(&self) -> std::sync::MutexGuard<'_, HoldState> {
+        self.hold_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// True between a profile-switch request and the incoming addon set landing. Catalog and hub
     /// reads may only use the incoming profile's cached data in that window: the backend still
     /// describes the outgoing profile.
     fn switching_profiles(&self) -> bool {
-        self.profile_switch_in_flight.load(Ordering::Relaxed)
+        self.lock_hold().in_flight
     }
 
     /// The one place a switch hold ends. Both the addon sink and the watchdog call it, so they can
@@ -4637,13 +4761,9 @@ impl Shim {
     fn release_switch_hold(&self) {
         let (gate, cv) = &self.switch_hold_gate;
         let guard = gate.lock().unwrap_or_else(|e| e.into_inner());
-        *self.switch_override.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        // Clear the flag first, then the target: a reader that saw the hold while the target was
-        // set goes through the profile-scoped path, and one that sees the flag cleared uses the
-        // live state. Clearing the target first would briefly answer an in-flight hold with empty
-        // rows even though durable rows existed.
-        self.profile_switch_in_flight.store(false, Ordering::Relaxed);
-        self.switch_profile.store(0, Ordering::Relaxed);
+        // One locked clear: a reader either sees the whole hold (target and override included)
+        // or none of it and uses the live state — never a half-cleared hold.
+        self.lock_hold().clear();
         drop(guard);
         cv.notify_all();
     }
@@ -4652,23 +4772,29 @@ impl Shim {
     /// `/hubs` reads then wait for it (bounded per read by [`HUBS_SWITCH_WAIT`]) instead of
     /// answering from paintable-but-unmerged durable rows.
     fn hold_pull_pending(&self) -> bool {
-        let pending = self.hold_pull_gen.load(Ordering::Relaxed);
-        pending != u64::MAX && pending == self.catalog_gen.load(Ordering::Relaxed)
+        let st = self.lock_hold();
+        st.pull_gen != u64::MAX && st.pull_gen == st.hold_gen
     }
 
-    /// Arm the deferred hold release for the current catalog generation. Called by the
+    /// The hold generation whose watch pull is currently armed (`u64::MAX` = none). The value
+    /// `pull_account_watch` captures at entry and hands back to [`finish_hold_pull`].
+    fn armed_hold_pull_gen(&self) -> u64 {
+        self.lock_hold().pull_gen
+    }
+
+    /// Arm the deferred hold release for the current hold generation. Called by the
     /// profile-load worker (through the account's hold-arm hook) immediately before the
     /// addon sink installs, so the release `addons_changed` is about to make is deferred
     /// until that worker's watch pull finishes (see [`finish_hold_pull`]).
     pub(crate) fn arm_hold_pull(&self) {
-        self.hold_pull_gen
-            .store(self.catalog_gen.load(Ordering::Relaxed), Ordering::Relaxed);
+        let mut st = self.lock_hold();
+        st.pull_gen = st.hold_gen;
     }
 
     /// [`release_switch_hold`] unless a watch pull for this generation is still pending —
     /// that pull's finish releases instead (see [`finish_hold_pull`]).
     fn release_hold_unless_pull_pending(&self) {
-        if self.hold_pull_gen.load(Ordering::Relaxed) != u64::MAX {
+        if self.lock_hold().pull_gen != u64::MAX {
             return;
         }
         self.release_switch_hold();
@@ -4676,58 +4802,63 @@ impl Shim {
 
     /// The watch pull armed for `gen` finished (every exit of `pull_account_watch` calls
     /// this): disarm and release that generation's hold if it is still current. A newer
-    /// switch owns a newer generation and is untouched; the compare-exchange means a
-    /// stale pull can never disarm a newer hold's pending release.
+    /// switch owns a newer hold generation and is untouched; matching the arm under the one
+    /// hold lock means a stale pull can never disarm a newer hold's pending release.
     fn finish_hold_pull(&self, gen: u64) {
-        if gen != u64::MAX
-            && self
-                .hold_pull_gen
-                .compare_exchange(gen, u64::MAX, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            self.clear_switch_hold_if_current(gen);
+        if gen == u64::MAX {
+            return;
+        }
+        let release = {
+            let mut st = self.lock_hold();
+            if st.pull_gen != gen {
+                return;
+            }
+            st.pull_gen = u64::MAX;
+            st.in_flight && st.hold_gen == gen
+        };
+        if release {
+            self.release_switch_hold();
         }
     }
 
-    /// Release the switch hold only if it is still the one raised for `expected_gen`. Both the
-    /// timeout watchdog and the test use this: a newer switch bumps the generation, so a watchdog
-    /// armed for an older one can never release the newer switch's hold. Returns whether it fired.
+    /// Release the switch hold only if it is still the one raised for `expected_gen` (a hold
+    /// generation, see [`HoldState`]). Both the timeout watchdog and the test use this: a newer
+    /// switch bumps the hold generation, so a watchdog armed for an older one can never release
+    /// the newer switch's hold — and a catalog fill landing mid-hold, which moves only
+    /// `catalog_gen`, cannot stale this identity either. Returns whether it fired.
     fn clear_switch_hold_if_current(&self, expected_gen: u64) -> bool {
-        if !self.profile_switch_in_flight.load(Ordering::Relaxed)
-            || self.catalog_gen.load(Ordering::Relaxed) != expected_gen
-        {
-            return false;
+        let (gate, cv) = &self.switch_hold_gate;
+        let guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let fired = {
+            let mut st = self.lock_hold();
+            if !st.in_flight || st.hold_gen != expected_gen {
+                false
+            } else {
+                // Releasing this generation settles its pending-pull release too (the watchdog
+                // path): a late pull finish must not find a stale arm to release a newer hold
+                // with. The clear runs under the same lock that checked the generation, so a
+                // switch landing between check and release is impossible. `clear` resets
+                // `pull_gen` only because the generation matched — a newer hold's arm (a
+                // different generation) is never touched: that path returned false above.
+                st.clear();
+                true
+            }
+        };
+        drop(guard);
+        if fired {
+            cv.notify_all();
         }
-        // Re-check the generation immediately before the release: a switch can land between the
-        // two loads, and its hold must not be released by this older watchdog.
-        if self.catalog_gen.load(Ordering::Relaxed) != expected_gen {
-            return false;
-        }
-        // Releasing this generation settles its pending-pull release too (the watchdog
-        // path): a late pull finish must not find a stale arm to release a newer hold
-        // with. Compare-exchange, so a newer hold's arm is never cleared here.
-        let _ = self.hold_pull_gen.compare_exchange(
-            expected_gen,
-            u64::MAX,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        );
-        self.release_switch_hold();
-        true
+        fired
     }
 
     /// Whether the incoming profile has at least one cached shelf that can actually paint rows.
     /// Declarations alone are not enough: a hub with no rows is dropped, so answering here would
     /// still show the empty state. The read is from durable rows only — no backend is consulted.
     fn hold_has_paintable_shelves(&self) -> bool {
-        // Snapshot the override and drop its lock BEFORE the durable catalog reads: the
-        // cache get is redb IO, and holding `switch_override` across it blocked the
+        // Snapshot the hold (and drop its lock) BEFORE the durable catalog reads: the
+        // cache get is redb IO, and holding the hold lock across it blocked the
         // switch installing/clearing the override behind a hub repaint.
-        let snapshot = self
-            .switch_override
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let snapshot = self.hold_snapshot().override_catalogs;
         let Some(snapshot) = snapshot.as_ref() else { return false };
         snapshot.home.iter().any(|c| {
             let key =
@@ -4882,14 +5013,22 @@ impl Shim {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        // Install the override and the target slot BEFORE raising the hold: a client must never see
-        // the hold with its cached declarations or its profile-scoped rows missing.
-        *self.switch_override.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
-        self.switch_profile.store(profile, Ordering::Relaxed);
-        // Raise the hold BEFORE the generation moves: a client that sees the new generation must
-        // never get a window in which it can re-read the still-old backend into the empty caches.
-        self.profile_switch_in_flight.store(true, Ordering::Relaxed);
-        let gen = self.catalog_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        // Install the override, the target slot and the raised hold in one locked state, BEFORE
+        // the client-visible generation moves: a client must never see the hold with its cached
+        // declarations or its profile-scoped rows missing, nor a window in which it can re-read
+        // the still-old backend into the empty caches. The hold's own generation moves here too
+        // (it is the identity the watchdog and the armed pull release compare against); a stale
+        // arm from a previous hold is disarmed so it can never release this one.
+        let gen = {
+            let mut st = self.lock_hold();
+            st.override_catalogs = snapshot;
+            st.profile = profile;
+            st.in_flight = true;
+            st.hold_gen = st.hold_gen.wrapping_add(1);
+            st.pull_gen = u64::MAX;
+            st.hold_gen
+        };
+        self.catalog_gen.fetch_add(1, Ordering::Relaxed);
         plx_stremio::nuvio::log_account_event(log_line);
         gen
     }
@@ -4947,11 +5086,10 @@ impl Shim {
         // A profile switch reseated identity but the backend still lists the OLD profile's
         // catalogs. Serve the INCOMING profile's cached declarations instead; only when it has none
         // do we answer empty (and let `/hubs` hold the request so Home shows Loading).
-        if self.switching_profiles() {
-            return self
-                .switch_override
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+        let hold = self.hold_snapshot();
+        if hold.in_flight {
+            return hold
+                .override_catalogs
                 .as_ref()
                 .map(|s| s.home.clone())
                 .unwrap_or_default();
@@ -4994,11 +5132,10 @@ impl Shim {
     /// The full browse list, cached like [`Self::catalog_list`]. `/hubs/nuvio/{i}` indexes THIS
     /// list, so every row builder (Home and Recommended) must hand it to [`Self::catalog_hubs`].
     fn all_catalogs(&self) -> Vec<CatalogInfo> {
-        if self.switching_profiles() {
-            return self
-                .switch_override
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+        let hold = self.hold_snapshot();
+        if hold.in_flight {
+            return hold
+                .override_catalogs
                 .as_ref()
                 .map(|s| s.browse.clone())
                 .unwrap_or_default();
@@ -5044,15 +5181,12 @@ impl Shim {
         size: usize,
         wait: Duration,
     ) -> (Vec<MetaPreview>, i64) {
-        if self.switching_profiles() {
+        let hold = self.hold_snapshot();
+        if hold.in_flight {
             // Only the incoming profile's durable namespace may be read here. The live backend
             // still describes the outgoing profile, so no fill may start from it.
-            let snapshot = self
-                .switch_override
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            return snapshot
+            return hold
+                .override_catalogs
                 .map(|s| self.catalog_range_from_durable(key, &s.namespace, match_genre.or(fetch_genre), sort, start, size))
                 .unwrap_or((Vec::new(), 0));
         }
@@ -5269,7 +5403,9 @@ impl Shim {
         match_genre: Option<String>,
         want: usize,
     ) {
-        self.acquire();
+        // Held for the fetch loop and dropped at the publish point below — or by unwinding if
+        // the backend panics, so a panicking fill can never leak its permit.
+        let permit = self.acquire();
         // a revalidation fetches from page 0 into a separate vector and publishes
         // each page to the entry, so the old rows stay visible until the fresh ones replace them.
         let refreshing = entry.lock().unwrap_or_else(|e| e.into_inner()).refreshing;
@@ -5367,7 +5503,7 @@ impl Shim {
             c.filling = false;
             c.cv.notify_all();
         }
-        self.release();
+        drop(permit);
         if !stale && (!failed || added) {
             if !failed {
                 // a SUCCESSFUL fill is durable for one 15-minute window, so the
@@ -9077,8 +9213,9 @@ impl Shim {
         // Home. Watch state is already durable per profile, so read the INCOMING slot's own row
         // straight from redb — never the outgoing state. With no durable row, answer empty and let
         // the normal watch sink fill it after the hold.
-        let in_progress = if self.switching_profiles() {
-            self.watch.in_progress_for(self.switch_profile.load(Ordering::Relaxed))
+        let hold = self.hold_snapshot();
+        let in_progress = if hold.in_flight {
+            self.watch.in_progress_for(hold.profile)
         } else {
             self.watch.in_progress()
         };
@@ -9322,8 +9459,9 @@ impl Shim {
         // only the INCOMING profile's durable mirror; with none stored, answer empty and let the
         // normal read pull fresh after the hold. The durable row is marked stale as it is served so
         // that next read revalidates; `library.cached` is deliberately left alone.
-        if self.switching_profiles() {
-            let pid = self.switch_profile.load(Ordering::Relaxed).to_string();
+        let hold = self.hold_snapshot();
+        if hold.in_flight {
+            let pid = hold.profile.to_string();
             let rows = crate::shim_account::load_durable_library(&pid);
             crate::shim_account::mark_durable_library_stale(&pid);
             return Ok(rows.iter().map(|p| self.my_list_entry(p)).collect());
@@ -9597,13 +9735,14 @@ impl Shim {
         })
     }
 
-    fn acquire(&self) {
+    fn acquire(&self) -> CatalogPermit<'_> {
         let (m, cv) = &self.permits;
         let mut n = m.lock().unwrap_or_else(|e| e.into_inner());
         while *n == 0 {
             n = cv.wait(n).unwrap_or_else(|e| e.into_inner());
         }
         *n -= 1;
+        CatalogPermit { shim: self }
     }
 
     fn release(&self) {
@@ -9631,13 +9770,8 @@ impl Shim {
         budget: Duration,
         window: Option<(usize, usize)>,
     ) -> (Vec<Value>, usize) {
-        if self.switching_profiles()
-            && self
-                .switch_override
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_none()
-        {
+        let hold = self.hold_snapshot();
+        if hold.in_flight && hold.override_catalogs.is_none() {
             // Nothing cached for the incoming profile: building shelves here would either touch
             // the outgoing backend or draw empty headings. `/hubs` holds the request in this case.
             return (Vec::new(), 0);
@@ -10317,8 +10451,9 @@ impl Shim {
                 // it needs the same profile-switch gate as `my_list_entries()`. Paint the incoming
                 // profile's durable rows only; with none stored, answer empty so the normal read
                 // pulls fresh after the hold. The row is marked stale as it is served.
-                if self.switching_profiles() {
-                    let pid = self.switch_profile.load(Ordering::Relaxed).to_string();
+                let hold = self.hold_snapshot();
+                if hold.in_flight {
+                    let pid = hold.profile.to_string();
                     let items = crate::shim_account::load_durable_library(&pid);
                     crate::shim_account::mark_durable_library_stale(&pid);
                     let rows: Vec<_> = items
@@ -13317,6 +13452,43 @@ mod playback_regressions {
         assert!(!c.refreshing, "the fill clears its refreshing flag");
     }
 
+    /// A backend whose every page fetch panics, for the permit-leak pin.
+    struct PanicPageBackend;
+
+    impl Backend for PanicPageBackend {
+        fn catalogs(&self) -> Vec<CatalogInfo> {
+            vec![CatalogInfo { key: "panic/movie/all".into(), title: "Panic".into(), type_: "movie".into(), genres: Vec::new() }]
+        }
+        fn catalog_page(&self, _key: &str, _skip: u32, _genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+            panic!("addon exploded mid-fill");
+        }
+        fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
+        fn meta(&self, _type_: &str, _id_: &str) -> Option<Meta> { None }
+        fn streams(&self, _type_: &str, _id: &str, _deadline: Duration, _on_batch: &mut dyn FnMut(&[Stream])) -> Vec<Stream> { Vec::new() }
+        fn subtitles(&self, _type_: &str, _id: &str) -> Vec<plx_stremio::model::Subtitle> { Vec::new() }
+    }
+
+    /// The fill's parallelism permit is RAII: a backend panic unwinding out of `fill_catalog`
+    /// must return it (the spawned path's catch then clears `filling`), or eight panics would
+    /// wedge every later fill behind `acquire` forever.
+    #[test]
+    fn a_panicking_catalog_fill_releases_its_permit() {
+        let shim = Arc::new(Shim::new(Arc::new(PanicPageBackend), Config::default()));
+        let permits_before = *shim.permits.0.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = dup_fill_entry(Vec::new(), false);
+        let k = ("panic/movie/all".to_string(), None);
+        shim.catalogs.lock().unwrap_or_else(|e| e.into_inner()).insert(k.clone(), Arc::clone(&entry));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shim.fill_catalog(Arc::clone(&entry), k, None, None, 10);
+        }));
+        assert!(result.is_err(), "the backend panic must propagate out of the fill");
+        assert_eq!(
+            *shim.permits.0.lock().unwrap_or_else(|e| e.into_inner()),
+            permits_before,
+            "a panicking fill leaked its catalog permit"
+        );
+    }
+
     #[test]
     fn a_failed_poster_provider_falls_back_to_the_original_artwork() {
         use std::io::{Read, Write};
@@ -13740,6 +13912,59 @@ mod account_progress_tests {
         assert!(processed >= 4 && processed <= submitted, "processed={processed} of {submitted}");
     }
 
+    /// A backend that panics building one title's meta, for the timeline-survival pin.
+    struct PanicMetaBackend;
+
+    impl Backend for PanicMetaBackend {
+        fn catalogs(&self) -> Vec<CatalogInfo> { crate::shim_fake::FakeBackend.catalogs() }
+        fn catalog_page(&self, key: &str, skip: u32, genre: Option<&str>) -> Result<Vec<MetaPreview>, ()> {
+            crate::shim_fake::FakeBackend.catalog_page(key, skip, genre)
+        }
+        fn search(&self, query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
+            crate::shim_fake::FakeBackend.search(query)
+        }
+        fn meta(&self, type_: &str, id: &str) -> Option<Meta> {
+            if id == "tt-timeline-panic" {
+                panic!("meta fetch exploded");
+            }
+            crate::shim_fake::FakeBackend.meta(type_, id)
+        }
+        fn streams(&self, type_: &str, id: &str, deadline: Duration, on_batch: &mut dyn FnMut(&[Stream])) -> Vec<Stream> {
+            crate::shim_fake::FakeBackend.streams(type_, id, deadline, on_batch)
+        }
+        fn subtitles(&self, type_: &str, id: &str) -> Vec<plx_stremio::model::Subtitle> {
+            crate::shim_fake::FakeBackend.subtitles(type_, id)
+        }
+    }
+
+    /// A report whose row build panics must not kill the one timeline worker (or wedge the
+    /// queue behind `processing = true`): the panic is caught per report, the guard clears the
+    /// in-flight state, and the NEXT report still lands. Before the guard, `timeline_drain`
+    /// here timed out with the worker dead and the good report unprocessed.
+    #[test]
+    fn a_panicking_timeline_report_does_not_wedge_the_worker() {
+        // The good report's progress flushes to the process-wide store on drop; keep this
+        // test out of the deck-count tests' way (see `watch_rows_serial`).
+        let _watch_rows = watch_rows_serial();
+        let shim = Arc::new(Shim::new(Arc::new(PanicMetaBackend), Config::default()));
+        let panic_rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt-timeline-panic".into() });
+        let good_rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt1254207".into() });
+        shim.submit_timeline(panic_rk, 5_000, 1_000_000, "paused".into());
+        shim.submit_timeline(good_rk, 7_777, 1_000_000, "paused".into());
+        shim.timeline_drain();
+        assert_eq!(shim.watch.get(panic_rk).offset_ms, 0, "the panicking report applied nothing");
+        assert_eq!(
+            shim.watch.get(good_rk).offset_ms, 7_777,
+            "the worker died on the panic instead of draining the next report"
+        );
+        let (_submitted, _coalesced, processed, _workers) = shim.timeline.stats();
+        assert_eq!(processed, 2, "both reports are counted processed, panic included");
+        // The good report's row would otherwise flush into the process-wide store on drop
+        // and be inherited by the next deck-counting test that opens a watch state.
+        shim.watch.clear_progress(good_rk);
+        shim.watch.clear_progress(panic_rk);
+    }
+
     #[test]
     fn an_episode_id_names_its_series() {
         assert_eq!(episode_series_id("tt0944947:1:2", "tmdb:1396"), "tt0944947");
@@ -14044,7 +14269,7 @@ mod account_progress_tests {
         shim.watch.bind_account_key(&entry.content_id, &entry.video_id, 91_000_777);
         assert!(shim.watch.merge_remote(91_000_777, 500, 2000, 50, None));
         let before = ACCOUNT_WATCH_RESOLVES.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(shim.pull_row_key(&entry, 40), None, "newer local stamp wins cheaply");
+        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &entry, 40), None, "newer local stamp wins cheaply");
         assert_eq!(
             ACCOUNT_WATCH_RESOLVES.load(std::sync::atomic::Ordering::SeqCst),
             before,
@@ -14052,10 +14277,10 @@ mod account_progress_tests {
         );
         // Tie: stamp == local merges (strictly-greater loses), still with no resolution
         // beyond the bound hit.
-        assert_eq!(shim.pull_row_key(&entry, 50), Some(91_000_777));
+        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &entry, 50), Some(91_000_777));
         // Unbound rows resolve identity (counter moves) and then stamp-check.
         let unbound = plx_stremio::nuvio::WatchProgress { content_id: "tt-pull-unbound".into(), video_id: "tt-pull-unbound".into(), ..entry.clone() };
-        assert!(shim.pull_row_key(&unbound, 40).is_some());
+        assert!(shim.pull_row_key(shim.watch.profile_index(), &unbound, 40).is_some());
         assert!(ACCOUNT_WATCH_RESOLVES.load(std::sync::atomic::Ordering::SeqCst) > before);
     }
 
@@ -14084,7 +14309,7 @@ mod account_progress_tests {
             content_id: "tt9900001".into(), content_type: "movie".into(), video_id: "tt9900001".into(),
             season: None, episode: None, position: 4000, duration: 10_000, last_watched: tomb_a * 1000,
         };
-        assert_eq!(shim.pull_row_key(&tt_row, tomb_a), Some(rk_a),
+        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &tt_row, tomb_a), Some(rk_a),
             "the tt-form row resolves to the tmdb-form scrobbled key, not a duplicate");
         assert_eq!(
             shim.keys.existing_key_of(&Ident::Title { type_: "movie".into(), id: "tt9900001".into() }),
@@ -14104,7 +14329,7 @@ mod account_progress_tests {
             content_id: "tmdb:990002".into(), content_type: "movie".into(), video_id: "tmdb:990002".into(),
             season: None, episode: None, position: 4000, duration: 10_000, last_watched: tomb_b * 1000,
         };
-        assert_eq!(shim.pull_row_key(&tmdb_row, tomb_b), Some(rk_b),
+        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &tmdb_row, tomb_b), Some(rk_b),
             "the tmdb-form row resolves to the tt-form scrobbled key, not a duplicate");
         assert_eq!(
             shim.keys.existing_key_of(&Ident::Title { type_: "movie".into(), id: "tmdb:990002".into() }),
@@ -14154,7 +14379,7 @@ mod account_progress_tests {
             content_id: "tt9900003".into(), content_type: "movie".into(), title: None,
             season: None, episode: None, watched_at: push_stamp * 1000,
         };
-        assert_eq!(shim.watched_row_key(&older, push_stamp), None,
+        assert_eq!(shim.watched_row_key(shim.watch.profile_index(), &older, push_stamp), None,
             "an older watched row loses to the unwatched tombstone on the deduped key");
         assert_eq!(
             shim.keys.existing_key_of(&Ident::Title { type_: "movie".into(), id: "tt9900003".into() }),
@@ -14162,7 +14387,7 @@ mod account_progress_tests {
         );
         let newer_stamp = push_stamp + 3600;
         let newer = plx_stremio::nuvio::WatchedItem { watched_at: newer_stamp * 1000, ..older.clone() };
-        assert_eq!(shim.watched_row_key(&newer, newer_stamp), Some((rk, "tt9900003".into())));
+        assert_eq!(shim.watched_row_key(shim.watch.profile_index(), &newer, newer_stamp), Some((rk, "tt9900003".into())));
 
         // An episode watched row resolves through the series meta to the episode key.
         let series = crate::shim_fake::FAKE_SERIES_ID;
@@ -14174,12 +14399,12 @@ mod account_progress_tests {
             season: Some(1), episode: Some(2), watched_at: (ep_stamp + 60) * 1000,
         };
         assert_eq!(
-            shim.watched_row_key(&ep_row, ep_stamp + 60),
+            shim.watched_row_key(shim.watch.profile_index(), &ep_row, ep_stamp + 60),
             Some((ep_rk, format!("{series}:1:2")))
         );
         // A whole-series watched row names no leaf key.
         let whole = plx_stremio::nuvio::WatchedItem { season: None, episode: None, ..ep_row.clone() };
-        assert_eq!(shim.watched_row_key(&whole, ep_stamp + 60), None);
+        assert_eq!(shim.watched_row_key(shim.watch.profile_index(), &whole, ep_stamp + 60), None);
     }
 }
 
@@ -15060,9 +15285,12 @@ mod catalog_selector_tests {
         // The bounded watchdog's helper: a watchdog armed for an older switch must not release
         // the hold raised by a newer one, but one holding the current generation may.
         shim.invalidate_for_profile_switch("nuvio-profile-2");
-        let first_gen = shim.catalog_generation();
+        // The watchdog identity is the HOLD generation, not the client-visible catalog
+        // generation (a fill landing between raises moves only the latter, and using it
+        // here let a stale watchdog value coincide with the newer hold's generation).
+        let first_gen = shim.hold_snapshot().hold_gen;
         shim.invalidate_for_profile_switch("nuvio-profile-2");
-        let second_gen = shim.catalog_generation();
+        let second_gen = shim.hold_snapshot().hold_gen;
         assert_ne!(first_gen, second_gen, "a second switch must move the generation");
         assert!(
             !shim.clear_switch_hold_if_current(first_gen),
@@ -15250,7 +15478,7 @@ mod profile_switch_cache_tests {
 
         shim.addons_changed();
         assert!(!shim.switching_profiles());
-        assert!(shim.switch_override.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+        assert!(shim.hold_snapshot().override_catalogs.is_none(),
             "the switch override survived the addon set landing");
     }
 
@@ -15290,23 +15518,23 @@ mod profile_switch_cache_tests {
         shim.begin_sign_in_hold(2);
 
         assert!(shim.switching_profiles(), "QR approval must raise the hold");
-        assert_eq!(shim.switch_profile.load(AOrdering::Relaxed), 2,
+        assert_eq!(shim.hold_snapshot().profile, 2,
             "hold reads must target the account's resolved slot");
         assert_eq!(shim.catalog_generation(), before + 1,
             "the hold must move the generation clients poll");
         assert!(shim.catalogs.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         assert!(shim.catalog_list.lock().unwrap_or_else(|e| e.into_inner()).is_none());
         assert!(shim.browse_list.lock().unwrap_or_else(|e| e.into_inner()).is_none());
-        assert!(shim.switch_override.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+        assert!(shim.hold_snapshot().override_catalogs.is_none(),
             "a fresh account has no durable shelves to paint during the hold");
         assert!(!shim.hold_has_paintable_shelves());
 
         shim.addons_changed(); // the account addon set landed
 
         assert!(!shim.switching_profiles(), "addons_changed must release the sign-in hold");
-        assert_eq!(shim.switch_profile.load(AOrdering::Relaxed), 0,
+        assert_eq!(shim.hold_snapshot().profile, 0,
             "the target profile must be cleared with the hold");
-        assert!(shim.switch_override.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(shim.hold_snapshot().override_catalogs.is_none());
     }
 
     /// The armed hold outlives the addon sink: `addons_changed` no longer releases it while
@@ -15344,6 +15572,54 @@ mod profile_switch_cache_tests {
         assert!(shim.switching_profiles(), "a stale pull finish released the newer hold");
         shim.finish_hold_pull(gen2);
         assert!(!shim.switching_profiles());
+    }
+
+    /// The hold's identity is its own generation, not `catalog_gen`: a catalog fill landing
+    /// mid-hold (started before the hold, publishing after it) moves only the client-visible
+    /// generation. The armed pull must stay pending across it, a watchdog stamped with the
+    /// post-fill catalog generation must not fire, and the pull's finish must still release
+    /// the hold. With the shared generation this fill stale-armed the pull (the pending
+    /// compare failed forever) and let the countdown release ride on fill traffic.
+    #[test]
+    fn a_catalog_fill_during_the_hold_does_not_stale_the_armed_pull() {
+        let _store = TestStore::open();
+        let backend = Arc::new(CountingBackend::new(
+            vec![cat("out/movie/top")], vec![cat("out/movie/top")],
+        ));
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        shim.begin_sign_in_hold(2);
+        shim.arm_hold_pull();
+        assert!(shim.hold_pull_pending());
+        let armed = shim.hold_snapshot().pull_gen;
+        let catalogs_before = shim.catalog_generation();
+
+        // A fill that was in flight lands during the hold (its rows are empty here; only the
+        // generation move matters).
+        let entry = Arc::new(Mutex::new(CatalogCache {
+            at: Instant::now(),
+            rows: Vec::new(),
+            exhausted: false,
+            filling: false,
+            refreshing: false,
+            retry_at: None,
+            cv: Arc::new(Condvar::new()),
+        }));
+        let k = ("out/movie/top".to_string(), None);
+        shim.catalogs.lock().unwrap_or_else(|e| e.into_inner()).insert(k.clone(), Arc::clone(&entry));
+        shim.fill_catalog(Arc::clone(&entry), k, None, None, 10);
+        assert_eq!(shim.catalog_generation(), catalogs_before + 1, "the fill moved the client-visible generation");
+
+        assert!(shim.switching_profiles(), "the fill must not end the hold");
+        assert!(shim.hold_pull_pending(), "the fill stale-armed the watch pull");
+        assert!(
+            !shim.clear_switch_hold_if_current(shim.catalog_generation()),
+            "a stamp from the client-visible generation must not release the hold"
+        );
+        assert!(shim.switching_profiles());
+
+        shim.finish_hold_pull(armed);
+        assert!(!shim.switching_profiles(), "the armed pull's finish must still release the hold");
+        assert!(!shim.hold_pull_pending());
     }
 
     /// Cached declarations alone are not shelves: a hub with no rows is dropped, so `/hubs` must
@@ -18854,8 +19130,34 @@ mod watch_pull_window_tests {
         assert!(Shim::watch_pull_due(1000, None, ttl), "a missing stamp is always due");
         assert!(!Shim::watch_pull_due(1000 + ttl - 1, Some(1000), ttl));
         assert!(Shim::watch_pull_due(1000 + ttl, Some(1000), ttl));
-        assert!(!Shim::watch_pull_due(1000, Some(1000 + ttl), ttl), "a future stamp is not due");
+        // Deliberately reversed from the old pin: a future stamp used to suppress pulls until
+        // this clock caught up to it, however far out it sat. It is due instead — the pull is
+        // the only way the window ever re-stamps to a sane value.
+        assert!(Shim::watch_pull_due(1000, Some(1000 + ttl), ttl), "a future stamp is due");
+        assert!(Shim::watch_pull_due(1000, Some(i64::MAX / 2), ttl), "an absurd future stamp is due");
         assert_eq!(Shim::watch_pull_stamp_key(3), "account_watch_pulled_at:3");
+    }
+
+    /// Inbound stamps are clamped to seven days ahead of this TV's clock: a plausible
+    /// ahead-clock stamp (the store tests pin stamps a few hours out landing intact) passes
+    /// through at face value, an absurd one stops there instead of flooring tombstones years
+    /// out, and past stamps are never moved.
+    #[test]
+    fn an_inbound_pull_stamp_is_clamped_seven_days_out() {
+        let now = 1_700_000_000;
+        assert_eq!(super::MAX_PULL_STAMP_SKEW_SECS, 7 * 24 * 60 * 60);
+        assert_eq!(Shim::clamp_pull_stamp(now - 3600, now), now - 3600, "a past stamp is untouched");
+        assert_eq!(Shim::clamp_pull_stamp(now + 10_000, now), now + 10_000, "a plausible ahead-clock stamp passes through");
+        assert_eq!(
+            Shim::clamp_pull_stamp(now + 30 * 24 * 3600, now),
+            now + super::MAX_PULL_STAMP_SKEW_SECS,
+            "a stamp a month out clamps to the skew bound"
+        );
+        assert_eq!(
+            Shim::clamp_pull_stamp(i64::MAX / 1000, now),
+            now + super::MAX_PULL_STAMP_SKEW_SECS,
+            "a garbage stamp clamps instead of overflowing"
+        );
     }
 }
 

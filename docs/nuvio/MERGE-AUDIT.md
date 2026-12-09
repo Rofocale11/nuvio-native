@@ -161,7 +161,9 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
 - `ci/list-caps.ini` — upstream-owned and its sections carry no inline marker: the fork's
   synthetic-row memo bound is classed `work` (a shed memo row is rebuilt from the cached TMDB
   details answer, so nothing reachable is lost), and the engine file-list cap section is re-keyed
-  to the symbol that now holds the 256-entry buffer, keeping its `reach` classification.
+  to the symbol that now holds the 256-entry buffer, keeping its `reach` classification. The
+  inbound account-stamp skew bound `MAX_PULL_STAMP_SKEW_SECS` (7 days, `shim_pms.rs`) is classed
+  `not-a-list`: it clamps accepted clock skew and truncates no list.
 
 ## Post-merge fork work: TMDB % score and the full ratings row (uncommitted slice)
 

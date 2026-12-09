@@ -103,6 +103,19 @@ impl KeysInner {
         self.push(ident.clone());
         (index, ident.encode())
     }
+
+    /// Undo a claim whose durable put failed, freeing `ident` to be re-claimed at the tail.
+    /// The slot itself stays as a placeholder — later slots already handed out must never
+    /// shift — and the ident mapping is dropped only if it still names this slot (a racing
+    /// claim for the same ident keeps its own mapping).
+    fn rollback_claim(&mut self, index: usize, ident: &Ident) {
+        if self.by_key.get(index) == Some(ident) {
+            self.by_key[index] = placeholder(index);
+        }
+        if self.by_ident.get(ident) == Some(&(FIRST_KEY + index as i64)) {
+            self.by_ident.remove(ident);
+        }
+    }
 }
 
 impl Keys {
@@ -180,25 +193,56 @@ impl Keys {
         // persist only this key's row AFTER dropping it: the lock must never
         // be held across serialization or a redb commit, which would
         // serialize every hub/photo thread behind each new title's commit.
-        // The row is written before the key is returned, so a key handed to a
-        // caller has had its durable write attempted exactly as under the old
-        // whole-table save (whose failures were likewise swallowed). If the
-        // process dies between the claim and the commit landing, that one new
-        // row is absent on the next boot and its ident is simply re-claimed
-        // at the then-tail slot — the same exposure the old code had when its
-        // save failed or had not run; all previously persisted slots, and so
-        // every key a restart can observe, are untouched either way.
-        let (index, encoded) = {
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = g.by_ident.get(ident) {
-                return *existing;
+        // The row is written before the key is returned (no store installed
+        // at all keeps the in-memory-only behaviour the host tests rely on).
+        // If the process dies between the claim and the commit landing, that
+        // one new row is absent on the next boot and its ident is simply
+        // re-claimed at the then-tail slot; all previously persisted slots,
+        // and so every key a restart can observe, are untouched either way.
+        //
+        // A put that ERRORS rolls the claim back (see
+        // `KeysInner::rollback_claim`) and the ident is re-claimed at the
+        // tail and retried, so the claiming caller is not handed a key whose
+        // row never landed while later slots shift around it. The retries are
+        // bounded: after three failed puts the claim is kept in memory only
+        // (the absent-store degradation) and logged, rather than spinning on
+        // a persistently failing store inside a hub/photo request.
+        let mut attempts = 0u32;
+        loop {
+            let (index, encoded) = {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = g.by_ident.get(ident) {
+                    return *existing;
+                }
+                g.claim(ident)
+            };
+            let Some(store) = plx_nuvio_store::get() else {
+                return FIRST_KEY + index as i64;
+            };
+            match store.put(plx_nuvio_store::Table::Keys, &key_row(index), encoded.as_bytes()) {
+                Ok(()) => return FIRST_KEY + index as i64,
+                Err(e) => {
+                    attempts += 1;
+                    {
+                        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        g.rollback_claim(index, ident);
+                    }
+                    if attempts >= 3 {
+                        plx_base::eventlog::log(&format!(
+                            "pmsshim keys: durable put failed {attempts} time(s) for a new key — keeping the key in memory only: {e}"
+                        ));
+                        let (index, _) = {
+                            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(existing) = g.by_ident.get(ident) {
+                                return *existing;
+                            }
+                            g.claim(ident)
+                        };
+                        return FIRST_KEY + index as i64;
+                    }
+                }
             }
-            g.claim(ident)
-        };
-        if let Some(store) = plx_nuvio_store::get() {
-            let _ = store.put(plx_nuvio_store::Table::Keys, &key_row(index), encoded.as_bytes());
         }
-        FIRST_KEY + index as i64
     }
 
     pub fn ident(&self, key: i64) -> Option<Ident> {
@@ -330,6 +374,9 @@ struct SaverState {
     /// be recycled into a false "clean" pointer match).
     saved: Option<Arc<WatchFile>>,
     pending: bool,
+    /// A durable-write failure has been logged for the current failure run; reset by the next
+    /// successful commit so a later, separate failure logs again (once per run, not per retry).
+    write_error_logged: bool,
     dirty_since: Option<Instant>,
     shutdown: bool,
     /// A profile switch holds `save_mutex` and swaps the file/profile under
@@ -409,12 +456,38 @@ impl WatchShared {
         (Arc::clone(&g.file), self.profile.load(Ordering::SeqCst))
     }
 
+    /// Record one durable-write failure: keep the snapshot pending for the saver's retry
+    /// (the dirty window restarts now, so a persistently failing store is retried once per
+    /// debounce window, never in a spin), and log once per failure run.
+    fn note_write_error(&self, what: &str) {
+        let should_log = {
+            let mut st = self.lock_saver();
+            // Pending even on the synchronous-flush paths (which never mark dirty): without
+            // it the saver would park on `!pending` and never retry this snapshot.
+            st.pending = true;
+            st.dirty_since = Some(Instant::now());
+            if st.write_error_logged {
+                false
+            } else {
+                st.write_error_logged = true;
+                true
+            }
+        };
+        if should_log {
+            plx_base::eventlog::log(&format!(
+                "pmsshim watch: durable write failed — snapshot stays pending for retry: {what}"
+            ));
+        }
+        self.saver_cond.notify_all();
+    }
+
     /// Serialize + commit one snapshot. Caller must hold `save_mutex`, which
     /// orders captures: a later capture is never older than an earlier one,
     /// so an in-flight write can never be overwritten by a staler snapshot.
     /// The inner lock is NOT held here — hub/detail readers keep moving while
     /// the flash commit runs. Returns false when the snapshot is already the
-    /// committed one (nothing changed).
+    /// committed one (nothing changed) or when the commit failed (the snapshot
+    /// stays pending for the saver's retry; see `note_write_error`).
     fn write_snapshot(&self, file: Arc<WatchFile>, profile: u32) -> bool {
         {
             let st = self.lock_saver();
@@ -422,14 +495,32 @@ impl WatchShared {
                 return false;
             }
         }
-        let Some(bytes) = serde_json::to_vec(&*file).ok() else { return false };
-        if let Some(store) = plx_nuvio_store::get() {
-            let _ = store.put(plx_nuvio_store::Table::Watch, &watch_key(profile), &bytes);
-            self.writes.fetch_add(1, Ordering::SeqCst);
+        let bytes = match serde_json::to_vec(&*file) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.note_write_error(&format!("serialize watch state: {e}"));
+                return false;
+            }
+        };
+        // Only a committed put may stamp the snapshot saved (and clear its pending flag):
+        // stamping first meant a failed or absent-store write was remembered as durable, so
+        // the saver never retried it and the next flush short-circuited on the pointer match.
+        let result = match plx_nuvio_store::get() {
+            Some(store) => {
+                let result = store.put(plx_nuvio_store::Table::Watch, &watch_key(profile), &bytes);
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                result
+            }
+            None => Err("the single redb store is not open".to_string()),
+        };
+        if let Err(e) = result {
+            self.note_write_error(&e);
+            return false;
         }
         let current = Arc::clone(&self.lock_inner().file);
         let mut st = self.lock_saver();
         st.saved = Some(file.clone());
+        st.write_error_logged = false;
         if Arc::ptr_eq(&current, &file) {
             st.pending = false;
             st.dirty_since = None;
@@ -485,6 +576,12 @@ fn watch_saver_loop(shared: Arc<WatchShared>) {
             }
         }
         shared.flush();
+        // A failed final flush leaves the snapshot pending by design (see `write_snapshot`);
+        // on shutdown that pending state must not spin this loop (and hang `Drop`'s join)
+        // retrying a store that has just refused the write. One final attempt is the bound.
+        if shared.lock_saver().shutdown {
+            return;
+        }
     }
 }
 
@@ -550,6 +647,7 @@ impl WatchState {
             saver_state: Mutex::new(SaverState {
                 saved: Some(file),
                 pending: false,
+                write_error_logged: false,
                 dirty_since: None,
                 shutdown: false,
                 switching: false,
@@ -1098,9 +1196,23 @@ impl WatchState {
     /// tombstone it would have floored degrades to the pre-floor behaviour
     /// rather than losing the mark itself (marks flush synchronously).
     pub fn note_remote_stamp(&self, key: i64, stamp: i64) {
+        self.note_remote_stamp_for(self.profile_index(), key, stamp);
+    }
+
+    /// [`note_remote_stamp`](Self::note_remote_stamp) for one named profile slot: the note
+    /// lands only if that slot is STILL the seated watch profile when the mutation lock is
+    /// taken (checked under the lock, after parking out any switch — the same discipline as
+    /// [`merge_remotes_and_bind_for`](Self::merge_remotes_and_bind_for)). The account pull
+    /// loop notes stamps for rows its cheap gate rejected, outside the profile-guarded batch
+    /// merges; without the check a switch landing mid-loop floored the incoming viewer's
+    /// tombstones with the outgoing viewer's account stamps.
+    pub fn note_remote_stamp_for(&self, profile: u32, key: i64, stamp: i64) {
         let ks = key.to_string();
         let changed = {
             let mut inner = self.shared.lock_inner_mutation();
+            if self.shared.profile.load(Ordering::SeqCst) != profile {
+                return;
+            }
             if stamp > inner.file.remote_stamps.get(&ks).copied().unwrap_or(0) {
                 Arc::make_mut(&mut inner.file)
                     .remote_stamps
@@ -2783,6 +2895,54 @@ mod tests {
         w.scrobble(8805, false);
         assert!(w.get(8805).last_viewed_at > ahead,
             "the tombstone must clear a noted-but-unmerged account stamp");
+    }
+
+    /// A rolled-back key claim frees its ident for re-claiming at the tail while the failed
+    /// slot stays a placeholder (later keys never shift). This pins the in-memory mechanics
+    /// `Keys::key_of` runs when its durable put fails; the put-failure path itself needs a
+    /// fault-injecting store the process-wide test store cannot be.
+    #[test]
+    fn a_rolled_back_key_claim_is_reclaimable_at_the_tail() {
+        let mut inner = KeysInner::default();
+        let ident = Ident::Title { type_: "movie".into(), id: "tt-rollback".into() };
+        let (index, _) = inner.claim(&ident);
+        let other = Ident::Title { type_: "movie".into(), id: "tt-kept".into() };
+        let (kept_index, _) = inner.claim(&other);
+        inner.rollback_claim(index, &ident);
+        assert_eq!(inner.by_key[index], placeholder(index), "the failed slot is a placeholder, not a shift");
+        assert!(!inner.by_ident.contains_key(&ident), "the ident mapping is rolled back");
+        assert_eq!(inner.by_ident.get(&other), Some(&(FIRST_KEY + kept_index as i64)), "later claims are untouched");
+        let (reclaimed, _) = inner.claim(&ident);
+        assert_eq!(reclaimed, kept_index + 1, "the ident re-claims at the tail");
+        assert_eq!(inner.by_key[reclaimed], ident);
+        // Rolling back a slot that is no longer the ident's mapping is a no-op for the mapping.
+        inner.rollback_claim(index, &ident);
+        assert_eq!(inner.by_ident.get(&ident), Some(&(FIRST_KEY + reclaimed as i64)));
+    }
+
+    /// `note_remote_stamp_for` with a profile that is not seated records nothing (a pull
+    /// loop's rejected-row notes must not floor the incoming viewer's tombstones after a
+    /// mid-loop switch); with the seated profile it records exactly like the plain note.
+    #[test]
+    fn a_remote_stamp_note_for_an_unseated_profile_records_nothing() {
+        let _serial = serial();
+        install_test_store();
+        plx_nuvio_store::clear_table(plx_nuvio_store::Table::Watch);
+        let w = WatchState::open(None);
+        let seated = w.profile_index();
+        let ahead = now_secs() + 10_000;
+        w.note_remote_stamp_for(seated + 100, 8806, ahead);
+        w.scrobble(8806, false);
+        assert!(
+            w.get(8806).last_viewed_at < ahead,
+            "an unseated profile's stamp note floored the seated profile's tombstone"
+        );
+        w.note_remote_stamp_for(seated, 8807, ahead);
+        w.scrobble(8807, false);
+        assert!(
+            w.get(8807).last_viewed_at > ahead,
+            "the seated profile's stamp note still floors its tombstone"
+        );
     }
 
     /// Remove-from-Continue-Watching control: `clear_progress` at the same stamp as the

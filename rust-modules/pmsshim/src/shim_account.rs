@@ -51,7 +51,9 @@ pub struct Account {
     /// The selected profile and library cache share a lock: profile switches cannot race a write.
     library: Arc<Mutex<LibraryContext>>,
     prefs: Arc<Mutex<serde_json::Map<String, Value>>>,
-    /// Serializes every write of `nuvio-session.json` (see [`Account::write_prefs`]).
+    /// Serializes every write of the session document row in the one redb file (see
+    /// [`Account::write_prefs`]). The `nuvio-session.json` path in `file` is only the legacy
+    /// migration source read once at open.
     write_lock: Arc<Mutex<()>>,
     next_pin: AtomicI64,
     sink: Mutex<Option<AddonSink>>,
@@ -256,10 +258,11 @@ impl Account {
         self.file.as_deref()
     }
 
-    /// **The only path that writes `nuvio-session.json`.** One lock, one fresh snapshot, one
-    /// rename: serializing here is what stops a boot-time `load_profile` from overwriting a
-    /// preference saved a moment later, and stops two writers sharing (and interleaving) one
-    /// temp file. A failed write is returned, never swallowed.
+    /// **The only path that writes the session document** (the `session` row of the one redb
+    /// file's AccountSession table — the old `nuvio-session.json` file is a one-time migration
+    /// source, never written). One lock, one fresh snapshot, one row put: serializing here is
+    /// what stops a boot-time `load_profile` from overwriting a preference saved a moment
+    /// later, and stops two writers interleaving. A failed write is returned, never swallowed.
     fn write_prefs(&self) -> Result<(), String> {
         let _writing = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let session = self.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -379,7 +382,7 @@ impl Account {
             .unwrap_or_default()
     }
 
-    /// Persist a local enable/disable override for an addon into `nuvio-session.json`.
+    /// Persist a local enable/disable override for an addon into the session document.
     pub fn set_addon_enabled(&self, key: &str, enabled: bool) {
         {
             let mut prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
@@ -393,11 +396,18 @@ impl Account {
         }
     }
 
-    fn save(&self, s: Option<&plx_stremio::nuvio::Session>) {
+    /// Persist the session/prefs document, returning the durable write's result. Callers that
+    /// seat in-memory state only once the write landed (the PIN approval) use this; the
+    /// log-only [`save`](Self::save) wrapper keeps the older behaviour for the rest.
+    fn try_save(&self, s: Option<&plx_stremio::nuvio::Session>) -> Result<(), String> {
         let _writing = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let profile = if s.is_some() { self.library.lock().unwrap_or_else(|e| e.into_inner()).profile.clone() } else { None };
         let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Err(e) = save_session_file(s, profile.as_deref(), &prefs) {
+        save_session_file(s, profile.as_deref(), &prefs)
+    }
+
+    fn save(&self, s: Option<&plx_stremio::nuvio::Session>) {
+        if let Err(e) = self.try_save(s) {
             log_prefs_error(&e);
         }
     }
@@ -557,9 +567,26 @@ impl Account {
         label: &'static str,
     ) {
         let library = Arc::clone(&self.library);
-        let _ = plx_base::task::spawn("nuvio-library-revalidate", move || {
+        let watching = Arc::clone(&self.library);
+        let watching_pid = pid.clone();
+        let spawned = plx_base::task::spawn("nuvio-library-revalidate", move || {
             refresh_library_from_account(session, pid, library, generation, revision, label);
         });
+        if spawned.is_none() {
+            // The OS refused the thread (`task::spawn` has already logged the refusal): the
+            // caller armed `refreshing` for this worker, so disarm it here — for this exact
+            // generation/profile only — or every later read would keep joining a revalidation
+            // that does not exist and never pull fresh.
+            {
+                let mut context = watching.lock().unwrap_or_else(|e| e.into_inner());
+                if context.generation == generation && context.profile.as_deref() == Some(watching_pid.as_str()) {
+                    context.refreshing = false;
+                }
+            }
+            plx_stremio::nuvio::log_account_event(
+                "nuvio account: My List revalidation spawn refused — refreshing cleared so the next read retries",
+            );
+        }
     }
 
     /// Explicit save/remove; confirm with a fresh pull before publishing the new state to the UI.
@@ -758,10 +785,20 @@ impl Account {
         };
         match plx_stremio::nuvio::poll_login(&login) {
             Ok(Some(session)) => {
-                self.save(Some(&session));
-                *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.clone());
-                self.on_pin_approved(id, &session, seated_user.as_deref());
-                Response::json(&json!({"id": id, "code": login.user_code, "authToken": self.token}))
+                // Seat the session only once it is durable: seating it first (the old
+                // log-only save) left a signed-in TV whose session row never landed, so the
+                // approval effects below fired for a sign-in a relaunch would not remember.
+                match self.try_save(Some(&session)) {
+                    Ok(()) => {
+                        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.clone());
+                        self.on_pin_approved(id, &session, seated_user.as_deref());
+                        Response::json(&json!({"id": id, "code": login.user_code, "authToken": self.token}))
+                    }
+                    Err(e) => {
+                        log_prefs_error(&e);
+                        Response::json_status(500, &json!({"error": "Nuvio sign-in could not be saved"}))
+                    }
+                }
             }
             Ok(None) => Response::json(&json!({"id": id, "code": login.user_code, "authToken": null})),
             Err(error) => {
@@ -1057,34 +1094,35 @@ impl Account {
             context.generation
         };
         let explicit = profile.is_some();
-        let _ = std::thread::Builder::new().name("pmsshim-profile".into()).spawn(move || {
-            if library.lock().unwrap_or_else(|e| e.into_inner()).generation != generation { return; }
-            let pid = profile.clone().or_else(|| plx_stremio::nuvio::profiles(&session).ok().and_then(|p| p.first().map(|p| p.id.clone()))).unwrap_or_else(|| "1".into());
-            let index = pid.parse::<u32>().unwrap_or(1);
-            let switching = explicit && previous != index;
-            // Publish the OLD profile's prefs before replacing them, then pull the new profile's
-            // blob. Both calls are network-bound and run before any store lock is taken.
-            if switching { sync_settings_out(&session, previous, &prefs); }
-            let incoming = sync_settings_in(&session, index, switching, &prefs);
-            let mut context = library.lock().unwrap_or_else(|e| e.into_inner());
-            if context.generation != generation { return; }
-            context.profile = Some(pid.clone());
-            // Same write lock as `write_prefs`: a preference saved while the profile resolves
-            // must not be overwritten by a snapshot taken before it.
-            let _writing = write_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let p = incoming.unwrap_or_else(|| prefs.lock().unwrap_or_else(|e| e.into_inner()).clone());
-            *prefs.lock().unwrap_or_else(|e| e.into_inner()) = p.clone();
-            if let Err(e) = save_session_file(Some(&session), Some(&pid), &p) {
-                log_prefs_error(&e);
-            }
-            // The sink's merge path pulls the account's resume points, which wants `library`:
-            // drop the guard first or the two deadlock.
-            drop(context);
-            activate_loaded_profile(
-                &library, generation, index, &prefs, &sink, watch_sink, hold_arm,
-                || plx_stremio::nuvio::addons(&session, &pid),
+        // Spawn a clone set so a refused spawn can run the same worker inline (the
+        // `shim_core` start_on fallback pattern): the generation above has already been
+        // armed, so silently dropping the worker would leave this load unresolved until
+        // some later route happened to re-trigger it.
+        let (spawn_session, spawn_profile, spawn_library, spawn_prefs, spawn_write_lock, spawn_sink, spawn_watch_sink, spawn_hold_arm) = (
+            session.clone(),
+            profile.clone(),
+            Arc::clone(&library),
+            Arc::clone(&prefs),
+            Arc::clone(&write_lock),
+            Arc::clone(&sink),
+            watch_sink.clone(),
+            hold_arm.clone(),
+        );
+        let spawned = std::thread::Builder::new().name("pmsshim-profile".into()).spawn(move || {
+            run_profile_load(
+                spawn_session, spawn_profile, previous, generation, explicit,
+                spawn_library, spawn_prefs, spawn_write_lock, spawn_sink, spawn_watch_sink, spawn_hold_arm,
             );
         });
+        if let Err(e) = spawned {
+            plx_stremio::nuvio::log_account_event(&format!(
+                "nuvio: profile load thread spawn refused ({e}) — running the load inline"
+            ));
+            run_profile_load(
+                session, profile, previous, generation, explicit,
+                library, prefs, write_lock, sink, watch_sink, hold_arm,
+            );
+        }
     }
 
     /// Prime My List at sign-in. A fresh install has no persisted library cache, and the boot
@@ -1109,6 +1147,54 @@ impl Account {
             refresh_library_from_account(session, pid, library, generation, revision, "nuvio: sign-in — My List pulled");
         });
     }
+}
+
+/// The worker half of [`Account::load_profile`], factored out so a refused thread spawn can
+/// run the identical load inline instead of dropping it (see the spawn site). Every argument
+/// is the snapshot `load_profile` took under its locks; the generation checks inside are what
+/// supersede this load if a newer one lands while it resolves.
+/// (Written verbatim from the former spawn closure; bundling the arguments into a struct
+/// would hide which snapshot each lock protected.)
+#[allow(clippy::too_many_arguments)]
+fn run_profile_load(
+    session: plx_stremio::nuvio::Session,
+    profile: Option<String>,
+    previous: u32,
+    generation: u64,
+    explicit: bool,
+    library: Arc<Mutex<LibraryContext>>,
+    prefs: Arc<Mutex<serde_json::Map<String, Value>>>,
+    write_lock: Arc<Mutex<()>>,
+    sink: AddonSink,
+    watch_sink: Option<WatchSink>,
+    hold_arm: Option<HoldArm>,
+) {
+    if library.lock().unwrap_or_else(|e| e.into_inner()).generation != generation { return; }
+    let pid = profile.clone().or_else(|| plx_stremio::nuvio::profiles(&session).ok().and_then(|p| p.first().map(|p| p.id.clone()))).unwrap_or_else(|| "1".into());
+    let index = pid.parse::<u32>().unwrap_or(1);
+    let switching = explicit && previous != index;
+    // Publish the OLD profile's prefs before replacing them, then pull the new profile's
+    // blob. Both calls are network-bound and run before any store lock is taken.
+    if switching { sync_settings_out(&session, previous, &prefs); }
+    let incoming = sync_settings_in(&session, index, switching, &prefs);
+    let mut context = library.lock().unwrap_or_else(|e| e.into_inner());
+    if context.generation != generation { return; }
+    context.profile = Some(pid.clone());
+    // Same write lock as `write_prefs`: a preference saved while the profile resolves
+    // must not be overwritten by a snapshot taken before it.
+    let _writing = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let p = incoming.unwrap_or_else(|| prefs.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    *prefs.lock().unwrap_or_else(|e| e.into_inner()) = p.clone();
+    if let Err(e) = save_session_file(Some(&session), Some(&pid), &p) {
+        log_prefs_error(&e);
+    }
+    // The sink's merge path pulls the account's resume points, which wants `library`:
+    // drop the guard first or the two deadlock.
+    drop(context);
+    activate_loaded_profile(
+        &library, generation, index, &prefs, &sink, watch_sink, hold_arm,
+        || plx_stremio::nuvio::addons(&session, &pid),
+    );
 }
 
 /// The profile id a sign-in prime pulls for: the cached one if the snapshot named one,
@@ -1269,7 +1355,7 @@ fn activate_loaded_profile<F>(
         }
         let mut set = plx_stremio::addons::AddonSet { addons };
         if !set.addons.is_empty() {
-            // Apply session-scoped enable/disable overrides from nuvio-session.json. The same
+            // Apply session-scoped enable/disable overrides from the session document. The same
             // helper serves the boot install, so the two paths cannot drift apart.
             let overrides = prefs
                 .lock()
@@ -1355,7 +1441,7 @@ mod tests {
     }
 
     /// A directory of this test's own: the process id alone is shared by every test in the
-    /// binary, so two preference tests would write the same `nuvio-session.json`.
+    /// binary, so two preference tests would share one legacy-migration directory.
     fn temp_dir() -> std::path::PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1556,6 +1642,30 @@ mod tests {
             *calls.lock().unwrap_or_else(|e| e.into_inner()), vec![3],
             "a repeated poll of an approved PIN must not fire the gate again"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `try_save` is the fallible save the PIN approval seats its session on: with the store
+    /// open it persists the session row and reports Ok. (The Err arm needs a store that
+    /// refuses — the process-wide test store cannot be one — so only the Ok contract is
+    /// pinned here; `poll_pin`'s no-seat-on-Err branch rides on this signature.)
+    #[test]
+    fn try_save_persists_the_session_row() {
+        let _serial = serial();
+        install_test_store();
+        let _ = plx_nuvio_store::get().unwrap().remove(plx_nuvio_store::Table::AccountSession, "session");
+        let dir = temp_dir();
+        let account = super::Account::new(Some(&dir), "tok");
+        let session = plx_stremio::nuvio::Session {
+            access_token: "tok-try".into(), refresh_token: "refresh".into(), user_id: "u".into(),
+            expires_at_unix: (crate::shim_store::now_secs() + 3600) as u64,
+        };
+        account.try_save(Some(&session)).expect("the session row must persist");
+        let bytes = plx_nuvio_store::get().unwrap().get(plx_nuvio_store::Table::AccountSession, "session").expect("session row should be written");
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["access_token"], "tok-try");
+        // Leave the shared store as found: later tests open accounts over this same row.
+        let _ = plx_nuvio_store::get().unwrap().remove(plx_nuvio_store::Table::AccountSession, "session");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
