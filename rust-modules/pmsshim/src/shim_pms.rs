@@ -1027,23 +1027,9 @@ pub struct Shim {
     backend: Arc<dyn Backend>,
     cfg: Config,
     keys: Keys,
-    /// Fork-owned: the watch sink switches this before pulling a profile's account progress.
-    pub(crate) watch: WatchState,
-    /// When each item's resume point was last mirrored to the Nuvio account, so a playing report
-    /// (the app sends one every few seconds) does not become one API call every few seconds.
-    /// Stamped only on a SUCCESSFUL mirror (see `push_watch_progress`): a failed push queues
-    /// in the outbox instead, and the next report may retry sooner through drain rather than
-    /// waiting out a throttle earned by a call that never landed.
-    watch_pushes: Mutex<HashMap<i64, Instant>>,
-    /// Durable pending account-watch pushes (`Table::WatchOutbox`): the failures of the
-    /// immediate pushes below, replayed by `drain_watch_outbox` on the pull worker and
-    /// after timeline-worker successes. Best-effort convergence only — the `remote_stamps`
-    /// tombstone floor in the watch state stays the correctness backstop.
-    watch_outbox: WatchOutbox,
-    /// Timeline reports funnel through this ONE worker with latest-wins
-    /// coalescing per ratingKey, instead of a fresh thread per report that
-    /// piled up behind the watch-file locks. The route still answers at once.
-    timeline: Arc<TimelineQueue>,
+    /// The account-watch mirror state: watch rows, push throttle, durable
+    /// outbox and the timeline queue (see `WatchSync`).
+    pub(crate) watch_sync: WatchSync,
     /// Live count of this shim's detached worker threads (pulls, fills, hubs,
     /// warms, the timeline and facts workers), drained bounded by
     /// [`Shim::shutdown_workers`] at `Handle::shutdown`.
@@ -1403,6 +1389,31 @@ struct TimelineQueueState {
     workers_spawned: u64,
 }
 
+/// The account-watch mirror's working state, grouped: the local watch state
+/// (switched per profile by the watch sink before pulling), the per-item
+/// last-mirrored throttle stamps (taken only on a SUCCESSFUL mirror — a
+/// failed push queues in the outbox instead), the durable outbox of failed
+/// pushes (best-effort convergence; the `remote_stamps` tombstone floor in
+/// the watch state stays the correctness backstop), and the single timeline
+/// worker's queue (latest-wins coalescing per ratingKey).
+pub(crate) struct WatchSync {
+    pub(crate) watch: WatchState,
+    pushes: Mutex<HashMap<i64, Instant>>,
+    outbox: WatchOutbox,
+    timeline: Arc<TimelineQueue>,
+}
+
+impl WatchSync {
+    fn new(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&std::path::Path>) -> Self {
+        WatchSync {
+            watch: WatchState::open_with_store(store.clone(), dir),
+            pushes: Mutex::new(HashMap::new()),
+            outbox: WatchOutbox::open_with_store(store),
+            timeline: Arc::new(TimelineQueue::default()),
+        }
+    }
+}
+
 /// The single timeline worker's queue. One worker thread per `Shim`, spawned
 /// lazily on the first report and holding only a `Weak<Shim>` plus this queue,
 /// so a dropped shim cannot be kept alive by its own reports. `Shim`'s
@@ -1548,9 +1559,9 @@ fn timeline_worker_loop(queue: Arc<TimelineQueue>, weak: std::sync::Weak<Shim>) 
                 // position predates the viewer's decision, so neither the local
                 // resume point nor the account mirror may take it. The next
                 // playing report (submitted after the scrobble) applies normally.
-                if report.gen == me.watch.scrobble_generation() {
+                if report.gen == me.watch_sync.watch.scrobble_generation() {
                     let row = me.row(report.rk);
-                    me.watch.progress(report.rk, report.offset_ms, report.duration_ms, row);
+                    me.watch_sync.watch.progress(report.rk, report.offset_ms, report.duration_ms, row);
                     let pushed = me.push_watch_progress(
                         report.rk,
                         report.offset_ms,
@@ -1585,10 +1596,10 @@ impl Shim {
     /// [`Shim::shutdown_workers`].
     fn stop_timeline(&self) {
         {
-            let mut st = self.timeline.lock_state();
+            let mut st = self.watch_sync.timeline.lock_state();
             st.shutdown = true;
         }
-        self.timeline.cond.notify_all();
+        self.watch_sync.timeline.cond.notify_all();
     }
 
     /// A guard holding one live-worker count for a thread the shim is about
@@ -3757,10 +3768,10 @@ mod tmdb_metadata_tests {
         shim.set_p2p(true, None);
         assert!(!ok(&shim.handle(&get("7"))), "a key with no resume point warms nothing");
 
-        shim.watch.progress(7, 60_000, 7_200_000, None);
+        shim.watch_sync.watch.progress(7, 60_000, 7_200_000, None);
         assert!(!ok(&shim.handle(&get("7"))), "a resume point with no remembered source warms nothing");
 
-        shim.watch.set_last_stream(
+        shim.watch_sync.watch.set_last_stream(
             7,
             crate::shim_store::LastStream {
                 info_hash: Some("0123456789abcdef0123456789abcdef01234567".into()),
@@ -3902,10 +3913,7 @@ impl Shim {
         let shim = Shim {
             backend,
             keys: Keys::open_with_store(store.clone(), dir.as_deref()),
-            watch: WatchState::open_with_store(store.clone(), dir.as_deref()),
-            watch_pushes: Mutex::new(HashMap::new()),
-            watch_outbox: WatchOutbox::open_with_store(store.clone()),
-            timeline: Arc::new(TimelineQueue::default()),
+            watch_sync: WatchSync::new(store.clone(), dir.as_deref()),
             workers,
             cfg,
             metas,
@@ -4097,13 +4105,13 @@ impl Shim {
     /// ratingKey (latest wins), so a slow meta fetch can never pile up
     /// threads or replay stale positions after newer ones.
     fn submit_timeline(self: &Arc<Self>, rk: i64, offset_ms: i64, duration_ms: i64, state: String) {
-        if self.timeline.enqueue(rk, offset_ms, duration_ms, state, self.watch.scrobble_generation()) {
+        if self.watch_sync.timeline.enqueue(rk, offset_ms, duration_ms, state, self.watch_sync.watch.scrobble_generation()) {
             self.spawn_timeline_worker();
         }
     }
 
     fn spawn_timeline_worker(self: &Arc<Self>) {
-        let queue = Arc::clone(&self.timeline);
+        let queue = Arc::clone(&self.watch_sync.timeline);
         let weak = Arc::downgrade(self);
         let guard = self.worker_guard();
         match std::thread::Builder::new().name("pmsshim-timeline".into()).spawn(move || {
@@ -4113,16 +4121,16 @@ impl Shim {
             Ok(_) => {
                 #[cfg(test)]
                 {
-                    self.timeline.lock_state().workers_spawned += 1;
+                    self.watch_sync.timeline.lock_state().workers_spawned += 1;
                 }
             }
             Err(_) => {
                 // Leave worker_started clear so the next report retries the
                 // spawn instead of queueing into a queue nobody drains.
-                let mut st = self.timeline.lock_state();
+                let mut st = self.watch_sync.timeline.lock_state();
                 st.worker_started = false;
                 drop(st);
-                self.timeline.cond.notify_all();
+                self.watch_sync.timeline.cond.notify_all();
             }
         }
     }
@@ -4131,11 +4139,11 @@ impl Shim {
     #[cfg(test)]
     fn timeline_drain(&self) {
         let deadline = Instant::now() + Duration::from_secs(15);
-        let mut st = self.timeline.lock_state();
+        let mut st = self.watch_sync.timeline.lock_state();
         while !(st.pending.is_empty() && !st.processing) {
             assert!(Instant::now() < deadline, "timeline worker did not drain");
             let remaining = deadline - Instant::now();
-            st = match self.timeline.cond.wait_timeout(st, remaining) {
+            st = match self.watch_sync.timeline.cond.wait_timeout(st, remaining) {
                 Ok((g, _)) => g,
                 Err(e) => e.into_inner().0,
             };
@@ -4148,7 +4156,7 @@ impl Shim {
     /// where there is no RPC to fail and no payload to queue, only an identity
     /// resolution (possibly a TMDB lookup) that must not repeat every few seconds.
     fn stamp_watch_push(&self, rk: i64) {
-        let mut pushes = self.watch_pushes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pushes = self.watch_sync.pushes.lock().unwrap_or_else(|e| e.into_inner());
         if pushes.len() >= 512 {
             pushes.clear();
         }
@@ -4201,7 +4209,7 @@ impl Shim {
     /// Queue a failed progress upsert for a later outbox drain, captured from the
     /// exact entry the immediate push already validated and tried to send.
     fn enqueue_outbox_progress(&self, entry: &plx_stremio::nuvio::WatchProgress) {
-        self.watch_outbox.enqueue(WatchOutboxOp::progress_upsert(
+        self.watch_sync.outbox.enqueue(WatchOutboxOp::progress_upsert(
             self.account.active_index(),
             entry.content_id.clone(),
             entry.content_type.clone(),
@@ -4211,7 +4219,7 @@ impl Shim {
             entry.position,
             entry.duration,
             entry.last_watched,
-            self.watch.scrobble_generation(),
+            self.watch_sync.watch.scrobble_generation(),
             Self::outbox_now_ms(),
         ));
     }
@@ -4222,18 +4230,18 @@ impl Shim {
         season: Option<i64>,
         episode: Option<i64>,
     ) {
-        self.watch_outbox.enqueue(WatchOutboxOp::progress_delete(
+        self.watch_sync.outbox.enqueue(WatchOutboxOp::progress_delete(
             self.account.active_index(),
             content_id.to_string(),
             season,
             episode,
-            self.watch.scrobble_generation(),
+            self.watch_sync.watch.scrobble_generation(),
             Self::outbox_now_ms(),
         ));
     }
 
     fn enqueue_outbox_watched_push(&self, item: &plx_stremio::nuvio::WatchedItem) {
-        self.watch_outbox.enqueue(WatchOutboxOp::watched_push(
+        self.watch_sync.outbox.enqueue(WatchOutboxOp::watched_push(
             self.account.active_index(),
             item.content_id.clone(),
             item.content_type.clone(),
@@ -4241,18 +4249,18 @@ impl Shim {
             item.season,
             item.episode,
             item.watched_at,
-            self.watch.scrobble_generation(),
+            self.watch_sync.watch.scrobble_generation(),
             Self::outbox_now_ms(),
         ));
     }
 
     fn enqueue_outbox_watched_delete(&self, key: &plx_stremio::nuvio::WatchedKey) {
-        self.watch_outbox.enqueue(WatchOutboxOp::watched_delete(
+        self.watch_sync.outbox.enqueue(WatchOutboxOp::watched_delete(
             self.account.active_index(),
             key.content_id.clone(),
             key.season,
             key.episode,
-            self.watch.scrobble_generation(),
+            self.watch_sync.watch.scrobble_generation(),
             Self::outbox_now_ms(),
         ));
     }
@@ -4271,7 +4279,7 @@ impl Shim {
             return;
         }
         let profile = self.account.active_index();
-        let gen = self.watch.scrobble_generation();
+        let gen = self.watch_sync.watch.scrobble_generation();
         let mut apply = |op: &WatchOutboxOp| -> Result<(), ()> {
             let result = match op.kind {
                 WatchOutboxKind::ProgressUpsert => {
@@ -4322,7 +4330,7 @@ impl Shim {
                 }
             }
         };
-        let report = self.watch_outbox.drain_due(
+        let report = self.watch_sync.outbox.drain_due(
             Self::outbox_now_ms(),
             profile,
             gen,
@@ -4354,7 +4362,7 @@ impl Shim {
         }
         let settled = matches!(state, "paused" | "stopped");
         {
-            let pushes = self.watch_pushes.lock().unwrap_or_else(|e| e.into_inner());
+            let pushes = self.watch_sync.pushes.lock().unwrap_or_else(|e| e.into_inner());
             if !watch_push_due(pushes.get(&rk).copied(), settled, Instant::now()) {
                 return false;
             }
@@ -4366,7 +4374,7 @@ impl Shim {
             self.stamp_watch_push(rk);
             return false;
         };
-        self.watch
+        self.watch_sync.watch
             .bind_account_key(&identity.content_id, &identity.video_id, rk);
         let profile = self.account.active_index();
         // A report at or past the ≥90% watched rule finishes the title locally
@@ -4386,7 +4394,7 @@ impl Shim {
             return match self.account.delete_watch_progress(&[progress_key.clone()]) {
                 Ok(()) => {
                     self.stamp_watch_push(rk);
-                    self.watch_outbox.remove_progress(profile, &progress_key);
+                    self.watch_sync.outbox.remove_progress(profile, &progress_key);
                     true
                 }
                 Err(error) => {
@@ -4421,7 +4429,7 @@ impl Shim {
         match self.account.push_watch_progress(&[entry.clone()]) {
             Ok(()) => {
                 self.stamp_watch_push(rk);
-                self.watch_outbox.remove_progress(profile, &progress_key);
+                self.watch_sync.outbox.remove_progress(profile, &progress_key);
                 true
             }
             Err(error) => {
@@ -4502,7 +4510,7 @@ impl Shim {
         if binds.is_empty() {
             return;
         }
-        self.watch.bind_account_keys(&binds);
+        self.watch_sync.watch.bind_account_keys(&binds);
         let profile = self.account.active_index();
         let (result, what) = if watched {
             (self.account.push_watched_items(&items), "watched push")
@@ -4519,7 +4527,7 @@ impl Shim {
                             item.season,
                             item.episode,
                         );
-                        self.watch_outbox.remove_watched(profile, &key);
+                        self.watch_sync.outbox.remove_watched(profile, &key);
                     }
                 } else {
                     for key in &delete_keys {
@@ -4528,7 +4536,7 @@ impl Shim {
                             key.season,
                             key.episode,
                         );
-                        self.watch_outbox.remove_watched(profile, &watched_key);
+                        self.watch_sync.outbox.remove_watched(profile, &watched_key);
                     }
                 }
             }
@@ -4556,7 +4564,7 @@ impl Shim {
         match self.account.delete_watch_progress(&progress_keys) {
             Ok(()) => {
                 for progress_key in &progress_keys {
-                    self.watch_outbox.remove_progress(profile, progress_key);
+                    self.watch_sync.outbox.remove_progress(profile, progress_key);
                 }
             }
             Err(error) => {
@@ -4594,7 +4602,7 @@ impl Shim {
         let profile = self.account.active_index();
         match self.account.delete_watch_progress(&[progress_key.clone()]) {
             Ok(()) => {
-                self.watch_outbox.remove_progress(profile, &progress_key);
+                self.watch_sync.outbox.remove_progress(profile, &progress_key);
             }
             Err(error) => {
                 let status = match error {
@@ -4701,7 +4709,7 @@ impl Shim {
                     }
                     // For the profile captured at spawn only: a switch mid-flight must not
                     // land this viewer's watched rows in the incoming viewer's file.
-                    let applied = me.watch.merge_watched_remotes_for(profile, &batch);
+                    let applied = me.watch_sync.watch.merge_watched_remotes_for(profile, &batch);
                     if applied > 0 {
                         me.bump_content();
                         plx_stremio::nuvio::log_account_event(&format!(
@@ -4719,7 +4727,7 @@ impl Shim {
                 // Continue Watching under a child profile after a fast switch), and
                 // stamping would then suppress the correct pull. Drop both; the next
                 // switch or boot re-pulls for the then-current profile.
-                if me.watch.profile_index() != profile {
+                if me.watch_sync.watch.profile_index() != profile {
                     me.finish_hold_pull(hold_gen);
                     return;
                 }
@@ -4787,9 +4795,9 @@ impl Shim {
                         video_id,
                     });
                 }
-                let merged = me.watch.merge_remotes_and_bind_for(profile, &batch);
+                let merged = me.watch_sync.watch.merge_remotes_and_bind_for(profile, &batch);
                 me.account_watch_merged(merged);
-                if me.watch.profile_index() == profile {
+                if me.watch_sync.watch.profile_index() == profile {
                     if let Some(store) = me.store() {
                         let _ = store.put(
                             plx_nuvio_store::Table::InstallPrefs,
@@ -4837,7 +4845,7 @@ impl Shim {
         if !self.cfg.synthetic || !self.cfg.seed_synthetic_continue_watching {
             return 0;
         }
-        if self.watch.has_resume_points() {
+        if self.watch_sync.watch.has_resume_points() {
             plx_base::eventlog::log(
                 "nuvio: synthetic Continue Watching seed skipped — resume points already present",
             );
@@ -4895,7 +4903,7 @@ impl Shim {
                 video_id,
             });
         }
-        let applied = self.watch.merge_remotes_and_bind(&batch);
+        let applied = self.watch_sync.watch.merge_remotes_and_bind(&batch);
         if applied > 0 {
             self.bump_content();
             plx_base::eventlog::log(&format!(
@@ -5045,18 +5053,18 @@ impl Shim {
         scan: &PullKeyScan,
     ) -> Option<(i64, String)> {
         if w.content_type != "series" {
-            if let Some(bound) = self.watch.account_key(&w.content_id, &w.content_id) {
-                if self.watch.get(bound).last_viewed_at >= stamp {
+            if let Some(bound) = self.watch_sync.watch.account_key(&w.content_id, &w.content_id) {
+                if self.watch_sync.watch.get(bound).last_viewed_at >= stamp {
                     // Seen, if rejected: floors a later local tombstone (see
                     // `WatchFile::remote_stamps`). For the pull's captured profile only:
                     // a switch mid-loop must not floor the incoming viewer's file.
-                    self.watch.note_remote_stamp_for(profile, bound, stamp);
+                    self.watch_sync.watch.note_remote_stamp_for(profile, bound, stamp);
                     return None;
                 }
             }
             let rk = self.title_key_for_account_row(scan, "movie", &w.content_id);
-            if self.watch.get(rk).last_viewed_at >= stamp {
-                self.watch.note_remote_stamp_for(profile, rk, stamp);
+            if self.watch_sync.watch.get(rk).last_viewed_at >= stamp {
+                self.watch_sync.watch.note_remote_stamp_for(profile, rk, stamp);
                 return None;
             }
             return Some((rk, w.content_id.clone()));
@@ -5070,8 +5078,8 @@ impl Shim {
             .into_iter()
             .find(|(s, n, _)| i64::from(*s) == season && i64::from(*n) == episode)?;
         let rk = self.episode_key_for_account_row(scan, &content_id, &video.id);
-        if self.watch.get(rk).last_viewed_at >= stamp {
-            self.watch.note_remote_stamp_for(profile, rk, stamp);
+        if self.watch_sync.watch.get(rk).last_viewed_at >= stamp {
+            self.watch_sync.watch.note_remote_stamp_for(profile, rk, stamp);
             return None;
         }
         Some((rk, video.id.clone()))
@@ -5084,19 +5092,19 @@ impl Shim {
     /// identity as before and take the same stamp check after resolution. Winner selection
     /// is unchanged: exactly the rows passing `stamp >= local` here reach the batch lock.
     fn pull_row_key(&self, profile: u32, e: &plx_stremio::nuvio::WatchProgress, stamp: i64, scan: &PullKeyScan) -> Option<i64> {
-        if let Some(bound) = self.watch.account_key(&e.content_id, &e.video_id) {
-            if self.watch.get(bound).last_viewed_at > stamp {
+        if let Some(bound) = self.watch_sync.watch.account_key(&e.content_id, &e.video_id) {
+            if self.watch_sync.watch.get(bound).last_viewed_at > stamp {
                 // Seen, if rejected: floors a later local tombstone (see
                 // `WatchFile::remote_stamps`) even though this row never reaches
                 // the batch merge that would record it. For the pull's captured
                 // profile only, like the watched loop's notes.
-                self.watch.note_remote_stamp_for(profile, bound, stamp);
+                self.watch_sync.watch.note_remote_stamp_for(profile, bound, stamp);
                 return None;
             }
         }
         let rk = self.account_watch_key(e, scan)?;
-        if self.watch.get(rk).last_viewed_at > stamp {
-            self.watch.note_remote_stamp_for(profile, rk, stamp);
+        if self.watch_sync.watch.get(rk).last_viewed_at > stamp {
+            self.watch_sync.watch.note_remote_stamp_for(profile, rk, stamp);
             return None;
         }
         Some(rk)
@@ -5106,7 +5114,7 @@ impl Shim {
     /// under, else the key its identity names. Does not bind on a miss — a pull that loses to the
     /// local state must not grow the map.
     fn account_watch_key(&self, e: &plx_stremio::nuvio::WatchProgress, scan: &PullKeyScan) -> Option<i64> {
-        if let Some(key) = self.watch.account_key(&e.content_id, &e.video_id) {
+        if let Some(key) = self.watch_sync.watch.account_key(&e.content_id, &e.video_id) {
             return Some(key);
         }
         #[cfg(test)]
@@ -6579,7 +6587,7 @@ impl Shim {
             }
         }
         if selected.is_none() {
-            let last = self.watch.get(rk).last_stream;
+            let last = self.watch_sync.watch.get(rk).last_stream;
             Self::promote_last_stream(&mut out, last.as_ref(), false);
             // a Next handoff lands on a NEW ratingKey, so the per-item memory
             // above cannot help. Promote the source played for another episode of this series,
@@ -6615,7 +6623,7 @@ impl Shim {
     // ---- rows -------------------------------------------------------------------------------
 
     fn watch_fields(&self, row: &mut Value, rk: i64) {
-        let w: Watch = self.watch.get(rk);
+        let w: Watch = self.watch_sync.watch.get(rk);
         if w.offset_ms > 0 {
             row["viewOffset"] = json!(w.offset_ms);
         }
@@ -6802,7 +6810,7 @@ impl Shim {
             // for `eps`, a second sort inside `seasons_of`, and a locked `get` per episode).
             let eps = episodes_of(m);
             let ep_keys: Vec<i64> = eps.iter().map(|(_, _, v)| self.episode_key(&m.id, &v.id)).collect();
-            let watched = self.watch.get_many(&ep_keys);
+            let watched = self.watch_sync.watch.get_many(&ep_keys);
             let viewed = ep_keys
                 .iter()
                 .filter(|k| watched.get(k).is_some_and(|w| w.view_count > 0))
@@ -9045,7 +9053,7 @@ impl Shim {
             .filter(|(s, _, _)| *s == n)
             .collect();
         let ep_keys: Vec<i64> = eps.iter().map(|(_, _, v)| self.episode_key(&m.id, &v.id)).collect();
-        let watched = self.watch.get_many(&ep_keys);
+        let watched = self.watch_sync.watch.get_many(&ep_keys);
         self.season_row_eps(show_rk, m, n, &eps, &ep_keys, &watched)
     }
 
@@ -9091,7 +9099,7 @@ impl Shim {
 
     fn episode_row(&self, show_rk: i64, m: &Meta, season: u32, ep: u32, v: &Video) -> Value {
         let rk = self.episode_key(&m.id, &v.id);
-        let w = self.watch.get(rk);
+        let w = self.watch_sync.watch.get(rk);
         self.episode_row_watch(show_rk, m, season, ep, v, rk, &w)
     }
 
@@ -9179,7 +9187,7 @@ impl Shim {
                 video,
             })
             .collect();
-        let (season, ep, video) = crate::shim_on_deck::pick(&candidates, &self.watch)?;
+        let (season, ep, video) = crate::shim_on_deck::pick(&candidates, &self.watch_sync.watch)?;
         Some(self.episode_row(show_rk, m, season, ep, video))
     }
 
@@ -9462,7 +9470,7 @@ impl Shim {
                     // Remember the source the viewer actually plays, so a
                     // resume re-selects it while it is still offered.
                     if let Some(Ok(_)) = r.clone() {
-                        self.watch.set_last_stream(rk, Self::last_stream_of(c));
+                        self.watch_sync.watch.set_last_stream(rk, Self::last_stream_of(c));
                         // remember this source for the SERIES too, so the next
                         // episode keeps the season-pack torrent instead of re-ranking into a
                         // direct/debrid URL that may already be expired.
@@ -9714,9 +9722,9 @@ impl Shim {
         // the normal watch sink fill it after the hold.
         let hold = self.hold_snapshot();
         let in_progress = if hold.in_flight {
-            self.watch.in_progress_for(hold.profile)
+            self.watch_sync.watch.in_progress_for(hold.profile)
         } else {
-            self.watch.in_progress()
+            self.watch_sync.watch.in_progress()
         };
         // A real PMS hub lists ONE episode per show. The client's cross-server grouping
         // (`stores::deck_group`) is a no-op with the shim's single server, so collapse here instead:
@@ -10480,7 +10488,7 @@ impl Shim {
                         // mirror and the local watch rows would otherwise be inherited by
                         // the next occupant of the slot.
                         crate::shim_account::remove_durable_library(self.store(), &index.to_string());
-                        self.watch.purge_slot(index);
+                        self.watch_sync.watch.purge_slot(index);
                         Response::json(&json!({"deleted": index}))
                     },
                     Err(e) => { crate::shim_account::log_failure("profile delete", &e);
@@ -11076,7 +11084,7 @@ impl Shim {
                         }
                     }
                     let watched = p == "/:/scrobble";
-                    self.watch.scrobble_many(&keys, watched);
+                    self.watch_sync.watch.scrobble_many(&keys, watched);
                     // Mirror the manual mark to the account's watched history
                     // (per leaf key, from the identity the progress push binds).
                     // The local scrobble already landed; a failed mirror queues
@@ -11087,7 +11095,7 @@ impl Shim {
             }
             (_, ["actions", "removeFromContinueWatching"]) => {
                 if let Some(rk) = req.q("ratingKey").and_then(|v| v.parse().ok()) {
-                    self.watch.clear_progress(rk);
+                    self.watch_sync.watch.clear_progress(rk);
                     // Delete the account's resume point outright. The local
                     // clear and its tombstone stamp stand regardless of the
                     // outcome (a failed delete queues in the watch outbox), and
@@ -11207,7 +11215,7 @@ impl Shim {
         if rk < 0 || !self.p2p_enabled() {
             return false;
         }
-        let watch = self.watch.get(rk);
+        let watch = self.watch_sync.watch.get(rk);
         if watch.offset_ms <= 0 {
             return false;
         }
@@ -11679,7 +11687,7 @@ impl Shim {
                     .filter(|(s, _, _)| *s == n)
                     .collect();
                 let ep_keys: Vec<i64> = eps.iter().map(|(_, _, v)| self.episode_key(&m.id, &v.id)).collect();
-                let watched = self.watch.get_many(&ep_keys);
+                let watched = self.watch_sync.watch.get_many(&ep_keys);
                 eps.iter()
                     .zip(&ep_keys)
                     .map(|((s, e, v), k)| {
@@ -11697,7 +11705,7 @@ impl Shim {
     fn season_rows(&self, rk: i64, m: &Meta) -> Vec<Value> {
         let eps = episodes_of(m);
         let ep_keys: Vec<i64> = eps.iter().map(|(_, _, v)| self.episode_key(&m.id, &v.id)).collect();
-        let watched = self.watch.get_many(&ep_keys);
+        let watched = self.watch_sync.watch.get_many(&ep_keys);
         seasons_of_eps(&eps)
             .into_iter()
             .map(|n| {
@@ -11717,7 +11725,7 @@ impl Shim {
     /// interned once here and reused by every row).
     fn episode_rows(&self, rk: i64, m: &Meta, eps: Vec<(u32, u32, &Video)>) -> Vec<Value> {
         let ep_keys: Vec<i64> = eps.iter().map(|(_, _, v)| self.episode_key(&m.id, &v.id)).collect();
-        let watched = self.watch.get_many(&ep_keys);
+        let watched = self.watch_sync.watch.get_many(&ep_keys);
         eps.iter()
             .zip(&ep_keys)
             .map(|((s, e, v), k)| {
@@ -12099,7 +12107,7 @@ impl Shim {
             // a Part index minted before a restart can be stale when this slot
             // is rebuilt in a different arrival order. Fall back to the remembered source's
             // stable identity in the fresh ranking rather than answering 502 on a valid resume.
-            Self::part_stream(&ranked, by_index, self.watch.get(rk).last_stream.as_ref())
+            Self::part_stream(&ranked, by_index, self.watch_sync.watch.get(rk).last_stream.as_ref())
         };
         // A Part id is a stream's arrival index: the player asks for the
         // Media it was given. Preferring the remembered stream here would
@@ -14364,13 +14372,13 @@ mod account_progress_tests {
         assert!(!shim.push_watch_progress(rk, 5_000, 100_000, "paused"));
         shim.push_watched_state(&[rk], true);
         shim.delete_account_progress(rk);
-        assert_eq!(shim.watch_outbox.pending_len(), 0, "signed-out pushes enqueue nothing");
+        assert_eq!(shim.watch_sync.outbox.pending_len(), 0, "signed-out pushes enqueue nothing");
         assert!(
-            shim.watch_pushes.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            shim.watch_sync.pushes.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
             "signed-out pushes stamp no throttle"
         );
 
-        shim.watch_outbox.enqueue(crate::shim_store::WatchOutboxOp::progress_upsert(
+        shim.watch_sync.outbox.enqueue(crate::shim_store::WatchOutboxOp::progress_upsert(
             1,
             "tt0133093".into(),
             "movie".into(),
@@ -14385,7 +14393,7 @@ mod account_progress_tests {
         ));
         shim.drain_watch_outbox();
         assert_eq!(
-            shim.watch_outbox.pending_len(),
+            shim.watch_sync.outbox.pending_len(),
             1,
             "a signed-out drain attempts nothing and drops nothing"
         );
@@ -14440,12 +14448,12 @@ mod account_progress_tests {
         shim.timeline_drain();
         for (rk, base) in &keys {
             assert_eq!(
-                shim.watch.get(*rk).offset_ms,
+                shim.watch_sync.watch.get(*rk).offset_ms,
                 base + 9_999,
                 "rk {rk} must end at its latest (paused) report, never a superseded one"
             );
         }
-        let (submitted, _coalesced, processed, workers) = shim.timeline.stats();
+        let (submitted, _coalesced, processed, workers) = shim.watch_sync.timeline.stats();
         assert_eq!(submitted, 4 * 26);
         assert_eq!(workers, 1, "exactly one timeline worker for the shim's life, not one per report");
         assert!(processed >= 4 && processed <= submitted, "processed={processed} of {submitted}");
@@ -14491,17 +14499,17 @@ mod account_progress_tests {
         shim.submit_timeline(panic_rk, 5_000, 1_000_000, "paused".into());
         shim.submit_timeline(good_rk, 7_777, 1_000_000, "paused".into());
         shim.timeline_drain();
-        assert_eq!(shim.watch.get(panic_rk).offset_ms, 0, "the panicking report applied nothing");
+        assert_eq!(shim.watch_sync.watch.get(panic_rk).offset_ms, 0, "the panicking report applied nothing");
         assert_eq!(
-            shim.watch.get(good_rk).offset_ms, 7_777,
+            shim.watch_sync.watch.get(good_rk).offset_ms, 7_777,
             "the worker died on the panic instead of draining the next report"
         );
-        let (_submitted, _coalesced, processed, _workers) = shim.timeline.stats();
+        let (_submitted, _coalesced, processed, _workers) = shim.watch_sync.timeline.stats();
         assert_eq!(processed, 2, "both reports are counted processed, panic included");
         // The good report's row would otherwise flush into the process-wide store on drop
         // and be inherited by the next deck-counting test that opens a watch state.
-        shim.watch.clear_progress(good_rk);
-        shim.watch.clear_progress(panic_rk);
+        shim.watch_sync.watch.clear_progress(good_rk);
+        shim.watch_sync.watch.clear_progress(panic_rk);
     }
 
     #[test]
@@ -14696,7 +14704,7 @@ mod account_progress_tests {
         // Last-stream promotion likewise (only when nothing is selected).
         slot.state.lock().unwrap().selected = None;
         let last = Shim::last_stream_of(&r2.streams[1].1);
-        shim.watch.set_last_stream(rk, last);
+        shim.watch_sync.watch.set_last_stream(rk, last);
         let r4 = shim.ranked(rk, &ident, None, Duration::ZERO, false);
         assert_eq!(computes(&slot), 1);
         assert_eq!(r4.streams[0].0, 0, "the remembered source promotes over the cache hit");
@@ -14805,10 +14813,10 @@ mod account_progress_tests {
             last_watched: 50_000,
         };
         // Bind the row identity to a local key whose stamp is newer (50) than the pull (40s→ stamp passed as secs).
-        shim.watch.bind_account_key(&entry.content_id, &entry.video_id, 91_000_777);
-        assert!(shim.watch.merge_remote(91_000_777, 500, 2000, 50, None));
+        shim.watch_sync.watch.bind_account_key(&entry.content_id, &entry.video_id, 91_000_777);
+        assert!(shim.watch_sync.watch.merge_remote(91_000_777, 500, 2000, 50, None));
         let before = ACCOUNT_WATCH_RESOLVES.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &entry, 40, &shim.pull_key_scan()), None, "newer local stamp wins cheaply");
+        assert_eq!(shim.pull_row_key(shim.watch_sync.watch.profile_index(), &entry, 40, &shim.pull_key_scan()), None, "newer local stamp wins cheaply");
         assert_eq!(
             ACCOUNT_WATCH_RESOLVES.load(std::sync::atomic::Ordering::SeqCst),
             before,
@@ -14816,10 +14824,10 @@ mod account_progress_tests {
         );
         // Tie: stamp == local merges (strictly-greater loses), still with no resolution
         // beyond the bound hit.
-        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &entry, 50, &shim.pull_key_scan()), Some(91_000_777));
+        assert_eq!(shim.pull_row_key(shim.watch_sync.watch.profile_index(), &entry, 50, &shim.pull_key_scan()), Some(91_000_777));
         // Unbound rows resolve identity (counter moves) and then stamp-check.
         let unbound = plx_stremio::nuvio::WatchProgress { content_id: "tt-pull-unbound".into(), video_id: "tt-pull-unbound".into(), ..entry.clone() };
-        assert!(shim.pull_row_key(shim.watch.profile_index(), &unbound, 40, &shim.pull_key_scan()).is_some());
+        assert!(shim.pull_row_key(shim.watch_sync.watch.profile_index(), &unbound, 40, &shim.pull_key_scan()).is_some());
         assert!(ACCOUNT_WATCH_RESOLVES.load(std::sync::atomic::Ordering::SeqCst) > before);
     }
 
@@ -14863,42 +14871,42 @@ mod account_progress_tests {
         }
         // tmdb-local, tt-pulled: a catalog key mark-watched, the account row in tt form.
         let rk_a = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tmdb:990001".into() });
-        shim.watch.progress(rk_a, 4000, 10_000, None);
-        let push_a = shim.watch.get(rk_a).last_viewed_at;
-        shim.watch.scrobble(rk_a, true);
-        let tomb_a = shim.watch.get(rk_a).last_viewed_at;
+        shim.watch_sync.watch.progress(rk_a, 4000, 10_000, None);
+        let push_a = shim.watch_sync.watch.get(rk_a).last_viewed_at;
+        shim.watch_sync.watch.scrobble(rk_a, true);
+        let tomb_a = shim.watch_sync.watch.get(rk_a).last_viewed_at;
         let tt_row = plx_stremio::nuvio::WatchProgress {
             content_id: "tt9900001".into(), content_type: "movie".into(), video_id: "tt9900001".into(),
             season: None, episode: None, position: 4000, duration: 10_000, last_watched: tomb_a * 1000,
         };
-        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &tt_row, tomb_a, &shim.pull_key_scan()), Some(rk_a),
+        assert_eq!(shim.pull_row_key(shim.watch_sync.watch.profile_index(), &tt_row, tomb_a, &shim.pull_key_scan()), Some(rk_a),
             "the tt-form row resolves to the tmdb-form scrobbled key, not a duplicate");
         assert_eq!(
             shim.keys.existing_key_of(&Ident::Title { type_: "movie".into(), id: "tt9900001".into() }),
             None, "no tt-form duplicate was interned"
         );
         // And the pre-scrobble push at its own stamp loses on that key.
-        assert!(!shim.watch.merge_remote(rk_a, 4000, 10_000, push_a, None));
-        assert_eq!((shim.watch.get(rk_a).view_count, shim.watch.get(rk_a).offset_ms), (1, 0));
+        assert!(!shim.watch_sync.watch.merge_remote(rk_a, 4000, 10_000, push_a, None));
+        assert_eq!((shim.watch_sync.watch.get(rk_a).view_count, shim.watch_sync.watch.get(rk_a).offset_ms), (1, 0));
 
         // tt-local, tmdb-pulled: an addon key mark-unwatched, the row in tmdb form.
         let rk_b = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt9900002".into() });
-        shim.watch.progress(rk_b, 4000, 10_000, None);
-        let push_b = shim.watch.get(rk_b).last_viewed_at;
-        shim.watch.scrobble(rk_b, false);
-        let tomb_b = shim.watch.get(rk_b).last_viewed_at;
+        shim.watch_sync.watch.progress(rk_b, 4000, 10_000, None);
+        let push_b = shim.watch_sync.watch.get(rk_b).last_viewed_at;
+        shim.watch_sync.watch.scrobble(rk_b, false);
+        let tomb_b = shim.watch_sync.watch.get(rk_b).last_viewed_at;
         let tmdb_row = plx_stremio::nuvio::WatchProgress {
             content_id: "tmdb:990002".into(), content_type: "movie".into(), video_id: "tmdb:990002".into(),
             season: None, episode: None, position: 4000, duration: 10_000, last_watched: tomb_b * 1000,
         };
-        assert_eq!(shim.pull_row_key(shim.watch.profile_index(), &tmdb_row, tomb_b, &shim.pull_key_scan()), Some(rk_b),
+        assert_eq!(shim.pull_row_key(shim.watch_sync.watch.profile_index(), &tmdb_row, tomb_b, &shim.pull_key_scan()), Some(rk_b),
             "the tmdb-form row resolves to the tt-form scrobbled key, not a duplicate");
         assert_eq!(
             shim.keys.existing_key_of(&Ident::Title { type_: "movie".into(), id: "tmdb:990002".into() }),
             None, "no tmdb-form duplicate was interned"
         );
-        assert!(!shim.watch.merge_remote(rk_b, 4000, 10_000, push_b, None));
-        assert_eq!((shim.watch.get(rk_b).view_count, shim.watch.get(rk_b).offset_ms), (0, 0));
+        assert!(!shim.watch_sync.watch.merge_remote(rk_b, 4000, 10_000, push_b, None));
+        assert_eq!((shim.watch_sync.watch.get(rk_b).view_count, shim.watch_sync.watch.get(rk_b).offset_ms), (0, 0));
     }
 
     /// A timeline report queued before a scrobble but processed after it must
@@ -14909,17 +14917,17 @@ mod account_progress_tests {
     fn a_timeline_report_queued_before_a_scrobble_does_not_reapply() {
         let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
         let rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt-timeline-gen".into() });
-        shim.watch.progress(rk, 1000, 100_000, None);
-        let gen = shim.watch.scrobble_generation();
-        assert!(shim.timeline.enqueue(rk, 5000, 100_000, "paused".into(), gen));
-        shim.watch.scrobble(rk, false);
+        shim.watch_sync.watch.progress(rk, 1000, 100_000, None);
+        let gen = shim.watch_sync.watch.scrobble_generation();
+        assert!(shim.watch_sync.timeline.enqueue(rk, 5000, 100_000, "paused".into(), gen));
+        shim.watch_sync.watch.scrobble(rk, false);
         shim.spawn_timeline_worker();
         shim.timeline_drain();
-        assert_eq!(shim.watch.get(rk).offset_ms, 0, "the stale queued report was dropped");
+        assert_eq!(shim.watch_sync.watch.get(rk).offset_ms, 0, "the stale queued report was dropped");
         // A report submitted after the scrobble applies normally.
         shim.submit_timeline(rk, 7000, 100_000, "paused".into());
         shim.timeline_drain();
-        assert_eq!(shim.watch.get(rk).offset_ms, 7000);
+        assert_eq!(shim.watch_sync.watch.get(rk).offset_ms, 7000);
     }
 
     /// Pulled watched rows resolve through the same canonical keys as resume
@@ -14934,14 +14942,14 @@ mod account_progress_tests {
             cache.insert(("movie".into(), "tmdb:990003".into()), Some("tt9900003".into()));
         }
         let rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tmdb:990003".into() });
-        shim.watch.progress(rk, 4000, 10_000, None);
-        let push_stamp = shim.watch.get(rk).last_viewed_at;
-        shim.watch.scrobble(rk, false);
+        shim.watch_sync.watch.progress(rk, 4000, 10_000, None);
+        let push_stamp = shim.watch_sync.watch.get(rk).last_viewed_at;
+        shim.watch_sync.watch.scrobble(rk, false);
         let older = plx_stremio::nuvio::WatchedItem {
             content_id: "tt9900003".into(), content_type: "movie".into(), title: None,
             season: None, episode: None, watched_at: push_stamp * 1000,
         };
-        assert_eq!(shim.watched_row_key(shim.watch.profile_index(), &older, push_stamp, &shim.pull_key_scan()), None,
+        assert_eq!(shim.watched_row_key(shim.watch_sync.watch.profile_index(), &older, push_stamp, &shim.pull_key_scan()), None,
             "an older watched row loses to the unwatched tombstone on the deduped key");
         assert_eq!(
             shim.keys.existing_key_of(&Ident::Title { type_: "movie".into(), id: "tt9900003".into() }),
@@ -14949,24 +14957,24 @@ mod account_progress_tests {
         );
         let newer_stamp = push_stamp + 3600;
         let newer = plx_stremio::nuvio::WatchedItem { watched_at: newer_stamp * 1000, ..older.clone() };
-        assert_eq!(shim.watched_row_key(shim.watch.profile_index(), &newer, newer_stamp, &shim.pull_key_scan()), Some((rk, "tt9900003".into())));
+        assert_eq!(shim.watched_row_key(shim.watch_sync.watch.profile_index(), &newer, newer_stamp, &shim.pull_key_scan()), Some((rk, "tt9900003".into())));
 
         // An episode watched row resolves through the series meta to the episode key.
         let series = crate::shim_fake::FAKE_SERIES_ID;
         let ep_rk = shim.episode_key(series, &format!("{series}:1:2"));
-        shim.watch.progress(ep_rk, 1000, 100_000, None);
-        let ep_stamp = shim.watch.get(ep_rk).last_viewed_at;
+        shim.watch_sync.watch.progress(ep_rk, 1000, 100_000, None);
+        let ep_stamp = shim.watch_sync.watch.get(ep_rk).last_viewed_at;
         let ep_row = plx_stremio::nuvio::WatchedItem {
             content_id: series.into(), content_type: "series".into(), title: None,
             season: Some(1), episode: Some(2), watched_at: (ep_stamp + 60) * 1000,
         };
         assert_eq!(
-            shim.watched_row_key(shim.watch.profile_index(), &ep_row, ep_stamp + 60, &shim.pull_key_scan()),
+            shim.watched_row_key(shim.watch_sync.watch.profile_index(), &ep_row, ep_stamp + 60, &shim.pull_key_scan()),
             Some((ep_rk, format!("{series}:1:2")))
         );
         // A whole-series watched row names no leaf key.
         let whole = plx_stremio::nuvio::WatchedItem { season: None, episode: None, ..ep_row.clone() };
-        assert_eq!(shim.watched_row_key(shim.watch.profile_index(), &whole, ep_stamp + 60, &shim.pull_key_scan()), None);
+        assert_eq!(shim.watched_row_key(shim.watch_sync.watch.profile_index(), &whole, ep_stamp + 60, &shim.pull_key_scan()), None);
     }
 }
 
@@ -15711,7 +15719,7 @@ mod catalog_selector_tests {
             type_: "movie".into(),
             id: "tt0111161".into(),
         });
-        shim.watch.progress(
+        shim.watch_sync.watch.progress(
             stale_rk,
             60_000,
             7_200_000,
@@ -15724,7 +15732,7 @@ mod catalog_selector_tests {
         // the deck paging tests that count rows cannot inherit this test's resume point.
         struct ClearStaleRow(Arc<Shim>, i64);
         impl Drop for ClearStaleRow {
-            fn drop(&mut self) { self.0.watch.clear_progress(self.1); }
+            fn drop(&mut self) { self.0.watch_sync.watch.clear_progress(self.1); }
         }
         let _clear_stale = ClearStaleRow(Arc::clone(&shim), stale_rk);
         assert_eq!(shim.continue_hub(5, None)["Metadata"].as_array().unwrap().len(), 1);
@@ -16504,7 +16512,7 @@ mod continue_watching_paging_tests {
     impl Drop for ClearSeeded {
         fn drop(&mut self) {
             for rk in &self.1 {
-                self.0.watch.scrobble(*rk, false);
+                self.0.watch_sync.watch.scrobble(*rk, false);
             }
         }
     }
@@ -16516,7 +16524,7 @@ mod continue_watching_paging_tests {
                     type_: "movie".into(),
                     id: format!("tt90{i}"),
                 });
-                shim.watch.progress(
+                shim.watch_sync.watch.progress(
                     rk,
                     60_000,
                     7_200_000,
@@ -16634,7 +16642,7 @@ mod continue_watching_paging_tests {
             type_: "movie".into(),
             id: "tt1254207".into(),
         });
-        shim.watch.progress(
+        shim.watch_sync.watch.progress(
             rk,
             60_000,
             7_200_000,
@@ -16705,7 +16713,7 @@ mod continue_watching_paging_tests {
         );
         // A snapshot taken before the meta last moved: its URLs are stale, so only the CURRENT
         // meta can make the two surfaces agree.
-        shim.watch.progress(
+        shim.watch_sync.watch.progress(
             rk,
             60_000,
             7_200_000,
@@ -16826,7 +16834,7 @@ mod continue_watching_paging_tests {
         });
         // The first meta is already cached, exactly as `Shim::meta` caches the first answer.
         shim.metas.insert("movie", id, Arc::new(first));
-        shim.watch.progress(
+        shim.watch_sync.watch.progress(
             rk,
             60_000,
             7_200_000,
@@ -16892,7 +16900,7 @@ mod continue_watching_paging_tests {
                 ..Default::default()
             }),
         );
-        shim.watch.progress(
+        shim.watch_sync.watch.progress(
             ep_rk,
             60_000,
             3_000_000,
@@ -16940,7 +16948,7 @@ mod continue_watching_paging_tests {
             type_: "movie".into(),
             id: "tt0371746".into(),
         });
-        shim.watch.progress(
+        shim.watch_sync.watch.progress(
             ep_rk,
             600_000,
             3_000_000,
@@ -16949,7 +16957,7 @@ mod continue_watching_paging_tests {
                 "grandparentGuid": format!("nuvio://show/{series}"), "librarySectionID": 2,
             })),
         );
-        shim.watch.progress(
+        shim.watch_sync.watch.progress(
             movie_rk,
             600_000,
             7_200_000,
@@ -17004,15 +17012,15 @@ mod continue_watching_paging_tests {
             id: "tt0371746".into(),
         });
         let stamp = now_secs();
-        shim.watch.merge_remote(older, 900_000, 3_000_000, stamp, Some(json!({
+        shim.watch_sync.watch.merge_remote(older, 900_000, 3_000_000, stamp, Some(json!({
             "ratingKey": older.to_string(), "type": "episode", "title": "S1 E3",
             "grandparentGuid": format!("nuvio://show/{series}"), "librarySectionID": 2,
         })));
-        shim.watch.merge_remote(newer, 600_000, 3_000_000, stamp + 10, Some(json!({
+        shim.watch_sync.watch.merge_remote(newer, 600_000, 3_000_000, stamp + 10, Some(json!({
             "ratingKey": newer.to_string(), "type": "episode", "title": "S1 E4",
             "grandparentGuid": format!("nuvio://show/{series}"), "librarySectionID": 2,
         })));
-        shim.watch.merge_remote(movie, 1_200_000, 7_200_000, stamp + 20, Some(json!({
+        shim.watch_sync.watch.merge_remote(movie, 1_200_000, 7_200_000, stamp + 20, Some(json!({
             "ratingKey": movie.to_string(), "type": "movie", "title": "Iron Man",
             "librarySectionID": 1,
         })));
@@ -18953,9 +18961,9 @@ mod trailer_tests {
             type_: "movie".into(),
             id: "tt1254207".into(),
         });
-        shim.watch.progress(rk, 60_000, 3_600_000, None);
+        shim.watch_sync.watch.progress(rk, 60_000, 3_600_000, None);
         let hash = "0123456789abcdef0123456789abcdef01234567".to_string();
-        shim.watch.set_last_stream(
+        shim.watch_sync.watch.set_last_stream(
             rk,
             crate::shim_store::LastStream {
                 addon: "test".into(),
@@ -18971,7 +18979,7 @@ mod trailer_tests {
             1,
             "one spawn per info hash"
         );
-        shim.watch.set_last_stream(
+        shim.watch_sync.watch.set_last_stream(
             rk,
             crate::shim_store::LastStream {
                 addon: "test".into(),
@@ -19633,13 +19641,13 @@ mod compatibility_surface_tests {
     struct ClearResume(Arc<Shim>, i64);
     impl Drop for ClearResume {
         fn drop(&mut self) {
-            self.0.watch.clear_progress(self.1);
+            self.0.watch_sync.watch.clear_progress(self.1);
         }
     }
     struct Unwatch(Arc<Shim>, i64);
     impl Drop for Unwatch {
         fn drop(&mut self) {
-            self.0.watch.scrobble(self.1, false);
+            self.0.watch_sync.watch.scrobble(self.1, false);
         }
     }
 
@@ -19683,7 +19691,7 @@ mod compatibility_surface_tests {
             id: "show-1".into(),
         });
         let ep_rk = shim.episode_key("show-1", "show-1:1:2");
-        shim.watch.progress(
+        shim.watch_sync.watch.progress(
             ep_rk,
             120_000,
             2_700_000,
@@ -19794,7 +19802,7 @@ mod compatibility_surface_tests {
             type_: "movie".into(),
             id: "tt1000000".into(),
         });
-        shim.watch.scrobble(watched_rk, true);
+        shim.watch_sync.watch.scrobble(watched_rk, true);
         let _clean = Unwatch(Arc::clone(&shim), watched_rk);
         let mc = get(&shim, "/library/sections/1/all?unwatched=1", Vec::new());
         assert_eq!(mc["totalSize"], 1);
@@ -19944,7 +19952,7 @@ mod synthetic_continue_watching_seed_tests {
     impl Drop for Clean {
         fn drop(&mut self) {
             for rk in &self.1 {
-                self.0.watch.scrobble(*rk, false);
+                self.0.watch_sync.watch.scrobble(*rk, false);
             }
         }
     }
@@ -19961,7 +19969,7 @@ mod synthetic_continue_watching_seed_tests {
         ] {
             let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), cfg));
             assert_eq!(shim.seed_synthetic_continue_watching(), 0);
-            assert!(shim.watch.in_progress().is_empty(), "a refused seed wrote progress");
+            assert!(shim.watch_sync.watch.in_progress().is_empty(), "a refused seed wrote progress");
         }
     }
 
@@ -19981,7 +19989,7 @@ mod synthetic_continue_watching_seed_tests {
         );
         assert_eq!(shim.content_generation(), 1, "a landed seed bumps Home's re-read once");
 
-        let points = shim.watch.in_progress();
+        let points = shim.watch_sync.watch.in_progress();
         assert_eq!(points.len(), SYNTHETIC_CONTINUE_WATCHING_SEED.len());
         for (_, w, _) in &points {
             assert!(w.offset_ms > 0 && w.duration_ms > 0, "seeded point needs a position");
@@ -20012,7 +20020,7 @@ mod synthetic_continue_watching_seed_tests {
         assert_eq!(breaking_bad, 1, "two episodes of one show group to its newest card");
 
         assert_eq!(shim.seed_synthetic_continue_watching(), 0, "reseeding must be a no-op");
-        assert_eq!(shim.watch.in_progress().len(), points.len());
+        assert_eq!(shim.watch_sync.watch.in_progress().len(), points.len());
         assert_eq!(shim.continue_rows(None).len(), 8);
         assert_eq!(shim.content_generation(), 1, "a refused reseed must not repaint Home");
     }

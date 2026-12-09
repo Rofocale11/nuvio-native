@@ -153,7 +153,7 @@ pub fn start_on(backend: Arc<dyn Backend>, mut cfg: Config, host: &str, port: u1
         shim.account.set_watch_sink(Arc::new(move |index| {
             // Switch the LOCAL row before pulling the account's resume points: the two belong to
             // the same profile, or a pick merges one viewer's progress into another's state.
-            s3.watch.set_profile(index);
+            s3.watch_sync.watch.set_profile(index);
             s3.pull_account_watch();
         }));
         // a QR approval must hold Home until the account's addons, deck and list
