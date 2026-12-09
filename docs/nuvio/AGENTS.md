@@ -120,6 +120,56 @@ fork's rules. `MERGE-AUDIT-HISTORY.md` records the API adaptations made in the w
   already verified; a simulator result is never a device claim.
 - No commit, push, merge, PR or deploy without the owner's explicit instruction in that session.
 
+## Gotchas that cost real runs
+
+Standing traps from fork sessions. The root `AGENTS.md` already covers trunk/squash merges,
+module layers, the Sans-IO ledgers in general, TV account-write danger and target-dir traps;
+this is only the fork- and session-specific residue.
+
+- **`make check` can stop cargo having printed no test lines.** Cargo and python run as sibling
+  branches (`tools/check-parallel.py`, fail-fast and buffered): a python/harness failure prints
+  that branch whole and stops cargo. Run `python3 ci/check-list-caps.py`, `bash ci/check-deps.sh`
+  and `python3 ci/test_ci_workflows.py` first; re-run a zero-`test result:` red as one half alone.
+- **Wall-clock spellings in `app/` fail the wall gate.** `Instant::now`/`SystemTime::now`/`.elapsed()`
+  under `rust-modules/src/app/` outside the exact `ci/ports.ini` files fails `ci/check-ports.py`, and
+  any new ports path is ratchet growth vs the base. Use `app/clock` on the main thread,
+  `plx_base::clock::vclock_us()` for differenced stamps off-step, handed `dt`/`Tick` in machines.
+- **Two literals never leave their one home.** The pinned toolchain release is spelled only in
+  `rust-modules/rust-toolchain.toml` — a second spelling anywhere fails `ToolchainPin`
+  (`ci/test_ci_workflows.py`); read the pin from the file, never copy it. Commit hashes and dates
+  in current-state claims are barred by "Commit hashes in fork documentation" below.
+- **A new cap constant needs its classification in the same change.** `check-list-caps.py` keys
+  sections by (file, enclosing symbol): rename without re-keying and it fails stale + unclassified.
+  A definition is a hit only with an integer `CONST_TYPES` type and cap-worded name, so a `&CStr`
+  FFmpeg constant alone is no cap site. `ci/list-caps.ini` is upstream-owned: record edits in `MERGE-AUDIT.md`.
+- **`make test-crate` refuses the shim crates.** `plx_pmsshim`/`plx_nuvio_store` are absent from
+  `UNIT_SUITE`. Run `CARGO_INCREMENTAL=0 cargo test --lib -p <crate>` from `rust-modules/` with
+  `PATH="$HOME/.cargo/bin:$PATH"`; its toolchain file applies. Package names come from `Cargo.toml`
+  (`play-feed/` is `plx_play_feed`, and that one *is* in the suite).
+- **Commit each slice as it lands, before stacking the next.** Sequential slices on one dirty tree
+  interleave hunks in shared files (`shim_pms.rs`, `shim_store.rs`); afterwards per-slice commits
+  cannot be recovered, and reconstructing them creates intermediates nobody tested — the tested
+  tree was the dirty one. If per-slice commits are wanted, commit each slice as it lands.
+- **Shim host tests share one process-wide test store.** `install_test_store()` installs one store
+  per process; parallel tests claiming `ratingKey`s from separate `Keys` snapshots can clobber each
+  other's durable rows (see the concurrent-key test in `shim_store.rs`). Scope durability
+  assertions to your instance or serialise; the bar is isolated + full-suite passing.
+- **redb: opening stamps; deletions don't shrink.** Opening stamps the session token, so
+  skip-compaction tests assert length/rows, not byte equality. Deletions only free pages for reuse;
+  compaction alone returns space, so enforcement is throttled (`ENFORCE_PUT_INTERVAL` = 128 puts)
+  and boot compaction gates on freed rows, still-over-budget, or `fragmented_bytes` >= 1 MiB and
+  >= 25% of the file (dropped write txn). Verify constants in `nuvio-store/src/lib.rs`.
+- **The TV log file is untimed unless the caller embeds a time.** `eventlog::log` appends the
+  caller's line as-is (the lab ring's records carry `t_ms`; the file does not), so probe, demux
+  and detail lines give order only and most timing questions are undecidable from logs alone.
+  Instrument first; make host timing claims in the `nuviolive` sim and say they are host, not TV
+  (host-sink demux needs the `clocksink` trigger armed, as `tools/nuvio-sim.py --media` does).
+- **Debounced savers must name their loss class.** Watch/probe pattern (`shim_store.rs`,
+  `shim_probe.rs`): snapshot under lock, serialise/write outside under a save mutex, recheck
+  generation before committing. Debounced is lossy in-window (positions, probe cache; drop
+  flushes, kill loses); scrobble/bind/watched flush synchronously. New debounced state states
+  its loss window and drop-flush behaviour.
+
 ## Documents of record
 
 - `docs/nuvio/ARCHITECTURE.md` — current components, storage, identity.
