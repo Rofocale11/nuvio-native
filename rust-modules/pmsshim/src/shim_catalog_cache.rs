@@ -203,14 +203,6 @@ impl CatalogCache {
         true
     }
 
-    /// An addon-set change makes every row's namespace stale. Drop the durable rows too, so the
-    /// 50 MiB budget is not spent on answers that can never be read again.
-    pub fn clear(&self) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).rows.clear();
-        if let Some(store) = self.store.as_deref() {
-            let _ = plx_nuvio_store::clear_table_in(store, plx_nuvio_store::Table::CatalogCache);
-        }
-    }
 }
 
 #[cfg(test)]

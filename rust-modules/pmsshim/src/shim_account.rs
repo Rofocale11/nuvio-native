@@ -19,7 +19,6 @@ use crate::shim_http::{Request, Response};
 use crate::shim_profiles;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -157,7 +156,6 @@ pub struct Account {
     /// memory-only degradation for a shim built without one. Every durable read/write below
     /// goes through this field — never a process global.
     store: Option<Arc<plx_nuvio_store::Store>>,
-    file: Option<PathBuf>,
     session: Mutex<Option<plx_stremio::nuvio::Session>>,
     pins: Mutex<HashMap<i64, PendingPin>>,
     /// The selected profile and library cache share a lock: profile switches cannot race a write.
@@ -328,18 +326,17 @@ impl Account {
             let _ = write_session_doc(store.as_deref(), &value);
             Some(value)
         });
-        Self::from_stored(store, dir, token, stored, false)
+        Self::from_stored(store, token, stored, false)
     }
 
     /// a synthetic boot must start signed out even when this TV has a real
     /// household session in the single store. It answers the same local routes but never reads
     /// that session, never writes the prefs/PIN tables and never starts a Nuvio login.
-    pub fn new_synthetic(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&std::path::Path>, token: &str) -> Account {
-        Self::from_stored(store, dir, token, None, true)
+    pub fn new_synthetic(store: Option<Arc<plx_nuvio_store::Store>>, token: &str) -> Account {
+        Self::from_stored(store, token, None, true)
     }
 
-    fn from_stored(store: Option<Arc<plx_nuvio_store::Store>>, dir: Option<&std::path::Path>, token: &str, stored: Option<Value>, synthetic: bool) -> Account {
-        let file = dir.map(|d| d.join("nuvio-session.json"));
+    fn from_stored(store: Option<Arc<plx_nuvio_store::Store>>, token: &str, stored: Option<Value>, synthetic: bool) -> Account {
         let session = stored.as_ref().and_then(session_from_json);
         let profile = stored.as_ref().and_then(|v| v["profile_id"].as_str()).filter(|s| s.parse::<u32>().is_ok_and(|n| n > 0)).map(str::to_string);
         let prefs = stored
@@ -349,7 +346,6 @@ impl Account {
             .unwrap_or_default();
         Account {
             store,
-            file,
             session: Mutex::new(session),
             pins: Mutex::new(HashMap::new()),
             library: Arc::new(Mutex::new(LibraryContext { profile, ..Default::default() })),
@@ -365,13 +361,6 @@ impl Account {
             origin: Mutex::new(String::new()),
             synthetic,
         }
-    }
-
-    /// Path to this account's on-disk session file, if any. The app registers it with
-    /// `plx_base::local_server` *before* starting the shim, so the route and the Settings screen
-    /// can read preferences from the first frame.
-    pub fn session_file(&self) -> Option<&std::path::Path> {
-        self.file.as_deref()
     }
 
     /// **The only path that writes the session document** (the `session` row of the one redb
@@ -1574,8 +1563,7 @@ mod tests {
     #[test]
     fn synthetic_account_is_signed_out_and_cannot_write_account_state() {
         let store = test_store();
-        let dir = temp_dir();
-        let account = super::Account::new_synthetic(Some(store.clone()), Some(&dir), "tok");
+        let account = super::Account::new_synthetic(Some(store.clone()), "tok");
         assert!(!account.signed_in(), "synthetic boots never inherit a stored session");
         assert!(account.push_watch_progress(&[]).is_err(), "no session means no account push");
 

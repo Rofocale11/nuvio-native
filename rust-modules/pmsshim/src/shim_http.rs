@@ -83,13 +83,6 @@ impl Response {
 
 pub type Handler = dyn Fn(&Request) -> Response + Send + Sync;
 
-/// Serve until the listener stops; joinable via [`serve_handle`].
-pub fn serve(listener: TcpListener, handler: Arc<Handler>) {
-    if let Ok(server) = serve_handle(listener, handler) {
-        server.shutdown();
-    }
-}
-
 /// A running HTTP listener that can stop accepting connections and drain in-flight requests.
 pub struct Server {
     stop: Arc<ServerState>,

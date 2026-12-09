@@ -977,6 +977,7 @@ impl WatchState {
     /// 15-minute window only after the merge lands, so a merely-dirty merge
     /// could otherwise be lost until the next pull while the stamp already
     /// claims it landed.
+    #[cfg(test)]
     pub fn merge_remote(
         &self,
         key: i64,
@@ -2420,9 +2421,6 @@ impl MetaCache {
         dropped.len()
     }
 
-    /// Writes are synchronous redb commits now; kept so the old cache's tests still compile.
-    #[cfg(test)]
-    fn flush_for_test(&self) {}
 }
 
 /// TMDB enrichment does not change once a title is out: a cast and a trailer are as stable as the
@@ -2709,9 +2707,6 @@ impl EnrichCache {
         }
     }
 
-    /// Writes are synchronous redb commits now; kept so the old cache's tests still compile.
-    #[cfg(test)]
-    fn flush_for_test(&self) {}
 }
 
 /// Each test gets its own temp store and passes it in: no process-wide install, so a
@@ -2754,7 +2749,6 @@ mod tests {
         let dir = meta_scratch("restart");
         let cache = MetaCache::open_with_store(Some(store.clone()), Some(&dir));
         cache.insert("movie", "tt1", Arc::new(meta("tt1", "Kept")));
-        cache.flush_for_test();
         drop(cache);
         let reopened = MetaCache::open_with_store(Some(store.clone()), Some(&dir));
         let got = reopened.get("movie", "tt1").expect("the row survived the restart");
@@ -3028,7 +3022,6 @@ mod tests {
         let dir = meta_scratch("clear");
         let cache = MetaCache::open_with_store(Some(store.clone()), Some(&dir));
         cache.insert("movie", "tt5", Arc::new(meta("tt5", "Gone")));
-        cache.flush_for_test();
         cache.clear();
         assert!(cache.get("movie", "tt5").is_none());
         assert!(store.get(plx_nuvio_store::Table::MetaCache, &cache_key("movie", "tt5")).is_none(),
@@ -3157,7 +3150,6 @@ mod tests {
         let dir = meta_scratch("enrich-restart");
         let cache = EnrichCache::open_with_store(Some(store.clone()), Some(&dir));
         cache.insert("movie", "tt1", enrich("Kept Actor"));
-        cache.flush_for_test();
         drop(cache);
         let reopened = EnrichCache::open_with_store(Some(store.clone()), Some(&dir));
         let got = reopened.get("movie", "tt1").expect("the enrichment survived the restart");

@@ -1440,15 +1440,15 @@ struct TimelineQueueState {
     processing: bool,
     worker_started: bool,
     shutdown: bool,
-    // Counters are the instrumentation the coalescing tests assert on; the
-    // increments are unconditional, the reads are test-only.
-    #[allow(dead_code)]
+    // Counters are the instrumentation the coalescing tests assert on; they exist
+    // only in test builds (fields and increments alike).
+    #[cfg(test)]
     submitted: u64,
-    #[allow(dead_code)]
+    #[cfg(test)]
     coalesced: u64,
-    #[allow(dead_code)]
+    #[cfg(test)]
     processed: u64,
-    #[allow(dead_code)]
+    #[cfg(test)]
     workers_spawned: u64,
 }
 
@@ -1494,7 +1494,10 @@ impl TimelineQueue {
             if st.shutdown {
                 return false;
             }
-            st.submitted += 1;
+            #[cfg(test)]
+            {
+                st.submitted += 1;
+            }
             st.next_seq += 1;
             let seq = st.next_seq;
             if st
@@ -1502,7 +1505,10 @@ impl TimelineQueue {
                 .insert(rk, TimelineReport { rk, offset_ms, duration_ms, state, seq, gen })
                 .is_some()
             {
-                st.coalesced += 1;
+                #[cfg(test)]
+                {
+                    st.coalesced += 1;
+                }
             }
             let spawn = !st.worker_started;
             if spawn {
@@ -1540,7 +1546,10 @@ impl Drop for TimelineProcessingGuard {
         {
             let mut st = self.queue.lock_state();
             st.processing = false;
-            st.processed += 1;
+            #[cfg(test)]
+            {
+                st.processed += 1;
+            }
         }
         self.queue.cond.notify_all();
     }
@@ -3972,7 +3981,7 @@ impl Shim {
             // synthetic boots must not load a stored account session from redb;
             // they have no account at all. `new_synthetic` keeps the same routes but starts signed out.
             account: if cfg_synthetic {
-                crate::shim_account::Account::new_synthetic(store.clone(), dir.as_deref(), &cfg_token)
+                crate::shim_account::Account::new_synthetic(store.clone(), &cfg_token)
             } else {
                 crate::shim_account::Account::new(store.clone(), dir.as_deref(), &cfg_token)
             },
@@ -4119,7 +4128,10 @@ impl Shim {
             timeline_worker_loop(queue, weak)
         }) {
             Ok(_) => {
-                self.timeline.lock_state().workers_spawned += 1;
+                #[cfg(test)]
+                {
+                    self.timeline.lock_state().workers_spawned += 1;
+                }
             }
             Err(_) => {
                 // Leave worker_started clear so the next report retries the
@@ -10059,7 +10071,6 @@ impl Shim {
                     })
                 }
             };
-        eprintln!("saving My List item: type={} id={}", meta.type_, meta.id);
         self.account.set_saved(&meta, saved)
     }
 
@@ -11167,7 +11178,7 @@ impl Shim {
                 // An unmatched PMS route is not a successful empty PMS answer.
                 // Known intentionally-empty routes remain explicit above; never let a typo or an
                 // upstream feature this shim doesn't implement masquerade as "no data".
-                eprintln!("pmsshim: unhandled {} {}", req.method, req.path);
+                plx_base::eventlog::log(&format!("pmsshim: unhandled {} {}", req.method, req.path));
                 Response::not_found()
             }
         }
@@ -12628,13 +12639,6 @@ fn canonical_episode_thumb(url: &str) -> String {
         }
     }
     url.to_string()
-}
-
-#[allow(dead_code)]
-fn _assert_send_sync() {
-    fn f<T: Send + Sync>() {}
-    f::<Shim>();
-    let _ = now_secs;
 }
 
 #[cfg(test)]
