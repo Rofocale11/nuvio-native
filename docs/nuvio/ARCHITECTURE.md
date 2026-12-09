@@ -194,8 +194,8 @@ sidecar:
   `:669`, `:702`). The old
   `meta-cache.jsonl` / `enrich-cache.jsonl` files are read **once** as migration sources only when
   the redb table is empty; nothing writes them any more.
-- `IMDB_IDS` — the old generic TTL table, retained in `nuvio-store` and still used by its own
-  tests. Meta/enrich rows are written directly to their redb tables, but the shim **does** use
+- `IMDB_IDS` — removed from `nuvio-store`: the old generic TTL table had no production caller.
+  Meta/enrich rows are written directly to their redb tables, but the shim **does** use
   `NuvioCache::{Catalogs,Subtitles}` / `Store::cache_get` / `cache_put` for the catalog and subtitle
   caches (`shim_catalog_cache.rs:71-83`, `shim_subtitle_cache.rs:86-98`).
 - `IMDB_TMDB` — the durable IMDb→TMDB id map: a plain big-endian `u64` with **no** TTL, written by

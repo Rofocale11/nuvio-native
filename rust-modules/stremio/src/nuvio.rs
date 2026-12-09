@@ -608,17 +608,6 @@ pub fn avatar_image_url(base: &str, storage_path: &str) -> String {
     format!("{}/storage/v1/object/public/avatars/{path}", base.trim_end_matches('/'))
 }
 
-/// Best available image for a profile row: a custom URL wins, else the catalog entry's storage
-/// path. A bare `avatar_color_hex` is a tint, not a picture, so it is never returned as a URL.
-pub fn profile_avatar_url(profile: &Profile) -> Option<String> {
-    if let Some(url) = &profile.avatar_url {
-        if !url.is_empty() { return Some(url.clone()); }
-    }
-    let id = profile.avatar_id.as_deref()?;
-    let avatar = avatar_catalog().ok()?.into_iter().find(|a| a.id == id && a.is_active)?;
-    Some(avatar_image_url(&config().backend_url, &avatar.storage_path))
-}
-
 /// The native profile-settings blob, in this client's own platform namespace. A missing row is
 /// an empty object, not a failure: a fresh profile has no native settings yet.
 pub fn profile_settings(session: &Session, index: u32) -> Result<serde_json::Map<String, Value>> {

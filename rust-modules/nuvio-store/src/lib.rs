@@ -43,7 +43,7 @@ const COMPACT_MIN_WASTED_BYTES: u64 = 1024 * 1024;
 
 /// How many over-budget `cache_put`s may arrive between two full budget
 /// enforcements. One put is one meta/enrich/catalog/subtitle insert, so 128
-/// is one heavy browsing burst: a full purge+shed scan costs five table
+/// is one heavy browsing burst: a full purge+shed scan costs four table
 /// scans and only returns pages for reuse (deletions never shrink the file;
 /// boot compaction does), so rescanning per put once over budget bought
 /// nothing. The bound this sets: newly expired rows are invisible to
@@ -53,19 +53,17 @@ const ENFORCE_PUT_INTERVAL: u64 = 128;
 
 /// The TTL-enveloped tables. `ImdbTmdb` is deliberately absent: its rows never expire and are
 /// expensive to rebuild, so they are durable data, not cache.
-const CACHE_TABLES: [Table; 5] = [Table::MetaCache, Table::EnrichCache, Table::ImdbIds, Table::SubtitleCache, Table::CatalogCache];
+const CACHE_TABLES: [Table; 4] = [Table::MetaCache, Table::EnrichCache, Table::SubtitleCache, Table::CatalogCache];
 
 /// The one file name. Kept here so boot, the shim and the in-process backend cannot disagree.
 pub const FILE_NAME: &str = "nuvio.redb";
 
 pub const HELPER_OBJECTS: TableDefinition<&str, &[u8]> = TableDefinition::new("helper_objects");
 pub const HELPER_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("helper_keys");
-pub const ADDONS: TableDefinition<&str, &[u8]> = TableDefinition::new("addons");
 pub const LOCAL_SETTINGS: TableDefinition<&str, &[u8]> = TableDefinition::new("local_settings");
 pub const WATCH: TableDefinition<&str, &[u8]> = TableDefinition::new("watch");
 pub const KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("keys");
 pub const ACCOUNT_SESSION: TableDefinition<&str, &[u8]> = TableDefinition::new("account_session");
-pub const ACCOUNT_PREFS: TableDefinition<&str, &[u8]> = TableDefinition::new("account_prefs");
 pub const INSTALL_PREFS: TableDefinition<&str, &[u8]> = TableDefinition::new("install_prefs");
 /// PBKDF2 verifiers for TV-side profile locks, keyed by profile slot ("profile-N").
 pub const PROFILE_PINS: TableDefinition<&str, &[u8]> = TableDefinition::new("profile_pins");
@@ -73,7 +71,6 @@ pub const PROFILE_PINS: TableDefinition<&str, &[u8]> = TableDefinition::new("pro
 // beside the key table and watch state — never in a second JSONL cache beside it.
 pub const META_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta_cache");
 pub const ENRICH_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("enrich_cache");
-pub const IMDB_IDS: TableDefinition<&str, &[u8]> = TableDefinition::new("imdb_ids");
 // the IMDb -> TMDB id mapping never goes stale, so it is kept as a plain 8-byte
 // big-endian u64 with NO TTL envelope (unlike `cache_put`). A `/find` answer is paid for once per
 // title, not once per 15-minute cache window.
@@ -95,12 +92,10 @@ pub enum Table {
     HelperObjects,
     /// Keymanager key material used by that backend's credential envelopes.
     HelperKeys,
-    Addons,
     LocalSettings,
     Watch,
     Keys,
     AccountSession,
-    AccountPrefs,
     InstallPrefs,
     /// TV-side PIN verifiers, one per profile slot.
     ProfilePins,
@@ -108,7 +103,6 @@ pub enum Table {
     AddedAt,
     MetaCache,
     EnrichCache,
-    ImdbIds,
     /// permanent IMDb -> TMDB id mapping (plain BE u64, no TTL envelope).
     ImdbTmdb,
     /// TTL-enveloped subtitle candidates, shed like the other cache rows.
@@ -123,7 +117,6 @@ pub enum Table {
 pub enum NuvioCache {
     Meta,
     Enrich,
-    Imdb,
     /// subtitle candidates; an empty answer gets a much shorter TTL than rows.
     Subtitles,
     /// catalog pages; one 15-minute window, never a provider fault.
@@ -135,18 +128,15 @@ impl Table {
         match self {
             Self::HelperObjects => HELPER_OBJECTS,
             Self::HelperKeys => HELPER_KEYS,
-            Self::Addons => ADDONS,
             Self::LocalSettings => LOCAL_SETTINGS,
             Self::Watch => WATCH,
             Self::Keys => KEYS,
             Self::AccountSession => ACCOUNT_SESSION,
-            Self::AccountPrefs => ACCOUNT_PREFS,
             Self::InstallPrefs => INSTALL_PREFS,
             Self::ProfilePins => PROFILE_PINS,
             Self::AddedAt => ADDED_AT,
             Self::MetaCache => META_CACHE,
             Self::EnrichCache => ENRICH_CACHE,
-            Self::ImdbIds => IMDB_IDS,
             Self::ImdbTmdb => IMDB_TMDB,
             Self::SubtitleCache => SUBTITLE_CACHE,
             Self::CatalogCache => CATALOG_CACHE,
@@ -277,7 +267,6 @@ impl Store {
         let table = match kind {
             NuvioCache::Meta => Table::MetaCache,
             NuvioCache::Enrich => Table::EnrichCache,
-            NuvioCache::Imdb => Table::ImdbIds,
             NuvioCache::Subtitles => Table::SubtitleCache,
             NuvioCache::Catalogs => Table::CatalogCache,
         };
@@ -293,7 +282,6 @@ impl Store {
         let table = match kind {
             NuvioCache::Meta => Table::MetaCache,
             NuvioCache::Enrich => Table::EnrichCache,
-            NuvioCache::Imdb => Table::ImdbIds,
             NuvioCache::Subtitles => Table::SubtitleCache,
             NuvioCache::Catalogs => Table::CatalogCache,
         };
@@ -373,7 +361,7 @@ fn expiry_of(value: &[u8]) -> Option<u64> {
 /// Remove TTL cache rows whose envelope has expired. `cache_get` only ignores them; this pass
 /// returns their pages to redb. Durable tables are never touched.
 ///
-/// All five cache tables are purged in ONE write transaction (each table is
+/// All four cache tables are purged in ONE write transaction (each table is
 /// scoped in turn, since a table handle cannot be held across collecting the
 /// next table's keys) instead of one transaction per table. A pass that
 /// finds nothing expired commits nothing, so a clean store's file is left
@@ -643,27 +631,6 @@ mod tests {
         assert_eq!(store.cache_get(NuvioCache::Enrich, "movie:tt1").unwrap(), b"payload");
         store.cache_put(NuvioCache::Enrich, "movie:tt1", Duration::ZERO, b"payload").unwrap();
         assert_eq!(store.cache_get(NuvioCache::Enrich, "movie:tt1"), None);
-    }
-
-    #[test]
-    fn cache_kinds_and_keys_are_isolated() {
-        let store = store();
-        store.cache_put(NuvioCache::Imdb, "movie:tt2", Duration::from_secs(60), b"tt0133093").unwrap();
-        assert_eq!(store.cache_get(NuvioCache::Imdb, "movie:tt2").unwrap(), b"tt0133093");
-        store.cache_put(NuvioCache::Imdb, "movie:tt3", Duration::from_secs(60), b"tt0133093").unwrap();
-        assert_eq!(store.cache_get(NuvioCache::Imdb, "show:tt3"), None);
-        assert_eq!(store.cache_get(NuvioCache::Meta, "movie:tt3"), None);
-        store.cache_put(NuvioCache::Meta, "movie:tt3", Duration::from_secs(60), b"meta").unwrap();
-        assert_eq!(store.cache_get(NuvioCache::Meta, "movie:tt3").unwrap(), b"meta");
-        assert_eq!(store.cache_get(NuvioCache::Imdb, "movie:tt3").unwrap(), b"tt0133093");
-    }
-
-    #[test]
-    fn cache_overwrite_wins() {
-        let store = store();
-        store.cache_put(NuvioCache::Imdb, "movie:tt4", Duration::from_secs(60), b"first").unwrap();
-        store.cache_put(NuvioCache::Imdb, "movie:tt4", Duration::from_secs(60), b"second").unwrap();
-        assert_eq!(store.cache_get(NuvioCache::Imdb, "movie:tt4").unwrap(), b"second");
     }
 
     #[test]
