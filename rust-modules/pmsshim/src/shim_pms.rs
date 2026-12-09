@@ -2,7 +2,9 @@
 //! are not invented when a strict PMS consumer needs an honest absence. Nuvio-only controls live on
 //! `/nuvio/*`, and documented app-only extensions are additive.
 
-use crate::shim_backend::{Backend, CatalogInfo, Fetch};
+use crate::shim_backend::{Backend, CatalogInfo};
+#[cfg(test)]
+use crate::shim_backend::Fetch;
 use crate::shim_core::{Config, MACHINE_ID};
 use crate::shim_http::{pct_encode, Request, Response};
 use crate::shim_media::{self, Classified, SubRef, PART_STRIDE};

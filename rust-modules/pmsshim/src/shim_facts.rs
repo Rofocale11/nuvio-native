@@ -24,7 +24,9 @@ use std::time::Duration;
 
 use plx_stremio::model::Meta;
 
-use crate::shim_backend::{Backend, Fetch};
+use crate::shim_backend::Backend;
+#[cfg(test)]
+use crate::shim_backend::Fetch;
 use crate::shim_store::MetaCache;
 
 /// Titles per `content_gen` bump while a batch is being filled. Home re-reads its cached hubs on
