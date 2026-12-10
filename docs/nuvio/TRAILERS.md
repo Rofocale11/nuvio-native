@@ -124,11 +124,19 @@ against a 1 s baseline). Each shelf row advertises a deterministic DASH Part key
 placeholder 1080/h264 row and no `Stream[]`; the real row is built when that Part is requested.
 
 `prefetch_trailer(parent)` then warms only **index 0** in a background `trailer-warm` thread
-(no-op under test, at most 64 parents remembered) because the detail screen starts autoplay after
-2 s. `trailer_row` is the autoplay resolver:
+(no-op under test, at most 64 parents remembered) because the detail screen commits its
+autoplay fetch at 0.3 s of hero stillness. `trailer_row` is the autoplay resolver:
 
 - It resolves up to **`TRAILER_QUALITY_SCAN = 2`** candidates and stops early at the device
-  ceiling — a title's first TMDB video is often 1080p with the 4K cut second.
+  ceiling — a title's first TMDB video is often 1080p with the 4K cut second. The budget
+  counts *resolved* candidates: decipher attempts past dead ids (bot-walled `formats=0`,
+  age-gated, deleted) are walked through up to `DECIPHER_TRIES = 6` attempts total, so two
+  dead head ids cannot strand a title with a working trailer fifth in line. Worst case is
+  therefore ~6 sequential Node timeouts (10 s each) before failure — ~60 s in the background
+  warm thread on a fully dead shelf, usually far less because failures answer fast and are
+  negative-cached 60 s; a decision waiter single-flights onto the same walk. Decipher stays
+  sequential behind the process-wide Node gate (concurrent spawns throttle the TV IP into
+  `formats=0`).
 - `trailer_rung(width, height)` uses width as well as height, so a 3840×1600 trailer is still 4K.
   Rungs: 2160 / 1080 / 720 / 576 / 480.
 - DASH candidates are sorted tallest-first and published at index 0; within one candidate the
@@ -223,10 +231,24 @@ while the hero is active, not promoted, no picture is playing, no preview occupi
 and the item is neither blocked nor already played *this sitting at the hero*: natural
 completion (EOS) and a BACK-dismiss while sitting there suppress a re-dwell only until the
 viewer leaves the hero (focus or scroll away, not promoted), which clears the slot — so every
-return to the very top is a fresh dwell that fires again after 2 s (owner request,
+return to the very top is a fresh dwell that fires again (owner request,
 2026-12-10; an earlier Fork rule marked a focus-halted preview played-for, so scrolling to
-the bottom and back never refired). At `DWELL_S = 2.0` it emits
-`ContentReq::PreviewStart` with the extra's `rk`, `part`, codecs and title. Dwell only
+the bottom and back never refired). Autoplay is two timers (owner request, 2026-12-11,
+the `docs/trailer-ux-plan.md` §2.1 mechanism): at `COMMIT_S = 0.3` s of hero stillness the
+page emits `ContentReq::PreviewStart` with the extra's `rk`, `part`, codecs and title —
+the fetch commits (resolve/demux flight) but its landing is HELD app-side, no engine
+starts and no cycle is spent. At the reveal stillness (`REVEAL_S = 0.8` cold,
+`REVEAL_RETURN_S = 0.5` warm) the page emits `ContentReq::PreviewReveal` and the held
+landing admits its Load. Leaving the hero between commit and reveal abandons the fetch
+for free. Warm means the trailer's publish/probe resolve has already run, judged keyed to
+its cache rk (a swapped-in trailer reveals cold again): a picture shown for it this visit,
+an admission ever accepted for it this process (the preview machine's fact, so a
+revisit counts), or its extra has been present on the page a full `PUBLISH_AGE_S = 2.0`
+already — the background publish warm spawns when the shelf lands, so by then it has had
+its window even if no preview ever fired (the viewer who scrolls to the cast at 1 s and
+returns at 30 s is warm). The shelf extra itself is a placeholder that never changes at
+publish, so the screen cannot read the shim's publish cache directly; that trio is its
+evidence. Dwell only
 accumulates once a playable trailer extra has landed in the detail meta: firing earlier (the
 shelf still in flight on a cold open) sent a doomed start that recorded `NoExtra` against the
 parent rk and reset the dwell — the 2026-12-10 device log shows ×16 such blocks, including on
@@ -289,7 +311,10 @@ the observed `playing item: rk=<trailer>` followed by a 404 and fps 0 in the own
 | tail-reach probe | last 64 KiB, 3 s | both tracks in parallel |
 | `DASH_RANGE_CHUNK_BYTES` | 8 MiB | finite range size per trailer track fetch (googlevideo paces large open-ended responses to ~realtime; §5) |
 | `TRAILER_PROBE_SLOW_MS` | 3000 ms | head-probe elapsed over which a DASH pair is rate-demoted in the publish walk (§4) |
-| `DWELL_S` | 2.0 s | hero stillness before autoplay |
+| `COMMIT_S` | 0.3 s | hero stillness that commits the fetch (landing held, no cycle spent) |
+| `REVEAL_S` | 0.8 s | cold stillness that reveals (admits the held landing's Load) |
+| `REVEAL_RETURN_S` | 0.5 s | reveal once the trailer is warm (pictured this visit, admitted ever this process, or extra present ≥ `PUBLISH_AGE_S`) |
+| `PUBLISH_AGE_S` | 2.0 s | extra presence that alone makes a trailer warm (the publish window) |
 | `CYCLE_BUDGET` | 100 | admitted Starfish Loads per process (raised from the 14 of the source math; §6) |
 
 Useful event-log lines: `trailer: youtube ids from tmdb videos`, `trailer: node resolved`,

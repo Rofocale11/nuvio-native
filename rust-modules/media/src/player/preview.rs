@@ -68,28 +68,45 @@ use plx_telemetry::telemetry::classes::PreviewRefusal;
 /// Fork Nuvio: 100, not the arithmetic's 14 — see the module doc's budget note.
 pub const CYCLE_BUDGET: u32 = 100;
 
-/// How long the hero must sit still before a preview is requested. Was 4.5 — cut to 2.0 to make
-/// autoplay feel responsive (Apple TV/Netflix hover-preview territory), matching a browsing pause
-/// rather than a long, deliberate stop.
+/// Fork Nuvio: the two-timer dwell (owner request, 2026-12-11; the mechanism
+/// `docs/trailer-ux-plan.md` §2.1 specified and deferred). A single timer forced a choice
+/// between overlapping the cold publish (2.0 s, was 4.5) and spending a Load on every
+/// browsed-past hero; a 1.0 s single-timer trial was reverted because it raced the
+/// decipher and merely moved the wait into `dwell_ms`. Now the timers split:
 ///
-/// Fork Nuvio: a 1.0 s trial was reverted after the device log showed `preview: start` while
-/// the prefetch's Node decipher was still in flight — the shorter gate moved the wait into
-/// `dwell_ms` without reducing detail-open-to-picture time, and spent the 14 process-lifetime
-/// [`CYCLE_BUDGET`] Loads sooner. 2.0 gives the prefetch more overlap; 0 would spend one Load on
-/// every browsed-past hero and exhaust the budget for the run.
+/// - [`COMMIT_S`] — stillness that starts the FETCH (`request_start` → Fetching: resolve
+///   single-flights with the shelf-fetch background warm). Abandoning in Fetching spends
+///   no cycle: the budget counts at `admit`, and admit waits for reveal.
+/// - [`REVEAL_S`] / [`REVEAL_RETURN_S`] — stillness that ADMITS the Load and shows the
+///   picture (`landing_held` until the screen's reveal). Cold heroes reveal at 0.8 s,
+///   warm ones at 0.5 s. Felt latency is `max(reveal, publish remaining) + Load/bind`
+///   instead of the old serial `dwell + publish-overflow + Load`.
 ///
-/// **This is the documented fallback of a two-option design, not the option that was fully
-/// investigated.** `docs/trailer-ux-plan.md` §2.1 asks whether the felt latency (`dwell + Load
-/// time`) can be cut further by decoupling when the fetch STARTS from when the frame is REVEALED —
-/// i.e. start `request_preview` on a short fetch-commit threshold while holding the screen's Idle
-/// presentation for a separate, longer minimum reveal delay. That mechanism was not implemented:
-/// it needs real device data to know whether a short fetch-commit threshold actually reduces
-/// false-starts against `CYCLE_BUDGET` or merely spends the same budget faster on browsed-past
-/// items (the cost the plan's own review flagged and did not resolve on paper). A single dwell
-/// timer is the safe, already-understood mechanism; if the investigation above is carried out and
-/// finds the two-timer approach worth the complexity, it replaces this constant rather than adding
-/// a parallel path — nothing else in the trailer UI depends on which mechanism sets `view.picture`.
-pub const DWELL_S: f32 = 2.0;
+/// Nothing else in the trailer UI depends on which mechanism sets `view.picture` (§2.1).
+pub const COMMIT_S: f32 = 0.3;
+
+/// Cold reveal stillness (see the two-timer note above): long enough that a browsing
+/// pass rarely reaches it, short enough that a deliberate sit feels immediate once the
+/// publish (already warmed at shelf fetch) has landed. A slow publish still gates the
+/// picture — the landing simply arrives after the reveal and starts at once.
+pub const REVEAL_S: f32 = 0.8;
+
+/// Fork Nuvio: the reveal once this trailer is WARM (owner request, 2026-12-10/11) — its
+/// publish/probe resolve has already run, so any longer gate is pure dead time; 0.5 s
+/// still proves the viewer meant to sit there rather than pass through (a scrolling pass
+/// rarely holds the hero still that long), where 0 would spend a Load on every
+/// browse-past of a warm hero. "Warm" is the detail screen's call, keyed to the trailer's
+/// cache rk so a different trailer under the same hero still reveals cold: it pictured
+/// this visit, an admission ever accepted for it this process ([`warm`]), or its extra
+/// has been present for [`PUBLISH_AGE_S`] already — the background publish warm spawns
+/// when the shelf lands, so by then it has had its window whether or not a preview fired.
+pub const REVEAL_RETURN_S: f32 = 0.5;
+
+/// How long a trailer extra must simply have been present on the page before it counts
+/// as warm by age alone (see [`REVEAL_RETURN_S`]). This is the old cold dwell's other
+/// job — the window in which the background decipher/probe publish can finish — kept at
+/// its measured length even though the reveal gate itself dropped to [`REVEAL_S`].
+pub const PUBLISH_AGE_S: f32 = 2.0;
 
 /// Scroll, in px, at which the opaque cover is fully up and the plane is released.
 pub const COVER_SCROLL: f32 = 160.0;
@@ -176,6 +193,17 @@ pub struct Machine {
     picture_ms: Option<u32>,
     last_num: u32,
     key: Option<(u32, String)>,
+    /// Fork Nuvio: trailers ever ADMITTED, oldest first, capped like
+    /// `cache`. Once a start was accepted its publish/probe resolve is cached (in the
+    /// shim), so a later visit to the same trailer is warm and may use the short return
+    /// dwell. Process-lifetime like the facts; eviction only forgets the shortcut, never
+    /// correctness — a forgotten trailer simply dwells cold again.
+    warm: Vec<(u32, String)>,
+    /// Fork Nuvio: the two-timer reveal gate. `start` clears it; the detail screen's
+    /// reveal sets it. While clear in `Fetching`, [`landing_held`](Self::landing_held)
+    /// holds the landing in its slot — resolve/demux proceeds, but no engine starts and
+    /// no cycle is spent — so a fetch committed on a glance can be abandoned for free.
+    revealed: bool,
     /// The last `blocked` answer that was logged, so the reason is written once per change.
     told: Option<(u32, String, Option<Start>)>,
 }
@@ -193,6 +221,8 @@ impl Default for Machine {
             picture_ms: None,
             last_num: 0,
             key: None,
+            warm: Vec::new(),
+            revealed: true,
             told: None,
         }
     }
@@ -230,6 +260,11 @@ impl Machine {
         self.last_num = 0;
         self.started_ms = now_ms;
         self.key = Some((u32::from(sid.raw()), rk.to_owned()));
+        // Fork Nuvio: every start now commits to FETCHING only; the reveal gate
+        // (`note_reveal`) is what lets its landing start an engine and spend a cycle.
+        // Warmth is marked at ADMIT, not here: an accepted start whose admission is
+        // refused (or that is abandoned pre-landing) never published anything.
+        self.revealed = false;
         Start::Accepted
     }
 
@@ -253,6 +288,25 @@ impl Machine {
             .iter()
             .find(|e| e.sid == sid && e.rk == rk)
             .map(|e| e.fact)
+    }
+
+    /// Fork Nuvio: is this trailer warm — was it ever admitted in this
+    /// process? The detail screen reads it beside `blocked` every frame, exactly as it
+    /// reads the negative facts, so a revisit dwells short instead of cold.
+    pub fn is_warm(&self, sid: ServerId, rk: &str) -> bool {
+        let sid = u32::from(sid.raw());
+        self.warm.iter().any(|(s, r)| *s == sid && r == rk)
+    }
+
+    fn mark_warm_raw(&mut self, sid: u32, rk: &str) {
+        let key = (sid, rk.to_owned());
+        if self.warm.contains(&key) {
+            return;
+        }
+        if self.warm.len() >= CACHE_CAP {
+            self.warm.remove(0);
+        }
+        self.warm.push(key);
     }
 
     pub fn remember(&mut self, sid: ServerId, rk: &str, fact: Fact) {
@@ -281,6 +335,11 @@ impl Machine {
             if !self.admitted {
                 self.admitted = true;
                 self.cycles = self.cycles.saturating_add(1);
+                // Fork Nuvio: admission is the first proof this trailer's resolve ran
+                // and was cached shim-side — from here it is warm for later dwells.
+                if let Some((sid, rk)) = self.key.clone() {
+                    self.mark_warm_raw(sid, &rk);
+                }
             }
         }
     }
@@ -422,6 +481,20 @@ impl Machine {
     /// request, so only a machine still `Fetching` is waiting for one.
     pub fn expects_landing(&self) -> bool {
         self.phase == Phase::Fetching
+    }
+
+    /// Fork Nuvio: is a landing being held for the reveal? Fetching and not yet revealed:
+    /// the run loop leaves the landing in its slot, so the resolve lands but no engine
+    /// starts (and no cycle is spent) until the screen reveals. Silent, unlike
+    /// [`expects_landing`](Self::expects_landing) — the run loop asks every frame.
+    pub fn landing_held(&self) -> bool {
+        self.phase == Phase::Fetching && !self.revealed
+    }
+
+    /// Fork Nuvio: the screen's reveal — the stillness gate passed, admit may proceed.
+    /// Idempotent; a reveal with no fetch in flight is a no-op the next `start` clears.
+    pub fn reveal(&mut self) {
+        self.revealed = true;
     }
 
     /// **`Loading`/`Binding` count as "picture up" too, once this session has shown one before.**
@@ -610,6 +683,26 @@ pub fn request_start(sid: ServerId, rk: &str, now_ms: u32) -> Start {
     let (start, phase) = with_mut(|m| (m.start(sid, rk, now_ms, enabled()), m.phase));
     crate::player::log(&format!("preview: start rk={rk} -> {start:?} phase={phase:?}"));
     start
+}
+
+/// Fork Nuvio: the free-function face of [`Machine::is_warm`], called by the detail
+/// screen's dwell gate beside [`blocked`]. True once any start was admitted for this
+/// trailer in this process — its publish/probe resolve is cached shim-side, so the
+/// return dwell may be the short one even on a fresh visit to the page.
+pub fn warm(sid: ServerId, rk: &str) -> bool {
+    with_mut(|m| m.is_warm(sid, rk))
+}
+
+/// Fork Nuvio: the free-function faces of the reveal gate (see
+/// [`Machine::landing_held`] / [`Machine::reveal`]). `note_reveal` is the detail
+/// screen's reveal, performed by the app; `landing_held` is the run loop's per-frame
+/// question before it drains a landing.
+pub fn note_reveal() {
+    with_mut(|m| m.reveal());
+}
+
+pub fn landing_held() -> bool {
+    with_mut(|m| m.landing_held())
 }
 
 pub fn note_no_extra(sid: ServerId, rk: &str) {
@@ -1191,6 +1284,61 @@ mod tests {
             "a cached miss is not a replay suppressor for a different item"
         );
         assert_eq!(full.start(sid(), "fresh", 0, true), Start::Accepted);
+    }
+
+    /// Fork Nuvio: ADMISSION marks its trailer warm for the rest of the process
+    /// (a revisit reveals short); a start alone does not (its admission may still
+    /// refuse), a refused start does not, another trailer's warmth does not leak,
+    /// and the set evicts oldest-first at the fact cache's cap.
+    #[test]
+    fn an_admitted_start_marks_the_trailer_warm_until_evicted() {
+        let mut m = Machine::default();
+        assert!(!m.is_warm(sid(), "rk1"));
+        assert_eq!(m.start(sid(), "rk1", 0, true), Start::Accepted);
+        assert!(!m.is_warm(sid(), "rk1"), "committed-only: nothing has published yet");
+        m.admit();
+        assert!(m.is_warm(sid(), "rk1"), "admitted: the resolve is cached shim-side");
+        assert!(!m.is_warm(sid(), "rk2"), "warmth is per trailer, not per process");
+
+        m.phase = Phase::Idle;
+        assert_eq!(m.start(sid(), "rk2", 0, true), Start::Accepted);
+        m.admit();
+        assert!(m.is_warm(sid(), "rk1"), "warmth survives another trailer's admit");
+
+        m.remember(sid(), "rk3", Fact::NoExtra);
+        m.phase = Phase::Idle;
+        assert_eq!(m.start(sid(), "rk3", 0, true), Start::Cached(Fact::NoExtra));
+        assert!(!m.is_warm(sid(), "rk3"), "a refused start never published anything");
+
+        let mut full = Machine::default();
+        for i in 0..=CACHE_CAP {
+            full.phase = Phase::Idle;
+            assert_eq!(full.start(sid(), &format!("k{i}"), 0, true), Start::Accepted);
+            full.admit();
+        }
+        assert!(!full.is_warm(sid(), "k0"), "the oldest warmth evicts at the cap");
+        assert!(full.is_warm(sid(), &format!("k{CACHE_CAP}")), "the newest stays warm");
+    }
+
+    /// Fork Nuvio (two-timer): a start commits to Fetching with its landing HELD — no
+    /// engine may start from it — until the screen reveals; the next start re-holds.
+    /// A halted machine holds nothing (its landing takes the discard path as before).
+    #[test]
+    fn a_committed_fetch_holds_its_landing_until_reveal() {
+        let mut m = Machine::default();
+        assert!(!m.landing_held(), "idle holds nothing");
+        assert_eq!(m.start(sid(), "rk1", 0, true), Start::Accepted);
+        assert!(m.landing_held(), "committed, not revealed");
+        m.reveal();
+        assert!(!m.landing_held(), "revealed: the landing may start its engine");
+        m.reveal();
+        assert!(!m.landing_held(), "reveal is idempotent");
+
+        m.phase = Phase::Idle;
+        assert_eq!(m.start(sid(), "rk1", 0, true), Start::Accepted);
+        assert!(m.landing_held(), "a new start re-holds until its own reveal");
+        m.stopped();
+        assert!(!m.landing_held(), "stopped holds nothing");
     }
 
     #[test]

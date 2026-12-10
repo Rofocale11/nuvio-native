@@ -184,6 +184,12 @@ pub(super) fn bare_held(sid: ServerId, rk: &str) -> DetailScreen {
         preview_logo: Spring::at(0.0),
         preview_played_for: None,
         preview_started_for: None,
+        preview_warm_for: None,
+        preview_extra_rk: None,
+        preview_extra_age: 0.0,
+        // Fork Nuvio: two-timer fields (bare screen, no fetch committed).
+        preview_committed_for: None,
+        preview_revealed_for: None,
         preview_had_picture: false,
         trailer_ctl: trailer::Transport::IDLE,
         refresh: DetailRefreshPhase::None,
@@ -2625,6 +2631,108 @@ fn preview_already_played_is_a_plain_key_match() {
     assert!(super::preview_already_played(Some("rk1"), "rk1"));
 }
 
+/// Fork Nuvio (two-timer): the reveal is short only for a warm trailer — fired this
+/// visit, started ever this process, or extra present a full publish window already.
+/// A cold trailer (first dwell, or a swapped-in different one) reveals at `REVEAL_S`;
+/// the fetch commits for both at the much shorter `COMMIT_S`.
+#[test]
+fn preview_dwell_is_short_only_for_the_warm_trailer() {
+    use plx_media::player::preview::{COMMIT_S, PUBLISH_AGE_S, REVEAL_RETURN_S, REVEAL_S};
+    assert_eq!(super::preview_reveal_s(false), REVEAL_S);
+    assert_eq!(super::preview_reveal_s(true), REVEAL_RETURN_S);
+    assert!(REVEAL_RETURN_S < REVEAL_S, "the warm reveal must stay the short one");
+    assert_eq!(COMMIT_S, 0.3, "owner-chosen commit stillness (2026-12-11)");
+    assert_eq!(REVEAL_S, 0.8, "owner-chosen cold reveal (2026-12-11)");
+    assert_eq!(REVEAL_RETURN_S, 0.5, "owner-chosen warm reveal (2026-12-11)");
+    assert!(COMMIT_S < REVEAL_RETURN_S && REVEAL_RETURN_S < REVEAL_S,
+        "commit precedes either reveal");
+
+    assert!(!super::preview_trailer_warm(None, "rk1", false, 0.0), "cold open");
+    assert!(!super::preview_trailer_warm(None, "rk1", false, PUBLISH_AGE_S - 0.01),
+        "the publish window has not elapsed yet");
+    assert!(super::preview_trailer_warm(None, "rk1", false, PUBLISH_AGE_S),
+        "the extra aged a full publish window: the warm had its window, fired or not");
+    assert!(super::preview_trailer_warm(Some("rk1"), "rk1", false, 0.0),
+        "pictured this visit");
+    assert!(!super::preview_trailer_warm(Some("rk2"), "rk1", false, 0.0),
+        "a swapped-in trailer is cold even though another fired this visit");
+    assert!(super::preview_trailer_warm(None, "rk1", true, 0.0),
+        "admitted ever this process: a revisit to a cached resolve");
+}
+
+/// Fork Nuvio (two-timer): the commit/reveal sequence driven through real ticks. At
+/// `COMMIT_S` the fetch commits (PreviewStart out); once the machine occupies
+/// (Fetching) the dwell must KEEP accumulating — gating on `!occupies()` froze and
+/// reset it, so the reveal could never emit and the held landing deadlocked. At the
+/// cold reveal gate the page emits PreviewReveal. And a commit the machine no longer
+/// tracks clears its flags instead of stranding them (the cover-halt case).
+#[test]
+fn the_committed_fetch_reveals_while_the_machine_is_fetching() {
+    let sid = ServerId::UNSET;
+    let mut d = detail(sid, "show");
+    d.extras = vec![trailer_extra()];
+    let _guard = install(d);
+    let mut screen = bare(&_guard, sid, "show");
+    let _session = plx_plex::plex::session::TempSession::new("detail-two-timer");
+    plx_plex::plex::session::save(&plx_plex::plex::session::Session {
+        client_id: "cid-detail-two-timer".into(),
+        prefs: plx_plex::plex::session::Preferences { trailer_autoplay: true, ..Default::default() },
+        ..Default::default()
+    });
+    plx_media::player::preview::reset_for_test();
+
+    let mut effects = Vec::new();
+    let mut present = plx_machine::present::Present::new();
+    let mut sink = Effects::new(
+        &mut effects,
+        plx_machine::machine::MachineId::Instance(plx_machine::machine::InstanceId(1)),
+        &mut present,
+    );
+    let hero_focus = Some(Located::Hero(hero::HeroCtl::Play));
+    let has = |effects: &[plx_machine::machine::Stamped<TestHost>], want: &str| {
+        effects.iter().any(|e| match &e.fx {
+            Fx::App(AppFx::Content(ContentReq::PreviewStart { .. })) => want == "start",
+            Fx::App(AppFx::Content(ContentReq::PreviewReveal)) => want == "reveal",
+            _ => false,
+        })
+    };
+
+    // Past COMMIT_S: the fetch commits.
+    screen.preview_tick::<TestHost>(16, 0.35, hero_focus, None, false, &mut sink, test_store().view());
+    drop(sink);
+    assert!(has(&effects, "start"), "commit at COMMIT_S stillness");
+    assert_eq!(screen.preview_committed_for.as_deref(), Some("9"));
+
+    // The machine accepts and occupies (Fetching, landing held app-side): the reveal
+    // stillness must keep counting from here, not reset.
+    let mut sink = Effects::new(
+        &mut effects,
+        plx_machine::machine::MachineId::Instance(plx_machine::machine::InstanceId(1)),
+        &mut present,
+    );
+    plx_media::player::preview::set_phase_for_test(plx_media::player::preview::Phase::Fetching);
+    screen.preview_tick::<TestHost>(32, 0.5, hero_focus, None, false, &mut sink, test_store().view());
+    drop(sink);
+    assert!(has(&effects, "reveal"),
+        "reveal emits while Fetching — occupies() must not freeze the dwell");
+    let mut sink = Effects::new(
+        &mut effects,
+        plx_machine::machine::MachineId::Instance(plx_machine::machine::InstanceId(1)),
+        &mut present,
+    );
+
+    // The machine lets go without a picture (cover-halt / admission refused): the next
+    // tick observes committed-but-untracked and clears both flags for a fresh dwell.
+    plx_media::player::preview::set_phase_for_test(plx_media::player::preview::Phase::Idle);
+    screen.preview_tick::<TestHost>(48, 0.016, hero_focus, None, false, &mut sink, test_store().view());
+    assert_eq!(screen.preview_committed_for, None, "stranded commit self-clears");
+    assert_eq!(screen.preview_revealed_for, None);
+
+    drop(sink);
+    plx_media::player::preview::reset_for_test();
+    clear();
+}
+
 /// Fork Nuvio (owner request, 2026-12-10): leaving the hero RE-ARMS autoplay instead of
 /// marking the trailer played-for. The earlier Fork rule occupied the play-once slot on a
 /// focus halt (to avoid a second Load + `videoplane: BOUND` edge, the 2026-11-27
@@ -2669,7 +2777,7 @@ fn leaving_the_hero_rearms_autoplay_so_returning_to_the_top_fires_again() {
 
 /// Fork Nuvio: the BACK-dismiss exception to the re-arm above. Dismissing a background
 /// preview with BACK while still sitting at the hero marks it played-for this sitting, so
-/// it does not restart `DWELL_S` later under the viewer who just stopped it — only leaving
+/// it does not restart at the reveal gate later under the viewer who just stopped it — only leaving
 /// the hero (`preview_tick`'s clear) re-arms it.
 #[test]
 fn a_back_dismissed_background_preview_is_marked_played_for_this_sitting() {

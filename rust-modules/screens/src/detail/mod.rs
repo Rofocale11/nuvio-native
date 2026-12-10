@@ -250,8 +250,9 @@ pub struct DetailScreen {
     /// sitting at the hero — and, Fork Nuvio:, one the viewer dismissed with BACK while sitting
     /// there. Either suppresses a re-dwell for the rest of that sitting only: leaving the hero
     /// (focus or scroll away, not promoted) clears it in `preview_tick`, so every return to the
-    /// very top re-arms the dwell and fires again after `DWELL_S` (owner request, 2026-12-10:
-    /// scroll to the bottom, back to the top, sit 2 s — fire again, every time; an earlier Fork
+    /// very top re-arms the dwell and fires again after the return dwell (owner request,
+    /// 2026-12-10, reveal-shortened the same day once the trailer is warm:
+    /// scroll to the bottom, back to the top, sit 0.5 s — fire again, every time; an earlier Fork
     /// rule instead marked a focus-halted preview played-for, so returning never restarted it).
     /// Single slot, not a history — bouncing between two items and back within one visit can
     /// re-arm each once more per return, which is accepted as reasonable rather than a gap (eng
@@ -263,6 +264,34 @@ pub struct DetailScreen {
     /// captured value (rather than a fresh `preview_cache_rk()` read at EOS time) is what keeps an
     /// item swap underneath a live full-trailer session from attributing "played" to the wrong item.
     preview_started_for: Option<String>,
+    /// Fork Nuvio: the `preview_cache_rk()` this visit already fired a PreviewStart for —
+    /// set in `preview_tick` when this start's picture is observed, but NOT cleared when the hero
+    /// is left (that clear re-arms the dwell). While it matches the current trailer, the
+    /// reveal is the short `REVEAL_RETURN_S`: the trailer is already published and
+    /// probed, so the cold dwell's decipher overlap is done. Reset on
+    /// `WillLeave`/`Unmount` with the other preview slots (the preview machine's
+    /// process-wide `warm` fact and the extra's age may still make a revisit warm — see
+    /// `preview_trailer_warm`); an item swap underneath mismatches the key and dwells
+    /// cold on its own.
+    preview_warm_for: Option<String>,
+    /// Fork Nuvio: the trailer extra whose presence `preview_extra_age` has been timing,
+    /// and for how long (seconds of `dt` while the extra is present anywhere on the page,
+    /// hero or not). The background publish warm spawns when the shelf lands on open, so
+    /// once the extra has been here a full cold dwell the publish has had its window even
+    /// if no preview ever fired — the viewer who scrolled away at 1 s and comes back is
+    /// warm too. Keyed by the extra's rk: another trailer resets the clock. Reset with
+    /// `preview_warm_for` on page-leave; a revisit then relies on the preview machine's
+    /// process-wide `warm` fact (it cannot see the shim's publish cache directly).
+    preview_extra_rk: Option<String>,
+    preview_extra_age: f32,
+    /// Fork Nuvio (two-timer): the cache rk this sitting's FETCH committed for (sent at
+    /// `COMMIT_S` stillness) and the one its REVEAL was sent for (at the reveal gate).
+    /// Committing starts the resolve flight only — the landing is held app-side until
+    /// the reveal, so a glance past the commit abandons for free. Both clear when the
+    /// hero is left (the abandon branch) and on page-leave; an item swap underneath
+    /// mismatches the key and re-commits cold.
+    preview_committed_for: Option<String>,
+    preview_revealed_for: Option<String>,
     /// Last tick's `view.picture`, so `preview_tick` can detect the true→false edge that means a
     /// trailer just stopped — the only way to tell "it finished" from "nothing is playing yet".
     preview_had_picture: bool,
@@ -638,6 +667,11 @@ impl DetailScreen {
             preview_logo: Spring::at(0.0),
             preview_played_for: None,
             preview_started_for: None,
+            preview_warm_for: None,
+            preview_extra_rk: None,
+            preview_extra_age: 0.0,
+            preview_committed_for: None,
+            preview_revealed_for: None,
             preview_had_picture: false,
             trailer_ctl: trailer::Transport::IDLE,
             refresh: DetailRefreshPhase::None,
@@ -2894,6 +2928,11 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                 self.trailer_ctl.dismiss();
                 self.preview_played_for = None;
                 self.preview_started_for = None;
+                self.preview_warm_for = None;
+                self.preview_extra_rk = None;
+                self.preview_extra_age = 0.0;
+                self.preview_committed_for = None;
+                self.preview_revealed_for = None;
                 self.content(fx, ContentReq::PreviewStop);
                 self.restore_intent = None;
                 self.refresh = DetailRefreshPhase::None;
@@ -3837,6 +3876,37 @@ fn preview_already_played(played_for: Option<&str>, current_cache_rk: &str) -> b
     played_for == Some(current_cache_rk)
 }
 
+/// Fork Nuvio: is this trailer warm — has its publish/probe resolve already run, so only
+/// stillness remains to prove? Any of three keyed facts: a picture shown for it this visit
+/// (`fired_for` — `preview_warm_for`, which deliberately survives the hero-leave clear
+/// that re-arms the play-once slot), an accepted start ever fired for it this process
+/// (`started_ever`, the preview machine's fact, so a revisit counts), or its extra has
+/// been present on this page for `PUBLISH_AGE_S` (`extra_age_s` — the background
+/// publish warm spawns when the shelf lands, so by then it has had its window even if no
+/// preview ever fired: the viewer who scrolled to the cast at 1 s and returns is warm).
+/// Pure, like [`preview_already_played`], so it is testable without the live singleton.
+fn preview_trailer_warm(
+    fired_for: Option<&str>,
+    current_cache_rk: &str,
+    started_ever: bool,
+    extra_age_s: f32,
+) -> bool {
+    fired_for == Some(current_cache_rk)
+        || started_ever
+        || extra_age_s >= plx_media::player::preview::PUBLISH_AGE_S
+}
+
+/// Fork Nuvio (two-timer): which REVEAL stillness the hero owes before the committed
+/// fetch may admit its Load — the cold `REVEAL_S` while the trailer is not warm, the
+/// short `REVEAL_RETURN_S` once it is. The fetch itself commits earlier, at `COMMIT_S`.
+fn preview_reveal_s(warm: bool) -> f32 {
+    if warm {
+        plx_media::player::preview::REVEAL_RETURN_S
+    } else {
+        plx_media::player::preview::REVEAL_S
+    }
+}
+
 /// Where the hero's logo stands this frame ([`DetailScreen::logo_spot`]): its band in page
 /// coordinates, the rung it is sized at, and the alpha it is drawn with.
 struct LogoSpot {
@@ -4659,8 +4729,10 @@ impl DetailScreen {
         if !hero_active && !self.preview_promoted {
             // Fork Nuvio: leaving the hero re-arms autoplay — clearing both the play-once slot
             // and the captured start identity makes each return to the very top a fresh dwell
-            // that fires again after `DWELL_S` (owner request, 2026-12-10: scroll to the bottom,
-            // back to the top, sit 2 s, fire again, every time). An earlier Fork rule marked a
+            // that fires again (owner request, 2026-12-10: scroll to the bottom, back to the
+            // top, fire again, every time; the return reveal is the short `REVEAL_RETURN_S`
+            // because `preview_warm_for` survives this clear — the trailer is already
+            // published/probed). An earlier Fork rule marked a
             // focus-halted preview played-for so returning spent no second Load / plane BOUND
             // edge; that suppressed the second dwell entirely, which the owner reversed.
             // Clearing `preview_started_for` here also keeps a picture still dropping from the
@@ -4669,6 +4741,11 @@ impl DetailScreen {
             // BACK-dismissed) at the hero is re-armed by the same leave.
             self.preview_played_for = None;
             self.preview_started_for = None;
+            // Fork Nuvio (two-timer): the leave also forgets this sitting's commit/reveal,
+            // so the next return re-commits cold and re-reveals at the gate. A committed
+            // fetch still in flight occupies() and is stopped below, landing discarded.
+            self.preview_committed_for = None;
+            self.preview_revealed_for = None;
             if plx_media::player::preview::occupies() {
                 self.preview_dwell = 0.0;
                 self.content(fx, ContentReq::PreviewStop);
@@ -4692,27 +4769,93 @@ impl DetailScreen {
             }
         }
         self.preview_had_picture = view.picture;
-        let blocked = plx_media::player::preview::blocked(self.sid, &self.preview_cache_rk(meta));
-        let already_played = preview_already_played(self.preview_played_for.as_deref(), &self.preview_cache_rk(meta));
+        let cache_rk = self.preview_cache_rk(meta);
+        // Fork Nuvio: age the current trailer extra while it is present anywhere on the
+        // page — the background publish warm has been running since it landed, so a
+        // return after a full cold dwell's worth of presence is warm even if no preview
+        // ever fired (see `preview_trailer_warm`).
+        match self.preview_extra(meta) {
+            Some(e) if self.preview_extra_rk.as_deref() == Some(e.rk.as_str()) => {
+                self.preview_extra_age += dt;
+            }
+            Some(e) => {
+                self.preview_extra_rk = Some(e.rk.clone());
+                self.preview_extra_age = 0.0;
+            }
+            None => {
+                self.preview_extra_rk = None;
+                self.preview_extra_age = 0.0;
+            }
+        }
+        let blocked = plx_media::player::preview::blocked(self.sid, &cache_rk);
+        let already_played = preview_already_played(self.preview_played_for.as_deref(), &cache_rk);
+        // Fork Nuvio: a picture up for the start this visit captured warms the trailer
+        // (see `request_preview`) — the resolve demonstrably ran and is cached.
+        if view.picture {
+            if let Some(started) = &self.preview_started_for {
+                self.preview_warm_for = Some(started.clone());
+            }
+        }
+        // Fork Nuvio (two-timer): a committed fetch the machine no longer tracks — halted
+        // app-side while a cover froze this page (no Tick ran the abandon branch), or its
+        // admission refused — must not strand the flags: committed==rk would skip every
+        // later PreviewStart and the reveal would no-op, killing autoplay for the rest of
+        // the sitting. Observing committed-but-untracked clears both and re-dwells fresh.
+        // A fetch in flight occupies(), a revealed+admitted one is playing/bound — neither
+        // reads untracked, so this only fires once the machine has truly let go.
+        if self.preview_committed_for.is_some()
+            && !view.playing
+            && !plx_media::player::preview::occupies()
+        {
+            self.preview_committed_for = None;
+            self.preview_revealed_for = None;
+            self.preview_dwell = 0.0;
+        }
         // Fork Nuvio: dwell only when a playable trailer extra has actually landed. Firing
         // with no extra yet (the shelf is still in flight on a cold open) sent a doomed
         // PreviewStart that recorded NoExtra against the parent rk, resetting the dwell and
         // blocking this visit — and every revisit until the shelf landed — for a trailer
         // that existed all along (2026-12-10 device log: ×16 Cached(NoExtra) blocks).
+        // Fork Nuvio (two-timer): `occupies()` is deliberately NOT in this gate. Once the
+        // fetch commits, the machine occupies (Fetching) — gating on it would freeze the
+        // dwell accumulator and reset it below, so the reveal could never be reached.
+        // The stillness this block accumulates is the viewer's, whichever side of the
+        // commit they are on; the commit send itself stays guarded by `!occupies()`.
         let can_dwell = hero_active
             && self.preview_extra(meta).is_some()
             && !self.preview_promoted
             && !view.playing
-            && !plx_media::player::preview::occupies()
             && !already_played
             && !blocked;
         if can_dwell {
             plx_ui::dwell::accumulate(&mut self.preview_dwell, dt, &mut |event| {
                 fx.note(event);
             });
-            if self.preview_dwell >= plx_media::player::preview::DWELL_S {
-                self.preview_dwell = 0.0;
+            // Fork Nuvio (two-timer): COMMIT the fetch at `COMMIT_S` stillness — the
+            // resolve flight starts (single-flight with the shelf-fetch background warm)
+            // but its landing is held app-side: no engine, no cycle spent. REVEAL at the
+            // warm/cold gate (`preview_reveal_s`): the held landing admits its Load.
+            // Leaving before the reveal abandons the fetch for free (the abandon branch
+            // above); the flags key both steps to this trailer, so a swap re-commits.
+            if self.preview_dwell >= plx_media::player::preview::COMMIT_S
+                && self.preview_committed_for.as_deref() != Some(cache_rk.as_str())
+                && !plx_media::player::preview::occupies()
+            {
+                self.preview_committed_for = Some(cache_rk.clone());
                 self.request_preview(fx, meta);
+            }
+            let warm = preview_trailer_warm(
+                self.preview_warm_for.as_deref(),
+                &cache_rk,
+                plx_media::player::preview::warm(self.sid, &cache_rk),
+                self.preview_extra_age,
+            );
+            if self.preview_committed_for.as_deref() == Some(cache_rk.as_str())
+                && self.preview_revealed_for.as_deref() != Some(cache_rk.as_str())
+                && self.preview_dwell >= preview_reveal_s(warm)
+            {
+                self.preview_revealed_for = Some(cache_rk.clone());
+                self.content(fx, ContentReq::PreviewReveal);
             }
         } else if !view.playing {
             self.preview_dwell = 0.0;
@@ -4812,6 +4955,10 @@ impl DetailScreen {
 
     fn request_preview<H: ContentLike>(&mut self, fx: &mut Effects<'_, H>, meta: plx_data::metadata::MetadataView<'_>) {
         self.preview_started_for = Some(self.preview_cache_rk(meta));
+        // Fork Nuvio: warmth is NOT set here any more. Committing only starts the fetch;
+        // `preview_warm_for` is set in `preview_tick` when a picture is actually
+        // observed for this start (the machine's own warm fact marks at admit). A commit
+        // whose admission refuses therefore never warms the trailer.
         let extra = self.preview_extra(meta);
         let (rk, part, vcodec, acodec, title) = match extra {
             Some(e) => (

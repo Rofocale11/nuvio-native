@@ -3779,6 +3779,18 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
                     app.note_presentation_damage(plx_machine::present::Provenance::Lifecycle);
                     finish_landed_play(app, matches!(outcome, plx_media::player::ResumeOutcome::Prepared));
                 }
+                // Fork Nuvio (two-timer): a committed preview fetch whose reveal has not
+                // passed yet holds its landing in the slot — `pump_play` would consume
+                // it, so leave it there until the detail page reveals. Only a session
+                // still preview-owned is held: a Play pressed meanwhile supersedes the
+                // preview request, and its (stale-gen) landing takes the discard below.
+                #[cfg(feature = "play-feed")]
+                if plx_media::player::preview::landing_held()
+                    && (plx_media::route::is_preview(&app.player.session)
+                        || plx_media::route::request_is_preview(&app.player.session))
+                {
+                    return;
+                }
                 if let Some(r) = plx_media::route::pump_play(&mut app.player.session, app.runtime.metadata_mut()) {
                     // A live channel's plan landing joins the profile's Recent. `pump_play` hands back a
                     // start only for a plan the server admitted, so a refused tune (all tuners busy, a
@@ -12731,6 +12743,13 @@ pub(in crate::app) mod lifecycle_regression_tests {
             "First",
         ));
         rig.entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Fork Nuvio (two-timer hold gate): the in-flight request reads as a preview
+        // throughout Fetching, BEFORE `apply_plan` installs `ps.preview` — the gate
+        // predicate the run loop holds landings on.
+        assert!(plx_media::route::request_is_preview(&rig.app.player.session),
+            "the committed preview request is visible pre-landing");
+        assert!(!plx_media::route::is_preview(&rig.app.player.session),
+            "premise: ps.preview installs only at landing, never during Fetching");
         let request = rig.app.player.session.metric_request().expect("a preview mints a metric request");
         // The page's focus leaves the hero while the resolve is still parked on the server: with
         // no preview session installed yet, `halt` releases the machine so the landing is unwanted.

@@ -11774,6 +11774,14 @@ pub fn is_preview(ps: &PlaybackSession) -> bool {
     ps.preview
 }
 
+/// Fork Nuvio: is the IN-FLIGHT request a hero preview? Unlike [`is_preview`] (installed
+/// only when `apply_plan` lands, so false throughout Fetching) this reads the request
+/// itself — the two-timer reveal hold needs it in exactly that window, and a film Play
+/// replacing the request (preview=false) is what releases the hold.
+pub fn request_is_preview(ps: &PlaybackSession) -> bool {
+    ps.request.as_ref().is_some_and(|request| request.preview)
+}
+
 /// **Is this a progressive stream at Quality=Original?** The Feed holds such a stream's clock and
 /// shows Buffering when its link stops keeping up (`plx_playback_contract::feed::HoldRoute`).
 /// Progressive delivery with no quality ceiling: direct play and remux, where Original and forced

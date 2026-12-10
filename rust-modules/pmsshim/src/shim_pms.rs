@@ -213,7 +213,10 @@ fn insert_bounded<K, V>(
 /// rendition second. Every 4K trailer measured on the dev set was the first or
 /// second candidate, so two buys the quality without turning the detail open's
 /// background warm into a batch job. The scan also stops early on a candidate
-/// at the device's own ceiling (`TrailerResolver::max_height`).
+/// at the device's own ceiling (`TrailerResolver::max_height`). The budget
+/// counts RESOLVED candidates: decipher attempts past dead ids are bounded
+/// separately (`DECIPHER_TRIES` in shim_trailer), so a shelf whose head ids
+/// are bot-walled still reaches a working trailer behind them.
 pub(crate) const TRAILER_QUALITY_SCAN: usize = 2;
 
 /// The rendition rung a trailer raster belongs to — the same thresholds the
@@ -7623,7 +7626,7 @@ impl Shim {
     }
 
     /// Start resolving the first trailer in the background as soon as the
-    /// detail shelf is served. The screen autoplays after `DWELL_S` (2 s), and
+    /// detail shelf is served. The screen commits its fetch at `COMMIT_S` (0.3 s), and
     /// the resolve is the slow half (Node spawn, visitor fetch, player call,
     /// tail checks); doing it here means the player's first Part request finds
     /// the MPD already in `trailer_dash` instead of waiting for it.
@@ -18102,6 +18105,36 @@ mod trailer_tests {
         let row = shim.trailer_row(parent).expect("a row");
         assert_eq!(row["Media"][0]["height"], 1080);
         assert_eq!(calls.load(Ordering::SeqCst), TRAILER_QUALITY_SCAN);
+    }
+
+    /// The scan budget counts RESOLVED candidates: head ids whose decipher
+    /// refuses (absent from the resolver map — bot-walled, age-gated, deleted)
+    /// do not eat the two slots, so a working trailer third in line still
+    /// publishes instead of stranding the title with no row at all.
+    #[test]
+    fn dead_head_candidates_do_not_strand_the_autoplay_tile() {
+        let (shim, parent) = parent_with_trailers(&[
+            "AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC", "DDDDDDDDDDD",
+        ]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let calls = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(MapResolver {
+            // AAAA/BBBB decipher-refuse; CCCC resolves 1080; DDDD resolves 2160
+            // and wins the rank sort once the scan settles after two resolves.
+            heights: HashMap::from([
+                ("CCCCCCCCCCC".to_string(), 1080),
+                ("DDDDDDDDDDD".to_string(), 2160),
+            ]),
+            ceiling: 2160,
+            calls: calls.clone(),
+        });
+        shim.probes
+            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mp4", "h264"))));
+        let shim = Arc::new(shim);
+        let row = shim.trailer_row(parent).expect("a row past the dead head ids");
+        assert_eq!(row["Media"][0]["height"], 2160);
+        assert_eq!(calls.load(Ordering::SeqCst), 4,
+            "two dead attempts, then resolves keep walking until the scan settles");
     }
 
     /// The autoplay tile is the title's BEST trailer, not its first: TMDB

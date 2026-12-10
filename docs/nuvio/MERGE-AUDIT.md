@@ -151,6 +151,34 @@ Host evidence after: `plx_screens` preview/play-once tests green, `make check-no
 the layer/caps/deps gates green. Device-verified the same evening (2026-12-10): 13 preview
 starts with the same trailer re-firing across hero returns, 0 `BudgetSpent`.
 
+Fourth follow-up (owner-reported 2026-12-11, uncommitted for device test at audit
+writing): two trailer defects on the device build above. (a) Titles whose first two
+YouTube candidates decipher-refuse (bot-walled `formats=0`) stranded autoplay and the
+manual tile with "This title is no longer available from your addons." — `best_row`'s scan
+budget counted ATTEMPTS. It now counts RESOLVED candidates
+(`TRAILER_QUALITY_SCAN`), with decipher attempts past dead ids bounded by the fork-only
+`DECIPHER_TRIES` in `shim_trailer.rs`; decipher stays sequential behind the existing
+process-wide gate (concurrent spawns are what throttles the TV IP into `formats=0`).
+(b) The single dwell timer (`DWELL_S`/`DWELL_RETURN_S`, both removed) becomes the
+`docs/trailer-ux-plan.md` §2.1 two-timer: `COMMIT_S` (0.3 s) starts the fetch, its landing
+held app-side (`preview::Machine::landing_held`, gate in `src/app/run.rs` before
+`pump_play` consumes the slot, session still preview-owned), and `REVEAL_S`/`REVEAL_RETURN_S`
+(0.8/0.5 s, warm per the third follow-up's key plus `PUBLISH_AGE_S`) admits it via the new
+`ContentReq::PreviewReveal` (`screens/src/registry.rs`, upstream-owned, marked; arm in
+`src/app/content.rs`, upstream-owned, marked; name in `src/app/content.rs` and JSON in
+`src/app/bootstrap/effects.rs`). Abandoning between commit and reveal spends no cycle
+(budget counts at admit). Host evidence: pmsshim dead-head pin, media held-landing pin,
+screens reveal pins, app preview subset green; device test pending. Post-implementation audit
+(same day) found the first cut's hold never engaged — the run-loop predicate read
+`route::is_preview`, which installs `ps.preview` only at landing, false throughout Fetching —
+and the reveal emit sat inside the `!occupies()` dwell gate its own commit broke, so it could
+never fire; both fixed before commit (predicate now also reads the in-flight
+`route::request_is_preview`; dwell accumulates outside the occupies term; committed flags
+self-clear when the machine no longer tracks them, e.g. after a cover-halt; machine/screen
+warm now mark at admit/picture, not at commit). Regression pins: tick-driven
+commit→Fetching→reveal sequence in detail tests, request_is_preview premise in the run-loop
+preview test.
+
 ## Resolution policy applied
 
 Both sides were kept wherever they coexist. The fork wins only where the two are semantically

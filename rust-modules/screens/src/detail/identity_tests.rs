@@ -90,6 +90,12 @@ fn body(entry: EntryId, rk: &str) -> DetailScreen {
         preview_logo: Spring::at(0.0),
         preview_played_for: None,
         preview_started_for: None,
+        preview_warm_for: None,
+        preview_extra_rk: None,
+        preview_extra_age: 0.0,
+        // Fork Nuvio: two-timer fields (bare screen, no fetch committed).
+        preview_committed_for: None,
+        preview_revealed_for: None,
         preview_had_picture: false,
         trailer_ctl: super::trailer::Transport::IDLE,
         restore_intent: None, provisional: false, teardown_cleared: false, withdrawn: false, scroll: Spring::at(0.0),

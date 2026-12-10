@@ -69,27 +69,23 @@ headless-trigger pattern, per `K_DISC_UNFURL`'s own disc-unfurl scene as the nea
 
 ### Investigate decoupling trailer fetch-start from the visible reveal
 
-**What:** Determine whether `player::preview::Machine::start` can be triggered on a SHORTER
-"fetch-commit" threshold than today's single dwell timer, while the screen holds its full Idle
+**Done (2026-12-11).** Implemented as the two-timer mechanism: commit at `COMMIT_S` (0.3 s)
+starts the fetch with its landing held app-side (`preview::Machine::landing_held`, run-loop
+gate), reveal at `REVEAL_S`/`REVEAL_RETURN_S` (0.8/0.5 s) admits the Load — abandoning between
+them spends no cycle, which is the answer to the false-start question below. The constants and
+the contract live in `player/preview.rs`; the audit record is `docs/nuvio/MERGE-AUDIT.md`'s
+fourth trailer follow-up. The device-data question the entry posed (does the shorter commit
+threshold spend `CYCLE_BUDGET` faster on glances) is answered by construction: cycles spend
+only at admit, past the reveal gate.
+
+**What it was:** Determine whether `player::preview::Machine::start` can be triggered on a SHORTER
+"fetch-commit" threshold than the single dwell timer, while the screen holds its full Idle
 presentation for a separate, longer minimum reveal delay — so felt latency
-(currently `dwell + Load time`, serial) becomes closer to `max(fetch-commit, reveal, Load time)`.
+(`dwell + Load time`, serial) becomes closer to `max(fetch-commit, reveal, Load time)`.
 
-**Why:** This was the outside-voice-recommended alternative to a blanket `DWELL_S` cut (which is
-what shipped instead, as the documented fallback — see `player/preview.rs`'s `DWELL_S` doc
-comment). It was not implemented because it needs real device data to answer the open question it
-raises on paper: does a shorter fetch-commit threshold meaningfully reduce false starts, or does it
-just spend the same 14-Load `CYCLE_BUDGET` faster on items a viewer glances past and moves on from
-(via the existing `PreviewStop`/`abandon` cancellation path, which only fires AFTER a Load is
-already admitted and budget-spent)?
-
-**Context:** Full mechanism sketch, the exact risk, and the fallback-replacement contract (nothing
-else in the trailer UI depends on which mechanism sets `view.picture`) are in
-`docs/trailer-ux-plan.md` §2.1 and the `DWELL_S` doc comment in `player/preview.rs`.
-
-**Effort:** L (real investigation + a device pass to validate whichever answer it finds)
-**Priority:** P3
-**Depends on:** None, but do the RSS re-measurement TODO above first if this raises Load frequency
-further — the two compound.
+**Why it mattered:** The blanket dwell cut that shipped instead (as the documented fallback)
+multiplied `CYCLE_BUDGET` consumption in lockstep with dwell frequency. Full mechanism sketch
+and the fallback-replacement contract are in `docs/trailer-ux-plan.md` §2.1.
 
 ### Move natural-trailer-completion detection into `player::preview::Machine`
 

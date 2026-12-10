@@ -53,6 +53,8 @@ pub(crate) fn content_command_label(request: &ContentReq) -> &'static str {
         ContentReq::Back => "content:Back", ContentReq::Play { .. } => "content:Play",
         ContentReq::SelectVersion { .. } => "content:SelectVersion",
         ContentReq::PreviewStart { .. } => "content:PreviewStart", ContentReq::PreviewStop => "content:PreviewStop",
+        // Fork Nuvio: the two-timer reveal.
+        ContentReq::PreviewReveal => "content:PreviewReveal",
         ContentReq::PreviewTransport(_) => "content:PreviewTransport", ContentReq::PreviewSeek(_) => "content:PreviewSeek",
         ContentReq::Panel(_) => "content:Panel", ContentReq::ItemMenu => "content:ItemMenu",
         ContentReq::CommitPreplayPick { .. } => "content:CommitPreplayPick",
@@ -776,7 +778,7 @@ fn content_command(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, reques
                     // Hero previews have no URI qualification. The refusal is the item's, said
                     // once through the preview machine's own fact (`Fact::RefusedDirect`), so the
                     // page's dwell gate (`preview::blocked`) stops asking: left unsaid, the hero
-                    // would send this request again every `DWELL_S` for as long as it holds focus.
+                    // would send this request again every reveal cycle for as long as it holds focus.
                     plx_media::player::preview::note_refused_direct(sid, &rk);
                     return AppCommandOutcome::Refused;
                 }
@@ -791,6 +793,13 @@ fn content_command(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, reques
                 }
             }
             ContentReq::PreviewStop => halt_screen_preview(app),
+            // Fork Nuvio: the two-timer reveal. The committed fetch's landing may now
+            // start its engine (the run loop held it in its slot); admitting spends the
+            // cycle there, from this point. A reveal with nothing held is a no-op.
+            ContentReq::PreviewReveal => {
+                #[cfg(feature = "play-feed")]
+                plx_media::player::preview::note_reveal();
+            }
             // Full-trailer mode's transport. Unlike every neighbour here it does NOT halt the
             // preview — it is the one request whose whole point is that the session survives it.
             ContentReq::PreviewTransport(play) => {

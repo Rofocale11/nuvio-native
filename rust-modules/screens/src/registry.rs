@@ -1501,6 +1501,11 @@ pub enum ContentReq {
     },
     /// Stop a hero preview and stay on the page.
     PreviewStop,
+    /// Fork Nuvio: reveal a committed hero-preview fetch (the two-timer dwell's second
+    /// gate): the landing may now start its engine and spend its cycle. Sent once by
+    /// the detail page when its reveal stillness passes; carries no item, like
+    /// [`ContentReq::PreviewStop`] — the one preview in flight is the page's own.
+    PreviewReveal,
     /// **Pause or resume the live hero preview** — full-trailer mode's OK/PLAY/PAUSE. `Some(true)`
     /// is the remote's PLAY key, `Some(false)` its PAUSE, `None` the PLAYPAUSE toggle, exactly as
     /// [`PlayerReq::Transport`] carries them.

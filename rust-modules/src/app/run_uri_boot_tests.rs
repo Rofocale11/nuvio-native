@@ -331,7 +331,7 @@ mod uri_boot_tests {
     /// `start_hero_preview` through the preview machine's own fact (`Fact::RefusedDirect`), BEFORE
     /// any server work: no PlayQueue request, no resolve, so no standing verdict for `player::state()`
     /// to read as an Error (and for the failure report to tell as a failed preview), and the dwell
-    /// gate stops asking, so there is no retry every `DWELL_S`. Nothing reaches the route.
+    /// Fork Nuvio: gate stops asking, so there is no retry every reveal cycle. Nothing reaches the route.
     #[cfg(feature = "play-feed")]
     #[test]
     fn a_boot_that_composed_no_feed_refuses_the_hero_preview_once_and_quietly() {

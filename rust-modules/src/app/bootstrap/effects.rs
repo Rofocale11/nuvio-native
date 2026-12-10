@@ -220,6 +220,8 @@ fn content_request(request: &plx_screens::registry::ContentReq) -> Result<Value,
             json!({"preview_start":{"sid":sid.raw(),"rk":rk,"part":part,
                 "vcodec":vcodec,"acodec":acodec,"title":title}}),
         ContentReq::PreviewStop => json!("preview_stop"),
+        // Fork Nuvio: the two-timer reveal, alongside PreviewStart above.
+        ContentReq::PreviewReveal => json!("preview_reveal"),
         ContentReq::PreviewTransport(play) => json!({"preview_transport":play}),
         ContentReq::PreviewSeek(position) => json!({"preview_seek":position}),
         ContentReq::ItemMenu => json!("itemmenu"),
@@ -601,6 +603,8 @@ mod tests {
                 json!({"preview_start":{"sid":7,"rk":"1001","part":"/part",
                     "vcodec":"h264","acodec":"aac","title":"s12345678"}})),
             (ContentReq::PreviewStop, json!("preview_stop")),
+            // Fork Nuvio: the two-timer reveal's wire shape.
+            (ContentReq::PreviewReveal, json!("preview_reveal")),
             (ContentReq::PreviewTransport(None), json!({"preview_transport":null})),
             (ContentReq::PreviewTransport(Some(true)), json!({"preview_transport":true})),
             (ContentReq::PreviewTransport(Some(false)), json!({"preview_transport":false})),

@@ -9,7 +9,7 @@
 //! background), and a `login_required` answer —
 //! YouTube's anonymous age gate, which no client identity can pass — marks the
 //! id blocked so the shim walks the title's next trailer (`PLAYBACK.md`). The
-//! trailer autoplay (`DWELL_S` → `PreviewStart`) and one-shot full trailer
+//! trailer autoplay (commit → `PreviewStart`, reveal → admit) and one-shot full trailer
 //! therefore keep the preview's direct-play-only contract (`plan.rs`,
 //! `preview.rs`): no transcode, no timeline, `TRAILER_CONTEXT` still omits
 //! `continuous`.
@@ -186,6 +186,16 @@ const TRAILER_PROBE_SLOW_MS: u64 = 3_000;
 /// up to ~6 pairs per candidate times several candidates stacked worst-case minutes in
 /// the Fetching phase; the walk breaks to the muxed fallback at this budget instead.
 const TRAILER_WALK_BUDGET: Duration = Duration::from_secs(30);
+
+/// How many decipher attempts the autoplay scan may spend walking past dead
+/// candidates (bot-walled `formats=0`, age-gated, deleted ids — each a paced
+/// Node spawn behind the process-wide decipher gate, failures negative-cached
+/// 60s). The scan settles after [`crate::shim_pms::TRAILER_QUALITY_SCAN`]
+/// *resolved* candidates; this bounds the failures it walks through to get
+/// there, so two dead ids at the head of a 30-candidate shelf cannot strand a
+/// title whose working trailer sits fifth. Decipher stays sequential — the
+/// gate exists because concurrent spawns throttle the TV IP into `formats=0`.
+const DECIPHER_TRIES: usize = 6;
 
 /// The publish gate's verdict on one DASH pair's head probe (see `probe_dash_logged`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -656,8 +666,12 @@ impl TrailerState {
         let mut dash: Vec<((i64, i64), usize, TrailerResolved)> = Vec::new();
         let mut muxed_only: Option<(usize, TrailerResolved)> = None;
         let mut tried = 0usize;
+        let mut resolved_count = 0usize;
         for (index, candidate) in candidates.iter().enumerate() {
-            if tried >= crate::shim_pms::TRAILER_QUALITY_SCAN {
+            // The scan budget counts RESOLVED candidates, not attempts: a dead
+            // id (decipher refused) must not eat the slot a working trailer
+            // behind it needs. Attempts are bounded separately by DECIPHER_TRIES.
+            if tried >= DECIPHER_TRIES || resolved_count >= crate::shim_pms::TRAILER_QUALITY_SCAN {
                 break;
             }
             tried += 1;
@@ -669,6 +683,7 @@ impl TrailerState {
             ) else {
                 continue;
             };
+            resolved_count += 1;
             match &resolved.dash {
                 Some(d) => {
                     let rank = (crate::shim_pms::trailer_rung(d.width, d.height), d.height);
