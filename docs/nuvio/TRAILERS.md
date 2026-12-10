@@ -78,8 +78,9 @@ Part ids are bounded well below `i64::MAX` (there is a debug assertion for it).
 - **Pacing.** A process-wide gate holds one spawn at a time with at least 300 ms between starts;
   holding it across the child avoids a burst of youtubei POSTs throttling the TV's IP into zero
   formats.
-- **Device ceilings.** `with_device_limits()` reads `plx_os::devcaps`: `h264` is always offered,
-  VP9/AV1 only when that row exists, and `PLX_TRAILER_MAXH` is the device's highest row clamped
+- **Device ceilings.** `with_device_limits()` reads `plx_os::devcaps` and lists codecs in
+  preference order — AV1, then VP9, then h264 — including AV1/VP9 only when that row exists;
+  h264 is always listed, last. `PLX_TRAILER_MAXH` is the highest listed decoder row clamped
   to 1080–2160. `extract_error` and `log_excerpt` keep reasons short and URL-free.
 
 `js-service/trailer-decipher.js` fetches the youtube.com page with a Safari UA to get
@@ -87,8 +88,11 @@ Part ids are bounded well below `i64::MAX` (there is a debug assertion for it).
 identity. That is the one anonymous client measured to serve adaptive tracks to their **end**;
 every other anonymous client grants only the first 60 s. Without `visitorData`, VISIONOS itself
 answers `LOGIN_REQUIRED`. The child ranks DASH pairs by height first, breaking equal-height ties
-for the earlier codec in `PLX_TRAILER_CODECS` (h264 before VP9 before AV1, each only where the
-set can decode it), ranks the original audio track (`audioIsDefault`) above untagged audio and
+for the earlier codec in `PLX_TRAILER_CODECS` (AV1 before VP9 before h264, each only where the
+set can decode it), and returns the best pair as `video`/`audio` with the next ranked pairs as
+`alternates` for the shim to walk on refusal. The ranked list is capped at `DASH_PAIR_CAP = 4`
+(deduped per codec+height) plus the best pair of any listed codec the cap crowded out, so the
+walk always ends at that codec's best rendition. It ranks the original audio track (`audioIsDefault`) above untagged audio and
 auto-dubs (`isAutoDubbed` ranks last but is not excluded — it can still win when no non-dubbed
 mp4a track exists), and falls back first to IOS adaptive and then to the ANDROID muxed
 itag-18/360p file. It does not run a `signatureCipher` decipher: no measured client returns one
@@ -127,8 +131,9 @@ placeholder 1080/h264 row and no `Stream[]`; the real row is built when that Par
   ceiling — a title's first TMDB video is often 1080p with the 4K cut second.
 - `trailer_rung(width, height)` uses width as well as height, so a 3840×1600 trailer is still 4K.
   Rungs: 2160 / 1080 / 720 / 576 / 480.
-- DASH candidates are sorted tallest-first and published at index 0; the first verified muxed
-  row is the fallback only when no DASH survives.
+- DASH candidates are sorted tallest-first and published at index 0; within one candidate the
+  child's ranked pairs are walked in order, and the first verified muxed row is the fallback
+  only when no DASH pair survives.
 
 `publish_trailer` runs two independent checks in parallel for a DASH pair:
 
@@ -136,14 +141,17 @@ placeholder 1080/h264 row and no `Stream[]`; the real row is built when that Par
    h264/VP9/AV1 video, decodable. `mkv` must be allowed or every 4K pair is demoted.
 2. `trailer_tracks_reachable(video, audio)` — with a boot-installed reacher, asks each track for
    its **last 64 KiB** within 6 s; anonymous clients that only serve the first 60 s pass the probe
-   and then die mid-play, which is worse than a consistent 360p row. No reacher (host/tests)
+   and then die mid-play, which is worse than demoting to the next ranked rendition. No reacher (host/tests)
    means the probe alone decides. The verdict is kept for **60 s** keyed by the pair, so a detail
    publish and the player's Part request do not repeat four googlevideo round trips; the short TTL
    still lets a URL that starts throttling be caught within a minute (fork change).
 
-A known-bad DASH pair falls back to the verified muxed row, so autoplay still plays at 360p. A
-muxed row itself requires `mp4`/`mov` + h264 + decodable AAC (`trailer_probe_ok_muxed_logged`).
-The URLs are never logged; only verdicts are.
+A known-bad DASH pair is refused and the walk demotes to the next ranked pair (at equal height:
+AV1 → VP9 → h264, with every listed codec's best pair guaranteed in the walk); the verified
+muxed row publishes only when every ranked pair refused, so
+autoplay still plays at 360p rather than erroring on idx0. A muxed row itself requires
+`mp4`/`mov` + h264 + decodable AAC (`trailer_probe_ok_muxed_logged`). The URLs are never logged;
+only verdicts are (`trailer: dash pair refused itag=… height=…`).
 
 Index 0 is therefore *"the title's best-resolved trailer"*, not "candidate 0". `trailer_row_at`
 resolves **exactly** the clicked index for every other tile and leaves its Part 404 rather than
@@ -234,6 +242,7 @@ the observed `playing item: rk=<trailer>` followed by a 404 and fps 0 in the own
 | `MAX_TRAILERS` | 12 | shelf tiles per title |
 | `TRAILER_KEY_BASE` / span | 5B / 10B | clip key space |
 | `TRAILER_QUALITY_SCAN` | 2 | candidates resolved for the autoplay tile |
+| `DASH_PAIR_CAP` | 4 | ranked DASH pairs per resolve before the per-codec guarantee (JS child) |
 | `BLOCK_TTL` | 6 h | age-gated id skipped |
 | positive / negative cache | 30 min / 60 s | 256 entries, single-flight |
 | Node timeout / spawn gap | 10 s / ≥300 ms | one child at a time |
@@ -249,8 +258,9 @@ preview's engine. The trailers themselves never appear in the log as URLs.
 ## 8. Verification status
 
 - Host coverage: `plx_pmsshim` pins shelf rows built without a resolve, the quality scan and
-  autoplay Part, the age-block walk, DASH/muxed probe fallbacks, direct BaseURLs, cache TTLs,
-  single-flight and the log-excerpt rules. `plx_media` pins the held-play supersede. These are
+  autoplay Part, the age-block walk, DASH/muxed probe fallbacks, the ranked-pair walk
+  (a refused AV1 pair demoting to VP9, every pair refused demoting to muxed), alternate
+  parsing, direct BaseURLs, cache TTLs, single-flight and the log-excerpt rules. `plx_media` pins the held-play supersede. These are
   deterministic fakes — no YouTube or Node is contacted under `cfg(test)`.
 - Device evidence from the owner's log established the failure sequence behind the held-play
   fix; the owner confirmed the deployed 0.10.0 stable build works after that fix (2026-11-25).

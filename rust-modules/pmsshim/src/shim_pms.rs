@@ -17392,6 +17392,7 @@ mod trailer_tests {
             height: 360,
             is_dash: false,
             dash: None,
+            dash_alternates: Vec::new(),
             muxed_url: Some("https://cdn.example/muxed.mp4?sig=x".into()),
             muxed_itag: 18,
             muxed_height: 360,
@@ -17422,6 +17423,7 @@ mod trailer_tests {
                 audio_index: (3000, 4000),
                 duration_ms: 145_000,
             }),
+            dash_alternates: Vec::new(),
             muxed_url: Some("https://cdn.example/muxed.mp4?sig=x".into()),
             muxed_itag: 18,
             muxed_height: 360,
@@ -17455,10 +17457,32 @@ mod trailer_tests {
                 audio_index: (3000, 4000),
                 duration_ms: 145_000,
             }),
+            dash_alternates: Vec::new(),
             muxed_url: Some("https://cdn.example/muxed.mp4?sig=x".into()),
             muxed_itag: 18,
             muxed_height: 360,
         }
+    }
+
+    /// The ranked pairs the refreshed child returns on an AV1 set: AV1 4K
+    /// first, then the VP9 4K alternate, then the h264 1080 alternate the
+    /// publish walk falls to when both 4K pairs refuse.
+    fn dash_4k_av1_then_vp9_resolved() -> crate::shim_trailer::TrailerResolved {
+        let mut resolved = dash_4k_resolved();
+        let vp9 = resolved.dash.clone().expect("vp9 4k dash fixture");
+        let h264 = dash_resolved().dash.expect("h264 dash fixture");
+        let av1 = crate::shim_trailer::DashInfo {
+            video_url: "https://cdn.example/video4k-av1?sig=a&exp=1".into(),
+            video_itag: 401,
+            video_mime: "video/mp4; codecs=\"av01.0.13M.08\"".into(),
+            video_bitrate: 14_800_000,
+            ..vp9.clone()
+        };
+        resolved.url = av1.video_url.clone();
+        resolved.itag = 401;
+        resolved.dash = Some(av1);
+        resolved.dash_alternates = vec![vp9, h264];
+        resolved
     }
 
     fn ok_probe(container: &str, vcodec: &str) -> crate::shim_probe::ProbeInfo {
@@ -17585,6 +17609,7 @@ mod trailer_tests {
             height,
             is_dash: true,
             dash: Some(dash),
+            dash_alternates: Vec::new(),
             muxed_url: Some(format!("https://cdn.example/{id}/muxed.mp4?sig=x")),
             muxed_itag: 18,
             muxed_height: 360,
@@ -18002,6 +18027,111 @@ mod trailer_tests {
         assert!(mpd.contains("video/webm"), "{mpd}");
         assert!(mpd.contains("width=\"3840\""), "{mpd}");
         assert!(mpd.contains("height=\"2160\""), "{mpd}");
+    }
+
+    /// The ranked walk: the child's AV1-first pair fails the tail gate, so
+    /// publish demotes to the VP9 alternate at the same height instead of
+    /// straight to the 360p muxed row.
+    #[test]
+    fn a_refused_av1_pair_walks_to_the_vp9_alternate() {
+        let (shim, parent) = parent_with_trailer();
+        let clip = trailer_rk(parent);
+        let dash_part_id = clip.0 * 1000 + 998;
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.trailers.resolver = Box::new(FixedResolver {
+            resolved: Some(dash_4k_av1_then_vp9_resolved()),
+        });
+        shim.probes.set_prober(Arc::new(|url: &str, _deadline| {
+            if url.contains("video4k-av1") {
+                Ok(ok_probe("mp4", "av1"))
+            } else if url.contains("video4k") {
+                Ok(ok_probe("mkv", "vp9"))
+            } else {
+                Ok(ok_probe("mp4", "h264"))
+            }
+        }));
+        shim.set_trailer_reacher(Arc::new(|url: &str, at: i64, _deadline| {
+            if url.contains("video4k-av1") && at != 0 {
+                Err("Status(403)".to_string())
+            } else {
+                Ok(42_000_000)
+            }
+        }));
+        let shim = Arc::new(shim);
+        let row = shim.trailer_row(parent).expect("the vp9 alternate row");
+        let media = row["Media"].as_array().unwrap();
+        assert_eq!(media.len(), 2, "the walked VP9 pair publishes, muxed stays fallback");
+        assert_eq!(media[0]["videoCodec"], "vp9");
+        assert_eq!(media[0]["container"], "webm");
+        assert_eq!(media[0]["height"], 2160);
+        let mpd_resp = shim.part(dash_part_id);
+        assert_eq!(mpd_resp.status, 200, "the alternate pair's MPD is registered");
+        let mpd = String::from_utf8(mpd_resp.body).unwrap();
+        assert!(mpd.contains("cdn.example/video4k?sig"), "{mpd}");
+        assert!(!mpd.contains("video4k-av1"), "{mpd}");
+    }
+
+    /// The full chain: AV1 refused, VP9 refused, so the h264 alternate
+    /// publishes — the walk does not concede to muxed while a listed codec
+    /// still has a pair standing.
+    #[test]
+    fn refused_av1_and_vp9_pairs_walk_to_the_h264_alternate() {
+        let (shim, parent) = parent_with_trailer();
+        let clip = trailer_rk(parent);
+        let dash_part_id = clip.0 * 1000 + 998;
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.trailers.resolver = Box::new(FixedResolver {
+            resolved: Some(dash_4k_av1_then_vp9_resolved()),
+        });
+        shim.probes.set_prober(Arc::new(|url: &str, _deadline| {
+            if url.contains("video4k") {
+                Err("Status(403)".to_string())
+            } else {
+                Ok(ok_probe("mp4", "h264"))
+            }
+        }));
+        let shim = Arc::new(shim);
+        let row = shim.trailer_row(parent).expect("the h264 alternate row");
+        let media = row["Media"].as_array().unwrap();
+        assert_eq!(media.len(), 2, "the walked h264 pair publishes, muxed stays fallback");
+        assert_eq!(media[0]["videoCodec"], "h264");
+        assert_eq!(media[0]["container"], "mp4");
+        assert_eq!(media[0]["height"], 1080);
+        let mpd_resp = shim.part(dash_part_id);
+        assert_eq!(mpd_resp.status, 200, "the h264 pair's MPD is registered");
+        let mpd = String::from_utf8(mpd_resp.body).unwrap();
+        assert!(mpd.contains("cdn.example/video?sig"), "{mpd}");
+        assert!(!mpd.contains("video4k"), "{mpd}");
+    }
+
+    /// The walk terminates at the muxed row only when every ranked pair
+    /// refused — here all three pairs fail the probe.
+    #[test]
+    fn every_refused_ranked_pair_falls_back_to_muxed_only() {
+        let (shim, parent) = parent_with_trailer();
+        let clip = trailer_rk(parent);
+        let dash_part_id = clip.0 * 1000 + 998;
+        let muxed_part_id = clip.0 * 1000 + 999;
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.trailers.resolver = Box::new(FixedResolver {
+            resolved: Some(dash_4k_av1_then_vp9_resolved()),
+        });
+        shim.probes.set_prober(Arc::new(|url: &str, _deadline| {
+            if url.contains("video4k") || url.contains("cdn.example/video") {
+                Err("Status(403)".to_string())
+            } else {
+                Ok(ok_probe("mp4", "h264"))
+            }
+        }));
+        let shim = Arc::new(shim);
+        let row = shim.trailer_row(parent).expect("the muxed row after every pair refused");
+        let media = row["Media"].as_array().unwrap();
+        assert_eq!(media.len(), 1, "no DASH pair may publish");
+        assert_eq!(
+            media[0]["Part"][0]["key"].as_str().unwrap(),
+            format!("/library/parts/{muxed_part_id}/0/file.mp4")
+        );
+        assert_eq!(shim.part(dash_part_id).status, 404, "no MPD was registered");
     }
 
     #[test]

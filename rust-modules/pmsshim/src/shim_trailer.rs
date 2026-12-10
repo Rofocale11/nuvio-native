@@ -54,6 +54,11 @@ pub struct TrailerResolved {
     pub height: i64,
     pub is_dash: bool,
     pub dash: Option<DashInfo>,
+    /// Ranked DASH fallbacks after `dash` — the child's next pairs, best
+    /// first (height, then codec preference). `publish_trailer` walks them
+    /// when the top pair fails its probe/tail gate, so a codec-specific
+    /// refusal (av1 → vp9 → h264) demotes rendition instead of the row.
+    pub dash_alternates: Vec<DashInfo>,
     /// The 360p muxed fallback, present alongside a DASH pair. The shim
     /// serves the muxed row when the DASH video-track probe refuses (e.g. a
     /// 403 on the video-only URL), so the shelf never empties.
@@ -675,8 +680,12 @@ impl TrailerState {
     }
 
     /// Probe/tail-gate one resolved candidate and build its clip row, or
-    /// `None` when it must not be served. `index` names the shelf tile this
-    /// candidate belongs to, so its clip key and Part ids are that tile's.
+    /// `None` when it must not be served. DASH pairs are walked in the
+    /// child's ranked order (top pair, then `dash_alternates`): the first
+    /// pair passing both gates publishes, a refusal demotes to the next
+    /// rendition, and only when every pair refuses does the verified muxed
+    /// row publish. `index` names the shelf tile this candidate belongs
+    /// to, so its clip key and Part ids are that tile's.
     pub(crate) fn publish_trailer(
         &self,
         d: &TrailerDeps,
@@ -686,60 +695,84 @@ impl TrailerState {
         candidate: &TrailerCandidate,
     ) -> Option<Value> {
         let youtube_id = candidate.youtube_id.as_str();
-        if let Some(dash) = &resolved.dash {
+        // Ranked DASH pairs, best first: the top pair, then the child's
+        // alternates. The first pair passing both gates publishes; a
+        // refusal demotes to the next rendition (av1 → vp9 → h264 at equal
+        // height), not the row. A pair with no prober (`None`) publishes
+        // unverified exactly as the single-pair gate did, so host/tests
+        // keep their old behaviour.
+        let ranked: Vec<DashInfo> = {
+            let mut pairs: Vec<DashInfo> = Vec::new();
+            if let Some(top) = &resolved.dash {
+                pairs.push(top.clone());
+            }
+            pairs.extend(resolved.dash_alternates.iter().cloned());
+            pairs
+        };
+        for dash in &ranked {
             // Direct googlevideo bytes: the manifest carries the signed https
             // BaseURLs, and `curlio` states the bounded window those URLs
             // require (no UA override, no proxy hop).
-            let probe_url = &dash.video_url;
             // Probe picks the codec; reach proves the file's END. A throttled
             // pair passes the probe and then fails mid-playback, which is worse
-            // than a consistent 360p row. Both asks are independent network
+            // than the next rendition. Both asks are independent network
             // reads — run them together so the gate costs one round trip, not
             // two, on the autoplay path.
             let (reachable, probed) = std::thread::scope(|scope| {
                 let reach =
                     scope.spawn(|| self.tracks_reachable(d, &dash.video_url, &dash.audio_url));
-                let probe = self.probe_dash_logged(d, probe_url);
+                let probe = self.probe_dash_logged(d, &dash.video_url);
                 (reach.join().unwrap_or(false), probe)
             });
             match probed.map(|ok| ok && reachable) {
                 Some(false) => {
-                    // Known-bad DASH (e.g. a 403 on the video-only URL):
-                    // fall back to the verified muxed row so autoplay still
-                    // plays 360p instead of erroring on idx0.
-                    let muxed_url = resolved
-                        .muxed_url
-                        .clone()
-                        .unwrap_or_else(|| resolved.url.clone());
-                    if muxed_url.is_empty() {
-                        return None;
-                    }
-                    if !self.probe_ok_muxed_logged(d, &muxed_url) {
-                        plx_base::eventlog::log(&format!(
-                            "trailer: muxed probe refusal rk={parent} (dash fallback)"
-                        ));
-                        return None;
-                    }
-                    let mut muxed_only = resolved.clone();
-                    muxed_only.dash = None;
-                    return self.build_trailer_row(
-                        parent,
-                        index,
-                        &muxed_only,
-                        youtube_id,
-                        &candidate.title,
-                    );
+                    plx_base::eventlog::log(&format!(
+                        "trailer: dash pair refused itag={} height={} rk={parent} — walking to the next rendition",
+                        dash.video_itag, dash.height
+                    ));
+                    continue;
                 }
                 Some(true) | None => {
+                    let mut publishable = resolved.clone();
+                    publishable.dash = Some(dash.clone());
+                    publishable.dash_alternates.clear();
                     return self.build_trailer_row(
                         parent,
                         index,
-                        &resolved,
+                        &publishable,
                         youtube_id,
                         &candidate.title,
                     );
                 }
             }
+        }
+        if !ranked.is_empty() {
+            // Every DASH pair refused (e.g. a 403 on each video-only URL):
+            // fall back to the verified muxed row so autoplay still plays
+            // 360p instead of erroring on idx0.
+            let muxed_url = resolved
+                .muxed_url
+                .clone()
+                .unwrap_or_else(|| resolved.url.clone());
+            if muxed_url.is_empty() {
+                return None;
+            }
+            if !self.probe_ok_muxed_logged(d, &muxed_url) {
+                plx_base::eventlog::log(&format!(
+                    "trailer: muxed probe refusal rk={parent} (dash fallback)"
+                ));
+                return None;
+            }
+            let mut muxed_only = resolved.clone();
+            muxed_only.dash = None;
+            muxed_only.dash_alternates.clear();
+            return self.build_trailer_row(
+                parent,
+                index,
+                &muxed_only,
+                youtube_id,
+                &candidate.title,
+            );
         }
         let muxed_url = resolved
             .muxed_url
@@ -870,8 +903,9 @@ pub struct NodeTrailerResolver {
     blocked: Mutex<HashMap<String, Instant>>,
     /// What THIS SoC decodes, handed to the child as `PLX_TRAILER_CODECS` /
     /// `PLX_TRAILER_MAXH`: the resolver must not pick a 2160p VP9 track on a
-    /// set whose codec table has no VP9 row. Order is preference — `h264`
-    /// first, which is the cheapest decode and the best-tested feed path.
+    /// set whose codec table has no VP9 row. The order is the preference
+    /// (av1, vp9, h264 — see `with_device_limits`); the child ranks its
+    /// pairs by it and the shim walks them on refusal.
     codecs: String,
     max_height: u32,
 }
@@ -889,20 +923,25 @@ impl NodeTrailerResolver {
     }
 
     /// Limit the child to what this television's codec table (`devcaps`) can
-    /// decode. h264 is always allowed (every webOS SoC has it); VP9/AV1 only
-    /// when the device's own table lists the row.
+    /// decode. Preference order is av1, then vp9, then h264 (least bits
+    /// first), listing only codecs the device's own table lists; h264 is
+    /// always listed (every webOS SoC has it), just last. The child returns
+    /// its pairs ranked in this order and `publish_trailer` walks them on
+    /// refusal, so the preference is a ranking, not a single point of
+    /// failure.
     pub fn with_device_limits(mut self) -> NodeTrailerResolver {
         let caps = plx_os::devcaps::caps();
-        let mut codecs: Vec<&str> = vec!["h264"];
+        let mut codecs: Vec<&str> = Vec::new();
         let mut max_height = caps.h264_row.1;
-        if caps.vp9 {
-            codecs.push("vp9");
-            max_height = max_height.max(caps.vp9_row.1);
-        }
         if caps.av1 {
             codecs.push("av1");
             max_height = max_height.max(caps.av1_row.1);
         }
+        if caps.vp9 {
+            codecs.push("vp9");
+            max_height = max_height.max(caps.vp9_row.1);
+        }
+        codecs.push("h264");
         // YouTube's own ceiling; a 8K row in a device table is not a reason to
         // ask for more than the service publishes.
         if max_height == 0 {
@@ -1211,6 +1250,66 @@ fn extract_error(stdout: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// One `{video, audio}` pair object from the child → [`DashInfo`], under
+/// the same https-URL rule the top pair has always had. `None` = malformed;
+/// the caller decides whether that kills the resolve (the top pair) or
+/// just the entry (an alternate).
+fn dash_info_from(
+    video: &serde_json::Value,
+    audio: &serde_json::Value,
+    duration_ms: i64,
+) -> Option<DashInfo> {
+    let vurl = video.get("url").and_then(|v| v.as_str())?;
+    let aurl = audio.get("url").and_then(|v| v.as_str())?;
+    if !(vurl.starts_with("https://")
+        && vurl.contains('.')
+        && aurl.starts_with("https://")
+        && aurl.contains('.'))
+    {
+        return None;
+    }
+    let range = |o: &serde_json::Value, key: &str| -> (i64, i64) {
+        (
+            o.get(key)
+                .and_then(|r| r.get("start"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+            o.get(key)
+                .and_then(|r| r.get("end"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0),
+        )
+    };
+    let video_range = video.get("range")?;
+    let audio_range = audio.get("range")?;
+    Some(DashInfo {
+        video_url: vurl.to_string(),
+        audio_url: aurl.to_string(),
+        video_itag: video.get("itag").and_then(|v| v.as_i64()).unwrap_or(0),
+        audio_itag: audio.get("itag").and_then(|v| v.as_i64()).unwrap_or(140),
+        width: video.get("width").and_then(|v| v.as_i64()).unwrap_or(0),
+        height: video.get("height").and_then(|v| v.as_i64()).unwrap_or(0),
+        fps: video.get("fps").and_then(|v| v.as_i64()).unwrap_or(0),
+        video_mime: video
+            .get("mime")
+            .and_then(|v| v.as_str())
+            .unwrap_or("video/mp4")
+            .to_string(),
+        audio_mime: audio
+            .get("mime")
+            .and_then(|v| v.as_str())
+            .unwrap_or("audio/mp4")
+            .to_string(),
+        video_bitrate: video.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0),
+        audio_bitrate: audio.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0),
+        video_init: range(video_range, "init"),
+        video_index: range(video_range, "index"),
+        audio_init: range(audio_range, "init"),
+        audio_index: range(audio_range, "index"),
+        duration_ms,
+    })
+}
+
 /// Parse the child's single JSON line. `kind":"dash"` → a DASH pair;
 /// `kind":"muxed"` (or legacy no-kind) → a single URL. Only `ok:true` with
 /// an `https://` URL is a candidate; everything else is `None`.
@@ -1225,37 +1324,31 @@ fn parse_resolved(stdout: &str) -> Option<TrailerResolved> {
         .and_then(|v| v.as_str())
         .unwrap_or("muxed");
     if kind == "dash" {
-        let video = value.get("video")?;
-        let audio = value.get("audio")?;
-        let vurl = video.get("url").and_then(|v| v.as_str())?;
-        let aurl = audio.get("url").and_then(|v| v.as_str())?;
-        if !(vurl.starts_with("https://")
-            && vurl.contains('.')
-            && aurl.starts_with("https://")
-            && aurl.contains('.'))
-        {
-            return None;
-        }
-        let range = |o: &serde_json::Value, key: &str| -> (i64, i64) {
-            (
-                o.get(key)
-                    .and_then(|r| r.get("start"))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0),
-                o.get(key)
-                    .and_then(|r| r.get("end"))
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0),
-            )
-        };
-        let video_range = video.get("range")?;
-        let audio_range = audio.get("range")?;
         let duration_ms = value
             .get("durationSec")
             .and_then(|v| v.as_i64())
             .unwrap_or(0)
             * 1000;
-        let height = video.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
+        let top = dash_info_from(value.get("video")?, value.get("audio")?, duration_ms)?;
+        let height = top.height;
+        let url = top.video_url.clone();
+        let itag = top.video_itag;
+        // Ranked fallbacks the shim walks on a probe/tail refusal. A
+        // malformed entry is skipped, never fatal: the top pair already
+        // parsed, and one bad alternate must not demote the whole trailer.
+        let dash_alternates: Vec<DashInfo> = value
+            .get("alternates")
+            .and_then(|v| v.as_array())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| match (entry.get("video"), entry.get("audio")) {
+                        (Some(video), Some(audio)) => dash_info_from(video, audio, duration_ms),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let muxed = value.get("muxed");
         let muxed_url = muxed
             .and_then(|m| m.get("url"))
@@ -1270,36 +1363,12 @@ fn parse_resolved(stdout: &str) -> Option<TrailerResolved> {
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         return Some(TrailerResolved {
-            url: vurl.to_string(),
-            itag: video.get("itag").and_then(|v| v.as_i64()).unwrap_or(0),
+            url,
+            itag,
             height,
             is_dash: true,
-            dash: Some(DashInfo {
-                video_url: vurl.to_string(),
-                audio_url: aurl.to_string(),
-                video_itag: video.get("itag").and_then(|v| v.as_i64()).unwrap_or(0),
-                audio_itag: audio.get("itag").and_then(|v| v.as_i64()).unwrap_or(140),
-                width: video.get("width").and_then(|v| v.as_i64()).unwrap_or(0),
-                height,
-                fps: video.get("fps").and_then(|v| v.as_i64()).unwrap_or(0),
-                video_mime: video
-                    .get("mime")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("video/mp4")
-                    .to_string(),
-                audio_mime: audio
-                    .get("mime")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("audio/mp4")
-                    .to_string(),
-                video_bitrate: video.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0),
-                audio_bitrate: audio.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0),
-                video_init: range(video_range, "init"),
-                video_index: range(video_range, "index"),
-                audio_init: range(audio_range, "init"),
-                audio_index: range(audio_range, "index"),
-                duration_ms,
-            }),
+            dash: Some(top),
+            dash_alternates,
             muxed_url,
             muxed_itag,
             muxed_height,
@@ -1317,6 +1386,7 @@ fn parse_resolved(stdout: &str) -> Option<TrailerResolved> {
         height,
         is_dash: false,
         dash: None,
+        dash_alternates: Vec::new(),
         muxed_url: Some(url.to_string()),
         muxed_itag: itag,
         muxed_height: height,
@@ -1410,6 +1480,7 @@ mod tests {
             height: 720,
             is_dash: false,
             dash: None,
+            dash_alternates: Vec::new(),
             muxed_url: Some("https://cdn.example/trailer.mp4?token=abc".into()),
             muxed_itag: 22,
             muxed_height: 720,
@@ -1528,6 +1599,18 @@ mod tests {
             Some("https://example.com/m?sig=xyz")
         );
         assert_eq!(r.muxed_height, 360);
+    }
+
+    #[test]
+    fn parse_dash_alternates_skips_malformed_entries() {
+        let text = r#"{"ok":true,"kind":"dash","video":{"url":"https://example.com/av1?sig=abc&exp=1","itag":401,"width":3840,"height":2160,"fps":60,"mime":"video/mp4; codecs=\"av01.0.13M.08\"","bitrate":14000000,"range":{"init":{"start":0,"end":700},"index":{"start":701,"end":2208},"contentLength":700000000}},"audio":{"url":"https://example.com/a?sig=def&exp=1","itag":140,"mime":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000,"range":{"init":{"start":0,"end":722},"index":{"start":723,"end":1522},"contentLength":10000000}},"alternates":[{"video":{"url":"https://example.com/vp9?sig=ghi&exp=1","itag":315,"width":3840,"height":2160,"fps":60,"mime":"video/webm; codecs=\"vp9\"","bitrate":26000000,"range":{"init":{"start":0,"end":219},"index":{"start":220,"end":2421},"contentLength":1400000000}},"audio":{"url":"https://example.com/a?sig=def&exp=1","itag":140,"mime":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000,"range":{"init":{"start":0,"end":722},"index":{"start":723,"end":1522},"contentLength":10000000}},"durationSec":145},{"video":{"url":"https://example.com/bad?sig=x"}}],"durationSec":145,"muxed":{"url":"https://example.com/m?sig=xyz","itag":18,"height":360}}"#;
+        let r = parse_resolved(text).expect("dash pair with alternates parses");
+        assert_eq!(r.dash.as_ref().unwrap().video_itag, 401);
+        assert_eq!(r.dash_alternates.len(), 1, "the malformed alternate is skipped");
+        let alt = &r.dash_alternates[0];
+        assert_eq!(alt.video_itag, 315);
+        assert_eq!(alt.height, 2160);
+        assert_eq!(alt.duration_ms, 145_000);
     }
 
     #[test]

@@ -16,11 +16,14 @@
  *            — best MUXED mp4/H264/AAC (the only progressive YouTube still
  *            ships above 144p), or
  *           {"ok":true,"kind":"dash","video":{…},"audio":{…},"durationSec":N}
- *            — HD adaptive pair (video-only + audio-only) the shim turns
+ *            — HD adaptive pairs (video-only + audio-only) the shim turns
  *            into a static MPEG-DASH manifest. When a ≥720p pair exists it
- *            wins over the 360p muxed file; the pair is ranked highest
- *            height first (so 2160p VP9 > 1080p h264 > 720p h264), codecs
- *            limited to h264/VP9 + AAC, or
+ *            wins over the 360p muxed file; pairs are ranked height first,
+ *            then the codec preference order from PLX_TRAILER_CODECS (so
+ *            2160p AV1 > 2160p VP9 > 1440p AV1 … on an AV1 set), limited to
+ *            that list + AAC. The best pair is `video`/`audio`; the next
+ *            ranked pairs ride along as `alternates` for the shim to walk
+ *            when the top pair fails its probe/tail gate, or
  *           {"ok":false,"error":"<short reason>"} — fail soft, never throw.
  *
  * How it resolves (VISIONOS-first, no third-party proxy):
@@ -35,7 +38,8 @@
  *      `visitorData` VISIONOS itself answers `LOGIN_REQUIRED`.
  *   2. Pick the DASH pair from `adaptiveFormats`, bounded by what the
  *      TELEVISION can decode: the shim passes the device's own codec table as
- *      `PLX_TRAILER_CODECS` (preference order, `h264` always first) and
+ *      `PLX_TRAILER_CODECS` (preference order — av1, then vp9, then h264,
+ *      listing only rows the set's table has) and
  *      `PLX_TRAILER_MAXH` (its decoder row height). A set with no VP9/AV1 row
  *      therefore never receives a 2160p track it cannot decode, and one that
  *      has the row gets the best available up to 2160p. Plus the mp4/AAC
@@ -189,10 +193,23 @@ function audioScore(f) {
   var rank = t.audioIsDefault === true ? 3 : (t.isAutoDubbed === true ? 1 : 2);
   return rank * 1000 + (f.itag === 140 ? 100 : 0);
 }
-function pickDashPair(formats) {
-  var bestVideo = null;
+// Ranked DASH pairs, best first: height dominates, then the codec
+// preference order in PLX_TRAILER_CODECS. The shim publishes the first pair
+// that passes its probe + tail gate and walks the rest on refusal, so a
+// codec-specific failure (a 403 on one itag, a codec the feed cannot frame)
+// demotes to the next rendition instead of the 360p muxed row. Deduped to
+// the first track the API lists per (codec, height), as the single-pair
+// picker before it, and capped so the shim's walk stays bounded — with one
+// guarantee past the cap: the best pair of every listed codec is present,
+// so the walk always ends at that codec's best rendition (h264 last)
+// before the shim concedes to muxed.
+var DASH_PAIR_CAP = 4;
+function pickDashPairs(formats) {
   var audio = null;
-  if (!Array.isArray(formats)) { return null; }
+  var seen = {};
+  var ranked = [];
+  var pairs = [];
+  if (!Array.isArray(formats)) { return pairs; }
   for (var i = 0; i < formats.length; i++) {
     var f = formats[i];
     if (!f || typeof f.url !== 'string' || !f.url) { continue; }
@@ -206,20 +223,57 @@ function pickDashPair(formats) {
     if (mimeLow.indexOf('video/') !== 0) { continue; }
     // Only codecs the television's own table lists, and never above its
     // decoder row. Height dominates; at equal height the earlier codec in
-    // PLX_TRAILER_CODECS wins (h264 before vp9 before av1).
+    // PLX_TRAILER_CODECS wins (av1 before vp9 before h264 when the shim
+    // lists them in that preference order).
     var codec = codecOf(mimeLow);
     var ci = TRAILER_CODECS.indexOf(codec);
     if (!codec || ci === -1) { continue; }
     var h = typeof f.height === 'number' ? f.height : 0;
     if (!h || h > TRAILER_MAXH) { continue; }
+    var key = codec + '@' + h;
+    if (seen[key]) { continue; }
+    seen[key] = true;
     var cand = fmtDash(f);
     cand._score = h * 10 - ci;
-    if (!bestVideo || cand._score > bestVideo._score) { bestVideo = cand; }
+    cand._codec = codec;
+    ranked.push(cand);
   }
-  if (!bestVideo || !audio) { return null; }
-  if (bestVideo.height < 720) { return null; } // DASH not worth it below HD
-  delete bestVideo._score;
-  return { video: bestVideo, audio: fmtDash(audio) };
+  if (!audio) { return pairs; }
+  ranked.sort(function (a, b) { return b._score - a._score; });
+  for (var j = 0; j < ranked.length && pairs.length < DASH_PAIR_CAP; j++) {
+    var v = ranked[j];
+    if (v.height < 720) { continue; } // DASH not worth it below HD
+    pairs.push({ video: v, audio: fmtDash(audio) });
+  }
+  // Best pair per listed codec, even past the cap: with 1440p renditions
+  // in the list the top four can crowd h264 out entirely, and then a set
+  // whose AV1 and VP9 decoders both refuse would fall to 360p muxed
+  // instead of the h264 rendition it can play. Appended last, in codec
+  // preference order, only for codecs not already represented.
+  var represented = {};
+  for (var p = 0; p < pairs.length; p++) { represented[pairs[p].video._codec] = true; }
+  for (var c = 0; c < TRAILER_CODECS.length; c++) {
+    var want = TRAILER_CODECS[c];
+    if (represented[want]) { continue; }
+    for (var k = 0; k < ranked.length; k++) {
+      var cand2 = ranked[k];
+      if (cand2._codec === want && cand2.height >= 720) {
+        pairs.push({ video: cand2, audio: fmtDash(audio) });
+        represented[want] = true;
+        break;
+      }
+    }
+  }
+  for (var q = 0; q < pairs.length; q++) {
+    delete pairs[q].video._score;
+    delete pairs[q].video._codec;
+  }
+  return pairs;
+}
+function pickDashPair(formats) {
+  var pairs = pickDashPairs(formats);
+  if (!pairs.length) { return null; }
+  return { video: pairs[0].video, audio: pairs[0].audio, alternates: pairs.slice(1) };
 }
 // The visitor identity is what makes VISIONOS answer with (rather than refuse
 // or truncate) the adaptive tracks. Fetched per child — cheap, and a stale id
@@ -336,7 +390,7 @@ function visionosAttempt(videoId) {
       if (!pair) { return null; }
       var len = 0;
       if (obj.videoDetails && obj.videoDetails.lengthSeconds) { len = Number(obj.videoDetails.lengthSeconds) || 0; }
-      return { video: pair.video, audio: pair.audio, durationSec: len };
+      return { video: pair.video, audio: pair.audio, alternates: pair.alternates || [], durationSec: len };
     }).catch(function () { return null; });
   });
 }
@@ -360,7 +414,7 @@ function resolveViaIos(videoId) {
     if (!pair) { return null; }
     var len = 0;
     if (obj.videoDetails && obj.videoDetails.lengthSeconds) { len = Number(obj.videoDetails.lengthSeconds) || 0; }
-    return { video: pair.video, audio: pair.audio, durationSec: len };
+    return { video: pair.video, audio: pair.audio, alternates: pair.alternates || [], durationSec: len };
   }).catch(function () { return null; });
 }
 function resolveViaAndroid(videoId) {
@@ -424,6 +478,7 @@ readStdin().then(function (stdinText) {
     var android = results[2];
     if (dash) {
       var out = { ok: true, kind: 'dash', video: dash.video, audio: dash.audio, durationSec: dash.durationSec };
+      if (dash.alternates && dash.alternates.length) { out.alternates = dash.alternates; }
       if (android.best) {
         out.muxed = { url: android.best.url, itag: android.best.itag, height: android.best.height };
       }
