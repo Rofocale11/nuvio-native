@@ -1924,6 +1924,9 @@ pub fn frame_read_failed(state: &mut AvioState, result: c_int) -> bool {
 }
 
 use plx_media_codecs::subtitle_extract::{pts_ns, pts_ns_opt};
+// Fork Nuvio: the HLS elementary-stream helpers live in their own fork-owned crate.
+use plx_nuvio_hls::audio::frame_duration_ns;
+use plx_nuvio_hls::hevc::access_unit as annexb_hevc_access_unit;
 
 // -- AV1 framing ------------------------------------------------------------------------
 //
@@ -3387,6 +3390,9 @@ pub fn adts_header(freq_idx: u8, chan_cfg: u8, payload_len: usize) -> [u8; 7] {
 pub struct H264ParamSets {
     pub sps: Vec<u8>,
     pub pps: Vec<u8>,
+    /// Fork Nuvio: the HEVC parameter sets a Live TV [`SegmentCarry`] keeps beside the H.264 ones.
+    /// The carry type predates HEVC-in-HLS and is shared by both framers.
+    pub hevc: plx_nuvio_hls::hevc::HevcParamSets,
 }
 
 pub fn annexb_start(data: &[u8], from: usize) -> Option<(usize, usize)> {
@@ -3671,6 +3677,25 @@ pub fn hls_open_source(
     }
 }
 
+/// Fork Nuvio: a plaintext open whose redirect chain lands on an https target. Open it through
+/// `hls_open_curl` (curlio, which follows onwards) and keep the landed `Resource` as the base its
+/// playlist children resolve against. `same_origin_only` still refuses every plaintext hop to
+/// another origin, so this is the one way an HLS open leaves its origin; `credentials` is `None`
+/// on this path, so nothing is leaked cross-origin.
+fn hls_open_tls_redirect(
+    target: plx_net::stream::redirect::Target,
+    aq: *mut AuQueue,
+    net: &mut HlsNet,
+    deadline: Option<std::time::Instant>,
+    checkpoint: &mut dyn plx_base::checkpoint::Checkpoint,
+) -> Result<(Src, i64, crate::hls::Resource), HlsExit> {
+    let url = target.url();
+    let (src, size) = hls_open_curl(&url, &target.origin, aq, net, deadline, checkpoint)?;
+    let landed = crate::hls::Resource::from_request_path(target.origin, &target.path)
+        .map_err(|_| HlsExit::Failed("HTTP redirect refused"))?;
+    Ok((src, size, landed))
+}
+
 /// The https half of [`hls_open_source`]: reuse the session's curl multi when it has one, else
 /// dial a fresh reserved source confined to the same origin for its lifetime.
 fn hls_open_curl(
@@ -3768,7 +3793,13 @@ fn hls_open_plain(
         credentials: None,
         range_from: None,
         deadline,
-        // The HLS contract (`crate::hls`): every request stays on the PMS origin.
+        // Fork Nuvio: upstream HLS keeps every request on the PMS origin, but Nuvio's
+        // addon-backed shim serves a `.m3u8` Part on the loopback origin and answers `302` to the
+        // real external playlist (and that playlist's segments are external too). The follower
+        // now admits that one hop when it lands on TLS and hands it back as `Opened::Tls` (no
+        // request is dialled here); the TLS landing is opened through `hls_open_curl` below and
+        // its children resolve against the landed origin. Plaintext hops stay on-origin, and
+        // `credentials` is `None` on this path with `credential_gate` still guarding every hop.
         same_origin_only: true,
         credential_gate: net.credential_gate,
     };
@@ -3778,8 +3809,10 @@ fn hls_open_plain(
     }
     let target = match opened {
         Ok(Opened::Socket(t)) => t,
-        // Unreachable from a plaintext origin with `same_origin_only`: https is another origin.
-        Ok(Opened::Tls(_)) => return Err(HlsExit::Failed("HTTP redirect refused")),
+        // Fork Nuvio: the follower admits a `302` that leaves the loopback origin only when
+        // it lands on TLS, and hands that target here undialled; open it through `hls_open_curl`
+        // (curlio follows onwards).
+        Ok(Opened::Tls(target)) => return hls_open_tls_redirect(target, aq, net, deadline, checkpoint),
         Err(error) => {
             net.observer.publish(DemuxCallbackEffect::HttpStatus(
                 plx_net::stream::hs_status(hs),
@@ -4632,10 +4665,13 @@ pub unsafe fn hls_demux_segment(
     } else {
         std::ffi::CStr::from_ptr(vcodec_ptr).to_string_lossy()
     };
+    let is_hevc = vcodec.eq_ignore_ascii_case("hevc");
     if !plx_playback_contract::demux::hls_accepts_codecs(&vcodec, None) {
-        return Err(HlsExit::Failed("HLS segment video is not H.264"));
+        return Err(HlsExit::Failed("HLS segment video codec is not supported"));
     }
-    let aac_adts = if ai >= 0 {
+    // Fork Nuvio: HEVC and AC-3/E-AC-3 are as playable through this reader as they are on the
+    // progressive path; only AAC needs ADTS reframing, the other two arrive as whole frames.
+    let (aac_adts, audio_codec, audio_rate) = if ai >= 0 {
         let acp = stream_codecpar(*streams.add(ai as usize));
         // Fork Nuvio: avcodec_get_name can return NULL for an unnamed id, and
         // CStr::from_ptr(NULL) is UB; "" fails hls_accepts_codecs closed (not AAC) without
@@ -4647,12 +4683,18 @@ pub unsafe fn hls_demux_segment(
             std::ffi::CStr::from_ptr(acodec_ptr).to_string_lossy()
         };
         if !plx_playback_contract::demux::hls_accepts_codecs(&vcodec, Some(&acodec)) {
-            return Err(HlsExit::Failed("HLS segment audio is not AAC"));
+            return Err(HlsExit::Failed("HLS segment audio codec is not supported"));
         }
-        adts_params(acp)
+        let aac = acodec.eq_ignore_ascii_case("aac");
+        (
+            aac.then(|| adts_params(acp)).flatten(),
+            acodec.into_owned(),
+            (*acp).sample_rate,
+        )
     } else {
-        None
+        (None, String::new(), 0)
     };
+    let audio_is_aac = audio_codec.eq_ignore_ascii_case("aac");
 
     let (mut video_width, mut video_height) = ((*vcp).width, (*vcp).height);
     let (mut params, carried_raster, anchors) = carried.unwrap_or_default();
@@ -4715,12 +4757,14 @@ pub unsafe fn hls_demux_segment(
                 }
                 return Err(HlsExit::Failed(HLS_VIDEO_NO_TIMESTAMP));
             };
-            let is_key = ts_h264_access_unit(
-                std::slice::from_raw_parts((*input.pkt).data, (*input.pkt).size.max(0) as usize),
-                &mut params,
-                &mut aubuf,
-            )
-            .map_err(HlsExit::Failed)?;
+            let raw_pkt =
+                std::slice::from_raw_parts((*input.pkt).data, (*input.pkt).size.max(0) as usize);
+            let is_key = if is_hevc {
+                annexb_hevc_access_unit(raw_pkt, &mut params.hevc, &mut aubuf)
+                    .map_err(HlsExit::Failed)?
+            } else {
+                ts_h264_access_unit(raw_pkt, &mut params, &mut aubuf).map_err(HlsExit::Failed)?
+            };
             // Keep the segment's real timeline origin even when its leading pictures are not
             // published; otherwise clock.end() would credit the discarded prefix as buffer.
             let pts = clock.normalize_video(raw_pts).0.saturating_mul(1_000_000);
@@ -4776,10 +4820,21 @@ pub unsafe fn hls_demux_segment(
             }
             let duration_ns = packet_duration
                 .or_else(|| adts_duration_ns(raw))
+                .or_else(|| {
+                    (!audio_is_aac)
+                        .then(|| frame_duration_ns(raw, &audio_codec, audio_rate))
+                        .flatten()
+                })
                 .or(aac_duration);
-            let Some(data) = adts_framed(raw, aac_adts).map(std::borrow::Cow::into_owned) else {
-                av_packet_unref(input.pkt);
-                return Err(HlsExit::Failed("AAC packet is neither ADTS nor reframable"));
+            let data = if audio_is_aac {
+                let Some(framed) = adts_framed(raw, aac_adts) else {
+                    av_packet_unref(input.pkt);
+                    return Err(HlsExit::Failed("AAC packet is neither ADTS nor reframable"));
+                };
+                framed.into_owned()
+            } else {
+                // AC-3/E-AC-3: libavformat already hands one whole frame per packet.
+                raw.to_vec()
             };
             let au = aus.len();
             aus.push(HlsAu {
@@ -4992,8 +5047,14 @@ pub struct HlsCursor {
     /// A Live TV playback — the session's own media playlist (the entry is already a media
     /// playlist) or the universal transcoder's output for a live session
     /// ([`is_live_session_source`]). Every open, a reload included, starts
-    /// [`LIVE_START_CUSHION_NS`] behind its edge; polled every [`LIVE_POLL`].
+    /// [`LIVE_START_CUSHION_NS`] behind its edge; polled every [`LIVE_POLL`]. A shim livetv
+    /// session keeps the deeper cushion from [`live_start_cushion_ns`] instead.
     pub live: bool,
+    /// Whether the entry that opened this cursor names a PMS source (see
+    /// [`is_pms_playlist_path`]). A PMS playlist that grows without an end marker is a transcode
+    /// in progress, not a channel, so it is never promoted to a live window by
+    /// [`hls_cursor_next`]'s fork branch; an addon CDN's entry is not PMS-shaped and is.
+    pub pms_playlist: bool,
     /// Fresh opens may pass undecodable mid-GOP cuts within this bounded budget before failing closed.
     pub live_start_skips: LiveStartSkipBudget,
     /// Continuing live streams may skip isolated bad commercial/splice cuts within this bounded budget
@@ -5299,20 +5360,52 @@ fn is_continuing_carry(net: &HlsNet, segment: &crate::hls::Segment) -> bool {
 /// same three seconds once.
 const LIVE_START_CUSHION_NS: i64 = 3_000_000_000;
 
+/// Fork Nuvio: how far behind its edge a shim livetv session starts (see
+/// [`live_start_cushion_ns`]). Those windows are addon CDN playlists, whose segment
+/// publication arrives in bursts — device log 2026-12-10 showed 30s `new=0` streaks that
+/// froze playback on the 3s cushion, then a burst-jump to the edge. Eighteen seconds
+/// absorbs the common gap; the clamp to half the window is at the use site.
+const SHIM_LIVE_CUSHION_NS: i64 = 18_000_000_000;
+
 /// A live playlist grows by one segment a second; polled at the VOD cadence (a full second for
 /// these) each new segment was found up to a second late, a second the cushion then has to pay.
 const LIVE_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Whether a live playlist holding `total_ns` of recording may start delivering segments. One
 /// that `ended` will never grow into the cushion, so what it lists goes out and the read ends.
-fn live_start_ready(live: bool, start_applied: bool, total_ns: i64, ended: bool) -> bool {
-    !live || start_applied || ended || total_ns >= LIVE_START_CUSHION_NS
+/// `cushion_ns` is this cursor's start cushion ([`live_start_cushion_ns`]).
+fn live_start_ready(
+    live: bool,
+    start_applied: bool,
+    total_ns: i64,
+    ended: bool,
+    cushion_ns: i64,
+) -> bool {
+    !live || start_applied || ended || total_ns >= cushion_ns
 }
 
 /// Whether a master playlist URL is the universal transcoder's output for a Live TV session: its
 /// `path=` source is a `/livetv/sessions/…` key (`TranscodeSource::Live`), never a library item.
 /// The route's own source names it; a growing playlist alone does not (a fresh library encoder's
 /// playlist also lists only what it has produced so far).
+/// Whether a media playlist URL is one of THIS app's PMS routes rather than a third party's.
+///
+/// The PMS transcoder serves `start.m3u8?path=…` under `/video/:/transcode/`, Live TV under
+/// `/livetv/`, and a VOD transcoding in progress lists segments without `ENDLIST` until it is done.
+/// Reading that as live would start at its edge and skip the film's beginning, so the playlist's
+/// own shape only decides liveness for a URL the PMS did not mint.
+fn is_pms_playlist_path(path_and_query: &str) -> bool {
+    let (path, query) = path_and_query
+        .split_once('?')
+        .map_or((path_and_query, ""), |(path, query)| (path, query));
+    path.starts_with("/video/:/transcode/")
+        || path.starts_with("/livetv/")
+        // A universal-transcoder start names its source in `?path=`: the library entry
+        // (`/start.m3u8?path=%2Flibrary%2Fmetadata%2F5`) and the live-session one
+        // (`/start.m3u8?path=%2Flivetv%2Fsessions%2F…`) are the same route shape.
+        || query.split('&').any(|pair| pair.starts_with("path="))
+}
+
 fn is_live_session_source(path_and_query: &str) -> bool {
     let query = path_and_query.split_once('?').map_or("", |(_, q)| q);
     query.split('&').any(|pair| {
@@ -5321,15 +5414,36 @@ fn is_live_session_source(path_and_query: &str) -> bool {
     })
 }
 
+/// Fork Nuvio: whether this playlist URL is a livetv session playlist of the shape the
+/// shim mints (`/livetv/sessions/{sid}/{playback}/index.m3u8`). In this fork every livetv
+/// session is shim-minted from an addon CDN playlist; there is no other livetv source, so
+/// the deeper start cushion below scopes to exactly those sessions.
+fn is_shim_livetv_playlist_path(path_and_query: &str) -> bool {
+    let path = path_and_query.split('?').next().unwrap_or(path_and_query);
+    path.starts_with("/livetv/sessions/") && path.ends_with("/index.m3u8")
+}
+
+/// Fork Nuvio: the behind-the-edge distance a live start keeps for this cursor — the
+/// upstream three seconds, or for a shim livetv session the deeper
+/// [`SHIM_LIVE_CUSHION_NS`] clamped to half the window (never less than the upstream
+/// cushion, so a short playlist still starts at once and a deep start never holds a
+/// tuner-shaped playlist that has yet to grow).
+fn live_start_cushion_ns(deep: bool, total_ns: i64) -> i64 {
+    if !deep {
+        return LIVE_START_CUSHION_NS;
+    }
+    (total_ns / 2).clamp(LIVE_START_CUSHION_NS, SHIM_LIVE_CUSHION_NS)
+}
+
 /// The index a live playlist starts delivering from: the latest segment with at least
-/// [`LIVE_START_CUSHION_NS`] of recording from it to the edge, so every open (a reload of a long
-/// recording included) starts a cushion behind the edge. A list shorter than the cushion, or an
-/// empty one, starts at its first segment.
-fn live_edge_start_index(durations_ns: &[i64]) -> usize {
+/// `cushion_ns` of recording from it to the edge (this cursor's [`live_start_cushion_ns`]),
+/// so every open (a reload of a long recording included) starts a cushion behind the edge.
+/// A list shorter than the cushion, or an empty one, starts at its first segment.
+fn live_edge_start_index(durations_ns: &[i64], cushion_ns: i64) -> usize {
     let mut held_ns = 0i64;
     for (index, duration_ns) in durations_ns.iter().enumerate().rev() {
         held_ns = held_ns.saturating_add(*duration_ns);
-        if held_ns >= LIVE_START_CUSHION_NS {
+        if held_ns >= cushion_ns {
             return index;
         }
     }
@@ -5658,7 +5772,9 @@ pub fn hls_cursor_open(
 ) -> Result<HlsCursor, HlsExit> {
     let master_resource = crate::hls::Resource::new(origin.clone(), path)
         .map_err(|_| HlsExit::Failed("invalid HLS master URL"))?;
-    let auth = crate::hls::InheritedAuth::capture(&master_resource)
+    // Fork Nuvio: an addon master carries no Plex credential (or one that belongs to the
+    // shim's loopback origin); see `hls_nuvio::capture`.
+    let auth = crate::hls::nuvio::capture(&master_resource)
         .map_err(|_| HlsExit::Failed("HLS master has no unique credential"))?;
     // Parsed against where the fetch LANDED: a redirected master's children are relative to it.
     let (master_text, master_ms, master_landed) =
@@ -5679,6 +5795,7 @@ pub fn hls_cursor_open(
             target_duration_secs: 1,
             start_applied: false,
             live: true,
+            pms_playlist: is_pms_playlist_path(path),
             live_start_skips: LiveStartSkipBudget::for_live(true),
             live_splice_skips: LiveStartSkipBudget::for_live(true),
             live_pre_cushion: Vec::new(),
@@ -5691,7 +5808,15 @@ pub fn hls_cursor_open(
             live_held_next: 0,
         });
     }
-    let master = crate::hls::parse_master(&master_landed, &master_text).map_err(|e| {
+    // Fork Nuvio: an addon master is not the PMS's own shape — its variants and segments may
+    // sit on other CDN origins (see `Resource::resolve_foreign`).
+    let pms_playlist = is_pms_playlist_path(path);
+    let master = if pms_playlist {
+        crate::hls::parse_master(&master_landed, &master_text)
+    } else {
+        crate::hls::parse_master_foreign(&master_landed, &master_text)
+    }
+    .map_err(|e| {
         plx_base::eventlog::log(&format!("hls: master rejected: {e}"));
         HlsExit::Failed("HLS master rejected")
     })?;
@@ -5716,6 +5841,7 @@ pub fn hls_cursor_open(
         target_duration_secs: 1,
         start_applied: false,
         live,
+        pms_playlist,
         live_start_skips: LiveStartSkipBudget::for_live(live),
         live_splice_skips: LiveStartSkipBudget::for_live(live),
         live_pre_cushion: Vec::new(),
@@ -5745,18 +5871,45 @@ fn hls_cursor_next(
         // Refreshed from the variant's own URL; its segments resolve against where it landed.
         let (media_text, media_ms, media_landed) =
             hls_fetch_text(&cursor.media, &cursor.auth, aq, net, reserve.as_deref_mut())?;
-        let media = crate::hls::parse_media(&media_landed, &media_text).map_err(|e| {
+        let media = if cursor.pms_playlist {
+            crate::hls::parse_media(&media_landed, &media_text)
+        } else {
+            crate::hls::parse_media_foreign(&media_landed, &media_text)
+        }
+        .map_err(|e| {
             plx_base::eventlog::log(&format!("hls: media rejected: {e}"));
             HlsExit::Failed("HLS media playlist rejected")
         })?;
         cursor.target_duration_secs = media.target_duration_secs;
+        // Fork Nuvio: liveness is a property of the playlist before it is a property of the
+        // route. A PMS VOD transcode's playlist also grows without an end marker, so only an entry
+        // that is NOT the PMS's own shape is read this way (see `is_pms_playlist_path`); an addon
+        // CDN's channel has no end marker at all and would otherwise be read as a file whose
+        // sliding window then fails its own refresh.
+        if !cursor.live && !cursor.start_applied && !media.end_list && !cursor.pms_playlist {
+            plx_base::eventlog::log(
+                "hls: external playlist has no end marker — reading it as a live window",
+            );
+            cursor.live = true;
+            cursor.live_start_skips = LiveStartSkipBudget::for_live(true);
+            cursor.live_splice_skips = LiveStartSkipBudget::for_live(true);
+        }
         let start_index = if cursor.live {
             let durations_ns: Vec<i64> = media
                 .segments
                 .iter()
                 .map(|segment| i64::try_from(segment.duration.as_nanos()).unwrap_or(i64::MAX))
                 .collect();
-            live_edge_start_index(&durations_ns)
+            // Fork Nuvio: a shim livetv session starts deeper behind the edge (see
+            // `live_start_cushion_ns`); every other live source keeps the upstream cushion.
+            let total_ns: i64 = durations_ns
+                .iter()
+                .fold(0i64, |acc, d| acc.saturating_add(*d));
+            let cushion_ns = live_start_cushion_ns(
+                is_shim_livetv_playlist_path(&cursor.media.path),
+                total_ns,
+            );
+            live_edge_start_index(&durations_ns, cushion_ns)
         } else {
             media
                 .preferred_start_index()
@@ -5776,7 +5929,13 @@ fn hls_cursor_next(
         // Not one segment of a growing live recording leaves before the cushion exists (an ended
         // one has all it will ever list); the tracker is left
         // untouched, so the read that has it delivers from the edge index, not the first segment.
-        let holding = !live_start_ready(cursor.live, cursor.start_applied, total_ns, media.end_list);
+        let holding = !live_start_ready(
+            cursor.live,
+            cursor.start_applied,
+            total_ns,
+            media.end_list,
+            live_start_cushion_ns(is_shim_livetv_playlist_path(&cursor.media.path), total_ns),
+        );
         if holding {
             plx_base::eventlog::log(&format!("hls: live start holds for its cushion total_ms={}", total_ns / 1_000_000));
             // The tracker has seen nothing yet, so growth is read off the playlist's own end. A

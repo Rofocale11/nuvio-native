@@ -148,6 +148,14 @@ const STREAM_EMPTY_TTL: Duration = Duration::from_secs(5 * 60);
 const MORE_HINT: i64 = 50;
 /// The Part index that means "whichever stream leads when this is played".
 const BEST_PART: usize = PART_STRIDE as usize - 1;
+/// Streams a failing play may try after the leading one, and the wall clock the whole walk gets.
+///
+/// A live addon picks its own order and its top entry is routinely a format this build cannot
+/// demux (fragmented-MP4 CMAF, HEVC, AES-128) or a dead CDN. Upstream PMS answered that by
+/// transcoding; the shim has none, so the default play walks to the best stream that opens. Every
+/// answer is probe-cached, so only the first play pays for the walk.
+const FALLBACK_STREAMS: usize = 16;
+const FALLBACK_BUDGET: Duration = Duration::from_secs(10);
 const DEFAULT_EPISODE_MS: i64 = 45 * 60_000;
 const DEFAULT_MOVIE_MS: i64 = 110 * 60_000;
 const SECTION_MOVIES: i64 = 1;
@@ -311,7 +319,7 @@ fn person_id_of_guid(guid: &str) -> Option<u64> {
 /// The orders the shim can compute from a Stremio `MetaPreview` without another fetch. These are
 /// the TMDB-facing baseline plus Title; a catalog's own order is the Popularity answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CatalogSort {
+pub(crate) enum CatalogSort {
     Popularity,
     Rating,
     ReleaseDate,
@@ -1103,6 +1111,9 @@ impl TorrentWarmState {
 pub struct Shim {
     backend: Arc<dyn Backend>,
     cfg: Config,
+    /// Live TV sessions opened through the addon-backed guide (`shim_livetv`): the stream's
+    /// request headers and the segments its last playlist named.
+    live: Mutex<crate::shim_livetv::LiveSessions>,
     keys: Keys,
     /// The account-watch mirror state: watch rows, push throttle, durable
     /// outbox and the timeline queue (see `WatchSync`).
@@ -1232,7 +1243,7 @@ pub struct MyListEntry {
     pub thumb: String,
 }
 
-fn container(fields: Value) -> Value {
+pub(crate) fn container(fields: Value) -> Value {
     let mut mc = Map::new();
     mc.insert("size".into(), json!(0));
     mc.insert("allowSync".into(), json!(false));
@@ -1995,7 +2006,7 @@ impl Shim {
 
     /// A guard holding one live-worker count for a thread the shim is about
     /// to spawn (see `WorkerCount`).
-    fn worker_guard(&self) -> crate::shim_store::WorkerGuard {
+    pub(crate) fn worker_guard(&self) -> crate::shim_store::WorkerGuard {
         crate::shim_store::WorkerGuard::new(&self.workers)
     }
 
@@ -4306,6 +4317,7 @@ impl Shim {
             watch_sync: WatchSync::new(store.clone(), dir.as_deref()),
             workers,
             cfg,
+            live: Mutex::new(crate::shim_livetv::LiveSessions::default()),
             metas,
             enrich: EnrichCache::open_with_store(store.clone(), dir.as_deref()),
             facts,
@@ -5785,7 +5797,7 @@ impl Shim {
     /// response for its own 30 s budget — which is what made the app's 15 s loopback read report
     /// "Can't reach Nuvio". The fill continues after the answer and bumps
     /// [`Shim::catalog_generation`]; the library re-lists a page that still has holes.
-    fn catalog_range(
+    pub(crate) fn catalog_range(
         self: &Arc<Self>,
         key: &str,
         fetch_genre: Option<&str>,
@@ -9171,7 +9183,10 @@ impl Shim {
         self.item_probed(rk, None).map(|(row, _, _)| row)
     }
 
-    fn decision(&self, req: &Request) -> Response {
+    fn decision(self: &Arc<Self>, req: &Request) -> Response {
+        if let Some(answer) = crate::shim_livetv::live_decision(self, req) {
+            return answer;
+        }
         let path_key = req.q("path").and_then(trailing_key);
         let rk = path_key.unwrap_or(RatingKey(-1));
         let rk = if rk.0 < 0 {
@@ -9204,11 +9219,24 @@ impl Shim {
         if row["Media"].as_array().is_some_and(Vec::is_empty) {
             return refuse("No playable stream was found for this title.".into());
         }
+        // The Media position the answer is about. A failing leading stream may be replaced below,
+        // and the response moves THAT Media to the front the app plays.
+        let mut chosen = index;
         match verdict {
             Some(Err(e)) => {
-                return refuse(format!(
-                    "This stream could not be opened ({e}). Pick another stream."
-                ))
+                // A viewer pressing Play on a channel is asking for the channel, not for that one
+                // rendition; when the leading stream cannot be opened at all, play the best one
+                // that can (see `playable_fallback`).
+                let Some((position, fallback)) = self.playable_fallback(rk, index) else {
+                    return refuse(format!(
+                        "This stream could not be opened ({e}). Pick another stream."
+                    ));
+                };
+                plx_base::eventlog::log(&format!(
+                    "nuvio: the selected stream could not be opened ({e}); playing stream {position} instead"
+                ));
+                row = fallback;
+                chosen = position;
             }
             Some(Ok(p)) => {
                 if let Some(why) = crate::shim_probe::refusal(&p) {
@@ -9226,10 +9254,10 @@ impl Shim {
         // Return the chosen Media first: the native route consumes this response as the
         // authoritative codec/track description, including an explicit non-leading choice.
         if let Some(ms) = row["Media"].as_array_mut() {
-            if index >= ms.len() {
+            if chosen >= ms.len() {
                 return refuse("This stream is no longer available. Choose another stream.".into());
             }
-            ms.swap(0, index);
+            ms.swap(0, chosen);
         }
         if let Some(ms) = row["Media"].as_array_mut() {
             for m in ms.iter_mut() {
@@ -9248,6 +9276,81 @@ impl Shim {
         Response::json(&container(
             json!({"generalDecisionCode": 1000, "generalDecisionText": "Direct play OK", "mdeDecisionCode": 1000, "Metadata": [row]}),
         ))
+    }
+
+    /// The stream index the viewer picked in the Streams menu, if they picked one. `/nuvio/select`
+    /// records it, and a pick that cannot be opened is the viewer's to see rather than something
+    /// to replace silently.
+    fn selected_stream(&self, rk: RatingKey) -> Option<usize> {
+        let slot = self
+            .stream_state
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&rk)
+            .cloned()?;
+        let selected = slot.state.lock().unwrap_or_else(|e| e.into_inner()).selected;
+        selected
+    }
+
+    /// The best-ranked stream after `failed` that the player can actually open, with the row the
+    /// decision should answer with.
+    ///
+    /// `Ok` from the prober is not enough: the segmented-HLS demuxer reads MPEG-TS only, so an HLS
+    /// candidate must be H.264 with AAC (or no audio). A progressive stream keeps the rule it
+    /// always had (`refusal` decides). Probe answers are cached per URL, so a walk over dead or
+    /// unparseable candidates is free after the first play.
+    ///
+    /// **A live channel stays live.** The addon mirrors a channel with many URLs and some of them
+    /// are short files — a two-minute highlight served beside the feed — so the first stream that
+    /// merely opens can be a clip. A channel is played as the channel: an open-ended playlist
+    /// (the probe's HLS `duration_ms` is `0`) is preferred, and a finite candidate is only used
+    /// when no live one opens.
+    fn playable_fallback(&self, rk: RatingKey, failed: usize) -> Option<(usize, Value)> {
+        if self.selected_stream(rk) == Some(failed) {
+            return None;
+        }
+        let started = Instant::now();
+        let mut tried = 0usize;
+        let mut position = 0usize;
+        let mut finite: Option<(usize, Value)> = None;
+        while tried < FALLBACK_STREAMS && started.elapsed() < FALLBACK_BUDGET {
+            let here = position;
+            position += 1;
+            if here == failed {
+                continue;
+            }
+            let Some((row, verdict, _)) = self.item_probed(rk, Some(here)) else { break };
+            let len = row["Media"].as_array().map_or(0, Vec::len);
+            if here >= len {
+                break;
+            }
+            tried += 1;
+            let Some(Ok(probe)) = verdict else { continue };
+            if crate::shim_probe::refusal(&probe).is_some() {
+                continue;
+            }
+            // The HLS demuxer's contract (`plx_playback_contract::demux::hls_accepts_codecs`).
+            if probe.container == "hls" {
+                let h264 = probe
+                    .video
+                    .as_ref()
+                    .is_some_and(|v| v.codec.eq_ignore_ascii_case("h264"));
+                let audio = probe.audio.is_empty()
+                    || probe.audio.iter().any(|a| a.codec.eq_ignore_ascii_case("aac"));
+                if !(h264 && audio) {
+                    continue;
+                }
+                // No `#EXT-X-ENDLIST`: the probe reports no duration for an open-ended window.
+                if probe.duration_ms <= 0 {
+                    return Some((here, row));
+                }
+            }
+            if finite.is_none() {
+                finite = Some((here, row));
+            }
+        }
+        finite
     }
 
     // ---- hubs ------------------------------------------------------------------------------
@@ -9807,6 +9910,27 @@ impl Shim {
         })
     }
 
+    /// The installed addon set, for the fork-owned shim modules outside this file.
+    pub(crate) fn addon_backend(&self) -> &dyn Backend {
+        &*self.backend
+    }
+
+    /// The probe cache, for the fork-owned shim modules outside this file.
+    pub(crate) fn probes(&self) -> &crate::shim_probe::ProbeCache {
+        &self.probes
+    }
+
+    /// Live TV's open sessions, for the fork-owned shim modules outside this file.
+    pub(crate) fn live_sessions(&self) -> &Mutex<crate::shim_livetv::LiveSessions> {
+        &self.live
+    }
+
+    /// This server's own origin (`http://127.0.0.1:{port}`): a live playlist is rewritten to
+    /// point back here, so the player asks this shim for its segments.
+    pub(crate) fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.cfg.port)
+    }
+
     fn acquire(&self) -> CatalogPermit<'_> {
         let (m, cv) = &self.permits;
         let mut n = m.lock().unwrap_or_else(|e| e.into_inner());
@@ -10115,6 +10239,9 @@ impl Shim {
 
     fn route(self: &Arc<Self>, req: &Request) -> Response {
         let segs: Vec<&str> = req.path.split('/').filter(|s| !s.is_empty()).collect();
+        if let Some(answer) = self.livetv_route(req, &segs) {
+            return answer;
+        }
         let p = req.path.as_str();
         let tmdb_rating_key = |raw: &str| {
             let tmdb_id = raw.strip_prefix("tmdb:")?.parse::<u64>().ok()?;
@@ -12941,6 +13068,187 @@ mod playback_regressions {
         let response = shim.handle(&request);
         let body: Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(body["MediaContainer"]["generalDecisionCode"], 2000);
+    }
+
+    /// The reported failure (USA TV Next, issue #1): the ranked-leading stream is a CMAF
+    /// (fragmented-MP4) manifest the probe refuses, and the whole channel refused to play. A
+    /// failing leading stream must not take the channel down with it: the decision answers with
+    /// the best stream after it that the HLS demuxer can open, and its probed fields are the ones
+    /// published for the Part the player will request.
+    #[test]
+    fn a_failing_leading_stream_falls_back_to_one_that_opens() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1254207".into(),
+        });
+        shim.stream_state.streams.lock().unwrap().insert(
+            rk,
+            Arc::new(StreamSlot {
+                started: Instant::now(),
+                state: Mutex::new(SlotState {
+                    streams: vec![
+                        Stream {
+                            url: Some("https://cdn.invalid/fhd/index.m3u8".into()),
+                            name: Some("FHD".into()),
+                            ..Default::default()
+                        },
+                        Stream {
+                            url: Some("https://cdn.invalid/sd/index.m3u8".into()),
+                            name: Some("SD".into()),
+                            ..Default::default()
+                        },
+                    ],
+                    done: true,
+                    ..Default::default()
+                }),
+                cv: Condvar::new(),
+            }),
+        );
+        shim.probes.set_prober(Arc::new(|url: &str, _| {
+            if url.contains("/fhd/") {
+                Err("fragmented-MP4 HLS is not supported".into())
+            } else {
+                Ok(crate::shim_probe::ProbeInfo {
+                    container: "hls".into(),
+                    video_decodable: true,
+                    video: Some(crate::shim_probe::Video {
+                        codec: "h264".into(),
+                        width: 1280,
+                        height: 720,
+                        ..Default::default()
+                    }),
+                    audio: vec![crate::shim_probe::Audio {
+                        codec: "aac".into(),
+                        decodable: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+            }
+        }));
+        let request = Request {
+            method: "GET".into(),
+            path: "/video/:/transcode/universal/decision".into(),
+            query: HashMap::from([
+                ("path".into(), format!("/library/metadata/{rk}")),
+                ("mediaIndex".into(), "0".into()),
+            ]),
+            headers: HashMap::new(),
+            body: vec![],
+        };
+        let response = shim.handle(&request);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let container = &body["MediaContainer"];
+        assert_eq!(container["generalDecisionCode"], 1000, "{body}");
+        let media = &container["Metadata"][0]["Media"][0];
+        assert_eq!(
+            media["videoCodec"], "h264",
+            "the fallback's probed fields must be published, not the failed stream's: {body}"
+        );
+        let part = media["Part"][0]["key"].as_str().unwrap();
+        assert!(
+            part.contains(&format!("/library/parts/{}/", rk.0 * PART_STRIDE + 1)),
+            "the Part must address the stream that was probed: {part}"
+        );
+    }
+
+    /// A channel is a live feed, not the first mirror that happens to open. The addon serves a
+    /// short highlight file beside the feed, and substituting that played a 1:29 clip on a live
+    /// channel; the fallback must keep looking for an open-ended playlist.
+    #[test]
+    fn the_fallback_prefers_a_live_playlist_to_a_short_clip() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1254207".into(),
+        });
+        let stream = |url: &str, name: &str| Stream {
+            url: Some(url.into()),
+            name: Some(name.into()),
+            ..Default::default()
+        };
+        shim.stream_state.streams.lock().unwrap().insert(
+            rk,
+            Arc::new(StreamSlot {
+                started: Instant::now(),
+                state: Mutex::new(SlotState {
+                    streams: vec![
+                        stream("https://cdn.invalid/fhd/index.m3u8", "FHD"),
+                        stream("https://cdn.invalid/hd/highlight.mp4", "HD"),
+                        stream("https://cdn.invalid/sd/index.m3u8", "SD"),
+                    ],
+                    done: true,
+                    ..Default::default()
+                }),
+                cv: Condvar::new(),
+            }),
+        );
+        let video = |codec: &str| {
+            Some(crate::shim_probe::Video {
+                codec: codec.into(),
+                width: 1280,
+                height: 720,
+                ..Default::default()
+            })
+        };
+        let audio = vec![crate::shim_probe::Audio {
+            codec: "aac".into(),
+            decodable: true,
+            ..Default::default()
+        }];
+        shim.probes.set_prober(Arc::new(move |url: &str, _| {
+            if url.contains("/fhd/") {
+                Err("fragmented-MP4 HLS is not supported".into())
+            } else if url.ends_with(".mp4") {
+                // A finite file: the probe reports the clip's own length.
+                Ok(crate::shim_probe::ProbeInfo {
+                    container: "mp4".into(),
+                    duration_ms: 99_000,
+                    video_decodable: true,
+                    video: video("h264"),
+                    audio: audio.clone(),
+                    ..Default::default()
+                })
+            } else {
+                // Open-ended: no `#EXT-X-ENDLIST`, so the probe reports no duration.
+                Ok(crate::shim_probe::ProbeInfo {
+                    container: "hls".into(),
+                    duration_ms: 0,
+                    video_decodable: true,
+                    video: video("h264"),
+                    audio: audio.clone(),
+                    ..Default::default()
+                })
+            }
+        }));
+        let request = Request {
+            method: "GET".into(),
+            path: "/video/:/transcode/universal/decision".into(),
+            query: HashMap::from([
+                ("path".into(), format!("/library/metadata/{rk}")),
+                ("mediaIndex".into(), "0".into()),
+            ]),
+            headers: HashMap::new(),
+            body: vec![],
+        };
+        let response = shim.handle(&request);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let container = &body["MediaContainer"];
+        assert_eq!(container["generalDecisionCode"], 1000, "{body}");
+        let media = &container["Metadata"][0]["Media"][0];
+        assert_eq!(media["container"], "hls", "the live feed, not the clip: {body}");
+        let part = media["Part"][0]["key"].as_str().unwrap();
+        assert!(
+            part.contains(&format!("/library/parts/{}/", rk.0 * PART_STRIDE + 2)),
+            "the Part must address the open-ended playlist: {part}"
+        );
     }
 
     #[test]
@@ -19622,7 +19930,7 @@ impl std::io::Read for CurlSourceReader {
     }
 }
 
-fn proxy_headers_request(headers: Option<&serde_json::Value>) -> Vec<String> {
+pub(crate) fn proxy_headers_request(headers: Option<&serde_json::Value>) -> Vec<String> {
     headers
         .and_then(|h| h.get("request"))
         .and_then(|v| v.as_object())
@@ -19644,19 +19952,19 @@ fn proxy_headers_response(headers: Option<&serde_json::Value>) -> Option<Vec<(St
     })
 }
 
-fn range_start(range: &str) -> Option<i64> {
+pub(crate) fn range_start(range: &str) -> Option<i64> {
     let raw = range.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
     raw.split_once('-')?.0.trim().parse().ok().filter(|start| *start >= 0)
 }
 
-fn range_end(range: &str) -> Option<i64> {
+pub(crate) fn range_end(range: &str) -> Option<i64> {
     let raw = range.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
     let (start, end) = raw.split_once('-')?;
     if start.trim().is_empty() { return None; }
     end.trim().parse().ok()
 }
 
-fn proxy_stream(
+pub(crate) fn proxy_stream(
     url: &str,
     range_from: i64,
     range_end: Option<i64>,

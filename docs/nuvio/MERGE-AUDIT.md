@@ -10,6 +10,54 @@ audit rotation.
 Worktree branch `merge/upstream-2026-12-07`, merge commit `efe626363`. Product-branch landing
 commit: `0cdbe4697` (the squash), with `9fb67a843` recording upstream as an ancestor.
 
+## HLS from addon streams and Live TV (current tree)
+
+The fork plays two HLS shapes the bundled FFmpeg cannot open by itself (it ships no `hls`
+demuxer, and `--disable-network`):
+
+- **A normal item whose addon stream is a `.m3u8`.** `nuvio-probe/src/hls.rs` (fork-owned) reads
+  the manifest with the private curl transport, takes the highest-bandwidth variant and probes
+  its first MPEG-TS segment; `shim_probe.rs` publishes the Part with the probed extension, and
+  `media/src/route/plan.rs`'s `part_is_streamable` accepts it so the route takes the Feed's
+  segmented-HLS demux instead of asking the shim for a `start.mkv`. The Feed's relaxations —
+  `Resource::resolve_foreign`, `parse_master_foreign`/`parse_media_foreign`, the unknown-tag
+  tolerance and the off-origin TLS landing in `net/src/stream_redirect.rs` — let the player fetch
+  the CDN's own variant and segment URLs; `plex/nuvio_stream_url.rs` keeps a portless https URL on
+  443 rather than the PMS 32400. MPEG-TS HLS reads with H.264 or HEVC video and AAC, AC-3 or
+  E-AC-3 audio (`hls_accepts_codecs`, fork relaxation; the HEVC framer caches VPS/SPS/PPS like the
+  H.264 one caches SPS/PPS). Limits: CMAF/fMP4 HLS is refused by name, an AES-128 movie playlist is
+  refused on this direct path (the player reads the CDN's playlist itself), and a plaintext hop to
+  another origin is still refused.
+- **Live TV.** `pmsshim/src/shim_livetv.rs` (fork-owned) serves the Plex Live TV routes
+  (`/media/providers`, the DVR, lineup and guide) from the installed addon `tv` catalogs: one
+  catalog item is one channel, the item on now is its airing. A tune opens a session whose
+  playlist the shim rewrites onto its own origin and whose segments it proxies, so the app's
+  existing PMS live-TV HLS path plays it with no upstream edit. Because the shim already proxies
+  every segment, it also reads `#EXT-X-KEY` and decrypts AES-128-CBC segments (PKCS#7, the tag's
+  IV or the media sequence) before serving clear TS, and it never forwards the key tag; SAMPLE-AES
+  and a non-identity key format are refused. A live playlist is re-read from its resolved URL once
+  its copy is a second old, because a source slides one segment per target duration and a stale
+  copy no longer holds the sequence the demuxer expects next. Channels carry no EPG beyond the
+  synthesized on-now hour, and a conversion request is refused because no encoder backs an addon
+  stream.
+- **The upstream live-decision tests follow the reader.** `media/src/route/decision_timeline_tests.rs`
+  is upstream-owned; two of its cases asserted that an HLS channel with AC-3 audio, or HEVC video,
+  must be converted because the reader took neither. The reader takes both now, so those two tests
+  assert the direct play they are given (`Fork Nuvio:` markers in each) and the forced-play loop
+  drops its h264+AC-3 row, which is no longer a refused cut. The mpeg2video cases keep the
+  conversion contract under test.
+
+Host evidence (`nuvio-sim-loop`, clock sink, 2026-12-08): the public mux test master
+(`https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8`) direct-played through the shim's 302 and
+tls landing, `hls: master one-variant bandwidth=6221600`, `refresh new=64 … end=true`, segments
+0–2 demuxed at 1920x1080 (600 video / 431 audio AUs), HUD `pos=0s`→`13s`; a hermetic `tv` addon's
+two channels appeared in the guide, the tune produced `livetv: warm … playlist=ok` and a probed
+decision (h264/aac 1280x720), and the player advanced 1 s per second on proxied segments. With
+the public USA TV Next addon (168 channels), CNBC, PBS, ABC, BBC News and Fox each tuned and
+advanced continuously, the AES-128 ones through the decrypting proxy; CNN's addon source listed
+segments that already answered 404, so that channel is a dead source, not a shim failure. These
+are host results: no decoder runs and the picture is black by design.
+
 ## Resolution policy applied
 
 Both sides were kept wherever they coexist. The fork wins only where the two are semantically

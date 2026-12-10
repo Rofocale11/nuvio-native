@@ -970,6 +970,18 @@ const NATIVE_CLOCK_SILENT_PERIODS: u32 = 5;
 /// of [`NATIVE_POSITION_PERIOD_MS`].
 pub const NATIVE_CLOCK_STOPPED_MS: u32 = NATIVE_POSITION_PERIOD_MS * NATIVE_CLOCK_SILENT_PERIODS;
 
+/// The deepest buffer a stopped clock may still be read as starvation.
+///
+/// A rebuffer refills a queue; once the queue holds seconds of video there is nothing it can
+/// refill, and holding the sink is a dead end rather than a recovery. The one-sided test above
+/// (`buffered <= silence`) cannot see that by itself: silence grows while a held sink presents
+/// nothing, so on a deep queue it eventually outlasts the buffer and re-arms on every resume.
+/// Measured on the set (`nuvio-93`, 2026-12-08): `buf=32957ms silent=38394ms`, a pause / `Play` /
+/// pause loop every 15 ms that showed as permanent buffering with 33 s of video in hand. Ten
+/// seconds is past any queue a healthy segment pump reaches, and still above the 5.6 s reserve the
+/// boundary tests pin as a stopped clock.
+const NATIVE_CLOCK_BUFFERED_MAX_MS: i64 = 10_000;
+
 /// When the silence observation was last restarted, in [`crate::shared::vclock_ms`] milliseconds.
 ///
 /// Every state that legitimately stops the native clock — user Pause, an internal rebuffer hold
@@ -1039,7 +1051,12 @@ pub fn native_clock_stopped(silence_ms: Option<u32>, buffered_ms: Option<i64>) -
     let (Some(silence_ms), Some(buffered_ms)) = (silence_ms, buffered_ms) else {
         return false;
     };
-    silence_ms >= NATIVE_CLOCK_STOPPED_MS && buffered_ms <= i64::from(silence_ms)
+    // A queue deeper than [`NATIVE_CLOCK_BUFFERED_MAX_MS`] is never starvation, however long the
+    // clock has been silent: a hold could not refill it and, because a held sink presents no
+    // frame, the silence would outlast the buffer again on every resume.
+    silence_ms >= NATIVE_CLOCK_STOPPED_MS
+        && buffered_ms <= i64::from(silence_ms)
+        && buffered_ms <= NATIVE_CLOCK_BUFFERED_MAX_MS
 }
 
 pub fn should_begin_hls_rebuffer(
@@ -1858,6 +1875,17 @@ fn attempt_facts(failure_sample: FailureSample) -> plx_playback_contract::readou
 
 #[cfg(test)]
 mod tests {
+    /// A deep buffer is not starvation, even once the silence has outlasted it: the device case
+    /// that produced an endless pause/Play loop (`buf=32957ms silent=38394ms`) must read as
+    /// playing, while a genuinely short queue at the same silence still holds.
+    #[test]
+    fn a_deep_buffer_is_not_a_stopped_clock() {
+        assert!(!super::native_clock_stopped(Some(38_394), Some(32_957)));
+        assert!(!super::native_clock_stopped(Some(60_000), Some(10_001)));
+        assert!(super::native_clock_stopped(Some(38_394), Some(0)));
+        assert!(super::native_clock_stopped(Some(38_394), Some(258)));
+    }
+
     use super::*;
 
     /// A reload's seeded target is the attempt's position until its first frame; the HUD drew

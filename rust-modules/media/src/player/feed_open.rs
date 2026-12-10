@@ -236,7 +236,9 @@ mod tests {
         route::set_stream_codecs(&mut ps, "hevc", "eac3");
         assert!(open.stream.origin.tls);
         assert_eq!(open.stream.origin.host, "example.invalid");
-        assert_eq!(open.stream.origin.port, 32400);
+        // Fork Nuvio: a portless https stream is a third-party URL, so the scheme's own
+        // default port applies — not the PMS 32400 (`nuvio_stream_url`).
+        assert_eq!(open.stream.origin.port, 443);
         assert_eq!(open.stream.path, "/first");
         assert_eq!(open.stream.video_codec, "h264");
         assert_eq!(open.stream.audio_codec, "aac");

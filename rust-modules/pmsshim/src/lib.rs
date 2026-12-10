@@ -28,6 +28,7 @@ pub mod shim_backend;
 pub mod shim_fake;
 pub mod shim_flight;
 pub mod shim_http;
+pub mod shim_livetv;
 pub mod shim_media;
 // pure choice of a show's next episode from watch state + addon meta, used by the
 // `includeOnDeck` branch of the detail read. Fork-owned so it never meets an upstream merge.

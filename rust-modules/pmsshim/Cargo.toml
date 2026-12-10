@@ -39,6 +39,11 @@ png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png"] }
 # the old fork's Node trailer resolver uses prctl/kill to reap its child on Linux.
 libc = "0.2"
+# AES-128 HLS segments: the shim already proxies every live segment, so decrypting there is
+# what lets an encrypted addon playlist play without teaching the player about keys. Pure Rust,
+# RustCrypto (MIT/Apache-2.0), no C build and no runtime library.
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
 
 [lints]
 workspace = true

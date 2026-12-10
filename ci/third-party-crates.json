@@ -136,6 +136,11 @@
      "copyright": "Jonas Schievink, oyvindln"
     },
     {
+     "name": "aes",
+     "licence": "MIT OR Apache-2.0",
+     "copyright": "2018 Artyom Pavlov"
+    },
+    {
      "name": "anyhow",
      "licence": "MIT OR Apache-2.0",
      "copyright": "David Tolnay"
@@ -151,6 +156,11 @@
      "copyright": "2017 Brian Langenberger"
     },
     {
+     "name": "block-padding",
+     "licence": "MIT OR Apache-2.0",
+     "copyright": "2018-2019 The RustCrypto Project Developers"
+    },
+    {
      "name": "bytemuck",
      "licence": "Zlib OR Apache-2.0 OR MIT",
      "copyright": "2019 Daniel \"Lokathor\" Gee"
@@ -161,6 +171,11 @@
      "copyright": "2015 Andrew Gallant"
     },
     {
+     "name": "cbc",
+     "licence": "MIT OR Apache-2.0",
+     "copyright": "2018-2022 RustCrypto Developers"
+    },
+    {
      "name": "cfg-if",
      "licence": "MIT OR Apache-2.0",
      "copyright": "2014 Alex Crichton"
@@ -169,6 +184,16 @@
      "name": "chardetng",
      "licence": "Apache-2.0 OR MIT",
      "copyright": "Mozilla Foundation"
+    },
+    {
+     "name": "cipher",
+     "licence": "MIT OR Apache-2.0",
+     "copyright": "2016-2020 RustCrypto Developers"
+    },
+    {
+     "name": "cpufeatures",
+     "licence": "MIT OR Apache-2.0",
+     "copyright": "2020-2025 The RustCrypto Project Developers"
     },
     {
      "name": "crc",
@@ -184,6 +209,11 @@
      "name": "crc32fast",
      "licence": "MIT OR Apache-2.0",
      "copyright": "2018 Sam Rijs, Alex Crichton and contributors"
+    },
+    {
+     "name": "crypto-common",
+     "licence": "MIT OR Apache-2.0",
+     "copyright": "2021 RustCrypto Developers"
     },
     {
      "name": "ed25519-compact",
@@ -216,6 +246,11 @@
      "copyright": "2014-2026 Alex Crichton"
     },
     {
+     "name": "generic-array",
+     "licence": "MIT",
+     "copyright": "2015 Bartłomiej Kamiński"
+    },
+    {
      "name": "getrandom",
      "licence": "MIT OR Apache-2.0",
      "copyright": "2018–2026 The rust-random Project Developers; 2014 The Rust Project Developers"
@@ -244,6 +279,11 @@
      "name": "indexmap",
      "licence": "Apache-2.0 OR MIT",
      "copyright": "2016–2017 The indexmap authors"
+    },
+    {
+     "name": "inout",
+     "licence": "MIT OR Apache-2.0",
+     "copyright": "2022 The RustCrypto Project Developers"
     },
     {
      "name": "itoa",
@@ -291,6 +331,16 @@
      "copyright": "2015 The quick-error Developers"
     },
     {
+     "name": "redb",
+     "licence": "MIT OR Apache-2.0",
+     "copyright": "2021 Christopher Berner"
+    },
+    {
+     "name": "ring",
+     "licence": "Apache-2.0 AND ISC",
+     "copyright": "2015-2025 Brian Smith (ISC); BoringSSL contributors (Apache-2.0)"
+    },
+    {
      "name": "rustc-demangle",
      "licence": "MIT/Apache-2.0",
      "copyright": "Alex Crichton"
@@ -336,6 +386,21 @@
      "copyright": "The typed-path authors"
     },
     {
+     "name": "typenum",
+     "licence": "MIT OR Apache-2.0",
+     "copyright": "2014 Paho Lurie-Gregg"
+    },
+    {
+     "name": "untrusted",
+     "licence": "ISC",
+     "copyright": "2015-2016 Brian Smith"
+    },
+    {
+     "name": "version_check",
+     "licence": "MIT/Apache-2.0",
+     "copyright": "2017-2018 Sergio Benitez"
+    },
+    {
      "name": "zip",
      "licence": "MIT",
      "copyright": "2014 Mathijs van de Nes"
@@ -349,21 +414,6 @@
      "name": "zune-jpeg",
      "licence": "MIT OR Apache-2.0 OR Zlib",
      "copyright": "The zune-image developers"
-    },
-    {
-     "name": "redb",
-     "licence": "MIT OR Apache-2.0",
-     "copyright": "2021 Christopher Berner"
-    },
-    {
-     "name": "ring",
-     "licence": "Apache-2.0 AND ISC",
-     "copyright": "2015-2025 Brian Smith (ISC); BoringSSL contributors (Apache-2.0)"
-    },
-    {
-     "name": "untrusted",
-     "licence": "ISC",
-     "copyright": "2015-2016 Brian Smith"
     }
    ],
    "lead": [

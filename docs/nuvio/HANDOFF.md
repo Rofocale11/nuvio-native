@@ -33,8 +33,24 @@ reverted. Facts that supersede the snapshot:
   passes `skip_prebuffer` into `sbengine::resolve_stream_with_hint`, skipping only the engine
   prebuffer wait. Metadata, stream readiness, probing and refusal still gate play. Device timing
   evidence is still required before claiming a measured speedup on the TV.
-- Remaining PMS gaps that cannot be closed in this tree: Live TV has no source in Nuvio, so DVRs,
-  EPG lineups, airings and tuning stay unanswered. A real SSE push feed needs a live session table
+- Live TV is served from the installed addon `tv` catalogs (`pmsshim/src/shim_livetv.rs`): each
+  catalog item is a channel, its on-now hour is the airing, and a tune opens a session whose HLS
+  playlist the shim rewrites onto its own origin and proxies. The proxy decrypts AES-128-CBC
+  segments and strips the key tag, so an encrypted addon channel plays clear TS through the app's
+  existing live-HLS path. The HLS segment reader takes H.264 or HEVC video and AAC, AC-3 or E-AC-3
+  audio (`hls_accepts_codecs`, with an HEVC Annex-B framer that caches VPS/SPS/PPS across tuner
+  cuts). SAMPLE-AES and DRM key formats are refused. There is no EPG behind an addon, so the guide
+  knows only that synthesized hour, and a conversion request is refused.
+- HLS gaps that cannot be closed in this tree: **DRM**. A playlist whose `#EXT-X-KEY` names
+  `com.apple.streamingkeydelivery` (FairPlay) or a Widevine/CENC key format releases its key only
+  to a DRM module the television is not licensed to expose; there is no key material a client can
+  fetch, so no lawful or possible decrypt exists. Those channels refuse by name and stay
+  unplayable here. Two smaller gaps are open but closable, and are not refused for a principle:
+  CMAF/fMP4 HLS (`#EXT-X-MAP`) needs the repo's existing DASH fMP4 demux adapted to the HLS
+  segment loop, and clear-key SAMPLE-AES needs per-sample NAL decryption in the segment parser.
+  Neither is implemented today; a channel using them refuses with the feature's own name.
+  Remaining PMS
+  gaps that cannot be closed in this tree: a real SSE push feed needs a live session table
   the shim does not have; `shim_http::Response::stream` exists for finite streaming bodies, but the
   route is parked with a 404 so the client stops reconnecting rather than retrying an empty 200
   forever. Transcoding and relay need a server that does not exist: parts play direct. A portable

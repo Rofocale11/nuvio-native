@@ -201,7 +201,14 @@ pub fn open_following(
         }
         hop += 1;
         let same = same_origin(&next.origin, req.origin);
-        if !same && req.same_origin_only {
+        // Fork Nuvio: `same_origin_only` is set by exactly one caller, the segmented-HLS
+        // opener, whose addon-backed shim answers a loopback Part with `302` to the real external
+        // playlist. That hop has to be able to leave the origin when — and only when — it lands on
+        // TLS, because the fork has no TLS client in `stream` and hands the landing to `curlio` as
+        // `Opened::Tls`. A plaintext hop to another origin is still refused: the refusal is what
+        // keeps the media worker from being steered into fetching from an arbitrary plaintext
+        // endpoint.
+        if !same && req.same_origin_only && !next.origin.is_tls() {
             plx_base::eventlog::log(&format!(
                 "stream: redirect {status} -> {} REFUSED: this request may not leave {}",
                 next.origin.log_form(),

@@ -27,6 +27,13 @@
 
 use plx_media_codecs::ffi::*;
 use std::os::raw::{c_char, c_int, c_void};
+use std::time::Instant;
+
+mod hls;
+
+/// A playlist is a manifest, never a media file. Bound a hostile addon's answer well below the
+/// probe's own deadline and below any plausible variant list.
+const HLS_PLAYLIST_MAX: usize = 256 * 1024;
 
 /// `AVStream.disposition` and `AVStream.avg_frame_rate` — derived from FFmpeg 9's AVStream layout
 /// beside the offsets in `plx_media_codecs::ffi` (`ci/ffabi-assert.c` holds all of them, including
@@ -179,6 +186,8 @@ impl MediaProbe {
             "mp4"
         } else if f == "mpegts" {
             "mpegts"
+        } else if f == "hls" {
+            "hls"
         } else if f == "avi" {
             "avi"
         } else if f == "flv" {
@@ -357,6 +366,41 @@ unsafe fn dovi_conf(cp: *const AVCodecParameters) -> Option<AVDOVIDecoderConfigu
     None
 }
 
+/// Read one HLS manifest over the same private transfer the media probe uses. Bytes are bounded;
+/// a truncated manifest simply fails parsing rather than hanging on a feed that never ends.
+fn read_playlist(url: &str, until: Instant) -> Result<String, String> {
+    let (mut src, _abort) =
+        ProbeSource::open_private(url, 0).map_err(|e| format!("playlist open failed: {e:?}"))?;
+    let mut chunk = vec![0u8; 8192];
+    let mut out = Vec::with_capacity(16 * 1024);
+    while out.len() < HLS_PLAYLIST_MAX && Instant::now() < until {
+        let n = src.read_until(
+            &mut chunk,
+            Some(until),
+            &mut plx_base::checkpoint::NoCheckpoint,
+        );
+        if n <= 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n as usize]);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Resolve the manifest to one media segment, following at most two master/child hops. The probe
+/// describes the feed by its segment; it never downloads the whole live stream.
+fn hls_segment(url: &str, until: Instant) -> Result<(String, i64), String> {
+    let mut cursor = url.to_string();
+    for _ in 0..3 {
+        let text = read_playlist(&cursor, until)?;
+        match hls::parse(&text, &cursor)? {
+            hls::PlaylistNext::Segment { url, duration_ms } => return Ok((url, duration_ms)),
+            hls::PlaylistNext::Playlist(next) => cursor = next,
+        }
+    }
+    Err("HLS playlists nested too deep".into())
+}
+
 /// Open `url` and report what it holds. `Err` carries a short reason for the log (never the URL,
 /// whose query may be a signature).
 pub fn probe_url(url: &str, deadline: std::time::Duration) -> Result<MediaProbe, String> {
@@ -370,12 +414,23 @@ pub fn probe_url(url: &str, deadline: std::time::Duration) -> Result<MediaProbe,
         }
     }
     ensure_registered();
-    let until = std::time::Instant::now() + deadline;
+    let until = Instant::now() + deadline;
+    // HLS is the one shape libavformat here cannot open: no HLS demuxer, no child-URL protocol.
+    // Read the manifest ourselves and probe one of its MPEG-TS segments instead. The player still
+    // gets the original `.m3u8` to play — this is only what the decision is decided from.
+    let is_hls = hls::is_hls(url);
+    let (source_url, hls_duration_ms) = if is_hls {
+        let (segment, duration) = hls_segment(url, until)?;
+        plx_base::eventlog::log("nuvio: probe HLS manifest — segment handed to libavformat");
+        (segment, duration)
+    } else {
+        (url.to_string(), 0i64)
+    };
     // A private transfer: never the player's ACTIVE one, so a probe beside a playing stream cannot
     // be woken by (or wake) the movie's teardown. Its abort handle is not needed — the deadline
     // bounds every read.
     let (src, _abort) =
-        ProbeSource::open_private(url, 0).map_err(|e| format!("open failed: {e:?}"))?;
+        ProbeSource::open_private(&source_url, 0).map_err(|e| format!("open failed: {e:?}"))?;
     let size = src.size();
     let mut io = Box::new(ProbeIo {
         src,
@@ -422,7 +477,10 @@ pub fn probe_url(url: &str, deadline: std::time::Duration) -> Result<MediaProbe,
             return Err("find_stream_info failed".into());
         }
         let mut out = MediaProbe {
-            format: {
+            format: if is_hls {
+                // The segment is MPEG-TS; the stream the viewer will play is the manifest.
+                "hls".into()
+            } else {
                 let ifmt = (*fmt).iformat as *const *const c_char;
                 if ifmt.is_null() || (*ifmt).is_null() {
                     String::new()
@@ -432,7 +490,11 @@ pub fn probe_url(url: &str, deadline: std::time::Duration) -> Result<MediaProbe,
                         .into_owned()
                 }
             },
-            duration_ms: fmt_duration(fmt).max(0) / 1000,
+            duration_ms: if is_hls {
+                hls_duration_ms
+            } else {
+                fmt_duration(fmt).max(0) / 1000
+            },
             size,
             ..MediaProbe::default()
         };

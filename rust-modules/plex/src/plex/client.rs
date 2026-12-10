@@ -30,6 +30,12 @@ use std::sync::RwLock;
 /// without the CRLF the raw socket used to want (each transport frames its own headers now).
 use crate::http::ACCEPT_JSON;
 
+// Fork Nuvio: third-party playback URLs (addon HLS, CDN segments) need the scheme's default
+// port where a PMS URL has always meant 32400. The policy is fork-owned; this file only routes
+// through it.
+#[path = "nuvio_stream_url.rs"]
+mod nuvio;
+
 /// A deadline-bearing JSON request after the client has applied the HTTP-success and parser
 /// contract. The completed response remains attached even when it is non-2xx or malformed; the
 /// route can therefore classify it without consulting a clock after the fact.
@@ -1155,6 +1161,9 @@ impl StreamUrl {
     /// instead of wrapping into one nobody wrote down.
     pub fn parse(url: &str) -> StreamUrl {
         let (origin, path) = super::origin::split(url);
+        // Fork Nuvio: an addon's portless https URL means 443, not the PMS default 32400
+        // (see `nuvio_stream_url`). A URL that writes a port is untouched.
+        let origin = nuvio::public_origin(url, origin);
         StreamUrl {
             origin,
             path: if path.is_empty() {

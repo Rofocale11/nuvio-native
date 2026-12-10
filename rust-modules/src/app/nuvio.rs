@@ -425,7 +425,17 @@ pub(crate) fn boot() {
         let need_server = settings.enable_torrents && settings.torrent_server.is_none();
         let boot_store = store.clone();
         let _ = plx_base::task::spawn("nuvio-boot", move || {
-            if fresh_import {
+            // A row whose manifest never arrived is kept, so the user's list survives a flaky
+            // addon, as a stub carrying only its name and no catalogs — and the set is what Home
+            // and Live TV build from, so nothing would ever ask for it again. That is how the
+            // stable install lost its live addons: an import's manifest fetch failed once, every
+            // later boot served `catalogs: []`, and Live TV read an empty lineup with no error
+            // anywhere. Re-fetch whenever a boot still holds a stub, not only after an import.
+            let stubbed = addons.snapshot().addons.iter().any(|a| a.manifest.id.is_empty());
+            if stubbed {
+                log("nuvio: addon manifest missing — re-fetching the set");
+            }
+            if fresh_import || stubbed {
                 let mut set = (*addons.snapshot()).clone();
                 if set.refresh_manifests(std::time::Duration::from_secs(20)) > 0 {
                     let _ = save_addons(&set, &addons_path);

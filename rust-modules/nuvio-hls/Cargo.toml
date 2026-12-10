@@ -1,0 +1,20 @@
+[package]
+name = "plx_nuvio_hls"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Fork-owned HLS elementary-stream helpers: HEVC Annex-B access units, AC-3/E-AC-3 frame timing and the fMP4 init/segment join."
+repository = "https://github.com/GLinnik21/plx-native"
+publish = false
+
+[package.metadata.plx]
+mount = "nuvio_hls"
+
+[lib]
+name = "plx_nuvio_hls"
+crate-type = ["rlib"]
+
+[dependencies]
+
+[lints]
+workspace = true

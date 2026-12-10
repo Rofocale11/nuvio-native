@@ -52,6 +52,16 @@ fn mkv_and_mp4_parts_are_direct_playable() {
         part_is_streamable("/library/parts/1/2/file.mpd?x=1"),
         "the query must not defeat the .mpd gate"
     );
+    // Fork Nuvio: live-sports HLS parts reach the app's own segmented demuxer directly, so a
+    // .m3u8 must not be sent to the shim's non-existent `start.mkv` transcoder.
+    assert!(
+        part_is_streamable("/library/parts/1/2/file.m3u8"),
+        "HLS is streamable by the feed demuxer"
+    );
+    assert!(
+        part_is_streamable("/library/parts/1/2/file.m3u8?x=1"),
+        "the query must not defeat the .m3u8 gate"
+    );
     assert!(
         !part_is_streamable("/library/parts/1/2/movie.mov"),
         "mov still remuxes"

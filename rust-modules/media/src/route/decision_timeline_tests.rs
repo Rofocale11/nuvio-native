@@ -1427,14 +1427,46 @@ fn assert_live_conversion(video: &str, audio: &str, no_video_copy: bool) {
     assert!(profile.contains("videoCodec%3Dh264%26audioCodec%3Daac"), "{profile}");
 }
 
+/// **Fork Nuvio: an HLS channel's AC-3 plays as it is.** Upstream converted it to AAC because the
+/// HLS reader took AAC alone; this fork's segment loop forwards AC-3 and E-AC-3 frames unchanged
+/// (`play-feed/src/ff.rs`, `nuvio-hls/src/audio.rs`), so a television whose own table decodes AC-3
+/// gets the channel's original audio. The conversion rung still covers a codec the reader cannot
+/// take, which `live_mpeg2_converts_to_h264_aac` keeps proving.
 #[test]
-fn live_h264_ac3_converts_to_the_readers_aac_output() {
-    assert_live_conversion("h264", "ac3", false);
+fn live_h264_ac3_plays_directly_because_the_reader_takes_ac3() {
+    let mut ps = PlaybackSession::IDLE;
+    let _guard = fresh_registry(&mut ps);
+    let (port, _rx) = live_pms_with_codecs(false, "h264", "ac3");
+    let sid = plx_plex::plex::register_for_test("live-codecs", "127.0.0.1", port, "tok", "cid");
+    let mut env = ResolveEnv::snapshot(&ps, plx_data::stores::metadata::MetadataStore::default().view(), sid, "");
+    let mut caps = (*env.caps).clone();
+    caps.audio = "aac,ac3,eac3".into();
+    env.caps = std::sync::Arc::new(caps);
+    env.live = Some(LiveTune { dvr: "7".into(), channel: "C101.242.ersatztv.org".into() });
+    let plan = build_stream(&plx_base::task::OffFrame::for_test(), "", "", "", "", &env);
+    assert!(plan.source_decodable, "the HLS reader takes AC-3 now");
+    assert!(plan.url.contains("cid-live/index.m3u8?"), "{}", plan.url);
+    assert_eq!((plan.vcodec.as_str(), plan.acodec.as_str()), ("h264", "ac3"));
 }
 
+/// **Fork Nuvio: HEVC direct-plays.** The reader frames HEVC itself (`nuvio-hls/src/hevc.rs`, VPS/
+/// SPS/PPS carried across a cut), so a television that decodes HEVC is no longer sent a transcode
+/// whose video copy the old contract had to forbid.
 #[test]
-fn live_hevc_aac_refuses_video_copy_even_when_the_tv_decodes_hevc() {
-    assert_live_conversion("hevc", "aac", true);
+fn live_hevc_aac_plays_directly_because_the_reader_frames_hevc() {
+    let mut ps = PlaybackSession::IDLE;
+    let _guard = fresh_registry(&mut ps);
+    let (port, _rx) = live_pms_with_codecs(false, "hevc", "aac");
+    let sid = plx_plex::plex::register_for_test("live-codecs", "127.0.0.1", port, "tok", "cid");
+    let mut env = ResolveEnv::snapshot(&ps, plx_data::stores::metadata::MetadataStore::default().view(), sid, "");
+    let mut caps = (*env.caps).clone();
+    caps.hevc = true;
+    env.caps = std::sync::Arc::new(caps);
+    env.live = Some(LiveTune { dvr: "7".into(), channel: "C101.242.ersatztv.org".into() });
+    let plan = build_stream(&plx_base::task::OffFrame::for_test(), "", "", "", "", &env);
+    assert!(plan.source_decodable, "the HLS reader frames HEVC now");
+    assert!(plan.url.contains("cid-live/index.m3u8?"), "{}", plan.url);
+    assert_eq!((plan.vcodec.as_str(), plan.acodec.as_str()), ("hevc", "aac"));
 }
 
 #[test]
@@ -1737,7 +1769,8 @@ fn a_forced_live_channel_plays_the_original_or_refuses_without_a_conversion() {
         ("mpeg2video", "ac3", ForcedFailure::Video),
         // A decision that names only the video still names a cut the reader cannot take.
         ("mpeg2video", "", ForcedFailure::Video),
-        ("h264", "ac3", ForcedFailure::Audio { codec: "Dolby Digital".into() }),
+        // Fork Nuvio: h264 + AC-3 is no longer a refused cut — the HLS reader forwards AC-3, so
+        // that pair plays (the test below this loop covers it).
     ] {
         let (plan, requests) = live_plan_under(DirectPlayMode::Forced, false, video, audio);
         assert_eq!(plan.verdict, Some(PlayVerdict::Forced(failure)), "{video}/{audio}");

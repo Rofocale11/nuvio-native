@@ -908,7 +908,54 @@ pub fn apply_with(media: &mut Value, p: &ProbeInfo, pref: &AudioLanguage) {
         media["Part"][0]["size"] = json!(p.size);
     }
     media["Part"][0]["container"] = json!(p.container);
+    // The key's extension is not decoration: the PLAYER routes by it. `play-feed` engages its
+    // segmented HLS demuxer only on a path ending `.m3u8` (`hls: segmented demux start`), and the
+    // route's own streamable-container check reads the same name. A key left at the pre-probe
+    // guess therefore contradicts the container beside it, and the stream is handed to the TV
+    // pipeline as a container it is not: `container_of` answers `mkv` for an addon URL with no
+    // file name, so a live HLS channel reached the pipeline as Matroska and refused to start.
+    if let Some(ext) = part_ext(&p.container) {
+        let key = media["Part"][0]["key"].as_str().unwrap_or_default().to_string();
+        if let Some(rewritten) = with_part_ext(&key, ext) {
+            media["Part"][0]["key"] = json!(rewritten);
+        }
+    }
     media["Part"][0]["Stream"] = Value::Array(streams);
+}
+
+/// The file extension a probed container is served under; `None` for a container this fork has no
+/// spelling for, which leaves the key exactly as the addon's own naming produced it.
+fn part_ext(container: &str) -> Option<&'static str> {
+    Some(match container {
+        "hls" => "m3u8",
+        "mkv" => "mkv",
+        "mp4" => "mp4",
+        "webm" => "webm",
+        "ts" => "ts",
+        "avi" => "avi",
+        "mov" => "mov",
+        _ => return None,
+    })
+}
+
+/// `…/file.mkv?query` → `…/file.m3u8?query`. Only a name that already ends in a media extension is
+/// rewritten, so a Part key that names no file keeps whatever it had.
+fn with_part_ext(key: &str, ext: &str) -> Option<String> {
+    const KNOWN: [&str; 10] = [
+        "mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "m3u8", "mpd",
+    ];
+    let (plain, query) = match key.split_once('?') {
+        Some((plain, query)) => (plain, Some(query)),
+        None => (key, None),
+    };
+    let (stem, old) = plain.rsplit_once('.')?;
+    if !KNOWN.iter().any(|known| old.eq_ignore_ascii_case(known)) {
+        return None;
+    }
+    Some(match query {
+        Some(query) => format!("{stem}.{ext}?{query}"),
+        None => format!("{stem}.{ext}"),
+    })
 }
 
 #[cfg(test)]
@@ -1361,5 +1408,49 @@ mod tests {
         assert_eq!(m["Part"][0]["Stream"][0]["DOVIProfile"], 8);
         p.audio.retain(|a| !a.decodable);
         assert!(refusal(&p).unwrap().contains("TrueHD"));
+    }
+
+    /// A live addon channel whose URL names no file is ranked as `mkv` — `container_of` has
+    /// nothing to guess from — and the probe is what finds out it is HLS. The Part key must follow
+    /// the probe: the player picks its segmented HLS demuxer by that `.m3u8` path, so a key left
+    /// at `.mkv` sent a live channel to the TV pipeline as Matroska and it refused to start.
+    #[test]
+    fn a_probed_part_key_takes_the_extension_of_what_the_stream_really_is() {
+        let mut p = ProbeInfo {
+            container: "hls".into(),
+            video: Some(Video {
+                codec: "h264".into(),
+                width: 1280,
+                height: 720,
+                fps: 25.0,
+                bit_depth: 8,
+                ..Default::default()
+            }),
+            video_decodable: true,
+            audio: vec![Audio {
+                codec: "aac".into(),
+                channels: 2,
+                decodable: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut m = json!({"container": "mkv", "Part": [{"id": 7, "key": "/library/parts/7000/0/file.mkv?x=1", "container": "mkv"}]});
+        apply(&mut m, &p);
+        assert_eq!(m["container"], "hls");
+        assert_eq!(m["Part"][0]["key"], "/library/parts/7000/0/file.m3u8?x=1");
+        assert_eq!(m["Part"][0]["container"], "hls");
+        p.container = "mp4".into();
+        let mut m = json!({"Part": [{"id": 7, "key": "/library/parts/7000/0/file.mkv", "container": "mkv"}]});
+        apply(&mut m, &p);
+        assert_eq!(m["Part"][0]["key"], "/library/parts/7000/0/file.mp4");
+        // A key that already says what the stream is is left alone, and so is one that names no file.
+        p.container = "hls".into();
+        let mut m = json!({"Part": [{"id": 7, "key": "/library/parts/7000/0/file.m3u8"}]});
+        apply(&mut m, &p);
+        assert_eq!(m["Part"][0]["key"], "/library/parts/7000/0/file.m3u8");
+        let mut m = json!({"Part": [{"id": 7, "key": "/library/parts/7000/0/file"}]});
+        apply(&mut m, &p);
+        assert_eq!(m["Part"][0]["key"], "/library/parts/7000/0/file", "nothing to rename");
     }
 }

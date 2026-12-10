@@ -2,14 +2,23 @@
 //!
 //! This deliberately is not a general HLS implementation. It accepts one master variant and
 //! growing MPEG-TS media playlists, and rejects every feature that would change how bytes must be
-//! assembled before they reach the demuxer (encryption, byte ranges, fMP4 maps and
-//! discontinuities). URI resolution is also part of the parser: every child stays on the source
+//! assembled before they reach the demuxer (encryption, byte ranges and fMP4 maps). URI resolution
+//! is also part of the parser: every child stays on the source
 //! PMS origin, so a playlist cannot turn the media worker into an arbitrary URL fetcher.
+//! Fork Nuvio: `#EXT-X-DISCONTINUITY` is accepted as the timing hint RFC 8216 makes it — a
+//! live addon channel emits one at every ad break and encoder restart, so rejecting the tag
+//! refused every such channel before a byte was read.
 use plx_playback_contract::MediaTimeMs;
 use plx_net::net::origin::{self, Origin};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
+
+// Fork Nuvio: addon-backed playlists differ from the PMS shape at three policy points
+// (credential, variant ladder, optional media sequence). Those live in their own file so an
+// upstream merge reconciles only the branches that call in here.
+#[path = "hls_nuvio.rs"]
+pub(crate) mod nuvio;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Resource {
@@ -24,7 +33,14 @@ pub struct Resource {
 /// playlist values and their `Debug` output can never become a credential store.
 #[derive(Clone, PartialEq, Eq)]
 pub struct InheritedAuth {
-    token_pair: String,
+    // Fork Nuvio: `None` for an addon-backed master with no Plex credential at all (the
+    // public third-party playlists Nuvio streams come from); upstream's `capture` only ever
+    // produced `Some`.
+    token_pair: Option<String>,
+    // Fork Nuvio: the origin the credential belongs to. The addon-backed shim serves a
+    // `.m3u8` Part on the loopback origin and answers `302` to a third-party CDN, and a token must
+    // not follow a playlist to another origin.
+    origin: Origin,
 }
 
 fn is_token_pair(pair: &str) -> bool {
@@ -54,17 +70,27 @@ impl InheritedAuth {
             return Err(Error::MultipleCredentials);
         }
         Ok(Self {
-            token_pair: token_pair.to_owned(),
+            token_pair: Some(token_pair.to_owned()),
+            origin: master.origin.clone(),
         })
     }
 
     /// A request path for the same-origin transport. A playlist may repeat the route credential,
     /// but it may not replace it with another value.
     pub fn request_path(&self, resource: &Resource) -> Result<String, Error> {
+        // Fork Nuvio: no credential at all, or a request for another origin (the redirect a
+        // Nuvio Part answers), is asked for exactly as written. The token stays on its origin.
+        let Some(token_pair) = self
+            .token_pair
+            .as_deref()
+            .filter(|_| resource.origin == self.origin)
+        else {
+            return Ok(resource.path.clone());
+        };
         if let Some((_, query)) = resource.path.split_once('?') {
             let mut found = query.split('&').filter(|pair| is_token_pair(pair));
             if let Some(pair) = found.next() {
-                if pair != self.token_pair {
+                if pair != token_pair {
                     return Err(Error::CredentialChanged);
                 }
                 if found.next().is_some() {
@@ -78,7 +104,7 @@ impl InheritedAuth {
         } else {
             '?'
         };
-        Ok(format!("{}{separator}{}", resource.path, self.token_pair))
+        Ok(format!("{}{separator}{token_pair}", resource.path))
     }
 }
 
@@ -308,6 +334,38 @@ impl Resource {
             format!("{}{}", &base_path[..=slash], reference),
         )
     }
+
+    /// Resolve one URI for a playlist that is NOT the PMS's own — an addon or CDN's.
+    ///
+    /// Fork Nuvio: a live channel's master, its media playlist and its segments routinely sit
+    /// on different CDN hosts, and upstream's same-origin rule refused the whole channel
+    /// ("playlist URI changes origin") before a segment was ever fetched. Credentials are not
+    /// loosened by this: a [`Resource`] never holds the token and
+    /// [`InheritedAuth::request_path`] still only attaches it to an origin the grant allows.
+    pub fn resolve_foreign(&self, reference: &str) -> Result<Self, Error> {
+        validate_uri_text(reference)?;
+        if reference.is_empty() || reference.starts_with('?') {
+            return Err(Error::InvalidUri("URI has no path"));
+        }
+        if let Some(rest) = reference.strip_prefix("//") {
+            let scheme = if self.origin.is_tls() { "https" } else { "http" };
+            return absolute_resource(&format!("{scheme}://{rest}"));
+        }
+        if has_scheme(reference) {
+            return absolute_resource(reference);
+        }
+        self.resolve(reference)
+    }
+}
+
+/// An absolute HTTP(S) URL as a [`Resource`] on its own origin, for [`Resource::resolve_foreign`].
+fn absolute_resource(url: &str) -> Result<Resource, Error> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(Error::InvalidUri("unsupported URI scheme"));
+    }
+    let origin = Origin::parse(url).ok_or(Error::InvalidUri("malformed absolute URI"))?;
+    let (_, path) = origin::split(url);
+    Resource::new(origin, if path.is_empty() { "/" } else { path })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -617,6 +675,16 @@ pub fn is_media_playlist(text: &str) -> bool {
 }
 
 pub fn parse_master(source: &Resource, text: &str) -> Result<MasterPlaylist, Error> {
+    parse_master_with(source, text, false)
+}
+
+/// [`parse_master`] for an addon/CDN master: a variant may live on another origin and need not
+/// advertise itself with an `.m3u8` name (see [`Resource::resolve_foreign`]).
+pub(crate) fn parse_master_foreign(source: &Resource, text: &str) -> Result<MasterPlaylist, Error> {
+    parse_master_with(source, text, true)
+}
+
+fn parse_master_with(source: &Resource, text: &str, foreign: bool) -> Result<MasterPlaylist, Error> {
     let lines = playlist_lines(text)?;
     let mut version = None;
     let mut independent_segments = false;
@@ -642,9 +710,8 @@ pub fn parse_master(source: &Resource, text: &str) -> Result<MasterPlaylist, Err
                 );
             }
             if let Some(value) = line.strip_prefix("#EXT-X-STREAM-INF:") {
-                if variant.is_some() {
-                    return Err(Error::MultipleVariants);
-                }
+                // Fork Nuvio: an addon master is a full ABR ladder where upstream's PMS
+                // master lists exactly one variant; the ladder policy is `nuvio::prefers`.
                 pending_bandwidth = Some(parse_variant_bandwidth(value, line_no)?);
             } else if let Some(value) = line.strip_prefix("#EXT-X-VERSION:") {
                 set_once(
@@ -675,11 +742,19 @@ pub fn parse_master(source: &Resource, text: &str) -> Result<MasterPlaylist, Err
             line: line_no,
             reason: "URI has no EXT-X-STREAM-INF",
         })?;
-        if variant.is_some() {
-            return Err(Error::MultipleVariants);
+        // Fork Nuvio: keep the highest-bandwidth variant of an addon ladder instead of
+        // refusing the master (see `hls_nuvio::prefers`).
+        if !nuvio::prefers(variant.as_ref(), bandwidth) {
+            continue;
         }
-        let resource = source.resolve(line)?;
-        if !path_without_query(&resource.path).ends_with(".m3u8") {
+        let resource = if foreign {
+            source.resolve_foreign(line)?
+        } else {
+            source.resolve(line)?
+        };
+        // Fork Nuvio: an external variant URI is whatever the CDN uses; the child is read as
+        // a playlist next and a wrong one is refused there. The PMS's own rfocale still names it.
+        if !foreign && !path_without_query(&resource.path).ends_with(".m3u8") {
             return Err(Error::ChildIsNotPlaylist);
         }
         variant = Some(Variant {
@@ -702,6 +777,16 @@ pub fn parse_master(source: &Resource, text: &str) -> Result<MasterPlaylist, Err
 }
 
 pub fn parse_media(source: &Resource, text: &str) -> Result<MediaPlaylist, Error> {
+    parse_media_with(source, text, false)
+}
+
+/// [`parse_media`] for an addon/CDN playlist: a segment may live on another origin, and may carry
+/// no `.ts` extension at all (see [`Resource::resolve_foreign`]).
+pub(crate) fn parse_media_foreign(source: &Resource, text: &str) -> Result<MediaPlaylist, Error> {
+    parse_media_with(source, text, true)
+}
+
+fn parse_media_with(source: &Resource, text: &str, foreign: bool) -> Result<MediaPlaylist, Error> {
     let lines = playlist_lines(text)?;
     let mut version = None;
     let mut target_duration = None;
@@ -789,12 +874,12 @@ pub fn parse_media(source: &Resource, text: &str) -> Result<MediaPlaylist, Error
                     return malformed(line_no, "two program date-times precede one segment");
                 }
             } else if let Some(value) = line.strip_prefix("#EXTINF:") {
-                if target_duration.is_none() || media_sequence.is_none() {
-                    return malformed(
-                        line_no,
-                        "target duration and media sequence must precede segments",
-                    );
+                if target_duration.is_none() {
+                    return malformed(line_no, "target duration must precede segments");
                 }
+                // Fork Nuvio: `#EXT-X-MEDIA-SEQUENCE` is optional (RFC 8216 §4.3.3.2 makes
+                // its absence mean zero). PMS always writes it; a plain CDN VOD playlist does not.
+                media_sequence.get_or_insert(0);
                 pending_duration = Some(parse_extinf(value, line_no)?);
             } else if line == "#EXT-X-INDEPENDENT-SEGMENTS" {
                 if std::mem::replace(&mut independent_segments, true) {
@@ -813,9 +898,21 @@ pub fn parse_media(source: &Resource, text: &str) -> Result<MediaPlaylist, Error
                 return malformed(line_no, "duplicate header");
             } else if let Some(feature) = forbidden_feature(line) {
                 return Err(Error::UnsupportedFeature(feature));
-            } else if line.starts_with("#EXT") {
+            } else if tag_name(line).starts_with("#EXT-X-") {
+                // Fork Nuvio: RFC 8216 §4.3.1 says a client MUST ignore an unrecognised tag, and
+                // addon live CDNs emit several (`#EXT-X-ELE_RATING`, `#EXT-X-PUBLISHED-TIME`,
+                // discontinuity markers, …). Upstream's strict `UnsupportedTag` rejected the whole
+                // media playlist for them. `forbidden_feature` already ran above, so encryption,
+                // byte ranges and fMP4 maps are still refused by name; only hints reach here.
+            } else if line.starts_with("#EXT") && !foreign {
                 return Err(Error::UnsupportedTag(tag_name(line).to_owned()));
             }
+            // Fork Nuvio: a foreign playlist's remaining `#EXT…` tags are hints too, not
+            // structure: live CDNs splice `#EXT-OATCLS-SCTE35` ad markers into the window
+            // mid-stream, and rejecting the whole playlist for one killed playback minutes in
+            // (device log: `media rejected: unsupported HLS tag #EXT-OATCLS-SCTE35`, then
+            // `demux failed`). The MUST-ignore in RFC 8216 §4.3.1 covers unrecognised tags
+            // generally; only the PMS's own playlists keep upstream's strict refusal.
             continue;
         }
 
@@ -827,11 +924,23 @@ pub fn parse_media(source: &Resource, text: &str) -> Result<MediaPlaylist, Error
             .expect("EXTINF gate established the media sequence")
             .checked_add(segments.len() as u64)
             .ok_or(Error::SequenceOverflow)?;
-        let resource = source.resolve(line)?;
-        if !path_without_query(&resource.path)
-            .to_ascii_lowercase()
-            .ends_with(".ts")
-        {
+        let resource = if foreign {
+            source.resolve_foreign(line)?
+        } else {
+            source.resolve(line)?
+        };
+        let name = path_without_query(&resource.path).to_ascii_lowercase();
+        // Fork Nuvio: a live CDN's segments usually end `.ts`, but plenty carry no extension;
+        // what the HLS demuxer cannot read is fragmented MP4, which the `#EXT-X-MAP` rule refuses
+        // by name. The PMS's own output keeps the strict `.ts` name it always had.
+        let is_mpeg_ts = if foreign {
+            ![".m4s", ".mp4", ".m4v", ".m4a", ".webm"]
+                .iter()
+                .any(|ext| name.ends_with(ext))
+        } else {
+            name.ends_with(".ts")
+        };
+        if !is_mpeg_ts {
             return Err(Error::SegmentIsNotMpegTs);
         }
         segments.push(Segment {
@@ -1091,7 +1200,6 @@ fn forbidden_feature(line: &str) -> Option<&'static str> {
         "#EXT-X-KEY" | "#EXT-X-SESSION-KEY" => Some("encrypted segments"),
         "#EXT-X-BYTERANGE" => Some("byte-range segments"),
         "#EXT-X-MAP" => Some("fMP4 initialization map"),
-        "#EXT-X-DISCONTINUITY" | "#EXT-X-DISCONTINUITY-SEQUENCE" => Some("discontinuities"),
         _ => None,
     }
 }
@@ -1450,6 +1558,56 @@ mod tests {
         );
     }
 
+    /// A live addon channel's master, media playlist and segments routinely sit on different CDN
+    /// hosts, and its segments need not be named `.ts`. The same-origin refusal made every such
+    /// channel fail with "playlist URI changes origin" before a byte was fetched; the PMS's own
+    /// playlists keep that rule and are parsed by `parse_*`, never by the foreign pair.
+    #[test]
+    fn a_foreign_playlist_may_name_its_segments_on_another_origin() {
+        let at = source("/channel/index.m3u8");
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:3\n\
+                    #EXTINF:4.0,\nhttps://cdn2.example/live/chunk3\n";
+        assert_eq!(parse_media(&at, text), Err(Error::CrossOrigin));
+        let media = parse_media_foreign(&at, text).unwrap();
+        assert_eq!(media.segments.len(), 1);
+        assert_eq!(media.segments[0].sequence, 3);
+        assert_eq!(media.segments[0].resource.path, "/live/chunk3");
+        assert_ne!(
+            media.segments[0].resource.origin, at.origin,
+            "the segment keeps the CDN's own origin"
+        );
+        // A protocol-relative reference resolves against the base's transport.
+        let media = parse_media_foreign(
+            &at,
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n\
+             #EXTINF:4.0,\n//cdn3.example/x/00000.ts\n",
+        )
+        .unwrap();
+        assert_eq!(media.segments[0].resource.path, "/x/00000.ts");
+        assert_ne!(media.segments[0].resource.origin, at.origin);
+        // What the demuxer cannot read is still refused by name.
+        assert_eq!(
+            parse_media_foreign(
+                &at,
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n\
+                 #EXTINF:4.0,\nhttps://cdn2.example/live/00000.m4s\n",
+            ),
+            Err(Error::SegmentIsNotMpegTs)
+        );
+    }
+
+    #[test]
+    fn a_foreign_master_may_name_its_variant_on_another_origin() {
+        let at = source("/channel/master.m3u8");
+        let text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=3000000\n\
+                    https://cdn4.example/out/v1/abc/index\n";
+        assert_eq!(parse_master(&at, text), Err(Error::CrossOrigin));
+        let master = parse_master_foreign(&at, text).unwrap();
+        assert_eq!(master.variant.bandwidth, 3_000_000);
+        assert_eq!(master.variant.resource.path, "/out/v1/abc/index");
+        assert_ne!(master.variant.resource.origin, at.origin);
+    }
+
     #[test]
     fn overlapping_refreshes_emit_each_sequence_once_and_keep_endlist_sticky() {
         let first = media("/session/index.m3u8", 7, &["00007.ts", "00008.ts"], false);
@@ -1561,12 +1719,27 @@ mod tests {
     }
 
     #[test]
-    fn multiple_variants_are_rejected() {
-        let result = parse_master(
+    fn a_multi_variant_master_keeps_its_highest_bandwidth_variant() {
+        // Fork Nuvio: addon masters are ABR ladders; see `hls_nuvio::prefers`.
+        let master = parse_master(
             &source("/start.m3u8"),
             "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000\nb.m3u8\n",
-        );
-        assert_eq!(result, Err(Error::MultipleVariants));
+        )
+        .unwrap();
+        assert_eq!(master.variant.bandwidth, 2000);
+        assert_eq!(master.variant.resource.path, "/b.m3u8");
+    }
+
+    #[test]
+    fn a_media_playlist_without_a_media_sequence_starts_at_zero() {
+        // Fork Nuvio: RFC 8216 makes the tag optional; CDN VOD playlists omit it.
+        let media = parse_media(
+            &source("/x36xhzz/url_8/hd.m3u8"),
+            "#EXTM3U\n#EXT-X-TARGETDURATION:11\n#EXTINF:10.000,\nurl_590/hd.ts\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+        assert_eq!(media.media_sequence, 0);
+        assert_eq!(media.segments[0].sequence, 0);
     }
 
     #[test]
@@ -1578,8 +1751,6 @@ mod tests {
             ),
             ("#EXT-X-BYTERANGE:1000@0", "byte-range segments"),
             ("#EXT-X-MAP:URI=\"init.mp4\"", "fMP4 initialization map"),
-            ("#EXT-X-DISCONTINUITY", "discontinuities"),
-            ("#EXT-X-DISCONTINUITY-SEQUENCE:4", "discontinuities"),
         ];
         for (tag, feature) in cases {
             let text = format!(
@@ -1591,6 +1762,24 @@ mod tests {
                 "{tag}"
             );
         }
+    }
+
+    /// A live channel marks an ad break or an encoder restart with `#EXT-X-DISCONTINUITY`, and
+    /// every such channel was refused with "unsupported HLS feature: discontinuities" before a
+    /// byte was read. RFC 8216 makes the tag a timing hint; the feed's access-unit gap tolerance
+    /// re-anchors the clock at the jump, so the playlist reads like any other.
+    #[test]
+    fn a_live_playlist_marks_discontinuities_without_being_rejected() {
+        let media = parse_media(
+            &source("/channel/index.m3u8"),
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:7\n\
+             #EXT-X-DISCONTINUITY-SEQUENCE:2\n#EXTINF:4.0,\nseg7.ts\n\
+             #EXT-X-DISCONTINUITY\n#EXTINF:4.0,\nseg8.ts\n",
+        )
+        .unwrap();
+        assert_eq!(media.media_sequence, 7);
+        assert_eq!(media.segments.len(), 2);
+        assert_eq!(media.segments[1].sequence, 8);
     }
 
     #[test]
@@ -1616,13 +1805,48 @@ mod tests {
                 Error::Malformed { line: 4, reason: "invalid EXTINF duration" },
             ),
             (
-                "#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PART:DURATION=1,URI=\"part.ts\"\n",
-                Error::UnsupportedTag("#EXT-X-PART".into()),
+                "#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTPUBLISHED:1\n",
+                Error::UnsupportedTag("#EXTPUBLISHED".into()),
             ),
         ];
         for (text, expected) in cases {
             assert_eq!(parse_media(&base, text), Err(expected));
         }
+    }
+
+    /// RFC 8216 §4.3.1 says an unrecognised `#EXT-X-` tag is a hint to ignore. Real live CDNs
+    /// emit `#EXT-X-PUBLISHED-TIME` and LL-HLS `#EXT-X-PART` beside full segments; the segments
+    /// still read. Only tags that change how bytes are assembled (encryption, byte ranges, fMP4
+    /// maps) are refused, by `forbidden_feature` before this branch.
+    #[test]
+    fn unknown_ext_x_hint_tags_are_ignored() {
+        let media = parse_media(
+            &source("/channel/index.m3u8"),
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:9\n\
+             #EXT-X-PUBLISHED-TIME:2026-12-07T18:12:33Z\n\
+             #EXT-X-PART:DURATION=1,URI=\"part.ts\"\n#EXTINF:4.0,\nseg9.ts\n",
+        )
+        .unwrap();
+        assert_eq!(media.media_sequence, 9);
+        assert_eq!(media.segments.len(), 1);
+    }
+
+    /// A live CDN splices `#EXT-OATCLS-SCTE35` ad markers into the window mid-stream; the
+    /// foreign reader ignores the tag and keeps reading segments (device log 2026-12-10:
+    /// `media rejected: unsupported HLS tag #EXT-OATCLS-SCTE35` ended a channel minutes in).
+    /// The PMS's own strict reader still refuses it.
+    #[test]
+    fn foreign_playlists_ignore_non_ext_x_hint_tags() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:41\n\
+                    #EXT-OATCLS-SCTE35:/DClAAAAAAAA//wFAAAMAAOP8cA==\n\
+                    #EXTINF:6.0,\nseg41.ts\n#EXTINF:6.0,\nseg42.ts\n";
+        let media = parse_media_foreign(&source("/channel/index.m3u8"), text).unwrap();
+        assert_eq!(media.media_sequence, 41);
+        assert_eq!(media.segments.len(), 2);
+        assert_eq!(
+            parse_media(&source("/channel/index.m3u8"), text),
+            Err(Error::UnsupportedTag("#EXT-OATCLS-SCTE35".to_owned()))
+        );
     }
 
     #[test]

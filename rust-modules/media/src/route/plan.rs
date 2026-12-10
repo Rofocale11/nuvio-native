@@ -5205,10 +5205,16 @@ pub(super) fn part_is_streamable(part_key: &str) -> bool {
     // upstream merge dropped this arm, so the planner sent trailers to `/transcode/universal/start.mkv`
     // — a server the loopback shim does not implement — and every trailer died on a 90-byte
     // "no transcoder" body before the DASH demux was ever reached.
+    // Fork Nuvio: the addon-backed shim serves live sports as HLS playlists, and this app's
+    // own buffer-feed demuxer reads `.m3u8` (`plx_play_feed::hls`). Upstream's PMS would transcode
+    // them, but the loopback shim has no transcoder: without this arm the route asked it for
+    // `start.mkv`, got the 90-byte "no transcoder" body, and every live stream failed before the
+    // demuxer was reached. The probe reads one segment so the Load still names real codecs.
     name.ends_with(".mkv")
         || name.ends_with(".mp4")
         || name.ends_with(".m4v")
         || name.ends_with(".mpd")
+        || name.ends_with(".m3u8")
 }
 
 /// The file name a Part key ends in, without its query.

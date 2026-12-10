@@ -78,7 +78,16 @@ and the control-plane decision request has a 120 s deadline for a Plex server �
 shim decision it is **30 s, deadline-only** (no silence watchdog), as below. A probe failure
 (`Err`) means "not playable here" (unsupported
 container — the bundled FFmpeg demuxes only Matroska/WebM, MP4/MOV, MPEG-TS and raw H.264/HEVC —
-or unreachable); say so instead of starting the player.
+or unreachable); say so instead of starting the player. An **HLS manifest** is the exception the
+bundled FFmpeg does not cover: the probe recognizes `#EXTM3U` with the private curl transport,
+picks the highest-bandwidth variant and probes its first MPEG-TS segment (`nuvio-probe/src/hls.rs`),
+and publishes that codec/track record like any other file. The route then direct-plays the
+playlist (`part_is_streamable` accepts a `.m3u8` Part) and the Feed's segmented-HLS demux reads
+the CDN's segments, its children resolving onto the variant's own origin. MPEG-TS HLS is read
+with H.264 or HEVC video and AAC, AC-3 or E-AC-3 audio; CMAF/fMP4 HLS is refused by name. An
+AES-128 movie playlist is refused on this direct path — the player reads the CDN's playlist
+itself — while Live TV's shim proxy decrypts AES-128 segments before serving them (see the Live TV
+paragraph in `MERGE-AUDIT.md`).
 
 The probe also **pre-warms** slow sources: a cold torrent takes far longer than the player's 15 s
 plaintext header timeout (`stream.rs MEDIA_RECV_TIMEOUT_MS`) and curl's 30 s low-speed floor. The

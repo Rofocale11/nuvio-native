@@ -37,6 +37,10 @@ pub struct Config {
     /// loopback read deadline is 15 s, so this wait is what keeps a slow catalog from being
     /// reported as a dead server; the rest arrives in the background and the library re-reads.
     pub catalog_wait: Duration,
+    /// The port the shim actually bound, filled in by [`start_on`] once the listener exists
+    /// (0 when nothing is bound, as in tests): a live playlist is rewritten to absolute URLs
+    /// on this origin, so the shim has to know its own.
+    pub port: u16,
     /// a synthetic debug boot serves the fixed `FakeBackend` and must NEVER read
     /// or write the Nuvio account (watch progress included), even when a household session is
     /// stored on the same TV. Off by default; set only by the app's devtrig-gated boot path.
@@ -76,6 +80,7 @@ impl Default for Config {
             stream_grace: Duration::from_millis(2500),
             token: "nuvionative-local".into(),
             catalog_wait: Duration::from_secs(3),
+            port: 0,
             synthetic: false,
             seed_synthetic_continue_watching: false,
         }
@@ -130,6 +135,8 @@ pub fn start_on(backend: Arc<dyn Backend>, mut cfg: Config, host: &str, port: u1
     }
     let listener = TcpListener::bind((host, port))?;
     let port = listener.local_addr()?.port();
+    let mut cfg = cfg;
+    cfg.port = port;
     let token = cfg.token.clone();
     // the synthetic decision is captured before `cfg` moves into the Shim.
     let synthetic = cfg.synthetic;

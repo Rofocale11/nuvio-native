@@ -133,12 +133,12 @@ fn a_live_segment_without_parameter_sets_inherits_them_from_its_own_playlist_onl
 /// VOD transcode's playlist keeps the VOD cadence and starts at once.
 #[test]
 fn a_live_playlist_starts_behind_its_edge_and_is_polled_faster() {
-    assert!(!live_start_ready(true, false, 760_000_000, false), "one segment is no cushion");
-    assert!(!live_start_ready(true, false, 2_760_000_000, false));
-    assert!(live_start_ready(true, false, 3_760_000_000, false));
-    assert!(live_start_ready(true, true, 0, false), "once started, every segment goes as it lands");
-    assert!(live_start_ready(true, false, 760_000_000, true), "an ended recording never grows into the cushion");
-    assert!(live_start_ready(false, false, 0, false), "a PMS transcode is never held");
+    assert!(!live_start_ready(true, false, 760_000_000, false, LIVE_START_CUSHION_NS), "one segment is no cushion");
+    assert!(!live_start_ready(true, false, 2_760_000_000, false, LIVE_START_CUSHION_NS));
+    assert!(live_start_ready(true, false, 3_760_000_000, false, LIVE_START_CUSHION_NS));
+    assert!(live_start_ready(true, true, 0, false, LIVE_START_CUSHION_NS), "once started, every segment goes as it lands");
+    assert!(live_start_ready(true, false, 760_000_000, true, LIVE_START_CUSHION_NS), "an ended recording never grows into the cushion");
+    assert!(live_start_ready(false, false, 0, false, LIVE_START_CUSHION_NS), "a PMS transcode is never held");
     assert_eq!(playlist_poll(true, 3), std::time::Duration::from_millis(500));
     assert_eq!(playlist_poll(false, 3), std::time::Duration::from_millis(1_000));
     assert_eq!(playlist_poll(false, 0), std::time::Duration::from_millis(250));
@@ -149,11 +149,31 @@ fn a_live_playlist_starts_behind_its_edge_and_is_polled_faster() {
 #[test]
 fn a_reopened_live_playlist_starts_at_its_edge_not_its_first_segment() {
     let recording = [1_000_000_000i64; 600];
-    assert_eq!(live_edge_start_index(&recording), 597, "597, 598 and 599 hold three seconds");
-    assert_eq!(live_edge_start_index(&[2_000_000_000; 10]), 8, "8 and 9 hold four seconds");
-    assert_eq!(live_edge_start_index(&[1_000_000_000; 3]), 0, "exactly the cushion: the first");
-    assert_eq!(live_edge_start_index(&[760_000_000]), 0, "one segment is no cushion");
-    assert_eq!(live_edge_start_index(&[]), 0);
+    assert_eq!(live_edge_start_index(&recording, LIVE_START_CUSHION_NS), 597, "597, 598 and 599 hold three seconds");
+    assert_eq!(live_edge_start_index(&[2_000_000_000; 10], LIVE_START_CUSHION_NS), 8, "8 and 9 hold four seconds");
+    assert_eq!(live_edge_start_index(&[1_000_000_000; 3], LIVE_START_CUSHION_NS), 0, "exactly the cushion: the first");
+    assert_eq!(live_edge_start_index(&[760_000_000], LIVE_START_CUSHION_NS), 0, "one segment is no cushion");
+    assert_eq!(live_edge_start_index(&[], LIVE_START_CUSHION_NS), 0);
+}
+
+/// Fork Nuvio: a shim livetv session starts deeper behind its edge — addon CDNs publish
+/// segments in bursts, and a 3s cushion froze on the device log's 30s `new=0` streaks —
+// clamped to half the window so a short playlist still starts at once.
+#[test]
+fn a_shim_livetv_session_starts_deeper_behind_its_edge() {
+    assert_eq!(live_start_cushion_ns(true, 60_000_000_000), SHIM_LIVE_CUSHION_NS);
+    assert_eq!(live_start_cushion_ns(true, 24_000_000_000), 12_000_000_000);
+    assert_eq!(live_start_cushion_ns(true, 4_000_000_000), LIVE_START_CUSHION_NS);
+    assert_eq!(live_start_cushion_ns(false, 60_000_000_000), LIVE_START_CUSHION_NS);
+    assert_eq!(
+        live_edge_start_index(&[6_000_000_000; 10], SHIM_LIVE_CUSHION_NS),
+        7,
+        "7, 8 and 9 hold eighteen seconds"
+    );
+    assert!(is_shim_livetv_playlist_path("/livetv/sessions/abc123/def-456/index.m3u8?offset=-1"));
+    assert!(!is_shim_livetv_playlist_path("/livetv/sessions/abc123/master.m3u8"));
+    assert!(!is_shim_livetv_playlist_path("/video/:/transcode/session/abc/index.m3u8"));
+    assert!(!is_shim_livetv_playlist_path("/channel/index.m3u8"));
 }
 
 #[test]

@@ -41,6 +41,9 @@ members = [
     # Fork Nuvio: strict SegmentBase MPD parser for the shim's synthesized trailer DASH. Pure Rust;
     # the physical demux that consumes it lives beside the Feed backend in plx_play_feed.
     "nuvio-dash",
+    # Fork Nuvio: the HLS elementary-stream helpers (HEVC Annex-B framing, AC-3/E-AC-3 frame
+    # timing, fMP4 init/segment join), kept out of upstream's segment loop.
+    "nuvio-hls",
     # Fork Nuvio: the low-level FFmpeg core upstream deleted when it moved the demuxer into
     # plx_play_feed. It lived in upstream's media/src/ff.rs (+1364 lines) until it moved here; the
     # upstream file now keeps only a glob re-export and a boot shim.

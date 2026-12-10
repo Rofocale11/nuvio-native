@@ -68,7 +68,7 @@ TOOLCHAIN = pinned()  # the repo's one toolchain
 # dependency, or the throwaway resolve fails on a missing manifest.
 # Fork Nuvio: `nuvio-ffmpeg` holds the low-level FFmpeg core that moved out of upstream's
 # media/src/ff.rs. plx_media path-depends on it, so the throwaway workspace must symlink it too.
-WORKSPACE_FILES = (".cargo", "Cargo.lock", "build.rs", "build_support", "src", "storage", "base", "machine", "net", "os", "gfx", "ui", "plex", "telemetry", "data", "session", "media", "playback-contract", "play-uri", "play-feed", "media-codecs", "appkit", "screens", "shell-sdl", "platform-webos", "platform-desktop", "platform-tizen", "owp", "stremio", "pmsshim", "nuvio-probe", "nuvio-store", "nuvio-dash", "nuvio-ffmpeg")
+WORKSPACE_FILES = (".cargo", "Cargo.lock", "build.rs", "build_support", "src", "storage", "base", "machine", "net", "os", "gfx", "ui", "plex", "telemetry", "data", "session", "media", "playback-contract", "play-uri", "play-feed", "media-codecs", "appkit", "screens", "shell-sdl", "platform-webos", "platform-desktop", "platform-tizen", "owp", "stremio", "pmsshim", "nuvio-probe", "nuvio-store", "nuvio-dash", "nuvio-hls", "nuvio-ffmpeg")
 
 
 def offences(unit_graph=None, metadata=None, crate=CRATE):

@@ -8,22 +8,37 @@ use crate::subtitle::{Anchor, CaptionRetention, DecodeKind, Manifest, RawCue, Tr
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The feed HLS reader accepts H.264 video and optional AAC audio. `None` also checks video alone.
+/// The feed HLS reader accepts H.264 or HEVC video and optional AAC, AC-3 or E-AC-3 audio.
+/// `None` also checks video alone.
+///
+/// Fork Nuvio: upstream accepted only H.264 + AAC. An addon live channel carries HEVC in
+/// MPEG-TS and often AC-3/E-AC-3, and the feed's HEVC framing and the TV's AC-3 path already
+/// exist on the progressive side; refusing them cut those channels off at the demuxer.
 pub fn hls_accepts_codecs(video: &str, audio: Option<&str>) -> bool {
-    video.eq_ignore_ascii_case("h264") && audio.is_none_or(|codec| codec.eq_ignore_ascii_case("aac"))
+    let video_ok = video.eq_ignore_ascii_case("h264") || video.eq_ignore_ascii_case("hevc");
+    let audio_ok = audio.is_none_or(|codec| {
+        ["aac", "ac3", "eac3"]
+            .iter()
+            .any(|known| codec.eq_ignore_ascii_case(known))
+    });
+    video_ok && audio_ok
 }
 
 #[test]
-fn hls_reader_accepts_only_h264_and_optional_aac() {
+fn hls_reader_accepts_h264_or_hevc_with_aac_ac3_eac3() {
     for (video, audio, accepted) in [
         ("h264", Some("aac"), true),
         ("H264", Some("AAC"), true),
         ("h264", None, true),
-        ("h264", Some("ac3"), false),
-        ("h264", Some("eac3"), false),
-        ("hevc", Some("aac"), false),
-        ("hevc", None, false),
+        ("h264", Some("ac3"), true),
+        ("h264", Some("eac3"), true),
+        ("hevc", Some("aac"), true),
+        ("hevc", None, true),
+        ("HEVC", Some("EAC3"), true),
+        ("hevc", Some("ac3"), true),
+        ("h264", Some("dts"), false),
         ("mpeg2video", Some("aac"), false),
+        ("av1", Some("aac"), false),
         ("", Some("aac"), false),
         ("h264", Some(""), false),
     ] {
