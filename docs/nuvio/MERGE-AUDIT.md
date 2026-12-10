@@ -58,6 +58,70 @@ advanced continuously, the AES-128 ones through the decrypting proxy; CNN's addo
 segments that already answered 404, so that channel is a dead source, not a shim failure. These
 are host results: no decoder runs and the picture is black by design.
 
+## Trailer DASH range chunking (current tree)
+
+Fork work, not a merge edit: googlevideo paces one large open-ended response to roughly the
+rendition bitrate (host measurements 2026-12-10 in `TRAILERS.md` §5), so every trailer
+(autoplay preview and full play alike, one `dash_demux`) could never pull ahead of realtime.
+Trailer tracks now fetch as sequential finite 8 MiB ranges through an opt-in chunked mode of
+the curl transport: `chunk_len` on `CurlSource`, `open_reserved_chunked` on
+`CurlSource`/`RangeFactory` (default impl keeps the old open for every other reader), finite
+reopens in `start_until`/`reopen_until`, rollover at clean chunk ends in `read_until`, and
+`body_complete`/`body_receipt.finished` held false while chunks remain — all in upstream-owned
+`rust-modules/net/src/curlio.rs`, each hunk carrying a `Fork Nuvio:` why-marker, with a local
+test server mode (`HonourFinite`) and rollover test beside them. `play-feed/src/dash.rs`
+(fork-only) opts its two tracks in with `DASH_RANGE_CHUNK_BYTES`. The non-commentable edit is
+the new `[play-feed/src/dash.rs::DASH_RANGE_CHUNK_BYTES]` (`class = work`) section in
+upstream-owned `ci/list-caps.ini`. The muxed 360p fallback deliberately keeps the ordinary
+progressive open. Host evidence: `plx_net` 353 passed (incl. the rollover test),
+`plx_play_feed` 460 passed, `make check-nodef` and the layer/caps/deps gates green; no device
+run yet, so the on-TV pull rate is unverified.
+
+Follow-up on the same device evidence (Shawshank trailer, 2026-12-10: the unbounded publish
+probe measured 8594 ms and froze autoplay's Fetching phase; the full-play demux then crawled
+at ~86 kbps with 75 s holds despite chunking, because one connection's edge dripped for its
+whole chunk):
+
+- **Bounded head probe.** `plx_nuvio_probe::probe_url_bounded` (fork-only crate) caps
+  `find_stream_info` at 16 KiB / 250 ms via `av_opt_set`, falling back to the full probe when
+  the bounded window cannot identify a video stream. `ProbeCache` gains a separate head-prober
+  slot + `probe_head` (single-flight, 60 s verdict cache storing the run's elapsed, never in
+  the durable movie cache); boot installs it beside the full prober with the shared conversion
+  (`src/app/nuvio.rs`, fork-only). The trailer gate (DASH and muxed) now probes through it.
+- **Rate demotion.** `TRAILER_PROBE_SLOW_MS` (3000 ms): a pair whose stored head elapsed
+  exceeds it is walked past like a refusal in `publish_trailer`.
+- **Chunk abandonment** (upstream-owned `net/src/curlio.rs`, `Fork Nuvio:` markers): a chunked
+  source whose pace stays under 2 MB/s past a 10 s age writes the chunk off and reopens at the
+  same byte (max 3 per position, reset on seek/rollover/reopen). Local-server test mode
+  `ChunkDripFirst` pins it.
+- Non-commentable edits: `ci/list-caps.ini` gains `[net/src/curlio.rs::MAX_CHUNK_ABANDONS]`
+  (`class = work`) and the `[nuvio-probe/src/lib.rs::probe_url]` section is re-keyed to
+  `probe_url_inner` for the refactor above.
+Host evidence after: `plx_net` 354 passed, `plx_pmsshim` 414 passed, `plx_nuvio_probe` 10
+passed, `make check-nodef` and the layer/caps/deps gates green. Still no device run with
+these: the publish-fast/playback-crawl case is covered by abandonment in principle, but the
+on-TV pull rate remains unverified until the owner replays the Shawshank trailer.
+
+Second follow-up, same device session read further (2026-12-10, 26,873-line log): the fixes
+above work on the set (Shawshank probe 2383 ms bounded, chunk abandon fired twice at
+~0.7–0.8 Mbps pace), but autoplay still failed three other ways:
+
+- **`CYCLE_BUDGET` 14 → 100** (`media/src/player/preview.rs`, upstream-owned, `Fork Nuvio:`
+  markers): exactly 14 admissions played, then 11 `BudgetSpent` blocks — including titles
+  whose publish completed fine in the background. Process-lifetime, so warm/cold alike.
+- **Dwell waits for the shelf** (`screens/src/detail/mod.rs`, upstream-owned, marker beside
+  the gate): dwell no longer accumulates until a playable trailer extra has landed, so a cold
+  open cannot fire the doomed `PreviewStart` (empty part) that recorded `NoExtra` against the
+  parent rk — ×16 such blocks in the log, including warm revisits blocked until the shelf
+  landed. No machine change: the fact cache and its 64-entry FIFO are untouched.
+- **Tail-gate deadline 6 s → 3 s** (`pmsshim/src/shim_trailer.rs`, fork-only): 7 reach
+  timeouts in the log, each costing a full walk iteration beside the probe.
+Host evidence after: `plx_media` preview tests, `plx_screens` detail tests (436) and
+`plx_pmsshim` trailer tests green, `make check-nodef` and the layer/caps/deps gates green.
+The remaining cold-open latency is structural (extras → 2 s dwell → publish already warmed →
+Load), and one title's walk still dragged (every pair slow/failing, probes to 15 s): no
+device run with these three yet.
+
 ## Resolution policy applied
 
 Both sides were kept wherever they coexist. The fork wins only where the two are semantically

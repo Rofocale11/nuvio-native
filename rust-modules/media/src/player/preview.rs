@@ -45,14 +45,22 @@
 //!
 //! **Cycle budget is source arithmetic, not a measured leak.** Spike 0a never produced a delta.
 //! `sf_load` keeps a 64 KiB slot (`src/starfish.c`) and the conservative RSS headroom cited by
-//! the plan is about 958 KiB (`ui/frame/render_set.rs`). 958 / 64 is 14.96, so the ceiling is 14
-//! admitted Loads, under the ratio rather than on it. Do not quote 14 as a television result.
+//! the plan is about 958 KiB (`ui/frame/render_set.rs`). 958 / 64 is 14.96, so the original
+//! ceiling was 14 admitted Loads, under the ratio rather than on it. Do not quote 14 as a
+//! television result.
+//!
+//! Fork Nuvio: raised 14 → 100 after a 2026-12-10 device session exhausted the old ceiling
+//! mid-browsing (14 previews played, then every later title — warm or cold — blocked
+//! `BudgetSpent` while its trailer published fine in the background). The leak premise was
+//! never measured on the set; 100 cycles worst-case-retain 100 × 64 KiB of slots, and the
+//! breaker above (not the budget) is what stops a failing trailer from being retried.
 
 use plx_plex::plex::ServerId;
 use plx_telemetry::telemetry::classes::PreviewRefusal;
 
 /// Admitted Loads per process, from the source arithmetic above. Not a device measurement.
-pub const CYCLE_BUDGET: u32 = 14;
+/// Fork Nuvio: 100, not the arithmetic's 14 — see the module doc's budget note.
+pub const CYCLE_BUDGET: u32 = 100;
 
 /// How long the hero must sit still before a preview is requested. Was 4.5 — cut to 2.0 to make
 /// autoplay feel responsive (Apple TV/Netflix hover-preview territory), matching a browsing pause
@@ -70,7 +78,7 @@ pub const CYCLE_BUDGET: u32 = 14;
 /// i.e. start `request_preview` on a short fetch-commit threshold while holding the screen's Idle
 /// presentation for a separate, longer minimum reveal delay. That mechanism was not implemented:
 /// it needs real device data to know whether a short fetch-commit threshold actually reduces
-/// false-starts against `CYCLE_BUDGET` or merely spends the same 14 cycles faster on browsed-past
+/// false-starts against `CYCLE_BUDGET` or merely spends the same budget faster on browsed-past
 /// items (the cost the plan's own review flagged and did not resolve on paper). A single dwell
 /// timer is the safe, already-understood mechanism; if the investigation above is carried out and
 /// finds the two-timer approach worth the complexity, it replaces this constant rather than adding

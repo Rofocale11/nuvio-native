@@ -227,6 +227,18 @@ pub type Prober = Arc<dyn Fn(&str, Duration) -> Result<ProbeInfo, String> + Send
 pub type Reacher = Arc<dyn Fn(&str, i64, Duration) -> Result<i64, String> + Send + Sync>;
 
 pub const PROBE_DEADLINE: Duration = Duration::from_secs(45);
+
+/// Deadline for a bounded HEAD probe (see [`ProbeCache::probe_head`]): the bounded window is
+/// ~16 KiB past the header, so anything still unanswered after this is a connection that cannot
+/// carry a trailer at any usable rate and the gate should demote the pair, not wait out the
+/// movie probe's 45 s.
+pub const HEAD_PROBE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long a head-probe verdict (result AND the elapsed its run measured) is trusted. Matches
+/// the trailer reach verdicts' minute: long enough for one detail session's publish + Part
+/// double-ask to share one measurement, short enough that an edge which recovers is retried
+/// soon. Head verdicts are never persisted and never enter the durable cache.
+const HEAD_TTL: Duration = Duration::from_secs(60);
 /// How long a **URL-keyed** answer is trusted. A signed debrid link can be re-pointed and a 403 is
 /// transient, so those verdicts expire. A content key cannot go stale at all (see
 /// [`content_key`]) and is kept for the life of the process, then across a relaunch on disk.
@@ -483,6 +495,18 @@ fn probe_saver_loop(core: Arc<ProbeCore>) {
 #[derive(Default)]
 pub struct ProbeCache {
     prober: Mutex<Option<Prober>>,
+    /// Bounded head prober for the trailer publish gate (see [`ProbeCache::probe_head`]).
+    /// Separate from `prober` so a head verdict can never be read as a movie probe: the
+    /// bounded window may not inventory every track, and the movie cache/disk must not learn
+    /// from it. Absent in tests/host runs, where `probe_head` falls back to `prober`.
+    head_prober: Mutex<Option<Prober>>,
+    /// Head verdicts: cache key -> (measured at, elapsed ms of the run that produced it,
+    /// result). The elapsed is stored, not re-measured on a hit, so a slow pair demotes
+    /// identically on every publish that shares the verdict instead of publishing on the
+    /// second ask merely because the cache answered instantly. Successes only are stored: a
+    /// googlevideo failure is transient (see `probe_keyed`), and a failed head probe must be
+    /// retried next publish, not frozen.
+    head_done: Mutex<std::collections::HashMap<String, (Instant, u64, Result<ProbeInfo, String>)>>,
     core: Arc<ProbeCore>,
     /// One probe per URL at a time: a second asker waits on the first.
     inflight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -517,6 +541,70 @@ impl ProbeCache {
 
     pub fn has_prober(&self) -> bool {
         self.prober.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// Install the bounded head prober (boot does this beside [`set_prober`](Self::set_prober)).
+    pub fn set_head_prober(&self, p: Prober) {
+        *self.head_prober.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+    }
+
+    /// Bounded head probe for the trailer publish gate: `(result, elapsed_ms)` of the run that
+    /// produced it — a cache hit returns the STORED elapsed, so the gate's slow-pair verdict is
+    /// the same on every ask that shares the entry (see `head_done`). `None` when no prober of
+    /// either kind is installed. Without a head prober this is an ordinary full probe through
+    /// [`probe`](Self::probe)'s prober (tests, host bins) under [`HEAD_PROBE_DEADLINE`]'s
+    /// shorter cap only when the head prober ran; the fallback keeps the movie deadline.
+    /// Single-flight per URL like the movie cache: a second concurrent asker waits on the first
+    /// instead of paying a second bounded window beside it.
+    pub fn probe_head(&self, url: &str) -> Option<(Result<ProbeInfo, String>, u64)> {
+        let key = cache_key(url);
+        let hkey = format!("head:{key}");
+        {
+            let now = Instant::now();
+            let mut g = self.head_done.lock().unwrap_or_else(|e| e.into_inner());
+            g.retain(|_, (at, _, _)| now.duration_since(*at) < HEAD_TTL);
+            if let Some((_, ms, r)) = g.get(&hkey) {
+                return Some((r.clone(), *ms));
+            }
+        }
+        let head = self.head_prober.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (prober, deadline) = match head {
+            Some(h) => (h, HEAD_PROBE_DEADLINE),
+            None => (
+                self.prober.lock().unwrap_or_else(|e| e.into_inner()).clone()?,
+                PROBE_DEADLINE,
+            ),
+        };
+        let gate = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(hkey.clone())
+            .or_default()
+            .clone();
+        let _held = gate.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let now = Instant::now();
+            let mut g = self.head_done.lock().unwrap_or_else(|e| e.into_inner());
+            g.retain(|_, (at, _, _)| now.duration_since(*at) < HEAD_TTL);
+            if let Some((_, ms, r)) = g.get(&hkey) {
+                return Some((r.clone(), *ms));
+            }
+        }
+        let started = Instant::now();
+        let r = prober(url, deadline);
+        let ms = started.elapsed().as_millis() as u64;
+        if r.is_ok() {
+            let mut g = self.head_done.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            g.retain(|_, (at, _, _)| now.duration_since(*at) < HEAD_TTL);
+            if g.len() >= MAX_ENTRIES {
+                g.clear();
+            }
+            g.insert(hkey.clone(), (now, ms, r.clone()));
+        }
+        self.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&hkey);
+        Some((r, ms))
     }
 
     /// Make the content-keyed half of the cache durable at `path`, loading what a previous run
@@ -1116,6 +1204,57 @@ mod tests {
         assert!(cache.cached("https://cdn.debrid.example/videos/other.mkv?Signature=BBB").is_none());
         let _ = cache.probe("https://cdn.debrid.example/videos/other.mkv?Signature=BBB");
         assert_eq!(calls.load(Ordering::SeqCst), 2, "a different path probes separately");
+    }
+
+    #[test]
+    fn head_probe_caches_its_elapsed_and_never_enters_the_movie_cache() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let probe_calls = calls.clone();
+        let cache = ProbeCache::default();
+        cache.set_head_prober(Arc::new(move |_url: &str, _deadline| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(60));
+            Ok(ProbeInfo { container: "mp4".into(), ..Default::default() })
+        }));
+        let url = "https://rr1---sn-h.example.googlevideo.com/videoplayback?id=abc&itag=701";
+        let (r1, ms1) = cache.probe_head(url).expect("head prober installed");
+        assert!(r1.is_ok());
+        assert!(ms1 >= 55, "the run's own elapsed is measured, got {ms1}ms");
+        let again = "https://rr1---sn-h.example.googlevideo.com/videoplayback?id=abc&itag=701&sig=other";
+        let (r2, ms2) = cache.probe_head(again).expect("head prober installed");
+        assert!(r2.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the normalized key probes once");
+        assert_eq!(ms2, ms1, "a cache hit returns the STORED elapsed, so the slow verdict is stable");
+        assert!(cache.cached(url).is_none(), "a head verdict must not read as a movie probe");
+
+        // Without a head prober the full prober answers (tests and host bins).
+        let full_calls = Arc::new(AtomicUsize::new(0));
+        let full_calls2 = full_calls.clone();
+        let fallback = ProbeCache::default();
+        fallback.set_prober(Arc::new(move |_url: &str, _deadline| {
+            full_calls2.fetch_add(1, Ordering::SeqCst);
+            Ok(ProbeInfo { container: "mkv".into(), ..Default::default() })
+        }));
+        let (r, _) = fallback.probe_head(url).expect("full prober fallback");
+        assert_eq!(r.expect("ok").container, "mkv");
+        assert_eq!(full_calls.load(Ordering::SeqCst), 1);
+
+        // A failed head probe is not cached: the next publish retries it.
+        let fail_calls = Arc::new(AtomicUsize::new(0));
+        let fail_calls2 = fail_calls.clone();
+        let failing = ProbeCache::default();
+        failing.set_head_prober(Arc::new(move |_url: &str, _deadline| {
+            if fail_calls2.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err("Status(403)".to_string())
+            } else {
+                Ok(ProbeInfo { container: "mp4".into(), ..Default::default() })
+            }
+        }));
+        let (r, _) = failing.probe_head(url).expect("head prober installed");
+        assert!(r.is_err());
+        let (r, _) = failing.probe_head(url).expect("head prober installed");
+        assert!(r.is_ok(), "the retry probes again");
+        assert_eq!(fail_calls.load(Ordering::SeqCst), 2);
     }
 
     /// The C engine mints a random `/stream/<32 hex>` on every resolve, so the same

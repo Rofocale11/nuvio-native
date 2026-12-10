@@ -174,6 +174,24 @@ pub(crate) struct TrailerDeps<'a> {
     pub workers: &'a Arc<crate::shim_store::WorkerCount>,
 }
 
+/// How slow a DASH pair's HEAD probe may be before the publish walk demotes it as a crawling
+/// edge instead of publishing it. A healthy bounded head probe on the set (redirect hops, TLS,
+/// init segment, 16 KiB window) lands well under a second; the Shawshank AV1 pair that then
+/// held 75 s mid-playback measured multiple seconds even bounded. Demoting a merely-cold pair
+/// costs one rendition of quality; publishing a crawling one costs the whole trailer.
+const TRAILER_PROBE_SLOW_MS: u64 = 3_000;
+
+/// The publish gate's verdict on one DASH pair's head probe (see `probe_dash_logged`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeGate {
+    /// Answered promptly and identifies as a decodable track.
+    Ok,
+    /// Answered but took longer than [`TRAILER_PROBE_SLOW_MS`]: demote like a refusal.
+    Slow,
+    /// Failed, unrecognised, or not decodable here: demote.
+    Refused,
+}
+
 impl TrailerState {
     pub(crate) fn new() -> Self {
         TrailerState {
@@ -213,7 +231,12 @@ impl TrailerState {
     /// The two tracks are checked together: each is head→tail on its own, so serialising them
     /// would spend four round trips where two are enough.
     pub(crate) fn tracks_reachable(&self, d: &TrailerDeps, video: &str, audio: &str) -> bool {
-        self.tracks_reachable_with(d, video, audio, Duration::from_secs(6))
+        // 3 s, not 6: a track whose last 64 KiB cannot answer in 3 s is on an edge that will
+        // crawl the whole chunk too (the chunk-abandon path covers a merely slow start at
+        // play time), and at 6 s a refused pair's walk iteration cost double the head probe
+        // beside it — the 2026-12-10 device log shows the gate timing out repeatedly while
+        // publish dragged past 15 s per pair.
+        self.tracks_reachable_with(d, video, audio, Duration::from_secs(3))
     }
 
     /// [`tracks_reachable`](Self::tracks_reachable) with the
@@ -311,7 +334,11 @@ impl TrailerState {
     /// Muxed trailer probe: `mp4`/`mov` + `h264` + decodable `aac`. Hard-gated
     /// (the muxed `Media` is only served when true); logs the verdict.
     pub(crate) fn probe_ok_muxed_logged(&self, d: &TrailerDeps, url: &str) -> bool {
-        let Some(res) = d.probes.probe(url) else {
+        // The bounded head probe suffices here too (container + stream roster come from the
+        // header), and the muxed row is the walk's last resort: a slow head must not spend
+        // the movie probe's unbounded window on the autoplay path, and there is no rendition
+        // below it to demote to, so the elapsed is logged through the failure line only.
+        let Some((res, _ms)) = d.probes.probe_head(url) else {
             plx_base::eventlog::log("trailer: muxed probe no prober");
             return false;
         };
@@ -339,23 +366,29 @@ impl TrailerState {
     /// DASH video-track probe: `mp4`/`mov`/`mkv` + `h264`/`vp9`/`av1` +
     /// decodable video. Probes the raw video-track URL the player will actually open.
     /// `None` = no prober (unverified: the caller publishes the DASH as
-    /// before); `Some(false)` = a known refusal (e.g. a 403 on the
-    /// video-only URL), which must not ship as a playable `Media`.
+    /// before); `Some(Refused)` = a known refusal (e.g. a 403 on the
+    /// video-only URL), which must not ship as a playable `Media`;
+    /// `Some(Slow)` = the pair answered but its head took longer than
+    /// [`TRAILER_PROBE_SLOW_MS`] to arrive — a crawling edge that would
+    /// publish and then stall mid-playback, so the walk demotes it like a
+    /// refusal instead of shipping the crawl.
     ///
     /// `mkv` is the WebM arm: YouTube serves VP9/AV1 DASH tracks in a Matroska
     /// container, and `MediaProbe::container()` names that family `mkv` (its
     /// format string is `matroska,webm`), so a `webm`-only allow-list refused
     /// every 4K pair and demoted the shelf to the 360p muxed file.
-    pub(crate) fn probe_dash_logged(&self, d: &TrailerDeps, url: &str) -> Option<bool> {
-        // Timing instrumentation (uncommitted, for owner review): how much the
-        // publish-time probe costs vs the demux-time re-probe in play-feed.
-        let probe_started = Instant::now();
-        let res = d.probes.probe(url)?;
-        let probe_ms = probe_started.elapsed().as_millis();
+    ///
+    /// The probe is the bounded HEAD probe (`ProbeCache::probe_head`): it reads the header
+    /// window only, and its elapsed is the run's own measured time (stored with the cached
+    /// verdict), so the slow test is the same on every publish that shares the entry. The
+    /// unbounded movie probe measured 8594 ms on a Shawshank AV1 pair (2026-12-10 device
+    /// log) and froze autoplay's Fetching phase for the duration.
+    pub(crate) fn probe_dash_logged(&self, d: &TrailerDeps, url: &str) -> Option<ProbeGate> {
+        let (res, probe_ms) = d.probes.probe_head(url)?;
         match res {
             Err(e) => {
                 plx_base::eventlog::log(&format!("trailer: dash probe failed ms={probe_ms}: {e}"));
-                Some(false)
+                Some(ProbeGate::Refused)
             }
             Ok(p) => {
                 let ok = matches!(p.container.as_str(), "mp4" | "mov" | "webm" | "mkv")
@@ -368,7 +401,13 @@ impl TrailerState {
                     p.container,
                     p.video.as_ref().map(|v| v.codec.as_str()).unwrap_or("-")
                 ));
-                Some(ok)
+                Some(if !ok {
+                    ProbeGate::Refused
+                } else if probe_ms > TRAILER_PROBE_SLOW_MS {
+                    ProbeGate::Slow
+                } else {
+                    ProbeGate::Ok
+                })
             }
         }
     }
@@ -724,15 +763,34 @@ impl TrailerState {
                 let probe = self.probe_dash_logged(d, &dash.video_url);
                 (reach.join().unwrap_or(false), probe)
             });
-            match probed.map(|ok| ok && reachable) {
-                Some(false) => {
+            // Slow is a demotion of its own: the pair is decodable and its tail answers, but
+            // its head took seconds to arrive — the same crawling edge that then holds
+            // mid-playback in long silence holds. Walking costs one rendition; publishing
+            // costs the trailer. (Measured elapsed travels with the cached head verdict, so
+            // this is the same call on every publish that shares the entry.)
+            match probed {
+                Some(ProbeGate::Slow) => {
+                    plx_base::eventlog::log(&format!(
+                        "trailer: dash pair slow itag={} height={} rk={parent} — walking to the next rendition (rate demotion)",
+                        dash.video_itag, dash.height
+                    ));
+                    continue;
+                }
+                Some(ProbeGate::Refused) => {
                     plx_base::eventlog::log(&format!(
                         "trailer: dash pair refused itag={} height={} rk={parent} — walking to the next rendition",
                         dash.video_itag, dash.height
                     ));
                     continue;
                 }
-                Some(true) | None => {
+                Some(ProbeGate::Ok) if !reachable => {
+                    plx_base::eventlog::log(&format!(
+                        "trailer: dash pair refused itag={} height={} rk={parent} — walking to the next rendition",
+                        dash.video_itag, dash.height
+                    ));
+                    continue;
+                }
+                Some(ProbeGate::Ok) | None => {
                     let mut publishable = resolved.clone();
                     publishable.dash = Some(dash.clone());
                     publishable.dash_alternates.clear();

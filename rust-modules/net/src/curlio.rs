@@ -455,6 +455,10 @@ fn allowed_redirect_protocols(url: &[u8]) -> c_long {
 /// next perform. 200 ms is therefore a *timer resolution*, not a teardown cost, and while bytes
 /// are flowing the wait returns on socket activity long before it.
 const WAIT_MS: c_int = 200;
+
+/// Fork Nuvio: chunk write-offs one position may spend before riding the slow chunk out
+/// (see `chunk_too_slow`).
+const MAX_CHUNK_ABANDONS: u32 = 3;
 /// How much of a redirect's body is read, and for how long, before the hop is left
 /// ([`CurlSource::finish_redirect_body`]).
 const REDIRECT_BODY_MAX: usize = 16 * 1024;
@@ -832,6 +836,13 @@ pub trait RangeFactory: Send + Sync {
     fn reserve_open(&self) -> Result<OpenReservation, OpenErr>;
     fn open_reserved(&self, url: &str, at: i64, reservation: OpenReservation)
         -> Result<Box<dyn RangeReader>, OpenErr>;
+    // Fork Nuvio: open as a finite-range chunked source (see `CurlSource::chunk_len`). The
+    // default keeps the ordinary open-ended open, so readers that never chunk are untouched.
+    fn open_reserved_chunked(&self, url: &str, at: i64, reservation: OpenReservation, chunk_len: i64)
+        -> Result<Box<dyn RangeReader>, OpenErr> {
+        let _ = chunk_len;
+        self.open_reserved(url, at, reservation)
+    }
     /// Open at byte zero and confine this reader's requests, including reopens and seeks, to `origin`.
     fn open_reserved_on_origin(&self, url: &str, origin: &Origin, reservation: OpenReservation,
         deadline: Option<std::time::Instant>, checkpoint: &mut dyn Checkpoint)
@@ -853,6 +864,12 @@ impl<A: UrlAuthorizer + Send + Sync + 'static> RangeFactory for AuthorizingRange
     fn open_reserved(&self, url: &str, at: i64, reservation: OpenReservation)
         -> Result<Box<dyn RangeReader>, OpenErr> {
         CurlSource::<A>::open_reserved(url, at, reservation).map(|reader| reader as Box<dyn RangeReader>)
+    }
+    // Fork Nuvio: the chunked open only this factory's curl source can honour.
+    fn open_reserved_chunked(&self, url: &str, at: i64, reservation: OpenReservation, chunk_len: i64)
+        -> Result<Box<dyn RangeReader>, OpenErr> {
+        CurlSource::<A>::open_reserved_chunked(url, at, reservation, chunk_len)
+            .map(|reader| reader as Box<dyn RangeReader>)
     }
     fn open_reserved_on_origin(&self, url: &str, origin: &Origin, reservation: OpenReservation,
         deadline: Option<std::time::Instant>, checkpoint: &mut dyn Checkpoint)
@@ -904,6 +921,18 @@ pub struct CurlSource<A: UrlAuthorizer> {
     /// with `range` by each attempt and meaningful only while `range` is `Some`:
     /// [`validate`](Self::validate) accepts a 200 from byte zero for the probe and for nothing else.
     range_finite: bool,
+    // Fork Nuvio: opt-in finite-range chunking, in bytes (0 = off, the ordinary open-ended
+    // transfer). googlevideo paces one large open-ended response to roughly the rendition
+    // bitrate, so a chunked source reopens every `chunk_len` bytes with a finite
+    // `Range: bytes=N-M` instead of reporting EOF at each chunk end; only the trailer DASH
+    // demux opts in (see `open_reserved_chunked`).
+    chunk_len: i64,
+    // Fork Nuvio: chunk-abandon controls (`chunk_too_slow`): how long a chunk may crawl before
+    // the source writes it off and reopens at the same byte, the pace floor under it, and how
+    // many write-offs one chunk position may spend before riding the slow chunk out.
+    chunk_abandon_age: std::time::Duration,
+    chunk_pace_floor_bps: u64,
+    chunk_abandons: u32,
     /// The key pin (`net::keypin`) the CURRENT attempt's easy handle was given, held for the life
     /// of that attempt like `range`: `keypin::apply`'s contract is that the string outlives the
     /// transfer. Replaced by the next attempt, and not cleared by `stop`, so it can never be freed
@@ -1042,6 +1071,40 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         checkpoint: &mut dyn Checkpoint,
     ) -> Result<Box<CurlSource<A>>, OpenErr> {
         Self::open_with_reservation_range_until(url, at, None, reservation, deadline, checkpoint, None)
+    }
+
+    /// Fork Nuvio: open like [`open_reserved`](Self::open_reserved) but as a finite-range
+    /// chunked source of `chunk_len`-byte ranges. googlevideo paces one large open-ended
+    /// response to roughly the rendition bitrate (measured 2026-12-10 on the host: a 1080p
+    /// h264 trailer track at ~6.1 Mbps against its 4.3 Mbps bitrate, a 2160p VP9 at ~28 Mbps
+    /// against 26.5), so the demuxer can never pull ahead of realtime; finite ranges up to
+    /// ~11 MiB arrived unpaced. Every later start of this source — a chunk rollover in
+    /// `read_until`, a seek, a reopen — replays the finite form. A non-positive `chunk_len`
+    /// is the ordinary open.
+    pub fn open_reserved_chunked(
+        url: &str,
+        at: i64,
+        reservation: OpenReservation,
+        chunk_len: i64,
+    ) -> Result<Box<CurlSource<A>>, OpenErr> {
+        if chunk_len <= 0 {
+            return Self::open_reserved(url, at, reservation);
+        }
+        let end = at.checked_add(chunk_len - 1).ok_or(OpenErr::Local)?;
+        let mut src = Self::open_with_reservation_range_until(
+            url,
+            at,
+            Some(end),
+            reservation,
+            None,
+            &mut NoCheckpoint,
+            None,
+        )?;
+        // Armed only after the first headers validated (a 200 at zero from a range-ignoring
+        // server is accepted there and delivers the whole body in this one transfer; the
+        // rollover then never fires because `off` reaches `size`).
+        src.chunk_len = chunk_len;
+        Ok(src)
     }
 
     /// [`open`](Self::open) with the availability verdict injected, so the host suite can grade
@@ -1188,6 +1251,10 @@ impl<A: UrlAuthorizer> CurlSource<A> {
             permitted_origin: permitted_origin.cloned(),
             range: None,
             range_finite: false,
+            chunk_len: 0,
+            chunk_abandon_age: std::time::Duration::from_secs(10),
+            chunk_pace_floor_bps: 2_000_000,
+            chunk_abandons: 0,
             key_pin: None,
             roots_path: None,
             resolve_entry,
@@ -1241,7 +1308,11 @@ impl<A: UrlAuthorizer> CurlSource<A> {
             let mut act = lock_active();
             *act = Some(Arc::clone(&self.abort));
         }
-        self.start_range_until(0, None, deadline, checkpoint)?;
+        // Fork Nuvio: a chunked source stays chunked across a reopen (see `start_until`),
+        // with a fresh abandon budget for the new position.
+        self.chunk_abandons = 0;
+        let range_end = self.chunk_range_end(0);
+        self.start_range_until(0, range_end, deadline, checkpoint)?;
         // The new transfer answers the old body failure, as a successful `seek` does (that one clears
         // only `heal_pending` and leaves `failure` masked behind it; `body_failure` reads `None`
         // after either): HLS
@@ -1263,7 +1334,58 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         at: i64,
         deadline: Option<std::time::Instant>,
     ) -> Result<(), OpenErr> {
-        self.start_range_until(at, None, deadline, &mut NoCheckpoint)
+        // Fork Nuvio: a chunked source reopens finite (`bytes=N-M`) every time — a seek is a
+        // chunk boundary too — never the open-ended form googlevideo paces to realtime.
+        let range_end = self.chunk_range_end(at);
+        self.start_range_until(at, range_end, deadline, &mut NoCheckpoint)
+    }
+
+    /// Fork Nuvio: the finite end of the chunk starting at `at` when chunking is on
+    /// (`None` keeps the ordinary open-ended start, and an overflowing end does the same).
+    fn chunk_range_end(&self, at: i64) -> Option<i64> {
+        if self.chunk_len > 0 {
+            at.checked_add(self.chunk_len - 1)
+        } else {
+            None
+        }
+    }
+
+    /// Fork Nuvio: the current transfer ended with known file bytes still beyond it, so a
+    /// chunked source owes the reader another chunk rather than EOF. A size learned only
+    /// from a finite chunk's own length never satisfies this (it ends at the chunk), which
+    /// keeps the unknown-size case on the old EOF behaviour.
+    fn more_chunks_pending(&self) -> bool {
+        self.chunk_len > 0 && self.size > self.off
+    }
+
+    /// Fork Nuvio: write-offs one chunk position may spend before the source rides the slow
+    /// chunk out. A fresh attempt is a new lottery ticket (googlevideo edges vary
+    /// request-to-request by orders of magnitude); three tickets is enough to usually land a
+    /// warm one without churning a genuinely slow path forever.
+    fn chunk_too_slow(&self) -> bool {
+        if self.chunk_len == 0
+            || self.done
+            || self.failed
+            || self.poisoned
+            || !self.readable
+            || self.chunk_abandons >= MAX_CHUNK_ABANDONS
+        {
+            return false;
+        }
+        let age = self.started.elapsed();
+        if age < self.chunk_abandon_age {
+            return false;
+        }
+        // Pace under the floor, integer-only: delivered*8*1e6 < floor_bps * age_us.
+        let delivered = (self.off - self.began_off).max(0) as u128;
+        delivered * 8 * 1_000_000
+            < self.chunk_pace_floor_bps as u128 * age.as_micros()
+    }
+
+    /// Fork Nuvio: the current chunk's delivered pace in bits/sec, for the abandon log line.
+    fn chunk_pace_bps(&self) -> u64 {
+        let age_us = self.started.elapsed().as_micros().max(1);
+        (((self.off - self.began_off).max(0) as u128 * 8 * 1_000_000) / age_us) as u64
     }
 
     /// `checkpoint` is consulted between `curl_multi_wait` slices while the headers are awaited;
@@ -2085,6 +2207,27 @@ impl<A: UrlAuthorizer> CurlSource<A> {
                 return n as c_int;
             }
             if self.done {
+                // Fork Nuvio: a chunked source whose finite chunk ended cleanly with file
+                // bytes beyond it opens the next chunk instead of reporting EOF at the
+                // chunk end — same multi, fresh easy handle, connection reused. The header
+                // pump inside `start` is this read's own blocking wait (the only chunked
+                // caller passes no deadline or checkpoint). A chunk that delivered nothing
+                // is a broken range answer, not a rollover: fail it instead of spinning.
+                if !self.failed && self.more_chunks_pending() {
+                    if self.off <= self.began_off {
+                        return -1;
+                    }
+                    // Fork Nuvio: a cleanly finished chunk resets the abandon budget.
+                    self.chunk_abandons = 0;
+                    match self.start(self.off) {
+                        Ok(()) => continue,
+                        Err(OpenErr::RangeIgnored) => {
+                            self.poisoned = true;
+                            return -1;
+                        }
+                        Err(_) => return -1,
+                    }
+                }
                 return if self.failed { -1 } else { 0 };
             }
             if self.perform().is_err() {
@@ -2092,6 +2235,32 @@ impl<A: UrlAuthorizer> CurlSource<A> {
             }
             if self.xfer.pending() > 0 || self.done {
                 continue;
+            }
+            // Fork Nuvio: chunk abandonment. A chunk whose pace has stayed under the floor
+            // past the abandon age is written off and reopened at the same byte — a fresh
+            // attempt on this multi may land on a warm edge where this connection drips
+            // (measured on googlevideo: finite chunks of one file ranged 148 Mbps to
+            // 1.7 Mbps request-to-request, and one TV connection crawled at ~86 kbps for a
+            // whole 8 MiB chunk). Buffered-but-undelivered bytes are simply re-fetched:
+            // `off` counts only delivered bytes, and the reopen starts there. Capped per
+            // chunk position (`chunk_abandons`, reset on seek/rollover/reopen), so a
+            // genuinely slow path is ridden out after the cap instead of churned forever.
+            if self.chunk_too_slow() {
+                let at = self.off;
+                let pace = self.chunk_pace_bps();
+                self.chunk_abandons += 1;
+                plx_base::eventlog::log(&format!(
+                    "curlio: chunk abandon attempt={} pace={pace}bps at byte {at} — reopening chunk",
+                    self.chunk_abandons
+                ));
+                match self.start(at) {
+                    Ok(()) => continue,
+                    Err(OpenErr::RangeIgnored) => {
+                        self.poisoned = true;
+                        return -1;
+                    }
+                    Err(_) => return -1,
+                }
             }
             let wait_ms = deadline.map_or(WAIT_MS, |at| {
                 let left_us = at
@@ -2195,6 +2364,8 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         // away from it); the line says so, with the cause, so the log shows whether the heal was
         // tried and how it ended. Any other seek keeps the one line it always had.
         let after = self.failure.filter(|_| self.heal_pending).map(|f| f.rc);
+        // Fork Nuvio: an explicit seek is a new chunk position with a fresh abandon budget.
+        self.chunk_abandons = 0;
         match self.start(to) {
             Ok(()) => {
                 if let Some(rc) = after {
@@ -2317,14 +2488,17 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         }
         crate::stream::BodyReceipt {
             ahead: self.xfer.pending() as i64,
-            finished: self.done && !self.failed,
+            // Fork Nuvio: a finished chunk is not a finished body while more remain.
+            finished: self.done && !self.failed && !self.more_chunks_pending(),
             stepped,
         }
     }
 
     /// Body fully received and already copied out of the multi buffer.
     pub fn body_complete(&self) -> bool {
-        self.done && self.xfer.pending() == 0
+        // Fork Nuvio: `!more_chunks_pending` — a chunked body is complete only at the
+        // last chunk, so the drain-while-parked poll keeps expecting wire bytes.
+        self.done && self.xfer.pending() == 0 && !self.more_chunks_pending()
     }
 
     /// Signal teardown on THIS source. `player::engine` uses [`abort_active`] instead, since it
@@ -2995,6 +3169,12 @@ mod tests {
         TruncateFirst,
         /// [`TruncateFirst`](Self::TruncateFirst), and then the reopen is refused with a 503.
         TruncateFirstThen503,
+        // Fork Nuvio: honour a finite `Range: bytes=s-e` exactly (206, the clamped slice,
+        // total in Content-Range) — the shape the chunked trailer fetch depends on.
+        HonourFinite,
+        // Fork Nuvio: `HonourFinite`, except the FIRST request stalls after a couple of
+        // bytes — the crawling-chunk shape the abandon path must write off and reopen.
+        ChunkDripFirst,
     }
 
     const BODY: &[u8] = b"ABCDEFGH";
@@ -3257,6 +3437,55 @@ mod tests {
                 let _ = w.flush();
                 continue;
             }
+            // Fork Nuvio: exact finite ranges — the clamped slice the request asked for.
+            // `ChunkDripFirst` stalls its first answer after two bytes (capped, so a client
+            // that never abandons fails the test instead of hanging it).
+            if mode == RangeMode::HonourFinite || mode == RangeMode::ChunkDripFirst {
+                let (s, e) = range_span_of(&head).unwrap_or((0, None));
+                if s >= BODY.len() as i64 {
+                    let hdr = format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\n\r\n",
+                        BODY.len()
+                    );
+                    if w.write_all(hdr.as_bytes()).is_err() {
+                        return;
+                    }
+                    let _ = w.flush();
+                    continue;
+                }
+                let end = e
+                    .unwrap_or(BODY.len() as i64 - 1)
+                    .min(BODY.len() as i64 - 1)
+                    .max(s);
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\n\r\n",
+                    s,
+                    end,
+                    BODY.len(),
+                    end - s + 1
+                );
+                if mode == RangeMode::ChunkDripFirst && request_no == 1 {
+                    let drip_end = (s + 2).min(end + 1);
+                    if w.write_all(hdr.as_bytes()).is_err()
+                        || w.write_all(&BODY[s as usize..drip_end as usize]).is_err()
+                    {
+                        return;
+                    }
+                    let _ = w.flush();
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(6);
+                    while !stop.load(Ordering::Acquire) && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    return;
+                }
+                if w.write_all(hdr.as_bytes()).is_err()
+                    || w.write_all(&BODY[s as usize..=end as usize]).is_err()
+                {
+                    return;
+                }
+                let _ = w.flush();
+                continue;
+            }
             if matches!(
                 mode,
                 RangeMode::Honour
@@ -3321,6 +3550,20 @@ mod tests {
         }
     }
 
+    /// Fork Nuvio: `Range: bytes=4-9` → `(4, Some(9))`; an open end stays `None`.
+    fn range_span_of(head: &[u8]) -> Option<(i64, Option<i64>)> {
+        for line in head.split(|b| *b == b'\n') {
+            let t = String::from_utf8_lossy(line).trim().to_ascii_lowercase();
+            if let Some(v) = t.strip_prefix("range: bytes=") {
+                let (s, e) = v.trim().split_once('-')?;
+                let start: i64 = s.trim().parse().ok()?;
+                let end = e.trim().parse::<i64>().ok();
+                return Some((start, end));
+            }
+        }
+        None
+    }
+
     /// `Range: bytes=4-` → 4. Zero when the request carries no usable range.
     fn range_start_of(head: &[u8]) -> i64 {
         for line in head.split(|b| *b == b'\n') {
@@ -3371,6 +3614,66 @@ mod tests {
                 accepts.load(Ordering::Acquire) <= 2,
                 "…on at most two connections — one is the reuse we want, two is a client that \
                  chose not to; both are correct, three would mean a leak"
+            );
+        });
+    }
+
+    // Fork Nuvio: a chunked source reads a whole file through finite ranges, rolling over
+    // at each clean chunk end (8 bytes at 3 a time = the 3 requests 0-2, 3-5, 6-8), and a
+    // seek re-enters finite form instead of the open-ended one.
+    #[test]
+    fn chunked_open_rolls_over_finite_ranges() {
+        let Some(_gate) = curl_gate() else { return };
+        with_server(RangeMode::HonourFinite, |port, accepts, requests| {
+            let url = format!("http://127.0.0.1:{port}/f.mkv");
+            let reservation = CurlSource::reserve_open().expect("reserve");
+            let mut src =
+                CurlSource::open_reserved_chunked(&url, 0, reservation, 3).expect("chunked open");
+            assert_eq!(read_all(&mut src), BODY, "the whole body, across chunk rollovers");
+            assert_eq!(
+                requests.load(Ordering::Acquire),
+                3,
+                "3-byte chunks over 8 bytes are exactly 3 finite requests"
+            );
+            assert!(
+                accepts.load(Ordering::Acquire) <= 2,
+                "chunks reuse the multi's connection ({} accepts for 3 requests)",
+                accepts.load(Ordering::Acquire)
+            );
+            assert!(src.seek(4), "a seek on a chunked source reopens finite");
+            assert_eq!(read_all(&mut src), b"EFGH", "the seek chunk plus its rollover");
+            assert_eq!(
+                requests.load(Ordering::Acquire),
+                5,
+                "seek(4) is chunks 4-6 and 7-8: two more requests"
+            );
+        });
+    }
+
+    // Fork Nuvio: a chunk that crawls (pace under the floor past the abandon age) is
+    // written off and reopened at the same byte instead of being ridden to its end —
+    // the drip server stalls its first answer after 2 bytes, so without abandonment
+    // this read cannot complete whole (it would take the stall's full cap and fail).
+    #[test]
+    fn chunked_source_abandons_a_crawling_chunk_and_reopens() {
+        let Some(_gate) = curl_gate() else { return };
+        with_server(RangeMode::ChunkDripFirst, |port, _accepts, requests| {
+            let url = format!("http://127.0.0.1:{port}/f.mkv");
+            let reservation = CurlSource::reserve_open().expect("reserve");
+            let mut src =
+                CurlSource::open_reserved_chunked(&url, 0, reservation, 3).expect("chunked open");
+            src.chunk_abandon_age = std::time::Duration::from_millis(300);
+            let started = std::time::Instant::now();
+            assert_eq!(read_all(&mut src), BODY, "the whole body, across the abandon");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "abandon must not wait out the drip (took {:?})",
+                started.elapsed()
+            );
+            assert_eq!(
+                requests.load(Ordering::Acquire),
+                3,
+                "drip 0-2 (2 bytes), reopen 2-4, rollover 5-8(clamped)"
             );
         });
     }

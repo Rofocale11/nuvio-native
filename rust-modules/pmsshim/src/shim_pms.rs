@@ -18071,6 +18071,46 @@ mod trailer_tests {
         assert!(!mpd.contains("video4k-av1"), "{mpd}");
     }
 
+    /// Rate demotion: the AV1 pair probes Ok but its head took seconds to arrive (a
+    /// crawling edge — the Shawshank 2160p AV1 pair whose 8.6 s probe preceded 75 s
+    /// mid-playback holds). Publish walks to the VP9 alternate instead of shipping the
+    /// crawl, and the gate spends the HEAD prober only: the full prober panics if called.
+    #[test]
+    fn a_slow_av1_pair_walks_to_the_vp9_alternate() {
+        let (shim, parent) = parent_with_trailer();
+        let clip = trailer_rk(parent);
+        let dash_part_id = clip.0 * 1000 + 998;
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.trailers.resolver = Box::new(FixedResolver {
+            resolved: Some(dash_4k_av1_then_vp9_resolved()),
+        });
+        shim.probes.set_prober(Arc::new(|_url: &str, _deadline| {
+            panic!("the trailer gate must use the head prober, not the full movie probe")
+        }));
+        shim.probes.set_head_prober(Arc::new(|url: &str, _deadline| {
+            if url.contains("video4k-av1") {
+                // Past TRAILER_PROBE_SLOW_MS (3000): the crawling-edge signature.
+                std::thread::sleep(std::time::Duration::from_millis(3100));
+                Ok(ok_probe("mp4", "av1"))
+            } else if url.contains("video4k") {
+                Ok(ok_probe("mkv", "vp9"))
+            } else {
+                Ok(ok_probe("mp4", "h264"))
+            }
+        }));
+        let shim = Arc::new(shim);
+        let row = shim.trailer_row(parent).expect("the vp9 alternate row");
+        let media = row["Media"].as_array().unwrap();
+        assert_eq!(media.len(), 2, "the fast VP9 pair publishes, muxed stays fallback");
+        assert_eq!(media[0]["videoCodec"], "vp9");
+        assert_eq!(media[0]["container"], "webm");
+        let mpd_resp = shim.part(dash_part_id);
+        assert_eq!(mpd_resp.status, 200, "the alternate pair's MPD is registered");
+        let mpd = String::from_utf8(mpd_resp.body).unwrap();
+        assert!(mpd.contains("cdn.example/video4k?sig"), "{mpd}");
+        assert!(!mpd.contains("video4k-av1"), "{mpd}");
+    }
+
     /// The full chain: AV1 refused, VP9 refused, so the h264 alternate
     /// publishes — the walk does not concede to muxed while a listed codec
     /// still has a pair standing.

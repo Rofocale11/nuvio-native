@@ -331,6 +331,9 @@ pub(crate) fn boot() {
     // not call this, so their behavior is untouched across merges.
     plx_os::devcaps::fork_enable_auto_convert();
     handle.shim.probes.set_prober(prober());
+    // The trailer publish gate gets the bounded head probe (see `head_prober`): its verdicts
+    // carry the run's elapsed for the slow-pair demotion, and never enter the movie cache.
+    handle.shim.probes.set_head_prober(head_prober());
     // A torrent's probe is the 10 s on a 4K remux (container header + tail cues, fetched from the
     // swarm), re-paid on every relaunch because the payload is tmpfs. The verdict itself is a few
     // KB and cannot go stale (an infohash fixes the bytes), so it persists beside the swarm state —
@@ -547,11 +550,41 @@ fn trailer_reacher() -> plx_pmsshim::shim_probe::Reacher {
     })
 }
 
+/// Bounded head-probe window for the trailer publish gate: the same 16 KiB / 250 ms bounds the
+/// demuxer's own first probe pass uses (`play-feed/src/dash.rs`). The gate asks only container,
+/// codec and raster — all complete from the header — while the full probe reads libavformat's
+/// ~5 MiB default window over an open-ended transfer, which on a dripping googlevideo edge
+/// measured 8.6 s and froze autoplay's Fetching phase (2026-12-10 device log).
+const HEAD_PROBE_PROBESIZE_BYTES: i64 = 16 * 1024;
+const HEAD_PROBE_ANALYZEDURATION_US: i64 = 250_000;
+
 fn prober() -> plx_pmsshim::shim_probe::Prober {
+    Arc::new(|url: &str, deadline: std::time::Duration| run_probe(url, deadline, false))
+}
+
+/// The trailer gate's bounded counterpart to [`prober`]: same conversion, bounded window.
+fn head_prober() -> plx_pmsshim::shim_probe::Prober {
+    Arc::new(|url: &str, deadline: std::time::Duration| run_probe(url, deadline, true))
+}
+
+fn run_probe(
+    url: &str,
+    deadline: std::time::Duration,
+    bounded: bool,
+) -> Result<plx_pmsshim::shim_probe::ProbeInfo, String> {
     use plx_pmsshim::shim_probe as p;
-    Arc::new(|url: &str, deadline: std::time::Duration| {
+    {
         log("nuvio: probing selected stream");
-        let m = plx_nuvio_probe::probe_url(url, deadline)?;
+        let m = if bounded {
+            plx_nuvio_probe::probe_url_bounded(
+                url,
+                deadline,
+                HEAD_PROBE_PROBESIZE_BYTES,
+                HEAD_PROBE_ANALYZEDURATION_US,
+            )?
+        } else {
+            plx_nuvio_probe::probe_url(url, deadline)?
+        };
         if let Some(v) = &m.video {
             log(&format!("nuvio: probe {} {}x{} fps={:.3} dovi={} audio={} subs={}",
                 v.codec, v.width, v.height, v.fps, v.dovi.is_some(), m.audio.len(), m.subtitles.len()));
@@ -615,7 +648,7 @@ fn prober() -> plx_pmsshim::shim_probe::Prober {
                 .map(|c| p::Chapter { start_ms: c.start_ms, end_ms: c.end_ms, title: c.title.clone() })
                 .collect(),
         })
-    })
+    }
 }
 
 /// test-only seam for the frame-thread fallback; the bridge publication test

@@ -4680,7 +4680,13 @@ impl DetailScreen {
         self.preview_had_picture = view.picture;
         let blocked = plx_media::player::preview::blocked(self.sid, &self.preview_cache_rk(meta));
         let already_played = preview_already_played(self.preview_played_for.as_deref(), &self.preview_cache_rk(meta));
+        // Fork Nuvio: dwell only when a playable trailer extra has actually landed. Firing
+        // with no extra yet (the shelf is still in flight on a cold open) sent a doomed
+        // PreviewStart that recorded NoExtra against the parent rk, resetting the dwell and
+        // blocking this visit — and every revisit until the shelf landed — for a trailer
+        // that existed all along (2026-12-10 device log: ×16 Cached(NoExtra) blocks).
         let can_dwell = hero_active
+            && self.preview_extra(meta).is_some()
             && !self.preview_promoted
             && !view.playing
             && !plx_media::player::preview::occupies()

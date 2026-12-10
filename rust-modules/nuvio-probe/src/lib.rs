@@ -404,6 +404,48 @@ fn hls_segment(url: &str, until: Instant) -> Result<(String, i64), String> {
 /// Open `url` and report what it holds. `Err` carries a short reason for the log (never the URL,
 /// whose query may be a signature).
 pub fn probe_url(url: &str, deadline: std::time::Duration) -> Result<MediaProbe, String> {
+    probe_url_inner(url, deadline, None)
+}
+
+/// Bounded head probe: the same report, but `find_stream_info` stops at `probesize_bytes` /
+/// `analyzeduration_us` instead of libavformat's defaults (~5 MiB / 5 s of packets). For the
+/// trailer publish gate the full window is pure waste — the container and codecpar (codec,
+/// raster, sample rate, time_base) are complete from the header of every fMP4/WebM track the
+/// gate admits, and the shim only ever asks those questions plus the device's decodable verdict.
+/// A bounded pass that cannot identify a video stream (or whose option the format refuses) falls
+/// back to the full probe once, exactly like the demuxer's bounded-then-full probe in play-feed;
+/// transport failures (open, deadline, unrecognised container) are reported as-is, since the
+/// full probe would pay the same failure twice.
+pub fn probe_url_bounded(
+    url: &str,
+    deadline: std::time::Duration,
+    probesize_bytes: i64,
+    analyzeduration_us: i64,
+) -> Result<MediaProbe, String> {
+    match probe_url_inner(url, deadline, Some((probesize_bytes, analyzeduration_us))) {
+        Ok(p) if head_sufficient(&p) => Ok(p),
+        Ok(_) => probe_url(url, deadline),
+        Err(e) if e == "find_stream_info failed" || e == "bounded probe options refused" => {
+            probe_url(url, deadline)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Is a bounded probe's report enough for a head gate: a recognised container with an identified
+/// video stream (real codec id, raster known). Audio/subtitle inventories may be partial under a
+/// bound and are not part of the sufficiency question — the demuxer re-derives them at play time.
+fn head_sufficient(p: &MediaProbe) -> bool {
+    p.video
+        .as_ref()
+        .is_some_and(|v| !v.codec.is_empty() && v.width > 0 && v.height > 0)
+}
+
+fn probe_url_inner(
+    url: &str,
+    deadline: std::time::Duration,
+    limits: Option<(i64, i64)>,
+) -> Result<MediaProbe, String> {
     // One ABI table: this is the same `plx_media_codecs::ffi` the demuxer uses, so there is no
     // second `dynlib!` to drift out of sync and no way for media to report "bound" while the probe
     // refuses. The app boots it at startup; self-boot here only covers standalone use/test.
@@ -470,6 +512,33 @@ pub fn probe_url(url: &str, deadline: std::time::Duration) -> Result<MediaProbe,
         if r < 0 || fmt.is_null() {
             free_avio(avio);
             return Err(format!("not a recognised container (r={r})"));
+        }
+        // Bounded head probe (see `probe_url_bounded`): cap the packet-analysis window before
+        // it starts, on the format context's own AVOptions — no new FFI binding, `av_opt_set`
+        // is already in the shared table.
+        if let Some((probesize, analyzeduration)) = limits {
+            let fmt_void = fmt as *mut c_void;
+            let probesize_s = std::ffi::CString::new(probesize.to_string())
+                .map_err(|_| "bounded probe options refused".to_string())?;
+            let duration_s = std::ffi::CString::new(analyzeduration.to_string())
+                .map_err(|_| "bounded probe options refused".to_string())?;
+            let r_probesize = av_opt_set(
+                fmt_void,
+                c"probesize".as_ptr(),
+                probesize_s.as_ptr(),
+                0,
+            );
+            let r_duration = av_opt_set(
+                fmt_void,
+                c"analyzeduration".as_ptr(),
+                duration_s.as_ptr(),
+                0,
+            );
+            if r_probesize < 0 || r_duration < 0 {
+                avformat_close_input(&mut fmt);
+                free_avio(avio);
+                return Err("bounded probe options refused".into());
+            }
         }
         if avformat_find_stream_info(fmt, std::ptr::null_mut()) < 0 {
             avformat_close_input(&mut fmt);
@@ -647,6 +716,27 @@ mod tests {
             Some(0)
         );
         assert_eq!(preferred_audio(&[], no_dts), None);
+    }
+
+    #[test]
+    fn head_sufficient_needs_an_identified_video_stream() {
+        let none = MediaProbe::default();
+        assert!(!head_sufficient(&none), "no video stream at all is insufficient");
+        let unidentified = MediaProbe {
+            video: Some(ProbedVideo { codec: String::new(), width: 3840, height: 2160, ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(!head_sufficient(&unidentified), "an empty codec name means identification did not finish");
+        let rasterless = MediaProbe {
+            video: Some(ProbedVideo { codec: "av1".into(), width: 0, height: 2160, ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(!head_sufficient(&rasterless), "no raster yet is insufficient");
+        let identified = MediaProbe {
+            video: Some(ProbedVideo { codec: "av1".into(), width: 3840, height: 2160, ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(head_sufficient(&identified), "codec + raster from the header is sufficient");
     }
 
     /// chapter atoms use their own time base, which is not always milliseconds.

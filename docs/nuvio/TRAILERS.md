@@ -138,9 +138,20 @@ placeholder 1080/h264 row and no `Stream[]`; the real row is built when that Par
 `publish_trailer` runs two independent checks in parallel for a DASH pair:
 
 1. `trailer_probe_dash_logged(video_url)` — `mp4`/`mov`/`webm`/`mkv` (WebM is the VP9/AV1 arm),
-   h264/VP9/AV1 video, decodable. `mkv` must be allowed or every 4K pair is demoted.
+   h264/VP9/AV1 video, decodable. `mkv` must be allowed or every 4K pair is demoted. This is the
+   **bounded HEAD probe** (`ProbeCache::probe_head`, 10 s deadline): `find_stream_info` capped
+   at 16 KiB / 250 ms of media (`probe_url_bounded`, falling back to the full probe when the
+   bounded window cannot identify the stream), because the gate needs only header facts. The
+   previous unbounded movie probe read libavformat's ~5 MiB default window over an open-ended
+   transfer and measured **8594 ms** on a Shawshank AV1 pair (2026-12-10 device log), freezing
+   autoplay's Fetching phase for the duration. The head verdict (result + the run's own elapsed)
+   is cached 60 s in the shim, never in the durable movie cache. A pair whose head elapsed
+   exceeds **`TRAILER_PROBE_SLOW_MS` (3000 ms)** is walked past like a refusal (**rate demotion**,
+   `trailer: dash pair slow …`) even when it probed Ok and its tail answers: a crawling edge
+   passes both existence gates and then stalls mid-playback (that Shawshank pair held 75 s at
+   t=6 s), and its head-probe time is the earliest usable signal of the crawl.
 2. `trailer_tracks_reachable(video, audio)` — with a boot-installed reacher, asks each track for
-   its **last 64 KiB** within 6 s; anonymous clients that only serve the first 60 s pass the probe
+   its **last 64 KiB** within 3 s; anonymous clients that only serve the first 60 s pass the probe
    and then die mid-play, which is worse than demoting to the next ranked rendition. No reacher (host/tests)
    means the probe alone decides. The verdict is kept for **60 s** keyed by the pair, so a detail
    publish and the player's Part request do not repeat four googlevideo round trips; the short TTL
@@ -186,6 +197,23 @@ onto the two AU lanes. `dash.rs` is a child module of upstream `ff.rs`: the only
 are a `#[path]` declaration and the `.mpd` routing branch. There is no ABR; trailers are
 direct-play. The manifest is capped at 1 MiB when fetched.
 
+Each track is fetched as sequential **finite ranges of `DASH_RANGE_CHUNK_BYTES` (8 MiB)**
+through the curl transport's opt-in chunked source (`plx_net::curlio`, `chunk_len`), rolling
+over to the next chunk at each clean chunk end instead of holding one open-ended transfer for
+the whole file. Measured on the host (2026-12-10): googlevideo paces one large open-ended
+response to roughly the rendition bitrate — a 1080p h264 track dripped at ~6.1 Mbps against its
+4.3 Mbps bitrate, a 2160p VP9 at ~28 Mbps against 26.5, a 1080p h264 at ~6.3 Mbps against
+6.7 — so the demuxer could never get ahead of the playhead and every hold read as buffering;
+finite ranges up to ~11 MiB arrived unpaced (an 8 MiB request at 26–76 MB/s depending on
+rendition and edge), with the pacing threshold measured between 11 and 12 MiB. A chunked
+source also **abandons a crawling chunk**: if a chunk's pace stays under 2 MB/s past a 10 s age
+it is written off (`curlio: chunk abandon …`) and reopened at the same byte on a fresh attempt —
+per-connection edge luck varies by orders of magnitude (host finite chunks of one file: 148 Mbps
+to 1.7 Mbps; one TV connection crawled at ~86 kbps for a whole chunk), and a reopen re-rolls it.
+At most 3 write-offs per chunk position, then the slow chunk is ridden out. The muxed
+fallback keeps the ordinary progressive open: it is 360p, reached only when every DASH pair
+was refused, and its file is small enough that the paced realtime drip sustains it.
+
 ## 6. Two ways to play a trailer
 
 ### Background autoplay (the default)
@@ -193,9 +221,14 @@ direct-play. The manifest is capped at 1 MiB when fetched.
 `plx_media::player::preview` owns the session. `screens/src/detail/mod.rs` accumulates a dwell
 while the hero is active, not promoted, no picture is playing, no preview occupies the engine,
 and the item is neither blocked nor already played. At `DWELL_S = 2.0` it emits
-`ContentReq::PreviewStart` with the extra's `rk`, `part`, codecs and title. Each accepted preview
-spends one of the 14 process-lifetime admitted Loads; 0 would spend one on every browsed-past hero
-and exhaust the budget for the run. A 1 s trial was reverted: the device log showed `preview: start`
+`ContentReq::PreviewStart` with the extra's `rk`, `part`, codecs and title. Dwell only
+accumulates once a playable trailer extra has landed in the detail meta: firing earlier (the
+shelf still in flight on a cold open) sent a doomed start that recorded `NoExtra` against the
+parent rk and reset the dwell — the 2026-12-10 device log shows ×16 such blocks, including on
+warm revisits until the shelf landed. Each accepted preview spends one of the 100
+process-lifetime admitted Loads (raised from 14 after a device session exhausted 14
+mid-browsing and every later title blocked `BudgetSpent`; §7); 0 would spend one on every
+browsed-past hero and exhaust the budget for the run. A 1 s trial was reverted: the device log showed `preview: start`
 while the prefetch's Node decipher was still in flight, so the shorter gate only moved the wait
 into `dwell_ms` and spent the Loads sooner. A later fix parks the demux on teardown instead of
 joining it on the key frame (`play-feed/src/preview_teardown.rs`, `ParkedDemux`); a reaper drains
@@ -215,8 +248,10 @@ RIGHT hold-to-scrub (a tap hops a skip interval, a held key ramps); DOWN and BAC
 background. The transport auto-hides on the HUD's `LINGER_MS` unless paused. LEFT/RIGHT go through
 `player::preview::seek`'s **admitted reload** accounting, never `player::request_seek`: an
 un-admitted reload would spend a 64 KiB Starfish slot outside the cycle budget and a failure
-would arm the breaker for every later item. The ceiling is `CYCLE_BUDGET = 14` admitted Loads,
-derived from source arithmetic (958 KiB headroom / 64 KiB slot), **not** a TV measurement. Sound
+would arm the breaker for every later item. The ceiling is `CYCLE_BUDGET = 100` admitted Loads
+(raised from the source-arithmetic 14 — 958 KiB headroom / 64 KiB slot — after device
+evidence showed 14 exhausting mid-session with the leak premise still unmeasured; Fork
+Nuvio). Sound
 stays on; a preview has no mute control.
 
 ### One-shot full trailer (item menu)
@@ -246,9 +281,11 @@ the observed `playing item: rk=<trailer>` followed by a 404 and fps 0 in the own
 | `BLOCK_TTL` | 6 h | age-gated id skipped |
 | positive / negative cache | 30 min / 60 s | 256 entries, single-flight |
 | Node timeout / spawn gap | 10 s / ≥300 ms | one child at a time |
-| tail-reach probe | last 64 KiB, 6 s | both tracks in parallel |
+| tail-reach probe | last 64 KiB, 3 s | both tracks in parallel |
+| `DASH_RANGE_CHUNK_BYTES` | 8 MiB | finite range size per trailer track fetch (googlevideo paces large open-ended responses to ~realtime; §5) |
+| `TRAILER_PROBE_SLOW_MS` | 3000 ms | head-probe elapsed over which a DASH pair is rate-demoted in the publish walk (§4) |
 | `DWELL_S` | 2.0 s | hero stillness before autoplay |
-| `CYCLE_BUDGET` | 14 | admitted Starfish Loads per process (source math) |
+| `CYCLE_BUDGET` | 100 | admitted Starfish Loads per process (raised from the 14 of the source math; §6) |
 
 Useful event-log lines: `trailer: youtube ids from tmdb videos`, `trailer: node resolved`,
 `trailer: youtube id is not anonymously playable`, `trailer: dash pair served to its end`,
@@ -262,6 +299,11 @@ preview's engine. The trailers themselves never appear in the log as URLs.
   (a refused AV1 pair demoting to VP9, every pair refused demoting to muxed), alternate
   parsing, direct BaseURLs, cache TTLs, single-flight and the log-excerpt rules. `plx_media` pins the held-play supersede. These are
   deterministic fakes — no YouTube or Node is contacted under `cfg(test)`.
+- The bounded head probe, its elapsed-caching verdicts, the slow-pair rate demotion and the
+  transport's chunk abandonment are pinned on the host (`plx_nuvio_probe` sufficiency,
+  `plx_pmsshim` head-cache and slow-walk tests, `plx_net` finite-rollover and
+  crawl-abandon tests against a local server). No device run has measured the on-TV pull
+  rate with these yet; the 2026-12-10 Shawshank log that motivated them is the baseline.
 - Device evidence from the owner's log established the failure sequence behind the held-play
   fix; the owner confirmed the deployed 0.10.0 stable build works after that fix (2026-11-25).
 - **Owner-confirmed (2026-11-26):** a filmed device run of an actual trailer reaching its end at

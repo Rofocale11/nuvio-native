@@ -124,9 +124,10 @@ fn dash_open_track<R: Fn(&str)>(
     // HLS, where the URL carries a Plex token — refuses every trailer with `OpenErr::Local` before
     // the first byte, which is exactly the "every trailer is playback failed" this fix answers.
     // Nothing of ours is exposed by leaving it unconfined: these URLs carry YouTube's signature.
+    // Finite-range chunks, not one open-ended transfer: see `DASH_RANGE_CHUNK_BYTES`.
     let cs = transport
         .range
-        .open_reserved(url, 0, reservation)
+        .open_reserved_chunked(url, 0, reservation, DASH_RANGE_CHUNK_BYTES)
         .map_err(|e| {
             if let range_io::OpenErr::Status(st) = e {
                 observer.publish(DemuxCallbackEffect::HttpStatus(st));
@@ -185,6 +186,16 @@ unsafe fn dash_alloc_and_open(input: &mut HlsInput, aq: *mut AuQueue) -> Result<
     }
     Ok(())
 }
+
+/// Finite-range chunk size for trailer track fetches. googlevideo paces one large
+/// open-ended response to roughly the rendition bitrate (host measurements, 2026-12-10:
+/// a 1080p h264 track dripped at ~6.1 Mbps against its 4.3 Mbps bitrate, a 2160p VP9 at
+/// ~28 Mbps against 26.5 — never ahead of realtime, sometimes below it, and a cold edge
+/// once crawled at ~0.5 Mbps), so a track opened `bytes=0-` can never fill the AU queues
+/// ahead of the playhead. Finite ranges arrive unpaced up to a measured threshold
+/// between 11 and 12 MiB; 8 MiB stays under it with margin on every rendition measured.
+/// The chunked transport that honours this lives in `plx_net::curlio` (`chunk_len`).
+const DASH_RANGE_CHUNK_BYTES: i64 = 8 * 1024 * 1024;
 
 /// Byte budget for the bounded first probe pass (see `dash_input`). 16 KiB is
 /// far past a mov/WebM header (already fully read by `avformat_open_input`)
