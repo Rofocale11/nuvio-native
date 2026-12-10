@@ -309,8 +309,7 @@ impl Resource {
             if !(reference.starts_with("http://") || reference.starts_with("https://")) {
                 return Err(Error::InvalidUri("unsupported URI scheme"));
             }
-            let child_origin =
-                Origin::parse(reference).ok_or(Error::InvalidUri("malformed absolute URI"))?;
+            let child_origin = absolute_origin(reference)?;
             if child_origin != self.origin {
                 return Err(Error::CrossOrigin);
             }
@@ -363,9 +362,38 @@ fn absolute_resource(url: &str) -> Result<Resource, Error> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(Error::InvalidUri("unsupported URI scheme"));
     }
-    let origin = Origin::parse(url).ok_or(Error::InvalidUri("malformed absolute URI"))?;
+    let origin = absolute_origin(url)?;
     let (_, path) = origin::split(url);
     Resource::new(origin, if path.is_empty() { "/" } else { path })
+}
+
+/// Fork Nuvio: the origin an absolute playlist URI names, with the port the SCHEME implies
+/// when the authority writes none (443 https, 80 http).
+///
+/// `Origin::parse` defaults a missing port to the PMS port 32400 — right for a PMS server
+/// URL, wrong for a CDN segment URI: `https://cdn2.example/live/chunk3` dialed
+/// `cdn2.example:32400` and the channel died before a byte was fetched (audit blocker,
+/// 2026-12-11). A written port always wins. Deliberately NOT a change to `Origin::parse`:
+/// PMS connection URIs rely on its default.
+fn absolute_origin(url: &str) -> Result<Origin, Error> {
+    let parsed = Origin::parse(url).ok_or(Error::InvalidUri("malformed absolute URI"))?;
+    if authority_writes_port(url) {
+        return Ok(parsed);
+    }
+    let default_port = if parsed.is_tls() { 443 } else { 80 };
+    Ok(Origin::new(parsed.scheme(), parsed.host(), default_port))
+}
+
+/// Does the authority of `scheme://authority/…` write an explicit port (userinfo and
+/// bracketed IPv6 hosts handled)?
+fn authority_writes_port(url: &str) -> bool {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    match host_port.find(']') {
+        Some(end) => host_port[end + 1..].starts_with(':'),
+        None => host_port.contains(':'),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1576,6 +1604,10 @@ mod tests {
             media.segments[0].resource.origin, at.origin,
             "the segment keeps the CDN's own origin"
         );
+        // Fork Nuvio: a portless authority takes the SCHEME's port, never the PMS 32400
+        // default Origin::parse applies — https CDN segments listen on 443.
+        assert_eq!(media.segments[0].resource.origin.port(), 443,
+            "portless https segment URI dials 443, not 32400");
         // A protocol-relative reference resolves against the base's transport.
         let media = parse_media_foreign(
             &at,
@@ -1585,6 +1617,17 @@ mod tests {
         .unwrap();
         assert_eq!(media.segments[0].resource.path, "/x/00000.ts");
         assert_ne!(media.segments[0].resource.origin, at.origin);
+        assert_eq!(media.segments[0].resource.origin.port(), 80,
+            "protocol-relative inherits the base scheme (http here), portless authority takes 80");
+        // A WRITTEN port is preserved verbatim.
+        let media = parse_media_foreign(
+            &at,
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n\
+             #EXTINF:4.0,\nhttps://cdn5.example:8443/x/00000.ts\n",
+        )
+        .unwrap();
+        assert_eq!(media.segments[0].resource.origin.port(), 8443,
+            "an explicitly written port always wins");
         // What the demuxer cannot read is still refused by name.
         assert_eq!(
             parse_media_foreign(
@@ -1593,6 +1636,26 @@ mod tests {
                  #EXTINF:4.0,\nhttps://cdn2.example/live/00000.m4s\n",
             ),
             Err(Error::SegmentIsNotMpegTs)
+        );
+    }
+
+    /// Fork Nuvio: a portless absolute URI on the SAME host is the same origin when the
+    /// scheme port matches the base's — it must not read as CrossOrigin because the PMS
+    /// 32400 default landed on the child side only.
+    #[test]
+    fn a_portless_same_host_absolute_uri_is_the_same_origin_at_the_scheme_port() {
+        let base = Resource::new(
+            Origin::parse("https://cdn.example:443/live/index.m3u8").unwrap(),
+            "/live/index.m3u8",
+        )
+        .unwrap();
+        let resolved = base.resolve("https://cdn.example/live/chunk1.ts").unwrap();
+        assert_eq!(resolved.path, "/live/chunk1.ts");
+        assert_eq!(resolved.origin.port(), 443);
+        // A different written port on the same host is still a different origin.
+        assert_eq!(
+            base.resolve("https://cdn.example:8443/live/chunk1.ts"),
+            Err(Error::CrossOrigin)
         );
     }
 

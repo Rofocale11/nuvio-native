@@ -32,7 +32,7 @@ pub(crate) fn is_hls(url: &str) -> bool {
 fn resolve(uri: &str, base: &str) -> String {
     // A fragment is a client-side hint (some feeds spell ".ts" as one), never sent on the wire.
     let uri = uri.split('#').next().unwrap_or(uri);
-    if uri.contains("://") || uri.starts_with("//") {
+    if uri.contains("://") {
         return uri.to_string();
     }
     let (plain, query) = match base.split_once('?') {
@@ -42,8 +42,19 @@ fn resolve(uri: &str, base: &str) -> String {
     let Some((scheme, rest)) = plain.split_once("://") else {
         return uri.to_string();
     };
+    // Protocol-relative: inherit the base scheme (handing the transport a scheme-less
+    // `//cdn/…` refuses a playable stream).
+    if let Some(stripped) = uri.strip_prefix("//") {
+        return format!("{scheme}://{stripped}");
+    }
+    // Root-relative: origin + path. (Directory-joining it lost the host entirely.)
     let dir = rest.rfind('/').map_or("/", |i| &rest[..=i]);
-    let mut out = format!("{scheme}://{dir}{uri}");
+    let host = rest.split('/').next().unwrap_or("");
+    let mut out = if let Some(rooted) = uri.strip_prefix('/') {
+        format!("{scheme}://{host}/{rooted}")
+    } else {
+        format!("{scheme}://{dir}{uri}")
+    };
     if let Some(q) = query.filter(|q| !q.is_empty()) {
         if !out.contains('?') {
             out.push('?');
@@ -188,5 +199,27 @@ mod tests {
         assert!(parse("#EXTM3U\n#EXT-X-ENDLIST\n", BASE)
             .unwrap_err()
             .contains("no segment"));
+    }
+
+    #[test]
+    fn root_relative_and_protocol_relative_uris_resolve_against_the_base() {
+        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n/seg/one.ts\n";
+        assert_eq!(
+            parse(media, BASE),
+            Ok(PlaylistNext::Segment {
+                url: "https://addon.example/seg/one.ts?url=a%2Fb&rck=x".into(),
+                duration_ms: 0,
+            }),
+            "root-relative keeps the host, replaces the whole path, inherits the query"
+        );
+        let proto = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n//cdn.example/s/one.ts\n";
+        assert_eq!(
+            parse(proto, BASE),
+            Ok(PlaylistNext::Segment {
+                url: "https://cdn.example/s/one.ts".into(),
+                duration_ms: 0,
+            }),
+            "protocol-relative inherits the base scheme"
+        );
     }
 }

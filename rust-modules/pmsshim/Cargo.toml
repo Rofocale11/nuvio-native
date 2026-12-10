@@ -24,6 +24,9 @@ plx_net = { path = "../net" }
 # `plx_os`; all durable state stays in the one redb file, never a second cache format.
 plx_os = { path = "../os" }
 plx_stremio = { path = "../stremio" }
+# the shared HLS codec contract (`hls_accepts_codecs`): the decision fallback's gate must be
+# the demuxer's own rule, not a local copy that drifts from it (it did: h264/aac only).
+plx_playback_contract = { path = "../playback-contract" }
 # the shim keeps its key table, watch state and account session in the app's one
 # redb file, never in a second on-disk format.
 plx_nuvio_store = { path = "../nuvio-store" }

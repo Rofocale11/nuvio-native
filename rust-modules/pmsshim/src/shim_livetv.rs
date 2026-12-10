@@ -223,8 +223,11 @@ fn clean_name(raw: &str) -> String {
 /// The channels the installed addons offer, in catalog order, deduplicated by item id and
 /// numbered from [`FIRST_VCN`]. Catalogs are read through the shim's shared catalog cache
 /// (`Shim::catalog_range`), so Home's own fills warm this and a first read waits at most
-/// [`CATALOG_WAIT`] per catalog.
+/// [`CATALOG_WAIT`] TOTAL across every catalog: one shared deadline, each catalog gets
+/// what remains of it. (Per-catalog waits let 32 slow catalogs hold a handler thread for
+/// ~64 s — past the client's whole loopback budget — on a first guide open.)
 fn entries(shim: &Arc<Shim>) -> Vec<Entry> {
+    let deadline = Instant::now() + CATALOG_WAIT;
     let catalogs: Vec<_> = shim
         .addon_backend()
         .catalogs()
@@ -238,8 +241,12 @@ fn entries(shim: &Arc<Shim>) -> Vec<Entry> {
         if out.len() >= MAX_CHANNELS {
             break;
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
         let (rows, _) =
-            shim.catalog_range(&catalog.key, None, None, None, 0, MAX_CHANNELS, CATALOG_WAIT);
+            shim.catalog_range(&catalog.key, None, None, None, 0, MAX_CHANNELS, remaining);
         for meta in rows {
             if out.len() >= MAX_CHANNELS {
                 break;
@@ -272,6 +279,12 @@ const PLAYLIST_WAIT_MS: u64 = 20_000;
 /// playlist fetch walks it until one answers with a real playlist.
 fn streams_with(shim: &Arc<Shim>, type_: &str, id: &str) -> Vec<(String, Vec<String>)> {
     let mut found: Vec<(String, Vec<String>)> = Vec::new();
+    // One catalog permit for the fetch, taken HERE — after every caller has snapshotted
+    // the lineup via `entries()` — so addon streams fan-outs from channel surfing share
+    // the bound the slot workers take instead of reopening the unbounded hole (a warm
+    // thread per session, each fanning out to every addon). Acquiring before `entries()`
+    // would starve the very catalog fills it waits on; after it, the wait is only ours.
+    let _permit = shim.acquire();
     let _ = shim.addon_backend().streams_fetch(
         type_,
         id,
@@ -321,6 +334,19 @@ impl FetchError {
     }
 }
 
+/// Whether an addon-http error's Debug spelling (`Status(503)`) is a transient HTTP
+/// answer (429 or any 5xx) rather than the origin's final refusal.
+fn transient_http_status(why: &str) -> bool {
+    let Some(code) = why
+        .strip_prefix("Status(")
+        .and_then(|r| r.strip_suffix(')'))
+        .and_then(|n| n.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    code == 429 || (500..=599).contains(&code)
+}
+
 fn get_text(url: &str, headers: &[String]) -> Result<String, FetchError> {
     get_text_within(url, headers, PLAYLIST_WAIT_MS)
 }
@@ -341,7 +367,14 @@ fn get_text_within(url: &str, headers: &[String], budget_ms: u64) -> Result<Stri
     // resolves a bare `Error::…` to the application's error type and refuses the file.
     .map_err(|e| {
         let why = format!("{e:?}");
-        if why == "Network" { FetchError::Transport } else { FetchError::Refused(why) }
+        // A 429/5xx is the origin asking us to come back, not its final word: classifying
+        // it `Refused` latched a whole mirror list dead for FAILED_REUSE on a transient
+        // overload. Transport-class (retried once, never latched) like a network failure.
+        if why == "Network" || transient_http_status(&why) {
+            FetchError::Transport
+        } else {
+            FetchError::Refused(why)
+        }
     })?;
     String::from_utf8(bytes).map_err(|_| FetchError::Refused("not utf8".to_owned()))
 }
@@ -353,10 +386,7 @@ fn fetch_playlist(url: &str, headers: &[String]) -> Result<(String, String), Fet
     let mut base = url.to_owned();
     let mut text = get_text(&base, headers)?;
     if text.contains("#EXT-X-STREAM-INF") {
-        let variant = text
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with('#'))
+        let variant = master_variant(&text)
             .ok_or_else(|| FetchError::Refused("master playlist names no variant".to_owned()))?;
         base = resolve_url(&base, variant)
             .ok_or_else(|| FetchError::Refused("variant does not resolve".to_owned()))?;
@@ -369,8 +399,72 @@ fn fetch_playlist(url: &str, headers: &[String]) -> Result<(String, String), Fet
     Ok((base, text))
 }
 
+/// The variant URI a master playlist should be followed to: the highest `BANDWIDTH`,
+/// first on a tie — the same policy the probe and the demuxer apply, so the playlist this
+/// walk rewrites is the rendition the decision probes and the player opens. (It followed
+/// the FIRST variant until the 2026-12-11 audit: a channel whose first variant was an
+/// audio-only or unsupported rendition failed here while its top rendition would play.)
+/// A variant with no BANDWIDTH reads as 0, so in an unlabelled master the first wins.
+fn master_variant(text: &str) -> Option<&str> {
+    let mut best: Option<(u64, &str)> = None;
+    let mut pending_bw = 0u64;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some(attrs) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            pending_bw = attributes(attrs)
+                .into_iter()
+                .find_map(|(name, value)| {
+                    name.eq_ignore_ascii_case("BANDWIDTH").then(|| value.parse().ok())
+                })
+                .flatten()
+                .unwrap_or(0);
+        } else if !line.is_empty() && !line.starts_with('#') {
+            if best.is_none_or(|(bw, _)| pending_bw > bw) {
+                best = Some((pending_bw, line));
+            }
+            pending_bw = 0;
+        }
+    }
+    best.map(|(_, uri)| uri)
+}
+
 fn host_of(url: &str) -> &str {
-    url.split('/').nth(2).unwrap_or("")
+    // Userinfo stripped: this string reaches the event log, and an authority can carry
+    // `user:pass@` credentials that have no business there.
+    url.split('/').nth(2).unwrap_or("").rsplit('@').next().unwrap_or("")
+}
+
+/// The normalized origin key (`scheme://host:port`, scheme-default port filled in,
+/// userinfo dropped) two URLs are pinned against each other by.
+fn origin_key(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.is_empty() {
+        return None;
+    }
+    let writes_port = match host_port.find(']') {
+        Some(end) => host_port[end + 1..].starts_with(':'),
+        None => host_port.contains(':'),
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+    Some(if writes_port {
+        format!("{}://{host_port}", scheme.to_ascii_lowercase())
+    } else {
+        format!("{}://{host_port}:{default_port}", scheme.to_ascii_lowercase())
+    })
+}
+
+/// `headers` is the candidate stream's `proxyHeaders` — possibly an Authorization or
+/// Cookie the addon meant for ITS host. They are sent only to that same origin (the
+/// playlist URL's origin): a segment or key URI on another host gets none, so credentials
+/// never ride to a CDN host named only by the playlist, and never cross onto a plaintext
+/// downgrade of a different origin.
+fn pinned_headers(url: &str, base: &str, headers: &[String]) -> Vec<String> {
+    match (origin_key(url), origin_key(base)) {
+        (Some(a), Some(b)) if a == b => headers.to_vec(),
+        _ => Vec::new(),
+    }
 }
 
 /// Resolve a URI against the URL it was read from.
@@ -379,6 +473,9 @@ fn resolve_url(base: &str, uri: &str) -> Option<String> {
         return Some(uri.to_owned());
     }
     let (scheme, rest) = base.split_once("://")?;
+    if let Some(stripped) = uri.strip_prefix("//") {
+        return Some(format!("{scheme}://{stripped}"));
+    }
     let authority_end = rest.find('/').map_or(base.len(), |i| i + scheme.len() + 3);
     let origin = &base[..authority_end];
     if uri.starts_with('/') {
@@ -472,6 +569,19 @@ enum WalkOutcome {
     Refused,
 }
 
+/// Walk order, capped: `.m3u8` URLs first (stable, so addon answer order survives inside
+/// each class), then [`MAX_CANDIDATES`] — the cap AFTER the sort, so a real `.m3u8`
+/// ranked sixth by the addon is tried ahead of five extensionless redirectors instead of
+/// being truncated away unseen.
+fn ranked_candidates(
+    candidates: Vec<(String, Vec<String>)>,
+) -> Vec<(String, Vec<String>)> {
+    let mut ranked = candidates;
+    ranked.sort_by_key(|(url, _)| !url.split('?').next().unwrap_or(url).contains(".m3u8"));
+    ranked.truncate(MAX_CANDIDATES);
+    ranked
+}
+
 fn ensure_playlist_walk(shim: &Arc<Shim>, session: &str) -> WalkOutcome {
     let Some(entry) = entries(shim).into_iter().find(|e| e.session_id() == session) else {
         return WalkOutcome::Refused;
@@ -489,9 +599,8 @@ fn ensure_playlist_walk(shim: &Arc<Shim>, session: &str) -> WalkOutcome {
     // redirectors first costs a whole playlist fetch each and is what stalled the demuxer.
     // Concurrent racing is no answer either: the media transport allows one open at a time,
     // so raced segment tests fail on contention, not on the segment.
-    let mut candidates: Vec<(String, Vec<String>)> =
-        candidates.into_iter().take(MAX_CANDIDATES).collect();
-    candidates.sort_by_key(|(url, _)| !url.split('?').next().unwrap_or(url).contains(".m3u8"));
+    let candidates = ranked_candidates(candidates);
+    let origin = shim.origin();
     let mut fetched = None;
     let mut tried = false;
     let mut refused = false;
@@ -511,8 +620,24 @@ fn ensure_playlist_walk(shim: &Arc<Shim>, session: &str) -> WalkOutcome {
             attempt += 1;
             tried = true;
             match try_candidate(url.clone(), headers.clone()) {
-                Ok(pair) => {
-                    fetched = Some(pair);
+                Ok((base, text, headers)) => {
+                    // The rewrite is part of THIS candidate's test, inside the loop: a
+                    // playlist that fetches and opens but cannot be rewritten (an
+                    // unsupported key method, an unresolvable segment URI) used to abort
+                    // the whole walk and latch FAILED_REUSE while mirrors that would
+                    // play were never tried. Refuse this candidate and walk on.
+                    match rewrite_session(session, &base, &text, &origin) {
+                        Ok(rewritten) => {
+                            fetched = Some((base, text, headers, rewritten));
+                        }
+                        Err(e) => {
+                            refused = true;
+                            plx_base::eventlog::log(&format!(
+                                "livetv: playlist session={session} candidate host={} rewrite failed: {e}",
+                                host_of(&url),
+                            ));
+                        }
+                    }
                     break;
                 }
                 Err(e) => {
@@ -537,18 +662,8 @@ fn ensure_playlist_walk(shim: &Arc<Shim>, session: &str) -> WalkOutcome {
             break;
         }
     }
-    let Some((base, text, headers)) = fetched else {
+    let Some((base, text, headers, (rewritten, segments, segment_keys))) = fetched else {
         return if tried && !refused { WalkOutcome::Transient } else { WalkOutcome::Refused };
-    };
-    let origin = shim.origin();
-    let (rewritten, segments, segment_keys) = match rewrite_session(session, &base, &text, &origin) {
-        Ok(v) => v,
-        Err(e) => {
-            plx_base::eventlog::log(&format!(
-                "livetv: playlist session={session} rewrite failed: {e}"
-            ));
-            return WalkOutcome::Refused;
-        }
     };
     let live = !text.contains("#EXT-X-ENDLIST");
     let mut guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
@@ -560,10 +675,10 @@ fn ensure_playlist_walk(shim: &Arc<Shim>, session: &str) -> WalkOutcome {
     state.segments.extend(segments);
     state.segment_keys.extend(segment_keys);
     if let Some(first) = state.segments.keys().next().copied() {
-        state.segments.retain(|seq, _| *seq + MAX_SEGMENTS as u64 > first);
-        state.segment_keys.retain(|seq, _| *seq + MAX_SEGMENTS as u64 > first);
-        state.plain.retain(|seq, _| *seq + MAX_SEGMENTS as u64 > first);
-        state.prefetching.retain(|seq| *seq + MAX_SEGMENTS as u64 > first);
+        state.segments.retain(|seq, _| seq.saturating_add(MAX_SEGMENTS as u64) > first);
+        state.segment_keys.retain(|seq, _| seq.saturating_add(MAX_SEGMENTS as u64) > first);
+        state.plain.retain(|seq, _| seq.saturating_add(MAX_SEGMENTS as u64) > first);
+        state.prefetching.retain(|seq| seq.saturating_add(MAX_SEGMENTS as u64) > first);
     }
     state.at = Some(Instant::now());
     state.failed = None;
@@ -606,6 +721,11 @@ fn rewrite_session(
             // Never forwarded: the player is served clear TS, so a `#EXT-X-KEY` it saw would only
             // make its parser refuse an otherwise playable channel.
             key = parse_key(attrs, base)?;
+        } else if trimmed.starts_with("#EXT-X-MAP") || trimmed.starts_with("#EXT-X-BYTERANGE") {
+            // fMP4 init segments and byte-range addressing cannot be proxied as TS: refuse
+            // by name (as the direct-HLS probe/demuxer do) instead of rewriting the segment
+            // to `.ts` and failing downstream unnamed.
+            return Err("fMP4/byte-range segments are not playable here".to_owned());
         } else if trimmed.starts_with('#') {
             // Only the tags the player's demuxer parses cross into the rewritten playlist:
             // a hint or ad-marker tag a CDN splices into the window (`#EXT-OATCLS-SCTE35`,
@@ -617,10 +737,14 @@ fn rewrite_session(
                 rewritten.push('\n');
             }
         } else {
-            let seq = media_seq + index;
+            let seq = media_seq
+                .checked_add(index)
+                .ok_or_else(|| "media sequence overflow".to_owned())?;
             index += 1;
             let url = resolve_url(base, trimmed)
-                .ok_or_else(|| format!("unresolvable segment URI {trimmed}"))?;
+                // No raw URI in the error: segment URIs carry signed query strings, and
+                // this text reaches the event log.
+                .ok_or_else(|| "unresolvable segment URI".to_owned())?;
             segments.insert(seq, url);
             if let Some((uri, iv)) = &key {
                 segment_keys.insert(
@@ -781,6 +905,12 @@ fn refresh_live(shim: &Arc<Shim>, session: &str) {
         }
         return;
     };
+    // A glitchy 200 (an HTML error page, a truncated head) must not replace a good cached
+    // window: validate the media-playlist shape before swapping anything in.
+    let shape = text.trim_start_matches('\u{feff}').trim_start();
+    if !shape.starts_with("#EXTM3U") || !text.contains("#EXTINF") {
+        return;
+    }
     let origin = shim.origin();
     let Ok((rewritten, segments, segment_keys)) = rewrite_session(session, &base, &text, &origin)
     else {
@@ -793,10 +923,10 @@ fn refresh_live(shim: &Arc<Shim>, session: &str) {
     state.segments.extend(segments);
     state.segment_keys.extend(segment_keys);
     if let Some(first) = state.segments.keys().next().copied() {
-        state.segments.retain(|seq, _| *seq + MAX_SEGMENTS as u64 > first);
-        state.segment_keys.retain(|seq, _| *seq + MAX_SEGMENTS as u64 > first);
-        state.plain.retain(|seq, _| *seq + MAX_SEGMENTS as u64 > first);
-        state.prefetching.retain(|seq| *seq + MAX_SEGMENTS as u64 > first);
+        state.segments.retain(|seq, _| seq.saturating_add(MAX_SEGMENTS as u64) > first);
+        state.segment_keys.retain(|seq, _| seq.saturating_add(MAX_SEGMENTS as u64) > first);
+        state.plain.retain(|seq, _| seq.saturating_add(MAX_SEGMENTS as u64) > first);
+        state.prefetching.retain(|seq| seq.saturating_add(MAX_SEGMENTS as u64) > first);
     }
     state.at = Some(Instant::now());
     state.failed = None;
@@ -915,6 +1045,38 @@ pub(crate) fn tune(shim: &Arc<Shim>, channel: &str) -> Response {
 /// tune: walking the candidates plus a probe can take well over the client's 25 s decision
 /// timeout, so the tune answers at once (membership only) and this fills the session state the
 /// decision then reads. A stream that turns out to have none surfaces at the playlist read.
+/// Clears a session's `warming` flag on drop — including while unwinding a panic out of
+/// the walk. A panic used to leave `warming` latched true forever (the flag was cleared
+/// only on the happy path), wedging the session until 8-session pressure evicted it.
+struct WarmGuard {
+    shim: Arc<Shim>,
+    session: String,
+}
+
+impl Drop for WarmGuard {
+    fn drop(&mut self) {
+        let mut guard = self.shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = guard.map.get_mut(&self.session) {
+            s.warming = false;
+        }
+    }
+}
+
+/// The `refreshing` twin of [`WarmGuard`], for the background live-refresh thread.
+struct RefreshGuard {
+    shim: Arc<Shim>,
+    session: String,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        let mut guard = self.shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = guard.map.get_mut(&self.session) {
+            s.refreshing = false;
+        }
+    }
+}
+
 fn warm(shim: Arc<Shim>, session: String, probe: bool) {
     {
         let mut guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
@@ -925,6 +1087,7 @@ fn warm(shim: Arc<Shim>, session: String, probe: bool) {
         state.warming = true;
         state.failed = None;
     }
+    let _running = WarmGuard { shim: Arc::clone(&shim), session: session.clone() };
     let already_fresh = {
         let guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -959,10 +1122,7 @@ fn warm(shim: Arc<Shim>, session: String, probe: bool) {
             }
         }
     }
-    {
-        let mut guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
-        guard.entry(&session).warming = false;
-    }
+    // `warming` clears when `_running` drops at the end of this fn (see `WarmGuard`).
     plx_base::eventlog::log(&format!(
         "livetv: warm session={session} playlist={} probe={}",
         if fresh { "ok" } else { "failed" },
@@ -1015,12 +1175,9 @@ pub(crate) fn playlist(shim: &Arc<Shim>, session: &str) -> Response {
                 .name("livetv-live-refresh".into())
                 .spawn(move || {
                     let _worker = fork.worker_guard();
+                    let _running = RefreshGuard { shim: Arc::clone(&fork), session: owned.clone() };
                     refresh_live(&fork, &owned);
-                    let mut guard =
-                        fork.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(s) = guard.map.get_mut(&owned) {
-                        s.refreshing = false;
-                    }
+                    // `refreshing` clears when `_running` drops (see `RefreshGuard`).
                 });
             if spawned.is_err() {
                 let mut guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
@@ -1065,7 +1222,11 @@ pub(crate) fn segment(shim: &Arc<Shim>, req: &Request, session: &str, file: &str
         let guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = guard.map.get(session) else { return Response::not_found() };
         let Some(url) = state.segments.get(&seq).cloned() else { return Response::not_found() };
-        (url, state.headers.clone(), state.segment_keys.get(&seq).cloned())
+        (
+            url.clone(),
+            state.base.as_deref().map_or_else(Vec::new, |base| pinned_headers(&url, base, &state.headers)),
+            state.segment_keys.get(&seq).cloned(),
+        )
     };
     let range = req.headers.get("range");
     let range_from = range.and_then(|r| crate::shim_pms::range_start(r)).unwrap_or(0);
@@ -1219,8 +1380,8 @@ fn prefetch_segment(shim: &Arc<Shim>, session: &str, seq: u64) {
         let Some(state) = guard.map.get(session) else { return };
         let Some(url) = state.segments.get(&seq).cloned() else { return };
         (
-            url,
-            state.headers.clone(),
+            url.clone(),
+            state.base.as_deref().map_or_else(Vec::new, |base| pinned_headers(&url, base, &state.headers)),
             state.segment_keys.get(&seq).cloned(),
         )
     };
@@ -1243,14 +1404,19 @@ fn prefetch_segment(shim: &Arc<Shim>, session: &str, seq: u64) {
 /// One key URL's bytes, fetched once per session. A key is 16 bytes; anything else is refused
 /// rather than used as a truncated/padded key.
 fn key_bytes(shim: &Arc<Shim>, session: &str, uri: &str, headers: &[String]) -> Option<Vec<u8>> {
-    let cached = {
+    let (cached, base) = {
         let guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
-        guard.map.get(session).and_then(|s| s.keys.get(uri).cloned())
+        guard
+            .map
+            .get(session)
+            .map_or((None, None), |s| (s.keys.get(uri).cloned(), s.base.clone()))
     };
     if let Some(key) = cached {
         return Some(key);
     }
-    let key = fetch_bytes(uri, headers, 10_000)?;
+    // The key URI is playlist-named: candidate headers ride only to the candidate origin.
+    let headers = base.as_deref().map_or_else(Vec::new, |b| pinned_headers(uri, b, headers));
+    let key = fetch_bytes(uri, &headers, 10_000)?;
     if key.len() != 16 {
         return None;
     }
@@ -2322,5 +2488,53 @@ mod tests {
         );
         assert_eq!(ranged_ts(Vec::new(), 0, None).status, 200);
         assert_eq!(ranged_ts(Vec::new(), 4, None).status, 416);
+    }
+
+    #[test]
+    fn master_variant_picks_the_highest_bandwidth_first_on_ties() {
+        let text = "#EXTM3U\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\naudio.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1280x720\nhd.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\nhd-alt.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=900000\nuhd.m3u8\n";
+        assert_eq!(master_variant(text), Some("hd.m3u8"), "highest bandwidth, first on the tie");
+        let unlabelled = "#EXTM3U\n#EXT-X-STREAM-INF:RESOLUTION=640x360\nfirst.m3u8\n\
+            #EXT-X-STREAM-INF:RESOLUTION=1920x1080\nsecond.m3u8\n";
+        assert_eq!(master_variant(unlabelled), Some("first.m3u8"), "no BANDWIDTH anywhere: the first wins");
+        assert_eq!(master_variant("#EXTM3U\n#EXT-X-TARGETDURATION:4\nseg.ts\n"), Some("seg.ts"));
+    }
+
+    #[test]
+    fn http_429_and_5xx_are_transient_but_other_statuses_refuse() {
+        assert!(transient_http_status("Status(503)"));
+        assert!(transient_http_status("Status(500)"));
+        assert!(transient_http_status("Status(429)"));
+        assert!(!transient_http_status("Status(404)"));
+        assert!(!transient_http_status("Status(416)"));
+        assert!(!transient_http_status("Network"));
+        assert!(!transient_http_status("Status(abc)"));
+    }
+
+    #[test]
+    fn ranked_candidates_sorts_m3u8_first_before_the_cap() {
+        let urls: Vec<(String, Vec<String>)> = (0..6)
+            .map(|i| (format!("http://h{i}.example/live"), Vec::new()))
+            .chain([("http://real.example/index.m3u8".to_owned(), Vec::new())].into_iter())
+            .collect();
+        let ranked = ranked_candidates(urls);
+        assert_eq!(ranked.len(), MAX_CANDIDATES);
+        assert_eq!(ranked[0].0, "http://real.example/index.m3u8",
+            "the .m3u8 ranked seventh by the addon survives the cap, first");
+        assert!(!ranked.iter().any(|(u, _)| u.contains("h5.example")),
+            "the last extensionless redirector is the one truncated away");
+    }
+
+    #[test]
+    fn a_media_sequence_overflow_refuses_instead_of_wrapping() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+            #EXT-X-MEDIA-SEQUENCE:18446744073709551615\n#EXTINF:4.0,\nseg.ts\n#EXTINF:4.0,\nseg2.ts\n";
+        let err = rewrite_session("s", "http://127.0.0.1:1/x/index.m3u8", text, "http://127.0.0.1:1")
+            .unwrap_err();
+        assert!(err.contains("overflow"), "{err}");
     }
 }

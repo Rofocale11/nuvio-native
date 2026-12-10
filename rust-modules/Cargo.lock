@@ -1115,6 +1115,7 @@ dependencies = [
  "plx_nuvio_dash",
  "plx_nuvio_store",
  "plx_os",
+ "plx_playback_contract",
  "plx_stremio",
  "png",
  "qrcodegen",

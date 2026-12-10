@@ -726,7 +726,7 @@ struct CatalogCache {
 /// at the fill's publish point, or by unwinding out of a panicking backend fetch — returns the
 /// permit, exactly as `shim_flight::Flight::Claim` releases its key on drop. Without the guard a
 /// backend panic leaked one of the eight permits; eight panics wedged every later fill.
-struct CatalogPermit<'a> {
+pub(crate) struct CatalogPermit<'a> {
     shim: &'a Shim,
 }
 
@@ -9391,7 +9391,19 @@ impl Shim {
             }
             Some(Ok(p)) => {
                 if let Some(why) = crate::shim_probe::refusal(&p) {
-                    return refuse(why);
+                    // The probe OPENED this stream but the TV cannot decode it — the
+                    // leading rendition is a format this build refuses, which is exactly
+                    // what the fallback exists for (it only fired on probe errors, so a
+                    // decodable-probe-but-unplayable leader refused the whole title).
+                    // `playable_fallback` still honours a viewer's explicit pick.
+                    let Some((position, fallback)) = self.playable_fallback(rk, index) else {
+                        return refuse(why);
+                    };
+                    plx_base::eventlog::log(&format!(
+                        "nuvio: the selected stream cannot be played here ({why}); playing stream {position} instead"
+                    ));
+                    row = fallback;
+                    chosen = position;
                 }
             }
             None if self.probes.has_prober() => {
@@ -9448,7 +9460,8 @@ impl Shim {
     /// decision should answer with.
     ///
     /// `Ok` from the prober is not enough: the segmented-HLS demuxer reads MPEG-TS only, so an HLS
-    /// candidate must be H.264 with AAC (or no audio). A progressive stream keeps the rule it
+    /// candidate must satisfy the demuxer's own codec contract
+    /// (`plx_playback_contract::demux::hls_accepts_codecs`). A progressive stream keeps the rule it
     /// always had (`refusal` decides). Probe answers are cached per URL, so a walk over dead or
     /// unparseable candidates is free after the first play.
     ///
@@ -9481,15 +9494,13 @@ impl Shim {
             if crate::shim_probe::refusal(&probe).is_some() {
                 continue;
             }
-            // The HLS demuxer's contract (`plx_playback_contract::demux::hls_accepts_codecs`).
+            // The HLS demuxer's contract, called rather than copied: the local h264+aac
+            // spelling silently rejected every HEVC/AC-3/E-AC-3 live candidate the demuxer
+            // accepts, so the walk skipped the channel for a finite clip or a refusal.
             if probe.container == "hls" {
-                let h264 = probe
-                    .video
-                    .as_ref()
-                    .is_some_and(|v| v.codec.eq_ignore_ascii_case("h264"));
-                let audio = probe.audio.is_empty()
-                    || probe.audio.iter().any(|a| a.codec.eq_ignore_ascii_case("aac"));
-                if !(h264 && audio) {
+                let video = probe.video.as_ref().map_or("", |v| v.codec.as_str());
+                let audio = probe.audio.first().map(|a| a.codec.as_str());
+                if !plx_playback_contract::demux::hls_accepts_codecs(video, audio) {
                     continue;
                 }
                 // No `#EXT-X-ENDLIST`: the probe reports no duration for an open-ended window.
@@ -10082,7 +10093,7 @@ impl Shim {
         format!("http://127.0.0.1:{}", self.cfg.port)
     }
 
-    fn acquire(&self) -> CatalogPermit<'_> {
+    pub(crate) fn acquire(&self) -> CatalogPermit<'_> {
         let (m, cv) = &self.permits;
         let mut n = m.lock().unwrap_or_else(|e| e.into_inner());
         while *n == 0 {
@@ -13307,6 +13318,92 @@ mod playback_regressions {
         assert!(
             part.contains(&format!("/library/parts/{}/", rk.0 * PART_STRIDE + 1)),
             "the Part must address the stream that was probed: {part}"
+        );
+    }
+
+    /// A leading stream that probes OK but that this TV cannot decode (an undecodable
+    /// codec) must not refuse the title either: the decision walks this same fallback
+    /// before refusing. The next stream here is HEVC+E-AC-3 HLS — a rendition the walk's
+    /// old local h264+aac gate skipped even though the demuxer accepts it.
+    #[test]
+    fn a_refused_leading_stream_falls_back_to_an_hevc_live_candidate() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1254207".into(),
+        });
+        shim.stream_state.streams.lock().unwrap().insert(
+            rk,
+            Arc::new(StreamSlot {
+                started: Instant::now(),
+                state: Mutex::new(SlotState {
+                    streams: vec![
+                        Stream {
+                            url: Some("https://cdn.invalid/fhd/index.m3u8".into()),
+                            name: Some("FHD".into()),
+                            ..Default::default()
+                        },
+                        Stream {
+                            url: Some("https://cdn.invalid/sd/index.m3u8".into()),
+                            name: Some("SD".into()),
+                            ..Default::default()
+                        },
+                    ],
+                    done: true,
+                    ..Default::default()
+                }),
+                cv: Condvar::new(),
+            }),
+        );
+        let hls = |codec: &str, audio: &str, decodable_video: bool| {
+            crate::shim_probe::ProbeInfo {
+                container: "hls".into(),
+                video_decodable: decodable_video,
+                video: Some(crate::shim_probe::Video {
+                    codec: codec.into(),
+                    width: 1280,
+                    height: 720,
+                    ..Default::default()
+                }),
+                audio: vec![crate::shim_probe::Audio {
+                    codec: audio.into(),
+                    decodable: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        };
+        shim.probes.set_prober(Arc::new(move |url: &str, _| {
+            if url.contains("/fhd/") {
+                // Opens fine, but this TV cannot decode VP9 video: refusal, not an error.
+                Ok(hls("vp9", "aac", false))
+            } else {
+                Ok(hls("hevc", "eac3", true))
+            }
+        }));
+        let request = Request {
+            method: "GET".into(),
+            path: "/video/:/transcode/universal/decision".into(),
+            query: HashMap::from([
+                ("path".into(), format!("/library/metadata/{rk}")),
+                ("mediaIndex".into(), "0".into()),
+            ]),
+            headers: HashMap::new(),
+            body: vec![],
+        };
+        let response = shim.handle(&request);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let container = &body["MediaContainer"];
+        assert_eq!(container["generalDecisionCode"], 1000, "{body}");
+        let media = &container["Metadata"][0]["Media"][0];
+        assert_eq!(media["videoCodec"], "hevc", "the fallback's probed fields are published: {body}");
+        let part = media["Part"][0]["key"].as_str().unwrap();
+        assert!(
+            part.contains(&format!("/library/parts/{}/", rk.0 * PART_STRIDE + 1)),
+            "the Part must address the fallback stream: {part}"
         );
     }
 
