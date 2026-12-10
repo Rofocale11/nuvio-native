@@ -122,6 +122,24 @@ The remaining cold-open latency is structural (extras → 2 s dwell → publish 
 Load), and one title's walk still dragged (every pair slow/failing, probes to 15 s): no
 device run with these three yet.
 
+Third follow-up (owner-reported on the device build above, 2026-12-10): after a first
+autoplay, scrolling to the very bottom and back to the very top sat for 2 s and never
+refired. Cause was the Fork's focus-halt play-once marking (`note_preview_halted` on the
+leave-hero arm, added to avoid a second Load / plane BOUND edge): it occupied
+`preview_played_for` for the whole visit. **Leaving the hero now re-arms instead**
+(`screens/src/detail/mod.rs`, upstream-owned, `Fork Nuvio:` markers; the dwell-wait-for-shelf
+and budget edits above are unchanged): `preview_tick` clears both the play-once slot and the
+captured start identity on any tick where the hero is inactive and the trailer is not
+promoted, whether or not a preview still occupies the engine, so every return to the top is
+a fresh dwell that fires after `DWELL_S` — including a trailer that ended or was
+BACK-dismissed during the previous sitting. Two suppressions survive within one sitting at
+the hero: natural EOS, and BACK-dismiss of a background preview (still
+`note_preview_halted`, now BACK-only), so a trailer neither loops on EOS nor restarts under
+the viewer who just dismissed it while they stay put. The Fork test pinning the old
+never-refire rule is inverted to pin the re-arm, with a new pin for the BACK exception.
+Host evidence after: `plx_screens` preview/play-once tests green, `make check-nodef` and
+the layer/caps/deps gates green. No device run with this yet.
+
 ## Resolution policy applied
 
 Both sides were kept wherever they coexist. The fork wins only where the two are semantically

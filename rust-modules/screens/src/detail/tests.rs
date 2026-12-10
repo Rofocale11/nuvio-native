@@ -2625,11 +2625,54 @@ fn preview_already_played_is_a_plain_key_match() {
     assert!(super::preview_already_played(Some("rk1"), "rk1"));
 }
 
-/// Fork Nuvio: a trailer the viewer dismissed by walking off the hero must use the same
-/// play-once slot natural EOS writes. Otherwise returning to the hero after five UP keys dwells
-/// again and spends a second Load + `videoplane: BOUND` edge (the 2026-11-27 `swap=46.7ms` spike).
+/// Fork Nuvio (owner request, 2026-12-10): leaving the hero RE-ARMS autoplay instead of
+/// marking the trailer played-for. The earlier Fork rule occupied the play-once slot on a
+/// focus halt (to avoid a second Load + `videoplane: BOUND` edge, the 2026-11-27
+/// `swap=46.7ms` spike), which made a scroll to the bottom and back to the very top never
+/// fire again. Each return to the hero is a fresh dwell now — including a trailer that
+/// already ended or was BACK-dismissed during the previous sitting, whose slot this same
+/// leave clears.
 #[test]
-fn a_key_dismissed_preview_is_marked_played_so_returning_to_the_hero_does_not_restart_it() {
+fn leaving_the_hero_rearms_autoplay_so_returning_to_the_top_fires_again() {
+    let sid = ServerId::UNSET;
+    let _guard = install(detail(sid, "movie"));
+    let mut screen = bare(&_guard, sid, "movie");
+    screen.preview_started_for = Some("trailer-rk".into());
+    screen.preview_played_for = Some("trailer-rk".into());
+    plx_media::player::preview::force_playing_for_test();
+
+    let mut effects = Vec::new();
+    let mut present = plx_machine::present::Present::new();
+    let mut sink = Effects::new(
+        &mut effects,
+        plx_machine::machine::MachineId::Instance(plx_machine::machine::InstanceId(1)),
+        &mut present,
+    );
+    // No hero focus: `hero_active` is false, so the leave-hero arm fires on this tick.
+    screen.preview_tick::<TestHost>(16, 0.016, None, None, false, &mut sink, test_store().view());
+
+    assert_eq!(
+        screen.preview_played_for, None,
+        "leaving the hero must clear the play-once slot so the next sitting at the top \
+         dwells and fires again",
+    );
+    assert!(
+        screen.preview_started_for.is_none(),
+        "the leave must consume the captured start identity, so a picture still dropping \
+         from the halt cannot be misread as a natural completion",
+    );
+
+    drop(sink);
+    plx_media::player::preview::reset_for_test();
+    clear();
+}
+
+/// Fork Nuvio: the BACK-dismiss exception to the re-arm above. Dismissing a background
+/// preview with BACK while still sitting at the hero marks it played-for this sitting, so
+/// it does not restart `DWELL_S` later under the viewer who just stopped it — only leaving
+/// the hero (`preview_tick`'s clear) re-arms it.
+#[test]
+fn a_back_dismissed_background_preview_is_marked_played_for_this_sitting() {
     let sid = ServerId::UNSET;
     let _guard = install(detail(sid, "movie"));
     let mut screen = bare(&_guard, sid, "movie");
@@ -2643,16 +2686,16 @@ fn a_key_dismissed_preview_is_marked_played_so_returning_to_the_hero_does_not_re
         plx_machine::machine::MachineId::Instance(plx_machine::machine::InstanceId(1)),
         &mut present,
     );
-    // No hero focus: `hero_active` is false, so the halt arm fires on this tick.
-    screen.preview_tick::<TestHost>(16, 0.016, None, None, false, &mut sink, test_store().view());
-
+    assert!(
+        screen.collapse_background_preview::<TestHost>(&mut sink),
+        "a background picture is up, so BACK's second stage fires",
+    );
     assert_eq!(
         screen.preview_played_for.as_deref(),
         Some("trailer-rk"),
-        "a dismissed preview must occupy the play-once slot so a walk back to the hero does not \
-         spend a second Load and video-plane BOUND edge",
+        "a BACK-dismissed preview occupies the play-once slot for this sitting at the hero",
     );
-    assert!(screen.preview_started_for.is_none(), "the halt must consume the captured start identity");
+    assert!(screen.preview_started_for.is_none(), "the dismiss must consume the captured start identity");
 
     drop(sink);
     plx_media::player::preview::reset_for_test();

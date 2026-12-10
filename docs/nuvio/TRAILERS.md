@@ -220,7 +220,12 @@ was refused, and its file is small enough that the paced realtime drip sustains 
 
 `plx_media::player::preview` owns the session. `screens/src/detail/mod.rs` accumulates a dwell
 while the hero is active, not promoted, no picture is playing, no preview occupies the engine,
-and the item is neither blocked nor already played. At `DWELL_S = 2.0` it emits
+and the item is neither blocked nor already played *this sitting at the hero*: natural
+completion (EOS) and a BACK-dismiss while sitting there suppress a re-dwell only until the
+viewer leaves the hero (focus or scroll away, not promoted), which clears the slot — so every
+return to the very top is a fresh dwell that fires again after 2 s (owner request,
+2026-12-10; an earlier Fork rule marked a focus-halted preview played-for, so scrolling to
+the bottom and back never refired). At `DWELL_S = 2.0` it emits
 `ContentReq::PreviewStart` with the extra's `rk`, `part`, codecs and title. Dwell only
 accumulates once a playable trailer extra has landed in the detail meta: firing earlier (the
 shelf still in flight on a cold open) sent a doomed start that recorded `NoExtra` against the

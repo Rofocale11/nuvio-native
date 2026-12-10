@@ -247,12 +247,15 @@ pub struct DetailScreen {
     /// for free through `Spring::step`'s own `note_spring` call.
     preview_logo: Spring,
     /// The `preview_cache_rk()` this hero already autoplayed a trailer to COMPLETION for, this
-    /// visit — and, Fork Nuvio:, one the viewer dismissed by moving focus. A key-dismissed
-    /// preview must not start again on returning to the hero: each start re-binds the hardware
-    /// video plane and cost a ~47 ms swap on the 2026-11-27 detail-nav-deep UP leg. Single slot,
-    /// not a history — bouncing between two items and back within one visit can re-arm each once
-    /// more per return, which is accepted as reasonable rather than a gap (eng review,
-    /// `docs/trailer-ux-plan.md` §8.2 issue 1B). Reset on `WillLeave`/`Unmount` alongside
+    /// sitting at the hero — and, Fork Nuvio:, one the viewer dismissed with BACK while sitting
+    /// there. Either suppresses a re-dwell for the rest of that sitting only: leaving the hero
+    /// (focus or scroll away, not promoted) clears it in `preview_tick`, so every return to the
+    /// very top re-arms the dwell and fires again after `DWELL_S` (owner request, 2026-12-10:
+    /// scroll to the bottom, back to the top, sit 2 s — fire again, every time; an earlier Fork
+    /// rule instead marked a focus-halted preview played-for, so returning never restarted it).
+    /// Single slot, not a history — bouncing between two items and back within one visit can
+    /// re-arm each once more per return, which is accepted as reasonable rather than a gap (eng
+    /// review, `docs/trailer-ux-plan.md` §8.2 issue 1B). Reset on `WillLeave`/`Unmount` alongside
     /// `preview_dwell`/`preview_promoted`, so re-entering the same item's page autoplays again.
     preview_played_for: Option<String>,
     /// The `preview_cache_rk()` captured at the MOMENT [`request_preview`](Self::request_preview)
@@ -4653,12 +4656,23 @@ impl DetailScreen {
         // `can_dwell` and the natural-completion check below, which all used to repeat this same
         // two-term condition independently (eng review, `docs/trailer-ux-plan.md` §8.2 issue 2A).
         let hero_active = hero && !scrolled_off;
-        if plx_media::player::preview::occupies() && !hero_active && !self.preview_promoted {
-            self.preview_dwell = 0.0;
-            self.content(fx, ContentReq::PreviewStop);
-            // Fork Nuvio: walking back to the hero must not spend a second Load and BOUND
-            // edge on this item; the trailer was already shown and deliberately dismissed.
-            self.note_preview_halted();
+        if !hero_active && !self.preview_promoted {
+            // Fork Nuvio: leaving the hero re-arms autoplay — clearing both the play-once slot
+            // and the captured start identity makes each return to the very top a fresh dwell
+            // that fires again after `DWELL_S` (owner request, 2026-12-10: scroll to the bottom,
+            // back to the top, sit 2 s, fire again, every time). An earlier Fork rule marked a
+            // focus-halted preview played-for so returning spent no second Load / plane BOUND
+            // edge; that suppressed the second dwell entirely, which the owner reversed.
+            // Clearing `preview_started_for` here also keeps a picture still dropping from the
+            // halt below from being misread as a natural completion. Whether anything occupies
+            // the engine only decides if a stop is owed: a trailer that already ended (EOS or
+            // BACK-dismissed) at the hero is re-armed by the same leave.
+            self.preview_played_for = None;
+            self.preview_started_for = None;
+            if plx_media::player::preview::occupies() {
+                self.preview_dwell = 0.0;
+                self.content(fx, ContentReq::PreviewStop);
+            }
         }
         // Natural-completion detection for play-once suppression (`docs/trailer-ux-plan.md` §8.2).
         // `preview_completed_naturally` is a pure function precisely so it is unit-testable
@@ -4783,10 +4797,13 @@ impl DetailScreen {
         self.preview_extra(meta).map(|e| e.rk.clone()).unwrap_or_else(|| self.rk.clone())
     }
 
-    /// Fork Nuvio: treat a preview the viewer stopped by leaving the hero as already shown
-    /// for this visit, using the same single slot natural EOS writes. The identity comes from
-    /// `preview_started_for`, captured when the Load actually started, never from a fresh read
-    /// that could name an item swapped underneath a live session.
+    /// Fork Nuvio: treat a background preview the viewer dismissed with BACK (while sitting at
+    /// the hero) as already shown for this sitting, using the same single slot natural EOS
+    /// writes — it must not restart 2 s later under the viewer who just stopped it. Leaving
+    /// the hero does NOT use this: `preview_tick` clears the slot there so each return to the
+    /// top re-dwells and fires again. The identity comes from `preview_started_for`, captured
+    /// when the Load actually started, never from a fresh read that could name an item swapped
+    /// underneath a live session.
     fn note_preview_halted(&mut self) {
         if let Some(started_for) = self.preview_started_for.take() {
             self.preview_played_for = Some(started_for);
@@ -4948,8 +4965,9 @@ impl DetailScreen {
         }
         self.preview_dwell = 0.0;
         self.content(fx, ContentReq::PreviewStop);
-        // Fork Nuvio: same play-once rule as the focus-walk halt — a dismissed preview must
-        // not re-bind the video plane on a later return to this hero.
+        // Fork Nuvio: a BACK-dismissed preview must not restart under the viewer still sitting
+        // at this hero; leaving the hero clears the slot again (`preview_tick`), so a later
+        // return to the top still re-dwells and fires.
         self.note_preview_halted();
         true
     }
