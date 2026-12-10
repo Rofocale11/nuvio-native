@@ -13,7 +13,8 @@
 //! * **Rows.** `page` reads the account's saved library through the shim and states each title as
 //!   a `WatchItem`. The page's row state is "matched on the shim": `find` answers every title as
 //!   held by it, so a tile is playable and opens the shim-backed Detail rather than a discover
-//!   catalog page.
+//!   catalog page. `find` also lends each held copy its entry's UltraBlur corners (the derivation
+//!   the shim stamps on the title's row), which key the page ground while its tile is focused.
 //! * **Writes.** `write` maps the 12-byte id back to the key and calls the shim's own save/remove,
 //!   the same path `/library/metadata/{rk}` takes.
 //!
@@ -21,6 +22,7 @@
 //! [`Snapshot`] of roster/reachability facts and hands it to the worker, and the profile identity
 //! arrives as a `WatchlistInput` instead of being captured by the IO. Nothing here reaches
 //! plex.tv. A signed-out account has no list, exactly as the page's "unavailable" read-out says.
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use plx_data::stores::watchlist_job::Snapshot;
@@ -74,6 +76,18 @@ fn item_of(entry: &plx_pmsshim::shim_pms::MyListEntry) -> WatchItem {
         summary: None,
         thumb: Some(entry.thumb.clone()),
     }
+}
+
+/// Each entry's UltraBlur corners, keyed by its ratingKey: the same derivation the shim
+/// stamps on the title's row (`plx_pmsshim::shim_pms::blur_corners` over the entry's poster
+/// proxy URL, which is the `poster_url` the row's own envelope seeds from). This is what the
+/// Watchlist page's ground keys on while a tile is focused; without it every match answered
+/// `blur: None` and the page stayed on the flat surface.
+fn entry_blur(entries: &[plx_pmsshim::shim_pms::MyListEntry]) -> HashMap<i64, [[f32; 3]; 4]> {
+    entries
+        .iter()
+        .map(|e| (e.rating_key, plx_pmsshim::shim_pms::blur_corners(&e.thumb)))
+        .collect()
 }
 
 fn error_of(e: plx_stremio::model::Error) -> WatchlistError {
@@ -187,6 +201,13 @@ impl WatchlistIo for MyListIo {
         if shim_server() != Some(server) {
             return Ok(Vec::new());
         }
+        // The held copy's ground colours (see `entry_blur`): read from the account cache the
+        // way `page` reads it, so a title the list does not currently hold lends no colours
+        // and its tile keeps the flat ground, exactly as an upstream row with no envelope.
+        let blur_by_key = shim()
+            .and_then(|s| s.my_list_entries(false).ok())
+            .map(|entries| entry_blur(&entries))
+            .unwrap_or_default();
         let mut found = Vec::new();
         for guid in guids {
             let tail = guid
@@ -202,7 +223,7 @@ impl WatchlistIo for MyListIo {
                 guid: guid.clone(),
                 rating_key: key.to_string(),
                 library_section_id: None,
-                blur: None,
+                blur: blur_by_key.get(&key).copied(),
                 facts: Default::default(),
             });
         }
@@ -240,6 +261,28 @@ mod tests {
         let back = plx_data::watchlist::decode_hex(&guid_of(&hex, WatchKind::Movie)[13..])
             .expect("decodes");
         assert_eq!(back, hex);
+    }
+
+    /// The match lends the held copy its UltraBlur corners from the entry's poster — the
+    /// colours its shim row stamps — so the Watchlist ground can key on the focused tile.
+    #[test]
+    fn entry_blur_keys_each_titles_corners_by_its_rating_key() {
+        let entry = plx_pmsshim::shim_pms::MyListEntry {
+            rating_key: 10_069,
+            type_: "movie".into(),
+            id: "tmdb:603".into(),
+            title: "T".into(),
+            year: None,
+            release: None,
+            rating: None,
+            thumb: "https://addon/poster.jpg".into(),
+        };
+        let blur = entry_blur(std::slice::from_ref(&entry));
+        assert_eq!(
+            blur.get(&10_069).copied(),
+            Some(plx_pmsshim::shim_pms::blur_corners("https://addon/poster.jpg")),
+        );
+        assert_eq!(blur.get(&42), None, "a title the list does not hold lends no colours");
     }
 
     #[test]

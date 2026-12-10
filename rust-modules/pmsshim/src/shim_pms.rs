@@ -14865,9 +14865,13 @@ fn fnv1a(s: &str) -> u64 {
     h
 }
 
-/// Deterministic four-corner `UltraBlurColors` envelope derived from a poster URL's hash.
-fn blur_colors(seed: &str) -> serde_json::Value {
-    fn hsl_to_hex(h: f32, s: f32, l: f32) -> String {
+/// The four corners of the deterministic `UltraBlurColors` envelope derived from a poster
+/// URL's hash, in `UltraBlurColors::corners` ring order (top-left, top-right, bottom-right,
+/// bottom-left) as 0..1 floats — the same colours [`blur_colors`] stamps on a row, at the
+/// same byte precision the hex carries. Exposed for the one consumer that never sees a row:
+/// the Watchlist's guid match, which keys its page ground from these corners.
+pub fn blur_corners(seed: &str) -> [[f32; 3]; 4] {
+    fn hsl_rgb(h: f32, s: f32, l: f32) -> [f32; 3] {
         let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
         let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
         let m = l - c / 2.0;
@@ -14884,31 +14888,69 @@ fn blur_colors(seed: &str) -> serde_json::Value {
         } else {
             (c, 0.0, x)
         };
-        let r = ((r1 + m) * 255.0).round() as u8;
-        let g = ((g1 + m) * 255.0).round() as u8;
-        let b = ((b1 + m) * 255.0).round() as u8;
-        format!("#{:02x}{:02x}{:02x}", r, g, b)
+        // The byte the hex form carries, as a fraction — so the two derivations agree exactly.
+        [
+            ((r1 + m) * 255.0).round() as u8 as f32 / 255.0,
+            ((g1 + m) * 255.0).round() as u8 as f32 / 255.0,
+            ((b1 + m) * 255.0).round() as u8 as f32 / 255.0,
+        ]
     }
     let h = fnv1a(if seed.is_empty() { "nuvio" } else { seed });
-    let mut corners: Vec<String> = vec![String::new(); 4];
-    for i in 0..4u64 {
+    std::array::from_fn(|i| {
+        let i = i as u64;
         let hue =
             (((h >> (i * 13)) as f32 / (1u64 << 13) as f32) * 360.0 + (i as f32 * 97.0)) % 360.0;
         let sat = 0.62 + (((h >> (i * 7 + 3)) & 0x7f) as f32 / 127.0) * 0.28;
         let light = 0.34 + (((h >> (i * 5 + 11)) & 0x3f) as f32 / 63.0) * 0.16;
-        corners[i as usize] = hsl_to_hex(hue, sat, light);
+        hsl_rgb(hue, sat, light)
+    })
+}
+
+/// Deterministic four-corner `UltraBlurColors` envelope derived from a poster URL's hash.
+fn blur_colors(seed: &str) -> serde_json::Value {
+    fn hex(c: [f32; 3]) -> String {
+        format!(
+            "#{:02x}{:02x}{:02x}",
+            (c[0] * 255.0).round() as u8,
+            (c[1] * 255.0).round() as u8,
+            (c[2] * 255.0).round() as u8
+        )
     }
+    let corners = blur_corners(seed);
     serde_json::json!({
-        "topLeft": corners[0],
-        "topRight": corners[1],
-        "bottomRight": corners[2],
-        "bottomLeft": corners[3],
+        "topLeft": hex(corners[0]),
+        "topRight": hex(corners[1]),
+        "bottomRight": hex(corners[2]),
+        "bottomLeft": hex(corners[3]),
     })
 }
 
 #[cfg(test)]
 mod poster_provider_tests {
     use super::*;
+
+    /// `blur_corners` is the derivation `blur_colors` stamps on a row, read back as floats:
+    /// the Watchlist guid match keys its ground from the corners, so the two must agree
+    /// byte for byte or the same title would wash differently on different pages.
+    #[test]
+    fn blur_corners_are_the_corners_blur_colors_stamps() {
+        fn hex3(s: &str) -> [f32; 3] {
+            let v = u32::from_str_radix(s.trim_start_matches('#'), 16).expect("hex colour");
+            [
+                ((v >> 16) & 0xff) as f32 / 255.0,
+                ((v >> 8) & 0xff) as f32 / 255.0,
+                (v & 0xff) as f32 / 255.0,
+            ]
+        }
+        for seed in ["https://addon/poster.jpg", "", "tmdb:603"] {
+            let row = blur_colors(seed);
+            let corners = blur_corners(seed);
+            for (slot, key) in ["topLeft", "topRight", "bottomRight", "bottomLeft"].iter().zip(0..) {
+                assert_eq!(corners[key], hex3(row[*slot].as_str().expect("corner hex")), "{seed} {slot}");
+            }
+            assert!(corners.iter().any(|c| *c != [0.0, 0.0, 0.0]), "not a black envelope: {seed}");
+        }
+    }
 
     /// keep the old fork's poster rule intact — the provider's identity is the
     /// item's own id. A `tmdb:` id keeps the addon's artwork; a `tt…` id gets a BetterPoster.
