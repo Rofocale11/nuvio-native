@@ -179,6 +179,28 @@ warm now mark at admit/picture, not at commit). Regression pins: tick-driven
 commit→Fetching→reveal sequence in detail tests, request_is_preview premise in the run-loop
 preview test.
 
+Fifth follow-up (owner request, 2026-12-11, uncommitted for device test at audit writing):
+detail-page BACK walks up one level instead of leaving from anywhere
+(`screens/src/detail/mod.rs`, upstream-owned, `Fork Nuvio:` markers on the `Key::Back` arm
+and the new `back_to_hero` helper). Below the hero (focus off the hero row, or scrolled off
+it by target) BACK seats the hero's Play control and scrolls to the top, through the existing
+return-restore spot (`restore()` with a section-0 spot — the mechanism a return-from-player
+already uses, so no new focus door); at the hero it leaves the page as before, with the
+trailer stages unchanged in front of it (full-trailer collapse ungated as before, then the
+background-preview dismiss, now hero-only). A page with no item landed (loading or the failed
+read-out) has no hero and BACK leaves it as before. Non-commentable edit recorded here:
+`docs/agent-reference.md`'s recorded-route prose ("Detail's `back` leaves the page from
+wherever it is scrolled") now says the two-stage walk. Pins:
+`back_below_the_hero_seats_the_hero_play_instead_of_leaving_the_page`,
+`back_at_the_hero_leaves_the_page`, scrolled-off/unfocused/no-item edges in detail tests,
+and `back_below_the_hero_seats_the_first_hero_stop_without_a_driver` in no-driver tests;
+full `plx_screens` suite and the app detail subset green; `make check-nodef` green.
+Post-implementation audit (same day) found the no-driver hole in the first cut — Play owns
+no stop there, so the spot resolved through the page default below the hero and BACK would
+loop without ever leaving; `back_to_hero` now spots the row's first stop when Play is not
+focusable — plus the `scroll.pos` glide dead-press (now keyed on `scroll_target`), a stale
+`free` flag, and the prose above; all fixed before commit.
+
 ## Resolution policy applied
 
 Both sides were kept wherever they coexist. The fork wins only where the two are semantically

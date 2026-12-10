@@ -208,6 +208,47 @@ fn focus_opens_on_the_first_control_that_can_act() {
     }
 }
 
+/// Fork Nuvio: BACK below the hero on a no-driver page seats the row's first stop, not Play
+/// (Play owns no stop there) and not the page default — for this write-only row the default
+/// is the section below, which is where BACK just came from, so spotting it would loop
+/// forever without ever leaving. The next BACK, at the hero row, leaves as usual.
+#[test]
+fn back_below_the_hero_seats_the_first_hero_stop_without_a_driver() {
+    let sid = ServerId::UNSET;
+    let _guard = install(resumable(sid));
+    let _driver = NoDriver::set(true);
+    let mut screen = bare(&_guard, sid, "movie");
+    let event = ScreenEvent::Input(InputEvent {
+        at: Default::default(),
+        source: plx_machine::machine::Source::Script,
+        kind: InputKind::Key { key: Key::Back, sym: 0, wcode: 0, edge: Edge::Down, at_edge: false },
+    });
+    let extra = extras::elem(0).expect("an extras card");
+    let (handled, effects) = step(&mut screen, &event, Some(extra));
+    assert_eq!(handled, Handled::Yes);
+    assert!(
+        !effects.iter().any(|effect| matches!(effect.fx, Fx::App(AppFx::Content(ContentReq::Back)))),
+        "BACK below the hero must not leave"
+    );
+    let measure = plx_ui::fixture::FixtureMeasure;
+    let at = screen.engine_key(extra).unwrap();
+    let seated = Focusable::<TestHost>::reconcile(
+        &screen,
+        FocusKey { entry: screen.entry, elem: at },
+        &cx(&measure, Some(at)),
+    );
+    let first = hero::first_stop(
+        screen.hero_set(test_store().view()),
+        hero::Stops { full_trailer: false, no_playback: true },
+    );
+    assert_eq!(
+        seated.elem,
+        screen.engine_key(first.elem()).unwrap(),
+        "reconcile seats the row's first stop (elem {})", first.elem()
+    );
+    clear();
+}
+
 /// A movie with nothing below its row but the About card: the default is that card, not a write
 /// control and not nothing.
 #[test]

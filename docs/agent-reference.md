@@ -693,7 +693,7 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   `tools/demo_library.py`, "People"), four more `down`s through the rest of the page (the title's
   collection, its linked heading a stop of its own, then More Like This) to the About section at its
   foot, with no `ok` anywhere on the page (each one there opens another page or a reader), `back`
-  (the shelf, that card focused; Detail's `back` leaves the page from wherever it is scrolled), `up` `up` to the Home pill (Up lands on the page's own pill; the
+  (the shelf, that card focused; Detail's `back` first returns to the hero Play from wherever it is scrolled, and a second `back` there leaves), `up` `up` to the Home pill (Up lands on the page's own pill; the
   profile chip is one `left` away, off this route) and `right` on to the Movies tab, `ok` for the Movies library. The film's Movies leg predates the Library redesign: the page is now one
   header row over the full poster grid, with no shelves and no All heading, so the recorded presses
   through shelves to Type and Filter chips no longer match it and `feel.json` needs a re-walk (header

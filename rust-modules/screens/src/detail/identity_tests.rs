@@ -802,17 +802,31 @@ fn a_key_during_the_hold_for_an_unreadable_window_ends_the_restore() {
     }
 }
 
-/// Back during the hold for a window that never lands leaves the page like Back anywhere: it pops,
-/// nothing is left pending, and the page entered again later opens at its head instead of resuming
-/// a seek for the place the abandoned page was holding.
+/// Fork Nuvio: Back during the hold for a window that never lands walks up like Back anywhere
+/// below the hero (owner request 2026-12-11): the first Back abandons the seek and seats
+/// the hero's Play control, staying on the page; a second Back, now at the hero, leaves it.
+/// Nothing is left pending either way, and the page entered again later opens at its head
+/// instead of resuming a seek for the place the abandoned page was holding.
 #[test]
-fn back_during_the_hold_for_an_unreadable_window_leaves_the_page_and_leaves_no_seek_behind() {
-    use plx_machine::machine::Key;
+fn back_during_the_hold_for_an_unreadable_window_walks_to_the_hero_then_leaves_and_leaves_no_seek_behind() {
+    use plx_machine::machine::{Edge, InputEvent, InputKind, Key, Source};
     let _guard = plx_base::testlock::serial();
     let (mut d, mut rig, _, asks) = back_from_deep_over(true, 300, Some((100, Key::Back)), |_| None);
     let before_press = back_from_deep_over(true, 100, None, |_| None).3;
-    assert_eq!(d.nav.top_page().unwrap().arg.0, "base", "Back asked to leave and the page went");
-    assert!(asks <= before_press + 1, "and the restore went with it: {asks} asks vs {before_press} by the press");
+    assert_eq!(d.nav.top_page().unwrap().arg.0, "a", "Back below the hero stays on the page");
+    let focus = d.focus().expect("focus seated after Back");
+    assert!(
+        screen(&d).locate(focus.elem, test_store().view()) == Some(Located::Hero(hero::HeroCtl::Play)),
+        "and it seats the hero Play control"
+    );
+    assert!(asks <= before_press + 1, "and the seek went with it: {asks} asks vs {before_press} by the press");
+    // The second Back, at the hero, leaves the page.
+    let down = InputEvent { at: tick(5000), source: Source::Script, kind: InputKind::Key {
+        key: Key::Back, sym: 0, wcode: 0, edge: Edge::Down, at_edge: false } };
+    d.frame_with(&mut rig, tick(5000), vec![down], vec![], &mut NoTap, false);
+    while std::mem::take(&mut rig.backs) > 0 { d.request(MachineId::Nav, NavOp::Pop); }
+    for i in 0..30 { frame(&mut d, &mut rig, 5016 + i * 16); }
+    assert_eq!(d.nav.top_page().unwrap().arg.0, "base", "Back at the hero asked to leave and the page went");
     rig.asked.clear();
     // the same item entered again: a fresh read holds only the head and focus has never been deep
     let mut fresh = with_tail(0);

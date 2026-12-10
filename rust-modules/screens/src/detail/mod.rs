@@ -920,6 +920,33 @@ impl DetailScreen {
         self.scroll_target = 0.0;
     }
 
+    /// Fork Nuvio: BACK's below-hero stage (see the `Key::Back` arm): seat the hero's Play
+    /// control and scroll to the top, through the same restore spot a return from the
+    /// player uses (`restore_episode` above — `reconcile`/`restore_focus` answer it, and
+    /// it zeroes the scroll). With no playback driver composed Play owns no stop, so the
+    /// spot names the row's first stop instead: spotting Play there would resolve through
+    /// `restore_focus`'s page default, which for a write-only row seats BELOW the hero —
+    /// BACK would loop there forever instead of reaching the leave stage.
+    fn back_to_hero(&mut self, meta: plx_data::metadata::MetadataView<'_>, stops: hero::Stops) {
+        let set = self.hero_set(meta);
+        let ctl = if hero::focusable(hero::HeroCtl::Play, stops) {
+            hero::HeroCtl::Play
+        } else {
+            hero::first_stop(set, stops)
+        };
+        let col = hero::index_of(set, ctl).unwrap_or(0) as i32;
+        self.restore(
+            &Spot {
+                section: 0,
+                col,
+                ep_text: false,
+                saved_col: [0; plx_data::metadata::SPOT_SECTION_SLOTS],
+                season: None,
+            },
+            meta,
+        );
+    }
+
     pub fn spot(&self, focus: Option<FocusKey<u32>>, facts: SpotFacts) -> Spot {
         let (section, col, ep_text) = focus
             .filter(|k| k.entry == self.entry)
@@ -2778,7 +2805,34 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                         plx_media::route::is_preview(H::session(cx)) && H::transport_paused(cx), fx) {
                         return Handled::Yes;
                     }
-                    if self.collapse_background_preview(fx) {
+                    // Fork Nuvio: BACK below the hero no longer leaves the page (owner
+                    // request, 2026-12-11). It walks up one level instead: anywhere below
+                    // the hero (focus off the hero row, or the page scrolled off it)
+                    // BACK seats the hero's Play control and scrolls to the top,
+                    // through the return-restore spot below. Only BACK at the hero leaves
+                    // the page, after the background-preview stage above it in the old
+                    // ladder. A page with no item landed (loading, or the failed read-out)
+                    // has no hero to return to, so BACK keeps leaving it as before.
+                    let focused = cx
+                        .focus
+                        .current
+                        .filter(|key| key.entry == self.entry)
+                        .and_then(|key| self.locate(key.elem, meta));
+                    // The TARGET, not the spring's position: after the first BACK the
+                    // target is already 0, so a second BACK during the glide leaves
+                    // instead of re-arming a seat that is already on its way.
+                    let scrolled_off = self.scroll_target >= plx_media::player::preview::COVER_SCROLL;
+                    if matches!(focused, Some(Located::Hero(_))) && !scrolled_off {
+                        if self.collapse_background_preview(fx) {
+                            return Handled::Yes;
+                        }
+                        self.content(fx, ContentReq::Back);
+                        return Handled::Yes;
+                    }
+                    if self.detail(meta).is_some() {
+                        self.free = false;
+                        self.back_to_hero(meta, self.stops(cx));
+                        fx.invalidate(Provenance::Input);
                         return Handled::Yes;
                     }
                     self.content(fx, ContentReq::Back);
@@ -5101,7 +5155,10 @@ impl DetailScreen {
         fx.invalidate(Provenance::Input);
     }
 
-    /// BACK's second stage, after `collapse_full_trailer`: while a trailer is autoplaying in the
+    /// BACK's second stage, after `collapse_full_trailer`, at the hero only (Fork Nuvio:
+    /// below the hero BACK returns to the hero instead — see the `Key::Back` arm, the one
+    /// caller; `preview_tick` stops a picture left behind below the hero regardless):
+    /// while a trailer is autoplaying in the
     /// background (picture up, not promoted), BACK stops the preview so `preview_tick` animates
     /// the logo, identity line and ratings back to their normal resting position — staying on the
     /// page rather than leaving it. A second BACK press, with no preview left to collapse, falls

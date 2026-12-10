@@ -2564,35 +2564,128 @@ fn the_collapse_key_resumes_the_transport_when_it_was_left_paused() {
     clear();
 }
 
-/// BACK's second stage, `collapse_background_preview`: with no live trailer picture up (the
-/// default host-test state — driving the live `player::preview` singleton is deliberately avoided
-/// here, same as `preview_completed_naturally`'s extraction reasons above), BACK must not be
-/// swallowed by the new arm and must still reach ordinary `ContentReq::Back` navigation exactly as
-/// before this stage existed.
+/// Fork Nuvio (owner request, 2026-12-11): BACK below the hero returns to the hero instead
+/// of leaving the page. It seats the hero's Play control through the return-restore spot
+/// (`reconcile` answers it) and zeroes the scroll; no `ContentReq::Back` leaves the page.
 #[test]
-fn back_falls_through_to_navigation_when_no_background_preview_is_up() {
+fn back_below_the_hero_seats_the_hero_play_instead_of_leaving_the_page() {
     let sid = ServerId::UNSET;
     let _guard = install(detail(sid, "show"));
     let mut screen = bare(&_guard, sid, "show");
+    screen.scroll_target = 400.0;
     let event = ScreenEvent::Input(InputEvent {
         at: Default::default(),
         source: plx_machine::machine::Source::Script,
         kind: InputKind::Key { key: Key::Back, sym: 0, wcode: 0, edge: Edge::Down, at_edge: false },
     });
-    let (handled, effects) = step(&mut screen, &event, None);
+    let episode = episodes::elem(0, episodes::Row::Still).unwrap();
+    let (handled, effects) = step(&mut screen, &event, Some(episode));
     assert_eq!(handled, Handled::Yes);
-    assert!(
-        effects
-            .iter()
-            .any(|effect| matches!(effect.fx, Fx::App(AppFx::Content(ContentReq::Back)))),
-        "BACK with no background preview up must still leave the page"
-    );
     assert!(
         !effects
             .iter()
-            .any(|effect| matches!(effect.fx, Fx::App(AppFx::Content(ContentReq::PreviewStop)))),
-        "there is no preview to stop"
+            .any(|effect| matches!(effect.fx, Fx::App(AppFx::Content(ContentReq::Back)))),
+        "BACK below the hero must not leave the page"
     );
+    assert_eq!(screen.scroll_target, 0.0, "BACK below the hero scrolls back to the top");
+    let intent = screen.restore_intent.as_ref().expect("the hero spot is restored");
+    assert_eq!(intent.spot.section, 0, "the restored spot is the hero section");
+    assert_eq!(
+        intent.spot.col,
+        hero::index_of(screen.hero_set(test_store().view()), hero::HeroCtl::Play).unwrap() as i32,
+        "and its column is Play"
+    );
+    // The engine's per-frame reconcile answers the spot: focus lands on Play.
+    let measure = plx_ui::fixture::FixtureMeasure;
+    let engine_episode = screen.engine_key(episode).unwrap();
+    let seated = Focusable::<TestHost>::reconcile(
+        &screen,
+        FocusKey { entry: screen.entry, elem: engine_episode },
+        &cx(&measure, Some(engine_episode)),
+    );
+    assert_eq!(
+        seated.elem,
+        screen.engine_key(hero::HeroCtl::Play.elem()).unwrap(),
+        "reconcile seats the hero Play control"
+    );
+    clear();
+}
+
+/// Fork Nuvio (owner request, 2026-12-11): BACK at the hero leaves the page — the second
+/// stage of the walk below-the-hero → hero → gone. With no live trailer picture up (the
+/// default host-test state — driving the live `player::preview` singleton is deliberately
+/// avoided here, same as `preview_completed_naturally`'s extraction reasons above) the
+/// background-preview stage has nothing to collapse, so BACK reaches ordinary
+/// `ContentReq::Back` navigation exactly as before this walk existed.
+#[test]
+fn back_at_the_hero_leaves_the_page() {
+    let sid = ServerId::UNSET;
+    let _guard = install(detail(sid, "show"));
+    let event = ScreenEvent::Input(InputEvent {
+        at: Default::default(),
+        source: plx_machine::machine::Source::Script,
+        kind: InputKind::Key { key: Key::Back, sym: 0, wcode: 0, edge: Edge::Down, at_edge: false },
+    });
+    // Play itself, and another hero control: anywhere in the row leaves.
+    for hero_elem in [hero::HeroCtl::Play.elem(), hero::HeroCtl::More.elem()] {
+        let mut screen = bare(&_guard, sid, "show");
+        let (handled, effects) = step(&mut screen, &event, Some(hero_elem));
+        assert_eq!(handled, Handled::Yes, "hero elem {hero_elem}");
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect.fx, Fx::App(AppFx::Content(ContentReq::Back)))),
+            "BACK at the hero (elem {hero_elem}) must leave the page"
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect.fx, Fx::App(AppFx::Content(ContentReq::PreviewStop)))),
+            "there is no preview to stop"
+        );
+        assert!(screen.restore_intent.is_none(), "leaving sets no hero spot");
+    }
+    clear();
+}
+
+/// Fork Nuvio: the walk's edges. A hero focus the page has scrolled away from (a wheel
+/// scroll, focus staying on Play) still returns to the top instead of leaving; no focus
+/// at all seats the hero the same way; and with no item landed there is no hero to
+/// return to, so BACK leaves as before.
+#[test]
+fn back_scrolled_off_the_hero_or_unfocused_returns_to_it_and_without_an_item_leaves() {
+    let sid = ServerId::UNSET;
+    let _guard = install(detail(sid, "show"));
+    let event = ScreenEvent::Input(InputEvent {
+        at: Default::default(),
+        source: plx_machine::machine::Source::Script,
+        kind: InputKind::Key { key: Key::Back, sym: 0, wcode: 0, edge: Edge::Down, at_edge: false },
+    });
+    let leaves = |effects: &[plx_machine::machine::Stamped<TestHost>]| {
+        effects.iter().any(|effect| matches!(effect.fx, Fx::App(AppFx::Content(ContentReq::Back))))
+    };
+
+    let mut screen = bare(&_guard, sid, "show");
+    screen.scroll_target = 400.0;
+    let (handled, effects) = step(&mut screen, &event, Some(hero::HeroCtl::Play.elem()));
+    assert_eq!(handled, Handled::Yes);
+    assert!(!leaves(&effects), "scrolled off the hero, BACK returns to the top, not out");
+    assert!(screen.restore_intent.is_some(), "the hero spot is restored");
+    assert_eq!(screen.scroll_target, 0.0);
+
+    let mut screen = bare(&_guard, sid, "show");
+    screen.scroll_target = 400.0;
+    let (handled, effects) = step(&mut screen, &event, None);
+    assert_eq!(handled, Handled::Yes);
+    assert!(!leaves(&effects), "unfocused, BACK seats the hero, not out");
+    assert!(screen.restore_intent.is_some(), "the hero spot is restored");
+
+    clear();
+    let mut screen = bare(&_guard, sid, "show");
+    let (handled, effects) = step(&mut screen, &event, Some(hero::HeroCtl::Play.elem()));
+    assert_eq!(handled, Handled::Yes);
+    assert!(leaves(&effects), "with no item landed there is no hero to return to: BACK leaves");
+    assert!(screen.restore_intent.is_none(), "leaving sets no hero spot");
     clear();
 }
 
