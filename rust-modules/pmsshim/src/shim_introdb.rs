@@ -12,7 +12,7 @@
 //! not modelled: strict PMS has only `intro`, `credits`, and `commercial` marker kinds.
 
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// The three segments the player can act on. `recap` is published as its own
@@ -37,7 +37,6 @@ impl Segments {
 #[derive(Default)]
 pub struct SegmentsCache {
     answers: Arc<Mutex<HashMap<String, Option<Segments>>>>,
-    inflight: Arc<Mutex<HashSet<String>>>,
 }
 
 impl SegmentsCache {
@@ -55,60 +54,24 @@ impl SegmentsCache {
             .insert(key, value);
     }
 
-    /// Start one bounded worker for a key. The worker stores either a hit or a settled miss; a
-    /// second caller for the same title never starts a second request. Same shape as the SkipDB
-    /// fallback in [`crate::shim_credits`] — one warm-up per title, never on the metadata path.
-    pub fn warm(&self, key: String, url: String, duration_ms: i64) {
-        self.warm_with(key, url, duration_ms, fetch);
-    }
-
-    /// Testable core of [`warm`](Self::warm): `fetch_fn(url, duration_ms)`
-    /// produces the answer on the worker thread; this call only claims the
-    /// in-flight slot and spawns.
-    pub fn warm_with<F>(&self, key: String, url: String, duration_ms: i64, fetch_fn: F)
-    where
-        F: FnOnce(&str, i64) -> Option<Segments> + Send + 'static,
-    {
-        {
-            let mut g = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if !g.insert(key.clone()) {
-                return;
-            }
-        }
-        let answers = Arc::clone(&self.answers);
-        let inflight = Arc::clone(&self.inflight);
-        let k = key.clone();
-        let spawned = std::thread::Builder::new()
-            .name("pmsshim-introdb".into())
-            .spawn(move || {
-                let answer = fetch_fn(&url, duration_ms);
-                let mut a = answers.lock().unwrap_or_else(|e| e.into_inner());
-                // 512-entry full-clear: noted, deliberately unchanged here (eviction is
-                // out of the current scope; the inflight claim above bounds workers).
-                if a.len() > 512 {
-                    a.clear();
-                }
-                a.insert(k.clone(), answer);
-                drop(a);
-                inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
-            });
-        if spawned.is_err() {
-            self.inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
-        }
-    }
-
-    /// synchronous-first-read variant. Blocks once for the bounded GET, stores
-    /// either a hit or a settled miss, and returns; the caller re-reads [`get`](Self::get). Used on
-    /// the metadata path so a cold key still publishes its markers (recap/intro/outro) on the SAME
-    /// read instead of only on a later re-read — the async [`warm`](Self::warm) ordering left a
-    /// playing item's markers empty before IntroDB answered. Policy in `introdb_segments` is
-    /// unchanged; only cold-key timing changes. Production calls [`warm_sync`](Self::warm_sync);
+    /// The one fetch path (there is no async warm anymore): blocks once for the bounded
+    /// GET, stores either a hit or a settled miss, and returns; the caller re-reads
+    /// [`get`](Self::get). Used on the play read so a cold key still publishes its markers
+    /// (recap/intro/outro) on the SAME read — the old async ordering left a playing item's
+    /// markers empty before IntroDB answered. Production calls
+    /// [`warm_sync_bounded`](Self::warm_sync_bounded) under the shared marker budget;
     /// tests inject `fetch_fn` via [`warm_sync_with`](Self::warm_sync_with).
     pub fn warm_sync(&self, key: String, url: String, duration_ms: i64) {
         self.warm_sync_with(key, url, duration_ms, fetch);
+    }
+
+    /// [`warm_sync`](Self::warm_sync) under a caller's remaining time budget: the play
+    /// read's shared marker budget (IntroDB + SkipDB together, 3 s) passes what is left,
+    /// so a slow IntroDB answer cannot stack a second full wait behind it. A budget of
+    /// zero never reaches here (the caller skips the fetch rather than caching a miss it
+    /// did not earn).
+    pub fn warm_sync_bounded(&self, key: String, url: String, duration_ms: i64, budget_ms: u64) {
+        self.warm_sync_with(key, url, duration_ms, move |u, d| fetch_within(u, d, budget_ms));
     }
 
     /// Testable core of [`warm_sync`](Self::warm_sync): `fetch_fn(url, duration_ms)` produces the
@@ -192,24 +155,32 @@ pub fn parse(body: &[u8], duration_ms: i64) -> Segments {
 /// `warm_sync` on a play read. The shared API deadlines (8 s connect / 25 s
 /// total) were sized for account calls a person waits on; for a crowd-sourced
 /// segment hint they let a stalled TLS handshake hold the first play read for
-/// most of the decision budget. 3 s to connect, 5 s whole-request.
-const INTRODB_TIMEOUTS: plx_net::net::Timeouts = plx_net::net::Timeouts {
-    connect_s: 3,
-    total_s: 0,
-    total_ms: 5_000,
-    low_speed_bps: 0,
-    low_speed_s: 0,
-};
+/// most of the decision budget. Unbounded callers get 3 s to connect and a 5 s
+/// whole-request cap ([`fetch`]); the play read's shared marker budget passes
+/// its remainder through [`fetch_within`] instead.
 
 /// One public, body-bounded GET. A non-200, a transport failure and bad JSON all become a settled
 /// miss, cached as such.
 pub fn fetch(url: &str, duration_ms: i64) -> Option<Segments> {
+    fetch_within(url, duration_ms, 5_000)
+}
+
+/// [`fetch`] under a caller-supplied whole-request budget (the play read's shared marker
+/// budget): the connect timeout shrinks with it, the 32 KiB body cap does not change.
+pub fn fetch_within(url: &str, duration_ms: i64, total_ms: u64) -> Option<Segments> {
+    let timeouts = plx_net::net::Timeouts {
+        connect_s: ((total_ms + 999) / 1000).clamp(1, 3) as i64,
+        total_s: 0,
+        total_ms: total_ms as i64,
+        low_speed_bps: 0,
+        low_speed_s: 0,
+    };
     let r = match plx_net::net::request_result_evidence(
         url,
         &[],
         "GET",
         None,
-        INTRODB_TIMEOUTS,
+        timeouts,
         true,
         Some(32 * 1024),
         None,
@@ -312,29 +283,26 @@ mod tests {
         assert_eq!(cache.get(&miss), Some(None));
     }
 
-    /// The detail-read path warms asynchronously: starting the fetch must not
-    /// block the caller on the network leg (a play read uses `warm_sync`
-    /// instead, so its markers still land on the same read).
+    /// The bounded sync path (the only fetch path now): a refused connection settles
+    /// as a miss inside the budget instead of blocking past it — playback proceeds
+    /// without markers, and the settled miss is not retried on the next play.
     #[test]
-    fn async_warm_starts_off_path_and_settles_on_the_worker() {
+    fn a_bounded_sync_fetch_settles_a_refusal_as_a_miss_inside_the_budget() {
         let cache = SegmentsCache::default();
         let key = "tt0411008|Some(2)|Some(9)".to_string();
-        let seg = Segments { intro: Some((2_500, 58_000)), recap: None, outro: None };
         let started = std::time::Instant::now();
-        cache.warm_with(key.clone(), "http://unused".into(), 2_551_572, move |_, _| {
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            Some(seg)
-        });
-        assert!(
-            started.elapsed() < std::time::Duration::from_millis(200),
-            "warm_with returned after the fetch, not at spawn"
+        cache.warm_sync_bounded(
+            key.clone(),
+            "http://127.0.0.1:1/segments".into(),
+            2_551_572,
+            3_000,
         );
-        assert_eq!(cache.get(&key), None, "not settled yet");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while cache.get(&key).is_none() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_eq!(cache.get(&key), Some(Some(seg)), "the worker settled the answer");
+        assert_eq!(cache.get(&key), Some(None), "a refused fetch settles as a miss");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "the bounded fetch overran its budget ({:?})",
+            started.elapsed()
+        );
     }
 
     #[test]

@@ -814,6 +814,12 @@ struct SlotState {
     /// When this slot may be re-asked. `Some` for a fault (short backoff) and for a genuine empty
     /// answer (short TTL); `None` for rows that are kept for the full [`STREAM_TTL`].
     retry_at: Option<Instant>,
+    /// When the streams thread actually STARTED its fetch — after the permit gate, not at
+    /// slot creation. The slot's `started` (creation) still governs TTL freshness, but a
+    /// fetch that queued behind catalog permits for most of its deadline window once made
+    /// decision reads refuse "still discovering" until the queued fetch finally ran: the
+    /// wait in `ranked` is anchored here, so queue time is not charged to the fetch.
+    fetch_started: Option<Instant>,
 }
 
 impl SlotState {
@@ -4014,12 +4020,44 @@ mod tmdb_metadata_tests {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let done = shim.stream_state.streams.lock().unwrap_or_else(|e| e.into_inner())
-                .get(&rk).is_some_and(|s| s.state.lock().unwrap().done);
+                .get(&rk).is_some_and(|s| {
+                    let st = s.state.lock().unwrap();
+                    st.done && st.subs_done
+                });
             if done { break; }
             assert!(Instant::now() < deadline, "the warm fetch must complete");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(backend.calls.load(SeqCst), 1, "a detail read fetches streams exactly once");
+        assert_eq!(backend.subs_calls.load(SeqCst), 1, "and its subs sweep exactly once");
+    }
+
+    /// Queue time on the permit gate is not fetch time: a slot created while every permit
+    /// is held must not expire its deadline before its fetch even starts. The test holds
+    /// all permits for longer than the (test-shortened) stream deadline, releases them,
+    /// and `ranked` must still observe the completed fetch — anchored at creation it
+    /// would have returned not-done at the deadline, mid-queue.
+    #[test]
+    fn queued_slot_deadline_is_anchored_at_permit_acquisition() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let backend = Arc::new(CountingStreamBackend::default());
+        let mut cfg = Config::default();
+        cfg.stream_deadline = Duration::from_millis(300);
+        let shim = Arc::new(Shim::new(backend.clone(), cfg));
+        shim.bind_self();
+        let ident = Ident::Title { type_: "movie".into(), id: "tt7654322".into() };
+        let rk = shim.keys.key_of(&ident);
+
+        let permits: Vec<_> = (0..CATALOG_PARALLEL).map(|_| shim.acquire()).collect();
+        let ranked = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(500));
+                drop(permits);
+            });
+            shim.ranked(rk, &ident, None, Duration::from_millis(300), false)
+        });
+        assert_eq!(backend.calls.load(SeqCst), 1, "the queued fetch ran exactly once");
+        assert!(ranked.done, "ranked waited out the queue and observed the completed fetch");
     }
 
     /// A relaunch starts with an empty in-memory catalog map. If the durable window holds the
@@ -6439,10 +6477,20 @@ impl Shim {
         }
     }
 
-    /// answer from the cache, or start ONE off-path lookup for a chapter-less
-    /// title. The first metadata read therefore never waits on SkipDB; a later one (the reader
-    /// re-asks when the shim's content generation moves) sees the answer.
-    fn skipdb_credits(&self, ident: &Ident, duration_ms: i64) -> Option<(i64, i64)> {
+    /// SkipDB's outro from the cache, or — on the play read only — one bounded
+    /// synchronous lookup under the caller's remaining marker budget. The budget is
+    /// SHARED with IntroDB (3 s total across both, owned by the caller): IntroDB answers
+    /// first, SkipDB gets what is left, and a spent budget skips the fetch entirely
+    /// WITHOUT caching a miss it did not earn (the next play gets a fresh budget).
+    /// A fetch that times out inside its budget is a settled miss, cached as one.
+    /// (The old async warm answered after the player had read its markers, losing the
+    /// credits button for that whole playback; sync-under-budget publishes it this read.)
+    fn skipdb_credits(
+        &self,
+        ident: &Ident,
+        duration_ms: i64,
+        budget_ms: u64,
+    ) -> Option<(i64, i64)> {
         if duration_ms <= 0 {
             return None;
         }
@@ -6451,30 +6499,34 @@ impl Shim {
         if let Some(hit) = self.skipdb.get(&key) {
             return hit;
         }
+        if budget_ms == 0 {
+            return None;
+        }
         let url = crate::shim_credits::url(&imdb, season, episode, duration_ms);
-        self.skipdb.warm(key, url, duration_ms);
-        None
+        self.skipdb.warm_sync_bounded(key.clone(), url, duration_ms, budget_ms);
+        self.skipdb.get(&key).flatten()
     }
 
     /// IntroDB answer from cache, or start ONE lookup for the kinds the file's chapters
     /// did not supply. `skipdb_key` is the shared IMDb join key: a title without one is simply not
     /// looked up, because guessing an IMDb id would be worse than no answer.
     ///
-    /// `sync` is the play-path rule: a decision read (`probe_index.is_some()`)
-    /// blocks once on the bounded GET so THIS read already carries the marker
-    /// (recap/intro/outro) — a playing item's markers are read once, and the
-    /// async ordering once left them empty. The only caller is that play read:
-    /// a plain detail read no longer warms IntroDB/SkipDB at all, because the
-    /// markers are consumed only by the player and warming per opened title
-    /// spent a thread + lookup on every detail visit. Cache hits and key-less
-    /// titles log nothing: the per-call lines were pure volume on a step that
-    /// runs per detail open. The one cold-key `warming` line and `fetch`'s own
-    /// outcome line remain.
+    /// The play-path rule: the only caller is a decision/play read
+    /// (`probe_index.is_some()`), which blocks once on the bounded GET so THIS read
+    /// already carries the marker (recap/intro/outro) — a playing item's markers are
+    /// read once, and the async ordering once left them empty. `budget_ms` is the
+    /// caller's remaining share of the shared 3 s marker budget (SkipDB gets what
+    /// IntroDB leaves); zero skips the fetch without caching a miss. A plain detail
+    /// read never calls this at all — markers are consumed only by the player, and
+    /// warming per opened title spent a thread + lookup on every detail visit.
+    /// Cache hits and key-less titles log nothing: the per-call lines were pure volume
+    /// on a step that runs per detail open. The one cold-key `warming` line and
+    /// `fetch`'s own outcome line remain.
     fn introdb_segments(
         &self,
         ident: &Ident,
         duration_ms: i64,
-        sync: bool,
+        budget_ms: u64,
     ) -> Option<crate::shim_introdb::Segments> {
         if duration_ms <= 0 {
             return None;
@@ -6492,14 +6544,13 @@ impl Shim {
         if let Some(hit) = self.introdb.get(&key) {
             return hit;
         }
+        if budget_ms == 0 {
+            return None;
+        }
         let url = crate::shim_introdb::url(&imdb, season, episode);
         plx_base::eventlog::log(&format!("introdb: {key} warming {url}"));
-        if sync {
-            // synchronous-first-read (play path only, see the doc comment).
-            self.introdb.warm_sync(key.clone(), url, duration_ms);
-        } else {
-            self.introdb.warm(key.clone(), url, duration_ms);
-        }
+        // synchronous-first-read under the shared marker budget (see the doc comment).
+        self.introdb.warm_sync_bounded(key.clone(), url, duration_ms, budget_ms);
         self.introdb.get(&key).flatten()
     }
 
@@ -6559,6 +6610,9 @@ impl Shim {
             .spawn(move || {
                 let _guard = guard;
                 let _permit = streams_gate.as_ref().map(|s| s.acquire());
+                // Anchor the fetch deadline HERE (see `SlotState::fetch_started`): time
+                // spent queued on the permit gate is not fetch time.
+                s2.state.lock().unwrap_or_else(|e| e.into_inner()).fetch_started = Some(Instant::now());
                 let mut on_batch = |b: &[Stream]| {
                     let mut st = s2.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.land_batch(b.iter().cloned());
@@ -6597,11 +6651,21 @@ impl Shim {
             .name("pmsshim-subs".into())
             .spawn(move || {
                 let _guard = guard;
-                let _permit = gate.as_ref().map(|s| s.acquire());
                 let key = crate::shim_subtitle_cache::SubtitleCache::key(&st, &sid);
-                let subs = crate::shim_subtitle_cache::fetch_cached(
-                    &sub_cache, &key, || subs_backend.subtitles_fetch(&st, &sid),
-                );
+                // A cache hit (or a fault still in its backoff) is answered locally and
+                // must not burn a permit — or queue behind one — on its way to the slot.
+                // Only a real miss takes the gate (held across `fetch_cached`, whose
+                // single-flight claim may still spin behind the same title's fetch).
+                let subs = if let Some(rows) = sub_cache.get(&key) {
+                    crate::shim_backend::Fetch::ok((*rows).clone(), 1, 1)
+                } else if sub_cache.faulted(&key) {
+                    crate::shim_backend::Fetch::with_fault(Vec::new(), 0, 1)
+                } else {
+                    let _permit = gate.as_ref().map(|s| s.acquire());
+                    crate::shim_subtitle_cache::fetch_cached(
+                        &sub_cache, &key, || subs_backend.subtitles_fetch(&st, &sid),
+                    )
+                };
                 let subs_faulted = subs.faulted;
                 let mut g = slot_subs.state.lock().unwrap_or_else(|e| e.into_inner());
                 // Ids are assigned by the shim on first read (see `ranked`), so only stash here.
@@ -6666,10 +6730,6 @@ impl Shim {
             return Ranked { streams: Vec::new(), subs: Vec::new(), done: true, subs_done: true,
                 subs_faulted: false, faulted: true, failed: true, retry_after_ms: 0 };
         };
-        let deadline = self
-            .cfg
-            .stream_deadline
-            .min(slot.started.elapsed() + max_wait);
         let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         let ts_owned = self.torrent_server();
         let ts = ts_owned.as_deref();
@@ -6690,8 +6750,28 @@ impl Shim {
             {
                 break;
             }
-            let elapsed = slot.started.elapsed();
-            if elapsed >= deadline {
+            // The deadline is anchored at the fetch's actual start (permit acquisition),
+            // recomputed each pass so a fetch that starts mid-wait re-anchors the window
+            // instead of expiring on queue time. While the fetch is still QUEUED (no
+            // fetch_started yet), the wait may run one full fetch window past the queue:
+            // creation + max_wait + stream_deadline. A zero max_wait (a detail read that
+            // must not block) keeps its immediate return in both branches.
+            let deadline_at = match st.fetch_started {
+                Some(fetch_start) => {
+                    fetch_start
+                        + self
+                            .cfg
+                            .stream_deadline
+                            .min(fetch_start.elapsed() + max_wait)
+                }
+                None if max_wait.is_zero() => slot.started,
+                None => slot.started + max_wait + self.cfg.stream_deadline,
+            };
+            // `now` after the computation: with max_wait=0 the fetch-anchored deadline
+            // lands AT the computation instant, and a now captured before it would miss
+            // the break by microseconds every pass and spin until the fetch lands.
+            let now = Instant::now();
+            if now >= deadline_at {
                 break;
             }
             if first_playable.is_none()
@@ -6702,7 +6782,7 @@ impl Shim {
             {
                 first_playable = Some(Instant::now());
             }
-            let mut wait = deadline - elapsed;
+            let mut wait = deadline_at.duration_since(now);
             if let Some(t) = first_playable {
                 let g = self.cfg.stream_grace.saturating_sub(t.elapsed());
                 // Strict 2.5s cap: a slow subtitle addon never blocks playback.
@@ -9265,8 +9345,16 @@ impl Shim {
             // item merely opened, never played. They publish the same PMS Marker shape
             // as a chapter.
             let duration = row["duration"].as_i64().unwrap_or(0);
+            // One shared 3 s marker budget for the play read: IntroDB sync-fetches first
+            // and SkipDB gets what is left, so crowd-sourced markers can delay playback
+            // by at most 3 s in total — and by nothing at all on a cache hit. A source
+            // that times out inside its share is a settled miss; playback proceeds.
+            let marker_deadline = Instant::now() + Duration::from_secs(3);
+            let marker_remaining_ms = || {
+                marker_deadline.saturating_duration_since(Instant::now()).as_millis() as u64
+            };
             if warm && probe_index.is_some() && (!has_intro || !has_recap || !has_credits) {
-                if let Some(seg) = self.introdb_segments(&ident, duration, probe_index.is_some()) {
+                if let Some(seg) = self.introdb_segments(&ident, duration, marker_remaining_ms()) {
                     // Nuvio offers a distinct "Skip Recap" for the "previously
                     // on" segment. Publish the recap as its own marker rather than folding it into
                     // the intro: `intro.or(recap)` used to DROP the recap on every episode that
@@ -9311,9 +9399,10 @@ impl Shim {
             }
             // SkipDB's outro is the last crowd-sourced fallback (it can grade a cut that differs
             // in duration, which IntroDB cannot). It only fills a still-missing ending, and
-            // like IntroDB only on the play read (see above).
+            // like IntroDB only on the play read (see above) — synchronously now, under
+            // whatever of the shared marker budget IntroDB left.
             if warm && probe_index.is_some() && !has_credits {
-                if let Some((start, end)) = self.skipdb_credits(&ident, duration) {
+                if let Some((start, end)) = self.skipdb_credits(&ident, duration, marker_remaining_ms()) {
                     markers.push(json!({
                         "id": 0, "type": "credits",
                         "startTimeOffset": start,
@@ -13066,7 +13155,7 @@ mod playback_regressions {
         );
         // A show row is not playable and must not burn a movie-mode lookup.
         let show = Ident::Title { type_: "series".into(), id: "tt0944947".into() };
-        assert_eq!(shim.introdb_segments(&show, 1_000_000, true), None);
+        assert_eq!(shim.introdb_segments(&show, 1_000_000, 3_000), None);
     }
 
     #[test]
@@ -19382,12 +19471,13 @@ mod trailer_tests {
         assert_eq!(entries.load(Ordering::SeqCst), 1);
     }
 
-    /// Slice 6 D: a plain detail read (`sync=false`) does not block on a
-    /// cold IntroDB key — it starts the async warm and publishes nothing
-    /// this read. The play path (`sync=true`) keeps the synchronous
-    /// first-read the marker tests above pin.
+    /// The play-only marker gate (`a02608baa`), pinned: a plain detail read
+    /// (`probe_index=None`) must not fetch IntroDB or SkipDB at all — both caches
+    /// stay untouched (outer `None`, not even a settled miss) — and a zero marker
+    /// budget fetches nothing and caches nothing. The play path's publish side is
+    /// pinned by the seeded-cache marker tests above.
     #[test]
-    fn a_detail_read_does_not_block_on_a_cold_introdb_key() {
+    fn a_plain_detail_read_warms_no_introdb_or_skipdb_markers() {
         let shim = Arc::new(Shim::new(
             Arc::new(crate::shim_fake::FakeBackend),
             Config::default(),
@@ -19396,14 +19486,28 @@ mod trailer_tests {
             type_: "movie".into(),
             id: "tt1254207".into(),
         };
-        let started = Instant::now();
-        let seg = shim.introdb_segments(&ident, 1_260_000, false);
-        assert_eq!(seg, None, "a cold detail read publishes no segments yet");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "the detail read blocked on the IntroDB GET ({}s)",
-            started.elapsed().as_secs_f64()
-        );
+        let rk = shim.keys.key_of(&ident);
+        let key = "tt1254207|None|None";
+
+        let (row, _, _) = shim.item_probed_warm(rk, None, true).expect("a detail row");
+        assert!(row.get("Marker").is_none(), "a detail read publishes no crowd markers: {row}");
+        assert!(shim.introdb.get(key).is_none(), "a detail read must not fetch IntroDB");
+        assert!(shim.skipdb.get(key).is_none(), "a detail read must not fetch SkipDB");
+
+        assert_eq!(shim.introdb_segments(&ident, 1_260_000, 0), None, "zero budget fetches nothing");
+        assert_eq!(shim.skipdb_credits(&ident, 1_260_000, 0), None, "zero budget fetches nothing");
+        assert!(shim.introdb.get(key).is_none(), "a zero-budget skip caches no miss");
+        assert!(shim.skipdb.get(key).is_none(), "a zero-budget skip caches no miss");
+
+        // A seeded cache still publishes through the play-path reader, no network.
+        shim.introdb.warm_sync_with(key.to_owned(), "http://unused".into(), 1_260_000, |_, _| {
+            Some(crate::shim_introdb::Segments {
+                intro: Some((10_000, 20_000)),
+                ..Default::default()
+            })
+        });
+        let seg = shim.introdb_segments(&ident, 1_260_000, 3_000).expect("seeded segments");
+        assert_eq!(seg.intro, Some((10_000, 20_000)));
     }
 }
 

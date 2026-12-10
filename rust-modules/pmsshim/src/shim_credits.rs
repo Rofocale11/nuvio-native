@@ -2,15 +2,16 @@
 //!
 //! Addons and debrid links carry no intro/credits markers, and most scene rips have no named
 //! chapters. SkipDB publishes crowd-sourced `outro` segments by IMDb id with a confidence and a
-//! duration-match grade; we read it best-effort, never block playback on it, and keep the answer
-//! in memory for the life of the process. A chapter from the file always wins (see
+//! duration-match grade; we read it best-effort on the play read under the shared 3 s marker
+//! budget (a timeout is a settled miss, never a playback block past the budget) and keep the
+//! answer in memory for the life of the process. A chapter from the file always wins (see
 //! [`crate::shim_probe::credits_marker`]); this is only the fallback.
 //!
 //! The read is public and credential-free. Nothing here writes to an account, and a failure is a
 //! missing answer, never a reason to change playback.
 
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// One answer per title. `None` is a settled miss — just as valuable as a hit, because it keeps a
@@ -18,7 +19,6 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 pub struct CreditsCache {
     answers: Arc<Mutex<HashMap<String, Option<(i64, i64)>>>>,
-    inflight: Arc<Mutex<HashSet<String>>>,
 }
 
 impl CreditsCache {
@@ -36,36 +36,26 @@ impl CreditsCache {
             .insert(key, value);
     }
 
-    /// Start one bounded worker for a key. The worker stores either a hit or a settled miss;
-    /// a second caller for the same title never starts a second request.
-    pub fn warm(&self, key: String, url: String, duration_ms: i64) {
-        {
-            let mut g = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if !g.insert(key.clone()) {
-                return;
-            }
+    /// The one fetch path (there is no async warm anymore): block once for the bounded
+    /// GET, store either a hit or a settled miss (a timeout is a miss, cached as one).
+    /// Used on the play read under the shared marker budget, so a cold key publishes its
+    /// credits outro on the SAME read — the old async warm answered after the player had
+    /// already read its markers, losing the button for that whole playback.
+    pub fn warm_sync_bounded(&self, key: String, url: String, duration_ms: i64, budget_ms: u64) {
+        self.warm_sync_with(key, url, duration_ms, move |u, d| fetch_within(u, d, budget_ms));
+    }
+
+    /// Testable core of [`warm_sync_bounded`](Self::warm_sync_bounded).
+    pub fn warm_sync_with<F>(&self, key: String, url: String, duration_ms: i64, fetch_fn: F)
+    where
+        F: FnOnce(&str, i64) -> Option<(i64, i64)>,
+    {
+        let answer = fetch_fn(&url, duration_ms);
+        let mut a = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        if a.len() > 512 {
+            a.clear();
         }
-        let answers = Arc::clone(&self.answers);
-        let inflight = Arc::clone(&self.inflight);
-        let k = key.clone();
-        let spawned = std::thread::Builder::new()
-            .name("pmsshim-skipdb".into())
-            .spawn(move || {
-                let answer = fetch(&url, duration_ms);
-                let mut a = answers.lock().unwrap_or_else(|e| e.into_inner());
-                if a.len() > 512 {
-                    a.clear();
-                }
-                a.insert(k.clone(), answer);
-                drop(a);
-                inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&k);
-            });
-        if spawned.is_err() {
-            self.inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
-        }
+        a.insert(key, answer);
     }
 }
 
@@ -105,7 +95,32 @@ pub fn parse_outro(body: &[u8], duration_ms: i64) -> Option<(i64, i64)> {
 
 /// One public, body-bounded GET. A non-200, a transport failure and bad JSON all become `None`.
 pub fn fetch(url: &str, duration_ms: i64) -> Option<(i64, i64)> {
-    let r = plx_net::net::https_get_public_bounded(url, 32 * 1024).ok()?;
+    fetch_within(url, duration_ms, 3_000)
+}
+
+/// [`fetch`] under a caller-supplied whole-request budget (the play read's shared marker
+/// budget): connect shrinks with it. A timeout is a settled miss to the caller — playback
+/// proceeds without the marker, never blocked past the budget.
+pub fn fetch_within(url: &str, duration_ms: i64, total_ms: u64) -> Option<(i64, i64)> {
+    let timeouts = plx_net::net::Timeouts {
+        connect_s: ((total_ms + 999) / 1000).clamp(1, 2) as i64,
+        total_s: 0,
+        total_ms: total_ms as i64,
+        low_speed_bps: 0,
+        low_speed_s: 0,
+    };
+    let r = plx_net::net::request_result_evidence(
+        url,
+        &[],
+        "GET",
+        None,
+        timeouts,
+        true,
+        Some(32 * 1024),
+        None,
+        false,
+    )
+    .ok()?;
     if !r.ok() {
         return None;
     }
