@@ -71,6 +71,86 @@ pub(crate) fn content_generation() -> Option<u64> {
     handle().map(|h| h.shim.content_generation())
 }
 
+/// the shim bumps this only when the installed addon roles actually change (a profile
+/// switch installing its set, a Settings toggle) — unlike `content_generation` above, which
+/// also moves on watch merges. The Live TV store reads it each frame as captured input: a
+/// move owes a fresh lineup discovery, because the lineup is built from those catalogs.
+pub(crate) fn addon_generation() -> Option<u64> {
+    handle().map(|h| h.shim.addon_generation())
+}
+
+/// A stub backend for the test handle below: the catalog set the test can swap, everything
+/// else empty.
+#[cfg(test)]
+struct TestBackend(Arc<std::sync::Mutex<Vec<plx_pmsshim::shim_backend::CatalogInfo>>>);
+
+#[cfg(test)]
+impl plx_pmsshim::shim_backend::Backend for TestBackend {
+    fn catalogs(&self) -> Vec<plx_pmsshim::shim_backend::CatalogInfo> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    fn catalog_page(
+        &self,
+        _key: &str,
+        _skip: u32,
+        _genre: Option<&str>,
+    ) -> plx_pmsshim::shim_backend::Fetch<plx_stremio::model::MetaPreview> {
+        plx_pmsshim::shim_backend::Fetch::ok(Vec::new(), 1, 1)
+    }
+    fn search(&self, _query: &str) -> Vec<(plx_pmsshim::shim_backend::CatalogInfo, Vec<plx_stremio::model::MetaPreview>)> {
+        Vec::new()
+    }
+    fn meta(&self, _type_: &str, _id: &str) -> plx_pmsshim::shim_backend::Fetch<plx_stremio::model::Meta> {
+        plx_pmsshim::shim_backend::Fetch::ok(Vec::new(), 0, 1)
+    }
+    fn streams(
+        &self,
+        _type_: &str,
+        _id: &str,
+        _deadline: std::time::Duration,
+        _on_batch: &mut dyn FnMut(&[plx_stremio::model::Stream]),
+    ) -> Vec<plx_stremio::model::Stream> {
+        Vec::new()
+    }
+    fn subtitles(&self, _type_: &str, _id: &str) -> Vec<plx_stremio::model::Subtitle> {
+        Vec::new()
+    }
+}
+
+/// Test-only: install a synthetic shim as the process handle (once per process) so
+/// app-level tests drive the real generation captures (`content_generation` /
+/// `addon_generation`) instead of the `None` of an unbooted process. The returned catalogs
+/// handle swaps the stub set; a swap plus `addons_changed` is a real addon-set install to
+/// both generations. Later tests in the process only ever baseline against the installed
+/// handle's current generation.
+#[cfg(test)]
+pub(crate) fn install_test_handle(
+) -> (Arc<plx_pmsshim::shim_pms::Shim>, Arc<std::sync::Mutex<Vec<plx_pmsshim::shim_backend::CatalogInfo>>>) {
+    use std::sync::OnceLock as TestOnceLock;
+    static TEST_CATALOGS: TestOnceLock<
+        Arc<std::sync::Mutex<Vec<plx_pmsshim::shim_backend::CatalogInfo>>>,
+    > = TestOnceLock::new();
+    if let (Some(handle), Some(catalogs)) = (HANDLE.get(), TEST_CATALOGS.get()) {
+        return (handle.shim.clone(), catalogs.clone());
+    }
+    let catalogs = TEST_CATALOGS
+        .get_or_init(|| {
+            Arc::new(std::sync::Mutex::new(vec![plx_pmsshim::shim_backend::CatalogInfo {
+                key: "a/movie/top".into(),
+                title: "Top".into(),
+                type_: "movie".into(),
+                genres: Vec::new(),
+            }]))
+        })
+        .clone();
+    let backend = Arc::new(TestBackend(catalogs.clone()));
+    let cfg = plx_pmsshim::Config { synthetic: true, ..Default::default() };
+    let handle = plx_pmsshim::start_on(backend, cfg, "127.0.0.1", 0).expect("test shim binds");
+    let shim = handle.shim.clone();
+    let _ = HANDLE.set(handle);
+    (shim, catalogs)
+}
+
 /// the live P2P decision for the frame thread. The shim owns the switch once it
 /// exists (a Settings change takes effect without a restart); before then the boot-seeded atomic
 /// answers, so no screen ever reads redb or loads the engine from the frame loop.

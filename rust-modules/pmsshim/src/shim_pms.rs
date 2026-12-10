@@ -1204,6 +1204,12 @@ pub struct Shim {
     /// for the library must not repaint every Home shelf. The app re-lists a holed section when
     /// this moves ([`Shim::catalog_generation`]).
     catalog_gen: AtomicU64,
+    /// A monotonic count of REAL addon-set changes (the roles fingerprint in
+    /// `addons_changed` actually moved: a profile switch installing its set, a Settings
+    /// toggle). Separate from `content_gen`, which also moves on watch merges and boot
+    /// warms: the Live TV lineup is built from the catalogs, so its re-discovery rides this
+    /// one and only this one ([`Shim::addon_generation`]).
+    addon_gen: AtomicU64,
     /// Catalog hub threads spawned by `catalog_hubs` (counted so a test can prove a
     /// fully-cached repaint spawns none; one relaxed increment per spawn).
     catalog_spawns: AtomicU64,
@@ -4484,6 +4490,7 @@ impl Shim {
             audio_codecs: std::sync::RwLock::new(Vec::new()),
             content_gen,
             catalog_gen: AtomicU64::new(0),
+            addon_gen: AtomicU64::new(0),
             catalog_spawns: AtomicU64::new(0),
             hold_state: Mutex::new(HoldState::default()),
             switch_hold_gate: (Mutex::new(()), Condvar::new()),
@@ -5492,6 +5499,13 @@ impl Shim {
         self.content_gen.load(Ordering::Relaxed)
     }
 
+    /// The count of real addon-set changes (`addons_changed` with moved roles). The app
+    /// hands it to the Live TV store each frame; a move owes a fresh lineup discovery
+    /// there, because the catalogs a lineup is built from just changed under it.
+    pub fn addon_generation(&self) -> u64 {
+        self.addon_gen.load(Ordering::Relaxed)
+    }
+
     /// Record that the content behind Home changed. Cheap enough for a worker thread.
     fn bump_content(&self) {
         self.content_gen.fetch_add(1, Ordering::Relaxed);
@@ -5519,7 +5533,9 @@ impl Shim {
     /// True between a profile-switch request and the incoming addon set landing. Catalog and hub
     /// reads may only use the incoming profile's cached data in that window: the backend still
     /// describes the outgoing profile.
-    fn switching_profiles(&self) -> bool {
+    // pub(crate): the Live TV lineup read (`shim_livetv`) must refuse a definitive answer
+    // while a switch hold is up, the same window every other hold-aware read serves.
+    pub(crate) fn switching_profiles(&self) -> bool {
         self.lock_hold().in_flight
     }
 
@@ -5746,6 +5762,10 @@ impl Shim {
         // LAST, not first: a client that sees the new generation must never read a cache this
         // call has not cleared yet.
         self.bump_content();
+        // The roles moved (this branch): count the set change itself, apart from the
+        // content generation above which also moves on watch merges — Live TV re-discovers
+        // its lineup when this one moves, and only then.
+        self.addon_gen.fetch_add(1, Ordering::Relaxed);
         // The new set is fully applied: only now may catalog/hub reads touch the backend again.
         let ns = self.catalog_state.ns.read().unwrap_or_else(|e| e.into_inner()).clone();
         self.record_active_profile_catalogs(ns);
@@ -5852,7 +5872,9 @@ impl Shim {
 
     // ---- data access ------------------------------------------------------------------------
 
-    fn catalog_list(&self) -> Vec<CatalogInfo> {
+    // pub(crate): the Live TV lineup's catalog declarations come from here, so a switch
+    // hold serves the incoming profile's snapshot instead of the outgoing backend's.
+    pub(crate) fn catalog_list(&self) -> Vec<CatalogInfo> {
         // A profile switch reseated identity but the backend still lists the OLD profile's
         // catalogs. Serve the INCOMING profile's cached declarations instead; only when it has none
         // do we answer empty (and let `/hubs` hold the request so Home shows Loading).
@@ -16311,6 +16333,70 @@ mod profile_switch_cache_tests {
         assert!(!shim.switching_profiles());
         assert!(shim.hold_snapshot().override_catalogs.is_none(),
             "the switch override survived the addon set landing");
+    }
+
+    /// The Live TV lineup is a catalog read too: during the hold it must answer from the
+    /// incoming profile's snapshot declarations and durable rows, never the outgoing
+    /// backend's — the outgoing set answering empty is what latched presence Absent on the
+    /// device when a Live-TV profile was picked.
+    #[test]
+    fn the_hold_serves_the_incoming_profiles_live_tv_lineup_from_its_snapshot() {
+        let store = TestStore::open();
+        let backend = Arc::new(CountingBackend::new(
+            vec![cat("out/movie/top")],
+            vec![cat("out/movie/top")],
+        ));
+        let shim = Arc::new(Shim::new(backend.clone(), store.cfg()));
+        let tv = CatalogInfo {
+            key: "in/tv/top".into(),
+            title: "Live".into(),
+            type_: "tv".into(),
+            genres: Vec::new(),
+        };
+        shim.store_profile_catalogs(2, &ProfileCatalogs {
+            namespace: "ns-live".into(),
+            home: vec![tv.clone()],
+            browse: vec![tv],
+        });
+        let key = crate::shim_catalog_cache::CatalogCache::key("ns-live", "in/tv/top", None);
+        shim.catalog_state.durable.put(&key, vec![preview("tt-live")], true);
+
+        shim.invalidate_for_profile_switch("nuvio-profile-2");
+        let req = Request {
+            method: "GET".into(),
+            path: "/tv.plex.providers.epg.nuvio:1/lineups/dvr/channels".into(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        let answer = shim.handle(&req);
+        assert_eq!(
+            answer.status, 200,
+            "the incoming snapshot answers its own lineup: {}",
+            String::from_utf8_lossy(&answer.body)
+        );
+        let body: Value = serde_json::from_slice(&answer.body).unwrap();
+        let channels = body["MediaContainer"]["Channel"].as_array().unwrap();
+        assert_eq!(channels.len(), 1, "the incoming profile's durable channel is served");
+        assert_eq!(channels[0]["vcn"], "1");
+    }
+
+    /// The addon generation is the Live TV store's re-discovery trigger, so it must move on
+    /// a real set change only — a no-op re-apply or a repeated call must not move it (the
+    /// store would re-ask for nothing), and one real change moves it exactly once.
+    #[test]
+    fn the_addon_generation_moves_only_when_the_addon_roles_move() {
+        let store = TestStore::open();
+        let backend = Arc::new(CountingBackend::new(vec![cat("a/movie/top")], vec![cat("a/movie/top")]));
+        let shim = Arc::new(Shim::new(backend.clone(), store.cfg()));
+        assert_eq!(shim.addon_generation(), 0);
+        shim.addons_changed();
+        assert_eq!(shim.addon_generation(), 0, "a no-op re-apply is not a set change");
+        *backend.home.lock().unwrap_or_else(|e| e.into_inner()) = vec![cat("a/movie/new")];
+        shim.addons_changed();
+        assert_eq!(shim.addon_generation(), 1, "a moved catalog role is a set change");
+        shim.addons_changed();
+        assert_eq!(shim.addon_generation(), 1, "once per actual change, not per call");
     }
 
     /// QR approval takes the same hold as a profile pick, with the account-resolved slot as the

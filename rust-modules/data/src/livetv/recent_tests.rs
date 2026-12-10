@@ -31,11 +31,14 @@ fn roster(roster_gen: u32, machines: &[(u16, &str)]) -> ClientKeys {
 fn vcns(channels: &[Channel]) -> Vec<&str> { channels.iter().map(|c| c.vcn.as_str()).collect() }
 fn row(stores: &Stores) -> Vec<String> { stores.livetv_view().recent.iter().map(|c| c.vcn.clone()).collect() }
 
+// Fork Nuvio: both helpers (and the `dark` literal below) carry the `addon_gen` field the
+// fork added to `LiveTvInput` for its addon-generation re-discovery; `None` here because
+// these fixtures grade the Recent row, not the flip.
 fn unseated<'a>(keys: &'a ClientKeys) -> LiveTvInput<'a> {
-    LiveTvInput { keys, now: Some(100), recent: RecentSeat::Unseated, seeded: &[] }
+    LiveTvInput { keys, now: Some(100), recent: RecentSeat::Unseated, seeded: &[], addon_gen: None }
 }
 fn seated<'a>(keys: &'a ClientKeys, stored: &[RecentChannelEntry]) -> LiveTvInput<'a> {
-    LiveTvInput { keys, now: Some(100), recent: RecentSeat::Seated(stored.to_vec()), seeded: &[] }
+    LiveTvInput { keys, now: Some(100), recent: RecentSeat::Seated(stored.to_vec()), seeded: &[], addon_gen: None }
 }
 /// One step under `input`, then `lineup` as the store's published lineup (the roster the step
 /// registered owns no guide of its own here), then one more step: the row the input resolves to.
@@ -228,7 +231,8 @@ fn a_frame_with_no_time_asks_nothing_and_still_resolves_the_row() {
     let keys = roster(1, &[(0, "machine-a")]);
     let stored = vec![entry("machine-a", "1")];
     let mut stores = Stores::default();
-    let dark = LiveTvInput { keys: &keys, now: None, recent: RecentSeat::Seated(stored.clone()), seeded: &[] };
+    // Fork Nuvio: `addon_gen: None` rides the fork's added `LiveTvInput` field (see `unseated`).
+    let dark = LiveTvInput { keys: &keys, now: None, recent: RecentSeat::Seated(stored.clone()), seeded: &[], addon_gen: None };
     assert_eq!(show(&mut stores, &dark, lineup(0, &["1"])), ["1"]);
     assert!(!stores.has_jobs(), "no time, no request");
     let lit = LiveTvInput { now: Some(100), ..dark.clone() };

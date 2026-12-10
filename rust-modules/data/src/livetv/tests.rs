@@ -6,10 +6,15 @@ fn keys(n: u16) -> ClientKeys {
     ClientKeys::from_keys((0..n).map(|n| (sid(n), ClientKey { instance: n as u32 + 1, token: 1, grant: 1 })))
 }
 fn input(keys: &ClientKeys, now: i64) -> LiveTvInput<'_> {
-    LiveTvInput { keys, now: Some(now), recent: RecentSeat::Unseated, seeded: &[] }
+    LiveTvInput { keys, now: Some(now), recent: RecentSeat::Unseated, seeded: &[], addon_gen: None }
 }
 fn input_seeded<'a>(keys: &'a ClientKeys, now: i64, seeded: &'a [(ServerId, u32)]) -> LiveTvInput<'a> {
-    LiveTvInput { keys, now: Some(now), recent: RecentSeat::Unseated, seeded }
+    LiveTvInput { keys, now: Some(now), recent: RecentSeat::Unseated, seeded, addon_gen: None }
+}
+// Fork Nuvio: a pump input carrying an addon-set generation (`addon_gen`), for the
+// re-discovery pin below; the seeded list rides along as the profile-switch case has it.
+fn input_gen<'a>(keys: &'a ClientKeys, now: i64, seeded: &'a [(ServerId, u32)], addon_gen: u64) -> LiveTvInput<'a> {
+    LiveTvInput { keys, now: Some(now), recent: RecentSeat::Unseated, seeded, addon_gen: Some(addon_gen) }
 }
 fn pump(stores: &mut Stores, keys: &ClientKeys, now: i64) -> bool { stores.livetv_pump(&input(keys, now)) }
 fn run(stores: &mut Stores, cmd: LiveTvCmd, keys: &ClientKeys, now: i64) -> bool { stores.livetv_run(cmd, &input(keys, now)) }
@@ -904,6 +909,124 @@ fn livetv_definitive_empty_clears_seeded_presence_and_grant_move_revokes() {
     assert_eq!(stores.livetv_view().presence_channels(), 0);
     assert!(!stores.livetv_pump(&input_seeded(&tokenless, 101, &seed)));
     assert_eq!(stores.livetv_view().presence_channels(), 0);
+}
+
+/// Fork Nuvio: a discovery that raced a profile switch answers empty from the outgoing
+/// profile's addon set and latches definitive Absent — the incoming profile's seed included.
+/// When the incoming set then installs (the addon generation moves), the store must owe a
+/// fresh discovery on its own: the same generation asks nothing, the moved one asks, and the
+/// answered lineup turns presence Present without any relaunch-shaped reset.
+#[test]
+fn an_addon_set_change_re_discovers_a_lineup_latched_absent_by_a_raced_empty() {
+    let mut stores = Stores::default();
+    let k = keyed(1, 1, 1);
+    let seed = [(sid(0), 12)];
+
+    // The raced discovery: definitive empty over the seed, exactly as on the set in 2026-12.
+    stores.livetv_pump(&input_gen(&k, 100, &seed, 1));
+    answer(&mut stores, Some(Vec::new()));
+    stores.livetv_pump(&input_gen(&k, 100, &seed, 1));
+    let view = stores.livetv_view();
+    assert_eq!(view.presence_channels(), 0, "the raced empty latched Absent over the seed");
+    assert_eq!(view.definitive_presence(), &[(sid(0), 0)]);
+
+    // The same generation asks nothing, frame after frame.
+    assert!(!stores.livetv_pump(&input_gen(&k, 101, &seed, 1)));
+    assert!(stores.take_jobs_of(StoreId::LiveTv).is_empty(), "no generation move, no re-ask");
+
+    // The incoming set installs: generation moves, a fresh Discover is owed at once.
+    stores.livetv_pump(&input_gen(&k, 102, &seed, 2));
+    let (job, port) = take(&mut stores);
+    assert!(matches!(job.req.work, Work::Discover), "the moved generation re-discovers");
+    finish_with(&port, job.addr, job.req, |_| Some(complete(vec![guide(&["1", "2"], 200)])));
+    stores.livetv_pump(&input_gen(&k, 102, &seed, 2));
+    let view = stores.livetv_view();
+    assert_eq!(view.status, LiveTvStatus::Ready);
+    assert_eq!(view.channels.len(), 2);
+    assert_eq!(view.presence_channels(), 2, "the re-discovery settles presence Present");
+    assert_eq!(view.definitive_presence(), &[(sid(0), 2)]);
+}
+
+/// Fork Nuvio: an answer claimed before an addon-set move must not overwrite the flip.
+/// The in-flight request's pre-install empty answer lands after the move; dropping it (the
+/// epoch tag) keeps the owed re-discovery alive instead of re-latching completeness.
+#[test]
+fn a_superseded_in_flight_answer_does_not_overwrite_the_addon_flip() {
+    let mut stores = Stores::default();
+    let k = keyed(1, 1, 1);
+    let seed = [(sid(0), 12)];
+
+    // Gen 1 settles Absent (the raced-empty shape), then gen 2 flips and claims a discovery.
+    stores.livetv_pump(&input_gen(&k, 100, &seed, 1));
+    answer(&mut stores, Some(Vec::new()));
+    stores.livetv_pump(&input_gen(&k, 100, &seed, 1));
+    assert_eq!(stores.livetv_view().definitive_presence(), &[(sid(0), 0)]);
+    stores.livetv_pump(&input_gen(&k, 101, &seed, 2));
+    let (job, port) = take(&mut stores);
+    assert!(matches!(job.req.work, Work::Discover));
+
+    // Gen 3 installs while that request is still in flight; its pre-move answer then lands.
+    stores.livetv_pump(&input_gen(&k, 102, &seed, 3));
+    finish_with(&port, job.addr, job.req, |_| Some(complete(Vec::new())));
+    stores.livetv_pump(&input_gen(&k, 102, &seed, 3));
+
+    // Dropped, not settled: a fresh discovery is owed at once, and its answer settles Present.
+    let (job, port) = take(&mut stores);
+    assert!(matches!(job.req.work, Work::Discover), "the flip's discovery must be re-asked, not overwritten by the stale answer");
+    finish_with(&port, job.addr, job.req, |_| Some(complete(vec![guide(&["1"], 200)])));
+    stores.livetv_pump(&input_gen(&k, 102, &seed, 3));
+    assert_eq!(stores.livetv_view().presence_channels(), 1);
+    assert_eq!(stores.livetv_view().definitive_presence(), &[(sid(0), 1)]);
+}
+
+/// Fork Nuvio: the incomplete (hold-window 503) answer retains the seed and arms the retry
+/// backoff — and an addon-set move re-asks inside that backoff instead of waiting it out.
+#[test]
+fn an_addon_set_change_re_asks_inside_a_retry_backoff() {
+    let mut stores = Stores::default();
+    let k = keyed(1, 1, 1);
+    let seed = [(sid(0), 12)];
+
+    stores.livetv_pump(&input_gen(&k, 100, &seed, 1));
+    let (job, port) = take(&mut stores);
+    finish_with(&port, job.addr, job.req, |_| Some(ReadResult {
+        guides: Vec::new(), roster: Some(vec!["7".into()]), complete: false, retry: true }));
+    stores.livetv_pump(&input_gen(&k, 100, &seed, 1));
+    assert_eq!(stores.livetv_view().presence_channels(), 12, "incomplete keeps the seed");
+    assert!(stores.livetv_view().definitive_presence().is_empty());
+    assert!(!stores.livetv_pump(&input_gen(&k, 101, &seed, 1)));
+    assert!(stores.take_jobs_of(StoreId::LiveTv).is_empty(), "the backoff holds the retry");
+
+    stores.livetv_pump(&input_gen(&k, 102, &seed, 2));
+    let (job, port) = take(&mut stores);
+    assert!(matches!(job.req.work, Work::Discover), "the move re-asks at once, backoff notwithstanding");
+    finish_with(&port, job.addr, job.req, |_| Some(complete(vec![guide(&["1", "2"], 200)])));
+    stores.livetv_pump(&input_gen(&k, 102, &seed, 2));
+    assert_eq!(stores.livetv_view().presence_channels(), 2);
+}
+
+/// Fork Nuvio: the flip also clears the ghost — installing a set with no TV catalogs
+/// re-discovers empty and presence settles Absent, guides withdrawn.
+#[test]
+fn an_addon_set_change_to_a_set_without_tv_catalogs_clears_a_present_lineup() {
+    let mut stores = Stores::default();
+    let k = keyed(1, 1, 1);
+    ready_lineup(&mut stores, &k);
+    assert_eq!(stores.livetv_view().presence_channels(), 2);
+
+    // Baseline the generation, then move it: the owed discovery answers empty-complete.
+    stores.livetv_pump(&input_gen(&k, 101, &[], 1));
+    assert!(stores.take_jobs_of(StoreId::LiveTv).is_empty(), "the baseline alone asks nothing");
+    stores.livetv_pump(&input_gen(&k, 102, &[], 2));
+    let (job, port) = take(&mut stores);
+    assert!(matches!(job.req.work, Work::Discover));
+    finish_with(&port, job.addr, job.req, |_| Some(complete(Vec::new())));
+    stores.livetv_pump(&input_gen(&k, 102, &[], 2));
+    let view = stores.livetv_view();
+    assert_eq!(view.status, LiveTvStatus::Empty);
+    assert!(view.channels.is_empty(), "the ghost lineup is withdrawn");
+    assert_eq!(view.presence_channels(), 0);
+    assert_eq!(view.definitive_presence(), &[(sid(0), 0)]);
 }
 
 #[test]

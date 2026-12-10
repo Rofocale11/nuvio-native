@@ -1383,3 +1383,53 @@ fn insecure_repoint_and_foreign_retoken_repoint_revoke_and_never_reseed_live_tv(
 
     plx_plex::plex::reset_servers_for_test();
 }
+
+/// Fork Nuvio: the bridge capture itself. With a real shim handle installed, an addon-set
+/// install (the stub backend's catalogs swap, so the roles move and the shim's addon
+/// generation bumps) re-asks Live TV discovery through `Bridge::livetv_pump` — inside the
+/// retry backoff the failed first discovery just earned. Reverting the bridge's
+/// `addon_gen` capture to `None`, or the flip's backoff clear in the store, leaves no held
+/// job to count at the last step.
+#[test]
+fn an_addon_install_re_asks_live_tv_discovery_through_the_bridge() {
+    let _serial = plx_base::testlock::serial();
+    let _session = plx_plex::plex::session::TempSession::new("livetv-addon-gen");
+    plx_plex::plex::reset_servers_for_test();
+    let (shim, catalogs) = crate::app::nuvio::install_test_handle();
+    let _own = plx_plex::plex::register_for_test("mac-mini", "127.0.0.1", 9, "tok-1", "cid-warm");
+    let mut app = app();
+    app.runtime.bridge(&mut app.bridge).clock_for_test(1_000);
+    let mut now = 0;
+    super::nav_root(&mut app.pages, AppArg::Home);
+
+    step(&mut app, &mut now, Vec::new());
+    let first = app
+        .runtime
+        .bridge(&mut app.bridge)
+        .run_held_store_jobs_of_for_test(plx_data::stores::StoreId::LiveTv);
+    assert!(first > 0, "frame 0 enqueues discovery");
+
+    // The held job ran against the dead test endpoint: transient failure, backoff armed.
+    step(&mut app, &mut now, Vec::new());
+    assert_eq!(
+        app.runtime
+            .bridge(&mut app.bridge)
+            .run_held_store_jobs_of_for_test(plx_data::stores::StoreId::LiveTv),
+        0,
+        "the backoff asks nothing"
+    );
+
+    // The incoming profile's addon set installs: catalogs swap, roles move, generation bumps.
+    {
+        let mut cats = catalogs.lock().unwrap_or_else(|e| e.into_inner());
+        cats[0].key = "b/movie/top".into();
+    }
+    shim.addons_changed();
+    step(&mut app, &mut now, Vec::new());
+    let again = app
+        .runtime
+        .bridge(&mut app.bridge)
+        .run_held_store_jobs_of_for_test(plx_data::stores::StoreId::LiveTv);
+    assert!(again > 0, "the addon install re-asks discovery at once, backoff notwithstanding");
+    plx_plex::plex::reset_servers_for_test();
+}

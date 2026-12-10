@@ -187,6 +187,13 @@ pub struct LiveTvInput<'a> {
     pub recent: RecentSeat,
     /// Per-server Live TV channel counts remembered for the seated profile for Frame-0 seeding.
     pub seeded: &'a [(ServerId, u32)],
+    // Fork Nuvio: the shim's addon-set generation, moving only when the installed addon roles
+    // actually change (a profile switch installing the incoming set, a Settings toggle). The
+    // lineup is built from those catalogs, so a move makes every source incomplete again and
+    // the next pump re-discovers — without it, a discovery that raced a switch (empty lineup
+    // answered from the outgoing set and latched definitive Absent) never re-asks until
+    // relaunch. `None` = no shim to ask (the store simply never re-discovers on this input).
+    pub addon_gen: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -304,6 +311,10 @@ struct Source {
     key: Option<ClientKey>,
     adapter: Arc<LiveTvAdapter>,
     request: u32,
+    // Fork Nuvio: the store's addon epoch this source's in-flight request was claimed
+    // under (see `LiveTvState::addon_epoch`); an answer claiming an older epoch predates
+    // an addon-set install and must not settle completeness or presence.
+    req_epoch: u64,
     guides: Vec<Guide>,
     reading_grid: Option<String>,
     answered: bool,
@@ -318,7 +329,7 @@ struct Source {
 }
 impl Source {
     fn new(sid: ServerId, key: Option<ClientKey>) -> Self {
-        Self { sid, key, adapter: Arc::new(Default::default()), request: 0, guides: Vec::new(),
+        Self { sid, key, adapter: Arc::new(Default::default()), request: 0, req_epoch: 0, guides: Vec::new(),
             reading_grid: None, answered: false, complete: false, failed: false, retry_cd: 0, strikes: 0,
             presence: LiveTvPresence::new(), seed_suppressed: false }
     }
@@ -363,13 +374,21 @@ pub struct LiveTvState {
     sources_presence: Vec<(ServerId, u32)>,
     definitive_presence: Vec<(ServerId, u32)>,
     pub(crate) jobs: Vec<crate::stores::StoreJob>,
+    // Fork Nuvio: the last addon generation observed (`LiveTvInput::addon_gen`); a move
+    // flips every source back to incomplete so the pump re-discovers its lineup.
+    addon_gen: Option<u64>,
+    // Fork Nuvio: bumped on every observed addon generation move. A request claimed under
+    // an older epoch is superseded — its answer describes the old addon set, so it must
+    // not overwrite the flip's incomplete (the in-flight straddle: answer lands after the
+    // flip, same pump or next).
+    addon_epoch: u64,
 }
 impl Default for LiveTvState {
     fn default() -> Self {
         Self { sources: Vec::new(), channels: Vec::new(), tiles: Vec::new(), status: LiveTvStatus::Loading,
             revision: 0, fanout: Default::default(), recent: Default::default(), recent_row: Vec::new(),
             recent_tiles: Vec::new(), reach: 0, sources_presence: Vec::new(), definitive_presence: Vec::new(),
-            jobs: Vec::new() }
+            jobs: Vec::new(), addon_gen: None, addon_epoch: 0 }
     }
 }
 impl LiveTvState {
@@ -414,6 +433,25 @@ impl LiveTvState {
         // against the roster and the lineup) whatever owns the run.
         self.recent.drive(&input.recent);
         let recent = self.publish_recent(keys, &input.recent);
+        // Fork Nuvio: the installed addon set changed (see `LiveTvInput::addon_gen`), so the
+        // catalogs the lineup is built from changed with it — every source owes a fresh
+        // discovery. The first observation only baselines (a fresh source is incomplete
+        // anyway); presence and guides stay held until the answer lands, exactly as a
+        // retoken holds them, so the section does not flicker over one install.
+        if let Some(gen) = input.addon_gen {
+            if self.addon_gen.is_some_and(|old| old != gen) {
+                self.addon_epoch = self.addon_epoch.wrapping_add(1);
+                for s in &mut self.sources {
+                    s.complete = false;
+                    // As `LiveTvCmd::Retry` does for its sources: the install owes its
+                    // discovery now, not after a backoff the old set's failures earned
+                    // (a hold-window of failed reads can have doubled that to thousands
+                    // of frames).
+                    s.retry_cd = 0;
+                }
+            }
+            self.addon_gen = Some(gen);
+        }
         // A recording, a replay or a dump owns the run, and the tape carries no Live TV read
         // (Notify stands down the same way): no tuner lineup is asked while the gate is armed.
         if gate.is_armed() { return recent; }
@@ -486,8 +524,13 @@ impl LiveTvState {
                 || fetch.busy(), || fetch.take_current(|m| m.request));
             if let Some(mail) = mail.filter(|m| m.request == s.request) {
                 dirty = true;
-                match mail.answer.result {
-                    Some(result) => {
+                // Fork Nuvio: an answer to a request claimed before the last addon-set
+                // move describes the old set. Dropping it — rather than letting it set
+                // completeness/presence — keeps a raced empty from re-latching over the
+                // flip; the owed re-discovery replaces it in the same pump's scheduling.
+                let superseded = !mail.answer.grid && s.req_epoch != self.addon_epoch;
+                match (mail.answer.result, superseded) {
+                    (Some(result), false) => {
                         s.reading_grid = None;
                         if let Some(roster) = result.roster { s.guides.retain(|g| roster.contains(&g.dvr)); }
                         if mail.answer.grid || !result.complete {
@@ -505,16 +548,23 @@ impl LiveTvState {
                         if !mail.answer.grid { s.complete = result.complete; }
                         s.failed = result.retry;
                     }
-                    None => {
+                    (Some(_), true) | (None, true) => {
+                        s.reading_grid = None;
+                    }
+                    (None, false) => {
                         s.failed();
                         step_presence(s, PresenceEvent::TransientFailure);
                     }
                 }
             }
             if fetch.take_refused(s.request) {
-                s.failed();
-                step_presence(s, PresenceEvent::TransientFailure);
                 dirty = true;
+                // Fork Nuvio: a superseded request's refusal must not re-arm the backoff
+                // the flip just cleared — the re-discovery is already owed.
+                if s.req_epoch == self.addon_epoch {
+                    s.failed();
+                    step_presence(s, PresenceEvent::TransientFailure);
+                }
             }
         }
         // With no time to judge a due refresh by, nothing is asked (the next frame that has one asks).
@@ -534,6 +584,7 @@ impl LiveTvState {
                 let work = s.work(now, reach).expect("a wanting Live TV source has work");
                 s.reading_grid = match &work { Work::Discover => None, Work::Grid(g) => Some(g.dvr.clone()) };
                 s.request = s.request.wrapping_add(1);
+                s.req_epoch = self.addon_epoch;
                 s.adapter.fetch.claim(s.request);
                 self.jobs.push(crate::stores::StoreJob::LiveTv(Job {
                     addr: Addr { to: MachineId::Store(crate::stores::StoreId::LiveTv.ord()), req: RequestId(s.request) },

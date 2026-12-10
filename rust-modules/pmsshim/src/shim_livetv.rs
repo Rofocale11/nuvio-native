@@ -226,11 +226,17 @@ fn clean_name(raw: &str) -> String {
 /// [`CATALOG_WAIT`] TOTAL across every catalog: one shared deadline, each catalog gets
 /// what remains of it. (Per-catalog waits let 32 slow catalogs hold a handler thread for
 /// ~64 s — past the client's whole loopback budget — on a first guide open.)
+///
+/// The declarations come from `Shim::catalog_list`, not the backend directly: during a
+/// profile-switch hold the backend still describes the OUTGOING profile, and reading its
+/// catalogs answered the incoming profile's lineup from the wrong addon set (empty, when
+/// the outgoing profile had no TV catalogs — which the client then latched as a definitive
+/// empty lineup). The hold-aware list serves the incoming profile's snapshot instead, and
+/// `catalog_range` below already serves only its durable rows in that window.
 fn entries(shim: &Arc<Shim>) -> Vec<Entry> {
     let deadline = Instant::now() + CATALOG_WAIT;
     let catalogs: Vec<_> = shim
-        .addon_backend()
-        .catalogs()
+        .catalog_list()
         .into_iter()
         .filter(|c| matches!(c.type_.as_str(), "tv" | "channel" | "sport"))
         .take(MAX_SOURCE_CATALOGS)
@@ -978,6 +984,16 @@ pub(crate) fn channels(shim: &Arc<Shim>) -> Response {
             })
         })
         .collect();
+    // While a profile-switch hold is up, an empty lineup is NOT this profile's answer: the
+    // incoming addons have not landed and its durable rows may not have been filled yet.
+    // Answering a successful empty made the client's discovery complete, latching presence
+    // Absent for a Live-TV profile until relaunch. Fail the read instead — the client
+    // keeps its seeded/unknown presence and retries on its backoff, and the addon install
+    // re-asks at once (the app's addon generation). A non-empty snapshot answer stands:
+    // those are the incoming profile's own durable channels.
+    if rows.is_empty() && shim.switching_profiles() {
+        return Response::json_status(503, &json!({"error": "profile switch in flight"}));
+    }
     Response::json(&container(json!({ "Channel": rows })))
 }
 
@@ -1009,6 +1025,12 @@ pub(crate) fn grid(shim: &Arc<Shim>, req: &Request) -> Response {
 /// `POST /livetv/dvrs/{dvr}/channels/{channel}/tune`: the session the decision and the playlist
 /// are then read under.
 pub(crate) fn tune(shim: &Arc<Shim>, channel: &str) -> Response {
+    // While a profile-switch hold is up the lineup can resolve from the incoming snapshot
+    // but streams still come from the outgoing backend — refuse rather than walk the wrong
+    // profile's streams for this channel (and latch the refusal briefly in the session).
+    if shim.switching_profiles() {
+        return Response::json_status(503, &json!({"error": "profile switch in flight"}));
+    }
     let lineup = entries(shim);
     let Some(entry) = lineup.iter().find(|e| e.grid_key() == channel) else {
         return Response::not_found();
@@ -2201,6 +2223,26 @@ mod tests {
         Arc::new(Shim::new(Arc::new(LiveAddon), Config::default()))
     }
 
+    /// While a profile-switch hold is up with no cached snapshot for the incoming profile,
+    /// the lineup read must not answer a definitive empty: the incoming addons have not
+    /// landed, and a successful empty latched the client's presence Absent until relaunch
+    /// (the 2026-12-11 device log: two `mapped=0` discoveries during one switch, over the
+    /// incoming profile's correct seed). The error reads as no answer, so discovery stays
+    /// incomplete and retries; the seeded presence paints meanwhile.
+    #[test]
+    fn a_lineup_read_during_a_switch_hold_without_a_snapshot_is_not_a_definitive_empty() {
+        let shim = shim();
+        shim.invalidate_for_profile_switch("nuvio-profile-2");
+        let path = "/tv.plex.providers.epg.nuvio:1/lineups/dvr/channels";
+        let req = request("GET", path, &[]);
+        let answer = shim.livetv_route(&req, &segments(path)).expect("the lineup route");
+        assert_eq!(
+            answer.status, 503,
+            "a hold-window empty must not read as a complete lineup: {}",
+            String::from_utf8_lossy(&answer.body)
+        );
+    }
+
     fn request(method: &str, path: &str, query: &[(&str, &str)]) -> Request {
         Request {
             method: method.into(),
@@ -2241,6 +2283,18 @@ mod tests {
         assert_eq!(media["channelIdentifier"], "nuvio-1");
         assert!(media["endsAt"].as_i64().unwrap() > media["beginsAt"].as_i64().unwrap());
         assert!(media["beginsAt"].as_i64().unwrap() <= now());
+    }
+
+    /// A tune during a profile-switch hold refuses instead of walking the outgoing
+    /// backend's streams for an incoming snapshot channel.
+    #[test]
+    fn a_tune_during_a_switch_hold_refuses() {
+        let shim = shim();
+        shim.invalidate_for_profile_switch("nuvio-profile-2");
+        let path = "/livetv/dvrs/1/channels/nuvio-1/tune";
+        let req = request("POST", path, &[]);
+        let answer = shim.livetv_route(&req, &segments(path)).expect("the tune route");
+        assert_eq!(answer.status, 503, "a hold-window tune must refuse, not walk the wrong profile's streams");
     }
 
     /// Store a fresh playlist read for `session`, as the shim would after fetching one: the

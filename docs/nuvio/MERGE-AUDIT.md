@@ -201,6 +201,43 @@ loop without ever leaving; `back_to_hero` now spots the row's first stop when Pl
 focusable — plus the `scroll.pos` glide dead-press (now keyed on `scroll_target`), a stale
 `free` flag, and the prose above; all fixed before commit.
 
+Sixth follow-up (owner-reported 2026-12-11, uncommitted for device test at audit writing):
+Live TV sections vanished after switching to a profile whose addons carry TV catalogs, until
+relaunch (stable log: two `mapped=0` discoveries during the switch, over the incoming
+profile's correct seed, then silence after its addons installed). Two halves. Shim
+(fork-only `pmsshim`, plain why-comments): `shim_livetv::entries` now takes catalog
+declarations from the hold-aware `catalog_list` instead of the still-outgoing backend, and
+the lineup route refuses (503) rather than answering a definitive empty while a
+profile-switch hold is up with nothing cached for the incoming profile; `Shim` gains an
+`addon_generation` bumped only when the roles fingerprint actually moves in
+`addons_changed`. App/data (upstream-owned `data/src/livetv.rs`, its tests +
+recent-tests literals, and `src/app/bridge.rs` / `src/app/livetv_routing_tests.rs`,
+`Fork Nuvio:` markers): `LiveTvInput` carries that generation as a captured input and a
+move flips every source back to incomplete, so the next pump re-discovers — presence and
+guides held until the answer lands. Pins:
+`an_addon_set_change_re_discovers_a_lineup_latched_absent_by_a_raced_empty` (data),
+`a_lineup_read_during_a_switch_hold_without_a_snapshot_is_not_a_definitive_empty` and
+`the_hold_serves_the_incoming_profiles_live_tv_lineup_from_its_snapshot` (pmsshim),
+`the_addon_generation_moves_only_when_the_addon_roles_move` (pmsshim). Host evidence:
+`plx_data` livetv 64/0, `plx_pmsshim` shim_livetv 24/0 + profile_switch 12/0, app
+`live_tv` routing subset (sim+play-feed) 12/0, `make check-nodef` green,
+fork-file-owner/module-layers/list-caps green.
+Post-implementation audit (same day) verified the reported switch path is closed by
+construction (hold raised before the switch, activation Reset, snapshot/503 answers) and
+found, all fixed before commit: the in-flight straddle on non-Reset paths (a pre-move
+answer landing after the flip overwrote it — requests are now epoch-tagged at claim and
+superseded answers dropped), the flip not clearing retry backoff (a hold of 503s could
+delay re-discovery thousands of frames — the flip clears `retry_cd` like `LiveTvCmd::Retry`),
+no pin on the bridge capture itself (added:
+`an_addon_install_re_asks_live_tv_discovery_through_the_bridge`, driving a real shim
+handle installed by a test-only installer in the fork-only `app/nuvio.rs`), a tune during
+the hold walking outgoing streams (now refused 503, pinned), and the missing
+straddle/backoff/reverse-switch pins (added in data tests). Accepted from the audit: the
+30 s hold watchdog can release before a slow sink lands, after which recovery rides the
+same flip when the set does install (pre-existing watchdog semantics, shared with hubs);
+manifest-content-only changes under unchanged URLs move no role and share the catalog
+list's TTL staleness (also pre-existing, shared with hubs).
+
 ## Resolution policy applied
 
 Both sides were kept wherever they coexist. The fork wins only where the two are semantically

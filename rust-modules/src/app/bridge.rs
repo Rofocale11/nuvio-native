@@ -964,6 +964,12 @@ impl BridgeRetained {
                 Some(user) => plx_data::livetv::RecentSeat::Seated(plx_media::route::recall_all::<RecentChannelEntry>(user)),
             },
             seeded,
+            // Fork Nuvio: the shim's addon-set generation, read at this same capture
+            // boundary as the keys/clock/seat above. A move (a profile switch installing
+            // its set, a Settings toggle) makes the store re-discover its lineup; the
+            // seeded counts alone cannot, because a raced empty discovery latches Absent
+            // over them until something re-asks.
+            addon_gen: super::nuvio::addon_generation(),
         }
     }
 
