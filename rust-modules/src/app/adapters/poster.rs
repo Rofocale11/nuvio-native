@@ -25,7 +25,7 @@
 //! recycled by [`victim`] frees its cache entry on the way out.
 //!
 //! Rust port of the old src/posters.c; rewritten on std::sync (a `Mutex<Store>` + `Condvar` +
-//! a pool of `task::spawn` workers sized by [`worker_count`]). Each slot holds an owned `Option<Decoded>` with its derived copy attached on the
+//! Fork Nuvio: a pool of `task::spawn` workers sized by [`worker_count`]). Each slot holds an owned `Option<Decoded>` with its derived copy attached on the
 //! worker, so the `Store` is `Send` with no raw-pointer cast.
 //!
 //! ## Plex artwork names its server; public immutable content names its verified digest
@@ -495,6 +495,9 @@ struct Store {
     frame: c_uint,
     quit: bool,
     workers: Vec<JoinHandle<()>>,
+    // Fork Nuvio: speculative-fetch allowance for the pool `init` actually spawned
+    // (see `prefetch_allowance`); 1 (the pre-pool floor) until then.
+    prefetch_max: usize,
 }
 impl Store {
     const fn new() -> Store {
@@ -505,6 +508,7 @@ impl Store {
             frame: 0,
             quit: false,
             workers: Vec::new(),
+            prefetch_max: 1,
         }
     }
 }
@@ -1340,7 +1344,7 @@ fn lookup_art(srv: ServerId, key_s: &str, touch: Touch, derive: Option<Derive>, 
     // Admit speculation only into a quiet visible queue, and never enough of it to occupy every
     // worker. `Full` tells the caller this frame's one prefetch attempt is spent without claiming
     // a slot.
-    if touch != Touch::Draw && !warm_admissible(&g.slots) {
+    if touch != Touch::Draw && !warm_admissible(&g.slots, g.prefetch_max.max(1)) {
         return (None, Warm::Full);
     }
     // A card MISS with unknown placement (or, under the dev trigger `plxnative-cardspeed`, fast
@@ -1641,11 +1645,20 @@ fn outstanding(s: &Pslot) -> bool {
 }
 
 /// Whether one speculative claim can enter without starving the visible set.
-fn warm_admissible(slots: &[Pslot; PT_CAP]) -> bool {
+fn warm_admissible(slots: &[Pslot; PT_CAP], allowance: usize) -> bool {
     if slots.iter().any(|s| outstanding(s) && s.visible) {
         return false;
     }
-    slots.iter().filter(|s| outstanding(s) && !s.visible).count() < PREFETCH_OUTSTANDING_MAX
+    slots.iter().filter(|s| outstanding(s) && !s.visible).count() < allowance
+}
+
+/// Fork Nuvio: how many speculative fetches may be outstanding for a pool of `workers`:
+/// all but two workers, capped at [`PREFETCH_OUTSTANDING_MAX`], floored at one. On a
+/// floor-sized pool (4 workers) the flat cap of 4 let speculation occupy EVERY worker —
+/// the starvation the old allowance of 1 existed to prevent, and in-flight fetches
+/// cannot be preempted when demand lands. Two workers always stay free for drawn demand.
+fn prefetch_allowance(workers: usize) -> usize {
+    workers.saturating_sub(2).clamp(1, PREFETCH_OUTSTANDING_MAX)
 }
 
 /// MAIN thread. Is the store QUIET — nothing wanted, fetching, or waiting to upload? Hero warming
@@ -2452,7 +2465,13 @@ pub(crate) fn init() {
     let handles: Vec<JoinHandle<()>> = (0..workers)
         .filter_map(|_| plx_base::task::spawn("poster", poster_worker))
         .collect();
-    store().workers = handles;
+    // Fork Nuvio: the speculative allowance follows the pool that actually spawned
+    // (a refused spawn is one fewer worker, and the allowance must not spend it).
+    let allowance = prefetch_allowance(handles.len());
+    let mut g = store();
+    g.prefetch_max = allowance;
+    g.workers = handles;
+    drop(g);
     refresh::init();
 }
 
@@ -4461,7 +4480,8 @@ mod tests {
     #[test]
     fn prefetch_admission_leaves_workers_for_visible_work() {
         let mut slots = [Pslot::ZERO; PT_CAP];
-        assert!(warm_admissible(&slots), "an idle queue may look ahead");
+        let allowance = PREFETCH_OUTSTANDING_MAX;
+        assert!(warm_admissible(&slots, allowance), "an idle queue may look ahead");
 
         // Fork Nuvio: the allowance is `PREFETCH_OUTSTANDING_MAX` speculative fetches
         // (raised with the worker pool), not one.
@@ -4469,16 +4489,28 @@ mod tests {
             slot.state = P_WANT;
             slot.visible = false;
         }
-        assert!(warm_admissible(&slots), "one slot under the allowance still admits");
+        assert!(warm_admissible(&slots, allowance), "one slot under the allowance still admits");
         slots[PREFETCH_OUTSTANDING_MAX - 1].state = P_LOADING;
-        assert!(!warm_admissible(&slots),
+        assert!(!warm_admissible(&slots, allowance),
             "a full speculative allowance closes admission");
 
         slots = [Pslot::ZERO; PT_CAP];
         slots[41].state = P_WANT;
         slots[41].visible = true;
-        assert!(!warm_admissible(&slots),
+        assert!(!warm_admissible(&slots, allowance),
             "visible work closes prefetch admission regardless of slot index");
+    }
+
+    /// Fork Nuvio: the allowance scales with the pool so speculation can never occupy
+    /// every worker on a floor-sized set (4 workers → 2 speculative, 2 always free).
+    #[test]
+    fn prefetch_allowance_never_spends_the_whole_pool() {
+        assert_eq!(prefetch_allowance(0), 1, "pre-init store: the old floor of one");
+        assert_eq!(prefetch_allowance(1), 1);
+        assert_eq!(prefetch_allowance(2), 1);
+        assert_eq!(prefetch_allowance(4), 2, "a floor pool keeps two workers for demand");
+        assert_eq!(prefetch_allowance(6), 4, "this TV: the full cap, two free");
+        assert_eq!(prefetch_allowance(12), PREFETCH_OUTSTANDING_MAX, "capped");
     }
 
     // ---- A held scroll on a slow server -------------------------------------------------------
@@ -4769,6 +4801,9 @@ mod tests {
         let (_fresh, sid, _) = one_server();
         let a = key_for(sid, "/library/metadata/7002/thumb", 2, 2, 0);
         store().slots = [Pslot::ZERO; PT_CAP];
+        // Fork Nuvio: the allowance is pool-sized state `init` sets (see
+        // `prefetch_allowance`); direct the store at the full cap for this test.
+        store().prefetch_max = PREFETCH_OUTSTANDING_MAX;
         assert_eq!(lookup(sid, &a, Touch::Ahead).1, Warm::Claimed);
         // Fork Nuvio: the allowance is `PREFETCH_OUTSTANDING_MAX` speculative fetches
         // (raised with the worker pool); fill it, then the next lookahead is refused.
@@ -4784,6 +4819,7 @@ mod tests {
         assert_eq!(lookup(sid, &a, Touch::Ahead).1, Warm::Known);
         assert_eq!(store().slots[0].state, P_EVICTED, "only a Draw re-arms an evicted slot");
         store().slots = [Pslot::ZERO; PT_CAP];
+        store().prefetch_max = 1;
     }
 
     /// **A visible miss always wins a slot.** Even a store with nothing but lookahead in it gives

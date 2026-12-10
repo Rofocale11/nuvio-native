@@ -40,6 +40,16 @@ demuxer, and `--disable-network`):
   copy no longer holds the sequence the demuxer expects next. Channels carry no EPG beyond the
   synthesized on-now hour, and a conversion request is refused because no encoder backs an addon
   stream.
+- **Recorded fd4 upstream surface (audit fix, 2026-12-11):** `play-feed/src/feed_pump.rs`
+  (`NATIVE_CLOCK_BUFFERED_MAX_MS` and the buffered-depth clause in `native_clock_stopped`)
+  shipped in the restore with no `Fork Nuvio:` marker and no record here; the audit fix
+  commit adds the markers beside both edits. `media/src/ff_stall_guard_tests.rs` gains
+  `pms_playlist: true` fills (test-only; recorded here because a struct fill cannot carry
+  a marker). `Makefile` `RUST_INPUTS` and `ci/test_no_host_staticlib.py` `WORKSPACE_FILES`
+  add the `nuvio-hls` crate beside the pre-existing comment justifying `nuvio-ffmpeg`, and
+  the restore's `ci/list-caps.ini` sections live in that file's classifications. Generated
+  `Cargo.lock` / `ci/third-party-crates.json` / `THIRD-PARTY-NOTICES.md` edits ride along
+  unmarked by nature.
 - **The upstream live-decision tests follow the reader.** `media/src/route/decision_timeline_tests.rs`
   is upstream-owned; two of its cases asserted that an HLS channel with AC-3 audio, or HEVC video,
   must be converted because the reader took neither. The reader takes both now, so those two tests
@@ -443,7 +453,7 @@ Markdown prose carries no inline marker). Host evidence: new tests
 `a_hero_probe_stamps_its_slot_and_an_ordinary_one_does_not` and
 `worker_count_scales_with_the_set_over_the_measured_floor`,
 the prefetch-bound and backlog tests re-based on the new constants; full app-crate suite
-1667 passed; `make check-nodef`, `check-list-caps.py` and `check-module-layers.py` green.
+1668 passed; `make check-nodef`, `check-list-caps.py` and `check-module-layers.py` green.
 Device fps/art-latency verification is the owner's TV test of the deployed build — no
 device claim is made from host evidence.
 

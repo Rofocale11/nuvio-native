@@ -45,7 +45,10 @@ A catalog refresh failure keeps dated cached entries available and does not prev
 
 RAM residency remains independent of library size: 96 source slots and a 44 MiB GPU texture
 budget. Demand workers stop claiming requests when combined decoded and pending-upload pixels
-reach 24 MiB; already active decodes can temporarily exceed this admission threshold. If the GPU evicts an image while its source slot survives, the next draw requests its
+reach 24 MiB; decodes already in flight are not reserved against that gate, so the true
+queued-plus-in-flight bound is the gate plus up to one transient decode per worker (a
+1920x1080 RGBA picture is ~8 MiB — ~72 MiB worst case at six workers, against a realistic
+cold detail's one large picture plus small posters). If the GPU evicts an image while its source slot survives, the next draw requests its
 pixels again through the same disk-first path, subject to the source's residency backoff (a card is
 deferred only while its placement is still unknown, one sample; a moving card is no longer
 deferred unless the dev trigger `plxnative-cardspeed=<px/s>` arms the decline). Sign-out advances the cache epoch and sweeps all

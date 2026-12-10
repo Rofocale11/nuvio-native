@@ -69,14 +69,14 @@ const MAX_SESSIONS: usize = 8;
 /// the previous eight, prefetched segments were evicted before consumption and the
 /// demuxer paid full origin latency again anyway.
 const PLAINTEXT_CACHE_SEGMENTS: usize = 24;
-/// Fork Nuvio: byte ceiling for that cache, so large segments cannot crowd the
+/// byte ceiling for that cache, so large segments cannot crowd the
 /// television's RAM. Sized above the working set — cushion (18s) plus one prefetch batch
 /// ahead of it, ~54s at 8 Mbit/s ≈ 54MB — because eviction is
 /// oldest-first: a cap below the working set evicts the very segments the demuxer is
 /// about to consume (measured: 4MB segments, batch 12 = 48MB working set vs a 32MB cap,
 /// and the demuxer missed on nearly every segment after the first hits).
 const PLAIN_CACHE_BYTES: usize = 64 * 1024 * 1024;
-/// Fork Nuvio: how many of the newest not-yet-cached segments one refresh hands to
+/// how many of the newest not-yet-cached segments one refresh hands to
 /// background prefetches (see `spawn_prefetch` for why newest first). Each settles as
 /// its own guarded thread, so a burst of fresh segments lands in parallel instead of
 /// one origin latency after another.
@@ -1878,7 +1878,7 @@ mod tests {
         );
     }
 
-    /// Fork Nuvio: a refresh hands the newest segments to background prefetches, so the
+    /// a refresh hands the newest segments to background prefetches, so the
     /// demuxer's opens answer from the session cache instead of paying origin latency
     /// (with its ~1s handshake) per segment — at 2s segments that uncached rate froze
     /// playback on the device log. A segment outside the prefetched batch still fills the
@@ -1946,7 +1946,7 @@ mod tests {
         );
     }
 
-    /// Fork Nuvio: under playback pacing (the television decoder's backpressure holding
+    /// under playback pacing (the television decoder's backpressure holding
     /// the demuxer at cushion depth — the clocksink simulator cannot reproduce this, its
     /// discarded units let the demuxer race the edge), prefetch stays ahead of the
     /// consumer: the origin publishes one 2s segment per 200ms tick (10x compression),
@@ -2005,7 +2005,7 @@ mod tests {
         );
     }
 
-    /// Fork Nuvio: the segment cache evicts oldest-first past both caps — the count cap so
+    /// the segment cache evicts oldest-first past both caps — the count cap so
     /// a prefetched segment survives until the demuxer consumes it, the byte cap so large
     /// segments cannot crowd the television's RAM.
     #[test]

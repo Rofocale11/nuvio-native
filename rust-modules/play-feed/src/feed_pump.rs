@@ -980,6 +980,9 @@ pub const NATIVE_CLOCK_STOPPED_MS: u32 = NATIVE_POSITION_PERIOD_MS * NATIVE_CLOC
 /// pause loop every 15 ms that showed as permanent buffering with 33 s of video in hand. Ten
 /// seconds is past any queue a healthy segment pump reaches, and still above the 5.6 s reserve the
 /// boundary tests pin as a stopped clock.
+// Fork Nuvio: this bound is the fork's — a deep queue is never starvation, so the
+// stopped-clock observation must not re-arm a rebuffer hold over seconds of buffered
+// video (device pause/Play loop, measured 2026-12-08). Recorded in MERGE-AUDIT.
 const NATIVE_CLOCK_BUFFERED_MAX_MS: i64 = 10_000;
 
 /// When the silence observation was last restarted, in [`crate::shared::vclock_ms`] milliseconds.
@@ -1054,6 +1057,9 @@ pub fn native_clock_stopped(silence_ms: Option<u32>, buffered_ms: Option<i64>) -
     // A queue deeper than [`NATIVE_CLOCK_BUFFERED_MAX_MS`] is never starvation, however long the
     // clock has been silent: a hold could not refill it and, because a held sink presents no
     // frame, the silence would outlast the buffer again on every resume.
+    // Fork Nuvio: the buffered-depth clause is the fork's addition (see the const's note);
+    // it also means a genuinely wedged pipeline holding >10 s of queue no longer trips
+    // rebuffer recovery through this observation — accepted consciously, other guards stand.
     silence_ms >= NATIVE_CLOCK_STOPPED_MS
         && buffered_ms <= i64::from(silence_ms)
         && buffered_ms <= NATIVE_CLOCK_BUFFERED_MAX_MS
