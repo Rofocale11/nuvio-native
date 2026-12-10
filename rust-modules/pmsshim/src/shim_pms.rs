@@ -3919,6 +3919,109 @@ mod tmdb_metadata_tests {
         assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), calls + 1);
     }
 
+    /// Concurrent slot fetches are bounded by the catalog permits: a show detail read
+    /// probes every episode, and ungated fan-outs piled hundreds of hanging TLS
+    /// connections into an fd-limit abort on the set (2026-12-10). The counting backend
+    /// records the peak streams-fetch concurrency instead of touching a network.
+    #[derive(Default)]
+    struct CountingStreamBackend {
+        calls: std::sync::atomic::AtomicUsize,
+        subs_calls: std::sync::atomic::AtomicUsize,
+        live: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Backend for CountingStreamBackend {
+        fn catalogs(&self) -> Vec<CatalogInfo> { Vec::new() }
+        fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Fetch<MetaPreview> { crate::shim_backend::Fetch::ok(Vec::new(), 0, 1) }
+        fn search(&self, _: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
+        fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
+            crate::shim_backend::Fetch::ok(vec![Meta {
+                id: id.into(), type_: type_.into(), name: "T".into(),
+                runtime: Some("90 min".into()), ..Default::default()
+            }], 1, 1)
+        }
+        fn streams(&self, _: &str, _: &str, _: Duration, _: &mut dyn FnMut(&[Stream])) -> Vec<Stream> { Vec::new() }
+        fn subtitles(&self, _: &str, _: &str) -> Vec<plx_stremio::model::Subtitle> {
+            self.subs_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Vec::new()
+        }
+        fn streams_fetch(
+            &self,
+            _: &str,
+            _: &str,
+            _: Duration,
+            _: &mut dyn FnMut(&[Stream]),
+        ) -> crate::shim_backend::Fetch<Stream> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.calls.fetch_add(1, SeqCst);
+            let now = self.live.fetch_add(1, SeqCst) + 1;
+            self.peak.fetch_max(now, SeqCst);
+            std::thread::sleep(Duration::from_millis(60));
+            self.live.fetch_sub(1, SeqCst);
+            crate::shim_backend::Fetch::ok(Vec::new(), 0, 1)
+        }
+    }
+
+    #[test]
+    fn concurrent_slot_fetches_stay_within_the_permit_budget() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let backend = Arc::new(CountingStreamBackend::default());
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        shim.bind_self();
+        let mut rks = Vec::new();
+        for i in 0..24 {
+            let ident = Ident::Title { type_: "movie".into(), id: format!("tt{i:07}") };
+            let rk = shim.keys.key_of(&ident);
+            assert!(shim.slot(rk, &ident).is_some(), "slot for {rk}");
+            rks.push(rk);
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let all_done = {
+                let g = shim.stream_state.streams.lock().unwrap_or_else(|e| e.into_inner());
+                rks.iter().all(|rk| g.get(rk).is_some_and(|s| s.state.lock().unwrap().done))
+            };
+            if all_done { break; }
+            assert!(Instant::now() < deadline, "gated fetches must still complete");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(backend.calls.load(SeqCst), 24, "every title fetched exactly once");
+        let peak = backend.peak.load(SeqCst);
+        assert!(peak <= CATALOG_PARALLEL, "peak concurrent streams fetches {peak} over the permit budget {CATALOG_PARALLEL}");
+        assert!(peak >= 2, "fetches still run in parallel, peak {peak}");
+    }
+
+    /// A listing read (`warm=false`: a CSV caption batch over a shelf's titles) builds the
+    /// row only — it must not spawn the streams/subs slot at all. That warm-per-title
+    /// cascade is what turned one show-detail open into hundreds of addon requests
+    /// (2026-12-10). The control read (`warm=true`, a detail open) fetches exactly once.
+    #[test]
+    fn a_listing_read_warms_no_streams_or_subs() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let backend = Arc::new(CountingStreamBackend::default());
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        shim.bind_self();
+        let ident = Ident::Title { type_: "movie".into(), id: "tt7654321".into() };
+        let rk = shim.keys.key_of(&ident);
+
+        let row = shim.item_probed_warm(rk, None, false).expect("a listing row");
+        assert_eq!(row.0["Media"].as_array().map(Vec::len), Some(0), "listing rows carry no Media: {}", row.0);
+        assert_eq!(backend.calls.load(SeqCst), 0, "a listing read must not fetch streams");
+        assert_eq!(backend.subs_calls.load(SeqCst), 0, "a listing read must not fetch subs");
+
+        shim.item_probed_warm(rk, None, true).expect("a warm row");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let done = shim.stream_state.streams.lock().unwrap_or_else(|e| e.into_inner())
+                .get(&rk).is_some_and(|s| s.state.lock().unwrap().done);
+            if done { break; }
+            assert!(Instant::now() < deadline, "the warm fetch must complete");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(backend.calls.load(SeqCst), 1, "a detail read fetches streams exactly once");
+    }
+
     /// A relaunch starts with an empty in-memory catalog map. If the durable window holds the
     /// rows, Home must be answered from redb without asking the addon at all.
     #[derive(Default)]
@@ -6440,11 +6543,21 @@ impl Shim {
         let (st, sid) = (type_.clone(), translated_id.clone());
         // Subtitles ride beside the streams, never in front of them.
         let slot_subs = slot.clone();
+        // Bound concurrent addon fetches with the catalog permits ([`Shim::acquire`]): a
+        // show detail read probes every episode, and each probe spawned its own streams +
+        // subs fan-out ungated — dozens of titles against every addon at once, hundreds of
+        // hanging TLS connections on unreachable hosts until the process fd limit killed
+        // the app (PVR EMFILE abort, 2026-12-10). A worker waiting on the gate holds no fds.
+        // An unbound shim (host tests) has no `Arc` to borrow the gate from and fetches
+        // ungated, exactly as before.
+        let gate = self.me.get().and_then(|w| w.upgrade());
+        let streams_gate = gate.clone();
         let guard = self.worker_guard();
         let started = std::thread::Builder::new()
             .name("pmsshim-streams".into())
             .spawn(move || {
                 let _guard = guard;
+                let _permit = streams_gate.as_ref().map(|s| s.acquire());
                 let mut on_batch = |b: &[Stream]| {
                     let mut st = s2.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.land_batch(b.iter().cloned());
@@ -6483,6 +6596,7 @@ impl Shim {
             .name("pmsshim-subs".into())
             .spawn(move || {
                 let _guard = guard;
+                let _permit = gate.as_ref().map(|s| s.acquire());
                 let key = crate::shim_subtitle_cache::SubtitleCache::key(&st, &sid);
                 let subs = crate::shim_subtitle_cache::fetch_cached(
                     &sub_cache, &key, || subs_backend.subtitles_fetch(&st, &sid),
@@ -8898,6 +9012,25 @@ impl Shim {
         Option<Result<crate::shim_probe::ProbeInfo, String>>,
         Duration,
     )> {
+        self.item_probed_warm(rk, probe_index, true)
+    }
+
+    /// [`item_probed`](Self::item_probed) with the warming decision explicit. `warm=false`
+    /// is a listing read (a CSV caption batch over a shelf's titles): it builds the row
+    /// only — no streams/subs slot, no IntroDB/SkipDB warm — because opening one show
+    /// detail used to probe every related/episode item read and fan out a full addon
+    /// sweep per title, hundreds of hanging TLS connections until the fd limit killed
+    /// the app (2026-12-10). Warming belongs to the main item read and the play path.
+    fn item_probed_warm(
+        &self,
+        rk: RatingKey,
+        probe_index: Option<usize>,
+        warm: bool,
+    ) -> Option<(
+        Value,
+        Option<Result<crate::shim_probe::ProbeInfo, String>>,
+        Duration,
+    )> {
         // Trailer clip keys are their own row: own Media/Parts, probe-gated at
         // resolve time. Returning the clip Media directly (with a synthetic
         // `Ok` verdict) makes `/decision` direct-play the trailer Part;
@@ -8992,13 +9125,29 @@ impl Shim {
                 Duration::ZERO
             };
             let ranked_at = Instant::now();
-            let Ranked { streams: ranked, subs, done, .. } = self.ranked(
-                rk,
-                &ident,
-                u32::try_from(dur / 1000).ok(),
-                wait,
-                probe_index.is_some(),
-            );
+            // A listing read never touches `ranked`: no slot is spawned, so no streams or
+            // subs fan-out starts for a title nobody opened (see `item_probed_warm`).
+            let ranked_all = if warm {
+                self.ranked(
+                    rk,
+                    &ident,
+                    u32::try_from(dur / 1000).ok(),
+                    wait,
+                    probe_index.is_some(),
+                )
+            } else {
+                Ranked {
+                    streams: Vec::new(),
+                    subs: Vec::new(),
+                    done: true,
+                    subs_done: true,
+                    subs_faulted: false,
+                    faulted: false,
+                    failed: false,
+                    retry_after_ms: 0,
+                }
+            };
+            let Ranked { streams: ranked, subs, done, .. } = ranked_all;
             streams_wait = ranked_at.elapsed();
             let mut media = Vec::with_capacity(ranked.len().max(1));
             // One item can carry both a front boundary and an ending. The file's named chapters
@@ -10392,7 +10541,10 @@ impl Shim {
                         }
                         match person_index.get(&k).cloned().or_else(|| self.person_row(k)) {
                             Some(row) => Some(row),
-                            None => self.item_probed(k, None).map(|(row, _, wait)| {
+                            // A CSV listing batch (`listing`) is captions for a shelf, not
+                            // thirty detail opens: it must not warm streams/subs/IntroDB
+                            // per title. A single-key read is a detail open and warms.
+                            None => self.item_probed_warm(k, None, !listing).map(|(row, _, wait)| {
                                 streams_wait += wait;
                                 row
                             }),
