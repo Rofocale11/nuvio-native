@@ -409,6 +409,43 @@ branch was re-proven by its resolver-covering classes (`MockRouteSideReader`, th
 above, rather than by re-running all 760 harness tests — the only branch not re-run wholesale,
 and every class that touches the changed resolvers is green.
 
+## Post-merge fork work: hero-first poster scheduling (cold detail art latency)
+
+Owner-directed experiment: on a cold movie/show detail open the page paints at once but
+backdrop, clearLogo, cast, trailer thumbnail and episode art pop in over seconds. Three
+bounds in `rust-modules/src/app/adapters/poster.rs` (upstream-owned; every edit carries a
+`Fork Nuvio:` why-comment) made the hero wait behind ordinary demand:
+
+- The flat worker count becomes `worker_count(cores, mem)`: cores plus two, floored at
+  four, capped at twelve, and capped at four under 1 GiB (this TV: four cores, ~1.2 GiB
+  → six, the owner's call after measuring eight; a two-core set gets four). The recorded measurement (20 identities, 450–600 ms each,
+  mostly the shim's upstream fetch) says the wait is socket reads, not decode CPU, and
+  workers park on those reads; the pool also caps concurrent shim `/photo` upstream
+  fetches. Workers stay niced below the frame thread and the main-thread upload budget
+  (`ui/src/frame/budget.rs`) is untouched — that budget, not the worker count, is what
+  admits frame-hitching GPU work.
+- A `hero` tag on `Pslot`, stamped by `lookup_art` from the requesting site's verdict:
+  `hero_request(path, w)` at the `tex::Source` probe/warm sites (a full-screen box
+  `w >= 1280`, which also catches absolute-CDN backdrops, or a whole `art`/`clearLogo`
+  path segment) and `true` outright at the logo twins. `next_wanted` ranks drawn hero >
+  drawn ordinary > warming hero > warming ordinary, keeping the existing
+  newest-frame/LRU order inside each tier.
+- `DECODE_BACKLOG_MAX` 8 MiB → 24 MiB: 8 MiB was one 1920×1080 RGBA decode, so one hero
+  backdrop landing paused every worker's next claim until its solo upload drained.
+  `PREFETCH_OUTSTANDING_MAX` 1 → 4, so speculation uses the larger pool without ever
+  outranking visible demand.
+
+`docs/image-cache.md`'s worker/backlog/slot numbers updated to match (recorded here;
+Markdown prose carries no inline marker). Host evidence: new tests
+`hero_art_is_claimed_before_ordinary_drawn_demand`,
+`hero_requests_name_backdrops_and_logos_only`,
+`a_hero_probe_stamps_its_slot_and_an_ordinary_one_does_not` and
+`worker_count_scales_with_the_set_over_the_measured_floor`,
+the prefetch-bound and backlog tests re-based on the new constants; full app-crate suite
+1667 passed; `make check-nodef`, `check-list-caps.py` and `check-module-layers.py` green.
+Device fps/art-latency verification is the owner's TV test of the deployed build — no
+device claim is made from host evidence.
+
 ## Gate results on the merged tree
 
 ## Gate results on the merged tree

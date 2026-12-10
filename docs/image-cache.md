@@ -3,7 +3,7 @@
 ## Storage and ownership
 
 All reusable remote artwork enters `app/adapters/poster.rs` through the shared `ui::tex::Source`.
-Its demand workers (two, or three on a set with at least four cores and 2 GiB: `workers_for` in `poster.rs`, logged as `posters: workers=`) read the disk tier before fetching and decode off the render thread.
+Its demand workers (sized by `worker_count` in `poster.rs` — six on a four-core set, logged as `posters: workers=`) read the disk tier before fetching and decode off the render thread. Hero art (a full-screen backdrop box or an `art`/`clearLogo` path segment, decided at the request site by `hero_request`) is claimed before ordinary drawn demand; see `next_wanted` in `poster.rs`.
 `imgcache.rs` owns persistence; `ui::tex::TexCache` owns GPU residency. Screens choose the image
 and size, without choosing a caching policy. The sign-in QR code is transient authentication data
 and remains outside the artwork cache; bundled icons and fonts already live in the app package.
@@ -43,9 +43,9 @@ accounts and transforms. The worker verifies the compressed bytes before decode 
 network paths, uses credential-free HTTPS without redirects, and reuses a valid digest hit regardless of its age.
 A catalog refresh failure keeps dated cached entries available and does not prevent an explicit download retry.
 
-RAM residency remains independent of library size: 64 source slots and a 44 MiB GPU texture
+RAM residency remains independent of library size: 96 source slots and a 44 MiB GPU texture
 budget. Demand workers stop claiming requests when combined decoded and pending-upload pixels
-reach 8 MiB; already active decodes can temporarily exceed this admission threshold. If the GPU evicts an image while its source slot survives, the next draw requests its
+reach 24 MiB; already active decodes can temporarily exceed this admission threshold. If the GPU evicts an image while its source slot survives, the next draw requests its
 pixels again through the same disk-first path, subject to the source's residency backoff (a card is
 deferred only while its placement is still unknown, one sample; a moving card is no longer
 deferred unless the dev trigger `plxnative-cardspeed=<px/s>` arms the decline). Sign-out advances the cache epoch and sweeps all

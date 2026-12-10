@@ -25,7 +25,7 @@
 //! recycled by [`victim`] frees its cache entry on the way out.
 //!
 //! Rust port of the old src/posters.c; rewritten on std::sync (a `Mutex<Store>` + `Condvar` +
-//! four `task::spawn` workers, [`POSTER_WORKERS`]). Each slot holds an owned `Option<Decoded>` with its derived copy attached on the
+//! a pool of `task::spawn` workers sized by [`worker_count`]). Each slot holds an owned `Option<Decoded>` with its derived copy attached on the
 //! worker, so the `Store` is `Send` with no raw-pointer cast.
 //!
 //! ## Plex artwork names its server; public immutable content names its verified digest
@@ -84,7 +84,12 @@ const PT_CAP: usize = 96; // Fork Nuvio: restored from the old fork — fewer co
 /// Decoded pixels waiting for upload, independent of the persistent and GPU cache budgets.
 /// Existing active decodes can exceed this threshold; no further demand work starts until
 /// the upload queue drains. This prevents a fast disk from queuing 64 large backdrops.
-const DECODE_BACKLOG_MAX: usize = 8 * 1024 * 1024;
+// Fork Nuvio: 8 MiB was one 1920x1080 RGBA decode — a single hero backdrop landing paused
+// EVERY worker's next claim until its solo upload drained, so cold detail art arrived in
+// stop-start waves. 24 MiB still bounds the queued pixels to a handful of large pictures
+// (and memory is the only thing this gate protects: the upload pacing that guards fps is
+// the frame budget's, untouched), while letting fetches keep flowing behind the upload.
+const DECODE_BACKLOG_MAX: usize = 24 * 1024 * 1024;
 static BACKLOG_PEAK: AtomicU64 = AtomicU64::new(0);
 
 fn decoded_slot_bytes(slots: &[Pslot; PT_CAP]) -> usize {
@@ -130,9 +135,13 @@ const P_EVICTED: c_int = 8;
 /// an HTTP answer that is not transient, or bytes the decoder could not read.
 const P_RETRY: c_int = 7;
 
-/// Speculation may occupy one worker, never all of them. That leaves capacity for a visible miss
+/// Speculation may occupy a few workers, never all of them. That leaves capacity for a visible miss
 /// that arrives after the prefetch began; workers cannot interrupt a fetch already off-lock.
-const PREFETCH_OUTSTANDING_MAX: usize = 1;
+// Fork Nuvio: raised from one with the worker pool (see [`worker_count`]): with a
+// multi-worker pool, a single speculative fetch left the rest parked while the next shelf
+// scrolled into view cold. Four bounded warms ahead keeps capacity for demand that lands
+// mid-fetch; visible work still outranks every warm in [`next_wanted`], hero or not.
+const PREFETCH_OUTSTANDING_MAX: usize = 4;
 
 /// How a store lookup treats the slot it lands on. The difference IS the prefetch's safety story.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,6 +188,13 @@ struct Pslot {
     /// Claimed by an at-rest lookahead warm ([`Touch::Ahead`]) and not yet drawn. Cleared by the
     /// first Draw hit: a lookahead card that scrolled into view is an ordinary slot from then on.
     ahead: bool,
+    // Fork Nuvio: the requesting site said this picture is a hero (a backdrop or a
+    // clearLogo — see [`hero_request`] and the logo twins). Workers claim hero slots
+    // before any other drawn demand ([`next_wanted`]): the hero is the first thing the
+    // viewer sees on a cold detail page, and it used to queue behind cast headshots by
+    // draw accident. Stamped by [`lookup_art`] on every probe/claim of the key, so a
+    // recycled slot never carries the previous picture's rank.
+    hero: bool,
     use_: c_uint,  // LRU clock
     gen: c_uint,   // bumped on eviction; stale-decode guard
     cache_gen: u64, // account epoch captured when queued, before any worker can race sign-out
@@ -235,6 +251,7 @@ impl Pslot {
         state: P_EMPTY,
         visible: false,
         ahead: false,
+        hero: false,
         use_: 0,
         gen: 0,
         cache_gen: 0,
@@ -535,6 +552,25 @@ fn set_key(s: &mut Pslot, key: &str) {
     // Fork Nuvio: hash the STORED bytes, not the argument — the slot must answer for what it
     // can actually match, and `set_key` is the one writer of those bytes.
     s.art = art_hash(key_bytes(s));
+}
+
+/// Fork Nuvio: is a request for `path` in a `w`-wide box a HERO picture — a full-screen
+/// backdrop or a clearLogo — the art a cold detail page is judged by? Decided at the
+/// request site, from the source path and box the caller already has, never scraped back
+/// out of the built transcode key. Two spellings, either enough:
+///
+/// - the box is full-screen (`w >= 1280`): the hero/catalog backdrop box (1920x1080 in
+///   `detail_layout`). No card, still or headshot asks anywhere near it, and it also
+///   catches backdrops whose source is an absolute CDN URL (no `art` segment).
+/// - the path names the local art kinds: a whole `art` path segment (a backdrop:
+///   `/library/metadata/{rk}/art[/{stamp}]`) or a `clearLogo` segment. The logo's own
+///   box (600x240 png) is card-sized, so the segment is its only signal here — though
+///   the logo request sites pass `hero: true` outright and never rely on this.
+///
+/// A false positive only reorders the queue; it can never fetch the wrong picture.
+fn hero_request(path: &str, w: c_int) -> bool {
+    w >= 1280
+        || path.split('/').any(|seg| seg == "art" || seg == "clearLogo")
 }
 
 // (server, path, w, h, png) → built transcode path, memoised. resolve_tex_wh_on re-derives the key for
@@ -888,8 +924,9 @@ fn logo_key(srv: ServerId, logo: &str) -> Option<Rc<str>> {
 /// protection. A hero page whose logo misses draws its title as HERO TEXT and then pops to the
 /// logotype the moment it lands; warming kills that pop the same way it kills the backdrop's.
 fn logo_warm(srv: ServerId, logo: &str) -> Warm {
+    // Fork Nuvio: a logo is hero art by construction — claim it as such (see `hero_request`).
     logo_key(srv, logo)
-        .map(|k| lookup(srv, &k, Touch::Warm).1)
+        .map(|k| lookup_art(srv, &k, Touch::Warm, None, true).1)
         .unwrap_or(Warm::Known)
 }
 
@@ -906,7 +943,8 @@ fn logo_warm(srv: ServerId, logo: &str) -> Warm {
 /// NB it claims a slot even for an item that HAS no logo — the 404 lands as `P_FAILED` and holds it
 /// — so every hero page costs two of the store's [`PT_CAP`] slots, backdrop plus logo.
 fn logo_probe(srv: ServerId, logo: &str) -> Option<PosterKey> {
-    lookup(srv, &logo_key(srv, logo)?, Touch::Draw).0
+    // Fork Nuvio: a logo is hero art by construction — claim it as such (see `hero_request`).
+    lookup_art(srv, &logo_key(srv, logo)?, Touch::Draw, None, true).0
 }
 
 /// Has this item's clearLogo SETTLED as a miss — the server answered with a non-transient
@@ -1118,13 +1156,19 @@ type Hit = Option<PosterKey>;
 /// work (a moving one too, but only under the dev trigger `plxnative-cardspeed`); featured images
 /// outside that scope remain eligible.
 /// A refusal claims no source slot; a follow-up present samples placement again.
+// Fork Nuvio: every production request site passes its hero verdict to `lookup_art`
+// directly now, so this ordinary-demand wrapper serves the test module only.
+#[cfg(test)]
 fn lookup(srv: ServerId, key_s: &str, touch: Touch) -> (Hit, Warm) {
-    lookup_art(srv, key_s, touch, None)
+    // Fork Nuvio: the ordinary-demand twin. Request sites that know their picture is a
+    // hero (a backdrop probe, a logo) call `lookup_art` with `hero: true` directly;
+    // this wrapper is for internal/test callers asking for ordinary art.
+    lookup_art(srv, key_s, touch, None, false)
 }
 
 /// Fork Nuvio: [`lookup`] for a request that asks for derived art. The claim records `derive`
 /// and the hit loop matches it, so a picture never answers a request whose copy it lacks.
-fn lookup_art(srv: ServerId, key_s: &str, touch: Touch, derive: Option<Derive>) -> (Hit, Warm) {
+fn lookup_art(srv: ServerId, key_s: &str, touch: Touch, derive: Option<Derive>, hero: bool) -> (Hit, Warm) {
     // An empty key names no request (an unknown server, or no art), so it claims no slot.
     // `Warm::Known` (not `Full`) so a prefetch loop walks on to the
     // next candidate instead of retiring this frame's one warm here.
@@ -1170,6 +1214,10 @@ fn lookup_art(srv: ServerId, key_s: &str, touch: Touch, derive: Option<Derive>) 
                 set_key(&mut g.slots[i], key_s);
                 g.slots[i].token_gen = token_gen;
             }
+            // Fork Nuvio: the request site's hero verdict rides every probe of this key,
+            // so a slot warmed as a hero keeps its rank when a draw promotes it (and a
+            // recycled slot's stale tag never survives a claim — see the miss path).
+            g.slots[i].hero = hero;
             if touch == Touch::Draw {
                 g.clock = g.clock.wrapping_add(1);
                 let (c, f) = (g.clock, g.frame);
@@ -1379,6 +1427,9 @@ fn lookup_art(srv: ServerId, key_s: &str, touch: Touch, derive: Option<Derive>) 
         s.token_gen = token_gen;
         s.grant_epoch = grant_epoch;
         s.derive = derive;
+        // Fork Nuvio: a fresh claim takes the requesting site's hero verdict with it
+        // (see the hit path above for the matching assignment on an existing slot).
+        s.hero = hero;
         set_key(s, key_s);
         s.srv = srv; // captured HERE, on the main thread — the worker asks no one which server
         s.state = P_WANT;
@@ -1422,12 +1473,13 @@ impl tex::Source for PosterSource {
         let sid = ServerId::from_raw(srv);
         let key = built_key(sid, path, w, h, png)?;
         if !trace::armed() {
-            return lookup_art(sid, &key, Touch::Draw, derive).0;
+            // Fork Nuvio: the hero verdict is this site's to make (see `hero_request`).
+            return lookup_art(sid, &key, Touch::Draw, derive, hero_request(path, w)).0;
         }
         let id = trace::draw_id(srv, path, w, h, png);
         let kid = trace::key_id(srv, key.as_bytes());
         trace::set_current(id);
-        let hit = lookup_art(sid, &key, Touch::Draw, derive).0;
+        let hit = lookup_art(sid, &key, Touch::Draw, derive, hero_request(path, w)).0;
         let gate = match plx_ui::card_motion::verdict() {
             Some(plx_ui::card_motion::Verdict::Unknown) => trace::Gate::Unknown,
             Some(plx_ui::card_motion::Verdict::Moving) => trace::Gate::Moving,
@@ -1448,7 +1500,9 @@ impl tex::Source for PosterSource {
         match built_key(srv, path, w, h, png) {
             Some(k) => {
                 if trace::armed() { trace::set_current(trace::draw_id(srv.raw(), path, w, h, png)); }
-                let r = lookup_art(srv, &k, Touch::Warm, derive).1;
+                // Fork Nuvio: a hero warm (the dwell probe ahead of a click) keeps its
+                // tier through the warm path, below drawn demand (see `next_wanted`).
+                let r = lookup_art(srv, &k, Touch::Warm, derive, hero_request(path, w)).1;
                 if trace::armed() { trace::set_current(0); }
                 r
             }
@@ -1460,7 +1514,7 @@ impl tex::Source for PosterSource {
     /// ([`ahead_victim`]), which is what keeps a screenful of lookahead from evicting itself.
     fn warm_ahead(&self, srv: u16, path: &str, w: i32, h: i32, png: bool, derive: Option<Derive>) -> Warm {
         let srv = ServerId::from_raw(srv);
-        built_key(srv, path, w, h, png).map_or(Warm::Known, |k| lookup_art(srv, &k, Touch::Ahead, derive).1)
+        built_key(srv, path, w, h, png).map_or(Warm::Known, |k| lookup_art(srv, &k, Touch::Ahead, derive, hero_request(path, w)).1)
     }
     fn logo(&self, srv: u16, logo: &str) -> Option<PosterKey> {
         logo_probe(ServerId::from_raw(srv), logo)
@@ -1549,15 +1603,31 @@ fn next_wanted(slots: &[Pslot; PT_CAP]) -> Option<usize> {
     // slot order would spend its seconds on pictures nobody sees. Within the newest frame the
     // lowest LRU age is the card drawn first, i.e. reading order. Speculation comes last.
     //
+    // Fork Nuvio: hero art outranks even that order. A cold detail page claims its backdrop
+    // and clearLogo in the same first frame as a screenful of cast/related/poster demand,
+    // and draw order alone let headshots take the workers while the hero ground stayed
+    // blank seconds longer. Tiers, highest first: drawn hero, drawn ordinary, warming
+    // hero (a dwell probe ahead of the click), warming ordinary. Frame/LRU order applies
+    // inside a tier exactly as above, so ordinary demand keeps its anti-starvation rule.
+    //
     // At most ONE cover is in flight store-wide: a cover is a plex.tv read plus a fetch from Plex's
     // image host (a WAN round-trip pair, up to the transport's whole budget when the link is down),
     // so a second cover slot waits while one is LOADING and the other workers keep serving posters.
     let cover_busy = slots.iter().any(|s| s.state == P_LOADING && is_cover_slot(s));
     let claimable = |i: usize| slots[i].state == P_WANT && !(cover_busy && is_cover_slot(&slots[i]));
     (0..PT_CAP)
-        .filter(|&i| claimable(i) && slots[i].visible)
-        .max_by_key(|&i| (slots[i].frame, std::cmp::Reverse(slots[i].use_)))
-        .or_else(|| (0..PT_CAP).find(|&i| claimable(i)))
+        .filter(|&i| claimable(i))
+        .max_by_key(|&i| {
+            let s = &slots[i];
+            // Fork Nuvio: the tier rank described above.
+            let tier = match (s.hero, s.visible) {
+                (true, true) => 3,
+                (false, true) => 2,
+                (true, false) => 1,
+                (false, false) => 0,
+            };
+            (tier, s.frame, std::cmp::Reverse(s.use_))
+        })
 }
 
 /// Is this slot a deck cover (`/plx/cover/…`)?
@@ -2329,16 +2399,32 @@ fn queue_refresh(
     }
 }
 
-/// Fork Nuvio: four fetch + decode workers on every set. The old fork measured a cold Home
-/// row at ≈4 s with two workers and ≈1.2 s at four (imgtrace 2026-11-02: 20 identities in one row,
-/// 450–600 ms each, mostly the shim's upstream fetch), and this fork's tier had lost that floor:
-/// the TV got two workers, or three only when both cores and RAM could be read. The work is mostly
-/// a socket read, so the extra workers spend most of their life parked, not on a core. Everything
-/// that made two safe is unchanged: every worker is niced below the frame thread, the upload that
-/// actually stalls a frame is paced independently (`ui/src/frame/budget.rs`), speculation is bounded
-/// by [`PREFETCH_OUTSTANDING_MAX`] and decoded pixels by [`DECODE_BACKLOG_MAX`]. Core and RAM readings
-/// stay in the boot log as diagnostics; they no longer decide the count.
-const POSTER_WORKERS: usize = 4;
+/// Fork Nuvio: the fetch + decode pool size for a set reporting `cores`/`mem_kib`. The old
+/// fork measured a cold Home row at ≈4 s with two workers and ≈1.2 s at four (imgtrace
+/// 2026-11-02: 20 identities in one row, 450–600 ms each, mostly the shim's upstream fetch),
+/// and this fork's tier had lost that floor: the TV got two workers, or three only when both
+/// cores and RAM could be read. The work is mostly a socket read, so workers spend most of
+/// their life parked, not on a core — the pool, not the frame thread, is where fetch
+/// parallelism is bought, and a flagship's faster cores do not change that arithmetic: the
+/// queue head is network wait either way.
+///
+/// Cores plus two, floored at four and capped at twelve; a set that cannot report its
+/// cores gets six (the four-core answer), and a set under 1 GiB is capped at four,
+/// because each worker can hold a transient decode while it works. Four cores → six —
+/// the owner's call after measuring eight on the dev set: six keeps most of the fetch
+/// parallelism with core headroom under decode bursts. Two cores → four, for the same
+/// reason in miniature. Fps safety does not rest on this count:
+/// every worker is niced below the frame thread, the upload work that can hitch a frame is
+/// admitted by the frame budget alone (untouched), speculation is bounded by
+/// [`PREFETCH_OUTSTANDING_MAX`], decoded-but-unuploaded pixels by [`DECODE_BACKLOG_MAX`],
+/// and the pool size also caps concurrent shim `/photo` upstream fetches.
+fn worker_count(cores: Option<usize>, mem_kib: Option<u64>) -> usize {
+    let mut workers = cores.map_or(6, |c| (c + 2).clamp(4, 12));
+    if mem_kib.is_some_and(|m| m < 1024 * 1024) {
+        workers = workers.min(4);
+    }
+    workers
+}
 
 /// `MemTotal` in KiB from the text of `/proc/meminfo`.
 fn mem_total_kib(meminfo: &str) -> Option<u64> {
@@ -2359,10 +2445,11 @@ pub(crate) fn init() {
     }
     let cores = std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get);
     let mem = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| mem_total_kib(&t));
-    plx_base::eventlog::log(&format!("posters: workers={} cores={cores:?} mem_kib={mem:?}", POSTER_WORKERS));
+    let workers = worker_count(cores, mem);
+    plx_base::eventlog::log(&format!("posters: workers={workers} cores={cores:?} mem_kib={mem:?}"));
     // filter_map, not map: a refused worker is one fewer decoder, not a dead app. Artwork degrades
     // to whatever the survivors can fetch (and to nothing at all if every one is refused).
-    let handles: Vec<JoinHandle<()>> = (0..POSTER_WORKERS)
+    let handles: Vec<JoinHandle<()>> = (0..workers)
         .filter_map(|_| plx_base::task::spawn("poster", poster_worker))
         .collect();
     store().workers = handles;
@@ -2424,15 +2511,19 @@ mod tests {
 
     #[test]
     fn demand_waits_for_decoded_bytes_in_both_queues_to_drain() {
+        // Fork Nuvio: amounts are relative to `DECODE_BACKLOG_MAX` (24 MiB since the
+        // cold-detail latency pass), not the old 8 MiB gate's arithmetic.
         let mut slots = [Pslot::ZERO; PT_CAP];
         assert!(decode_admitted(&slots, 0));
         slots[0].state = P_DECODED;
         slots[0].pw = 1024;
-        slots[0].ph = 1024;
+        slots[0].ph = 1024; // 4 MiB decoded in the slot queue
         assert!(decode_admitted(&slots, 0));
-        assert!(!decode_admitted(&slots, 4 * 1024 * 1024));
+        assert!(decode_admitted(&slots, DECODE_BACKLOG_MAX - 4 * 1024 * 1024 - 1));
+        assert!(!decode_admitted(&slots, DECODE_BACKLOG_MAX - 4 * 1024 * 1024),
+            "slot bytes plus pending bytes at the cap admit no further demand");
         slots[1].state = P_DECODED; slots[1].pw = 1024; slots[1].ph = 1024;
-        assert!(!decode_admitted(&slots, 0));
+        assert!(!decode_admitted(&slots, DECODE_BACKLOG_MAX - 8 * 1024 * 1024));
         slots[0].state = P_READY;
         assert!(decode_admitted(&slots, 0));
         assert!(!decode_admitted(&slots, DECODE_BACKLOG_MAX));
@@ -4292,11 +4383,22 @@ mod tests {
         assert_eq!(builds.get(), 4);
     }
 
-    /// Fork Nuvio: the count is a floor, not a tier on what the set reports. A set that
-    /// cannot say how many cores or how much RAM it has gets the same four as one that can.
+    /// Fork Nuvio: cores plus two, floored at four and capped at twelve, with a
+    /// sub-1 GiB cap of four (each worker can hold a transient decode). Four cores —
+    /// this TV and the flagships alike — gets six, the owner's call after measuring
+    /// eight on the dev set; two cores gets four. A set that cannot report its cores
+    /// gets the four-core answer.
     #[test]
-    fn every_set_gets_four_poster_workers() {
-        assert_eq!(POSTER_WORKERS, 4);
+    fn worker_count_scales_with_the_set_over_the_measured_floor() {
+        assert_eq!(worker_count(Some(4), Some(1252016)), 6, "the dev set: four cores, ~1.2 GiB");
+        assert_eq!(worker_count(Some(4), Some(4 * 1024 * 1024)), 6, "a flagship's cores do not raise a network-bound pool");
+        assert_eq!(worker_count(Some(6), Some(4 * 1024 * 1024)), 8);
+        assert_eq!(worker_count(Some(16), Some(8 * 1024 * 1024)), 12, "capped");
+        assert_eq!(worker_count(Some(2), Some(4 * 1024 * 1024)), 4, "two cores, four workers");
+        assert_eq!(worker_count(Some(1), Some(4 * 1024 * 1024)), 4, "the floor holds on a one-core set");
+        assert_eq!(worker_count(None, None), 6, "unreported hardware gets the four-core answer");
+        assert_eq!(worker_count(Some(4), Some(512 * 1024)), 4, "under 1 GiB, decode transients cap the pool");
+        assert_eq!(worker_count(None, Some(512 * 1024)), 4);
     }
 
     #[test]
@@ -4357,16 +4459,22 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_admission_leaves_one_worker_for_visible_work() {
+    fn prefetch_admission_leaves_workers_for_visible_work() {
         let mut slots = [Pslot::ZERO; PT_CAP];
         assert!(warm_admissible(&slots), "an idle queue may look ahead");
 
-        slots[9].state = P_LOADING;
-        slots[9].visible = false;
+        // Fork Nuvio: the allowance is `PREFETCH_OUTSTANDING_MAX` speculative fetches
+        // (raised with the worker pool), not one.
+        for slot in slots.iter_mut().take(PREFETCH_OUTSTANDING_MAX - 1) {
+            slot.state = P_WANT;
+            slot.visible = false;
+        }
+        assert!(warm_admissible(&slots), "one slot under the allowance still admits");
+        slots[PREFETCH_OUTSTANDING_MAX - 1].state = P_LOADING;
         assert!(!warm_admissible(&slots),
-            "one speculative fetch spends the entire prefetch allowance");
+            "a full speculative allowance closes admission");
 
-        slots[9] = Pslot::ZERO;
+        slots = [Pslot::ZERO; PT_CAP];
         slots[41].state = P_WANT;
         slots[41].visible = true;
         assert!(!warm_admissible(&slots),
@@ -4557,6 +4665,69 @@ mod tests {
         assert_eq!(next_wanted(&slots), Some(1));
     }
 
+    /// Fork Nuvio: hero art (backdrop/clearLogo) is claimed before ordinary drawn demand,
+    /// however stale its frame/LRU stamps; a hero WARM still waits behind every drawn
+    /// request but ahead of ordinary speculation. Frame/LRU order is untouched inside a tier.
+    #[test]
+    fn hero_art_is_claimed_before_ordinary_drawn_demand() {
+        let mut slots = [Pslot::ZERO; PT_CAP];
+        slots[3] = want(10, 100, true); // ordinary drawn, old
+        slots[9] = want(40, 400, true); // ordinary drawn, newest frame
+        slots[20] = want(1, 1, true); // hero drawn, stalest stamps in the store
+        slots[20].hero = true;
+        slots[1] = want(60, 5, false); // hero warm (dwell probe), never drawn
+        slots[1].hero = true;
+        slots[2] = want(60, 6, false); // ordinary warm
+        assert_eq!(next_wanted(&slots), Some(20), "drawn hero beats every ordinary draw");
+        slots[20].state = P_LOADING;
+        assert_eq!(next_wanted(&slots), Some(9), "ordinary draws keep newest-frame order");
+        slots[9].state = P_LOADING;
+        assert_eq!(next_wanted(&slots), Some(3), "the older ordinary draw still beats a hero warm");
+        slots[3].state = P_LOADING;
+        assert_eq!(next_wanted(&slots), Some(1), "a hero warm beats ordinary speculation");
+        slots[1].state = P_LOADING;
+        assert_eq!(next_wanted(&slots), Some(2));
+    }
+
+    /// Fork Nuvio: the request site's verdict lands on the claimed slot — a hero probe
+    /// stamps `hero`, an ordinary probe of another key does not, and the stamp rides a
+    /// later draw's promotion of the same slot.
+    #[test]
+    fn a_hero_probe_stamps_its_slot_and_an_ordinary_one_does_not() {
+        let (_fresh, sid, _) = one_server();
+        let backdrop = key_for(sid, "/library/metadata/42/art/1700000000", 1920, 1080, 0);
+        let poster = key_for(sid, "/library/metadata/43/thumb/1700000000", 250, 375, 0);
+        {
+            let mut g = store();
+            g.slots = [Pslot::ZERO; PT_CAP];
+            g.frame = 7;
+        }
+        assert_eq!(lookup_art(sid, &backdrop, Touch::Draw, None, true).1, Warm::Claimed);
+        assert_eq!(lookup_art(sid, &poster, Touch::Draw, None, false).1, Warm::Claimed);
+        let g = store();
+        let heroes: Vec<&Pslot> = g.slots.iter().filter(|s| s.hero).collect();
+        assert_eq!(heroes.len(), 1, "exactly the backdrop slot is hero");
+        assert_eq!(heroes[0].key.as_str(), &*backdrop, "the hero verdict landed on the backdrop's slot");
+        drop(g);
+        store().slots = [Pslot::ZERO; PT_CAP];
+    }
+
+    /// Fork Nuvio: [`hero_request`] names a backdrop and a clearLogo at the request site
+    /// — by full-screen box (which also catches absolute-CDN backdrops) and by whole
+    /// `art`/`clearLogo` path segment — and no card, still or headshot box.
+    #[test]
+    fn hero_requests_name_backdrops_and_logos_only() {
+        assert!(hero_request("/library/metadata/42/art/1700000000", 1920), "stamped local backdrop");
+        assert!(hero_request("/library/metadata/42/art", 1920), "unstamped local backdrop");
+        assert!(hero_request("/library/metadata/42/clearLogo/1700000000", 600), "stamped clearLogo at its card-sized box");
+        assert!(hero_request("/library/metadata/42/clearLogo", 600), "unstamped clearLogo");
+        assert!(hero_request("https://image.tmdb.org/t/p/w1280/backdrop.jpg", 1920), "an absolute-CDN backdrop is caught by its box");
+        assert!(!hero_request("/library/metadata/42/thumb/1700000000", 250), "a catalog poster is ordinary demand");
+        assert!(!hero_request("/library/metadata/43/thumb/1", 480), "an episode still is ordinary demand");
+        assert!(!hero_request("https://image.tmdb.org/t/p/w185/face.jpg", 185), "a cast headshot is ordinary demand");
+        assert!(!hero_request("/library/metadata/42/thumb", 250), "a bare thumb path");
+    }
+
     // ---- Lookahead (`Touch::Ahead`, `ahead_victim`) -------------------------------------------
 
     /// A settled lookahead entry with LRU age `use_`.
@@ -4597,11 +4768,18 @@ mod tests {
     fn lookahead_keeps_the_prefetch_bound_and_never_revives_an_evicted_slot() {
         let (_fresh, sid, _) = one_server();
         let a = key_for(sid, "/library/metadata/7002/thumb", 2, 2, 0);
-        let b = key_for(sid, "/library/metadata/7003/thumb", 2, 2, 0);
         store().slots = [Pslot::ZERO; PT_CAP];
         assert_eq!(lookup(sid, &a, Touch::Ahead).1, Warm::Claimed);
+        // Fork Nuvio: the allowance is `PREFETCH_OUTSTANDING_MAX` speculative fetches
+        // (raised with the worker pool); fill it, then the next lookahead is refused.
+        for i in 1..PREFETCH_OUTSTANDING_MAX {
+            let path = key_for(sid, &format!("/library/metadata/{}/thumb", 7002 + i), 2, 2, 0);
+            assert_eq!(lookup(sid, &path, Touch::Ahead).1, Warm::Claimed,
+                "speculative fetch {i} is within the allowance");
+        }
+        let b = key_for(sid, "/library/metadata/7999/thumb", 2, 2, 0);
         assert_eq!(lookup(sid, &b, Touch::Ahead).1, Warm::Full,
-            "one speculative fetch in flight spends the whole allowance, exactly as for a Warm");
+            "a full speculative allowance refuses the next lookahead, exactly as for a Warm");
         store().slots[0].state = P_EVICTED;
         assert_eq!(lookup(sid, &a, Touch::Ahead).1, Warm::Known);
         assert_eq!(store().slots[0].state, P_EVICTED, "only a Draw re-arms an evicted slot");
