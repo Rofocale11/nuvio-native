@@ -6463,12 +6463,13 @@ impl Shim {
     /// `sync` is the play-path rule: a decision read (`probe_index.is_some()`)
     /// blocks once on the bounded GET so THIS read already carries the marker
     /// (recap/intro/outro) — a playing item's markers are read once, and the
-    /// async ordering once left them empty. A plain detail read warms
-    /// asynchronously (`warm`, like SkipDB beside it) and publishes nothing
-    /// this read; a later read sees the cached hit or settled miss. Cache
-    /// hits and key-less titles log nothing: the per-call lines were pure
-    /// volume on a step that runs per detail open. The one cold-key
-    /// `warming` line and `fetch`'s own outcome line remain.
+    /// async ordering once left them empty. The only caller is that play read:
+    /// a plain detail read no longer warms IntroDB/SkipDB at all, because the
+    /// markers are consumed only by the player and warming per opened title
+    /// spent a thread + lookup on every detail visit. Cache hits and key-less
+    /// titles log nothing: the per-call lines were pure volume on a step that
+    /// runs per detail open. The one cold-key `warming` line and `fetch`'s own
+    /// outcome line remain.
     fn introdb_segments(
         &self,
         ident: &Ident,
@@ -9257,14 +9258,14 @@ impl Shim {
                 row["duration"] = json!(d);
             }
             row["Media"] = Value::Array(media);
-            // Fill whatever the file did not name. IntroDB on a play read
-            // (`probe_index.is_some()`) is synchronous-first-read so this
-            // read already carries the markers; on a plain detail read it
-            // warms asynchronously and a later read of the same item gets
-            // the cached answer. SkipDB beside it always warms async. They
-            // publish the same PMS Marker shape as a chapter.
+            // Fill whatever the file did not name. IntroDB/SkipDB markers are consumed only
+            // by the player, so they are fetched on the play read alone
+            // (`probe_index.is_some()`, synchronous-first-read): a plain detail read used
+            // to warm both asynchronously per title — a thread + network lookup for every
+            // item merely opened, never played. They publish the same PMS Marker shape
+            // as a chapter.
             let duration = row["duration"].as_i64().unwrap_or(0);
-            if !has_intro || !has_recap || !has_credits {
+            if warm && probe_index.is_some() && (!has_intro || !has_recap || !has_credits) {
                 if let Some(seg) = self.introdb_segments(&ident, duration, probe_index.is_some()) {
                     // Nuvio offers a distinct "Skip Recap" for the "previously
                     // on" segment. Publish the recap as its own marker rather than folding it into
@@ -9309,8 +9310,9 @@ impl Shim {
                 }
             }
             // SkipDB's outro is the last crowd-sourced fallback (it can grade a cut that differs
-            // in duration, which IntroDB cannot). It only fills a still-missing ending.
-            if !has_credits {
+            // in duration, which IntroDB cannot). It only fills a still-missing ending, and
+            // like IntroDB only on the play read (see above).
+            if warm && probe_index.is_some() && !has_credits {
                 if let Some((start, end)) = self.skipdb_credits(&ident, duration) {
                     markers.push(json!({
                         "id": 0, "type": "credits",
