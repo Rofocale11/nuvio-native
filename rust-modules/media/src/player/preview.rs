@@ -54,6 +54,12 @@
 //! `BudgetSpent` while its trailer published fine in the background). The leak premise was
 //! never measured on the set; 100 cycles worst-case-retain 100 × 64 KiB of slots, and the
 //! breaker above (not the budget) is what stops a failing trailer from being retried.
+//! Slot retention is code-evident (`src/starfish.c` allocates a fresh slot per Load and
+//! never frees one), but film Loads retain identically — 100 cycles ≈ 6.4 MiB is the same
+//! exposure as 100 film plays. Note the pool is process-lifetime and shared: the detail
+//! page re-arms autoplay on every return to the hero, so bouncing bottom↔top re-spends
+//! Loads from this one allowance (seek reloads draw from it too), and nothing failing is
+//! required to exhaust it. The breaker does not replenish it.
 
 use plx_plex::plex::ServerId;
 use plx_telemetry::telemetry::classes::PreviewRefusal;

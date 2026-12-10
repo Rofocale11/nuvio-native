@@ -91,7 +91,7 @@ whole chunk):
 - **Rate demotion.** `TRAILER_PROBE_SLOW_MS` (3000 ms): a pair whose stored head elapsed
   exceeds it is walked past like a refusal in `publish_trailer`.
 - **Chunk abandonment** (upstream-owned `net/src/curlio.rs`, `Fork Nuvio:` markers): a chunked
-  source whose pace stays under 2 MB/s past a 10 s age writes the chunk off and reopens at the
+  source whose pace stays under 2 Mb/s (0.25 MB/s) past a 10 s age writes the chunk off and reopens at the
   same byte (max 3 per position, reset on seek/rollover/reopen). Local-server test mode
   `ChunkDripFirst` pins it.
 - Non-commentable edits: `ci/list-caps.ini` gains `[net/src/curlio.rs::MAX_CHUNK_ABANDONS]`
@@ -138,7 +138,8 @@ the hero: natural EOS, and BACK-dismiss of a background preview (still
 the viewer who just dismissed it while they stay put. The Fork test pinning the old
 never-refire rule is inverted to pin the re-arm, with a new pin for the BACK exception.
 Host evidence after: `plx_screens` preview/play-once tests green, `make check-nodef` and
-the layer/caps/deps gates green. No device run with this yet.
+the layer/caps/deps gates green. Device-verified the same evening (2026-12-10): 13 preview
+starts with the same trailer re-firing across hero returns, 0 `BudgetSpent`.
 
 ## Resolution policy applied
 

@@ -459,6 +459,21 @@ const WAIT_MS: c_int = 200;
 /// Fork Nuvio: chunk write-offs one position may spend before riding the slow chunk out
 /// (see `chunk_too_slow`).
 const MAX_CHUNK_ABANDONS: u32 = 3;
+
+/// Fork Nuvio: is `delivered` bytes in `age` under the pace floor? Integer-only,
+/// bits/sec throughout: delivered*8*1e6 < floor_bps * age_us. The floor as shipped is
+/// 2_000_000 bps = 2 Mb/s (see the `chunk_pace_floor_bps` field note) — pinned by
+/// `chunk_pace_floor_is_in_bits_per_second` so a future unit slip fails a test, not a TV.
+fn chunk_pace_too_slow(delivered: i64, age: std::time::Duration, floor_bps: u64) -> bool {
+    let delivered = delivered.max(0) as u128;
+    delivered * 8 * 1_000_000 < floor_bps as u128 * age.as_micros()
+}
+
+/// Fork Nuvio: delivered pace in bits/sec for the abandon log line.
+fn chunk_pace_bps_of(delivered: i64, age: std::time::Duration) -> u64 {
+    let age_us = age.as_micros().max(1);
+    (((delivered.max(0) as u128) * 8 * 1_000_000) / age_us) as u64
+}
 /// How much of a redirect's body is read, and for how long, before the hop is left
 /// ([`CurlSource::finish_redirect_body`]).
 const REDIRECT_BODY_MAX: usize = 16 * 1024;
@@ -817,6 +832,13 @@ pub trait UrlAuthorizer {
 pub trait RangeReader {
     fn body_receipt(&mut self) -> crate::stream::BodyReceipt;
     fn body_complete(&self) -> bool;
+    /// Fork Nuvio: whether a drain-while-parked loop should stop polling and cond-wait.
+    /// Defaults to body completion; a chunked source also reports finished at a chunk
+    /// boundary (transfer done, nothing buffered, more chunks owed) — the next pull's
+    /// `read_until` performs the rollover, so polling there only spins at 10 ms slices.
+    fn drain_finished(&self) -> bool {
+        self.body_complete()
+    }
     fn drain_available(&mut self, dst: &mut [u8]) -> c_int;
     fn read_until(&mut self, dst: &mut [u8], deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint) -> c_int;
@@ -929,7 +951,10 @@ pub struct CurlSource<A: UrlAuthorizer> {
     chunk_len: i64,
     // Fork Nuvio: chunk-abandon controls (`chunk_too_slow`): how long a chunk may crawl before
     // the source writes it off and reopens at the same byte, the pace floor under it, and how
-    // many write-offs one chunk position may spend before riding the slow chunk out.
+    // many write-offs one chunk position may spend before riding the slow chunk out. The
+    // floor is BITS per second (2 Mb/s as shipped — deliberately not 2 MB/s = 16 Mb/s, which
+    // would write off nearly every healthy 1080p chunk; an earlier doc/commit rounded the
+    // unit wrong and the audit caught the 8x disagreement).
     chunk_abandon_age: std::time::Duration,
     chunk_pace_floor_bps: u64,
     chunk_abandons: u32,
@@ -1376,16 +1401,12 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         if age < self.chunk_abandon_age {
             return false;
         }
-        // Pace under the floor, integer-only: delivered*8*1e6 < floor_bps * age_us.
-        let delivered = (self.off - self.began_off).max(0) as u128;
-        delivered * 8 * 1_000_000
-            < self.chunk_pace_floor_bps as u128 * age.as_micros()
+        chunk_pace_too_slow(self.off - self.began_off, age, self.chunk_pace_floor_bps)
     }
 
     /// Fork Nuvio: the current chunk's delivered pace in bits/sec, for the abandon log line.
     fn chunk_pace_bps(&self) -> u64 {
-        let age_us = self.started.elapsed().as_micros().max(1);
-        (((self.off - self.began_off).max(0) as u128 * 8 * 1_000_000) / age_us) as u64
+        chunk_pace_bps_of(self.off - self.began_off, self.started.elapsed())
     }
 
     /// `checkpoint` is consulted between `curl_multi_wait` slices while the headers are awaited;
@@ -2501,6 +2522,15 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         self.done && self.xfer.pending() == 0 && !self.more_chunks_pending()
     }
 
+    /// Fork Nuvio: drain-while-parked is finished at a chunk boundary too: the transfer
+    /// is done and nothing is buffered, but `read_until` rollover (a blocking header
+    /// pump) is the next PULL's job, not the drain's — reporting not-finished there made
+    /// the parked demuxer poll at 100 Hz moving no bytes until the consumer freed the AU
+    /// queue. `cond_wait` wakes it for exactly that pull.
+    pub fn drain_finished(&self) -> bool {
+        self.done && self.xfer.pending() == 0
+    }
+
     /// Signal teardown on THIS source. `player::engine` uses [`abort_active`] instead, since it
     /// does not hold the source; this is the direct form, and what the host suite drives.
     pub fn abort(&self) {
@@ -2805,6 +2835,7 @@ fn log_target(target: Option<&Target>) -> String {
 impl<A: UrlAuthorizer> RangeReader for CurlSource<A> {
     fn body_receipt(&mut self) -> crate::stream::BodyReceipt { CurlSource::<A>::body_receipt(self) }
     fn body_complete(&self) -> bool { CurlSource::<A>::body_complete(self) }
+    fn drain_finished(&self) -> bool { CurlSource::<A>::drain_finished(self) }
     fn drain_available(&mut self, dst: &mut [u8]) -> c_int { CurlSource::<A>::drain_available(self, dst) }
     fn read_until(&mut self, dst: &mut [u8], deadline: Option<std::time::Instant>,
         checkpoint: &mut dyn Checkpoint) -> c_int {
@@ -3616,6 +3647,21 @@ mod tests {
                  chose not to; both are correct, three would mean a leak"
             );
         });
+    }
+
+    /// Fork Nuvio: the pace floor is BITS per second. At the shipped 2 Mb/s floor, a
+    /// chunk delivering 2.5 MB in 10 s (exactly 2 Mb/s) is NOT too slow, 1 MB in 10 s
+    /// (0.8 Mb/s) is, and a healthy 1080p pace (20 MB in 10 s = 16 Mb/s, i.e. 2 MB/s)
+    /// is nowhere near written off — the unit slip the audit caught (docs said
+    /// "2 MB/s" for a 2 Mb/s constant) cannot regress silently.
+    #[test]
+    fn chunk_pace_floor_is_in_bits_per_second() {
+        let age = std::time::Duration::from_secs(10);
+        assert!(!chunk_pace_too_slow(2_500_000, age, 2_000_000), "exactly 2 Mb/s rides");
+        assert!(chunk_pace_too_slow(1_000_000, age, 2_000_000), "0.8 Mb/s crawls");
+        assert!(!chunk_pace_too_slow(20_000_000, age, 2_000_000), "2 MB/s is 8x the floor");
+        assert_eq!(chunk_pace_bps_of(2_500_000, age), 2_000_000);
+        assert_eq!(chunk_pace_bps_of(20_000_000, age), 16_000_000);
     }
 
     // Fork Nuvio: a chunked source reads a whole file through finite ranges, rolling over

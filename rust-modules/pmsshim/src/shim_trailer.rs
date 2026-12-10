@@ -181,6 +181,12 @@ pub(crate) struct TrailerDeps<'a> {
 /// costs one rendition of quality; publishing a crawling one costs the whole trailer.
 const TRAILER_PROBE_SLOW_MS: u64 = 3_000;
 
+/// Total wall budget for one candidate's publish walk (probe+tail per pair, in rank
+/// order). Per-pair probes are bounded (head 10 s absolute, tail 3 s, in parallel), but
+/// up to ~6 pairs per candidate times several candidates stacked worst-case minutes in
+/// the Fetching phase; the walk breaks to the muxed fallback at this budget instead.
+const TRAILER_WALK_BUDGET: Duration = Duration::from_secs(30);
+
 /// The publish gate's verdict on one DASH pair's head probe (see `probe_dash_logged`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProbeGate {
@@ -748,7 +754,14 @@ impl TrailerState {
             pairs.extend(resolved.dash_alternates.iter().cloned());
             pairs
         };
+        let walk_started = Instant::now();
         for dash in &ranked {
+            if walk_started.elapsed() > TRAILER_WALK_BUDGET {
+                plx_base::eventlog::log(&format!(
+                    "trailer: dash publish walk budget exhausted rk={parent} — falling back to the muxed row"
+                ));
+                break;
+            }
             // Direct googlevideo bytes: the manifest carries the signed https
             // BaseURLs, and `curlio` states the bounded window those URLs
             // require (no UA override, no proxy hop).

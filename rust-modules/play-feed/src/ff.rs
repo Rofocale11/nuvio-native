@@ -1335,7 +1335,11 @@ impl AvioState {
         match &self.src {
             Src::Idle => true,
             Src::Socket { hs, .. } => plx_net::stream::http_body_done(*hs),
-            Src::Curl(cs) => cs.body_complete(),
+            // Fork Nuvio: `drain_finished`, not `body_complete` — at a chunked source's
+            // chunk boundary the body is NOT complete (more chunks are owed) but the
+            // drain is finished: the next pull's read_until rolls over, and polling here
+            // only spins the parked demuxer at 10 ms slices moving no bytes.
+            Src::Curl(cs) => cs.drain_finished(),
         }
     }
 

@@ -239,6 +239,17 @@ pub const HEAD_PROBE_DEADLINE: Duration = Duration::from_secs(10);
 /// double-ask to share one measurement, short enough that an edge which recovers is retried
 /// soon. Head verdicts are never persisted and never enter the durable cache.
 const HEAD_TTL: Duration = Duration::from_secs(60);
+/// A head verdict that ANSWERED slowly (over the trailer gate's slow threshold,
+/// `TRAILER_PROBE_SLOW_MS` in `shim_trailer`) is trusted for far less than a fast one:
+/// one-sample elapsed straddling the threshold must not freeze a demotion for a full
+/// minute while the edge recovers. Mirrored threshold, by design small.
+const HEAD_SLOW_MS: u64 = 3_000;
+const HEAD_SLOW_TTL: Duration = Duration::from_secs(10);
+
+fn head_entry_live(at: &Instant, ms: u64, now: Instant) -> bool {
+    let ttl = if ms > HEAD_SLOW_MS { HEAD_SLOW_TTL } else { HEAD_TTL };
+    now.duration_since(*at) < ttl
+}
 /// How long a **URL-keyed** answer is trusted. A signed debrid link can be re-pointed and a 403 is
 /// transient, so those verdicts expire. A content key cannot go stale at all (see
 /// [`content_key`]) and is kept for the life of the process, then across a relaunch on disk.
@@ -551,9 +562,11 @@ impl ProbeCache {
     /// Bounded head probe for the trailer publish gate: `(result, elapsed_ms)` of the run that
     /// produced it — a cache hit returns the STORED elapsed, so the gate's slow-pair verdict is
     /// the same on every ask that shares the entry (see `head_done`). `None` when no prober of
-    /// either kind is installed. Without a head prober this is an ordinary full probe through
-    /// [`probe`](Self::probe)'s prober (tests, host bins) under [`HEAD_PROBE_DEADLINE`]'s
-    /// shorter cap only when the head prober ran; the fallback keeps the movie deadline.
+    /// either kind is installed. Without a head prober this runs the ordinary full
+    /// prober under the SAME [`HEAD_PROBE_DEADLINE`] cap (tests, host bins): the gate's
+    /// slow-pair verdict compares elapsed against 3 s, and a full-window elapsed
+    /// measured against the 45 s movie deadline would read "slow" for almost every
+    /// real pair — so the fallback must not keep the movie deadline.
     /// Single-flight per URL like the movie cache: a second concurrent asker waits on the first
     /// instead of paying a second bounded window beside it.
     pub fn probe_head(&self, url: &str) -> Option<(Result<ProbeInfo, String>, u64)> {
@@ -562,7 +575,7 @@ impl ProbeCache {
         {
             let now = Instant::now();
             let mut g = self.head_done.lock().unwrap_or_else(|e| e.into_inner());
-            g.retain(|_, (at, _, _)| now.duration_since(*at) < HEAD_TTL);
+            g.retain(|_, (at, ms, _)| head_entry_live(at, *ms, now));
             if let Some((_, ms, r)) = g.get(&hkey) {
                 return Some((r.clone(), *ms));
             }
@@ -572,7 +585,7 @@ impl ProbeCache {
             Some(h) => (h, HEAD_PROBE_DEADLINE),
             None => (
                 self.prober.lock().unwrap_or_else(|e| e.into_inner()).clone()?,
-                PROBE_DEADLINE,
+                HEAD_PROBE_DEADLINE,
             ),
         };
         let gate = self
@@ -586,7 +599,7 @@ impl ProbeCache {
         {
             let now = Instant::now();
             let mut g = self.head_done.lock().unwrap_or_else(|e| e.into_inner());
-            g.retain(|_, (at, _, _)| now.duration_since(*at) < HEAD_TTL);
+            g.retain(|_, (at, ms, _)| head_entry_live(at, *ms, now));
             if let Some((_, ms, r)) = g.get(&hkey) {
                 return Some((r.clone(), *ms));
             }
@@ -597,7 +610,7 @@ impl ProbeCache {
         if r.is_ok() {
             let mut g = self.head_done.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
-            g.retain(|_, (at, _, _)| now.duration_since(*at) < HEAD_TTL);
+            g.retain(|_, (at, ms, _)| head_entry_live(at, *ms, now));
             if g.len() >= MAX_ENTRIES {
                 g.clear();
             }

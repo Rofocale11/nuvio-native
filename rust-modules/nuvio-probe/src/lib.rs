@@ -404,7 +404,7 @@ fn hls_segment(url: &str, until: Instant) -> Result<(String, i64), String> {
 /// Open `url` and report what it holds. `Err` carries a short reason for the log (never the URL,
 /// whose query may be a signature).
 pub fn probe_url(url: &str, deadline: std::time::Duration) -> Result<MediaProbe, String> {
-    probe_url_inner(url, deadline, None)
+    probe_url_inner(url, std::time::Instant::now() + deadline, None)
 }
 
 /// Bounded head probe: the same report, but `find_stream_info` stops at `probesize_bytes` /
@@ -416,17 +416,23 @@ pub fn probe_url(url: &str, deadline: std::time::Duration) -> Result<MediaProbe,
 /// back to the full probe once, exactly like the demuxer's bounded-then-full probe in play-feed;
 /// transport failures (open, deadline, unrecognised container) are reported as-is, since the
 /// full probe would pay the same failure twice.
+///
+/// ONE absolute deadline covers both passes (audit fix, 2026-12-11): the fallback used to
+/// re-arm a fresh `deadline` of its own, so one pair could spend 2x the advertised bound —
+/// and the publish walk multiplies that across pairs. The fallback now gets only what is
+/// left of the caller's budget.
 pub fn probe_url_bounded(
     url: &str,
     deadline: std::time::Duration,
     probesize_bytes: i64,
     analyzeduration_us: i64,
 ) -> Result<MediaProbe, String> {
-    match probe_url_inner(url, deadline, Some((probesize_bytes, analyzeduration_us))) {
+    let until = std::time::Instant::now() + deadline;
+    match probe_url_inner(url, until, Some((probesize_bytes, analyzeduration_us))) {
         Ok(p) if head_sufficient(&p) => Ok(p),
-        Ok(_) => probe_url(url, deadline),
+        Ok(_) => probe_url_inner(url, until, None),
         Err(e) if e == "find_stream_info failed" || e == "bounded probe options refused" => {
-            probe_url(url, deadline)
+            probe_url_inner(url, until, None)
         }
         Err(e) => Err(e),
     }
@@ -443,7 +449,7 @@ fn head_sufficient(p: &MediaProbe) -> bool {
 
 fn probe_url_inner(
     url: &str,
-    deadline: std::time::Duration,
+    until: std::time::Instant,
     limits: Option<(i64, i64)>,
 ) -> Result<MediaProbe, String> {
     // One ABI table: this is the same `plx_media_codecs::ffi` the demuxer uses, so there is no
@@ -456,7 +462,8 @@ fn probe_url_inner(
         }
     }
     ensure_registered();
-    let until = Instant::now() + deadline;
+    // `until` is the caller's absolute deadline (see `probe_url_bounded`): every pass
+    // and every retry inside this probe shares it.
     // HLS is the one shape libavformat here cannot open: no HLS demuxer, no child-URL protocol.
     // Read the manifest ourselves and probe one of its MPEG-TS segments instead. The player still
     // gets the original `.m3u8` to play — this is only what the decision is decided from.

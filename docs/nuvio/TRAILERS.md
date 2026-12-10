@@ -206,7 +206,7 @@ response to roughly the rendition bitrate — a 1080p h264 track dripped at ~6.1
 6.7 — so the demuxer could never get ahead of the playhead and every hold read as buffering;
 finite ranges up to ~11 MiB arrived unpaced (an 8 MiB request at 26–76 MB/s depending on
 rendition and edge), with the pacing threshold measured between 11 and 12 MiB. A chunked
-source also **abandons a crawling chunk**: if a chunk's pace stays under 2 MB/s past a 10 s age
+source also **abandons a crawling chunk**: if a chunk's pace stays under 2 Mb/s (0.25 MB/s) past a 10 s age
 it is written off (`curlio: chunk abandon …`) and reopened at the same byte on a fresh attempt —
 per-connection edge luck varies by orders of magnitude (host finite chunks of one file: 148 Mbps
 to 1.7 Mbps; one TV connection crawled at ~86 kbps for a whole chunk), and a reopen re-rolls it.
@@ -307,8 +307,9 @@ preview's engine. The trailers themselves never appear in the log as URLs.
 - The bounded head probe, its elapsed-caching verdicts, the slow-pair rate demotion and the
   transport's chunk abandonment are pinned on the host (`plx_nuvio_probe` sufficiency,
   `plx_pmsshim` head-cache and slow-walk tests, `plx_net` finite-rollover and
-  crawl-abandon tests against a local server). No device run has measured the on-TV pull
-  rate with these yet; the 2026-12-10 Shawshank log that motivated them is the baseline.
+  crawl-abandon tests against a local server). The 2026-12-10 device run that followed
+  measured chunk abandons firing on crawling chunks with no rebuffer holds across
+  17 admissions; the Shawshank log that motivated them is the baseline.
 - Device evidence from the owner's log established the failure sequence behind the held-play
   fix; the owner confirmed the deployed 0.10.0 stable build works after that fix (2026-11-25).
 - **Owner-confirmed (2026-11-26):** a filmed device run of an actual trailer reaching its end at
