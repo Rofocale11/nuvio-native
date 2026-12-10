@@ -76,8 +76,9 @@ fn the_signed_out_root_drops_every_signed_in_row() {
 /// read off the board.
 // Fork Nuvio: the Addons, Home catalogues and Nuvio Profiles rows each added one 60px pitch to
 // the longest root; hiding Favorite libraries and Library order removes two pitches and the new
-// Account section header adds its own height (550 -> 496, measured with the real table builder).
-const ALL_ROWS_SCROLL: f32 = 496.0;
+// Account section header adds its own height (550 -> 496, measured with the real table builder;
+// #1710's tighter table padding brings it to 485).
+const ALL_ROWS_SCROLL: f32 = 485.0;
 const ALL_ROWS_SCROLL_TOLERANCE: f32 = 6.0;
 
 /// Sv2s-R2: every conditional row at once is the board's longest root, and it scrolls.

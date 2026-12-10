@@ -284,7 +284,7 @@ pub(crate) fn need_h(folded: usize) -> f32 {
 }
 
 /// The root's height with Quality, Speed, Stats for nerds and Send diagnostics and no folded row.
-const ROOT_BASE_H: f32 = 344.0;
+const ROOT_BASE_H: f32 = 322.0;
 /// One folded row: a compact table row.
 const FOLDED_ROW_H: f32 = 60.0;
 /// The gap the folded section adds between Speed and Options.
@@ -2178,9 +2178,9 @@ mod classic_placement_tests {
         assert_eq!(
             settled(),
             [
-                ("root", [1824.0, 764.0, 470.0, 284.0]),
-                ("quality page", [1824.0, 764.0, 440.0, 536.0]),
-                ("quality entry", [1824.0, 764.0, 440.0, 536.0]),
+                ("root", [1824.0, 764.0, 470.0, 262.0]),
+                ("quality page", [1824.0, 764.0, 440.0, 502.0]),
+                ("quality entry", [1824.0, 764.0, 440.0, 502.0]),
             ],
         );
     }
