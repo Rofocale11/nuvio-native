@@ -371,7 +371,7 @@
       ".cargo/config": null,
       ".cargo/config.toml": "82f061c716740e16cfee63a74d87159e0e0dc253e1092b87c54190c603515b14"
     },
-    "lock_sha256": "2fa025ba985c308d6262288eef1877fb26e71896973d31f9a909b126c81acd7f",
+    "lock_sha256": "77083e8ba6b4ef84483c9f4ba1f28f0721b304301323fc068de08a00fdc593e2",
     "manifests": {
       "Cargo.toml": "0de36b7adf1dfb5b39189662ea2eeda46f5ec3c353e915e19b594658ea162c09",
       "appkit/Cargo.toml": "5cc1214cba7746fe0f2d4cfa5047b599e0d5124abe7bdaebe210381021b88c4a",
@@ -396,7 +396,7 @@
       "play-uri/Cargo.toml": "48528dd164a910a32f5396ab8f5bc4c6c13f6fd5f1136ee080f8424fe663280b",
       "playback-contract/Cargo.toml": "bde335ea645552d4f7481b007b80204ecb5bb592caaca22af58a8361cd050dcf",
       "plex/Cargo.toml": "1e2d86c01849609514bb21035b8af3ad991b3fbb14cc036adaf7ab7b0fd1dd45",
-      "pmsshim/Cargo.toml": "94c06f2559e7fd1ab202df878a16d06ac6e15254383efc0294ec8a71984db7f1",
+      "pmsshim/Cargo.toml": "3a2c40919e450a264d39d57b1d3f0c3295a9a4872631d6eb8d00eebe7b09d282",
       "screens/Cargo.toml": "cd42484a49fac394244ebc7b81f30f7e4f9a31cdf7bc1ace5c3fae21afd6d511",
       "session/Cargo.toml": "5b22f5c600e2eeef4d6d1a7568a4cf5ca0d4d402b3574fd705c4dab03b004381",
       "shell-sdl/Cargo.toml": "4aed9782cb2dd6cb8b99045e4f17d6104ef6f89560f102597a76adfea93c5f56",
@@ -597,7 +597,7 @@
         ],
         "edition": "2021",
         "lib": "pmsshim/src/lib.rs",
-        "lib_sha256": "bb5b746cd919283f1d9c19050f4dddecc7d28421a1247f0c6e1e153dd97f24e9"
+        "lib_sha256": "10129292ac4e45ed21b7f37b2b28b215627ddc05e243feda6c26f52ee1c82604"
       },
       "screens/Cargo.toml": {
         "dependency": [
