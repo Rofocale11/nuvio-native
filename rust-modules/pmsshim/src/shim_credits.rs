@@ -103,9 +103,9 @@ pub fn fetch(url: &str, duration_ms: i64) -> Option<(i64, i64)> {
 /// proceeds without the marker, never blocked past the budget.
 pub fn fetch_within(url: &str, duration_ms: i64, total_ms: u64) -> Option<(i64, i64)> {
     let timeouts = plx_net::net::Timeouts {
-        connect_s: ((total_ms + 999) / 1000).clamp(1, 2) as i64,
+        connect_s: ((total_ms + 999) / 1000).clamp(1, 2) as _,
         total_s: 0,
-        total_ms: total_ms as i64,
+        total_ms: total_ms as _,
         low_speed_bps: 0,
         low_speed_s: 0,
     };
