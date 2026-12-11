@@ -177,6 +177,14 @@ this is only the fork- and session-specific residue.
   gates the tree with rustfmt (no `rustfmt.toml`, no fmt invocation in `Makefile`/`ci/`):
   `cargo fmt -p plx_pmsshim` alone reflowed 25 files and ~13k lines of untouched code. Match the
   surrounding style by hand instead, and judge a slice by content, not formatting churn.
+- **Detail pages dial only; they never pull.** A detail read may warm a remembered torrent
+  (open it so peers dial — cheap, no priorities, no payload), but must never read payload
+  through the engine: the dwell touch-probe that pulled moov/head bytes at detail time kept
+  the previous title downloading under Home/detail and through the next title's Preparing
+  (owner regression on the stable log). The play resolve sweeps every other open torrent at
+  its head for the same reason; probing (decision and demux) belongs to Play. Watch for the
+  indirect paths too: a leading-stream pre-probe must skip torrent markers even when a cached
+  engine URL makes the resolved URL loopback.
 - **Debounced savers must name their loss class.** Watch/probe pattern (`shim_store.rs`,
   `shim_probe.rs`): snapshot under lock, serialise/write outside under a save mutex, recheck
   generation before committing. Debounced is lossy in-window (positions, probe cache; drop

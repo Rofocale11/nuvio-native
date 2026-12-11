@@ -141,6 +141,11 @@ its PMS `Media` row `p2p: true`. An addon/debrid HTTP URL is never a marker. At 
 4. `sbengine::resolve_stream(magnet, ih, preferred_idx, 30_000)`:
    - `reset_session_download()` (session byte baseline) and `resume_foreground()` (download
      unlimited, upload 2 MiB/s);
+   - `sweep_others(ih)` releases every OTHER torrent this wrapper has open — the previous
+     title and every swarm warmed while browsing — at the head of the resolve, so
+     nothing else pulls through this title's Preparing/metadata wait. (Before the sweep,
+     only `remember` released anything, and only the previously *active* hash, only after
+     the new metadata landed: the previous movie kept pulling throughout Preparing.)
    - `open()` adds the torrent once. `remember(ih)` evicts the previously playing torrent
      **before** the baseline is taken, so old swarm bytes cannot satisfy the new torrent's gate;
    - poll `files()` every 100 ms until metadata arrives or the 30 s deadline; pick the explicit
@@ -211,7 +216,9 @@ from the **fresh** ranking, instead of answering 502 "stream no longer available
 payload and clears `active_hash()`. That is cheaper than a rate cap — a torrent left downloading
 at 64 KiB/s still stuttered Home — and the `.resume` file survives, so the next play restores
 metadata and peers instead of a cold fetch. `resume_foreground()` runs at the head of every
-resolve and when the player page appears.
+resolve and when the player page appears. The play head additionally sweeps: every torrent the
+wrapper has open other than the one being resolved is removed before its metadata wait (see
+§5), covering swarms re-opened by detail-read warms after a player-leave stop.
 
 The P2P switch lives in the one `nuvio.redb` store (`LocalSettings`, key `settings`, camelCase
 `p2pEnabled`). It defaults **ON** for an install with no such key, is written on the retained

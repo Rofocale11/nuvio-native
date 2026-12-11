@@ -820,6 +820,30 @@ disabling the live clearing turns it red). `plx_media` full suite green and
 `make check-nodef` clean on this tree; the caption itself is device-visible
 only, so the owner's next play is the visual check.
 
+## Post-merge fork work: play-start torrent sweep; detail pages dial only, never pull
+
+Owner-reported regression on the stable log: resume torrent movie 1 →
+playback → leave player → resume movie 2 → in the middle of Preparing
+movie 2, movie 1's torrent was still pulling. Cause: the previous torrent's
+release lived in `remember` (only the previously ACTIVE hash, only after
+the new metadata landed), while detail-read warms and the dwell touch-probe
+opened swarms `remember` cannot see. Two fork-only fixes (the touched trees
+`stremio/`, `pmsshim/` and the two docs are fork-only; no inline `Fork
+Nuvio:` markers apply): a play resolve now sweeps every other tracked open
+torrent at its head (`sweep_others`, with `ACTIVE` cleared if it named a
+swept torrent, so no cached engine URL outlives its torrent), and the dwell
+touch-probe is removed outright — a detail page warms (dials) only, never
+pulls, and its leading-stream pre-probe now skips torrent markers too.
+Pins: `a_play_resolve_releases_every_other_open_torrent_at_its_head`
+(in `stremio`) and `a_detail_read_warms_the_resume_swarm_but_never_pulls`
+(in `pmsshim`). The non-commentable edit is in upstream-owned
+`ci/list-caps.ini`: `[stremio/src/sbengine.rs::remember_inner]` re-keyed to
+`[stremio/src/sbengine.rs::remember]` (same `min(12)` log truncation, now
+in `remember`), `[stremio/src/sbengine.rs::sweep_others]` added (the sweep's
+per-torrent log truncation), and `[pmsshim/src/shim_pms.rs::touch_remembered_torrent]`
+deleted with the touch. No commit hash here by design — this entry describes
+the current tree; the exact commit is recoverable from `git log`.
+
 ## Gate results on the merged tree
 
 ## Gate results on the merged tree

@@ -317,7 +317,11 @@ pub fn stop_engine() {
 pub fn open(magnet: &str, ih: &str) -> bool {
     let Some(a) = api() else { return false };
     let (Some(c_magnet), Some(c_ih)) = (c_string(magnet), c_string(ih)) else { return false };
-    unsafe { (a.open)(c_magnet.as_ptr(), c_ih.as_ptr()) == 0 }
+    let ok = unsafe { (a.open)(c_magnet.as_ptr(), c_ih.as_ptr()) == 0 };
+    if ok {
+        track_open(ih);
+    }
+    ok
 }
 
 /// Open `ih` so the engine restores its kept swarm state (metadata, trackers,
@@ -334,7 +338,11 @@ pub fn warm(ih: &str) -> bool {
     let Some(a) = api() else { return false };
     let magnet = format!("magnet:?xt=urn:btih:{ih}");
     let (Some(c_magnet), Some(c_ih)) = (c_string(&magnet), c_string(ih)) else { return false };
-    unsafe { (a.open)(c_magnet.as_ptr(), c_ih.as_ptr()) == 0 }
+    let ok = unsafe { (a.open)(c_magnet.as_ptr(), c_ih.as_ptr()) == 0 };
+    if ok {
+        track_open(ih);
+    }
+    ok
 }
 
 /// The torrent's files once metadata is ready, written into a caller-owned scratch
@@ -497,34 +505,15 @@ pub fn resolve_stream_with_season(
     // second consecutive switch is retried in `shim_pms::resolve_with_sbengine` instead.
     reset_session_download();
     resume_foreground();
+    // Preparing begins here: release every other open torrent NOW, not at
+    // `remember` after this title's metadata lands. The previous title's
+    // swarm (and swarms warmed while browsing) otherwise keeps
+    // pulling through the whole metadata wait, against the new title.
+    sweep_others(ih);
     if !open(magnet, ih) {
         return Err(error(ih));
     }
-    resolve_open(ih, preferred_idx, season, episode, timeout_ms, skip_prebuffer, false)
-}
-
-/// [`resolve_stream_with_season`] for a SPECULATIVE resolve (the shim's dwell
-/// touch-probe): identical, except the `remember` step is guarded — if another
-/// torrent (or another file of the same torrent) became the active stream while
-/// this resolve waited for metadata, it aborts with `Err` WITHOUT removing the
-/// playing torrent, instead of switching the engine out from under playback.
-/// The session download baseline is also left alone: a background touch must not
-/// reset the playing session's Diagnostics counter. The player path never uses
-/// this — it resolves unguarded and wins every switch by design.
-pub fn resolve_stream_guarded(
-    magnet: &str,
-    ih: &str,
-    preferred_idx: Option<u32>,
-    season: Option<i64>,
-    episode: Option<i64>,
-    timeout_ms: u64,
-    skip_prebuffer: bool,
-) -> Result<String, String> {
-    resume_foreground();
-    if !open(magnet, ih) {
-        return Err(error(ih));
-    }
-    resolve_open(ih, preferred_idx, season, episode, timeout_ms, skip_prebuffer, true)
+    resolve_open(ih, preferred_idx, season, episode, timeout_ms, skip_prebuffer)
 }
 
 /// The file stream the shim last resolved. The engine keeps every opened torrent alive, still
@@ -565,6 +554,85 @@ pub fn active_hash() -> Option<String> {
         .map(|a| a.hash.clone())
 }
 
+/// Every info hash this wrapper has opened in the engine (lowercase, unique),
+/// whether by a play resolve or a detail-read warm.
+/// `ACTIVE` names only the last RESOLVED stream, so without this list the
+/// warmed swarms from browsing detail pages are invisible to the
+/// switch: `remember` removes only the previously active hash, and every
+/// other open torrent keeps dialling — and, once a stream was prepared for
+/// it, pulling its window — through the next title's Preparing, competing
+/// for the same bandwidth and RAM. Tracking here is advisory (the C++ map is the truth);
+/// it exists so the play head can release every other open torrent by hash
+/// through the existing `remove` call. One 40-byte entry per opened title,
+/// cleared at every play sweep and player-leave stop; never persisted.
+static OPEN_TORRENTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn track_open(ih: &str) {
+    let key = ih.to_ascii_lowercase();
+    let mut held = OPEN_TORRENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !held.iter().any(|h| h == &key) {
+        held.push(key);
+    }
+}
+
+fn untrack_open(ih: &str) {
+    let key = ih.to_ascii_lowercase();
+    let mut held = OPEN_TORRENTS.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|h| h != &key);
+}
+
+/// Release every tracked torrent except `keep` (case-insensitive), leaving
+/// only `keep` tracked when it was open. Called at the head of the play
+/// resolve — when this title's Preparing begins — so the previous title and
+/// every swarm warmed while browsing stop pulling before the new metadata
+/// wait, not after it. `remember` still removes the previously ACTIVE hash
+/// later; the sweep covers the hashes `remember` cannot see (warmed-open
+/// torrents that never became the active stream).
+fn sweep_others(keep: &str) {
+    let drained: Vec<String> = {
+        let mut held = OPEN_TORRENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = std::mem::take(&mut *held);
+        let mut others = Vec::new();
+        for h in all.drain(..) {
+            if h.eq_ignore_ascii_case(keep) {
+                held.push(h);
+            } else {
+                others.push(h);
+            }
+        }
+        others
+    };
+    // If the sweep removed the torrent `ACTIVE` still names, clear it now:
+    // `remember` would only replace it after this title's metadata lands,
+    // and a play that fails before then must not leave the shim trusting a
+    // cached engine URL for a torrent that no longer exists (the dead
+    // `/stream/<id>` 404 retry loop `cached_open_url` guards against).
+    {
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = active.as_ref() {
+            if drained.iter().any(|h| h.eq_ignore_ascii_case(&a.hash)) {
+                *active = None;
+            }
+        }
+    }
+    for other in drained {
+        remove(&other);
+        plx_base::eventlog::log(&format!(
+            "sbengine: released background torrent {} at play start",
+            &other[..other.len().min(12)]
+        ));
+    }
+}
+
+// This snapshot is the tests' view of the tracked set.
+#[cfg(test)]
+fn tracked_hashes() -> Vec<String> {
+    OPEN_TORRENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// Pure decision for a new resolve against the last active stream.
 /// split the old "same hash is a no-op" rule. A retry of the SAME file must not
 /// tear its own stream down; a season pack's next episode is the same hash with a DIFFERENT file
@@ -596,29 +664,10 @@ fn switch_from(active: Option<&ActiveStream>, ih: &str, idx: u32) -> Switch {
 /// waits for the wrapper to process `TORRENT_REMOVED`, then re-opens from the kept `.resume`
 /// state. `remove` also deletes the payload (the window's RAM bytes) via `delete_files`.
 fn remember(ih: &str, idx: u32) -> bool {
-    remember_inner(ih, idx, None).expect("an unguarded remember always decides")
-}
-
-/// [`remember`] with an active-stream guard for speculative resolves (the shim's
-/// dwell touch-probe): when `guard` is `Some(expected)`, the switch proceeds only
-/// if the active stream is still `None` or exactly `expected` — otherwise it
-/// returns `None` WITHOUT removing anything or touching `ACTIVE`. That is the
-/// atomic point the touch needs: its resolve waits for metadata outside any lock,
-/// and a player switch landing inside that wait must win outright instead of
-/// being removed by the touch's late `remember` (the dead-`/stream/<id>` 404 loop).
-/// Returns the same retry flag as `remember` when it decides.
-fn remember_inner(ih: &str, idx: u32, guard: Option<&ActiveStream>) -> Option<bool> {
     let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(expected) = guard {
-        match active.as_ref() {
-            None => {}
-            Some(a) if a == expected => {}
-            Some(_) => return None,
-        }
-    }
     let decision = switch_from(active.as_ref(), ih, idx);
     match decision {
-        Switch::Retry => return Some(true),
+        Switch::Retry => return true,
         Switch::Fresh => {}
         Switch::Torrent(previous) => {
             reset_session_download();
@@ -641,7 +690,7 @@ fn remember_inner(ih: &str, idx: u32, guard: Option<&ActiveStream>) -> Option<bo
         }
     }
     *active = Some(ActiveStream { hash: ih.to_string(), file_idx: idx });
-    Some(false)
+    false
 }
 
 /// Whether `ih` resolved from a kept resume file (metadata restored, peer
@@ -676,7 +725,6 @@ fn resolve_open(
     episode: Option<i64>,
     timeout_ms: u64,
     _skip_prebuffer_hint: bool,
-    guard_active: bool,
 ) -> Result<String, String> {
     let started = std::time::Instant::now();
     let deadline = started + std::time::Duration::from_millis(timeout_ms);
@@ -708,22 +756,7 @@ fn resolve_open(
     // prebuffer wait and fill the delta with stale bytes: the gate passed instantly, the URL
     // was served with zero fresh pieces of the new file, and the probe failed. A true retry of
     // the SAME hash and file must not tear its own stream down or wait for the gate again.
-    let retry_same = if guard_active {
-        match remember_inner(
-            ih,
-            idx,
-            Some(&ActiveStream { hash: ih.to_string(), file_idx: idx }),
-        ) {
-            Some(retry) => retry,
-            None => {
-                return Err(format!(
-                    "sbengine: guarded resolve aborted, another torrent became active ({ih})"
-                ));
-            }
-        }
-    } else {
-        remember(ih, idx)
-    };
+    let retry_same = remember(ih, idx);
     let baseline = stats().map(|s| s.downloaded).unwrap_or(0);
     let mut buf = vec![0u8; 4096];
     loop {
@@ -899,6 +932,7 @@ pub fn stats() -> Option<EngineStats> {
 
 /// Remove one torrent and its payload.
 pub fn remove(ih: &str) {
+    untrack_open(ih);
     if let Some(a) = api() {
         if let Some(c_ih) = c_string(ih) {
             unsafe { (a.remove)(c_ih.as_ptr()) };
@@ -908,6 +942,10 @@ pub fn remove(ih: &str) {
 
 /// Remove every torrent and its payload.
 pub fn remove_all() {
+    OPEN_TORRENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     if let Some(a) = api() {
         unsafe { (a.remove_all)() };
     }
@@ -970,7 +1008,7 @@ fn _assert_c_void(_: *mut c_void) {}
 
 #[cfg(test)]
 mod budget_tests {
-    use super::{c_string, c_string_or_empty, clamp_file_count, ensure_files_cap, pick_file, remember_inner, switch_from, ActiveStream, EngineFile, Switch, DEFAULT_MEM_CACHE_BYTES, DEFAULT_WINDOW_BYTES, ACTIVE};
+    use super::{c_string, c_string_or_empty, clamp_file_count, ensure_files_cap, pick_file, remember, switch_from, ActiveStream, EngineFile, Switch, DEFAULT_MEM_CACHE_BYTES, DEFAULT_WINDOW_BYTES, ACTIVE};
 
     fn engine_file(path: &str, size: u64) -> EngineFile {
         let mut f = EngineFile { size, ..EngineFile::default() };
@@ -995,38 +1033,29 @@ mod budget_tests {
         assert_eq!(switch_from(None, "abc", 33), Switch::Fresh);
     }
 
-    /// The guarded remember (speculative touch resolve): it decides only when the
-    /// active stream is still `None` or exactly the expected `(hash, file)`, and
-    /// aborts WITHOUT switching/removing when another torrent — or another file
-    /// of the same torrent — became active during the resolve wait. Pins the
-    /// player-wins invariant the unguarded remember cannot offer.
+    /// `remember` decides the switch: fresh and torrent-switch resolves
+    /// become active (not a retry), a same-hash+file resolve is a retry that
+    /// removes nothing, and a same-hash file switch becomes active without
+    /// being a retry. (The guarded variant that served the removed dwell
+    /// touch-probe is gone with it: no speculative resolve remains.)
     #[test]
-    fn a_guarded_remember_aborts_when_another_stream_became_active() {
+    fn a_remember_switches_active_and_reports_only_a_same_file_retry() {
         let set_active = |v: Option<ActiveStream>| {
             *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = v;
         };
         let get_active = || ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
-        // Nobody playing: the guarded resolve proceeds and becomes active.
         set_active(None);
-        let expected = ActiveStream { hash: "abc".into(), file_idx: 7 };
-        assert_eq!(remember_inner("abc", 7, Some(&expected)), Some(false));
-        assert_eq!(get_active(), Some(expected.clone()), "guarded fresh resolve becomes active");
+        assert!(!remember("abc", 7), "fresh resolve is not a retry");
+        assert_eq!(get_active(), Some(ActiveStream { hash: "abc".into(), file_idx: 7 }));
 
-        // Same stream still active: a retry, nothing removed.
-        assert_eq!(remember_inner("abc", 7, Some(&expected)), Some(true));
+        assert!(remember("abc", 7), "same hash + file is a retry");
 
-        // Another torrent became active during the wait: abort, ACTIVE untouched.
-        let other = ActiveStream { hash: "def".into(), file_idx: 1 };
-        set_active(Some(other.clone()));
-        assert_eq!(remember_inner("abc", 7, Some(&expected)), None, "must abort, not switch");
-        assert_eq!(get_active(), Some(other), "the playing torrent survives the aborted touch");
+        assert!(!remember("abc", 9), "same hash, new file is a file switch, not a retry");
+        assert_eq!(get_active(), Some(ActiveStream { hash: "abc".into(), file_idx: 9 }));
 
-        // Same hash, different file became active: also abort (file switch guard).
-        let other_file = ActiveStream { hash: "abc".into(), file_idx: 9 };
-        set_active(Some(other_file.clone()));
-        assert_eq!(remember_inner("abc", 7, Some(&expected)), None);
-        assert_eq!(get_active(), Some(other_file));
+        assert!(!remember("def", 1), "another torrent switches");
+        assert_eq!(get_active(), Some(ActiveStream { hash: "def".into(), file_idx: 1 }));
 
         set_active(None);
     }
@@ -1153,6 +1182,58 @@ mod budget_tests {
         let files: [EngineFile; 0] = [];
         assert_eq!(pick_file(&files, Some(0), Some(1), Some(2)), None);
         assert_eq!(pick_file(&files, None, None, None), None);
+    }
+
+    /// Regression (owner, stable log): after leaving movie 1's player and
+    /// resuming movie 2, movie 1's torrent was still pulling in the middle
+    /// of movie 2's Preparing. Detail-read warms open swarms that
+    /// `remember` never releases (it removes only the previously ACTIVE
+    /// hash, and only after the new metadata lands), so a play resolve must
+    /// release every OTHER open torrent at its head. On host there is no
+    /// engine, so the resolve fails at `open` — the sweep at the head has
+    /// already run, which is what is pinned.
+    #[test]
+    fn a_play_resolve_releases_every_other_open_torrent_at_its_head() {
+        let (a, b, c) = (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "cccccccccccccccccccccccccccccccccccccccc",
+        );
+        super::OPEN_TORRENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        super::track_open(a);
+        super::track_open(b);
+        super::track_open(c);
+        assert_eq!(super::tracked_hashes(), vec![a.to_string(), b.to_string(), c.to_string()]);
+
+        let _ = super::resolve_stream(
+            &format!("magnet:?xt=urn:btih:{b}"), b, None, 100);
+        assert_eq!(super::tracked_hashes(), vec![b.to_string()],
+            "the play resolve releases every other open torrent at its head");
+
+        // The tracking helpers the sweep relies on: untrack drops one entry,
+        // re-tracking the same hash (any case) never duplicates it.
+        super::track_open(a);
+        super::untrack_open(a);
+        super::track_open(&b.to_ascii_uppercase());
+        assert_eq!(super::tracked_hashes(), vec![b.to_string()]);
+
+        // Removing the torrent ACTIVE still names clears ACTIVE with it, so
+        // a cached engine URL for the removed torrent is never trusted
+        // while its replacement is still resolving (or after it failed).
+        {
+            let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+            *active = Some(ActiveStream { hash: a.to_string(), file_idx: 0 });
+        }
+        assert_eq!(ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|x| x.hash.as_str()), Some(a),
+            "precondition: ACTIVE names the about-to-be-swept torrent (untracked here)");
+        super::track_open(a);
+        super::sweep_others(b);
+        assert!(ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+            "sweeping the active torrent clears ACTIVE");
+        assert_eq!(super::tracked_hashes(), vec![b.to_string()]);
+
+        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        super::OPEN_TORRENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Hand the URL to the player promptly. The hold-until-3-s gate lives in the player, so a
