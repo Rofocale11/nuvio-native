@@ -566,8 +566,8 @@ pub fn failure_action_word(a: plx_media::player::FailureAction) -> &'static str 
 /// A control's label. Sentence case, as every `StatusOverlay` row is (the sign-in read-out's *Try
 /// again*): these are capsule buttons, not the ALL-CAPS clickable TEXT marks.
 pub fn failure_action_label(a: plx_media::player::FailureAction) -> &'static std::ffi::CStr {
-    use plx_os::i18n::msg;
     use plx_media::player::FailureAction as A;
+    use plx_os::i18n::msg;
     match a {
         A::PlayAutomatically => msg::widgets_failure_play_auto_c(),
         A::TryAgain => msg::browse_action_retry_c(),
@@ -714,12 +714,18 @@ pub const ELEM_CONTROL_BASE: u32 = 0x1_0000;
 pub const ELEM_CHAPTER_BASE: u32 = 0xF000_0000;
 // A build error here means the base left the band above: between the widget-index floor and the container strip's.
 const _: () = assert!(ELEM_CHAPTER_BASE >= plx_ui::geom::NAMESPACE_FLOOR && ELEM_CHAPTER_BASE < plx_ui::dispatch::STRIP_BASE);
+/// Fork Nuvio: the first element of the cast strip's own range (`cast_panel::CastCards`),
+/// mirroring the chapter range below it. The open-ended control range ends before it
+/// ([`row_index`]'s upper bound), so a cast card can never decode as a control.
+pub const ELEM_CAST_BASE: u32 = 0xE000_0000;
+const _: () =
+    assert!(ELEM_CAST_BASE >= plx_ui::geom::NAMESPACE_FLOOR && ELEM_CAST_BASE < ELEM_CHAPTER_BASE);
 /// `+ 0..` an open section's own buttons (`actions`: the Info card's two), in the order the state places them.
 /// The range is open-ended up to [`ELEM_SECTION_END`], below the control range and the repair card.
 pub const ELEM_SECTION_BASE: u32 = 100;
 /// One past the last element a section's buttons can take.
 pub const ELEM_SECTION_END: u32 = 0x1000;
-/// `+ 0..=1` — Info, then Chapters when the item has any.
+/// `+ 0..=2` — Info, Chapters when the item has any, then (Fork Nuvio) Cast when it has credits.
 pub const ELEM_TAB_BASE: u32 = 20;
 /// The element of the control with this ordinal.
 pub const fn control_elem(ordinal: i32) -> u32 {
@@ -727,7 +733,8 @@ pub const fn control_elem(ordinal: i32) -> u32 {
 }
 /// The control-row item index an element addresses, `None` for any element off the row.
 pub fn row_index(elem: u32) -> Option<i32> {
-    (ELEM_CONTROL_BASE..ELEM_CHAPTER_BASE).contains(&elem).then(|| (elem - ELEM_CONTROL_BASE) as i32)
+    // Fork Nuvio: the control range ends at the cast range, not the chapter range.
+    (ELEM_CONTROL_BASE..ELEM_CAST_BASE).contains(&elem).then(|| (elem - ELEM_CONTROL_BASE) as i32)
 }
 /// `+ 0..actions().len()` — the failure read-out's row, one element per
 /// [`plx_media::player::FailureAction`] in [`FailureReadout::actions`] order: the only controls a

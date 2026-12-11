@@ -856,6 +856,8 @@ fn hud_model(
         sub_sel: plx_media::player::desired_sub_idx(),
         controls: plx_appkit::player_hud::Controls::now(ps),
         chapters: !is_live && plx_appkit::chapters_panel::has_chapters(meta),
+        // Fork Nuvio: the cast presence axis, beside chapters.
+        cast: !is_live && plx_appkit::chapters_panel::has_cast(meta),
         detail: !is_live && plx_appkit::info_panel::detail_rk(meta).is_some(),
         skip_secs: u32::try_from(plx_media::route::skip_interval().ns() / 1_000_000_000).unwrap_or(10),
         stats: crate::app::diagnostics::enabled(),
@@ -8158,6 +8160,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
                 dovi: Default::default(),
                 markers: Vec::new(),
                 chapters: (1..=2).map(chapter).collect(),
+                cast: Vec::new(),
                 hdr: false,
                 sub_choice: Default::default(),
                 versions: Vec::new(),

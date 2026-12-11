@@ -66,12 +66,12 @@ use plx_os::i18n::{LocaleContext, Preference};
 use plx_ui::Rect;
 
 use super::compile::{
-    compile, AppLabels, Compiled, CompileCtx, CompiledState, StateKey, OPEN_CHAPTERS, OPEN_INFO,
+    compile, AppLabels, CompileCtx, Compiled, CompiledState, StateKey, OPEN_CAST, OPEN_CHAPTERS, OPEN_INFO,
 };
+use super::lint_cost::StateCostLine;
 use super::parse::{self, Package};
 use super::reach::{check, Slot};
 use super::report::sorted_owned;
-use super::lint_cost::StateCostLine;
 use super::{lint_band, lint_cost, lint_menus, lint_safe, lint_size, lint_text, lint_travel, lint_zorder};
 use super::{Context, Finding, NamedRect};
 
@@ -361,14 +361,20 @@ pub fn states_of(compiled: &Compiled) -> impl Iterator<Item = StateCtx<'_>> {
 
 /// The name of a state as the report spells it (see the module doc): `compact`, `chapters`, `info` or
 /// `chapters+info`, then `,movie`, `,no-chapters`, `,paused` where the valuation is not the default.
+/// Fork Nuvio: the cast section joins the open-set spelling (`cast`, `chapters+cast`, …) and
+/// `,no-cast` spells the cast-absent valuation, so the fork's doubled valuations stay unique.
 pub fn state_name(key: StateKey) -> String {
-    let mut name = match key.open {
-        0 => "compact",
-        OPEN_CHAPTERS => "chapters",
-        OPEN_INFO => "info",
-        _ => "chapters+info",
+    let mut sections: Vec<&str> = Vec::new();
+    if key.open & OPEN_CHAPTERS != 0 {
+        sections.push("chapters");
     }
-    .to_owned();
+    if key.open & OPEN_INFO != 0 {
+        sections.push("info");
+    }
+    if key.open & OPEN_CAST != 0 {
+        sections.push("cast");
+    }
+    let mut name = if sections.is_empty() { "compact".to_owned() } else { sections.join("+") };
     if !key.episode {
         name.push_str(",movie");
     }
@@ -377,6 +383,9 @@ pub fn state_name(key: StateKey) -> String {
     }
     if !key.chapters {
         name.push_str(",no-chapters");
+    }
+    if !key.cast {
+        name.push_str(",no-cast");
     }
     if key.paused {
         name.push_str(",paused");
@@ -526,8 +535,10 @@ pub(super) mod testing {
         let mut text = base.text().to_owned();
         for (find, replace) in edits {
             let n = text.matches(find).count();
-            assert_eq!(n, 1, "`{find}` must occur exactly once in the text, found {n}");
-            text = text.replace(find, replace);
+            // Fork Nuvio: first occurrence (see `reach_tests::edit`): the chapters strip
+            // precedes the cast strip in the fixtures these edits mutate.
+            assert!(n >= 1, "`{find}` must occur in the text, found {n}");
+            text = text.replacen(find, replace, 1);
         }
         text
     }
@@ -545,7 +556,8 @@ pub(super) mod testing {
     fn dump(findings: &[Finding]) -> String {
         findings
             .iter()
-            .map(|f| format!("  {}@{:?} [{:?}]: {}", f.code, f.pointer, f.ctx.lang, f.message))
+            .map(|f| { format!("  {}@{:?} [{:?}]: {}", f.code, f.pointer, f.ctx.lang, f.message)
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -560,7 +572,8 @@ pub(super) mod testing {
                 .iter()
                 .map(|tag| {
                     LintLang::for_tag(tag)
-                        .unwrap_or_else(|| panic!("case `{}`: `{tag}` is not a shipped language", case.name))
+                        .unwrap_or_else(|| { panic!("case `{}`: `{tag}` is not a shipped language", case.name)
+                    })
                 })
                 .collect()
         };

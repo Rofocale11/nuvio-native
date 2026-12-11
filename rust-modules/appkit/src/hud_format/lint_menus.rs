@@ -53,12 +53,11 @@ use plx_ui::table::MENU_MAX_W;
 use plx_ui::widgets::CTRL_FOCUS_SCALE;
 use plx_ui::Rect;
 
-use super::compile::{segment_of, CompiledState, ControlRect, SegmentAlign};
+use super::compile::{segment_of, CompiledState, ControlRect, SegmentAlign};#[cfg(test)]
+use super::lint::testing::{Base, InvalidCase};
 use super::lint::{ctx_for, named, slot_name, state_name, LangCtx, StateCtx};
 use super::{codes, Finding};
 use crate::{more_menu, track_menu};
-#[cfg(test)]
-use super::lint::testing::{Base, InvalidCase};
 
 /// Report this module's findings for the language of `cx`: each violation once per (code, opener), in the
 /// first state that has it (see the module doc).
@@ -149,7 +148,7 @@ struct Opener<'a> {
 fn openers(state: &CompiledState, folds: usize) -> Vec<Opener<'_>> {
     let mut out = Vec::new();
     for (index, control) in state.controls.iter().enumerate() {
-        let Some(menu) = Menu::opened_by(&control.command) else { continue };
+        let Some(menu) = Menu::opened_by(&control.command) else { continue; };
         let pointer = state.control_pointer(index);
         let segment = segment_of(pointer);
         let align = state.segment_align(segment);
@@ -412,7 +411,7 @@ pub(super) const INVALID: &[super::lint::testing::InvalidCase] = &[
     InvalidCase {
         name: "a 960-wide opener pops across the gap to its menu",
         code: "HUD-E1301",
-        pointer: "/layout/block/3/cells/0/rect/cells/2/actions/items/1",
+        pointer:"/layout/block/4/cells/0/rect/cells/2/actions/items/1",
         base: Base::Classic,
         edits: &[
             (r#""min_w": 352,"#, r#""min_w": 960,"#),

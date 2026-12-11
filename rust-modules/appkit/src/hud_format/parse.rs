@@ -1484,7 +1484,7 @@ impl Walker {
                 fields.push((id.clone(), value));
             }
         }
-        (self.errors == errors_before).then(|| Val::Object(Object { node: "resources", pointer: pointer.to_owned(), fields }))
+        (self.errors == errors_before).then(||{ Val::Object(Object { node: "resources", pointer: pointer.to_owned(), fields })})
     }
 
 
@@ -2179,8 +2179,8 @@ mod tests {
             (layout.node, layout.pointer.as_str()),
             ("layout", "/layout")
         );
-        let bands = layout.get("block").and_then(Val::as_list).expect("block");
-        assert_eq!(bands.len(), 7);
+        let bands = layout.get("block").and_then(Val::as_list).expect("block");// Fork Nuvio: +1 — the cast band after chapters.
+        assert_eq!(bands.len(), 8);
         let band_ids: Vec<&str> = bands
             .iter()
             .filter_map(Val::as_object)
@@ -2194,6 +2194,7 @@ mod tests {
                 "row",
                 "chapters_head",
                 "chapters",
+                "cast",
                 "info_rule",
                 "info"
             ]
@@ -2205,8 +2206,8 @@ mod tests {
             .filter(|c| c.get("command").and_then(Val::as_str) == Some("seek"))
             .filter_map(|c| c.get("by").and_then(Val::as_i64))
             .collect();
-        assert_eq!(seeks, [-10, 30]);
-        assert_eq!(controls(layout).len(), 9);
+        assert_eq!(seeks, [-10, 30]);// Fork Nuvio: +1 — the cast disc in the right segment.
+        assert_eq!(controls(layout).len(),10);
         let back = control(layout, "back");
         assert_eq!(
             (back.node, back.pointer.as_str()),

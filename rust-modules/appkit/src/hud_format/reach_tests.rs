@@ -29,10 +29,11 @@ const REF_NEXT: &str = r#"{ "id": "next", "command": "next", "widget": "disc", "
             "face": "builtin:next" },
           "#;
 
-fn edit(src: &str, from: &str, to: &str) -> String {
-    let n = src.matches(from).count();
-    assert_eq!(n, 1, "`{from}` must occur exactly once in the text, found {n}");
-    src.replace(from, to)
+fn edit(src: &str, from: &str, to: &str) -> String {// Fork Nuvio: the cast strip duplicates the chapters strip's patterns (`"below": [`,
+    // `"below_gap": "XS",`) after it in reference/classic/tabs, so a needle may now occur
+    // twice: the FIRST occurrence is the chapters strip every caller here mutates.
+    let n = src.matches(from).count();assert!(n>= 1,"`{from}` must occur in the text, found {n}");
+    src.replacen(from, to, 1)
 }
 
 fn package(text: &str) -> Package {
@@ -136,11 +137,11 @@ fn the_state_enumeration_is_bounded_and_deterministic() {
     // Classic varies chapters and navigation-pair availability: four valuations. Its episode
     // paint is live, so it adds no content axis. Chapters absent: three compact slots plus Info;
     // chapters present: also Chapters. (3 + 1) x 2 + (3 + 2) x 2.
-    assert_eq!(check(&package(CLASSIC)).states, 18);
+    assert_eq!(check(&package(CLASSIC)).states,40);
     // Reference places Previous/Next, so it varies pair availability independently of content.
     // Neither real-episode placement nor numeric geometry is declared, so no content axis is needed.
     // Three compact slots plus three non-empty inline subsets gives six states per pair valuation.
-    assert_eq!(check(&package(REFERENCE)).states, 12);
+    assert_eq!(check(&package(REFERENCE)).states,32);
     // The minimal package lays out no section: the compact state under its three slots.
     assert_eq!(check(&package(MINIMAL)).states, 3);
     for text in [CLASSIC, REFERENCE, MINIMAL] {
@@ -165,19 +166,19 @@ fn a_placed_previous_or_next_names_pair_availability() {
     // The spec's command table: the previous / next pair is absent for a non-episode or with neither
     // neighbour, whatever the package says. A package that places either therefore has two forms, the
     // episode and the movie, although it never writes `title.is_episode` (the reference).
-    assert!(!REFERENCE.contains("title.is_episode"), "the reference does not name the condition itself");
-    assert_eq!(pair_forms(REFERENCE), [false, true], "the reference has the movie form and the episode form");
-    assert_eq!(pair_forms(CLASSIC), [false, true], "classic names it in a `when` as well");
+    assert!(!REFERENCE.contains("title.is_episode"), "the reference does not name the condition itself");// Fork Nuvio: the cast axis doubles every form (cast absent, then present).
+    assert_eq!(pair_forms(REFERENCE), [false,false, true, true], "the reference has the movie form and the episode form");
+    assert_eq!(pair_forms(CLASSIC), [false,false, true, true], "classic names it in a `when` as well");
     // One placed command of the pair is enough: drop `next`, keep `previous`.
     let only_previous = edit(REFERENCE, REF_NEXT, "");
-    assert_eq!(pair_forms(&only_previous), [false, true], "previous alone");
+    assert_eq!(pair_forms(&only_previous), [false,false, true, true], "previous alone");
     // And the other way round.
     let only_next = edit(REFERENCE, REF_PREVIOUS, "");
-    assert_eq!(pair_forms(&only_next), [false, true], "next alone");
+    assert_eq!(pair_forms(&only_next), [false,false, true, true], "next alone");
     // A package that places neither has the one form it always had.
     let neither = edit(&edit(REFERENCE, REF_PREVIOUS, ""), REF_NEXT, "");
-    assert_eq!(pair_forms(&neither), [true], "no previous or next, no movie form");
-    assert_eq!(check(&package(&neither)).states, 6, "1 x 6: one valuation of the reference's six states");
+    assert_eq!(pair_forms(&neither), [true, true], "no previous or next, no movie form");
+    assert_eq!(check(&package(&neither)).states,16,"2 valuations (cast x pairless) of the reference's states");
     assert_eq!(pair_forms(MINIMAL), [true], "the minimal package places neither");
 }
 
@@ -196,12 +197,12 @@ fn every_fixture_passes_r1_and_r2_with_the_states_its_valuations_make() {
     let palette = include_str!("fixtures/palette/hud.json");
     let tabs = include_str!("fixtures/tabs/hud.json");
     for (name, text, valuations, states) in [
-        ("classic", CLASSIC, 4, 18),
-        ("reference", REFERENCE, 2, 12),
+        ("classic", CLASSIC,8,40),
+        ("reference", REFERENCE,4,32),
         ("minimal", MINIMAL, 1, 3),
         ("hero-center", hero, 1, 3),
         ("palette", palette, 1, 3),
-        ("tabs", tabs, 2, 10),
+        ("tabs", tabs,4,26),
     ] {
         let package = package(text);
         let checked = check(&package);
@@ -289,8 +290,7 @@ fn rows() -> Vec<Row> {
         row(
             "r3_opener_without_a_section_band",
             c(r#"{ "id": "info", "when": "panel.info", "cells""#, r#"{ "id": "info", "when": "!sections", "cells""#),
-            &codes::E0802,
-            "/layout/block/4/cells/0/segment/items/0/section",
+            &codes::E0802,"/layout/block/5/cells/0/segment/items/0/section",
         ),
         // R4: what Up Next names exists.
         row(
@@ -327,8 +327,7 @@ fn rows() -> Vec<Row> {
         row(
             "i3_duplicate_segment_id",
             c(r#""segment": { "id": "tabs""#, r#""segment": { "id": "row""#),
-            &codes::E0901,
-            "/layout/block/4/cells/0/segment/id",
+            &codes::E0901,"/layout/block/5/cells/0/segment/id",
         ),
         // I9: no palette in the built-in.
         row(

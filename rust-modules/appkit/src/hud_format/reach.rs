@@ -61,18 +61,24 @@ pub struct Checked {
 
 /// The key-less commands a package may leave unplaced, in the plan's table order. `open_more` (R1),
 /// `toggle_stats` (it has its own More row) and the keyed `toggle_play` and `seek` are not here.
-const FOLDABLE: [Fold; 7] = [
+const FOLDABLE: [Fold;8] = [
     Fold { command: "previous", section: None },
     Fold { command: "next", section: None },
     Fold { command: "open_tracks", section: None },
     Fold { command: "toggle_section", section: Some("chapters") },
-    Fold { command: "toggle_section", section: Some("info") },
+    Fold { command: "toggle_section", section: Some("info"),
+    },
+    // Fork Nuvio: the cast section folds like chapters/info when a package lays its band
+    // but places no opener for it.
+    Fold {
+        command: "toggle_section",
+        section: Some("cast"), },
     Fold { command: "from_beginning", section: None },
     Fold { command: "go_to_detail", section: None },
 ];
 
 /// The sections: a bit of [`State::open`], the name `toggle_section` and `panel.<name>` use.
-const SECTIONS: [(u8, &str); 2] = [(1, "chapters"), (2, "info")];
+const SECTIONS: [(u8, &str);3] = [(1, "chapters"), (2, "info"), (4, "cast")];
 
 /// Check a parsed package: R1, R3, R4, the folds (R2) and the invariants of [`super::validate`].
 pub fn check(package: &Package) -> Checked {
@@ -143,7 +149,8 @@ impl State {
 /// A valuation of the content conditions the package names; one it does not name holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Valuation {
-    pub(super) chapters: bool,
+    pub(super) chapters: bool,/// Fork Nuvio: `cast.present` — the playing item has cast credits (the Cast panel's axis).
+    pub(super) cast: bool,
     pub(super) episode: bool,
     pub(super) pair: bool,
 }
@@ -183,7 +190,8 @@ pub(super) struct Layout<'a> {
     laid: u8,
     modal: bool,
     replaces: BTreeSet<&'a str>,
-    pub(super) named_chapters: bool,
+    pub(super) named_chapters: bool,/// Fork Nuvio: `cast.present` appears in layout presence or a keyed geometry value.
+    pub(super) named_cast: bool,
     /// `title.is_episode` appears in layout presence or a keyed geometry value.
     pub(super) named_episode: bool,
     pub(super) named_pair: bool,
@@ -198,7 +206,7 @@ impl<'a> Layout<'a> {
             laid: 0,
             modal: layout.get("sections").and_then(Val::as_str) != Some("inline"),
             replaces: BTreeSet::new(),
-            named_chapters: false,
+            named_chapters: false,named_cast: false,
             named_episode: false,
             named_pair: false,
         };
@@ -224,9 +232,9 @@ impl<'a> Layout<'a> {
         }
         let mut gates = Vec::new();
         this.collect(layout, &mut gates, None);
-        let mut named = (false, false);
+        let mut named = (false, false, false);
         scan_named(layout, &mut named);
-        (this.named_chapters, this.named_episode) = named;
+        (this.named_chapters, this.named_episode, this.named_cast) = named;
         // Pair availability is independent of the content predicate: an isolated real episode has none,
         // and the queue may already supply a pair before new metadata arrives.
         this.named_pair = this
@@ -290,11 +298,12 @@ impl<'a> Layout<'a> {
         let mut out = Vec::new();
         for chapters in dim(self.named_chapters) {
             for episode in dim(self.named_episode) {
-                for pair in dim(self.named_pair) {
-                    out.push(Valuation { chapters, episode, pair });
+                for pair in dim(self.named_pair) {for cast in dim(self.named_cast) {
+                    out.push(Valuation { chapters, episode, pair,
+                            cast, });
                 }
             }
-        }
+        }}
         out
     }
 
@@ -302,9 +311,9 @@ impl<'a> Layout<'a> {
         cond.terms.iter().all(|term| {
             let truth = match term.name.as_str() {
                 "panel.chapters" => state.open & 1 != 0,
-                "panel.info" => state.open & 2 != 0,
+                "panel.info" => state.open & 2 != 0,"panel.cast" => state.open & 4 != 0,
                 "sections" => state.open != 0,
-                "chapters.present" => v.chapters,
+                "chapters.present" => v.chapters,"cast.present" => v.cast,
                 "title.is_episode" => v.episode,
                 "transport.paused" => paused,
                 "slot.discs" => state.slot == Slot::Discs,
@@ -370,10 +379,11 @@ impl<'a> Layout<'a> {
     /// episode, the chapters section needs chapters, and a section row needs a section the package lays
     /// out (a row that enters a section with no band would open nothing); the rest always.
     fn enabled(&self, fold: &Fold, v: Valuation) -> bool {
-        let laid = |name| SECTIONS.iter().any(|&(bit, n)| n == name && self.laid & bit != 0);
+        let laid = |name|{ SECTIONS.iter().any(|&(bit, n)| n == name && self.laid & bit != 0)};
         match (fold.command, fold.section) {
             ("previous" | "next", _) => v.pair,
-            ("toggle_section", Some(name)) => laid(name) && (name != "chapters" || v.chapters),
+            ("toggle_section", Some(name)) =>{ laid(name) && (name != "chapters" || v.chapters)&& (name != "cast" || v.cast)
+            }
             _ => true,
         }
     }
@@ -409,10 +419,11 @@ impl<'a> Layout<'a> {
             .filter(|&&(bit, name)| {
                 self.laid & bit != 0
                     && (name != "chapters" || v.chapters)
+                    &&(name != "cast" || v.cast)
                     && !plain.iter().any(|&s| {
                         self.controls
                             .iter()
-                            .any(|c| c.command == "toggle_section" && c.section() == Some(name) && self.placed(c, s, v))
+                            .any(|c|{ c.command == "toggle_section" && c.section() == Some(name) && self.placed(c, s, v)})
                     })
             })
             .fold(0, |bits, &(bit, _)| bits | bit);
@@ -425,8 +436,8 @@ impl<'a> Layout<'a> {
 
     /// Breadth first from the root; the sections in `by_fold` also open from any state that places More's root
     /// (the fold row lives there).
-    fn walk(&self, v: Valuation, by_fold: u8) -> Vec<State> {
-        let mut seen = [false; 4 * SLOTS.len()];
+    fn walk(&self, v: Valuation, by_fold: u8) -> Vec<State> {// Fork Nuvio: 8 — `open` now runs over three section bits (0..8), not two.
+        let mut seen = [false;8 * SLOTS.len()];
         let mut order = vec![State::ROOT];
         seen[State::ROOT.index()] = true;
         let mut next = 0;
@@ -518,6 +529,9 @@ impl<'a> Layout<'a> {
         if self.named_chapters {
             parts.push(format!("chapters.present is {}", v.chapters));
         }
+        if self.named_cast {
+            parts.push(format!("cast.present is {}", v.cast));
+        }
         if self.named_episode {
             parts.push(format!("title.is_episode is {}", v.episode));
         }
@@ -586,17 +600,16 @@ impl<'a> Layout<'a> {
             }
         }
     }
-}
-
-/// Which of `chapters.present` and `title.is_episode` appear anywhere under `root`: in a `when`, or as the
-/// condition of a state-keyed value. (A placed `previous` / `next` names the second as well, which
-/// [`Layout::read`] adds: it is a fact of the controls, not a term of a condition.)
-fn scan_named(root: &Object, named: &mut (bool, bool)) {
-    fn note(cond: &Cond, named: &mut (bool, bool), geometry: bool) {
+}/// Which of `chapters.present`, `title.is_episode` and (Fork Nuvio) `cast.present` appear
+/// anywhere under `root`: in a `when`, or as the condition of a state-keyed value. (A placed
+/// `previous` / `next` names the second as well, which [`Layout::read`] adds: it is a fact of
+/// the controls, not a term of a condition.)
+fn scan_named(root: &Object, named: &mut (bool, bool, bool)) {
+    fn note(cond: &Cond, named: &mut (bool, bool, bool), geometry: bool) {
         for term in &cond.terms {
             match term.name.as_str() {
                 "chapters.present" => named.0 = true,
-                "title.is_episode" if geometry => named.1 = true,
+                "title.is_episode" if geometry => named.1 = true,"cast.present" => named.2 = true,
                 _ => {}
             }
         }
@@ -605,7 +618,7 @@ fn scan_named(root: &Object, named: &mut (bool, bool)) {
         for (_, value) in &object.fields {
             match value {
                 Val::Cond(cond) => note(cond, named, true),
-                Val::Keyed(keyed) => keyed.cases.iter().for_each(|(cond, _)| note(cond, named, !matches!(&*keyed.base, Val::Token(_) | Val::Ref(_) | Val::Bool(_)))),
+                Val::Keyed(keyed) => keyed.cases.iter().for_each(|(cond, _)|{ note(cond, named, !matches!(&*keyed.base, Val::Token(_) | Val::Ref(_) | Val::Bool(_)))}),
                 _ => {}
             }
         }

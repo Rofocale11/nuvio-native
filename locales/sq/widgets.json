@@ -107,6 +107,7 @@
     "one": "{count} pistë",
     "other": "{count} pista"
   },
+  "widgets.player.cast": "Aktorët",
   "widgets.tracks.count_detail": {
     "one": "{description} · {count} pistë",
     "other": "{description} · {count} pista"

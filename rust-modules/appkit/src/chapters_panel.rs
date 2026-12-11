@@ -26,4 +26,13 @@ pub(crate) fn chapters<'a>(meta: metadata::MetadataView<'a>) -> &'a [metadata::C
 /// whether the PLAYING item has chapters — drives showing/hiding the Chapters tab
 pub fn has_chapters(meta: metadata::MetadataView<'_>) -> bool {
     !chapters(meta).is_empty()
+}/// Fork Nuvio: the playing leaf's cast — the ONE read, mirroring `chapters` above (the
+/// Cast panel's data; never `current()`, for the same identity reason).
+pub(crate) fn cast<'a>(meta: metadata::MetadataView<'a>) -> &'a [metadata::Cast] {
+    meta.playing_cast()
+}
+
+/// Fork Nuvio: whether the PLAYING item has cast credits — drives showing/hiding the Cast tab.
+pub fn has_cast(meta: metadata::MetadataView<'_>) -> bool {
+    !cast(meta).is_empty()
 }

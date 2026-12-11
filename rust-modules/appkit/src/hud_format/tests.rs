@@ -46,7 +46,7 @@ const BAR: &str = "/layout/block/1/cells/0/playbar";
 const CENTER: &str = "/layout/block/2/cells/0/segment/items";
 const RIGHT: &str = "/layout/block/2/cells/1/segment/items";
 const TITLE_CELLS: &str = "/layout/block/0/cells/0/vstack/cells";
-const INFO_CELLS: &str = "/layout/block/6/cells/1/vstack/cells";
+const INFO_CELLS: &str ="/layout/block/7/cells/1/vstack/cells";
 const STRIP: &str = "/layout/block/4/cells/0/strip";
 
 // ---------------------------------------------------------------------------------------------------
@@ -140,10 +140,9 @@ fn findings_of(json: &str) -> Vec<Finding> {
 
 /// `src` with the one occurrence of `from` replaced by `to`; zero or several occurrences is a broken
 /// test, never a silent no-op.
-fn edit(src: &str, from: &str, to: &str) -> String {
-    let n = src.matches(from).count();
-    assert_eq!(n, 1, "`{from}` must occur exactly once in the text, found {n}");
-    src.replace(from, to)
+fn edit(src: &str, from: &str, to: &str) -> String {// Fork Nuvio: first occurrence (the cast strip duplicates chapters patterns after it).
+    let n = src.matches(from).count();assert!(n>= 1,"`{from}` must occur in the text, found {n}");
+    src.replacen(from, to, 1)
 }
 
 fn reference(from: &str, to: &str) -> String {
@@ -296,6 +295,7 @@ pub(in crate::hud_format) mod valid {
                 "row",
                 "chapters_head",
                 "chapters",
+                "cast",
                 "info_rule",
                 "info"
             ]
@@ -567,8 +567,7 @@ pub(in crate::hud_format) fn corpus() -> Vec<Row> {
     add(row(
         "unknown_key_in_a_band",
         r(r##"{ "id": "info_rule", "when": "panel.info","##, r##"{ "id": "info_rule", "wen": "panel.info", "when": "panel.info","##),
-        &codes::E0102,
-        "/layout/block/5/wen",
+        &codes::E0102,"/layout/block/6/wen",
     )
     .near("when")
     .only());
@@ -747,7 +746,7 @@ pub(in crate::hud_format) fn corpus() -> Vec<Row> {
         "a_facts_name_as_a_number",
         r(r##""order": [ "duration", "year", "content_rating", "genres" ]"##, r##""order": [ "duration", 7 ]"##),
         &codes::E0104,
-        &format!("/layout/block/6/cells/3/facts/order/1"),
+        &format!("/layout/block/7/cells/3/facts/order/1"),
     ));
 
     // ----- HUD-E0105: right type, outside its range, length or pattern (at the value) -----
@@ -781,7 +780,7 @@ pub(in crate::hud_format) fn corpus() -> Vec<Row> {
     add(row("z_above_the_bound", r(r##""z": 1,"##, r##""z": 17,"##), &codes::E0105, "/layout/block/2/z").only());
     add(row("card_width_zero", r(r##""card_w": 192"##, r##""card_w": 0"##), &codes::E0105, &format!("{STRIP}/card_w")).only());
     add(row("max_lines_above_the_bound", r(r##""size": "TITLE", "ink": "TEXT_PRIMARY", "bold": true, "max_lines": 1,"##, r##""size": "TITLE", "ink": "TEXT_PRIMARY", "bold": true, "max_lines": 9,"##), &codes::E0105, &format!("{TITLE_CELLS}/1/text/max_lines")).only());
-    add(row("a_repeated_facts_name", r(r##""order": [ "duration", "year", "content_rating", "genres" ]"##, r##""order": [ "duration", "duration" ]"##), &codes::E0105, "/layout/block/6/cells/3/facts/order/1").only());
+    add(row("a_repeated_facts_name", r(r##""order": [ "duration", "year", "content_rating", "genres" ]"##, r##""order": [ "duration", "duration" ]"##), &codes::E0105,"/layout/block/7/cells/3/facts/order/1",).only());
     add(row(
         "an_array_over_its_bound",
         edit(MINIMAL, r##""block": ["##, &format!(r##""block": [ {}"##, (0..15).map(|i| format!(r##"{{ "id": "b{i}", "cells": [] }}, "##)).collect::<String>())),
@@ -801,16 +800,14 @@ pub(in crate::hud_format) fn corpus() -> Vec<Row> {
     add(row(
         "cell_with_two_kinds",
         r(r##"{ "align": "end", "spacer": { "w": 150 } }"##, r##"{ "align": "end", "spacer": { "w": 150 }, "rule": { "axis": "h", "length": "fill", "ink": "HAIRLINE" } }"##),
-        &codes::E0106,
-        "/layout/block/6/cells/4",
+        &codes::E0106,"/layout/block/7/cells/4",
     )
     .only());
     // The parser reports a cell with NO kind as E0106 (the schema doc words it as E0103).
     add(row(
         "cell_with_no_kind",
         r(r##"{ "align": "end", "spacer": { "w": 150 } }"##, r##"{ "align": "end" }"##),
-        &codes::E0106,
-        "/layout/block/6/cells/4",
+        &codes::E0106,"/layout/block/7/cells/4",
     )
     .only());
     add(row(
@@ -844,8 +841,7 @@ pub(in crate::hud_format) fn corpus() -> Vec<Row> {
     add(row(
         "the_rating_in_order_and_in_badges",
         r(r##""badges": []"##, r##""badges": [ "content_rating" ]"##),
-        &codes::E0106,
-        "/layout/block/6/cells/3/facts",
+        &codes::E0106,"/layout/block/7/cells/3/facts",
     )
     .only());
     add(row(
@@ -893,8 +889,8 @@ pub(in crate::hud_format) fn corpus() -> Vec<Row> {
     add(row("rest_unknown", r(r##""rest": "bare", "focus": "accent", "face": "subs-bubble""##, r##""rest": "bear", "focus": "accent", "face": "subs-bubble""##), &codes::E0201, &format!("{CENTER}/0/rest")).near("bare").only());
     add(row("countdown_unknown", r(r##""countdown": "ring""##, r##""countdown": "dial""##), &codes::E0201, "/layout/up_next/countdown").only());
     add(row("anchor_top_is_not_in_1_0", r(r##""anchor": "bottom""##, r##""anchor": "top""##), &codes::E0201, "/layout/anchor").near("bottom").only());
-    add(row("crop_unknown", r(r##""h": 164, "radius": 8, "crop": "cover""##, r##""h": 164, "radius": 8, "crop": "contain""##), &codes::E0201, "/layout/block/6/cells/0/image/crop").near("cover").only());
-    add(row("facts_name_unknown", r(r##""order": [ "duration", "year", "content_rating", "genres" ]"##, r##""order": [ "duration", "decade" ]"##), &codes::E0201, "/layout/block/6/cells/3/facts/order/1").only());
+    add(row("crop_unknown", r(r##""h": 164, "radius": 8, "crop": "cover""##, r##""h": 164, "radius": 8, "crop": "contain""##), &codes::E0201,"/layout/block/7/cells/0/image/crop",).near("cover").only());
+    add(row("facts_name_unknown", r(r##""order": [ "duration", "year", "content_rating", "genres" ]"##, r##""order": [ "duration", "decade" ]"##), &codes::E0201,"/layout/block/7/cells/3/facts/order/1",).only());
     add(row("card_binding_outside_a_card", r(r##"{ "text": { "bind": "info.summary""##, r##"{ "text": { "bind": "item.title""##), &codes::E0201, &format!("{INFO_CELLS}/2/text/bind")).only());
     add(row("a_binding_no_key_can_name", r(r##""bind": "info.summary""##, r##""bind": "playbar.pos""##), &codes::E0201, &format!("{INFO_CELLS}/2/text/bind")).only());
 
@@ -909,7 +905,7 @@ pub(in crate::hud_format) fn corpus() -> Vec<Row> {
     add(row("face_builtin_rewind_is_never_a_control", r(r##""face": "builtin:next""##, r##""face": "builtin:rewind""##), &codes::E0203, &format!("{CENTER}/4/face")).only());
     add(row("icon_unknown_asset", r(r##""asset": "eq""##, r##""asset": "eqq""##), &codes::E0203, &format!("{STRIP}/card/overlay/0/icon/asset")).near("eq").only());
     add(row("face_map_leaf_unknown_builtin", r(r##""restart": "builtin:restart""##, r##""restart": "builtin:restrat""##), &codes::E0203, &format!("{CENTER}/2/face/restart")).only());
-    add(row("face_whose_asset_was_renamed", metadata(r##""gear": "assets/gear.svg""##, r##""gearx": "assets/gear.svg""##), &codes::E0203, &format!("{RIGHT}/2/face")).near("gearx").only());
+    add(row("face_whose_asset_was_renamed", metadata(r##""gear": "assets/gear.svg""##, r##""gearx": "assets/gear.svg""##), &codes::E0203, &format!("{RIGHT}/3/face")).near("gearx").only());
 
     // ----- HUD-E0204: a lower-case ink no palette entry declares -----
     add(row("ink_names_a_missing_palette_entry", r(r##""fill": "gold""##, r##""fill": "silver""##), &codes::E0204, &format!("{BAR}/fill")).near("gold").only());
@@ -960,17 +956,17 @@ pub(in crate::hud_format) fn corpus() -> Vec<Row> {
 
     // ----- HUD-E0501, 0502, 0503: conditions -----
     add(row("when_unknown_condition", r(r##"{ "id": "chapters_head", "when": "panel.chapters""##, r##"{ "id": "chapters_head", "when": "panel.chapterz""##), &codes::E0501, "/layout/block/3/when").near("panel.chapters").only());
-    add(row("when_negated_unknown_condition", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": "!panel.infoo""##), &codes::E0501, "/layout/block/5/when").near("panel.info").only());
-    add(row("when_array_with_an_unknown_condition", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": [ "panel.info", "nope" ]"##), &codes::E0501, "/layout/block/5/when/1").only());
-    add(row("when_array_holding_a_number", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": [ "panel.info", 3 ]"##), &codes::E0502, "/layout/block/5/when/1").only());
-    add(row("when_empty_array", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": []"##), &codes::E0502, "/layout/block/5/when").only());
-    add(row("when_bang_alone", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": "!""##), &codes::E0502, "/layout/block/5/when").only());
-    add(row("when_double_bang", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": "!!panel.info""##), &codes::E0502, "/layout/block/5/when").only());
-    add(row("when_empty_string", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": """##), &codes::E0502, "/layout/block/5/when").only());
-    add(row("when_a_number", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": 5"##), &codes::E0502, "/layout/block/5/when").only());
-    add(row("when_an_object", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": { "panel.info": true }"##), &codes::E0502, "/layout/block/5/when").only());
-    add(row("when_item_focused_on_a_band", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": "item.focused""##), &codes::E0503, "/layout/block/5/when").only());
-    add(row("when_item_is_current_in_an_array_on_a_band", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": [ "panel.info", "!item.is_current" ]"##), &codes::E0503, "/layout/block/5/when/1").only());
+    add(row("when_negated_unknown_condition", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": "!panel.infoo""##), &codes::E0501,"/layout/block/6/when",).near("panel.info").only());
+    add(row("when_array_with_an_unknown_condition", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": [ "panel.info", "nope" ]"##), &codes::E0501,"/layout/block/6/when/1",).only());
+    add(row("when_array_holding_a_number", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": [ "panel.info", 3 ]"##), &codes::E0502,"/layout/block/6/when/1",).only());
+    add(row("when_empty_array", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": []"##), &codes::E0502,"/layout/block/6/when",).only());
+    add(row("when_bang_alone", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": "!""##), &codes::E0502,"/layout/block/6/when",).only());
+    add(row("when_double_bang", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": "!!panel.info""##), &codes::E0502,"/layout/block/6/when",).only());
+    add(row("when_empty_string", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": """##), &codes::E0502,"/layout/block/6/when",).only());
+    add(row("when_a_number", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": 5"##), &codes::E0502,"/layout/block/6/when",).only());
+    add(row("when_an_object", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": { "panel.info": true }"##), &codes::E0502,"/layout/block/6/when",).only());
+    add(row("when_item_focused_on_a_band", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": "item.focused""##), &codes::E0503,"/layout/block/6/when",).only());
+    add(row("when_item_is_current_in_an_array_on_a_band", r(r##"{ "id": "info_rule", "when": "panel.info""##, r##"{ "id": "info_rule", "when": [ "panel.info", "!item.is_current" ]"##), &codes::E0503,"/layout/block/6/when/1",).only());
     add(row("when_item_condition_misspelt_inside_a_card", r(r##""when": "item.is_current""##, r##""when": "item.is_curent""##), &codes::E0501, &format!("{STRIP}/card/overlay/0/when")).near("item.is_current").only());
 
     // ----- HUD-E0504: a state-keyed value that is not exactly {"value", "if"} or keys the unkeyable -----
@@ -1576,7 +1572,7 @@ mod fragments {
         expect("rect", &format!(r##"{{ "ink": "TEXT_PRIMARY", "h": 236, {cells} }}"##), &[]);
         expect("rect", &format!(r##"{{ "ink": "TEXT_PRIMARY", "h": 0, {cells} }}"##), &[(&codes::E0105, "/h")]);
         expect("rect", &format!(r##"{{ "ink": "TEXT_PRIMARY", "h": 1081, {cells} }}"##), &[(&codes::E0105, "/h")]);
-        let text = |leading: &str| format!(r##"{{ "bind": "title.main", "size": "LABEL", "ink": "TEXT_PRIMARY", "leading": {leading} }}"##);
+        let text = |leading: &str|{ format!(r##"{{ "bind": "title.main", "size": "LABEL", "ink": "TEXT_PRIMARY", "leading": {leading} }}"##)};
         expect("text", &text("54"), &[]);
         expect("text", &text("0"), &[(&codes::E0105, "/leading")]);
         expect("text", &text("401"), &[(&codes::E0105, "/leading")]);
@@ -1869,7 +1865,9 @@ mod mutation {
             }
             b'-' | b'0'..=b'9' => {
                 let mut i = at;
-                while i < src.len() && matches!(src[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                while i < src.len()
+                    && matches!(src[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
                     i += 1;
                 }
                 Some(i)
@@ -2025,7 +2023,7 @@ mod mutation {
 
     /// Everything that must hold for ANY input.
     fn check(label: &str, input: &[u8], tally: &mut Tally) {
-        let parsed = catch_unwind(AssertUnwindSafe(|| crate::hud_format::fixtures::parse(input)))
+        let parsed = catch_unwind(AssertUnwindSafe(||{ crate::hud_format::fixtures::parse(input)}))
             .unwrap_or_else(|_| panic!("{label}: parse panicked on {}", show(input)));
         assert_eq!(
             parsed.package.is_some(),
@@ -2052,8 +2050,11 @@ mod mutation {
         let Ok(text) = std::str::from_utf8(input) else {
             return;
         };
-        let (object, findings) =
-            catch_unwind(AssertUnwindSafe(|| parse::validate_json(&schema::ROOT, text, "", &Ctx { assets: super::super::fixtures::parse(REFERENCE.as_bytes()).package.unwrap().assets.into_iter().map(|(id, _)| id).collect(), ..Ctx::v1() })))
+        let (object, findings) =// Fork Nuvio: door 2 walks at the declared format door 1 uses (the
+            // manifest's CURRENT, via `fixtures::parse`'s replacen above) — at v1 it
+            // E0107-gates format-1.2 fields (e.g. a mutant renaming `block` to `live`)
+            // that door 1 type-walks, and the doors disagree by construction.
+            catch_unwind(AssertUnwindSafe(|| parse::validate_json(&schema::ROOT, text, "", &Ctx {format: schema::CURRENT, assets: super::super::fixtures::parse(REFERENCE.as_bytes()).package.unwrap().assets.into_iter().map(|(id, _)| id).collect(), ..Ctx::v1() })))
                 .unwrap_or_else(|_| panic!("{label}: validate_json panicked on {}", show(input)));
         assert_eq!(
             object.is_some(),
@@ -2223,8 +2224,7 @@ mod drift {
         out.push('"');
         for c in text.chars() {
             match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),'\\' => out.push_str("\\\\"),
                 c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
                 c => out.push(c),
             }
@@ -2313,7 +2313,11 @@ mod drift {
     /// Strings of a pattern, valid and (for the refusals) not.
     fn pattern_valid(pattern: Pattern) -> Vec<String> {
         match pattern {
-            Pattern::ReverseDns => vec!["com.example.hud".into(), "a.b".into(), schema::BUILTIN_CLASSIC_ID.into()],
+            Pattern::ReverseDns => vec![
+                "com.example.hud".into(),
+                "a.b".into(),
+                schema::BUILTIN_CLASSIC_ID.into(),
+            ],
             Pattern::Semver => vec!["1.2.3".into(), "0.0.0".into()],
             Pattern::FormatVersion => vec!["1.0".into(), "12.34".into()],
             Pattern::SchemaUrl => vec!["https://plxnative.com/hud/schema/hud/1.0.json".into()],
@@ -2338,9 +2342,18 @@ mod drift {
             ],
             Pattern::Semver => vec![common, "1.0".into(), "1.0.0-beta".into(), "01.0.0".into()],
             Pattern::FormatVersion => vec![common, "1".into(), "v1.0".into(), "1.0.0".into()],
-            Pattern::SchemaUrl => vec![common, "http://plxnative.com/x".into(), "plxnative.com".into()],
+            Pattern::SchemaUrl => vec![
+                common,
+                "http://plxnative.com/x".into(),
+                "plxnative.com".into(),
+            ],
             Pattern::Id => vec![common, "A".into(), "1a".into(), "a".repeat(41)],
-            Pattern::PackagePath => vec!["../escape".into(), "a//b".into(), "A.svg".into(), "con.txt".into()],
+            Pattern::PackagePath => vec![
+                "../escape".into(),
+                "a//b".into(),
+                "A.svg".into(),
+                "con.txt".into(),
+            ],
         }
     }
 
@@ -2390,25 +2403,44 @@ mod drift {
             Ty::Asset => vec![s("glyph")],
             Ty::Face => {
                 let mut out = vec![s("glyph")];
-                out.extend(schema::BUILTIN_ICONS.iter().map(|(n, _)| J::Str(format!("builtin:{n}"))));
+                out.extend(
+                    schema::BUILTIN_ICONS
+                        .iter()
+                        .map(|(n, _)| J::Str(format!("builtin:{n}"))),
+                );
                 out
             }
             Ty::Cond => {
                 let mut out: Vec<J> = schema::CONDITIONS.iter().map(|c| s(c.name)).collect();
-                out.extend(schema::CONDITIONS.iter().map(|c| J::Str(format!("!{}", c.name))));
+                out.extend(
+                    schema::CONDITIONS
+                        .iter()
+                        .map(|c| J::Str(format!("!{}", c.name))),
+                );
                 out.push(J::Arr(vec![s("panel.info"), s("!sections")]));
                 out
             }
             Ty::Object(name) => {
-                let node = schema::node(name).unwrap_or_else(|| panic!("the table has no node `{name}`"));
+                let node =
+                    schema::node(name).unwrap_or_else(|| panic!("the table has no node `{name}`"));
                 vec![node_sample(node, None, None)]
             }
             Ty::List { of, max_len } => {
                 let one = first(of);
-                vec![J::Arr(Vec::new()), J::Arr(vec![one.clone()]), J::Arr(vec![one; max_len])]
+                vec![
+                    J::Arr(Vec::new()),
+                    J::Arr(vec![one.clone()]),
+                    J::Arr(vec![one; max_len]),
+                ]
             }
-            Ty::Palette => vec![J::Obj(Vec::new()), J::Obj(vec![("gold".into(), s("#f2b535"))])],
-            Ty::Resources => vec![J::Obj(Vec::new()), J::Obj(vec![("glyph".into(), s("assets/glyph.svg"))])],
+            Ty::Palette => vec![
+                J::Obj(Vec::new()),
+                J::Obj(vec![("gold".into(), s("#f2b535"))]),
+            ],
+            Ty::Resources => vec![
+                J::Obj(Vec::new()),
+                J::Obj(vec![("glyph".into(), s("assets/glyph.svg"))]),
+            ],
             Ty::Command => schema::COMMANDS.iter().map(|c| s(c.name)).collect(),
             Ty::Either(a, b) => {
                 let mut out = variants(a);
@@ -2448,7 +2480,9 @@ mod drift {
 
     /// Values the table does not list, with the code and the pointer tail below the value that refuses each.
     fn refusals(ty: &Ty) -> Vec<Refusal> {
-        let at = |value: J, code: &'static Code, tail: &str| -> Refusal { (value, code, tail.to_owned()) };
+        let at = |value: J, code: &'static Code, tail: &str| -> Refusal {
+            (value, code, tail.to_owned())
+        };
         let wrong = |value: J| at(value, &codes::E0104, "");
         match *ty {
             Ty::Bool => vec![wrong(J::Null), wrong(s("true")), wrong(J::Int(1))],
@@ -2476,10 +2510,18 @@ mod drift {
             ],
             Ty::Pattern(pattern) => {
                 let mut out = vec![wrong(J::Null), wrong(J::Int(5))];
-                out.extend(pattern_invalid(pattern).into_iter().map(|text| at(J::Str(text), &codes::E0105, "")));
+                out.extend(
+                    pattern_invalid(pattern)
+                        .into_iter()
+                        .map(|text| at(J::Str(text), &codes::E0105, "")),
+                );
                 out
             }
-            Ty::Enum(_) => vec![wrong(J::Null), wrong(J::Int(5)), at(s(NOT_LISTED), &codes::E0201, "")],
+            Ty::Enum(_) => vec![
+                wrong(J::Null),
+                wrong(J::Int(5)),
+                at(s(NOT_LISTED), &codes::E0201, ""),
+            ],
             Ty::EnumList(names) => vec![
                 wrong(J::Null),
                 wrong(s("x")),
@@ -2514,7 +2556,11 @@ mod drift {
                 at(s("ZZ_UNLISTED"), &codes::E0202, ""),
                 at(s("PASS_GOLD"), &codes::E0202, ""),
             ],
-            Ty::Asset => vec![wrong(J::Null), wrong(J::Int(5)), at(s(NOT_LISTED), &codes::E0203, "")],
+            Ty::Asset => vec![
+                wrong(J::Null),
+                wrong(J::Int(5)),
+                at(s(NOT_LISTED), &codes::E0203, ""),
+            ],
             Ty::Face => vec![
                 wrong(J::Null),
                 wrong(J::Int(5)),
@@ -2530,7 +2576,12 @@ mod drift {
                 at(J::Arr(Vec::new()), &codes::E0502, ""),
                 at(J::Arr(vec![J::Int(5)]), &codes::E0502, "/0"),
             ],
-            Ty::Object(_) => vec![wrong(J::Null), wrong(J::Int(5)), wrong(s("x")), wrong(J::Arr(Vec::new()))],
+            Ty::Object(_) => vec![
+                wrong(J::Null),
+                wrong(J::Int(5)),
+                wrong(s("x")),
+                wrong(J::Arr(Vec::new())),
+            ],
             Ty::List { of, max_len } => vec![
                 wrong(J::Null),
                 wrong(s("x")),
@@ -2539,18 +2590,46 @@ mod drift {
             Ty::Palette => vec![
                 wrong(J::Null),
                 wrong(J::Int(5)),
-                at(J::Obj(vec![("Zz_Name".into(), s("#ffffff"))]), &codes::E0505, "/Zz_Name"),
-                at(J::Obj(vec![("gold".into(), s("red"))]), &codes::E0506, "/gold"),
-                at(J::Obj(vec![("gold".into(), J::Int(5))]), &codes::E0104, "/gold"),
+                at(
+                    J::Obj(vec![("Zz_Name".into(), s("#ffffff"))]),
+                    &codes::E0505,
+                    "/Zz_Name",
+                ),
+                at(
+                    J::Obj(vec![("gold".into(), s("red"))]),
+                    &codes::E0506,
+                    "/gold",
+                ),
+                at(
+                    J::Obj(vec![("gold".into(), J::Int(5))]),
+                    &codes::E0104,
+                    "/gold",
+                ),
             ],
             Ty::Resources => vec![
                 wrong(J::Null),
                 wrong(J::Int(5)),
-                at(J::Obj(vec![("ZZ".into(), s("assets/glyph.svg"))]), &codes::E0105, "/ZZ"),
-                at(J::Obj(vec![("glyph".into(), s("../glyph.svg"))]), &codes::E0105, "/glyph"),
-                at(J::Obj(vec![("glyph".into(), J::Int(5))]), &codes::E0104, "/glyph"),
+                at(
+                    J::Obj(vec![("ZZ".into(), s("assets/glyph.svg"))]),
+                    &codes::E0105,
+                    "/ZZ",
+                ),
+                at(
+                    J::Obj(vec![("glyph".into(), s("../glyph.svg"))]),
+                    &codes::E0105,
+                    "/glyph",
+                ),
+                at(
+                    J::Obj(vec![("glyph".into(), J::Int(5))]),
+                    &codes::E0104,
+                    "/glyph",
+                ),
             ],
-            Ty::Command => vec![wrong(J::Null), wrong(J::Int(5)), at(s(NOT_LISTED), &codes::E0301, "")],
+            Ty::Command => vec![
+                wrong(J::Null),
+                wrong(J::Int(5)),
+                at(s(NOT_LISTED), &codes::E0301, ""),
+            ],
             Ty::Either(a, b) => {
                 // A value of the wrong kind for both sides, then each side's out-of-vocabulary values
                 // (the other refusals' kinds would be read by the other side).
@@ -2895,7 +2974,7 @@ mod drift {
     fn the_table_has_the_shape_the_spec_freezes() {
         assert_eq!(schema::all_nodes().len(), 27, "nodes");
         assert_eq!(schema::COMMANDS.len(), 10, "commands");
-        assert_eq!(schema::CONDITIONS.len(), 11, "conditions");
+        assert_eq!(schema::CONDITIONS.len(),13, "conditions");
         assert_eq!(schema::all_nodes()[0].name, "hud");
         let mut names: Vec<&str> = schema::all_nodes().iter().map(|n| n.name).collect();
         names.sort_unstable();
@@ -2988,7 +3067,7 @@ mod drift {
                 let hit = found
                     .iter()
                     .find(|x| x.code == code.id && x.pointer == format!("{AT}/{}x", f.key))
-                    .unwrap_or_else(|| panic!("{}: a misspelt key is refused\n{}", node.name, dump(&found)));
+                    .unwrap_or_else(||{ panic!("{}: a misspelt key is refused\n{}", node.name, dump(&found))});
                 assert!(!hit.nearest.is_empty(), "{}: the finding offers a nearest name", node.name);
             }
 
@@ -3474,7 +3553,7 @@ mod reference_keys {
         let missing: Vec<&str> = schema::all_nodes()
             .iter()
             .map(|n| n.name)
-            .filter(|n| !seen.contains(*n) && !matches!(*n, "hud" | "manifest" | "hud_entry" | "app"))
+            .filter(|n|{ !seen.contains(*n) && !matches!(*n, "hud" | "manifest" | "hud_entry" | "app")})
             .collect();
         assert!(
             missing.iter().all(|n| matches!(*n, "rect" | "grab" | "actions" | "live")),

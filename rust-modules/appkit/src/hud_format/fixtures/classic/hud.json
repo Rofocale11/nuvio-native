@@ -34,6 +34,22 @@
               { "text": { "bind": "item.start", "size": "CAPTION", "leading": 1, "ink": "TEXT_SECONDARY" } }
             ] } } }
       ] },
+      { "id": "cast", "when": "panel.cast", "cells": [
+        { "align": "start", "rect": { "ink": "PANEL_TOP", "radius": 28, "pad": 28, "bleed": 16, "cells": [
+          { "align": "start", "vstack": { "gap": 0, "w": "fill", "cells": [
+            { "strip": { "bind": "cast", "w": "fill", "card_w": 176, "card_h": 176, "gap": 24, "radius": 88,
+              "focus": "ring", "label_align": "leading",
+              "card": {
+                "art": { "bind": "item.thumb", "crop": "cover" },
+                "below_gap": 12,
+                "below": [
+                  { "text": { "bind": "item.title", "size": "CAPTION", "bold": false, "leading": 34, "max_lines": 1,
+                              "ink": { "value": "TEXT_SECONDARY", "if": { "item.focused": "TEXT_PRIMARY" } } } },
+                  { "text": { "bind": "item.start", "size": "CAPTION", "leading": 12, "ink": "TEXT_SECONDARY" } }
+                ] } } }
+          ] } }
+        ] } }
+      ] },
       { "id": "info", "when": "panel.info", "cells": [
         { "align": "start", "rect": { "ink": "PANEL_TOP", "radius": 28, "pad": 28, "bleed": 16, "h": 236, "gap": 34, "cells": [
           { "align": "start", "image": { "bind": "info.still", "w": 320, "h": 180, "radius": 16 } },
@@ -50,10 +66,11 @@
           ] } }
         ] } }
       ] },
-      { "id": "tabs", "gap_before": { "value": 7, "if": { "panel.chapters": 42, "panel.info": 45 } }, "cells": [
+      { "id": "tabs", "gap_before": { "value": 7, "if": { "panel.chapters": 42, "panel.info": 45, "panel.cast": 42 } }, "cells": [
         { "align": "start", "segment": { "id": "tabs", "gap": "SM", "items": [
           { "id": "tab_info", "command": "toggle_section", "section": "info", "widget": "pill", "size": 64 },
-          { "id": "tab_chapters", "command": "toggle_section", "section": "chapters", "when": "chapters.present", "widget": "pill", "size": 64 }
+          { "id": "tab_chapters", "command": "toggle_section", "section": "chapters", "when": "chapters.present", "widget": "pill", "size": 64 },
+          { "id": "tab_cast", "command": "toggle_section", "section": "cast", "when": "cast.present", "widget": "pill", "size": 64 }
         ] } }
       ] }
     ],

@@ -10,17 +10,17 @@
 //! because the app's snapshot is a frame old by then.
 use super::caption_rise::CaptionRise;
 use super::classic::fmt_time;
-use super::geometry::{GROUP_ROW, GROUP_SECTION, GROUP_STRIP, MAX_ROW_ITEMS};
+use super::command::Section;
+use super::geometry::{GROUP_CAST,GROUP_ROW, GROUP_SECTION, GROUP_STRIP, MAX_ROW_ITEMS};
 use super::model::HudModel;
 use super::state::*;
 use crate::knob_spring::KnobSpring;
-use super::command::Section;
 use plx_machine::machine::{EntryId, GroupId, PresentHandle, Tick};
 use plx_ui::cards::Shelf;
 use plx_ui::containers::modal::PopoverMotion;
 use plx_ui::theme;
 use std::ffi::CString;
-use std::os::raw::{c_int};
+use std::os::raw::c_int;
 use std::sync::atomic::Ordering::Relaxed;
 
 /// **The transport's two clocks, rasterised AHEAD of the draw's back-buffer wait.**
@@ -160,11 +160,15 @@ pub struct HudMotion {
     /// the screen's tick steps (`Shelf::on`), so the shelf is held here with the rest of the HUD's motion and a
     /// draw only paints it. Built by [`strip`](Self::strip) on first use.
     strip: Option<Shelf>,
+    // Fork Nuvio: the cast strip's Shelf, held apart from the chapters one so both
+    // sections may stand open at once (built by `strip_cast` on first use).
+    cast_strip: Option<Shelf>,
     /// **Each section's appear spring**, the shared `PopoverMotion` the panels' surfaces ran (Chapters, then Info;
     /// [`section_index`]): at 1 when the section is up and at rest, `0` when it is not, and in between while it
     /// opens or fades. LOGICAL state like the Shelf's springs, stepped by [`step_appear`](Self::step_appear) from
     /// the screen's tick and only read by a draw. Its target follows `HudState::sections` ([`follow`](Self::follow)).
-    appear: [PopoverMotion; 2],
+    // Fork Nuvio: three springs — Cast is the third section.
+    appear: [PopoverMotion; 3],
     /// **How far the PAGE is up**: one more `PopoverMotion`, aimed at `1` while ANY section is wanted and at `0`
     /// otherwise, so a switch from one section to the other keeps it at `1` (the two section springs do not sum to
     /// `1`: the rising one holds a frame). What the draw moves the transport's bands on, in a package whose
@@ -174,16 +178,16 @@ pub struct HudMotion {
     page: PopoverMotion,
     /// The sections the springs were last told are open (`StateKey::open` bits).
     wants: u8,
-    /// **The focus a section had when it was put away**, per section (Chapters' card, Info's button): a section
+    /// **The focus a section had when it was put away**, per section (Chapters' card, Info's button, Cast's card): a section
     /// fading out paints it, as the panels drew from their own cursor, though the page's focus has already moved
     /// to the control that opened it. Set by [`hold_focus`](Self::hold_focus) at the dismissal, `None` while the
     /// section is open or had no focus, and cleared when it opens again or has gone. It is paint only: a closing
     /// section registers no stop and answers no key.
-    held: [Option<usize>; 2],
+    held: [Option<usize>; 3],
     /// **The frame (`Tick::ms`) a section was dismissed on**, per section: its spring takes no step on that frame
     /// ([`step_appear`](Self::step_appear)). A panel's surface stepped its spring ahead of the frame's keys, so the
     /// frame a BACK landed on drew the card whole and the fade began on the next; the page steps after its keys.
-    dismissed: [Option<u32>; 2],
+    dismissed: [Option<u32>; 3],
     /// **How far the captions have risen to stand clear of an open section** ([`super::caption_rise`]): the
     /// limit's own springs, stepped beside the appear springs so both start on the same frame.
     caption: CaptionRise,
@@ -194,11 +198,14 @@ fn section_index(section: Section) -> usize {
     match section {
         Section::Chapters => 0,
         Section::Info => 1,
+        // Fork Nuvio: the cast section's spring is third, after Chapters and Info.
+        Section::Cast => 2,
     }
 }
 
 /// Both sections, in spring order.
-const SECTIONS: [Section; 2] = [Section::Chapters, Section::Info];
+// Fork Nuvio: three sections now — Cast joins Chapters and Info.
+const SECTIONS: [Section; 3] = [Section::Chapters, Section::Info, Section::Cast];
 
 impl Default for HudMotion {
     fn default() -> Self {
@@ -224,11 +231,12 @@ impl HudMotion {
             preview: crate::scrub_preview::ScrubPreview::new(),
             spring: KnobSpring::new(),
             strip: None,
-            appear: [PopoverMotion::at(0.0); 2],
+            cast_strip: None,
+            appear: [PopoverMotion::at(0.0); 3],
             page: PopoverMotion::at(0.0),
             wants: 0,
-            held: [None; 2],
-            dismissed: [None; 2],
+            held: [None; 3],
+            dismissed: [None; 3],
             caption: CaptionRise::new(),
         }
     }
@@ -281,12 +289,13 @@ impl HudMotion {
     /// **Take every section away at once**, nothing composited of them again (`PopoverMotion::at(0.0)`, the jump
     /// `ModalStack::hide` makes): a failed playback, a new film, the page leaving. The strip's Shelf goes with them.
     pub fn cut_sections(&mut self) {
-        self.appear = [PopoverMotion::at(0.0); 2];
+        self.appear = [PopoverMotion::at(0.0); 3];
         self.page = PopoverMotion::at(0.0);
         self.wants = 0;
-        self.held = [None; 2];
-        self.dismissed = [None; 2];
+        self.held = [None; 3];
+        self.dismissed = [None; 3];
         self.strip = None;
+        self.cast_strip = None;
         self.caption.cut();
     }
 
@@ -319,6 +328,8 @@ impl HudMotion {
         let own = match section {
             Section::Chapters => GROUP_STRIP,
             Section::Info => GROUP_SECTION,
+            // Fork Nuvio: the cast strip's own group, like the chapters strip's.
+            Section::Cast => GROUP_CAST,
         };
         self.held[section_index(section)] = (focus == own).then(|| usize::try_from(btn).ok()).flatten();
     }
@@ -337,6 +348,11 @@ impl HudMotion {
     /// The button the closing Info card paints as focused, if it fades with one.
     pub fn held_button(&self) -> Option<usize> {
         self.held[section_index(Section::Info)]
+    }
+
+    // Fork Nuvio: the cast card the closing cast strip paints as focused, if it fades with one.
+    pub fn held_cast_card(&self) -> Option<usize> {
+        self.held[section_index(Section::Cast)]
     }
 
     /// Step the sections' appear springs, once per frame from the screen's tick and never from a draw. A frame is
@@ -368,6 +384,12 @@ impl HudMotion {
         }
         if faded(&self.appear[section_index(Section::Chapters)]) && self.wants & Section::Chapters.open_bit() == 0 {
             self.strip = None;
+        }
+        // Fork Nuvio: the cast strip's Shelf is forgotten with its section, likewise.
+        if faded(&self.appear[section_index(Section::Cast)])
+            && self.wants & Section::Cast.open_bit() == 0
+        {
+            self.cast_strip = None;
         }
     }
 
@@ -457,6 +479,42 @@ impl HudMotion {
     /// resuming the last opening's scroll.
     pub fn drop_strip(&mut self) {
         self.strip = None;
+    }
+
+    // Fork Nuvio: the cast strip's Shelf, built and held exactly as the chapters
+    // strip's is (own Shelf, so both sections may stand open at once).
+    pub fn strip_cast(&mut self, entry: EntryId, geo: &super::strip::Geometry) -> &mut Shelf {
+        // Fork Nuvio: cast cards animate like the detail page's Cast & Crew shelf
+        // (`RowStyle::CAST`): the stronger 1.13 pop, circular tiles, centred labels
+        // and no growing seat — over this strip's own geometry, rim and label drop.
+        let mut style = geo.style();
+        style.focus_scale = plx_ui::cards::RowStyle::CAST.focus_scale;
+        style.circular = plx_ui::cards::RowStyle::CAST.circular;
+        style.seat_grows = plx_ui::cards::RowStyle::CAST.seat_grows;
+        style.label_start = plx_ui::cards::RowStyle::CAST.label_start;
+        // Fork Nuvio: and no rim — the chapters strip's white focus rim stays off
+        // the cast cards (the detail shelf's circles carry none either).
+        style.rim = None;
+        let same = |s: &Shelf| s.entry() == entry && *s.style() == style;
+        if !self.cast_strip.as_ref().is_some_and(same) {
+            self.cast_strip =
+                Some(Shelf::new(entry, style).cull_margin(super::strip::STRIP_CULL_MARGIN));
+        }
+        self.cast_strip
+            .as_mut()
+            .expect("the cast strip's shelf was just built")
+    }
+
+    /// The cast strip's Shelf as it is, for a read that must not build one (the screen's `Focusable` and its stops).
+    /// `None` until [`strip_cast`](Self::strip_cast) has built it, which the screen does when the Cast section opens.
+    pub fn cast_strip_shelf(&self) -> Option<&Shelf> {
+        self.cast_strip.as_ref()
+    }
+
+    /// Forget the cast strip's Shelf: the Cast section closed, so the next opening builds one at rest rather than
+    /// resuming the last opening's scroll.
+    pub fn drop_cast_strip(&mut self) {
+        self.cast_strip = None;
     }
 
     /// Step the control row's focus pop AND the resume clock — once per FRAME, from the player

@@ -79,7 +79,9 @@ pub struct HudModel {
     /// ([`super::command::HudCommand::enabled`]).
     pub controls: super::state::Controls,
     /// `plx_appkit::chapters_panel::has_chapters(meta)`: the playing item has chapters.
-    pub chapters: bool,
+    pub chapters: bool,/// Fork Nuvio: `plx_appkit::chapters_panel::has_cast(meta)` — the playing item has cast
+    /// credits (the Cast panel's presence axis, `cast.present`).
+    pub cast: bool,
     /// `plx_appkit::info_panel::detail_rk(meta).is_some()`: the playing item has a ratingKey to
     /// open the page of (`go_to_detail`).
     pub detail: bool,
@@ -121,7 +123,7 @@ impl Default for HudModel {
             sub_tone: SubtitleTone::default(),
             sub_sel: -1,
             controls: super::state::Controls::NONE,
-            chapters: false,
+            chapters: false,cast: false,
             detail: false,
             skip_secs: 10,
             stats: false,

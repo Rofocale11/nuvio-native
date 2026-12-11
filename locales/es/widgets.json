@@ -108,6 +108,7 @@
     "many": "{count} pistas",
     "other": "{count} pistas"
   },
+  "widgets.player.cast": "Reparto",
   "widgets.tracks.count_detail": {
     "one": "{description} · {count} pista",
     "many": "{description} · {count} pistas",

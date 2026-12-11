@@ -330,7 +330,7 @@ fn chapter_frame_content(compiled: &Compiled, focused: bool, name: &str, episode
         btn: 0, tab: 0, open: OPEN_CHAPTERS, now: 1_000, transport: true, measure: &FM, meta: store.view() };
     let focus = FocusRead { current: focused.then_some(plx_machine::machine::FocusKey {
         entry: EntryId(0), elem: crate::player_hud::state::ELEM_CHAPTER_BASE }), ..FocusRead::default() };
-    census(|| with_df_focus(focus, |df| assert!(draw(compiled, &frame, df, &mut row, Painter::root()))))
+    census(||{ with_df_focus(focus, |df|{ assert!(draw(compiled, &frame, df, &mut row, Painter::root()))})})
 }
 
 #[test]
@@ -403,10 +403,10 @@ fn a_decorative_cell_below_a_chapter_is_compiled_and_painted() {
 fn interactive_card_descendants_are_rejected_with_a_focus_explanation() {
     for kind in ["segment", "actions", "playbar", "strip"] {
         let node = match kind {
-            "segment" => r#"{ "segment": { "id": "hidden_controls", "items": [{ "id": "dead", "command": "open_more", "widget": "disc", "size": 32, "rest": "bare" }] } }"#,
-            "actions" => r#"{ "actions": { "item_h": 32, "min_w": 80, "items": [{ "id": "dead", "command": "open_more", "widget": "button", "size": 32, "rest": "bare" }] } }"#,
-            "playbar" => r#"{ "playbar": { "w": 80, "thickness": 4, "fill": "gold", "track": "HAIRLINE", "clock_size": "MICRO" } }"#,
-            _ => r#"{ "strip": { "bind": "chapters", "w": 80, "card_w": 40, "card_h": 20, "card": { "art": { "bind": "item.thumb", "crop": "cover" } } } }"#,
+            "segment" =>{ r#"{ "segment": { "id": "hidden_controls", "items": [{ "id": "dead", "command": "open_more", "widget": "disc", "size": 32, "rest": "bare" }] } }"#}
+            "actions" =>{ r#"{ "actions": { "item_h": 32, "min_w": 80, "items": [{ "id": "dead", "command": "open_more", "widget": "button", "size": 32, "rest": "bare" }] } }"#}
+            "playbar" =>{ r#"{ "playbar": { "w": 80, "thickness": 4, "fill": "gold", "track": "HAIRLINE", "clock_size": "MICRO" } }"#}
+            _ =>{ r#"{ "strip": { "bind": "chapters", "w": 80, "card_w": 40, "card_h": 20, "card": { "art": { "bind": "item.thumb", "crop": "cover" } } } }"#}
         };
         let text = REFERENCE.replace(r#""below": ["#, &format!(r#""below": [{node},"#));
         let parsed = crate::hud_format::fixtures::parse(text.as_bytes());
@@ -483,15 +483,15 @@ fn content_geometry_focus_and_pair_availability_are_independent() {
     for pair in [false, true] {
         for episode in [false, true] {
             let slot = ControlSlot::Discs(if pair { Controls { previous: true, next: true } } else { Controls::NONE });
-            let state = compiled.lookup_content(0, crate::hud_format::Slot::Discs, false, pair, episode, false).unwrap();
+            let state = compiled.lookup_content(0, crate::hud_format::Slot::Discs, false,false, pair, episode, false).unwrap();
             assert_eq!(state.control("prev").is_some(), pair, "pair={pair} episode={episode}");
-            let sized = crate::player_hud::geometry::geometry_content(&numeric, 0, slot, false, episode, false);
+            let sized = crate::player_hud::geometry::geometry_content(&numeric, 0, slot, false,false, episode, false);
             assert_eq!(sized.playbar.h, if episode { 12.0 } else { 6.0 });
-            let geo = crate::player_hud::geometry::geometry_content(&compiled, 0, slot, false, episode, false);
+            let geo = crate::player_hud::geometry::geometry_content(&compiled, 0, slot, false,false, episode, false);
             assert_eq!(geo.playbar.w > 0.0, episode);
             let index = state.row_ids.iter().position(|id| id.as_deref() == Some("more")).unwrap();
             assert_eq!(geo.items[index], Some(state.control("more").unwrap().rect));
-            let order = crate::player_hud::travel::order_content(&compiled, 0, slot, false, episode, false);
+            let order = crate::player_hud::travel::order_content(&compiled, 0, slot, false,false, episode, false);
             assert_eq!(order.groups().contains(&GROUP_SCRUB), episode, "focus and drawing select the same content state");
         }
     }

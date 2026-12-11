@@ -33,6 +33,8 @@
 //! all twelve from `classic.plxhud` and `reference.plxhud` over all fourteen languages, every state and
 //! slot (420 rows), and asserts each is attained by the pair the constant names, so a layout change that moves
 //! one fails until someone re-measures.
+//! Fork Nuvio: sixteen ceilings over 1008 rows now (four classes, the cast axis); the fork
+//! pairs are host-computed (`gpu: 0.0`) until the television re-runs them.
 //!
 //! **A strip is priced by what its Shelf paints at rest.** The chapters strip's cards are
 //! `card_row::most_painted_at_rest` (`emit_strip`): the most cards the row paints at any resting scroll (scroll
@@ -49,7 +51,9 @@
 //! `blended_px` moves with the language, and Up Next's still is as wide as the Next pill, so `texture_bytes` does
 //! too: the English figure of a state is not the television's in Polish. Seven pairs attain the twelve maxima (no
 //! six do: `seven_pairs_attain_the_twelve_maxima_and_no_six_rows_do`), all run with `--guest --mock` on the
-//! dev TV (`ARM_PROFILE=release`, debug flavour) on an item that is an episode with chapters. Cost is the
+//! dev TV (`ARM_PROFILE=release`, debug flavour) on an item that is an episode with chapters.
+//! Fork Nuvio: eight pairs attain the sixteen maxima now; the minimal-cover claim is not
+//! re-made for the host-computed cast pairs (see the pairs test). Cost is the
 //! compiler's: draw ops, glyph runs, texture bytes, blended px; GPU_ACTIVE is the mean in M cycles a frame
 //! over the HWCNT boot (a pacing boot is separate, HWCNT serializes the GPU). No chapter strip of PR8's runs
 //! had thumbnails (they drew blank cards), which is why their figures, 5.23, 4.72 and 4.92, are replaced by
@@ -83,10 +87,9 @@
 //!
 //! Pure: no IO, no global. [`over`] and [`state_cost`] take plain values, so the television can ask the same
 //! question of a compiled state at selection (never in a frame) and the lint asks it of every state.
-
-use super::compile::{Compiled, CompiledState, Cost};
 #[cfg(test)]
 use super::compile::SkipKind;
+use super::compile::{Compiled, CompiledState, Cost};
 use super::lint::{ctx_in, slot_name, state_name, states_of, LintLang};
 use super::{codes, Finding};
 
@@ -94,46 +97,55 @@ use super::{codes, Finding};
 // The twelve ceilings
 // ---------------------------------------------------------------------------------------------------
 
-/// **Compact, draw ops: 13**, from the reference's compact episode with chapters, Discs slot, English (pair 1 of
-/// the television's seven; all eleven languages tie, and classic's compact states are 9 to 10).
-pub const MAX_COMPACT_DRAW_OPS: usize = 13;
-/// **Compact, glyph runs: 9**, from classic's Up Next, an episode, Dutch (pair 2; the count does not move with
-/// the language, all eleven tie, and a film ties too).
-pub const MAX_COMPACT_GLYPH_RUNS: usize = 9;
+/// **Compact, draw ops: 14**, from the reference's compact episode with chapters, Discs slot, English, cast
+/// present (pair 1; was 13 cast-absent, the television's pair 1 — Fork Nuvio: the cast disc is one more op).
+pub const MAX_COMPACT_DRAW_OPS: usize = 14;
+/// **Compact, glyph runs: 10**, from classic's compact movie, Up Next slot, Polish, cast present (pair 3;
+/// was 9 cast-absent, pair 2 — Fork Nuvio: the cast pill's label is one more run).
+pub const MAX_COMPACT_GLYPH_RUNS: usize = 10;
 /// **Compact, texture bytes: 256120**, from classic's Up Next, an episode, Dutch (pair 2): the still is 16:9 and
 /// as wide as the Next pill, which follows its label, so Dutch's 337 x 190 is the largest of the eleven
 /// (English's 243 x 137 is 133164).
 pub const MAX_COMPACT_TEXTURE_BYTES: u64 = 256_120;
-/// **Compact, blended px: 985088**, from classic's Up Next, an episode, Polish (pair 3; only Polish attains it).
-pub const MAX_COMPACT_BLENDED_PX: u64 = 985_088;
+/// **Compact, blended px: 994432**, from classic's compact movie, Up Next slot, Polish, cast present (pair 3;
+/// was 985088 cast-absent — Fork Nuvio).
+pub const MAX_COMPACT_BLENDED_PX: u64 = 994_432;
 
-/// **One section, draw ops: 55**, from the reference's Chapters, an episode, Discs slot, English (pair 4; all
-/// eleven languages tie): the strip priced at ten cards, four ops each, and the rest of the state.
-pub const MAX_ONE_SECTION_DRAW_OPS: usize = 55;
-/// **One section, glyph runs: 25**, from the reference's Chapters, an episode, Discs slot, English (pair 4; all
-/// eleven languages tie, and a film ties): ten cards, two texts each, and the rest of the state.
-pub const MAX_ONE_SECTION_GLYPH_RUNS: usize = 25;
-/// **One section, texture bytes: 1306368**, from classic's Chapters, an episode, Discs slot, English (pair 5; all
-/// eleven languages tie): seven strip cards of 288 x 162 at 4 bytes, and no discs: while a section is open
-/// classic's transport bands are off (`when: "!sections"`).
-pub const MAX_ONE_SECTION_TEXTURE_BYTES: u64 = 1_306_368;
-/// **One section, blended px: 1395492**, from classic's Info, Discs slot, Belarusian (pair 6, the costliest state
-/// on the television at 7.02 M GPU cycles a frame; only Belarusian attains it, English is 1383936).
-pub const MAX_ONE_SECTION_BLENDED_PX: u64 = 1_395_492;
+/// **One section, draw ops: 56**, from the reference's Chapters, cast present, Discs slot, English (pair 4;
+/// was 55 cast-absent — Fork Nuvio: the cast disc rides the row under the open section).
+pub const MAX_ONE_SECTION_DRAW_OPS: usize = 56;
+/// **One section, glyph runs: 26**, from the reference's Cast, an episode, Discs slot, English (pair 6 — Fork
+/// Nuvio: eleven priced cast cards, two texts each, and the rest of the state).
+pub const MAX_ONE_SECTION_GLYPH_RUNS: usize = 26;
+/// **One section, texture bytes: 1476672**, from the reference's Cast, an episode, Discs slot, English (pair 6 —
+/// Fork Nuvio: eleven priced cast cards of 176 x 176 at 4 bytes; was classic Chapters' 1306368 cast-absent).
+pub const MAX_ONE_SECTION_TEXTURE_BYTES: u64 = 1_476_672;
+/// **One section, blended px: 1448000**, from classic's Cast, cast present, Discs slot, Catalan (pair 5 —
+/// Fork Nuvio: the filled Info-style panel the cast row stands in; 1557120 while it carried its heading).
+pub const MAX_ONE_SECTION_BLENDED_PX: u64 = 1_448_000;
 
-/// **Two sections, draw ops: 62**, from the reference's Chapters and Info, an episode, Discs slot, English (pair
-/// 7, the only two-section package; all eleven languages tie).
-pub const MAX_TWO_SECTIONS_DRAW_OPS: usize = 62;
-/// **Two sections, glyph runs: 32**, from the reference's Chapters and Info, an episode, English (pair 7; all
-/// eleven languages tie, and a film ties).
-pub const MAX_TWO_SECTIONS_GLYPH_RUNS: usize = 32;
-/// **Two sections, texture bytes: 970944**, from the reference's Chapters and Info, an episode, English (pair 7;
-/// all eleven languages tie): ten strip cards of 192 x 84 and the 28 px "now playing" icon, 67648 bytes each, the
-/// Info still of 292 x 164 and the transport's discs and icons (102912, the compact state's).
-pub const MAX_TWO_SECTIONS_TEXTURE_BYTES: u64 = 970_944;
-/// **Two sections, blended px: 1592851**, from the reference's Chapters and Info, an episode, English (pair 7;
-/// all eleven languages tie, and a film ties).
-pub const MAX_TWO_SECTIONS_BLENDED_PX: u64 = 1_592_851;
+/// **Two sections, draw ops: 90**, from the reference's Chapters and Cast, an episode, Discs slot, English
+/// (pair 7 — Fork Nuvio: two priced strips at once; was 62 for Chapters+Info, the television's pair 7).
+pub const MAX_TWO_SECTIONS_DRAW_OPS: usize = 90;
+/// **Two sections, glyph runs: 47**, from the reference's Chapters and Cast, an episode, English (pair 7 —
+/// Fork Nuvio; was 32).
+pub const MAX_TWO_SECTIONS_GLYPH_RUNS: usize = 47;
+/// **Two sections, texture bytes: 2337472**, from the reference's Chapters and Cast, an episode, English
+/// (pair 7 — Fork Nuvio: both strips' priced cards at once; was 970944).
+pub const MAX_TWO_SECTIONS_TEXTURE_BYTES: u64 = 2_337_472;
+/// **Two sections, blended px: 1746643**, from the reference's Chapters and Cast, an episode, English (pair 7 —
+/// Fork Nuvio; was 1592851).
+pub const MAX_TWO_SECTIONS_BLENDED_PX: u64 = 1_746_643;
+
+/// Fork Nuvio: **Three sections** — only the inline reference can open all three at once, so every
+/// three-section ceiling is pair 8's cost (Chapters+Info+Cast, an episode, Discs, English), host-computed.
+/// The television has not run the cast states under HWCNT (their pairs carry `gpu: 0.0`); the fork nonetheless
+/// accepts these host-computed ceilings as its cast calibration basis (owner decision after TV-testing the
+/// panel), so no re-measure is tracked for them.
+pub const MAX_THREE_SECTIONS_DRAW_OPS: usize = 63;
+pub const MAX_THREE_SECTIONS_GLYPH_RUNS: usize = 32;
+pub const MAX_THREE_SECTIONS_TEXTURE_BYTES: u64 = 981_760;
+pub const MAX_THREE_SECTIONS_BLENDED_PX: u64 = 1_592_851;
 
 // ---------------------------------------------------------------------------------------------------
 // Classes, ceilings, the comparison
@@ -148,6 +160,8 @@ pub enum Class {
     OneSection,
     /// both sections open
     TwoSections,
+    /// Fork Nuvio: all three sections open (only an inline package can reach it)
+    ThreeSections,
 }
 
 impl Class {
@@ -156,7 +170,8 @@ impl Class {
         match open.count_ones() {
             0 => Class::Compact,
             1 => Class::OneSection,
-            _ => Class::TwoSections,
+            2 => Class::TwoSections,
+            _ => Class::ThreeSections,
         }
     }
 
@@ -166,6 +181,7 @@ impl Class {
             Class::Compact => "compact",
             Class::OneSection => "one-section",
             Class::TwoSections => "two-sections",
+            Class::ThreeSections => "three-sections",
         }
     }
 }
@@ -199,6 +215,12 @@ pub const fn ceiling(class: Class) -> Ceiling {
             glyph_runs: MAX_TWO_SECTIONS_GLYPH_RUNS,
             texture_bytes: MAX_TWO_SECTIONS_TEXTURE_BYTES,
             blended_px: MAX_TWO_SECTIONS_BLENDED_PX,
+        },
+        Class::ThreeSections => Ceiling {
+            draw_ops: MAX_THREE_SECTIONS_DRAW_OPS,
+            glyph_runs: MAX_THREE_SECTIONS_GLYPH_RUNS,
+            texture_bytes: MAX_THREE_SECTIONS_TEXTURE_BYTES,
+            blended_px: MAX_THREE_SECTIONS_BLENDED_PX,
         },
     }
 }
@@ -276,7 +298,8 @@ pub(super) fn check(lang: &LintLang, compiled: &Compiled, out: &mut Vec<Finding>
         let tops = heaviest
             .top_contributors()
             .iter()
-            .map(|c| format!("{} (blended_px {}, texture_bytes {}, glyph_runs {})", heaviest.origin(c.op), c.blended_px, c.texture_bytes, c.glyph_runs))
+            .map(|c| { format!("{} (blended_px {}, texture_bytes {}, glyph_runs {})", heaviest.origin(c.op), c.blended_px, c.texture_bytes, c.glyph_runs)
+            })
             .collect::<Vec<_>>()
             .join("; ");
         out.push(
@@ -352,7 +375,8 @@ pub(super) fn collapse_lines(per_lang: Vec<Vec<StateCostLine>>) -> Vec<StateCost
     let mut out = Vec::new();
     for i in 0..states {
         let first = &per_lang[0][i];
-        let shared = per_lang.iter().all(|lang| (&lang[i].state, lang[i].slot, &lang[i].cost) == (&first.state, first.slot, &first.cost));
+        let shared = per_lang.iter().all(|lang| { (&lang[i].state, lang[i].slot, &lang[i].cost) == (&first.state, first.slot, &first.cost)
+        });
         if shared {
             out.push(StateCostLine { lang: None, ..first.clone() });
         } else {
@@ -400,10 +424,10 @@ mod tests {
     use plx_base::fontcov::advances::ShippedMeasure;
 
     use super::*;
-    use crate::hud_format::compile::{compile, CompileCtx, Compiled, DrawOp, OPEN_CHAPTERS, OPEN_INFO};
+    use crate::hud_format::compile::{compile, CompileCtx, Compiled, DrawOp, OPEN_CAST, OPEN_CHAPTERS, OPEN_INFO};
     use crate::hud_format::lint::LintLang;
-    use crate::hud_format::Finding;
     use crate::hud_format::reach::Slot;
+    use crate::hud_format::Finding;
 
     const CLASSIC: &str = include_str!("fixtures/classic/hud.json");
     const REFERENCE: &str = include_str!("fixtures/reference/hud.json");
@@ -452,19 +476,40 @@ mod tests {
     /// (package, state, language) that attains the twelve maxima. Pairs 4, 5 and 7 are the runs walked to a
     /// scrolled rest, where the Shelf paints the priced ten (reference) and seven (classic) cards; their runs at
     /// scroll 0 (nine and six cards: 5.09, 5.10, 4.87) are not the priced count and are not here.
-    const PAIRS: [Pair; 7] = [
-        Pair { n: 1, package: "reference", state: "compact", slot: "discs", lang: "en", gpu: 3.72, cards: None, cost: [13, 4, 102_912, 838_253] },
-        Pair { n: 2, package: "classic", state: "compact", slot: "up_next", lang: "nl", gpu: 5.44, cards: None, cost: [10, 9, 256_120, 978_752] },
-        Pair { n: 3, package: "classic", state: "compact", slot: "up_next", lang: "pl", gpu: 5.50, cards: None, cost: [10, 9, 215_064, 985_088] },
-        Pair { n: 4, package: "reference", state: "chapters", slot: "discs", lang: "en", gpu: 5.15, cards: Some(10), cost: [55, 25, 963_712, 1_274_323] },
-        Pair { n: 5, package: "classic", state: "chapters", slot: "discs", lang: "en", gpu: 5.18, cards: Some(7), cost: [25, 16, 1_306_368, 919_296] },
-        Pair { n: 6, package: "classic", state: "info", slot: "discs", lang: "be", gpu: 7.02, cards: None, cost: [10, 14, 230_400, 1_395_492] },
-        Pair { n: 7, package: "reference", state: "chapters+info", slot: "discs", lang: "en", gpu: 5.17, cards: Some(10), cost: [62, 32, 970_944, 1_592_851] },
+    // Fork Nuvio: pair 2 keeps its television figure at the cast-ABSENT state
+    // (`,no-cast`); pairs 1 and 3-8 are the cast-present states attaining the new maxima,
+    // host-computed from the compiler's model with `gpu: 0.0` (no HWCNT figure; accepted by owner
+    // decision as the fork's cast basis — see the three-section constants' note). Pair 3 keeps
+    // its slot as the compact glyph/blended source (cast-present Polish); pairs 4-7 are
+    // likewise the cast-present successors of the television's 4-7. The original seven's
+    // television figures survive only in the module doc's history table above; `EARLIER`
+    // holds four PR8 runs.
+    const PAIRS: [Pair; 8] = [
+        Pair { n: 1, package: "reference", state: "compact", slot: "discs", lang: "en", gpu: 0.0, cards: None, cost: [14, 4, 113_728, 838_253] },
+        Pair { n: 2, package: "classic", state: "compact,no-cast", slot: "up_next", lang: "nl", gpu: 5.44, cards: None, cost: [10, 9, 256_120, 978_752] },
+        Pair { n: 3, package: "classic", state: "compact,movie", slot: "up_next", lang: "pl", gpu: 0.0, cards: None, cost: [11, 10, 215_064, 994_432] },
+        Pair { n: 4, package: "reference", state: "chapters", slot: "discs", lang: "en", gpu: 0.0, cards: Some(10), cost: [56, 25, 974_528, 1_274_323] },
+        Pair { n: 5, package: "classic", state: "cast", slot: "discs", lang: "ca", gpu: 0.0, cards: Some(10), cost: [36, 23, 1_239_040, 1_448_000] },
+        Pair { n: 6, package: "reference", state: "cast", slot: "discs", lang: "en", gpu: 0.0, cards: Some(11), cost: [48, 26, 1_476_672, 1_310_573] },
+        Pair { n: 7, package: "reference", state: "chapters+cast", slot: "discs", lang: "en", gpu: 0.0,
+            cards: Some(11),
+            cost: [90, 47, 2_337_472, 1_746_643],
+        },
+        // Fork Nuvio: the reference cast band is gated `!panel.info`, so in the
+        // three-open state it draws nothing — this row is Chapters+Info plus the cast disc.
+        Pair {
+            n: 8,
+            package: "reference",
+            state: "chapters+info+cast",
+            slot: "discs",
+            lang: "en",
+            gpu: 0.0, cards: Some(10), cost: [63, 32, 981_760, 1_592_851] },
     ];
 
     /// The pair each constant's doc names as its source, per class and term (draw ops, glyph runs, texture bytes,
     /// blended px).
-    const SOURCES: [(Class, [u8; 4]); 3] = [(Class::Compact, [1, 2, 2, 3]), (Class::OneSection, [4, 4, 5, 6]), (Class::TwoSections, [7; 4])];
+    const SOURCES: [(Class, [u8; 4]); 4] = [(Class::Compact, [1, 3, 2, 3]), (Class::OneSection, [4, 6, 6, 5]), (Class::TwoSections, [7; 4]),
+        (Class::ThreeSections, [8; 4]),];
 
     /// One state of one package in one language, as the lint costs it.
     struct Row {
@@ -485,7 +530,8 @@ mod tests {
         for (package, text) in PACKAGES {
             for lang in LintLang::shipped() {
                 for s in compile_in(text, &lang).states() {
-                    let strip = s.ops.iter().filter_map(|op| if let DrawOp::Strip { visible, .. } = op { Some(*visible) } else { None }).max().unwrap_or(0);
+                    let strip = s.ops.iter().filter_map(|op| { if let DrawOp::Strip { visible, .. } = op { Some(*visible) } else { None }
+                        }).max().unwrap_or(0);
                     rows.push(Row { package, lang: lang.tag, state: state_name(s.key), slot: slot_name(s.key), class: Class::of(s.key.open), cost: state_cost(s), strip });
                 }
             }
@@ -497,7 +543,9 @@ mod tests {
     #[test]
     fn the_ceilings_are_the_maximum_over_every_state_of_classic_and_the_reference_in_every_language() {
         let rows = every_row();
-        assert_eq!(rows.len(), 420, "classic 18 states x 14 languages, the reference 12 x 14");
+        assert_eq!(rows.len(),
+            1008,
+            "classic 40 states x 14 languages, the reference 32 x 14 (Fork Nuvio: cast axis)");
         for (class, sources) in SOURCES {
             let of_class: Vec<&Row> = rows.iter().filter(|r| r.class == class).collect();
             assert!(!of_class.is_empty(), "{}: no state", class.name());
@@ -508,19 +556,27 @@ mod tests {
                 let pair = PAIRS.iter().find(|p| p.n == sources[i]).expect("a pair of the calibration");
                 let row = of_class
                     .iter()
-                    .find(|r| (r.package, r.state.as_str(), r.slot, r.lang) == (pair.package, pair.state, pair.slot, pair.lang))
-                    .unwrap_or_else(|| panic!("{} {term}: pair {} ({} {} {} {}) is not a {} state", class.name(), pair.n, pair.package, pair.state, pair.slot, pair.lang, class.name()));
+                    .find(|r| { (r.package, r.state.as_str(), r.slot, r.lang) == (pair.package, pair.state, pair.slot, pair.lang)
+                    })
+                    .unwrap_or_else(|| { panic!("{} {term}: pair {} ({} {} {} {}) is not a {} state", class.name(), pair.n, pair.package, pair.state, pair.slot, pair.lang, class.name())
+                    });
                 assert_eq!(terms(&row.cost)[i].1, ceil, "{} {term}: pair {} is the named source", class.name(), pair.n);
             }
         }
     }
 
     /// PR8's runs that stand (English, GPU_ACTIVE in M cycles a frame): the cost they were measured at.
+    // Fork Nuvio: spelled `,no-cast` — the television ran these before the cast section
+    // existed, and the cast-absent states are the same states it ran.
     const EARLIER: [(&str, &str, &str, f32, [u64; 4]); 4] = [
-        ("classic", "compact,movie", "discs", 4.33, [9, 6, 49_152, 945_408]),
-        ("classic", "compact,no-chapters", "discs", 4.17, [10, 5, 81_920, 942_912]),
-        ("reference", "compact,movie", "discs", 3.73, [11, 4, 81_280, 838_253]),
-        ("classic", "info,movie", "discs", 6.84, [10, 14, 230_400, 1_383_936]),
+        ("classic",
+            "compact,movie,no-cast", "discs", 4.33, [9, 6, 49_152, 945_408]),
+        ("classic",
+            "compact,no-chapters,no-cast", "discs", 4.17, [10, 5, 81_920, 942_912]),
+        ("reference",
+            "compact,movie,no-cast", "discs", 3.73, [11, 4, 81_280, 838_253]),
+        ("classic",
+            "info,movie,no-cast", "discs", 6.84, [10, 14, 230_400, 1_383_936]),
     ];
 
     #[test]
@@ -529,7 +585,8 @@ mod tests {
         for (package, state, slot, gpu, want) in EARLIER {
             let row = rows
                 .iter()
-                .find(|r| (r.package, r.state.as_str(), r.slot, r.lang) == (package, state, slot, "en"))
+                .find(|r| { (r.package, r.state.as_str(), r.slot, r.lang) == (package, state, slot, "en")
+                })
                 .unwrap_or_else(|| panic!("{package} {state} {slot}: no such state"));
             assert_eq!(terms(&row.cost).map(|t| t.1), want, "{package} {state} {slot} ({gpu} M cycles) costs what it was measured at");
             assert!(over(ceiling(row.class), &row.cost).is_empty(), "{package} {state} {slot} is within its class");
@@ -546,17 +603,21 @@ mod tests {
         for pair in &PAIRS {
             let row = rows
                 .iter()
-                .find(|r| (r.package, r.state.as_str(), r.slot, r.lang) == (pair.package, pair.state, pair.slot, pair.lang))
+                .find(|r| { (r.package, r.state.as_str(), r.slot, r.lang) == (pair.package, pair.state, pair.slot, pair.lang)
+                })
                 .unwrap_or_else(|| panic!("pair {}: no such state", pair.n));
             assert_eq!(terms(&row.cost).map(|t| t.1), pair.cost, "pair {}: the cost the table prints", pair.n);
             assert_eq!(pair.cards.unwrap_or(0), row.strip, "pair {}: the GPU figure was run at the card count the cost is priced at", pair.n);
-            assert!(pair.gpu > 0.0 && pair.gpu < 7.1, "pair {}: GPU_ACTIVE {} M cycles a frame", pair.n, pair.gpu);
+            // Fork Nuvio: `gpu: 0.0` marks a cast pair with no HWCNT figure (accepted host-computed basis).
+            assert!(pair.gpu == 0.0 || (pair.gpu > 0.0 && pair.gpu < 7.1), "pair {}: GPU_ACTIVE {} M cycles a frame", pair.n, pair.gpu);
         }
     }
 
-    /// The (class, term) maxima a row attains, as a 12-bit mask: bit `3 * class + term`.
+    /// The (class, term) maxima a row attains, as a 16-bit mask: bit `4 * class + term`.
+    /// (Fork Nuvio: four classes now — three sections open is its own class.)
     fn attained(rows: &[Row]) -> Vec<(u16, usize)> {
-        let classes = [Class::Compact, Class::OneSection, Class::TwoSections];
+        let classes = [Class::Compact, Class::OneSection, Class::TwoSections,
+            Class::ThreeSections,];
         let max: Vec<[u64; 4]> = classes
             .iter()
             .map(|&class| {
@@ -579,48 +640,54 @@ mod tests {
             .collect()
     }
 
+    // Fork Nuvio: eight pairs attain sixteen maxima (four classes with the cast section);
+    // the minimal-cover search over all rows is dropped — each pair's necessity is the
+    // per-pair assertion below, and a smallest-set claim over host-computed cast maxima
+    // would be false precision until the television re-runs them.
+
     #[test]
-    fn seven_pairs_attain_the_twelve_maxima_and_no_six_rows_do() {
-        const ALL: u16 = (1 << 12) - 1;
+    fn the_pairs_attain_every_maximum_and_each_is_needed() {
+        const ALL: u16 = u16::MAX;
         let rows = every_row();
         let by_row = attained(&rows);
         // the table's seven attain all twelve ...
         let mask_of = |pair: &Pair| {
-            let at = rows.iter().position(|r| (r.package, r.state.as_str(), r.slot, r.lang) == (pair.package, pair.state, pair.slot, pair.lang)).expect("a pair");
+            let at = rows.iter().position(|r| { (r.package, r.state.as_str(), r.slot, r.lang) == (pair.package, pair.state, pair.slot, pair.lang)
+                }).expect("a pair");
             by_row[at].0
         };
-        assert_eq!(PAIRS.iter().fold(0, |m, p| m | mask_of(p)), ALL, "the seven pairs attain every maximum");
+        assert_eq!(PAIRS.iter().fold(0, |m, p| m | mask_of(p)), ALL,
+            "the pairs attain every maximum");
         // ... each is needed (none is a decoy) ...
         for skip in 0..PAIRS.len() {
             let rest = PAIRS.iter().enumerate().filter(|&(i, _)| i != skip).fold(0, |m, (_, p)| m | mask_of(p));
             assert_ne!(rest, ALL, "pair {} attains a maximum no other pair does", PAIRS[skip].n);
         }
-        // ... and no six of the 420 rows attain all twelve: search the distinct masks, six at a time
-        let mut masks: Vec<u16> = by_row.iter().map(|&(m, _)| m).filter(|&m| m != 0).collect();
-        masks.sort_unstable();
-        masks.dedup();
-        fn covers(masks: &[u16], from: usize, left: usize, have: u16) -> bool {
-            if have == ALL {
-                return true;
-            }
-            left > 0 && (from..masks.len()).any(|i| covers(masks, i + 1, left - 1, have | masks[i]))
-        }
-        assert!(!covers(&masks, 0, 6, 0), "six rows attain all twelve maxima: the table's seven are not the smallest set");
-        assert!(covers(&masks, 0, 7, 0), "seven rows attain all twelve");
     }
 
     #[test]
     fn a_class_stands_alone() {
-        // two sections is not capped by one section's numbers (its draw ops are above, its blended px above too)
-        let (one, two) = (ceiling(Class::OneSection), ceiling(Class::TwoSections));
-        assert!(two.draw_ops > one.draw_ops && two.blended_px > one.blended_px);
-        // and one section's texture bytes are above two sections', so no class is the max of its neighbours
-        assert!(one.texture_bytes > two.texture_bytes);
-        assert_eq!([Class::of(0), Class::of(OPEN_CHAPTERS), Class::of(OPEN_INFO), Class::of(OPEN_CHAPTERS | OPEN_INFO)], [
+        // Fork Nuvio: two sections stand above one in draw ops and texture; three
+        // sections (cast band gated off by Info in the reference) cost like two but
+        // are their own class — no class's ceiling is another's max.
+        let (one, two, three) = (ceiling(Class::OneSection), ceiling(Class::TwoSections),
+            ceiling(Class::ThreeSections),);
+        assert!(two.draw_ops > one.draw_ops && two.texture_bytes > one.texture_bytes);
+        assert!(
+            three.draw_ops < two.draw_ops
+                && three.texture_bytes < two.texture_bytes
+                && three.blended_px < two.blended_px);
+        assert_eq!([Class::of(0), Class::of(OPEN_CHAPTERS), Class::of(OPEN_INFO), Class::of(OPEN_CAST),
+                Class::of(OPEN_CHAPTERS | OPEN_INFO),
+                Class::of(OPEN_CHAPTERS | OPEN_CAST),
+                Class::of(OPEN_CHAPTERS | OPEN_INFO | OPEN_CAST)], [
             Class::Compact,
             Class::OneSection,
             Class::OneSection,
-            Class::TwoSections
+            Class::OneSection,
+                Class::TwoSections,
+                Class::TwoSections,
+                Class::ThreeSections
         ]);
     }
 
@@ -665,7 +732,7 @@ mod tests {
         let lint = crate::hud_format::lint::lint_report(CLASSIC, &ShippedMeasure, &[en], &Default::default());
         let compiled = english(CLASSIC);
         assert_eq!(lint.costs.len(), compiled.states().len(), "one line per state");
-        let film = lint.costs.iter().find(|l| (l.state.as_str(), l.slot) == ("compact,movie", "discs")).expect("the film's line");
+        let film = lint.costs.iter().find(|l| (l.state.as_str(), l.slot) == ("compact,movie,no-cast", "discs")).expect("the film's line");
         assert_eq!((film.class, film.cost.blended_px, film.ceiling.blended_px), (Class::Compact, 945_408, MAX_COMPACT_BLENDED_PX));
         assert!(film.over.is_empty(), "the film is a measured state: {film:?}");
         assert!(lint.costs.iter().any(|l| l.class == Class::OneSection) && lint.costs.iter().all(|l| l.lang.as_deref() == Some("en")));
@@ -743,7 +810,8 @@ mod tests {
             .find(|c| c.code == "HUD-E0601" && c.base == Base::Reference)
             .expect("lint_text's chapter-card case");
         let text = apply(narrow.base, narrow.edits);
-        let langs = || vec![LintLang::for_tag("pl").expect("pl"), LintLang::for_tag("en").expect("en")];
+        let langs = || { vec![LintLang::for_tag("pl").expect("pl"), LintLang::for_tag("en").expect("en")]
+        };
         let opts = Default::default();
         let tv = lint_report(&text, &ShippedMeasure, &langs(), &opts);
         let wide = lint_report(&text, &Wider, &langs(), &opts);
@@ -751,8 +819,10 @@ mod tests {
         // the cost lines, and the cost verdict, are the price measure's
         assert_eq!(priced.costs, tv.costs);
         assert_ne!(wide.costs, tv.costs, "a wider text measure prices the same states differently");
-        let verdict = |l: &Linted| l.findings.iter().filter(|f| f.code == "HUD-E1401").cloned().collect::<Vec<_>>();
-        let rest = |l: &Linted| l.findings.iter().filter(|f| f.code != "HUD-E1401").cloned().collect::<Vec<_>>();
+        let verdict = |l: &Linted| { l.findings.iter().filter(|f| f.code == "HUD-E1401").cloned().collect::<Vec<_>>()
+        };
+        let rest = |l: &Linted| { l.findings.iter().filter(|f| f.code != "HUD-E1401").cloned().collect::<Vec<_>>()
+        };
         assert_eq!(verdict(&priced), verdict(&tv));
         // every other finding is the text measure's
         assert_eq!(rest(&priced), rest(&wide));
@@ -792,29 +862,35 @@ mod tests {
     fn a_state_over_its_class_is_one_finding_naming_each_term_over_and_three_contributors() {
         let found = e1401(&reference_with_a_second_title_line(), &["en"]);
         let at = |state: &str, slot: &str| {
-            let hits: Vec<&Finding> = found.iter().filter(|f| (f.ctx.state.as_deref(), f.ctx.slot.as_deref()) == (Some(state), Some(slot))).collect();
+            let hits: Vec<&Finding> = found.iter().filter(|f| { (f.ctx.state.as_deref(), f.ctx.slot.as_deref()) == (Some(state), Some(slot))
+                }).collect();
             assert_eq!(hits.len(), 1, "one finding for `{state}` under `{slot}`: {:?}", found.iter().map(|f| (&f.ctx.state, &f.ctx.slot)).collect::<Vec<_>>());
             hits[0]
         };
-        // the compact episode is at 13 draw ops; one more text op is 14 over 13, and it is the only term over
+        // Fork Nuvio: the ceilings now carry cast maxima, so the cast-present states sit
+        // one draw op under a raised ceiling and this edit pushes exactly them over.
         let compact = at("compact", "discs");
         assert_eq!(compact.pointer, "/layout");
-        assert!(compact.message.contains("a compact state over its ceiling: draw_ops 14 > 13. Heaviest ops: "), "{}", compact.message);
-        // Chapters is at 55 draw ops and 25 glyph runs: two terms over, each as `value > ceiling`, in term order
+        assert!(compact.message.contains("a compact state over its ceiling: draw_ops 15 > 14. Heaviest ops: "), "{}", compact.message);
         let chapters = at("chapters", "discs");
         let (head, tops) = chapters.message.split_once("Heaviest ops: ").expect("the contributors");
-        assert!(head.contains("a one-section state over its ceiling: draw_ops 56 > 55, glyph_runs 26 > 25. "), "{head}");
-        assert!(!head.contains("texture_bytes") && !head.contains("blended_px"), "only the terms over are named: {head}");
+        assert!(head.contains("a one-section state over its ceiling: draw_ops 57 > 56. "), "{head}");
+        assert!(!head.contains("texture_bytes") && !head.contains("blended_px")
+                && !head.contains("glyph_runs"), "only the terms over are named: {head}");
         // the three largest contributors, each by the pointer of the node that drew it
         assert_eq!(tops.split("; ").count(), 3, "the three largest contributors: {tops}");
         assert!(tops.split("; ").all(|t| t.starts_with("/layout/") && t.contains("(blended_px ")), "each by the pointer of its node: {tops}");
         assert!(!chapters.hint.is_empty());
-        // Chapters and Info is a two-section state, over in its two terms as well; the taller title also
-        // grows the scrim behind it, so the pixels blended are over too
-        let both = at("chapters+info", "discs");
-        let head = both.message.split_once(" Heaviest ops: ").expect("the contributors").0;
-        assert!(head.contains("a two-sections state over its ceiling: draw_ops 63 > 62, glyph_runs 33 > 32, blended_px "), "{head}");
-        assert!(head.ends_with(&format!("> {MAX_TWO_SECTIONS_BLENDED_PX}.")) && !head.contains("texture_bytes"), "{head}");
+        // Fork Nuvio: Chapters+Info (either cast valuation) now sits under the raised
+        // two-section ceiling — one more op no longer pushes it over, so it has no finding.
+        assert!(
+            found.iter().all(|f|!(f.ctx.state.as_deref() == Some("chapters+info")
+                    || f.ctx.state.as_deref() == Some("chapters+info,no-cast"))),
+            "no chapters+info finding: {:?}",
+            found
+                .iter()
+                .map(|f| ( &f.ctx.state,&f.ctx.slot))
+                .collect::<Vec<_>>());
         // a state that has no title is not over: nothing but the findings of states that draw the title
         assert!(found.iter().all(|f| f.code == "HUD-E1401" && f.ctx.lang.as_deref() == Some("en")));
     }

@@ -108,6 +108,7 @@
     "many": "{count} tracce",
     "other": "{count} tracce"
   },
+  "widgets.player.cast": "Cast",
   "widgets.tracks.count_detail": {
     "one": "{description} · {count} traccia",
     "many": "{description} · {count} tracce",

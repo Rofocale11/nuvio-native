@@ -14,13 +14,13 @@
 //! preview, the one that needs the frame's playhead and picks, takes the per-frame
 //! [`HudModel`](super::model::HudModel) snapshot), so this file names no player global. The logic it draws
 //! ([`super::state`]) and the animation state it reads ([`super::motion`]) are separate modules.
-use crate::hud_format::clocks::{end_time_run, EndTimeLane};
-use crate::hud_format::compile::{ClockMode, KnobMode, MarkMode};
 use super::geometry::{RowAnchor, GROUP_SCRUB, GROUP_TABS, HUD_TABS};
 use super::model::HudModel;
 use super::motion::*;
 use super::state::*;
 use super::HudBand;
+use crate::hud_format::clocks::{end_time_run, EndTimeLane};
+use crate::hud_format::compile::{ClockMode, KnobMode, MarkMode};
 use plx_machine::machine::{GroupId, Measure};
 use plx_ui::consts::{SCR_H, SCR_W};
 use plx_ui::hstack::{Align, HStack, Item};
@@ -241,10 +241,13 @@ pub fn ctrl_row_hit_rect() -> Rect {
 
 /// The bottom tab pills' labels: Info always, Chapters only when the item has any; `None` is a
 /// tab the row does not carry.
-pub(super) fn tab_labels(has_chapters: bool) -> [Option<&'static str>; HUD_TABS] {
+/// Fork Nuvio: Cast likewise, in slot 2 (an absent Chapters leaves slot 1 empty — a tab's
+/// index is its identity, not its draw order).
+pub(super) fn tab_labels(has_chapters: bool, has_cast: bool) -> [Option<&'static str>; HUD_TABS] {
     [
         Some(plx_os::i18n::msg::widgets_player_info()),
         has_chapters.then(plx_os::i18n::msg::widgets_player_chapters),
+        has_cast.then(plx_os::i18n::msg::widgets_player_cast),
     ]
 }
 
@@ -254,6 +257,7 @@ pub(super) fn tab_of_section(section: &str) -> Option<i32> {
     match section {
         "info" => Some(0),
         "chapters" => Some(1),
+        "cast" => Some(2),
         _ => None,
     }
 }
@@ -746,9 +750,8 @@ pub fn draw_playbar_look(p: Painter, bar: Playbar, look: PlaybarLook, measure: &
             el_r + GAP - ink.0 * bs
         };
         match glyph {
-            Some(id) => {
-                plx_ui::icons::draw(p, id, Rect::new(bx, icy - bs * 0.5, bs, bs), white)
-            }
+            Some(id) =>
+                plx_ui::icons::draw(p, id, Rect::new(bx, icy - bs * 0.5, bs, bs), white),
             // placeholder-exempt: the transport's inline busy mark on a button (R_INLINE), reported by the playback pipeline, not a content stand-in
             None => Spinner::new(bx + isz * 0.5, icy, Spinner::R_INLINE)
                 .phase(now)
@@ -779,12 +782,13 @@ pub(super) fn draw_scrub_preview(p: Painter, ps: &plx_media::route::PlaybackSess
     } else {
         let generation = plx_media::route::sess(ps);
         let target = still_ms(bar.pos_ns);
-        let shown = row.preview.step((stills.part, &generation), target, bar.now, |ms| stills.look(ms));
+        let shown = row.preview.step((stills.part, &generation), target, bar.now, |ms| { stills.look(ms)
+            });
         let absent = row.preview.absent();
         row.preview.motion.observe(shown, target, absent, bar_x(track, bar.pos_ns, bar.dur_ns), bar.now)
     };
     let Some(sh) = show else { return };
-    let Some((tex, tw, th)) = stills.tex(sh.ms) else { return };
+    let Some((tex, tw, th)) = stills.tex(sh.ms) else { return; };
     // In-place crossfade only between two resident stills of the same aspect; otherwise the swap is
     // immediate (the card's width would have to jump mid-fade).
     let prev = sh.prev.and_then(|(old, t)| {

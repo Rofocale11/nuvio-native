@@ -26,6 +26,8 @@
 //! composites over the video plane and belongs to no layout, and `overscan_rects`.
 #![allow(dead_code)]
 pub mod caption_rise;
+/// Fork Nuvio: the cast strip's cards-source (the Cast panel's people cards).
+pub mod cast_panel;
 pub mod classic;
 pub mod command;
 pub mod geometry;

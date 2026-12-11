@@ -2,22 +2,20 @@
 //! are not invented when a strict PMS consumer needs an honest absence. Nuvio-only controls live on
 //! `/nuvio/*`, and documented app-only extensions are additive.
 
-use crate::shim_backend::{Backend, CatalogInfo};
+use crate::rating_key::{trailer_key_parts, trailer_part_at, trailer_rk_at, RatingKey, MAX_TRAILERS,
+    TMDB_COLLECTION_KEY_BASE, TMDB_FALLBACK_KEY_BASE, TMDB_PERSON_KEY_BASE, TMDB_SHOW_KEY_BASE,};
 #[cfg(test)]
 use crate::shim_backend::Fetch;
-use crate::rating_key::{
-    trailer_key_parts, trailer_part_at, trailer_rk_at, RatingKey, MAX_TRAILERS,
-    TMDB_COLLECTION_KEY_BASE, TMDB_FALLBACK_KEY_BASE, TMDB_PERSON_KEY_BASE,
-    TMDB_SHOW_KEY_BASE,
+use crate::shim_backend::{Backend,CatalogInfo
 };
 use crate::shim_core::{Config, MACHINE_ID};
 use crate::shim_http::{pct_encode, Request, Response};
 use crate::shim_media::{self, Classified, SubRef, PART_STRIDE};
+use crate::shim_profiles;
 use crate::shim_store::{
     now_secs, EnrichCache, Enrichment, Ident, Keys, LastStream, MetaCache, RelatedSource, Watch,
     WatchOutbox, WatchOutboxKind, WatchOutboxOp, WatchState,
 };
-use crate::shim_profiles;
 use crate::shim_trailer::TrailerCandidate;
 // name the image-origin helper through the registered `addons_tmdb` module;
 // the layer gate classifies a bare `plx_stremio::` root item as [app], which [pmsshim] may not use.
@@ -1138,6 +1136,9 @@ pub struct Shim {
     /// the `More Like This`/franchise data `related_hub` builds — persisted so a restart does not
     /// pay for it again.
     enrich: Arc<EnrichCache>,
+    /// Last play-read TMDB attempt per title (`fill_play_roles`'s network leg):
+    /// a failing TMDB is retried at most once a minute per title, never per play.
+    role_fill_attempts: Mutex<HashMap<(String, String), Instant>>,
     /// This shim's own facts-fill handle (see `shim_facts::FactsFill`): card rows ask it for
     /// a missing runtime/rating off the request path, and `addons_changed` resets its seen
     /// set. Owned per shim — there is no process-global worker — and under `cfg(test)` a
@@ -1564,9 +1565,8 @@ impl WatchSync {
                         last_watched: op.last_watched_ms,
                     }])
                 }
-                WatchOutboxKind::ProgressDelete => {
-                    account.delete_watch_progress(&[op.key.clone()])
-                }
+                WatchOutboxKind::ProgressDelete =>
+                    account.delete_watch_progress(&[op.key.clone()]),
                 WatchOutboxKind::WatchedPush => {
                     account.push_watched_items(&[plx_stremio::nuvio::WatchedItem {
                         content_id: op.content_id.clone(),
@@ -4470,6 +4470,7 @@ impl Shim {
             live: Mutex::new(crate::shim_livetv::LiveSessions::default()),
             metas,
             enrich: EnrichCache::open_with_store(store.clone(), dir.as_deref()),
+            role_fill_attempts: Mutex::new(HashMap::new()),
             facts,
             subtitle_cache: crate::shim_subtitle_cache::SubtitleCache::open(store.clone()),
             addons_fp: Mutex::new(Some(initial_fp)),
@@ -5047,7 +5048,7 @@ impl Shim {
                         winners
                             .chunks(chunk)
                             .map(|chunk| {
-                                let handle = scope.spawn(|| chunk.iter().map(|w| me.row(w.0)).collect::<Vec<_>>());
+                                let handle = scope.spawn(||{ chunk.iter().map(|w| me.row(w.0)).collect::<Vec<_>>()});
                                 match handle.join() {
                                     Ok(rows) => rows,
                                     Err(_) => chunk.iter().map(|w| me.row(w.0)).collect(),
@@ -5644,7 +5645,7 @@ impl Shim {
         // cache get is redb IO, and holding the hold lock across it blocked the
         // switch installing/clearing the override behind a hub repaint.
         let snapshot = self.hold_snapshot().override_catalogs;
-        let Some(snapshot) = snapshot.as_ref() else { return false };
+        let Some(snapshot) = snapshot.as_ref() else { return false; };
         snapshot.home.iter().any(|c| {
             let key =
                 crate::shim_catalog_cache::CatalogCache::key(&snapshot.namespace, &c.key, None);
@@ -5979,7 +5980,7 @@ impl Shim {
             // still describes the outgoing profile, so no fill may start from it.
             return hold
                 .override_catalogs
-                .map(|s| self.catalog_range_from_durable(key, &s.namespace, match_genre.or(fetch_genre), sort, start, size))
+                .map(|s|{ self.catalog_range_from_durable(key, &s.namespace, match_genre.or(fetch_genre), sort, start, size)})
                 .unwrap_or((Vec::new(), 0));
         }
         let k = (key.to_string(), match_genre.or(fetch_genre).map(genre_key));
@@ -6688,7 +6689,7 @@ impl Shim {
                 } else {
                     let _permit = gate.as_ref().map(|s| s.acquire());
                     crate::shim_subtitle_cache::fetch_cached(
-                        &sub_cache, &key, || subs_backend.subtitles_fetch(&st, &sid),
+                        &sub_cache, &key, ||{ subs_backend.subtitles_fetch(&st, &sid)}
                     )
                 };
                 let subs_faulted = subs.faulted;
@@ -6726,7 +6727,7 @@ impl Shim {
     /// explicit viewer Retry must not wait out a short cache window; the old slot's waiters are
     /// woken by `ranked` on the next read, which sees the replacement slot.
     pub fn retry_streams(&self, rk: RatingKey) -> bool {
-        let Some(ident) = self.keys.ident(rk).or_else(|| synthetic_ident(rk)) else { return false };
+        let Some(ident) = self.keys.ident(rk).or_else(|| synthetic_ident(rk)) else { return false; };
         self.stream_state.streams.lock().unwrap_or_else(|e| e.into_inner()).remove(&rk);
         self.slot(rk, &ident).is_some()
     }
@@ -6953,7 +6954,7 @@ impl Shim {
         }
         let failed = faulted && out.is_empty();
         let retry_after_ms = retry_at
-            .map(|at| at.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32)
+            .map(|at|{ at.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32})
             .unwrap_or(0);
         Ranked { streams: out, subs, done, subs_done, subs_faulted, faulted, failed, retry_after_ms }
     }
@@ -7000,7 +7001,7 @@ impl Shim {
         let certification = p
             .certification
             .as_deref()
-            .or_else(|| detail_meta.as_deref().and_then(|m| m.certification.as_deref()));
+            .or_else(||{ detail_meta.as_deref().and_then(|m| m.certification.as_deref())});
         // A real PMS knows every film's duration and rating because it stores the file and its
         // metadata. Here both live in the title's own addon `meta`, which a catalog entry may not
         // carry (Nuvio's TMDB catalogs send neither; Cinemeta sends a runtime but no certificate).
@@ -7189,6 +7190,75 @@ impl Shim {
             legs.push("images");
         }
         legs.join(",")
+    }/// Sync-fill TMDB `Role[]` (thumbs + characters) onto a PLAY row whose leaf
+    /// carries addon names only (or no cast at all), through the one enrichment
+    /// path a detail row takes ([`Self::enrich_row`]) — so the roles land in the
+    /// same cache a detail open would have warmed, and this title never pays
+    /// twice. Episodes enrich under their SHOW's key, the key the episode leaf's
+    /// cast describes. A leaf whose roles already carry thumbs is left untouched:
+    /// no TMDB exchange is spent re-proving what is on the row.
+    fn fill_play_roles(&self, rk: RatingKey, ident: &Ident, row: &mut Value, budget_ms: u64) {
+        let thumbs_missing = match row.get("Role").and_then(Value::as_array) {
+            Some(roles) => roles.iter().any(|r| {
+                r.get("thumb")
+                    .and_then(Value::as_str)
+                    .is_none_or(|t| t.trim().is_empty())
+            }),
+            None => true,
+        };
+        if !thumbs_missing {
+            return;
+        }
+        let (title_rk, type_, id) = match ident {
+            Ident::Title { type_, id } => (rk, type_.clone(), id.clone()),
+            Ident::Episode { series, .. } | Ident::Season { series, .. } => {
+                match self.keys.existing_key_of(&Ident::Title {
+                    type_: "series".into(),
+                    id: series.clone(),
+                }) {
+                    Some(key) => (key, "series".into(), series.clone()),
+                    None => return,
+                }
+            }
+        };
+        // The network leg is budgeted and throttled: a complete cached enrichment
+        // applies for free, but a miss may pay TMDB only inside the play read's
+        // remaining budget and at most once a minute per title — a failing TMDB
+        // must not tax every play attempt (and every fallback candidate) in full.
+        let cached = self.enrich.get(&type_, &id).is_some_and(|e| e.is_complete());
+        if !cached {
+            if budget_ms < 400 {
+                return;
+            }
+            let key = (type_, id);
+            let mut attempts = self.role_fill_attempts.lock().unwrap_or_else(|e| e.into_inner());
+            if attempts.get(&key).is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+                return;
+            }
+            attempts.insert(key, Instant::now());
+            drop(attempts);
+        }
+        // Roles only: enrichment also stamps trailers and a TMDB rating (under the
+        // SHOW's key for an episode) — neither belongs on a play row.
+        let extras = row.get("Extras").cloned();
+        let rating = row.get("Rating").cloned();
+        self.enrich_row(title_rk, row);
+        match extras {
+            Some(v) => row["Extras"] = v,
+            None => {
+                if let Some(o) = row.as_object_mut() {
+                    o.remove("Extras");
+                }
+            }
+        }
+        match rating {
+            Some(v) => row["Rating"] = v,
+            None => {
+                if let Some(o) = row.as_object_mut() {
+                    o.remove("Rating");
+                }
+            }
+        }
     }
 
     /// TMDB cast on a detail row (a movie also gets its TMDB trailer). One request per title:
@@ -7577,7 +7647,7 @@ impl Shim {
         let mut out = Vec::new();
         if let Some(meta) = self.meta(type_, id) {
             for value in meta.trailer_streams.iter().chain(&meta.trailers) {
-                let Some(yid) = youtube_id(value) else { continue };
+                let Some(yid) = youtube_id(value) else { continue; };
                 let label = value
                     .get("name")
                     .or_else(|| value.get("title"))
@@ -7610,7 +7680,7 @@ impl Shim {
         };
         if let Some(meta) = self.meta(&type_, &id) {
             for value in meta.trailer_streams.iter().chain(&meta.trailers) {
-                let Some(yid) = youtube_id(value) else { continue };
+                let Some(yid) = youtube_id(value) else { continue; };
                 let label = value
                     .get("name")
                     .or_else(|| value.get("title"))
@@ -8292,7 +8362,7 @@ impl Shim {
         if rk.synthetic_tmdb_id().is_none() {
             return;
         }
-        let Some(ident) = synthetic_ident(rk) else { return };
+        let Some(ident) = synthetic_ident(rk) else { return; };
         // `slot()` spawns the background addon workers and caches the `StreamSlot`;
         // `ranked` with zero wait is avoided — no blocking here, just start the fetch.
         let _ = self.slot(rk, &ident);
@@ -8588,7 +8658,7 @@ impl Shim {
         let key = RatingKey(TMDB_PERSON_KEY_BASE.0 + person_id as i64);
         let mut rows: Vec<(i64, Value)> = credits
             .iter()
-            .filter(|credit| credit.id > 0 && credit.id < (i64::MAX - TMDB_PERSON_KEY_BASE.0) as u64)
+            .filter(|credit|{ credit.id > 0 && credit.id < (i64::MAX - TMDB_PERSON_KEY_BASE.0) as u64})
             .filter_map(|credit| {
                 let (year, mut row) = match credit.media_type.as_str() {
                     "movie" => (
@@ -8943,7 +9013,10 @@ impl Shim {
             "librarySectionKey": format!("/library/sections/{SECTION_SHOWS}"),
             "duration": runtime_ms(m.runtime.as_deref()).unwrap_or(DEFAULT_EPISODE_MS),
             "addedAt": 0, "updatedAt": 0,
-        });
+        });// The show's cast rides the episode leaf (as it does a movie leaf via
+        // meta_row's Role): the in-player Cast panel reads the PLAYING leaf, and
+        // an episode leaf without Role[] would show nobody on a cold resume.
+        row["Role"] = tags(&m.cast, true);
         // The show's logo rides the episode snapshot: this row is stored whole as the
         // Continue Watching card, and a deck card's title art is baked from the show's
         // clearLogo (see `continue_rows`), so a snapshot without it could never grow one.
@@ -9220,6 +9293,9 @@ impl Shim {
         };
         let mut verdict = None;
         let mut streams_wait = Duration::ZERO;
+        // The play read's shared sync budget (markers first, then the role fill):
+        // reset where the marker fills arm it, below.
+        let mut fill_deadline = Instant::now() + Duration::from_secs(3);
         if self.stream_target(&ident).is_some() {
             let dur = row["duration"].as_i64().unwrap_or(0);
             // A detail read paints without Media: the placeholder Part below stands in while the
@@ -9386,9 +9462,9 @@ impl Shim {
             // and SkipDB gets what is left, so crowd-sourced markers can delay playback
             // by at most 3 s in total — and by nothing at all on a cache hit. A source
             // that times out inside its share is a settled miss; playback proceeds.
-            let marker_deadline = Instant::now() + Duration::from_secs(3);
+            fill_deadline = Instant::now() + Duration::from_secs(3);
             let marker_remaining_ms = || {
-                marker_deadline.saturating_duration_since(Instant::now()).as_millis() as u64
+                fill_deadline.saturating_duration_since(Instant::now()).as_millis() as u64
             };
             if warm && probe_index.is_some() && (!has_intro || !has_recap || !has_credits) {
                 if let Some(seg) = self.introdb_segments(&ident, duration, marker_remaining_ms()) {
@@ -9453,6 +9529,17 @@ impl Shim {
                 row["Marker"] = json!(markers);
             }
         }
+        // The play read sync-fills TMDB roles when the leaf carries none: a leaf is
+        // built from the addon meta (names only), and the detail read that enriches
+        // it runs AFTER this row on a detail open — but a cold resume or direct play
+        // never opens detail, so the in-player Cast panel read names with blank
+        // headshots. `fill_play_roles` shares the marker fills' budget above: a
+        // complete cache hit is free, a network leg runs only inside what is left
+        // of it and at most once a minute per title.
+        if probe_index.is_some() {
+            let budget_ms = fill_deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+            self.fill_play_roles(rk, &ident, &mut row, budget_ms);
+        }
         Some((row, verdict, streams_wait))
     }
 
@@ -9474,7 +9561,7 @@ impl Shim {
                 .and_then(|tmdb_id| {
                     self.account.saved_library(false).ok()?.into_iter()
                         .find(|item| item.id == format!("tmdb:{tmdb_id}"))
-                        .map(|item| RatingKey((if is_series(&item.type_) { TMDB_SHOW_KEY_BASE } else { TMDB_FALLBACK_KEY_BASE }).0 + tmdb_id as i64))
+                        .map(|item|{ RatingKey((if is_series(&item.type_) { TMDB_SHOW_KEY_BASE } else { TMDB_FALLBACK_KEY_BASE }).0 + tmdb_id as i64)})
                 })
                 .unwrap_or(RatingKey(-1))
         } else {
@@ -9610,7 +9697,7 @@ impl Shim {
             if here == failed {
                 continue;
             }
-            let Some((row, verdict, _)) = self.item_probed(rk, Some(here)) else { break };
+            let Some((row, verdict, _)) = self.item_probed(rk, Some(here)) else { break; };
             let len = row["Media"].as_array().map_or(0, Vec::len);
             if here >= len {
                 break;
@@ -9747,7 +9834,7 @@ impl Shim {
                 .and_then(|rk| rk.parse::<RatingKey>().ok())
                 .or_else(|| match &ident {
                     Some(Ident::Episode { series, .. }) => Some(self.keys.key_of(
-                        &Ident::Title { type_: "series".into(), id: series.clone() },
+                        &Ident::Title { type_: "series".into(), id: series.clone(),}
                     )),
                     _ => None,
                 }),
@@ -9756,7 +9843,7 @@ impl Shim {
                 .and_then(|rk| rk.parse::<RatingKey>().ok())
                 .or_else(|| match &ident {
                     Some(Ident::Season { series, .. }) => Some(self.keys.key_of(
-                        &Ident::Title { type_: "series".into(), id: series.clone() },
+                        &Ident::Title { type_: "series".into(), id: series.clone(),}
                     )),
                     _ => None,
                 }),
@@ -10411,7 +10498,7 @@ impl Shim {
                     Ok(profiles) => {
                         let catalog = plx_stremio::nuvio::avatar_catalog().unwrap_or_default();
                         let base = plx_stremio::nuvio::config().backend_url;
-                        let rows: Vec<Value> = profiles.iter().map(|p| json!({
+                        let rows: Vec<Value> = profiles.iter().map(|p|{ json!({
                             "profile_index": p.index,
                             "name": p.name,
                             "uses_primary_addons": p.uses_primary_addons,
@@ -10420,7 +10507,7 @@ impl Shim {
                             "avatar_color_hex": p.avatar_color_hex,
                             "pin_enabled": p.pin_enabled,
                             "tv_locked": self.account.pin_locked(p.index),
-                        })).collect();
+                        })}).collect();
                         Response::json(&json!({"profiles": rows}))
                     },
                     Err(e) => { crate::shim_account::log_failure("roster", &e);
@@ -10473,7 +10560,7 @@ impl Shim {
                         Response::json_status(400, &json!({"error": "profile not deleted"})) },
                 }
             },
-            ("GET", ["nuvio", "avatars"]) => {
+            ("GET", ["nuvio", "avatars"]) =>
                 match plx_stremio::nuvio::avatar_catalog() {
                     Ok(catalog) => Response::json(&json!({"avatars": catalog.iter().map(|a| json!({
                         "id": a.id, "display_name": a.display_name,
@@ -10481,8 +10568,7 @@ impl Shim {
                         "bg_color": a.bg_color, "is_active": a.is_active,
                     })).collect::<Vec<_>>()})),
                     Err(e) => { crate::shim_account::log_failure("avatars", &e);
-                        Response::json_status(503, &json!({"error": "avatar catalog unavailable"})) },
-                }
+                        Response::json_status(503, &json!({"error": "avatar catalog unavailable"})) }
             },
             ("GET", ["nuvio", "profile-pin"]) => {
                 let index = req.q("index").and_then(|s| s.parse::<u32>().ok()).unwrap_or_else(|| self.account.active_index());
@@ -10767,7 +10853,7 @@ impl Shim {
                     .unwrap_or(RatingKey(-1));
                 self.related_hub(key)
             }
-            (_, ["library", "metadata", rk, "trailer"]) => self.trailer_single_response(rk, false).0,
+            (_, ["library", "metadata", rk, "trailer"]) =>{ self.trailer_single_response(rk, false).0}
             (_, ["library", "metadata", rk, "extras"]) => {
                 let (response, candidates) = self.trailer_single_response(rk, true);
                 // The screen autoplays the first tile after its dwell; resolve
@@ -10784,7 +10870,7 @@ impl Shim {
             ("PUT", ["library", "metadata", rk, "subtitles"]) => self.subtitle_install(rk, req),
             (_, ["library", "metadata", _, ..]) => ok_empty(),
             ("PUT", ["library", "parts", pid, ..]) => self.select_part(pid.parse().unwrap_or(-1)),
-            (_, ["library", "parts", pid, ..]) => self.part_req(pid.parse().unwrap_or(-1), Some(req)),
+            (_, ["library", "parts", pid, ..]) =>{ self.part_req(pid.parse().unwrap_or(-1), Some(req))}
             (_, ["library", "streams", sid]) => {
                 self.subtitle(sid.split('.').next().unwrap_or("").parse().unwrap_or(-1))
             }
@@ -10989,12 +11075,12 @@ impl Shim {
             },
             // Fork-owned profile management (Settings). Kept beside the other /nuvio routes.
             (_, ["nuvio", "profiles"]) => self.nuvio_profiles_route(req, &["nuvio", "profiles"]),
-            (_, ["nuvio", "profiles", i, "delete"]) =>
-                self.nuvio_profiles_route(req, &["nuvio", "profiles", i, "delete"]),
+            (_, ["nuvio", "profiles", i, "delete"]) =>{
+                self.nuvio_profiles_route(req, &["nuvio", "profiles", i, "delete"])}
             (_, ["nuvio", "avatars"]) => self.nuvio_profiles_route(req, &["nuvio", "avatars"]),
-            (_, ["nuvio", "profile-pin", "forgot"]) =>
-                self.nuvio_profiles_route(req, &["nuvio", "profile-pin", "forgot"]),
-            (_, ["nuvio", "profile-pin"]) => self.nuvio_profiles_route(req, &["nuvio", "profile-pin"]),
+            (_, ["nuvio", "profile-pin", "forgot"]) =>{
+                self.nuvio_profiles_route(req, &["nuvio", "profile-pin", "forgot"])}
+            (_, ["nuvio", "profile-pin"]) =>{ self.nuvio_profiles_route(req, &["nuvio", "profile-pin"])}
             (_, ["hubs", "nuvio", i]) => {
                 let (start, size) = page_params(req);
                 let cat = i
@@ -11313,7 +11399,7 @@ impl Shim {
             );
             let filtered: Vec<MetaPreview> = all_rows
                 .into_iter()
-                .filter(|p| added_at_min_keeps(Some(min_added_at), first_seen_added_at(self.store(), p)))
+                .filter(|p|{ added_at_min_keeps(Some(min_added_at), first_seen_added_at(self.store(), p))})
                 .collect();
             let total = filtered.len() as i64;
             let rows = filtered
@@ -11532,7 +11618,7 @@ impl Shim {
                     k == SECTION_SHOWS,
                 );
                 let wanted = genre.map(|g| resolve_genre(&all, g)).filter(|g| !g.is_empty());
-                let native = wanted.and_then(|g| cat.as_ref()?.genres.iter().find(|have| genre_matches(have, g)));
+                let native = wanted.and_then(|g|{ cat.as_ref()?.genres.iter().find(|have| genre_matches(have, g))});
                 let (fetch_genre, match_genre) = match native {
                     Some(name) => (Some(name.clone()), None),
                     None => (None, wanted.map(str::to_string)),
@@ -11575,7 +11661,7 @@ impl Shim {
                     // `catalog_range` already filtered genres; `addedAt` and watch state are PMS terms.
                     let mut rows: Vec<Value> = rows
                         .into_iter()
-                        .filter(|p| added_at_min_keeps(added_at_min, first_seen_added_at(self.store(), p)))
+                        .filter(|p|{ added_at_min_keeps(added_at_min, first_seen_added_at(self.store(), p))})
                         .map(|p| self.preview_row(&p))
                         .collect();
                     rows.retain(|row| {
@@ -11786,10 +11872,10 @@ impl Shim {
         let limit = limit.max(1);
         movies.truncate(limit);
         shows.truncate(limit);
-        let hub = |kind: &str, key: &str, rows: Vec<Value>| json!({
+        let hub = |kind: &str, key: &str, rows: Vec<Value>|{ json!({
             "title": kind, "type": kind, "hubIdentifier": kind,
             "key": key, "size": rows.len(), "more": false, "Metadata": rows
-        });
+        })};
         Response::json(&container(
             json!({"Hub": [
                 hub("movie", "/library/sections/1/all?type=1", movies),
@@ -11863,7 +11949,7 @@ impl Shim {
     /// `GET /playQueues/{id}?center=<item>&window=<n>` — the predecessor window. The rows are the
     /// ones the POST built, so the id and the selected row the client checks always agree.
     fn play_queue_window(&self, req: &Request, id: &str) -> Response {
-        let Ok(id) = id.parse::<i64>() else { return ok_empty() };
+        let Ok(id) = id.parse::<i64>() else { return ok_empty(); };
         let Some(queue) = self.handoff_state
             .play_queues
             .lock()
@@ -11902,9 +11988,8 @@ impl Shim {
         // A show-keyed queue carries BOTH: `uri` names the show and `key` names the episode to
         // start at. Upstream only trusts the answer when the selected row really is that episode,
         // so honour `key` instead of the old `uri`-first reading that returned the show itself.
-        let show = uri_key.and_then(|k| self.keys.ident(k)).filter(|i| {
-            matches!(i, Ident::Title { type_, .. } if is_series(type_))
-        });
+        let show = uri_key.and_then(|k| self.keys.ident(k)).filter(|i|
+            matches!(i, Ident::Title { type_, .. } if is_series(type_)));
         let episode = key_key.and_then(|k| self.keys.ident(k));
         if let (Some(Ident::Title { id: show_id, .. }), Some(Ident::Episode { series, video })) =
             (show, episode)
@@ -12148,9 +12233,9 @@ impl Shim {
         let cache = self.subtitle_cache.clone();
         let sub_key = crate::shim_subtitle_cache::SubtitleCache::key(&type_, &id);
         let (own, builtin) = std::thread::scope(|scope| {
-            let own = scope.spawn(|| crate::shim_subtitle_cache::fetch_cached(
-                &cache, &sub_key, || self.backend.subtitles_fetch(&type_, &id),
-            ));
+            let own = scope.spawn(||{ crate::shim_subtitle_cache::fetch_cached(
+                &cache, &sub_key, ||{ self.backend.subtitles_fetch(&type_, &id)}
+            )});
             (own.join().unwrap_or_else(|_| plx_stremio::model::Fetch::with_fault(Vec::new(), 0, 1)),
              self.backend.search_subtitles(&type_, &id))
         });
@@ -12663,6 +12748,103 @@ mod enrich_cache_tests {
         assert_eq!(row["Rating"][0]["value"], 8.4);
     }
 
+    /// The PLAY read (`probe_index.is_some()`) sync-fills the cached TMDB
+    /// roles onto a leaf built from addon names only, so the in-player Cast panel
+    /// never reads blank headshots on a cold resume that never opened detail. The
+    /// complete cached enrichment answers without a TMDB exchange.
+    #[test]
+    fn the_play_read_sync_fills_tmdb_roles_onto_a_names_only_leaf() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt9".into(),
+        });
+        shim.metas.insert(
+            "movie",
+            "tt9",
+            Arc::new(Meta {
+                id: "tt9".into(),
+                type_: "movie".into(),
+                name: "Title".into(),
+                cast: vec!["Actor One".into()],
+                ..Default::default()
+            }),
+        );
+        shim.enrich.insert(
+            "movie",
+            "tt9",
+            Enrichment {
+                roles: Some(json!([{
+                    "tag": "Actor One",
+                    "role": "Hero",
+                    "thumb": "https://image.tmdb.org/t/p/w185/actor1.jpg"
+                }])),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        // The leaf the play read builds carries the addon name only, no thumb.
+        let (row, _, _) = shim.item_probed(rk, Some(0)).expect("the movie leaf");
+        assert_eq!(row["Role"][0]["tag"], "Actor One");
+        assert_eq!(
+            row["Role"][0]["thumb"], "https://image.tmdb.org/t/p/w185/actor1.jpg",
+            "the play read sync-filled the TMDB headshot"
+        );
+        assert_eq!(row["Role"][0]["role"], "Hero");
+        // A plain detail-style read (`probe_index` none) is NOT filled here: the
+        // metadata route enriches it itself, and listings must stay cheap.
+        let (plain, _, _) = shim.item_probed(rk, None).expect("the movie leaf");
+        assert!(
+            plain["Role"][0].get("thumb").is_none(),
+            "only the play read sync-fills"
+        );
+    }
+
+    /// The play-read fill survives with `Role[]` only: enrichment's trailers and TMDB
+    /// rating (stamped under the title's key) are restored away, whatever the cache held.
+    #[test]
+    fn the_play_fill_keeps_only_the_roles() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt10".into(),
+        });
+        shim.metas.insert(
+            "movie",
+            "tt10",
+            Arc::new(Meta {
+                id: "tt10".into(),
+                type_: "movie".into(),
+                name: "Title".into(),
+                cast: vec!["Actor One".into()],
+                ..Default::default()
+            }),
+        );
+        shim.enrich.insert(
+            "movie",
+            "tt10",
+            Enrichment {
+                roles: Some(json!([{
+                    "tag": "Actor One",
+                    "role": "Hero",
+                    "thumb": "https://image.tmdb.org/t/p/w185/actor1.jpg"
+                }])),
+                extras: Some(json!({"Video": [{"title": "Cached Trailer"}]})),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                score: Some(8.4),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let (row, _, _) = shim.item_probed(rk, Some(0)).expect("the movie leaf");
+        assert_eq!(row["Role"][0]["thumb"], "https://image.tmdb.org/t/p/w185/actor1.jpg");
+        assert!(row.get("Extras").is_none(), "enrichment trailers do not ride the play row");
+        assert!(row.get("Rating").is_none(), "the TMDB vote does not ride the play row");
+    }
+
     /// A row written before the related shelf was kept is treated as incomplete: applying it and
     /// returning would leave that title with a live TMDB call on every shelf for a month.
     #[test]
@@ -12963,7 +13145,10 @@ mod playback_regressions {
         }));
         let (row, verdict, _) = shim.item_probed(rk, Some(0)).expect("a probed episode");
         assert!(matches!(verdict, Some(Ok(_))), "the prober answered");
-        assert_ne!(row["thumb"], row["art"], "fixture premise: still and show backdrop differ");
+        assert_ne!(row["thumb"], row["art"], "fixture premise: still and show backdrop differ");// The leaf carries the show's cast as Role[] (the fake series meta casts
+        // "Blender Studio"), so the playing item's Cast panel has data on a cold
+        // episode resume, not only after a show-detail visit.
+        assert_eq!(row["Role"][0]["tag"], "Blender Studio");
         let chapters = row["Chapter"].as_array().expect("the episode's chapter list");
         assert_eq!(chapters.len(), 2);
         assert_eq!(chapters[0]["thumb"], row["thumb"], "the episode's own still");
@@ -13072,7 +13257,7 @@ mod playback_regressions {
                 duration_ms: 1_260_000,
                 video_decodable: true,
                 chapters: vec![
-                    crate::shim_probe::Chapter { title: "Chapter 1".into(), start_ms: 0, end_ms: 1_260_000 },
+                    crate::shim_probe::Chapter { title: "Chapter 1".into(), start_ms: 0, end_ms: 1_260_000,}
                 ],
                 ..Default::default()
             })
@@ -13396,7 +13581,7 @@ mod playback_regressions {
                 cv: Condvar::new(),
             }),
         );
-        let hls = |codec: &str, audio: &str, decodable_video: bool| {
+        let hls = |codec: &str, audio: &str, decodable_video: bool|
             crate::shim_probe::ProbeInfo {
                 container: "hls".into(),
                 video_decodable: decodable_video,
@@ -13412,8 +13597,7 @@ mod playback_regressions {
                     ..Default::default()
                 }],
                 ..Default::default()
-            }
-        };
+            };
         shim.probes.set_prober(Arc::new(move |url: &str, _| {
             if url.contains("/fhd/") {
                 // Opens fine, but this TV cannot decode VP9 video: refusal, not an error.
@@ -18003,7 +18187,7 @@ mod trailer_tests {
             calls: calls.clone(),
         });
         shim.probes
-            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mp4", "h264"))));
+            .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         let shim = Arc::new(shim);
         let row = shim.trailer_row(parent).expect("a row");
         assert_eq!(row["Media"][0]["width"], 3840);
@@ -18026,7 +18210,7 @@ mod trailer_tests {
             calls: calls.clone(),
         });
         shim.probes
-            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mp4", "h264"))));
+            .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         let shim = Arc::new(shim);
         let row = shim.trailer_row(parent).expect("a row");
         assert_eq!(row["Media"][0]["videoResolution"], "4k");
@@ -18052,7 +18236,7 @@ mod trailer_tests {
             calls: calls.clone(),
         });
         shim.probes
-            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mp4", "h264"))));
+            .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         let shim = Arc::new(shim);
         let row = shim.trailer_row(parent).expect("a row");
         assert_eq!(row["Media"][0]["height"], 1080);
@@ -18081,7 +18265,7 @@ mod trailer_tests {
             calls: calls.clone(),
         });
         shim.probes
-            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mp4", "h264"))));
+            .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         let shim = Arc::new(shim);
         let row = shim.trailer_row(parent).expect("a row past the dead head ids");
         assert_eq!(row["Media"][0]["height"], 2160);
@@ -18147,7 +18331,7 @@ mod trailer_tests {
             calls: calls.clone(),
         });
         shim.probes
-            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mp4", "h264"))));
+            .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         let shim = Arc::new(shim);
         let row = shim.trailer_row(parent).expect("the best trailer");
         assert!(
@@ -18174,7 +18358,7 @@ mod trailer_tests {
             calls: Arc::new(AtomicUsize::new(0)),
         });
         shim.probes
-            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mp4", "h264"))));
+            .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         let shim = Arc::new(shim);
         let clip = trailer_rk(parent);
         // Asking for tile 0's Part resolves the 2160p candidate, not tile 0's
@@ -18202,7 +18386,7 @@ mod trailer_tests {
             calls: calls.clone(),
         });
         shim.probes
-            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mp4", "h264"))));
+            .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         let shim = Arc::new(shim);
         let row = shim.trailer_row(parent).expect("a row");
         assert_eq!(row["Media"][0]["height"], 1080);
@@ -18625,7 +18809,7 @@ mod trailer_tests {
             resolved: Some(dash_resolved()),
         });
         shim.probes
-            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mp4", "h264"))));
+            .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         shim.set_trailer_reacher(Arc::new(|_url: &str, at: i64, _deadline| {
             if at == 0 {
                 Ok(42_000_000)
@@ -18657,7 +18841,7 @@ mod trailer_tests {
             resolved: Some(dash_resolved()),
         });
         shim.probes
-            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mp4", "h264"))));
+            .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         shim.set_trailer_reacher(Arc::new(|_url: &str, _at: i64, _deadline| Ok(42_000_000)));
         let shim = Arc::new(shim);
         let row = shim.trailer_row(parent).expect("the dash row");
@@ -18676,7 +18860,7 @@ mod trailer_tests {
             resolved: Some(dash_resolved()),
         });
         shim.probes
-            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mp4", "h264"))));
+            .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = calls.clone();
         shim.set_trailer_reacher(Arc::new(move |_url: &str, at: i64, _deadline| {
@@ -18714,7 +18898,7 @@ mod trailer_tests {
             resolved: Some(resolved),
         });
         shim.probes
-            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("webm", "vp9"))));
+            .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("webm", "vp9"))}));
         let shim = Arc::new(shim);
         let row = shim.trailer_row(parent).expect("the vp9 row");
         let media = row["Media"].as_array().expect("Media");
@@ -19322,7 +19506,7 @@ mod trailer_tests {
             resolved: Some(dash_resolved()),
         });
         shim.probes
-            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mp4", "h264"))));
+            .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         shim.set_trailer_reacher(Arc::new(|_url: &str, _at: i64, _deadline| Ok(42_000_000)));
         let shim = Arc::new(shim);
 
@@ -20515,10 +20699,10 @@ pub(crate) fn proxy_headers_request(headers: Option<&serde_json::Value>) -> Vec<
     headers
         .and_then(|h| h.get("request"))
         .and_then(|v| v.as_object())
-        .map(|obj| obj.iter().filter_map(|(k, v)| {
+        .map(|obj|{ obj.iter().filter_map(|(k, v)| {
             let value = match v { serde_json::Value::String(s) => s.clone(), other => other.to_string() };
             if k.trim().is_empty() || value.contains(['\r','\n']) || k.contains(['\r','\n']) { None } else { Some(format!("{k}: {value}")) }
-        }).collect())
+        }).collect()})
         .unwrap_or_default()
 }
 
@@ -20600,7 +20784,7 @@ mod proxy_headers_tests {
             let range_start = request_text.lines().find_map(|line| {
                 let (name, value) = line.split_once(':')?;
                 name.eq_ignore_ascii_case("range")
-                    .then(|| value.trim().strip_prefix("bytes=").unwrap_or("0").split('-').next().unwrap_or("0").parse::<usize>().ok())
+                    .then(||{ value.trim().strip_prefix("bytes=").unwrap_or("0").split('-').next().unwrap_or("0").parse::<usize>().ok()})
                     .flatten()
             }).unwrap_or(0);
             let media = b"abcdef";
@@ -20645,7 +20829,7 @@ mod proxy_headers_tests {
         assert_eq!(response.content_type, "application/octet-stream");
         assert!(response.body.is_empty());
         assert!(response.content_length.is_none(), "streaming proxy must not claim a buffered length");
-        let header = |name: &str| response.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+        let header = |name: &str|{ response.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())};
         assert_eq!(header("Content-Range").as_deref(), Some("bytes 1-3/6"));
         assert_eq!(header("Accept-Ranges").as_deref(), Some("bytes"));
         assert_eq!(header("X-Addon-Response").as_deref(), Some("from-addon"));
@@ -20656,10 +20840,10 @@ mod proxy_headers_tests {
         assert_eq!(body, b"bcd");
 
         let upstream_request = upstream_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let request_header = |name: &str| upstream_request.lines().find_map(|line| {
+        let request_header = |name: &str|{ upstream_request.lines().find_map(|line| {
             let (key, value) = line.split_once(':')?;
             key.eq_ignore_ascii_case(name).then(|| value.trim().to_string())
-        });
+        })};
         assert_eq!(request_header("x-proxy-token").as_deref(), Some("addon-token"));
         assert_eq!(request_header("host").as_deref(), Some(format!("127.0.0.1:{upstream_port}").as_str()));
         assert_eq!(request_header("range").as_deref(), Some("bytes=1-"), "app Range is applied by CurlSource; addon request.Range cannot override it");

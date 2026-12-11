@@ -312,7 +312,8 @@
             "builtin:cc",
             "builtin:audio",
             "builtin:close",
-            "builtin:check"
+            "builtin:check",
+            "builtin:agreement"
           ],
           "type": "string"
         },
@@ -1119,7 +1120,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Open or close the chapters or the info section.",
+          "description": "Open or close the chapters, info or (Fork Nuvio) cast section.",
           "properties": {
             "command": {
               "const": "toggle_section",
@@ -1165,7 +1166,8 @@
               "description": "Which section opens or closes.",
               "enum": [
                 "chapters",
-                "info"
+                "info",
+                "cast"
               ],
               "type": "string"
             },
@@ -1447,6 +1449,9 @@
             "if": {
               "additionalProperties": false,
               "properties": {
+                "!cast.present": {
+                  "$ref": "#/$defs/bool"
+                },
                 "!chapters.present": {
                   "$ref": "#/$defs/bool"
                 },
@@ -1454,6 +1459,9 @@
                   "$ref": "#/$defs/bool"
                 },
                 "!item.is_current": {
+                  "$ref": "#/$defs/bool"
+                },
+                "!panel.cast": {
                   "$ref": "#/$defs/bool"
                 },
                 "!panel.chapters": {
@@ -1480,6 +1488,9 @@
                 "!transport.paused": {
                   "$ref": "#/$defs/bool"
                 },
+                "cast.present": {
+                  "$ref": "#/$defs/bool"
+                },
                 "chapters.present": {
                   "$ref": "#/$defs/bool"
                 },
@@ -1487,6 +1498,9 @@
                   "$ref": "#/$defs/bool"
                 },
                 "item.is_current": {
+                  "$ref": "#/$defs/bool"
+                },
+                "panel.cast": {
                   "$ref": "#/$defs/bool"
                 },
                 "panel.chapters": {
@@ -1539,6 +1553,9 @@
             "if": {
               "additionalProperties": false,
               "properties": {
+                "!cast.present": {
+                  "$ref": "#/$defs/gap"
+                },
                 "!chapters.present": {
                   "$ref": "#/$defs/gap"
                 },
@@ -1546,6 +1563,9 @@
                   "$ref": "#/$defs/gap"
                 },
                 "!item.is_current": {
+                  "$ref": "#/$defs/gap"
+                },
+                "!panel.cast": {
                   "$ref": "#/$defs/gap"
                 },
                 "!panel.chapters": {
@@ -1572,6 +1592,9 @@
                 "!transport.paused": {
                   "$ref": "#/$defs/gap"
                 },
+                "cast.present": {
+                  "$ref": "#/$defs/gap"
+                },
                 "chapters.present": {
                   "$ref": "#/$defs/gap"
                 },
@@ -1579,6 +1602,9 @@
                   "$ref": "#/$defs/gap"
                 },
                 "item.is_current": {
+                  "$ref": "#/$defs/gap"
+                },
+                "panel.cast": {
                   "$ref": "#/$defs/gap"
                 },
                 "panel.chapters": {
@@ -1631,6 +1657,9 @@
             "if": {
               "additionalProperties": false,
               "properties": {
+                "!cast.present": {
+                  "$ref": "#/$defs/ink"
+                },
                 "!chapters.present": {
                   "$ref": "#/$defs/ink"
                 },
@@ -1638,6 +1667,9 @@
                   "$ref": "#/$defs/ink"
                 },
                 "!item.is_current": {
+                  "$ref": "#/$defs/ink"
+                },
+                "!panel.cast": {
                   "$ref": "#/$defs/ink"
                 },
                 "!panel.chapters": {
@@ -1664,6 +1696,9 @@
                 "!transport.paused": {
                   "$ref": "#/$defs/ink"
                 },
+                "cast.present": {
+                  "$ref": "#/$defs/ink"
+                },
                 "chapters.present": {
                   "$ref": "#/$defs/ink"
                 },
@@ -1671,6 +1706,9 @@
                   "$ref": "#/$defs/ink"
                 },
                 "item.is_current": {
+                  "$ref": "#/$defs/ink"
+                },
+                "panel.cast": {
                   "$ref": "#/$defs/ink"
                 },
                 "panel.chapters": {
@@ -1723,6 +1761,9 @@
             "if": {
               "additionalProperties": false,
               "properties": {
+                "!cast.present": {
+                  "$ref": "#/$defs/int_0_1920"
+                },
                 "!chapters.present": {
                   "$ref": "#/$defs/int_0_1920"
                 },
@@ -1730,6 +1771,9 @@
                   "$ref": "#/$defs/int_0_1920"
                 },
                 "!item.is_current": {
+                  "$ref": "#/$defs/int_0_1920"
+                },
+                "!panel.cast": {
                   "$ref": "#/$defs/int_0_1920"
                 },
                 "!panel.chapters": {
@@ -1756,6 +1800,9 @@
                 "!transport.paused": {
                   "$ref": "#/$defs/int_0_1920"
                 },
+                "cast.present": {
+                  "$ref": "#/$defs/int_0_1920"
+                },
                 "chapters.present": {
                   "$ref": "#/$defs/int_0_1920"
                 },
@@ -1763,6 +1810,9 @@
                   "$ref": "#/$defs/int_0_1920"
                 },
                 "item.is_current": {
+                  "$ref": "#/$defs/int_0_1920"
+                },
+                "panel.cast": {
                   "$ref": "#/$defs/int_0_1920"
                 },
                 "panel.chapters": {
@@ -1815,6 +1865,9 @@
             "if": {
               "additionalProperties": false,
               "properties": {
+                "!cast.present": {
+                  "$ref": "#/$defs/int_0_470"
+                },
                 "!chapters.present": {
                   "$ref": "#/$defs/int_0_470"
                 },
@@ -1822,6 +1875,9 @@
                   "$ref": "#/$defs/int_0_470"
                 },
                 "!item.is_current": {
+                  "$ref": "#/$defs/int_0_470"
+                },
+                "!panel.cast": {
                   "$ref": "#/$defs/int_0_470"
                 },
                 "!panel.chapters": {
@@ -1848,6 +1904,9 @@
                 "!transport.paused": {
                   "$ref": "#/$defs/int_0_470"
                 },
+                "cast.present": {
+                  "$ref": "#/$defs/int_0_470"
+                },
                 "chapters.present": {
                   "$ref": "#/$defs/int_0_470"
                 },
@@ -1855,6 +1914,9 @@
                   "$ref": "#/$defs/int_0_470"
                 },
                 "item.is_current": {
+                  "$ref": "#/$defs/int_0_470"
+                },
+                "panel.cast": {
                   "$ref": "#/$defs/int_0_470"
                 },
                 "panel.chapters": {
@@ -1907,6 +1969,9 @@
             "if": {
               "additionalProperties": false,
               "properties": {
+                "!cast.present": {
+                  "$ref": "#/$defs/int_0_540"
+                },
                 "!chapters.present": {
                   "$ref": "#/$defs/int_0_540"
                 },
@@ -1914,6 +1979,9 @@
                   "$ref": "#/$defs/int_0_540"
                 },
                 "!item.is_current": {
+                  "$ref": "#/$defs/int_0_540"
+                },
+                "!panel.cast": {
                   "$ref": "#/$defs/int_0_540"
                 },
                 "!panel.chapters": {
@@ -1940,6 +2008,9 @@
                 "!transport.paused": {
                   "$ref": "#/$defs/int_0_540"
                 },
+                "cast.present": {
+                  "$ref": "#/$defs/int_0_540"
+                },
                 "chapters.present": {
                   "$ref": "#/$defs/int_0_540"
                 },
@@ -1947,6 +2018,9 @@
                   "$ref": "#/$defs/int_0_540"
                 },
                 "item.is_current": {
+                  "$ref": "#/$defs/int_0_540"
+                },
+                "panel.cast": {
                   "$ref": "#/$defs/int_0_540"
                 },
                 "panel.chapters": {
@@ -1999,6 +2073,9 @@
             "if": {
               "additionalProperties": false,
               "properties": {
+                "!cast.present": {
+                  "$ref": "#/$defs/int_1_1080"
+                },
                 "!chapters.present": {
                   "$ref": "#/$defs/int_1_1080"
                 },
@@ -2006,6 +2083,9 @@
                   "$ref": "#/$defs/int_1_1080"
                 },
                 "!item.is_current": {
+                  "$ref": "#/$defs/int_1_1080"
+                },
+                "!panel.cast": {
                   "$ref": "#/$defs/int_1_1080"
                 },
                 "!panel.chapters": {
@@ -2032,6 +2112,9 @@
                 "!transport.paused": {
                   "$ref": "#/$defs/int_1_1080"
                 },
+                "cast.present": {
+                  "$ref": "#/$defs/int_1_1080"
+                },
                 "chapters.present": {
                   "$ref": "#/$defs/int_1_1080"
                 },
@@ -2039,6 +2122,9 @@
                   "$ref": "#/$defs/int_1_1080"
                 },
                 "item.is_current": {
+                  "$ref": "#/$defs/int_1_1080"
+                },
+                "panel.cast": {
                   "$ref": "#/$defs/int_1_1080"
                 },
                 "panel.chapters": {
@@ -2091,6 +2177,9 @@
             "if": {
               "additionalProperties": false,
               "properties": {
+                "!cast.present": {
+                  "$ref": "#/$defs/int_1_16"
+                },
                 "!chapters.present": {
                   "$ref": "#/$defs/int_1_16"
                 },
@@ -2098,6 +2187,9 @@
                   "$ref": "#/$defs/int_1_16"
                 },
                 "!item.is_current": {
+                  "$ref": "#/$defs/int_1_16"
+                },
+                "!panel.cast": {
                   "$ref": "#/$defs/int_1_16"
                 },
                 "!panel.chapters": {
@@ -2124,6 +2216,9 @@
                 "!transport.paused": {
                   "$ref": "#/$defs/int_1_16"
                 },
+                "cast.present": {
+                  "$ref": "#/$defs/int_1_16"
+                },
                 "chapters.present": {
                   "$ref": "#/$defs/int_1_16"
                 },
@@ -2131,6 +2226,9 @@
                   "$ref": "#/$defs/int_1_16"
                 },
                 "item.is_current": {
+                  "$ref": "#/$defs/int_1_16"
+                },
+                "panel.cast": {
                   "$ref": "#/$defs/int_1_16"
                 },
                 "panel.chapters": {
@@ -2183,6 +2281,9 @@
             "if": {
               "additionalProperties": false,
               "properties": {
+                "!cast.present": {
+                  "$ref": "#/$defs/int_1_1920"
+                },
                 "!chapters.present": {
                   "$ref": "#/$defs/int_1_1920"
                 },
@@ -2190,6 +2291,9 @@
                   "$ref": "#/$defs/int_1_1920"
                 },
                 "!item.is_current": {
+                  "$ref": "#/$defs/int_1_1920"
+                },
+                "!panel.cast": {
                   "$ref": "#/$defs/int_1_1920"
                 },
                 "!panel.chapters": {
@@ -2216,6 +2320,9 @@
                 "!transport.paused": {
                   "$ref": "#/$defs/int_1_1920"
                 },
+                "cast.present": {
+                  "$ref": "#/$defs/int_1_1920"
+                },
                 "chapters.present": {
                   "$ref": "#/$defs/int_1_1920"
                 },
@@ -2223,6 +2330,9 @@
                   "$ref": "#/$defs/int_1_1920"
                 },
                 "item.is_current": {
+                  "$ref": "#/$defs/int_1_1920"
+                },
+                "panel.cast": {
                   "$ref": "#/$defs/int_1_1920"
                 },
                 "panel.chapters": {
@@ -2275,6 +2385,9 @@
             "if": {
               "additionalProperties": false,
               "properties": {
+                "!cast.present": {
+                  "$ref": "#/$defs/int_1_400"
+                },
                 "!chapters.present": {
                   "$ref": "#/$defs/int_1_400"
                 },
@@ -2282,6 +2395,9 @@
                   "$ref": "#/$defs/int_1_400"
                 },
                 "!item.is_current": {
+                  "$ref": "#/$defs/int_1_400"
+                },
+                "!panel.cast": {
                   "$ref": "#/$defs/int_1_400"
                 },
                 "!panel.chapters": {
@@ -2308,6 +2424,9 @@
                 "!transport.paused": {
                   "$ref": "#/$defs/int_1_400"
                 },
+                "cast.present": {
+                  "$ref": "#/$defs/int_1_400"
+                },
                 "chapters.present": {
                   "$ref": "#/$defs/int_1_400"
                 },
@@ -2315,6 +2434,9 @@
                   "$ref": "#/$defs/int_1_400"
                 },
                 "item.is_current": {
+                  "$ref": "#/$defs/int_1_400"
+                },
+                "panel.cast": {
                   "$ref": "#/$defs/int_1_400"
                 },
                 "panel.chapters": {
@@ -2367,6 +2489,9 @@
             "if": {
               "additionalProperties": false,
               "properties": {
+                "!cast.present": {
+                  "$ref": "#/$defs/int_1_512"
+                },
                 "!chapters.present": {
                   "$ref": "#/$defs/int_1_512"
                 },
@@ -2374,6 +2499,9 @@
                   "$ref": "#/$defs/int_1_512"
                 },
                 "!item.is_current": {
+                  "$ref": "#/$defs/int_1_512"
+                },
+                "!panel.cast": {
                   "$ref": "#/$defs/int_1_512"
                 },
                 "!panel.chapters": {
@@ -2400,6 +2528,9 @@
                 "!transport.paused": {
                   "$ref": "#/$defs/int_1_512"
                 },
+                "cast.present": {
+                  "$ref": "#/$defs/int_1_512"
+                },
                 "chapters.present": {
                   "$ref": "#/$defs/int_1_512"
                 },
@@ -2407,6 +2538,9 @@
                   "$ref": "#/$defs/int_1_512"
                 },
                 "item.is_current": {
+                  "$ref": "#/$defs/int_1_512"
+                },
+                "panel.cast": {
                   "$ref": "#/$defs/int_1_512"
                 },
                 "panel.chapters": {
@@ -2459,6 +2593,9 @@
             "if": {
               "additionalProperties": false,
               "properties": {
+                "!cast.present": {
+                  "$ref": "#/$defs/int_1_64"
+                },
                 "!chapters.present": {
                   "$ref": "#/$defs/int_1_64"
                 },
@@ -2466,6 +2603,9 @@
                   "$ref": "#/$defs/int_1_64"
                 },
                 "!item.is_current": {
+                  "$ref": "#/$defs/int_1_64"
+                },
+                "!panel.cast": {
                   "$ref": "#/$defs/int_1_64"
                 },
                 "!panel.chapters": {
@@ -2492,6 +2632,9 @@
                 "!transport.paused": {
                   "$ref": "#/$defs/int_1_64"
                 },
+                "cast.present": {
+                  "$ref": "#/$defs/int_1_64"
+                },
                 "chapters.present": {
                   "$ref": "#/$defs/int_1_64"
                 },
@@ -2499,6 +2642,9 @@
                   "$ref": "#/$defs/int_1_64"
                 },
                 "item.is_current": {
+                  "$ref": "#/$defs/int_1_64"
+                },
+                "panel.cast": {
                   "$ref": "#/$defs/int_1_64"
                 },
                 "panel.chapters": {
@@ -2551,6 +2697,9 @@
             "if": {
               "additionalProperties": false,
               "properties": {
+                "!cast.present": {
+                  "$ref": "#/$defs/int_1_8"
+                },
                 "!chapters.present": {
                   "$ref": "#/$defs/int_1_8"
                 },
@@ -2558,6 +2707,9 @@
                   "$ref": "#/$defs/int_1_8"
                 },
                 "!item.is_current": {
+                  "$ref": "#/$defs/int_1_8"
+                },
+                "!panel.cast": {
                   "$ref": "#/$defs/int_1_8"
                 },
                 "!panel.chapters": {
@@ -2584,6 +2736,9 @@
                 "!transport.paused": {
                   "$ref": "#/$defs/int_1_8"
                 },
+                "cast.present": {
+                  "$ref": "#/$defs/int_1_8"
+                },
                 "chapters.present": {
                   "$ref": "#/$defs/int_1_8"
                 },
@@ -2591,6 +2746,9 @@
                   "$ref": "#/$defs/int_1_8"
                 },
                 "item.is_current": {
+                  "$ref": "#/$defs/int_1_8"
+                },
+                "panel.cast": {
                   "$ref": "#/$defs/int_1_8"
                 },
                 "panel.chapters": {
@@ -2643,6 +2801,9 @@
             "if": {
               "additionalProperties": false,
               "properties": {
+                "!cast.present": {
+                  "$ref": "#/$defs/num_0_1"
+                },
                 "!chapters.present": {
                   "$ref": "#/$defs/num_0_1"
                 },
@@ -2650,6 +2811,9 @@
                   "$ref": "#/$defs/num_0_1"
                 },
                 "!item.is_current": {
+                  "$ref": "#/$defs/num_0_1"
+                },
+                "!panel.cast": {
                   "$ref": "#/$defs/num_0_1"
                 },
                 "!panel.chapters": {
@@ -2676,6 +2840,9 @@
                 "!transport.paused": {
                   "$ref": "#/$defs/num_0_1"
                 },
+                "cast.present": {
+                  "$ref": "#/$defs/num_0_1"
+                },
                 "chapters.present": {
                   "$ref": "#/$defs/num_0_1"
                 },
@@ -2683,6 +2850,9 @@
                   "$ref": "#/$defs/num_0_1"
                 },
                 "item.is_current": {
+                  "$ref": "#/$defs/num_0_1"
+                },
+                "panel.cast": {
                   "$ref": "#/$defs/num_0_1"
                 },
                 "panel.chapters": {
@@ -3054,9 +3224,10 @@
       "description": "The chapters strip: a shelf of cards. Scrolling and seating are app-owned.",
       "properties": {
         "bind": {
-          "description": "The chapter list.",
+          "description": "The chapter list (Fork Nuvio: or the cast list).",
           "enum": [
-            "chapters"
+            "chapters",
+            "cast"
           ],
           "type": "string"
         },
@@ -3141,6 +3312,8 @@
             "info.summary",
             "label.chapters",
             "label.info",
+            "label.cast",
+            "label.cast_crew",
             "item.start",
             "item.title"
           ],
@@ -3327,10 +3500,14 @@
             "!panel.chapters",
             "panel.info",
             "!panel.info",
+            "panel.cast",
+            "!panel.cast",
             "sections",
             "!sections",
             "chapters.present",
             "!chapters.present",
+            "cast.present",
+            "!cast.present",
             "title.is_episode",
             "!title.is_episode",
             "transport.paused",
@@ -3355,10 +3532,14 @@
               "!panel.chapters",
               "panel.info",
               "!panel.info",
+              "panel.cast",
+              "!panel.cast",
               "sections",
               "!sections",
               "chapters.present",
               "!chapters.present",
+              "cast.present",
+              "!cast.present",
               "title.is_episode",
               "!title.is_episode",
               "transport.paused",

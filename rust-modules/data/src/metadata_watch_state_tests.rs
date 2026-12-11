@@ -427,6 +427,36 @@ fn the_playing_item_carries_every_version_and_the_failure_view_lists_them() {
     assert!(MetadataView { state: &state, adapter: &adapter }.failed_versions(SRV_A, "42").is_none(), "one file: nothing to pick");
 }
 
+/// Fork Nuvio: the playing item carries the leaf's `Role[]` cast (converted with the
+/// ONE `convert_cast` the detail parse uses), readable through `playing_cast` — the
+/// in-player Cast panel's data, present on a cold play with no Detail loaded.
+#[test]
+fn the_playing_item_carries_the_leafs_cast() {
+    let it: plx_plex::plex::Metadata = serde_json::from_value(serde_json::json!({
+        "type": "episode",
+        "Role": [
+            { "tag": "Ada Actor", "role": "Hero", "thumb": "https://img.example/ada.jpg", "id": 7001, "tagKey": "plex://person/ada" },
+            { "tag": "Bob Actor", "role": "Sidekick" }
+        ]
+    })).unwrap();
+    let item = playing_item_from(SRV_A, "42", Some(&it));
+    assert_eq!(item.cast.len(), 2);
+    assert_eq!(
+        (item.cast[0].tag.as_str(), item.cast[0].role.as_str(), item.cast[0].thumb.as_str(), item.cast[0].id, item.cast[0].tag_key.as_str()),
+        ("Ada Actor", "Hero", "https://img.example/ada.jpg", 7001, "plex://person/ada")
+    );
+    assert_eq!(item.cast[1].tag, "Bob Actor");
+    assert!(playing_item_from(SRV_A, "42", None).cast.is_empty(), "no leaf, no cast");
+
+    let adapter = MetadataAdapter::default();
+    let mut state = MetadataState::default();
+    state.playing = Some(item);
+    let v = MetadataView { state: &state, adapter: &adapter };
+    assert_eq!(v.playing_cast().len(), 2, "the view reads the playing leaf's cast");
+    state.playing = None;
+    assert!(MetadataView { state: &state, adapter: &adapter }.playing_cast().is_empty());
+}
+
 #[test]
 fn each_version_carries_the_dolby_vision_of_its_own_video_stream() {
     let it: plx_plex::plex::Metadata = serde_json::from_value(serde_json::json!({ "Media": [

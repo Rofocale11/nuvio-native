@@ -108,6 +108,7 @@
     "few": "{count} zapisa",
     "other": "{count} zapisa"
   },
+  "widgets.player.cast": "Glumci",
   "widgets.tracks.count_detail": {
     "one": "{description} · {count} zapis",
     "few": "{description} · {count} zapisa",

@@ -107,6 +107,7 @@
     "one": "{count} spoor",
     "other": "{count} sporen"
   },
+  "widgets.player.cast": "Cast",
   "widgets.tracks.count_detail": {
     "one": "{description} · {count} spoor",
     "other": "{description} · {count} sporen"

@@ -22,9 +22,9 @@ use plx_ui::{theme, Rect};
 use super::compile::*;
 use super::parse::{self, Package};
 use super::{check, Slot};
+use crate::info_panel;
 use crate::player_hud::geometry::{HudGeometry, RowAnchor};
 use crate::player_hud::{classic, Controls};
-use crate::info_panel;
 
 const CLASSIC: &str = crate::hud_format::CLASSIC_HUD;
 const REFERENCE: &str = include_str!("fixtures/reference/hud.json");
@@ -46,6 +46,8 @@ fn labels() -> AppLabels {
     AppLabels {
         tab_info: msg::widgets_player_info().to_owned(),
         tab_chapters: msg::widgets_player_chapters().to_owned(),
+        tab_cast: msg::widgets_player_cast().to_owned(),
+        tab_cast_crew: msg::browse_detail_cast().to_owned(),
         next_episode: msg::widgets_next_episode().to_owned(),
         next_seconds: AppLabels::in_language(plx_os::i18n::current()).next_seconds,
         watch_credits: msg::widgets_next_credits().to_owned(),
@@ -127,7 +129,7 @@ fn frozen_base() -> HudGeometry {
         items: [None; crate::player_hud::geometry::MAX_ROW_ITEMS],
         tab_row: Rect::new(96.0, 949.0, 0.0, 64.0),
         title: Rect::new(96.0, 768.0, 0.0, 0.0),
-        tabs: [None; 2],
+        tabs: [None; 3],
         // Fork Nuvio: the corrected classic numbers (lift 285, four rises, full-frame bottom).
         band: HudBand { ceil_y: 780.0, controls_top_y: 792.0, lift: 285.0, rise: [0.0; 4], viewport_bottom: 1080.0 },
         open_height: 0.0,
@@ -175,7 +177,8 @@ fn compiled_classic_matches_the_hand_written_layout() {
                         (Slot::Skip, SkipKind::Credits),
                     ];
                     for (kind, skip) in slots {
-                        let key = StateKey { open: 0, slot: kind, chapters, episode, real_episode: Some(episode), paused: false };
+                        let key = StateKey { open: 0, slot: kind, chapters,
+                            cast: false, episode, real_episode: Some(episode), paused: false };
                         let got = compiled.geometry(key, skip).expect("the compact state exists");
                         compared += 1;
                         let frozen = frozen_classic_geometry(&format!("{language:?}/{measure_name}/episode={episode}/chapters={chapters}/{kind:?}/{skip:?}"));
@@ -280,7 +283,9 @@ fn compiled_classic_has_the_states_reach_counts() {
     // classic: 18 (see `reach_tests`). The reference places `previous` and `next`, so it has the movie form
     // and the episode form, 2 valuations x 6 states = 12 (the compact state under three slots, plus the
     // three non-empty subsets of its two inline sections). Minimal places neither: 1 x 3.
-    for (name, text, states) in [("classic", CLASSIC, 18), ("reference", REFERENCE, 12), ("minimal", MINIMAL, 3)] {
+    // Fork Nuvio: classic 18 -> 40, reference 12 -> 32 (the cast axis doubles the
+    // valuations and adds cast-open states; minimal names no cast and is unchanged).
+    for (name, text, states) in [("classic", CLASSIC, 40), ("reference", REFERENCE, 32), ("minimal", MINIMAL, 3)] {
         assert_eq!(build(text, &FM).states().len(), states, "{name}");
         assert_eq!(check(&package(text)).states, states, "{name}");
     }
@@ -288,7 +293,8 @@ fn compiled_classic_has_the_states_reach_counts() {
 
 #[test]
 fn every_fixture_compiles_in_every_state_inside_the_canvas() {
-    let inside = |r: Rect| r.x >= -0.001 && r.y >= -0.001 && r.x + r.w <= SCR_W + 0.001 && r.y + r.h <= SCR_H + 0.001;
+    let inside = |r: Rect| { r.x >= -0.001 && r.y >= -0.001 && r.x + r.w <= SCR_W + 0.001 && r.y + r.h <= SCR_H + 0.001
+    };
     for language in SHIPPED {
         let _language = language_on_this_thread_for_test(language);
         for (name, text) in
@@ -324,7 +330,8 @@ fn state_lookup_ignores_the_content_a_package_does_not_name() {
     let a = compiled.lookup(0, Slot::Discs, true, true, false).unwrap();
     let b = compiled.lookup(0, Slot::Discs, false, false, false).unwrap();
     assert_eq!(a.key, b.key, "a package that names neither condition has one valuation");
-    assert!(compiled.state(StateKey { open: 0, slot: Slot::Discs, chapters: false, episode: false, real_episode: Some(false), paused: false }).is_none());
+    assert!(compiled.state(StateKey { open: 0, slot: Slot::Discs, chapters: false,
+            cast: true, episode: false, real_episode: Some(false), paused: false }).is_none());
 }
 
 #[test]
@@ -476,7 +483,9 @@ fn most_a_shelf_paints(rect: Rect, card: Rect, pitch: f32) -> usize {
     use plx_ui::cards::{scroll_into_view, tile_rect};
     let n = 60;
     let vw = SCR_W - 2.0 * card.x;
-    let painted = |scroll: f32| (0..n).filter(|&i| plx_ui::on_axis(tile_rect(i, card.x, pitch, scroll, rect.y, (card.w, card.h)).x, card.w, SCR_W, 0.0)).count();
+    let painted = |scroll: f32| { (0..n).filter(|&i| { plx_ui::on_axis(tile_rect(i, card.x, pitch, scroll, rect.y, (card.w, card.h)).x, card.w, SCR_W, 0.0)
+            }).count()
+    };
     let (mut cur, mut most) = (0.0, painted(0.0));
     for fc in (0..n).chain((0..n).rev()) {
         cur = scroll_into_view(cur, fc, n, card.w, pitch - card.w, vw);
@@ -495,9 +504,14 @@ fn a_strip_is_priced_by_the_cards_its_shelf_paints_at_rest_in_both_fixtures() {
         let mut strips = 0;
         for state in compiled.states().iter().filter(|s| s.key.open & OPEN_CHAPTERS != 0) {
             for op in &state.ops {
-                let DrawOp::Strip { rect, card, pitch, visible, .. } = op else { continue };
+                let DrawOp::Strip { rect, card, pitch, visible, .. } = op else { continue; };
                 strips += 1;
                 assert_eq!(*visible, most_a_shelf_paints(*rect, *card, *pitch), "{name}: the cards its Shelf paints at the most");
+                // Fork Nuvio: in a chapters+cast state the cast strip is priced too; its
+                // figure is its own geometry's, not the chapters figure the ceilings name.
+                if matches!(op, DrawOp::Strip { cast: true, .. }) {
+                    continue;
+                }
                 assert_eq!(*visible, painted, "{name}: the figure the ceilings are measured at");
                 assert!(*visible > (rect.w / pitch).floor() as usize + 1, "{name}: more than the width over the pitch plus one");
             }
@@ -524,7 +538,9 @@ fn a_strips_price_does_not_depend_on_the_chapter_count() {
     use plx_ui::cards::{scroll_into_view, tile_rect};
     for n in [12usize, 60, 200] {
         let vw = SCR_W - 2.0 * card.x;
-        let painted = |scroll: f32| (0..n).filter(|&i| plx_ui::on_axis(tile_rect(i, card.x, pitch, scroll, rect.y, (card.w, card.h)).x, card.w, SCR_W, 0.0)).count();
+        let painted = |scroll: f32| { (0..n).filter(|&i| { plx_ui::on_axis(tile_rect(i, card.x, pitch, scroll, rect.y, (card.w, card.h)).x, card.w, SCR_W, 0.0)
+                }).count()
+        };
         let (mut cur, mut most) = (0.0, painted(0.0));
         for fc in (0..n).chain((0..n).rev()) {
             cur = scroll_into_view(cur, fc, n, card.w, pitch - card.w, vw);
@@ -597,7 +613,8 @@ fn a_strip_card_keeps_its_item_conditions_live() {
 fn a_state_the_package_cannot_reach_has_no_geometry() {
     let compiled = build(MINIMAL, &FM);
     // minimal lays out no section: the chapters section is not a state of it
-    assert!(compiled.geometry(StateKey { open: OPEN_CHAPTERS, slot: Slot::Discs, chapters: true, episode: true, real_episode: Some(true), paused: false }, SkipKind::Intro).is_none());
+    assert!(compiled.geometry(StateKey { open: OPEN_CHAPTERS, slot: Slot::Discs, chapters: true,
+                cast: true, episode: true, real_episode: Some(true), paused: false }, SkipKind::Intro).is_none());
     assert!(compiled.lookup(OPEN_INFO, Slot::Discs, true, true, false).is_none());
 }
 
@@ -648,10 +665,12 @@ fn a_pill_is_as_wide_as_its_label() {
     wide.tab_info = "An extraordinarily long tab label".to_owned();
     let narrow = build(CLASSIC, &FM);
     let widened = compile(&package(CLASSIC), &FM, CompileCtx { labels: wide });
-    let rect = |c: &Compiled| c.lookup(0, Slot::Discs, true, true, false).unwrap().control("tab_info").unwrap().rect;
+    let rect = |c: &Compiled| { c.lookup(0, Slot::Discs, true, true, false).unwrap().control("tab_info").unwrap().rect
+    };
     assert!(rect(&widened).w > rect(&narrow).w, "a different language is a different compile");
     // and the chapters tab, packed after it, moved right by exactly the difference
-    let next = |c: &Compiled| c.lookup(0, Slot::Discs, true, true, false).unwrap().control("tab_chapters").unwrap().rect.x;
+    let next = |c: &Compiled| { c.lookup(0, Slot::Discs, true, true, false).unwrap().control("tab_chapters").unwrap().rect.x
+    };
     assert_eq!(next(&widened) - next(&narrow), rect(&widened).w - rect(&narrow).w);
 }
 
@@ -695,9 +714,12 @@ fn the_cache_key_is_a_plain_value() {
 // The frame's conditions: `transport.paused` and `item.*`
 // ---------------------------------------------------------------------------------------------------
 
-/// `text` with the one occurrence of `from` replaced by `to`.
+/// `text` with the first occurrence of `from` replaced by `to`.
+/// Fork Nuvio: first, not only — the cast strip duplicates the chapters
+/// strip's patterns after it, and callers here mutate the chapters strip.
 fn edit(text: &str, from: &str, to: &str) -> String {
-    assert_eq!(text.matches(from).count(), 1, "`{from}` must occur once in the fixture");
+    assert!(text.matches(from).count() >= 1,
+        "`{from}` must occur in the fixture");
     text.replacen(from, to, 1)
 }
 
@@ -750,7 +772,9 @@ fn an_item_gated_cell_under_the_art_is_present_per_card_too() {
         .find(|c| matches!(&c.op, DrawOp::Text { bind, .. } if bind == "item.start"))
         .expect("the timestamp");
     // every term must hold: current AND not focused
-    let drawn = |current: bool, focused: bool| start.present.at(|name| (name == "item.is_current" && current) || (name == "item.focused" && focused));
+    let drawn = |current: bool, focused: bool| { start.present.at(|name| { (name == "item.is_current" && current) || (name == "item.focused" && focused)
+        })
+    };
     assert!(drawn(true, false));
     assert!(!drawn(true, true) && !drawn(false, false) && !drawn(false, true));
     // and its space stays reserved: the strip is as tall as the unconditional one
@@ -816,7 +840,7 @@ fn classic_names_no_paused_geometry_so_paused_is_no_axis_of_it() {
         assert_eq!(compiled.states().len(), check(&package(text)).states, "{name}: the state count is reach's");
         assert!(compiled.states().iter().all(|s| !s.key.paused), "{name}");
     }
-    assert_eq!(build(CLASSIC, &FM).states().len(), 18);
+    assert_eq!(build(CLASSIC, &FM).states().len(), 40);
 }
 
 #[test]
@@ -835,7 +859,8 @@ fn a_number_or_gap_keyed_on_an_item_term_is_a_finding_not_a_silent_default() {
     assert!(finding.message.contains("below_gap") && finding.message.contains("item.focused"), "{}", finding.message);
     // the layout is the base's: the same as the unedited reference
     let plain = build(REFERENCE, &FM);
-    let state = |c: &Compiled| c.lookup(OPEN_CHAPTERS, Slot::Discs, true, true, false).unwrap().clone();
+    let state = |c: &Compiled| { c.lookup(OPEN_CHAPTERS, Slot::Discs, true, true, false).unwrap().clone()
+    };
     assert_eq!(state(&compiled).ops, state(&plain).ops);
     // inks and bold keyed on an item term are fine, they are `Live`: classic and the reference are clean
     assert!(plain.findings().is_empty() && build(CLASSIC, &FM).findings().is_empty());
@@ -914,8 +939,10 @@ fn the_references_movie_form_drops_previous_and_next_and_its_episode_form_keeps_
         assert!(episode.iter().any(|c| c == command), "{command} is in an episode: {episode:?}");
     }
     assert_eq!((movie.len(), episode.len()), (7, 9), "the movie loses exactly the pair: 9 - 2");
-    assert_eq!(compiled.states().iter().filter(|s| s.key.episode).count(), 6);
-    assert_eq!(compiled.states().iter().filter(|s| !s.key.episode).count(), 6);
+    assert_eq!(compiled.states().iter().filter(|s| s.key.episode).count(),
+        16);
+    assert_eq!(compiled.states().iter().filter(|s| !s.key.episode).count(),
+        16);
 }
 
 #[test]
@@ -1035,7 +1062,7 @@ fn ctl<'a>(state: &'a CompiledState, id: &str) -> &'a ControlRect {
 /// literal `seek by` keeps its sign, `open_tracks` its tab, `toggle_section` its section.
 #[test]
 fn a_control_carries_the_command_with_its_parameters() {
-    use crate::player_hud::command::{HudCommand, MorePage, SeekBy, Section, TrackTab};
+    use crate::player_hud::command::{HudCommand, MorePage, Section, SeekBy, TrackTab};
     use std::num::NonZeroI32;
     let c = build(REFERENCE, &FM);
     let state = c.lookup(0, Slot::Discs, true, true, false).unwrap();
@@ -1313,7 +1340,8 @@ fn no_band_under_the_bar_starts_on_the_clocks_line() {
 /// literal in the fixture is that arithmetic, spelt here from the constants.
 #[test]
 fn classics_tabs_gap_is_the_distance_left_after_the_clocks_line() {
-    let key = StateKey { open: 0, slot: Slot::Discs, chapters: false, episode: false, real_episode: Some(false), paused: false };
+    let key = StateKey { open: 0, slot: Slot::Discs, chapters: false,
+        cast: false, episode: false, real_episode: Some(false), paused: false };
     let geometry = build(CLASSIC, &FM).geometry(key, SkipKind::Intro).expect("the compact state exists");
     let cell_foot = geometry.playbar.y + classic::CLOCK_TOP + classic::clock_line_h(theme::size::CAPTION);
     let gap = geometry.tab_row.y - cell_foot;
@@ -1368,12 +1396,14 @@ fn a_section_only_a_fold_row_opens_is_compiled() {
         open
     };
     let with_openers = build(REFERENCE, &FM);
-    assert_eq!(open_states(&with_openers), [0, OPEN_CHAPTERS, OPEN_INFO, OPEN_CHAPTERS | OPEN_INFO], "the reference's own openers reach all four");
+    assert_eq!(open_states(&with_openers), [0, 1, 2, 3, 4, 5, 6, 7], "the reference's own openers reach all four");
     let without = build(&bare, &FM);
     let folded: Vec<_> = without.folds().iter().filter(|f| f.command == "toggle_section").map(|f| f.section).collect();
+    // Fork Nuvio: only the two upstream openers are stripped by `bare`; the cast disc
+    // stands, so cast is placed and does not fold here.
     assert_eq!(folded, [Some("chapters"), Some("info")]);
-    assert_eq!(open_states(&without), [0, OPEN_CHAPTERS, OPEN_INFO, OPEN_CHAPTERS | OPEN_INFO], "the fold rows reach them too");
+    assert_eq!(open_states(&without), [0, 1, 2, 3, 4, 5, 6, 7], "the fold rows reach them too");
     // modal: one at a time
     let modal = build(&bare.replace("\"sections\": \"inline\"", "\"sections\": \"modal\""), &FM);
-    assert_eq!(open_states(&modal), [0, OPEN_CHAPTERS, OPEN_INFO]);
+    assert_eq!(open_states(&modal), [0, OPEN_CHAPTERS, OPEN_INFO, OPEN_CAST]);
 }

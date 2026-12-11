@@ -252,6 +252,10 @@
     "value": "Chapters",
     "description": "Bottom navigation tab in the player."
   },
+  "widgets.player.cast": {
+    "value": "Cast",
+    "description": "Bottom navigation tab in the player (Fork Nuvio: the cast section)."
+  },
   "widgets.card.new_episode": {
     "value": "New episode",
     "description": "Secondary caption beneath a focused media card."

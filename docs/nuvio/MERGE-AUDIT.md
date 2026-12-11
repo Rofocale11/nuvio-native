@@ -339,6 +339,70 @@ the backdrop path fetches the original at exactly box size and `cap_dims`
 correctly does nothing. Host evidence and simulator confirmation recorded in
 the commit message when this lands.
 
+Eleventh follow-up (owner request, 2026-12-11, uncommitted at writing): a Cast
+panel in the player HUD — a third toggleable section beside Chapters and Info,
+showing the playing leaf's cast (owner choice via rendered form, with the
+fork-owned-crates constraint). The cards component is a NEW fork-only file
+(`appkit/src/player_hud/cast_panel.rs`, no marker — it cannot conflict); the
+section machinery seams are upstream-owned and marked: `hud_format/schema.rs`
+(`cast` in the toggle_section enum, `panel.cast`/`cast.present` conditions,
+`cast` strip bind + catalogue, `label.cast` + `label.cast_crew`, `agreement`
+builtin icon),
+`hud_format/compile.rs` (`OPEN_CAST` bit, `StateKey.cast`, `Named.cast`,
+`tab_cast`/`tab_cast_crew` labels, `DrawOp::Strip.cast`), `hud_format/reach.rs` (cast valuation
+axis, `panel.cast`/`cast.present` holds, cast fold + presence guards, walk
+`seen` sized 8 slots), `hud_format/lint.rs` (`state_name` spells cast/no-cast),
+`hud_format/lint_cost.rs` (fourth class `ThreeSections`; ceilings raised to
+host-computed cast maxima with `gpu: 0.0` fork pairs — no HWCNT figure exists for
+the cast states; the owner accepted the host-computed ceilings as the fork's cast
+calibration basis after TV-testing the panel, so no re-measure is tracked; the original seven pairs' television figures survive only in the lint_cost module
+doc's history table — `EARLIER` holds four PR8 runs at the `,no-cast` states),
+`player_hud/command.rs` (`Section::Cast`, tab 2, a11y word, enabled on
+`model.cast`), `player_hud/state.rs` (`ELEM_CAST_BASE` 0xE000_0000, control
+range ends there), `player_hud/motion.rs` (third appear spring, cast Shelf),
+`player_hud/geometry.rs` (`GROUP_CAST` 7, `HUD_TABS` 3, cast axis through
+frame_state/geometry/row_len), `player_hud/travel.rs` (cast stop + page span),
+`player_hud/classic.rs` (cast tab label/slot), `player_hud/model.rs`
+(`HudModel.cast`), `player_hud/render.rs` (cast axis in state lookup, Agreement
+glyph for the cast disc, the third appear spring in the layer tables —
+`moves_of`/`lift`/leaving walk weigh the cast-open state too, or a cast-only
+frame fades the tabs row under the panel out entirely), `player_hud/sections.rs` (cast strip paint routing,
+`label.cast`/`label.cast_crew`), `player_hud/mod.rs` (mod decl), `chapters_panel.rs`
+(`cast()`/`has_cast()`), `more_menu.rs` (fold key 37, append-only), the four
+HUD packages + site copies + regenerated `.plxhud` bundles and site schemas
+(JSON cannot carry markers; cast disc/pill gated `cast.present`, cast band
+gated `panel.cast` — in reference/tabs also `!panel.info` so the three-open
+stack stays inside SAFE; cast↔info are exclusive at runtime in
+`screens/player/input.rs` `toggled()`; the Cast band presents as the Info
+panel's own place (owner-approved mockup v2, replacing v1's chapters-style
+floating strip): classic puts the circular-headshot strip inside the same
+filled rect as Info (no heading: the Cast tab names the panel), the other
+packages likewise in their Info band — the circle diameter is sized by
+each package so the reserved name+role lines below it always clear the
+picture (the template's role leading reserves the glyph extent, not the
+credit label's full line box, so classic's bottom pad matches its top pad
+optically), and the cast strip's paint is scissor-clipped to its panel rect in
+`sections::strip` so the row's tail never paints past the panel), `screens/src/player/mod.rs` (cast
+source/stops/seat/neighbour/place/a11y/event-stepping mirrors of the chapter strip's),
+`data/src/metadata.rs` (`PlayingItem.cast` via shared `convert_cast`,
+`playing_cast()`), `src/app/run.rs` (`HudModel.cast` from `has_cast`),
+`locales/*/widgets.json` (`widgets.player.cast` in all 14 locales),
+`ci/list-caps.ini` (three-section ceiling + `ELEM_CAST_BASE` classifications). Mechanical
+call-site updates riding along (pointer/range shifts from the cast axis, no behavior
+change): the `lint_menus`/`lint_safe`/`lint_size`/`lint_travel` pointer pins and
+`loaded.rs`'s enumeration (marked there). `src/app/bridge.rs` carries one test-only
+harden from the v1 pass (the p2p publication test toggles through whichever live path
+exists and retries across a parallel handle install; no behavior change).
+Fork-only shim half: episode leaf rows carry the show meta cast as `Role[]`
+(`shim_pms.rs`), so a cold episode resume has cast data; and the play read
+(`item_probed_warm` with `probe_index.is_some()`) sync-fills TMDB roles onto
+a names-only leaf via `fill_play_roles` → `enrich_row` (episodes under the
+show's key), so a cold resume/direct play that never opened detail no longer
+shows blank headshots — a cache hit is free, a miss pays the one details call
+a detail open pays anyway, then caches. A cast card press does nothing in v1
+(no person page from inside playback). Host evidence and simulator
+confirmation recorded in the commit message when this lands.
+
 ## Resolution policy applied
 
 Both sides were kept wherever they coexist. The fork wins only where the two are semantically

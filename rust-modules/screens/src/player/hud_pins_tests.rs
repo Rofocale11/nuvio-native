@@ -486,6 +486,7 @@ impl Chaptered {
                 dovi: Default::default(),
                 markers: Vec::new(),
                 chapters: (1..=count).map(chapter).collect(),
+                cast: Vec::new(),
                 hdr: false,
                 sub_choice: Default::default(),
                 versions: Vec::new(),
@@ -495,6 +496,54 @@ impl Chaptered {
     }
 }
 impl Drop for Chaptered {
+    fn drop(&mut self) {
+        let _ = test_store().run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(None));
+    }
+}
+
+/// Fork Nuvio: a playing item with cast credits and no chapters, installed like
+/// `Chaptered`: the tabs row carries Cast (tab 2) only while the item has cast.
+struct Casted;
+impl Casted {
+    fn install() -> Casted {
+        let credit = |name: &str, role: &str| plx_data::metadata::Cast {
+            tag: name.into(),
+            role: role.into(),
+            thumb: String::new(),
+            id: 0,
+            tag_key: String::new(),
+        };
+        assert!(test_store().run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(Some(
+            plx_data::metadata::PlayingItem {
+                sid: plx_plex::plex::ServerId::from_raw(0),
+                rk: "rk".into(),
+                duration_ms: None,
+                show_rk: String::new(),
+                kind: String::new(),
+                audio: Vec::new(),
+                subs: Vec::new(),
+                video_fps: 0.0,
+                width: 0,
+                height: 0,
+                bitrate: 0,
+                video_kbps: 0,
+                dovi: Default::default(),
+                markers: Vec::new(),
+                chapters: Vec::new(),
+                cast: vec![
+                    credit("Ada Actor", "Hero"),
+                    credit("Bob Actor", "Sidekick"),
+                    credit("Cid Actor", "Villain"),
+                ],
+                hdr: false,
+                sub_choice: Default::default(),
+                versions: Vec::new(),
+            }
+        ))));
+        Casted
+    }
+}
+impl Drop for Casted {
     fn drop(&mut self) {
         let _ = test_store().run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(None));
     }
@@ -720,7 +769,7 @@ fn the_caption_band_is_classics_in_every_state_the_pins_cover() {
             screen.model.paused = paused;
             assert_eq!(
                 screen.caption_band(),
-                screen.geometry_for(chapters).band(),
+                screen.geometry_for(chapters, false).band(),
                 "{occupant:?}, chapters {chapters}, paused {paused}: the band is not the state report's"
             );
             assert_eq!(screen.caption_band(), plx_media::player::text_style::HudBand::CLASSIC, "{occupant:?}");
@@ -1661,8 +1710,8 @@ const OVERSCAN: &[(&str, Ext)] = &[
 mod sections {
     use super::*;
     use crate::player::input::Sections;
-    use plx_appkit::player_hud::{ELEM_CHAPTER_BASE, ELEM_SECTION_BASE, ELEM_TAB_BASE};
-    use plx_appkit::player_hud::geometry::{GROUP_ROW, GROUP_SCRUB, GROUP_SECTION, GROUP_STRIP, GROUP_TABS};
+    use plx_appkit::player_hud::{ELEM_CAST_BASE,ELEM_CHAPTER_BASE, ELEM_SECTION_BASE, ELEM_TAB_BASE};
+    use plx_appkit::player_hud::geometry::{GROUP_CAST,GROUP_ROW, GROUP_SCRUB, GROUP_SECTION, GROUP_STRIP, GROUP_TABS};
 
     impl Run {
         fn open_sections(&mut self) -> Vec<Section> {
@@ -1748,6 +1797,42 @@ mod sections {
         assert_eq!(run.held(), Some(ELEM_CHAPTER_BASE), "the first card is the strip's start");
         assert_eq!(run.open_sections(), vec![Section::Chapters], "walking never closes it");
         assert_eq!(run.group(), GROUP_STRIP.0);
+        assert!(run.asked().is_empty(), "walking asks the app for nothing");
+    }
+
+    /// Fork Nuvio: OK on the Cast tab (tab 2, no chapters installed so Cast follows Info)
+    /// asks `toggle_section(Cast)`; the page opens the cast strip and seats its first card.
+    #[test]
+    fn ok_on_the_cast_tab_opens_the_cast_strip_and_seats_its_first_card() {
+        let _g = plx_base::testlock::serial();
+        assert_idle_playhead();
+        let _cast = Casted::install();
+        let mut run = classic_run(Occupant::Plain);
+        run.open_from_tab(2);
+        assert_eq!(run.asked(), vec![PlayerReq::Command(HudCommand::ToggleSection(Section::Cast))]);
+        assert_eq!(run.open_sections(), vec![Section::Cast]);
+        assert_eq!(run.group(), GROUP_CAST.0, "the page's cursor follows the engine into the cast strip");
+        assert_eq!(run.held(), Some(ELEM_CAST_BASE), "the engine holds the first cast card");
+    }
+
+    /// Fork Nuvio: Left and Right walk the cast cards and stop at the ends, like chapters.
+    #[test]
+    fn left_and_right_walk_the_cast_cards_and_stop_at_their_ends() {
+        let _g = plx_base::testlock::serial();
+        assert_idle_playhead();
+        let _cast = Casted::install();
+        let mut run = classic_run(Occupant::Plain);
+        run.open_from_tab(2);
+        run.step('R');
+        assert_eq!(run.held(), Some(ELEM_CAST_BASE + 1));
+        run.step('R');
+        assert_eq!(run.held(), Some(ELEM_CAST_BASE + 2));
+        run.step('R');
+        assert_eq!(run.held(), Some(ELEM_CAST_BASE + 2), "the last cast card is the strip's end");
+        run.step('L');
+        assert_eq!(run.held(), Some(ELEM_CAST_BASE + 1));
+        assert_eq!(run.open_sections(), vec![Section::Cast], "walking never closes it");
+        assert_eq!(run.group(), GROUP_CAST.0);
         assert!(run.asked().is_empty(), "walking asks the app for nothing");
     }
 

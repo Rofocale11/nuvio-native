@@ -220,7 +220,7 @@ pub(super) const INVALID: &[super::lint::testing::InvalidCase] = &[
     InvalidCase {
         name: "safe-content: a rule runs past SAFE",
         code: "HUD-E1102",
-        pointer: "/layout/block/5/cells/0/rule",
+        pointer:"/layout/block/6/cells/0/rule",
         base: Base::Reference,
         edits: &[(r#""axis": "h", "length": "fill""#, r#""axis": "h", "length": 1900"#)],
         langs: &["en", "ru"],

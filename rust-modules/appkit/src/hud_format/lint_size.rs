@@ -306,7 +306,7 @@ mod tests {
         let [f] = one.as_slice() else { panic!("one finding in one language, got {one:?}") };
         assert_eq!((f.code, f.pointer.as_str()), ("HUD-E0603", "/layout/block/2/cells/1/segment/items/1"));
         assert!(f.is_error());
-        assert_eq!(f.ctx.state.as_deref(), Some("compact,movie"));
+        assert_eq!(f.ctx.state.as_deref(), Some("compact,movie,no-cast"));
         assert_eq!(f.ctx.slot.as_deref(), Some("discs"));
         let [rect] = f.ctx.rects.as_slice() else { panic!("one rect, got {:?}", f.ctx.rects) };
         assert_eq!((rect.name.as_str(), rect.w, rect.h), ("info", 20.0, 20.0));

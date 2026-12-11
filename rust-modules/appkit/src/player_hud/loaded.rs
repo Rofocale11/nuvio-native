@@ -21,8 +21,8 @@ use std::sync::Arc;
 use plx_machine::machine::Measure;
 use plx_os::i18n::{Language, LocaleContext};
 
-use crate::hud_format::compile::{compile, AppLabels, CompileCtx, CompileKey, Compiled};
-use crate::hud_format::bundle::{self, VerifiedPackage};
+use crate::hud_format::bundle::{self,VerifiedPackage};
+use crate::hud_format::compile::{compile,AppLabels, CompileCtx, CompileKey, Compiled};
 
 /// Why a package did not become a [`LoadedHud`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,9 +67,13 @@ pub fn answers_every_frame(compiled: &Compiled) -> bool {
     use crate::hud_format::reach::Slot;
     [Slot::Discs, Slot::UpNext, Slot::Skip].into_iter().all(|slot| {
         [false, true].into_iter().all(|chapters| {
+            // Fork Nuvio: the cast axis joins the enumeration (a package missing
+            // its cast-present compact state must fail here, not at lookup time).
+            [false, true].into_iter().all(|cast| {
             [false, true].into_iter().all(|episode| {
                 [false, true].into_iter().all(|real_episode| {
-                    [false, true].into_iter().all(|paused| compiled.lookup_content(0, slot, chapters, episode, real_episode, paused).is_some())
+                    [false, true].into_iter().all(|paused|{ compiled.lookup_content(0, slot, chapters,cast, episode, real_episode, paused).is_some()})
+                })
                 })
             })
         })
@@ -189,7 +193,7 @@ impl DevPackage {
     pub fn new(path: String, bytes: Result<Vec<u8>, String>) -> Self {
         let package = bytes.map_err(|why| format!("cannot read: {why}")).and_then(|bytes| {
             let decoded = bundle::read(&bytes, None);
-            decoded.package.ok_or_else(|| format!("not a package ({} findings); classic draws", decoded.findings.len()))
+            decoded.package.ok_or_else(||{ format!("not a package ({} findings); classic draws", decoded.findings.len())})
         });
         Self { path, package, loaded: None, refused: None }
     }

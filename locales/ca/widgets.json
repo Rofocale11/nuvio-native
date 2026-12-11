@@ -108,6 +108,7 @@
     "many": "{count} pistes",
     "other": "{count} pistes"
   },
+  "widgets.player.cast": "Repartiment",
   "widgets.tracks.count_detail": {
     "one": "{description} · {count} pista",
     "many": "{description} · {count} pistes",

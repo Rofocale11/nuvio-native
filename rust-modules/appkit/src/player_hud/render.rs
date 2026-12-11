@@ -76,27 +76,26 @@ use std::ffi::CString;
 // Fork Nuvio: Nuvio's clearLogo takes the title band; the child module owns the artwork path.
 mod nuvio_logo;
 
-use plx_ui::theme;
 use plx_ui::icons::Icon;
+use plx_ui::theme;
 use plx_ui::widgets::{ControlGround, TabPill, TransportButton, TransportFocus, TransportRest};
 use plx_ui::{Painter, Rect, View};
 
-use super::classic::{
-    draw_player_title_at, draw_playbar_look, draw_scrim_at, draw_scrub_preview, hud_env, hud_tab_state, tab_labels,
+use super::classic::{ draw_playbar_look, draw_player_title_at, draw_scrim_at, draw_scrub_preview, hud_env, hud_tab_state, tab_labels,
     tab_of_section, Kicker, Playbar, PlaybarLook, TitleLook,
 };
+use super::command::{HudCommand, Section, SeekBy, TrackTab};
 use super::geometry::{GROUP_ROW, GROUP_SECTION};
-use super::sections;
 use super::model::HudModel;
 use super::motion::HudMotion;
+use super::sections;
 use super::state::{readout_owns_frame, Busy, ControlSlot};
+use crate::hud_format::compile::{Chrome, Compiled, CompiledState, DrawOp, FaceRef, Focus, Rest, Span, Widget, OPEN_CAST, OPEN_CHAPTERS, OPEN_INFO};
+use crate::skip_pill;
+use crate::up_next::{self, Countdown, Decor, Layout};
 use plx_machine::machine::{GroupId, Host};
 use plx_ui::geom::IndexElem;
 use plx_ui::screen::DrawFrame;
-use super::command::{HudCommand, SeekBy, Section, TrackTab};
-use crate::hud_format::compile::{Chrome, Compiled, CompiledState, DrawOp, FaceRef, Focus, Rest, Span, Widget, OPEN_CHAPTERS, OPEN_INFO};
-use crate::skip_pill;
-use crate::up_next::{self, Countdown, Decor, Layout};
 
 /// Everything besides the compiled package, the motion and the painter that one frame of the
 /// transport draws from, bundled.
@@ -126,7 +125,10 @@ pub struct Frame<'a> {
 /// ([`frame_state`], the lookup every geometry consumer takes too).
 fn state_for<'c>(compiled: &'c Compiled, open: u8, f: &Frame<'_>) -> Option<&'c CompiledState> {
     let chapters = crate::chapters_panel::has_chapters(f.meta);
-    super::geometry::frame_state_content(compiled, open, f.slot, chapters, f.model.is_episode, f.model.paused).map(|(state, skip)| state.skip_variant(skip))
+    // Fork Nuvio: the cast presence axis joins the frame's state lookup.
+    let cast = crate::chapters_panel::has_cast(f.meta);
+    super::geometry::frame_state_content(compiled, open, f.slot, chapters,
+        cast, f.model.is_episode, f.model.paused).map(|(state, skip)| state.skip_variant(skip))
 }
 
 /// **How a transport band moves this frame**: `dy` lower than the state it is walked from, seen at `alpha`.
@@ -146,8 +148,8 @@ const WEIGHT_EPS: f32 = 1e-3;
 /// one where the page's spring has taken each band between the compact state and the open ones, and for either what
 /// fades. Only the bands that move have an entry: the table of a frame at rest is empty.
 struct Layers<'c> {
-    /// Chapters, then Info
-    appear: [f32; 2],
+    /// Chapters, then Info (Fork Nuvio: then Cast)
+    appear: [f32; 3],
     /// `(band id, move)` of the bands that stand lower than their rest place or are not seen whole, in logical
     /// pixels; the scrim is band `""` and its `dy` moves its top edge
     moves: Vec<(&'c str, Move)>,
@@ -159,12 +161,13 @@ struct Layers<'c> {
 impl<'c> Layers<'c> {
     /// Every section at rest: what a state walked on its own (a test's) draws.
     fn settled() -> Self {
-        Self { appear: [1.0; 2], moves: Vec::new(), moving: false }
+        Self { appear: [1.0; 3], moves: Vec::new(), moving: false }
     }
 
     /// The layers of `state`, the state of the `base` bits, from the motion `row` holds.
     fn of(compiled: &'c Compiled, state: &'c CompiledState, base: u8, f: &Frame<'_>, inline: bool, row: &HudMotion) -> Self {
-        let appear = [row.section_appear(Section::Chapters), row.section_appear(Section::Info)];
+        // Fork Nuvio: Cast's appear rides the same table (third spring).
+        let appear = [row.section_appear(Section::Chapters), row.section_appear(Section::Info), row.section_appear(Section::Cast),];
         let mut moves = moves_of(compiled, state, base, f, inline, row);
         if inline {
             // the lift is an inline package's travel: it rides the section's own spring, not the page's
@@ -191,6 +194,9 @@ impl<'c> Layers<'c> {
             self.appear[0]
         } else if bits & OPEN_INFO != 0 {
             self.appear[1]
+        } else if bits & OPEN_CAST != 0 {
+            // Fork Nuvio: the cast section's spans fade and rise on the third spring.
+            self.appear[2]
         } else {
             1.0
         }
@@ -251,7 +257,10 @@ fn moves_of<'c>(compiled: &'c Compiled, state: &'c CompiledState, base: u8, f: &
     // (weight, state, is it leaving: presented, and not in the frame's open bits)
     let mut open: Vec<(f32, &'c CompiledState, bool)> = Vec::new();
     let presented = row.presented();
-    for section in [Section::Chapters, Section::Info] {
+    // Fork Nuvio: Cast's open state weighs here too — without it a cast-only frame
+    // computes every transport band's alpha as `1 - page` (0 with the page up) and
+    // the tabs row under the panel is faded out entirely.
+    for section in [Section::Chapters, Section::Info, Section::Cast] {
         let bit = section.open_bit();
         if presented & bit == 0 {
             continue;
@@ -298,7 +307,8 @@ fn moves_of<'c>(compiled: &'c Compiled, state: &'c CompiledState, base: u8, f: &
             (None, Some(_)) => (mean, if lacks <= WEIGHT_EPS { page } else { has.min(1.0) }),
             (None, None) => continue,
         };
-        let walked = y_in(state, id).or(c).or_else(|| open.iter().filter(|(_, _, leaving)| *leaving).find_map(|(_, s, _)| y_in(s, id)));
+        let walked = y_in(state, id).or(c).or_else(|| { open.iter().filter(|(_, _, leaving)| *leaving).find_map(|(_, s, _)| y_in(s, id))
+        });
         let dy = walked.map_or(0.0, |w| y - w);
         if dy != 0.0 || alpha < 1.0 {
             out.push((id, Move { dy, alpha }));
@@ -311,18 +321,20 @@ fn moves_of<'c>(compiled: &'c Compiled, state: &'c CompiledState, base: u8, f: &
 /// drawn once from the closest subset that holds it, so adding Info above Chapters does not drop a Chapters-only
 /// band or send a compact-present band back to its compact position while it fades.
 fn inline_sources<'c>(compiled: &'c Compiled, base: u8, f: &Frame<'_>) -> Vec<&'c CompiledState> {
-    [OPEN_CHAPTERS | OPEN_INFO, OPEN_CHAPTERS, OPEN_INFO, 0]
+    // Fork Nuvio: the eight subsets now that Cast is a third section (most first).
+    [OPEN_CHAPTERS | OPEN_INFO | OPEN_CAST, OPEN_CHAPTERS | OPEN_INFO, OPEN_CHAPTERS | OPEN_CAST, OPEN_INFO | OPEN_CAST, OPEN_CHAPTERS, OPEN_INFO, OPEN_CAST, 0]
         .into_iter()
         .filter(|bits| bits & base == *bits)
         .filter_map(|bits| state_for(compiled, bits, f))
         .collect()
 }
 
-/// Inline conditional presence is the blend of the four section combinations on each section's own spring.
+/// Inline conditional presence is the blend of the section combinations on each section's own spring.
 /// Bands confined to compact, or present in every open state alone, keep the page clock, so a second section
 /// never brings a compact-only band back. Geometry still comes from the source state's existing `lift`.
 fn inline_moves<'c>(compiled: &'c Compiled, base: u8, f: &Frame<'_>, row: &HudMotion) -> Vec<(&'c str, Move)> {
-    let states: Vec<_> = [0, OPEN_CHAPTERS, OPEN_INFO, OPEN_CHAPTERS | OPEN_INFO]
+    // Fork Nuvio: all eight combinations now that Cast is a third section.
+    let states: Vec<_> = [0, OPEN_CHAPTERS, OPEN_INFO, OPEN_CAST, OPEN_CHAPTERS | OPEN_INFO, OPEN_CHAPTERS | OPEN_CAST, OPEN_INFO | OPEN_CAST, OPEN_CHAPTERS | OPEN_INFO | OPEN_CAST]
         .into_iter()
         .filter_map(|bits| state_for(compiled, bits, f).map(|state| (bits, state)))
         .collect();
@@ -332,7 +344,7 @@ fn inline_moves<'c>(compiled: &'c Compiled, base: u8, f: &Frame<'_>, row: &HudMo
             ids.push(id);
         }
     }
-    let appear = [(OPEN_CHAPTERS, row.section_appear(Section::Chapters)), (OPEN_INFO, row.section_appear(Section::Info))];
+    let appear = [(OPEN_CHAPTERS, row.section_appear(Section::Chapters)), (OPEN_INFO, row.section_appear(Section::Info)), (OPEN_CAST, row.section_appear(Section::Cast)),];
     let mut out = Vec::new();
     for id in ids {
         let has = |state: &CompiledState| y_in(state, id).is_some();
@@ -374,26 +386,28 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 /// `state` against the same band's box in the state without the section, so it is whatever the package laid out
 /// (a keyed `gap_before` included) and nothing is tuned per package. No state is kept per op. The scrim's top edge
 /// (band `""`) rides the same delta as the bands, on the section's clock.
-fn lift<'c>(compiled: &Compiled, state: &'c CompiledState, base: u8, f: &Frame<'_>, appear: &[f32; 2]) -> Vec<(&'c str, f32)> {
+fn lift<'c>(compiled: &Compiled, state: &'c CompiledState, base: u8, f: &Frame<'_>, appear: &[f32; 3]) -> Vec<(&'c str, f32)> {
     let mut out: Vec<(&'c str, f32)> = Vec::new();
     let mut add = |id: &'c str, dy: f32| match out.iter_mut().find(|(band, _)| *band == id) {
         Some(entry) => entry.1 += dy,
         None => out.push((id, dy)),
     };
-    for section in [Section::Chapters, Section::Info] {
+    // Fork Nuvio: Cast lifts the bands above it on its own spring, like the other two.
+    for section in [Section::Chapters, Section::Info, Section::Cast] {
         let bit = section.open_bit();
-        let a = appear[if bit == OPEN_CHAPTERS { 0 } else { 1 }];
+        let a = appear[if bit == OPEN_CHAPTERS { 0 } else if bit == OPEN_INFO { 1 } else { 2 }];
         if base & bit == 0 || a >= 1.0 {
             continue;
         }
-        let Some(without) = state_for(compiled, base & !bit, f) else { continue };
+        let Some(without) = state_for(compiled, base & !bit, f) else { continue; };
         if let (Some(now), Some(rest)) = (state.scrim, without.scrim) {
             add("", (1.0 - a) * (rest.y - now.y));
         }
-        let owned = |id: &str| state.spans.iter().any(|span| span.section & bit != 0 && span.band == id);
-        let Some(first) = state.bands.iter().position(|(id, _)| owned(id)) else { continue };
+        let owned = |id: &str| { state.spans.iter().any(|span| span.section & bit != 0 && span.band == id)
+        };
+        let Some(first) = state.bands.iter().position(|(id, _)| owned(id)) else { continue; };
         for (id, rect) in &state.bands[..first] {
-            let Some((_, rest)) = without.bands.iter().find(|(other, _)| other == id) else { continue };
+            let Some((_, rest)) = without.bands.iter().find(|(other, _)| other == id) else { continue; };
             add(id.as_str(), (1.0 - a) * (rest.y - rect.y));
         }
     }
@@ -435,7 +449,7 @@ where
     let presented = row.presented();
     let inline = !compiled.sections_modal();
     let base = if inline { f.open | presented } else { f.open };
-    let Some(state) = state_for(compiled, base, f) else { return DrawReceipt::default() };
+    let Some(state) = state_for(compiled, base, f) else { return DrawReceipt::default(); };
     let layers = Layers::of(compiled, state, base, f, inline, row);
     let compact = state_for(compiled, 0, f);
     if inline {
@@ -456,9 +470,32 @@ where
         }
     }
     receipt.offer_drawn |= walk(compiled, state, f, df, row, p, &layers, Pick::All);
+    if inline {
+        // Fork Nuvio: a section the composite gates off while it fades (cast under
+        // `!panel.info` in reference/tabs) still fades as a leaving layer, like the
+        // modal walk below; sections the composite holds are already drawn above.
+        let mut walked: Vec<&str> = Vec::new();
+        for section in [Section::Chapters, Section::Info, Section::Cast] {
+            let bit = section.open_bit();
+            if presented & bit == 0 || f.open & bit != 0 {
+                continue;
+            }
+            if state.spans.iter().any(|span| span.section & bit != 0) {
+                continue;
+            }
+            if let Some(leaving) = state_for(compiled, bit, f) {
+                let only_here = owed(leaving, &layers, |id| {
+                    y_in(state, id).is_some() || compact.is_some_and(|c| y_in(c, id).is_some()) || walked.contains(&id)
+                });
+                receipt.offer_drawn |= walk(compiled, leaving, f, df, row, p, &layers, Pick::Leaving(bit, &only_here),);
+                walked.extend(only_here);
+            }
+        }
+    }
     if !inline {
         let mut walked: Vec<&str> = Vec::new();
-        for section in [Section::Chapters, Section::Info] {
+        // Fork Nuvio: a fading-out Cast section is walked as a leaving layer too.
+        for section in [Section::Chapters, Section::Info, Section::Cast] {
             let bit = section.open_bit();
             if presented & !base & bit == 0 {
                 continue;
@@ -513,7 +550,8 @@ impl Pick<'_> {
     fn takes(&self, span: &Span) -> bool {
         match self {
             Pick::All => true,
-            Pick::Leaving(bits, bands) => span.section & bits != 0 || (span.section == 0 && bands.contains(&span.band.as_str())),
+            Pick::Leaving(bits, bands) => { span.section & bits != 0 || (span.section == 0 && bands.contains(&span.band.as_str()))
+            }
             Pick::Bands(bands) => span.section == 0 && bands.contains(&span.band.as_str()),
         }
     }
@@ -656,11 +694,11 @@ fn walk<H: Host>(
                 }
                 DrawOp::Ground { rect, ink, radius } => sections::ground(q, *rect, *radius, ink, f),
                 DrawOp::Rule { rect, ink } => sections::rule(q, *rect, ink, f),
-                DrawOp::Icon { rect, asset, ink } => sections::icon(compiled, q, *rect, asset, ink, f),
-                DrawOp::Image { rect, bind, radius } => sections::image(f, q, *rect, bind, *radius),
-                DrawOp::Facts { rect, order, badges, genres_max, playback_fact, size, bold, ink } => {
-                    sections::facts(f, q, *rect, order, badges, *genres_max, *playback_fact, *size, bold, ink)
+                DrawOp::Icon { rect, asset, ink } => { sections::icon(compiled, q, *rect, asset, ink, f)
                 }
+                DrawOp::Image { rect, bind, radius } => sections::image(f, q, *rect, bind, *radius),
+                DrawOp::Facts { rect, order, badges, genres_max, playback_fact, size, bold, ink } =>
+                    sections::facts(f, q, *rect, order, badges, *genres_max, *playback_fact, *size, bold, ink),
                 DrawOp::Strip { .. } => sections::strip(f, df, row, q, op, moved, compiled),
             }
         }
@@ -740,9 +778,12 @@ impl TitleLine {
 /// main line's right edge is the bound both lines fit before (the `w: fill` cell's, golden-pinned for classic in
 /// `classic-title-right.golden.tsv`).
 fn draw_title(f: &Frame<'_>, row: &mut HudMotion, q: Painter, kicker: Option<TitleLine>, main: Option<TitleLine>) {
-    let separate = main.is_none_or(|main| main.max_lines > 1 || kicker.is_some_and(|k| k.max_lines > 1 || k.rect.x != main.rect.x || k.rect.w != main.rect.w));
+    let separate = main.is_none_or(|main| { main.max_lines > 1 || kicker.is_some_and(|k| { k.max_lines > 1 || k.rect.x != main.rect.x || k.rect.w != main.rect.w
+            })
+    });
     if separate {
-        let words = |ptr: *const std::os::raw::c_char| if ptr.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned() };
+        let words = |ptr: *const std::os::raw::c_char| { if ptr.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned() }
+        };
         let (context, title) = if let Some(n) = f.meta.now_playing().filter(|n| n.is_real_episode) {
             (plx_ui::fmt::episode_kicker(n.season, n.index, &n.ep_title), n.title.clone())
         } else {
@@ -861,7 +902,10 @@ fn classic_glyph(act: Option<HudCommand>, m: &HudModel) -> Icon {
             SeekBy::Setting(super::command::SeekDir::Forward) => Icon::FastForward,
         },
         Some(HudCommand::FromBeginning) => Icon::Restart,
-        Some(HudCommand::GoToDetail | HudCommand::ToggleStats | HudCommand::ToggleSection(_)) => Icon::Info,
+        // Fork Nuvio: the cast disc wears the two-people glyph, not Info's.
+        Some(HudCommand::ToggleSection(Section::Cast)) => Icon::Agreement,
+        Some(HudCommand::GoToDetail | HudCommand::ToggleStats | HudCommand::ToggleSection(_)) => { Icon::Info
+        }
         Some(HudCommand::OpenTracks(TrackTab::Subtitles)) | None => Icon::Cc,
     }
 }
@@ -897,14 +941,14 @@ fn draw_labelled(compiled: &Compiled, f: &Frame<'_>, row: &HudMotion, e: &plx_ui
         Some(HudCommand::FromBeginning) => crate::info_panel::actions(f.meta)[0],
         _ => c.label.as_str(),
     };
-    let Ok(label) = CString::new(label) else { return };
+    let Ok(label) = CString::new(label) else { return; };
     let (focused, scale) = if !c.is_action && c.widget == Widget::Pill && c.command == "toggle_section" {
-        let Some(i) = c.section.as_deref().and_then(tab_of_section) else { return };
+        let Some(i) = c.section.as_deref().and_then(tab_of_section) else { return; };
         (f.focus == super::geometry::GROUP_TABS && f.tab == i, 1.0)
     } else if let Some(i) = row_index.and_then(|i| i32::try_from(i).ok()) {
         (f.focus == GROUP_ROW && f.btn == i, row.scale(i, f.press))
     } else {
-        let Some(i) = super::geometry::section_buttons(state).position(|k| k.id == c.id) else { return };
+        let Some(i) = super::geometry::section_buttons(state).position(|k| k.id == c.id) else { return; };
         ((f.focus == GROUP_SECTION && usize::try_from(f.btn).is_ok_and(|b| b == i)) || row.held_button() == Some(i), row.section_scale(i, f.press))
     };
     let model = match f.slot { ControlSlot::Discs(controls) => HudModel { controls, ..*f.model }, _ => *f.model };
@@ -951,13 +995,13 @@ fn draw_control(
         // the model cannot disagree); its glyph is its `face` at the command's state, else the command's
         // own; its rest and focus faces are the widget's.
         Widget::Disc => {
-            let ControlSlot::Discs(controls) = f.slot else { return };
+            let ControlSlot::Discs(controls) = f.slot else { return; };
             let (i, focused, scale) = if c.is_action {
-                let Some(i) = super::geometry::section_buttons(state).position(|k| k.id == c.id) else { return };
+                let Some(i) = super::geometry::section_buttons(state).position(|k| k.id == c.id) else { return; };
                 let Ok(index) = i32::try_from(i) else { return };
                 (index, (f.focus == GROUP_SECTION && f.btn == index) || row.held_button() == Some(i), row.section_scale(i, f.press))
             } else {
-                let Some(i) = row_index.and_then(|i| i32::try_from(i).ok()) else { return };
+                let Some(i) = row_index.and_then(|i| i32::try_from(i).ok()) else { return; };
                 (i, f.focus == GROUP_ROW && f.btn == i, row.scale(i, f.press))
             };
             let model = HudModel { controls, ..*f.model };
@@ -986,10 +1030,12 @@ fn draw_control(
         // A section tab. Its label and its index are the tab strip's (`tab_labels`), so what is
         // drawn, hit and selected are the one list.
         Widget::Pill => {
-            let Some(section) = c.section.as_deref() else { return };
-            let Some(i) = tab_of_section(section) else { return };
-            let labels = tab_labels(crate::chapters_panel::has_chapters(f.meta));
-            let Some(Ok(label)) = usize::try_from(i).ok().and_then(|i| labels[i]).map(CString::new) else { return };
+            let Some(section) = c.section.as_deref() else { return; };
+            let Some(i) = tab_of_section(section) else { return; };
+            // Fork Nuvio: the cast label joins the tab labels (slot 2).
+            let labels = tab_labels(crate::chapters_panel::has_chapters(f.meta),
+                crate::chapters_panel::has_cast(f.meta),);
+            let Some(Ok(label)) = usize::try_from(i).ok().and_then(|i| labels[i]).map(CString::new) else { return; };
             let (focused, selected) = hud_tab_state(f.transport, f.focus, f.tab, i);
             // the state the walk is in says which sections are open: their tabs read selected, whatever the
             // policy (a modal section hides the row, an inline one leaves it live)
@@ -1175,7 +1221,8 @@ mod tests {
 
     /// FNV-1a, 64 bit: a hash whose algorithm is fixed here (`DefaultHasher`'s is not).
     fn fnv1a(text: &str) -> u64 {
-        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| { (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
     }
 
     fn census_hash(c: &Census) -> u64 {
@@ -1261,13 +1308,14 @@ mod tests {
             measure: &FM,
             meta: store.view(),
         };
-        let drawn = census(|| assert!(with_df(|df| draw(&hud.compiled, &frame, df, &mut row, Painter::root()))));
+        let drawn = census(|| { assert!(with_df(|df| draw(&hud.compiled, &frame, df, &mut row, Painter::root())))
+        });
         assert!(drawn.0.is_empty(), "{:?}", drawn.0);
     }
 
+    mod conformance;
     mod panel_goldens;
     mod transitions;
-    mod conformance;
 
     /// **The Chapters strip through the renderer** (`draw_state` over classic's `OPEN_CHAPTERS` state, the
     /// strip a `cards::Shelf`) against what the hand-written strip drew on the same playing item (frozen in
@@ -1275,7 +1323,7 @@ mod tests {
     /// Every difference between them is D11's (`docs/hud-plugins.md`) or listed in the PR's handoff.
     mod chapters_section {
         use super::*;
-        use crate::hud_format::compile::OPEN_CHAPTERS;
+        use crate::hud_format::compile::{OPEN_CAST,OPEN_CHAPTERS};
         use crate::hud_format::Slot;
         use crate::player_hud::strip::{Cards, Geometry};
         use plx_data::metadata::Chapter;
@@ -1302,7 +1350,8 @@ mod tests {
         fn side(c: Census, rings: Vec<(Rect, f32)>) -> Side {
             // the renderer draws the section tabs too (the hand-written strip was only the strip)
             let mut runs: Vec<Run> = c.1.into_iter().filter(|r| r.text != "Chapters" && r.text != "Info").collect();
-            runs.sort_by(|a, b| (a.at.x, a.at.y, &a.text).partial_cmp(&(b.at.x, b.at.y, &b.text)).unwrap());
+            runs.sort_by(|a, b| { (a.at.x, a.at.y, &a.text).partial_cmp(&(b.at.x, b.at.y, &b.text)).unwrap()
+            });
             Side { runs, rings }
         }
 
@@ -1382,8 +1431,71 @@ mod tests {
                 focus
             };
             let mut new = None;
-            let rings = capture_rings(|| new = Some(census(|| with_df_focus(focus, |df| assert!(draw(&hud.compiled, &frame, df, &mut row, Painter::root()))))));
+            let rings = capture_rings(|| { new = Some(census(|| { with_df_focus(focus, |df| { assert!(draw(&hud.compiled, &frame, df, &mut row, Painter::root()))
+                    })
+                }))
+            });
             side(new.unwrap(), rings)
+        }
+
+        /// Fork Nuvio: a cast-only open frame at rest keeps every transport band seen
+        /// whole — the tabs row under the cast panel included. (Regression: `moves_of`
+        /// weighed only the Chapters/Info open states, so a cast-only frame computed
+        /// the tabs band's alpha as `1 - page` and the pills under the panel vanished.)
+        #[test]
+        fn a_cast_only_frame_keeps_the_tabs_band_seen_whole() {
+            let _serial = plx_base::testlock::serial();
+            let _en = language_on_this_thread_for_test(plx_os::i18n::Preference::En);
+            let mut store = plx_data::stores::metadata::MetadataStore::default();
+            // The cast-open state exists only under a cast-present valuation, so the
+            // playing item carries a credit (the prune is reach's, not the lookup's).
+            let credit = plx_data::metadata::Cast { tag: "Ada Actor".into(), role: "Hero".into(), thumb: String::new(), id: 0, tag_key: String::new() };
+            assert!(store.run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(Some(plx_data::metadata::PlayingItem { cast: vec![credit], ..plx_data::metadata::PlayingItem::with_subs(Vec::new()) }))));
+            let hud = crate::player_hud::loaded::load_classic("0.0.0-test", plx_os::i18n::english(), &FM);
+            let ps = plx_media::route::PlaybackSession::IDLE;
+            let model = HudModel::default();
+            let up = Countdown::default();
+            let mut row = HudMotion::new();
+            row.set_section_appear_for_test(Section::Cast, 1.0);
+            let frame = Frame { press: Default::default(),
+                entry: ENTRY, ps: &ps, model: &model, up: &up, slot: ControlSlot::Discs(Controls::NONE), busy: Busy::None,
+                focus: GROUP_SCRUB, btn: 0, tab: 2, open: OPEN_CAST, now: 1_000, transport: false, measure: &FM, meta: store.view(),
+            };
+            let state = hud.compiled.lookup_content(OPEN_CAST, Slot::Discs, false, true, false, false, false).expect("classic has a cast state");
+            let moves = moves_of(&hud.compiled, state, OPEN_CAST, &frame, false, &row);
+            // The compact-only bands (top, bar) correctly fade at page 1; the tabs
+            // band stands in the cast state too, so it must stay seen whole.
+            let tabs = moves.iter().find(|(id, _)| *id == "tabs");
+            assert!(tabs.is_none_or(|(_, m)| m.alpha > 0.0), "the tabs band fades out under a settled cast-only frame: {moves:?}");
+        }
+
+        /// Fork Nuvio: on an inline package (reference) a half-appeared Cast lifts
+        /// the scrim by its share instead of teleporting it: the cast-open state is
+        /// one of `inline_sources`, so `lift` sees the section and prices the top
+        /// edge's travel. (Regression: the inline enumerations knew only the
+        /// Chapters/Info combinations, so cast opened under a teleported scrim.)
+        #[test]
+        fn a_half_appeared_cast_lifts_the_inline_scrim() {
+            let _serial = plx_base::testlock::serial();
+            let _en = language_on_this_thread_for_test(plx_os::i18n::Preference::En);
+            let mut store = plx_data::stores::metadata::MetadataStore::default();
+            let credit = plx_data::metadata::Cast { tag: "Ada Actor".into(), role: "Hero".into(), thumb: String::new(), id: 0, tag_key: String::new() };
+            assert!(store.run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(Some(plx_data::metadata::PlayingItem { cast: vec![credit], ..plx_data::metadata::PlayingItem::with_subs(Vec::new()) }))));
+            let reference = include_str!("../hud_format/fixtures/reference/hud.json");
+            let hud = crate::player_hud::loaded::load(&crate::hud_format::fixtures::with_hud_resources("reference", reference), "0.0.0-test", plx_os::i18n::english(), &FM).expect("reference loads");
+            let ps = plx_media::route::PlaybackSession::IDLE;
+            let model = HudModel::default();
+            let up = Countdown::default();
+            let mut row = HudMotion::new();
+            row.set_section_appear_for_test(Section::Cast, 0.5);
+            let frame = Frame { press: Default::default(),
+                entry: ENTRY, ps: &ps, model: &model, up: &up, slot: ControlSlot::Discs(Controls::NONE), busy: Busy::None,
+                focus: GROUP_SCRUB, btn: 0, tab: 2, open: OPEN_CAST, now: 1_000, transport: false, measure: &FM, meta: store.view(),
+            };
+            let state = hud.compiled.lookup_content(OPEN_CAST, Slot::Discs, false, true, false, false, false).expect("reference has a cast state");
+            let layers = Layers::of(&hud.compiled, state, OPEN_CAST, &frame, true, &row);
+            let scrim = layers.motion_of("");
+            assert!(scrim.dy > 0.0, "the scrim rides the cast lift at half appear: {scrim:?} moves={:?}", layers.moves);
         }
 
         fn close(a: f32, b: f32) -> bool {
@@ -1394,7 +1506,8 @@ mod tests {
         #[test]
         fn an_unnamed_chapter_is_named_by_its_number_as_the_strip_names_it() {
             let (new, old) = both("unnamed", 0);
-            let named = |s: &Side| s.runs.iter().find(|r| r.text == "Chapter 2").map(|r| (r.size, r.ink, r.bold, r.at.x, r.at.y));
+            let named = |s: &Side| { s.runs.iter().find(|r| r.text == "Chapter 2").map(|r| (r.size, r.ink, r.bold, r.at.x, r.at.y))
+            };
             assert!(named(&old).is_some(), "the strip draws `Chapter 2`: {:?}", old.runs);
             assert_eq!(named(&new), named(&old));
         }
@@ -1407,14 +1520,16 @@ mod tests {
         fn a_long_focused_name_shows_whole_where_the_strip_elides_it() {
             let long = "The Very Long Chapter Name That Does Not Fit A Card";
             let (new, old) = both("long", 0);
-            let name = |s: &Side, at: f32| s.runs.iter().find(|r| r.size == theme::size::LABEL && (r.at.x - at).abs() < 1.0).map(|r| (r.text.clone(), r.at.w));
+            let name = |s: &Side, at: f32| { s.runs.iter().find(|r| r.size == theme::size::LABEL && (r.at.x - at).abs() < 1.0).map(|r| (r.text.clone(), r.at.w))
+            };
             let (focused_new, focused_old) = (name(&new, 96.0).expect("the focused name"), name(&old, 96.0).expect("the strip's"));
             assert!(focused_old.1 <= 288.0 && focused_old.0.ends_with('\u{2026}'), "the strip elides it to the card: {focused_old:?}");
             assert_eq!(focused_new.0, long, "the Shelf sets the whole name in its window");
             assert!(focused_new.1 > 288.0, "…wider than the card: {focused_new:?}");
             let third = 96.0 + 2.0 * (288.0 + 24.0);
             assert_eq!(name(&new, third), name(&old, third), "an unfocused name elides as it did");
-            let times = |s: &Side| s.runs.iter().filter(|r| r.size == theme::size::CAPTION).map(|r| (r.text.clone(), r.at.x.round(), r.at.y.round())).collect::<Vec<_>>();
+            let times = |s: &Side| { s.runs.iter().filter(|r| r.size == theme::size::CAPTION).map(|r| (r.text.clone(), r.at.x.round(), r.at.y.round())).collect::<Vec<_>>()
+            };
             assert_eq!(times(&new), times(&old), "…and every time stands as it did");
         }
 
@@ -1582,7 +1697,8 @@ mod tests {
                 row.hold_focus(Section::Info, GROUP_SECTION, 0);
                 row.follow(0);
             }
-            census(|| with_df(|df| assert!(draw(&hud.compiled, &frame, df, &mut row, Painter::root()))))
+            census(|| { with_df(|df| assert!(draw(&hud.compiled, &frame, df, &mut row, Painter::root())))
+            })
         }
 
         /// **The card's appear is the card's**: at every point of the spring the section path draws what the
@@ -1614,7 +1730,8 @@ mod tests {
                 assert_eq!(tabs(&new, &old), still, "appear {appear}: the tab row neither fades nor rises with the card");
                 fn words(c: &Census) -> Vec<&Run> {
                     let mut runs: Vec<&Run> = c.1.iter().filter(|r| r.text != "Info" && r.text != "Chapters").collect();
-                    runs.sort_by(|a, b| (a.at.x, a.at.y, &a.text).partial_cmp(&(b.at.x, b.at.y, &b.text)).unwrap());
+                    runs.sort_by(|a, b| { (a.at.x, a.at.y, &a.text).partial_cmp(&(b.at.x, b.at.y, &b.text)).unwrap()
+                    });
                     runs
                 }
                 let (n, o) = (words(&new), words(&old));
@@ -1640,7 +1757,8 @@ mod tests {
         fn a_card_fading_out_keeps_the_focused_buttons_glow_ink_and_pop() {
             for appear in [0.25, 0.5, 0.75] {
                 let (new, old) = closing_at("playing", appear);
-                let glow = |c: &Census| c.3.iter().filter(|(tag, ..)| *tag == 5).map(|(_, r, a)| (*r, *a)).collect::<Vec<_>>();
+                let glow = |c: &Census| { c.3.iter().filter(|(tag, ..)| *tag == 5).map(|(_, r, a)| (*r, *a)).collect::<Vec<_>>()
+                };
                 let (n, o) = (glow(&new), glow(&old));
                 assert!(!o.is_empty(), "appear {appear}: the card's focused button wears a glow: {:?}", old.3);
                 assert_eq!(n.len(), o.len(), "appear {appear}: the section keeps the focused button's glow: {:?}", new.3);
@@ -1864,7 +1982,8 @@ mod tests {
                 entry: EntryId(0), ps: &ps, model: &model, up: &up, slot: ControlSlot::Discs(Controls::NONE), busy: Busy::None,
                 focus, btn, tab, open: 0, now: 1_000, transport, measure: &FM, meta: store.view(),
             };
-            census(|| with_df(|df| draw_state(&hud.compiled, state, &frame, df, row, Painter::root())))
+            census(|| { with_df(|df| draw_state(&hud.compiled, state, &frame, df, row, Painter::root()))
+            })
         }
 
         /// The Info tab reads selected because the STATE has Info open, not because the transport is hidden: an
@@ -1888,7 +2007,8 @@ mod tests {
                 .compiled;
             let open = |bits: u8| {
                 let state = compiled.lookup(bits, Slot::Discs, true, true, false).expect("a state");
-                let on = |id: &str| state.controls.iter().find(|c| c.id == id).map(|c| section_open(state, c));
+                let on = |id: &str| { state.controls.iter().find(|c| c.id == id).map(|c| section_open(state, c))
+                };
                 (on("info"), on("chapters"))
             };
             assert_eq!(open(0), (Some(false), Some(false)), "the compact state selects none");
@@ -1955,7 +2075,8 @@ mod tests {
                 entry: EntryId(0), ps: &ps, model: &model, up: &up, slot, busy: Busy::None, focus, btn,
                 tab: 0, open: 0, now: 1_000, transport: true, measure: &FM, meta: store.view(),
             };
-            census(|| assert!(with_df(|df| draw(compiled, &frame, df, &mut row, Painter::root())), "the reference has a compact state"))
+            census(|| { assert!(with_df(|df| draw(compiled, &frame, df, &mut row, Painter::root())), "the reference has a compact state")
+            })
         }
 
         fn model() -> HudModel {
@@ -1972,7 +2093,8 @@ mod tests {
             let compiled = reference();
             let (hud_seen, svgs) = {
                 let mut seen = None;
-                let svgs = plx_ui::draw_census::capture_svgs(|| seen = Some(frame_census(&compiled, GROUP_SCRUB, 0, model())));
+                let svgs = plx_ui::draw_census::capture_svgs(|| { seen = Some(frame_census(&compiled, GROUP_SCRUB, 0, model()))
+                });
                 (seen.unwrap(), svgs)
             };
             let key = |id: &str| compiled.glyph(id).map(|g| g.key).unwrap();
@@ -2059,10 +2181,13 @@ mod tests {
                     entry: EntryId(0), ps: &ps, model: &model, up: &up, slot: ControlSlot::Discs(Controls::NONE), busy: Busy::None,
                     focus: GROUP_SCRUB, btn: 0, tab: 0, open, now: 1_000, transport: true, measure: &FM, meta: store.view(),
                 };
-                census(|| assert!(with_df(|df| draw(&compiled, &frame, df, &mut row, Painter::root()))))
+                census(|| { assert!(with_df(|df| draw(&compiled, &frame, df, &mut row, Painter::root())))
+                })
             };
-            let clock = |c: &Census| c.1.iter().find(|r| r.text == "1:30").map(|r| r.at.y).expect("the bar's elapsed clock");
-            let disc = |c: &Census| c.2.iter().find(|(i, _)| *i == Icon::Pause).map(|(_, r)| r.y).expect("the play disc");
+            let clock = |c: &Census| { c.1.iter().find(|r| r.text == "1:30").map(|r| r.at.y).expect("the bar's elapsed clock")
+            };
+            let disc = |c: &Census| { c.2.iter().find(|(i, _)| *i == Icon::Pause).map(|(_, r)| r.y).expect("the play disc")
+            };
             let closed = at(0, None);
             let open = at(OPEN_INFO, Some(1.0));
             let (clock_lift, disc_lift) = (clock(&closed) - clock(&open), disc(&closed) - disc(&open));

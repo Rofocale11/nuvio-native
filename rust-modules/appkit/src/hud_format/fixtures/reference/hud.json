@@ -39,6 +39,8 @@
             "rest": "bare", "focus": "accent", "face": "list" },
           { "id": "info", "command": "toggle_section", "section": "info", "widget": "disc", "size": 52,
             "rest": "bare", "focus": "accent", "face": "builtin:info" },
+          { "id": "cast", "command": "toggle_section", "section": "cast", "widget": "disc", "size": 52,
+            "rest": "bare", "focus": "accent", "face": "builtin:agreement", "when": "cast.present" },
           { "id": "more", "command": "open_more", "widget": "disc", "size": 52,
             "rest": "bare", "focus": "accent", "face": "gear" }
         ] } }
@@ -58,6 +60,18 @@
               { "text": { "bind": "item.start", "size": "MICRO", "ink": "TEXT_SECONDARY", "bold": false } },
               { "text": { "bind": "item.title", "size": "CAPTION", "bold": false, "max_lines": 1, "w": "fill",
                           "ink": { "value": "TEXT_SECONDARY", "if": { "item.focused": "TEXT_PRIMARY" } } } }
+            ] } } }
+      ] },
+      { "id": "cast", "when": ["panel.cast", "!panel.info"], "gap_before": "XS", "cells": [
+        { "align": "start", "strip": { "bind": "cast", "w": "fill", "card_w": 176, "card_h": 176,
+          "gap": "SM", "radius": 88, "focus": "ring",
+          "card": {
+            "art": { "bind": "item.thumb", "crop": "cover" },
+            "below_gap": "SM",
+            "below": [
+              { "text": { "bind": "item.title", "size": "CAPTION", "leading": 34, "bold": false, "max_lines": 1, "w": "fill",
+                          "ink": { "value": "TEXT_SECONDARY", "if": { "item.focused": "TEXT_PRIMARY" } } } },
+              { "text": { "bind": "item.start", "size": "MICRO", "leading": 12, "ink": "TEXT_SECONDARY", "bold": false } }
             ] } } }
       ] },
       { "id": "info_rule", "when": "panel.info", "gap_before": "SM", "cells": [

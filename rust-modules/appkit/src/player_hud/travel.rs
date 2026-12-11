@@ -22,19 +22,21 @@ use plx_machine::machine::GroupId;
 use plx_ui::screen::{Dir, Link};
 use plx_ui::Rect;
 
+use super::command::Section;
+
 #[cfg(test)]
-use super::geometry::{frame_state, geometry};
+use super::geometry::{frame_state, geometry, geometry_content};
 use super::geometry::{
     section_buttons, HudGeometry, GROUP_ROW, GROUP_SCRUB, GROUP_SECTION, GROUP_STRIP,
     GROUP_TABS,
 };
-use super::command::Section;
 use super::state::ControlSlot;
 use super::strip::strip_of;
 use crate::hud_format::compile::{Compiled, CompiledState};
 
 /// How many groups the transport has to order: one per kind of stop.
-const ORDER_SLOTS: usize = 5;
+/// Fork Nuvio: 6 — the cast strip joins the scrubber, row, tabs, chapter strip and section buttons.
+const ORDER_SLOTS: usize = 6;
 
 /// **The groups with a stop in a state, top to bottom.** A value: copy it, compare it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -104,21 +106,28 @@ impl Order {
 /// section group while an open section places buttons. Position is the top of each group's rect, the bar's own track
 /// and not the taller grab band; a tie keeps the order above.
 pub fn order(compiled: &Compiled, open: u8, slot: ControlSlot, chapters: bool, paused: bool) -> Order {
-    order_content(compiled, open, slot, chapters, matches!(slot, ControlSlot::Discs(c) if c.pair()), paused)
+    order_content(compiled, open, slot, chapters,
+        false, matches!(slot, ControlSlot::Discs(c) if c.pair()), paused)
 }
 
-pub fn order_content(compiled: &Compiled, open: u8, slot: ControlSlot, chapters: bool, real_episode: bool, paused: bool) -> Order {
-    let Some((state, skip)) = super::geometry::frame_state_content(compiled, open, slot, chapters, real_episode, paused) else {
+/// Fork Nuvio: `cast` is `cast.present`, forwarded to the state and geometry reads.
+
+pub fn order_content(compiled: &Compiled, open: u8, slot: ControlSlot, chapters: bool,
+    cast: bool, real_episode: bool, paused: bool) -> Order {
+    let Some((state, skip)) = super::geometry::frame_state_content(compiled, open, slot, chapters,
+        cast, real_episode, paused) else {
         return Order::EMPTY;
     };
-    let geo = super::geometry::geometry_content(compiled, open, slot, chapters, real_episode, paused);
+    let geo = super::geometry::geometry_content(compiled, open, slot, chapters,
+        cast, real_episode, paused);
     let state = state.skip_variant(skip);
     let middle = !(open != 0 && compiled.sections_modal());
     let mut stops: [Option<(GroupId, f32)>; ORDER_SLOTS] = [None; ORDER_SLOTS];
     if middle && geo.playbar.w > 0.0 && geo.playbar.h > 0.0 {
         stops[0] = Some((GROUP_SCRUB, geo.playbar.y));
     }
-    if middle && super::geometry::row_len_content(compiled, open, slot, chapters, real_episode, paused) > 0 {
+    if middle && super::geometry::row_len_content(compiled, open, slot, chapters,
+            cast, real_episode, paused) > 0 {
         stops[1] = Some((GROUP_ROW, geo.row.y));
     }
     // the tab pills (`HudGeometry::tabs` reports pills only: a section a disc opens is a stop of the row)
@@ -128,6 +137,10 @@ pub fn order_content(compiled: &Compiled, open: u8, slot: ControlSlot, chapters:
     }
     if open & Section::Info.open_bit() != 0 {
         stops[4] = buttons_span(state).map(|(top, _)| (GROUP_SECTION, top));
+    }
+    // Fork Nuvio: the cast strip's stop, in its own group below the chapters stop.
+    if open & Section::Cast.open_bit() != 0 {
+        stops[5] = cast_strip_span(state).map(|(top, _)| (super::geometry::GROUP_CAST, top));
     }
     // insertion sort over at most five entries: stable, so equal tops keep the fixed order above
     let mut order = Order::EMPTY;
@@ -165,6 +178,17 @@ fn strip_span(state: &CompiledState) -> Option<Span> {
     strip_of(state).map(|strip| span_of(strip.rect))
 }
 
+/// Fork Nuvio: the vertical extent of the CAST strip a state places (`DrawOp::Strip` with
+/// `cast`), `None` for a state with no cast strip.
+fn cast_strip_span(state: &CompiledState) -> Option<Span> {
+    state.ops.iter().find_map(|op| match op {
+        crate::hud_format::compile::DrawOp::Strip {
+            cast: true, rect, ..
+        } => Some(span_of(*rect)),
+        _ => None,
+    })
+}
+
 /// The vertical extent of an open section's buttons, `None` for a state that places none.
 fn buttons_span(state: &CompiledState) -> Option<Span> {
     section_buttons(state).map(|c| span_of(c.rect)).reduce(merged)
@@ -177,7 +201,11 @@ fn buttons_span(state: &CompiledState) -> Option<Span> {
 pub(crate) fn page_span(state: &CompiledState, open: u8) -> Option<Span> {
     let strip = (open & Section::Chapters.open_bit() != 0).then(|| strip_span(state)).flatten();
     let buttons = (open & Section::Info.open_bit() != 0).then(|| buttons_span(state)).flatten();
-    [strip, buttons].into_iter().flatten().reduce(merged)
+    // Fork Nuvio: the cast strip's extent joins the page's, merged with the others.
+    let cast = (open & Section::Cast.open_bit() != 0)
+        .then(|| cast_strip_span(state))
+        .flatten();
+    [strip, buttons, cast].into_iter().flatten().reduce(merged)
 }
 
 fn top_of(stops: &[Option<(GroupId, f32)>; ORDER_SLOTS], group: GroupId) -> f32 {
@@ -283,7 +311,7 @@ mod tests {
         let reference = reference();
         for open in [0, CHAPTERS, INFO, CHAPTERS | INFO] {
             let geo = geometry(&reference, open, slot, true, false);
-            assert_eq!(geo.tabs, [None, None], "open {open}: the reference's openers are discs of the row");
+            assert_eq!(geo.tabs, [None, None, None], "open {open}: the reference's openers are discs of the row");
             let want = Some(HudCommand::ToggleSection(Section::Info));
             let (state, _) = frame_state(&reference, open, slot, true, false).expect("the reference has the state");
             let info = state.controls.iter().find(|c| c.act == want).expect("the Info disc");
@@ -291,7 +319,8 @@ mod tests {
             assert!(geo.items.contains(&Some(info.rect)), "open {open}: the Info disc is an item of the row");
         }
         let tabs = fixture(include_str!("../hud_format/fixtures/tabs/hud.json"));
-        let geo = geometry(&tabs, 0, slot, true, false);
+        // Fork Nuvio: cast-present, so all three pills (chapters, info, cast) stand.
+        let geo = geometry_content(&tabs, 0, slot, true, true, false, false);
         assert!(geo.tabs.iter().all(Option::is_some), "a pill is a tab: {:?}", geo.tabs);
     }
 

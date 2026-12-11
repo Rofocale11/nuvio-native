@@ -119,10 +119,15 @@ pub fn metrics(measure: &dyn Measure, langs: &[super::lint::LintLang]) -> Vec<Me
     let mut result = Vec::new();
     for lang in langs {
         // Exhaustive destructuring makes a new compiler label require a corpus decision.
-        let AppLabels { tab_info, tab_chapters, next_episode, next_seconds, watch_credits,
+        let AppLabels { tab_info, tab_chapters,
+            tab_cast,
+            tab_cast_crew, next_episode, next_seconds, watch_credits,
             skip_intro, watch_intro, skip_recap, watch_recap, skip_credits, from_beginning, go_to_show, go_to_movie, commands } = &lang.labels;
         let mut strings: Vec<(String, String)> = [
-            ("label.info", tab_info), ("label.chapters", tab_chapters), ("next", next_episode),
+            ("label.info", tab_info), ("label.chapters", tab_chapters), ("label.cast", tab_cast),
+            // Fork Nuvio: the cast panel's heading is corpus text too.
+            ("label.cast_crew", tab_cast_crew),
+            ("next", next_episode),
             ("credits", watch_credits), ("skip.intro", skip_intro), ("watch.intro", watch_intro), ("skip.credits", skip_credits),
             ("from_beginning", from_beginning), ("go_to_show", go_to_show), ("go_to_movie", go_to_movie),
             // Fork Nuvio: the recap copy shares the intro face, so it joins the corpus that
@@ -458,7 +463,8 @@ fn clock_limits(
 ) -> Vec<Limit> {
     let room = |other: Rect| match grows {
         Grows::Right => (other.x >= rect.x).then(|| other.x - rect.x),
-        Grows::Left => (other.x + other.w <= rect.x + rect.w).then(|| rect.x + rect.w - (other.x + other.w)),
+        Grows::Left => { (other.x + other.w <= rect.x + rect.w).then(|| rect.x + rect.w - (other.x + other.w))
+        }
     };
     let mut limits = Vec::new();
     for (id, control) in obstacles {
@@ -983,7 +989,7 @@ pub(super) const INVALID: &[InvalidCase] = &[
     InvalidCase {
         name: "a vstack too narrow for the episode numbering prefix",
         code: "HUD-E0601",
-        pointer: "/layout/block/6/cells/1/vstack/cells/0/text",
+        pointer: "/layout/block/7/cells/1/vstack/cells/0/text",
         base: Base::Reference,
         edits: &[("\"w\": 760", "\"w\": 100")],
         langs: &["en"],
@@ -993,7 +999,7 @@ pub(super) const INVALID: &[InvalidCase] = &[
     InvalidCase {
         name: "a tab label in a vstack narrower than the label",
         code: "HUD-E0601",
-        pointer: "/layout/block/6/cells/1/vstack/cells/2/text",
+        pointer: "/layout/block/7/cells/1/vstack/cells/2/text",
         base: Base::Reference,
         edits: LABEL_IN_NARROW_VSTACK,
         langs: &["en"],
@@ -1020,7 +1026,7 @@ pub(super) const INVALID: &[InvalidCase] = &[
     InvalidCase {
         name: "a button wider than the fixed-width vstack it lives in",
         code: "HUD-E0601",
-        pointer: "/layout/block/3/cells/0/rect/cells/1/vstack/cells/1/actions/items/0",
+        pointer: "/layout/block/4/cells/0/rect/cells/1/vstack/cells/1/actions/items/0",
         base: Base::Classic,
         edits: BUTTON_IN_NARROW_VSTACK,
         langs: &[],
@@ -1035,7 +1041,11 @@ pub(super) const INVALID: &[InvalidCase] = &[
         edits: &[("\"card_w\": 192", "\"card_w\": 190")],
         langs: &["en"],
         skew: 47.0,
-        also: &[],
+        // Fork Nuvio: the cast strip's name also warns at this skew (its card is 176 wide).
+        also: &[(
+            "HUD-W0602",
+            "/layout/block/5/cells/0/strip/card/below/0/text",
+        )],
     },
 ];
 
@@ -1052,9 +1062,9 @@ mod tests {
     use plx_base::fontcov::advances::ShippedMeasure;
 
     use super::super::compile::{compile, CompileCtx};
+    use super::super::fixtures::parse;
     use super::super::lint::testing::{apply, assert_case, Base};
     use super::super::lint::{lint, lint_with, LintLang, LintOptions};
-    use super::super::fixtures::parse;
     use super::super::schema::size_rung;
     use super::super::CLASSIC_HUD;
     use super::*;
@@ -1066,7 +1076,7 @@ mod tests {
     const PALETTE: &str = include_str!("fixtures/palette/hud.json");
 
     const KICKER: &str = "/layout/block/0/cells/0/vstack/cells/0/text";
-    const INFO_KICKER: &str = "/layout/block/6/cells/1/vstack/cells/0/text";
+    const INFO_KICKER: &str = "/layout/block/7/cells/1/vstack/cells/0/text";
     const CLOCK: &str = "/layout/block/4/cells/0/strip/card/below/0/text";
     const FALLBACK: &str = "/layout/block/4/cells/0/strip/card/below/1/text";
     const CHAPTERS_LABEL: &str = "/layout/block/3/cells/0/text";
@@ -1225,7 +1235,8 @@ mod tests {
             );
         }
         // ... and nothing else: no server text, no control label.
-        assert_eq!(pointers.len(), 6, "{pointers:?}");
+        // Fork Nuvio: +2 — the cast strip's two below texts are checked like chapters'.
+        assert_eq!(pointers.len(), 8, "{pointers:?}");
         // the languages differ in the strings the app writes ...
         let tags: BTreeSet<_> = found
             .iter()
@@ -1389,7 +1400,7 @@ mod tests {
         );
     }
 
-    const BUTTON: &str = "/layout/block/3/cells/0/rect/cells/1/vstack/cells/1/actions/items/0";
+    const BUTTON: &str = "/layout/block/4/cells/0/rect/cells/1/vstack/cells/1/actions/items/0";
 
     /// The label-sized control in a narrow vstack, in English: what the finding reports.
     #[test]
@@ -1504,7 +1515,7 @@ mod tests {
         assert!(
             found
                 .iter()
-                .any(|f| f.pointer == "/layout/block/6/cells/1/vstack/cells/2/text"),
+                .any(|f| f.pointer == "/layout/block/7/cells/1/vstack/cells/2/text"),
             "{found:?}"
         );
     }

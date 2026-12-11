@@ -457,7 +457,7 @@ mod tests {
             .into_iter()
             .find(|l| l.contains(": cost compact,movie discs (compact):"))
             .unwrap_or_else(|| panic!("the film's line: {out}"));
-        assert!(film.contains("draw_ops 9/13, glyph_runs 6/9, texture_bytes 49152/256120, blended_px 945408/985088"), "{film}");
+        assert!(film.contains("draw_ops 10/14, glyph_runs 7/10, texture_bytes 49152/256120, blended_px 952192/994432"), "{film}");
         assert!(film.ends_with("[en]"), "one language keeps its tag: {film}");
     }
 

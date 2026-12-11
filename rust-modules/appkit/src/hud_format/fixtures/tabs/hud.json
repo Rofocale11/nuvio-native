@@ -13,7 +13,8 @@
       { "id": "row", "gap_before": "SM", "cells": [
         { "align": "start", "segment": { "id": "tabs", "gap": "MD", "items": [
           { "id": "open_chapters", "command": "toggle_section", "section": "chapters", "widget": "pill", "size": 52, "when": "chapters.present" },
-          { "id": "open_info", "command": "toggle_section", "section": "info", "widget": "pill", "size": 52 }
+          { "id": "open_info", "command": "toggle_section", "section": "info", "widget": "pill", "size": 52 },
+          { "id": "open_cast", "command": "toggle_section", "section": "cast", "widget": "pill", "size": 52, "when": "cast.present" }
         ] } },
         { "align": "end", "segment": { "id": "right", "items": [
           { "id": "more", "command": "open_more", "widget": "disc", "size": 52 }
@@ -26,6 +27,16 @@
             "below_gap": "XS",
             "below": [
               { "text": { "bind": "item.title", "size": "CAPTION", "ink": "TEXT_SECONDARY", "max_lines": 1, "w": "fill" } }
+            ] } } }
+      ] },
+      { "id": "cast", "when": ["panel.cast", "!panel.info"], "gap_before": "XS", "cells": [
+        { "align": "start", "strip": { "bind": "cast", "w": "fill", "card_w": 180, "card_h": 180, "gap": "MD", "radius": 90, "focus": "ring",
+          "card": {
+            "art": { "bind": "item.thumb", "crop": "cover" },
+            "below_gap": "SM",
+            "below": [
+              { "text": { "bind": "item.title", "size": "CAPTION", "ink": "TEXT_SECONDARY", "leading": 34, "max_lines": 1, "w": "fill" } },
+              { "text": { "bind": "item.start", "size": "MICRO", "leading": 12, "ink": "TEXT_SECONDARY", "bold": false } }
             ] } } }
       ] },
       { "id": "info", "when": "panel.info", "gap_before": "SM", "cells": [

@@ -506,12 +506,13 @@ pub static COMMANDS: &[Cmd] = &[
         since: V1_0,
         params: &[Field::req(
             "section",
-            Ty::Enum(&["chapters", "info"]),
+            // Fork Nuvio: `cast` — the fork's third section (see `panel.cast`).
+            Ty::Enum(&["chapters", "info", "cast"]),
             "Which section opens or closes.",
         )],
         rules: &[],
         face_states: &[],
-        doc: "Open or close the chapters or the info section.",
+        doc: "Open or close the chapters, info or (Fork Nuvio) cast section.",
     },
     Cmd {
         name: "from_beginning",
@@ -555,6 +556,12 @@ pub static CONDITIONS: &[Condition] = &[
         since: V1_0,
         doc: "The info section is open.",
     },
+    // Fork Nuvio: the cast section is a fork addition to the format (bit 4).
+    Condition {
+        name: "panel.cast",
+        since: V1_0,
+        doc: "The cast section is open (Fork Nuvio).",
+    },
     Condition {
         name: "sections",
         since: V1_0,
@@ -564,6 +571,12 @@ pub static CONDITIONS: &[Condition] = &[
         name: "chapters.present",
         since: V1_0,
         doc: "The playing item has chapters.",
+    },
+    // Fork Nuvio: the cast panel's presence axis, mirroring `chapters.present`.
+    Condition {
+        name: "cast.present",
+        since: V1_0,
+        doc: "The playing item has cast credits (Fork Nuvio).",
     },
     Condition {
         name: "title.is_episode",
@@ -668,6 +681,8 @@ pub static BUILTIN_ICONS: &[(&str, Icon)] = &[
     ("audio", Icon::Audio),
     ("close", Icon::Close),
     ("check", Icon::Check),
+    // Fork Nuvio: `agreement` (the two-people glyph) faces the fork's cast disc.
+    ("agreement", Icon::Agreement),
 ];
 
 /// What precedes a built-in glyph's name in a face: `builtin:play`. The parser reads it from here.
@@ -738,6 +753,10 @@ pub static BINDINGS: &[Binding] = &[
     Binding { name: "stats.on", since: V1_0, doc: "Whether Stats for nerds is on; selects a `toggle_stats` face. Not bindable from a key in 1.0." },
     Binding { name: "seek.interval", since: V1_0, doc: "The viewer's Skip interval; selects a `by_interval` face. Not bindable from a key in 1.0." },
     Binding { name: "chapters", since: V1_0, doc: "The chapter list a `strip` shows." },
+    // Fork Nuvio: the cast list a `strip` shows (people cards; see `player_hud::cast_panel`).
+    Binding { name: "cast", since: V1_0, doc: "The cast list a `strip` shows (Fork Nuvio)." },
+    // Fork Nuvio: `cast.present` is a condition before it is a binding, like `chapters.present`.
+    Binding { name: "cast.present", since: V1_0, doc: "Whether the item has cast credits; the same name is a condition. Not bindable from a key in 1.0 (Fork Nuvio)." },
     Binding { name: "item.thumb", since: V1_0, doc: "In a strip card: the chapter's thumbnail." },
     Binding { name: "item.start", since: V1_0, doc: "In a strip card: the chapter's start time, formatted as a clock (app text)." },
     Binding { name: "item.title", since: V1_0, doc: "In a strip card: the chapter's name (server text, may elide); when it is empty, the app's own numbered fallback, which is app text and is drawn whole." },
@@ -749,6 +768,10 @@ pub static BINDINGS: &[Binding] = &[
     Binding { name: "info.facts", since: V1_0, doc: "The playing item's facts run, fitted by a `facts` cell." },
     Binding { name: "label.chapters", since: V1_0, doc: "The app's Chapters label (app text, localized)." },
     Binding { name: "label.info", since: V1_0, doc: "The app's Info label (app text, localized)." },
+    // Fork Nuvio: the Cast tab/band label, mirroring `label.chapters`.
+    Binding { name: "label.cast", since: V1_0, doc: "The app's Cast label (app text, localized; Fork Nuvio)." },
+    // Fork Nuvio: the Cast & Crew heading the cast panel carries (the detail page's own string).
+    Binding { name: "label.cast_crew", since: V1_0, doc: "The app's Cast & Crew label, the cast panel's heading (app text, localized; Fork Nuvio)." },
 ];
 
 /// What a `text` cell's `bind` may name.
@@ -759,13 +782,16 @@ pub const TEXT_BINDS: &[&str] = &[
     "info.summary",
     "label.chapters",
     "label.info",
+    "label.cast",
+    "label.cast_crew",
     "item.start",
     "item.title",
 ];
 /// What an `image` cell's `bind` may name.
 pub const IMAGE_BINDS: &[&str] = &["info.still"];
 /// What a `strip`'s `bind` may name.
-pub const STRIP_BINDS: &[&str] = &["chapters"];
+/// Fork Nuvio: `"cast"` — the fork cast strip (people cards), beside upstream's `"chapters"`.
+pub const STRIP_BINDS: &[&str] = &["chapters", "cast"];
 /// What a `facts` cell's `bind` may name.
 pub const FACTS_BINDS: &[&str] = &["info.facts"];
 /// What a strip card's `art.bind` may name.
@@ -1462,7 +1488,8 @@ pub static CELL_STRIP: Node = Node {
     name: "strip",
     kind: NodeKind::Plain,
     fields: &[
-        Field::req("bind", Ty::Bind(STRIP_BINDS), "The chapter list."),
+        Field::req("bind", Ty::Bind(STRIP_BINDS),
+            "The chapter list (Fork Nuvio: or the cast list).",),
         Field::req("w", FILL_OR_PX, "The strip's width in px, or `fill`."),
         Field::req("card_w", PX_W, "A card's width in px.").keyable(),
         Field::req("card_h", PX_H, "A card's height in px.").keyable(),
@@ -1692,7 +1719,8 @@ mod freeze_tests {
     use std::collections::HashSet;
 
     #[test]
-    fn the_vocabulary_is_the_ten_commands_and_eleven_conditions_of_1_0() {
+    // Fork Nuvio: thirteen conditions — `panel.cast` + `cast.present` join 1.0's eleven.
+    fn the_vocabulary_is_the_ten_commands_and_thirteen_conditions_of_1_0() {
         let names: Vec<_> = COMMANDS.iter().map(|c| c.name).collect();
         assert_eq!(
             names,
@@ -1709,7 +1737,7 @@ mod freeze_tests {
                 "toggle_stats"
             ]
         );
-        assert_eq!(CONDITIONS.len(), 11);
+        assert_eq!(CONDITIONS.len(), 13);
         assert!(COMMANDS
             .iter()
             .all(|c| c.since == V1_0 && !c.doc.is_empty()));
@@ -1728,7 +1756,7 @@ mod freeze_tests {
         let unique_conditions: HashSet<_> = CONDITIONS.iter().map(|c| c.name).collect();
         assert_eq!(
             (unique_commands.len(), unique_conditions.len()),
-            (10, 11),
+            (10, 13),
             "names are unique"
         );
     }
@@ -2270,7 +2298,8 @@ mod tests {
         let en = |c: &str, p: &str| names_of(&command(c).unwrap().param(p).unwrap().ty).unwrap();
         assert_eq!(en("open_tracks", "tab"), ["subtitles", "audio"]);
         assert_eq!(en("open_more", "page"), ["root", "quality", "speed"]);
-        assert_eq!(en("toggle_section", "section"), ["chapters", "info"]);
+        // Fork Nuvio: `cast` joins the section enum (the fork's third section).
+        assert_eq!(en("toggle_section", "section"), ["chapters", "info", "cast"]);
         assert_eq!(en("seek", "dir"), ["back", "forward"]);
         let by = command("seek").unwrap().param("by").unwrap();
         let Ty::Either(Ty::Int { min, max }, Ty::Enum(setting)) = by.ty else {
@@ -2320,7 +2349,8 @@ mod tests {
     fn hud_format_schema_binding_lists_are_subsets_of_the_catalogue_and_card_scope_is_by_name() {
         let names: HashSet<_> = BINDINGS.iter().map(|b| b.name).collect();
         assert_eq!(names.len(), BINDINGS.len(), "binding names are unique");
-        assert_eq!(BINDINGS.len(), 30);
+        // Fork Nuvio: +4 (`cast` strip bind, `label.cast`, `label.cast_crew`, `cast.present`).
+        assert_eq!(BINDINGS.len(), 34);
         for list in [
             TEXT_BINDS,
             IMAGE_BINDS,

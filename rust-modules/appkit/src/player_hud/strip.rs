@@ -126,7 +126,12 @@ impl Geometry {
 /// the op the renderer (which paints with it) and the screen (which steps the Shelf, places its stops and
 /// travels by it) share, so they cannot describe two strips.
 pub fn strip_of(state: &CompiledState) -> Option<Geometry> {
-    state.ops.iter().find_map(Geometry::of)
+    // Fork Nuvio: the chapters strip only — a state holding both strips (cast
+    // band ordered first by a package) must not read cast geometry here.
+    state.ops.iter().find_map(|op| match op {
+        DrawOp::Strip { cast: false, .. } =>Geometry::of(op),
+        _ => None,
+    })
 }
 
 /// **The cards a strip shows**: the playing item's chapters at `geo`, `None` for an item with none. Built the one

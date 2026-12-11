@@ -109,6 +109,7 @@
     "many": "{count} ścieżek",
     "other": "{count} ścieżki"
   },
+  "widgets.player.cast": "Obsada",
   "widgets.tracks.count_detail": {
     "one": "{description} · {count} ścieżka",
     "few": "{description} · {count} ścieżki",

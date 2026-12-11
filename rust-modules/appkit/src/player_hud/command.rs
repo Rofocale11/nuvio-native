@@ -81,13 +81,12 @@ impl MorePage {
             MorePage::Speed => Some(crate::more_menu::MorePage::Speed),
         }
     }
-}
-
-/// The two sections a control can open or close in the middle of the screen.
+}/// The sections a control can open or close in the middle of the screen.
+/// Fork Nuvio: `Cast` joins upstream's two (see `hud_format` schema `panel.cast`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Chapters,
-    Info,
+    Info,Cast,
 }
 
 impl Section {
@@ -95,7 +94,7 @@ impl Section {
     pub fn open_bit(self) -> u8 {
         match self {
             Section::Chapters => crate::hud_format::compile::OPEN_CHAPTERS,
-            Section::Info => crate::hud_format::compile::OPEN_INFO,
+            Section::Info => crate::hud_format::compile::OPEN_INFO,Section::Cast => crate::hud_format::compile::OPEN_CAST,
         }
     }
 
@@ -104,7 +103,9 @@ impl Section {
     pub fn tab(self) -> i32 {
         match self {
             Section::Info => 0,
-            Section::Chapters => 1,
+            Section::Chapters => 1,// Fork Nuvio: the cast tab comes after both (its slot stays 2 even when
+            // Chapters is absent — indices are identities, not draw order).
+            Section::Cast => 2,
         }
     }
 
@@ -112,7 +113,8 @@ impl Section {
     pub fn of_tab(tab: i32) -> Option<Section> {
         match tab {
             0 => Some(Section::Info),
-            1 => Some(Section::Chapters),
+            1 => Some(Section::Chapters),// Fork Nuvio: tab 2 is Cast (see `Section::tab`).
+            2 => Some(Section::Cast),
             _ => None,
         }
     }
@@ -167,6 +169,7 @@ impl HudCommand {
             HudCommand::OpenMore(MorePage::Speed) => "speed",
             HudCommand::ToggleSection(Section::Chapters) => "chapters",
             HudCommand::ToggleSection(Section::Info) => "info",
+            HudCommand::ToggleSection(Section::Cast) => "cast",
             HudCommand::FromBeginning => "from_beginning",
             HudCommand::GoToDetail => "go_to_detail",
             HudCommand::ToggleStats => "stats",
@@ -207,7 +210,8 @@ impl HudCommand {
             // the playing row has a predecessor in the queue (`Controls::for_item`)
             HudCommand::Previous => model.controls.previous,
             HudCommand::Next => model.controls.next,
-            HudCommand::ToggleSection(Section::Chapters) => model.chapters,
+            HudCommand::ToggleSection(Section::Chapters) => model.chapters,// Fork Nuvio: the cast toggle is enabled exactly when the item has credits.
+            HudCommand::ToggleSection(Section::Cast) => model.cast,
             HudCommand::GoToDetail => model.detail,
             HudCommand::TogglePlay
             | HudCommand::OpenTracks(_)
@@ -272,7 +276,7 @@ impl HudCommand {
             }),
             "toggle_section" => HudCommand::ToggleSection(match p.section? {
                 "chapters" => Section::Chapters,
-                "info" => Section::Info,
+                "info" => Section::Info,"cast" => Section::Cast,
                 _ => return None,
             }),
             "from_beginning" => HudCommand::FromBeginning,
@@ -313,7 +317,7 @@ mod tests {
     use super::*;
     use crate::player_hud::state::{
         control_elem, row_index, ControlSlot, Controls, BTN_AUDIO, BTN_MORE, BTN_NEXT, BTN_PREVIOUS,
-        BTN_SUBTITLES, ELEM_CHAPTER_BASE, ELEM_CONTROL_BASE, ELEM_FAILURE_END, ELEM_SCRUB, ELEM_TAB_BASE,
+        BTN_SUBTITLES,ELEM_CAST_BASE, ELEM_CHAPTER_BASE, ELEM_CONTROL_BASE, ELEM_FAILURE_END, ELEM_SCRUB, ELEM_TAB_BASE,
     };
 
     fn secs(n: i32) -> SeekBy {
@@ -531,7 +535,12 @@ mod tests {
         }
         assert!(ELEM_CONTROL_BASE > 40_000 && ELEM_CONTROL_BASE > ELEM_FAILURE_END);
         assert_eq!(row_index(ELEM_CHAPTER_BASE), None, "the chapters' range is not a control's");
-        assert_eq!(row_index(u32::MAX), None);
-        assert!(row_index(ELEM_CHAPTER_BASE - 1).is_some(), "the control range runs up to it");
+        assert_eq!(row_index(u32::MAX), None);// Fork Nuvio: the control range now ends at the cast range below chapters.
+        assert_eq!(
+            row_index(ELEM_CAST_BASE),
+            None,
+            "the cast range is not a control's either"
+        );
+        assert!(row_index(ELEM_CAST_BASE - 1).is_some(),"the control range runs up to the cast range");
     }
 }

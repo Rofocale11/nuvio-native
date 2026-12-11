@@ -27,12 +27,11 @@
 use plx_ui::consts::{EDGE_TOL, SCR_W};
 use plx_ui::Rect;
 
-use super::compile::{SkipKind, Widget};
+use super::compile::{SkipKind, Widget};#[cfg(test)]
+use super::lint::testing::{Base, InvalidCase};
 use super::lint::{ctx_for, named, LangCtx, StateCtx};
 use super::{codes, Finding};
 use crate::player_hud::travel::{page_span, tabs_span};
-#[cfg(test)]
-use super::lint::testing::{Base, InvalidCase};
 
 /// A vertical extent: `(top, bottom)`.
 type Span = (f32, f32);
@@ -44,7 +43,7 @@ pub(super) fn check(cx: &LangCtx<'_>, out: &mut Vec<Finding>) {
     }
     let mut named_already: Vec<String> = Vec::new();
     for state in cx.states().filter(|s| s.key.open != 0) {
-        let Some((tabs, page)) = spans(&state) else { continue };
+        let Some((tabs, page)) = spans(&state) else { continue; };
         if !overlaps(tabs, page) {
             continue;
         }
@@ -118,12 +117,12 @@ pub(super) const INVALID: &[InvalidCase] = &[
     InvalidCase {
         name: "rising-tabs with its Chapters tabs beside the strip: they share a height with its cards",
         code: "HUD-E1501",
-        pointer: "/layout/block/4/cells/0/segment/items/0",
+        pointer:"/layout/block/5/cells/0/segment/items/0",
         base: Base::RisingTabs,
         edits: TABS_BESIDE_THE_STRIP,
         langs: &[],
         skew: 0.0,
-        also: &[("HUD-E1501", "/layout/block/4/cells/0/segment/items/1")],
+        also: &[("HUD-E1501","/layout/block/5/cells/0/segment/items/1")],
     },
 ];
 
@@ -242,7 +241,7 @@ mod tests {
     fn tabs_above_or_below_the_page_are_clean() {
         for text in [crate::hud_format::CLASSIC_HUD, RISING_TABS] {
             assert_eq!(found(text), Vec::<Finding>::new());
-            let checked = in_en(text, |cx| cx.states().filter(|s| s.key.open != 0 && spans(s).is_some()).count());
+            let checked = in_en(text, |cx|{ cx.states().filter(|s| s.key.open != 0 && spans(s).is_some()).count()});
             assert!(checked > 0, "a state with a section open, tabs and a page");
         }
     }
@@ -301,7 +300,7 @@ mod tests {
         let pointers: Vec<&str> = ours.iter().map(|f| f.pointer.as_str()).collect();
         assert_eq!(
             pointers,
-            ["/layout/block/4/cells/0/segment/items/0", "/layout/block/4/cells/0/segment/items/1"],
+            ["/layout/block/5/cells/0/segment/items/0","/layout/block/5/cells/0/segment/items/1"],
             "one finding per overlapping tab, not one per state or valuation"
         );
         let first = ours[0];

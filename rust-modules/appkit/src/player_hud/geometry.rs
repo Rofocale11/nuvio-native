@@ -43,6 +43,10 @@ pub const GROUP_SECTION: GroupId = GroupId(4);
 /// An open Chapters section's strip: the cards of the `cards::Shelf` the renderer paints (`strip`), addressed
 /// `ELEM_CHAPTER_BASE + index`. Registered by the screen while that section is open.
 pub const GROUP_STRIP: GroupId = GroupId(5);
+/// Fork Nuvio: an open Cast section's strip: the people cards of the cast Shelf
+/// (`cast_panel`), addressed `ELEM_CAST_BASE + index`. (GroupId 6 is the player
+/// screen's repair-alert group; the cast strip takes 7 so the two never collide.)
+pub const GROUP_CAST: GroupId = GroupId(7);
 
 /// **The most controls a layout can place in the control row**: the format's bound on one segment
 /// ([`crate::hud_format::schema::MAX_SEGMENT_ITEMS`]), so a row a package can write is a row the report
@@ -51,7 +55,8 @@ pub const GROUP_STRIP: GroupId = GroupId(5);
 pub const MAX_ROW_ITEMS: usize = crate::hud_format::schema::MAX_SEGMENT_ITEMS;
 
 /// How many tabs the bottom row can hold: Info, then Chapters.
-pub(super) const HUD_TABS: usize = 2;
+/// Fork Nuvio: 3 — the cast tab joins Info and Chapters.
+pub(super) const HUD_TABS: usize = 3;
 
 /// Where the control row hangs: its right edge, its top and its height. The stand-ins that take
 /// the row's place (Skip, Up Next) land on exactly these or the transport visibly jumps when a
@@ -159,10 +164,15 @@ impl HudGeometry {
 /// The legacy wrapper below retains the diagonal mapping used by frozen native fixtures.
 /// Historical diagonal selector, retained for fixed native fixtures.
 pub fn frame_state(compiled: &Compiled, open: u8, slot: ControlSlot, chapters: bool, paused: bool) -> Option<(&CompiledState, SkipKind)> {
-    frame_state_content(compiled, open, slot, chapters, matches!(slot, ControlSlot::Discs(c) if c.pair()), paused)
+    frame_state_content(compiled, open, slot, chapters,
+        false, matches!(slot, ControlSlot::Discs(c) if c.pair()), paused)
 }
 
-pub fn frame_state_content(compiled: &Compiled, open: u8, slot: ControlSlot, chapters: bool, real_episode: bool, paused: bool) -> Option<(&CompiledState, SkipKind)> {
+/// Fork Nuvio: `cast` is `cast.present` (the playing item has cast credits), the Cast
+/// panel's presence axis — normalized away by the lookup for a package that does not name it.
+
+pub fn frame_state_content(compiled: &Compiled, open: u8, slot: ControlSlot, chapters: bool,
+    cast: bool, real_episode: bool, paused: bool) -> Option<(&CompiledState, SkipKind)> {
     let (kind, skip) = match slot {
         _ if open != 0 => (Slot::Discs, SkipKind::Intro),
         ControlSlot::Discs(_) => (Slot::Discs, SkipKind::Intro),
@@ -173,7 +183,7 @@ pub fn frame_state_content(compiled: &Compiled, open: u8, slot: ControlSlot, cha
         ),
     };
     let episode = matches!(slot, ControlSlot::Discs(c) if c.pair());
-    compiled.lookup_content(open, kind, chapters, episode, real_episode, paused).map(|s| (s, skip))
+    compiled.lookup_content(open, kind, chapters, cast, episode, real_episode, paused).map(|s| (s, skip))
 }
 
 /// **The whole geometry report for one frame**: the grab band, the bar, the row at its floor width and its
@@ -182,11 +192,15 @@ pub fn frame_state_content(compiled: &Compiled, open: u8, slot: ControlSlot, cha
 /// outside the draw), so it needs no measurer and is safe anywhere: a pointer event, the caption draw, the
 /// stand-ins. [`HudGeometry::empty`] where the package has no state for the frame.
 pub fn geometry(compiled: &Compiled, open: u8, slot: ControlSlot, chapters: bool, paused: bool) -> HudGeometry {
-    geometry_content(compiled, open, slot, chapters, matches!(slot, ControlSlot::Discs(c) if c.pair()), paused)
+    geometry_content(compiled, open, slot, chapters,
+        false, matches!(slot, ControlSlot::Discs(c) if c.pair()), paused)
 }
 
-pub fn geometry_content(compiled: &Compiled, open: u8, slot: ControlSlot, chapters: bool, real_episode: bool, paused: bool) -> HudGeometry {
-    match frame_state_content(compiled, open, slot, chapters, real_episode, paused) {
+/// Fork Nuvio: `cast` is `cast.present`, forwarded to [`frame_state_content`].
+
+pub fn geometry_content(compiled: &Compiled, open: u8, slot: ControlSlot, chapters: bool,
+    cast: bool, real_episode: bool, paused: bool) -> HudGeometry {
+    match frame_state_content(compiled, open, slot, chapters, cast, real_episode, paused) {
         Some((state, skip)) => state.geometry(skip),
         None => HudGeometry::empty(compiled.band()),
     }
@@ -197,11 +211,15 @@ pub fn geometry_content(compiled: &Compiled, open: u8, slot: ControlSlot, chapte
 /// `[pill]` for Skip, and none where the package has no state for the frame (a stop with no rect cannot be
 /// placed).
 pub fn row_len(compiled: &Compiled, open: u8, slot: ControlSlot, chapters: bool, paused: bool) -> usize {
-    row_len_content(compiled, open, slot, chapters, matches!(slot, ControlSlot::Discs(c) if c.pair()), paused)
+    row_len_content(compiled, open, slot, chapters,
+        false, matches!(slot, ControlSlot::Discs(c) if c.pair()), paused)
 }
 
-pub fn row_len_content(compiled: &Compiled, open: u8, slot: ControlSlot, chapters: bool, real_episode: bool, paused: bool) -> usize {
-    match (slot, frame_state_content(compiled, open, slot, chapters, real_episode, paused)) {
+/// Fork Nuvio: `cast` is `cast.present`, forwarded to [`frame_state_content`].
+
+pub fn row_len_content(compiled: &Compiled, open: u8, slot: ControlSlot, chapters: bool,
+    cast: bool, real_episode: bool, paused: bool) -> usize {
+    match (slot, frame_state_content(compiled, open, slot, chapters, cast, real_episode, paused)) {
         (_, None) => 0,
         (ControlSlot::Discs(_), Some((state, _))) => state.row_ids.len(),
         _ => slot.items().max(0) as usize,
@@ -211,8 +229,9 @@ pub fn row_len_content(compiled: &Compiled, open: u8, slot: ControlSlot, chapter
 /// The compiled state of the discs for the frame and the `Controls` the slot sampled, when the occupant is
 /// the discs and the package has a state for the frame.
 fn package_row<'c>(compiled: &'c Compiled, open: u8, slot: ControlSlot, model: &HudModel) -> Option<(&'c CompiledState, Controls)> {
-    let ControlSlot::Discs(controls) = slot else { return None };
-    let (state, _) = frame_state_content(compiled, open, slot, model.chapters, model.is_episode, model.paused)?;
+    let ControlSlot::Discs(controls) = slot else { return None; };
+    let (state, _) = frame_state_content(compiled, open, slot, model.chapters, model.cast,
+        model.is_episode, model.paused)?;
     Some((state, controls))
 }
 
@@ -239,7 +258,8 @@ pub fn row_command(compiled: &Compiled, open: u8, slot: ControlSlot, model: &Hud
 pub fn row_declared(compiled: &Compiled, open: u8, slot: ControlSlot, model: &HudModel, i: i32) -> Option<HudCommand> {
     match slot {
         ControlSlot::Discs(_) => {
-            let (state, _) = frame_state_content(compiled, open, slot, model.chapters, model.is_episode, model.paused)?;
+            let (state, _) = frame_state_content(compiled, open, slot, model.chapters, model.cast,
+                model.is_episode, model.paused)?;
             let id = state.row_ids.get(usize::try_from(i).ok()?)?.as_deref()?;
             state.control(id)?.act
         }
@@ -254,7 +274,8 @@ pub fn row_declared(compiled: &Compiled, open: u8, slot: ControlSlot, model: &Hu
 /// the id unique when a package places two controls with one word.
 pub fn row_word(compiled: &Compiled, open: u8, slot: ControlSlot, model: &HudModel, i: i32) -> Option<&'static str> {
     match slot {
-        ControlSlot::Discs(_) => row_declared(compiled, open, slot, model, i).map(HudCommand::a11y_word),
+        ControlSlot::Discs(_) => { row_declared(compiled, open, slot, model, i).map(HudCommand::a11y_word)
+        }
         _ => slot.a11y_word(i),
     }
 }
@@ -273,9 +294,11 @@ pub fn row_enabled(compiled: &Compiled, open: u8, slot: ControlSlot, model: &Hud
 /// control, so for it that is `Controls::primary`: Next, Previous, then Subtitles). A stand-in's is the
 /// slot's own.
 pub fn row_primary(compiled: &Compiled, open: u8, slot: ControlSlot, model: &HudModel) -> i32 {
-    let Some((state, _)) = package_row(compiled, open, slot, model) else { return slot.primary_btn() };
+    let Some((state, _)) = package_row(compiled, open, slot, model) else { return slot.primary_btn(); };
     let len = i32::try_from(state.row_ids.len()).unwrap_or(0);
-    let at = |want: Option<HudCommand>| (0..len).find(|&i| row_command(compiled, open, slot, model, i).is_some_and(|c| want.is_none_or(|w| c == w)));
+    let at = |want: Option<HudCommand>| { (0..len).find(|&i| { row_command(compiled, open, slot, model, i).is_some_and(|c| want.is_none_or(|w| c == w))
+        })
+    };
     at(Some(HudCommand::Next))
         .or_else(|| at(Some(HudCommand::Previous)))
         .or_else(|| at(Some(HudCommand::TogglePlay)))

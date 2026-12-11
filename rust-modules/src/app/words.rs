@@ -80,11 +80,19 @@ pub(crate) fn overlay_suffix(pages: &plx_ui::dispatch::Dispatcher<bridge::AppHos
 pub(crate) fn section_word(pages: &plx_ui::dispatch::Dispatcher<bridge::AppHost>) -> Option<&'static str> {
     use plx_appkit::player_hud::command::Section;
     let sections = bridge::player(pages)?.hud.sections;
-    match (sections.contains(Section::Chapters), sections.contains(Section::Info)) {
-        (false, false) => None,
-        (true, false) => Some("chapters"),
-        (false, true) => Some("info"),
-        (true, true) => Some("chapters_info"),
+    // Fork Nuvio: the cast section joins the word (info+cast and all-three are
+    // unreachable through `Sections::toggled` — cast and info are exclusive and
+    // the set holds at most two — but the word stays total over the triple).
+    match (sections.contains(Section::Chapters), sections.contains(Section::Info),
+        sections.contains(Section::Cast),) {
+        (false, false, false) => None,
+        (true, false, false) => Some("chapters"),
+        (false, true, false) => Some("info"),
+        (false, false,true) => Some("cast"),
+        ( true, true, false) => Some("chapters_info"),
+        (true, false, true) => Some("chapters_cast"),
+        (false, true, true) => Some("info_cast"),
+        (true, true, true) => Some("chapters_info_cast"),
     }
 }
 
@@ -135,13 +143,19 @@ fn section_words() -> Vec<&'static str> {
     bridge::show_page(&mut d, AppArg::Player);
     bridge::frame(&mut d, &mut rig, plx_machine::machine::Tick { ms: 0, dt_us: 16_000 }, vec![]);
     let mut out = Vec::new();
-    for (chapters, info) in [(true, false), (false, true), (true, true)] {
+    // Fork Nuvio: the reachable combinations now include cast (info+cast is
+    // exclusive at runtime and the set holds at most two, so those words are
+    // totality only and stay out of the derivation).
+    for (chapters, info, cast) in [(true, false, false), (false, true, false), (false, false, true), (true, true, false), (true, false, true)] {
         let mut sections = Sections::NONE;
         if chapters {
             sections = sections.toggled(Section::Chapters, false);
         }
         if info {
             sections = sections.toggled(Section::Info, false);
+        }
+        if cast {
+            sections = sections.toggled(Section::Cast, false);
         }
         bridge::player_mut(&mut d).expect("the player page is mounted").hud.sections = sections;
         out.push(section_word(&d).expect("an open section names a word"));
@@ -356,7 +370,8 @@ mod heartbeat_word_tests {
             );
         }
         let derived = super::section_words();
-        assert_eq!(derived, ["chapters", "info", "chapters_info"]);
+        // Fork Nuvio: cast and chapters_cast join the derived words.
+        assert_eq!(derived, ["chapters", "info", "cast", "chapters_info", "chapters_cast"]);
         for w in derived {
             assert!(w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "{w:?} is not a heartbeat token");
         }

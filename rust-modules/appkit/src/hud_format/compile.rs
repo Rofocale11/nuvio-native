@@ -77,7 +77,8 @@ use crate::up_next;
 /// `StateKey::open` bit for the chapters section.
 pub const OPEN_CHAPTERS: u8 = 1;
 /// `StateKey::open` bit for the info section.
-pub const OPEN_INFO: u8 = 2;
+pub const OPEN_INFO: u8 = 2;/// Fork Nuvio: `StateKey::open` bit for the cast section (the fork's third section).
+pub const OPEN_CAST: u8 = 4;
 
 /// A colour, straight (not premultiplied) RGBA: `theme`'s own representation.
 pub type Rgba = [f32; 4];
@@ -93,7 +94,11 @@ pub struct AppLabels {
     /// the Info tab (`widgets_player_info`), also the text of a `label.info` binding
     pub tab_info: String,
     /// the Chapters tab (`widgets_player_chapters`), also the text of `label.chapters`
-    pub tab_chapters: String,
+    pub tab_chapters: String,/// Fork Nuvio: the Cast tab (`widgets_player_cast`), also the text of `label.cast`
+    pub tab_cast: String,
+    /// Fork Nuvio: the Cast & Crew heading (`browse_detail_cast`, the detail page's own
+    /// string), also the text of `label.cast_crew`
+    pub tab_cast_crew: String,
     /// the Up Next primary (`widgets_next_episode`)
     pub next_episode: String,
     /// Every numeric countdown label, zero through the app-owned ten-second duration, measured before layout.
@@ -127,7 +132,8 @@ impl AppLabels {
     pub fn in_language(cx: &LocaleContext) -> AppLabels {
         AppLabels {
             tab_info: msg::widgets_player_info_in(cx).to_owned(),
-            tab_chapters: msg::widgets_player_chapters_in(cx).to_owned(),
+            tab_chapters: msg::widgets_player_chapters_in(cx).to_owned(),tab_cast: msg::widgets_player_cast_in(cx).to_owned(),
+            tab_cast_crew: msg::browse_detail_cast_in(cx).to_owned(),
             next_episode: msg::widgets_next_episode_in(cx).to_owned(),
             next_seconds: (0..=crate::up_next::COUNTDOWN_MS / 1000).map(|s| msg::player_up_next_seconds_left_in(cx, i64::from(s))).collect(),
             watch_credits: msg::widgets_next_credits_in(cx).to_owned(),
@@ -162,6 +168,7 @@ impl AppLabels {
         match (command, section) {
             ("toggle_section", Some("info")) => &self.tab_info,
             ("toggle_section", Some("chapters")) => &self.tab_chapters,
+            ("toggle_section", Some("cast")) => &self.tab_cast,
             ("from_beginning", _) => &self.from_beginning,
             ("go_to_detail", _) if episode => &self.go_to_show,
             ("go_to_detail", _) => &self.go_to_movie,
@@ -206,7 +213,8 @@ pub struct StateKey {
     pub open: u8,
     pub slot: Slot,
     /// `chapters.present`; `true` for a package that does not name it
-    pub chapters: bool,
+    pub chapters: bool,/// Fork Nuvio: `cast.present`; `true` for a package that does not name it
+    pub cast: bool,
     /// Navigation-pair availability; `true` when no Previous/Next control names this axis.
     pub episode: bool,
     /// Actual episode identity, independent of the navigation pair; `None` when layout does not depend on it.
@@ -476,7 +484,9 @@ pub enum DrawOp {
     /// The chapters strip: cards at `pitch`, each laid out as `template` is at card 0. `visible` is the most cards its
     /// Shelf paints at rest (`strip::Geometry::most_painted_at_rest`, a function of the row's style alone, never of the
     /// chapter count), and only the COST reads it: drawing reads `rect`, `card`, `pitch` and `radius`.
-    Strip {
+    Strip {/// Fork Nuvio: this strip is the cast list, not the chapters (the package's
+        /// `bind`); the renderer paints people cards for it (see `player_hud::cast_panel`).
+        cast: bool,
         rect: Rect,
         card: Rect,
         pitch: f32,
@@ -710,7 +720,7 @@ impl CompiledState {
             .iter()
             .enumerate()
             .filter(|(i, _)| segment_of(self.control_pointer(*i)) == segment)
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), (_, c)| (lo.min(c.rect.x), hi.max(c.rect.x + c.rect.w)));
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), (_, c)|{ (lo.min(c.rect.x), hi.max(c.rect.x + c.rect.w))});
         Some(widen(rest, self.segment_align(segment), extent))
     }
 
@@ -745,7 +755,7 @@ impl CompiledState {
             items: [None; crate::player_hud::geometry::MAX_ROW_ITEMS],
             tab_row: self.tab_row,
             title: shown.title,
-            tabs: [self.tab("info"), self.tab("chapters")],
+            tabs: [self.tab("info"), self.tab("chapters"), self.tab("cast")],
             band: self.band,
             open_height: self.open_height(),
         };
@@ -800,7 +810,7 @@ impl CompiledState {
     fn tab(&self, section: &str) -> Option<Rect> {
         self.controls
             .iter()
-            .find(|c| !c.is_action && c.widget == Widget::Pill && c.command == "toggle_section" && c.section.as_deref() == Some(section))
+            .find(|c|{ !c.is_action && c.widget == Widget::Pill && c.command == "toggle_section" && c.section.as_deref() == Some(section)})
             .map(|c| c.rect)
     }
 
@@ -927,7 +937,8 @@ pub struct Compiled {
 /// Which dimensions of a compile the package names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Named {
-    chapters: bool,
+    chapters: bool,/// Fork Nuvio: `cast.present` is named by the package.
+    cast: bool,
     episode: bool,
     real_episode: bool,
     paused: bool,
@@ -941,7 +952,7 @@ impl Default for Compiled {
     fn default() -> Self {
         Self {
             states: Vec::new(),
-            named: Named { chapters: false, episode: false, real_episode: false, paused: false },
+            named: Named { chapters: false,cast: false, episode: false, real_episode: false, paused: false },
             band: HudBand::CLASSIC,
             block: false,
             modal: true,
@@ -1002,13 +1013,14 @@ impl Compiled {
     /// not name is ignored, so a query about `episode` finds the one valuation there is (a package that places
     /// `previous` or `next` names `episode`, so for it the query picks the movie or the episode form).
     pub fn lookup(&self, open: u8, slot: Slot, chapters: bool, episode: bool, paused: bool) -> Option<&CompiledState> {
-        self.lookup_content(open, slot, chapters, episode, episode, paused)
+        self.lookup_content(open, slot, chapters,false, episode, episode, paused)
     }
 
     /// The frame's independent content identity and navigation availability.
-    pub fn lookup_content(&self, open: u8, slot: Slot, chapters: bool, pair: bool, real_episode: bool, paused: bool) -> Option<&CompiledState> {
+    pub fn lookup_content(&self, open: u8, slot: Slot, chapters: bool,cast: bool, pair: bool, real_episode: bool, paused: bool) -> Option<&CompiledState> {
         self.state(StateKey {
-            open, slot, chapters: chapters || !self.named.chapters,
+            open, slot, chapters: chapters || !self.named.chapters,// Fork Nuvio: the cast axis, normalized like `chapters`.
+            cast: cast || !self.named.cast,
             episode: pair || !self.named.episode,
             real_episode: self.named.real_episode.then_some(real_episode),
             paused: paused && self.named.paused,
@@ -1103,7 +1115,7 @@ pub fn compile(package: &Package, measure: &dyn Measure, ctx: CompileCtx) -> Com
     let end_time = states_declare_end_time(&states);
     let mut compiled = Compiled {
         states,
-        named: Named { chapters: layout.named_chapters, episode: layout.named_pair, real_episode: layout.named_episode, paused: frame.paused },
+        named: Named { chapters: layout.named_chapters,cast: layout.named_cast, episode: layout.named_pair, real_episode: layout.named_episode, paused: frame.paused },
         band: HudBand::CLASSIC,
         block: package.layout.get("band").and_then(Val::as_str) == Some("block"),
         modal: package.layout.get("sections").and_then(Val::as_str) != Some("inline"),
@@ -1316,10 +1328,10 @@ impl Out {
 
 /// The section a band belongs to: the bit of the `panel.*` term its `when` names without a negation, else `0`.
 fn section_of(band: &Object) -> u8 {
-    let Some(Val::Cond(cond)) = band.get("when") else { return 0 };
+    let Some(Val::Cond(cond)) = band.get("when") else { return 0; };
     cond.terms.iter().filter(|t| !t.negated).fold(0, |bits, t| match t.name.as_str() {
         "panel.chapters" => bits | OPEN_CHAPTERS,
-        "panel.info" => bits | OPEN_INFO,
+        "panel.info" => bits | OPEN_INFO,"panel.cast" => bits | OPEN_CAST,
         _ => bits,
     })
 }
@@ -1382,7 +1394,7 @@ fn item_terms(o: &Object) -> Vec<CondTerm> {
 fn presence(terms: &[CondTerm]) -> Live<bool> {
     Live {
         base: true,
-        cases: terms.iter().map(|t| (CondTerm { negated: !t.negated, name: t.name.clone() }, false)).collect(),
+        cases: terms.iter().map(|t|{ (CondTerm { negated: !t.negated, name: t.name.clone() }, false)}).collect(),
     }
 }
 
@@ -1457,7 +1469,7 @@ impl<'e, 'p> Env<'e, 'p> {
                 .palette
                 .iter()
                 .find(|(n, _)| n == name)
-                .map_or([1.0, 0.0, 1.0, 1.0], |(_, c)| [f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0, 1.0]),
+                .map_or([1.0, 0.0, 1.0, 1.0], |(_, c)|{ [f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0, 1.0]},),
             _ => [1.0, 0.0, 1.0, 1.0],
         }
     }
@@ -1465,12 +1477,13 @@ impl<'e, 'p> Env<'e, 'p> {
     /// A value that may be keyed on the frame: the cases whose condition is the frame's are kept (both
     /// values); the state's are decided now.
     fn live<T: Copy>(&self, val: &Val, leaf: impl Fn(&Val) -> T) -> Live<T> {
-        let Val::Keyed(k) = val else { return Live::fixed(leaf(val)) };
+        let Val::Keyed(k) = val else { return Live::fixed(leaf(val)); };
         let mut cases = Vec::new();
         for (cond, v) in &k.cases {
             match cond.terms.first() {
-                Some(term) if is_live(&term.name) || term.name == "title.is_episode" => cases.push((term.clone(), leaf(v))),
-                _ if self.holds(cond) => return Live { base: leaf(v), cases },
+                Some(term) if is_live(&term.name) || term.name == "title.is_episode" =>{ cases.push((term.clone(), leaf(v)))}
+                _ if self.holds(cond) =>{ return Live { base: leaf(v), cases,}
+                }
                 _ => {}
             }
         }
@@ -1587,7 +1600,7 @@ impl<'e, 'p> Env<'e, 'p> {
             && matches!(item.get("command").and_then(Val::as_str), Some("from_beginning" | "go_to_detail"));
         labels.into_iter().map(|label| match widget {
             Widget::Disc => size,
-            Widget::Pill if item.get("face").is_none() => TabPill::width_measured(label, theme::size::BODY, self.measure),
+            Widget::Pill if item.get("face").is_none() =>{ TabPill::width_measured(label, theme::size::BODY, self.measure)}
             Widget::Pill | Widget::Button => Button::pill_w_measured(&cstring(label), theme::size::BODY,
                 item.get("face").is_some() || native_icon, None, self.measure),
         }).fold(0.0, f32::max)
@@ -1644,7 +1657,7 @@ impl<'e, 'p> Env<'e, 'p> {
     /// An `actions` cell's one button width: the widest label over every variant, floored at `min_w`.
     fn action_w(&self, o: &Object) -> f32 {
         let widest = self.objects(o, "items").into_iter().filter(|item| self.when(item))
-            .map(|item| self.control_w(item, Self::widget(item), item.get("size").and_then(Val::as_f64).unwrap_or(0.0) as f32, true))
+            .map(|item|{ self.control_w(item, Self::widget(item), item.get("size").and_then(Val::as_f64).unwrap_or(0.0) as f32, true)})
             .fold(0.0, f32::max);
         widest.max(self.num(o, "min_w").unwrap_or(0.0))
     }
@@ -1661,7 +1674,8 @@ impl<'e, 'p> Env<'e, 'p> {
     fn text_label(&self, o: &Object) -> Option<&str> {
         match o.get("bind").and_then(Val::as_str) {
             Some("label.chapters") => Some(&self.labels.tab_chapters),
-            Some("label.info") => Some(&self.labels.tab_info),
+            Some("label.info") => Some(&self.labels.tab_info),Some("label.cast") => Some(&self.labels.tab_cast),
+            Some("label.cast_crew") => Some(&self.labels.tab_cast_crew),
             _ => None,
         }
     }
@@ -1727,7 +1741,7 @@ impl<'e, 'p> Env<'e, 'p> {
                     if cells.is_empty() {
                         0.0
                     } else {
-                        self.gap(card, "below_gap").unwrap_or(0.0) + cells.iter().map(|(cell, kind, o)| self.size_of(kind, o).h + self.gap(cell, "gap_before").unwrap_or(0.0) + self.gap(cell, "gap_after").unwrap_or(0.0)).sum::<f32>()
+                        self.gap(card, "below_gap").unwrap_or(0.0) + cells.iter().map(|(cell, kind, o)|{ self.size_of(kind, o).h + self.gap(cell, "gap_before").unwrap_or(0.0) + self.gap(cell, "gap_after").unwrap_or(0.0)}).sum::<f32>()
                     }
                 });
                 Size::new(self.dim(o, "w").unwrap_or(Dim::Fill), card_h + below)
@@ -1775,7 +1789,7 @@ impl<'e, 'p> Env<'e, 'p> {
             if !self.when(cell) {
                 continue;
             }
-            let Some((kind, c)) = content(cell) else { continue };
+            let Some((kind, c)) = content(cell) else { continue; };
             let size = self.size_of(kind, c);
             if let Dim::Px(w) = size.w {
                 widest = widest.max(w);
@@ -1873,7 +1887,7 @@ impl<'e, 'p> Env<'e, 'p> {
         }
         let mut widths: Vec<f32> = row.iter().map(|c| if let Dim::Px(w) = c.size.w { w } else { 0.0 }).collect();
         let fills = |grp_start: bool| -> Vec<usize> {
-            (0..row.len()).filter(|&i| row[i].size.w == Dim::Fill && (row[i].grp == SegmentAlign::Start) == grp_start).collect()
+            (0..row.len()).filter(|&i|{ row[i].size.w == Dim::Fill && (row[i].grp == SegmentAlign::Start) == grp_start}).collect()
         };
 
         // a fill in the centre or the end takes the row's free room, shared equally
@@ -2083,7 +2097,7 @@ impl<'e, 'p> Env<'e, 'p> {
         let (first, mut children) = (out.ops.len(), Vec::new());
         for span in stack.placed() {
             let cell = cells[span.i];
-            let Some((kind, c)) = content(cell) else { continue };
+            let Some((kind, c)) = content(cell) else { continue; };
             let w = match self.size_of(kind, c).w {
                 Dim::Px(w) => w,
                 Dim::Fill => r.w,
@@ -2120,9 +2134,9 @@ impl<'e, 'p> Env<'e, 'p> {
     fn data_stack(&self, cells: &[&Object]) -> bool {
         let mut data = false;
         for cell in cells {
-            let Some((kind, c)) = content(cell) else { continue };
+            let Some((kind, c)) = content(cell) else { continue; };
             match kind {
-                "text" if c.get("bind").and_then(Val::as_str).is_some_and(|b| b.starts_with("info.") || b.starts_with("item.")) => data = true,
+                "text" if c.get("bind").and_then(Val::as_str).is_some_and(|b| b.starts_with("info.") || b.starts_with("item.")) =>{ data = true}
                 "facts" => data = true,
                 "image" | "icon" | "rule" | "spacer" => {}
                 _ => return false,
@@ -2132,7 +2146,7 @@ impl<'e, 'p> Env<'e, 'p> {
     }
 
     fn emit_strip(&self, o: &'p Object, r: Rect, mode: &Mode<'_>, out: &mut Out) {
-        let Some(card) = o.get("card").and_then(Val::as_object) else { return };
+        let Some(card) = o.get("card").and_then(Val::as_object) else { return; };
         let (card_w, card_h) = (self.num(o, "card_w").unwrap_or(0.0), self.num(o, "card_h").unwrap_or(0.0));
         let pitch = card_w + self.gap(o, "gap").unwrap_or(0.0);
         let art = Rect::new(r.x, r.y, card_w, card_h);
@@ -2179,7 +2193,7 @@ impl<'e, 'p> Env<'e, 'p> {
         // A strip is priced by the cards its Shelf paints, not by its width over the pitch: the Shelf culls against the
         // screen and a row at rest has scrolled (`Geometry::most_painted_at_rest`), read from the same style it is built with.
         let visible = Geometry::new(r, art, pitch, radius, &template).most_painted_at_rest();
-        out.push(&o.pointer, DrawOp::Strip { rect: r, card: art, pitch, visible, radius, template, leading_labels: o.get("label_align").and_then(Val::as_str) == Some("leading"), groups });
+        out.push(&o.pointer, DrawOp::Strip {cast: o.get("bind").and_then(Val::as_str) == Some("cast"), rect: r, card: art, pitch, visible, radius, template, leading_labels: o.get("label_align").and_then(Val::as_str) == Some("leading"), groups });
     }
 
     fn emit_actions(&self, o: &'p Object, r: Rect, out: &mut Out) {
@@ -2207,7 +2221,7 @@ impl<'e, 'p> Env<'e, 'p> {
     // ---- bands ----
 
     fn bands(&self) -> Vec<Band<'p>> {
-        let Some(Val::List(list)) = self.package.layout.get("block") else { return Vec::new() };
+        let Some(Val::List(list)) = self.package.layout.get("block") else { return Vec::new(); };
         list.iter()
             .filter_map(Val::as_object)
             .filter(|b| self.when(b))
@@ -2305,7 +2319,7 @@ impl<'e, 'p> Env<'e, 'p> {
                 _ => standin.skip.map(|s| {
                     let scaled = |r: Rect| r.scaled(CTRL_FOCUS_SCALE).x;
                     let watch = standin.watch.map(|w| w[skip as usize]).filter(|r| r.w > 0.0);
-                    watch.map_or(scaled(s[skip as usize]), |w| scaled(w).min(scaled(s[skip as usize])))
+                    watch.map_or(scaled(s[skip as usize]), |w|{ scaled(w).min(scaled(s[skip as usize]))})
                 }),
             };
             self.fill_bands(&bands, &boxes, &Mode { replaces: &replaces, hide: true, standin_left: left, host })
@@ -2316,8 +2330,8 @@ impl<'e, 'p> Env<'e, 'p> {
         match slot {
             Slot::UpNext => {
                 if let Some(rects) = standin.up_next {
-                    let rest = |key: &str| up.and_then(|u| u.get(key)).and_then(Val::as_object).map_or(Rest::Film, Self::rest);
-                    let focus = |key: &str| up.and_then(|u| u.get(key)).and_then(Val::as_object).map_or(Focus::Accent, Self::focus);
+                    let rest = |key: &str|{ up.and_then(|u| u.get(key)).and_then(Val::as_object).map_or(Rest::Film, Self::rest)};
+                    let focus = |key: &str|{ up.and_then(|u| u.get(key)).and_then(Val::as_object).map_or(Focus::Accent, Self::focus)};
                     let countdown = crate::up_next::CountdownFace::named(up.and_then(|u| u.get("countdown")).and_then(Val::as_str).unwrap_or("fill_sweep"));
                     out.push(
                         up.map_or("", |u| u.pointer.as_str()),
@@ -2368,7 +2382,7 @@ impl<'e, 'p> Env<'e, 'p> {
         // and the title here is a RECT, not text
         let title = out.title.unwrap_or_default();
         CompiledState {
-            key: StateKey { open: self.state.open, slot, chapters: self.v.chapters, episode: self.v.pair, real_episode: self.layout.named_episode.then_some(self.v.episode), paused: self.paused },
+            key: StateKey { open: self.state.open, slot, chapters: self.v.chapters,cast: self.v.cast, episode: self.v.pair, real_episode: self.layout.named_episode.then_some(self.v.episode), paused: self.paused },
             controls: out.controls,
             ops,
             scrim,
@@ -2405,13 +2419,13 @@ impl<'e, 'p> Env<'e, 'p> {
 
     /// The replaced segments' control ids in declared order (`None` where absent in this valuation).
     fn row_ids(&self, host: &str, replaces: &[String]) -> Vec<Option<String>> {
-        let Some(Val::List(list)) = self.package.layout.get("block") else { return Vec::new() };
+        let Some(Val::List(list)) = self.package.layout.get("block") else { return Vec::new(); };
         let Some(band) = list.iter().filter_map(Val::as_object).find(|b| b.get("id").and_then(Val::as_str) == Some(host)) else {
             return Vec::new();
         };
         let mut ids = Vec::new();
         for cell in self.objects(band, "cells") {
-            let Some(seg) = cell.get("segment").and_then(Val::as_object) else { continue };
+            let Some(seg) = cell.get("segment").and_then(Val::as_object) else { continue; };
             if !seg.get("id").and_then(Val::as_str).is_some_and(|id| replaces.iter().any(|r| r == id)) {
                 continue;
             }
@@ -2420,7 +2434,7 @@ impl<'e, 'p> Env<'e, 'p> {
                 continue;
             }
             for item in self.objects(seg, "items") {
-                ids.push((!self.absent(item)).then(|| item.get("id").and_then(Val::as_str).unwrap_or("").to_owned()));
+                ids.push((!self.absent(item)).then(||{ item.get("id").and_then(Val::as_str).unwrap_or("").to_owned()}));
             }
         }
         ids
@@ -2432,7 +2446,7 @@ impl<'e, 'p> Env<'e, 'p> {
     /// names (the end edge of the replaced segments, not the band's: another end-aligned segment may stand
     /// between them).
     fn standin(&self, up: &'p Object, replaced: &[Rect], replaces: &[String]) -> Standin {
-        let Some(first) = replaced.first() else { return Standin::default() };
+        let Some(first) = replaced.first() else { return Standin::default(); };
         let union = replaced.iter().fold(*first, |u, r| {
             let (x0, y0) = (u.x.min(r.x), u.y.min(r.y));
             let (x1, y1) = ((u.x + u.w).max(r.x + r.w), (u.y + u.h).max(r.y + r.h));
@@ -2504,7 +2518,7 @@ impl<'e, 'p> Env<'e, 'p> {
         let watch = [Rect::default(), Rect::default(), watch_intro, watch_credits];
         let row = match (floor, align) {
             (Some(f), "start") => Rect::new(union.x, union.y, f, union.h),
-            (Some(f), "center") => Rect::new(union.x + union.w * 0.5 - f * 0.5, union.y, f, union.h),
+            (Some(f), "center") =>{ Rect::new(union.x + union.w * 0.5 - f * 0.5, union.y, f, union.h)}
             (Some(f), _) => Rect::new(union.x + union.w - f, union.y, f, union.h),
             (None, _) => union,
         };
@@ -2517,12 +2531,12 @@ impl<'e, 'p> Env<'e, 'p> {
     fn floor(&self, up: &Object, replaces: &[String]) -> Option<f32> {
         let [only] = replaces else { return None };
         let band = self.name(up, "band")?;
-        let Some(Val::List(list)) = self.package.layout.get("block") else { return None };
+        let Some(Val::List(list)) = self.package.layout.get("block") else { return None; };
         let band = list.iter().filter_map(Val::as_object).find(|b| b.get("id").and_then(Val::as_str) == Some(band))?;
         let cell = self
             .objects(band, "cells")
             .into_iter()
-            .find(|c| c.get("segment").and_then(Val::as_object).and_then(|s| s.get("id")).and_then(Val::as_str) == Some(only))?;
+            .find(|c|{ c.get("segment").and_then(Val::as_object).and_then(|s| s.get("id")).and_then(Val::as_str) == Some(only)})?;
         if cell.get("align").and_then(Val::as_str) == Some("center") {
             return None;
         }
@@ -2588,7 +2602,7 @@ fn weigh(op: &DrawOp) -> Contributor {
     let mut c = Contributor { draw_ops: 1, ..Contributor::default() };
     match op {
         DrawOp::Scrim { rect } => c.blended_px = area(*rect),
-        DrawOp::Ground { rect, ink, .. } => c.blended_px = if translucent(ink) { area(*rect) } else { 0 },
+        DrawOp::Ground { rect, ink, .. } =>{ c.blended_px = if translucent(ink) { area(*rect) } else { 0 }}
         DrawOp::Text { .. } => c.glyph_runs = 1,
         DrawOp::Image { rect, .. } => c.texture_bytes = 4 * area(*rect),
         DrawOp::Icon { rect, .. } => c.texture_bytes = 4 * area(*rect),
@@ -2626,8 +2640,8 @@ fn weigh(op: &DrawOp) -> Contributor {
         }
         DrawOp::UpNext { rects, credits_rest, next_rest, countdown, .. } => {
             let extra = match countdown {
-                crate::up_next::CountdownFace::Ring => plx_ui::widgets::ButtonProgress::Ring.extra_draw_ops(),
-                crate::up_next::CountdownFace::Bar => plx_ui::widgets::ButtonProgress::Bar.extra_draw_ops(),
+                crate::up_next::CountdownFace::Ring =>{ plx_ui::widgets::ButtonProgress::Ring.extra_draw_ops()}
+                crate::up_next::CountdownFace::Bar =>{ plx_ui::widgets::ButtonProgress::Bar.extra_draw_ops()}
                 _ => 0,
             };
             c.draw_ops = 2 + usize::from(rects.still.is_some()) + usize::from(rects.caption.is_some()) + extra;
@@ -2670,7 +2684,7 @@ mod content_axis_tests {
         let mut compiled = compile(&package, &plx_ui::fixture::FixtureMeasure,
             CompileCtx { labels: AppLabels::in_language(plx_os::i18n::english()) });
         assert!(crate::player_hud::loaded::answers_every_frame(&compiled));
-        compiled.states.retain(|state| !(state.key.open == 0 && state.key.slot == Slot::Discs && state.key.episode && state.key.real_episode == Some(false)));
+        compiled.states.retain(|state|{ !(state.key.open == 0 && state.key.slot == Slot::Discs && state.key.episode && state.key.real_episode == Some(false))});
         assert!(!crate::player_hud::loaded::answers_every_frame(&compiled));
     }
 }

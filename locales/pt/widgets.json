@@ -108,6 +108,7 @@
     "many": "{count} de faixas",
     "other": "{count} faixas"
   },
+  "widgets.player.cast": "Elenco",
   "widgets.tracks.count_detail": {
     "one": "{description} · {count} faixa",
     "many": "{description} · {count} de faixas",

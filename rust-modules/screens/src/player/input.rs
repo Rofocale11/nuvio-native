@@ -19,7 +19,7 @@
 
 use plx_appkit::held_key::HeldKey;
 use plx_appkit::player_hud::command::Section;
-use plx_appkit::player_hud::geometry::{GROUP_ROW, GROUP_SCRUB, GROUP_SECTION, GROUP_STRIP, GROUP_TABS};
+use plx_appkit::player_hud::geometry::{GROUP_CAST,GROUP_ROW, GROUP_SCRUB, GROUP_SECTION, GROUP_STRIP, GROUP_TABS};
 use plx_machine::machine::GroupId;
 use std::os::raw::c_int;
 
@@ -197,7 +197,11 @@ impl Sections {
         if self.contains(section) {
             return self.closed(section);
         }
-        let older = if modal { None } else { self.open[0] };
+        // Fork Nuvio: Cast and Info are mutually exclusive even inline (their bands
+        // stack too tall together — the reference cast band is gated `!panel.info`).
+        let older = if modal { None } else if matches!(section, Section::Cast | Section::Info) {
+            self.iter().find(|s| *s != Section::Cast && *s != Section::Info)
+        } else { self.open[0] };
         Sections { open: [Some(section), older] }
     }
 
@@ -212,6 +216,8 @@ impl Sections {
         match section {
             Section::Chapters => GROUP_STRIP,
             Section::Info => GROUP_SECTION,
+            // Fork Nuvio: the cast strip's own group.
+            Section::Cast => plx_appkit::player_hud::geometry::GROUP_CAST,
         }
     }
 }
@@ -467,7 +473,8 @@ pub fn scrub_press(hud_vis: bool, focus: GroupId, seekable: bool) -> ScrubPress 
     }
     match focus {
         // the chapters strip is walked sideways by the engine like the row
-        GROUP_ROW | GROUP_STRIP => ScrubPress::Row,
+        // Fork Nuvio: the cast strip likewise (its cards walk sideways, never scrub).
+        GROUP_ROW | GROUP_STRIP | GROUP_CAST => ScrubPress::Row,
         GROUP_TABS => ScrubPress::Tabs,
         // an open section's buttons are a column: a sideways key has nowhere to go and must not scrub
         GROUP_SECTION => ScrubPress::Nothing,
@@ -644,6 +651,9 @@ mod hud_visibility_tests {
         // …and visible, the same three cursors act — this is what the reveal DEFERS to, one press later
         assert_eq!(scrub_press(true, GROUP_SCRUB, true), ScrubPress::Jump);
         assert_eq!(scrub_press(true, GROUP_ROW, true), ScrubPress::Row);
+        // Fork Nuvio: the cast strip walks sideways like the chapters strip.
+        assert_eq!(scrub_press(true, GROUP_CAST, true), ScrubPress::Row);
+        assert_eq!(scrub_press(true, GROUP_CAST, false), ScrubPress::Row);
         assert_eq!(scrub_press(true, GROUP_TABS, true), ScrubPress::Tabs);
         // Duration belongs only to the scrubber. Indexed rows remain live without one.
         assert_eq!(scrub_press(true, GROUP_ROW, false), ScrubPress::Row);

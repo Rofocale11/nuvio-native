@@ -107,6 +107,7 @@
     "one": "{count} Spur",
     "other": "{count} Spuren"
   },
+  "widgets.player.cast": "Besetzung",
   "widgets.tracks.count_detail": {
     "one": "{description} · {count} Spur",
     "other": "{description} · {count} Spuren"

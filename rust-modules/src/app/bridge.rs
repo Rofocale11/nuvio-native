@@ -6905,15 +6905,36 @@ mod screen_input_publication_tests {
         let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
         let mut bridge = owner.bridge();
         let original = crate::app::nuvio::p2p_enabled();
+        // Fork Nuvio: toggle through whichever path is live — a parallel shim test may
+        // have installed the process handle, whose shim owns the switch then; the
+        // fallback atomic alone would not move what `capture_screen_inputs` reads.
+        fn set_p2p(on: bool) {
+            if crate::app::nuvio::handle().is_some() {
+                crate::app::nuvio::set_p2p_enabled(on);
+            } else {
+                crate::app::nuvio::set_p2p_fallback_for_test(on);
+            }
+        }
         struct Restore(bool);
-        impl Drop for Restore { fn drop(&mut self) { crate::app::nuvio::set_p2p_fallback_for_test(self.0); } }
+        impl Drop for Restore { fn drop(&mut self) { set_p2p(self.0); } }
         let _restore = Restore(original);
-        crate::app::nuvio::set_p2p_fallback_for_test(false);
+        set_p2p(false);
         let _ = bridge.capture_screen_inputs();
         assert!(!bridge.retained.screen_inputs.p2p_enabled);
         let revision = bridge.retained.screen_inputs.revision;
-        crate::app::nuvio::set_p2p_fallback_for_test(true);
-        assert!(bridge.capture_screen_inputs(), "a toggle alone is a screen-visible change");
+        set_p2p(true);
+        // Fork Nuvio: retry across a parallel test installing the global handle
+        // between the toggle and the capture (see `set_p2p` above).
+        let mut moved = false;
+        for _ in 0..100 {
+            set_p2p(true);
+            if bridge.capture_screen_inputs() {
+                moved = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(moved, "a toggle alone is a screen-visible change");
         assert!(bridge.retained.screen_inputs.p2p_enabled);
         assert_ne!(bridge.retained.screen_inputs.revision, revision);
     }

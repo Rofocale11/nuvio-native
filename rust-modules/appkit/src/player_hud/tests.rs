@@ -47,10 +47,10 @@ fn busy_surface(ps: &plx_media::route::PlaybackSession, st: S, seen: bool) -> Bu
 fn busy_surface_with(ps: &plx_media::route::PlaybackSession, st: S, seen: bool, audio: bool) -> Busy {
     super::busy_surface_with(plx_media::player::error_for_test(ps).caption, st, seen, audio)
 }
-use plx_ui::widgets::{StatusKind, StatusOverlay};
 use super::classic::*;
 use super::geometry::*;
 use super::motion::*;
+use plx_ui::widgets::{StatusKind, StatusOverlay};
 
 /// The title at the default look (the cell classic and the trailer draw it in), `right` the cell's right edge.
 fn draw_player_title(
@@ -121,7 +121,7 @@ fn long_hud_titles_fit_before_every_control_slot() {
                 for _ in 0..30 {
                     row.pop.step(Some(focused as usize), 1.0 / 60.0);
                     for i in 0..slot.items() {
-                        let Some(rect) = items[i as usize] else { continue };
+                        let Some(rect) = items[i as usize] else { continue; };
                         assert!(right + theme::space::MD <= rect.scaled(row.scale(i, Default::default())).x + 0.001);
                     }
                 }
@@ -152,10 +152,11 @@ fn paused_title_reveals_once_and_resume_restores_ellipsis() {
     let clock = plx_ui::marquee::Clock::new();
     let long = c"A very long movie title that should slowly reveal its final words after pausing";
     let right = compiled_title_right(&super::loaded::classic_for_test(), ControlSlot::Discs(Controls::NONE));
-    let paint = |paused| plx_ui::draw_census::capture_runs(|| {
+    let paint = |paused| { plx_ui::draw_census::capture_runs(|| {
         draw_player_title(Painter::recording(), Kicker::Context(c"Movie".as_ptr()),
             long.as_ptr(), right, &FM, paused, &clock);
-    });
+    })
+    };
     let start = paint(true);
     assert!(start[1].text.ends_with('…'));
     plx_machine::motion::report::frame_begin(2.0);
@@ -179,10 +180,11 @@ fn a_paused_right_to_left_title_reveals_its_end_to_the_left() {
     let right = compiled_title_right(&super::loaded::classic_for_test(), ControlSlot::Discs(Controls::NONE));
     let (full, window) = (FM.width(long, HUD_TITLE_SZ, true), right - SB_X);
     assert!(full > window, "the fixture title overflows");
-    let paint = |paused| plx_ui::draw_census::capture_runs(|| {
+    let paint = |paused| { plx_ui::draw_census::capture_runs(|| {
         draw_player_title(Painter::recording(), Kicker::Context(c"Movie".as_ptr()),
             long.as_ptr(), right, &FM, paused, &clock);
-    });
+    })
+    };
     let _ = paint(true);
     plx_machine::motion::report::frame_begin(2.0);
     let moving = paint(true);
@@ -304,9 +306,9 @@ fn the_transport_clocks_are_rasterised_before_the_draw_and_one_second_ahead() {
     plx_gfx::text::reset_prewarm_for_test();
 }
 
+use crate::skip_pill::SkipAction;
 use plx_data::metadata::{Marker, MarkerKind};
 use plx_media::route::NextEpisodeMode;
-use crate::skip_pill::SkipAction;
 
 /// **The image-subtitle display set is a render, and it says how much of one** (§8.3 rule (c)):
 /// one texture per rect, the SOURCE pixels behind them, and nothing left claimed once the set
@@ -608,10 +610,12 @@ fn the_drawn_caption_takes_the_viewers_colour_and_keeps_its_outline() {
         let mut model = HudModel::default();
         model.sub_tone = tone;
         plx_ui::draw_census::capture_runs(|| {
-            plx_ui::record_walk(|| draw_subtitle_message("Hello", false, HudBand::CLASSIC, &model, &FM))
+            plx_ui::record_walk(|| { draw_subtitle_message("Hello", false, HudBand::CLASSIC, &model, &FM)
+            })
         })
     };
-    let rgb = |c: [u8; 3]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0];
+    let rgb = |c: [u8; 3]| { [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0]
+    };
     let yellow = SubtitleTone::Yellow.text_rgb8().expect("yellow is a colour rung");
     for (tone, want) in [
         (SubtitleTone::White, [1.0, 1.0, 1.0, 1.0]),
@@ -970,9 +974,9 @@ fn the_diagnostics_footer_sits_below_the_row_inside_the_safe_bottom_band() {
 #[test]
 fn every_failure_row_fits_the_screen_in_every_language() {
     use plx_base::fontcov::advances::ShippedMeasure;
-    use plx_ui::fit::HEADROOM;
-    use plx_os::i18n::{language_on_this_thread_for_test};
     use plx_media::player::FailureAction as A;
+    use plx_os::i18n::language_on_this_thread_for_test;
+    use plx_ui::fit::HEADROOM;
     // Every row the table can produce (the distinct ones), so a change to `failure_actions` is width-checked.
     let mut rows: Vec<Vec<A>> = Vec::new();
     for (_, _, row) in plx_media::player::every_failure_row() {
@@ -1007,9 +1011,9 @@ fn every_failure_row_fits_the_screen_in_every_language() {
 #[test]
 fn the_jail_help_note_fits_the_note_slot_in_every_language() {
     use plx_base::fontcov::advances::ShippedMeasure;
+    use plx_os::i18n::{language_on_this_thread_for_test, msg};
     use plx_ui::fit::HEADROOM;
     use plx_ui::text_view::TextView;
-    use plx_os::i18n::{language_on_this_thread_for_test, msg};
     let mut out = Vec::new();
     for language in plx_os::i18n::SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
@@ -1030,8 +1034,8 @@ fn the_jail_help_note_fits_the_note_slot_in_every_language() {
 #[test]
 fn every_forced_verdict_fits_the_reason_slot_in_every_language() {
     use plx_base::fontcov::advances::ShippedMeasure;
-    use plx_ui::fit::HEADROOM;
     use plx_os::i18n::{language_on_this_thread_for_test, msg};
+    use plx_ui::fit::HEADROOM;
     let mut out = Vec::new();
     for language in plx_os::i18n::SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
@@ -1054,8 +1058,8 @@ fn every_forced_verdict_fits_the_reason_slot_in_every_language() {
 #[test]
 fn every_app_refusal_reason_fits_the_reason_slot_in_every_language() {
     use plx_base::fontcov::advances::ShippedMeasure;
-    use plx_ui::fit::HEADROOM;
     use plx_os::i18n::{language_on_this_thread_for_test, msg};
+    use plx_ui::fit::HEADROOM;
     let mut out = Vec::new();
     for language in plx_os::i18n::SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
@@ -1798,7 +1802,8 @@ mod playbar_options {
         let tick = census(bar(Knob::Tick, TransportMark::None), PlaybarLook::default());
         let always = census(bar(Knob::Tick, TransportMark::None), PlaybarLook { knob: KnobMode::Always, ..PlaybarLook::default() });
         let thin = |v: &[(u64, Rect)]| v.iter().any(|(_, r)| (r.w - 3.0).abs() < 0.01);
-        let round = |v: &[(u64, Rect)]| v.iter().any(|(_, r)| (r.w - 18.0).abs() < 0.01 && (r.h - 18.0).abs() < 0.01);
+        let round = |v: &[(u64, Rect)]| { v.iter().any(|(_, r)| (r.w - 18.0).abs() < 0.01 && (r.h - 18.0).abs() < 0.01)
+        };
         assert!(thin(&tick) && !round(&tick), "classic rests as a tick: {tick:?}");
         assert!(round(&always) && !thin(&always), "`always` rests as a knob: {always:?}");
         // a knob already shown (focused or held) is unchanged by the option
@@ -1812,7 +1817,8 @@ mod playbar_options {
     fn ends_clocks_sit_at_the_bars_two_ends() {
         let look = PlaybarLook { clocks: ClockMode::Ends, ..PlaybarLook::default() };
         let b = bar(Knob::Tick, TransportMark::None);
-        let elapsed = |look| runs(b, look).into_iter().find(|r| r.align == 1).expect("the elapsed clock");
+        let elapsed = |look| { runs(b, look).into_iter().find(|r| r.align == 1).expect("the elapsed clock")
+        };
         let follow = elapsed(PlaybarLook::default());
         let ends = elapsed(look);
         let l = look.track.x;
@@ -1828,7 +1834,9 @@ mod playbar_options {
 
     #[test]
     fn a_busy_only_mark_draws_the_spinner_and_nothing_else() {
-        let glyphs = |b: Playbar, look| plx_ui::draw_census::capture_icons(|| draw_playbar_look(Painter::recording(), b, look, &FM));
+        let glyphs = |b: Playbar, look| { plx_ui::draw_census::capture_icons(|| { draw_playbar_look(Painter::recording(), b, look, &FM)
+            })
+        };
         let busy_only = PlaybarLook { mark: MarkMode::BusyOnly, ..PlaybarLook::default() };
         for mark in [TransportMark::Pause, TransportMark::Play, TransportMark::Rewind, TransportMark::FastForward] {
             let b = bar(Knob::Tick, mark);
@@ -1897,7 +1905,9 @@ fn an_open_info_section_has_two_buttons_that_run_their_commands() {
     assert_eq!(section_command(state, 2), None);
     assert_eq!(Section::of_tab(Section::Info.tab()), Some(Section::Info));
     assert_eq!(Section::of_tab(Section::Chapters.tab()), Some(Section::Chapters));
-    assert_eq!(Section::of_tab(2), None);
+    // Fork Nuvio: tab 2 is Cast now; past the tab row is still None.
+    assert_eq!(Section::of_tab(Section::Cast.tab()), Some(Section::Cast));
+    assert_eq!(Section::of_tab(3), None);
 }
 
 fn chapter(start_ms: i64) -> plx_data::metadata::Chapter {
@@ -1919,13 +1929,13 @@ fn chapters_seat_on_the_chapter_that_holds_the_position_the_bar_shows() {
 /// the limit is `min(P, S - 12)`, kept as a rise per Position, moved on the sections' own spring, and only
 /// ever raised while a section stays open.
 mod caption_rise_pins {
+    use super::command::Section;
     use super::*;
     use crate::hud_format::compile::{Compiled, OPEN_CHAPTERS, OPEN_INFO};
     use plx_machine::machine::{PresentHandle, Tick};
     use plx_machine::present::Present;
     use plx_plex::plex::session::{SubtitlePosition as Pos, SubtitleSize};
     use std::sync::Arc;
-    use super::command::Section;
 
     // Fork Nuvio: Auto heads the LADDER now, so Low's rise index is 1.
     const LOW: usize = 1;
@@ -2001,7 +2011,8 @@ mod caption_rise_pins {
     #[test]
     fn the_hud_reports_the_open_blocks_height_from_the_compile() {
         let classic = super::loaded::classic_for_test();
-        let g = |open| geometry(&classic, open, ControlSlot::Discs(Controls::NONE), true, false);
+        let g = |open| { geometry(&classic, open, ControlSlot::Discs(Controls::NONE), true, false)
+        };
         assert_eq!((g(0).open_height, g(0).open_top()), (0.0, None), "a compact state has no block");
         assert_eq!((g(OPEN_INFO).open_height, g(OPEN_INFO).open_top()), (412.0, Some(668.0)));
         assert_eq!((g(OPEN_CHAPTERS).open_height, g(OPEN_CHAPTERS).open_top()), (396.0, Some(684.0)));
@@ -2164,7 +2175,8 @@ mod caption_rise_pins {
         let lift = hud_lift(set.iter().copied(), true, band);
         assert!(close(lift, 1035.0 - 656.0), "{lift}");
         // the pair keeps its gap; the rest do not move
-        let moved = |r: Rect| if overhangs(r, band) { Rect::new(r.x, r.y - lift, r.w, r.h) } else { r };
+        let moved = |r: Rect| { if overhangs(r, band) { Rect::new(r.x, r.y - lift, r.w, r.h) } else { r }
+        };
         assert!(close(moved(l2).y - moved(l1).y, l2.y - l1.y));
         assert_eq!((moved(above), moved(sign)), (above, sign));
         assert!(set.iter().all(|r| (moved(*r).w, moved(*r).h) == (r.w, r.h)), "nothing is rescaled");

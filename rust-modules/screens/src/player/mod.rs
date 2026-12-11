@@ -46,7 +46,7 @@ use plx_machine::machine::{
 use plx_ui::cards::{CardEvent, CardSource, SectionFrame};
 use plx_ui::geom::IndexElem;
 use plx_appkit::player_hud::command::{HudCommand, Section};
-use plx_appkit::player_hud::geometry::{HudGeometry, GROUP_FAILURE, GROUP_ROW, GROUP_SCRUB, GROUP_SECTION, GROUP_STRIP, GROUP_TABS};
+use plx_appkit::player_hud::geometry::{HudGeometry, GROUP_CAST, GROUP_FAILURE, GROUP_ROW, GROUP_SCRUB, GROUP_SECTION, GROUP_STRIP, GROUP_TABS};
 use plx_appkit::player_hud::model::HudModel;
 use plx_appkit::player_hud::{self, ControlSlot, SubtitleBitmaps, motion::HudMotion};
 use plx_ui::screen::{
@@ -464,6 +464,13 @@ impl PlayerScreen {
                 }
                 continue;
             }
+            // Fork Nuvio: the cast strip's stops are its Shelf's own, likewise.
+            if g.id == GROUP_CAST {
+                if let (Some((geo, src)), Some(shelf)) = (self.cast_source(f.cx), self.row.cast_strip_shelf()) {
+                    shelf.record_stops(f, plx_ui::Painter::root(), &src, Self::strip_frame(&geo));
+                }
+                continue;
+            }
             // The repair alert's buttons are ordinary pressable controls (hover parks focus, the
             // press dips and commits on release); the transport's are `Direct` — see `draw`.
             let (hover, activate) = if g.id == GROUP_REPAIR || g.id == GROUP_SECTION {
@@ -504,6 +511,7 @@ impl PlayerScreen {
             GROUP_TABS => hud_drawn && !failed && self.row.chrome_interactive(),
             // an open section's page: its stops exist while it is drawn (a failure takes the frame outright)
             GROUP_STRIP => hud_drawn && !failed && self.hud.sections.contains(Section::Chapters),
+            GROUP_CAST => hud_drawn && !failed && self.hud.sections.contains(Section::Cast),
             GROUP_SECTION => hud_drawn && !failed && self.hud.sections.contains(Section::Info),
             _ => false,
         }
@@ -518,6 +526,7 @@ impl PlayerScreen {
             GROUP_FAILURE => player_hud::ELEM_FAILURE_BASE + i,
             GROUP_SECTION => player_hud::geometry::section_elem(i),
             GROUP_STRIP => player_hud::ELEM_CHAPTER_BASE + i,
+            GROUP_CAST => player_hud::ELEM_CAST_BASE + i,
             _ => REPAIR_CANCEL + i,
         }
     }
@@ -794,6 +803,11 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
         // pop and scroll on the focus moves, a committed press as `CardEvent::Activate`); the draw only paints it.
         // (its Tick waits for the Tick arm: it steps after the sections' appear springs, below)
         let strip_ev = if matches!(ev, ScreenEvent::Tick(_)) { None } else { self.step_strip(ev, cx, fx) };
+        // Fork Nuvio: the cast strip's Shelf steps on the same events (its Tick waits
+        // for the Tick arm below); a cast card press is a no-op (PressCommit above).
+        if !matches!(ev, ScreenEvent::Tick(_)) {
+            self.step_cast(ev, cx, fx);
+        }
         match ev {
             // The app performed a `toggle_section` command (a tab's OK or click, a package's disc).
             ScreenEvent::Presented(receipt) => {
@@ -831,6 +845,8 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 self.scrub = Scrub::IDLE;
                 self.up_next.reset();
                 self.row.drop_strip();
+                // Fork Nuvio: the cast strip's Shelf goes with it.
+                self.row.drop_cast_strip();
                 self.hud.extend(*now, *hud_ms);
                 Self::repair_focus(fx, self.rest_group());
                 self.publish();
@@ -986,6 +1002,10 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                         // …and the strip's card: what the strip fades out on when it is put away
                         self.hud.nav.btn = (to.elem - player_hud::ELEM_CHAPTER_BASE) as i32;
                     }
+                    // Fork Nuvio: …and the cast card, likewise.
+                    if group == GROUP_CAST {
+                        self.hud.nav.btn = (to.elem - player_hud::ELEM_CAST_BASE) as i32;
+                    }
                 }
                 if matches!(*by, By::Dir | By::Script) && from.and_then(|f| Self::hud_group_of(f.elem)) != Some(group) {
                     if group != GROUP_SCRUB {
@@ -1008,6 +1028,8 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                         }
                     }
                     // an open section's button: its command, and the section closes
+                    // Fork Nuvio: a cast card press does nothing in v1 (no person page from playback).
+                    Some(GROUP_CAST) => {}
                     Some(GROUP_SECTION) => self.section_pressed(focused, cx, fx),
                     _ => self.row_pressed(focused, cx.tick.ms, fx),
                 }
@@ -1059,6 +1081,10 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 // still held at appear 0: the panel's card began to pop with its fade, not ahead of it
                 if !self.row.section_held(Section::Chapters) {
                     self.step_strip(ev, cx, fx);
+                }
+                // Fork Nuvio: and the cast strip's Shelf on the same Tick.
+                if !self.row.section_held(Section::Cast) {
+                    self.step_cast(ev, cx, fx);
                 }
                 // …and the Up Next countdown, which arms on APPEARANCE and is dropped with the
                 // segment. Stepped for the whole route, not per-overlay: the countdown must keep
@@ -1484,7 +1510,7 @@ impl PlayerScreen {
                 Handled::Yes
             }
             // an open section's own stops are pressed by the engine (`PressCommit`), not clicked
-            e if matches!(Self::hud_group_of(e), Some(GROUP_STRIP | GROUP_SECTION)) => Handled::Yes,
+            e if matches!(Self::hud_group_of(e), Some(GROUP_STRIP | GROUP_SECTION | GROUP_CAST)) => Handled::Yes,
             _ => Handled::No,
         }
     }
@@ -1493,7 +1519,7 @@ impl PlayerScreen {
     /// `HudGeometry::scrub_frac` is x-only on purpose: an engaged drag tracks the pointer even when it
     /// wanders off the band vertically, which is why the drag arm below never re-tests the hit.
     fn pointed_ns(&self, x: f32, chapters: bool, duration_ns: i64) -> i64 {
-        let frac = self.geometry_for(chapters).scrub_frac(x) as f64;
+        let frac = self.geometry_for(chapters, self.model.cast).scrub_frac(x) as f64;
         Scrub::clamp_target((frac * duration_ns as f64) as i64, duration_ns)
     }
 
@@ -1613,11 +1639,11 @@ impl PlayerScreen {
         if !live && self.jump_key(ps, key, edge, now, fx, instant_dpad_seeking, interval) {
             return Handled::Yes;
         }
-        if self.hud.visible_at_press && matches!(self.hud.nav.focus, GROUP_ROW | GROUP_STRIP)
+        if self.hud.visible_at_press && matches!(self.hud.nav.focus, GROUP_ROW | GROUP_STRIP | GROUP_CAST)
             && matches!(key, Key::Left { alt: false } | Key::Right { alt: false }) {
             // The strip is a list walked a card at a time, so a held direction is paced; the control row's own
             // steps are not (its focus lands on the next disc at the remote's rate, as it always did).
-            if self.hud.nav.focus == GROUP_STRIP {
+            if matches!( self.hud.nav.focus, GROUP_STRIP | GROUP_CAST) {
                 match edge {
                     Edge::Down => self.repeat.rearm(now),
                     Edge::Repeat if !self.repeat.ready_every(now, PANEL_REPEAT_MS) => return Handled::Yes,
@@ -1784,7 +1810,7 @@ impl PlayerScreen {
             // the press takes the page from the scrubber, so a pending target goes with it
             self.scrub.cancel();
             handled = Handled::No;
-        } else if focused.and_then(Self::hud_group_of).is_some_and(|g| matches!(g, GROUP_STRIP | GROUP_SECTION)) {
+        } else if focused.and_then(Self::hud_group_of).is_some_and(|g| matches!(g, GROUP_STRIP | GROUP_SECTION | GROUP_CAST)) {
             // an open section's card or button: the engine's press dips it and commits (`PressCommit`)
             handled = Handled::No;
         } else if let Some(tab) = focused
@@ -1899,7 +1925,7 @@ impl PlayerScreen {
             }
             // **The key toward the tabs off a modal section's page puts the page away** and lands on the control that
             // opened it (D6); an inline page is in the order and, as its bottom, stays put.
-            (Some(GROUP_STRIP | GROUP_SECTION), consts::Key::Up | consts::Key::Down) if self.modal() && key == toward_tabs_key => {
+            (Some(GROUP_STRIP | GROUP_SECTION | GROUP_CAST), consts::Key::Up | consts::Key::Down) if self.modal() && key == toward_tabs_key => {
                 if let Some(latest) = self.hud.sections.latest() {
                     self.close_section(latest, chapters, now, fx);
                 }
@@ -2063,9 +2089,15 @@ impl PlayerScreen {
             // Horizontal row travel is delegated to FocusEngine in handle_key.
             input::ScrubPress::Row => {}
             input::ScrubPress::Tabs => {
-                let max_tab = if plx_appkit::chapters_panel::has_chapters(meta) { 1 } else { 0 };
-                self.hud.nav.tab =
-                    (self.hud.nav.tab + if fwd { 1 } else { -1 }).clamp(0, max_tab);
+                // Fork Nuvio: step among the tabs the item HAS (Info always; Chapters
+                // (1) and Cast (2) by presence) — a bare +1 clamp would strand the
+                // cursor on the absent chapters pill when only cast stands after Info.
+                let mut present = vec![0]; if plx_appkit::chapters_panel::has_chapters(meta) { present.push( 1); }
+                if plx_appkit::chapters_panel::has_cast(meta) { present.push(2); }
+                let at = present.iter().position
+                    (|&t| t ==self.hud.nav.tab).unwrap_or(0);
+                let next = if fwd { (at + 1).min(present.len() -1) } else { at.saturating_sub(1) };
+                self.hud.nav.tab = present[next];
                 // the tab pill the engine holds follows, or OK would open the one just left
                 Self::repair_focus(fx, GROUP_TABS);
             }
@@ -2265,6 +2297,7 @@ impl PlayerScreen {
             open,
             self.eff_slot(),
             plx_appkit::chapters_panel::has_chapters(meta),
+            plx_appkit::chapters_panel::has_cast(meta),
             self.model.is_episode,
             self.model.paused,
         )?;
@@ -2273,11 +2306,44 @@ impl PlayerScreen {
         Some((geo, src))
     }
 
+    /// Fork Nuvio: **The open Cast strip's geometry and cards**, the cast mirror of
+    /// [`Self::strip_source`]: `None` while Cast is closed or the item has no cast.
+    fn cast_source<'a, H: PlayerLike + crate::registry::MetadataLike>(
+        &self,
+        cx: &Cx<'a, H>,
+    ) -> Option<(player_hud::strip::Geometry, player_hud::cast_panel::CastCards<'a, u32>)> {
+        self.cast_source_in(cx, self.hud.sections.bits())
+    }
+
+    /// Fork Nuvio: [`Self::cast_source`] over the state the bits `open` select.
+    fn cast_source_in<'a, H: PlayerLike + crate::registry::MetadataLike>(
+        &self,
+        cx: &Cx<'a, H>,
+        open: u8,
+    ) -> Option<(player_hud::strip::Geometry, player_hud::cast_panel::CastCards<'a, u32>)> {
+        if open & Section::Cast.open_bit() == 0 {
+            return None;
+        }
+        let meta = H::metadata(cx);
+        let (state, skip) = player_hud::geometry::frame_state_content(
+            &self.compiled,
+            open,
+            self.eff_slot(),
+            plx_appkit::chapters_panel::has_chapters(meta),
+            plx_appkit::chapters_panel::has_cast(meta),
+            self.model.is_episode,
+            self.model.paused,
+        )?;
+        let geo = player_hud::cast_panel::cast_strip_of(state.skip_variant(skip))?;
+        let src = player_hud::cast_panel::cards_for_cast::<u32>(geo, meta, H::session(cx))?;
+        Some((geo, src))
+    }
+
     /// **The order vertical travel follows this frame**: the transport's groups that have a stop, top to bottom as
     /// the layout draws them ([`player_hud::travel::order`]). `chapters` is whether the item has any.
     fn travel_order(&self, chapters: bool) -> player_hud::travel::Order {
         player_hud::travel::order_content(&self.compiled, self.hud.sections.bits(), self.eff_slot(),
-            chapters, self.model.is_episode, self.model.paused)
+            chapters, self.model.cast, self.model.is_episode, self.model.paused)
     }
 
     fn rest_group(&self) -> GroupId {
@@ -2292,6 +2358,7 @@ impl PlayerScreen {
         let section = match Self::hud_group_of(cx.focus.current?.elem)? {
             GROUP_STRIP => Section::Chapters,
             GROUP_SECTION => Section::Info,
+            GROUP_CAST => Section::Cast,
             _ => return None,
         };
         if !self.hud.sections.contains(section) {
@@ -2302,6 +2369,7 @@ impl PlayerScreen {
             self.hud.sections.bits(),
             self.eff_slot(),
             plx_appkit::chapters_panel::has_chapters(H::metadata(cx)),
+            plx_appkit::chapters_panel::has_cast(H::metadata(cx)),
             self.model.is_episode,
             self.model.paused,
         )?;
@@ -2319,6 +2387,7 @@ impl PlayerScreen {
             self.hud.sections.bits(),
             self.eff_slot(),
             chapters,
+            self.model.cast,
             self.model.is_episode,
             self.model.paused,
         ) else {
@@ -2358,6 +2427,36 @@ impl PlayerScreen {
         }
     }
 
+    /// Fork Nuvio: the cast strip's Shelf takes its turn at an event, like
+    /// [`Self::step_strip`]: its Tick springs, its pop and scroll on focus moves.
+    /// A committed press is answered by the PressCommit arm (a no-op in v1), so the
+    /// returned event is discarded here.
+    fn step_cast<H: PlayerLike + crate::registry::MetadataLike>(
+        &mut self,
+        ev: &ScreenEvent<H>,
+        cx: &Cx<'_, H>,
+        fx: &mut Effects<'_, H>,
+    ) -> Option<CardEvent<u32>> {
+        // …and keeps stepping while it fades out after Cast was put away, like chapters.
+        let held = match self.hud.sections.contains(Section::Cast) {
+            true => None,
+            false => self.row.held_cast_card(),
+        };
+        if held.is_some() && !matches!(ev, ScreenEvent::Tick(_)) {
+            return None;
+        }
+        let open = match self.hud.sections.contains(Section::Cast) {
+            true => self.hud.sections.bits(),
+            false => self.row.presented() & Section::Cast.open_bit(),
+        };
+        let (geo, src) = self.cast_source_in(cx, open)?;
+        let shelf = self.row.strip_cast(self.entry, &geo);
+        match held {
+            Some(card) => shelf.on_held(ev, cx, &src, fx, card),
+            None => shelf.on(ev, cx, &src, fx),
+        }
+    }
+
     /// Mirror the cursor onto `elem` and seat the engine there: the pairing every write to `hud.nav` makes.
     fn park_on<H: AppLike>(&mut self, elem: u32, fx: &mut Effects<'_, H>) {
         if let Some(btn) = player_hud::row_index(elem) {
@@ -2373,6 +2472,10 @@ impl PlayerScreen {
             }
             if group == GROUP_STRIP {
                 self.hud.nav.btn = (elem - player_hud::ELEM_CHAPTER_BASE) as i32;
+            }
+            // Fork Nuvio: and the cast card, likewise.
+            if group == GROUP_CAST {
+                self.hud.nav.btn = (elem - player_hud::ELEM_CAST_BASE) as i32;
             }
         }
         self.seat_elem(fx, elem);
@@ -2394,7 +2497,9 @@ impl PlayerScreen {
             return;
         }
         // Chapters needs chapters, and nothing opens over a failure that owns the frame
-        if (section == Section::Chapters && !chapters) || player_hud::readout_owns_frame(self.busy) {
+        // Fork Nuvio: Cast likewise needs cast credits.
+        let cast = plx_appkit::chapters_panel::has_cast(H::metadata(cx));
+        if (section == Section::Chapters && !chapters) || (section == Section::Cast && !cast) || player_hud::readout_owns_frame(self.busy) {
             return;
         }
         let before = self.hud.sections;
@@ -2422,6 +2527,13 @@ impl PlayerScreen {
             }
             // opening Info seats its first action when the package places one; else the ring stays on the opener
             Section::Info => (!self.section_rects(chapters).is_empty()).then(|| player_hud::geometry::section_elem(0)),
+            // Fork Nuvio: opening Cast seats its first card (like Chapters seats the playing chapter).
+            Section::Cast => {
+                self.cast_source(cx).map(|(geo, _src)| {
+                    self.row.strip_cast(self.entry, &geo);
+                    player_hud::ELEM_CAST_BASE
+                })
+            }
         };
         if let Some(elem) = seat {
             self.park_on(elem, fx);
@@ -2444,6 +2556,7 @@ impl PlayerScreen {
             self.hud.sections.bits(),
             self.eff_slot(),
             chapters,
+            self.model.cast,
             self.model.is_episode,
             self.model.paused,
         )
@@ -2504,14 +2617,14 @@ impl PlayerScreen {
     /// placed, so it needs no measurer: the callers that need several facts of one frame
     /// ([`Self::record_stops`]) ask once and read it through [`Self::groups_in`] and [`Self::place_in`];
     /// a pointer event and the caption draw ask for their own.
-    fn geometry_for(&self, chapters: bool) -> HudGeometry {
+    fn geometry_for(&self, chapters: bool, cast: bool) -> HudGeometry {
         player_hud::geometry::geometry_content(&self.compiled, self.hud.sections.bits(), self.eff_slot(),
-            chapters, self.model.is_episode, self.model.paused)
+            chapters, cast, self.model.is_episode, self.model.paused)
     }
 
     /// [`Self::geometry_for`] for the content the `Cx` holds.
     fn hud_geometry<H: PlayerLike + crate::registry::MetadataLike>(&self, cx: &Cx<'_, H>) -> HudGeometry {
-        self.geometry_for(plx_appkit::chapters_panel::has_chapters(H::metadata(cx)))
+        self.geometry_for(plx_appkit::chapters_panel::has_chapters(H::metadata(cx)), plx_appkit::chapters_panel::has_cast(H::metadata(cx)))
     }
 
     /// **The rect a menu opened for `kind` hangs from**, handed to it when it is mounted (the app seeds the
@@ -2526,7 +2639,7 @@ impl PlayerScreen {
             overlay::OverlayKind::More { .. } => "open_more",
             _ => return None,
         };
-        let (state, skip) = player_hud::geometry::frame_state_content(&self.compiled, self.hud.sections.bits(), self.eff_slot(), chapters, self.model.is_episode, self.model.paused)?;
+        let (state, skip) = player_hud::geometry::frame_state_content(&self.compiled, self.hud.sections.bits(), self.eff_slot(), chapters, self.model.cast, self.model.is_episode, self.model.paused)?;
         let state = state.skip_variant(skip);
         let index_of = |id: &str| state.controls.iter().position(|c| c.id == id);
         let held = (self.hud.nav.focus == GROUP_ROW)
@@ -2574,7 +2687,7 @@ impl PlayerScreen {
     /// How many stops the row group holds this frame (`player_hud::geometry::row_len`): the package's
     /// declared row for the discs, the stand-ins' own counts otherwise.
     fn row_len(&self, chapters: bool) -> usize {
-        player_hud::geometry::row_len_content(&self.compiled, self.hud.sections.bits(), self.eff_slot(), chapters, self.model.is_episode, self.model.paused)
+        player_hud::geometry::row_len_content(&self.compiled, self.hud.sections.bits(), self.eff_slot(), chapters, self.model.cast, self.model.is_episode, self.model.paused)
     }
 
     /// **The caption band the layout occupies**: ONE value of the package (`Compiled::band`), the same one
@@ -2597,6 +2710,7 @@ impl PlayerScreen {
             e if player_hud::row_index(e).is_some() => Some(GROUP_ROW),
             e if (ELEM_TAB_BASE..ELEM_FAILURE_BASE).contains(&e) => Some(GROUP_TABS),
             e if (player_hud::ELEM_SECTION_BASE..player_hud::ELEM_SECTION_END).contains(&e) => Some(GROUP_SECTION),
+            e if (player_hud::ELEM_CAST_BASE..player_hud::ELEM_CHAPTER_BASE).contains(&e) => Some(GROUP_CAST),
             e if (player_hud::ELEM_CHAPTER_BASE..plx_ui::dispatch::STRIP_BASE).contains(&e) => Some(GROUP_STRIP),
             _ => None,
         }
@@ -2676,6 +2790,13 @@ impl PlayerScreen {
         };
         if let (Some((sgeo, src)), Some(shelf)) = (self.strip_source(cx), self.row.strip_shelf()) {
             let mut spec = shelf.group_spec(GROUP_STRIP, CardSource::<H>::len(&src), sgeo.rect);
+            spec.edge = page_edge;
+            spec.reachable = AxisMask::HORIZONTAL;
+            out.push(spec);
+        }
+        // Fork Nuvio: the cast strip's group, declared likewise while Cast is open.
+        if let (Some((sgeo, src)), Some(shelf)) = (self.cast_source(cx), self.row.cast_strip_shelf()) {
+            let mut spec = shelf.group_spec(GROUP_CAST, CardSource::<H>::len(&src), sgeo.rect);
             spec.edge = page_edge;
             spec.reachable = AxisMask::HORIZONTAL;
             out.push(spec);
@@ -2808,6 +2929,7 @@ impl PlayerScreen {
             self.hud.sections.bits(),
             self.eff_slot(),
             chapters,
+            self.model.cast,
             self.model.is_episode,
             self.model.paused,
         )
@@ -2868,6 +2990,28 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
                     _ => Step::Edge,
                 };
             }
+            // Fork Nuvio: the cast cards are walked by the cast Shelf, likewise.
+            Some(GROUP_CAST) => {
+                return match (self.cast_source(cx), self.row.cast_strip_shelf()) {
+                    (Some((_, src)), Some(shelf)) => shelf.neighbour::<H, _>(&src, key, dir),
+                    _ => Step::Edge,
+                };
+            }
+            // Fork Nuvio: the tab pills walk present tabs only — with no chapters the
+            // cast pill (tab 2) must be reachable from Info (tab 0), stepping over the
+            // absent chapters slot instead of stopping at its unplaced element.
+            Some(GROUP_TABS) => {
+                let geo = self.hud_geometry(cx);
+                let here = (key.elem - player_hud::ELEM_TAB_BASE) as usize;
+                let present: Vec<usize> = geo.tabs.iter().enumerate().filter_map(|(i, r)| r.is_some().then_some(i)).collect();
+                let at = present.iter().position(|&i| i == here);
+                let to = match (at, dir) {
+                    (Some(pos), Dir::Right) => present.get(pos + 1).copied(),
+                    (Some(pos), Dir::Left) => pos.checked_sub(1).and_then(|p| present.get(p).copied()),
+                    _ => None,
+                };
+                return to.map_or(Step::Edge, |i| Step::Move(FocusKey { entry: self.entry, elem: player_hud::ELEM_TAB_BASE + i as u32 }));
+            }
             // an open section's buttons are a column
             Some(GROUP_SECTION) => {
                 let index = (key.elem - player_hud::ELEM_SECTION_BASE) as usize;
@@ -2899,6 +3043,10 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
             let (geo, src) = self.strip_source(cx)?;
             return self.row.strip_shelf()?.place(cx, &src, key, Self::strip_frame(&geo), at);
         }
+        if Self::hud_group_of(*key) == Some(GROUP_CAST) {
+            let (geo, src) = self.cast_source(cx)?;
+            return self.row.cast_strip_shelf()?.place(cx, &src, key, Self::strip_frame(&geo), at);
+        }
         let geo = self.hud_geometry(cx);
         self.place_in(&geo, key, cx)
     }
@@ -2910,6 +3058,13 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
     fn seat(&self, g: GroupId, from: Placed, cx: &Cx<'_, H>) -> FocusKey<u32> {
         let elem = match g {
             // the card nearest where the move came from, else the first; Info's first button
+            GROUP_CAST => match (self.cast_source(cx), self.row.cast_strip_shelf()) {
+                (Some((_, src)), Some(shelf)) => return shelf.seat::<H, _>(&src, from).unwrap_or(FocusKey {
+                    entry: self.entry,
+                    elem: player_hud::ELEM_CAST_BASE,
+                }),
+                _ => player_hud::ELEM_CAST_BASE,
+            },
             GROUP_STRIP => match (self.strip_source(cx), self.row.strip_shelf()) {
                 (Some((_, src)), Some(shelf)) => return shelf.seat::<H, _>(&src, from).unwrap_or(FocusKey {
                     entry: self.entry,
@@ -2925,8 +3080,19 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
             // the control that opened the section focus is leaving, when it is a tab; else the tab the user last
             // stood on (a move down from the scrubber returns to it), held to the tabs this item has
             GROUP_TABS => self.opener_to_land_on(g, cx).unwrap_or_else(|| {
-                let last = if plx_appkit::chapters_panel::has_chapters(H::metadata(cx)) { 1 } else { 0 };
-                player_hud::ELEM_TAB_BASE + self.hud.nav.tab.clamp(0, last) as u32
+                // Fork Nuvio: the last tab the user stood on, snapped to a tab the
+                // item HAS (Cast is tab 2, Chapters tab 1 — a bare clamp to the last
+                // index would seat the absent chapters pill when only cast stands).
+                let meta = H::metadata(cx);
+                let mut present = vec![0]; if plx_appkit::chapters_panel::has_chapters(meta) {
+                    present.push( 1);
+                }
+                if plx_appkit::chapters_panel::has_cast(meta) {
+                    present.push(2);
+                }
+                let tab = self.hud.nav.tab;
+                let seat = present.iter().rev().find(|&&t| t <= tab).copied().unwrap_or(0);
+                player_hud::ELEM_TAB_BASE + seat as u32
             }),
             GROUP_FAILURE => player_hud::ELEM_FAILURE_BASE,
             GROUP_REPAIR => REPAIR_CANCEL,
@@ -2975,6 +3141,8 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
             let word = match Section::of_tab(tab as i32)? {
                 Section::Info => "info",
                 Section::Chapters => "chapters",
+                // Fork Nuvio: the cast tab's a11y word.
+                Section::Cast => "cast",
             };
             return Some(A11y::new(A11yPath::new().name("tab").name(word), Role::Tab));
         }
@@ -3016,6 +3184,12 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
             let at = CardSource::<H>::index_of(&src, &key)?;
             return Some(A11y::new(A11yPath::new().name("chapter").index(at), Role::Card));
         }
+        // Fork Nuvio: a cast card, named for its person.
+        if (player_hud::ELEM_CAST_BASE..ELEM_CHAPTER_BASE).contains(&key) {
+            let (_, src) = self.cast_source(cx)?;
+            let at = CardSource::<H>::index_of(&src, &key)?;
+            return Some(A11y::new(A11yPath::new().name("cast").index(at), Role::Card).with_label(src.name(at).to_owned()));
+        }
         None
     }
     /// **Every element of a group, in index order**, read off the group `groups_in` declares (so a
@@ -3038,6 +3212,11 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
             GROUP_SECTION => out.extend((0..len).map(|i| player_hud::geometry::section_elem(i as u32))),
             GROUP_STRIP => {
                 if let Some((_, src)) = self.strip_source(cx) {
+                    out.extend((0..len).map(|i| CardSource::<H>::elem(&src, i)));
+                }
+            }
+            GROUP_CAST => {
+                if let Some((_, src)) = self.cast_source(cx) {
                     out.extend((0..len).map(|i| CardSource::<H>::elem(&src, i)));
                 }
             }

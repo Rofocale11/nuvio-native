@@ -17,7 +17,7 @@ use plx_os::i18n::{language_on_this_thread_for_test, msg, LocaleContext, Prefere
 use plx_ui::fixture::FixtureMeasure;
 use plx_ui::Rect;
 
-use super::compile::{compile, CompileCtx, CompiledState, DrawOp, StateKey, OPEN_CHAPTERS, OPEN_INFO};
+use super::compile::{compile, CompileCtx, CompiledState, DrawOp, StateKey, OPEN_CAST, OPEN_CHAPTERS, OPEN_INFO};
 use super::lint::testing::{apply, assert_case, without_cost, Base, InvalidCase};
 use super::lint::{
     collapse, ctx_for, lint, lint_with, named, slot_name, state_name, tag_language, LangCtx, LintLang, LintOptions,
@@ -275,7 +275,9 @@ fn a_finding_that_names_no_language_is_the_one_it_was_linted_in() {
 // ---------------------------------------------------------------------------------------------------
 
 fn key(open: u8, slot: Slot, chapters: bool, episode: bool, paused: bool) -> StateKey {
-    StateKey { open, slot, chapters, episode, real_episode: None, paused }
+    // Fork Nuvio: cast defaults present (the no-suffix valuation, like chapters=true above).
+    StateKey { open, slot, chapters,
+        cast: true, episode, real_episode: None, paused }
 }
 
 #[test]
@@ -288,6 +290,28 @@ fn state_names_spell_the_sections_then_what_departs_from_the_default() {
     assert_eq!(state_name(key(0, Slot::Discs, false, true, false)), "compact,no-chapters");
     assert_eq!(state_name(key(0, Slot::Discs, true, true, true)), "compact,paused");
     assert_eq!(state_name(key(OPEN_INFO, Slot::Discs, false, false, true)), "info,movie,no-chapters,paused");
+    // Fork Nuvio: the cast section spells like the others, and its absence departs by suffix.
+    assert_eq!(
+        state_name(key(OPEN_CAST, Slot::Discs, true, true, false)),
+        "cast"
+    );
+    assert_eq!(
+        state_name(key(
+            OPEN_CHAPTERS | OPEN_CAST,
+            Slot::Discs,
+            true,
+            true,
+            false
+        )),
+        "chapters+cast"
+    );
+    assert_eq!(
+        state_name(StateKey {
+            cast: false,
+            ..key(0, Slot::Discs, true, true, false)
+        }),
+        "compact,no-cast"
+    );
     // the slot is not part of the state's name
     assert_eq!(state_name(key(0, Slot::Skip, true, true, false)), "compact");
 }
@@ -365,7 +389,8 @@ fn check_provenance(name: &str, package: &Package, state: &CompiledState, nodes:
                 control += 1;
             }
             DrawOp::Scrim { .. } => assert_eq!(origin, "/layout/scrim", "{name}"),
-            DrawOp::UpNext { .. } | DrawOp::SkipPill { .. } => assert_eq!(origin, "/layout/up_next", "{name}"),
+            DrawOp::UpNext { .. } | DrawOp::SkipPill { .. } => { assert_eq!(origin, "/layout/up_next", "{name}")
+            }
             DrawOp::Strip { template, .. } => {
                 assert!(!template.is_empty(), "{name}: a strip has a template");
                 for card in template {
@@ -486,15 +511,27 @@ fn a_case_lists_the_further_findings_it_expects_in_also() {
 }
 
 #[test]
-#[should_panic(expected = "exactly once")]
+#[should_panic(expected = "must occur in the text")]
 fn an_edit_that_is_not_there_exactly_once_fails() {
     let _ = apply(Base::Classic, &[("no such text in classic", "x")]);
 }
 
+// Fork Nuvio: a needle occurring twice no longer fails — the cast strip duplicates
+// chapters-strip patterns after it, so `apply` replaces the FIRST occurrence (the
+// chapters strip every caller mutates) and leaves the cast strip's copy alone.
+
 #[test]
-#[should_panic(expected = "exactly once")]
-fn an_edit_that_is_there_twice_fails() {
-    let _ = apply(Base::Classic, &[(r#""widget""#, r#""widget""#)]);
+fn an_edit_that_is_there_twice_replaces_the_first_only() {
+    let text = apply(Base::Classic, &[(r#""widget""#, r#""gadget""#)]);
+    assert_eq!(
+        text.matches(r#""gadget""#).count(),
+        1,
+        "exactly the first occurrence changed"
+    );
+    assert!(
+        text.matches(r#""widget""#).count() > 1,
+        "the cast strip's copy stands"
+    );
 }
 
 #[test]
@@ -593,7 +630,8 @@ fn every_new_code_has_an_invalid_case() {
     let registered: BTreeSet<&str> = codes::ALL
         .iter()
         .map(|c| c.id)
-        .filter(|id| ["HUD-E06", "HUD-W06", "HUD-E10", "HUD-E11", "HUD-E12", "HUD-E13", "HUD-E14", "HUD-E15"].iter().any(|p| id.starts_with(p)))
+        .filter(|id| { ["HUD-E06", "HUD-W06", "HUD-E10", "HUD-E11", "HUD-E12", "HUD-E13", "HUD-E14", "HUD-E15"].iter().any(|p| id.starts_with(p))
+        })
         .collect();
     assert_eq!(registered, LINT_CODES.iter().copied().collect::<BTreeSet<_>>(), "the lint's code families");
 
@@ -786,7 +824,7 @@ fn a_reachability_error_does_not_hide_the_geometric_findings() {
     // together with what stage 3 finds in the same package, not in the round after the author fixed it.
     let got = lint_set(Base::Reference, &MORE_GATED_AND_INFO_SMALL, &["en"], 0.0);
     let want: BTreeSet<(String, String)> = [
-        ("HUD-E0801", "/layout/block/2/cells/1/segment/items/2/when"),
+        ("HUD-E0801", "/layout/block/2/cells/1/segment/items/3/when"),
         ("HUD-E0603", "/layout/block/2/cells/1/segment/items/1"),
     ]
     .into_iter()
@@ -830,7 +868,7 @@ fn every_kind_of_reach_error_is_linted_on_to_stage_three_in_every_language() {
                 r#"{ "id": "info", "when": "!sections", "cells""#,
             )],
             "HUD-E0802",
-            "/layout/block/4/cells/0/segment/items/0/section".to_owned(),
+            "/layout/block/5/cells/0/segment/items/0/section".to_owned(),
         ),
         (
             "up next replaces nothing",
@@ -913,7 +951,7 @@ const EXPECTED_JSON: &str = r##"{
           }
         ],
         "slot": "discs",
-        "state": "compact,movie"
+        "state": "compact,movie,no-cast"
       },
       "file": null,
       "hint": "Set `size` to at least 26; the app's own control faces are 56 to 64 px (classic's discs are 64).",

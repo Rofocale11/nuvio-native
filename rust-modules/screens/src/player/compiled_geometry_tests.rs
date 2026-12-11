@@ -142,7 +142,7 @@ fn a_package_with_no_state_for_the_frame_answers_the_empty_report() {
     let none = Arc::new(Compiled::default());
     let mut page = page_with(Arc::clone(&none));
     let empty = player_hud::geometry::HudGeometry::empty(none.band());
-    assert_eq!(page.geometry_for(false), empty);
+    assert_eq!(page.geometry_for(false, false), empty);
     assert_eq!(page.caption_band(), none.band());
     assert_eq!(page.row_len(false), 0, "a stop with no rect cannot be placed");
     assert_eq!(row_spec(&page).extent, Rect::default(), "…and the row group has no extent");

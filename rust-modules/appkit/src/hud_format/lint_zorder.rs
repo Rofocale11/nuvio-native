@@ -312,7 +312,7 @@ pub(super) fn surfaces(cx: &LangCtx<'_>, view: &View<'_>) -> Surfaces {
             }
             DrawOp::UpNext { rects, .. } => {
                 let z = bands.standin_z();
-                let stand = |name, rect| Target::flat(TargetKind::UpNext, name, origin, rect, z).replacing(&bands.replaced);
+                let stand = |name, rect|{ Target::flat(TargetKind::UpNext, name, origin, rect, z).replacing(&bands.replaced)};
                 s.targets.push(stand("up_next credits", rects.credits));
                 s.targets.push(stand("up_next next", rects.next));
                 if let Some(rect) = rects.still {
@@ -346,7 +346,7 @@ pub(super) fn surfaces(cx: &LangCtx<'_>, view: &View<'_>) -> Surfaces {
                 s.targets.push(Target::flat(TargetKind::Cards, "chapter cards", origin, row, bands.z_of(origin)));
                 let mut whole = *card;
                 for (n, card_op) in template.iter().enumerate() {
-                    let Some((kind, rect, name)) = content_of(&card_op.op) else { continue };
+                    let Some((kind, rect, name)) = content_of(&card_op.op) else { continue; };
                     whole = whole.union(rect);
                     let face = n == 0 && kind == Kind::Image && rect == *card;
                     let card = Some(Card { strip: origin.to_owned(), face });
@@ -445,7 +445,7 @@ pub(super) fn decor_overlaps(targets: &[Target], content: &[Content]) -> Vec<Cov
             let own_card = decor
                 .card
                 .as_ref()
-                .is_some_and(|card| target.kind == TargetKind::Cards && card.strip == target.pointer);
+                .is_some_and(|card|{ target.kind == TargetKind::Cards && card.strip == target.pointer});
             if !(own_ground || own_card) && overlap(decor.rect, target.drawn) {
                 out.push(Cover { content: c, target: t });
             }
@@ -559,8 +559,10 @@ pub(super) const INVALID: &[super::lint::testing::InvalidCase] = &[
         base: Base::Reference,
         edits: &[(r#""id": "center", "gap": "LG""#, r#""id": "center", "gap": 184"#)],
         langs: &["en", "ru"],
-        skew: 0.0,
-        also: &[],
+        skew: 0.0,// Fork Nuvio: the cast disc widens the right segment, so the spread `fwd` now
+        // meets `info` too, and its centre lands on `chapters`.
+        also: &[("HUD-E1001", "/layout/block/2/cells/1/segment/items/1"),
+            ("HUD-E1002", "/layout/block/2/cells/0/segment/items/5"),],
     },
     // The same spread at 200 px: `fwd` and `chapters` now overlap by 42 px, and `fwd`'s centre (1596) lies in
     // `chapters` (1580..1632), the later in draw order: a press at `fwd`'s centre lands on `chapters`.
@@ -571,15 +573,16 @@ pub(super) const INVALID: &[super::lint::testing::InvalidCase] = &[
         base: Base::Reference,
         edits: &[(r#""id": "center", "gap": "LG""#, r#""id": "center", "gap": 200"#)],
         langs: &["en", "ru"],
-        skew: 0.0,
-        also: &[("HUD-E1001", "/layout/block/2/cells/1/segment/items/0")],
+        skew: 0.0,// Fork Nuvio: the cast disc widens the right segment, so `fwd` meets `info` too.
+        also: &[("HUD-E1001", "/layout/block/2/cells/1/segment/items/0"),
+            ("HUD-E1001", "/layout/block/2/cells/1/segment/items/1"),],
     },
     // Classic's Info still stretched to 1600 px: it runs under the Info card's two buttons (the ground under
     // them is exempt, the image over them is not).
     InvalidCase {
         name: "decor-overlap: an image runs under a button",
         code: "HUD-E1003",
-        pointer: "/layout/block/3/cells/0/rect/cells/0/image",
+        pointer:"/layout/block/4/cells/0/rect/cells/0/image",
         base: Base::Classic,
         edits: &[(r#""w": 320, "h": 180"#, r#""w": 1600, "h": 180"#)],
         langs: &["en", "ru"],
@@ -861,8 +864,8 @@ mod tests {
     // ---- the census reads what the layouts draw (so "no findings" above is not an empty census)
 
     use super::super::compile::{compile, CompileCtx};
-    use super::super::lint::{LangCtx, LintOptions};
     use super::super::fixtures::parse;
+    use super::super::lint::{LangCtx, LintOptions};
     use super::super::reach::Slot;
     use super::{surfaces, views, Surfaces};
 
@@ -935,8 +938,11 @@ mod tests {
         // The reference's centre row spread until `fwd` meets `chapters`: every state that places the row has it.
         let spread = [(r#""id": "center", "gap": "LG""#, r#""id": "center", "gap": 184"#)];
         let (found, distinct) = in_en(&apply(Base::Reference, &spread), "HUD-E1001");
-        assert!(distinct >= 1, "the spread overlaps");
-        assert_eq!(found.len(), distinct, "one E1001 per fault, not per state: {found:#?}");
+        assert!(distinct >= 1, "the spread overlaps");// Fork Nuvio: per cast valuation — the cast disc shifts the right segment, so
+        // `same_fault` (x, w) keeps both valuations' rects, and cast-present adds the
+        // `fwd`/`info` overlap the narrower cast-absent segment does not reach: 3 findings
+        // for 2 distinct (pointer, message) faults.
+        assert_eq!(found.len(), distinct+ 1,"one E1001 per fault per cast valuation: {found:#?}");
         // The decor case: classic's Info still over the card's buttons shows in every state that opens Info.
         let wide = [(r#""w": 320, "h": 180"#, r#""w": 1600, "h": 180"#)];
         let (found, distinct) = in_en(&apply(Base::Classic, &wide), "HUD-E1003");
@@ -969,7 +975,7 @@ mod tests {
         // is silent has exempted something and not looked at nothing.
         let mut on_the_plate = 0;
         for (_, s) in census_of(&text) {
-            let Some(ground) = s.content.iter().find(|c| c.kind == Kind::Ground && c.pointer == PLATE) else { continue };
+            let Some(ground) = s.content.iter().find(|c| c.kind == Kind::Ground && c.pointer == PLATE) else { continue; };
             let standins = s.targets.iter().filter(|t| matches!(t.kind, TargetKind::UpNext | TargetKind::Skip));
             on_the_plate += standins.filter(|t| overlap(ground.rect, t.drawn)).count();
         }

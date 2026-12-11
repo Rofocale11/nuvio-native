@@ -74,6 +74,12 @@ impl<'a> MetadataView<'a> {
     pub fn playing_chapters(&self) -> &'a [Chapter] {
         self.playing().map(|p| p.chapters.as_slice()).unwrap_or(&[])
     }
+    /// Fork Nuvio: the playing leaf's cast (`Role[]` as loaded for playback) — what the
+    /// in-player Cast panel shows. Reads the PLAYING leaf like `playing_chapters`, never
+    /// `current()` (which for an episode played from its show page is the show).
+    pub fn playing_cast(&self) -> &'a [Cast] {
+        self.playing().map(|p| p.cast.as_slice()).unwrap_or(&[])
+    }
     pub fn detail_loading(&self) -> bool {
         detail_loading(self.adapter)
     }
@@ -1402,6 +1408,22 @@ fn convert_chapters(chapters: &[plx_plex::plex::Chapter]) -> Vec<Chapter> {
         .collect()
 }
 
+/// Fork Nuvio: the ONE `plex::Tag` (`Role[]`) → [`Cast`] mapping, shared by the detail parse
+/// and the playing-item store (the in-player Cast panel reads the playing leaf, so the two
+/// must agree on whose credits these are — the same rule `convert_chapters` states for chapters).
+fn convert_cast(roles: &[plx_plex::plex::Tag]) -> Vec<Cast> {
+    roles
+        .iter()
+        .map(|r| Cast {
+            tag: r.tag.clone(),
+            role: r.role.clone(),
+            thumb: r.thumb.clone(),
+            id: r.id,
+            tag_key: r.tag_key.clone(),
+        })
+        .collect()
+}
+
 /// Which timeline segment a [`Marker`] describes. PMS also emits `commercial` on recorded
 /// content, which [`convert_markers`] drops, so an unhandled kind can never be mistaken for one of
 /// these.
@@ -2602,17 +2624,8 @@ fn fetch_detail(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::Se
         has_blur: blur.is_some(),
         genres: it.genre.iter().map(|t| t.tag.clone()).collect(),
         countries: it.country.iter().map(|t| t.tag.clone()).collect(),
-        cast: it
-            .role
-            .iter()
-            .map(|r| Cast {
-                tag: r.tag.clone(),
-                role: r.role.clone(),
-                thumb: r.thumb.clone(),
-                id: r.id,
-                tag_key: r.tag_key.clone(),
-            })
-            .collect(),
+        // Fork Nuvio: the shared mapping (see `convert_cast`).
+        cast: convert_cast(&it.role),
         // deduped like the shelf below it: a repeated Director[] row would otherwise read
         // "Directed by Jane Doe, Jane Doe"
         directors: dedup_tags(&it.director),
@@ -3073,6 +3086,10 @@ pub struct PlayingItem {
     pub dovi: Dovi,
     pub markers: Vec<Marker>, // intro / credits segments — the in-player Skip prompt
     pub chapters: Vec<Chapter>, // chapter boundaries — the in-player Chapters tab/strip
+    /// Fork Nuvio: the leaf's `Role[]` credits as loaded for playback — the in-player
+    /// Cast panel's data. Movie leaves carry their own cast; episode leaves carry the
+    /// show's (the shim stamps the show meta cast onto episode rows).
+    pub cast: Vec<Cast>,
     /// The played leaf's video stream is HDR: a PQ or HLG transfer, or Dolby Vision
     /// (`convert_streams`' `hdr`). The SOURCE's fact, not the picture's: a server re-encode to SDR
     /// keeps it true, so the HDR overlay dim also asks the route (`route::overlay_gain`).
@@ -3118,6 +3135,7 @@ impl PlayingItem {
             dovi: Default::default(),
             markers: Vec::new(),
             chapters: Vec::new(),
+            cast: Vec::new(),
             hdr: false,
             sub_choice: SubPick::Server,
             versions: Vec::new(),
@@ -3170,6 +3188,8 @@ fn cached_playing(state: &MetadataState, sid: plx_plex::plex::ServerId, rk: &str
             dovi: d.dovi,
             markers: d.markers.clone(),
             chapters: d.chapters.clone(),
+            // Fork Nuvio: the loaded detail's cast rides the cached playing item too.
+            cast: d.cast.clone(),
             hdr: d.hdr,
             sub_choice: SubPick::Server,
             versions: d.versions.clone(),
@@ -3419,6 +3439,11 @@ fn playing_item_of(
         .as_ref()
         .map(|it| convert_chapters(&it.chapter))
         .unwrap_or_default();
+    // Fork Nuvio: the leaf's Role[] rides the same playing-item load (no extra request).
+    let cast = it
+        .as_ref()
+        .map(|it| convert_cast(&it.role))
+        .unwrap_or_default();
     let st = media
         .and_then(|m| m.part.first().map(|p| convert_streams(&p.stream)))
         .unwrap_or_default();
@@ -3450,6 +3475,7 @@ fn playing_item_of(
         dovi,
         markers,
         chapters,
+        cast,
         hdr,
         sub_choice: SubPick::Server,
         versions: it

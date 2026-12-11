@@ -82,11 +82,11 @@
 // only ever has to reconcile the marked branches in this file, not a second copy of the menu.
 mod nuvio_streams;
 
-use plx_ui::a11y::{A11y, A11yPath};
-use plx_ui::geom::IndexElem;
-use plx_machine::machine::GroupId;
-use plx_ui::form::{Form, FormId, FormSection, RowKey, RowKind};
 use crate::player_hud::command::HudCommand;
+use plx_machine::machine::GroupId;
+use plx_ui::a11y::{A11y, A11yPath};
+use plx_ui::form::{Form, FormId, FormSection, RowKey, RowKind};
+use plx_ui::geom::IndexElem;
 use plx_ui::menu::{Class, Event, Host, Menu, Out, Page, Shade};
 use plx_ui::page_stack::{popover_a11y, popover_a11y_elems};
 use plx_ui::table::Row;
@@ -150,9 +150,12 @@ pub fn folded_rows(
                 ("next", _) => (HudCommand::Next, msg::widgets_next_episode()),
                 ("open_tracks", _) => (HudCommand::OpenTracks(TrackTab::Subtitles), msg::settings_audio_title()),
                 ("toggle_section", Some("chapters")) => (HudCommand::ToggleSection(Section::Chapters), msg::widgets_player_chapters()),
-                ("toggle_section", Some("info")) => (HudCommand::ToggleSection(Section::Info), msg::widgets_player_info()),
+                ("toggle_section", Some("info")) => (HudCommand::ToggleSection(Section::Info), msg::widgets_player_info(),),
+                // Fork Nuvio: the cast section folds like chapters/info (key 37 reserved in reach).
+                ("toggle_section", Some("cast")) => (HudCommand::ToggleSection(Section::Cast), msg::widgets_player_cast(),),
                 ("from_beginning", _) => (HudCommand::FromBeginning, crate::info_panel::actions(meta)[0]),
-                ("go_to_detail", _) => (HudCommand::GoToDetail, crate::info_panel::actions(meta)[1]),
+                ("go_to_detail", _) => { (HudCommand::GoToDetail, crate::info_panel::actions(meta)[1])
+                }
                 _ => return None,
             };
             command.enabled(model).then_some(FoldedRow { command, label })
@@ -309,6 +312,8 @@ impl FormId for Action {
                 HudCommand::OpenTracks(_) => 32,
                 HudCommand::ToggleSection(crate::player_hud::command::Section::Chapters) => 33,
                 HudCommand::ToggleSection(crate::player_hud::command::Section::Info) => 34,
+                // Fork Nuvio: 37 (free in 30..=43; append-only so recorded keys stay).
+                HudCommand::ToggleSection(crate::player_hud::command::Section::Cast) => 37,
                 HudCommand::FromBeginning => 35,
                 HudCommand::GoToDetail => 36,
                 HudCommand::TogglePlay => 40,
@@ -383,8 +388,10 @@ impl MoreRow {
                     HudCommand::Previous => "previous",
                     HudCommand::Next => "next",
                     HudCommand::OpenTracks(_) => "tracks",
-                    HudCommand::ToggleSection(crate::player_hud::command::Section::Chapters) => "chapters",
+                    HudCommand::ToggleSection(crate::player_hud::command::Section::Chapters) => { "chapters"
+                    }
                     HudCommand::ToggleSection(crate::player_hud::command::Section::Info) => "info",
+                    HudCommand::ToggleSection(crate::player_hud::command::Section::Cast) => "cast",
                     HudCommand::FromBeginning => "from_beginning",
                     HudCommand::GoToDetail => "go_to_detail",
                     HudCommand::TogglePlay => "play_pause",
@@ -467,7 +474,9 @@ fn root_form(
 fn speed_form(ps: &plx_media::route::PlaybackSession, speed: i32, speeds: &[i32]) -> MoreForm {
     let sec = speeds.iter().map(|r| Action::SetSpeed(*r)).fold(
         FormSection::new(""),
-        |sec, a| sec.choice(MoreRow::Act(a), a, row_for(ps, a), |id| *id == MoreRow::Act(Action::SetSpeed(speed))),
+        |sec, a| { sec.choice(MoreRow::Act(a), a, row_for(ps, a), |id| { *id == MoreRow::Act(Action::SetSpeed(speed))
+            })
+        }
     );
     Form::new().section(sec)
 }
@@ -540,10 +549,11 @@ impl MoreCore {
             None => Some(Page::root(root_form(ps, &self.rows, self.forced, self.current, self.speed, &self.speeds, &self.folded, &self.nuvio /* Fork Nuvio: stream list on root */))),
             // Fork Nuvio: a Nuvio failure screen's Quality entry pops to the Streams row
             // once the shim answers — there is no ladder to repair with a bitrate cap.
-            Some(MorePage::Quality) => (!self.nuvio.offered() && quality_offered(&self.rows, self.forced)).then(|| {
+            Some(MorePage::Quality) => { (!self.nuvio.offered() && quality_offered(&self.rows, self.forced)).then(|| {
                 Page::new(quality_form(ps, &self.rows, self.current), MorePage::Quality.title())
                     .initial(Some(MoreRow::Act(Action::SetQuality(self.current))))
-            }),
+            })
+            }
             Some(MorePage::Speed) => (self.speeds.len() > 1).then(|| {
                 Page::new(speed_form(ps, self.speed, &self.speeds), MorePage::Speed.title())
                     .initial(Some(MoreRow::Act(Action::SetSpeed(self.speed))))
@@ -597,7 +607,8 @@ impl MoreMenuState {
         // Fork Nuvio: the stream list is EMPTY at mount — the owning screen asks for it from
         // `step` and lands the answer into this state. A menu never starts work in a constructor.
         let core = MoreCore { rows, forced, current, speed, speeds, folded, nuvio: nuvio_streams::StreamMenu::default(), nuvio_rev: 0 };
-        menu.step(Event::ReplaceRoot { slide: None }, &mut |p| core.build(ps, p));
+        menu.step(Event::ReplaceRoot { slide: None }, &mut |p| { core.build(ps, p)
+        });
         let mut st = MoreMenuState { core, menu };
         // A page entry opens straight on that page, no slide. Quality (the failure screen's OK)
         // lands on the active rung: the viewer is fixing a bad decision, not browsing. A page that
@@ -926,7 +937,8 @@ fn quality_detail(q: plx_media::route::Quality, source_decodable: bool) -> &'sta
 /// both.
 fn row_for(ps: &plx_media::route::PlaybackSession, a: Action) -> Row {
     match a {
-        Action::SetQuality(q) => Row::new(label(a)).detail(quality_detail(q, plx_media::route::source_decodable(ps))),
+        Action::SetQuality(q) => { Row::new(label(a)).detail(quality_detail(q, plx_media::route::source_decodable(ps)))
+        }
         // a picker row like a rung: the leading mark comes from the page's `choice`
         Action::SetSpeed(_) => Row::new(label(a)),
         _ => Row::new(label(a)).toggle(is_on(a)),
@@ -1815,7 +1827,8 @@ mod focus_tests {
             assert_eq!(at(1), Some(("rung.auto".to_string(), Role::Button)));
             assert_eq!(at(2), Some(("stats".to_string(), Role::Button)));
             // the title band's pointer-only key and a key of no row project nothing
-            let none = |key: u32| <MoreMenuPart as Focusable<HostFixture>>::a11y(&part, &key, cx).is_none();
+            let none = |key: u32| { <MoreMenuPart as Focusable<HostFixture>>::a11y(&part, &key, cx).is_none()
+            };
             assert!(none(plx_ui::page_stack::TITLE_KEY));
             assert!(none(9999));
             // the inverse is the row's key, and only for a path of this menu
@@ -1867,7 +1880,7 @@ mod focus_tests {
         let st = three_row_menu();
         let part = MoreMenuPart { state: &st, entry: e, group: GroupId(0) };
         with_cx(e, |cx| {
-            let step = |i: u32, dir: Dir| {
+            let step = |i: u32, dir: Dir|
                 match <MoreMenuPart as Focusable<HostFixture>>::neighbour(
                     &part,
                     FocusKey { entry: e, elem: i },
@@ -1876,8 +1889,7 @@ mod focus_tests {
                 ) {
                     Step::Move(k) => Some(k.elem),
                     Step::Edge => None,
-                }
-            };
+                };
             let (r0, r1, r2) = (elem(&st, 0), elem(&st, 1), elem(&st, 2));
             assert_eq!(step(r0, Dir::Down), Some(r1));
             assert_eq!(step(r1, Dir::Down), Some(r2));
@@ -2251,12 +2263,12 @@ mod classic_placement_tests {
 #[cfg(test)]
 mod folded_tests {
     use super::*;
-    use plx_ui::form::FormTable;
     use crate::player_hud::command::{Section, TrackTab};
     use crate::player_hud::loaded::{classic_for_test, load, reference_for_test};
     use crate::player_hud::model::HudModel;
     use crate::player_hud::Controls;
     use plx_media::route::PlaybackSession;
+    use plx_ui::form::FormTable;
     use std::sync::Arc;
 
     const MINIMAL: &str = include_str!("hud_format/fixtures/minimal/hud.json");
@@ -2304,7 +2316,8 @@ mod folded_tests {
             let mut without = MoreMenuState::new(&ps);
             assert_eq!(with.keys(), without.keys(), "the same rows in the same order");
             assert!(with.keys().iter().all(|k| !(30..=43).contains(k)), "no folded key on classic's root");
-            let labels = |st: &mut MoreMenuState| (0..st.menu.form().table.n_rows()).map(|i| st.menu.form_mut().table.row_mut(i).map(|r| r.label.clone())).collect::<Vec<_>>();
+            let labels = |st: &mut MoreMenuState| { (0..st.menu.form().table.n_rows()).map(|i| st.menu.form_mut().table.row_mut(i).map(|r| r.label.clone())).collect::<Vec<_>>()
+            };
             assert_eq!(labels(&mut with), labels(&mut without));
             assert_eq!(with.menu.form().table.measured_height(), without.menu.form().table.measured_height());
         }
@@ -2351,7 +2364,8 @@ mod folded_tests {
         let st = MoreMenuState::new_folded(&ps, None, rows.clone());
         assert_eq!(hud_order(&st), commands(&rows), "the compiler's order");
         let keys = st.keys();
-        let at = |key: u32| keys.iter().position(|k| *k == key).unwrap_or_else(|| panic!("no row {key} in {keys:?}"));
+        let at = |key: u32| { keys.iter().position(|k| *k == key).unwrap_or_else(|| panic!("no row {key} in {keys:?}"))
+        };
         let (first, last) = (at(Action::Hud(rows[0].command).key().0), at(Action::Hud(rows[rows.len() - 1].command).key().0));
         assert!(at(MoreRow::OpenSpeed.key().0) < first, "after Speed");
         assert!(last < at(Action::ToggleStats.key().0), "before Options");

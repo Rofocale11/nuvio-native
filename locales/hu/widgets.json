@@ -107,6 +107,7 @@
     "one": "{count} sáv",
     "other": "{count} sáv"
   },
+  "widgets.player.cast": "Szereplők",
   "widgets.tracks.count_detail": {
     "one": "{description} · {count} sáv",
     "other": "{description} · {count} sáv"

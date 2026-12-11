@@ -76,17 +76,19 @@ pub(crate) fn inspect(
             },
         );
         let mut valuations = Vec::new();
-        for open in 0..4 {
+        // Fork Nuvio: eight open-bit valuations and the cast bit (16) join the sweep.
+        for open in 0..8 {
             for slot in [
                 plx_appkit::hud_format::reach::Slot::Discs,
                 plx_appkit::hud_format::reach::Slot::UpNext,
                 plx_appkit::hud_format::reach::Slot::Skip,
             ] {
-                for bits in 0..16 {
+                for bits in 0..32 {
                     let key = plx_appkit::hud_format::compile::StateKey {
                         open,
                         slot,
                         chapters: bits & 1 != 0,
+                        cast: bits & 16 != 0,
                         episode: bits & 2 != 0,
                         real_episode: Some(bits & 4 != 0),
                         paused: bits & 8 != 0,
@@ -95,6 +97,7 @@ pub(crate) fn inspect(
                         open,
                         slot,
                         key.chapters,
+                        key.cast,
                         key.episode,
                         key.real_episode.unwrap(),
                         key.paused,

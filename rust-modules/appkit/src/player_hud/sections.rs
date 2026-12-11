@@ -32,13 +32,12 @@ use super::command::HudCommand;
 use super::motion::HudMotion;
 use super::render::Frame;
 use super::strip::{cards_for, Geometry};
-use plx_machine::machine::Host;
+use crate::chip_row::{draw_chip_row, ChipRow};
+use crate::hud_format::compile::{Compiled, CompiledState, ControlRect, DrawOp, Live, OpGroup};
+use crate::info_panel::{actions, info_chips, info_content, FactsShape};use plx_machine::machine::Host;
 use plx_ui::cards::SectionFrame;
 use plx_ui::geom::IndexElem;
 use plx_ui::screen::DrawFrame;
-use crate::chip_row::{draw_chip_row, ChipRow};
-use crate::hud_format::compile::{Compiled, CompiledState, ControlRect, DrawOp, Live, OpGroup};
-use crate::info_panel::{actions, info_chips, info_content, FactsShape};
 
 type Rgba = [f32; 4];
 
@@ -79,7 +78,7 @@ pub(super) fn image(f: &Frame<'_>, q: Painter, rect: Rect, bind: &str, radius: f
     if bind != "info.still" {
         return;
     }
-    let Some(c) = info_content(f.meta) else { return };
+    let Some(c) = info_content(f.meta) else { return; };
     let sid = plx_media::route::item_sid(plx_media::route::cur_sid(f.ps)).raw();
     let art = if c.thumb.is_empty() {
         plx_ui::tex::ArtTex::default()
@@ -121,21 +120,24 @@ pub(super) fn still(q: Painter, rect: Rect, radius: f32, sid: u16, key: &str, re
 /// The text a section's `text` bind names, or `None` for a bind with no arm here (`title.*` is the title
 /// pair's, `item.*` the strip card's).
 pub(super) fn text_of(f: &Frame<'_>, bind: &str) -> Option<String> {
-    let words = |ptr: *const std::os::raw::c_char| if ptr.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned() };
+    let words = |ptr: *const std::os::raw::c_char|{ if ptr.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned() }};
     match bind {
         "title.main" => Some(f.meta.now_playing().filter(|n| n.is_real_episode).map_or_else(|| words(plx_media::route::title_cptr(f.ps)), |n| n.title.clone())),
         "title.kicker" => Some(f.meta.now_playing().filter(|n| n.is_real_episode).map_or_else(|| words(plx_media::route::ctxline_cptr(f.ps)), |n| plx_ui::fmt::episode_kicker(n.season, n.index, &n.ep_title))),
         "info.title" => info_content(f.meta).map(|c| c.title),
         "info.summary" => info_content(f.meta).map(|c| c.summary),
-        "label.info" => tab_labels(false)[0].map(str::to_owned),
-        "label.chapters" => tab_labels(true)[1].map(str::to_owned),
+        "label.info" => tab_labels(false, false)[0].map(str::to_owned),
+        "label.chapters" => tab_labels(true, false)[1].map(str::to_owned),"label.cast" => tab_labels(false, true)[2].map(str::to_owned),
+        // Fork Nuvio: the cast panel's heading reuses the detail page's Cast & Crew string.
+        "label.cast_crew" => Some(words(plx_os::i18n::msg::browse_detail_cast_c().as_ptr())),
         _ => None,
     }
 }
 
 /// Whether `bind` is one of the section text binds [`text`] draws.
 pub(super) fn is_section_text(bind: &str) -> bool {
-    matches!(bind, "info.title" | "info.summary" | "label.info" | "label.chapters")
+    matches!(bind, "info.title" | "info.summary" | "label.info" | "label.chapters"| "label.cast"
+            | "label.cast_crew")
 }
 
 /// The frame a [`TextView`] draws a line box into so the box's top lands on `top`: the view takes the CAP
@@ -169,7 +171,7 @@ pub(super) fn text(
     max_lines: u8,
     leading: f32,
 ) {
-    let Some(content) = text_of(f, bind) else { return };
+    let Some(content) = text_of(f, bind) else { return; };
     let bold = bold.at(holds(f));
     let view = text_view(&content, size, bold, ink.at(holds(f)), max_lines, leading);
     view.draw(if alpha < 1.0 { q.alpha(alpha) } else { q }, line_frame(rect, size, bold));
@@ -270,7 +272,7 @@ pub(super) fn group_for<T: AsRef<DrawOp>>(
         Fixed(Vec<&'a DrawOp>),
     }
     // the texts a child names, owned first so the views can borrow them
-    let ops_of = |c: &crate::hud_format::compile::GroupChild| c.ops.clone().filter(|i| present(*i)).map(|i| ops[i].as_ref()).collect::<Vec<_>>();
+    let ops_of = |c: &crate::hud_format::compile::GroupChild|{ c.ops.clone().filter(|i| present(*i)).map(|i| ops[i].as_ref()).collect::<Vec<_>>()};
     let contents: Vec<Option<String>> = g
         .children
         .iter()
@@ -362,7 +364,7 @@ pub(super) fn button(f: &Frame<'_>, q: Painter, e: &plx_ui::Env, c: &ControlRect
         Some(HudCommand::GoToDetail) => actions(f.meta)[1],
         _ => return,
     };
-    let Ok(label) = CString::new(label) else { return };
+    let Ok(label) = CString::new(label) else { return; };
     Button::new(label.as_ptr(), theme::size::BODY, c.rect)
         .icon(button_icon(c.act))
         .focused(focused)
@@ -377,7 +379,34 @@ where
     H::Elem: IndexElem,
 {
     let Some(geo) = Geometry::of(op) else { return };
-    let Some(src) = cards_for::<H::Elem>(geo, f.meta, f.ps) else { return };
+    // Fork Nuvio: a `cast` strip paints the fork cast cards on the cast Shelf
+    // (`cast_panel`), held apart from the chapters strip's so both may stand open.
+    if matches!(op, DrawOp::Strip { cast: true, .. }) {
+        let Some(src) = super::cast_panel::cards_for_cast::<H::Elem>(geo, f.meta, f.ps) else {
+            return;
+        };
+        // Fork Nuvio: the cast strip stands inside a bounded panel (classic's filled
+        // rect; the other packages' band), and the Shelf culls against the screen, not
+        // the strip's rect — so scissor-clip the paint to the strip's rect (a few px
+        // of air for the focused card's pop) or the row's tail paints past the panel.
+        let r = geo.rect;
+        // 16px of air on top/sides: the focused card's 1.13 pop grows ~11px past
+        // the card on every side, and the ring/glow a touch more — 8px cropped the
+        // popped top. 24px below: the packages' cast template now reserves only
+        // the label glyphs' extent, so a focused label (pop drop ~11px, role
+        // descenders below its baseline) paints past the strip's foot.
+        let _clip = plx_ui::screen::ClipScope::open_in(q, Rect::new(r.x - 16.0, r.y - 16.0, r.w + 32.0, r.h + 40.0));
+
+        let at = SectionFrame::new(geo.card.y + moved, geo.rect);
+        let held = row.held_cast_card();
+        let shelf = row.strip_cast(f.entry, &geo);
+        match held {
+            Some(card) => shelf.paint_held(df, q, &src, at, Some(card)),
+            None => shelf.paint(df, q, &src, at),
+        }
+        return;
+    }
+    let Some(src) = cards_for::<H::Elem>(geo, f.meta, f.ps) else { return; };
     let src = src.declared(op, compiled, f);
     // a Shelf stands at the SCREEN y it is given whatever its painter translates by (`SectionFrame`), so the rise
     // and the lift the walk put on `q` (`moved`) are added to where the strip stands

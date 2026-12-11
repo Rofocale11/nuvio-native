@@ -109,6 +109,7 @@
     "many": "{count} дарожак",
     "other": "{count} дарожкі"
   },
+  "widgets.player.cast": "Акцёры",
   "widgets.tracks.count_detail": {
     "one": "{description} · {count} дарожка",
     "few": "{description} · {count} дарожкі",

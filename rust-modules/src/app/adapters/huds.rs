@@ -1600,7 +1600,8 @@ mod tests {
     /// the text, so the cost of the package is the reference's own): it fits and prices in English, and a language whose
     /// kicker is longer does not fit it. The narrow language is the first shipped one the fit refuses.
     fn tight_reference() -> (String, &'static str) {
-        const KICKER: &str = "/layout/block/6/cells/1/vstack/cells/0/text";
+        // Fork Nuvio: the reference kicker pointer rides the cast band's block shift.
+        const KICKER: &str = "/layout/block/7/cells/1/vstack/cells/0/text";
         let lang = LintLang::for_tag("en").unwrap();
         let found = lint_fit(REFERENCE, &ShippedMeasure, &[lang], &LintOptions { text_skew: 1e9, ..LintOptions::default() });
         let needed = found
