@@ -108,7 +108,12 @@ pub struct ProbeInfo {
 /// the file's own chapters as PMS `Chapter[]` rows. The app already parses these
 /// (`convert_chapters`) to draw the Chapters strip; the shim simply never published them before.
 /// Index is 1-based over the rows we keep, so a malformed atom cannot leave a hole in the list.
-pub fn chapters_json(info: &ProbeInfo) -> Option<Value> {
+/// `thumb` is the item's landscape still for every chapter: containers carry no
+/// per-chapter stills, and the strip asks at still size (480x270), so a cold
+/// direct play pays one small rung fetch per title — never a hero-size decode.
+/// (480x270 is a different transcode key from the stamped hero path regardless
+/// of URL form, so publishing the unstamped source URL costs nothing.)
+pub fn chapters_json(info: &ProbeInfo, thumb: &str) -> Option<Value> {
     if info.chapters.is_empty() {
         return None;
     }
@@ -124,11 +129,24 @@ pub fn chapters_json(info: &ProbeInfo) -> Option<Value> {
                 "startTimeOffset": c.start_ms,
                 "endTimeOffset": c.end_ms,
                 "tag": c.title,
-                "thumb": ""
+                "thumb": thumb
             })
         })
         .collect();
     (!rows.is_empty()).then(|| Value::Array(rows))
+}
+
+/// Which row field a chapter still comes from. A movie's `art` is its own
+/// landscape backdrop and its `thumb` the portrait poster; an episode's
+/// `thumb` is that episode's landscape still and its `art` the show backdrop
+/// shared by every episode. So movies take `art`, episodes take `thumb`
+/// (falling back to `art` when the episode carries no still).
+pub fn chapter_thumb<'a>(art: &'a str, thumb: &'a str, is_episode: bool) -> &'a str {
+    if is_episode && !thumb.is_empty() {
+        thumb
+    } else {
+        art
+    }
 }
 
 /// the PMS `Marker` a named final credits chapter makes. Emitted as a normal
@@ -1091,7 +1109,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let rows = chapters_json(&p).expect("chapters");
+        let rows = chapters_json(&p, "https://images.metahub.space/background/medium/tt1254207/img").expect("chapters");
         let rows = rows.as_array().unwrap();
         assert_eq!(rows.len(), 2, "a degenerate atom is dropped, not left as a hole");
         assert_eq!(rows[0]["index"], 1);
@@ -1099,7 +1117,23 @@ mod tests {
         assert_eq!(rows[0]["tag"], "Main");
         assert_eq!(rows[1]["index"], 2);
         assert_eq!(rows[1]["tag"], "End Credits");
-        assert!(chapters_json(&ProbeInfo::default()).is_none());
+        // Every chapter carries the item backdrop as its still: the container
+        // has no per-chapter images, and the strip asks at still size.
+        assert_eq!(rows[0]["thumb"], "https://images.metahub.space/background/medium/tt1254207/img");
+        assert_eq!(rows[1]["thumb"], "https://images.metahub.space/background/medium/tt1254207/img");
+        assert!(chapters_json(&ProbeInfo::default(), "https://images.metahub.space/background/medium/tt1254207/img").is_none());
+    }
+
+    /// A movie's chapter still is its backdrop (`art`, landscape); an episode's
+    /// is its own still (`thumb`, landscape) — the episode's `art` is the show
+    /// backdrop every episode shares, and a movie's `thumb` is its portrait
+    /// poster. An episode with no still falls back to `art`.
+    #[test]
+    fn a_chapters_thumb_is_the_items_landscape_still() {
+        assert_eq!(chapter_thumb("movie-backdrop", "movie-poster", false), "movie-backdrop");
+        assert_eq!(chapter_thumb("show-backdrop", "episode-still", true), "episode-still");
+        assert_eq!(chapter_thumb("show-backdrop", "", true), "show-backdrop");
+        assert_eq!(chapter_thumb("", "movie-poster", false), "");
     }
 
     /// an opening chapter becomes the PMS intro marker the Skip Intro pill reads.

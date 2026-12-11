@@ -9332,9 +9332,21 @@ impl Shim {
                     }
                     // publish the whole chapter list too. The app already parses
                     // PMS `Chapter[]` into its Chapters strip; the shim simply never had any rows
-                    // to give it before the probe started reading them.
+                    // to give it before the probe started reading them. The thumb is the
+                    // item's own landscape still (a movie's backdrop `art`, an episode's
+                    // still `thumb` — see `chapter_thumb`): asked at the strip's still
+                    // size, a cold direct play pays one small rung fetch, not a
+                    // hero-size decode. A title whose meta carries no art stamps ""
+                    // here; enrichment fills it after this read, so the next read's
+                    // chapters carry the still.
                     if row.get("Chapter").is_none() {
-                        if let Some(chapters) = crate::shim_probe::chapters_json(p) {
+                        let thumb = crate::shim_probe::chapter_thumb(
+                            row["art"].as_str().unwrap_or(""),
+                            row["thumb"].as_str().unwrap_or(""),
+                            matches!(ident, Ident::Episode { .. }),
+                        )
+                        .to_string();
+                        if let Some(chapters) = crate::shim_probe::chapters_json(p, &thumb) {
                             row["Chapter"] = chapters;
                         }
                     }
@@ -12913,6 +12925,50 @@ mod playback_regressions {
         assert_eq!(chapters[0]["tag"], "Opening Titles");
         assert_eq!(chapters[1]["startTimeOffset"], 9_057_631);
         assert_eq!(chapters[1]["tag"], "End Credits");
+        // No per-chapter stills exist in a container: each chapter carries the
+        // item's backdrop, which the strip asks for at still size.
+        assert_eq!(chapters[0]["thumb"], row["art"]);
+        assert_eq!(chapters[1]["thumb"], row["art"]);
+    }
+
+    /// An episode's chapters carry the EPISODE's still (`thumb`), not the show
+    /// backdrop (`art`) every episode shares — the publish site's episode branch,
+    /// end to end. The fake series keeps the two pictures distinct per episode.
+    #[test]
+    fn an_episodes_chapters_carry_the_episode_still_not_the_show_backdrop() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let rk = shim.episode_key(crate::shim_fake::FAKE_SERIES_ID, "fake:series:1:1:1");
+        shim.probes.set_prober(Arc::new(|_, _| {
+            Ok(crate::shim_probe::ProbeInfo {
+                container: "mkv".into(),
+                duration_ms: 600_000,
+                video_decodable: true,
+                chapters: vec![
+                    crate::shim_probe::Chapter {
+                        start_ms: 0,
+                        end_ms: 300_000,
+                        title: "Chapter 01".into(),
+                    },
+                    crate::shim_probe::Chapter {
+                        start_ms: 300_000,
+                        end_ms: 600_000,
+                        title: "Chapter 02".into(),
+                    },
+                ],
+                ..Default::default()
+            })
+        }));
+        let (row, verdict, _) = shim.item_probed(rk, Some(0)).expect("a probed episode");
+        assert!(matches!(verdict, Some(Ok(_))), "the prober answered");
+        assert_ne!(row["thumb"], row["art"], "fixture premise: still and show backdrop differ");
+        let chapters = row["Chapter"].as_array().expect("the episode's chapter list");
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0]["thumb"], row["thumb"], "the episode's own still");
+        assert_eq!(chapters[1]["thumb"], row["thumb"]);
+        assert_ne!(chapters[0]["thumb"], row["art"], "not the shared show backdrop");
     }
 
     /// a chapter-less file still gets a credits boundary from a warmed SkipDB
