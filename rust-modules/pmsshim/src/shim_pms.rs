@@ -3930,16 +3930,12 @@ mod tmdb_metadata_tests {
         assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), calls + 1);
     }
 
-    /// Concurrent slot fetches are bounded by the catalog permits: a show detail read
-    /// probes every episode, and ungated fan-outs piled hundreds of hanging TLS
-    /// connections into an fd-limit abort on the set (2026-12-10). The counting backend
-    /// records the peak streams-fetch concurrency instead of touching a network.
+    /// Counts streams/subtitle fetches instead of touching a network, for the
+    /// slot-warm pins below.
     #[derive(Default)]
     struct CountingStreamBackend {
         calls: std::sync::atomic::AtomicUsize,
         subs_calls: std::sync::atomic::AtomicUsize,
-        live: std::sync::atomic::AtomicUsize,
-        peak: std::sync::atomic::AtomicUsize,
     }
 
     impl Backend for CountingStreamBackend {
@@ -3966,41 +3962,9 @@ mod tmdb_metadata_tests {
         ) -> crate::shim_backend::Fetch<Stream> {
             use std::sync::atomic::Ordering::SeqCst;
             self.calls.fetch_add(1, SeqCst);
-            let now = self.live.fetch_add(1, SeqCst) + 1;
-            self.peak.fetch_max(now, SeqCst);
             std::thread::sleep(Duration::from_millis(60));
-            self.live.fetch_sub(1, SeqCst);
             crate::shim_backend::Fetch::ok(Vec::new(), 0, 1)
         }
-    }
-
-    #[test]
-    fn concurrent_slot_fetches_stay_within_the_permit_budget() {
-        use std::sync::atomic::Ordering::SeqCst;
-        let backend = Arc::new(CountingStreamBackend::default());
-        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
-        shim.bind_self();
-        let mut rks = Vec::new();
-        for i in 0..24 {
-            let ident = Ident::Title { type_: "movie".into(), id: format!("tt{i:07}") };
-            let rk = shim.keys.key_of(&ident);
-            assert!(shim.slot(rk, &ident).is_some(), "slot for {rk}");
-            rks.push(rk);
-        }
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            let all_done = {
-                let g = shim.stream_state.streams.lock().unwrap_or_else(|e| e.into_inner());
-                rks.iter().all(|rk| g.get(rk).is_some_and(|s| s.state.lock().unwrap().done))
-            };
-            if all_done { break; }
-            assert!(Instant::now() < deadline, "gated fetches must still complete");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(backend.calls.load(SeqCst), 24, "every title fetched exactly once");
-        let peak = backend.peak.load(SeqCst);
-        assert!(peak <= CATALOG_PARALLEL, "peak concurrent streams fetches {peak} over the permit budget {CATALOG_PARALLEL}");
-        assert!(peak >= 2, "fetches still run in parallel, peak {peak}");
     }
 
     /// A listing read (`warm=false`: a CSV caption batch over a shelf's titles) builds the
@@ -4035,34 +3999,6 @@ mod tmdb_metadata_tests {
         }
         assert_eq!(backend.calls.load(SeqCst), 1, "a detail read fetches streams exactly once");
         assert_eq!(backend.subs_calls.load(SeqCst), 1, "and its subs sweep exactly once");
-    }
-
-    /// Queue time on the permit gate is not fetch time: a slot created while every permit
-    /// is held must not expire its deadline before its fetch even starts. The test holds
-    /// all permits for longer than the (test-shortened) stream deadline, releases them,
-    /// and `ranked` must still observe the completed fetch — anchored at creation it
-    /// would have returned not-done at the deadline, mid-queue.
-    #[test]
-    fn queued_slot_deadline_is_anchored_at_permit_acquisition() {
-        use std::sync::atomic::Ordering::SeqCst;
-        let backend = Arc::new(CountingStreamBackend::default());
-        let mut cfg = Config::default();
-        cfg.stream_deadline = Duration::from_millis(300);
-        let shim = Arc::new(Shim::new(backend.clone(), cfg));
-        shim.bind_self();
-        let ident = Ident::Title { type_: "movie".into(), id: "tt7654322".into() };
-        let rk = shim.keys.key_of(&ident);
-
-        let permits: Vec<_> = (0..CATALOG_PARALLEL).map(|_| shim.acquire()).collect();
-        let ranked = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(500));
-                drop(permits);
-            });
-            shim.ranked(rk, &ident, None, Duration::from_millis(300), false)
-        });
-        assert_eq!(backend.calls.load(SeqCst), 1, "the queued fetch ran exactly once");
-        assert!(ranked.done, "ranked waited out the queue and observed the completed fetch");
     }
 
     /// A relaunch starts with an empty in-memory catalog map. If the durable window holds the
@@ -6641,23 +6577,21 @@ impl Shim {
         let (st, sid) = (type_.clone(), translated_id.clone());
         // Subtitles ride beside the streams, never in front of them.
         let slot_subs = slot.clone();
-        // Bound concurrent addon fetches with the catalog permits ([`Shim::acquire`]): a
-        // show detail read probes every episode, and each probe spawned its own streams +
-        // subs fan-out ungated — dozens of titles against every addon at once, hundreds of
-        // hanging TLS connections on unreachable hosts until the process fd limit killed
-        // the app (PVR EMFILE abort, 2026-12-10). A worker waiting on the gate holds no fds.
-        // An unbound shim (host tests) has no `Arc` to borrow the gate from and fetches
-        // ungated, exactly as before.
-        let gate = self.me.get().and_then(|w| w.upgrade());
-        let streams_gate = gate.clone();
+        // Slot fetches are deliberately NOT bounded by the catalog permits: the permit
+        // gate (no timeout, no priority) queued a playing title's fetch behind up to
+        // eight catalog fills and other titles' sweeps, eating the slot's own 60 s
+        // deadline. Concurrency is bounded structurally instead — only a detail open,
+        // an episode click (the picker poll) or a play ever spawns a slot (listing
+        // reads warm nothing, see `item_probed_warm`), so at most a couple of titles'
+        // fetches overlap in normal navigation. The fd cascade the permits were added
+        // for (2026-12-10 EMFILE abort) came from listing reads warming every title on
+        // a page; that warm is gone, and the permits remain for catalog fills.
         let guard = self.worker_guard();
         let started = std::thread::Builder::new()
             .name("pmsshim-streams".into())
             .spawn(move || {
                 let _guard = guard;
-                let _permit = streams_gate.as_ref().map(|s| s.acquire());
-                // Anchor the fetch deadline HERE (see `SlotState::fetch_started`): time
-                // spent queued on the permit gate is not fetch time.
+                // Anchor the fetch deadline HERE (see `SlotState::fetch_started`).
                 s2.state.lock().unwrap_or_else(|e| e.into_inner()).fetch_started = Some(Instant::now());
                 let mut on_batch = |b: &[Stream]| {
                     let mut st = s2.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -6698,16 +6632,15 @@ impl Shim {
             .spawn(move || {
                 let _guard = guard;
                 let key = crate::shim_subtitle_cache::SubtitleCache::key(&st, &sid);
-                // A cache hit (or a fault still in its backoff) is answered locally and
-                // must not burn a permit — or queue behind one — on its way to the slot.
-                // Only a real miss takes the gate (held across `fetch_cached`, whose
-                // single-flight claim may still spin behind the same title's fetch).
+                // A cache hit (or a fault still in its backoff) is answered locally on
+                // its way to the slot; only a real miss fetches (through
+                // `fetch_cached`'s single-flight claim, so concurrent readers of the
+                // same title share one subtitle sweep).
                 let subs = if let Some(rows) = sub_cache.get(&key) {
                     crate::shim_backend::Fetch::ok((*rows).clone(), 1, 1)
                 } else if sub_cache.faulted(&key) {
                     crate::shim_backend::Fetch::with_fault(Vec::new(), 0, 1)
                 } else {
-                    let _permit = gate.as_ref().map(|s| s.acquire());
                     crate::shim_subtitle_cache::fetch_cached(
                         &sub_cache, &key, ||{ subs_backend.subtitles_fetch(&st, &sid)}
                     )
@@ -6816,10 +6749,10 @@ impl Shim {
             {
                 break;
             }
-            // The deadline is anchored at the fetch's actual start (permit acquisition),
-            // recomputed each pass so a fetch that starts mid-wait re-anchors the window
-            // instead of expiring on queue time. While the fetch is still QUEUED (no
-            // fetch_started yet), the wait may run one full fetch window past the queue:
+            // The deadline is anchored at the fetch's actual start, recomputed each
+            // pass so a fetch that starts mid-wait re-anchors the window instead of
+            // expiring on thread-start time. While the fetch has not started yet (the
+            // worker thread is not scheduled), the wait may run one full fetch window:
             // creation + max_wait + stream_deadline. A zero max_wait (a detail read that
             // must not block) keeps its immediate return in both branches.
             let deadline_at = match st.fetch_started {
