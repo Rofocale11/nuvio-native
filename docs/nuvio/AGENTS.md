@@ -93,7 +93,7 @@ fork's rules. `MERGE-AUDIT-HISTORY.md` records the API adaptations made in the w
 
 ## Verification and device work
 
-- **Do not run `make check` unless the owner asks for it — normally only when he tells you to push.** It is the owner's gate, not an agent self-check, and "this change is large" is not a reason to start one. Iterate with focused evidence only: `cargo test -p <crate> --lib <filter>`, `make test-crate`, `make test-hostsim`, `make check-nodef` when the shipping feature set matters, `python3 ci/check-module-layers.py`, `python3 ci/check-list-caps.py`; run the ARM `make` only when the cross-build itself is the question.
+- **Do not run `make check` per slice.** Iterate with focused evidence only: `cargo test -p <crate> --lib <filter>`, `make test-crate`, `make test-hostsim`, `make check-nodef` when the shipping feature set matters, `python3 ci/check-module-layers.py`, `python3 ci/check-list-caps.py`; run the ARM `make` only when the cross-build itself is the question. Run `make check` once when a push train is frozen (see “Commit, squash, and push trains” below), or when the owner asks. A push requires `make check` green on the committed, clean tree.
 - **Before answering anything about upstream state, read the live remote, not the local tracking ref.** `upstream` is `main` at https://github.com/plxnative/plx-native, and `upstream/main` here is only a snapshot that goes stale between fetches; reading it has produced confident but wrong "nothing to merge" answers. Run `git ls-remote upstream refs/heads/main` for the current head (or `git fetch upstream main` to refresh the ref), take the last-merged upstream point from `docs/nuvio/MERGE-AUDIT.md`, measure the real delta with `git rev-list --count <last-merged-point>..upstream/main`, and classify the changed paths with `python3 tools/fork-file-owner.py <paths>` before characterising a merge. Never put a commit hash or a dated snapshot into a standing rule — it is stale the next day.
 - Prefer focused host gates over repeated full `make check` loops. After Rust edits also run
   `make check-nodef`; an ARM cross-build is required before claiming the target still builds.
@@ -119,7 +119,15 @@ fork's rules. `MERGE-AUDIT-HISTORY.md` records the API adaptations made in the w
   identity and an **ordinary** boot needs a stored Nuvio sign-in to reach Home (`PMSSHIM.md` §4).
   A synthetic boot is the deliberate exception. Playback is the only remaining device need and is
   already verified; a simulator result is never a device claim.
-- No commit, push, merge, PR or deploy without the owner's explicit instruction in that session.
+## Commit, squash, and push trains
+
+- The product branch is `nuvio-native`; fork product work lands there by owner-approved push trains. No GitHub PRs for fork product work. `main` is a frozen/pristine reference only: never work on it or push product changes to it, and never use stale local/`origin` `main` as upstream truth — upstream state comes from the live `upstream` remote.
+- Green, standing: read/search, focused tests, `check-nodef`/layer/caps/deps checks, the sealed `nuviolive` sim and debug-TV verbs above, and local slice commits after their focused evidence is green. A local commit is a checkpoint, not published history; do not commit an incomplete or red slice as done.
+- At feature start, record a manifest: feature id, base commit, included slices and out-of-scope work, done criteria, and the evidence tier (host / sim / TV). Commit slices as they land and keep them inside that boundary. If unrelated work intervenes, give it its own boundary commit or branch/worktree — never let it drift into the feature range.
+- A feature is ready to fold only when every manifest done criterion is green, including the owner look where the criteria require one. If the boundary is unclear, do not squash: list the exact `<base>..HEAD` range for the owner instead.
+- Before a feature’s first push, fold its unpublished slices by that explicit range into one thematic commit by default. Split only at independently testable/revertible layers; keep unrelated fixes separate. Verify the folded tree equals the pre-fold tree and rerun the focused evidence. Never squash or amend pushed commits — a follow-up is a new commit.
+- Push train: freeze a small batch of folded commits, confirm a clean tree, run `make check` once, report the `test result:` lines, then wait for owner approval before pushing the green train to `origin/nuvio-native`.
+- Red, explicit per action: stable install/deploy/release, `PLX_TV_IN_USE_OK=1`, real-account or Watchlist-live writes, force-push or rewriting pushed history.
 
 ## Gotchas that cost real runs
 
