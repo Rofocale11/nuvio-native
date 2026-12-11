@@ -286,8 +286,8 @@ const PLAYLIST_WAIT_MS: u64 = 20_000;
 fn streams_with(shim: &Arc<Shim>, type_: &str, id: &str) -> Vec<(String, Vec<String>)> {
     let mut found: Vec<(String, Vec<String>)> = Vec::new();
     // One catalog permit for the fetch, taken HERE — after every caller has snapshotted
-    // the lineup via `entries()` — so addon streams fan-outs from channel surfing share
-    // the bound the slot workers take instead of reopening the unbounded hole (a warm
+    // the lineup via `entries()` — so addon streams fan-outs from channel surfing stay
+    // inside the catalog-permit bound instead of reopening an unbounded hole (a warm
     // thread per session, each fanning out to every addon). Acquiring before `entries()`
     // would starve the very catalog fills it waits on; after it, the wait is only ours.
     let _permit = shim.acquire();

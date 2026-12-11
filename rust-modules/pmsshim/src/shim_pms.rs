@@ -815,11 +815,10 @@ struct SlotState {
     /// When this slot may be re-asked. `Some` for a fault (short backoff) and for a genuine empty
     /// answer (short TTL); `None` for rows that are kept for the full [`STREAM_TTL`].
     retry_at: Option<Instant>,
-    /// When the streams thread actually STARTED its fetch — after the permit gate, not at
-    /// slot creation. The slot's `started` (creation) still governs TTL freshness, but a
-    /// fetch that queued behind catalog permits for most of its deadline window once made
-    /// decision reads refuse "still discovering" until the queued fetch finally ran: the
-    /// wait in `ranked` is anchored here, so queue time is not charged to the fetch.
+    /// When the streams thread actually STARTED its fetch, not at slot creation. The
+    /// slot's `started` (creation) still governs TTL freshness, but the wait in
+    /// `ranked` is anchored here, so thread-scheduling time before the fetch starts
+    /// is not charged to the fetch's own discovery window.
     fetch_started: Option<Instant>,
 }
 
@@ -4001,6 +4000,40 @@ mod tmdb_metadata_tests {
         assert_eq!(backend.subs_calls.load(SeqCst), 1, "and its subs sweep exactly once");
     }
 
+    /// Slot fetches are NOT gated by the catalog permits: with every permit held, a
+    /// slot's streams fetch still runs to completion. (The inverse pin — peak
+    /// concurrency <= the permit budget — died with the gate; this pins its removal,
+    /// so re-adding `acquire()` to the slot threads fails here.)
+    #[test]
+    fn slot_fetches_run_while_every_catalog_permit_is_held() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let backend = Arc::new(CountingStreamBackend::default());
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        shim.bind_self();
+        let ident = Ident::Title { type_: "movie".into(), id: "tt7654323".into() };
+        let rk = shim.keys.key_of(&ident);
+
+        let permits: Vec<_> = (0..CATALOG_PARALLEL).map(|_| shim.acquire()).collect();
+        assert!(shim.slot(rk, &ident).is_some(), "slot for {rk}");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let done = {
+                let g = shim.stream_state.streams.lock().unwrap_or_else(|e| e.into_inner());
+                g.get(&rk).is_some_and(|s| s.state.lock().unwrap().done)
+            };
+            if done {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the slot fetch never completed while permits were held"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(permits);
+        assert_eq!(backend.calls.load(SeqCst), 1, "the ungated fetch ran exactly once");
+    }
+
     /// A relaunch starts with an empty in-memory catalog map. If the durable window holds the
     /// rows, Home must be answered from redb without asking the addon at all.
     #[derive(Default)]
@@ -6410,7 +6443,15 @@ impl Shim {
     fn skipdb_key(&self, ident: &Ident) -> Option<(String, Option<u32>, Option<u32>)> {
         match ident {
             Ident::Title { type_, id } => {
-                let base = id.split(':').next().unwrap_or(id);
+                // A `tmdb:<id>` title must reach `imdb_base` whole: splitting it to
+                // `"tmdb"` made every synthetic-TMDB movie keyless (no marker lookup
+                // or warm ever fired for them). Other ids keep the first-segment
+                // shape (`tt…` with an addon suffix tail).
+                let base = if id.starts_with("tmdb:") {
+                    id.as_str()
+                } else {
+                    id.split(':').next().unwrap_or(id)
+                };
                 self.imdb_base(type_, base).map(|imdb| (imdb, None, None))
             }
             Ident::Episode { series, video } => {
@@ -6511,7 +6552,7 @@ impl Shim {
         budget_ms: u64,
     ) -> Option<crate::shim_introdb::Segments> {
         let (key, url) = self.introdb_target(ident, duration_ms)?;
-        if let Some(hit) = self.introdb.get(&key) {
+        if let Some(hit) = self.introdb.get_parsed(&key, duration_ms) {
             return hit;
         }
         if budget_ms == 0 {
@@ -6523,28 +6564,45 @@ impl Shim {
     }
 
     /// Start the background IntroDB+SkipDB warm for one playable item — detached, so
-    /// the read that triggers it (a movie detail open, or the episode click that
-    /// opens the source picker) never waits on the network and never blocks paint.
-    /// The play read later finds the settled hit, or joins the in-flight fetch
-    /// inside its marker deadline (see `warm_bounded_with` in the marker caches);
-    /// a play with no prior warm (Continue Watching straight to the player on a
-    /// cold process) still sync-fetches under that same deadline.
+    /// the read that triggers it (a movie/hero-episode detail open, or the episode
+    /// click that opens the source picker) never waits on the network. The play
+    /// read later finds the stored body (parsed under the probed duration), or joins
+    /// the in-flight fetch inside its marker deadline (see `warm_bounded_with` in
+    /// the marker caches); a play with no prior warm (Continue Watching straight to
+    /// the player on a cold process) still sync-fetches under that same deadline.
     ///
-    /// No-ops when both answers are already settled or already in flight (the
-    /// picker polls repeatedly). The warm parses under the caller's duration —
-    /// guessed for an episode (show runtime) — so it only ever STORES hits; a
-    /// definitive empty stays cold for the play read to settle with the probed
-    /// file's real duration.
+    /// Claims are taken SYNCHRONOUSLY here (`try_claim_owned`): a repeat call (picker
+    /// polls, detail re-opens) sees the key claimed/settled/warm-attempted and spawns
+    /// nothing — no check-then-spawn window. A definitive empty (404) from the warm
+    /// is remembered per session (`attempted`) instead of re-firing on every poll;
+    /// only the play read settles it, with the real duration. Bodies are stored raw,
+    /// so the warm's guessed duration (show runtime for an episode, row defaults
+    /// when the row carries none) can never poison acceptance at play.
     fn warm_markers_background(&self, ident: &Ident, duration_ms: i64) {
-        if duration_ms <= 0 || matches!(ident, Ident::Title { type_, .. } if is_series(type_)) {
+        if matches!(ident, Ident::Title { type_, .. } if is_series(type_)) {
             return;
         }
+        let duration_ms = if duration_ms > 0 {
+            duration_ms
+        } else {
+            match ident {
+                Ident::Episode { .. } => DEFAULT_EPISODE_MS,
+                Ident::Title { .. } => DEFAULT_MOVIE_MS,
+                Ident::Season { .. } => return,
+            }
+        };
         let intro = self
             .introdb_target(ident, duration_ms)
-            .filter(|(key, _)| self.introdb.get(key).is_none() && !self.introdb.is_claimed(key));
+            .filter(|(key, _)| {
+                self.introdb.get(key).is_none() && !self.introdb.warm_attempted(key)
+            })
+            .and_then(|(key, url)| self.introdb.try_claim_owned(&key).map(|c| (c, key, url)));
         let skip = self
             .skipdb_target(ident, duration_ms)
-            .filter(|(key, _)| self.skipdb.get(key).is_none() && !self.skipdb.is_claimed(key));
+            .filter(|(key, _)| {
+                self.skipdb.get(key).is_none() && !self.skipdb.warm_attempted(key)
+            })
+            .and_then(|(key, url)| self.skipdb.try_claim_owned(&key).map(|c| (c, key, url)));
         if intro.is_none() && skip.is_none() {
             return;
         }
@@ -6557,18 +6615,38 @@ impl Shim {
                 let _guard = guard;
                 // Each leg gets its own 3 s ceiling, sequentially on this detached
                 // thread; the play read joins whichever leg it needs inside its own
-                // shared deadline.
-                if let Some((key, url)) = intro {
-                    introdb.warm_background_bounded(key, url, duration_ms, 3_000);
+                // shared deadline. The claims move with the thread and release only
+                // after their bodies are stored.
+                if let Some((claim, key, url)) = intro {
+                    introdb.warm_background_with_claim(claim, key, url, duration_ms, 3_000);
                 }
-                if let Some((key, url)) = skip {
-                    credits.warm_background_bounded(key, url, duration_ms, 3_000);
+                if let Some((claim, key, url)) = skip {
+                    credits.warm_background_with_claim(claim, key, url, duration_ms, 3_000);
                 }
             })
             .is_err()
         {
             plx_base::eventlog::log("marker-warm: spawn refused; play read fetches cold");
         }
+    }
+
+    /// Whether either marker leg still needs its background warm (cold, unclaimed,
+    /// not warm-attempted) — the picker poll's cheap pre-check, so repeat polls
+    /// skip even the `row()` duration lookup. Key computation needs only the ident
+    /// (an IMDb join; `tt` episodes resolve locally, `tmdb:` joins hit the cached
+    /// external-ids map).
+    fn marker_warm_pending(&self, ident: &Ident) -> bool {
+        let Some((imdb, season, episode)) = self.skipdb_key(ident) else {
+            return false;
+        };
+        let key = format!("{imdb}|{season:?}|{episode:?}");
+        (!matches!(ident, Ident::Title { type_, .. } if is_series(type_))
+            && self.introdb.get(&key).is_none()
+            && !self.introdb.is_claimed(&key)
+            && !self.introdb.warm_attempted(&key))
+            || (self.skipdb.get(&key).is_none()
+                && !self.skipdb.is_claimed(&key)
+                && !self.skipdb.warm_attempted(&key))
     }
 
     /// Whether IntroDB's CACHED answer already carries an outro — no network leg, no
@@ -6587,7 +6665,7 @@ impl Shim {
         };
         let key = format!("{imdb}|{season:?}|{episode:?}");
         self.introdb
-            .get(&key)
+            .get_parsed(&key, duration_ms)
             .is_some_and(|hit| hit.is_some_and(|s| s.outro.is_some()))
     }
 
@@ -9633,14 +9711,17 @@ impl Shim {
             } else if warm
                 && probe_index.is_none()
                 && (!has_intro || !has_recap || !has_credits)
-                && matches!(ident, Ident::Title { ref type_, .. } if !is_series(type_))
+                && (matches!(ident, Ident::Title { ref type_, .. } if !is_series(type_))
+                    || matches!(ident, Ident::Episode { .. }))
             {
-                // A movie detail open: warm the crowd markers in the background so a
-                // later play reads hits instead of fetching cold on the decision read.
-                // Detached — this read publishes nothing and never waits. Episodes are
-                // deliberately not warmed here: which episode plays is decided at the
-                // episode click (the picker poll warms that one), and a show detail
-                // reading every episode's markers is the fd cascade of 2026-12-10.
+                // A movie detail open — or the ONE episode read a show detail page
+                // makes for its hero (on-deck/S1E1): warm the crowd markers in the
+                // background so a later play reads hits instead of fetching cold on
+                // the decision read. Detached — this read publishes nothing and
+                // never waits. Still bounded to the single episode the page itself
+                // chose to read: shelf/listing episode rows arrive with warm=false
+                // and never reach here, so no per-episode cascade can recur; any
+                // OTHER episode warms at its own click (the picker poll below).
                 self.warm_markers_background(&ident, duration);
             }
             if !markers.is_empty() {
@@ -11327,17 +11408,6 @@ impl Shim {
                 let Some(ident) = self.keys.ident(rk).or_else(|| synthetic_ident(rk)) else {
                     return Response::not_found();
                 };
-                // An episode click reaches this poll when the source picker opens:
-                // warm that episode's crowd markers in the background NOW, so the
-                // play that follows the pick reads settled hits (or joins the flight
-                // inside its marker deadline) instead of fetching cold at play time.
-                // Deduped inside `warm_markers_background` (settled or already in
-                // flight), so the repeat polls are no-ops after the first.
-                if matches!(ident, Ident::Episode { .. }) {
-                    let duration_ms =
-                        self.row(rk).and_then(|r| r["duration"].as_i64()).unwrap_or(0);
-                    self.warm_markers_background(&ident, duration_ms);
-                }
                 // `done` from `ranked` is authoritative: it is true when there is nothing to ask an
                 // addon for (a related show has no episode yet, or no slot could be started). The
                 // slot map cannot answer that — an absent slot must NOT read as "still loading".
@@ -11350,6 +11420,18 @@ impl Shim {
                 }
                 let Ranked { streams: ranked, subs, done, subs_done, subs_faulted, faulted, failed, retry_after_ms } =
                     self.ranked(rk, &ident, None, Duration::ZERO, false);
+                // An episode click reaches this poll when the source picker opens:
+                // warm that episode's crowd markers in the background NOW, so the
+                // play that follows the pick reads settled hits (or joins the flight
+                // inside its marker deadline) instead of fetching cold at play time.
+                // After `ranked` (the poll's actual answer) and deduped inside
+                // `warm_markers_background` (settled, claimed, or warm-attempted),
+                // so repeat polls are no-ops after the first.
+                if matches!(ident, Ident::Episode { .. }) && self.marker_warm_pending(&ident) {
+                    let duration_ms =
+                        self.row(rk).and_then(|r| r["duration"].as_i64()).unwrap_or(0);
+                    self.warm_markers_background(&ident, duration_ms);
+                }
                 // The sidecars ride the same answer: a play that starts before the subtitle addons
                 // finish (the deck's straight-to-player press) gets the late ones from the poll
                 // that reads this route instead of never seeing them. `complete` speaks only for
@@ -19992,7 +20074,9 @@ mod trailer_tests {
 
         drop(held_intro);
         drop(held_skip);
-        shim.warm_markers_background(&ident, 1_260_000);
+        // Through the real detail entry point (not a direct warm call): the second
+        // detail read must reach the background warm branch and claim a flight.
+        let _ = shim.item_probed_warm(rk, None, true).expect("a second detail row");
         // Spin-poll (never sleep): on a host where the fetch fails transport in
         // well under a millisecond, the claim window is shorter than any sleep
         // granularity — yielding keeps the check inside it.
@@ -20018,6 +20102,155 @@ mod trailer_tests {
         });
         let seg = shim.introdb_segments(&ident, 1_260_000, 3_000).expect("seeded segments");
         assert_eq!(seg.intro, Some((10_000, 20_000)));
+    }
+
+    /// The marker warm must never fire for a series row or a listing read: the
+    /// episode cascade this replaced started exactly there. Synchronous claims
+    /// make both negatives decidable the moment the calls return.
+    #[test]
+    fn marker_warm_never_fires_for_a_series_or_a_listing_read() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let series = Ident::Title { type_: "series".into(), id: "tt0944947".into() };
+        shim.warm_markers_background(&series, 3_600_000);
+        for key in ["tt0944947|None|None"] {
+            assert!(!shim.introdb.is_claimed(key) && shim.introdb.get(key).is_none(), "series warmed IntroDB");
+            assert!(!shim.skipdb.is_claimed(key) && shim.skipdb.get(key).is_none(), "series warmed SkipDB");
+        }
+
+        let movie = Ident::Title { type_: "movie".into(), id: "tt1254207".into() };
+        let rk = shim.keys.key_of(&movie);
+        let _ = shim.item_probed_warm(rk, None, false).expect("a listing row");
+        let key = "tt1254207|None|None";
+        assert!(
+            !shim.introdb.is_claimed(key) && shim.introdb.get(key).is_none() && !shim.introdb.warm_attempted(key),
+            "a listing read warmed IntroDB"
+        );
+        assert!(
+            !shim.skipdb.is_claimed(key) && shim.skipdb.get(key).is_none() && !shim.skipdb.warm_attempted(key),
+            "a listing read warmed SkipDB"
+        );
+    }
+
+    /// FakeBackend with one real `tt` series, so an episode ident can key marker
+    /// lookups (`tt…|Some(1)|Some(1)`) through the full detail-read path.
+    struct TtSeriesBackend;
+
+    impl Backend for TtSeriesBackend {
+        fn catalogs(&self) -> Vec<CatalogInfo> { crate::shim_fake::FakeBackend.catalogs() }
+        fn catalog_page(&self, key: &str, page: u32, genre: Option<&str>) -> Fetch<MetaPreview> {
+            crate::shim_fake::FakeBackend.catalog_page(key, page, genre)
+        }
+        fn search(&self, q: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
+            crate::shim_fake::FakeBackend.search(q)
+        }
+        fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
+            if type_ == "series" && id == "tt0944947" {
+                return Fetch::ok(vec![Meta {
+                    id: id.into(),
+                    type_: type_.into(),
+                    name: "Show".into(),
+                    runtime: Some("30 min".into()),
+                    videos: vec![plx_stremio::model::Video {
+                        id: "tt0944947:1:1".into(),
+                        title: Some("Episode".into()),
+                        season: Some(1),
+                        episode: Some(1),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }], 1, 1);
+            }
+            crate::shim_fake::FakeBackend.meta(type_, id)
+        }
+        fn streams(&self, type_: &str, id: &str, deadline: Duration, on_batch: &mut dyn FnMut(&[Stream])) -> Vec<Stream> {
+            crate::shim_fake::FakeBackend.streams(type_, id, deadline, on_batch)
+        }
+        fn subtitles(&self, type_: &str, id: &str) -> Vec<plx_stremio::model::Subtitle> {
+            crate::shim_fake::FakeBackend.subtitles(type_, id)
+        }
+        fn streams_fetch(
+            &self,
+            type_: &str,
+            id: &str,
+            deadline: Duration,
+            on_batch: &mut dyn FnMut(&[Stream]),
+        ) -> Fetch<Stream> {
+            crate::shim_fake::FakeBackend.streams_fetch(type_, id, deadline, on_batch)
+        }
+        fn subtitles_fetch(&self, type_: &str, id: &str) -> Fetch<plx_stremio::model::Subtitle> {
+            crate::shim_fake::FakeBackend.subtitles_fetch(type_, id)
+        }
+    }
+
+    /// Spin-poll (yield, never sleep) until a marker flight for `key` is claimed,
+    /// settled, or warm-attempted — the claim window can be under a millisecond
+    /// when the fetch fails transport fast.
+    fn marker_flight_engaged(shim: &Shim, key: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let engaged = shim.introdb.is_claimed(key)
+                || shim.skipdb.is_claimed(key)
+                || shim.introdb.get(key).is_some()
+                || shim.skipdb.get(key).is_some()
+                || shim.introdb.warm_attempted(key)
+                || shim.skipdb.warm_attempted(key);
+            if engaged {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// The one episode read a show detail page makes (its hero) warms that
+    /// episode's markers, so hero Play reads hits instead of fetching cold.
+    #[test]
+    fn a_hero_episode_detail_read_warms_its_markers() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(TtSeriesBackend),
+            Config::default(),
+        ));
+        let rk = shim.episode_key("tt0944947", "tt0944947:1:1");
+        let _ = shim.item_probed_warm(rk, None, true).expect("the hero episode row");
+        assert!(
+            marker_flight_engaged(&shim, "tt0944947|Some(1)|Some(1)"),
+            "the hero episode detail read warmed no marker flight"
+        );
+    }
+
+    /// An episode click reaches the marker warm through the real picker poll
+    /// route (`/nuvio/streams` with an Episode ident): the poll claims a flight
+    /// for that episode and still answers 200 without waiting on it.
+    #[test]
+    fn an_episode_picker_poll_warms_that_episodes_markers() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let ident = Ident::Episode {
+            series: "tt0944947".into(),
+            video: "tt0944947:1:1".into(),
+        };
+        let rk = shim.keys.key_of(&ident);
+        let poll = || Request {
+            method: "GET".into(),
+            path: "/nuvio/streams".into(),
+            query: HashMap::from([("ratingKey".into(), rk.0.to_string())]),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        assert_eq!(shim.handle(&poll()).status, 200);
+        assert!(
+            marker_flight_engaged(&shim, "tt0944947|Some(1)|Some(1)"),
+            "the picker poll warmed no marker flight for the episode"
+        );
+        // A repeat poll is answered the same way (pending check short-circuits).
+        assert_eq!(shim.handle(&poll()).status, 200);
     }
 }
 

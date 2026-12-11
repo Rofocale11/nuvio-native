@@ -11,25 +11,54 @@
 //! The read is public and credential-free. Nothing here writes to an account, and a failure is a
 //! missing answer, never a reason to change playback.
 
-use crate::shim_flight::{ClaimOutcome, Flight};
-use serde_json::Value;
-use std::collections::HashMap;
+use crate::shim_flight::{ClaimOutcome, Flight, OwnedClaim};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// One answer per title. `None` is a settled miss — just as valuable as a hit, because it keeps a
-/// title no one has submitted from being looked up on every metadata read. Fetches are
-/// single-flighted through `flight`: a background warm leads, and the play read joins
-/// that turn within its marker deadline instead of duplicating the GET.
+/// One answer per title, stored as the RAW reply body. `None` (inner) is a settled
+/// miss — just as valuable as a hit, because it keeps a title no one has submitted from
+/// being looked up on every metadata read. The body is stored unparsed: outro
+/// acceptance is duration-relative, and a background warm only knows a guessed
+/// duration, so the play read parses the stored body under the probed file's real
+/// duration. Fetches are single-flighted through `flight`: a background warm leads,
+/// and the play read joins that turn within its marker deadline instead of
+/// duplicating the GET.
 #[derive(Clone, Default)]
 pub struct CreditsCache {
-    answers: Arc<Mutex<HashMap<String, Option<(i64, i64)>>>>,
+    answers: Arc<Mutex<HashMap<String, Option<Vec<u8>>>>>,
+    /// Keys a background warm already asked and got a definitive empty (404) for:
+    /// remembered for the session so poll repeats and detail re-opens do not re-fire
+    /// the GET — without settling a miss, which only the play read may do.
+    attempted: Arc<Mutex<HashSet<String>>>,
     flight: Arc<Flight>,
 }
 
 impl CreditsCache {
-    pub fn get(&self, key: &str) -> Option<Option<(i64, i64)>> {
-        self.answers.lock().unwrap_or_else(|e| e.into_inner()).get(key).copied()
+    /// The raw stored answer: outer `None` = cold/unsettled, inner `None` = settled
+    /// miss, inner `Some(body)` = the definitive HTTP 200 body, unparsed.
+    pub fn get(&self, key: &str) -> Option<Option<Vec<u8>>> {
+        self.answers.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
+    }
+
+    /// [`get`](Self::get) parsed under `duration_ms` (the playing file's duration).
+    pub fn get_parsed(&self, key: &str, duration_ms: i64) -> Option<Option<(i64, i64)>> {
+        self.get(key).map(|raw| raw.and_then(|body| parse_outro(&body, duration_ms)))
+    }
+
+    /// Whether a background warm already earned a definitive empty for `key` this
+    /// session (see `attempted`): spawners skip re-firing the GET.
+    pub fn warm_attempted(&self, key: &str) -> bool {
+        self.attempted.lock().unwrap_or_else(|e| e.into_inner()).contains(key)
+    }
+
+    fn mark_warm_attempted(&self, key: &str) {
+        let mut a = self.attempted.lock().unwrap_or_else(|e| e.into_inner());
+        if a.len() > 512 {
+            a.clear();
+        }
+        a.insert(key.to_string());
     }
 
     /// Whether a fetch for `key` is currently in flight (a background warm), so a
@@ -38,10 +67,16 @@ impl CreditsCache {
         self.flight.is_claimed(key)
     }
 
+    /// Claim `key`'s flight turn without waiting (the spawner's synchronous dedup):
+    /// `Some` only when nobody leads it. See `Flight::try_claim_owned`.
+    pub fn try_claim_owned(&self, key: &str) -> Option<OwnedClaim> {
+        self.flight.try_claim_owned(key)
+    }
+
     /// Test-only: hold `key`'s flight turn the way a background warm would, so a
     /// pin can prove a second warm/read joins or skips instead of fetching.
     #[cfg(test)]
-    pub fn claim_for_test(&self, key: &str) -> Option<crate::shim_flight::OwnedClaim> {
+    pub fn claim_for_test(&self, key: &str) -> Option<OwnedClaim> {
         self.flight.try_claim_owned(key)
     }
 
@@ -49,10 +84,7 @@ impl CreditsCache {
     /// becomes a PMS marker. Production never calls this.
     #[cfg(test)]
     pub fn put_for_test(&self, key: String, value: Option<(i64, i64)>) {
-        self.answers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, value);
+        self.insert(key, value.map(|o| outro_body(o)));
     }
 
     /// The one fetch path (there is no async warm anymore): block once for the bounded
@@ -71,16 +103,14 @@ impl CreditsCache {
         duration_ms: i64,
         budget_ms: u64,
     ) -> Option<(i64, i64)> {
-        self.warm_bounded_with(key, url, duration_ms, budget_ms, true, fetch_within_outcome)
+        self.warm_bounded_with(key, url, duration_ms, budget_ms, true, fetch_within_outcome_raw)
     }
 
     /// [`warm_sync_bounded`](Self::warm_sync_bounded) for the background warm (detail
     /// open / episode click, off the paint path): the same single-flight fetch the
-    /// play read joins, but a definitive EMPTY answer is not stored — the warm works
-    /// from a guessed duration (the show's runtime for an episode), and outro
-    /// acceptance is duration-relative, so an empty parsed under the wrong duration
-    /// could settle a miss forever. The play read, holding the probed file's real
-    /// duration, re-fetches and settles it properly. Hits are stored as usual.
+    /// play read joins. The raw 200 body is stored unparsed (parsing happens at play
+    /// under the probed duration), but a definitive EMPTY (404) is only remembered
+    /// in `attempted` for the session, never settled as a miss by the warm.
     pub fn warm_background_bounded(
         &self,
         key: String,
@@ -88,7 +118,52 @@ impl CreditsCache {
         duration_ms: i64,
         budget_ms: u64,
     ) -> Option<(i64, i64)> {
-        self.warm_bounded_with(key, url, duration_ms, budget_ms, false, fetch_within_outcome)
+        self.warm_bounded_with(key, url, duration_ms, budget_ms, false, fetch_within_outcome_raw)
+    }
+
+    /// The background warm with a claim the SPAWNER took synchronously
+    /// ([`try_claim_owned`](Self::try_claim_owned)): fetches once under the claim,
+    /// stores the raw body (or marks a definitive empty attempted), and only then
+    /// releases the turn.
+    pub fn warm_background_with_claim(
+        &self,
+        claim: OwnedClaim,
+        key: String,
+        url: String,
+        duration_ms: i64,
+        budget_ms: u64,
+    ) -> Option<(i64, i64)> {
+        let outcome = fetch_within_outcome_raw(&url, duration_ms, budget_ms);
+        let parsed = self.store_outcome(&key, outcome, false, duration_ms);
+        drop(claim);
+        parsed
+    }
+
+    /// Store one fetch outcome and return it parsed under `duration_ms` (see
+    /// `SegmentsCache::store_outcome` in `shim_introdb` for the shared contract).
+    fn store_outcome(
+        &self,
+        key: &str,
+        outcome: Option<Option<Vec<u8>>>,
+        settle_empty: bool,
+        duration_ms: i64,
+    ) -> Option<(i64, i64)> {
+        match outcome {
+            Some(Some(body)) => {
+                let parsed = parse_outro(&body, duration_ms);
+                self.insert(key.to_string(), Some(body));
+                parsed
+            }
+            Some(None) => {
+                if settle_empty {
+                    self.insert(key.to_string(), None);
+                } else {
+                    self.mark_warm_attempted(key);
+                }
+                None
+            }
+            None => None,
+        }
     }
 
     /// The claim-loop core both bounded paths share (see `SegmentsCache`'s twin in
@@ -104,11 +179,11 @@ impl CreditsCache {
         fetch_fn: F,
     ) -> Option<(i64, i64)>
     where
-        F: Fn(&str, i64, u64) -> Option<Option<(i64, i64)>>,
+        F: Fn(&str, i64, u64) -> Option<Option<Vec<u8>>>,
     {
         let deadline = Instant::now() + Duration::from_millis(budget_ms);
         loop {
-            if let Some(hit) = self.get(&key) {
+            if let Some(hit) = self.get_parsed(&key, duration_ms) {
                 return hit;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -120,31 +195,27 @@ impl CreditsCache {
                     let left_ms =
                         deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
                     let outcome = fetch_fn(&url, duration_ms, left_ms);
-                    if let Some(answer) = outcome {
-                        if settle_empty || answer.is_some() {
-                            self.insert(key.clone(), answer);
-                        }
-                    }
+                    let parsed = self.store_outcome(&key, outcome, settle_empty, duration_ms);
                     drop(claim);
-                    return outcome.flatten();
+                    return parsed;
                 }
                 ClaimOutcome::Finished => continue,
-                ClaimOutcome::TimedOut => return self.get(&key).flatten(),
+                ClaimOutcome::TimedOut => return self.get_parsed(&key, duration_ms).flatten(),
             }
         }
     }
 
     /// Testable core of [`warm_sync_bounded`](Self::warm_sync_bounded): the injected
-    /// answer is definitive by construction, so it is always stored.
+    /// answer is definitive by construction, so it is always stored (as a raw body).
     pub fn warm_sync_with<F>(&self, key: String, url: String, duration_ms: i64, fetch_fn: F)
     where
         F: FnOnce(&str, i64) -> Option<(i64, i64)>,
     {
         let answer = fetch_fn(&url, duration_ms);
-        self.insert(key, answer);
+        self.insert(key, answer.map(outro_body));
     }
 
-    fn insert(&self, key: String, answer: Option<(i64, i64)>) {
+    fn insert(&self, key: String, answer: Option<Vec<u8>>) {
         let mut a = self.answers.lock().unwrap_or_else(|e| e.into_inner());
         if a.len() > 512 {
             a.clear();
@@ -164,7 +235,7 @@ pub fn lookup(
     duration_ms: i64,
     budget_ms: u64,
 ) -> Option<(i64, i64)> {
-    if let Some(hit) = cache.get(&key) {
+    if let Some(hit) = cache.get_parsed(&key, duration_ms) {
         return hit;
     }
     if budget_ms == 0 {
@@ -219,23 +290,49 @@ pub fn fetch_within(url: &str, duration_ms: i64, total_ms: u64) -> Option<(i64, 
     fetch_within_outcome(url, duration_ms, total_ms).flatten()
 }
 
-/// [`fetch_within`] keeping the two failure kinds apart: `Some(answer)` is definitive
-/// (inner `None` = no usable outro — worth caching as a settled miss), `None` is a
-/// transport failure, timeout or non-200 other than 404 (worth nothing — the next play
-/// retries). A 404 settles as definitive-empty: the title is simply not in SkipDB's
-/// database, and refetching it on every play earns nothing. A 200 whose body does not
-/// parse also settles empty — accepted: these are first-party JSON endpoints, and a
-/// truncated body caching empty beats refetching every play. Every outcome logs,
-/// mirroring `shim_introdb`'s fetch: a silent fetch here made the play read's SkipDB
-/// leg undiagnosable from the TV log (the owner saw seconds spent and `markers=0`,
-/// with nothing saying timeout vs 403 vs genuine no-data). A zero budget answers
-/// `None` without touching the network (the net layer reads `total_ms == 0` as no
-/// deadline at all, which a public caller here must never inherit).
+/// Serialize an outro back into a reply body for the test-seeding paths
+/// (`warm_sync_with`/`put_for_test`): the cache stores raw bodies, and a seeded
+/// outro must parse back to itself under any duration its bounds allow.
+fn outro_body(outro: (i64, i64)) -> Vec<u8> {
+    let body = json!({
+        "segments": {
+            "outro": {
+                "start_ms": outro.0, "end_ms": outro.1,
+                "match": "exact", "confidence": 1.0
+            }
+        }
+    });
+    serde_json::to_vec(&body).unwrap_or_default()
+}
+
+/// [`fetch_within`] keeping the two failure kinds apart, PARSED: `Some(answer)` is
+/// definitive (inner `None` = no usable outro — worth caching as a settled miss),
+/// `None` is a transport failure, timeout or non-200 other than 404 (worth nothing —
+/// the next play retries). Thin wrapper over [`fetch_within_outcome_raw`]; the
+/// caches store the raw body via the raw outcome.
 pub fn fetch_within_outcome(
     url: &str,
     duration_ms: i64,
     total_ms: u64,
 ) -> Option<Option<(i64, i64)>> {
+    fetch_within_outcome_raw(url, duration_ms, total_ms)
+        .map(|raw| raw.and_then(|body| parse_outro(&body, duration_ms)))
+}
+
+/// [`fetch_within_outcome`] without the parse: `Some(Some(body))` is a definitive
+/// HTTP 200 (stored raw; acceptance is duration-relative and re-judged at play
+/// time), `Some(None)` is a definitive 404, `None` is transport/timeout/non-200.
+/// Every outcome logs, mirroring `shim_introdb`'s fetch: a silent fetch here made
+/// the play read's SkipDB leg undiagnosable from the TV log (the owner saw seconds
+/// spent and `markers=0`, with nothing saying timeout vs 403 vs genuine no-data).
+/// A zero budget answers `None` without touching the network (the net layer reads
+/// `total_ms == 0` as no deadline at all, which a public caller here must never
+/// inherit).
+pub fn fetch_within_outcome_raw(
+    url: &str,
+    duration_ms: i64,
+    total_ms: u64,
+) -> Option<Option<Vec<u8>>> {
     if total_ms == 0 {
         return None;
     }
@@ -278,7 +375,7 @@ pub fn fetch_within_outcome(
         "skipdb: GET {url} -> {} bytes, outro={outro:?} (file {duration_ms} ms)",
         r.body.len()
     ));
-    Some(outro)
+    Some(Some(r.body.clone()))
 }
 
 /// The documented public read. `type=outro` keeps the reply small and avoids the other three
@@ -356,13 +453,23 @@ mod tests {
         use std::time::Duration;
         let cache = CreditsCache::default();
         let key = "tt0903747|Some(1)|Some(1)".to_string();
-        let empty = |_: &str, _: i64, _: u64| None;
+        // Definitive empty is Some(None) on the RAW outcome (a 404); plain None is a
+        // transport failure, which stores nothing regardless of settle_empty.
+        let empty = |_: &str, _: i64, _: u64| Some(None);
         assert_eq!(
             cache.warm_bounded_with(key.clone(), "http://unused".into(), 3_500_000, 3_000, false, empty),
             None
         );
         assert!(cache.get(&key).is_none(), "a background empty stays cold for the play read");
+        assert!(cache.warm_attempted(&key), "but is remembered, so spawners do not re-fire it");
+        assert_eq!(
+            cache.warm_bounded_with(key.clone(), "http://unused".into(), 3_500_000, 3_000, true, empty),
+            None
+        );
+        assert_eq!(cache.get(&key), Some(None), "the play path settles the definitive empty");
 
+        // Join phase on a fresh key (the empty phase above settled `key`).
+        let key = "tt0903747|Some(1)|Some(2)".to_string();
         let outro = (3_000_000i64, 3_500_000i64);
         let calls = Arc::new(AtomicUsize::new(0));
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -380,7 +487,7 @@ mod tests {
                     move |_, _, _| {
                         leader_calls.fetch_add(1, Ordering::SeqCst);
                         release_rx.recv().unwrap();
-                        Some(Some(outro))
+                        Some(Some(outro_body(outro)))
                     },
                 )
             });
@@ -402,14 +509,14 @@ mod tests {
                 true,
                 move |_, _, _| {
                     play_calls.fetch_add(1, Ordering::SeqCst);
-                    Some(Some((1, 2)))
+                    Some(Some(outro_body((1, 2))))
                 },
             );
             assert_eq!(leader.join().unwrap(), Some(outro));
             assert_eq!(joined, Some(outro), "the play read joins the warm's answer");
         });
         assert_eq!(calls.load(Ordering::SeqCst), 1, "one fetch served both callers");
-        assert_eq!(cache.get(&key), Some(Some(outro)));
+        assert_eq!(cache.get_parsed(&key, 3_500_000), Some(Some(outro)));
     }
 
     /// One-shot loopback HTTP responder for the status-boundary pins below.
@@ -464,8 +571,29 @@ mod tests {
                 200,
                 r#"{"segments":{"intro":null,"recap":null,"outro":null,"preview":null}}"#
             ),
-            (None, Some(None)),
-            "a 200 with no outro is a definitive miss"
+            (
+                None,
+                Some(Some(
+                    br#"{"segments":{"intro":null,"recap":null,"outro":null,"preview":null}}"#.to_vec()
+                ))
+            ),
+            "a 200 body is stored raw (parsing no-outro under this duration reads as a miss)"
         );
+
+        // The background wrapper on the same 404: cold in `answers`, remembered in
+        // `attempted` — spawners skip it, the play read settles it for real.
+        let cache = CreditsCache::default();
+        let key = "tt0903747|Some(1)|Some(1)".to_string();
+        assert_eq!(
+            cache.warm_background_bounded(
+                key.clone(),
+                serve_once(404, r#"{"error":"not found"}"#),
+                3_500_000,
+                3_000,
+            ),
+            None
+        );
+        assert!(cache.get(&key).is_none(), "a background 404 settles no miss");
+        assert!(cache.warm_attempted(&key), "but is remembered for the session");
     }
 }
