@@ -26,6 +26,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// The keyed single-flight registry. One per cache it fronts.
 #[derive(Default, Debug)]
@@ -80,6 +81,108 @@ impl Flight {
             done = gate.cv.wait(done).unwrap_or_else(|e| e.into_inner());
         }
         None
+    }
+
+    /// [`claim`](Self::claim) for a caller with its own deadline (the play read joining a
+    /// background marker warm): wait at most `timeout` for the current leader, then
+    /// report [`ClaimOutcome::TimedOut`] instead of parking past the caller's budget.
+    /// `Finished` means a leader's turn ended — re-read the cache, then claim again.
+    pub fn claim_timeout(&self, key: &str, timeout: Duration) -> ClaimOutcome<'_> {
+        let gate = {
+            let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+            match gates.get(key) {
+                Some(gate) => Arc::clone(gate),
+                None => {
+                    let gate = Arc::new(Gate::default());
+                    gates.insert(key.to_string(), Arc::clone(&gate));
+                    return ClaimOutcome::Led(Claim {
+                        flight: self,
+                        key: key.to_string(),
+                        gate,
+                    });
+                }
+            }
+        };
+        let deadline = Instant::now() + timeout;
+        let mut done = gate.done.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if *done {
+                return ClaimOutcome::Finished;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return ClaimOutcome::TimedOut;
+            };
+            if remaining.is_zero() {
+                return ClaimOutcome::TimedOut;
+            }
+            let (guard, timed_out) = gate
+                .cv
+                .wait_timeout(done, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            if timed_out.timed_out() && !*done {
+                return ClaimOutcome::TimedOut;
+            }
+        }
+    }
+
+    /// Whether a leader currently holds `key`'s turn. A peek, never a wait: warm
+    /// spawners check it to avoid launching a duplicate fetch behind one already
+    /// running (picker polls repeat every second or so).
+    pub fn is_claimed(&self, key: &str) -> bool {
+        self.gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
+    }
+
+    /// Take `key`'s turn without waiting, in an owned handle that can move to the
+    /// spawned worker that will do the fetch: `Some` only when nobody leads the key.
+    /// The caller claims synchronously (so a second spawner sees `is_claimed`
+    /// immediately) and moves the claim into the fetch thread.
+    pub fn try_claim_owned(self: &Arc<Self>, key: &str) -> Option<OwnedClaim> {
+        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        if gates.contains_key(key) {
+            return None;
+        }
+        let gate = Arc::new(Gate::default());
+        gates.insert(key.to_string(), Arc::clone(&gate));
+        Some(OwnedClaim {
+            flight: Arc::clone(self),
+            key: key.to_string(),
+            gate,
+        })
+    }
+}
+
+/// The result of [`Flight::claim_timeout`].
+pub enum ClaimOutcome<'a> {
+    /// This caller leads the key and must fetch (keep the claim until the result is stored).
+    Led(Claim<'a>),
+    /// The previous leader finished; re-read the cache and claim again if still empty.
+    Finished,
+    /// The caller's timeout expired while the leader was still fetching.
+    TimedOut,
+}
+
+/// An owned [`Claim`]: the same turn, held by an `Arc<Flight>` so it can move into a
+/// spawned fetch thread. Dropping it releases the waiters exactly as `Claim` does.
+pub struct OwnedClaim {
+    flight: Arc<Flight>,
+    key: String,
+    gate: Arc<Gate>,
+}
+
+impl Drop for OwnedClaim {
+    fn drop(&mut self) {
+        self.flight
+            .gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        let mut done = self.gate.done.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.gate.cv.notify_all();
     }
 }
 
@@ -172,6 +275,46 @@ mod tests {
 
     /// Distinct keys do not wait on each other — the prefetch of one card must never serialize
     /// behind another card's fetch.
+    /// A bounded waiter gives up at its timeout while the leader still holds the key,
+    /// reports `Finished` once the leader drops, and the next claim leads again. This
+    /// is the play read joining a background warm inside the marker deadline.
+    #[test]
+    fn claim_timeout_times_out_then_finishes() {
+        static FLIGHT: OnceLock<Flight> = OnceLock::new();
+        let flight = FLIGHT.get_or_init(Flight::default);
+        let key = "bounded-waiter";
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(move || {
+                let _turn = flight.claim(key).expect("the test is the first caller");
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            held_rx.recv().unwrap();
+            assert!(flight.is_claimed(key), "the leader holds the key");
+            let started = Instant::now();
+            assert!(
+                matches!(
+                    flight.claim_timeout(key, Duration::from_millis(60)),
+                    ClaimOutcome::TimedOut
+                ),
+                "a 60ms bounded wait must time out behind a held leader"
+            );
+            assert!(started.elapsed() >= Duration::from_millis(50), "the wait honoured its timeout");
+            release_tx.send(()).unwrap();
+            leader.join().unwrap();
+            // The gate is gone once the leader dropped; the next bounded claim leads.
+            assert!(
+                matches!(
+                    flight.claim_timeout(key, Duration::from_secs(1)),
+                    ClaimOutcome::Led(_)
+                ),
+                "after the leader drops, the next caller leads"
+            );
+        });
+    }
+
     #[test]
     fn distinct_keys_lead_at_the_same_time() {
         static FLIGHT: OnceLock<Flight> = OnceLock::new();

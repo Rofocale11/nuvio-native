@@ -70,6 +70,18 @@ recover. Line anchors below are snapshots — prefer the symbol when one drifts:
 | `Part.size`, `Part.duration`, `Media.duration` | `p.size`, `p.duration_ms` |
 | `Chapter[]` and `Marker[]` (intro / recap / credits) | `p.chapters` (all chapters read during the same probe) and markers in precedence order: a named chapter, then IntroDB (intro, recap and outro by IMDb id + aired-order S/E; the recap is its own `recap` marker with a "Skip Recap" pill, offered alongside the intro), then SkipDB `outro`, then the 10-second synthesized tail |
 
+Crowd markers are warmed in the background BEFORE play, never on the paint path: a movie
+detail open and an episode's source-picker open each start a detached, single-flight
+IntroDB+SkipDB fetch (hits only are stored — a warm parses under a guessed duration, and
+segment acceptance is duration-relative, so a definitive empty settles only on the play read
+with the probed file's real duration). The play read finds the settled hit, or joins the
+in-flight warm inside its shared 3 s marker deadline instead of duplicating the GET; a play
+with no prior warm (Continue Watching on a cold process) still sync-fetches under that same
+deadline. Listing and shelf reads warm nothing, and a show detail warms no episode markers —
+the episode is not chosen until its click. Slot stream/subtitle fetches likewise run ungated
+by the catalog permits: warm sites are structurally bounded (one title at a detail open, one
+episode at a click), and the permits remain for catalog fills only.
+
 Until the probe answers, label guesses are acceptable for the **detail page** only; a play must
 not start on guessed fields. The Nuvio route fetches this decision BEFORE queueing or
 planning playback, replaces the detail item with the probed item, and uses Original

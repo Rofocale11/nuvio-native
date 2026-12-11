@@ -6469,19 +6469,38 @@ impl Shim {
         Some((key, url))
     }
 
-    /// IntroDB answer from cache, or start ONE lookup for the kinds the file's chapters
-    /// did not supply. `skipdb_key` is the shared IMDb join key: a title without one is simply not
+    /// The owned `(cache key, url)` pair for `ident`'s IntroDB lookup, or `None` when
+    /// there is nothing to look up (no duration, a series row, no IMDb join key).
+    /// `skipdb_key` is the shared IMDb join key: a title without one is simply not
     /// looked up, because guessing an IMDb id would be worse than no answer.
+    fn introdb_target(&self, ident: &Ident, duration_ms: i64) -> Option<(String, String)> {
+        if duration_ms <= 0 {
+            return None;
+        }
+        // A show row is not playable and carries no markers; only its episodes (and films) do.
+        // Without this, a show detail would burn a movie-mode lookup on the series' IMDb id.
+        if matches!(ident, Ident::Title { type_, .. } if is_series(type_)) {
+            return None;
+        }
+        let (imdb, season, episode) = self.skipdb_key(ident)?;
+        let key = format!("{imdb}|{season:?}|{episode:?}");
+        let url = crate::shim_introdb::url(&imdb, season, episode);
+        Some((key, url))
+    }
+
+    /// IntroDB answer from cache, or start ONE lookup for the kinds the file's chapters
+    /// did not supply.
     ///
-    /// The play-path rule: the only caller is a decision/play read
+    /// The play-path rule: the caller is a decision/play read
     /// (`probe_index.is_some()`), which blocks once on the bounded GET so THIS read
     /// already carries the marker (recap/intro/outro) — a playing item's markers are
     /// read once, and the async ordering once left them empty. `budget_ms` is the
     /// caller's remaining share of the shared 3 s marker WALL deadline (SkipDB runs in
     /// parallel against the same deadline — see the play-read marker block below); zero
-    /// skips the fetch without caching a miss. A plain detail
-    /// read never calls this at all — markers are consumed only by the player, and
-    /// warming per opened title spent a thread + lookup on every detail visit.
+    /// skips the fetch without caching a miss. A background warm may already lead this
+    /// key (movie detail open / episode click — see
+    /// [`warm_markers_background`](Self::warm_markers_background)): the bounded fetch
+    /// then JOINS that flight inside the same budget instead of duplicating the GET.
     /// Cache hits and key-less titles log nothing: the per-call lines were pure volume
     /// on a step that runs per detail open. The one cold-key `warming` line and
     /// `fetch`'s own outcome line remain.
@@ -6491,29 +6510,65 @@ impl Shim {
         duration_ms: i64,
         budget_ms: u64,
     ) -> Option<crate::shim_introdb::Segments> {
-        if duration_ms <= 0 {
-            return None;
-        }
-        // A show row is not playable and carries no markers; only its episodes (and films) do.
-        // Without this, a show detail would burn a movie-mode lookup on the series' IMDb id.
-        if matches!(ident, Ident::Title { type_, .. } if is_series(type_)) {
-            return None;
-        }
-        let (imdb, season, episode) = match self.skipdb_key(ident) {
-            Some(k) => k,
-            None => return None,
-        };
-        let key = format!("{imdb}|{season:?}|{episode:?}");
+        let (key, url) = self.introdb_target(ident, duration_ms)?;
         if let Some(hit) = self.introdb.get(&key) {
             return hit;
         }
         if budget_ms == 0 {
             return None;
         }
-        let url = crate::shim_introdb::url(&imdb, season, episode);
         plx_base::eventlog::log(&format!("introdb: {key} warming {url}"));
         // synchronous-first-read under the shared marker deadline (see the doc comment).
         self.introdb.warm_sync_bounded(key, url, duration_ms, budget_ms)
+    }
+
+    /// Start the background IntroDB+SkipDB warm for one playable item — detached, so
+    /// the read that triggers it (a movie detail open, or the episode click that
+    /// opens the source picker) never waits on the network and never blocks paint.
+    /// The play read later finds the settled hit, or joins the in-flight fetch
+    /// inside its marker deadline (see `warm_bounded_with` in the marker caches);
+    /// a play with no prior warm (Continue Watching straight to the player on a
+    /// cold process) still sync-fetches under that same deadline.
+    ///
+    /// No-ops when both answers are already settled or already in flight (the
+    /// picker polls repeatedly). The warm parses under the caller's duration —
+    /// guessed for an episode (show runtime) — so it only ever STORES hits; a
+    /// definitive empty stays cold for the play read to settle with the probed
+    /// file's real duration.
+    fn warm_markers_background(&self, ident: &Ident, duration_ms: i64) {
+        if duration_ms <= 0 || matches!(ident, Ident::Title { type_, .. } if is_series(type_)) {
+            return;
+        }
+        let intro = self
+            .introdb_target(ident, duration_ms)
+            .filter(|(key, _)| self.introdb.get(key).is_none() && !self.introdb.is_claimed(key));
+        let skip = self
+            .skipdb_target(ident, duration_ms)
+            .filter(|(key, _)| self.skipdb.get(key).is_none() && !self.skipdb.is_claimed(key));
+        if intro.is_none() && skip.is_none() {
+            return;
+        }
+        let introdb = self.introdb.clone();
+        let credits = self.skipdb.clone();
+        let guard = self.worker_guard();
+        if std::thread::Builder::new()
+            .name("pmsshim-marker-warm".into())
+            .spawn(move || {
+                let _guard = guard;
+                // Each leg gets its own 3 s ceiling, sequentially on this detached
+                // thread; the play read joins whichever leg it needs inside its own
+                // shared deadline.
+                if let Some((key, url)) = intro {
+                    introdb.warm_background_bounded(key, url, duration_ms, 3_000);
+                }
+                if let Some((key, url)) = skip {
+                    credits.warm_background_bounded(key, url, duration_ms, 3_000);
+                }
+            })
+            .is_err()
+        {
+            plx_base::eventlog::log("marker-warm: spawn refused; play read fetches cold");
+        }
     }
 
     /// Whether IntroDB's CACHED answer already carries an outro — no network leg, no
@@ -9425,11 +9480,11 @@ impl Shim {
             }
             row["Media"] = Value::Array(media);
             // Fill whatever the file did not name. IntroDB/SkipDB markers are consumed only
-            // by the player, so they are fetched on the play read alone
-            // (`probe_index.is_some()`, synchronous-first-read): a plain detail read used
-            // to warm both asynchronously per title — a thread + network lookup for every
-            // item merely opened, never played. They publish the same PMS Marker shape
-            // as a chapter.
+            // by the player, but they are WARMED in the background earlier — a movie at
+            // detail open (the `else if` below), an episode when its source picker opens
+            // (`/nuvio/streams`) — so the play read usually finds the settled hit and
+            // never waits on the network. A cold play read still sync-fetches under the
+            // shared deadline. They publish the same PMS Marker shape as a chapter.
             let duration = row["duration"].as_i64().unwrap_or(0);
             // One shared 3 s WALL deadline for the play read's crowd-sourced markers:
             // IntroDB and SkipDB are independent lookups, so they run IN PARALLEL
@@ -9566,6 +9621,18 @@ impl Shim {
                         }));
                     }
                 }
+            } else if warm
+                && probe_index.is_none()
+                && (!has_intro || !has_recap || !has_credits)
+                && matches!(ident, Ident::Title { ref type_, .. } if !is_series(type_))
+            {
+                // A movie detail open: warm the crowd markers in the background so a
+                // later play reads hits instead of fetching cold on the decision read.
+                // Detached — this read publishes nothing and never waits. Episodes are
+                // deliberately not warmed here: which episode plays is decided at the
+                // episode click (the picker poll warms that one), and a show detail
+                // reading every episode's markers is the fd cascade of 2026-12-10.
+                self.warm_markers_background(&ident, duration);
             }
             if !markers.is_empty() {
                 row["Marker"] = json!(markers);
@@ -10767,8 +10834,18 @@ impl Shim {
                                 // from. Non-blocking (`slot()` never waits on addons), and
                                 // deduped by the slot map + `STREAM_TTL`.
                                 self.warm_synthetic_streams(key);
+                                let row = self.tmdb_details_row(&details, key);
+                                // Same background marker warm as an addon movie's
+                                // detail open (see `item_probed_warm`): this branch
+                                // never reaches it, and a Related-movie play would
+                                // otherwise fetch IntroDB/SkipDB cold at play time.
+                                if let Some(ident) = synthetic_ident(key) {
+                                    let duration_ms =
+                                        row["duration"].as_i64().unwrap_or(0);
+                                    self.warm_markers_background(&ident, duration_ms);
+                                }
                                 Response::json(&container(json!({
-                                    "Metadata": [self.tmdb_details_row(&details, key)]
+                                    "Metadata": [row]
                                 })))
                             }
                             Err(error) => Response::json_status(
@@ -11241,6 +11318,17 @@ impl Shim {
                 let Some(ident) = self.keys.ident(rk).or_else(|| synthetic_ident(rk)) else {
                     return Response::not_found();
                 };
+                // An episode click reaches this poll when the source picker opens:
+                // warm that episode's crowd markers in the background NOW, so the
+                // play that follows the pick reads settled hits (or joins the flight
+                // inside its marker deadline) instead of fetching cold at play time.
+                // Deduped inside `warm_markers_background` (settled or already in
+                // flight), so the repeat polls are no-ops after the first.
+                if matches!(ident, Ident::Episode { .. }) {
+                    let duration_ms =
+                        self.row(rk).and_then(|r| r["duration"].as_i64()).unwrap_or(0);
+                    self.warm_markers_background(&ident, duration_ms);
+                }
                 // `done` from `ranked` is authoritative: it is true when there is nothing to ask an
                 // addon for (a related show has no episode yet, or no slot could be started). The
                 // slot map cannot answer that — an absent slot must NOT read as "still loading".
@@ -19836,13 +19924,16 @@ mod trailer_tests {
         assert_eq!(entries.load(Ordering::SeqCst), 1);
     }
 
-    /// The play-only marker gate (`a02608baa`), pinned: a plain detail read
-    /// (`probe_index=None`) must not fetch IntroDB or SkipDB at all — both caches
-    /// stay untouched (outer `None`, not even a settled miss) — and a zero marker
-    /// budget fetches nothing and caches nothing. The play path's publish side is
-    /// pinned by the seeded-cache marker tests above.
+    /// Movie detail reads warm IntroDB/SkipDB in the BACKGROUND (never blocking the
+    /// read, publishing nothing on it), so the play read finds settled hits instead
+    /// of fetching cold. Pinned here: with both flights already held (a warm in
+    /// flight), the detail read returns promptly, publishes no crowd markers, starts
+    /// no second fetch, and the caches stay cold; a zero marker budget still fetches
+    /// nothing. With the flights free, `warm_markers_background` claims them (the
+    /// detached warm is in flight). The join/settle rules themselves are pinned in
+    /// the marker caches' own tests.
     #[test]
-    fn a_plain_detail_read_warms_no_introdb_or_skipdb_markers() {
+    fn a_movie_detail_read_warms_markers_in_background_without_blocking() {
         let shim = Arc::new(Shim::new(
             Arc::new(crate::shim_fake::FakeBackend),
             Config::default(),
@@ -19854,15 +19945,38 @@ mod trailer_tests {
         let rk = shim.keys.key_of(&ident);
         let key = "tt1254207|None|None";
 
+        let held_intro = shim.introdb.claim_for_test(key).expect("introdb flight free");
+        let held_skip = shim.skipdb.claim_for_test(key).expect("skipdb flight free");
+        let started = Instant::now();
         let (row, _, _) = shim.item_probed_warm(rk, None, true).expect("a detail row");
+        assert!(started.elapsed() < Duration::from_secs(1), "the detail read never waits on the warm");
         assert!(row.get("Marker").is_none(), "a detail read publishes no crowd markers: {row}");
-        assert!(shim.introdb.get(key).is_none(), "a detail read must not fetch IntroDB");
-        assert!(shim.skipdb.get(key).is_none(), "a detail read must not fetch SkipDB");
+        assert!(shim.introdb.get(key).is_none(), "no fetch settled behind the held flight");
+        assert!(shim.skipdb.get(key).is_none(), "no fetch settled behind the held flight");
 
         assert_eq!(shim.introdb_segments(&ident, 1_260_000, 0), None, "zero budget fetches nothing");
         assert_eq!(shim.skipdb_credits(&ident, 1_260_000, 0), None, "zero budget fetches nothing");
         assert!(shim.introdb.get(key).is_none(), "a zero-budget skip caches no miss");
         assert!(shim.skipdb.get(key).is_none(), "a zero-budget skip caches no miss");
+
+        drop(held_intro);
+        drop(held_skip);
+        shim.warm_markers_background(&ident, 1_260_000);
+        // Spin-poll (never sleep): on a host where the fetch fails transport in
+        // well under a millisecond, the claim window is shorter than any sleep
+        // granularity — yielding keeps the check inside it.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let warming = shim.introdb.is_claimed(key)
+                || shim.skipdb.is_claimed(key)
+                || shim.introdb.get(key).is_some()
+                || shim.skipdb.get(key).is_some();
+            if warming {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the background warm claimed a marker flight");
+            std::thread::yield_now();
+        }
 
         // A seeded cache still publishes through the play-path reader, no network.
         shim.introdb.warm_sync_with(key.to_owned(), "http://unused".into(), 1_260_000, |_, _| {

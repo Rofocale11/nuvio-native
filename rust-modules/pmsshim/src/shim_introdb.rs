@@ -12,9 +12,11 @@
 //! IntroDB's `post_credits` is deliberately
 //! not modelled: strict PMS has only `intro`, `credits`, and `commercial` marker kinds.
 
+use crate::shim_flight::{ClaimOutcome, Flight};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The three segments the player can act on. `recap` is published as its own
 /// `recap` marker so Nuvio can offer a distinct "Skip Recap" pill; strict PMS knows only `intro`,
@@ -34,15 +36,32 @@ impl Segments {
 }
 
 /// One answer per IMDb key. `None` is a settled miss — just as valuable as a hit, because it keeps
-/// a title nobody has timed from being looked up on every metadata read.
-#[derive(Default)]
+/// a title nobody has timed from being looked up on every metadata read. Fetches are
+/// single-flighted through `flight`: a background warm (detail open / episode click)
+/// leads, and the play read joins that turn within its marker deadline instead of
+/// launching a second, duplicate GET for the same key.
+#[derive(Clone, Default)]
 pub struct SegmentsCache {
     answers: Arc<Mutex<HashMap<String, Option<Segments>>>>,
+    flight: Arc<Flight>,
 }
 
 impl SegmentsCache {
     pub fn get(&self, key: &str) -> Option<Option<Segments>> {
         self.answers.lock().unwrap_or_else(|e| e.into_inner()).get(key).copied()
+    }
+
+    /// Whether a fetch for `key` is currently in flight (a background warm), so a
+    /// spawner can skip launching a duplicate behind it. See `Flight::is_claimed`.
+    pub fn is_claimed(&self, key: &str) -> bool {
+        self.flight.is_claimed(key)
+    }
+
+    /// Test-only: hold `key`'s flight turn the way a background warm would, so a
+    /// pin can prove a second warm/read joins or skips instead of fetching.
+    #[cfg(test)]
+    pub fn claim_for_test(&self, key: &str) -> Option<crate::shim_flight::OwnedClaim> {
+        self.flight.try_claim_owned(key)
     }
 
     /// Seed an answer without a network worker, so the routing test can prove that a cached
@@ -55,20 +74,33 @@ impl SegmentsCache {
             .insert(key, value);
     }
 
-    /// The one fetch path (there is no async warm anymore): blocks once for the bounded
-    /// GET, stores either a hit or a settled miss, and returns; the caller re-reads
-    /// [`get`](Self::get). Used on the play read so a cold key still publishes its markers
-    /// (recap/intro/outro) on the SAME read — the old async ordering left a playing item's
-    /// markers empty before IntroDB answered. Production calls
+    /// The one fetch path: blocks once for the bounded GET, stores either a hit or a
+    /// settled miss, and returns; the caller re-reads [`get`](Self::get). Used on the
+    /// play read so a cold key still publishes its markers (recap/intro/outro) on the
+    /// SAME read — the old async ordering left a playing item's markers empty before
+    /// IntroDB answered. Production calls
     /// [`warm_sync_bounded`](Self::warm_sync_bounded) under the shared marker budget;
     /// tests inject `fetch_fn` via [`warm_sync_with`](Self::warm_sync_with).
     pub fn warm_sync(&self, key: String, url: String, duration_ms: i64) {
-        // Through the outcome split like the bounded path: a refusal or non-200 must
-        // not settle as a miss here either (this used to route the flattened `fetch`
-        // through `warm_sync_with`, which stores whatever it is handed).
-        if let Some(definitive) = fetch_within_outcome(&url, duration_ms, 5_000) {
-            self.insert(key, definitive);
-        }
+        let _ = self.warm_bounded_with(key, url, duration_ms, 5_000, true, fetch_within_outcome);
+    }
+
+    /// [`warm_sync_bounded`](Self::warm_sync_bounded) for the background warm (detail
+    /// open / episode click, off the paint path): the same single-flight fetch the
+    /// play read joins, but a definitive EMPTY answer is not stored — the warm works
+    /// from a guessed duration (meta runtime, or the show's runtime for an episode),
+    /// and segment acceptance is duration-relative, so an empty parsed under the
+    /// wrong duration could settle a miss forever. The play read, holding the probed
+    /// file's real duration, re-fetches and settles it properly. Hits (absolute
+    /// timestamps) are stored as usual.
+    pub fn warm_background_bounded(
+        &self,
+        key: String,
+        url: String,
+        duration_ms: i64,
+        budget_ms: u64,
+    ) -> Option<Segments> {
+        self.warm_bounded_with(key, url, duration_ms, budget_ms, false, fetch_within_outcome)
     }
 
     /// [`warm_sync`](Self::warm_sync) under a caller's remaining time budget: the play
@@ -76,8 +108,12 @@ impl SegmentsCache {
     /// is left at call time. A definitive HTTP 200 (answer or confirmed-empty) is
     /// stored; a transport failure or timeout stores NOTHING, so the next play retries
     /// with a fresh budget instead of keeping a miss one slow handshake earned. A
-    /// budget of zero never reaches here (the caller skips the fetch rather than
-    /// caching a miss it did not earn).
+    /// budget of zero fetches nothing and caches nothing.
+    ///
+    /// Single-flight: if a background warm already leads this key, the play read
+    /// joins its turn within the same budget (the deadline is tracked here, so the
+    /// join plus a possible own fetch never outlive `budget_ms`) instead of paying
+    /// for a second duplicate GET.
     pub fn warm_sync_bounded(
         &self,
         key: String,
@@ -85,12 +121,50 @@ impl SegmentsCache {
         duration_ms: i64,
         budget_ms: u64,
     ) -> Option<Segments> {
-        let outcome = fetch_within_outcome(&url, duration_ms, budget_ms);
-        let answer = outcome.flatten();
-        if let Some(definitive) = outcome {
-            self.insert(key, definitive);
+        self.warm_bounded_with(key, url, duration_ms, budget_ms, true, fetch_within_outcome)
+    }
+
+    /// The claim-loop core both bounded paths share. `fetch_fn(url, duration_ms,
+    /// budget_ms)` returns the outcome split ([`fetch_within_outcome`]'s shape);
+    /// `settle_empty` decides whether a definitive empty stores a settled miss.
+    fn warm_bounded_with<F>(
+        &self,
+        key: String,
+        url: String,
+        duration_ms: i64,
+        budget_ms: u64,
+        settle_empty: bool,
+        fetch_fn: F,
+    ) -> Option<Segments>
+    where
+        F: Fn(&str, i64, u64) -> Option<Option<Segments>>,
+    {
+        let deadline = Instant::now() + Duration::from_millis(budget_ms);
+        loop {
+            if let Some(hit) = self.get(&key) {
+                return hit;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            match self.flight.claim_timeout(&key, remaining) {
+                ClaimOutcome::Led(claim) => {
+                    let left_ms =
+                        deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+                    let outcome = fetch_fn(&url, duration_ms, left_ms);
+                    if let Some(answer) = outcome {
+                        if settle_empty || answer.is_some() {
+                            self.insert(key.clone(), answer);
+                        }
+                    }
+                    drop(claim);
+                    return outcome.flatten();
+                }
+                ClaimOutcome::Finished => continue,
+                ClaimOutcome::TimedOut => return self.get(&key).flatten(),
+            }
         }
-        answer
     }
 
     /// Testable core of [`warm_sync`](Self::warm_sync): `fetch_fn(url, duration_ms)` produces the
@@ -357,6 +431,85 @@ mod tests {
             "the bounded fetch overran its budget ({:?})",
             started.elapsed()
         );
+    }
+
+    /// A background warm must not settle a definitive empty: it parses under a guessed
+    /// duration, and segment acceptance is duration-relative, so an empty there could
+    /// poison the title for the session. The play path (real probed duration) settles
+    /// the same empty properly.
+    #[test]
+    fn a_background_warm_caches_no_empty_but_the_play_path_settles_it() {
+        let cache = SegmentsCache::default();
+        let key = "tt1254207|None|None".to_string();
+        let empty = |_: &str, _: i64, _: u64| Some(None);
+        assert_eq!(
+            cache.warm_bounded_with(key.clone(), "http://unused".into(), 5_000_000, 3_000, false, empty),
+            None
+        );
+        assert!(cache.get(&key).is_none(), "a background empty stays cold for the play read");
+        assert_eq!(
+            cache.warm_bounded_with(key.clone(), "http://unused".into(), 5_000_000, 3_000, true, empty),
+            None
+        );
+        assert_eq!(cache.get(&key), Some(None), "the play path settles the definitive empty");
+    }
+
+    /// The play read joins a background warm's flight instead of fetching twice: the
+    /// gated leader holds the key, the play-side call waits on the claim (inside its
+    /// budget), and both come back with the leader's one answer.
+    #[test]
+    fn the_play_read_joins_a_background_warm_without_a_second_fetch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let cache = SegmentsCache::default();
+        let key = "tt0411008|Some(2)|Some(2)".to_string();
+        let seg = Segments { intro: Some((10_000, 20_000)), ..Default::default() };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let leader_cache = cache.clone();
+            let leader_calls = Arc::clone(&calls);
+            let leader_key = key.clone();
+            let leader = scope.spawn(move || {
+                leader_cache.warm_bounded_with(
+                    leader_key,
+                    "http://unused".into(),
+                    2_551_572,
+                    3_000,
+                    false,
+                    move |_, _, _| {
+                        leader_calls.fetch_add(1, Ordering::SeqCst);
+                        release_rx.recv().unwrap();
+                        Some(Some(seg))
+                    },
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !cache.is_claimed(&key) {
+                assert!(Instant::now() < deadline, "the background leader never claimed the key");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let play_calls = Arc::clone(&calls);
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                release_tx.send(()).unwrap();
+            });
+            let joined = cache.warm_bounded_with(
+                key.clone(),
+                "http://unused-other".into(),
+                2_551_572,
+                3_000,
+                true,
+                move |_, _, _| {
+                    play_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(Some(Segments::default()))
+                },
+            );
+            assert_eq!(leader.join().unwrap(), Some(seg), "the background warm returns its answer");
+            assert_eq!(joined, Some(seg), "the play read joins the warm's answer");
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one fetch served both callers");
+        assert_eq!(cache.get(&key), Some(Some(seg)), "and the answer is cached");
     }
 
     /// One-shot loopback HTTP responder for the status-boundary pins below.
