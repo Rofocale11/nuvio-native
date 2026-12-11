@@ -846,15 +846,22 @@ pub fn tick_load(feed: &mut FeedResources, mt: &MainThread, now: u32,
         // before AAC is present produced silent initial playback that recovered only after a seek
         // (the seek path already primed both lanes). Progressive initial play keeps its proven
         // immediate-start behavior.
+        // Fork Nuvio: the one-gate startup contract (924ff0274, PLAYBACK.md): Play and
+        // Resume both hold until Starfish has accepted the profile's depth. A fresh
+        // foreground film load (Initial profile) primes like a resume instead of
+        // issuing Play at loadCompleted and ramping in front of the viewer; seek
+        // reloads and previews keep their existing starts.
+        let prime_first = prime_before_play(eng.rebase_pending, segmented_hls)
+            || eng.prime_profile == crate::prime_profile::PrimeProfile::Initial;
         if eng.startup_controlled {
-            // The common runner owns the first Play. A progressive source is ready to issue it
-            // immediately; a seek or segmented stream still waits for the existing prime proof.
-            eng.startup_immediate_play = !prime_before_play(eng.rebase_pending, segmented_hls);
+            // The common runner owns the first Play. A seek, a segmented stream and a
+            // fresh film load wait for the prime proof; a preview issues it immediately.
+            eng.startup_immediate_play = !prime_first;
             eng.prime_play = true;
             if !eng.startup_immediate_play {
                 log("SMP loadCompleted (priming before Play)");
             }
-        } else if prime_before_play(eng.rebase_pending, segmented_hls) {
+        } else if prime_first {
             eng.prime_play = true;
             log("SMP loadCompleted (priming before Play)");
         } else {

@@ -3943,8 +3943,17 @@ mod flight_tests {
             }
         }
         let log = plx_base::eventlog::with_private_log(|| {
-            rig.frame();
-            assert_ne!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error, "the watchdog only armed");
+            // Fork Nuvio: a fresh film load now primes before Play (the one-gate
+            // contract), so drive the rig through the prime gate — Play issued —
+            // before the stall clock runs. Priming itself is not the stall.
+            let plays_before = plx_play_feed::ffi_host::play_calls_for_test();
+            for _ in 0..100 {
+                rig.frame();
+                assert_ne!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error, "priming is not a stall");
+                if plx_play_feed::ffi_host::play_calls_for_test() > plays_before {
+                    break;
+                }
+            }
             rig.frame();
             assert_ne!(crate::player::state(&rig.ps), crate::player::PlaybackState::Error, "accepted progress is not a stall");
             rig.now += NATIVE_AUDIO_STALL_MS + 100;

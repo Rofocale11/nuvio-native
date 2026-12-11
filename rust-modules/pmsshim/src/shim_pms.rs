@@ -1093,13 +1093,10 @@ impl TmdbState {
     }
 }
 
-/// Torrent-warm dedup state, grouped: info hashes whose remembered torrent
-/// this process already warmed (repeated detail reads must not spawn a
-/// `p2p-warm` thread per read; 64-entry clear-at-cap shape) and, in tests,
-/// the spawn counter the dedup test pins. Methods stay on `Shim` this
-/// slice; this struct owns only state.
+/// Test-only remembered-torrent warm state: the spawn counter the warm
+/// tests pin. Production keeps no dedup state (see
+/// `warm_remembered_torrent`): every warm call spawns, as in v0.1.2.
 struct TorrentWarmState {
-    torrent_warm_once: Mutex<std::collections::HashSet<String>>,
     /// `p2p-warm` threads spawned in tests (production never reads it).
     #[cfg(test)]
     torrent_warm_spawns: std::sync::atomic::AtomicUsize,
@@ -1108,7 +1105,6 @@ struct TorrentWarmState {
 impl TorrentWarmState {
     fn new() -> Self {
         TorrentWarmState {
-            torrent_warm_once: Mutex::new(std::collections::HashSet::new()),
             #[cfg(test)]
             torrent_warm_spawns: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -1179,8 +1175,8 @@ pub struct Shim {
     /// caches, resolver). See `shim_trailer::TrailerState` for the per-field
     /// rationale that used to live here.
     trailers: crate::shim_trailer::TrailerState,
-    /// Torrent-warm dedup set and its test spawn counter (see
-    /// `TorrentWarmState`).
+    /// Test-only torrent-warm spawn counter (see `TorrentWarmState`).
+    #[cfg_attr(not(test), allow(dead_code))]
     torrent_warm_state: TorrentWarmState,
     /// SkipDB outro timestamps, warmed off the metadata path and cached for the
     /// process. A chapter from the file always wins; this is the fallback for chapter-less rips.
@@ -11392,18 +11388,18 @@ impl Shim {
         }
         let ih = hash.to_ascii_lowercase();
         let tag = ih[..12].to_string();
-        // Once per info hash per process (the `trailer_warm` insert-if-absent
-        // shape): every detail read of a resumable torrent used to spawn a
-        // `p2p-warm` thread, an engine open and an event-log line, long after
-        // the swarm was already dialling. A repeat is a cheap `true` — the
-        // swarm is warming/warmed — with no spawn and no log line.
-        if !self.claim_torrent_warm(&ih) {
-            return true;
-        }
+        // Every call spawns — the v0.1.2 behaviour, restored. The Dec 9
+        // once-per-process dedup claim broke cold resume: player exit stops
+        // the engine and removes every torrent (`stop_background`), so the
+        // claim outlived its swarm and every later detail read skipped the
+        // spawn over a closed engine, reopening the torrent only at click
+        // time with peers still dialling (dev-set log: one `sbengine: warm`
+        // line against three `engine stopped` lines). An engine `open` on
+        // an already-warming swarm is a cheap no-op; the spawn per read is
+        // the price of the swarm being dialled before Play.
         #[cfg(test)]
         self.torrent_warm_state.torrent_warm_spawns
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let claim_key = ih.clone();
         let guard = self.worker_guard();
         let spawned = std::thread::Builder::new()
             .name("p2p-warm".into())
@@ -11422,31 +11418,7 @@ impl Shim {
                     }
                 ));
             });
-        match spawned {
-            Ok(_) => true,
-            Err(_) => {
-                self.torrent_warm_state.torrent_warm_once
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&claim_key);
-                false
-            }
-        }
-    }
-
-    /// Claim the one warm for `ih` (full lowercase info hash). `true` for the
-    /// first caller only. Bounded like `trailer_warm`: at 64 remembered
-    /// hashes the set clears (a hash warmed again after that simply re-warms
-    /// once more — the engine open is a no-op for an open swarm).
-    fn claim_torrent_warm(&self, ih: &str) -> bool {
-        let mut g = self.torrent_warm_state.torrent_warm_once.lock().unwrap_or_else(|e| e.into_inner());
-        if g.contains(ih) {
-            return false;
-        }
-        if g.len() > 64 {
-            g.clear();
-        }
-        g.insert(ih.to_string())
+        spawned.is_ok()
     }
 
     fn catalog_listing(
@@ -19771,10 +19743,12 @@ mod trailer_tests {
         );
     }
 
-    /// Slice 6 C: repeated remembered-torrent warms spawn one `p2p-warm`
-    /// thread per info hash; a different hash warms its own.
+    /// Every remembered-torrent warm spawns its own `p2p-warm` thread —
+    /// the v0.1.2 behaviour. No dedup claim may outlive its swarm: player
+    /// exit removes every torrent, so a claimed hash would skip the spawn
+    /// over a closed engine and reopen the swarm only at click time.
     #[test]
-    fn repeated_torrent_warm_spawns_once_per_info_hash() {
+    fn every_remembered_torrent_warm_spawns_its_own_thread() {
         let cfg = Config { p2p_enabled: true, ..Config::default() };
         let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), cfg));
         let rk = shim.keys.key_of(&Ident::Title {
@@ -19791,13 +19765,13 @@ mod trailer_tests {
                 ..Default::default()
             },
         );
-        assert!(shim.warm_remembered_torrent(rk), "first warm claims");
-        assert!(shim.warm_remembered_torrent(rk), "repeat is a cheap warmed true");
+        assert!(shim.warm_remembered_torrent(rk), "first warm spawns");
+        assert!(shim.warm_remembered_torrent(rk), "a repeat spawns again, claim-free");
         assert!(shim.warm_remembered_torrent(rk));
         assert_eq!(
             shim.torrent_warm_state.torrent_warm_spawns.load(Ordering::Relaxed),
-            1,
-            "one spawn per info hash"
+            3,
+            "one spawn per warm call, same hash or not"
         );
         shim.watch_sync.watch.set_last_stream(
             rk,
@@ -19810,7 +19784,7 @@ mod trailer_tests {
         assert!(shim.warm_remembered_torrent(rk));
         assert_eq!(
             shim.torrent_warm_state.torrent_warm_spawns.load(Ordering::Relaxed),
-            2,
+            4,
             "a different torrent warms its own swarm"
         );
         let _ = hash;

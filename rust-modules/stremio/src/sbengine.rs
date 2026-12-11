@@ -462,9 +462,11 @@ pub fn resolve_stream(magnet: &str, ih: &str, preferred_idx: Option<u32>, timeou
     resolve_stream_with_hint(magnet, ih, preferred_idx, timeout_ms, false)
 }
 
-/// `resolve_stream`, with an explicit `skip_prebuffer` hint. A durable content-keyed probe-cache
-/// hit already proves the container can be read, so the caller can skip the short engine
-/// prebuffer wait; this does not skip metadata, stream readiness, probing, or refusal.
+/// `resolve_stream`, with an explicit `skip_prebuffer` hint. Retained for the
+/// caller's durable probe-cache verdict, but it no longer skips the prebuffer
+/// wait (the 924ff0274 chain: buffer 1 MiB, then serve); only a same-hash
+/// retry skips. This does not skip metadata, stream readiness, probing, or
+/// refusal.
 pub fn resolve_stream_with_hint(
     magnet: &str,
     ih: &str,
@@ -630,7 +632,7 @@ fn resolve_open(
     season: Option<i64>,
     episode: Option<i64>,
     timeout_ms: u64,
-    skip_prebuffer_hint: bool,
+    _skip_prebuffer_hint: bool,
 ) -> Result<String, String> {
     let started = std::time::Instant::now();
     let deadline = started + std::time::Duration::from_millis(timeout_ms);
@@ -671,14 +673,22 @@ fn resolve_open(
                 let url = url_trim(&buf);
                 let url_wait = started.elapsed();
                 let restored = was_restored(ih);
-                let prebuffer = if retry_same || restored || skip_prebuffer_hint {
+                // The 924ff0274 startup chain: the engine buffers 1 MiB before
+                // the URL is served, every resolve except a same-hash retry
+                // whose stream is already open. A restored swarm or a
+                // probe-cache hit does not skip the wait — the cache covers
+                // the decision, not playback staging, and skipping it served
+                // zero-byte URLs into the demuxer's probe segment on a cold
+                // swarm (dev-set log: `prebuffer skipped (same torrent)` on
+                // every restored resume).
+                let prebuffer = if retry_same {
                     PrebufferOutcome::Skipped
                 } else {
                     wait_for_prebuffer(baseline, deadline)
                 };
                 if restored {
                     plx_base::eventlog::log(&format!(
-                        "sbengine: {} resumed from kept swarm state (metadata + peers restored); prebuffer gate skipped",
+                        "sbengine: {} resumed from kept swarm state (metadata + peers restored)",
                         &ih[..ih.len().min(12)]
                     ));
                 }
@@ -735,9 +745,11 @@ pub fn error(ih: &str) -> String {
 ///
 /// 1 MiB covers the header and a keyframe; the engine's piece schedule (8 MiB
 /// critical, 32 MiB playback, up to 256 MiB readahead) keeps fetching ahead of
-/// the playhead while the player reads. A same-hash retry or restored swarm skips
-/// the wait entirely. The exact byte count is driven by [`EngineStats::downloaded`],
-/// which the engine already reports.
+/// the playhead while the player reads. A same-hash retry skips the wait
+/// entirely (its stream is already open); a restored swarm or a probe-cache
+/// hit does not — the cache covers the decision, not playback staging. The
+/// exact byte count is driven by [`EngineStats::downloaded`], which the
+/// engine already reports.
 ///
 /// The number is read as a DELTA from a baseline taken after the previous torrent
 /// has been evicted (`remember`) — see [`wait_for_prebuffer`] — because

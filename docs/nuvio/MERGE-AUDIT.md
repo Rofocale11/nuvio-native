@@ -709,6 +709,27 @@ the prefetch-bound and backlog tests re-based on the new constants; full app-cra
 Device fps/art-latency verification is the owner's TV test of the deployed build — no
 device claim is made from host evidence.
 
+## Post-merge fork work: restore the one-gate startup chain (1 MiB prebuffer + 3 s prime)
+
+The `924ff0274` contract — click a torrent, the engine buffers 1 MiB, the
+URL is served, the player holds Play until Starfish has accepted the
+profile depth (3 s video on Play and Resume) — had two bypasses in
+practice (dev-set stable log, 2026-12-11: `prebuffer skipped (same
+torrent)` on every restored resume; `SMP Play` issued at loadCompleted on
+a fresh progressive load with no `primed:` line). Fork-owned
+`stremio/src/sbengine.rs` now buffers on every resolve except a same-hash
+retry (the probe-cache hint and the restored flag no longer skip; the
+10 s advisory cap is unchanged), and upstream-owned
+`play-feed/src/feed_pump.rs` primes before Play for fresh foreground film
+loads too (`prime_before_play(...) || prime_profile == Initial`), so a
+fresh load takes the same accepted-depth gate as a resume while seek
+reloads and trailer previews keep their existing starts. One upstream
+test rig (`media/src/player/pump.rs` native-audio-stall) drives through
+the prime gate before running its stall clock. `docs/nuvio/TORRENT-ENGINE.md`'s
+restored-skip sentence updated to match. Host evidence: plx_play_feed,
+plx_stremio, plx_pmsshim and plx_media suites green; device verification
+is the owner's TV test of the deployed build.
+
 ## Gate results on the merged tree
 
 ## Gate results on the merged tree

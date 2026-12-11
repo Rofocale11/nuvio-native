@@ -150,8 +150,9 @@ its PMS `Media` row `p2p: true`. An addon/debrid HTTP URL is never a marker. At 
      and the resolve deadline. It is advisory — a slow swarm still gets its URL. Deliberately
      small: the URL must reach the player promptly, because the player's single startup gate is
      the one that holds Play until Starfish holds three seconds of media. A bigger torrent
-     prebuffer only delays when that gate can begin. A same-hash retry and a restored swarm skip
-     the gate (they already have data). The engine's HTTP reads block until pieces are verified,
+     prebuffer only delays when that gate can begin. Only a same-hash retry skips the gate (its
+     stream is already open); a restored swarm buffers like any cold resolve — the probe cache
+     covers the decision, not playback staging. The engine's HTTP reads block until pieces are verified,
      so the player's own buffering can start while the rest of the lookahead is still in flight.
    - One `sbengine: <hash12> metadata …ms (n files, index …) -> url …ms -> prebuffer … -> resolve
      …ms` line per stream, plus `sbengine: serving … via engine (file …)`.
