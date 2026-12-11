@@ -311,9 +311,9 @@ mirroring and addon id translation (`shim_pms.rs:721-723`, `:2929-2948`, `:3704-
 ## 7. Detail metadata and TMDB
 
 A detail read is built from addon metadata plus an optional TMDB enrichment: `MetaCache` holds one
-row per `(type,id)` (both kept 30 d, 1500 in-memory rows; a series' episode list revalidates
-synchronously on open once at least 3 h old — `META_SERIES_REFRESH_AFTER` — with the cached row
-as fallback if the fetch fails) and `EnrichCache` holds cast,
+row per `(type,id)` (both kept 30 d, 1500 in-memory rows; every series open spawns a background
+episode-list revalidation — serve cached now, land fresh in place via the refresh generation —
+with the cached row as fallback while a failed fetch's stamp is inside its window) and `EnrichCache` holds cast,
 extras, videos, related and collection rows for 30 d with 1500 in-memory rows
 (`shim_store.rs` `META_ROWS`/`ENRICH_ROWS`). Both are read-through: the RAM cap bounds the
 hot tier only, rows past it stay in redb under the store's 50 MiB budget and `get()` reads
@@ -587,8 +587,9 @@ Two precise caveats the older prose glosses over:
   deletes ones past the hard TTL by the row's own `at`, and rewrites live ones under an envelope
   running to `at + hard TTL` — including enveloped rows whose legacy envelope expires sooner;
   no stored-data migration was needed. The row's own `at` remains authoritative for freshness:
-  series rows revalidate their episode list on open at 3 h (`META_SERIES_REFRESH_AFTER`), with a
-  failed revalidation stamped so opens serve stale inside the window instead of refetching.
+  series rows revalidate their episode list in the background on every open, with a
+  failed revalidation stamped (`META_SERIES_REFRESH_AFTER` window) so opens serve stale inside
+  the window instead of refetching.
 - `SubtitleCache`'s durable `durable_get`/`durable_put` are compiled to no-ops under `#[cfg(test)]`
   (`shim_subtitle_cache.rs:75-101`). `CatalogCache` still no-ops them by default, but a thread-local
   test store (`shim_catalog_cache.rs:20-30`, `:74-103`) lets the one real restart test close and reopen

@@ -2419,9 +2419,16 @@ fn account_content_due(seen: u64, now: Option<u64>, servers: usize) -> Option<u6
     now.filter(|gen| *gen != seen)
 }
 
+/// Fork Nuvio: the generation a newly observed background meta refresh makes
+/// the open detail page re-read once. No shim handle (synthetic/test boots
+/// without one) means nothing is owed.
+fn meta_refresh_due(seen: u64, now: Option<u64>) -> Option<u64> {
+    now.filter(|gen| *gen != seen)
+}
+
 #[cfg(test)]
 mod account_content_tests {
-    use super::account_content_due;
+    use super::{account_content_due, meta_refresh_due};
 
     #[test]
     fn a_merged_resume_point_is_owed_once_and_only_after_a_server_exists() {
@@ -2431,6 +2438,15 @@ mod account_content_tests {
         assert_eq!(account_content_due(0, Some(1), 1), Some(1));
         assert_eq!(account_content_due(1, Some(1), 1), None, "one re-read per observed value");
         assert_eq!(account_content_due(1, Some(2), 1), Some(2));
+    }
+
+    #[test]
+    fn a_landed_meta_refresh_is_owed_once_per_observed_value() {
+        assert_eq!(meta_refresh_due(0, None), None, "no shim handle, nothing owed");
+        assert_eq!(meta_refresh_due(0, Some(0), ), None, "the boot baseline owes nothing");
+        assert_eq!(meta_refresh_due(0, Some(1)), Some(1), "a landed refresh is owed");
+        assert_eq!(meta_refresh_due(1, Some(1)), None, "one re-read per observed value");
+        assert_eq!(meta_refresh_due(1, Some(2)), Some(2));
     }
 }
 
@@ -2650,6 +2666,36 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
             );
             app.runtime.bridge(&mut app.bridge).browse_run(plx_data::stores::browse::BrowseCmd::HubsInvalidateAll);
             log("home: hubs refresh queued after account pull");
+        }
+        // Fork Nuvio: a background series-episode revalidation landed fresh
+        // meta in the shim. Owe every detail page on the stack a re-read
+        // through the shared reconcile path (top page `Requested`, covered
+        // pages `Deferred` until uncovered): the landing applies in place
+        // (the screen's refresh machinery keeps the viewer's seat), so a
+        // just-aired episode appears without reopening the page — and a
+        // landing spent while covered is recorded as deferred, not lost.
+        // No detail page on the stack means nothing is owed; the next open
+        // reads the fresh row from cache anyway.
+        if let Some(gen) = meta_refresh_due(app.meta_gen_seen, super::nuvio::meta_refresh_generation()) {
+            app.meta_gen_seen = gen;
+            let landed: Vec<(plx_plex::plex::ServerId, String)> = app.pages.nav.tabs.stack.entries
+                .iter()
+                .filter_map(|entry| {
+                    if let AppArg::Content(plx_screens::registry::ContentArg::Detail { sid, rk }) = &entry.arg {
+                        Some((*sid, rk.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !landed.is_empty() {
+                super::content::reconcile_details(
+                    &mut app.pages,
+                    &mut app.runtime.bridge(&mut app.bridge),
+                    &landed,
+                );
+                log("detail: meta refresh landed, re-read queued");
+            }
         }
         // post-playback home refresh (armed by every exit_player): refetch the hubs so
         // Continue Watching shows the new resume point / next episode. It waits for the stop
@@ -5052,6 +5098,8 @@ pub(in crate::app) mod lifecycle_regression_tests {
             prev: Default::default(),
             refresh_hubs: Default::default(),
             content_gen_seen: Default::default(),
+            // Fork Nuvio: see the `meta_gen_seen` field declaration.
+            meta_gen_seen: Default::default(),
             return_hold: Default::default(),
             plaintext_upgrade: Default::default(),
             reread: Default::default(),

@@ -1196,7 +1196,7 @@ pub struct Shim {
     addons_fp: Mutex<Option<crate::shim_backend::AddonRoles>>,
     /// One addon-meta fetch per `(type, id)` at a time: the focus prefetch and the detail click
     /// it was warming would otherwise each ask the addon for the same title.
-    meta_flight: crate::shim_flight::Flight,
+    meta_flight: Arc<crate::shim_flight::Flight>,
     /// Catalog windows, durable pages, namespace and browse/shelf lists
     /// (see `CatalogState`).
     catalog_state: CatalogState,
@@ -1244,6 +1244,12 @@ pub struct Shim {
     /// this once a frame (a worker may not touch the dispatcher) and refetches Home when it moves.
     /// Unlike a boolean it cannot lose a change that lands between two frames.
     content_gen: Arc<AtomicU64>,
+    /// A monotonic count of background series-episode revalidations that
+    /// landed fresh meta. The app polls this once a frame alongside
+    /// `content_gen`; a move while a series detail page is open owes that
+    /// page one re-read, which its landing applies in place. Separate from
+    /// `content_gen` so a meta refresh never refetches Home.
+    meta_refresh_gen: Arc<AtomicU64>,
     /// A monotonic count of catalog fills that landed rows after a section listing answered with a
     /// partial window. Separate from [`Shim::content_gen`]: Home re-reads on that one, and a fill
     /// for the library must not repaint every Home shelf. The app re-lists a holed section when
@@ -4465,6 +4471,7 @@ impl Shim {
         // `shim_facts::tests`), so no test ever shares this thread or backend.
         let metas = MetaCache::open_with_store(store.clone(), dir.as_deref());
         let content_gen = Arc::new(AtomicU64::new(0));
+        let meta_refresh_gen = Arc::new(AtomicU64::new(0));
         let workers = crate::shim_store::WorkerCount::new();
         #[cfg(not(test))]
         let facts = crate::shim_facts::FactsFill::spawn(
@@ -4488,7 +4495,7 @@ impl Shim {
             facts,
             subtitle_cache: crate::shim_subtitle_cache::SubtitleCache::open(store.clone()),
             addons_fp: Mutex::new(Some(initial_fp)),
-            meta_flight: crate::shim_flight::Flight::default(),
+            meta_flight: Arc::new(crate::shim_flight::Flight::default()),
             catalog_state: CatalogState::new(store.clone(), initial_ns),
             handoff_state: HandoffState::new(),
             stream_state: StreamState::new(),
@@ -4505,6 +4512,7 @@ impl Shim {
             p2p_enabled: AtomicBool::new(cfg_p2p),
             audio_codecs: std::sync::RwLock::new(Vec::new()),
             content_gen,
+            meta_refresh_gen,
             catalog_gen: AtomicU64::new(0),
             addon_gen: AtomicU64::new(0),
             catalog_spawns: AtomicU64::new(0),
@@ -5515,6 +5523,13 @@ impl Shim {
         self.content_gen.load(Ordering::Relaxed)
     }
 
+    /// The count of background series-episode revalidations that landed
+    /// fresh meta. The app polls this once a frame; a move while the matching
+    /// series detail page is open owes that page one re-read.
+    pub fn meta_refresh_generation(&self) -> u64 {
+        self.meta_refresh_gen.load(Ordering::Relaxed)
+    }
+
     /// The count of real addon-set changes (`addons_changed` with moved roles). The app
     /// hands it to the Live TV store each frame; a move owes a fresh lineup discovery
     /// there, because the catalogs a lineup is built from just changed under it.
@@ -6332,52 +6347,104 @@ impl Shim {
         }
     }
 
+    /// The episode identity projection of a meta: sorted `(id, season,
+    /// episode)` per video. The revalidation bump compares this, never the
+    /// full serialization — a thumbnail or overview that differs between
+    /// two answers for the same episodes must not re-read (and re-fetch)
+    /// forever.
+    fn episode_projection(meta: &Meta) -> Vec<(String, Option<u32>, Option<u32>)> {
+        let mut projection: Vec<(String, Option<u32>, Option<u32>)> = meta
+            .videos
+            .iter()
+            .map(|v| (v.id.clone(), v.season, v.episode))
+            .collect();
+        projection.sort();
+        projection
+    }
+
+    /// Spawn the one background episode revalidation for a series open, if
+    /// nobody has claimed its flight gate yet and no attempt landed inside
+    /// the minimum interval. The claim and the attempt stamp are taken
+    /// synchronously here (so a second opener — or a non-open caller such as
+    /// a list row build — sees both immediately) and moved into the worker;
+    /// the worker fetches, inserts, and bumps `meta_refresh_gen` when the
+    /// episode identity list actually changed, so the app re-reads an open
+    /// detail page. A failed fetch stamps via `note_revalidate_failed` (the
+    /// stale row keeps serving inside the window) and bumps nothing. A purge
+    /// landing during the fetch (generation move, re-checked immediately
+    /// before the insert) suppresses both insert and stamp.
+    fn spawn_meta_refresh(&self, type_: &str, id: &str, served: &Arc<Meta>) -> bool {
+        if self.metas.revalidate_suppressed(type_, id) || self.metas.revalidate_recently_attempted(type_, id) {
+            return false;
+        }
+        let gate = format!("{type_}\u{0}{id}");
+        let Some(claim) = self.meta_flight.try_claim_owned(&gate) else {
+            return false;
+        };
+        self.metas.note_revalidate_attempt(type_, id);
+        let backend = Arc::clone(&self.backend);
+        let metas = Arc::clone(&self.metas);
+        let refresh_gen = Arc::clone(&self.meta_refresh_gen);
+        let guard = self.worker_guard();
+        let generation = self.metas.generation();
+        let (type_owned, id_owned) = (type_.to_string(), id.to_string());
+        let served = Arc::clone(served);
+        let spawned = std::thread::Builder::new()
+            .name("pmsshim-meta-refresh".into())
+            .spawn(move || {
+                let _guard = guard;
+                let _claim = claim;
+                let fetched = backend.meta(&type_owned, &id_owned);
+                if metas.generation() != generation {
+                    return;
+                }
+                if !fetched.faulted {
+                    if let Some(fresh) = fetched.rows.into_iter().next() {
+                        // Bump only when the episode identity list changed
+                        // against the row this open actually served: the app
+                        // re-reads an open detail page on the bump, and that
+                        // re-read spawns another refresh — without this gate
+                        // the two would fetch in a loop for as long as the
+                        // page stays open. Identity projection (id, season,
+                        // episode), not full serialization: volatile fields
+                        // (thumbnails, overviews) may differ between two
+                        // answers for the same episodes and must not bump.
+                        // An identical landing still inserts (fresh clock),
+                        // it just owes no re-read.
+                        let changed = Self::episode_projection(&fresh) != Self::episode_projection(&served);
+                        if metas.generation() != generation {
+                            return;
+                        }
+                        metas.insert(&type_owned, &id_owned, Arc::new(fresh));
+                        if changed {
+                            refresh_gen.fetch_add(1, Ordering::SeqCst);
+                        }
+                        return;
+                    }
+                }
+                metas.note_revalidate_failed(&type_owned, &id_owned);
+            });
+        spawned.is_ok()
+    }
+
     fn meta(&self, type_: &str, id: &str) -> Option<Arc<Meta>> {
         let gate = format!("{type_}\u{0}{id}");
         loop {
             if let Some(m) = self.metas.get(type_, id) {
-                if !self.metas.series_refresh_due(type_, id) {
-                    return Some(m);
+                // Every series open revalidates its episode list in the
+                // background (one meta fetch — there is no episodes-only
+                // resource; the list is most of that answer — and opens are
+                // user-paced, so it stays cheap). The cached row paints
+                // now; a just-aired episode lands on the open page when the
+                // fetch completes (the app re-reads on `meta_refresh_gen`),
+                // or on the next open at the latest. The flight claim dedups
+                // concurrent opens, and a failed fetch's stamp (checked in
+                // `spawn_meta_refresh`) serves stale inside the window
+                // instead of refetching per open.
+                if type_ == "series" {
+                    let _ = self.spawn_meta_refresh(type_, id, &m);
                 }
-                // Series episode list is past its refresh window: revalidate
-                // synchronously on this open (one meta fetch — there is no
-                // episodes-only resource; the list is most of that answer),
-                // so a just-aired episode is in the list this open shows.
-                // Single-flighted like the miss path below; a failed or
-                // empty fetch serves the stale row rather than nothing.
-                let Some(_turn) = self.meta_flight.claim(&gate) else {
-                    continue;
-                };
-                // A fresh insert may have landed between `get()` and the
-                // claim; re-check before spending a fetch.
-                if !self.metas.series_refresh_due(type_, id) {
-                    return self.metas.get(type_, id).or(Some(m));
-                }
-                // Capture the purge generation before fetching: if a
-                // `retain_providers`/`clear` purge lands during the fetch,
-                // its snapshot must not be inserted back or served as the
-                // stale fallback.
-                let generation = self.metas.generation();
-                let fetched = self.backend.meta(type_, id);
-                let purged_mid_fetch = self.metas.generation() != generation;
-                if !fetched.faulted {
-                    if let Some(fresh) = fetched.rows.into_iter().next() {
-                        let fresh = Arc::new(fresh);
-                        if !purged_mid_fetch {
-                            self.metas.insert(type_, id, Arc::clone(&fresh));
-                        }
-                        return Some(fresh);
-                    }
-                }
-                // Fetch faulted or answered nothing: stamp the failure (so
-                // later opens — and waiters woken by this turn — serve stale
-                // inside the window instead of refetching per open) and
-                // serve the stale row, unless it was purged mid-fetch.
-                self.metas.note_revalidate_failed(type_, id);
-                if purged_mid_fetch {
-                    return self.metas.get(type_, id);
-                }
-                return self.metas.get(type_, id).or(Some(m));
+                return Some(m);
             }
             // The focus prefetch and the click that follows it miss together; the second caller
             // waits here for the first fetch and then finds it in the cache. A refused read
@@ -13127,6 +13194,12 @@ mod meta_flight_tests {
                 id: id.into(),
                 type_: type_.into(),
                 name: "Slow Meta".into(),
+                videos: vec![plx_stremio::model::Video {
+                    id: format!("{id}:1:1"),
+                    season: Some(1),
+                    episode: Some(1),
+                    ..Default::default()
+                }],
                 ..Default::default()
             }], 1, 1)
         }
@@ -13171,19 +13244,26 @@ mod meta_flight_tests {
         );
     }
 
-    /// Seed a series meta whose episode list is past the refresh window
-    /// (4 h old) behind the cache's back, then build the shim over that store.
-    fn shim_with_stale_series(backend: Arc<SlowMetaBackend>) -> Arc<Shim> {
+    /// Seed a series meta behind the cache's back, then build the shim over
+    /// that store. `age_secs` is how old the row's clock is; `name` is what
+    /// the cached row answers until a revalidation lands.
+    fn shim_with_series_age(backend: Arc<SlowMetaBackend>, age_secs: i64, name: &str, same_video: bool) -> Arc<Shim> {
         let store = crate::shim_store::test_store();
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::MetaCache);
+        let videos = if same_video {
+            serde_json::json!([{"id": "tt-stale-show:1:1", "season": 1, "episode": 1}])
+        } else {
+            serde_json::json!([])
+        };
         let stale = serde_json::json!({
             "type": "series",
             "id": "tt-stale-show",
-            "at": crate::shim_store::now_secs() - crate::shim_store::META_SERIES_REFRESH_AFTER.as_secs() as i64 - 3600,
+            "at": crate::shim_store::now_secs() - age_secs,
             "meta": {
                 "id": "tt-stale-show",
                 "type": "series",
-                "name": "Stale Episodes",
+                "name": name,
+                "videos": videos,
             },
         });
         store.cache_put(
@@ -13201,57 +13281,143 @@ mod meta_flight_tests {
         ))
     }
 
-    /// Opening a series whose episodes are past the refresh window fetches
-    /// fresh meta on that open (one addon read), so a just-aired episode is
-    /// in the list shown; the next open is a cache hit.
+    /// Opening a series whose episodes are past the refresh window serves
+    /// the cached row immediately and revalidates in the background (one
+    /// addon read); once it lands, opens hit the fresh row.
     #[test]
-    fn a_stale_series_revalidates_its_episodes_on_open() {
+    fn a_stale_series_serves_stale_then_revalidates_in_the_background() {
         let backend = Arc::new(SlowMetaBackend {
             calls: AtomicUsize::new(0),
             fail_empty: false,
         });
-        let shim = shim_with_stale_series(backend.clone());
+        let shim = shim_with_series_age(
+            backend.clone(),
+            crate::shim_store::META_SERIES_REFRESH_AFTER.as_secs() as i64 + 3600,
+            "Stale Episodes",
+            false,
+        );
         let opened = shim.meta("series", "tt-stale-show").expect("the series answered");
-        assert_eq!(opened.name, "Slow Meta", "the open revalidated instead of serving the stale list");
+        assert_eq!(opened.name, "Stale Episodes", "the open serves stale without waiting for the fetch");
+        // The background fetch (150 ms backend) lands the fresh row.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if shim.metas.get("series", "tt-stale-show").is_some_and(|m| m.name == "Slow Meta") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the background revalidate never landed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(backend.calls.load(Ordering::SeqCst), 1, "one meta fetch");
+        assert!(shim.meta_refresh_generation() > 0, "the landing bumped the refresh generation");
         let again = shim.meta("series", "tt-stale-show").expect("cached");
-        assert_eq!(again.name, "Slow Meta");
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 1, "the revalidated row is fresh now");
+        assert_eq!(again.name, "Slow Meta", "the revalidated row serves the next open");
     }
 
-    /// When the revalidation fetch answers nothing, the open serves the
-    /// stale cached row — kept for exactly this — rather than failing.
-    /// The failure is stamped: a second open inside the window serves stale
-    /// without paying another synchronous fetch (an addon outage must not
-    /// become a timeout per open).
+    /// EVERY series open spawns the background revalidation, fresh or not:
+    /// opens are user-paced and cheap, and a just-aired episode must never
+    /// wait out a freshness window. The open still serves the cached row.
+    #[test]
+    fn a_fresh_series_open_also_revalidates_in_the_background() {
+        let backend = Arc::new(SlowMetaBackend {
+            calls: AtomicUsize::new(0),
+            fail_empty: false,
+        });
+        let shim = shim_with_series_age(backend.clone(), 0, "Fresh Seed", false);
+        let opened = shim.meta("series", "tt-stale-show").expect("the series answered");
+        assert_eq!(opened.name, "Fresh Seed", "the open serves the cached row");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if shim.metas.get("series", "tt-stale-show").is_some_and(|m| m.name == "Slow Meta") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the background revalidate never landed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1, "even a fresh open fetched once");
+    }
+
+    /// A landing whose episode identity list matches the served row inserts
+    /// silently: no generation bump, so the app's re-read-on-bump cannot
+    /// chain into a fetch loop while the page stays open. The next open
+    /// inside the attempt window does not even spawn.
+    #[test]
+    fn an_identical_episode_landing_never_bumps_the_refresh_generation() {
+        let backend = Arc::new(SlowMetaBackend {
+            calls: AtomicUsize::new(0),
+            fail_empty: false,
+        });
+        let shim = shim_with_series_age(backend.clone(), 0, "Same Episodes", true);
+        let opened = shim.meta("series", "tt-stale-show").expect("the series answered");
+        assert_eq!(opened.name, "Same Episodes");
+        // Wait for the landing insert itself (the name changes), then pin
+        // that it bumped nothing.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if shim.metas.get("series", "tt-stale-show").is_some_and(|m| m.name == "Slow Meta") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the background revalidate never landed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(shim.meta_refresh_generation(), 0, "identical episodes owe no re-read");
+        let again = shim.meta("series", "tt-stale-show").expect("cached");
+        assert_eq!(again.name, "Slow Meta");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1, "the attempt stamp suppresses a second spawn");
+        assert_eq!(shim.meta_refresh_generation(), 0, "still no bump: the loop cannot sustain itself");
+    }
+
+    /// When the background revalidation fetch answers nothing, opens keep
+    /// serving the stale cached row — kept for exactly this — and the
+    /// failure is stamped: a second open inside the window does not pay
+    /// another fetch (an addon outage must not become a fetch per open).
     #[test]
     fn a_failed_series_revalidate_serves_the_stale_row() {
         let backend = Arc::new(SlowMetaBackend {
             calls: AtomicUsize::new(0),
             fail_empty: true,
         });
-        let shim = shim_with_stale_series(backend.clone());
+        let shim = shim_with_series_age(
+            backend.clone(),
+            crate::shim_store::META_SERIES_REFRESH_AFTER.as_secs() as i64 + 3600,
+            "Stale Episodes",
+            false,
+        );
         let opened = shim.meta("series", "tt-stale-show").expect("the stale row answers");
-        assert_eq!(opened.name, "Stale Episodes", "failed revalidate falls back to the cached row");
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 1, "the revalidate was attempted once");
+        assert_eq!(opened.name, "Stale Episodes", "the open serves the cached row while the fetch runs");
+        // Wait for the background fetch to fail and stamp itself.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if backend.calls.load(Ordering::SeqCst) >= 1 && !shim.metas.series_refresh_due("series", "tt-stale-show") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the failed revalidate never stamped");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let again = shim.meta("series", "tt-stale-show").expect("stale again");
         assert_eq!(again.name, "Stale Episodes");
         assert_eq!(
             backend.calls.load(Ordering::SeqCst), 1,
             "the failed revalidate is stamped; the second open does not refetch"
         );
+        assert_eq!(shim.meta_refresh_generation(), 0, "a failed revalidate bumps nothing");
     }
 
-    /// Two opens racing a stale series share the one failed revalidation:
-    /// the waiter woken by the leader's failure serves stale from the stamp
-    /// instead of leading a second fetch.
+    /// Two opens racing a stale series share the one failed background
+    /// revalidation: the second opener finds the gate claimed (or the
+    /// failure stamped) and serves stale instead of fetching again.
     #[test]
     fn concurrent_opens_share_one_failed_series_revalidate() {
         let backend = Arc::new(SlowMetaBackend {
             calls: AtomicUsize::new(0),
             fail_empty: true,
         });
-        let shim = shim_with_stale_series(backend.clone());
+        let shim = shim_with_series_age(
+            backend.clone(),
+            crate::shim_store::META_SERIES_REFRESH_AFTER.as_secs() as i64 + 3600,
+            "Stale Episodes",
+            false,
+        );
         let started = Barrier::new(2);
         std::thread::scope(|scope| {
             for _ in 0..2 {
@@ -13263,6 +13429,15 @@ mod meta_flight_tests {
                 });
             }
         });
+        // Let the one background fetch fail and stamp itself.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if backend.calls.load(Ordering::SeqCst) >= 1 && !shim.metas.series_refresh_due("series", "tt-stale-show") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the failed revalidate never stamped");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(
             backend.calls.load(Ordering::SeqCst), 1,
             "one failed revalidate served both opens"
@@ -14768,7 +14943,20 @@ mod playback_regressions {
         assert_eq!(cheap_season, "https://cdn.example/poster.jpg", "a season thumb is the raw poster, no poster_url rewrite");
         assert_eq!(cheap_season, shim.row(season_rk).unwrap()["thumb"].as_str().unwrap());
         assert_eq!(shim.photo_art_cheap(season_rk, "clearLogo"), Some(None), "a season row carries no clearLogo");
-        assert_eq!(backend.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // The cheap photo reads above fetched nothing (they read the cache
+        // directly); the `row()` calls went through `Shim::meta`, where every
+        // series open spawns a background episode revalidation (attempt-
+        // stamped, so the two row calls share at most the spawns the 60 s
+        // minimum interval allows — at least one must have landed by now).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let calls = backend.calls.load(std::sync::atomic::Ordering::SeqCst);
+            if calls >= 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "expected a background revalidate, calls={calls}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

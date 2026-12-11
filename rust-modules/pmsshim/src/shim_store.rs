@@ -2062,20 +2062,25 @@ impl WatchOutbox {
 }
 
 /// How long a series' meta is retained. Its `videos` array IS the episode
-/// list (`episodes_of` read it), so the list is revalidated on open once it
-/// is older than [`META_SERIES_REFRESH_AFTER`] — but the row itself is kept
-/// for the full month as the warm start and as the fallback when that
-/// revalidation fetch fails, instead of being deleted at the refresh point.
+/// list (`episodes_of` read it), so every series open revalidates it in the
+/// background — but the row itself is kept for the full month as the warm
+/// start and as the fallback when that revalidation fetch fails, instead of
+/// being deleted at a refresh point.
 pub const META_TTL_SERIES: Duration = Duration::from_secs(30 * 24 * 3600);
 /// A movie's meta does not change once released, so the warm start may keep it far longer.
 pub const META_TTL_MOVIE: Duration = Duration::from_secs(30 * 24 * 3600);
-/// How old a series' episode list may be before an open revalidates it.
-/// Episodes air roughly weekly, so 3 h is already conservative: a viewer
-/// waiting on a new episode sees it on the first open after it aired (the
-/// revalidation is synchronous on that open, one meta fetch — the episode
-/// list is most of that answer). Movies never revalidate: their meta does
-/// not change once released.
+/// How long a failed series revalidation suppresses the next attempt (and
+/// the window in which a series counts as refresh-due for the facts fill's
+/// merge-base choice). Every series open spawns a revalidation regardless
+/// of age — opens are user-paced and the flight claim dedups concurrent
+/// ones — but against a dead addon the stamp serves the stale row for this
+/// window instead of a fetch per open. Movies never revalidate: their meta
+/// does not change once released.
 pub const META_SERIES_REFRESH_AFTER: Duration = Duration::from_secs(3 * 3600);
+/// The minimum gap between background revalidation spawns for one title:
+/// a detail open, its focus-warm and the row builds behind them share one
+/// fetch instead of one per caller.
+pub const META_REFRESH_MIN_INTERVAL_SECS: i64 = 60;
 
 /// The TTL for one row. Anything that is not a series is treated as a movie: the addon types the
 /// shim serves are `movie` and `series` (`is_series` in `shim_pms`), and a longer life is the
@@ -2128,6 +2133,13 @@ pub struct MetaCache {
     /// single-flight waiters do not each re-lead their own fetch. A
     /// successful insert clears it.
     revalidate_failed: Mutex<HashMap<(String, String), i64>>,
+    /// When the last background revalidation for a title was *spawned*, in
+    /// unix seconds. Every series open spawns one, but `Shim::meta` is also
+    /// called by non-open paths (list row building, on-deck, account pull):
+    /// this stamp bounds a title to one spawned fetch per
+    /// [`META_REFRESH_MIN_INTERVAL_SECS`] however many callers ask inside the
+    /// window. Stamped synchronously at spawn time, before the worker runs.
+    revalidate_attempted: Mutex<HashMap<(String, String), i64>>,
     /// Bumped by `retain_providers`/`clear` whenever rows are purged en
     /// masse. A `get()` that captured the generation before its durable read
     /// must not republish (or delete) against the new generation: its
@@ -2426,7 +2438,7 @@ impl MetaCache {
             }
         }
         remove_keys(store.as_deref(), plx_nuvio_store::Table::MetaCache, &expired_stamp_keys);
-        Arc::new(MetaCache { store, rows: Mutex::new(rows), facts_tried: Mutex::new(facts_tried), revalidate_failed: Mutex::new(HashMap::new()), generation: AtomicU64::new(0) })
+        Arc::new(MetaCache { store, rows: Mutex::new(rows), facts_tried: Mutex::new(facts_tried), revalidate_failed: Mutex::new(HashMap::new()), revalidate_attempted: Mutex::new(HashMap::new()), generation: AtomicU64::new(0) })
     }
 
     /// The cached meta for a title: RAM first, then the durable row. A
@@ -2529,22 +2541,48 @@ impl MetaCache {
         failed.insert((type_.to_string(), id.to_string()), now);
     }
 
-    /// Whether this series row's episode list is at least
-    /// [`META_SERIES_REFRESH_AFTER`] old and an open should revalidate it
-    /// (one meta fetch, synchronously) before serving. Movies never
-    /// revalidate. A revalidation that failed inside the same window
-    /// suppresses the retry: opens serve the stale row meanwhile.
+    /// Whether a failed revalidation stamp is still inside its window: opens
+    /// serve the stale row meanwhile instead of spawning another fetch
+    /// against a dead addon. Checked before every background spawn.
+    pub(crate) fn revalidate_suppressed(&self, type_: &str, id: &str) -> bool {
+        let failed = self.revalidate_failed.lock().unwrap_or_else(|e| e.into_inner());
+        match failed.get(&(type_.to_string(), id.to_string())) {
+            Some(at) => now_secs().saturating_sub(*at) < META_SERIES_REFRESH_AFTER.as_secs() as i64,
+            None => false,
+        }
+    }
+
+    /// Whether a background revalidation for this title was spawned inside
+    /// [`META_REFRESH_MIN_INTERVAL_SECS`]: callers serve the cached row
+    /// meanwhile instead of spawning another fetch.
+    pub(crate) fn revalidate_recently_attempted(&self, type_: &str, id: &str) -> bool {
+        let attempted = self.revalidate_attempted.lock().unwrap_or_else(|e| e.into_inner());
+        match attempted.get(&(type_.to_string(), id.to_string())) {
+            Some(at) => now_secs().saturating_sub(*at) < META_REFRESH_MIN_INTERVAL_SECS,
+            None => false,
+        }
+    }
+
+    /// Stamp a background revalidation spawn for this title at `now`,
+    /// pruning stamps older than the minimum interval, as in
+    /// `note_revalidate_failed`.
+    pub(crate) fn note_revalidate_attempt(&self, type_: &str, id: &str) {
+        let now = now_secs();
+        let mut attempted = self.revalidate_attempted.lock().unwrap_or_else(|e| e.into_inner());
+        attempted.retain(|_, at| now.saturating_sub(*at) < META_REFRESH_MIN_INTERVAL_SECS);
+        attempted.insert((type_.to_string(), id.to_string()), now);
+    }
+
+    /// Whether a series row's episode list is at least
+    /// [`META_SERIES_REFRESH_AFTER`] old (and no failed revalidation is
+    /// suppressing): the facts fill's cue to base its merge on a fresh
+    /// answer instead of the cached row. Movies never revalidate.
     pub(crate) fn series_refresh_due(&self, type_: &str, id: &str) -> bool {
         if type_ != "series" {
             return false;
         }
-        {
-            let failed = self.revalidate_failed.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(at) = failed.get(&(type_.to_string(), id.to_string())) {
-                if now_secs().saturating_sub(*at) < META_SERIES_REFRESH_AFTER.as_secs() as i64 {
-                    return false;
-                }
-            }
+        if self.revalidate_suppressed(type_, id) {
+            return false;
         }
         match self.row_at(type_, id) {
             Some(at) => now_secs().saturating_sub(at) >= META_SERIES_REFRESH_AFTER.as_secs() as i64,

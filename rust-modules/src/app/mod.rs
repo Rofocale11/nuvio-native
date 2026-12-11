@@ -237,6 +237,11 @@ pub(crate) struct App {
     // Fork Nuvio: the shim's account-pull generation already seen by Home. A real merge bumps
     // the shim's count; the frame loop re-reads the hubs once per newly observed value.
     pub(crate) content_gen_seen: u64,
+    // Fork Nuvio: the shim's meta-refresh generation already seen by an open
+    // series detail page. A landed background episode revalidation bumps
+    // the shim's count; the frame loop re-reads the open detail once per
+    // newly observed value (its landing applies in place).
+    pub(crate) meta_gen_seen: u64,
     /// The return from the player to Home waiting on that refetch (`playback::ReturnHold`).
     pub(crate) return_hold: playback::ReturnHold,
     /// The HTTPS retry for servers on a plaintext grant (`plex::grant::UpgradeRetry`), stepped

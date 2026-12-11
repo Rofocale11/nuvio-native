@@ -71,6 +71,14 @@ pub(crate) fn content_generation() -> Option<u64> {
     handle().map(|h| h.shim.content_generation())
 }
 
+/// the shim bumps this only when a background series-episode revalidation
+/// lands fresh meta. The app polls it once a frame; a move while that
+/// series' detail page is open owes the page one re-read (its landing
+/// applies in place), so a just-aired episode appears without reopening.
+pub(crate) fn meta_refresh_generation() -> Option<u64> {
+    handle().map(|h| h.shim.meta_refresh_generation())
+}
+
 /// the shim bumps this only when the installed addon roles actually change (a profile
 /// switch installing its set, a Settings toggle) — unlike `content_generation` above, which
 /// also moves on watch merges. The Live TV store reads it each frame as captured input: a

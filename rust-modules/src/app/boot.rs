@@ -828,6 +828,10 @@ pub(crate) unsafe fn construct(
     // that fetch and the `App` literal would otherwise be recorded as already seen and Home would
     // keep showing empty Continue Watching until the next launch.
     let content_gen_seen = super::nuvio::content_generation().unwrap_or(0);
+    // Fork Nuvio: same baseline for background meta refreshes, captured at
+    // the same point so a refresh landing before the first frame is not owed
+    // a re-read of a page that has not opened yet.
+    let meta_gen_seen = super::nuvio::meta_refresh_generation().unwrap_or(0);
     if let Some(initial) = &initial {
         plx_data::stores::tape::init(initial.person_credits(), preflight.replay());
         initial.home.restore(&mt).map_err(|_| Exit::refused(1))?;
@@ -1769,6 +1773,8 @@ pub(crate) unsafe fn construct(
         prev,
         refresh_hubs,
         content_gen_seen,
+        // Fork Nuvio: baseline captured above beside `content_gen_seen`.
+        meta_gen_seen,
         return_hold: Default::default(),
         plaintext_upgrade: Default::default(),
         reread: Default::default(),

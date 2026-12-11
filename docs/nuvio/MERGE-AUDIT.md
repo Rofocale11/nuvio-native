@@ -775,7 +775,14 @@ reads a memory miss through from redb and republishes it, and the store's
 cannot read back through; a generation counter bumped by purges stops an
 in-flight `get()` snapshot from republishing a purged row, and expired or
 undecodable durable rows are deleted only when the stored bytes still match
-the ones read. The one non-commentable edit is in upstream-owned
+the ones read. Series episode lists revalidate in the background on every
+series open (cached row paints immediately; a landed refresh bumps a
+dedicated generation the app polls to re-read an open detail page in place);
+the app-side wiring rides the existing account-generation poll shape in
+upstream-owned `src/app/run.rs` (Fork Nuvio-marked at the due decision and
+loop branch), `src/app/mod.rs` (`meta_gen_seen` field) and `src/app/boot.rs`
+(baseline + init), with the accessor in fork-only `src/app/nuvio.rs`. The
+non-commentable edit is in upstream-owned
 `ci/list-caps.ini`: the `[pmsshim/src/shim_store.rs::META_ROWS]` and
 `[pmsshim/src/shim_store.rs::ENRICH_ROWS]` reasons (class `work`, keys
 unchanged) now say eviction costs a redb read plus parse, not a refetch.
