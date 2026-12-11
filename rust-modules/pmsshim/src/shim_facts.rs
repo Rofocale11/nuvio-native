@@ -222,6 +222,7 @@ impl Worker {
     /// is a provider failure, never stamped, so the next encounter retries it at once.
     pub(crate) fn fill_one(backend: &dyn Backend, metas: &Arc<MetaCache>, type_: &str, id: &str) -> bool {
         let cached = metas.get(type_, id);
+        let cached_at = metas.row_at(type_, id);
         if cached.as_deref().is_some_and(has_rating) {
             return false;
         }
@@ -233,7 +234,19 @@ impl Worker {
         // gains nothing is stamped below; no answer at all is a (possibly transient)
         // failure and must not be.
         let answered = first.is_some() || rated.is_some();
-        let Some(mut meta) = cached.as_deref().cloned().or(first).or(rated.clone()) else { return false };
+        // A series past its episode-refresh window must not base the merge on
+        // the cached row: its `videos` would be kept (merge only fills blanks)
+        // and the insert below would re-stamp that stale episode list as
+        // fresh. The fresh `first` answer already fetched here becomes the
+        // base instead; the cached row remains the fallback when no provider
+        // answered.
+        let refresh_due = metas.series_refresh_due(type_, id);
+        let cached_meta = cached.as_deref().cloned();
+        let Some(mut meta) = (if refresh_due {
+            first.clone().or(cached_meta).or(rated.clone())
+        } else {
+            cached_meta.or(first).or(rated.clone())
+        }) else { return false };
         let had_rating = cached.as_deref().is_some_and(has_rating);
         let had_runtime = cached
             .as_deref()
@@ -342,6 +355,12 @@ impl Worker {
             if answered {
                 metas.stamp_facts_attempt(type_, id);
             }
+            return false;
+        }
+        // The cache moved under this fill (a revalidate-on-open landed fresher
+        // episodes since the read): abort rather than overwrite it with a
+        // merge based on the older row. The next encounter re-bases.
+        if metas.row_at(type_, id) != cached_at {
             return false;
         }
         metas.insert(type_, id, Arc::new(meta));

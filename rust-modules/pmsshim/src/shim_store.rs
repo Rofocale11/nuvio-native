@@ -2061,11 +2061,21 @@ impl WatchOutbox {
     }
 }
 
-/// How long a series' meta stays usable — in memory and in the persisted log. Its `videos` array
-/// IS the episode list (`episodes_of` read it), so it has to refresh as episodes air.
-pub const META_TTL_SERIES: Duration = Duration::from_secs(6 * 3600);
+/// How long a series' meta is retained. Its `videos` array IS the episode
+/// list (`episodes_of` read it), so the list is revalidated on open once it
+/// is older than [`META_SERIES_REFRESH_AFTER`] — but the row itself is kept
+/// for the full month as the warm start and as the fallback when that
+/// revalidation fetch fails, instead of being deleted at the refresh point.
+pub const META_TTL_SERIES: Duration = Duration::from_secs(30 * 24 * 3600);
 /// A movie's meta does not change once released, so the warm start may keep it far longer.
 pub const META_TTL_MOVIE: Duration = Duration::from_secs(30 * 24 * 3600);
+/// How old a series' episode list may be before an open revalidates it.
+/// Episodes air roughly weekly, so 3 h is already conservative: a viewer
+/// waiting on a new episode sees it on the first open after it aired (the
+/// revalidation is synchronous on that open, one meta fetch — the episode
+/// list is most of that answer). Movies never revalidate: their meta does
+/// not change once released.
+pub const META_SERIES_REFRESH_AFTER: Duration = Duration::from_secs(3 * 3600);
 
 /// The TTL for one row. Anything that is not a series is treated as a movie: the addon types the
 /// shim serves are `movie` and `series` (`is_series` in `shim_pms`), and a longer life is the
@@ -2111,6 +2121,13 @@ pub struct MetaCache {
     /// a title with no cached meta at all can still be throttled without pinning a blank
     /// meta row, and so stamping never rewrites the (possibly ~65 KB) meta row or its `at`.
     facts_tried: Mutex<HashMap<(String, String), i64>>,
+    /// When the last episode revalidation for a series failed (addon down or
+    /// empty answer), in unix seconds. In-memory only: while the stamp is
+    /// inside [`META_SERIES_REFRESH_AFTER`], opens serve the stale row
+    /// instead of paying a synchronous timeout per open — and woken
+    /// single-flight waiters do not each re-lead their own fetch. A
+    /// successful insert clears it.
+    revalidate_failed: Mutex<HashMap<(String, String), i64>>,
     /// Bumped by `retain_providers`/`clear` whenever rows are purged en
     /// masse. A `get()` that captured the generation before its durable read
     /// must not republish (or delete) against the new generation: its
@@ -2306,7 +2323,7 @@ impl MetaCache {
             // redb row — the store budget sheds them, `get()` reads them
             // back — so boot parses O(cap) metas, not O(table).
             let mut live: Vec<(i64, (String, String))> = Vec::new();
-            let mut by_store_key: HashMap<String, ((String, String), bool)> = HashMap::new();
+            let mut by_store_key: HashMap<String, ((String, String), bool, bool)> = HashMap::new();
             let mut expired_keys: Vec<String> = Vec::new();
             for (key, bytes) in &stored {
                 let Some((head, enveloped)) = decode_cached::<RowHead>(bytes) else { continue };
@@ -2328,35 +2345,47 @@ impl MetaCache {
                     expired_keys.push(key.clone());
                     continue;
                 }
+                // A legacy envelope can expire long before the row's hard TTL
+                // (series rows written by the pre-30d build carry a 6 h
+                // envelope). Those are rewritten below to at + hard TTL, so
+                // the store budget pass sheds by the row's real expiry.
+                let envelope_stale = enveloped && bytes.get(..8).is_some_and(|raw| {
+                    let expiry_ms = u64::from_be_bytes(raw.try_into().unwrap_or_default());
+                    let hard_ms = (head.at.saturating_add(meta_ttl(&head.type_)) as u64).saturating_mul(1000);
+                    expiry_ms < hard_ms
+                });
                 let ident = (head.type_, head.id);
                 live.push((head.at, ident.clone()));
-                by_store_key.insert(key.clone(), (ident, enveloped));
+                by_store_key.insert(key.clone(), (ident, enveloped, envelope_stale));
             }
             remove_keys(store.as_deref(), plx_nuvio_store::Table::MetaCache, &expired_keys);
             let selected = newest_idents(&live, META_ROWS);
             let mut corrupt_keys: Vec<String> = Vec::new();
             for (key, bytes) in &stored {
-                let Some((ident, enveloped)) = by_store_key.get(key) else { continue };
+                let Some((ident, enveloped, envelope_stale)) = by_store_key.get(key) else { continue };
+                let needs_rewrite = !enveloped || *envelope_stale;
                 let selected_row = selected.contains(ident);
                 if selected_row {
                     let Some((row, _)) = decode_cached::<MetaRow>(bytes) else {
                         corrupt_keys.push(key.clone());
                         continue;
                     };
-                    if !enveloped {
-                        // One-time envelope migration (plain-JSON rows only);
-                        // enveloped rows — the steady state — write nothing.
+                    if needs_rewrite {
+                        // One-time envelope migration: plain-JSON rows gain an
+                        // envelope, stale-envelope rows are extended to
+                        // at + hard TTL. Steady-state rows write nothing.
                         if let (Some(store), Ok(out)) = (store.as_deref(), serde_json::to_vec(&row)) {
+                            let remaining = (row.at + meta_ttl(&row.type_) - now).max(0) as u64;
                             let _ = store.cache_put(
                                 plx_nuvio_store::NuvioCache::Meta,
                                 key,
-                                Duration::from_secs(meta_ttl(&row.type_) as u64),
+                                Duration::from_secs(remaining),
                                 &out,
                             );
                         }
                     }
                     rows.insert((row.type_, row.id), (row.at, Arc::new(row.meta)));
-                } else if !enveloped {
+                } else if needs_rewrite {
                     // Past the RAM cap but still live: migrate its envelope
                     // too, so the budget pass can shed it by expiry later.
                     let Some((row, _)) = decode_cached::<MetaRow>(bytes) else {
@@ -2364,10 +2393,11 @@ impl MetaCache {
                         continue;
                     };
                     if let (Some(store), Ok(out)) = (store.as_deref(), serde_json::to_vec(&row)) {
+                        let remaining = (row.at + meta_ttl(&row.type_) - now).max(0) as u64;
                         let _ = store.cache_put(
                             plx_nuvio_store::NuvioCache::Meta,
                             key,
-                            Duration::from_secs(meta_ttl(&row.type_) as u64),
+                            Duration::from_secs(remaining),
                             &out,
                         );
                     }
@@ -2396,7 +2426,7 @@ impl MetaCache {
             }
         }
         remove_keys(store.as_deref(), plx_nuvio_store::Table::MetaCache, &expired_stamp_keys);
-        Arc::new(MetaCache { store, rows: Mutex::new(rows), facts_tried: Mutex::new(facts_tried), generation: AtomicU64::new(0) })
+        Arc::new(MetaCache { store, rows: Mutex::new(rows), facts_tried: Mutex::new(facts_tried), revalidate_failed: Mutex::new(HashMap::new()), generation: AtomicU64::new(0) })
     }
 
     /// The cached meta for a title: RAM first, then the durable row. A
@@ -2462,8 +2492,91 @@ impl MetaCache {
         Some(meta)
     }
 
+    /// The purge generation (see the `generation` field): callers capture it
+    /// before a fetch and skip the insert when it moved, so a fetch that
+    /// started before a `retain_providers`/`clear` purge cannot resurrect
+    /// the purged row.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// The `at` clock of the live row for a title, RAM first, then the
+    /// durable row's head — the fallback matters when a read-through hit was
+    /// served without republishing (purge raced it) or the RAM entry was
+    /// evicted between `get()` and this read.
+    pub(crate) fn row_at(&self, type_: &str, id: &str) -> Option<i64> {
+        {
+            let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, _)) = rows.get(&(type_.to_string(), id.to_string())) {
+                return Some(*at);
+            }
+        }
+        let bytes = self.store.as_deref()?.get(
+            plx_nuvio_store::Table::MetaCache,
+            &cache_key(type_, id),
+        )?;
+        let (head, _) = decode_cached::<RowHead>(&bytes)?;
+        (head.type_ == type_ && head.id == id).then_some(head.at)
+    }
+
+    /// Record a failed episode revalidation for a series (see the
+    /// `revalidate_failed` field). Stamps older than the refresh window are
+    /// pruned on write, as in `stamp_facts_attempt_at`.
+    pub(crate) fn note_revalidate_failed(&self, type_: &str, id: &str) {
+        let now = now_secs();
+        let mut failed = self.revalidate_failed.lock().unwrap_or_else(|e| e.into_inner());
+        failed.retain(|_, at| now.saturating_sub(*at) < META_SERIES_REFRESH_AFTER.as_secs() as i64);
+        failed.insert((type_.to_string(), id.to_string()), now);
+    }
+
+    /// Whether this series row's episode list is at least
+    /// [`META_SERIES_REFRESH_AFTER`] old and an open should revalidate it
+    /// (one meta fetch, synchronously) before serving. Movies never
+    /// revalidate. A revalidation that failed inside the same window
+    /// suppresses the retry: opens serve the stale row meanwhile.
+    pub(crate) fn series_refresh_due(&self, type_: &str, id: &str) -> bool {
+        if type_ != "series" {
+            return false;
+        }
+        {
+            let failed = self.revalidate_failed.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(at) = failed.get(&(type_.to_string(), id.to_string())) {
+                if now_secs().saturating_sub(*at) < META_SERIES_REFRESH_AFTER.as_secs() as i64 {
+                    return false;
+                }
+            }
+        }
+        match self.row_at(type_, id) {
+            Some(at) => now_secs().saturating_sub(at) >= META_SERIES_REFRESH_AFTER.as_secs() as i64,
+            None => false,
+        }
+    }
+
     pub fn insert(self: &Arc<Self>, type_: &str, id: &str, meta: Arc<plx_stremio::model::Meta>) {
-        let at = now_secs();
+        self.insert_at(type_, id, meta, now_secs());
+    }
+
+    /// Insert preserving an existing row clock instead of stamping `now`:
+    /// for a patch that filled blank fields on a fetched row (the TMDB
+    /// enrichment write-back), where re-stamping would falsely present the
+    /// row's episode list as just-refreshed and suppress its revalidation.
+    pub(crate) fn insert_with_at(
+        self: &Arc<Self>,
+        type_: &str,
+        id: &str,
+        meta: Arc<plx_stremio::model::Meta>,
+        at: i64,
+    ) {
+        self.insert_at(type_, id, meta, at);
+    }
+
+    fn insert_at(
+        self: &Arc<Self>,
+        type_: &str,
+        id: &str,
+        meta: Arc<plx_stremio::model::Meta>,
+        at: i64,
+    ) {
         let key = (type_.to_string(), id.to_string());
         {
             let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
@@ -2475,12 +2588,19 @@ impl MetaCache {
             }
             rows.insert(key.clone(), (at, Arc::clone(&meta)));
         }
+        // A landed write clears any failed-revalidation stamp for the title.
+        self.revalidate_failed
+            .lock().unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         let row = MetaRow { type_: type_.to_string(), id: id.to_string(), at, meta: (*meta).clone() };
         if let (Some(store), Ok(bytes)) = (self.store.as_deref(), serde_json::to_vec(&row)) {
+            // Envelope runs to at + hard TTL, not now + TTL: identical for a
+            // fresh insert, and correct for a clock-preserving patch.
+            let remaining = (at + meta_ttl(type_) - now_secs()).max(0) as u64;
             let _ = store.cache_put(
                 plx_nuvio_store::NuvioCache::Meta,
                 &cache_key(type_, id),
-                Duration::from_secs(meta_ttl(type_) as u64),
+                Duration::from_secs(remaining),
                 &bytes,
             );
         }
@@ -3527,13 +3647,16 @@ mod tests {
         assert!(reopened.get("movie", "tt-etrim-0000").is_some(), "the oldest row still reads through");
     }
 
+    /// A series row is *kept* for the month but its episode list is owed a
+    /// revalidation on open once past the refresh window; a movie's meta
+    /// never changes, so it is simply kept for the month and never due.
     #[test]
-    fn a_series_expires_in_hours_and_a_movie_keeps_for_a_month() {
+    fn a_series_meta_refreshes_its_episodes_after_hours_but_is_kept_for_a_month() {
         let _serial = serial();
         let store = test_store();
         let _ = plx_nuvio_store::clear_table_in(&store, plx_nuvio_store::Table::MetaCache);
         let dir = meta_scratch("expiry");
-        let hours_ago = META_TTL_SERIES.as_secs() as i64 + 3600;
+        let refresh_ago = META_SERIES_REFRESH_AFTER.as_secs() as i64 + 3600;
         let months_ago = META_TTL_MOVIE.as_secs() as i64 + 3600;
         let row = |type_: &str, id: &str, name: &str, at: i64| MetaRow {
             type_: type_.into(),
@@ -3542,9 +3665,9 @@ mod tests {
             meta: plx_stremio::model::Meta { type_: type_.into(), ..meta(id, name) },
         };
         let text = [
-            // A show's episode list must refresh as episodes air; a movie's meta does not change.
-            row("series", "tt1", "Stale Show", now_secs() - hours_ago),
-            row("movie", "tt2", "Old Movie", now_secs() - hours_ago),
+            row("series", "tt1", "Ancient Show", now_secs() - months_ago),
+            row("series", "tt6", "Stale Show", now_secs() - refresh_ago),
+            row("movie", "tt2", "Old Movie", now_secs() - refresh_ago),
             row("movie", "tt3", "Ancient Movie", now_secs() - months_ago),
             row("series", "tt4", "Fresh Show", now_secs()),
         ]
@@ -3555,10 +3678,14 @@ mod tests {
         .join("\n");
         std::fs::write(dir.join("meta-cache.jsonl"), text).unwrap();
         let cache = MetaCache::open_with_store(Some(store.clone()), Some(&dir));
-        assert!(cache.get("series", "tt1").is_none(), "a series past its hours");
+        assert!(cache.get("series", "tt1").is_none(), "a series past its hard month is gone");
+        assert_eq!(cache.get("series", "tt6").unwrap().name, "Stale Show", "past the refresh window the row stays as fallback");
+        assert!(cache.series_refresh_due("series", "tt6"), "and an open owes it an episode revalidate");
         assert_eq!(cache.get("movie", "tt2").unwrap().name, "Old Movie", "a movie keeps for a month");
+        assert!(!cache.series_refresh_due("movie", "tt2"), "movies never revalidate");
         assert!(cache.get("movie", "tt3").is_none(), "a movie past its month");
         assert_eq!(cache.get("series", "tt4").unwrap().name, "Fresh Show");
+        assert!(!cache.series_refresh_due("series", "tt4"), "a fresh series is not due");
     }
 
     #[test]

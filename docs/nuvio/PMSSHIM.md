@@ -311,7 +311,9 @@ mirroring and addon id translation (`shim_pms.rs:721-723`, `:2929-2948`, `:3704-
 ## 7. Detail metadata and TMDB
 
 A detail read is built from addon metadata plus an optional TMDB enrichment: `MetaCache` holds one
-row per `(type,id)` (series 6 h, movie 30 d, 1500 in-memory rows) and `EnrichCache` holds cast,
+row per `(type,id)` (both kept 30 d, 1500 in-memory rows; a series' episode list revalidates
+synchronously on open once at least 3 h old — `META_SERIES_REFRESH_AFTER` — with the cached row
+as fallback if the fetch fails) and `EnrichCache` holds cast,
 extras, videos, related and collection rows for 30 d with 1500 in-memory rows
 (`shim_store.rs` `META_ROWS`/`ENRICH_ROWS`). Both are read-through: the RAM cap bounds the
 hot tier only, rows past it stay in redb under the store's 50 MiB budget and `get()` reads
@@ -564,7 +566,10 @@ reach another's data. Clearing the tables before unlinking is deliberate: a jail
 data rung read-only cannot be unlinked, but an empty table set leaves no record for the next boot.
 A synthetic boot only clears its private store; it never unlinks a real install's file.
 
-`Store::open` runs maintenance when the file exists: purge expired TTL-envelope rows, shed oldest
+`Store::open` runs maintenance when the file exists: purge expired TTL-envelope rows (the
+`MetaCache` table is exempt — its boot pass owns expiry by the row's own clock and re-envelopes
+legacy short envelopes to `at + hard TTL`, so purge-on-envelope alone cannot delete a live
+30-day series row at boot), shed oldest
 live cache rows, then compact, under a 50 MiB soft budget; durable rows are never shed and an
 over-budget durable-only file is logged and left intact (`nuvio-store/src/lib.rs:22-30`, `:147-164`,
 `:259-328`, `:339-360`). Unreadable canonical DB8-shaped records are quarantined as
@@ -575,12 +580,15 @@ are one-time migration inputs only (`shim_store.rs:69-77`, `:192-199`, `:425-436
 
 Two precise caveats the older prose glosses over:
 
-- `MetaCache`/`EnrichCache` now write the store's 8-byte BE-millis TTL envelope around their JSON
-  (`shim_store.rs:469-474`, `:500-507`, `:636-641`, `:666-673`), so the store's `purge_expired` and
-  `shed_oldest` can reclaim the heaviest rows. `open()` still accepts the pre-envelope raw-JSON rows
-  written by earlier builds (`decode_cached`, `:415-423`), deletes ones past the shim's own TTL and
-  rewrites the live ones under an envelope (`:447-476`, `:616-645`); no stored-data migration was
-  needed. The row's own `at` remains authoritative for in-memory freshness (`:483-485`, `:640-642`).
+- `MetaCache`/`EnrichCache` write the store's 8-byte BE-millis TTL envelope around their JSON, so
+  the store's `shed_oldest` can reclaim the heaviest rows (`purge_expired` covers only the
+  `EnrichCache`/`SubtitleCache`/`CatalogCache` tables; `MetaCache` is exempt there, above).
+  `open()` still accepts the pre-envelope raw-JSON rows written by earlier builds (`decode_cached`),
+  deletes ones past the hard TTL by the row's own `at`, and rewrites live ones under an envelope
+  running to `at + hard TTL` — including enveloped rows whose legacy envelope expires sooner;
+  no stored-data migration was needed. The row's own `at` remains authoritative for freshness:
+  series rows revalidate their episode list on open at 3 h (`META_SERIES_REFRESH_AFTER`), with a
+  failed revalidation stamped so opens serve stale inside the window instead of refetching.
 - `SubtitleCache`'s durable `durable_get`/`durable_put` are compiled to no-ops under `#[cfg(test)]`
   (`shim_subtitle_cache.rs:75-101`). `CatalogCache` still no-ops them by default, but a thread-local
   test store (`shim_catalog_cache.rs:20-30`, `:74-103`) lets the one real restart test close and reopen

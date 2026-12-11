@@ -368,7 +368,15 @@ fn expiry_of(value: &[u8]) -> Option<u64> {
 /// Remove TTL cache rows whose envelope has expired. `cache_get` only ignores them; this pass
 /// returns their pages to redb. Durable tables are never touched.
 ///
-/// All four cache tables are purged in ONE write transaction (each table is
+/// `MetaCache` is exempt: its rows carry their own `at` clock and a hard
+/// retention longer than some legacy envelopes (series rows written by a
+/// build whose envelope was 6 h against a 30-day retention), so purging on
+/// envelope alone at boot would delete live rows before the meta cache's
+/// boot pass can re-envelope them to `at + hard TTL`. The meta cache deletes
+/// its expired rows itself, by the row clock, at boot and on read; budget
+/// shedding (`shed_oldest`) still covers `MetaCache` like every cache table.
+///
+/// The remaining cache tables are purged in ONE write transaction (each table is
 /// scoped in turn, since a table handle cannot be held across collecting the
 /// next table's keys) instead of one transaction per table. A pass that
 /// finds nothing expired commits nothing, so a clean store's file is left
@@ -379,6 +387,9 @@ fn purge_expired(db: &Database) -> usize {
     let Ok(write) = db.begin_write() else { return 0 };
     let mut removed = 0;
     for table in CACHE_TABLES {
+        if table == Table::MetaCache {
+            continue;
+        }
         let expired: Vec<String> = {
             let Ok(t) = write.open_table(table.def()) else { continue };
             let Ok(iter) = t.iter() else { continue };
@@ -647,8 +658,8 @@ mod tests {
         let budget = 64 * 1024 * 1024;
         let store = Store::open_at_with_budget(&path, budget).unwrap();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
-        store.put(Table::MetaCache, "old", &(now - 10).to_be_bytes()).unwrap();
-        store.put(Table::MetaCache, "fresh", &(now + 600_000).to_be_bytes()).unwrap();
+        store.put(Table::EnrichCache, "old", &(now - 10).to_be_bytes()).unwrap();
+        store.put(Table::EnrichCache, "fresh", &(now + 600_000).to_be_bytes()).unwrap();
         store.put(Table::ImdbTmdb, "movie:tt1", &603u64.to_be_bytes()).unwrap();
         store.put(Table::AccountSession, "session", b"token").unwrap();
         drop(store);
@@ -657,8 +668,8 @@ mod tests {
         assert_eq!(report.expired, 1, "only the expired row should be purged");
 
         let store = Store::open_at_with_budget(&path, budget).unwrap();
-        assert!(store.get(Table::MetaCache, "old").is_none());
-        assert!(store.get(Table::MetaCache, "fresh").is_some());
+        assert!(store.get(Table::EnrichCache, "old").is_none());
+        assert!(store.get(Table::EnrichCache, "fresh").is_some());
         assert_eq!(store.get(Table::ImdbTmdb, "movie:tt1").unwrap(), 603u64.to_be_bytes());
         assert_eq!(store.get(Table::AccountSession, "session").unwrap(), b"token");
     }
@@ -814,7 +825,7 @@ mod tests {
     }
 
     #[test]
-    fn purge_expired_removes_exactly_the_expired_rows_from_every_cache_table() {
+    fn purge_expired_removes_exactly_the_expired_rows_from_every_purged_cache_table() {
         let dir = plx_base::testscratch::process_dir("nuvio-store-purge-all");
         let path = dir.join("purge.redb");
         let store = Store::open_at_with_budget(&path, 64 * 1024 * 1024).unwrap();
@@ -826,9 +837,16 @@ mod tests {
         let durable = (now_ms() - 1000).to_be_bytes();
         store.put(Table::ImdbTmdb, "movie:tt1", &durable).unwrap();
 
-        assert_eq!(purge_expired(&store.db), CACHE_TABLES.len());
+        // MetaCache is exempt (see purge_expired): its boot pass owns expiry
+        // by the row clock and re-envelopes legacy short envelopes, so the
+        // purge must leave even an envelope-expired meta row for it.
+        assert_eq!(purge_expired(&store.db), CACHE_TABLES.len() - 1);
         for table in CACHE_TABLES {
-            assert!(store.get(table, "old").is_none(), "{table:?} expired row gone");
+            if table == Table::MetaCache {
+                assert!(store.get(table, "old").is_some(), "meta rows are exempt from envelope purge");
+            } else {
+                assert!(store.get(table, "old").is_none(), "{table:?} expired row gone");
+            }
             assert!(store.get(table, "fresh").is_some(), "{table:?} fresh row kept");
         }
         assert_eq!(store.get(Table::ImdbTmdb, "movie:tt1").unwrap(), durable);
