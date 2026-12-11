@@ -173,6 +173,10 @@ this is only the fork- and session-specific residue.
   and detail lines give order only and most timing questions are undecidable from logs alone.
   Instrument first; make host timing claims in the `nuviolive` sim and say they are host, not TV
   (host-sink demux needs the `clocksink` trigger armed, as `tools/nuvio-sim.py --media` does).
+- **Never run `cargo fmt` anywhere in this project.** Every file is hand-formatted and nothing
+  gates the tree with rustfmt (no `rustfmt.toml`, no fmt invocation in `Makefile`/`ci/`):
+  `cargo fmt -p plx_pmsshim` alone reflowed 25 files and ~13k lines of untouched code. Match the
+  surrounding style by hand instead, and judge a slice by content, not formatting churn.
 - **Debounced savers must name their loss class.** Watch/probe pattern (`shim_store.rs`,
   `shim_probe.rs`): snapshot under lock, serialise/write outside under a save mutex, recheck
   generation before committing. Debounced is lossy in-window (positions, probe cache; drop
