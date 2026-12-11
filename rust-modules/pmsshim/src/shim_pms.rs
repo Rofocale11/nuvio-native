@@ -6836,10 +6836,19 @@ impl Shim {
             {
                 first_playable = Some(Instant::now());
             }
+            // The Part serve (`honor_subs=false`) must not re-burn this grace: a
+            // playable stream in hand is enough to open the file, so it breaks the
+            // moment one is seen (the done/selected breaks above handle the settled
+            // cases). Gating only `wait_for_subs` left this block armed for a
+            // still-filling slot with no recorded pick — a second fresh grace after
+            // the decision read already paid one. Callers honoring subtitles keep
+            // the strict cap: a slow subtitle addon never blocks playback past it.
+            if first_playable.is_some() && !honor_subs {
+                break;
+            }
             let mut wait = deadline_at.duration_since(now);
             if let Some(t) = first_playable {
                 let g = self.cfg.stream_grace.saturating_sub(t.elapsed());
-                // Strict 2.5s cap: a slow subtitle addon never blocks playback.
                 if g.is_zero() {
                     break;
                 }
@@ -15270,6 +15279,28 @@ mod account_progress_tests {
         assert!(
             t0.elapsed() >= Duration::from_millis(550),
             "control ranked() should still burn the grace, took only {:?}",
+            t0.elapsed()
+        );
+
+        // The still-filling case: addons are still answering (done=false) and no
+        // pick is recorded, but a playable stream has landed. The Part serve must
+        // open the file it has NOW, not arm a second grace — gating only
+        // `wait_for_subs` left exactly this branch burning.
+        slot.state.lock().unwrap().done = false;
+        let t0 = Instant::now();
+        let resp = shim.part(pid);
+        assert_eq!(resp.status, 302);
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "Part serve on a filling slot re-burned the grace ({:?})",
+            t0.elapsed()
+        );
+        let t0 = Instant::now();
+        let ranked = shim.ranked(rk, &ident, None, Duration::from_secs(60), true);
+        assert!(!ranked.streams.is_empty());
+        assert!(
+            t0.elapsed() >= Duration::from_millis(550),
+            "control ranked() on a filling slot should still burn the grace, took only {:?}",
             t0.elapsed()
         );
     }
