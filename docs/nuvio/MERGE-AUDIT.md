@@ -314,6 +314,31 @@ presence (the publish warm runs regardless). Upstream-owned `screens/src/detail/
 (mod + three test literals, `Fork Nuvio:` markers). `bash ci/check-deps.sh` is now
 all-gates-green; `plx_screens` preview subset 51/0; `make check-nodef` green.
 
+Tenth follow-up (owner request, 2026-12-11, uncommitted at writing): the shim's
+server-side clearLogo crop (`crop_ink`/`logo_png`/`logo_cached` + the `logo-ink-v1`
+baked cache + photo-route pre-check in fork-only `pmsshim/src/shim_pms.rs`) is
+deleted — upstream never crops logo pixels; it sizes Hero/Compact logos by the
+texture and only Channel logos by a worker-derived ink box (`Derive::INK` +
+`fit_ink`). The fork app now uses that upstream mechanism for hero logos too:
+`tex::logo_src` carries the `InkBox`, the logo slot claims `Some(Derive::INK)`
+(warm and draw), `HeroLogo::draw`/`painted` size and UV-window via `fit_ink`,
+the fork HUD logo (`appkit/.../nuvio_logo.rs`, fork-only) does the same, and
+the deck-card baker ink-crops its decoded logo source in memory before
+composing (`poster/card.rs`). Upstream-owned `ui/src/tex.rs`, `ui/src/hero_logo.rs`,
+`src/app/adapters/poster.rs` (+ `poster/card.rs` and its tests), `Fork Nuvio:`
+markers beside each edit. Cache compatibility: bytes an older install cached
+under the transcode key were shim-cropped, so their ink box is the whole canvas
+and `fit_ink` reproduces the old draw modulo `INK_UPSCALE`'s anti-smear cap on
+very small sources; the orphaned `logo-ink-v1` entries age out of the LRU.
+Near-identical, not pixel-identical: the app ink threshold is >16 where the
+shim crop used >=8, so faint fringe texels beyond the >16 box plus `fit_ink`'s
+2-texel feather can clip where the old crop included them. Also corrected here: the episode-still comment in
+`sized_image_url` still described downscaling into a 1280 box — both hero boxes
+are 1920×1080 now and TMDB episode-still originals are 1920×1080 (measured), so
+the backdrop path fetches the original at exactly box size and `cap_dims`
+correctly does nothing. Host evidence and simulator confirmation recorded in
+the commit message when this lands.
+
 ## Resolution policy applied
 
 Both sides were kept wherever they coexist. The fork wins only where the two are semantically

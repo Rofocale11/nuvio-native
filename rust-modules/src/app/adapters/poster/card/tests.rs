@@ -229,6 +229,60 @@ fn the_card_kind_is_pinned_with_what_moves_pixels() {
     );
 }
 
+/// Fork Nuvio: bake-through — a padded logo source is stamped at its ink-cropped
+/// size, not its canvas's. The ink rect (600x240 inside a transparent 1200x240
+/// canvas) has a different aspect from the canvas, so the composed mark's size
+/// distinguishes crop-on from crop-off (the opaque fakes elsewhere cannot).
+#[test]
+fn a_bake_stamps_the_ink_cropped_logo_not_the_padded_canvas() {
+    let mut padded = Rgba { w: 1200, h: 240, px: vec![0; 1200 * 240 * 4] };
+    for y in 0..240u32 {
+        for x in 300..900u32 {
+            let i = ((y * 1200 + x) * 4) as usize;
+            padded.px[i..i + 4].copy_from_slice(&GREEN);
+        }
+    }
+    let mut io = Fake::new(GREEN);
+    io.logo = Some(Got::Ok(Source { img: padded, stale: false }));
+    let out = image(bake(&mut io, &spec()));
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    let mut seen = false;
+    for y in 0..out.h {
+        for x in 0..out.w {
+            if pixel(&out, x, y) == [GREEN[0], GREEN[1], GREEN[2]] {
+                seen = true;
+                x0 = x0.min(x);
+                x1 = x1.max(x);
+                y0 = y0.min(y);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    assert!(seen, "the logo is in the card");
+    let (ew, eh) = spec().logo_size(600, 240).expect("the cropped logo's size");
+    assert_eq!((x1 - x0 + 1, y1 - y0 + 1), (ew, eh), "stamped at the ink-cropped size");
+    assert_eq!(y1 + 1, spec().logo_bottom, "the ink's bottom edge on logo_bottom");
+}
+
+/// Fork Nuvio: the bake ink-crops its decoded logo source in memory (the shim serves
+/// logo bytes uncropped now): a padded canvas composes from its ink alone, and an
+/// opaque logo is untouched.
+#[test]
+fn the_bake_ink_crops_a_padded_logo_source() {
+    let mut padded = Rgba { w: 40, h: 20, px: vec![0; 40 * 20 * 4] };
+    for y in 5..15 {
+        for x in 10..30 {
+            let i = ((y * 40 + x) * 4) as usize;
+            padded.px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
+    let cropped = ink_cropped(padded);
+    assert_eq!((cropped.w, cropped.h), (20, 10), "the crop is the ink's bounding box");
+    let opaque = solid(12, 12, RED);
+    let kept = ink_cropped(opaque);
+    assert_eq!((kept.w, kept.h), (12, 12), "an opaque logo has no border to cut");
+}
+
 /// The identity names the server's machine, the logo's rating key and the WHOLE art path, and the
 /// kind: no profile, and two art paths under one rating key are two cards.
 #[test]

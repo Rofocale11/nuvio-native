@@ -264,7 +264,9 @@ pub fn is_see_through(d: &Decoded) -> bool {
 
 /// An alpha above this is ink: a texel a viewer can see. A resizer's anti-aliased fringe and a faint
 /// glow on a clear canvas stay below it, so they do not stretch the box.
-const INK_ALPHA: u8 = 16;
+/// Fork Nuvio: `pub` so the deck-card baker's in-memory ink crop
+/// (`app/adapters/poster/card.rs`) shares this one threshold instead of a copy.
+pub const INK_ALPHA: u8 = 16;
 
 /// **The bounding box of a picture's ink**, in texels: the smallest rectangle holding every texel whose
 /// alpha is above [`INK_ALPHA`] ([`ink_of`]). A fully opaque picture's is the whole picture.

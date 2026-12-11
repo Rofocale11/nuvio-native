@@ -144,8 +144,8 @@ cached) and the durable `IMDB_TMDB` table are those two directions, not a poster
 (`shim_pms.rs:4077`, `:4082-4085`). TMDB backdrops and logos are published only on synthetic TMDB
 detail rows (`shim_pms.rs:5580-5585`, `:5639-5644` via `tmdb_image`/`tmdb_logo` at `:947-967`);
 enrichment never overwrites a real row's artwork (`:4174-4268`). `UltraBlurColors` is derived from
-the poster actually chosen. The complete shipped behavior, including `/photo` fallbacks and logo
-ink cropping, is in `PMSSHIM.md` §7–8.
+the poster actually chosen. The complete shipped behavior, including `/photo` fallbacks and
+app-side logo ink fitting, is in `PMSSHIM.md` §7–8.
 
 ## Filmography
 

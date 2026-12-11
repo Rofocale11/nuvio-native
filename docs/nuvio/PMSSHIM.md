@@ -433,10 +433,11 @@ hero and the detail backdrop: they ask a 1920×1080 box, TMDB's published `backd
 `w1280`, and the CDN nevertheless answers `w1920` with exactly 1920×1080 (measured 310–664 KB
 against 823 KB–3.1 MB for `original`). Because that tier is unpublished, the un-rewritten source URL
 is kept as the last candidate (`photo_candidates`): a tier that vanishes costs one full-size
-download, never a blank tile. `clearLogo` paths alone receive
-transparent-border ink cropping, cached in `plx_os::imgcache` under `logo-ink-v1`; posters and JPEGs
-pass through unchanged
-(`:8164-8202`, `:8213-8286`; tests `:8828`, `:8854`, `:8884`).
+download, never a blank tile. Logo bytes are served exactly as they came — there is no
+shim-side crop, re-encode or baked crop cache. Ink handling is app-side, upstream's own
+mechanism: the logo request asks `Derive::INK`, the poster worker finds the ink box at
+decode, and `hero_logo::fit_ink` sizes/windows the mark by it (heroes and the player HUD
+alike); the deck-card baker ink-crops its decoded logo source in memory before composing.
 
 ## 9. Playback, end to end
 

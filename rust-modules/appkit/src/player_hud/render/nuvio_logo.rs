@@ -12,6 +12,7 @@
 //! already carries that key as `detail_rk`, so no new playing-model field or artwork worker is
 //! needed, and nothing here reads a global or starts IO.
 
+use plx_ui::art_fit::InkBox;
 use plx_ui::hero_logo::{self, LogoRung};
 use plx_ui::label::HAlign;
 use plx_ui::{Painter, Rect};
@@ -37,11 +38,14 @@ fn player_rung() -> LogoRung {
     }
 }
 
-/// A resolved logo texture and its true pixel size.
+/// A resolved logo texture, its true pixel size, and its ink box when the
+/// logo request asked for one (the worker derives it at decode; the shim
+/// serves logo bytes uncropped, so the HUD sizes by the ink like the heroes).
 pub(super) struct Logo {
     tex: u32,
     w: f32,
     h: f32,
+    ink: Option<InkBox>,
 }
 
 /// The artwork key for the playing item: the detail rating key (show for an episode, movie
@@ -92,6 +96,23 @@ mod tests {
     }
 
     #[test]
+    fn a_padded_logo_is_sized_by_its_ink_not_its_canvas() {
+        // A 500x280 canvas whose ink is a 400x100 wordmark well inside it: the
+        // 4:1 ink aspect sizes the mark, not the canvas's ~1.8:1, and the
+        // window is the ink's, not the whole texture.
+        let logo = Logo {
+            tex: 1,
+            w: 500.0,
+            h: 280.0,
+            ink: Some(InkBox { x: 50, y: 90, w: 400, h: 100 }),
+        };
+        let ((w, h), uv) = logo.sized(1600.0);
+        assert!((w / h - 4.0).abs() < 0.2, "sized by the ink: {w}x{h}");
+        assert!((uv[2] - 0.8).abs() < 0.02, "window is the ink's width share: {uv:?}");
+        assert!(uv[0] > 0.05 && uv[1] > 0.2, "window starts at the ink, not the canvas: {uv:?}");
+    }
+
+    #[test]
     fn the_player_mark_matches_the_typed_titles_footprint() {
         // A 5:1 wordmark: Compact ~246x49 (too small), 3x ~741x148 (too big); the typed 54px
         // title was ~400-430 wide, so the player rung lands ~387x77.
@@ -108,19 +129,22 @@ mod tests {
 /// it is on a hero whose clearLogo has not arrived.
 pub(super) fn resolve(f: &super::Frame<'_>) -> Option<Logo> {
     let (sid, key) = logo_key(f)?;
-    let (tex, w, h) = plx_ui::tex::logo_src(sid, key)?;
-    (tex != 0 && w > 0.0 && h > 0.0).then_some(Logo { tex, w, h })
+    let (tex, w, h, ink) = plx_ui::tex::logo_src(sid, key)?;
+    (tex != 0 && w > 0.0 && h > 0.0).then_some(Logo { tex, w, h, ink })
 }
 
 impl Logo {
-    fn sized(&self, col_w: f32) -> (f32, f32) {
-        hero_logo::fit(player_rung(), self.w, self.h, col_w.max(1.0))
+    /// The drawn quad and its texture window, sized by the ink box when the
+    /// request found one (`fit_ink` is the texture fit when it did not, modulo
+    /// its `INK_UPSCALE` anti-smear cap).
+    fn sized(&self, col_w: f32) -> ((f32, f32), [f32; 4]) {
+        hero_logo::fit_ink(player_rung(), self.w, self.h, self.ink, col_w.max(1.0))
     }
 
     /// How tall the mark will paint in this column. The caller lifts the episode kicker clear of
     /// it; a big logo must never cover the `S2 · E4` line.
     pub(super) fn painted_h(&self, col_w: f32) -> f32 {
-        self.sized(col_w).1
+        self.sized(col_w).0 .1
     }
 
     /// Bottom-anchor the mark in the cell the compiled title already reserved, with the shared
@@ -130,10 +154,10 @@ impl Logo {
         // layout box, not the ink. Keep the bottom on the typed line's descender line so a taller
         // mark grows UP into the picture, never down over the playbar.
         let band = Rect::new(band.x, band.y, band.w, size.max(1) as f32);
-        let (w, h) = self.sized(band.w);
+        let ((w, h), uv) = self.sized(band.w);
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        q.tex(self.tex, hero_logo::place(band, w, h, HAlign::Left), 0.0, plx_ui::theme::TEXT_PRIMARY);
+        q.tex_uv(self.tex, uv, hero_logo::place(band, w, h, HAlign::Left), 0.0, plx_ui::theme::TEXT_PRIMARY);
     }
 }

@@ -49,7 +49,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::frame::{Budget, Class};
-use crate::art_fit::{Derive, Ink};
+use crate::art_fit::{Derive, Ink, InkBox};
 use plx_machine::machine::{PosterKey, PresentHandle};
 use plx_machine::present::{PresentEvent, Provenance, ResourceKind};
 
@@ -510,12 +510,9 @@ pub fn resolve_art_on(srv: u16, path: &str, w: i32, h: i32, png: bool, derive: O
     res
 }
 
-fn resolve_key(key: PosterKey) -> (u32, f32, f32) {
-    CACHE.with(|c| match c.borrow_mut().resolve(key) {
-        Some(t) => (t.id, t.w as f32, t.h as f32),
-        None => (0, 0.0, 0.0),
-    })
-}
+// Fork Nuvio: `resolve_key` (texture + size only) was removed with the
+// `logo_src` rework below, which answers through `resolve_art` so the ink
+// box rides along; nothing else called it.
 
 /// Is `key`'s texture resident right now? A peek for diagnostics: no LRU touch, no draw stamp.
 pub fn resident(key: PosterKey) -> bool {
@@ -553,11 +550,23 @@ pub fn warm_ahead_on(srv: u16, path: &str, w: i32, h: i32, png: bool, derive: Op
     with_source(|s| s.warm_ahead(srv, path, w, h, png, derive), Warm::Known)
 }
 
-/// An item's clearLogo as a texture plus its TRUE pixel size; `None` while pending or absent.
-pub fn logo_src(srv: u16, logo: &str) -> Option<(u32, f32, f32)> {
+/// An item's clearLogo as a texture, its TRUE pixel size, and its ink box
+/// when the source's logo request asked for one ([`Derive::Ink`]); `None`
+/// while pending or absent. A clear picture still resolves its texture; only
+/// its ink component is `None` ([`Ink::Clear`] has no box to size by).
+///
+/// Fork Nuvio: the ink rides along so `hero_logo` can size and window the
+/// mark by its ink (the upstream Channel-rung mechanism) instead of the
+/// fork shim cropping logo pixels server-side and caching the crop.
+pub fn logo_src(srv: u16, logo: &str) -> Option<(u32, f32, f32, Option<InkBox>)> {
     let key = with_source(|s| s.logo(srv, logo), None)?;
-    let (id, w, h) = resolve_key(key);
-    (id != 0 && w > 0.0 && h > 0.0).then_some((id, w, h))
+    let r = CACHE.with(|c| c.borrow_mut().resolve_art(key))?;
+    let ink = match r.ink {
+        Some(Ink::Box(b)) => Some(b),
+        _ => None,
+    };
+    (r.tex.id != 0 && r.tex.w > 0 && r.tex.h > 0)
+        .then_some((r.tex.id, r.tex.w as f32, r.tex.h as f32, ink))
 }
 
 /// An item's clearLogo has settled as a miss: it will never arrive (see [`Source::logo_failed`]).
@@ -1791,6 +1800,66 @@ mod tests {
         assert_eq!(c.prepare(&mut b, &mut up, &mut ph, || 60_000), 1);
         assert_eq!(b.solo(), Some(Class::Residency));
         assert!(!c.has_pending());
+    }
+
+    /// Fork Nuvio: `logo_src` carries the ink box the logo request asked for
+    /// through the real source + accept + prepare path — `Ink::Box` answers
+    /// `Some(box)`, `Ink::Clear` and not-asked answer a `None` component with
+    /// the texture still resolving. Reverting the logo claim to no-derive (or
+    /// this mapping to texture-only) fails here.
+    #[test]
+    fn logo_src_carries_the_ink_box_the_request_asked_for() {
+        struct LogoSource;
+        impl Source for LogoSource {
+            fn probe(&self, _srv: u16, _path: &str, _w: i32, _h: i32, _png: bool, _derive: Option<Derive>) -> Option<PosterKey> { None }
+            fn warm(&self, _srv: u16, _path: &str, _w: i32, _h: i32, _png: bool, _derive: Option<Derive>) -> Warm { Warm::Known }
+            fn logo(&self, _srv: u16, logo: &str) -> Option<PosterKey> {
+                (logo == "42").then_some(PosterKey(7))
+            }
+            fn logo_warm(&self, _srv: u16, _logo: &str) -> Warm { Warm::Known }
+            fn failed(&self, _srv: u16, _path: &str, _w: i32, _h: i32, _png: bool) -> bool { false }
+            fn unresident(&self, _key: PosterKey, _refused: bool) {}
+            fn idle(&self) -> bool { true }
+        }
+
+        let _guard = plx_base::testlock::serial();
+        static SRC: LogoSource = LogoSource;
+        reset_for_test(1 << 20);
+        let prev_src = SOURCE.with(|s| s.get());
+        install(&SRC);
+
+        let mut up = StubUp { next: 0, freed: vec![], warmed: vec![] };
+        let mut present = Present::new();
+        let mut budget = Budget::new();
+        budget.begin_frame(0);
+        let boxed = crate::art_fit::InkBox { x: 1, y: 2, w: 3, h: 4 };
+        let dec = |ink: Option<Ink>| Decoded {
+            w: 10,
+            h: 15,
+            rgba: vec![0; 10 * 15 * 4].into_boxed_slice(),
+            backdrop: None,
+            ink,
+        };
+        accept(PosterReady { key: PosterKey(7), result: Ok(dec(Some(Ink::Box(boxed)))) });
+        prepare(&mut budget, &mut up, &mut PresentHandle(&mut present), || 0);
+        let (id, w, h, ink) = logo_src(1, "42").expect("the boxed logo is resident");
+        assert!(id != 0 && (w, h) == (10.0, 15.0), "texture and true size: {id} {w} {h}");
+        assert_eq!(ink, Some(boxed), "the box the request asked for rides along");
+
+        accept(PosterReady { key: PosterKey(7), result: Ok(dec(Some(Ink::Clear))) });
+        budget.begin_frame(16_000);
+        prepare(&mut budget, &mut up, &mut PresentHandle(&mut present), || 16_000);
+        let (_, _, _, ink) = logo_src(1, "42").expect("the clear logo is still resident");
+        assert_eq!(ink, None, "Clear has no box to size by");
+
+        accept(PosterReady { key: PosterKey(7), result: Ok(dec(None)) });
+        budget.begin_frame(32_000);
+        prepare(&mut budget, &mut up, &mut PresentHandle(&mut present), || 32_000);
+        let (_, _, _, ink) = logo_src(1, "42").expect("the unasked logo is still resident");
+        assert_eq!(ink, None, "a picture whose request did not ask has none");
+
+        shutdown(&mut up);
+        SOURCE.with(|s| s.set(prev_src));
     }
 
     #[test]

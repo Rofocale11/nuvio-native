@@ -44,7 +44,10 @@ pub enum LogoRung {
     Card,
     /// A Live TV channel's logo on its 250x140 plate (`widgets::channel_tile`): drawn contained in a
     /// 218 x 84 slot centred on the plate, and, when the channel has no logo, its name in type there.
-    /// The only rung sized by the logo's INK ([`fit_ink`]); the others are sized by the texture.
+    /// Sized by the logo's INK ([`fit_ink`]).
+    /// Fork Nuvio: every rung now sizes by the ink box when its request asked for one
+    /// (the logo request does, see `tex::logo_src`); upstream sized Hero/Compact/Card by
+    /// the texture and only this rung by the ink.
     Channel,
     /// A continuous point between two named rungs, at `t` (0 = the first, 1 = the second) — never
     /// authored as a constant, always the live output of [`LogoRung::lerp`] driven by a spring or
@@ -294,8 +297,10 @@ impl<'a> HeroLogo<'a> {
     /// rather than guessing from the band, and it moves with the logo.
     pub fn painted(&self, band: Rect, measure: &dyn Measure) -> Rect {
         let align = self.align.resolve(self.title);
-        if let Some((_, sw, sh)) = crate::tex::logo_src(self.sid, self.logo) {
-            let (w, h) = fit(self.rung, sw, sh, band.w);
+        if let Some((_, sw, sh, ink)) = crate::tex::logo_src(self.sid, self.logo) {
+            // Fork Nuvio: sized by the ink box (when the request asked for one), matching
+            // `draw` below — the hero shade stands behind exactly this rect.
+            let ((w, h), _) = fit_ink(self.rung, sw, sh, ink, band.w);
             return place(band, w, h, align);
         }
         let fallback = title_text(self.rung, self.title).h(align).with_measure(measure);
@@ -317,11 +322,19 @@ impl<'a> HeroLogo<'a> {
         let align = self.align.resolve(self.title);
         let fallback = title_text(self.rung, self.title).h(align).with_measure(measure);
         let fallback_h = title_paint_h(&fallback, self.rung, band.w, measure);
-        if let Some((tex, sw, sh)) = crate::tex::logo_src(self.sid, self.logo) {
-            let (w, h) = fit(self.rung, sw, sh, band.w);
-            // NOT pixel-snapped: a logo is SCALED content, and the crispness contract snaps
-            // 1:1-texel content only (see the note above `theme.rs`'s size ladder).
-            p.tex(tex, place(band, w, h, align), 0.0, theme::TEXT_PRIMARY);
+        if let Some((tex, sw, sh, ink)) = crate::tex::logo_src(self.sid, self.logo) {
+            // Fork Nuvio: sized and windowed by the ink box when the logo request asked
+            // for one (addon/TMDB logo canvases carry uneven transparent padding, which
+            // texture sizing would spend the rung's area on and anchor off-edge). This
+            // replaces the fork shim's server-side pixel crop; without an ink answer
+            // `fit_ink` is upstream's texture fit modulo its `INK_UPSCALE` anti-smear
+            // cap (a small source fitted past 2 px/texel draws smaller than the old
+            // uncapped fit — upstream's rule for every ink-sized rung, accepted here).
+            // NOT pixel-snapped: a logo is
+            // SCALED content, and the crispness contract snaps 1:1-texel content only
+            // (see the note above `theme.rs`'s size ladder).
+            let ((w, h), uv) = fit_ink(self.rung, sw, sh, ink, band.w);
+            p.tex_uv(tex, uv, place(band, w, h, align), 0.0, theme::TEXT_PRIMARY);
             return;
         }
         // An item with a logo source that has not resolved draws its title as text, and that is
@@ -907,6 +920,24 @@ mod channel_tests {
         // a mark with texels to spare: 200 x 50 at 1 px a texel is under the cap, so the same as ever
         let ((qw, _), _) = fit_ink(LogoRung::Channel, 400.0, 400.0, Some(InkBox { x: 100, y: 175, w: 200, h: 50 }), w);
         assert!((qw - 204.0).abs() < 0.01);
+    }
+
+    /// Fork Nuvio: the Hero rung sizes by the ink box when the logo request asked for
+    /// one (the fork shim serves logo bytes uncropped, so the worker's derived box is
+    /// the ink handling): a padded 780x281 canvas whose mark is 600x100 draws at the
+    /// mark's 6:1, windowed to the ink — and with no box it is upstream's texture fit.
+    #[test]
+    fn the_hero_rung_sizes_by_its_ink_when_the_request_asked() {
+        let ink = InkBox { x: 90, y: 90, w: 600, h: 100 };
+        let ((w, h), uv) = fit_ink(LogoRung::Hero, 780.0, 281.0, Some(ink), 1600.0);
+        assert!((w / h - 6.0).abs() < 0.25, "sized by the 6:1 ink (plus its feather), not the ~2.8:1 canvas: {w}x{h}");
+        assert!((uv[2] - 604.0 / 780.0).abs() < 0.01, "window is the ink plus its feather: {uv:?}");
+        assert!(uv[0] > 0.1 && uv[1] > 0.3, "window starts at the ink: {uv:?}");
+        assert_eq!(
+            fit_ink(LogoRung::Hero, 780.0, 281.0, None, 1600.0),
+            (fit(LogoRung::Hero, 780.0, 281.0, 1600.0), plx_gfx::gfx::UV_FULL),
+            "no box asked is upstream's texture fit, whole texture"
+        );
     }
 
     /// A picture with no box (a fully opaque one asked with the box is the whole picture; one that

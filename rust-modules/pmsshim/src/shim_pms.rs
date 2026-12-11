@@ -12305,10 +12305,9 @@ impl Shim {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Response::not_found();
         }
-        // A clearLogo is the one piece of art the app aligns by its EDGE (the hero and the player
-        // HUD both anchor the logo's box), so the transparent margins a logotype is authored with
-        // read as an offset. Only the logo is cropped: a poster or a backdrop owns its full frame.
-        let logo_rk = logo_path_key(source);
+        // Logos are served exactly as they came: the app sizes and windows the mark by
+        // its ink box (found on its poster worker, `Derive::INK` + `hero_logo::fit_ink`),
+        // so there is no crop, re-encode or baked crop cache on this route any more.
         let width: u32 = req.q("width").and_then(|v| v.parse().ok()).unwrap_or(0);
         let height: u32 = req.q("height").and_then(|v| v.parse().ok()).unwrap_or(0);
         let box_width = width.max(height.saturating_mul(2) / 3);
@@ -12320,19 +12319,6 @@ impl Shim {
             .get(url)
             .cloned();
         let urls = photo_candidates(sized, url, fallback, box_width);
-        // Baked-logo pre-check, single-candidate requests only: the one URL tried is
-        // the URL `logo_png` would key on after downloading it, so a hit here is the
-        // same crop the old download-then-check flow returned (it discarded the fresh
-        // download on a hit anyway) — without the download. Multi-candidate requests
-        // (a sized rewrite, or a registered poster fallback) keep the old order: which
-        // tier answers decides the key, and only a PNG winner was ever cropped.
-        if urls.len() == 1 {
-            if let Some(rk) = logo_rk {
-                if let Some(cached) = logo_cached(rk, &urls[0], (width, height)) {
-                    return Response::bytes(200, "image/png", cached);
-                }
-            }
-        }
         let mut status = 502;
         for url in urls {
             if let Some(r) = plx_net::net::request(
@@ -12347,133 +12333,13 @@ impl Shim {
             ) {
                 if r.ok() && !r.body.is_empty() {
                     let content_type = sniff_image(&r.body);
-                    // A PNG is the only flavour that carries an alpha border to cut; a JPEG logo
-                    // has none and is served exactly as it came.
-                    let body = match (logo_rk, content_type) {
-                        (Some(rk), "image/png") => logo_png(rk, &url, (width, height), r.body),
-                        _ => r.body,
-                    };
-                    return Response::bytes(200, content_type, body);
+                    return Response::bytes(200, content_type, r.body);
                 }
                 status = r.status.max(400);
             }
         }
         Response::bytes(status, "text/plain", Vec::new())
     }
-}
-
-/// **A title logo with its transparent border cut away, cached as the PNG the app will draw.**
-/// The app aligns a logo by its box (`plx_ui::hero_logo::place`), and a TMDB/Stash logotype is
-/// authored on a canvas padded with transparency — often more on one side — so the visible mark
-/// lands off the edge it must line up with (the player HUD's `SB_X`, the hero's column). Cutting
-/// the border to the ink's bounding box makes the box and the mark the same rectangle.
-///
-/// Crop-and-re-encode is real CPU work, so the result is stored in the app's own artwork cache
-/// (`plx_os::imgcache`) under an identity of its OWN (`classify_baked`, kind `logo-ink-v1`)
-/// rather than the transcode slot the front end reads: an install that cached the uncropped bytes
-/// before this existed must not be served them as if they were cropped. The identity is the item,
-/// the logo's URL and the requested size — never the pixels — so the second request for a logo,
-/// this run or after a reboot, is one file read.
-/// The baked crop for `(rk, url, size)` if one is cached — the exact key [`logo_png`]
-/// reads after a download, factored out so the photo route can consult it BEFORE
-/// downloading. The photo route only pre-checks single-candidate requests (see there):
-/// with several candidates the winning tier is decided by which download answers, and
-/// each tier has its own key, so a pre-check could serve a higher tier's crop instead
-/// of the live answer the old flow would have taken.
-fn logo_cached(rk: &str, url: &str, size: (u32, u32)) -> Option<Vec<u8>> {
-    use plx_os::imgcache;
-    let key = imgcache::classify_baked(
-        crate::shim_core::MACHINE_ID,
-        "logo-ink-v1",
-        rk,
-        url,
-        size.0.max(1),
-        size.1.max(1),
-    );
-    let generation = imgcache::generation();
-    key.as_ref().and_then(|k| imgcache::read_at(generation, k)).map(|cached| cached.bytes)
-}
-
-fn logo_png(rk: &str, url: &str, size: (u32, u32), bytes: Vec<u8>) -> Vec<u8> {
-    use plx_os::imgcache;
-    let key = imgcache::classify_baked(
-        crate::shim_core::MACHINE_ID,
-        "logo-ink-v1",
-        rk,
-        url,
-        size.0.max(1),
-        size.1.max(1),
-    );
-    let generation = imgcache::generation();
-    if let Some(cached) = logo_cached(rk, url, size) {
-        return cached;
-    }
-    let Some(cropped) = crop_ink(&bytes) else {
-        // Nothing to cut (no alpha, or the ink already fills the canvas) or bytes that do not
-        // decode: the source is the answer. Not cached — a decode failure must be retried, not
-        // remembered as the crop.
-        return bytes;
-    };
-    if let Some(key) = key.as_ref() {
-        imgcache::write_at(generation, key, &cropped);
-    }
-    cropped
-}
-
-/// The alpha a pixel needs before it counts as ink. A 0 would crop to a stray anti-aliased fringe;
-/// 1/255 is 0.4 % covered and invisible on a television.
-const INK_ALPHA: u8 = 8;
-
-/// `bytes` re-encoded as a PNG with its fully transparent border removed, or `None` when there is
-/// nothing to cut: a source with no alpha channel (a JPEG), a canvas whose ink already reaches
-/// every edge, or bytes that do not decode as an image.
-fn crop_ink(bytes: &[u8]) -> Option<Vec<u8>> {
-    let image = image::load_from_memory(bytes).ok()?;
-    if !image.color().has_alpha() {
-        return None;
-    }
-    let rgba = image.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
-    for (x, y, px) in rgba.enumerate_pixels() {
-        if px[3] < INK_ALPHA {
-            continue;
-        }
-        x0 = x0.min(x);
-        y0 = y0.min(y);
-        x1 = x1.max(x + 1);
-        y1 = y1.max(y + 1);
-    }
-    // Nothing visible at all (`x1 == 0`) or the ink already fills the canvas: the source IS the
-    // crop, and re-encoding it would only cost time.
-    if x1 == 0 || (x0, y0, x1, y1) == (0, 0, w, h) {
-        return None;
-    }
-    let cropped = image::imageops::crop_imm(&rgba, x0, y0, x1 - x0, y1 - y0).to_image();
-    let mut png = Vec::new();
-    cropped
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .ok()?;
-    Some(png)
-}
-
-/// The ratingKey when `source` is the app's own art path for a title LOGO —
-/// `…/library/metadata/{rk}/clearLogo`, absolute (`http://host/…`) or the bare path the row's
-/// `clearLogo` is fetched by. Nothing else (a poster, a backdrop, an addon URL) is a logo.
-fn logo_path_key(source: &str) -> Option<&str> {
-    let path = source.split('?').next().unwrap_or(source);
-    let mut segs = path.trim_end_matches('/').rsplit('/');
-    let first = segs.next()?;
-    // A stamped path ends in the version stamp: `…/clearLogo/{stamp}`.
-    let kind = if first == "clearLogo" {
-        first
-    } else if !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()) {
-        segs.next()?
-    } else {
-        return None;
-    };
-    let (rk, metadata) = (segs.next()?, segs.next()?);
-    (kind == "clearLogo" && metadata == "metadata" && !rk.is_empty()).then_some(rk)
 }
 
 /// `(ratingKey, kind)` when `local` is a bare PMS art path —
@@ -12579,11 +12445,13 @@ pub fn sized_image_url(url: &str, width: u32) -> String {
     if url.contains("episodes.metahub.space/") {
         // Cinemeta episode stills carry their size as the trailing segment
         // (`…/w780.jpg`); the full TMDB ladder exists behind it. Ask for the size
-        // the request actually needs. A backdrop-width ask (1280) gets the
-        // ORIGINAL, like a movie backdrop's 1920 source: the poster worker
-        // downscales it into the 1280 box, and that downscale is what keeps it
-        // sharp — a native w1280 encode is low-bitrate and reads soft stretched
-        // over the panel. Card-sized asks downscale back down the ladder.
+        // the request actually needs. A backdrop-width ask gets the ORIGINAL:
+        // TMDB episode-still originals are 1920x1080, exactly the hero/detail
+        // backdrop box, whereas a native w1280 encode (1280x720) would be
+        // stretched 1.5x over the panel and read soft. (`cap_dims` on the poster
+        // worker still downscales any source that arrives larger than its box;
+        // at the matched 1920 box it correctly does nothing.) Card-sized asks
+        // take their rung down the ladder.
         let size = match width {
             0 => "w780",
             w if w <= 185 => "w185",
@@ -13656,51 +13524,6 @@ mod playback_regressions {
         worker.join().unwrap();
     }
 
-    /// **A logo's transparent border is cut away, and the cut is remembered.** The app anchors a
-    /// logo by its box, so the padding a logotype is authored with was drawing the mark off the
-    /// edge it must line up with. The second answer comes from `imgcache`: it is returned even
-    /// though the bytes handed in this time are not an image at all, i.e. nothing was decoded again.
-    #[test]
-    fn a_title_logo_is_cropped_to_its_ink_and_the_crop_is_cached() {
-        let url = format!("https://example.invalid/logo/{}.png", std::process::id());
-        let padded = encode_rgba(40, 20, |x, y| {
-            ((10..30).contains(&x) && (5..15).contains(&y)).then_some([255, 255, 255, 255])
-        });
-        let cropped = logo_png("424242", &url, (600, 240), padded.clone());
-        assert_ne!(
-            cropped, padded,
-            "the transparent border was served as it came"
-        );
-        let drawn = image::load_from_memory(&cropped).unwrap().to_rgba8();
-        assert_eq!(
-            drawn.dimensions(),
-            (20, 10),
-            "the crop is not the ink's bounding box"
-        );
-        assert_eq!(
-            logo_png("424242", &url, (600, 240), b"not an image".to_vec()),
-            cropped,
-            "the second request decoded the source again instead of reading the cache"
-        );
-    }
-
-    /// Whatever has no border to cut is served exactly as it came: an opaque image, a mark that
-    /// already fills its canvas, and bytes that are not an image at all.
-    #[test]
-    fn only_a_padded_transparent_logo_is_re_encoded() {
-        let opaque = encode_rgba(12, 12, |_, _| Some([9, 9, 9, 255]));
-        assert!(
-            super::crop_ink(&opaque).is_none(),
-            "an opaque image has no border"
-        );
-        let full = encode_rgba(12, 12, |_, _| Some([255, 0, 0, 255]));
-        assert!(
-            super::crop_ink(&full).is_none(),
-            "ink already filling the canvas was re-encoded"
-        );
-        assert!(super::crop_ink(b"\x89PNG\r\n\x1a\nnot really").is_none());
-    }
-
     /// A blank `w`×`h` RGBA PNG whose pixel `(x, y)` is `ink(x, y)`, else transparent.
     fn encode_rgba(w: u32, h: u32, ink: impl Fn(u32, u32) -> Option<[u8; 4]>) -> Vec<u8> {
         let mut buf = image::RgbaImage::new(w, h);
@@ -13714,10 +13537,12 @@ mod playback_regressions {
         out
     }
 
-    /// **The `photo` route is where the cut happens** — the app never asks for a logo by CDN URL,
-    /// it asks for `/library/metadata/{rk}/clearLogo`, and that is the path this route sees.
+    /// **The `photo` route serves a clearLogo exactly as it came** — the app never asks
+    /// for a logo by CDN URL, it asks for `/library/metadata/{rk}/clearLogo`, and that is
+    /// the path this route sees. The ink sizing/windowing happens app-side on the poster
+    /// worker (`Derive::INK` + `hero_logo::fit_ink`); no crop or re-encode happens here.
     #[test]
-    fn the_photo_route_crops_a_clear_logo_but_not_a_poster() {
+    fn the_photo_route_serves_a_clear_logo_as_it_came() {
         use std::io::{Read, Write};
         plx_net::net::global_init();
         let padded = encode_rgba(64, 32, |x, y| {
@@ -13758,16 +13583,13 @@ mod playback_regressions {
             headers: HashMap::new(),
             body: vec![],
         };
-        // A clearLogo path is cropped to its ink; a poster is not the app's title mark.
+        // A clearLogo path is served byte-for-byte, padding and all, exactly like a poster.
         let logo = shim.photo(&art("clearLogo"));
         assert_eq!(logo.status, 200);
         assert_eq!(logo.content_type, "image/png");
         assert_eq!(
-            image::load_from_memory(&logo.body)
-                .unwrap()
-                .to_rgba8()
-                .dimensions(),
-            (32, 16)
+            logo.body, padded,
+            "a clearLogo must be served as it came (no crop/re-encode on this route)"
         );
         let poster = shim.photo(&art("thumb"));
         assert_eq!(
@@ -13779,8 +13601,7 @@ mod playback_regressions {
 
     /// The deck's composite asks for its sources by the stamped PMS paths a real
     /// server issues (`…/art/{stamp}`, `…/clearLogo/{stamp}`); the photo route must
-    /// read those exactly as the bare paths it always read, and the logo crop must
-    /// still recognise a stamped logo path as a logo.
+    /// read those exactly as the bare paths it always read.
     #[test]
     fn stamped_art_paths_read_as_the_bare_paths() {
         assert_eq!(
@@ -13808,11 +13629,6 @@ mod playback_regressions {
             metadata_art("https://example.invalid/library/metadata/42/art/1"),
             None
         );
-        assert_eq!(logo_path_key("/library/metadata/42/clearLogo"), Some("42"));
-        assert_eq!(logo_path_key("/library/metadata/42/clearLogo/1700000000"), Some("42"));
-        assert_eq!(logo_path_key("http://host/library/metadata/42/clearLogo/1700000000"), Some("42"));
-        assert_eq!(logo_path_key("/library/metadata/42/art/1700000000"), None);
-        assert_eq!(logo_path_key("/library/metadata/42/clearLogo/soon"), None);
     }
 
     /// Counts addon `meta` reads and rewrites `tt…` posters (BetterPosters shape), so a
@@ -14074,36 +13890,6 @@ mod playback_regressions {
         assert_eq!(photo(RatingKey(1_000_000_604)).status, 200);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "a different key fetches again");
         server.join().unwrap();
-    }
-
-    #[test]
-    fn a_baked_logo_crop_is_served_without_downloading_the_logo_again() {
-        let padded = encode_rgba(64, 32, |x, y| {
-            ((16..48).contains(&x) && (8..24).contains(&y)).then_some([255, 255, 255, 255])
-        });
-        let (base, accepts, _server) = counting_image_server(padded.clone(), 1);
-        let url = format!("{base}/library/metadata/777001/clearLogo");
-        // Bake the crop exactly as a first download would.
-        let cropped = logo_png("777001", &url, (600, 240), padded);
-        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
-        let response = shim.photo(&Request {
-            method: "GET".into(),
-            path: "/photo/:/transcode".into(),
-            query: HashMap::from([
-                ("url".into(), url),
-                ("width".into(), "600".into()),
-                ("height".into(), "240".into()),
-            ]),
-            headers: HashMap::new(),
-            body: vec![],
-        });
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body, cropped);
-        assert_eq!(
-            accepts.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "a baked logo must be served without any download"
-        );
     }
 
     /// Pages with cross-page duplicates, for the fill dedup/refresh pins.
@@ -17598,9 +17384,9 @@ mod image_sizing_tests {
     }
 
     /// Cinemeta episode stills arrive at w780; each ask gets the size its box
-    /// needs — a backdrop-width ask (1280) gets the original (downscaled into
-    /// the box by the poster worker, like a movie backdrop's 1920 source),
-    /// rather than a low-bitrate native w1280 encode stretched soft.
+    /// needs — a backdrop-width ask (1280 and up) gets the original (a
+    /// 1920x1080 still for the 1920x1080 backdrop box), rather than a native
+    /// w1280 encode (1280x720) stretched 1.5x soft over the panel.
     #[test]
     fn an_episode_still_asks_for_the_size_the_box_needs() {
         let url = "https://episodes.metahub.space/tt2357547/1/6/w1280.jpg";

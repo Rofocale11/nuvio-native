@@ -928,9 +928,12 @@ fn logo_key(srv: ServerId, logo: &str) -> Option<Rc<str>> {
 /// protection. A hero page whose logo misses draws its title as HERO TEXT and then pops to the
 /// logotype the moment it lands; warming kills that pop the same way it kills the backdrop's.
 fn logo_warm(srv: ServerId, logo: &str) -> Warm {
-    // Fork Nuvio: a logo is hero art by construction — claim it as such (see `hero_request`).
+    // Fork Nuvio: a logo is hero art by construction — claim it as such (see
+    // `hero_request`) — and it asks for its ink box (`Derive::INK`, found on the
+    // worker at decode) so the hero/HUD draws size and window the mark by its
+    // ink instead of the shim cropping logo pixels server-side.
     logo_key(srv, logo)
-        .map(|k| lookup_art(srv, &k, Touch::Warm, None, true).1)
+        .map(|k| lookup_art(srv, &k, Touch::Warm, Some(Derive::INK), true).1)
         .unwrap_or(Warm::Known)
 }
 
@@ -947,8 +950,10 @@ fn logo_warm(srv: ServerId, logo: &str) -> Warm {
 /// NB it claims a slot even for an item that HAS no logo — the 404 lands as `P_FAILED` and holds it
 /// — so every hero page costs two of the store's [`PT_CAP`] slots, backdrop plus logo.
 fn logo_probe(srv: ServerId, logo: &str) -> Option<PosterKey> {
-    // Fork Nuvio: a logo is hero art by construction — claim it as such (see `hero_request`).
-    lookup_art(srv, &logo_key(srv, logo)?, Touch::Draw, None, true).0
+    // Fork Nuvio: a logo is hero art by construction — claim it as such (see
+    // `hero_request`) — and it asks for its ink box (`Derive::INK`), matching
+    // `logo_warm`, so a warmed slot answers a draw without a second fetch.
+    lookup_art(srv, &logo_key(srv, logo)?, Touch::Draw, Some(Derive::INK), true).0
 }
 
 /// Has this item's clearLogo SETTLED as a miss — the server answered with a non-transient
@@ -2685,6 +2690,34 @@ mod tests {
     /// `404 text/html` from this server (measured), and every one of them would burn a slot as
     /// `P_FAILED` until the LRU walked back to it.
     ///
+    /// Fork Nuvio: the logo claim asks for its ink box — the warm claims the slot
+    /// with `Derive::INK` recorded, and the draw then hits that same slot instead
+    /// of claiming a second, derive-less one. Reverting either claim to `None`
+    /// fails here (the worker derives ink only from the slot's recorded derive).
+    #[test]
+    fn a_logo_claim_asks_for_its_ink_box_and_the_draw_hits_the_same_slot() {
+        let (_g, sid, _) = one_server();
+        store().slots = [Pslot::ZERO; PT_CAP];
+        assert_eq!(logo_warm(sid, "42"), Warm::Claimed, "the warm claims the logo slot");
+        {
+            let g = store();
+            let claimed: Vec<&Pslot> = g.slots.iter().filter(|s| s.state != P_EMPTY).collect();
+            assert_eq!(claimed.len(), 1, "exactly one slot claimed");
+            assert_eq!(claimed[0].derive, Some(Derive::INK), "the claim asked for the ink box");
+        }
+        // The draw probe matches the warmed slot (queued, not yet resident, so no
+        // key answers yet) instead of claiming a second, derive-less slot.
+        assert!(logo_probe(sid, "42").is_none(), "queued is not resident, but it is the same slot");
+        let g = store();
+        assert_eq!(
+            g.slots.iter().filter(|s| s.state != P_EMPTY).count(),
+            1,
+            "warm and draw share the one ink-asking slot"
+        );
+        drop(g);
+        store().slots = [Pslot::ZERO; PT_CAP];
+    }
+
     /// The empty key is the store's existing "nothing to fetch" convention — the same answer an
     /// unregistered server gets — so the tile draws its skeleton face and no prefetch budget is
     /// spent on it.

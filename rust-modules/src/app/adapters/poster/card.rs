@@ -64,6 +64,41 @@ fn encode(out: &Rgba) -> Option<Vec<u8>> {
     plx_gfx::img::img_encode_png(out.w, out.h, &out.px)
 }
 
+/// Fork Nuvio: the logo source cropped to its ink, in memory, before composing.
+/// The shim no longer crops logo pixels (the hero/HUD paths size by the ink box
+/// the worker derives instead), and a composite bakes pixels — not a texture
+/// window — so the bake crops the decoded source it already holds, at the shared
+/// `plx_ui::art_fit::INK_ALPHA` threshold `ink_of` uses; an opaque or all-clear
+/// logo (its ink box is the whole canvas, or there is none) passes untouched.
+fn ink_cropped(logo: Rgba) -> Rgba {
+    use plx_ui::art_fit::INK_ALPHA;
+    let (w, h) = (logo.w as usize, logo.h as usize);
+    if w == 0 || h == 0 || logo.px.len() < w * h * 4 {
+        return logo;
+    }
+    let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0usize, usize::MAX, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            if logo.px[(y * w + x) * 4 + 3] > INK_ALPHA {
+                x0 = x0.min(x);
+                x1 = x1.max(x);
+                y0 = y0.min(y);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    if x0 == usize::MAX || (x0 == 0 && y0 == 0 && x1 == w - 1 && y1 == h - 1) {
+        return logo;
+    }
+    let cw = x1 - x0 + 1;
+    let mut px = Vec::with_capacity(cw * (y1 - y0 + 1) * 4);
+    for y in y0..=y1 {
+        let s = (y * w + x0) * 4;
+        px.extend_from_slice(&logo.px[s..s + cw * 4]);
+    }
+    Rgba { w: cw as u32, h: (y1 - y0 + 1) as u32, px }
+}
+
 /// Disk first; otherwise load the background and the logo, refetch whichever the disk served
 /// stale, compose, persist (only a bake no refetch failure degraded) and hand the pixels back.
 /// `Ok` is one opaque `spec.w` x `spec.h` image, delivered as an ordinary decoded poster.
@@ -102,6 +137,8 @@ pub(super) fn bake(io: &mut dyn CardIo, spec: &CardSpec) -> Bake {
         Got::Final => return Bake::fresh(Got::Final),
         Got::Transient => return Bake::fresh(Got::Transient),
     };
+    // Fork Nuvio: compose from the ink-cropped logo (see `ink_cropped`).
+    let logo = ink_cropped(logo);
     let out = compose(&bg, Some(&logo), spec);
     if !degraded {
         if let Some(png) = encode(&out) {
@@ -118,6 +155,8 @@ pub(super) fn bake(io: &mut dyn CardIo, spec: &CardSpec) -> Bake {
 pub(super) fn rebake(io: &mut dyn CardIo, spec: &CardSpec) {
     let Some(bg) = io.refetch(Part::Background) else { return };
     let Some(logo) = io.refetch(Part::Logo) else { return };
+    // Fork Nuvio: compose from the ink-cropped logo (see `ink_cropped`).
+    let logo = ink_cropped(logo);
     if let Some(png) = encode(&compose(&bg, Some(&logo), spec)) {
         io.persist(&png);
     }
