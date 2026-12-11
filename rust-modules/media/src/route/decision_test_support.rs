@@ -436,6 +436,9 @@ pub(super) fn fourk_item_with_subs(
         dovi: plx_data::metadata::Dovi::NONE,
         markers: Vec::new(),
         chapters: Vec::new(),
+        // Fork Nuvio: `PlayingItem` carries the fork's cast list (in-player Cast panel), so this
+        // fixture — which predates that field — must initialise it like the struct's other forks.
+        cast: Vec::new(),
         hdr: false,
         sub_choice: Default::default(),
         versions: Vec::new(),
