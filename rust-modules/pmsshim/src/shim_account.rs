@@ -471,6 +471,16 @@ impl Account {
         if (0..=2).contains(&v) { v } else { 0 }
     }
 
+    /// Test-only: seed the auto-subtitle mode + language the ranked-wait gate reads
+    /// (`mode != 0 && lang.is_some()`), so a pin can enable the subtitle grace
+    /// without a stored account document. Production never calls this.
+    #[cfg(test)]
+    pub fn set_subtitle_prefs_for_test(&self, mode: i64, lang: &str) {
+        let mut prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        prefs.auto_select_subtitle = mode;
+        prefs.default_subtitle_language = lang.to_string();
+    }
+
     /// Local (session-scoped) enable/disable override for an addon, keyed by transport URL.
     pub fn addon_enabled_override(&self, key: &str) -> Option<bool> {
         let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());

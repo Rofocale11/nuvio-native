@@ -6772,6 +6772,26 @@ impl Shim {
         max_wait: Duration,
         chosen: bool,
     ) -> Ranked {
+        self.ranked_inner(rk, ident, runtime_secs, max_wait, chosen, true)
+    }
+
+    /// [`ranked`](Self::ranked) with the subtitle grace switchable. The Part
+    /// serve ([`part`](Self::part)) passes `honor_subs=false`: the decision
+    /// read already waited out (or skipped) the grace to auto-pick a
+    /// subtitle, and the player opening the file must not pay a second,
+    /// fresh grace — measured at a constant ~2.5 s of `ff: open` on every
+    /// play whose subtitle addons were still pending. Every other caller
+    /// keeps the grace exactly as before.
+    #[allow(clippy::too_many_arguments)]
+    fn ranked_inner(
+        &self,
+        rk: RatingKey,
+        ident: &Ident,
+        runtime_secs: Option<u32>,
+        max_wait: Duration,
+        chosen: bool,
+        honor_subs: bool,
+    ) -> Ranked {
         let Some(slot) = self.slot(rk, ident) else {
             return Ranked { streams: Vec::new(), subs: Vec::new(), done: true, subs_done: true,
                 subs_faulted: false, faulted: true, failed: true, retry_after_ms: 0 };
@@ -6784,7 +6804,7 @@ impl Shim {
         // at once. Manual mode (0) never waits for subtitles.
         let mode = self.account.subtitle_auto_mode();
         let lang = self.account.subtitle_language();
-        let wait_for_subs = mode != 0 && lang.is_some();
+        let wait_for_subs = honor_subs && mode != 0 && lang.is_some();
         let mut first_playable: Option<Instant> = None;
         loop {
             if st.done && (!wait_for_subs || st.subs_done) {
@@ -12221,8 +12241,11 @@ impl Shim {
         };
         // Make sure the slot exists (a resume after a restart lands here first) and has waited.
         // A pick already made ends that wait: the player is opening THAT file, and no addon still
-        // answering can change it.
-        let Ranked { streams: ranked, .. } = self.ranked(rk, &ident, None, self.cfg.stream_deadline, true);
+        // answering can change it. Subtitles are not honoured here (`honor_subs=false`): this
+        // serve discards them, and re-entering `ranked` must not burn a second subtitle grace
+        // after the decision read already paid (or skipped) the first.
+        let Ranked { streams: ranked, .. } =
+            self.ranked_inner(rk, &ident, None, self.cfg.stream_deadline, true, false);
         let stream = if idx == BEST_PART {
             ranked.first().map(|(_, c)| c.stream.clone())
         } else {
@@ -15185,6 +15208,49 @@ mod account_progress_tests {
             assert_eq!(location.as_deref(), Some(first.url.as_str()), "Part resolves the ranked-first stream");
         }
         assert_eq!(slot.state.lock().unwrap().rank_computes, 1, "Part reads hit the cache");
+    }
+
+    /// **A Part serve must not re-burn the subtitle grace.** The decision read
+    /// waits out `stream_grace` (2500 ms) for a pending subtitle pick; the Part
+    /// serve discards subtitles, so honoring the grace there again added a
+    /// constant ~2.5 s to every `ff: open` while subs were pending. The control
+    /// (`ranked`, grace honored) still burns it — the Part path does not.
+    #[test]
+    fn part_ranked_does_not_wait_out_the_subtitle_grace() {
+        let cfg = Config { stream_grace: Duration::from_millis(600), ..Config::default() };
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), cfg));
+        shim.account.set_subtitle_prefs_for_test(2, "en");
+        let ident = Ident::Title { type_: "movie".into(), id: "tt1254207".into() };
+        let rk = shim.keys.key_of(&ident);
+        let slot = Arc::new(StreamSlot {
+            started: Instant::now(),
+            state: Mutex::new(SlotState {
+                streams: vec![cache_stream("4k", "https://x/high.mkv")],
+                done: true,
+                ..Default::default()
+            }),
+            cv: Condvar::new(),
+        });
+        shim.stream_state.streams.lock().unwrap().insert(rk, slot.clone());
+
+        let pid = rk.0 * PART_STRIDE + BEST_PART as i64;
+        let t0 = Instant::now();
+        let resp = shim.part(pid);
+        assert_eq!(resp.status, 302);
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "Part serve waited out the subtitle grace ({:?})",
+            t0.elapsed()
+        );
+
+        let t0 = Instant::now();
+        let ranked = shim.ranked(rk, &ident, None, Duration::from_secs(60), true);
+        assert!(!ranked.streams.is_empty());
+        assert!(
+            t0.elapsed() >= Duration::from_millis(550),
+            "control ranked() should still burn the grace, took only {:?}",
+            t0.elapsed()
+        );
     }
 
     /// A row Nuvio's own app pushed with a synthetic episode video id is placed through the
