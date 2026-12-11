@@ -736,6 +736,43 @@ impl ProbeCache {
         }
     }
 
+    /// Force a fresh probe of `marker`/`url` even on a cache hit — the dwell
+    /// touch-probe: re-reading the container through the engine loopback
+    /// pulls the moov tail and the head analyze window into the engine's
+    /// resident window, so the player's own demux probe at click time reads
+    /// local bytes instead of waiting on swarm delivery. Only an `Ok`
+    /// verdict replaces the cache entry; a failed touch (slow swarm) leaves
+    /// the proven verdict untouched, so the decision path never regresses.
+    /// Serialises on the same per-key gate as [`probe_for`](Self::probe_for);
+    /// a decision-time probe that arrives mid-touch still answers from the
+    /// cached entry first.
+    pub fn touch_for(
+        &self,
+        marker: &str,
+        file_idx: Option<u32>,
+        url: &str,
+        deadline: Duration,
+    ) -> Option<Result<ProbeInfo, String>> {
+        let key = self.inflight_key(marker, file_idx, url);
+        let prober = self.prober.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        let gate = self.inflight.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().clone();
+        let _held = gate.lock().unwrap_or_else(|e| e.into_inner());
+        let r = prober(url, deadline);
+        if r.is_ok() {
+            let content = content_key_of(&key).is_some();
+            let mut g = self.core.done.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            g.insert(key.clone(), (now, r.clone()));
+            trim(&mut g, now);
+            drop(g);
+            if content {
+                self.schedule_save();
+            }
+        }
+        self.inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        Some(r)
+    }
+
     /// The `inflight` key `marker`/`url` probe under (see [`cached_for`](Self::cached_for)).
     fn inflight_key(&self, marker: &str, file_idx: Option<u32>, url: &str) -> String {
         match content_key(marker, file_idx) {
@@ -1081,6 +1118,56 @@ fn with_part_ext(key: &str, ext: &str) -> Option<String> {
 mod tests {
     /// a real 2160p BluRay REMUX has `Chapter 01` … `Chapter 23` then
     /// `End Credits` ending at the container duration. That atom is the credits start.
+    /// The dwell touch-probe: `touch_for` re-probes even on a cache hit
+    /// (that re-read is what pulls the container bytes into the engine
+    /// window), an `Ok` replaces the entry, and a failure leaves the
+    /// proven verdict untouched so the decision path never regresses.
+    #[test]
+    fn touch_for_reprobes_a_cached_entry_but_never_replaces_it_with_a_failure() {
+        let cache = ProbeCache::default();
+        cache.set_prober(std::sync::Arc::new(|_, _| {
+            Ok(ProbeInfo { duration_ms: 111, ..Default::default() })
+        }));
+        let marker = "torrent:0123456789abcdef0123456789abcdef01234567";
+        let seeded = cache
+            .probe_for(marker, Some(0), "http://127.0.0.1:9/s")
+            .expect("seed probe")
+            .expect("seed ok");
+        assert_eq!(seeded.duration_ms, 111);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hit = calls.clone();
+        cache.set_prober(std::sync::Arc::new(move |_, _| {
+            hit.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ProbeInfo { duration_ms: 222, ..Default::default() })
+        }));
+        let touched = cache
+            .touch_for(marker, Some(0), "http://127.0.0.1:9/s", Duration::from_secs(5))
+            .expect("touch runs")
+            .expect("touch ok");
+        assert_eq!(touched.duration_ms, 222, "touch re-probes despite the cache hit");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            cache.cached_for(marker, Some(0), "").expect("hit").expect("ok").duration_ms,
+            222,
+            "a successful touch refreshes the entry"
+        );
+        cache.set_prober(std::sync::Arc::new(|_, _| Err("swarm slow".to_string())));
+        let failed = cache
+            .touch_for(marker, Some(0), "http://127.0.0.1:9/s", Duration::from_secs(5))
+            .expect("touch runs");
+        assert!(failed.is_err());
+        assert_eq!(
+            cache.cached_for(marker, Some(0), "").expect("hit").expect("ok").duration_ms,
+            222,
+            "a failed touch keeps the proven verdict"
+        );
+        let bare = ProbeCache::default();
+        assert!(
+            bare.touch_for(marker, Some(0), "http://127.0.0.1:9/s", Duration::from_secs(5)).is_none(),
+            "no prober installed: no touch"
+        );
+    }
+
     #[test]
     fn a_named_end_credits_chapter_becomes_a_final_marker() {
         let p = ProbeInfo {

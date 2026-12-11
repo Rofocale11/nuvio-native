@@ -730,6 +730,40 @@ restored-skip sentence updated to match. Host evidence: plx_play_feed,
 plx_stremio, plx_pmsshim and plx_media suites green; device verification
 is the owner's TV test of the deployed build.
 
+## Post-merge fork work: dwell touch-probe (one network probe)
+
+A detail read (never a listing read, never a play read) of a resumable torrent
+whose decision verdict is already cached now touch-probes in the background
+(`touch_remembered_torrent` in fork-only `pmsshim/src/shim_pms.rs`, beside the
+warm, plus `ProbeCache::touch_for` in fork-only `pmsshim/src/shim_probe.rs`):
+under a 20 s probe deadline it re-reads the container through the engine
+loopback so the moov tail and head analyze window are resident in the engine
+window before Play, and the player's own demux probe at click time reads local
+bytes instead of waiting on swarm delivery. The upstream demuxer still probes
+every play — only the byte source changes. Bounded: inflight-claimed per
+content key, and the resolve itself is guarded (`sbengine::resolve_stream_guarded`
+in fork-only `stremio/src/sbengine.rs`): if another torrent — or another file
+of the same torrent — became active during the touch's metadata wait, the
+resolve aborts at the `ACTIVE` lock without removing it, so a player switch
+always wins; repeats are suppressed for 300 s only while its own stream stays
+active (an engine stop clears the window and the next read re-touches, as does
+a failed touch on its next read); a failed or aborted touch never replaces the
+cached verdict. No upstream-owned source file is touched;
+the one non-commentable edit is a classification section for the new bounds
+in upstream-owned `ci/list-caps.ini`
+(`[pmsshim/src/shim_pms.rs::touch_remembered_torrent]`, class `work`),
+recorded here. The same amend re-keys two pre-existing sections of that file
+to the renamed enclosing symbols (`resolve_with_sbengine` →
+`resolve_with_sbengine_inner`, `remember` → `remember_inner`; reasons
+unchanged — the 12-hex log truncations now live in the `_inner` bodies).
+Host evidence: plx_pmsshim suite green including the
+touch re-probe/claim pins and the guarded-remember pins in `plx_stremio`.
+Device verification: the owner TV-tested the deployed pre-amend build
+(working, faster; stable log shows `ff: open` at 8–31 ms with touch
+window-warmed lines and no crashes); the guarded-resolve amend hardens the
+click-during-resolve window that build's log never exercised, and the amended
+build's re-verification is the owner's next TV test.
+
 ## Gate results on the merged tree
 
 ## Gate results on the merged tree

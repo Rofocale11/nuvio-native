@@ -1110,6 +1110,53 @@ impl TorrentWarmState {
     }
 }
 
+/// How long a touch-probe may run before its reads are abandoned. The touch
+/// is background dwell work: long enough for a warming swarm to deliver the
+/// moov + analyze window, short enough that a dead swarm cannot pin a
+/// worker indefinitely.
+const TOUCH_DEADLINE: Duration = Duration::from_secs(20);
+
+/// How long a completed touch suppresses a repeat for the same torrent
+/// while its stream is still the engine's active one. A stopped engine
+/// clears the active stream and the window with it, so the next detail
+/// read re-touches regardless of this window.
+const TOUCH_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Dwell touch-probe state: when each content key was last successfully
+/// touched (the repeat suppressor above) and, in tests, the spawn counter.
+struct TorrentTouchState {
+    last_touch: Mutex<std::collections::HashMap<String, Instant>>,
+    /// `p2p-touch` threads spawned in tests (production never reads it).
+    #[cfg(test)]
+    torrent_touch_spawns: std::sync::atomic::AtomicUsize,
+}
+
+impl TorrentTouchState {
+    fn new() -> Self {
+        TorrentTouchState {
+            last_touch: Mutex::new(std::collections::HashMap::new()),
+            #[cfg(test)]
+            torrent_touch_spawns: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn record(&self, key: &str) {
+        let mut g = self.last_touch.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() > 64 {
+            g.clear();
+        }
+        g.insert(key.to_string(), Instant::now());
+    }
+
+    fn touched_recently(&self, key: &str) -> bool {
+        self.last_touch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|at| at.elapsed() < TOUCH_COOLDOWN)
+    }
+}
+
 pub struct Shim {
     backend: Arc<dyn Backend>,
     cfg: Config,
@@ -1177,6 +1224,8 @@ pub struct Shim {
     /// Test-only torrent-warm spawn counter (see `TorrentWarmState`).
     #[cfg_attr(not(test), allow(dead_code))]
     torrent_warm_state: TorrentWarmState,
+    /// Dwell touch-probe repeat suppression (see `TorrentTouchState`).
+    torrent_touch_state: TorrentTouchState,
     /// SkipDB outro timestamps, warmed off the metadata path and cached for the
     /// process. A chapter from the file always wins; this is the fallback for chapter-less rips.
     skipdb: crate::shim_credits::CreditsCache,
@@ -4449,6 +4498,7 @@ impl Shim {
             probes: crate::shim_probe::ProbeCache::default(),
             trailers: crate::shim_trailer::TrailerState::new(),
             torrent_warm_state: TorrentWarmState::new(),
+            torrent_touch_state: TorrentTouchState::new(),
             skipdb: crate::shim_credits::CreditsCache::default(),
             introdb: crate::shim_introdb::SegmentsCache::default(),
             torrent_server: std::sync::RwLock::new(cfg_ts),
@@ -8853,6 +8903,26 @@ impl Shim {
     /// engine serves (season/episode let it pick the file in a season pack). The in-process C engine
     /// (`libsbengine.so`) is the only streaming engine; there is no Node `server.js` fallback.
     fn open_url(&self, rk: RatingKey, stream: &Stream, url: &str) -> Option<String> {
+        self.open_url_inner(rk, stream, url, false)
+    }
+
+    /// [`open_url`](Self::open_url) for the speculative touch-probe: the engine
+    /// resolve is GUARDED (`sbengine::resolve_stream_guarded`) so a touch whose
+    /// resolve straddles a player switch aborts without removing the playing
+    /// torrent, and there is no Node fallback — bytes warmed into the wrong
+    /// engine's window would be useless. Cached hits return as in `open_url`
+    /// (no resolve, no `remember`, nothing removed).
+    fn open_url_guarded(&self, rk: RatingKey, stream: &Stream, url: &str) -> Option<String> {
+        self.open_url_inner(rk, stream, url, true)
+    }
+
+    fn open_url_inner(
+        &self,
+        rk: RatingKey,
+        stream: &Stream,
+        url: &str,
+        guarded: bool,
+    ) -> Option<String> {
         if !url.starts_with(shim_media::TORRENT_SCHEME) {
             return Some(url.to_string());
         }
@@ -8874,7 +8944,12 @@ impl Shim {
         let server = server.as_str();
         // The C engine serves its own 127.0.0.1 Range URLs so no server prefix is required;
         // there is no Node fallback to dial when it cannot load.
-        if let Some(u) = self.resolve_with_sbengine(stream, season, episode) {
+        if guarded {
+            let u = self.resolve_with_sbengine_inner(stream, season, episode, true)?;
+            self.insert_resolved(key, u.clone());
+            return Some(u);
+        }
+        if let Some(u) = self.resolve_with_sbengine_inner(stream, season, episode, false) {
             self.insert_resolved(key, u.clone());
             return Some(u);
         }
@@ -8923,11 +8998,12 @@ impl Shim {
     /// (graded OK on every webOS release in fwcompat's inventory). Where `available()`
     /// is false torrents are unavailable on that install — deliberately; there is no Node
     /// fallback path.
-    fn resolve_with_sbengine(
+    fn resolve_with_sbengine_inner(
         &self,
         stream: &Stream,
         season: Option<u32>,
         episode: Option<u32>,
+        guarded: bool,
     ) -> Option<String> {
         use plx_stremio::torrent;
         if !plx_stremio::sbengine::available() {
@@ -8989,15 +9065,28 @@ impl Shim {
             let remaining = 30_000u64
                 .saturating_sub(started.elapsed().as_millis() as u64)
                 .max(1);
-            match plx_stremio::sbengine::resolve_stream_with_season(
-                &magnet,
-                &hash,
-                preferred,
-                season.map(i64::from),
-                episode.map(i64::from),
-                remaining,
-                skip_prebuffer,
-            ) {
+            let resolved = if guarded {
+                plx_stremio::sbengine::resolve_stream_guarded(
+                    &magnet,
+                    &hash,
+                    preferred,
+                    season.map(i64::from),
+                    episode.map(i64::from),
+                    remaining,
+                    skip_prebuffer,
+                )
+            } else {
+                plx_stremio::sbengine::resolve_stream_with_season(
+                    &magnet,
+                    &hash,
+                    preferred,
+                    season.map(i64::from),
+                    episode.map(i64::from),
+                    remaining,
+                    skip_prebuffer,
+                )
+            };
+            match resolved {
                 Ok(u) => {
                     // One line per opened stream: the log then says which engine served it, which
                     // is the only evidence on a TV that the C engine (rather than Node) is in play.
@@ -9010,6 +9099,12 @@ impl Shim {
                 }
                 Err(e) => {
                     last_error = e;
+                    // A guarded abort means another torrent became active during
+                    // the wait: retrying would only abort again (and must not
+                    // spin against the playing stream), so stop here.
+                    if guarded && last_error.contains("guarded resolve aborted") {
+                        break;
+                    }
                     if attempt == 0 {
                         let _ = plx_stremio::sbengine::open(&magnet, &hash);
                         std::thread::sleep(Duration::from_millis(700));
@@ -9383,6 +9478,18 @@ impl Shim {
         // stream is requested. Best-effort and silent for a non-torrent source or a title with no
         // resume point; the engine call is on its own thread (see `warm_remembered_torrent`).
         let _ = self.warm_remembered_torrent(rk);
+        // Dwell touch-probe beside the warm: pull this resume's probe bytes
+        // into the engine window while the viewer is on the page, so the
+        // click's demux probe reads resident bytes (see
+        // `touch_remembered_torrent`). Detail reads only (`warm` with no
+        // probe index): never listing sweeps, and never play reads — a touch
+        // spawned by the decision read itself would race that read's own
+        // resolve for a different chosen stream over the one engine window.
+        if warm && probe_index.is_none() {
+            if let Some(me) = self.me.get().and_then(std::sync::Weak::upgrade) {
+                let _ = me.touch_remembered_torrent(rk);
+            }
+        }
         let ident = self.keys.ident(rk);
         let fallback = if ident.is_none() {
             self.tmdb_fallback_movie(rk)
@@ -11498,7 +11605,23 @@ impl Shim {
         Response::json(&json!({"ok": self.warm_remembered_torrent(rk)}))
     }
 
-    /// best-effort open of the torrent remembered for a resume point, so the
+    /// The remembered torrent behind a resume point: `(info_hash, file_idx)`.
+    /// `None` with no resume point or no remembered torrent source — the
+    /// shared extraction for the swarm warm and the dwell touch-probe.
+    fn remembered_torrent(&self, rk: RatingKey) -> Option<(String, Option<u32>)> {
+        let watch = self.watch_sync.watch.get(rk);
+        if watch.offset_ms <= 0 {
+            return None;
+        }
+        let last = watch.last_stream?;
+        let hash = last.info_hash?;
+        if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some((hash.to_ascii_lowercase(), last.file_idx))
+    }
+
+    /// Best-effort open of the torrent remembered for a resume point, so the
     /// engine restores its kept swarm (metadata + saved peers) and starts dialling BEFORE Play.
     /// Shared by the `/nuvio/warm` endpoint and the detail read, which is the page a viewer
     /// resumes from. Silent for a title with no resume point, no remembered torrent, or a
@@ -11508,17 +11631,9 @@ impl Shim {
         if rk.0 < 0 || !self.p2p_enabled() {
             return false;
         }
-        let watch = self.watch_sync.watch.get(rk);
-        if watch.offset_ms <= 0 {
-            return false;
-        }
-        let Some(hash) = watch.last_stream.and_then(|last| last.info_hash) else {
+        let Some((ih, _)) = self.remembered_torrent(rk) else {
             return false;
         };
-        if hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return false;
-        }
-        let ih = hash.to_ascii_lowercase();
         let tag = ih[..12].to_string();
         // Every call spawns — the v0.1.2 behaviour, restored. The Dec 9
         // once-per-process dedup claim broke cold resume: player exit stops
@@ -11551,6 +11666,138 @@ impl Shim {
                 ));
             });
         spawned.is_ok()
+    }
+
+    /// Dwell touch-probe — one network probe: on a main detail read of a
+    /// resumable torrent whose decision probe is already cached, re-read the
+    /// container through the engine loopback in the background
+    /// (`ProbeCache::touch_for`). Those reads pull the moov tail and the
+    /// head analyze window into the engine's resident window, so at click
+    /// time the player's own demux probe is served from resident bytes
+    /// instead of swarm delivery. The upstream probe still runs every
+    /// play; this only changes where its bytes come from.
+    ///
+    /// Bounded like the pre-probe: inflight-claimed per content key (one
+    /// touch thread at a time), a 20 s probe deadline, and a GUARDED resolve —
+    /// if another torrent (or another file of this one) became the active
+    /// stream while the touch waited for metadata, the resolve aborts without
+    /// removing it, so the player always wins the switch. While this
+    /// torrent's stream is still the engine's active one, a touch completed
+    /// within `TOUCH_COOLDOWN` suppresses repeats; after `stop_background`
+    /// clears the active stream (and the window), the next read re-touches.
+    /// Best-effort: any refusal leaves the cached verdict untouched.
+    fn touch_remembered_torrent(self: &Arc<Self>, rk: RatingKey) -> bool {
+        if rk.0 < 0 || !self.p2p_enabled() || !self.probes.has_prober() {
+            return false;
+        }
+        let Some((ih, idx)) = self.remembered_torrent(rk) else {
+            return false;
+        };
+        let marker = format!("{}{ih}", shim_media::TORRENT_SCHEME);
+        if !matches!(self.probes.cached_for(&marker, idx, &marker), Some(Ok(_))) {
+            return false;
+        }
+        let touch_key = crate::shim_probe::content_key(&marker, idx)
+            .unwrap_or_else(|| marker.clone());
+        if let Some(active) = plx_stremio::sbengine::active_hash() {
+            if !active.eq_ignore_ascii_case(&ih) {
+                return false;
+            }
+            if self.torrent_touch_state.touched_recently(&touch_key) {
+                return false;
+            }
+        }
+        if !self.probes.claim_for(&marker, idx, &marker) {
+            return false;
+        }
+        #[cfg(test)]
+        self.torrent_touch_state.torrent_touch_spawns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let me = Arc::clone(self);
+        let tag = ih[..12].to_string();
+        let thread_marker = marker.clone();
+        let thread_url = marker.clone();
+        let stream = plx_stremio::model::Stream {
+            url: Some(format!("magnet:?xt=urn:btih:{ih}")),
+            info_hash: Some(ih.clone()),
+            file_idx: idx,
+            ..Default::default()
+        };
+        let spawned = std::thread::Builder::new()
+            .name("p2p-touch".into())
+            .spawn(move || {
+                let _guard = me.worker_guard();
+                // Speculative dwell work has no frame deadline; the
+                // presenting frame does (same policy as `p2p-warm`).
+                plx_base::task::yield_to_frame_thread();
+                let release = |me: &Shim| {
+                    me.probes.release_claim_for(&thread_marker, idx, &thread_url)
+                };
+                // Playback may have started while this thread waited: never
+                // resolve over another torrent's active stream.
+                if let Some(active) = plx_stremio::sbengine::active_hash() {
+                    if !active.eq_ignore_ascii_case(&ih) {
+                        plx_base::eventlog::log(&format!(
+                            "sbengine: touch {tag} — skipped, another torrent is playing"
+                        ));
+                        release(&me);
+                        return;
+                    }
+                }
+                let Some(url) = me.open_url_guarded(rk, &stream, &thread_marker) else {
+                    let reason = if plx_stremio::sbengine::available() {
+                        "resolve failed (see sbengine resolve log)"
+                    } else {
+                        "engine unavailable"
+                    };
+                    plx_base::eventlog::log(&format!(
+                        "sbengine: touch {tag} — open_url failed ({reason}); cached verdict kept"
+                    ));
+                    release(&me);
+                    return;
+                };
+                // The guarded resolve already aborts if another stream became
+                // active during its wait; recheck once here so a switch that
+                // landed after the resolve returned still wins over the probe.
+                if let Some(active) = plx_stremio::sbengine::active_hash() {
+                    if !active.eq_ignore_ascii_case(&ih) {
+                        plx_base::eventlog::log(&format!(
+                            "sbengine: touch {tag} — skipped, another torrent became active during resolve"
+                        ));
+                        release(&me);
+                        return;
+                    }
+                }
+                let started = Instant::now();
+                match me.probes.touch_for(&thread_marker, idx, &url, TOUCH_DEADLINE) {
+                    Some(Ok(_)) => {
+                        me.torrent_touch_state.record(&touch_key);
+                        plx_base::eventlog::log(&format!(
+                            "sbengine: touch {tag} — window warmed in {}ms",
+                            started.elapsed().as_millis()
+                        ));
+                        // `touch_for` already dropped the inflight claim.
+                    }
+                    Some(Err(e)) => {
+                        plx_base::eventlog::log(&format!(
+                            "sbengine: touch {tag} — probe failed ({e}); cached verdict kept"
+                        ));
+                    }
+                    None => {
+                        plx_base::eventlog::log(&format!(
+                            "sbengine: touch {tag} — no prober installed"
+                        ));
+                        release(&me);
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => true,
+            Err(_) => {
+                self.probes.release_claim_for(&marker, idx, &marker);
+                false
+            }
+        }
     }
 
     fn catalog_listing(
@@ -20102,6 +20349,133 @@ mod trailer_tests {
         });
         let seg = shim.introdb_segments(&ident, 1_260_000, 3_000).expect("seeded segments");
         assert_eq!(seg.intro, Some((10_000, 20_000)));
+    }
+
+    /// Dwell touch-probe: a resumable torrent with a cached decision verdict
+    /// spawns exactly one claimed touch thread (a repeat during the flight
+    /// spawns nothing); without the cache hit nothing spawns. On this host
+    /// the engine never becomes the active stream, so a repeat after the
+    /// touch settles touches again — the post-`stop_background` semantics.
+    #[test]
+    fn touch_spawns_once_per_cached_resume_while_inflight() {
+        let cfg = Config { p2p_enabled: true, ..Config::default() };
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), cfg));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1254207".into(),
+        });
+        shim.watch_sync.watch.progress(rk, 60_000, 3_600_000, None);
+        let hash = "0123456789abcdef0123456789abcdef01234567".to_string();
+        shim.watch_sync.watch.set_last_stream(
+            rk,
+            crate::shim_store::LastStream {
+                addon: "test".into(),
+                info_hash: Some(hash.clone()),
+                file_idx: Some(0),
+                ..Default::default()
+            },
+        );
+        let marker = format!("torrent:{hash}");
+        shim.probes.set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mkv", "h264"))));
+        assert!(
+            !shim.touch_remembered_torrent(rk),
+            "no cached verdict yet: nothing to touch"
+        );
+        assert_eq!(
+            shim.torrent_touch_state.torrent_touch_spawns.load(Ordering::Relaxed),
+            0
+        );
+        let _ = shim.probes.probe_for(&marker, Some(0), "http://127.0.0.1:9/stream");
+        shim.insert_resolved((rk, marker.clone()), "http://127.0.0.1:9/stream".to_string());
+        let entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(Some(release_rx)));
+        let entered = entries.clone();
+        shim.probes.set_prober(Arc::new(move |_url: &str, _deadline| {
+            entered.fetch_add(1, Ordering::SeqCst);
+            let rx = gate.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(rx) = rx {
+                let _ = rx.recv();
+            }
+            Ok(ok_probe("mkv", "h264"))
+        }));
+        assert!(shim.touch_remembered_torrent(rk), "cache hit + resume point touches");
+        assert_eq!(
+            shim.torrent_touch_state.torrent_touch_spawns.load(Ordering::Relaxed),
+            1
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entries.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(entries.load(Ordering::SeqCst), 1, "the touch re-probed despite the cache hit");
+        assert!(
+            !shim.touch_remembered_torrent(rk),
+            "a repeat during the touch flight spawns nothing"
+        );
+        let _ = release_tx.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shim.probes.inflight_for(&marker, Some(0), &marker) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !shim.probes.inflight_for(&marker, Some(0), &marker),
+            "the touch settled and dropped its claim"
+        );
+        assert_eq!(entries.load(Ordering::SeqCst), 1);
+        assert!(
+            shim.touch_remembered_torrent(rk),
+            "no active stream (post-stop semantics): a later read touches again"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while entries.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(entries.load(Ordering::SeqCst), 2, "the repeat touch re-probed");
+    }
+
+    /// The touch call site is detail-only: a listing read (`warm=false`) and a
+    /// play read (`probe_index=Some`) of the same cached resumable torrent must
+    /// spawn no touch, while the detail read spawns exactly one. (A touch on a
+    /// play read would race that read's own resolve over the one engine window.)
+    #[test]
+    fn touch_fires_on_detail_reads_but_not_listing_or_play_reads() {
+        let cfg = Config { p2p_enabled: true, ..Config::default() };
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), cfg));
+        shim.bind_self();
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1254207".into(),
+        });
+        shim.watch_sync.watch.progress(rk, 60_000, 3_600_000, None);
+        let hash = "0123456789abcdef0123456789abcdef01234567".to_string();
+        shim.watch_sync.watch.set_last_stream(
+            rk,
+            crate::shim_store::LastStream {
+                addon: "test".into(),
+                info_hash: Some(hash.clone()),
+                file_idx: Some(0),
+                ..Default::default()
+            },
+        );
+        let marker = format!("torrent:{hash}");
+        shim.probes.set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mkv", "h264"))));
+        let _ = shim.probes.probe_for(&marker, Some(0), "http://127.0.0.1:9/stream");
+        shim.insert_resolved((rk, marker.clone()), "http://127.0.0.1:9/stream".to_string());
+        let spawns = |shim: &Shim| {
+            shim.torrent_touch_state.torrent_touch_spawns.load(Ordering::Relaxed)
+        };
+
+        let _ = shim.item_probed_warm(rk, None, false).expect("a listing row");
+        assert_eq!(spawns(&shim), 0, "a listing read must not touch");
+
+        let _ = shim.item_probed_warm(rk, None, true).expect("a detail row");
+        assert_eq!(spawns(&shim), 1, "a detail read touches exactly once");
+
+        // Last (a play read records the played stream as the new last_stream,
+        // which itself would disarm the touch): spawn count must not move.
+        let _ = shim.item_probed_warm(rk, Some(0), true).expect("a play row");
+        assert_eq!(spawns(&shim), 1, "a play read must not touch");
     }
 
     /// The marker warm must never fire for a series row or a listing read: the

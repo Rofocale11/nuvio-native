@@ -57,7 +57,15 @@ TTL applies only to URL-keyed entries; content-keyed verdicts never expire, so a
 URL for the same file reuses the verdict. Content
 verdicts survive a relaunch; a plain-URL failure is cached for that window, while a content-keyed
 failure and a googlevideo failure are never cached so a slow swarm or a throttled trailer edge can
-recover. Line anchors below are snapshots — prefer the symbol when one drifts:
+recover. A detail read (never a listing read, never a play read) of a resumable torrent whose
+verdict is already cached also touch-probes in the background
+(`touch_remembered_torrent` / `ProbeCache::touch_for`): under a 20 s probe deadline, through a
+guarded resolve that aborts without removing the playing torrent if a switch landed during
+its wait, it re-reads the container through the engine loopback so the moov tail and head
+analyze window are resident in the engine window before Play, making the player's own demux
+probe local instead of swarm-bound. The demuxer still probes every play; only the byte source
+changes. A failed or aborted touch never replaces the cached verdict. Line anchors below are snapshots —
+prefer the symbol when one drifts:
 
 | PMS field | from |
 |---|---|

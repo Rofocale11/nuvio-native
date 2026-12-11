@@ -500,7 +500,31 @@ pub fn resolve_stream_with_season(
     if !open(magnet, ih) {
         return Err(error(ih));
     }
-    resolve_open(ih, preferred_idx, season, episode, timeout_ms, skip_prebuffer)
+    resolve_open(ih, preferred_idx, season, episode, timeout_ms, skip_prebuffer, false)
+}
+
+/// [`resolve_stream_with_season`] for a SPECULATIVE resolve (the shim's dwell
+/// touch-probe): identical, except the `remember` step is guarded — if another
+/// torrent (or another file of the same torrent) became the active stream while
+/// this resolve waited for metadata, it aborts with `Err` WITHOUT removing the
+/// playing torrent, instead of switching the engine out from under playback.
+/// The session download baseline is also left alone: a background touch must not
+/// reset the playing session's Diagnostics counter. The player path never uses
+/// this — it resolves unguarded and wins every switch by design.
+pub fn resolve_stream_guarded(
+    magnet: &str,
+    ih: &str,
+    preferred_idx: Option<u32>,
+    season: Option<i64>,
+    episode: Option<i64>,
+    timeout_ms: u64,
+    skip_prebuffer: bool,
+) -> Result<String, String> {
+    resume_foreground();
+    if !open(magnet, ih) {
+        return Err(error(ih));
+    }
+    resolve_open(ih, preferred_idx, season, episode, timeout_ms, skip_prebuffer, true)
 }
 
 /// The file stream the shim last resolved. The engine keeps every opened torrent alive, still
@@ -572,10 +596,29 @@ fn switch_from(active: Option<&ActiveStream>, ih: &str, idx: u32) -> Switch {
 /// waits for the wrapper to process `TORRENT_REMOVED`, then re-opens from the kept `.resume`
 /// state. `remove` also deletes the payload (the window's RAM bytes) via `delete_files`.
 fn remember(ih: &str, idx: u32) -> bool {
+    remember_inner(ih, idx, None).expect("an unguarded remember always decides")
+}
+
+/// [`remember`] with an active-stream guard for speculative resolves (the shim's
+/// dwell touch-probe): when `guard` is `Some(expected)`, the switch proceeds only
+/// if the active stream is still `None` or exactly `expected` — otherwise it
+/// returns `None` WITHOUT removing anything or touching `ACTIVE`. That is the
+/// atomic point the touch needs: its resolve waits for metadata outside any lock,
+/// and a player switch landing inside that wait must win outright instead of
+/// being removed by the touch's late `remember` (the dead-`/stream/<id>` 404 loop).
+/// Returns the same retry flag as `remember` when it decides.
+fn remember_inner(ih: &str, idx: u32, guard: Option<&ActiveStream>) -> Option<bool> {
     let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(expected) = guard {
+        match active.as_ref() {
+            None => {}
+            Some(a) if a == expected => {}
+            Some(_) => return None,
+        }
+    }
     let decision = switch_from(active.as_ref(), ih, idx);
     match decision {
-        Switch::Retry => return true,
+        Switch::Retry => return Some(true),
         Switch::Fresh => {}
         Switch::Torrent(previous) => {
             reset_session_download();
@@ -598,7 +641,7 @@ fn remember(ih: &str, idx: u32) -> bool {
         }
     }
     *active = Some(ActiveStream { hash: ih.to_string(), file_idx: idx });
-    false
+    Some(false)
 }
 
 /// Whether `ih` resolved from a kept resume file (metadata restored, peer
@@ -633,6 +676,7 @@ fn resolve_open(
     episode: Option<i64>,
     timeout_ms: u64,
     _skip_prebuffer_hint: bool,
+    guard_active: bool,
 ) -> Result<String, String> {
     let started = std::time::Instant::now();
     let deadline = started + std::time::Duration::from_millis(timeout_ms);
@@ -664,7 +708,22 @@ fn resolve_open(
     // prebuffer wait and fill the delta with stale bytes: the gate passed instantly, the URL
     // was served with zero fresh pieces of the new file, and the probe failed. A true retry of
     // the SAME hash and file must not tear its own stream down or wait for the gate again.
-    let retry_same = remember(ih, idx);
+    let retry_same = if guard_active {
+        match remember_inner(
+            ih,
+            idx,
+            Some(&ActiveStream { hash: ih.to_string(), file_idx: idx }),
+        ) {
+            Some(retry) => retry,
+            None => {
+                return Err(format!(
+                    "sbengine: guarded resolve aborted, another torrent became active ({ih})"
+                ));
+            }
+        }
+    } else {
+        remember(ih, idx)
+    };
     let baseline = stats().map(|s| s.downloaded).unwrap_or(0);
     let mut buf = vec![0u8; 4096];
     loop {
@@ -911,7 +970,7 @@ fn _assert_c_void(_: *mut c_void) {}
 
 #[cfg(test)]
 mod budget_tests {
-    use super::{c_string, c_string_or_empty, clamp_file_count, ensure_files_cap, pick_file, switch_from, ActiveStream, EngineFile, Switch, DEFAULT_MEM_CACHE_BYTES, DEFAULT_WINDOW_BYTES};
+    use super::{c_string, c_string_or_empty, clamp_file_count, ensure_files_cap, pick_file, remember_inner, switch_from, ActiveStream, EngineFile, Switch, DEFAULT_MEM_CACHE_BYTES, DEFAULT_WINDOW_BYTES, ACTIVE};
 
     fn engine_file(path: &str, size: u64) -> EngineFile {
         let mut f = EngineFile { size, ..EngineFile::default() };
@@ -934,6 +993,42 @@ mod budget_tests {
             Switch::Torrent("abc".into())
         );
         assert_eq!(switch_from(None, "abc", 33), Switch::Fresh);
+    }
+
+    /// The guarded remember (speculative touch resolve): it decides only when the
+    /// active stream is still `None` or exactly the expected `(hash, file)`, and
+    /// aborts WITHOUT switching/removing when another torrent — or another file
+    /// of the same torrent — became active during the resolve wait. Pins the
+    /// player-wins invariant the unguarded remember cannot offer.
+    #[test]
+    fn a_guarded_remember_aborts_when_another_stream_became_active() {
+        let set_active = |v: Option<ActiveStream>| {
+            *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = v;
+        };
+        let get_active = || ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+        // Nobody playing: the guarded resolve proceeds and becomes active.
+        set_active(None);
+        let expected = ActiveStream { hash: "abc".into(), file_idx: 7 };
+        assert_eq!(remember_inner("abc", 7, Some(&expected)), Some(false));
+        assert_eq!(get_active(), Some(expected.clone()), "guarded fresh resolve becomes active");
+
+        // Same stream still active: a retry, nothing removed.
+        assert_eq!(remember_inner("abc", 7, Some(&expected)), Some(true));
+
+        // Another torrent became active during the wait: abort, ACTIVE untouched.
+        let other = ActiveStream { hash: "def".into(), file_idx: 1 };
+        set_active(Some(other.clone()));
+        assert_eq!(remember_inner("abc", 7, Some(&expected)), None, "must abort, not switch");
+        assert_eq!(get_active(), Some(other), "the playing torrent survives the aborted touch");
+
+        // Same hash, different file became active: also abort (file switch guard).
+        let other_file = ActiveStream { hash: "abc".into(), file_idx: 9 };
+        set_active(Some(other_file.clone()));
+        assert_eq!(remember_inner("abc", 7, Some(&expected)), None);
+        assert_eq!(get_active(), Some(other_file));
+
+        set_active(None);
     }
 
     /// The engine's payload is one budget, not two independent knobs.
