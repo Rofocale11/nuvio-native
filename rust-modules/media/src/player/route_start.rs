@@ -1461,6 +1461,17 @@ pub(super) fn teardown(ps: &mut crate::route::PlaybackSession, pa: &mut PlayerAd
     let mut terminal_facts = unblocked.attempt;
     ps.readout().fill_abr_facts(&mut terminal_facts);
     terminal_facts.started = Some(false);
+    // Fork Nuvio: a real stop (never a reload — a seek's reload keeps its frame facts, so the
+    // HUD keeps the transport spinner over the frozen playhead) retires the presented-frame
+    // facts with the playback, as `mark_attempt_stopped` does on the engine-less path.
+    // Standing, they would divide the NEXT play's resolve window in `player_presentation`:
+    // "a frame was reported" from the stopped attempt, so the resolve draws the bare
+    // transport spinner instead of "Preparing…". The terminal report reads position and
+    // duration, which this leaves untouched.
+    if !for_reload {
+        terminal_facts.reported_frame = None;
+        terminal_facts.seen_frame = None;
+    }
     // The Load this teardown is about to park (its budget had expired) is a fact of THIS attempt: the
     // native phase says so only after the release below and outlives the session reset, which the
     // readout does not. A reload refused for that Load reads it from here (`pump::settle_reload`).
@@ -1577,12 +1588,21 @@ pub(super) fn begin_teardown(ps: &mut crate::route::PlaybackSession, pa: &mut Pl
 /// `SessionReset` does for its readout. A URI attempt's `ended` left standing is what the next play
 /// finds while its resolve is in flight (no new attempt has replaced the view yet), and the loop's
 /// end-of-stream rule exits that play's page at once.
+///
+/// Fork Nuvio: the presented-frame facts (`reported_frame`, `seen_frame`) are the same kind of
+/// exception as `ended`. Standing across the stop, they are what the next play's resolve finds
+/// while its own attempt has not begun (the view resets only at the next physical start), and
+/// the HUD's busy divide reads them as "this play already has a picture" — the bare transport
+/// spinner for the whole resolve instead of the "Preparing…" read-out. Report evidence
+/// (position, duration, failure) stays; only the frame facts go.
 fn mark_attempt_stopped(ps: &mut crate::route::PlaybackSession) {
     let Some(attempt) = ps.attempt_view().attempt() else { return; };
     let Some(backend) = ps.attempt_view().backend() else { return; };
     let mut facts = *ps.attempt_view().facts();
     facts.started = Some(false);
     facts.ended = None;
+    facts.reported_frame = None;
+    facts.seen_frame = None;
     if backend == super::attempt_view::Backend::Uri && facts.runtime_failure.is_none() {
         facts.status = Some(plx_playback_contract::readout::PlaybackState::Idle);
     }
@@ -1730,12 +1750,26 @@ mod readout_stop_tests {
         ps.begin_attempt_view(attempt, super::super::attempt_view::Backend::Feed);
         assert!(ps.ingest_attempt_facts(attempt, crate::player::attempt_view::Backend::Feed, super::super::attempt_view::AttemptFacts {
             started: Some(true),
+            reported_frame: Some(true),
+            seen_frame: Some(true),
+            position_ns: Some(42_000_000_000),
             runtime_failure: Some(super::super::attempt_view::RuntimeFailure::TvPipeline),
             ..Default::default()
         }));
 
         mark_attempt_stopped(&mut ps);
         assert_eq!(ps.attempt_view().facts().started, Some(false));
+        // Fork Nuvio: the presented-frame facts die with the playback too. Left
+        // standing, they survive into the NEXT play's resolve window (the view
+        // is only reset at the next physical start), where the HUD's busy
+        // divide reads "a frame was reported" and shows the bare transport
+        // spinner instead of the "Preparing…" read-out — a blank screen for the
+        // whole resolve. Report evidence (position, failure) is retained.
+        assert_eq!(ps.attempt_view().facts().reported_frame, None,
+            "a stopped attempt's frame must not divide the next play's HUD");
+        assert_eq!(ps.attempt_view().facts().seen_frame, None);
+        assert_eq!(ps.attempt_view().facts().position_ns, Some(42_000_000_000),
+            "report evidence survives the stop");
         assert!(matches!(ps.attempt_view().facts().runtime_failure,
             Some(super::super::attempt_view::RuntimeFailure::TvPipeline)));
 

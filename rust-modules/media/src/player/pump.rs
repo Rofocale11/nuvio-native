@@ -6997,6 +6997,43 @@ mod end_of_film_tests {
         );
     }
 
+    /// Fork Nuvio: a real stop retires the presented-frame facts with the playback (live
+    /// teardown path), so the NEXT play's resolve does not inherit "a frame was
+    /// reported" and draw the bare transport spinner instead of "Preparing…".
+    /// A suspend (a Reload teardown) keeps them for the foreground restore.
+    #[test]
+    fn a_live_stop_retires_frame_facts_but_a_suspend_keeps_them() {
+        let _serial = plx_base::testlock::serial();
+
+        let mut stopped = Rig::new();
+        assert!(
+            stopped.run_until(|r| crate::player::seen_frame(&r.ps) == Some(true)),
+            "PRECONDITION FAILED, not the defect: no picture was reported: {}",
+            stopped.facts()
+        );
+        assert_eq!(crate::player::reported_frame(&stopped.ps), Some(true),
+            "precondition: the attempt reported a frame");
+        let position_before = crate::player::observed_position_ns(&stopped.ps);
+        crate::player::stop_bufferfeed(&mut stopped.ps, &mut stopped.pa);
+        assert_eq!(crate::player::reported_frame(&stopped.ps), None,
+            "the stopped attempt's frame must not divide the next play's HUD");
+        assert_eq!(crate::player::seen_frame(&stopped.ps), None);
+        assert_eq!(crate::player::observed_position_ns(&stopped.ps), position_before,
+            "report evidence survives the stop");
+        drop(stopped);
+
+        let mut suspended = Rig::new();
+        assert!(
+            suspended.run_until(|r| crate::player::seen_frame(&r.ps) == Some(true)),
+            "PRECONDITION FAILED, not the defect: no picture was reported: {}",
+            suspended.facts()
+        );
+        crate::player::suspend_bufferfeed(&mut suspended.ps, &mut suspended.pa);
+        assert_eq!(crate::player::reported_frame(&suspended.ps), Some(true),
+            "a suspend keeps its frame facts for the restore");
+        assert_eq!(crate::player::seen_frame(&suspended.ps), Some(true));
+    }
+
     /// The event-log lines the era-callback watch wrote while `run` drove the rig.
     fn era_lines(run: impl FnOnce()) -> usize {
         plx_base::eventlog::with_private_log(|| {

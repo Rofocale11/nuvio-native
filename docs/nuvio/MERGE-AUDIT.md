@@ -789,6 +789,37 @@ unchanged) now say eviction costs a redb read plus parse, not a refetch.
 No commit hash here by design — this entry describes the current tree; the
 exact commit is recoverable from `git log`.
 
+## Post-merge fork work: a stop retires the presented-frame facts (the blank resolve)
+
+Owner-reported on the stable install: every feature play or resume showed a
+blank panel for the resolve's whole duration, then "Buffering…", then
+playback — where a trailer preview still showed "Preparing… → Buffering…".
+Cause, from the stable log and the code: the HUD's busy divide
+(`src/app/player_presentation.rs`) reads `reported_frame` from the session's
+`AttemptView`, which is reset only by `begin_attempt_view` at the next
+*physical* start. A logical stop deliberately leaves the last attempt's
+evidence standing for the next report tick, so a feature play started right
+after a presented frame (the detail page's trailer preview, a previous
+movie) found `reported_frame = Some(true)` throughout its resolve and drew
+the bare transport spinner instead of the "Preparing…" read-out. A trailer
+starting from a clean view was unaffected, which is why it looked normal.
+
+The edit is in upstream-owned `media/src/player/route_start.rs`, Fork
+Nuvio-marked at both sites: `mark_attempt_stopped` (engine-less stop) now
+clears `reported_frame`/`seen_frame` beside `started`/`ended`, and the live
+teardown's terminal facts clear them on a real stop only (`!for_reload` — a
+seek's reload keeps its frame facts, so the seek HUD keeps the transport
+spinner over the frozen playhead). Report evidence (position, duration,
+failure) is retained at both sites; suspend rides the reload arm and is
+unchanged. Two pins: `logical_stop_retains_failure_evidence_until_next_attempt`
+extended in the same file (engine-less path; presented-frame facts ingested
+before the stop must read `None` after it, position retained — red before
+the fix), and `a_live_stop_retires_frame_facts_but_a_suspend_keeps_them` in
+`media/src/player/pump.rs` over the host-sink rig (live path; mutation-checked:
+disabling the live clearing turns it red). `plx_media` full suite green and
+`make check-nodef` clean on this tree; the caption itself is device-visible
+only, so the owner's next play is the visual check.
+
 ## Gate results on the merged tree
 
 ## Gate results on the merged tree
