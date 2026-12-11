@@ -17884,6 +17884,7 @@ mod trailer_tests {
                 width: 1920,
                 height: 1080,
                 fps: 24,
+                hdr: false,
                 video_mime: "video/mp4; codecs=\"avc1.640028\"".into(),
                 audio_mime: "audio/mp4; codecs=\"mp4a.40.2\"".into(),
                 video_bitrate: 5_000_000,
@@ -17918,6 +17919,7 @@ mod trailer_tests {
                 width: 3840,
                 height: 2160,
                 fps: 30,
+                hdr: false,
                 video_mime: "video/webm; codecs=\"vp9\"".into(),
                 audio_mime: "audio/mp4; codecs=\"mp4a.40.2\"".into(),
                 video_bitrate: 20_000_000,
@@ -18064,6 +18066,7 @@ mod trailer_tests {
             width,
             height,
             fps: 24,
+            hdr: false,
             video_mime: mime.into(),
             audio_mime: "audio/mp4; codecs=\"mp4a.40.2\"".into(),
             video_bitrate: 5_000_000,
@@ -18116,6 +18119,27 @@ mod trailer_tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let (width, height) = *self.dims.get(youtube_id)?;
             Some(resolved_dims(youtube_id, width, height))
+        }
+        fn max_height(&self) -> i64 {
+            2160
+        }
+    }
+
+    /// Per-id HDR flags at a fixed 1080p raster, for the equal-height HDR
+    /// tiebreak pin below.
+    struct HdrResolver {
+        hdr: HashMap<String, bool>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl crate::shim_trailer::TrailerResolver for HdrResolver {
+        fn resolve(&self, youtube_id: &str) -> Option<crate::shim_trailer::TrailerResolved> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut resolved = resolved_at(youtube_id, 1080);
+            if let Some(dash) = resolved.dash.as_mut() {
+                dash.hdr = self.hdr.get(youtube_id).copied().unwrap_or(false);
+            }
+            Some(resolved)
         }
         fn max_height(&self) -> i64 {
             2160
@@ -18261,6 +18285,35 @@ mod trailer_tests {
         // 1080p first, then the 2160p candidate: the scan settles at the
         // device ceiling and never pays a third spawn for the 720p one.
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// At equal rung and height, the HDR candidate beats the SDR one — but
+    /// only when both were resolved anyway: both candidates here are 1080p
+    /// on a 2160p set, so the scan pays both resolves and the tiebreak is
+    /// free. (The ceiling early-break is untouched: a 2160p SDR first
+    /// candidate still settles the scan without asking for a second.)
+    #[test]
+    fn an_hdr_twin_beats_equal_height_sdr_when_both_resolve() {
+        let (shim, parent) = parent_with_trailers(&["AAAAAAAAAAA", "BBBBBBBBBBB"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let calls = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(HdrResolver {
+            hdr: HashMap::from([
+                ("AAAAAAAAAAA".to_string(), false),
+                ("BBBBBBBBBBB".to_string(), true),
+            ]),
+            calls: calls.clone(),
+        });
+        shim.probes
+            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("mp4", "h264"))));
+        let shim = Arc::new(shim);
+        let row = shim.trailer_row(parent).expect("the best trailer");
+        assert!(
+            row["thumb"].as_str().unwrap().contains("BBBBBBBBBBB"),
+            "the HDR twin publishes over the equal-height SDR: {}",
+            row["thumb"]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "both candidates resolved, tiebreak free");
     }
 
     /// The player's first Part request goes through the same scan, so the

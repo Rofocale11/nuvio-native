@@ -23,8 +23,12 @@
 //! Design notes (docs/nuvio/ARCHITECTURE.md trailer rule, Node `v16.20.2` floor):
 //! - Dependency-injected as `TrailerResolver` so tests use a fake and never
 //!   spawn Node. Production resolves through `NodeTrailerResolver`, which
-//!   spawns system `/usr/bin/node` (fallback `node` on `PATH`) on the
-//!   shipped script, one spawn per resolve, 10 s wall-clock timeout.
+//!   keeps ONE persistent system Node child (`/usr/bin/node`, fallback
+//!   `node` on `PATH`) on the shipped script, spawned lazily on the first
+//!   resolve: a line-delimited request/response protocol with a 10 s
+//!   per-request timeout (expiry kills and respawns it). The child caches
+//!   its YouTube visitor token across resolves, which is what makes a warm
+//!   resolve a single POST instead of a spawn + a homepage fetch + a POST.
 //! - `TrailerCache` holds at most 256 entries: positive answers 30 min
 //!   (signed URLs expire in hours, like `ProbeCache`'s 30-min host+path TTL),
 //!   negative answers 60 s (a blip must not freeze a trailer for half an
@@ -36,10 +40,12 @@
 
 use crate::rating_key::RatingKey;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -79,6 +85,12 @@ pub struct DashInfo {
     pub width: i64,
     pub height: i64,
     pub fps: i64,
+    /// The child's HDR verdict for the video track (its `qualityLabel`
+    /// carried "HDR"; absent = SDR). Ranking only — equal-height pairs
+    /// prefer HDR inside the child and across candidates in `best_row`;
+    /// playback HDR itself is proven by the stream's own colour metadata
+    /// at decision time, as before.
+    pub hdr: bool,
     pub video_mime: String,
     pub audio_mime: String,
     pub video_bitrate: i64,
@@ -189,7 +201,7 @@ const TRAILER_WALK_BUDGET: Duration = Duration::from_secs(30);
 
 /// How many decipher attempts the autoplay scan may spend walking past dead
 /// candidates (bot-walled `formats=0`, age-gated, deleted ids — each a paced
-/// Node spawn behind the process-wide decipher gate, failures negative-cached
+/// decipher request behind the process-wide gate, failures negative-cached
 /// 60s). The scan settles after [`crate::shim_pms::TRAILER_QUALITY_SCAN`]
 /// *resolved* candidates; this bounds the failures it walks through to get
 /// there, so two dead ids at the head of a 30-candidate shelf cannot strand a
@@ -663,7 +675,7 @@ impl TrailerState {
         } else {
             0
         };
-        let mut dash: Vec<((i64, i64), usize, TrailerResolved)> = Vec::new();
+        let mut dash: Vec<((i64, i64, i64), usize, TrailerResolved)> = Vec::new();
         let mut muxed_only: Option<(usize, TrailerResolved)> = None;
         let mut tried = 0usize;
         let mut resolved_count = 0usize;
@@ -686,7 +698,15 @@ impl TrailerState {
             resolved_count += 1;
             match &resolved.dash {
                 Some(d) => {
-                    let rank = (crate::shim_pms::trailer_rung(d.width, d.height), d.height);
+                    // HDR breaks an equal-rung/equal-height tie between two
+                    // already-resolved candidates (the ceiling early-break
+                    // above still settles the scan first, so this never
+                    // buys an extra resolve).
+                    let rank = (
+                        crate::shim_pms::trailer_rung(d.width, d.height),
+                        d.height,
+                        d.hdr as i64,
+                    );
                     dash.push((rank, index, resolved));
                     if ceiling_rung > 0 && rank.0 >= ceiling_rung {
                         break;
@@ -969,10 +989,12 @@ impl TrailerResolver for NullTrailerResolver {
     }
 }
 
-/// Spawn-per-resolve Node child: system `/usr/bin/node` + the shipped
-/// `js-service/trailer-decipher.js`. Short-lived (exits after one line);
-/// nothing is kept warm, so idle RAM stays the Node baseline only while a
-/// resolve is in flight — the OOM guard behind the TV RSS gate.
+/// Persistent decipher child: system `/usr/bin/node` + the shipped
+/// `js-service/trailer-decipher.js`, spawned lazily on the first resolve
+/// and kept for the process (its lifetime bounded by the stdin pipe — see
+/// `spawn_persistent`). The resident Node is the accepted cost of not
+/// re-spawning + re-fetching per title; the OOM guard behind the TV RSS
+/// gate is the one-child-at-a-time gate above.
 /// How long an id YouTube refused anonymously (`LOGIN_REQUIRED`, the
 /// age-restricted red-band case) is skipped. Six hours is long enough that a
 /// browsing session never re-asks, short enough that a friendlier copy (or a
@@ -984,7 +1006,7 @@ pub struct NodeTrailerResolver {
     script: PathBuf,
     timeout: Duration,
     /// Ids YouTube will not serve to any anonymous client. Re-asking costs a
-    /// Node spawn and answers the same `LOGIN_REQUIRED`, so the shim remembers
+    /// decipher round-trip and answers the same `LOGIN_REQUIRED`, so the shim remembers
     /// and walks straight to the title's next trailer candidate.
     blocked: Mutex<HashMap<String, Instant>>,
     /// What THIS SoC decodes, handed to the child as `PLX_TRAILER_CODECS` /
@@ -994,6 +1016,14 @@ pub struct NodeTrailerResolver {
     /// pairs by it and the shim walks them on refusal.
     codecs: String,
     max_height: u32,
+    /// The persistent decipher child, spawned on first use. Always touched
+    /// under the process-wide decipher gate, which serializes resolves, so
+    /// request/response pairs can never interleave on the pipe.
+    child: Mutex<Option<PersistentChild>>,
+    /// Request sequence numbers echoed by the child, so a desync (a late
+    /// answer to a request this process already gave up on) is detected
+    /// instead of being read as the current resolve's answer.
+    seq: AtomicU64,
 }
 
 impl NodeTrailerResolver {
@@ -1005,6 +1035,8 @@ impl NodeTrailerResolver {
             blocked: Mutex::new(HashMap::new()),
             codecs: "h264".to_string(),
             max_height: 1080,
+            child: Mutex::new(None),
+            seq: AtomicU64::new(1),
         }
     }
 
@@ -1069,8 +1101,8 @@ impl TrailerResolver for NodeTrailerResolver {
         if youtube_id.is_empty() || self.is_blocked(youtube_id) {
             return None;
         }
-        // Pace youtubei: one Node spawn at a time, >=300ms between starts.
-        // Hold the gate across run_node so browsing bursts cannot run N
+        // Pace youtubei: one decipher request at a time, >=300ms between starts.
+        // Hold the gate across the request so browsing bursts cannot run N
         // concurrent decipher POST pairs and throttle the TV IP into
         // `formats=0`. The gap is kept while holding the lock.
         let mut gate = decipher_gate().lock().unwrap_or_else(|e| e.into_inner());
@@ -1085,56 +1117,76 @@ impl TrailerResolver for NodeTrailerResolver {
         // `_gate` holds the lock until this function returns (drop at scope end),
         // serializing all decipher starts process-wide.
         let _gate = gate;
-        let (stdout, stderr, status) =
-            match run_node(
-                &self.node,
-                &self.script,
-                youtube_id,
-                self.timeout,
-                &self.codecs,
-                self.max_height,
-            ) {
-                Ok(out) => out,
-                Err(reason) => {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let request = json!({"id": seq, "youtubeId": youtube_id}).to_string();
+        let mut slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        // Two attempts: a child that died while idle (or was killed by an
+        // earlier timeout) is replaced and the request retried once. A
+        // timeout kills without retrying — the caller walks to its next
+        // candidate, exactly as a timed-out spawn used to.
+        for attempt in 0..2 {
+            if slot.is_none() {
+                match spawn_persistent(&self.node, &self.script, &self.codecs, self.max_height) {
+                    Ok(p) => *slot = Some(p),
+                    Err(reason) => {
+                        plx_base::eventlog::log(&format!(
+                            "trailer: decipher child spawn failed ({youtube_id}) — {reason}"
+                        ));
+                        return None;
+                    }
+                }
+            }
+            let child = slot.as_mut().expect("just spawned");
+            if let Err(error) = writeln!(child.stdin, "{request}").and_then(|()| child.stdin.flush()) {
+                let excerpt = child.kill();
+                *slot = None;
+                plx_base::eventlog::log(&format!(
+                    "trailer: decipher child write failed ({youtube_id}) — {error} \
+                     stderr={}",
+                    log_excerpt(&excerpt)
+                ));
+                if attempt == 0 { continue; }
+                return None;
+            }
+            match child.lines.recv_timeout(self.timeout) {
+                Ok(line) => {
+                    let echoed = serde_json::from_str::<Value>(line.as_str()).ok()
+                        .and_then(|v| v.get("id").and_then(|x| x.as_u64()));
+                    if echoed != Some(seq) {
+                        let excerpt = child.kill();
+                        *slot = None;
+                        plx_base::eventlog::log(&format!(
+                            "trailer: decipher child desync ({youtube_id}) — answer id {echoed:?}, \
+                             expected {seq}; respawning stderr={}",
+                            log_excerpt(&excerpt)
+                        ));
+                        return None;
+                    }
+                    return self.answer(&line, youtube_id);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    let excerpt = child.kill();
+                    *slot = None;
                     plx_base::eventlog::log(&format!(
-                        "trailer: node child failed ({youtube_id}) — {reason}"
+                        "trailer: decipher child timeout ({youtube_id}) after {}s \
+                         stderr={}",
+                        self.timeout.as_secs(),
+                        log_excerpt(&excerpt)
                     ));
                     return None;
                 }
-            };
-        if let Some(resolved) = parse_resolved(stdout.as_str()) {
-            plx_base::eventlog::log(&format!(
-                "trailer: node resolved (youtube={youtube_id} itag={} height={})",
-                resolved.itag, resolved.height
-            ));
-            return Some(resolved);
-        }
-        let err = extract_error(stdout.as_str()).unwrap_or_else(|| {
-            format!(
-                "<no parseable json, {len} bytes, status={status}>",
-                len = stdout.len()
-            )
-        });
-        if !stderr.trim().is_empty() {
-            plx_base::eventlog::log(&format!(
-                "trailer: node returned non-ok (youtube={youtube_id}): {err} stderr={e}",
-                e = log_excerpt(&stderr)
-            ));
-        } else {
-            plx_base::eventlog::log(&format!(
-                "trailer: node returned non-ok (youtube={youtube_id}): {err}"
-            ));
-        }
-        if err.starts_with("login_required") {
-            // Every anonymous client (VISIONOS, IOS, ANDROID, TV, WEB) answers
-            // "Sign in to confirm your age" for a red-band video; no client
-            // identity fixes that, so mark the id and let the caller try the
-            // title's next trailer instead of spawning Node for it again.
-            self.block(youtube_id);
-            plx_base::eventlog::log(&format!(
-                "trailer: youtube id is not anonymously playable (youtube={youtube_id}) \
-                 — skipping it for 6h"
-            ));
+                Err(RecvTimeoutError::Disconnected) => {
+                    let excerpt = child.kill();
+                    *slot = None;
+                    plx_base::eventlog::log(&format!(
+                        "trailer: decipher child exited ({youtube_id}) \
+                         stderr={}",
+                        log_excerpt(&excerpt)
+                    ));
+                    if attempt == 0 { continue; }
+                    return None;
+                }
+            }
         }
         None
     }
@@ -1149,6 +1201,37 @@ impl TrailerResolver for NodeTrailerResolver {
 }
 
 impl NodeTrailerResolver {
+    /// One protocol answer from the live child: parse it, log it, and apply
+    /// the age-gate block on a `login_required` refusal. A non-ok answer is
+    /// a valid protocol reply — the child stays up.
+    fn answer(&self, line: &str, youtube_id: &str) -> Option<TrailerResolved> {
+        if let Some(resolved) = parse_resolved(line) {
+            plx_base::eventlog::log(&format!(
+                "trailer: node resolved (youtube={youtube_id} itag={} height={})",
+                resolved.itag, resolved.height
+            ));
+            return Some(resolved);
+        }
+        let err = extract_error(line).unwrap_or_else(|| {
+            format!("<no parseable json, {} bytes>", line.len())
+        });
+        plx_base::eventlog::log(&format!(
+            "trailer: node returned non-ok (youtube={youtube_id}): {err}"
+        ));
+        if err.starts_with("login_required") {
+            // Every anonymous client (VISIONOS, IOS, ANDROID, TV, WEB) answers
+            // "Sign in to confirm your age" for a red-band video; no client
+            // identity fixes that, so mark the id and let the caller try the
+            // title's next trailer instead of asking Node for it again.
+            self.block(youtube_id);
+            plx_base::eventlog::log(&format!(
+                "trailer: youtube id is not anonymously playable (youtube={youtube_id}) \
+                 — skipping it for 6h"
+            ));
+        }
+        None
+    }
+
     fn blocked_id(&self, youtube_id: &str) -> bool {
         self.is_blocked(youtube_id)
     }
@@ -1172,25 +1255,53 @@ impl NodeTrailerResolver {
     }
 }
 
-/// One line of JSON from the child, under a wall-clock cap. The returned
-/// tuple is `(stdout, stderr, exit_status)`. `Err` carries a short,
-/// URL-free reason for the failure (spawn failure, non-zero exit, timeout),
-/// because every `None` used to be silent and a TV run could not tell a
-/// missing binary from a 403 from YouTube. The URL itself is never logged.
-fn run_node(
+/// The persistent decipher child: one Node process speaking the line
+/// protocol in `trailer-decipher.js` (`PLX_TRAILER_PERSISTENT=1`). Stdout
+/// lines arrive on a reader thread into `lines` (a closed channel is the
+/// child-is-gone signal); stderr is drained by the usual capped reader so
+/// a chatty child can never block on a full pipe and its excerpt survives
+/// to the log when it is killed. `Err` from [`spawn_persistent`] carries a
+/// short, URL-free reason, because every silent `None` used to leave a TV
+/// run unable to tell a missing binary from a 403 from YouTube.
+struct PersistentChild {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Receiver<String>,
+    err_reader: Option<std::thread::JoinHandle<String>>,
+}
+
+impl Drop for PersistentChild {
+    /// Kill + reap on drop, not just stdin-EOF: teardown paths that drop the
+    /// resolver mid-process (tests, shim shutdown) must not leave the child
+    /// draining around its keep-alive sockets until process exit. After an
+    /// explicit `kill()` this is a no-op error pair.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl PersistentChild {
+    /// Kill and reap the child, returning its kept stderr for the log.
+    fn kill(&mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        join_pipe_reader(self.err_reader.take())
+    }
+}
+
+fn spawn_persistent(
     node: &str,
     script: &PathBuf,
-    youtube_id: &str,
-    timeout: Duration,
     codecs: &str,
     max_height: u32,
-) -> Result<(String, String, String), String> {
+) -> Result<PersistentChild, String> {
     let mut cmd = Command::new(node);
     cmd.env("PLX_TRAILER_CODECS", codecs)
         .env("PLX_TRAILER_MAXH", max_height.to_string())
+        .env("PLX_TRAILER_PERSISTENT", "1")
         .arg(script)
-        .arg(youtube_id)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_remove("LD_PRELOAD");
@@ -1211,61 +1322,47 @@ fn run_node(
                         "parent died",
                     ));
                 }
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
                 Ok(())
             });
         }
+        // No PR_SET_PDEATHSIG: it fires on the death of the parent THREAD,
+        // and resolves run on transient warm/request threads — measured on
+        // the television 2026-12-11, the persistent child died between
+        // titles (10 spawns, 9 broken pipes) while surviving within one.
+        // The child's lifetime is instead bounded by its stdin pipe: this
+        // process's death closes the write end, the child's readline ends,
+        // and it exits. Shutdown drops the same pipe the long way round.
     }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn {node} {script:?}: {e}"))?;
     // Log which binary/script we actually tried, so a `/usr/bin/node` vs
-    // PATH fallback, or a wrong script path, is visible on the TV.
+    // PATH fallback, or a wrong script path, is visible on the TV. Once per
+    // spawn, not per resolve: the child now outlives a resolve.
     plx_base::eventlog::log(&format!(
-        "trailer: node spawning (youtube={youtube_id} node={node} script={})",
+        "trailer: decipher child spawning (node={node} script={})",
         script.display()
     ));
-    // Drain both pipes from the start, on their own threads. Reading them
-    // only after the child exits deadlocks a chatty child: past the ~64 KiB
-    // pipe buffer its stderr write blocks until it is killed at the deadline
-    // and every diagnostic is lost. The readers keep draining past the kept
-    // prefix (discarding the rest) so the child can never block on a full
-    // pipe, and a timed-out child's capped excerpts still reach the log.
-    let out_reader = child.stdout.take().map(spawn_pipe_reader);
+    let stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
     let err_reader = child.stderr.take().map(spawn_pipe_reader);
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(status) = child.try_wait().map_err(|e| format!("wait: {e}"))? {
-            // The child is down, so both pipes are at EOF and the readers
-            // finish; joining them collects what they kept.
-            let out = join_pipe_reader(out_reader);
-            let err = join_pipe_reader(err_reader);
-            let status_s = status.to_string();
-            if !status.success() {
-                return Err(format!(
-                    "exit {status_s} out={} stderr={}",
-                    log_excerpt(&out),
-                    log_excerpt(&err)
-                ));
+    let (tx, lines) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(line.clone()).is_err() {
+                        break;
+                    }
+                }
             }
-            return Ok((out, err, status_s));
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let out = join_pipe_reader(out_reader);
-            let err = join_pipe_reader(err_reader);
-            return Err(format!(
-                "timeout after {}s out={} stderr={}",
-                timeout.as_secs(),
-                log_excerpt(&out),
-                log_excerpt(&err)
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
+    });
+    Ok(PersistentChild { child, stdin, lines, err_reader })
 }
 
 /// Bytes of a Node child's stdout/stderr kept for the log and the parse.
@@ -1376,6 +1473,7 @@ fn dash_info_from(
         width: video.get("width").and_then(|v| v.as_i64()).unwrap_or(0),
         height: video.get("height").and_then(|v| v.as_i64()).unwrap_or(0),
         fps: video.get("fps").and_then(|v| v.as_i64()).unwrap_or(0),
+        hdr: video.get("hdr").and_then(|v| v.as_bool()).unwrap_or(false),
         video_mime: video
             .get("mime")
             .and_then(|v| v.as_str())
@@ -1481,7 +1579,7 @@ fn parse_resolved(stdout: &str) -> Option<TrailerResolved> {
 
 const POS_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// Process-wide decipher pacer: one Node spawn at a time with a 300 ms gap.
+/// Process-wide decipher pacer: one decipher request at a time, 300 ms gap.
 /// Browsing bursts trigger N concurrent youtubei POSTs (2 per title) and
 /// YouTube throttles the TV IP into `formats=0`; serializing here keeps the
 /// decipher reliable without changing the per-ID single-flight.
@@ -1688,6 +1786,14 @@ mod tests {
     }
 
     #[test]
+    fn parse_dash_pair_carries_the_hdr_flag() {
+        let text = r#"{"ok":true,"kind":"dash","video":{"url":"https://example.com/v?sig=abc&exp=1","itag":337,"width":3840,"height":2160,"fps":24,"hdr":true,"mime":"video/webm; codecs=\"vp9\"","bitrate":22522000,"range":{"init":{"start":0,"end":219},"index":{"start":220,"end":2421},"contentLength":1400000000}},"audio":{"url":"https://example.com/a?sig=def&exp=1","itag":140,"mime":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000,"range":{"init":{"start":0,"end":600},"index":{"start":601,"end":1500},"contentLength":1000000}},"alternates":[{"video":{"url":"https://example.com/sdr?sig=ghi&exp=1","itag":313,"width":3840,"height":2160,"fps":24,"mime":"video/webm; codecs=\"vp9\"","bitrate":15898000,"range":{"init":{"start":0,"end":219},"index":{"start":220,"end":2421},"contentLength":900000000}},"audio":{"url":"https://example.com/a?sig=def&exp=1","itag":140,"mime":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000,"range":{"init":{"start":0,"end":600},"index":{"start":601,"end":1500},"contentLength":1000000}}}],"durationSec":145}"#;
+        let r = parse_resolved(text).expect("an HDR dash pair parses");
+        assert!(r.dash.as_ref().unwrap().hdr, "the HDR flag reaches the shim");
+        assert!(!r.dash_alternates[0].hdr, "an absent flag reads as SDR");
+    }
+
+    #[test]
     fn parse_dash_alternates_skips_malformed_entries() {
         let text = r#"{"ok":true,"kind":"dash","video":{"url":"https://example.com/av1?sig=abc&exp=1","itag":401,"width":3840,"height":2160,"fps":60,"mime":"video/mp4; codecs=\"av01.0.13M.08\"","bitrate":14000000,"range":{"init":{"start":0,"end":700},"index":{"start":701,"end":2208},"contentLength":700000000}},"audio":{"url":"https://example.com/a?sig=def&exp=1","itag":140,"mime":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000,"range":{"init":{"start":0,"end":722},"index":{"start":723,"end":1522},"contentLength":10000000}},"alternates":[{"video":{"url":"https://example.com/vp9?sig=ghi&exp=1","itag":315,"width":3840,"height":2160,"fps":60,"mime":"video/webm; codecs=\"vp9\"","bitrate":26000000,"range":{"init":{"start":0,"end":219},"index":{"start":220,"end":2421},"contentLength":1400000000}},"audio":{"url":"https://example.com/a?sig=def&exp=1","itag":140,"mime":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":128000,"range":{"init":{"start":0,"end":722},"index":{"start":723,"end":1522},"contentLength":10000000}},"durationSec":145},{"video":{"url":"https://example.com/bad?sig=x"}}],"durationSec":145,"muxed":{"url":"https://example.com/m?sig=xyz","itag":18,"height":360}}"#;
         let r = parse_resolved(text).expect("dash pair with alternates parses");
@@ -1756,6 +1862,106 @@ mod tests {
         let kept = reader.join().expect("pipe reader thread");
         assert_eq!(kept.len(), 256 * 1024);
         assert!(kept.bytes().all(|b| b == b'e'));
+    }
+
+    /// The persistent decipher child: sequential resolves are answered by the
+    /// SAME process (the stub's counter climbs), a hung request times out and
+    /// the next resolve respawns a fresh child (counter restarts). The stub
+    /// speaks the line protocol only — no network is touched. Skipped where
+    /// no `node` binary exists, mirroring the resolver's own absence path.
+    #[test]
+    fn persistent_child_reuses_one_process_and_respawns_after_a_timeout() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("plx-trailer-stub-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        let script = dir.join("stub.js");
+        std::fs::write(
+            &script,
+            r##"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+let count = 0;
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.youtubeId === 'hang000001') { return; }
+  count += 1;
+  const h = 1000 + count;
+  const video = { url: 'https://example.com/v' + count, itag: 401, width: 3840, height: h, fps: 24, mime: 'video/mp4; codecs="av01.0.12M.08"', bitrate: 8000000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+  const audio = { url: 'https://example.com/a', itag: 140, mime: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+  process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: 'dash', video, audio, durationSec: 10 }) + '\n');
+});
+"##,
+        )
+        .expect("stub script");
+        let mut resolver = NodeTrailerResolver::new("node".to_string(), script);
+        resolver.timeout = Duration::from_millis(400);
+        let a = resolver.resolve("abc1234567").expect("first resolve answers");
+        assert_eq!(a.height, 1001);
+        let b = resolver.resolve("def9876543").expect("second resolve answers");
+        assert_eq!(b.height, 1002, "the same child process answered again");
+        assert!(resolver.resolve("hang000001").is_none(), "a hung request times out");
+        let c = resolver
+            .resolve("ghi5555555")
+            .expect("a fresh child answers after the kill");
+        assert_eq!(c.height, 1001, "the respawned child's counter restarted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression (measured on the television 2026-12-11): the child must
+    /// survive the thread that spawned it. `PR_SET_PDEATHSIG` fires on
+    /// parent-THREAD death and resolves run on transient warm threads, so
+    /// the child used to die between titles; its lifetime is now the stdin
+    /// pipe. The stub's climbing counter proves the same process answered.
+    #[test]
+    fn persistent_child_survives_its_spawning_thread() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("plx-trailer-stub-threads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        let script = dir.join("stub.js");
+        std::fs::write(
+            &script,
+            r##"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+let count = 0;
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  count += 1;
+  const h = 1000 + count;
+  const video = { url: 'https://example.com/v' + count, itag: 401, width: 3840, height: h, fps: 24, mime: 'video/mp4; codecs="av01.0.12M.08"', bitrate: 8000000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+  const audio = { url: 'https://example.com/a', itag: 140, mime: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+  process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: 'dash', video, audio, durationSec: 10 }) + '\n');
+});
+"##,
+        )
+        .expect("stub script");
+        let resolver = Arc::new(NodeTrailerResolver::new("node".to_string(), script));
+        let spawning = resolver.clone();
+        let first = std::thread::spawn(move || {
+            spawning.resolve("abc1234567").map(|resolved| resolved.height)
+        })
+        .join()
+        .expect("spawning thread");
+        assert_eq!(first, Some(1001));
+        // The spawning thread has exited; the same child must still answer.
+        let second = resolver
+            .resolve("def9876543")
+            .expect("the same child answers after its spawner died");
+        assert_eq!(second.height, 1002, "no respawn: the counter climbed in the same process");
+        drop(resolver);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

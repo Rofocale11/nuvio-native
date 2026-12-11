@@ -70,28 +70,43 @@ Part ids are bounded well below `i64::MAX` (there is a debug assertion for it).
 `rust-modules/pmsshim/src/shim_trailer.rs` defines the `TrailerResolver` seam. Production uses
 `NodeTrailerResolver::default_paths()`:
 
-- **One short-lived child per resolve.** System `/usr/bin/node` (fallback `node` on `PATH`, Node
+- **One persistent child.** System `/usr/bin/node` (fallback `node` on `PATH`, Node
   16.20.2 floor) runs `js-service/trailer-decipher.js`, found beside the binary under
-  `js-service/`. Stdout is one JSON line; stderr is log-only; 10 s wall-clock cap. A spawn
-  failure, non-zero exit, timeout or unparseable answer becomes `None`, never an error string
-  containing a URL.
-- **Pacing.** A process-wide gate holds one spawn at a time with at least 300 ms between starts;
-  holding it across the child avoids a burst of youtubei POSTs throttling the TV's IP into zero
-  formats.
+  `js-service/`, spawned lazily on the first resolve and kept for the process: line-delimited
+  JSON requests (`{"id":n,"youtubeId":…}`) each answered with one JSON line (the `id` echoed,
+  so a desync is caught), stderr log-only. The per-request cap is 10 s; expiry, a dead pipe
+  or a desync kills the child and the next resolve respawns it (a write to a just-died child
+  retries once on the fresh one). A spawn failure, non-zero exit, timeout or unparseable
+  answer becomes `None`, never an error string containing a URL. The one-shot argv/stdin
+  mode survives for host debugging.
+- **Pacing.** A process-wide gate holds one decipher request at a time with at least 300 ms
+  between starts; holding it across the request avoids a burst of youtubei POSTs throttling
+  the TV's IP into zero formats. (Inside the child the three client attempts still start
+  together, but a ready VISIONOS dash no longer waits for the slower branches: it answers
+  after a 400 ms grace race for the Android muxed attach — measured on the television
+  2026-12-11, the all-branches barrier alone added up to 3.3 s to a resolve. The child's
+  life is bounded by its stdin pipe, not `PDEATHSIG`, which fires on the spawning
+  thread's death and killed it between titles.)
 - **Device ceilings.** `with_device_limits()` reads `plx_os::devcaps` and lists codecs in
   preference order — AV1, then VP9, then h264 — including AV1/VP9 only when that row exists;
   h264 is always listed, last. `PLX_TRAILER_MAXH` is the highest listed decoder row clamped
   to 1080–2160. `extract_error` and `log_excerpt` keep reasons short and URL-free.
 
-`js-service/trailer-decipher.js` fetches the youtube.com page with a Safari UA to get
-`visitorData`, then POSTs `youtubei/v1/player` with the **VISIONOS** client and that visitor
-identity. That is the one anonymous client measured to serve adaptive tracks to their **end**;
-every other anonymous client grants only the first 60 s. Without `visitorData`, VISIONOS itself
-answers `LOGIN_REQUIRED`. The child ranks DASH pairs by height first, breaking equal-height ties
-for the earlier codec in `PLX_TRAILER_CODECS` (AV1 before VP9 before h264, each only where the
-set can decode it), and returns the best pair as `video`/`audio` with the next ranked pairs as
-`alternates` for the shim to walk on refusal. The ranked list is capped at `DASH_PAIR_CAP = 4`
-(deduped per codec+height) plus the best pair of any listed codec the cap crowded out, so the
+`js-service/trailer-decipher.js` POSTs `youtubei/v1/player` with the **VISIONOS** client and
+that visitor identity (`X-Goog-Visitor-Id`). The token comes from the player API itself: a
+no-identity POST answers `LOGIN_REQUIRED` in a few hundred bytes but its `responseContext`
+carries a fresh `visitorData`, which the child caches for its life and refreshes only when a
+POST with it answers `LOGIN_REQUIRED` again (measured on host 2026-12-11; the old whole-
+homepage fetch survives in the script only as the fallback for a response that stops carrying
+one, and a keep-alive agent reuses the POST connections). That client is the one anonymous
+client measured to serve adaptive tracks to their **end**; every other anonymous client grants
+only the first 60 s. The child ranks DASH pairs by height, then HDR over SDR at equal height
+(the `qualityLabel` HDR mark, carried as `hdr` on each track and de-duped per
+codec+height+HDR so HDR twins survive), then codec preference in `PLX_TRAILER_CODECS`
+(AV1 before VP9 before h264, each only where the set can decode it), and returns the best pair
+as `video`/`audio` with the next ranked pairs as `alternates` for the shim to walk on refusal.
+The ranked list is capped at `DASH_PAIR_CAP = 4` plus the best pair of any listed codec the
+cap crowded out, so the
 walk always ends at that codec's best rendition. It ranks the original audio track (`audioIsDefault`) above untagged audio and
 auto-dubs (`isAutoDubbed` ranks last but is not excluded — it can still win when no non-dubbed
 mp4a track exists), and falls back first to IOS adaptive and then to the ANDROID muxed
@@ -111,7 +126,7 @@ that needs it. Only built-in `https`, no npm deps, no disk write.
 The 256 cap is a conservative bound on a low-RAM television, not a URL or memory hard limit —
 each answer holds a few signed strings. It used to `clear()` the whole table at the cap, so
 roughly 21 titles (12 candidates each) threw away every still-valid 30-minute answer and made the
-next browse re-pay a Node spawn per trailer. Eviction is now one id at a time.
+next browse re-pay a decipher round-trip per trailer. Eviction is now one id at a time.
 
 The block map is checked in `playable_candidates` as well as at resolve time, so a known
 age-gated trailer is never offered as a tile that fails on OK.
@@ -135,11 +150,13 @@ autoplay fetch at 0.3 s of hero stillness. `trailer_row` is the autoplay resolve
   therefore ~6 sequential Node timeouts (10 s each) before failure — ~60 s in the background
   warm thread on a fully dead shelf, usually far less because failures answer fast and are
   negative-cached 60 s; a decision waiter single-flights onto the same walk. Decipher stays
-  sequential behind the process-wide Node gate (concurrent spawns throttle the TV IP into
+  sequential behind the process-wide Node gate (concurrent requests throttle the TV IP into
   `formats=0`).
 - `trailer_rung(width, height)` uses width as well as height, so a 3840×1600 trailer is still 4K.
   Rungs: 2160 / 1080 / 720 / 576 / 480.
-- DASH candidates are sorted tallest-first and published at index 0; within one candidate the
+- DASH candidates are sorted tallest-first (HDR breaking an equal-rung/equal-height tie when
+  both candidates were resolved anyway; the ceiling early-break above is unchanged, so this
+  never buys an extra resolve) and published at index 0; within one candidate the
   child's ranked pairs are walked in order, and the first verified muxed row is the fallback
   only when no DASH pair survives.
 
@@ -307,7 +324,7 @@ the observed `playing item: rk=<trailer>` followed by a 404 and fps 0 in the own
 | `DASH_PAIR_CAP` | 4 | ranked DASH pairs per resolve before the per-codec guarantee (JS child) |
 | `BLOCK_TTL` | 6 h | age-gated id skipped |
 | positive / negative cache | 30 min / 60 s | 256 entries, single-flight |
-| Node timeout / spawn gap | 10 s / ≥300 ms | one child at a time |
+| Node request timeout / start gap | 10 s / ≥300 ms | persistent child, one request at a time; timeout kills + respawns |
 | tail-reach probe | last 64 KiB, 3 s | both tracks in parallel |
 | `DASH_RANGE_CHUNK_BYTES` | 8 MiB | finite range size per trailer track fetch (googlevideo paces large open-ended responses to ~realtime; §5) |
 | `TRAILER_PROBE_SLOW_MS` | 3000 ms | head-probe elapsed over which a DASH pair is rate-demoted in the publish walk (§4) |

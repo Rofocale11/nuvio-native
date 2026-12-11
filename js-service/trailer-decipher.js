@@ -4,10 +4,14 @@
  * Trailer decipher child (REAL).
  *
  * System Node (/usr/bin/node, floor v16.20.2 on the dev set) runs this as a
- * short-lived child per resolve, like the P2P server.js pattern: no bundled
- * runtime, no embedded JS engine in the app. Rust spawns it per resolve
- * (10 s timeout, single-flight + cache in plx_pmsshim) and parses ONE JSON
- * line from stdout. stderr is for logs only; stdout must stay a single line.
+ * long-lived child, like the P2P server.js pattern: no bundled runtime, no
+ * embedded JS engine in the app. Rust spawns it lazily on the first trailer
+ * warm and keeps it for the process (10 s per-request timeout, kill +
+ * respawn on expiry; single-flight + cache stay in plx_pmsshim), speaking
+ * one JSON line per request/response. stderr is for logs only; stdout
+ * carries answers only. Without PLX_TRAILER_PERSISTENT it keeps the old
+ * one-shot behaviour (argv/stdin id → one JSON line → exit), which host
+ * runs and debugging still use.
  *
  * Interface:
  *   input : youtubeId as argv[2], or JSON on stdin {"youtubeId":"..."} /
@@ -18,24 +22,28 @@
  *           {"ok":true,"kind":"dash","video":{…},"audio":{…},"durationSec":N}
  *            — HD adaptive pairs (video-only + audio-only) the shim turns
  *            into a static MPEG-DASH manifest. When a ≥720p pair exists it
- *            wins over the 360p muxed file; pairs are ranked height first,
- *            then the codec preference order from PLX_TRAILER_CODECS (so
- *            2160p AV1 > 2160p VP9 > 1440p AV1 … on an AV1 set), limited to
+ *            wins over the 360p muxed file; pairs are ranked by height,
+ *            then HDR over SDR, then the codec preference order from
+ *            PLX_TRAILER_CODECS (so 2160p HDR AV1 > 2160p SDR AV1 >
+ *            2160p SDR VP9 > 1440p … on an AV1 set), limited to
  *            that list + AAC. The best pair is `video`/`audio`; the next
  *            ranked pairs ride along as `alternates` for the shim to walk
  *            when the top pair fails its probe/tail gate, or
  *           {"ok":false,"error":"<short reason>"} — fail soft, never throw.
  *
  * How it resolves (VISIONOS-first, no third-party proxy):
- *   1. GET https://www.youtube.com/ with a Safari `User-Agent`, take the
- *      page's `visitorData`, then POST `youtubei/v1/player` with the
- *      **VISIONOS** client and that visitor identity (`X-Goog-Visitor-Id`).
- *      Measured 2026-11-06: this is the only client that is served a
- *      trailer's adaptive tracks to their END. Every other anonymous client
- *      (IOS, ANDROID 20/21, iPad, MWEB) is granted exactly the first
- *      60.0 s of those tracks and answers `403` past it — which is why the
- *      DASH pair used to die mid-playback on most titles. Without
- *      `visitorData` VISIONOS itself answers `LOGIN_REQUIRED`.
+ *   1. POST `youtubei/v1/player` with the **VISIONOS** client. A POST with
+ *      no visitor identity answers `LOGIN_REQUIRED` in a few hundred bytes
+ *      but its `responseContext` carries a fresh `visitorData`; retrying
+ *      with that token (header + client field) returns the full adaptive
+ *      list. That token is cached for the life of the process and only
+ *      refreshed when a POST answers `LOGIN_REQUIRED` again (the homepage
+ *      fetch below survives only as the fallback if a response ever stops
+ *      carrying one). Measured 2026-11-06: VISIONOS is the only client
+ *      served a trailer's adaptive tracks to their END. Every other
+ *      anonymous client (IOS, ANDROID 20/21, iPad, MWEB) is granted exactly
+ *      the first 60.0 s of those tracks and answers `403` past it — which
+ *      is why the DASH pair used to die mid-playback on most titles.
  *   2. Pick the DASH pair from `adaptiveFormats`, bounded by what the
  *      TELEVISION can decode: the shim passes the device's own codec table as
  *      `PLX_TRAILER_CODECS` (preference order — av1, then vp9, then h264,
@@ -62,13 +70,31 @@ var ANDROID_VERSIONS = ['20.10.38'];
 // own codec table). Defaults are the conservative pair a host run gets.
 var TRAILER_CODECS = String(process.env.PLX_TRAILER_CODECS || 'h264').toLowerCase().split(',');
 var TRAILER_MAXH = parseInt(process.env.PLX_TRAILER_MAXH || '1080', 10);
-// Set when YouTube tells us an id needs a signed-in account (age-restricted /
-// members-only). No anonymous client can play it, so the shim must walk to the
-// title's next trailer instead of treating it as a transient failure.
-var LOGIN_REQUIRED = false;
-function notePlayability(obj) {
-  if (obj && obj.playabilityStatus && obj.playabilityStatus.status === 'LOGIN_REQUIRED') {
-    LOGIN_REQUIRED = true;
+// Persistent mode (PLX_TRAILER_PERSISTENT=1, set by the shim's resolver):
+// stay alive after one answer and serve line-delimited requests on stdin
+// ({"id":n,"youtubeId":"..."} → one JSON line per request on stdout), so a
+// resolve costs no Node spawn and the visitor token + TLS sessions below
+// survive between resolves. The shim spawns lazily on the first trailer
+// warm and kills/respawns on timeout; see shim_trailer.rs.
+var PERSISTENT = !!process.env.PLX_TRAILER_PERSISTENT;
+// The visitor token, cached across requests in this process (see step 1
+// above). Refreshed only when a POST with it answers LOGIN_REQUIRED again.
+var cachedVisitor = '';
+// One keep-alive agent for the player POSTs: a resolve makes 2–4 of them
+// (visitor probe, player, client fallbacks, the tail-retry), and on the
+// television every fresh TLS handshake to youtube.com is real time. The
+// googlevideo tail asks keep their destroy-on-headers behaviour instead.
+var KEEPALIVE = new https.Agent({ keepAlive: true, maxSockets: 4 });
+// Per-request age-gate flag: set on the caller's `state` when YouTube tells
+// us the id needs a signed-in account (age-restricted / members-only). No
+// anonymous client can play it, so the shim must walk to the title's next
+// trailer instead of treating it as a transient failure. It is threaded
+// through every branch (not a module global) because handleOne no longer
+// waits for the fallback branches: a late answer from a PREVIOUS request
+// must never flag the current one.
+function notePlayability(obj, state) {
+  if (state && obj && obj.playabilityStatus && obj.playabilityStatus.status === 'LOGIN_REQUIRED') {
+    state.login = true;
   }
 }
 // The Safari identity youtube.com serves its own page to; the player call must
@@ -120,6 +146,7 @@ function httpsPostJson(urlStr, bodyStr, headers, timeoutMs) {
       port: 443,
       method: 'POST',
       headers: headers,
+      agent: KEEPALIVE,
       timeout: timeoutMs
     }, function (res) {
       var chunks = [];
@@ -174,6 +201,9 @@ function fmtDash(f) {
     fps: typeof f.fps === 'number' ? f.fps : 0,
     mime: String(f.mimeType || ''),
     bitrate: typeof f.bitrate === 'number' ? f.bitrate : 0,
+    // YouTube marks its HDR renditions in the qualityLabel ("2160p HDR");
+    // the shim ranks on it (see pickDashPairs). Absent label = SDR.
+    hdr: /HDR/.test(String(f.qualityLabel || '')),
     range: rangeOf(f)
   };
 }
@@ -193,16 +223,17 @@ function audioScore(f) {
   var rank = t.audioIsDefault === true ? 3 : (t.isAutoDubbed === true ? 1 : 2);
   return rank * 1000 + (f.itag === 140 ? 100 : 0);
 }
-// Ranked DASH pairs, best first: height dominates, then the codec
-// preference order in PLX_TRAILER_CODECS. The shim publishes the first pair
-// that passes its probe + tail gate and walks the rest on refusal, so a
-// codec-specific failure (a 403 on one itag, a codec the feed cannot frame)
-// demotes to the next rendition instead of the 360p muxed row. Deduped to
-// the first track the API lists per (codec, height), as the single-pair
-// picker before it, and capped so the shim's walk stays bounded — with one
-// guarantee past the cap: the best pair of every listed codec is present,
-// so the walk always ends at that codec's best rendition (h264 last)
-// before the shim concedes to muxed.
+// Ranked DASH pairs, best first: height dominates, then HDR over SDR at
+// equal height, then the codec preference order in PLX_TRAILER_CODECS. The
+// shim publishes the first pair that passes its probe + tail gate and walks
+// the rest on refusal, so a codec-specific failure (a 403 on one itag, a
+// codec the feed cannot frame) demotes to the next rendition instead of the
+// 360p muxed row. Deduped to the first track the API lists per
+// (codec, height, HDR) — the HDR twins (VP9 337 behind SDR 313, say) must
+// survive de-dup to be ranked at all — and capped so the shim's walk stays
+// bounded, with one guarantee past the cap: the best pair of every listed
+// codec is present, so the walk always ends at that codec's best rendition
+// (h264 last) before the shim concedes to muxed.
 var DASH_PAIR_CAP = 4;
 function pickDashPairs(formats) {
   var audio = null;
@@ -222,19 +253,21 @@ function pickDashPairs(formats) {
     }
     if (mimeLow.indexOf('video/') !== 0) { continue; }
     // Only codecs the television's own table lists, and never above its
-    // decoder row. Height dominates; at equal height the earlier codec in
-    // PLX_TRAILER_CODECS wins (av1 before vp9 before h264 when the shim
-    // lists them in that preference order).
+    // decoder row. Height dominates; at equal height HDR beats SDR, and
+    // remaining ties go to the earlier codec in PLX_TRAILER_CODECS (av1
+    // before vp9 before h264 when the shim lists them in that preference
+    // order). Score units: 100 per pixel of height, 10 for HDR, 1 per
+    // codec step — an HDR bonus can never buy a height step.
     var codec = codecOf(mimeLow);
     var ci = TRAILER_CODECS.indexOf(codec);
     if (!codec || ci === -1) { continue; }
     var h = typeof f.height === 'number' ? f.height : 0;
     if (!h || h > TRAILER_MAXH) { continue; }
-    var key = codec + '@' + h;
+    var cand = fmtDash(f);
+    var key = codec + '@' + h + '@' + (cand.hdr ? 1 : 0);
     if (seen[key]) { continue; }
     seen[key] = true;
-    var cand = fmtDash(f);
-    cand._score = h * 10 - ci;
+    cand._score = h * 100 - ci + (cand.hdr ? 10 : 0);
     cand._codec = codec;
     ranked.push(cand);
   }
@@ -286,6 +319,7 @@ function fetchVisitorData() {
       headers: { 'User-Agent': SAFARI_UA, 'Accept-Language': 'en-US,en;q=0.9' },
       // youtube.com's page carries more cookie headers than node's 16 KiB default.
       maxHeaderSize: 131072,
+      agent: KEEPALIVE,
       timeout: 3000
     }, function (res) {
       var chunks = [];
@@ -343,13 +377,13 @@ function pairServed(pair) {
   ]).then(function (r) { return r[0] && r[1]; });
 }
 // One resolve, with one retry: the grant is per-request, so a limited answer
-// is worth a second ask (fresh visitor) before conceding to the 360p row.
-function resolveViaVisionos(videoId) {
-  return visionosAttempt(videoId).then(function (first) {
+// is worth a second ask before conceding to the 360p row.
+function resolveViaVisionos(videoId, state) {
+  return visionosAttempt(videoId, state).then(function (first) {
     if (!first) { return null; }
     return pairServed(first).then(function (ok) {
       if (ok) { return first; }
-      return visionosAttempt(videoId).then(function (second) {
+      return visionosAttempt(videoId, state).then(function (second) {
         if (!second) { return first; }
         return pairServed(second).then(function (ok2) {
           return ok2 ? second : first;
@@ -358,43 +392,96 @@ function resolveViaVisionos(videoId) {
     });
   });
 }
-function visionosAttempt(videoId) {
-  return fetchVisitorData().then(function (visitorData) {
-    if (!visitorData) { return null; }
-    var client = {};
-    for (var k in VISIONOS_CLIENT) { client[k] = VISIONOS_CLIENT[k]; }
-    client.visitorData = visitorData;
-    var url = 'https://www.youtube.com/youtubei/v1/player?key=' + INNERTUBE_KEY + '&prettyPrint=false';
-    var body = JSON.stringify({
-      context: {
-        client: client,
-        user: { lockedSafetyMode: false },
-        request: { useSsl: true }
-      },
-      videoId: videoId,
-      contentCheckOk: true,
-      racyCheckOk: true
-    });
-    var headers = {
-      'Content-Type': 'application/json',
-      'Content-Length': Buffer.byteLength(body),
-      'User-Agent': SAFARI_UA,
-      'X-Goog-Visitor-Id': visitorData
-    };
-    return httpsPostJson(url, body, headers, 5000).then(function (text) {
-      var obj;
-      try { obj = JSON.parse(text); } catch (e) { return null; }
-      notePlayability(obj);
-      var sd = obj.streamingData || {};
-      var pair = pickDashPair(sd.adaptiveFormats);
-      if (!pair) { return null; }
-      var len = 0;
-      if (obj.videoDetails && obj.videoDetails.lengthSeconds) { len = Number(obj.videoDetails.lengthSeconds) || 0; }
-      return { video: pair.video, audio: pair.audio, alternates: pair.alternates || [], durationSec: len };
-    }).catch(function () { return null; });
+// One VISIONOS player POST. `visitor` empty = the no-identity probe whose
+// LOGIN_REQUIRED answer still hands back a fresh token (see refreshVisitor).
+// Resolves to the parsed object, or null on any transport/parse failure.
+function postVisionos(videoId, visitor) {
+  var client = {};
+  for (var k in VISIONOS_CLIENT) { client[k] = VISIONOS_CLIENT[k]; }
+  if (visitor) { client.visitorData = visitor; }
+  var url = 'https://www.youtube.com/youtubei/v1/player?key=' + INNERTUBE_KEY + '&prettyPrint=false';
+  var body = JSON.stringify({
+    context: {
+      client: client,
+      user: { lockedSafetyMode: false },
+      request: { useSsl: true }
+    },
+    videoId: videoId,
+    contentCheckOk: true,
+    racyCheckOk: true
+  });
+  var headers = {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(body),
+    'User-Agent': SAFARI_UA
+  };
+  if (visitor) { headers['X-Goog-Visitor-Id'] = visitor; }
+  return httpsPostJson(url, body, headers, 5000).then(function (text) {
+    try { return JSON.parse(text); } catch (e) { return null; }
+  }).catch(function () { return null; });
+}
+// Refresh the cached visitor token. The no-identity probe is one small POST
+// (its LOGIN_REQUIRED body is ~741 bytes) whose `responseContext` carries the
+// token — the ~960 KB homepage fetch survives only as the fallback for a
+// response that ever stops carrying one. The probe's playability is NOT
+// noted: every normal video answers LOGIN_REQUIRED to it, and the flag is
+// the age-gate signal for the retry that follows.
+function refreshVisitor(videoId) {
+  return postVisionos(videoId, '').then(function (obj) {
+    var tok = obj && obj.responseContext ? String(obj.responseContext.visitorData || '') : '';
+    if (tok) { cachedVisitor = tok; return tok; }
+    return fetchVisitorData().then(function (t) { cachedVisitor = t || ''; return cachedVisitor; });
+  }).catch(function () {
+    return fetchVisitorData().then(function (t) { cachedVisitor = t || ''; return cachedVisitor; });
   });
 }
-function resolveViaIos(videoId) {
+function extractDashPair(obj) {
+  var sd = obj.streamingData || {};
+  var pair = pickDashPair(sd.adaptiveFormats);
+  if (!pair) { return null; }
+  var len = 0;
+  if (obj.videoDetails && obj.videoDetails.lengthSeconds) { len = Number(obj.videoDetails.lengthSeconds) || 0; }
+  return { video: pair.video, audio: pair.audio, alternates: pair.alternates || [], durationSec: len };
+}
+function visionosAttempt(videoId, state) {
+  function attempt() {
+    return postVisionos(videoId, cachedVisitor).then(function (obj) {
+      if (!obj) { return null; }
+      // Noted into a sub-state first: a LOGIN_REQUIRED here may mean only
+      // that the cached token went stale, and noting it into `state` would
+      // age-gate this id for 6h even when the refreshed retry succeeds but
+      // yields no pair. The retry's playability is the real signal; only a
+      // refresh that cannot mint a different token promotes the sub-state.
+      var sub = { login: false };
+      notePlayability(obj, sub);
+      if (obj.playabilityStatus && obj.playabilityStatus.status === 'LOGIN_REQUIRED') {
+        // The cached token no longer passes (expired or never set in this
+        // process): refresh once and retry with the new one. An age-gated
+        // id stays LOGIN_REQUIRED through the retry and keeps its flag.
+        var stale = cachedVisitor;
+        return refreshVisitor(videoId).then(function (tok) {
+          if (!tok || tok === stale) {
+            if (sub.login) { state.login = true; }
+            return null;
+          }
+          return postVisionos(videoId, tok).then(function (obj2) {
+            if (!obj2) { return null; }
+            notePlayability(obj2, state);
+            return extractDashPair(obj2);
+          });
+        });
+      }
+      if (sub.login) { state.login = true; }
+      return extractDashPair(obj);
+    }).catch(function () { return null; });
+  }
+  if (cachedVisitor) { return attempt(); }
+  return refreshVisitor(videoId).then(function (tok) {
+    if (!tok) { return null; }
+    return attempt();
+  });
+}
+function resolveViaIos(videoId, state) {
   var url = 'https://www.youtube.com/youtubei/v1/player?key=' + INNERTUBE_KEY + '&prettyPrint=false';
   var body = JSON.stringify({
     context: { client: { clientName: 'IOS', clientVersion: '21.03.36', hl: 'en', gl: 'US', deviceModel: 'iPhone16,2' } },
@@ -408,7 +495,7 @@ function resolveViaIos(videoId) {
   return httpsPostJson(url, body, headers, 4500).then(function (text) {
     var obj;
     try { obj = JSON.parse(text); } catch (e) { return null; }
-    notePlayability(obj);
+    notePlayability(obj, state);
     var sd = obj.streamingData || {};
     var pair = pickDashPair(sd.adaptiveFormats);
     if (!pair) { return null; }
@@ -417,7 +504,7 @@ function resolveViaIos(videoId) {
     return { video: pair.video, audio: pair.audio, alternates: pair.alternates || [], durationSec: len };
   }).catch(function () { return null; });
 }
-function resolveViaAndroid(videoId) {
+function resolveViaAndroid(videoId, state) {
   var lastErr = 'no muxed mp4';
   var chain = Promise.resolve();
   var tried = 0;
@@ -437,7 +524,7 @@ function resolveViaAndroid(videoId) {
       return httpsPostJson(url, body, headers, 4500).then(function (text) {
         var obj;
         try { obj = JSON.parse(text); } catch (e) { lastErr = 'player json parse failed'; return null; }
-        notePlayability(obj);
+        notePlayability(obj, state);
         var sd = obj.streamingData || {};
         var best = pickMuxed(sd.formats);
         if (best) { return best; }
@@ -466,42 +553,100 @@ function resolveViaAndroid(videoId) {
     return { best: best, err: lastErr };
   });
 }
-readStdin().then(function (stdinText) {
-  var id = pickId(process.argv, stdinText);
-  if (!id) { fail('missing youtubeId'); return; }
-  if (!(id.length >= 6 && id.length <= 64 && /^[A-Za-z0-9_-]+$/.test(id))) { fail('invalid youtubeId'); return; }
-  // VISIONOS adaptive first (the only client served the whole track), then IOS
-  // adaptive, then the ANDROID muxed file. Best available wins: DASH HD where
-  // it is granted, the 360p muxed file always plays.
-  Promise.all([resolveViaVisionos(id), resolveViaIos(id), resolveViaAndroid(id)]).then(function (results) {
-    var dash = results[0] || results[1];
-    var android = results[2];
+// Resolve one id to its output object (never throws). VISIONOS adaptive
+// first (the only client served the whole track), then IOS adaptive, then
+// the ANDROID muxed file — run together, as before. Best available wins:
+// DASH HD where it is granted, the 360p muxed file always plays.
+function handleOne(id) {
+  if (!(id && id.length >= 6 && id.length <= 64 && /^[A-Za-z0-9_-]+$/.test(id))) {
+    return Promise.resolve({ ok: false, error: id ? 'invalid youtubeId' : 'missing youtubeId' });
+  }
+  // Per-request state (age-gate flag): threaded through every branch so an
+  // abandoned branch settling late cannot flag a later request.
+  var state = { login: false };
+  function finish(dash, android) {
     if (dash) {
       var out = { ok: true, kind: 'dash', video: dash.video, audio: dash.audio, durationSec: dash.durationSec };
       if (dash.alternates && dash.alternates.length) { out.alternates = dash.alternates; }
-      if (android.best) {
+      if (android && android.best) {
         out.muxed = { url: android.best.url, itag: android.best.itag, height: android.best.height };
       }
-      process.stdout.write(JSON.stringify(out) + '\n');
-      process.exit(0);
-      return;
+      return out;
     }
-    if (android.best) {
-      try {
-        process.stdout.write(JSON.stringify({
-          ok: true, kind: 'muxed',
-          url: android.best.url,
-          itag: android.best.itag,
-          height: android.best.height,
-          container: 'mp4'
-        }) + '\n');
-      } catch (e) { fail('output failed'); return; }
-      process.exit(0);
-      return;
+    if (android && android.best) {
+      return {
+        ok: true, kind: 'muxed',
+        url: android.best.url,
+        itag: android.best.itag,
+        height: android.best.height,
+        container: 'mp4'
+      };
     }
-    // `LOGIN_REQUIRED` is permanent for anonymous playback: report it as its
-    // own reason so the shim can skip this id and take the title's next
-    // trailer instead of re-spawning for the same refusal.
-    fail(LOGIN_REQUIRED && !android.best ? 'login_required' : (android.err || 'no dash and no muxed mp4'));
+    // Age-gated is permanent for anonymous playback: report it as its own
+    // reason so the shim can skip this id and take the title's next trailer
+    // instead of re-asking for the same refusal.
+    return { ok: false, error: state.login && !(android && android.best) ? 'login_required' : ((android && android.err) || 'no dash and no muxed mp4') };
+  }
+  var visionosP = resolveViaVisionos(id, state).catch(function () { return null; });
+  var iosP = resolveViaIos(id, state).catch(function () { return null; });
+  var androidP = resolveViaAndroid(id, state).catch(function () { return null; });
+  // Settle-tagged Android: lets the grace race below tell "answered" from
+  // "still pending" without ever rejecting.
+  var androidSettled = androidP.then(function (v) { return { done: true, v: v }; });
+  return visionosP.then(function (dashV) {
+    if (dashV) {
+      // A ready VISIONOS dash is the answer. The old Promise.all made a slow
+      // IOS/ANDROID branch (each POST carries a 4.5 s timeout) gate it — on
+      // the television that residual measured up to 3.3 s (2026-12-11 log).
+      // Give Android a short grace to attach its muxed fallback, then answer
+      // without waiting the branches out; only the every-pair-refused path
+      // loses its 360p floor in that case. IOS is not raced at all: with a
+      // VISIONOS dash in hand it has nothing to add.
+      var grace = new Promise(function (res) { setTimeout(function () { res({ done: false }); }, 400); });
+      return Promise.race([androidSettled, grace]).then(function (r) {
+        return finish(dashV, r.done ? r.v : null);
+      });
+    }
+    // VISIONOS gave nothing: the fallbacks are the answer, wait for both.
+    return Promise.all([iosP, androidSettled]).then(function (results) {
+      return finish(results[0], results[1].v);
+    });
+  }).catch(function () { return { ok: false, error: 'resolve failed' }; });
+}
+if (PERSISTENT) {
+  // Line protocol: one JSON request per stdin line, one JSON answer per
+  // stdout line, strictly sequential (the shim sends one at a time; the
+  // chain keeps that true even if lines ever arrive back-to-back). The
+  // request `id` is echoed so the shim can prove answers line up.
+  var readline = require('readline');
+  var rl = readline.createInterface({ input: process.stdin });
+  // Lifetime is bounded by this pipe (the shim drops PR_SET_PDEATHSIG — it
+  // fires on spawning-thread death): EOF means the app is gone, so exit at
+  // once instead of draining around keep-alive sockets.
+  rl.on('close', function () { process.exit(0); });
+  var chain = Promise.resolve();
+  rl.on('line', function (line) {
+    chain = chain.then(function () {
+      var req = {};
+      try { req = JSON.parse(line) || {}; } catch (e) { req = { youtubeId: String(line || '').trim() }; }
+      return handleOne(req.youtubeId || req.videoId || '').then(function (out) {
+        out.id = req.id;
+        process.stdout.write(JSON.stringify(out) + '\n');
+      }).catch(function () {
+        process.stdout.write(JSON.stringify({ ok: false, error: 'resolve failed', id: req.id }) + '\n');
+      });
+    });
+  });
+} else {
+  readStdin().then(function (stdinText) {
+    var id = pickId(process.argv, stdinText);
+    handleOne(id).then(function (out) {
+      if (out.ok) {
+        process.stdout.write(JSON.stringify(out) + '\n');
+        process.exit(0);
+      } else {
+        fail(out.error || 'resolve failed');
+      }
+    }).catch(function () { fail('resolve failed'); });
   }).catch(function () { fail('resolve failed'); });
-}).catch(function () { fail('resolve failed'); });
+}

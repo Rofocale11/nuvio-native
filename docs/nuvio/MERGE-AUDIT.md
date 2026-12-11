@@ -238,6 +238,72 @@ same flip when the set does install (pre-existing watchdog semantics, shared wit
 manifest-content-only changes under unchanged URLs move no role and share the catalog
 list's TTL staleness (also pre-existing, shared with hubs).
 
+Seventh follow-up (owner request, 2026-12-11, uncommitted for device test at writing):
+cold trailer publish on the television took >3 s while the same steps measure ~0.9 s
+median on the host. Leg split measured on host: one resolve was a Node spawn, a whole
+~960 KB youtube.com homepage fetch (for `visitorData`), the player POST and two
+googlevideo tail requests — then `best_row` runs resolves sequentially, so 1080p-first
+titles pay it twice. Fork-only files only (`pmsshim/src/shim_trailer.rs`,
+`js-service/trailer-decipher.js`, plain why-comments, no markers): the decipher is now
+ONE persistent Node child spawned lazily on first resolve (line-delimited
+request/response with echoed ids; 10 s per-request timeout kills + respawns, a write to
+a just-died child retries once, a desync kills), the visitor token comes from a
+741-byte no-identity player POST's `responseContext` and is cached in the child
+(homepage fetch kept only as fallback; the probe POST's playability is deliberately
+not noted, it would flag every normal video age-gated), player POSTs ride one
+keep-alive agent. (Per-leg timing instrumentation — `legs` in the child answer,
+`publish walk_ms=`, `best_row total_ms=` — was added for the device attribution
+quoted below and removed again once measured, at the owner's request; the figures
+are from that log. Median cold publish on the set went 3.4s → 2.3s with the child
+surviving the session and the barrier gone.) Pacing/gates/cache/TTLs and the
+VISIONOS+IOS+ANDROID parallel attempts are unchanged. Pin:
+`persistent_child_reuses_one_process_and_respawns_after_a_timeout` (stub-script
+protocol test: same process answers twice, hung request times out, fresh child
+answers). Host evidence: `plx_pmsshim` trailer subset 48/0; live persistent harness
+against the real script: first resolve 317 ms, subsequent 177/214 ms (spawn-per-
+resolve baseline measured 517/749/464 ms on the same titles). TV gain is the
+measurement the deployed build's leg log lines will give; the homepage + spawn legs
+removed are exactly the ones ARM/WiFi inflate most. The first device log (same day,
+instrumented build, 10 titles: median cold publish 3.3 s) proved two more terms, both
+fixed in this tree before commit: the child died between titles (`PR_SET_PDEATHSIG`
+fires on the spawning THREAD's death and resolves run on transient warm threads —
+10 spawns / 9 broken pipes in one session, retry-on-write masking it; child life is
+now bounded by the stdin pipe), and the `Promise.all` branch barrier (a slow
+IOS/ANDROID branch gating a ready VISIONOS dash; first-resolve residual over its own
+legs reached 3.3 s) — `handleOne` now answers on the VISIONOS dash with a 400 ms
+grace race for the Android muxed attach, and the age-gate flag is threaded
+per-request so abandoned branches cannot flag later titles. What remains dominant
+on the television is the publish walk itself (936–1910 ms, mostly the head probe).
+Post-implementation audit (same day) found no blockers/majors; fixed before commit:
+a stale visitor token could falsely age-gate an id for 6h (the first attempt's
+playability is now noted into a sub-state, only the retry's counts), child lifetime
+on drop made explicit (stdin-close exit in the child + kill/reap `Drop`), id-less
+answer lines now read as desync, the dead `out.ms` wire field removed, stale
+spawn-per-resolve prose corrected here and in PMSSHIM/ARCHITECTURE, and the
+spawning-thread-death regression pinned with the stub
+(`persistent_child_survives_its_spawning_thread`).
+
+Eighth follow-up (owner request, 2026-12-11, uncommitted for device test at writing):
+HDR trailers were a list-order lottery. Measured on host with the production client:
+most official trailers carry no HDR renditions at all (YouTube only transcodes HDR
+when the upload is an HDR master — Dune: Part Two, Oppenheimer, Blade Runner 2049,
+Top Gun: Maverick and John Wick: Chapter 4 first trailers have 2160p SDR and zero
+HDR itags), but where HDR exists the picker discarded it: `pickDashPairs` de-duped
+per codec+height (first listed wins — VP9 HDR 337 behind SDR 313) with a height-only
+score, and `fmtDash` did not carry the `qualityLabel` HDR mark at all. Fork-only
+files (`js-service/trailer-decipher.js`, `pmsshim/src/shim_trailer.rs` +
+`shim_pms.rs` test fixtures, plain why-comments): `fmtDash` now carries `hdr`,
+de-dup is per codec+height+HDR, ranking is height → HDR → codec (score 100/px,
+10 HDR, 1/codec-step), `DashInfo.hdr` carries the flag into the shim, and `best_row`'s
+rank gains the HDR tiebreak for already-resolved candidates (ceiling early-break
+unchanged, so no extra resolve is ever bought). Pins:
+`parse_dash_pair_carries_the_hdr_flag` and
+`an_hdr_twin_beats_equal_height_sdr_when_both_resolve`. Live host check: Shawshank
+now ranks 701 AV1 HDR > 337 VP9 HDR > 313 VP9 SDR (337 previously de-duped away).
+Host evidence: `plx_pmsshim` trailer subset 50/0. Supply is unchanged — titles
+without HDR uploads still autoplay SDR; this stops the ones with HDR from depending
+on API list order.
+
 ## Resolution policy applied
 
 Both sides were kept wherever they coexist. The fork wins only where the two are semantically
