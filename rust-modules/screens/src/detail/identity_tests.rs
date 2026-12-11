@@ -92,7 +92,7 @@ fn body(entry: EntryId, rk: &str) -> DetailScreen {
         preview_started_for: None,
         preview_warm_for: None,
         preview_extra_rk: None,
-        preview_extra_age: 0.0,
+        preview_extra_since: 0, // Fork Nuvio: Tick.ms stamp replacing the age accumulator (see mod.rs).
         // Fork Nuvio: two-timer fields (bare screen, no fetch committed).
         preview_committed_for: None,
         preview_revealed_for: None,

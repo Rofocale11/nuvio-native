@@ -274,16 +274,18 @@ pub struct DetailScreen {
     /// `preview_trailer_warm`); an item swap underneath mismatches the key and dwells
     /// cold on its own.
     preview_warm_for: Option<String>,
-    /// Fork Nuvio: the trailer extra whose presence `preview_extra_age` has been timing,
-    /// and for how long (seconds of `dt` while the extra is present anywhere on the page,
-    /// hero or not). The background publish warm spawns when the shelf lands on open, so
+    /// Fork Nuvio: the trailer extra whose presence has been timing, and the
+    /// `Tick.ms` stamp when it was first seen (`preview_extra_since`; age is
+    /// derived absolutely as `now - since`, never accumulated from per-frame
+    /// deltas — the check-deps `dt` rule reserves raw integrators to
+    /// motion.rs). The background publish warm spawns when the shelf lands on open, so
     /// once the extra has been here a full cold dwell the publish has had its window even
     /// if no preview ever fired — the viewer who scrolled away at 1 s and comes back is
     /// warm too. Keyed by the extra's rk: another trailer resets the clock. Reset with
     /// `preview_warm_for` on page-leave; a revisit then relies on the preview machine's
     /// process-wide `warm` fact (it cannot see the shim's publish cache directly).
     preview_extra_rk: Option<String>,
-    preview_extra_age: f32,
+    preview_extra_since: u32,
     /// Fork Nuvio (two-timer): the cache rk this sitting's FETCH committed for (sent at
     /// `COMMIT_S` stillness) and the one its REVEAL was sent for (at the reveal gate).
     /// Committing starts the resolve flight only — the landing is held app-side until
@@ -669,7 +671,7 @@ impl DetailScreen {
             preview_started_for: None,
             preview_warm_for: None,
             preview_extra_rk: None,
-            preview_extra_age: 0.0,
+            preview_extra_since: 0,
             preview_committed_for: None,
             preview_revealed_for: None,
             preview_had_picture: false,
@@ -2984,7 +2986,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                 self.preview_started_for = None;
                 self.preview_warm_for = None;
                 self.preview_extra_rk = None;
-                self.preview_extra_age = 0.0;
+                self.preview_extra_since = 0;
                 self.preview_committed_for = None;
                 self.preview_revealed_for = None;
                 self.content(fx, ContentReq::PreviewStop);
@@ -4827,20 +4829,24 @@ impl DetailScreen {
         // Fork Nuvio: age the current trailer extra while it is present anywhere on the
         // page — the background publish warm has been running since it landed, so a
         // return after a full cold dwell's worth of presence is warm even if no preview
-        // ever fired (see `preview_trailer_warm`).
-        match self.preview_extra(meta) {
+        // ever fired (see `preview_trailer_warm`). The age derives from the Tick.ms
+        // stamp taken when this extra first appeared — an absolute reading, never a
+        // per-frame delta accumulation (the check-deps `dt` rule reserves raw
+        // integrators to motion.rs).
+        let extra_age_s = match self.preview_extra(meta) {
             Some(e) if self.preview_extra_rk.as_deref() == Some(e.rk.as_str()) => {
-                self.preview_extra_age += dt;
+                now.wrapping_sub(self.preview_extra_since) as f32 * 0.001
             }
             Some(e) => {
                 self.preview_extra_rk = Some(e.rk.clone());
-                self.preview_extra_age = 0.0;
+                self.preview_extra_since = now;
+                0.0
             }
             None => {
                 self.preview_extra_rk = None;
-                self.preview_extra_age = 0.0;
+                0.0
             }
-        }
+        };
         let blocked = plx_media::player::preview::blocked(self.sid, &cache_rk);
         let already_played = preview_already_played(self.preview_played_for.as_deref(), &cache_rk);
         // Fork Nuvio: a picture up for the start this visit captured warms the trailer
@@ -4902,7 +4908,7 @@ impl DetailScreen {
                 self.preview_warm_for.as_deref(),
                 &cache_rk,
                 plx_media::player::preview::warm(self.sid, &cache_rk),
-                self.preview_extra_age,
+                extra_age_s,
             );
             if self.preview_committed_for.as_deref() == Some(cache_rk.as_str())
                 && self.preview_revealed_for.as_deref() != Some(cache_rk.as_str())

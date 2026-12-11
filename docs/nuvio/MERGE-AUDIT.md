@@ -304,6 +304,16 @@ Host evidence: `plx_pmsshim` trailer subset 50/0. Supply is unchanged — titles
 without HDR uploads still autoplay SDR; this stops the ones with HDR from depending
 on API list order.
 
+Ninth follow-up (owner request, 2026-12-11, uncommitted at writing): the last
+`check-deps` failure on HEAD — the `dt` rule banning per-frame delta accumulation
+(`+= dt`) outside `motion.rs` — was `screens/detail/mod.rs`'s trailer-extra age
+accumulator. Fixed by replacing the accumulated `preview_extra_age: f32` with an
+absolute `preview_extra_since: u32` Tick.ms stamp; age derives as
+`now.wrapping_sub(since)` at the warm check, so covered time now counts toward
+presence (the publish warm runs regardless). Upstream-owned `screens/src/detail/`
+(mod + three test literals, `Fork Nuvio:` markers). `bash ci/check-deps.sh` is now
+all-gates-green; `plx_screens` preview subset 51/0; `make check-nodef` green.
+
 ## Resolution policy applied
 
 Both sides were kept wherever they coexist. The fork wins only where the two are semantically
