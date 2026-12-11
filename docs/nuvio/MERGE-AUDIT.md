@@ -764,6 +764,24 @@ window-warmed lines and no crashes); the guarded-resolve amend hardens the
 click-during-resolve window that build's log never exercised, and the amended
 build's re-verification is the owner's next TV test.
 
+## Meta/enrichment caches: read-through retention, RAM caps raised to 1500
+
+`MetaCache`/`EnrichCache` in fork-only `pmsshim/src/shim_store.rs` no longer
+delete durable rows at the in-memory cap: boot loads only the newest rows
+into RAM (400→1500 metas, 800→1500 enrichments, owner-directed), `get()`
+reads a memory miss through from redb and republishes it, and the store's
+50 MiB budget is now the disk retention policy for both tables.
+`retain_providers` also scans durable-only rows so a removed addon's metas
+cannot read back through; a generation counter bumped by purges stops an
+in-flight `get()` snapshot from republishing a purged row, and expired or
+undecodable durable rows are deleted only when the stored bytes still match
+the ones read. The one non-commentable edit is in upstream-owned
+`ci/list-caps.ini`: the `[pmsshim/src/shim_store.rs::META_ROWS]` and
+`[pmsshim/src/shim_store.rs::ENRICH_ROWS]` reasons (class `work`, keys
+unchanged) now say eviction costs a redb read plus parse, not a refetch.
+No commit hash here by design — this entry describes the current tree; the
+exact commit is recoverable from `git log`.
+
 ## Gate results on the merged tree
 
 ## Gate results on the merged tree

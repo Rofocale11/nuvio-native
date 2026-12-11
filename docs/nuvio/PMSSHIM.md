@@ -311,9 +311,13 @@ mirroring and addon id translation (`shim_pms.rs:721-723`, `:2929-2948`, `:3704-
 ## 7. Detail metadata and TMDB
 
 A detail read is built from addon metadata plus an optional TMDB enrichment: `MetaCache` holds one
-row per `(type,id)` (series 6 h, movie 30 d, 400 in-memory rows) and `EnrichCache` holds cast,
-extras, videos, related and collection rows for 30 d with 800 in-memory rows
-(`shim_store.rs:369-397`, `:408-482`, `:495-535`, `:548-632`). Enrichment is refreshed if an older
+row per `(type,id)` (series 6 h, movie 30 d, 1500 in-memory rows) and `EnrichCache` holds cast,
+extras, videos, related and collection rows for 30 d with 1500 in-memory rows
+(`shim_store.rs` `META_ROWS`/`ENRICH_ROWS`). Both are read-through: the RAM cap bounds the
+hot tier only, rows past it stay in redb under the store's 50 MiB budget and `get()` reads
+them back (republishing into RAM) instead of refetching; boot loads only the newest rows into
+RAM (`MetaCache::open_with_store`/`EnrichCache::open_with_store`, `get()` read-through guarded
+by a purge generation so an in-flight snapshot cannot resurrect a purged row). Enrichment is refreshed if an older
 row lacks the related shelf, the raw videos, or the TMDB vote (`Enrichment::is_complete`: a row
 written before the vote was kept has `score_fetched` false and refreshes once, while a
 fetched-without-vote row is complete and never refetches per open). Single-flight gates prevent a
