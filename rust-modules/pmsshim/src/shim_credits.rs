@@ -3,8 +3,9 @@
 //! Addons and debrid links carry no intro/credits markers, and most scene rips have no named
 //! chapters. SkipDB publishes crowd-sourced `outro` segments by IMDb id with a confidence and a
 //! duration-match grade; we read it best-effort on the play read under the shared 3 s marker
-//! budget (a timeout is a settled miss, never a playback block past the budget) and keep the
-//! answer in memory for the life of the process. A chapter from the file always wins (see
+//! deadline, in parallel with IntroDB (a timeout is no answer, never a playback block past the
+//! deadline, and never cached — only a definitive HTTP 200 settles in memory for the life of
+//! the process). A chapter from the file always wins (see
 //! [`crate::shim_probe::credits_marker`]); this is only the fallback.
 //!
 //! The read is public and credential-free. Nothing here writes to an account, and a failure is a
@@ -16,7 +17,7 @@ use std::sync::{Arc, Mutex};
 
 /// One answer per title. `None` is a settled miss — just as valuable as a hit, because it keeps a
 /// title no one has submitted from being looked up on every metadata read.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CreditsCache {
     answers: Arc<Mutex<HashMap<String, Option<(i64, i64)>>>>,
 }
@@ -37,26 +38,66 @@ impl CreditsCache {
     }
 
     /// The one fetch path (there is no async warm anymore): block once for the bounded
-    /// GET, store either a hit or a settled miss (a timeout is a miss, cached as one).
-    /// Used on the play read under the shared marker budget, so a cold key publishes its
-    /// credits outro on the SAME read — the old async warm answered after the player had
-    /// already read its markers, losing the button for that whole playback.
-    pub fn warm_sync_bounded(&self, key: String, url: String, duration_ms: i64, budget_ms: u64) {
-        self.warm_sync_with(key, url, duration_ms, move |u, d| fetch_within(u, d, budget_ms));
+    /// GET. A definitive answer (HTTP 200, hit or no-outro) is stored — a no-outro is a
+    /// settled miss worth keeping. A transport failure or timeout stores NOTHING: a
+    /// leg can still time out inside the shared marker deadline, and one slow
+    /// handshake must not poison this title for the whole session — the next play
+    /// retries with a fresh budget. Used on the play read under the shared marker
+    /// deadline, so a cold key publishes its credits outro on the SAME read — the old
+    /// async warm answered after the player had already read its markers, losing the
+    /// button for that whole playback.
+    pub fn warm_sync_bounded(
+        &self,
+        key: String,
+        url: String,
+        duration_ms: i64,
+        budget_ms: u64,
+    ) -> Option<(i64, i64)> {
+        let outcome = fetch_within_outcome(&url, duration_ms, budget_ms);
+        let answer = outcome.flatten();
+        if let Some(definitive) = outcome {
+            self.insert(key, definitive);
+        }
+        answer
     }
 
-    /// Testable core of [`warm_sync_bounded`](Self::warm_sync_bounded).
+    /// Testable core of [`warm_sync_bounded`](Self::warm_sync_bounded): the injected
+    /// answer is definitive by construction, so it is always stored.
     pub fn warm_sync_with<F>(&self, key: String, url: String, duration_ms: i64, fetch_fn: F)
     where
         F: FnOnce(&str, i64) -> Option<(i64, i64)>,
     {
         let answer = fetch_fn(&url, duration_ms);
+        self.insert(key, answer);
+    }
+
+    fn insert(&self, key: String, answer: Option<(i64, i64)>) {
         let mut a = self.answers.lock().unwrap_or_else(|e| e.into_inner());
         if a.len() > 512 {
             a.clear();
         }
         a.insert(key, answer);
     }
+}
+
+/// Cache-first bounded lookup shared by the play read's synchronous path and its
+/// detached parallel warm thread: a cache hit returns at once, a zero budget
+/// fetches nothing, otherwise one bounded GET whose definitive answer settles in
+/// the cache (see [`CreditsCache::warm_sync_bounded`]).
+pub fn lookup(
+    cache: &CreditsCache,
+    key: String,
+    url: String,
+    duration_ms: i64,
+    budget_ms: u64,
+) -> Option<(i64, i64)> {
+    if let Some(hit) = cache.get(&key) {
+        return hit;
+    }
+    if budget_ms == 0 {
+        return None;
+    }
+    cache.warm_sync_bounded(key, url, duration_ms, budget_ms)
 }
 
 /// Parse the `outro` segment of a SkipDB `/api/segments` reply. Pure so the acceptance rule can be
@@ -99,9 +140,32 @@ pub fn fetch(url: &str, duration_ms: i64) -> Option<(i64, i64)> {
 }
 
 /// [`fetch`] under a caller-supplied whole-request budget (the play read's shared marker
-/// budget): connect shrinks with it. A timeout is a settled miss to the caller — playback
+/// deadline): connect shrinks with it. The answer is the caller's either way — playback
 /// proceeds without the marker, never blocked past the budget.
 pub fn fetch_within(url: &str, duration_ms: i64, total_ms: u64) -> Option<(i64, i64)> {
+    fetch_within_outcome(url, duration_ms, total_ms).flatten()
+}
+
+/// [`fetch_within`] keeping the two failure kinds apart: `Some(answer)` is definitive
+/// (inner `None` = no usable outro — worth caching as a settled miss), `None` is a
+/// transport failure, timeout or non-200 other than 404 (worth nothing — the next play
+/// retries). A 404 settles as definitive-empty: the title is simply not in SkipDB's
+/// database, and refetching it on every play earns nothing. A 200 whose body does not
+/// parse also settles empty — accepted: these are first-party JSON endpoints, and a
+/// truncated body caching empty beats refetching every play. Every outcome logs,
+/// mirroring `shim_introdb`'s fetch: a silent fetch here made the play read's SkipDB
+/// leg undiagnosable from the TV log (the owner saw seconds spent and `markers=0`,
+/// with nothing saying timeout vs 403 vs genuine no-data). A zero budget answers
+/// `None` without touching the network (the net layer reads `total_ms == 0` as no
+/// deadline at all, which a public caller here must never inherit).
+pub fn fetch_within_outcome(
+    url: &str,
+    duration_ms: i64,
+    total_ms: u64,
+) -> Option<Option<(i64, i64)>> {
+    if total_ms == 0 {
+        return None;
+    }
     let timeouts = plx_net::net::Timeouts {
         connect_s: ((total_ms + 999) / 1000).clamp(1, 2) as _,
         total_s: 0,
@@ -109,7 +173,7 @@ pub fn fetch_within(url: &str, duration_ms: i64, total_ms: u64) -> Option<(i64, 
         low_speed_bps: 0,
         low_speed_s: 0,
     };
-    let r = plx_net::net::request_result_evidence(
+    let r = match plx_net::net::request_result_evidence(
         url,
         &[],
         "GET",
@@ -119,12 +183,29 @@ pub fn fetch_within(url: &str, duration_ms: i64, total_ms: u64) -> Option<(i64, 
         Some(32 * 1024),
         None,
         false,
-    )
-    .ok()?;
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            plx_base::eventlog::log(&format!("skipdb: GET failed {url} ({e:?})"));
+            return None;
+        }
+    };
+    if r.status == 404 {
+        plx_base::eventlog::log(&format!(
+            "skipdb: GET {url} -> HTTP 404 (definitive empty)"
+        ));
+        return Some(None);
+    }
     if !r.ok() {
+        plx_base::eventlog::log(&format!("skipdb: GET {url} -> HTTP {}", r.status));
         return None;
     }
-    parse_outro(&r.body, duration_ms)
+    let outro = parse_outro(&r.body, duration_ms);
+    plx_base::eventlog::log(&format!(
+        "skipdb: GET {url} -> {} bytes, outro={outro:?} (file {duration_ms} ms)",
+        r.body.len()
+    ));
+    Some(outro)
 }
 
 /// The documented public read. `type=outro` keeps the reply small and avoids the other three
@@ -162,5 +243,91 @@ mod tests {
         assert!(parse_outro(&bad("out-of-range", 0.9), 3_000_000).is_none());
         assert!(parse_outro(&bad("exact", 0.4), 3_000_000).is_none());
         assert!(parse_outro(&bad("exact", 0.9), 3_000_000).is_none(), "a segment in the first half is not credits");
+    }
+
+    /// A transport failure inside the budget earns no settled miss: the cache stays
+    /// cold so the next play retries with a fresh budget. (The old rule cached the
+    /// timeout as a miss for the session, so one slow handshake — the play read's
+    /// SkipDB leg gets only IntroDB's leftover — silenced this title until relaunch.)
+    #[test]
+    fn a_bounded_transport_failure_caches_nothing_and_the_next_play_retries() {
+        let cache = CreditsCache::default();
+        let key = "tt0903747|Some(1)|Some(1)".to_string();
+        let started = std::time::Instant::now();
+        let answer = cache.warm_sync_bounded(
+            key.clone(),
+            "http://127.0.0.1:1/api/segments".into(),
+            3_500_000,
+            3_000,
+        );
+        assert_eq!(answer, None);
+        assert!(cache.get(&key).is_none(), "a refused fetch is not a settled miss");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "the bounded fetch overran its budget ({:?})",
+            started.elapsed()
+        );
+        // And the outcome split reports it as not-definitive, not as a no-outro answer.
+        assert_eq!(
+            fetch_within_outcome("http://127.0.0.1:1/api/segments", 3_500_000, 3_000),
+            None
+        );
+    }
+
+    /// One-shot loopback HTTP responder for the status-boundary pins below.
+    fn serve_once(status: u16, body: &str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}/api/segments")
+    }
+
+    /// The status boundary of the definitive-answer rule: 404 and a 200 with no
+    /// outro settle as a definitive miss; a 500 settles nothing, so the next play
+    /// retries instead of keeping a miss one bad response earned.
+    #[test]
+    fn status_boundary_404_and_empty_200_settle_but_500_retries() {
+        plx_net::net::global_init();
+        let settle = |status: u16, body: &str| {
+            let cache = CreditsCache::default();
+            let key = "tt0903747|Some(1)|Some(1)".to_string();
+            let answer = cache.warm_sync_bounded(
+                key.clone(),
+                serve_once(status, body),
+                3_500_000,
+                3_000,
+            );
+            (answer, cache.get(&key))
+        };
+        assert_eq!(
+            settle(404, r#"{"error":"not found"}"#),
+            (None, Some(None)),
+            "404 is a definitive empty"
+        );
+        assert_eq!(
+            settle(500, r#"{"error":"boom"}"#),
+            (None, None),
+            "a 500 caches nothing"
+        );
+        assert_eq!(
+            settle(
+                200,
+                r#"{"segments":{"intro":null,"recap":null,"outro":null,"preview":null}}"#
+            ),
+            (None, Some(None)),
+            "a 200 with no outro is a definitive miss"
+        );
     }
 }

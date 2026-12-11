@@ -6504,11 +6504,14 @@ impl Shim {
     }
 
     /// SkipDB's outro from the cache, or — on the play read only — one bounded
-    /// synchronous lookup under the caller's remaining marker budget. The budget is
-    /// SHARED with IntroDB (3 s total across both, owned by the caller): IntroDB answers
-    /// first, SkipDB gets what is left, and a spent budget skips the fetch entirely
-    /// WITHOUT caching a miss it did not earn (the next play gets a fresh budget).
-    /// A fetch that times out inside its budget is a settled miss, cached as one.
+    /// synchronous lookup under the caller's remaining marker deadline. The deadline is
+    /// SHARED with IntroDB (3 s wall total, owned by the caller) but the two lookups run
+    /// IN PARALLEL (see the play-read marker block below): each gets the full remaining
+    /// budget as its own ceiling, and the read pays the slower of the two, not the sum.
+    /// A spent budget skips the fetch entirely WITHOUT caching a miss it did not earn
+    /// (the next play gets a fresh budget). A fetch that times out or fails in transport
+    /// likewise caches nothing — only a definitive HTTP 200 settles (see
+    /// `CreditsCache::warm_sync_bounded`).
     /// (The old async warm answered after the player had read its markers, losing the
     /// credits button for that whole playback; sync-under-budget publishes it this read.)
     fn skipdb_credits(
@@ -6517,20 +6520,21 @@ impl Shim {
         duration_ms: i64,
         budget_ms: u64,
     ) -> Option<(i64, i64)> {
+        let (key, url) = self.skipdb_target(ident, duration_ms)?;
+        crate::shim_credits::lookup(&self.skipdb, key, url, duration_ms, budget_ms)
+    }
+
+    /// The owned `(cache key, url)` pair for `ident`'s SkipDB lookup, or `None` when
+    /// there is nothing to look up (no duration, no IMDb join key). Owned so the play
+    /// read's detached parallel warm thread can carry them without borrowing `self`.
+    fn skipdb_target(&self, ident: &Ident, duration_ms: i64) -> Option<(String, String)> {
         if duration_ms <= 0 {
             return None;
         }
         let (imdb, season, episode) = self.skipdb_key(ident)?;
         let key = format!("{imdb}|{season:?}|{episode:?}");
-        if let Some(hit) = self.skipdb.get(&key) {
-            return hit;
-        }
-        if budget_ms == 0 {
-            return None;
-        }
         let url = crate::shim_credits::url(&imdb, season, episode, duration_ms);
-        self.skipdb.warm_sync_bounded(key.clone(), url, duration_ms, budget_ms);
-        self.skipdb.get(&key).flatten()
+        Some((key, url))
     }
 
     /// IntroDB answer from cache, or start ONE lookup for the kinds the file's chapters
@@ -6541,8 +6545,9 @@ impl Shim {
     /// (`probe_index.is_some()`), which blocks once on the bounded GET so THIS read
     /// already carries the marker (recap/intro/outro) — a playing item's markers are
     /// read once, and the async ordering once left them empty. `budget_ms` is the
-    /// caller's remaining share of the shared 3 s marker budget (SkipDB gets what
-    /// IntroDB leaves); zero skips the fetch without caching a miss. A plain detail
+    /// caller's remaining share of the shared 3 s marker WALL deadline (SkipDB runs in
+    /// parallel against the same deadline — see the play-read marker block below); zero
+    /// skips the fetch without caching a miss. A plain detail
     /// read never calls this at all — markers are consumed only by the player, and
     /// warming per opened title spent a thread + lookup on every detail visit.
     /// Cache hits and key-less titles log nothing: the per-call lines were pure volume
@@ -6575,9 +6580,28 @@ impl Shim {
         }
         let url = crate::shim_introdb::url(&imdb, season, episode);
         plx_base::eventlog::log(&format!("introdb: {key} warming {url}"));
-        // synchronous-first-read under the shared marker budget (see the doc comment).
-        self.introdb.warm_sync_bounded(key.clone(), url, duration_ms, budget_ms);
-        self.introdb.get(&key).flatten()
+        // synchronous-first-read under the shared marker deadline (see the doc comment).
+        self.introdb.warm_sync_bounded(key, url, duration_ms, budget_ms)
+    }
+
+    /// Whether IntroDB's CACHED answer already carries an outro — no network leg, no
+    /// key guessing beyond the guards `introdb_segments` applies. The play-read marker
+    /// block spawns its parallel SkipDB thread only when this is false: a cached
+    /// IntroDB outro settles the credits question without spending a second lookup.
+    fn introdb_cached_outro(&self, ident: &Ident, duration_ms: i64) -> bool {
+        if duration_ms <= 0 {
+            return false;
+        }
+        if matches!(ident, Ident::Title { type_, .. } if is_series(type_)) {
+            return false;
+        }
+        let Some((imdb, season, episode)) = self.skipdb_key(ident) else {
+            return false;
+        };
+        let key = format!("{imdb}|{season:?}|{episode:?}");
+        self.introdb
+            .get(&key)
+            .is_some_and(|hit| hit.is_some_and(|s| s.outro.is_some()))
     }
 
     fn slot(&self, rk: RatingKey, ident: &Ident) -> Option<Arc<StreamSlot>> {
@@ -9458,16 +9482,71 @@ impl Shim {
             // item merely opened, never played. They publish the same PMS Marker shape
             // as a chapter.
             let duration = row["duration"].as_i64().unwrap_or(0);
-            // One shared 3 s marker budget for the play read: IntroDB sync-fetches first
-            // and SkipDB gets what is left, so crowd-sourced markers can delay playback
-            // by at most 3 s in total — and by nothing at all on a cache hit. A source
-            // that times out inside its share is a settled miss; playback proceeds.
+            // One shared 3 s WALL deadline for the play read's crowd-sourced markers:
+            // IntroDB and SkipDB are independent lookups, so they run IN PARALLEL
+            // against the same deadline (SkipDB on a detached worker beside IntroDB,
+            // joined below only while its answer is still owed) and the read pays the
+            // slower of the two, not the sum. Sequential leftover budgeting starved
+            // SkipDB of whatever IntroDB had already spent — on a title with no data
+            // anywhere, the read burned the full budget in series for two fast nulls.
+            // Preference order is unchanged: chapters first, IntroDB's outro over
+            // SkipDB's, SkipDB only fills a still-missing ending. A leg that times out
+            // inside the deadline caches nothing (see `warm_sync_bounded`); playback
+            // never waits past the deadline.
             fill_deadline = Instant::now() + Duration::from_secs(3);
             let marker_remaining_ms = || {
                 fill_deadline.saturating_duration_since(Instant::now()).as_millis() as u64
             };
             if warm && probe_index.is_some() && (!has_intro || !has_recap || !has_credits) {
-                if let Some(seg) = self.introdb_segments(&ident, duration, marker_remaining_ms()) {
+                // SkipDB fills only a still-missing credits outro. A CACHED IntroDB
+                // outro settles that without any network leg, so the parallel thread
+                // spawns only when the cache cannot already answer. A cold IntroDB
+                // fetch may still produce the outro; then the SkipDB answer (fetched
+                // in parallel and cached) is simply not used for the marker.
+                // Parallel only where the TLS layer can actually overlap: on
+                // serial-TLS firmware the two legs would queue on the fallback
+                // lock and each leg's timeout clock starts only after the other
+                // releases it, doubling the 3 s cap — there the sequential
+                // leftover budgeting below is the bound (the old code's shape).
+                let spawn_skipdb = !has_credits
+                    && !self.introdb_cached_outro(&ident, duration)
+                    && plx_net::net::threaded_tls_ready();
+                // A detached, named worker — this file's slot-thread pattern,
+                // worker-guarded so shutdown drains it. `task::beside` cannot
+                // express this shape: its scope joins the sibling on every
+                // exit, but here the join is owed only while IntroDB leaves
+                // the credits marker missing. When IntroDB wins, the handle
+                // drops and the lookup finishes as a background cache warm
+                // (its own ≤ deadline budget) instead of holding the play
+                // read for a discarded answer. A refused spawn falls back to
+                // the inline sequential lookup below.
+                let skip_handle = if spawn_skipdb {
+                    self.skipdb_target(&ident, duration).and_then(|(key, url)| {
+                        let budget_ms = marker_remaining_ms();
+                        let cache = self.skipdb.clone();
+                        let guard = self.worker_guard();
+                        match std::thread::Builder::new()
+                            .name("pmsshim-skipdb-markers".into())
+                            .spawn(move || {
+                                let _guard = guard;
+                                let _ = crate::shim_credits::lookup(
+                                    &cache, key, url, duration, budget_ms,
+                                );
+                            }) {
+                            Ok(h) => Some(h),
+                            Err(e) => {
+                                plx_base::eventlog::log(&format!(
+                                    "skipdb-markers: spawn refused ({e}); lookup runs after IntroDB"
+                                ));
+                                None
+                            }
+                        }
+                    })
+                } else {
+                    None
+                };
+                let intro_seg = self.introdb_segments(&ident, duration, marker_remaining_ms());
+                if let Some(seg) = intro_seg {
                     // Nuvio offers a distinct "Skip Recap" for the "previously
                     // on" segment. Publish the recap as its own marker rather than folding it into
                     // the intro: `intro.or(recap)` used to DROP the recap on every episode that
@@ -9509,20 +9588,34 @@ impl Shim {
                         }
                     }
                 }
-            }
-            // SkipDB's outro is the last crowd-sourced fallback (it can grade a cut that differs
-            // in duration, which IntroDB cannot). It only fills a still-missing ending, and
-            // like IntroDB only on the play read (see above) — synchronously now, under
-            // whatever of the shared marker budget IntroDB left.
-            if warm && probe_index.is_some() && !has_credits {
-                if let Some((start, end)) = self.skipdb_credits(&ident, duration, marker_remaining_ms()) {
-                    markers.push(json!({
-                        "id": 0, "type": "credits",
-                        "startTimeOffset": start,
-                        "endTimeOffset": end,
-                        "final": true,
-                        "Attributes": {"id": 0, "version": 1}
-                    }));
+                // SkipDB's outro is the last crowd-sourced fallback (it can grade a cut that
+                // differs in duration, which IntroDB cannot); it fills only a still-missing
+                // ending. Join the parallel worker only while that answer is owed —
+                // joining also settles its cache insert, so the budget-0 read after it
+                // is a pure cache hit. No worker (spawn refused, serial TLS, or no
+                // lookup target reachable here) runs the lookup inline under whatever
+                // of the deadline is left.
+                if !has_credits {
+                    let skip_outro = match skip_handle {
+                        Some(h) => {
+                            if h.join().is_err() {
+                                plx_base::eventlog::log(
+                                    "skipdb-markers: detached lookup panicked; no credits marker",
+                                );
+                            }
+                            self.skipdb_credits(&ident, duration, 0)
+                        }
+                        None => self.skipdb_credits(&ident, duration, marker_remaining_ms()),
+                    };
+                    if let Some((start, end)) = skip_outro {
+                        markers.push(json!({
+                            "id": 0, "type": "credits",
+                            "startTimeOffset": start,
+                            "endTimeOffset": end,
+                            "final": true,
+                            "Attributes": {"id": 0, "version": 1}
+                        }));
+                    }
                 }
             }
             if !markers.is_empty() {
@@ -13185,6 +13278,107 @@ mod playback_regressions {
         let markers = row["Marker"].as_array().expect("a credits marker");
         assert_eq!(markers[0]["type"], "credits");
         assert_eq!(markers[0]["startTimeOffset"], 1_200_000);
+    }
+
+    /// Preference and suppression, pinned together: a seeded IntroDB outro wins
+    /// over a seeded SkipDB outro — and, with SkipDB COLD, a cached IntroDB outro
+    /// spawns no SkipDB lookup at all (its cache stays cold after the read).
+    #[test]
+    fn an_introdb_outro_wins_over_skipdb_and_suppresses_its_lookup() {
+        let probe = |shim: &Shim| {
+            shim.probes.set_prober(Arc::new(|_, _| {
+                Ok(crate::shim_probe::ProbeInfo {
+                    container: "mkv".into(),
+                    duration_ms: 1_260_000,
+                    video_decodable: true,
+                    ..Default::default()
+                })
+            }));
+        };
+        let seeded_intro_outro = |shim: &Shim| {
+            shim.introdb.put_for_test(
+                "tt1254207|None|None".into(),
+                Some(crate::shim_introdb::Segments {
+                    intro: None,
+                    recap: None,
+                    outro: Some((1_100_000, 1_260_000)),
+                }),
+            );
+        };
+        // Preference: both seeded, IntroDB's boundary is the published one.
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1254207".into(),
+        });
+        seeded_intro_outro(&shim);
+        shim.skipdb.put_for_test(
+            "tt1254207|None|None".into(),
+            Some((1_200_000, 1_260_000)),
+        );
+        probe(&shim);
+        let (row, _, _) = shim.item_probed(rk, Some(0)).expect("a probed item");
+        let markers = row["Marker"].as_array().expect("a credits marker");
+        let credits = markers
+            .iter()
+            .find(|m| m["type"] == "credits")
+            .expect("credits");
+        assert_eq!(credits["startTimeOffset"], 1_100_000, "IntroDB's outro wins");
+
+        // Suppression: SkipDB cold, IntroDB outro cached — no lookup settles.
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1254207".into(),
+        });
+        seeded_intro_outro(&shim);
+        probe(&shim);
+        let _ = shim.item_probed(rk, Some(0)).expect("a probed item");
+        assert!(
+            shim.skipdb.get("tt1254207|None|None").is_none(),
+            "a cached IntroDB outro spawns no SkipDB lookup"
+        );
+    }
+
+    /// The parallel fallback at read level: IntroDB definitively empty (seeded
+    /// miss) leaves the credits ending to the seeded SkipDB answer, whether the
+    /// lookup ran on the detached worker or inline (serial-TLS firmware).
+    #[test]
+    fn a_seeded_skipdb_outro_fills_when_introdb_is_definitively_empty() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1254207".into(),
+        });
+        shim.introdb.put_for_test("tt1254207|None|None".into(), None);
+        shim.skipdb.put_for_test(
+            "tt1254207|None|None".into(),
+            Some((1_200_000, 1_260_000)),
+        );
+        shim.probes.set_prober(Arc::new(|_, _| {
+            Ok(crate::shim_probe::ProbeInfo {
+                container: "mkv".into(),
+                duration_ms: 1_260_000,
+                video_decodable: true,
+                ..Default::default()
+            })
+        }));
+        let (row, _, _) = shim.item_probed(rk, Some(0)).expect("a probed item");
+        let markers = row["Marker"].as_array().expect("a credits marker");
+        let credits = markers
+            .iter()
+            .find(|m| m["type"] == "credits")
+            .expect("credits");
+        assert_eq!(credits["startTimeOffset"], 1_200_000);
     }
 
     /// A generic-chapter title gets BOTH boundaries from a warmed IntroDB answer. Neither

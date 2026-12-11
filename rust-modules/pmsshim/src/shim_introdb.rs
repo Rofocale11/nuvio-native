@@ -8,7 +8,8 @@
 //! which source supplied a segment. A named chapter in the FILE still wins.
 //!
 //! The read is public and credential-free; nothing here writes to an account, and a failure is a
-//! settled miss rather than a reason to change playback. IntroDB's `post_credits` is deliberately
+//! missing answer — never cached on the bounded path, never a reason to change playback.
+//! IntroDB's `post_credits` is deliberately
 //! not modelled: strict PMS has only `intro`, `credits`, and `commercial` marker kinds.
 
 use serde_json::Value;
@@ -62,25 +63,48 @@ impl SegmentsCache {
     /// [`warm_sync_bounded`](Self::warm_sync_bounded) under the shared marker budget;
     /// tests inject `fetch_fn` via [`warm_sync_with`](Self::warm_sync_with).
     pub fn warm_sync(&self, key: String, url: String, duration_ms: i64) {
-        self.warm_sync_with(key, url, duration_ms, fetch);
+        // Through the outcome split like the bounded path: a refusal or non-200 must
+        // not settle as a miss here either (this used to route the flattened `fetch`
+        // through `warm_sync_with`, which stores whatever it is handed).
+        if let Some(definitive) = fetch_within_outcome(&url, duration_ms, 5_000) {
+            self.insert(key, definitive);
+        }
     }
 
     /// [`warm_sync`](Self::warm_sync) under a caller's remaining time budget: the play
-    /// read's shared marker budget (IntroDB + SkipDB together, 3 s) passes what is left,
-    /// so a slow IntroDB answer cannot stack a second full wait behind it. A budget of
-    /// zero never reaches here (the caller skips the fetch rather than caching a miss it
-    /// did not earn).
-    pub fn warm_sync_bounded(&self, key: String, url: String, duration_ms: i64, budget_ms: u64) {
-        self.warm_sync_with(key, url, duration_ms, move |u, d| fetch_within(u, d, budget_ms));
+    /// read's shared marker deadline (IntroDB + SkipDB together, 3 s wall) passes what
+    /// is left at call time. A definitive HTTP 200 (answer or confirmed-empty) is
+    /// stored; a transport failure or timeout stores NOTHING, so the next play retries
+    /// with a fresh budget instead of keeping a miss one slow handshake earned. A
+    /// budget of zero never reaches here (the caller skips the fetch rather than
+    /// caching a miss it did not earn).
+    pub fn warm_sync_bounded(
+        &self,
+        key: String,
+        url: String,
+        duration_ms: i64,
+        budget_ms: u64,
+    ) -> Option<Segments> {
+        let outcome = fetch_within_outcome(&url, duration_ms, budget_ms);
+        let answer = outcome.flatten();
+        if let Some(definitive) = outcome {
+            self.insert(key, definitive);
+        }
+        answer
     }
 
     /// Testable core of [`warm_sync`](Self::warm_sync): `fetch_fn(url, duration_ms)` produces the
-    /// answer; it is called once, off any held lock.
+    /// answer (definitive by construction, so it is always stored); it is called once,
+    /// off any held lock.
     pub fn warm_sync_with<F>(&self, key: String, url: String, duration_ms: i64, fetch_fn: F)
     where
         F: FnOnce(&str, i64) -> Option<Segments>,
     {
         let answer = fetch_fn(&url, duration_ms);
+        self.insert(key, answer);
+    }
+
+    fn insert(&self, key: String, answer: Option<Segments>) {
         let mut a = self.answers.lock().unwrap_or_else(|e| e.into_inner());
         if a.len() > 512 {
             a.clear();
@@ -159,15 +183,36 @@ pub fn parse(body: &[u8], duration_ms: i64) -> Segments {
 /// whole-request cap ([`fetch`]); the play read's shared marker budget passes
 /// its remainder through [`fetch_within`] instead.
 
-/// One public, body-bounded GET. A non-200, a transport failure and bad JSON all become a settled
-/// miss, cached as such.
+/// One public, body-bounded GET. A non-200, a transport failure and bad JSON all become
+/// `None` here; whether an answer settles in a cache is the caller's business (the bounded
+/// path stores only definitive answers — see [`fetch_within_outcome`]).
 pub fn fetch(url: &str, duration_ms: i64) -> Option<Segments> {
     fetch_within(url, duration_ms, 5_000)
 }
 
 /// [`fetch`] under a caller-supplied whole-request budget (the play read's shared marker
-/// budget): the connect timeout shrinks with it, the 32 KiB body cap does not change.
+/// deadline): the connect timeout shrinks with it, the 32 KiB body cap does not change.
 pub fn fetch_within(url: &str, duration_ms: i64, total_ms: u64) -> Option<Segments> {
+    fetch_within_outcome(url, duration_ms, total_ms).flatten()
+}
+
+/// [`fetch_within`] keeping the two failure kinds apart: `Some(answer)` is definitive
+/// (inner `None` = confirmed-empty segments — worth caching as a settled miss), `None`
+/// is a transport failure, timeout or non-200 other than 404 (worth nothing — the next
+/// play retries with a fresh budget). A 404 settles as definitive-empty, and a 200
+/// whose body does not parse also settles empty — accepted: first-party JSON endpoint,
+/// and a truncated body caching empty beats refetching every play. Every outcome logs,
+/// as before. A zero budget answers `None` without touching the network (the net layer
+/// reads `total_ms == 0` as no deadline at all, which a public caller here must never
+/// inherit).
+pub fn fetch_within_outcome(
+    url: &str,
+    duration_ms: i64,
+    total_ms: u64,
+) -> Option<Option<Segments>> {
+    if total_ms == 0 {
+        return None;
+    }
     let timeouts = plx_net::net::Timeouts {
         connect_s: ((total_ms + 999) / 1000).clamp(1, 3) as _,
         total_s: 0,
@@ -192,6 +237,12 @@ pub fn fetch_within(url: &str, duration_ms: i64, total_ms: u64) -> Option<Segmen
             return None;
         }
     };
+    if r.status == 404 {
+        plx_base::eventlog::log(&format!(
+            "introdb: GET {url} -> HTTP 404 (definitive empty)"
+        ));
+        return Some(None);
+    }
     if !r.ok() {
         plx_base::eventlog::log(&format!("introdb: GET {url} -> HTTP {}", r.status));
         return None;
@@ -201,7 +252,7 @@ pub fn fetch_within(url: &str, duration_ms: i64, total_ms: u64) -> Option<Segmen
         "introdb: GET {url} -> {} bytes, intro={:?} recap={:?} outro={:?} (file {} ms)",
         r.body.len(), s.intro, s.recap, s.outro, duration_ms
     ));
-    (!s.is_empty()).then_some(s)
+    Some((!s.is_empty()).then_some(s))
 }
 
 /// The documented public read. TV is keyed by IMDb id + aired-order season/episode; a movie drops
@@ -283,25 +334,82 @@ mod tests {
         assert_eq!(cache.get(&miss), Some(None));
     }
 
-    /// The bounded sync path (the only fetch path now): a refused connection settles
-    /// as a miss inside the budget instead of blocking past it — playback proceeds
-    /// without markers, and the settled miss is not retried on the next play.
+    /// The bounded sync path (the only fetch path now): a refused connection returns
+    /// no answer inside the budget instead of blocking past it — playback proceeds
+    /// without markers, and NOTHING is cached, so the next play retries with a fresh
+    /// budget. (Caching the refusal as a settled miss was the old rule: one slow
+    /// handshake silenced the title until relaunch.)
     #[test]
-    fn a_bounded_sync_fetch_settles_a_refusal_as_a_miss_inside_the_budget() {
+    fn a_bounded_sync_refusal_caches_nothing_and_the_next_play_retries() {
         let cache = SegmentsCache::default();
         let key = "tt0411008|Some(2)|Some(9)".to_string();
         let started = std::time::Instant::now();
-        cache.warm_sync_bounded(
+        let answer = cache.warm_sync_bounded(
             key.clone(),
             "http://127.0.0.1:1/segments".into(),
             2_551_572,
             3_000,
         );
-        assert_eq!(cache.get(&key), Some(None), "a refused fetch settles as a miss");
+        assert_eq!(answer, None);
+        assert!(cache.get(&key).is_none(), "a refused fetch earns no settled miss");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(3),
             "the bounded fetch overran its budget ({:?})",
             started.elapsed()
+        );
+    }
+
+    /// One-shot loopback HTTP responder for the status-boundary pins below.
+    fn serve_once(status: u16, body: &str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://{addr}/segments")
+    }
+
+    /// The status boundary of the definitive-answer rule: 404 and a 200 with no
+    /// segments settle as a definitive miss; a 500 settles nothing, so the next
+    /// play retries instead of keeping a miss one bad response earned.
+    #[test]
+    fn status_boundary_404_and_empty_200_settle_but_500_retries() {
+        plx_net::net::global_init();
+        let settle = |status: u16, body: &str| {
+            let cache = SegmentsCache::default();
+            let key = "tt0411008|Some(2)|Some(9)".to_string();
+            let answer = cache.warm_sync_bounded(
+                key.clone(),
+                serve_once(status, body),
+                2_551_572,
+                3_000,
+            );
+            (answer, cache.get(&key))
+        };
+        assert_eq!(
+            settle(404, r#"{"error":"not found"}"#),
+            (None, Some(None)),
+            "404 is a definitive empty"
+        );
+        assert_eq!(
+            settle(500, r#"{"error":"boom"}"#),
+            (None, None),
+            "a 500 caches nothing"
+        );
+        assert_eq!(
+            settle(200, "{}"),
+            (None, Some(None)),
+            "a 200 with no segments is a definitive miss"
         );
     }
 
