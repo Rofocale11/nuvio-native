@@ -2044,11 +2044,16 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                     let cut = cs
                         .body_failure()
                         .is_some_and(|f| matches!(f.rc, 18 | 55 | 56 | 92));
-                    // An unsized body is a progressive transcode (`start.mkv`): PMS answers a
-                    // Range with 200 and starts another transcoder on the same session (#1329).
-                    // Mark the heal failed without sending the GET; the player stops the session
-                    // the reopen would have restarted.
-                    if direct_play && unsized_reopen_refused(s.size, cut) {
+                    // A known length, still inside it. An unsized body is a progressive transcode
+                    // (`start.mkv`): PMS answers a Range with 200 and starts another transcoder on
+                    // the same session (#1329). The socket arm already refuses that cut
+                    // (`may_heal_at_offset`). Mark the heal failed without sending the GET; the
+                    // player stops the session the reopen would have restarted.
+                    if direct_play && cut && curl_cut_may_reopen(s.size, s.off) && s.heal.take(s.off) {
+                        if cs.seek(s.off) {
+                            continue;
+                        }
+                    } else if direct_play && unsized_reopen_refused(s.size, cut) {
                         cs.note_reopen_unsent(s.off);
                     }
                 }
@@ -2162,6 +2167,16 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
                 port,
                 path,
             } => {
+                // An unsized body that already died is a progressive transcode, on plain HTTP
+                // the same as on curl. libavformat heals a read error by calling this, and the
+                // GET would start a second transcoder. `!sized` accepts a 200, so the refusal
+                // has to land before the request, not after the status.
+                if unsized_reopen_refused(s.size, s.io_failed) {
+                    plx_base::eventlog::log(
+                        "ff: seek_cb reopen refused: unsized body already failed",
+                    );
+                    return -1;
+                }
                 plx_net::stream::http_close(*hs);
                 let origin = Origin::http(&host.to_string_lossy(), *port);
                 let from = path.to_string_lossy().into_owned();
@@ -2225,7 +2240,18 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
             // any 2xx. That is the one behavioural difference between these two arms, and it is
             // deliberate: bytes from the head of the file, delivered as though they were the bytes
             // at `target`, are corruption that looks like success.
-            Src::Curl(cs) => cs.seek(target),
+            // An unsized body that already died is a progressive transcode. libavformat heals a
+            // read error by calling this, and the GET would start a second transcoder on the
+            // session in the URL. Refuse before the request; the failure is recorded so the
+            // player stops that session.
+            Src::Curl(cs) => {
+                if unsized_reopen_refused(s.size, cs.body_failure().is_some()) {
+                    cs.note_reopen_unsent(target);
+                    false
+                } else {
+                    cs.seek(target)
+                }
+            }
             Src::Idle => false,
         };
         if let Some(cs) = hopped_to_tls {

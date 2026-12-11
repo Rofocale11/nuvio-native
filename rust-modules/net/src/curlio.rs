@@ -2442,6 +2442,9 @@ impl<A: UrlAuthorizer> CurlSource<A> {
         let Some(f) = self.failure.as_mut().filter(|_| self.heal_pending) else {
             return;
         };
+        if f.reopen_failed {
+            return;
+        }
         f.reopen_failed = true;
         plx_base::eventlog::log(&format!(
             "curlio: seek to {to} refused: {why} (reopen after body failure rc={})",
