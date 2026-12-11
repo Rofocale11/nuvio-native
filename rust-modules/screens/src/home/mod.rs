@@ -2750,12 +2750,22 @@ impl HomeScreen {
                 plx_ui::icons::draw(p, Icon::Chevron, pager.chevron, theme::TEXT_SECONDARY);
             }
         };
-        // Fork Nuvio: pagers follow their page's drift in the dissolve, not a slide.
-        if let Some(((out_dx, _), (in_dx, _))) = self.flip_faces() {
+        // Fork Nuvio: pagers follow their page's drift AND cross-fade alpha in the dissolve, not a
+        // slide. Upstream's pages slide a screen apart, so two full-opacity pagers never stand over
+        // each other; the dissolve drifts them only `HERO_FLIP_DRIFT` apart (plus each page's own
+        // action-row width, which the pager follows), so a pager drawn without its face's alpha
+        // interleaves with the other page's into a doubled dot row for the whole flip. The faces'
+        // alphas never both clear 0.01, so at most one pager paints at a time — the outgoing
+        // faces away before the incoming arrives, like the hero copy beside it.
+        if let Some(((out_dx, out_a), (in_dx, in_a))) = self.flip_faces() {
             if let Some(old) = self.outgoing_hero(view) {
-                draw(old.item, Self::index_of(view, self.outgoing.as_ref()), p.translate(out_dx, 0.0));
+                if out_a > 0.01 {
+                    draw(old.item, Self::index_of(view, self.outgoing.as_ref()), p.translate(out_dx, 0.0).alpha(out_a));
+                }
             }
-            draw(hero, self.carousel_index(view), p.translate(in_dx, 0.0));
+            if in_a > 0.01 {
+                draw(hero, self.carousel_index(view), p.translate(in_dx, 0.0).alpha(in_a));
+            }
         } else {
             draw(hero, self.carousel_index(view), p);
         }

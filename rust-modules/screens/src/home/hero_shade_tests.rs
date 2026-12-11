@@ -89,6 +89,10 @@ fn the_home_shade_is_anchored_to_the_edges_and_joins_without_a_dark_band() {
 /// instead of jumping".) Both pages of a flip are drawn at their own slide offset, hero content and
 /// action row alike; the dots and chevron were drawn once, untranslated, so they stayed fixed while
 /// the page slid under them and then jumped to the next hero's row.
+// Fork Nuvio: in the dissolve the two pages drift only `HERO_FLIP_DRIFT` apart, not a screen apart,
+// so both pagers must also take their page's cross-fade alpha — at full opacity they stand 32px
+// (and one action-row width) apart and interleave into a doubled dot row. The faces' alphas never
+// both clear 0.01, so a flip draws at most one pager at a time, exactly like the hero copy.
 #[test]
 fn the_pager_drifts_with_the_page_it_belongs_to() {
     let _guard = plx_base::testlock::serial();
@@ -112,17 +116,34 @@ fn the_pager_drifts_with_the_page_it_belongs_to() {
     let rest = chevrons(&s);
     assert_eq!(rest.len(), 1, "a settled billboard draws one pager");
     assert!(s.flip(view, 1, &plx_machine::machine::PressRead::default()));
+    // The faces' alphas never both clear the draw guard, at any point of the flip: the outgoing
+    // pager is gone (below 0.01) before the incoming one starts to arrive.
+    for step in 0..=200 {
+        s.hero_slide.jump(step as f32 * 0.005 * HERO_FLIP_SPAN + 0.001);
+        let ((_, out_a), (_, in_a)) = s.flip_faces().unwrap();
+        assert!(
+            out_a <= 0.01 || in_a <= 0.01,
+            "flip step {step}: both faces visible at once (out {out_a}, in {in_a}) — their pagers would overlap"
+        );
+    }
     for slide in [0.25, 0.5, 0.75] {
         s.hero_slide.jump(slide);
         // Fork Nuvio: the old fork's dissolve gives each page a small drift and alpha,
-        // not a full-screen slide, so the pager test reads flip_faces.
-        let ((out_dx, _), (in_dx, _)) = s.flip_faces().unwrap();
+        // not a full-screen slide, so the pager test reads flip_faces and its alphas: only a
+        // face past the draw guard paints a pager, at its own drift.
+        let ((out_dx, out_a), (in_dx, in_a)) = s.flip_faces().unwrap();
+        let mut want: Vec<f32> = Vec::new();
+        if out_a > 0.01 {
+            want.push(out_dx);
+        }
+        if in_a > 0.01 {
+            want.push(in_dx);
+        }
         let mut got: Vec<f32> = chevrons(&s).iter().map(|r| r.x - rest[0].x).collect();
         got.sort_by(f32::total_cmp);
-        let mut want = [out_dx, in_dx];
         want.sort_by(f32::total_cmp);
-        assert_eq!(got.len(), 2, "slide {slide}: each page draws its own pager");
-        for (got, want) in got.iter().zip(want) {
+        assert_eq!(got.len(), want.len(), "slide {slide}: one pager per visible face (out a={out_a}, in a={in_a})");
+        for (got, want) in got.iter().zip(&want) {
             assert!((got - want).abs() < 0.5, "slide {slide}: a pager stands at its page's offset {want}, got {got}");
         }
     }
