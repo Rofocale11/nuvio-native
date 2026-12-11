@@ -80,11 +80,12 @@ pub(crate) fn addon_generation() -> Option<u64> {
 }
 
 /// A stub backend for the test handle below: the catalog set the test can swap, everything
-/// else empty.
-#[cfg(test)]
+/// else empty. Gated to the one consumer (`livetv_routing_tests`, sim + play-feed):
+/// a plain `#[cfg(test)]` helper is dead code — denied — in configurations without it.
+#[cfg(all(test, feature = "sim", feature = "play-feed"))]
 struct TestBackend(Arc<std::sync::Mutex<Vec<plx_pmsshim::shim_backend::CatalogInfo>>>);
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sim", feature = "play-feed"))]
 impl plx_pmsshim::shim_backend::Backend for TestBackend {
     fn catalogs(&self) -> Vec<plx_pmsshim::shim_backend::CatalogInfo> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -123,7 +124,7 @@ impl plx_pmsshim::shim_backend::Backend for TestBackend {
 /// handle swaps the stub set; a swap plus `addons_changed` is a real addon-set install to
 /// both generations. Later tests in the process only ever baseline against the installed
 /// handle's current generation.
-#[cfg(test)]
+#[cfg(all(test, feature = "sim", feature = "play-feed"))]
 pub(crate) fn install_test_handle(
 ) -> (Arc<plx_pmsshim::shim_pms::Shim>, Arc<std::sync::Mutex<Vec<plx_pmsshim::shim_backend::CatalogInfo>>>) {
     use std::sync::OnceLock as TestOnceLock;
