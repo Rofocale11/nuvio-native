@@ -52,6 +52,10 @@ pub struct FeedResources {
     // Fork Nuvio: a preview stop hands the demux thread and every allocation it writes into to
     // this slot; the per-frame reaper releases them rather than blocking the key frame on the join.
     parked_demux: Option<crate::preview_teardown::ParkedDemux>,
+    // Fork Nuvio: the reap worker's handle. The parked slot empties at hand-off, but the set is
+    // still being freed off-frame until this worker finishes, so the exit disposition consults
+    // this slot too; a later per-frame reap joins and clears it.
+    parked_reap: Option<std::thread::JoinHandle<()>>,
     reaped_release: Option<(AttemptId, plx_playback_contract::ReleaseStatus)>,
     // The main-thread release tail may inspect/take this through `&self`; the adapter is !Send.
     pending_release: RefCell<Option<feed_state::PendingRelease>>,
@@ -79,6 +83,7 @@ impl FeedResources {
             next_load_token: 0,
             abandoned_load: None,
             parked_demux: None,
+            parked_reap: None,
             reaped_release: None,
             pending_release: RefCell::new(None),
             unload_spawner: None,
@@ -193,6 +198,25 @@ impl FeedResources {
     }
     pub(crate) fn take_parked_demux(&mut self) -> Option<crate::preview_teardown::ParkedDemux> {
         self.parked_demux.take()
+    }
+
+    // Fork Nuvio: keep the reap worker's handle until a later reap joins it, so exit stays
+    // honest about the still-freeing set; joining is this thread's, as with every parked join.
+    pub(crate) fn park_reap(&mut self, handle: std::thread::JoinHandle<()>) {
+        debug_assert!(self.parked_reap.is_none(), "a second parked-demux reap cannot exist");
+        self.parked_reap = Some(handle);
+    }
+    pub fn has_parked_reap(&self) -> bool { self.parked_reap.is_some() }
+    pub fn parked_reap_pending(&self) -> bool {
+        self.parked_reap.as_ref().is_some_and(|h| !h.is_finished())
+    }
+    pub(crate) fn join_finished_parked_reap(&mut self) {
+        if matches!(&self.parked_reap, Some(h) if h.is_finished()) {
+            let handle = self.parked_reap.take().expect("checked above");
+            // A worker that panicked mid-finish already freed the set through `Drop`'s safety
+            // net during its unwind; the join result carries nothing else for this slot to act on.
+            let _ = handle.join();
+        }
     }
 
     pub fn note_reaped_release(&mut self, attempt: AttemptId,

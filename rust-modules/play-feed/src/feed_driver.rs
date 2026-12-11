@@ -316,8 +316,11 @@ impl FeedDriver {
         if self.active.is_none() && self.staged.is_empty()
             && !feed.is_live() && !feed.has_pending_release() && !feed.has_abandoned_load()
             // Fork Nuvio: a parked demux still owns the one native socket pointer, so the
-            // process may not exit with native ownership considered clean.
+            // process may not exit with native ownership considered clean — nor while a reap
+            // worker may still be freeing that set off-frame (its slot empties at hand-off,
+            // the ownership does not).
             && !feed.has_parked_demux()
+            && !feed.parked_reap_pending()
             && !feed.has_reaped_release() {
             ExitDisposition::Clean
         } else {
