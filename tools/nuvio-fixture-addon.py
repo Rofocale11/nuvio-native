@@ -36,6 +36,10 @@ import sys
 import time
 import urllib.parse
 import zlib
+from pathlib import Path
+
+# Segments the live seed is sliced into (2 s each over the 12 s seed file).
+LIVE_SEGMENTS = 6
 
 sys.path.insert(0, str(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests")))
 import link_conditioner  # noqa: E402 - local module, resolved next to this tool
@@ -117,6 +121,31 @@ class Fixture:
         if args.cw_art_fixture:
             self.catalogs.append(("movie", "nuvio.continue", "Continue Watching",
                                   self.movies[:min(20, len(self.movies))]))
+        self.channels = []
+        self.live_chunks = []
+        if args.live_channels:
+            # A `tv` catalog is what the shim's Live TV lineup reads: every item
+            # becomes one channel (shim_livetv `entries`). Off by default so no
+            # other scene's Home/catalog shape changes.
+            self.channels = [{"type": "tv", "id": f"nuvioch{i:03d}",
+                              "name": f"Fixture Channel {i + 1}"}
+                             for i in range(args.live_channels)]
+            self.catalogs.append(("tv", "nuvio.live", "Live TV", self.channels))
+            # Seed the channels with a playable loopback HLS service: one local
+            # TS file (tests/fixtures/live-seed.ts, generated H.264+AAC lavfi,
+            # 12 s) sliced into six packet-aligned segments behind a sliding
+            # playlist per channel. The shim's tune path resolves the channel's
+            # stream, walks this playlist and proxies the segments, so S22 can
+            # pin tune -> player instead of only the lineup.
+            seed_path = args.live_seed or os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "..", "tests",
+                "fixtures", "live-seed.ts")
+            data = Path(seed_path).read_bytes()
+            packets = len(data) // 188 * 188
+            per = packets // LIVE_SEGMENTS
+            self.live_chunks = [data[i * per:(i + 1) * per] if i < LIVE_SEGMENTS - 1
+                                else data[i * per:packets]
+                                for i in range(LIVE_SEGMENTS)]
         if args.lead_series and self.shows:
             # by-id scenes need a known show at a fixed position on Home,
             # without guessing a synthetic ratingKey that is rebuilt on every boot.
@@ -144,7 +173,7 @@ class Fixture:
         return self._art[key]
 
     def item_by_id(self, item_id: str):
-        for item in self.movies + self.shows:
+        for item in self.movies + self.shows + self.channels:
             if item["id"] == item_id:
                 return item
         return None
@@ -190,6 +219,11 @@ class Fixture:
         return rows
 
     def stream_rows(self, port: int, item_id: str) -> list[dict]:
+        if any(c["id"] == item_id for c in self.channels):
+            # A live channel's one stream is its HLS playlist; the shim walks
+            # it at tune time and proxies the segments.
+            return [{"name": self.args.addon_name, "title": f"Live {item_id}",
+                     "url": f"{self.base(port)}/live/{item_id}.m3u8"}]
         rows = []
         qualities = ("2160p DV", "1080p WEB", "1080p HDTV", "720p WEB", "720p HDTV",
                      "480p WEB", "480p HDTV", "360p")
@@ -270,12 +304,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             manifest = {
                 "id": "org.local.fixture", "version": "1.0.0", "name": fx.args.addon_name,
                 "description": "Deterministic hermetic Stremio fixture for Nuvio Native",
-                "types": ["movie", "series"], "resources": resources,
+                "types": ["movie", "series"] + (["tv"] if fx.channels else []),
+                "resources": resources,
                 "catalogs": [{"type": t, "id": cid, "name": name} for t, cid, name, _ in fx.catalogs],
             }
             return self.json_reply(manifest)
 
-        match = re.match(r"^/catalog/(movie|series)/([^/]+?)(?:/skip=(\d+))?\.json$", path)
+        match = re.match(r"^/catalog/(movie|series|tv)/([^/]+?)(?:/skip=(\d+))?\.json$", path)
         if match:
             type_, catalog_id, skip = match.group(1), match.group(2), int(match.group(3) or 0)
             rows = next((items for t, cid, _, items in fx.catalogs
@@ -291,14 +326,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                "releaseInfo": "2024", "imdbRating": "7.4"}
                                               for i in page]})
 
-        match = re.match(r"^/meta/(movie|series)/(.+)\.json$", path)
+        match = re.match(r"^/meta/(movie|series|tv)/(.+)\.json$", path)
         if match:
             item = fx.item_by_id(match.group(2))
             if item is not None:
                 return self.json_reply({"meta": fx.meta(port, item)})
             return self.send_error(404)
 
-        match = re.match(r"^/(stream|subtitles)/(movie|series)/(.+)\.json$", path)
+        match = re.match(r"^/(stream|subtitles)/(movie|series|tv)/(.+)\.json$", path)
         if match:
             resource, type_, item_id = match.groups()
             if item_id.startswith("tt") and ":" in item_id:
@@ -310,6 +345,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if resource == "stream":
                 return self.json_reply({"streams": fx.stream_rows(port, item_id)})
             return self.json_reply({"subtitles": fx.subtitle_rows(item_id)})
+
+        match = re.match(r"^/live/([^/]+)\.m3u8$", path)
+        if match and any(c["id"] == match.group(1) for c in fx.channels):
+            lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:2",
+                     "#EXT-X-MEDIA-SEQUENCE:0"]
+            for n in range(LIVE_SEGMENTS):
+                # Relative URIs resolve against the playlist's own directory
+                # (/live/), hence the channel prefix: /live/<id>/seg<n>.ts.
+                lines += [f"#EXTINF:2.000,", f"{match.group(1)}/seg{n}.ts"]
+            return self.send_body(("\n".join(lines) + "\n").encode(),
+                                  "application/vnd.apple.mpegurl")
+
+        match = re.match(r"^/live/([^/]+)/seg(\d+)\.ts$", path)
+        if match and any(c["id"] == match.group(1) for c in fx.channels):
+            n = int(match.group(2))
+            if 0 <= n < len(fx.live_chunks):
+                return self.send_body(fx.live_chunks[n], "video/mp2t")
+            return self.send_error(404)
 
         match = re.match(r"^/art/(poster|background|still)/(.+)\.png$", path)
         if match:
@@ -357,7 +410,8 @@ def legacy_args(argv: list[str]):
                             section_hubs=0, per_page=100, featured=imdb_id, media=mp4,
                             media_name=os.path.basename(mp4), sources=1, subs_per_lang=0,
                             languages="eng", episodes_per_season=0, seasons=0,
-                            cw_art_fixture=False, lead_series=False, link="none", art_w=250,
+                            cw_art_fixture=False, lead_series=False, live_channels=0,
+                            live_seed=None, link="none", art_w=250,
                             art_h=375, token_len=220, addon_name="Local Fixture")
     ns.legacy = True
     return ns
@@ -384,6 +438,11 @@ def parse_args(argv: list[str]):
     p.add_argument("--cw-art-fixture", action="store_true")
     p.add_argument("--lead-series", action="store_true",
                    help="put one series first on Home, so by-id scenes have a known show card")
+    p.add_argument("--live-channels", type=int, default=0,
+                   help="serve a `tv` catalog of this many channels for the Live TV lineup scene")
+    p.add_argument("--live-seed", default=None,
+                   help="TS seed file sliced into the live channels' HLS segments "
+                        "(default: tests/fixtures/live-seed.ts)")
     p.add_argument("--link", default="none", help="link_conditioner profile, e.g. 3g or remote-wan")
     p.add_argument("--link-fault", action="append", default=[], metavar="SPEC",
                    help="targeted link fault, e.g. '^/stream/@attempts=1,kind=503,min_start=0' "

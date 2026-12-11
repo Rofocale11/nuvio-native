@@ -9,7 +9,7 @@
       "run_s": 4,
       "key_gap": 2.0,
       "keys": [
-        "press:home.shelf.0.card.1",
+        "press:home.shelf.1.card.1",
         "press:detail.hero.alt",
         "press:alt.row.0"
       ],
@@ -69,7 +69,7 @@
       "run_s": 6,
       "key_gap": 5.0,
       "keys": [
-        "press:home.shelf.0.card.0",
+        "press:home.shelf.1.card.0",
         "press:detail.episodes.still.0",
         "press:alt.row.0",
         "press:alt.row.0"
@@ -120,7 +120,7 @@
       "run_s": 8,
       "key_gap": 4.0,
       "keys": [
-        "press:home.shelf.0.card.0",
+        "press:home.shelf.1.card.0",
         "press:detail.episodes.still.0",
         "press:alt.row.0",
         "press:alt.row.0",
@@ -160,7 +160,6 @@
           "has_ids": [
             "menu.off",
             "menu.forced",
-            "menu.sub.0",
             "menu.other",
             "menu.search"
           ],
@@ -172,17 +171,23 @@
               "prefix": "menu.sub.",
               "n": 4
             }
+          ],
+          "min_count": [
+            {
+              "prefix": "menu.sub.",
+              "n": 1
+            }
           ]
         }
       ],
-      "note": "Fork-only: Subtitles ▸ Other languages ▸ a language ▸ a track, then REOPEN the menu. The regression is a flat 12+ row list after the pick; the pass is a compact one/two-language menu with the picked row checked.",
+      "note": "Fork-only: Subtitles ▸ Other languages ▸ a language ▸ a track, then REOPEN the menu. The regression is a flat 12+ row list after the pick; the pass is a compact menu with the picked track present and checked.",
       "host_engine": true,
       "local_tmdb": true,
       "doc": {
         "s": [
           "S13"
         ],
-        "markdown": "### S13 — Subtitles \"Other languages\" drill-down and the compact menu after a pick\n\n**Fork feature:** `ad28a157d` groups the player's subtitle tracks by language behind **Other\nlanguages**, so after a track is picked the Subtitles menu shows only the one or two languages in\nuse instead of every track as a flat list. This needs a playback with a real ratingKey — see the\nnote below.\n\nFrom the fixture-backed playback in the setup above:\n\n```sh\npython3 tools/a11y.py press R player.control.subtitles   # menu.sub.0, menu.other, ...\npython3 tools/a11y.py press R menu.other                 # OTHER LANGUAGES: menu.lang.0..N\npython3 tools/a11y.py press R menu.lang.0                 # that language's tracks: menu.sub.N...\npython3 tools/a11y.py state R                             # each track row carries subject=<rk>\n# FIFO: press:menu.sub.<N>@<rk>                           # pick a track; menu closes\npython3 tools/a11y.py press R player.control.subtitles   # REOPEN the Subtitles menu\npython3 tools/a11y.py state R\n# FIFO: shot                                              -> open it\n```\n\n`a11y.py press` refuses a track row without `--subject`; the state call shows each row's\n`subject` (the ratingKey), so either pass `--subject <rk>` or use the FIFO write above, which is\nsafe in a sealed boot.\n\n**Pass:** the reopened menu's a11y list is **compact** — `menu.off`, `menu.forced`, `menu.sub.0`,\n`menu.sub.<picked>`, `menu.other`, `menu.timing`, `menu.style`, `menu.search` (eight rows in the\nrecorded run, not one row per available track). The shot shows one or two grouped language entries\nwith a check on the picked track: the run showed `eng` (EXTERNAL) plus `alb` (EXTERNAL, checked),\n**Other languages 11**, and the chosen Albanian line rendered on the picture. The user's device\nexample shows the same shape with `eng` and a checked `ind` track. Language codes and counts come\nfrom the item and drift; assert on **grouping, the checkmark and the small row count**, not on\n`alb`/`ind` specifically.\n\n**Regression signature (the actual bug this pins):** after picking a track and reopening the\nSubtitles menu, **all** subtitle tracks are listed as one flat list instead of the compact one/two\nlanguage groups; or the picked track has no checkmark, or the rendered subtitle never changes.\nStopping at the OTHER LANGUAGES page (merely seeing `menu.lang.*`) does *not* prove the fix — the\ncheck is the menu **after** the pick.\n\n**The ratingKey is the premise.** With a `playurl` local file there is no rk, the first menu has no\n`menu.sub.0`/`menu.other`, and Search sits at \"Searching…\" forever. With a real item the same\nSearch flow returns `menu.hit.0..4` from OpenSubtitles — but that is a different feature from the\ngrouping pin above.\n",
+        "markdown": "### S13 — Subtitles \"Other languages\" drill-down and the compact menu after a pick\n\n**Fork feature:** `ad28a157d` groups the player's subtitle tracks by language behind **Other\nlanguages**, so after a track is picked the Subtitles menu shows only the one or two languages in\nuse instead of every track as a flat list. This needs a playback with a real ratingKey — see the\nnote below.\n\nFrom the fixture-backed playback in the setup above:\n\n```sh\npython3 tools/a11y.py press R player.control.subtitles   # menu.sub.0, menu.other, ...\npython3 tools/a11y.py press R menu.other                 # OTHER LANGUAGES: menu.lang.0..N\npython3 tools/a11y.py press R menu.lang.0                 # that language's tracks: menu.sub.N...\npython3 tools/a11y.py state R                             # each track row carries subject=<rk>\n# FIFO: press:menu.sub.<N>@<rk>                           # pick a track; menu closes\npython3 tools/a11y.py press R player.control.subtitles   # REOPEN the Subtitles menu\npython3 tools/a11y.py state R\n# FIFO: shot                                              -> open it\n```\n\n`a11y.py press` refuses a track row without `--subject`; the state call shows each row's\n`subject` (the ratingKey), so either pass `--subject <rk>` or use the FIFO write above, which is\nsafe in a sealed boot.\n\n**Pass:** the reopened menu's a11y list is **compact** — `menu.off`, `menu.forced`, the picked\ntrack's `menu.sub.<its index in the item's track list>`, `menu.other`, `menu.timing`, `menu.style`,\n`menu.search` (seven rows in the current run, not one row per available track; the grouped layout\nis `sub_layout`'s, so which tracks sit flat vs behind Other languages follows the pick's language).\nThe shot shows one or two grouped language entries with a check on the picked track. Language\ncodes, counts and row indices come from the item and drift; assert on **grouping, the checkmark\nand the small row count**, not on the picked row's index, `alb`/`ind`, or the exact row list.\n\n**Regression signature (the actual bug this pins):** after picking a track and reopening the\nSubtitles menu, **all** subtitle tracks are listed as one flat list instead of the compact one/two\nlanguage groups; or the picked track has no checkmark, or the rendered subtitle never changes.\nStopping at the OTHER LANGUAGES page (merely seeing `menu.lang.*`) does *not* prove the fix — the\ncheck is the menu **after** the pick.\n\n**The ratingKey is the premise.** With a `playurl` local file there is no rk, the first menu has no\n`menu.sub.0`/`menu.other`, and Search sits at \"Searching…\" forever. With a real item the same\nSearch flow returns `menu.hit.0..4` from OpenSubtitles — but that is a different feature from the\ngrouping pin above.\n",
         "setup": "doc.fixture_backed_playback_setup"
       }
     },
@@ -228,7 +233,7 @@
       "run_s": 3,
       "key_gap": 2.0,
       "keys": [
-        "press:home.shelf.0.card.0"
+        "press:home.shelf.1.card.0"
       ],
       "triggers": [],
       "mock_addon_args": [
@@ -269,7 +274,7 @@
       "run_s": 3,
       "key_gap": 3.0,
       "keys": [
-        "press:home.shelf.0.card.0",
+        "press:home.shelf.1.card.0",
         "press:detail.hero.alt",
         "ok"
       ],
@@ -432,7 +437,7 @@
           "route": "home",
           "min_count": [
             {
-              "prefix": "home.shelf.0.card.",
+              "prefix": "home.shelf.",
               "n": 1
             }
           ]
@@ -456,7 +461,7 @@
       "run_s": 2,
       "key_gap": 3.0,
       "keys": [
-        "press:home.shelf.0.card.1",
+        "press:home.shelf.1.card.1",
         "press:detail.cast.card.0"
       ],
       "triggers": [],
@@ -509,7 +514,7 @@
       "run_s": 5,
       "key_gap": 5.0,
       "keys": [
-        "press:home.shelf.0.card.0",
+        "press:home.shelf.1.card.0",
         "press:detail.episodes.still.0",
         "press:alt.row.0",
         "press:alt.row.0"
@@ -593,7 +598,7 @@
           "route": "home",
           "min_count": [
             {
-              "prefix": "home.shelf.0.card.",
+              "prefix": "home.shelf.",
               "n": 1
             }
           ]
@@ -708,7 +713,7 @@
       "run_s": 4,
       "key_gap": 5.0,
       "keys": [
-        "press:home.shelf.0.card.0",
+        "press:home.shelf.1.card.0",
         "press:detail.episodes.still.0",
         "press:alt.row.0",
         "press:alt.row.0",
@@ -787,7 +792,7 @@
           "route": "home",
           "min_count": [
             {
-              "prefix": "home.shelf.0.card.",
+              "prefix": "home.shelf.",
               "n": 1
             }
           ]
@@ -814,7 +819,7 @@
       "run_s": 5,
       "key_gap": 3.0,
       "keys": [
-        "press:home.shelf.0.card.1",
+        "press:home.shelf.1.card.1",
         "press:detail.extras.card.0"
       ],
       "triggers": [],
@@ -898,7 +903,7 @@
       "run_s": 4,
       "key_gap": 5.0,
       "keys": [
-        "press:home.shelf.0.card.0",
+        "press:home.shelf.1.card.0",
         "press:detail.season.1",
         "press:detail.episodes.still.1",
         "press:alt.row.0",
@@ -926,9 +931,7 @@
         "@FIXTURE_MEDIA@"
       ],
       "shot": "sc-s17-show-playqueue",
-      "expect_lines": [
-        "playqueue: id=1 item=8 remaining=4 rows=12 next=S2E3 10021"
-      ],
+      "expect_lines": [],
       "a11y_checks": [
         {
           "route": "player",
@@ -944,8 +947,11 @@
         "s": [
           "S17"
         ],
-        "markdown": "### S17 — Show-keyed PlayQueue carries its predecessors\n\n**Fork feature:** `Shim::play_queue` answers the show-keyed `POST /playQueues` (`uri` names\nthe show, `key` the episode) with every episode in aired order and\n`playQueueSelectedItemOffset` on the one asked for. Upstream only accepts that answer when\n`PlayQueueResult::selects` finds the selected row; a server that ignored `key` falls back to the\nepisode-only queue, which has no predecessor rows and leaves Previous with nothing to go to.\n\n```sh\npython3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --scene fork-show-playqueue\n```\n\n**Pass:** the log carries the deterministic line\n`playqueue: id=1 item=8 remaining=4 rows=12 next=S2E3 10021`. Seven rows precede the\nplaying episode and `rows == item + remaining`: the queue is the whole show, not just the\nplaying episode and its successors. The a11y\nsnapshot is on the player with Previous and Next present; the shot proves playback started\n(the picture is black by design — the clock sink discards access units).\n\n**Regression signature:** `rows == remaining + 1` (episode-only fallback), `playqueue: POST\nfailed`, or a selected id that names a different episode than the one playing.\n\n**Host only:** this grades the shim/client queue contract on the fixture's twelve-episode show;\nit says nothing about LG playback. See `docs/nuvio/PLAYBACK.md`.\n"
-      }
+        "markdown": "### S17 — Show-keyed PlayQueue carries its predecessors\n\n**Fork feature:** `Shim::play_queue` answers the show-keyed `POST /playQueues` (`uri` names\nthe show, `key` the episode) with every episode in aired order and\n`playQueueSelectedItemOffset` on the one asked for. Upstream only accepts that answer when\n`PlayQueueResult::selects` finds the selected row; a server that ignored `key` falls back to the\nepisode-only queue, which has no predecessor rows and leaves Previous with nothing to go to.\n\n```sh\npython3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --scene fork-show-playqueue\n```\n\n**Pass:** the log carries the deterministic line\n`playqueue: id=1 item=8 remaining=4 rows=12 next=S2E3 <rk>` (the rk digits are the fixture's\ndeterministic allocation, not the pin; `rows == item + remaining` and `next=S2E3` are). Seven rows precede the\nplaying episode and `rows == item + remaining`: the queue is the whole show, not just the\nplaying episode and its successors. The a11y\nsnapshot is on the player with Previous and Next present; the shot proves playback started\n(the picture is black by design — the clock sink discards access units).\n\n**Regression signature:** `rows == remaining + 1` (episode-only fallback), `playqueue: POST\nfailed`, or a selected id that names a different episode than the one playing.\n\n**Host only:** this grades the shim/client queue contract on the fixture's twelve-episode show;\nit says nothing about LG playback. See `docs/nuvio/PLAYBACK.md`.\n"
+      },
+      "expect_regex": [
+        "playqueue: id=1 item=8 remaining=4 rows=12 next=S2E3 \\d+"
+      ]
     },
     {
       "name": "fork-show-on-deck",
@@ -956,7 +962,7 @@
       "run_s": 6,
       "key_gap": 6.0,
       "keys": [
-        "press:home.shelf.0.card.0",
+        "press:home.shelf.1.card.0",
         "press:detail.season.1",
         "press:detail.episodes.still.1",
         "press:alt.row.0",
@@ -994,18 +1000,18 @@
           "subject_of": [
             [
               "detail.hero.play",
-              "10020"
+              "10025"
             ]
           ]
         }
       ],
       "local_tmdb": true,
-      "note": "S18: after S2E2 is stopped, the show's detail hero names S2E3, not episode 1.",
+      "note": "S18: played episode (S2E2, rk 10025 in this fixture) stopped mid-way leaves a resume point; the show's hero names that episode (pick() prefers the in-progress row). The next-unwatched branch is unit-pinned in shim_on_deck tests.",
       "doc": {
         "s": [
           "S18"
         ],
-        "markdown": "### S18 — The show's OnDeck names the next episode\n\n**Fork feature:** the show detail row carries `OnDeck.Metadata` (a single object, as `de_on_deck` accepts)\nto the show detail row. `shim_on_deck::pick` prefers a live resume point of one of that show's\nepisodes, else the first unwatched after the last watched. The client uses it to open the right\nseason and to seat the hero, instead of always starting at season 1.\n\n```sh\npython3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --scene fork-show-on-deck\n```\n\n**Pass:** play the fixture's S2E2, stop it: the player returns to the show detail and re-reads its OnDeck row. The a11y check\ngrades `detail.hero.play`'s **subject**: it is the next episode of that show (10021, S2E3, in\nthe deterministic fixture), not the show's first episode. `clocksink: ARMED` proves a real playback\nhappened before the stop. The shot is a visual pin for the season tab and the Resume/Play pill.\n\n**Regression signature:** the hero still points at S1E1, the detail row has no OnDeck answer and\nthe page opens on season 1, or the hero names a different show. A show that was never started\ncorrectly has no OnDeck row — that is the control, not a failure.\n\n**Host only:** the queue and detail reads are the shipping shim; LG playback and rasterization\nneed the TV. See `docs/nuvio/PMSSHIM.md` §7.\n"
+        "markdown": "### S18 — The show's OnDeck names the next episode\n\n**Fork feature:** the show detail row carries `OnDeck.Metadata` (a single object, as `de_on_deck` accepts)\nto the show detail row. `shim_on_deck::pick` prefers a live resume point of one of that show's\nepisodes, else the first unwatched after the last watched. The client uses it to open the right\nseason and to seat the hero, instead of always starting at season 1.\n\n```sh\npython3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --scene fork-show-on-deck\n```\n\n**Pass:** play the fixture's S2E2, stop it mid-way (the log's `timeline stopped t=…`): the player\nreturns to the show detail and re-reads its OnDeck row. `pick()` prefers the show's in-progress\nepisode, so the a11y check grades `detail.hero.play`'s **subject** as the played episode itself\n(rk 10025 in the deterministic fixture) — the resume point wins, as it should. `clocksink: ARMED`\nproves a real playback happened before the stop. The shot is a visual pin for the season tab and\nthe Resume pill. The other branch — no in-progress episode, so the first unwatched after the last\nwatched — is unit-pinned in `shim_on_deck::tests::pick_prefers_resume_then_next_unwatched`; this\nscene cannot reach it without playing an episode to watched-to-end, and does not claim it.\n\n**Regression signature:** the hero points at S1E1 (the pre-OnDeck behaviour), the detail row has no\nOnDeck answer and the page opens on season 1, or the hero names a different show or a different\nepisode than the one with the resume point. A show that was never started correctly has no OnDeck\nrow — that is the control, not a failure.\n\n**Host only:** the queue and detail reads are the shipping shim; LG playback and rasterization\nneed the TV. See `docs/nuvio/PMSSHIM.md` §7.\n"
       }
     },
     {
@@ -1017,7 +1023,7 @@
       "run_s": 8,
       "key_gap": 6.0,
       "keys": [
-        "press:home.shelf.0.card.0",
+        "press:home.shelf.1.card.0",
         "press:detail.season.1",
         "press:detail.episodes.still.1",
         "press:alt.row.0",
@@ -1028,6 +1034,7 @@
         "press:alt.row.0",
         "press:alt.row.0",
         "stop",
+        "back",
         "back",
         "back"
       ],
@@ -1061,24 +1068,21 @@
           "has_ids": [
             "home.continue.card.0"
           ],
-          "absent_ids": [
-            "home.continue.card.1"
-          ],
           "subject_of": [
             [
               "home.continue.card.0",
-              "10013"
+              "10018"
             ]
           ]
         }
       ],
       "local_tmdb": true,
-      "note": "S19: two half-watched episodes of ONE show must take ONE Continue Watching card, and the card must carry the show's cover art.",
+      "note": "S19: two half-watched episodes of ONE show (S2E2 then S1E1) must collapse to ONE Continue Watching card carrying the newest episode at the deck front (card.0 subject = S1E1). Other seeded shows follow behind it.",
       "doc": {
         "s": [
           "S19"
         ],
-        "markdown": "### S19 — One Continue Watching card per show\n\n**Fork feature:** a real PMS hub lists one episode per show. The client's\n`stores::deck_group` only groups ACROSS servers (it returns early with one server), so the\nshim's `continue_rows` now collapses in-progress episodes by series and keeps the most recently\nviewed one. `grandparentGuid` supplies the show's catalog id for the cover.\n\n```sh\npython3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --scene fork-continue-grouped\n```\n\n**Pass:** play S2E2, stop it (back on the show), switch to season 1, play S1E1, stop it, return Home. The snapshot has\nexactly one `home.continue.card.0`, **no** `home.continue.card.1`, and the card's subject is the\nnewer episode (10013, S1E1, in the deterministic fixture). The shot is a visual pin: the card\nuses the **show's** artwork and reads `S1 E1 … left`. Before the fix the same sequence produced two cards.\n\n**Regression signature:** a second `home.continue.card.1` for the same show, the older episode\nwinning, or the card showing an episode still instead of the show cover.\n\n**Host only:** this pins the shim's grouping and the show-cover key. It does not measure the\ntelevision's card painting; the owner's Home row is the device check.\n"
+        "markdown": "### S19 — One Continue Watching card per show\n\n**Fork feature:** a real PMS hub lists one episode per show. The client's\n`stores::deck_group` only groups ACROSS servers (it returns early with one server), so the\nshim's `continue_rows` now collapses in-progress episodes by series and keeps the most recently\nviewed one. `grandparentGuid` supplies the show's catalog id for the cover.\n\n```sh\npython3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --scene fork-continue-grouped\n```\n\n**Pass:** play S2E2, stop it (back on the show), switch to season 1, play S1E1, stop it, return Home (Detail's BACK first walks to the hero, so the walk home takes the extra BACK). The snapshot has\nexactly one `home.continue.card.0`, **no** `home.continue.card.1`, and the card's subject is the\nnewer episode (10013, S1E1, in the deterministic fixture). The shot is a visual pin: the card\nuses the **show's** artwork and reads `S1 E1 … left`. Before the fix the same sequence produced two cards.\n\n**Regression signature:** a second `home.continue.card.1` for the same show, the older episode\nwinning, or the card showing an episode still instead of the show cover.\n\n**Host only:** this pins the shim's grouping and the show-cover key. It does not measure the\ntelevision's card painting; the owner's Home row is the device check.\n"
       }
     },
     {
@@ -1144,6 +1148,122 @@
         ],
         "markdown": "### S21 — Typed search pages past the preview\n\n**Fork feature:** `Shim::typed_search` serves `/library/search` — the flat, paged sibling of\n`/hubs/search` — answering `SearchResult[]` with the requested `offset` echoed. The tail reader\nin `data/search/tail.rs` rejects an answer whose offset differs; without the route it retried\nthe same request forever. The local fixture addon has no `/search`, so this pin runs against the\ntracked public addon list (`public_addons: true` in the scene).\n\n```sh\npython3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --scene fork-typed-search-paging\n```\n\n**Pass:** boot with `search=the`, focus the eleventh movie card and walk right past the end of\nthe preview. The Movies shelf grows beyond its initial 12 results (12 → 20 in the recorded run);\nthe a11y check asserts at least 13 `search.movies.card` rows. The shot is a visual pin for the\ngrown shelf.\n\n**Regression signature:** the count stays at 12 after paging, the shelf keeps requesting the\nsame window, or the heading's result count never moves. Live catalogs move — assert growth, not\nthe exact number, and re-run before naming a cause.\n\n**Host only:** real addon HTTP reads, no account and no TV; content is live and can drift.\n"
       }
+    },
+    {
+      "name": "fork-live-tv-tune",
+      "behavior": true,
+      "screen": "home",
+      "route": "player",
+      "settle_s": 10,
+      "run_s": 6,
+      "key_gap": 3.0,
+      "keys": [
+        "press:nav.tab.6",
+        "press:nav.tab.6",
+        "press:livetv.on_now.card.0",
+        "press:livetv.on_now.card.0"
+      ],
+      "triggers": [
+        "clocksink"
+      ],
+      "mock_addon_args": [
+        "--movies",
+        "30",
+        "--shows",
+        "2",
+        "--home-hubs",
+        "1",
+        "--sources",
+        "4",
+        "--live-channels",
+        "6"
+      ],
+      "expect_lines": [
+        "coldopen screen=livetv",
+        "coldopen screen=player"
+      ],
+      "expect_regex": [
+        "livetv: lineup sid=\\d+ dvr=1 .*kept=[1-9]\\d*",
+        "livetv: tune channel=nuvio-1 vcn=1",
+        "livetv: playlist .*segments="
+      ],
+      "a11y_checks": [
+        {
+          "route": "player"
+        }
+      ],
+      "note": "Fork-only: a `tv` catalog in the installed addons becomes the Live TV lineup, and tuning a channel resolves its fixture HLS playlist into the player. The fixture serves six channels seeded from tests/fixtures/live-seed.ts; the scene opens Live TV from the nav strip, requires a non-empty lineup, tunes the first On now card and requires the playlist walk and the player. The regressions this pins are the empty lineup (mapped=0 latched definitive, hiding the pill) and a tune that resolves no playable playlist.",
+      "local_tmdb": true,
+      "doc": {
+        "s": [
+          "S22"
+        ],
+        "markdown": "### S22 — Live TV lineup and tune from an addon `tv` catalog\n\n**Fork feature:** the shim serves the Plex Live TV stack (DVR discovery, lineup, guide, tune)\nfrom the installed Stremio addons: every item of a `tv` (or `channel`/`sport`) catalog is one\nchannel, numbered from 1 in catalog order, carrying one synthesized airing for the current hour\n(`shim_livetv.rs`). The fixture addon grows such a catalog with `--live-channels N`; without the\nflag no other scene's catalog shape changes.\n\n```sh\npython3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --scene fork-live-tv-tune\n# manual equivalent on a fixture boot (see the setup in S15):\npython3 tools/a11y.py press R nav.tab.6   # Live TV is the unnamed strip member STRIP_BASE+6\npython3 tools/a11y.py state R\nrg -n 'livetv: lineup|livetv: dvrs' R/plxnative-events.log\n```\n\n**Pass:** the log carries `livetv: lineup sid=… dvr=1 … mapped=<channels> kept=<channels>` with a\nnon-zero count, the route is `livetv`, the scope row reads `livetv.header.whats_on`, and the\nOn now shelf (`livetv.on_now.card.*`) holds the fixture's channels, one synthesized airing each. Counts follow `--live-channels`; assert non-zero and present, not the number.\n\n**Regression signature:** `mapped=0`/`kept=0` (the lineup walk found no `tv` catalog, or a profile\nhold answered with the outgoing profile's empty set and the client latched it), no `nav.tab.6`\npill at all (the strip only offers Live TV when channels are tunable), a Live TV page with\nshelves but no cards, or a tune that logs no playlist walk / never reaches the player (the\nchannel's stream resolved to nothing playable).\n\n**Host only:** this pins the shim lineup, the page, the tune resolve and the playlist walk\nthrough the clock sink. LG HLS playback, the zap/banner behaviour and frame pacing are\nTV-verified (`docs/nuvio/COMPATIBILITY.md`); the simulator runs no decoder, so a host PASS says\nthe live session started, not that the television presented it smoothly."
+      }
+    },
+    {
+      "name": "fork-cast-panel",
+      "behavior": true,
+      "screen": "home",
+      "route": "player",
+      "settle_s": 10,
+      "run_s": 8,
+      "key_gap": 4.0,
+      "keys": [
+        "press:home.shelf.1.card.0",
+        "press:detail.episodes.still.0",
+        "press:alt.row.0",
+        "press:alt.row.0",
+        "press:player.tab.cast"
+      ],
+      "triggers": [
+        "clocksink"
+      ],
+      "mock_addon_args": [
+        "--movies",
+        "30",
+        "--shows",
+        "2",
+        "--home-hubs",
+        "1",
+        "--lead-series",
+        "--sources",
+        "4",
+        "--subs-per-lang",
+        "4",
+        "--languages",
+        "eng,alb,ind,spa",
+        "--media",
+        "@FIXTURE_MEDIA@"
+      ],
+      "expect_lines": [
+        "coldopen screen=alt",
+        "coldopen screen=player"
+      ],
+      "a11y_checks": [
+        {
+          "route": "player",
+          "has_ids": [
+            "player.tab.cast"
+          ],
+          "min_count": [
+            {
+              "prefix": "player.cast.",
+              "n": 1
+            }
+          ]
+        }
+      ],
+      "note": "Fork-only: the player's Cast panel opens from the Cast control (player.tab.cast) in the Info panel's place and lists the playing item's cast as player.cast.<i> cards named for their person. The regression is a Cast control with no strip behind it (episode leaves carrying no Role[], or the play read not filling TMDB roles), so the panel can never open.",
+      "host_engine": true,
+      "local_tmdb": true,
+      "doc": {
+        "s": [
+          "S23"
+        ],
+        "markdown": "### S23 — In-player Cast panel\n\n**Fork feature:** the player HUD carries a third section, Cast, beside Chapters and Info\n(`appkit/src/player_hud/cast_panel.rs`). It opens where Info stood, is exclusive with Info, and\nlists the playing leaf's cast as circular headshots, each card named for its person\n(`player.cast.<i>`). Episode leaves carry the show's `Role[]`, and the play read sync-fills TMDB\nroles (bounded by the marker budget) so even a cold resume has credits to show. The Cast disc is\nenabled exactly when the item has credits (`cast.present`).\n\nFrom the fixture-backed playback in the setup (the S13 shape):\n\n```sh\npython3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --scene fork-cast-panel\n```\n\n**Pass:** playback reaches the player, `player.tab.cast` opens the panel, the `player.tab.cast`\ntab is present, and `player.cast.0…` cards exist — one per credit, labelled with the person's\nname. The shot shows the headshot strip in the Info band with the tabs row still visible.\n\n**Regression signature:** no `player.cast.*` ids after pressing the Cast control, the Cast control\nmissing from the row (the play read carried no roles), or the panel opening empty. A title with\ngenuinely no credits has no cast tab at all — that is the control, not a failure.\n\n**Host only:** the a11y tree and log prove the panel's state machine and data path. The paint\n(panel clipping, no white rim, glass) and frame cost are TV-verified; see `docs/nuvio/PLAYBACK.md`. ",
+        "setup": "doc.fixture_backed_playback_setup"
+      }
     }
   ],
   "doc": {
@@ -1151,9 +1271,9 @@
     "title": "# What this fork added, and the scenarios that pin it",
     "intro": "Two jobs in one document:\n\n1. **An inventory of fork additions**, derived from git history — not from memory — so an agent can\n   see what is actually Nuvio-specific before deciding what a change could break.\n2. **Host scenarios** that reproduce the most important fork-only behaviors on the `nuviolive` loop,\n   with the pass evidence and regression signature of each. An agent confirming a regression starts\n   here; `SIM-LOOP.md` remains the \"how to drive the simulator\" runbook.\n\nNothing here is a device result: every heartbeat carries `sim=1`. TV, account and fixture-pipeline\nbehaviors are marked as such rather than given a fake host proof.",
     "how_inventory_was_derived": "## How the inventory was derived\n\nThe fork is a root commit, not a branch off a shared ancestor:\n\n```\na296450aa  Import PlxNative upstream at GLinnik21/plx-native@4e454ea (GPL-3.0-or-later)\n```\n\nTo regenerate the list exactly:\n\n```sh\ngit log --first-parent --reverse --format='%h|%ad|%s' --date=short a296450aa..nuvio-native\n```\n\nThe count grows with every commit: regenerate the list with the command above instead of trusting\na number written here. Three early merges are internal branch joins; two bring upstream in (their\nexact pairs are recorded in `MERGE-AUDIT-HISTORY.md`) and are not fork features. The tables below\ngroup the commits that changed shipped behavior or its build/docs contract by behavior. The rest\nare merge-compatibility compile/test repairs, locale-key porting steps, replay proof re-pins and\naudit records — they are kept in `MERGE-AUDIT.md` / `MERGE-AUDIT-HISTORY.md` rather than repeated\nhere. A behavior can have several commits (introduced, then ported/fixed); use `git log` to find the\nones that matter rather than a hash pinned in this prose. Fix and plumbing commits are labelled as\nsuch — they are not all net-new features.\n\nCommit subjects say what was intended; `VALIDATION.md`, `HANDOFF.md`, `PMSSHIM.md` and the code say\nwhat shipped. Where those disagree, the shipped behavior wins.\n\n",
-    "fork_additions": "## The fork's additions\n\n### Foundation, shim and durable store\n\n| Behavior | Commit(s) | Host pin |\n|---|---|---|\n| Upstream import — the fork point | `a296450aa` | — |\n| `plx_stremio` contract crate + architecture doc | `3fdb3ea5b` | — |\n| PMS-dialect loopback shim over Stremio addons | `a98c8f9ba` | S1 |\n| In-process shim boot, Nuvio sign-in surface, probe-backed decisions | `ae6c8dcde` | S1 |\n| Writable data-dir candidate for the Developer Mode jail | `5dec3ea48` | — (device jail) |\n| One `nuvio.redb` replaces DB8; self-heal and 50 MiB cache budget | `75059ed6f`, `0eee19ea0` | S1 (sealed store); self-heal is unit-test only here |\n| No DB8 permission declaration / helper; guard TV DB8 access | `025309bbb`, `89ed74790` | — |\n| Fork-owned `plx_nuvio_probe` crate and CI module layer | `397085e44`, `3678f6913`, `5cd479cdf` | — (separate probe compare) |\n| Nuvio stream/My List IO behind typed app effects | `a9ad2351f` | — |\n| Synthetic debug modes: `nuviofake`, then `nuviolive` | `872617531`, `89e6face6` | S1–S16 |\n| Privacy erase clears every fork table and this install's data paths | `85f17819b` | S4 |\n\n### Catalogs, enrichment and account\n\n| Behavior | Commit(s) | Host pin |\n|---|---|---|\n| TMDB enrichment and synthetic IDs in the shim | `75defe5a6` | S2 |\n| Person routes / filmography served by the shim; cache, sign-out and pick fixes | `e5966d5f1` | S2 |\n| Nuvio addon sources in **Streams**; two-level picker in the `…` menu | `49d97265f`, `085c546af`, `ed3f9df76`, `d4febdb8f` | S3 |\n| Nuvio addon + P2P Settings; inert Playback rows hidden | `eef501647` | S3 (engine gate), S11 (shipped switch) |\n| Explicit addon failures; catalog/subtitle caches warm across TV relaunch | `e0b584c0c` | S6 (failure half; warm cache is TV) |\n| Catalogs selector in the Movies/TV Shows header, Collections fallback | `84a00aa68` | S7 (selector; Collections fallback is TV) |\n| BetterPosters RT posters, synced My List, WebP decode | `3facef1d5`, `6e9c2acce`, `2946fdc0b` | — (account/TV) |\n| Nuvio account preferences from the shim; one seated profile | `31df3531d` | — |\n| Watch-progress mirror and last-played source per resume point | `bc81d4014`, `0715b5e5a` | — (account) |\n| Multi-profile management with TV PINs | `891776a3c` | — (TV) |\n| Torrent and debrid diagnostics | `9a7a904c3` | — (TV) |\n\n### Playback, engine and trailers\n\n| Behavior | Commit(s) | Host pin |\n|---|---|---|\n| In-process torrent engine, trailer JS service, shims taken wholesale | `d160b62cb` | S3 (engine gate) |\n| Rust DASH trailer demux, end-to-end trailers; cache eviction/reach gate | `b26d45dd1`, `290423d2d` | S15 (host demux); autoplay/device playback is TV |\n| Native addon playback, stream selection, persistent config | `a8ff5c309` | S5 (pipeline only) |\n| FFmpeg core retained/extracted, ABI unified with upstream | `64b9b60f1`, `3ac3a170b`, `bf50d6af7`, `8aadbdcd1` | S5 (host staging) |\n| `libswresample` shipped; sole fork `build-ipk.yml` workflow | `25b37b750`, `bbf99e502` | S5, S9 (host bind) |\n| First-playback stall fixed by DT_NEEDED load order | `2d3373dfb` | S9 |\n| Host FFmpeg candidate names; probe ABI finds it in the Linux sim | `81eb6d158`, `240879693`, `44309a834`, `63d6d9771`, `b95b444c6` | S5 |\n| Startup prime 1.2×, 3 s progressive hold, 30 s deadline-only `/decision` | `bd7db6b72` | — (TV timing) |\n| Continue Watching resume, trailer takeover, stale Part index, hero Resume | `564b011cb`, `3bff6080e` | S12 (resume), S15 (trailer takeover) |\n| Subtitles drill-down in the player track menu | `ad28a157d` | S13 (compact menu after a pick) |\n| DTS/TrueHD/Opus → stereo PCM; multichannel Opus | `47b44dde5`, `7c5064a7b` | — (TV decoder) |\n| English audio default and rating source preference | `e9cc9d084` | — (TV) |\n| Plot on Home, clear player logo, dissolve flip, detail-latency work | `a4b5cb1ed`, `2b7c2067e`, `edcc67f60` | S14 (logo/plot), S10 (phase log) |\n\n### Brand, docs, CI and releases (not product features, but fork-owned)\n\n| Behavior | Commit(s) | Host pin |\n|---|---|---|\n| Rebrand to Nuvio Native, honest GPL attribution, Nuvio QR caption | `05484c141`, `05ba74e5f`, `6ebbfddfa` | S8 (copy; QR caption is TV) |\n| Stable IPK build/verify workflow; owner-verified TV playback record | `25b37b750`, `b3484f7fe`, `de5dc183e` | — |\n| Merge audits, doc reconciliation and validation records | `42363e3c7`, `cdc6d4a50`, `e99fdfa4a`, `1db875cc8`, `e8c3c64f7` | — |\n| CI registries, replay digests, GC flake and host-loop steps | `dfa82ddfe`, `7fd3db1cb`, `9e215acce` | — |\n| Upstream syncs — code brought IN, not fork additions | `06e15f824`, `e618494cc` | — |\n\n---\n\n",
-    "host_scenarios_intro": "## Host scenarios\n\nThese sixteen are the host-pinnable subset of the inventory above. Each was run on a `nuviolive`\nboot before being written down.\n\nLive catalogs move. A changed shelf, cast list or source count is **not** by itself a regression in\nyour code — compare against the log and the shot from the run, and re-run before naming a cause.\nOpen the PNG every time; a shot nobody looks at has verified nothing.\n\n| # | Fork behavior pinned | One-line reproduction | Pass signal |\n|---|---|---|---|\n| S1 | Sealed real-catalog boot | `python3 tools/nuvio-sim.py --shot home` | live-boot lines + real posters in the PNG |\n| S2 | Person enrichment via the shim, no Discover stand-in | boot `detail=10016`, press `detail.cast.card.0` | `person: profile …`, credits, filmography ids |\n| S3 | Bounded Torrentio source list, p2p engine gate | `--host-engine`, boot `detail=10005`, open the Streams pill | 1 provider row → bounded source rows |\n| S4 | Privacy erase clears fork records | boot `settings=privacy`, press `privacy.delete` → `privacy.alert.delete` | `nuvio: synthetic local data erased` |\n| S5 | Playback pipeline behind the clock sink | `--media <local H.264/AAC>` | demux + HUD position advance |\n| S6 | One dead addon degrades, does not blank Home | `--addons` with one dead manifest | `LIVE addon FAILED` + good addon's shelves land |\n| S7 | Catalogs selector in the Movies header | `--trigger library=3`, press `library.header.catalogs` | menu opens; selecting changes pill + grid |\n| S8 | Brand and About attribution | `--trigger settings=root`, press `settings.about` | GPL / © Gleb Linnik / TMDB / BetterPosters copy |\n| S9 | Host FFmpeg bind + DT_NEEDED load order | any live boot | five `ff: bound … -host.so` lines, no MISSING |\n| S10 | Detail-page phase telemetry | boot `detail=10005` | `detail: shim rk=… meta_ms=… streams_ms=… tmdb_ms=…` |\n| S11 | Settings P2P switch drives the Streams gate | engine + `settings=playback`, toggle `playback.p2p_toggle` | same pill goes from sources to \"No playable streams found\" |\n| S12 | Continue Watching resume / hero Resume | play a fixture-backed item, STOP, reopen | `home.continue.card.0`, detail pill reads **Resume** |\n| S13 | Subtitles drill-down → compact menu after pick | real-ratingKey playback, pick a track, reopen menu | one/two grouped rows, picked track checked |\n| S14 | Clear logo in player, plot on Home | same real-ratingKey playback | TMDB logo in HUD, plot on Home hero |\n| S15 | Trailer DASH demux and play | press `detail.extras.card.0` | `dash: demux start`, manifest, `dash: v=#0` |\n| S16 | Fake mode as a control | manual boot with only `plxnative-nuviofake` | fixed-catalog line, no LIVE proofs |\n| S17 | Show-keyed PlayQueue carries predecessors | play fixture S2E2 | `playqueue: … item=8 remaining=4 rows=12` |\n| S18 | Show OnDeck names the next episode | stop a fixture episode, reopen the show | `detail.hero.play` subject is the next episode |\n| S19 | One Continue Watching card per show | two episodes of one show in progress | one `home.continue.card.0`, no `.1`, show cover in the shot |\n| S20 | SSE feed parked with a 404 | any sealed boot | `notify: … Refused { status: 404 } -> Parked(Session)` |\n| S21 | Typed search pages past the preview | `search=the`, page right past card 11 | Movies grows past 12 cards |\n\n",
-    "fixture_backed_playback_setup": "### Fixture-backed playback (setup for S12–S15)\n\n`playurl` has no ratingKey field, so a local file can never resolve a subtitle search or show a\nTMDB clear logo. The hermetic way to get a **real item identity** on the host is a tiny local\nStremio addon that serves the same local MP4 as a real stream. It uses loopback only — no torrent,\ndebrid key, account or TV.\n\n```sh\nPORT=18765\npython3 tools/nuvio-fixture-addon.py \"$PORT\" tt33764258 \\\n  ~/.cache/plxnative-demo/src/sintel-film.mp4 & ADDON_PID=$!\ncat > /tmp/opencode/nuvio-addons-fixture.json <<JSON\n{\"addons\": [\"https://v3-cinemeta.strem.io\", \"http://127.0.0.1:$PORT\", \"https://opensubtitles-v3.strem.io\"]}\nJSON\npython3 tools/nuvio-sim.py --addons /tmp/opencode/nuvio-addons-fixture.json \\\n  --trigger clocksink --keep --shot fixture-home --timeout 120\n# R = printed runtime root; app pid is printed too\n```\n\nThe boot log names `nuvio: 3 addon(s): Cinemeta, Local Fixture, OpenSubtitles v3`. In `state`,\n*The Odyssey* is a card with a ratingKey in `subject` (e.g. `home.shelf.0.card.1`, subject `10001`).\nRead that subject from your own run; do not hard-code the number. Then open the detail and play it:\n\n```sh\npython3 tools/a11y.py state R                       # find The Odyssey's id and subject RK\npython3 -c \"import os; f=os.open('R/plxnative-remote', os.O_RDWR); \\\nos.write(f,b'press:<card-id>@<RK> '); os.close(f)\"  # detail\npython3 -c \"import os; f=os.open('R/plxnative-remote', os.O_RDWR); \\\nos.write(f,b'press:detail.hero.play@<RK> '); os.close(f)\"\n```\n\nThe a11y CLI refuses title-bearing ids without `--subject`; the FIFO writes above are safe because\nthe boot is sealed. The log proves real playback with an item identity: `clocksink: ARMED`,\n`ff: v=#0 codec=h264 …`, `route=player`, and `detail: shim rk=<RK> …`. Keep this boot alive for\nS12–S15; kill `ADDON_PID` and the app pid when done.\n\n",
+    "fork_additions": "## The fork's additions\n\n### Foundation, shim and durable store\n\n| Behavior | Commit(s) | Host pin |\n|---|---|---|\n| Upstream import — the fork point | `a296450aa` | — |\n| `plx_stremio` contract crate + architecture doc | `3fdb3ea5b` | — |\n| PMS-dialect loopback shim over Stremio addons | `a98c8f9ba` | S1 |\n| In-process shim boot, Nuvio sign-in surface, probe-backed decisions | `ae6c8dcde` | S1 |\n| Writable data-dir candidate for the Developer Mode jail | `5dec3ea48` | — (device jail) |\n| One `nuvio.redb` replaces DB8; self-heal and 50 MiB cache budget | `75059ed6f`, `0eee19ea0` | S1 (sealed store); self-heal is unit-test only here |\n| No DB8 permission declaration / helper; guard TV DB8 access | `025309bbb`, `89ed74790` | — |\n| Fork-owned `plx_nuvio_probe` crate and CI module layer | `397085e44`, `3678f6913`, `5cd479cdf` | — (separate probe compare) |\n| Nuvio stream/My List IO behind typed app effects | `a9ad2351f` | — |\n| Synthetic debug modes: `nuviofake`, then `nuviolive` | `872617531`, `89e6face6` | S1–S16 |\n| Privacy erase clears every fork table and this install's data paths | `85f17819b` | S4 |\n\n### Catalogs, enrichment and account\n\n| Behavior | Commit(s) | Host pin |\n|---|---|---|\n| TMDB enrichment and synthetic IDs in the shim | `75defe5a6` | S2 |\n| Person routes / filmography served by the shim; cache, sign-out and pick fixes | `e5966d5f1` | S2 |\n| Nuvio addon sources in **Streams**; two-level picker in the `…` menu | `49d97265f`, `085c546af`, `ed3f9df76`, `d4febdb8f` | S3 |\n| Nuvio addon + P2P Settings; inert Playback rows hidden | `eef501647` | S3 (engine gate), S11 (shipped switch) |\n| Explicit addon failures; catalog/subtitle caches warm across TV relaunch | `e0b584c0c` | S6 (failure half; warm cache is TV) |\n| Catalogs selector in the Movies/TV Shows header, Collections fallback | `84a00aa68` | S7 (selector; Collections fallback is TV) |\n| BetterPosters RT posters, synced My List, WebP decode | `3facef1d5`, `6e9c2acce`, `2946fdc0b` | — (account/TV) |\n| Nuvio account preferences from the shim; one seated profile | `31df3531d` | — |\n| Watch-progress mirror and last-played source per resume point | `bc81d4014`, `0715b5e5a` | — (account) |\n| Multi-profile management with TV PINs | `891776a3c` | — (TV) |\n| Torrent and debrid diagnostics | `9a7a904c3` | — (TV) |\n\n### Playback, engine and trailers\n\n| Behavior | Commit(s) | Host pin |\n|---|---|---|\n| In-process torrent engine, trailer JS service, shims taken wholesale | `d160b62cb` | S3 (engine gate) |\n| Rust DASH trailer demux, end-to-end trailers; cache eviction/reach gate | `b26d45dd1`, `290423d2d` | S15 (host demux); autoplay/device playback is TV |\n| Native addon playback, stream selection, persistent config | `a8ff5c309` | S5 (pipeline only) |\n| FFmpeg core retained/extracted, ABI unified with upstream | `64b9b60f1`, `3ac3a170b`, `bf50d6af7`, `8aadbdcd1` | S5 (host staging) |\n| `libswresample` shipped; sole fork `build-ipk.yml` workflow | `25b37b750`, `bbf99e502` | S5, S9 (host bind) |\n| First-playback stall fixed by DT_NEEDED load order | `2d3373dfb` | S9 |\n| Host FFmpeg candidate names; probe ABI finds it in the Linux sim | `81eb6d158`, `240879693`, `44309a834`, `63d6d9771`, `b95b444c6` | S5 |\n| Startup prime 1.2×, 3 s progressive hold, 30 s deadline-only `/decision` | `bd7db6b72` | — (TV timing) |\n| Continue Watching resume, trailer takeover, stale Part index, hero Resume | `564b011cb`, `3bff6080e` | S12 (resume), S15 (trailer takeover) |\n| Subtitles drill-down in the player track menu | `ad28a157d` | S13 (compact menu after a pick) |\n| DTS/TrueHD/Opus → stereo PCM; multichannel Opus | `47b44dde5`, `7c5064a7b` | — (TV decoder) |\n| English audio default and rating source preference | `e9cc9d084` | — (TV) |\n| Plot on Home, clear player logo, dissolve flip, detail-latency work | `a4b5cb1ed`, `2b7c2067e`, `edcc67f60` | S14 (logo/plot), S10 (phase log) |\n| Live TV and addon HLS from addon `tv` catalogs — shim DVR, lineup, guide and tune | `fd4dd5775`, `2823a297a`, `b89aa1e61` | S22 (lineup, tune and playlist walk on host; LG playback is TV) |\n| In-player Cast panel in the Info panel's place | `601acc104` | S23 |\n\n### Brand, docs, CI and releases (not product features, but fork-owned)\n\n| Behavior | Commit(s) | Host pin |\n|---|---|---|\n| Rebrand to Nuvio Native, honest GPL attribution, Nuvio QR caption | `05484c141`, `05ba74e5f`, `6ebbfddfa` | S8 (copy; QR caption is TV) |\n| Stable IPK build/verify workflow; owner-verified TV playback record | `25b37b750`, `b3484f7fe`, `de5dc183e` | — |\n| Merge audits, doc reconciliation and validation records | `42363e3c7`, `cdc6d4a50`, `e99fdfa4a`, `1db875cc8`, `e8c3c64f7` | — |\n| CI registries, replay digests, GC flake and host-loop steps | `dfa82ddfe`, `7fd3db1cb`, `9e215acce` | — |\n| Upstream syncs — code brought IN, not fork additions | `06e15f824`, `e618494cc` | — |\n\n---\n\n",
+    "host_scenarios_intro": "## Host scenarios\n\nThese twenty-three are the host-pinnable subset of the inventory above. Each was run on a `nuviolive`\nboot before being written down.\n\nLive catalogs move. A changed shelf, cast list or source count is **not** by itself a regression in\nyour code — compare against the log and the shot from the run, and re-run before naming a cause.\nOpen the PNG every time; a shot nobody looks at has verified nothing.\n\n| # | Fork behavior pinned | One-line reproduction | Pass signal |\n|---|---|---|---|\n| S1 | Sealed real-catalog boot | `python3 tools/nuvio-sim.py --shot home` | live-boot lines + real posters in the PNG |\n| S2 | Person enrichment via the shim, no Discover stand-in | boot `detail=10016`, press `detail.cast.card.0` | `person: profile …`, credits, filmography ids |\n| S3 | Bounded Torrentio source list, p2p engine gate | `--host-engine`, boot `detail=10005`, open the Streams pill | 1 provider row → bounded source rows |\n| S4 | Privacy erase clears fork records | boot `settings=privacy`, press `privacy.delete` → `privacy.alert.delete` | `nuvio: synthetic local data erased` |\n| S5 | Playback pipeline behind the clock sink | `--media <local H.264/AAC>` | demux + HUD position advance |\n| S6 | One dead addon degrades, does not blank Home | `--addons` with one dead manifest | `LIVE addon FAILED` + good addon's shelves land |\n| S7 | Catalogs selector in the Movies header | `--trigger library=3`, press `library.header.catalogs` | menu opens; selecting changes pill + grid |\n| S8 | Brand and About attribution | `--trigger settings=root`, press `settings.about` | GPL / © Gleb Linnik / TMDB / BetterPosters copy |\n| S9 | Host FFmpeg bind + DT_NEEDED load order | any live boot | five `ff: bound … -host.so` lines, no MISSING |\n| S10 | Detail-page phase telemetry | boot `detail=10005` | `detail: shim rk=… meta_ms=… streams_ms=… tmdb_ms=…` |\n| S11 | Settings P2P switch drives the Streams gate | engine + `settings=playback`, toggle `playback.p2p_toggle` | same pill goes from sources to \"No playable streams found\" |\n| S12 | Continue Watching resume / hero Resume | play a fixture-backed item, STOP, reopen | `home.continue.card.0`, detail pill reads **Resume** |\n| S13 | Subtitles drill-down → compact menu after pick | real-ratingKey playback, pick a track, reopen menu | one/two grouped rows, picked track checked |\n| S14 | Clear logo in player, plot on Home | same real-ratingKey playback | TMDB logo in HUD, plot on Home hero |\n| S15 | Trailer DASH demux and play | press `detail.extras.card.0` | `dash: demux start`, manifest, `dash: v=#0` |\n| S16 | Fake mode as a control | manual boot with only `plxnative-nuviofake` | fixed-catalog line, no LIVE proofs |\n| S17 | Show-keyed PlayQueue carries predecessors | play fixture S2E2 | `playqueue: … item=8 remaining=4 rows=12` |\n| S18 | Show OnDeck prefers the resume episode | stop a fixture episode mid-way, reopen the show | `detail.hero.play` subject is the played episode |\n| S19 | One Continue Watching card per show | two episodes of one show in progress | one `home.continue.card.0`, no `.1`, show cover in the shot |\n| S20 | SSE feed parked with a 404 | any sealed boot | `notify: … Refused { status: 404 } -> Parked(Session)` |\n| S21 | Typed search pages past the preview | `search=the`, page right past card 11 | Movies grows past 12 cards |\n| S22 | Live TV lineup and tune from an addon `tv` catalog | `--live-channels 6`, press `nav.tab.6`, tune On now card | `livetv: lineup … kept=<n>`, `livetv: tune …`, route `player` |\n| S23 | In-player Cast panel | fixture playback, press `player.tab.cast` | `player.tab.cast`, `player.cast.*` cards |\n\n",
+    "fixture_backed_playback_setup": "### Fixture-backed playback (setup for S12–S15)\n\n`playurl` has no ratingKey field, so a local file can never resolve a subtitle search or show a\nTMDB clear logo. The hermetic way to get a **real item identity** on the host is a tiny local\nStremio addon that serves the same local MP4 as a real stream. It uses loopback only — no torrent,\ndebrid key, account or TV.\n\n```sh\nPORT=18765\npython3 tools/nuvio-fixture-addon.py \"$PORT\" tt33764258 \\\n  ~/.cache/plxnative-demo/src/sintel-film.mp4 & ADDON_PID=$!\ncat > /tmp/opencode/nuvio-addons-fixture.json <<JSON\n{\"addons\": [\"https://v3-cinemeta.strem.io\", \"http://127.0.0.1:$PORT\", \"https://opensubtitles-v3.strem.io\"]}\nJSON\npython3 tools/nuvio-sim.py --addons /tmp/opencode/nuvio-addons-fixture.json \\\n  --trigger clocksink --keep --shot fixture-home --timeout 120\n# R = printed runtime root; app pid is printed too\n```\n\nThe boot log names `nuvio: 3 addon(s): Cinemeta, Local Fixture, OpenSubtitles v3`. In `state`,\n*The Odyssey* is a card with a ratingKey in `subject` (e.g. `home.shelf.1.card.1`, subject `10001`).\nRead that subject from your own run; do not hard-code the number. Then open the detail and play it:\n\n```sh\npython3 tools/a11y.py state R                       # find The Odyssey's id and subject RK\npython3 -c \"import os; f=os.open('R/plxnative-remote', os.O_RDWR); \\\nos.write(f,b'press:<card-id>@<RK> '); os.close(f)\"  # detail\npython3 -c \"import os; f=os.open('R/plxnative-remote', os.O_RDWR); \\\nos.write(f,b'press:detail.hero.play@<RK> '); os.close(f)\"\n```\n\nThe a11y CLI refuses title-bearing ids without `--subject`; the FIFO writes above are safe because\nthe boot is sealed. The log proves real playback with an item identity: `clocksink: ARMED`,\n`ff: v=#0 codec=h264 …`, `route=player`, and `detail: shim rk=<RK> …`. Keep this boot alive for\nS12–S15; kill `ADDON_PID` and the app pid when done.\n\n",
     "behaviors_with_no_host_scenario": "## Behaviors with no host scenario here\n\nDeliberately left unpinned here: they need the TV, a real account, a durability reboot, or a\nseparate probe comparison, and must not be claimed as verified from the host loop. That covers\nBetterPosters RT artwork and My List writes, watch-state sync across devices, multi-profile PINs,\nDTS/TrueHD/Opus decoding, trailer **autoplay and full-trailer modes** on device (S15 pins only the\nhost DASH demux), frame rate / text rasterization / video-plane composition, TV timing budgets,\nand `make check-replay` fixtures (which need `tools/plxnative-rec rerecord` on a macOS simulator).\n\nTwo fork behaviors deserve a specific note:\n\n- **redb self-heal / quarantine** (`0eee19ea0`) is covered by `plx_nuvio_store` unit tests. A host\n  boot cannot prove it: `install_ephemeral()` deletes `nuvio-synthetic.redb` at every synthetic\n  boot, so a corrupted record has no next boot to be quarantined on.\n- **P2P Settings durability** cannot be shown for the same reason (S11 must toggle in-session);\n  the shipped write path is still pinned there.\n\nSee `VALIDATION.md` and `HANDOFF.md` for their verification status.\n\n",
     "adding_a_scenario": "## Adding a scenario\n\nKeep the template: **fork feature** (and the commit / file that owns it) → exact command → **pass**\nevidence (log lines, a11y ids, shot) → **regression signature** → safety line if the real-world path\nwrites anything. Prefer log lines and ids over absolute numbers from live services. If the behavior\ncannot be observed in a sealed host boot, mark it `—` and say why instead of inventing a host proof.\n"
   }

@@ -12,7 +12,7 @@ full bench window are listed as deferred.
 - Upstream UI fps scenes skipped: **9** (see reasons below)
 - Host smoke results: **0 PASS / 0 FAIL / 82 not run**
 - Upstream player-tier, playback and pipeline cases are **not covered** by the upstream translation (Stage 4: they need PMS/stream fixtures the in-process shim does not serve); the fork set below does pin playback through the shim (e.g. S5 playback pipeline).
-- Fork behavior scenes — the S-pins and fork checks in `tests/nuvio-fork-scenes.json`: **23** — 0 PASS / 0 FAIL / **23 not run**
+- Fork behavior scenes — the S-pins and fork checks in `tests/nuvio-fork-scenes.json`: **25** — 0 PASS / 0 FAIL / **25 not run**
 - Routine coverage uses the deterministic local Stremio addon (`tools/nuvio-fixture-addon.py`) and a loopback TMDB API/image fixture (`tools/nuvio-tmdb-fixture.py`, via `TMDB_API_BASE` / `TMDB_IMAGE_BASE`); `nuviolive` with public addons stays the one-off realism check, so routine scenes use local fixtures — except the typed-search paging pin (S21), which needs a real addon's `/search` and runs against the tracked public addon list (`public_addons: true`, live content).
 - Run the whole fork set fast with `python3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --quick` (3 parallel boots, shortened dwells; fps scenes stay serial at full length).
 - S8 (About copy), S11 (P2P switch state) and S14 (clear logo / hero plot) produce PNGs: their pass signal is partly visual and must be read from the shot, not from the event log alone.
@@ -124,7 +124,7 @@ full bench window are listed as deferred.
 |---|---|---|---|
 | `fork-source-picker` | Fork-only: Detail ▸ Sources opens a bounded, non-empty source list from the local addon. Picking a source is deliberately NOT pressed (it opens the real engine against peers). | NOT RUN |  |
 | `fork-episode-click` | Fork-only: the local addon's series has real episodes with synthetic id tt8000000:1:1; pressing its still enters playback with a genuine ratingKey. | NOT RUN |  |
-| `fork-subtitle-drill` | Fork-only: Subtitles ▸ Other languages ▸ a language ▸ a track, then REOPEN the menu. The regression is a flat 12+ row list after the pick; the pass is a compact one/two-language menu with the picked row checked. | NOT RUN |  |
+| `fork-subtitle-drill` | Fork-only: Subtitles ▸ Other languages ▸ a language ▸ a track, then REOPEN the menu. The regression is a flat 12+ row list after the pick; the pass is a compact menu with the picked track present and checked. | NOT RUN |  |
 | `fork-home-catalog-shape` | Deterministic replacement for the public-benchmark catalog: 41 shelves, 300 movies, locally generated 250x375 art with 220-character tokenized URLs. Host smoke only; the device gate stays on the real addon set. | NOT RUN |  |
 | `fork-detail-telemetry` | S10 pin: the shim's four detail phase legs are present, on a deterministic local item. | NOT RUN |  |
 | `fork-streams-retry` | Fork Nuvio: fault the fixture's /stream endpoint once so the picker offers Retry; pressing it must re-arm the fan-out and land the addon row without closing the panel. | NOT RUN |  |
@@ -141,10 +141,12 @@ full bench window are listed as deferred.
 | `sc-s15-trailer-dash` | S15: trailer card opens the player and the DASH demux starts; no track open may be refused for being off the manifest's origin (the 2026-12-07 merge confined DASH track opens to the shim's loopback origin, and the old trailer:|dash: regex stayed green while every trailer failed). A `track open failed: Aborted` is normal here: the hosted preview is superseded. | NOT RUN |  |
 | `sc-s16-fake-mode` | S16: fixed fake catalog with no public addons and no TMDB; the control that makes S1 meaningful. | NOT RUN |  |
 | `fork-show-playqueue` | S17: play S2E2 of the fixture show; the show-keyed queue must carry seven predecessors (item=8 of 12). | NOT RUN |  |
-| `fork-show-on-deck` | S18: after S2E2 is stopped, the show's detail hero names S2E3, not episode 1. | NOT RUN |  |
-| `fork-continue-grouped` | S19: two half-watched episodes of ONE show must take ONE Continue Watching card, and the card must carry the show's cover art. | NOT RUN |  |
+| `fork-show-on-deck` | S18: played episode (S2E2, rk 10025 in this fixture) stopped mid-way leaves a resume point; the show's hero names that episode (pick() prefers the in-progress row). The next-unwatched branch is unit-pinned in shim_on_deck tests. | NOT RUN |  |
+| `fork-continue-grouped` | S19: two half-watched episodes of ONE show (S2E2 then S1E1) must collapse to ONE Continue Watching card carrying the newest episode at the deck front (card.0 subject = S1E1). Other seeded shows follow behind it. | NOT RUN |  |
 | `fork-sse-parked` | S20: the shim answers the notification feed with 404 so the client parks it instead of retrying an empty 200 forever. | NOT RUN |  |
 | `fork-typed-search-paging` | S21: the Search tail reads /library/search past the 12-result preview; uses public addons because the fixture has no /search. | NOT RUN |  |
+| `fork-live-tv-tune` | Fork-only: a `tv` catalog in the installed addons becomes the Live TV lineup, and tuning a channel resolves its fixture HLS playlist into the player. The fixture serves six channels seeded from tests/fixtures/live-seed.ts; the scene opens Live TV from the nav strip, requires a non-empty lineup, tunes the first On now card and requires the playlist walk and the player. The regressions this pins are the empty lineup (mapped=0 latched definitive, hiding the pill) and a tune that resolves no playable playlist. | NOT RUN |  |
+| `fork-cast-panel` | Fork-only: the player's Cast panel opens from the Cast control (player.tab.cast) in the Info panel's place and lists the playing item's cast as player.cast.<i> cards named for their person. The regression is a Cast control with no strip behind it (episode leaves carrying no Role[], or the play read not filling TMDB roles), so the panel can never open. | NOT RUN |  |
 
 ## What 'covered' means here
 
