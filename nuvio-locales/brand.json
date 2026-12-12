@@ -98,7 +98,8 @@
       "hu": "Verzió {version}\nBuild {build}\n\nNuvio Native — a Płyń elágazása (GPL-3.0-or-later)\nEredeti kód © Gleb Linnik és közreműködők\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nPoszterek: PostersPlus (postersplus.cc).\n\nA Nuvio Native független, és nem kapcsolódik a Plexhez vagy az LG-hez.",
       "ru": "Версия {version}\nСборка {build}\n\nNuvio Native — форк Płyń (GPL-3.0-or-later)\nОригинальный код © Gleb Linnik и участники проекта\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nПостеры от PostersPlus (postersplus.cc).\n\nNuvio Native — независимое приложение, не связанное с Plex или LG.",
       "pl": "Wersja {version}\nBuild {build}\n\nNuvio Native — fork Płyń (GPL-3.0-or-later)\nOryginalny kod © Gleb Linnik i współtwórcy\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nPlakaty od PostersPlus (postersplus.cc).\n\nNuvio Native jest niezależna i nie jest powiązana z Plex ani LG.",
-      "nl": "Versie {version}\nBuild {build}\n\nNuvio Native — een fork van Płyń (GPL-3.0-or-later)\nOorspronkelijke code © Gleb Linnik en bijdragers\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nPosters van PostersPlus (postersplus.cc).\n\nNuvio Native is onafhankelijk en niet verbonden met Plex of LG."
+      "nl": "Versie {version}\nBuild {build}\n\nNuvio Native — een fork van Płyń (GPL-3.0-or-later)\nOorspronkelijke code © Gleb Linnik en bijdragers\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\nPosters van PostersPlus (postersplus.cc).\n\nNuvio Native is onafhankelijk en niet verbonden met Plex of LG.",
+      "zh": "版本 {version}\n构建 {build}\n\nNuvio Native — Płyń（原 PlxNative）的 GPL-3.0-or-later 分支\n上游 © Gleb Linnik 及贡献者\n\ngithub.com/Rofocale11/nuvio-native\n\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nwww.themoviedb.org\n\n海报由 PostersPlus 提供（postersplus.cc）。\n\nNuvio Native 是独立应用，与 Plex 或 LG 无关联。"
     },
     "settings.legal.privacy.responsible_body": {
       "en": "Nuvio Native contributors are responsible only for data this app stores locally and for optional reports you choose to share. Upstream PlxNative is © Gleb Linnik and contributors.",
@@ -112,7 +113,8 @@
       "hu": "A Nuvio Native közreműködői csak azért az adatért felelnek, amelyet ez az alkalmazás helyben tárol, és azokért az opcionális jelentésekért, amelyeket Ön megosztani dönt. Az eredeti PlxNative © Gleb Linnik és közreműködők.",
       "ru": "Участники Nuvio Native отвечают только за данные, которые приложение хранит локально, и за дополнительные отчёты, которые вы решаете отправить. Оригинальный PlxNative © Gleb Linnik и участники.",
       "pl": "Współtwórcy Nuvio Native odpowiadają tylko za dane przechowywane lokalnie przez tę aplikację oraz za opcjonalne raporty, które zdecydujesz się udostępnić. Oryginalny PlxNative to © Gleb Linnik i współtwórcy.",
-      "nl": "De bijdragers van Nuvio Native zijn alleen verantwoordelijk voor de gegevens die deze app lokaal opslaat en voor de optionele rapporten die je besluit te delen. Het oorspronkelijke PlxNative is © Gleb Linnik en bijdragers."
+      "nl": "De bijdragers van Nuvio Native zijn alleen verantwoordelijk voor de gegevens die deze app lokaal opslaat en voor de optionele rapporten die je besluit te delen. Het oorspronkelijke PlxNative is © Gleb Linnik en bijdragers.",
+      "zh": "Nuvio Native 贡献者仅对本应用在本地存储的数据以及你选择分享的可选报告负责。上游 PlxNative 的版权归 © Gleb Linnik 及贡献者所有。"
     },
     "settings.legal.privacy.plex_body": {
       "en": "Nuvio Native uses your Nuvio account and the Stremio addons you configure. Metadata and artwork come from TMDB and PostersPlus. Your account provider handles the data sent to it; this app's developer does not receive it.",
@@ -126,7 +128,8 @@
       "hu": "A Nuvio Native a Nuvio-fiókodat és a beállított Stremio-kiegészítőket használja. A metaadatok és képek a TMDB-ről és a PostersPlusről származnak. A fiókod szolgáltatója kezeli a neki küldött adatokat; az alkalmazás fejlesztője nem kapja meg őket.",
       "ru": "Nuvio Native использует вашу учётную запись Nuvio и настроенные вами надстройки Stremio. Метаданные и изображения поступают от TMDB и PostersPlus. Поставщик вашей учётной записи обрабатывает отправленные ему данные; разработчик этого приложения их не получает.",
       "pl": "Nuvio Native korzysta z Twojego konta Nuvio i skonfigurowanych dodatków Stremio. Metadane i grafiki pochodzą z TMDB i PostersPlus. Dostawca Twojego konta przetwarza wysyłane do niego dane; twórca tej aplikacji ich nie otrzymuje.",
-      "nl": "Nuvio Native gebruikt je Nuvio-account en de Stremio-addons die je instelt. Metagegevens en afbeeldingen komen van TMDB en PostersPlus. Je accountprovider verwerkt de gegevens die het ontvangt; de ontwikkelaar van deze app ontvangt ze niet."
+      "nl": "Nuvio Native gebruikt je Nuvio-account en de Stremio-addons die je instelt. Metagegevens en afbeeldingen komen van TMDB en PostersPlus. Je accountprovider verwerkt de gegevens die het ontvangt; de ontwikkelaar van deze app ontvangt ze niet.",
+      "zh": "Nuvio Native 使用你的 Nuvio 账户以及你配置的 Stremio 插件。元数据和图片来自 TMDB 和 PostersPlus。你的账户提供商处理发送给它的数据；本应用的开发者不会收到这些数据。"
     },
     "settings.legal.privacy.servers_body": {
       "en": "To browse and play streams, Nuvio Native talks to the addons you configured. Those addon operators handle the requests; this app's developer does not receive them.",
@@ -140,7 +143,8 @@
       "hu": "A streamek böngészéséhez és lejátszásához a Nuvio Native a beállított kiegészítőkkel kommunikál. Azok üzemeltetői kezelik a kéréseket; az alkalmazás fejlesztője nem kapja meg őket.",
       "ru": "Для просмотра и воспроизведения потоков Nuvio Native обращается к настроенным вами надстройкам. Их операторы обрабатывают запросы; разработчик этого приложения их не получает.",
       "pl": "Aby przeglądać i odtwarzać strumienie, Nuvio Native komunikuje się ze skonfiguranymi dodatkami. Ich operatorzy obsługują żądania; twórca tej aplikacji ich nie otrzymuje.",
-      "nl": "Om streams te doorzoeken en af te spelen communiceert Nuvio Native met de addons die je hebt ingesteld. Hun exploitanten verwerken de verzoeken; de ontwikkelaar van deze app ontvangt ze niet."
+      "nl": "Om streams te doorzoeken en af te spelen communiceert Nuvio Native met de addons die je hebt ingesteld. Hun exploitanten verwerken de verzoeken; de ontwikkelaar van deze app ontvangt ze niet.",
+      "zh": "为了浏览和播放流，Nuvio Native 会与你配置的插件通信。这些插件的运营者处理相关请求；本应用的开发者不会收到它们。"
     },
     "settings.legal.privacy.contact_body": "Privacy questions: github.com/Rofocale11/nuvio-native/issues",
     "settings.legal.trademarks.body": {
@@ -155,7 +159,8 @@
       "hu": "A TMDB és a TMDB logó a The Movie Database védjegyei. A PostersPlus egy harmadik féltől származó poszterszolgáltatás. Az LG és a webOS az LG Electronics Inc. védjegyei.\n\nA Nuvio Native a PlxNative független, nem hivatalos elágazása (GPL-3.0-or-later, © Gleb Linnik és közreműködők). Nem kapcsolódik a Plex, Inc.-hez, az LG Electronics Inc.-hez vagy a The Movie Database-hez, és nem is támogatják, illetve szponzorálják.",
       "ru": "TMDB и логотип TMDB являются товарными знаками The Movie Database. PostersPlus — сторонний сервис постеров. LG и webOS являются товарными знаками LG Electronics Inc.\n\nNuvio Native — независимый неофициальный форк PlxNative (GPL-3.0-or-later, © Gleb Linnik и участники). Он не связан с Plex, Inc., LG Electronics Inc. или The Movie Database и не одобрен ими.",
       "pl": "TMDB i logo TMDB są znakami towarowymi The Movie Database. PostersPlus to zewnętrzna usługa plakatowa. LG i webOS są znakami towarowymi LG Electronics Inc.\n\nNuvio Native jest niezależnym, nieoficjalnym forkiem PlxNative (GPL-3.0-or-later, © Gleb Linnik i współtwórcy). Nie jest powiązana z Plex, Inc., LG Electronics Inc. ani The Movie Database, nie jest przez nie popierana ani sponsorowana.",
-      "nl": "TMDB en het TMDB-logo zijn handelsmerken van The Movie Database. PostersPlus is een posterservice van een derde partij. LG en webOS zijn handelsmerken van LG Electronics Inc.\n\nNuvio Native is een onafhankelijke, officieuze fork van PlxNative (GPL-3.0-or-later, © Gleb Linnik en bijdragers). Het is niet verbonden met, goedgekeurd door of gesponsord door Plex, Inc., LG Electronics Inc. of The Movie Database."
+      "nl": "TMDB en het TMDB-logo zijn handelsmerken van The Movie Database. PostersPlus is een posterservice van een derde partij. LG en webOS zijn handelsmerken van LG Electronics Inc.\n\nNuvio Native is een onafhankelijke, officieuze fork van PlxNative (GPL-3.0-or-later, © Gleb Linnik en bijdragers). Het is niet verbonden met, goedgekeurd door of gesponsord door Plex, Inc., LG Electronics Inc. of The Movie Database.",
+      "zh": "TMDB 和 TMDB 徽标是 The Movie Database 的商标。PostersPlus 是第三方海报服务。LG 和 webOS 是 LG Electronics Inc. 的商标。\n\nNuvio Native 是 PlxNative（GPL-3.0-or-later，© Gleb Linnik 及贡献者）的独立、非官方分支。它与 Plex, Inc.、LG Electronics Inc. 或 The Movie Database 无关联，也未获其认可或赞助。"
     },
     "settings.legal.contact.body": {
       "en": "Privacy questions may be opened as an issue at github.com/Rofocale11/nuvio-native/issues.\n\nSecurity vulnerabilities may be reported privately through GitHub Security Advisories for Rofocale11/nuvio-native. Please do not include account tokens, addon URLs or personal media information in a report.",
@@ -169,7 +174,8 @@
       "hu": "A magánélettel kapcsolatos kérdéseket issue-ként lehet feltenni a github.com/Rofocale11/nuvio-native/issues oldalon.\n\nA biztonsági sebezhetőségeket privát módon lehet jelenteni a Rofocale11/nuvio-native GitHub Security Advisories szolgáltatásán. Kérjük, ne adjon meg fiókokat, kiegészítő URL-eket vagy személyes adatokat a jelentésben.",
       "ru": "Вопросы о конфиденциальности можно отправить как issue на github.com/Rofocale11/nuvio-native/issues.\n\nУязвимости безопасности можно сообщить приватно через GitHub Security Advisories для Rofocale11/nuvio-native. Не включайте в отчёт токены учётной записи, адреса надстроек или личную информацию.",
       "pl": "Pytania o prywatność można zgłosić jako issue na github.com/Rofocale11/nuvio-native/issues.\n\nLuki w zabezpieczeniach można zgłosić prywatnie przez GitHub Security Advisories dla Rofocale11/nuvio-native. Nie umieszczaj w raporcie tokenów konta, adresów dodatków ani danych osobowych.",
-      "nl": "Privacyvragen kunnen als issue worden geopend op github.com/Rofocale11/nuvio-native/issues.\n\nBeveiligingskwetsbaarheden kunnen privé worden gemeld via GitHub Security Advisories voor Rofocale11/nuvio-native. Neem geen accounttokens, addon-URL's of persoonlijke informatie op in een rapport."
+      "nl": "Privacyvragen kunnen als issue worden geopend op github.com/Rofocale11/nuvio-native/issues.\n\nBeveiligingskwetsbaarheden kunnen privé worden gemeld via GitHub Security Advisories voor Rofocale11/nuvio-native. Neem geen accounttokens, addon-URL's of persoonlijke informatie op in een rapport.",
+      "zh": "隐私问题可通过 github.com/Rofocale11/nuvio-native/issues 提交。\n\n安全漏洞可通过 Rofocale11/nuvio-native 的 GitHub Security Advisories 私下报告。报告中请勿包含账户令牌、插件 URL 或个人媒体信息。"
     },
     "settings.legal.opensource.body": {
       "en": "Nuvio Native is a fork of PlxNative, licensed GPL-3.0-or-later. Upstream copyright (c) 2026 Gleb Linnik and contributors is preserved; fork changes are © Nuvio Native contributors. You may modify and redistribute under these terms. There is no warranty, to the extent permitted by law.\n\nThird-party components retain their own licences. The package includes THIRD-PARTY-NOTICES.md and licence texts for the Rust runtime and crates, FFmpeg, Sentry Native, libunwind, NanoSVG, fonts and icons. Torrent playback uses the seedpipe engine (Apache-2.0; see THIRD-PARTY-NOTICES.md §2.9).",
@@ -183,7 +189,8 @@
       "hu": "A Nuvio Native a PlxNative GPL-3.0-or-later licenciájú elágazása. Az eredeti szerzői jog (c) 2026 Gleb Linnik és közreműködők megmarad; az elágazás módosításai © a Nuvio Native közreműködői. E feltételek mellett módosíthatja és terjesztheti. A jogszabályok által lehetővé tett mértékben nincs garancia.\n\nA harmadik féltől származó összetevők saját licenceiket tartják meg. A csomag tartalmazza a THIRD-PARTY-NOTICES.md-t és a Rust, FFmpeg, Sentry Native, libunwind, NanoSVG, betűkészletek és ikonok licencszövegeit.",
       "ru": "Nuvio Native — форк PlxNative под лицензией GPL-3.0-or-later. Оригинальное авторское право (c) 2026 Gleb Linnik и участники сохранено; изменения форка © участники Nuvio Native. Вы можете изменять и распространять его на этих условиях. Гарантий нет, насколько это допускает закон.\n\nСторонние компоненты сохраняют свои лицензии. Пакет содержит THIRD-PARTY-NOTICES.md и тексты лицензий Rust, FFmpeg, Sentry Native, libunwind, NanoSVG, шрифтов и иконок.",
       "pl": "Nuvio Native to fork PlxNative na licencji GPL-3.0-or-later. Oryginalne prawa autorskie (c) 2026 Gleb Linnik i współtwórcy zostają zachowane; zmiany w forku są © współtwórców Nuvio Native. Możesz go modyfikować i rozpowszechniać na tych warunkach. Nie ma gwarancji, w zakresie dozwolonym przez prawo.\n\nKomponenty stron trzecich zachowują własne licencje. Pakiet zawiera THIRD-PARTY-NOTICES.md oraz teksty licencji Rust, FFmpeg, Sentry Native, libunwind, NanoSVG, czcionek i ikon.",
-      "nl": "Nuvio Native is een fork van PlxNative onder GPL-3.0-or-later. Het oorspronkelijke auteursrecht (c) 2026 Gleb Linnik en bijdragers blijft behouden; de wijzigingen in de fork zijn © bijdragers van Nuvio Native. Je mag het onder deze voorwaarden wijzigen en verspreiden. Er is geen garantie, voor zover de wet dit toestaat.\n\nOnderdelen van derden behouden hun eigen licenties. Het pakket bevat THIRD-PARTY-NOTICES.md en de licentieteksten voor Rust, FFmpeg, Sentry Native, libunwind, NanoSVG, lettertypen en pictogrammen."
+      "nl": "Nuvio Native is een fork van PlxNative onder GPL-3.0-or-later. Het oorspronkelijke auteursrecht (c) 2026 Gleb Linnik en bijdragers blijft behouden; de wijzigingen in de fork zijn © bijdragers van Nuvio Native. Je mag het onder deze voorwaarden wijzigen en verspreiden. Er is geen garantie, voor zover de wet dit toestaat.\n\nOnderdelen van derden behouden hun eigen licenties. Het pakket bevat THIRD-PARTY-NOTICES.md en de licentieteksten voor Rust, FFmpeg, Sentry Native, libunwind, NanoSVG, lettertypen en pictogrammen.",
+      "zh": "Nuvio Native 是 PlxNative 的分支，采用 GPL-3.0-or-later 许可。保留上游版权 (c) 2026 Gleb Linnik 及贡献者；分支更改的版权归 © Nuvio Native 贡献者所有。你可以在这些条款下修改和再分发。在适用法律允许的范围内，本软件不提供任何担保。\n\n第三方组件保留其各自的许可证。软件包包含 THIRD-PARTY-NOTICES.md，以及 Rust 运行时和 crate、FFmpeg、Sentry Native、libunwind、NanoSVG、字体和图标的许可证文本。种子下载播放使用 seedpipe 引擎（Apache-2.0；见 THIRD-PARTY-NOTICES.md §2.9）。"
     },
     "settings.consent.delete_scope": {
       "en": "This signs out and removes Nuvio Native data stored on this television. It does not delete data already sent to your Nuvio account, Sentry or PostHog.",
@@ -197,7 +204,8 @@
       "hu": "Ez kijelentkeztet, és eltávolítja a Nuvio Native ezen a televízión tárolt adatait. Nem törli a Nuvio-fiókodhoz, a Sentryhez vagy a PostHoghoz már elküldött adatokat.",
       "ru": "Это выход из учётной записи и удаление данных Nuvio Native на этом телевизоре. Данные, уже отправленные в вашу учётную запись Nuvio, Sentry или PostHog, не удаляются.",
       "pl": "To wylogowuje i usuwa dane Nuvio Native przechowywane na tym telewizorze. Nie usuwa danych już wysłanych do Twojego konta Nuvio, Sentry ani PostHog.",
-      "nl": "Hiermee word je uitgelogd en worden de Nuvio Native-gegevens op deze tv verwijderd. Gegevens die al naar je Nuvio-account, Sentry of PostHog zijn verstuurd, worden niet verwijderd."
+      "nl": "Hiermee word je uitgelogd en worden de Nuvio Native-gegevens op deze tv verwijderd. Gegevens die al naar je Nuvio-account, Sentry of PostHog zijn verstuurd, worden niet verwijderd.",
+      "zh": "这将退出登录并移除此电视上存储的 Nuvio Native 数据。它不会删除已发送到你的 Nuvio 账户、Sentry 或 PostHog 的数据。"
     },
     "browse.home.failed": {
       "en": "Can’t reach your addons",
@@ -211,7 +219,8 @@
       "hu": "A kiegészítők nem érhetők el",
       "ru": "Не удалось подключиться к вашим надстройкам",
       "pl": "Nie można połączyć się z Twoimi dodatkami",
-      "nl": "Je addons zijn niet bereikbaar"
+      "nl": "Je addons zijn niet bereikbaar",
+      "zh": "无法连接到你的插件"
     },
     "browse.diagnostics.plex_pass": "{version} · Nuvio",
     "browse.diagnostics.no_plex_pass": "{version}",
@@ -228,7 +237,8 @@
       "hu": "Az Auto a Dolby Visiont használja, ha a TV támogatja. A Ki a HDR10 réteget játssza le. A HDR10 réteg nélküli fájlok lehet, hogy nem játszhatók le.",
       "ru": "Авто использует Dolby Vision, если телевизор его поддерживает. Выкл воспроизводит слой HDR10. Файлы без слоя HDR10 могут не воспроизводиться.",
       "pl": "Auto używa Dolby Vision, gdy telewizor go obsługuje. Wyłącz odtwarza warstwę HDR10. Pliki bez warstwy HDR10 mogą się nie odtwarzać.",
-      "nl": "Auto gebruikt Dolby Vision als de tv dit ondersteunt. Uit speelt de HDR10-laag af. Bestanden zonder HDR10-laag worden mogelijk niet afgespeeld."
+      "nl": "Auto gebruikt Dolby Vision als de tv dit ondersteunt. Uit speelt de HDR10-laag af. Bestanden zonder HDR10-laag worden mogelijk niet afgespeeld.",
+      "zh": "自动会在电视支持时使用 Dolby Vision。关闭则播放 HDR10 层。没有 HDR10 层的文件可能无法播放。"
     },
     "settings.detail_autoplay.detail": {
       "en": "Play trailers automatically on a title page.",
@@ -244,7 +254,8 @@
       "pl": "Automatycznie odtwarzaj zwiastuny na stronie tytułu.",
       "nl": "Speel trailers automatisch af op een titelpagina.",
       "hr": "Automatski reproduciraj najave na stranici naslova.",
-      "sq": "Luaj automatikisht trailerat në faqen e titullit."
+      "sq": "Luaj automatikisht trailerat në faqen e titullit.",
+      "zh": "在影片详情页自动播放预告片。"
     },
     "widgets.menu.quality_converted_note": {
       "en": "This video needs conversion to play here.",
@@ -259,7 +270,8 @@
       "ru": "Нужно преобразование видео.",
       "pl": "Ten film wymaga konwersji.",
       "nl": "Deze video moet worden omgezet.",
-      "hr": "Video zahtijeva konverziju."
+      "hr": "Video zahtijeva konverziju.",
+      "zh": "此视频需要转换才能在此播放。"
     },
     "widgets.tracks.enh_note_burn": "Subtitles stay on. The picture may look a little softer.",
     "widgets.tracks.enh_reason_not_analyzed": "Not ready for this video yet.",
@@ -269,7 +281,8 @@
     "settings.libraries.more": "Catalogs you leave out stay available on your other devices.",
     "settings.hud.newer_format": {
       "be": "Патрэбна новейшая версія",
-      "ca": "Cal una versió més recent"
+      "ca": "Cal una versió més recent",
+      "zh": "需要更新版本的 Nuvio Native"
     },
     "settings.language.restart_hint": {
       "es": "Mantén {key} para cerrar y reabrir la app.",
@@ -279,16 +292,20 @@
       "pl": "Przytrzymaj {key}, aby zamknąć i otworzyć program.",
       "nl": "Houd {key} ingedrukt om de app te herstarten.",
       "hr": "Držite {key} za ponovno pokretanje.",
-      "sq": "Mbani {key} për ta mbyllur dhe rihapur aplikacionin."
+      "sq": "Mbani {key} për ta mbyllur dhe rihapur aplikacionin.",
+      "zh": "按住 {key} 关闭并重新打开应用。"
     },
     "browse.auth.plaintext_remote": {
-      "fr": "Nuvio n’a répondu que sans chiffrement, depuis un autre réseau. Vérifiez l’accès à distance."
+      "fr": "Nuvio n’a répondu que sans chiffrement, depuis un autre réseau. Vérifiez l’accès à distance.",
+      "zh": "你的插件仅在另一网络以未加密方式响应。请检查其设置中的远程访问。"
     },
     "browse.auth.insecure": {
-      "nl": "Je Nuvio-server is gevonden, maar niet via HTTPS bereikbaar. Controleer de beveiligde verbinding en probeer opnieuw."
+      "nl": "Je Nuvio-server is gevonden, maar niet via HTTPS bereikbaar. Controleer de beveiligde verbinding en probeer opnieuw.",
+      "zh": "已找到你的插件，但无法通过 HTTPS 安全连接。请检查网络连接。"
     },
     "settings.playback.receiver_audio": {
-      "en": "Receiver passthrough"
+      "en": "Receiver passthrough",
+      "zh": "接收器直通"
     },
     "settings.playback.receiver_audio.copy": {
       "en": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
@@ -304,7 +321,8 @@
       "pl": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
       "nl": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
       "hr": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
-      "sq": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes."
+      "sq": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
+      "zh": "默认关闭。DTS 5.1 核心：webOS 5/6 的 ARC 或光纤。高码率 eARC：已获取 root 权限且启用 earc_route 的 webOS 6 上的 DTS-HD MA、DTS:X 和 TrueHD，回退到 DTS 5.1 核心。声音输出更改后会停止并重新打开。"
     }
   },
   "add": {
@@ -314,7 +332,8 @@
       "ca": "Skip Recap", "fr": "Skip Recap", "it": "Skip Recap",
       "pt": "Skip Recap", "de": "Skip Recap", "hu": "Skip Recap",
       "ru": "Skip Recap", "pl": "Skip Recap", "nl": "Skip Recap",
-      "hr": "Skip Recap", "sq": "Skip Recap"
+      "hr": "Skip Recap", "sq": "Skip Recap",
+      "zh": "Skip Recap"
     },
     "widgets.watch.recap": {
       "description": "Cancellation action for the automatic recap skip prompt: keep watching the recap. Deliberately the same English copy in every language.",
@@ -322,7 +341,8 @@
       "ca": "Watch Recap", "fr": "Watch Recap", "it": "Watch Recap",
       "pt": "Watch Recap", "de": "Watch Recap", "hu": "Watch Recap",
       "ru": "Watch Recap", "pl": "Watch Recap", "nl": "Watch Recap",
-      "hr": "Watch Recap", "sq": "Watch Recap"
+      "hr": "Watch Recap", "sq": "Watch Recap",
+      "zh": "Watch Recap"
     },
     "settings.addons.sync": {
       "description": "Settings > Addons action row: pull the Nuvio cloud addon list and refresh the catalogs.",
@@ -330,7 +350,8 @@
       "ca": "Sincronitza addons", "fr": "Synchroniser les addons", "it": "Sincronizza addon",
       "pt": "Sincronizar addons", "de": "Addons synchronisieren", "hu": "Addonok szinkronizálása",
       "ru": "Синхронизировать дополнения", "pl": "Synchronizuj dodatki", "nl": "Addons synchroniseren",
-      "hr": "Sinkroniziraj dodatke", "sq": "Sync addons"
+      "hr": "Sinkroniziraj dodatke", "sq": "Sync addons",
+      "zh": "同步插件"
     },
     "settings.addons.syncing": {
       "description": "Settings > Addons action row while the cloud addon pull is in flight.",
@@ -338,163 +359,190 @@
       "ca": "Sincronitzant addons…", "fr": "Synchronisation des addons…", "it": "Sincronizzazione addon…",
       "pt": "Sincronizando addons…", "de": "Addons werden synchronisiert…", "hu": "Addonok szinkronizálása…",
       "ru": "Синхронизация дополнений…", "pl": "Synchronizowanie dodatków…", "nl": "Addons synchroniseren…",
-      "hr": "Sinkroniziranje dodataka…", "sq": "Syncing addons…"
+      "hr": "Sinkroniziranje dodataka…", "sq": "Syncing addons…",
+      "zh": "正在同步插件…"
     },
     "nuvio.profiles.delete_again": {
       "description": "The armed Delete row asks for a second press before removing a Nuvio profile.",
       "en": "Press again", "es": "Pulsa de nuevo", "be": "Націсніце яшчэ раз",
       "ca": "Press again", "fr": "Press again", "it": "Press again", "pt": "Press again",
-      "de": "Press again", "hu": "Press again", "ru": "Press again", "pl": "Press again", "nl": "Press again", "hr": "Press again", "sq": "Press again"
+      "de": "Press again", "hu": "Press again", "ru": "Press again", "pl": "Press again", "nl": "Press again", "hr": "Press again", "sq": "Press again",
+      "zh": "再次按下"
     },
     "nuvio.profiles.detail": {
       "description": "Settings row sentence and page subtitle for Nuvio Native profile management: what the page is for. Switching profiles happens on the Who's watching picker, not here.",
       "en": "Add, rename and lock profiles", "es": "Añade, renombra y bloquea perfiles", "be": "Дадайце, перайначуйце і заблакуйце профілі",
       "ca": "Add, rename and lock profiles", "fr": "Add, rename and lock profiles", "it": "Add, rename and lock profiles", "pt": "Add, rename and lock profiles",
-      "de": "Add, rename and lock profiles", "hu": "Add, rename and lock profiles", "ru": "Add, rename and lock profiles", "pl": "Add, rename and lock profiles", "nl": "Add, rename and lock profiles", "hr": "Add, rename and lock profiles", "sq": "Add, rename and lock profiles"
+      "de": "Add, rename and lock profiles", "hu": "Add, rename and lock profiles", "ru": "Add, rename and lock profiles", "pl": "Add, rename and lock profiles", "nl": "Add, rename and lock profiles", "hr": "Add, rename and lock profiles", "sq": "Add, rename and lock profiles",
+      "zh": "添加、重命名和锁定个人资料"
     },
     "nuvio.profiles.add": {
       "description": "Nuvio profile management row.",
       "en": "Add profile", "es": "Añadir perfil", "be": "Дадаць профіль",
       "ca": "Add profile", "fr": "Add profile", "it": "Add profile", "pt": "Add profile",
-      "de": "Add profile", "hu": "Add profile", "ru": "Add profile", "pl": "Add profile", "nl": "Add profile", "hr": "Add profile", "sq": "Add profile"
+      "de": "Add profile", "hu": "Add profile", "ru": "Add profile", "pl": "Add profile", "nl": "Add profile", "hr": "Add profile", "sq": "Add profile",
+      "zh": "添加个人资料"
     },
     "nuvio.profiles.rename": {
       "description": "Nuvio profile management row: edit the selected profile's name.",
       "en": "Rename", "es": "Renombrar", "be": "Перайменаваць",
       "ca": "Rename", "fr": "Rename", "it": "Rename", "pt": "Rename",
-      "de": "Rename", "hu": "Rename", "ru": "Rename", "pl": "Rename", "nl": "Rename", "hr": "Rename", "sq": "Rename"
+      "de": "Rename", "hu": "Rename", "ru": "Rename", "pl": "Rename", "nl": "Rename", "hr": "Rename", "sq": "Rename",
+      "zh": "重命名"
     },
     "nuvio.profiles.avatar": {
       "description": "Nuvio profile management row: open the avatar picker for the selected profile.",
       "en": "Avatar", "es": "Avatar", "be": "Аватар",
       "ca": "Avatar", "fr": "Avatar", "it": "Avatar", "pt": "Avatar",
-      "de": "Avatar", "hu": "Avatar", "ru": "Avatar", "pl": "Avatar", "nl": "Avatar", "hr": "Avatar", "sq": "Avatar"
+      "de": "Avatar", "hu": "Avatar", "ru": "Avatar", "pl": "Avatar", "nl": "Avatar", "hr": "Avatar", "sq": "Avatar",
+      "zh": "头像"
     },
     "nuvio.profiles.primary": {
       "description": "Nuvio profile management toggle: this profile shares the main profile's addons.",
       "en": "Share main addons", "es": "Compartir addons principales", "be": "Выкарыстоўваць асноўныя дадаткі",
       "ca": "Share main addons", "fr": "Share main addons", "it": "Share main addons", "pt": "Share main addons",
-      "de": "Share main addons", "hu": "Share main addons", "ru": "Share main addons", "pl": "Share main addons", "nl": "Share main addons", "hr": "Share main addons", "sq": "Share main addons"
+      "de": "Share main addons", "hu": "Share main addons", "ru": "Share main addons", "pl": "Share main addons", "nl": "Share main addons", "hr": "Share main addons", "sq": "Share main addons",
+      "zh": "共享主个人资料的插件"
     },
     "nuvio.profiles.pin_set": {
       "description": "Nuvio profile management row: create or change this TV's PIN for the selected profile.",
       "en": "Set TV PIN", "es": "Establecer PIN de TV", "be": "Устанавіць PIN ТБ",
       "ca": "Set TV PIN", "fr": "Set TV PIN", "it": "Set TV PIN", "pt": "Set TV PIN",
-      "de": "Set TV PIN", "hu": "Set TV PIN", "ru": "Set TV PIN", "pl": "Set TV PIN", "nl": "Set TV PIN", "hr": "Set TV PIN", "sq": "Set TV PIN"
+      "de": "Set TV PIN", "hu": "Set TV PIN", "ru": "Set TV PIN", "pl": "Set TV PIN", "nl": "Set TV PIN", "hr": "Set TV PIN", "sq": "Set TV PIN",
+      "zh": "设置电视 PIN"
     },
     "nuvio.profiles.pin_clear": {
       "description": "Nuvio profile management row: remove this TV's PIN for the selected profile.",
       "en": "Clear TV PIN", "es": "Quitar PIN de TV", "be": "Выдаліць PIN ТБ",
       "ca": "Clear TV PIN", "fr": "Clear TV PIN", "it": "Clear TV PIN", "pt": "Clear TV PIN",
-      "de": "Clear TV PIN", "hu": "Clear TV PIN", "ru": "Clear TV PIN", "pl": "Clear TV PIN", "nl": "Clear TV PIN", "hr": "Clear TV PIN", "sq": "Clear TV PIN"
+      "de": "Clear TV PIN", "hu": "Clear TV PIN", "ru": "Clear TV PIN", "pl": "Clear TV PIN", "nl": "Clear TV PIN", "hr": "Clear TV PIN", "sq": "Clear TV PIN",
+      "zh": "清除电视 PIN"
     },
     "nuvio.profiles.pin_current": {
       "description": "Prompt while a locked TV profile asks for its current PIN before a change.",
       "en": "Enter current PIN", "es": "Introduce el PIN actual", "be": "Увядзіце цяперашні PIN",
       "ca": "Enter current PIN", "fr": "Enter current PIN", "it": "Enter current PIN", "pt": "Enter current PIN",
-      "de": "Enter current PIN", "hu": "Enter current PIN", "ru": "Enter current PIN", "pl": "Enter current PIN", "nl": "Enter current PIN", "hr": "Enter current PIN", "sq": "Enter current PIN"
+      "de": "Enter current PIN", "hu": "Enter current PIN", "ru": "Enter current PIN", "pl": "Enter current PIN", "nl": "Enter current PIN", "hr": "Enter current PIN", "sq": "Enter current PIN",
+      "zh": "输入当前 PIN"
     },
     "nuvio.profiles.forgot_pin": {
       "description": "Nuvio profile management row: recover a forgotten TV PIN by approving the QR sign-in on the owner's phone.",
       "en": "Forgot PIN? Scan QR", "es": "¿Olvidó el PIN? Escanee QR", "be": "Забылі PIN? Сканіруйце QR",
       "ca": "Forgot PIN? Scan QR", "fr": "Forgot PIN? Scan QR", "it": "Forgot PIN? Scan QR", "pt": "Forgot PIN? Scan QR",
-      "de": "Forgot PIN? Scan QR", "hu": "Forgot PIN? Scan QR", "ru": "Forgot PIN? Scan QR", "pl": "Forgot PIN? Scan QR", "nl": "Forgot PIN? Scan QR", "hr": "Forgot PIN? Scan QR", "sq": "Forgot PIN? Scan QR"
+      "de": "Forgot PIN? Scan QR", "hu": "Forgot PIN? Scan QR", "ru": "Forgot PIN? Scan QR", "pl": "Forgot PIN? Scan QR", "nl": "Forgot PIN? Scan QR", "hr": "Forgot PIN? Scan QR", "sq": "Forgot PIN? Scan QR",
+      "zh": "忘记 PIN？扫描二维码"
     },
     "nuvio.profiles.section_edit": {
       "description": "Section header over the rows that edit the selected Nuvio profile's name and TV PIN.",
       "en": "Edit selected profile", "es": "Editar perfil seleccionado", "be": "Рэдагаваць выбраны профіль",
       "ca": "Edit selected profile", "fr": "Edit selected profile", "it": "Edit selected profile", "pt": "Edit selected profile",
-      "de": "Edit selected profile", "hu": "Edit selected profile", "ru": "Edit selected profile", "pl": "Edit selected profile", "nl": "Edit selected profile", "hr": "Edit selected profile", "sq": "Edit selected profile"
+      "de": "Edit selected profile", "hu": "Edit selected profile", "ru": "Edit selected profile", "pl": "Edit selected profile", "nl": "Edit selected profile", "hr": "Edit selected profile", "sq": "Edit selected profile",
+      "zh": "编辑所选个人资料"
     },
     "nuvio.profiles.section_profiles": {
       "description": "Section header over the Nuvio profile list.",
       "en": "Profiles", "es": "Perfiles", "be": "Профілі",
       "ca": "Profiles", "fr": "Profiles", "it": "Profiles", "pt": "Profiles",
-      "de": "Profiles", "hu": "Profiles", "ru": "Profiles", "pl": "Profiles", "nl": "Profiles", "hr": "Profiles", "sq": "Profiles"
+      "de": "Profiles", "hu": "Profiles", "ru": "Profiles", "pl": "Profiles", "nl": "Profiles", "hr": "Profiles", "sq": "Profiles",
+      "zh": "个人资料"
     },
     "nuvio.profiles.section_manage": {
       "description": "Section header over the rows that manage the selected Nuvio profile (add, avatar, addons, PIN recovery, delete).",
       "en": "Manage", "es": "Gestionar", "be": "Кіраванне",
       "ca": "Manage", "fr": "Manage", "it": "Manage", "pt": "Manage",
-      "de": "Manage", "hu": "Manage", "ru": "Manage", "pl": "Manage", "nl": "Manage", "hr": "Manage", "sq": "Manage"
+      "de": "Manage", "hu": "Manage", "ru": "Manage", "pl": "Manage", "nl": "Manage", "hr": "Manage", "sq": "Manage",
+      "zh": "管理"
     },
     "nuvio.profiles.loading": {
       "description": "Read-out shown on the profile management page while the roster has not loaded; writes stay disabled until it does.",
       "en": "Profiles not loaded yet", "es": "Los perfiles aún no se han cargado", "be": "Профілі яшчэ не загружаны",
       "ca": "Profiles not loaded yet", "fr": "Profiles not loaded yet", "it": "Profiles not loaded yet", "pt": "Profiles not loaded yet",
-      "de": "Profiles not loaded yet", "hu": "Profiles not loaded yet", "ru": "Profiles not loaded yet", "pl": "Profiles not loaded yet", "nl": "Profiles not loaded yet", "hr": "Profiles not loaded yet", "sq": "Profiles not loaded yet"
+      "de": "Profiles not loaded yet", "hu": "Profiles not loaded yet", "ru": "Profiles not loaded yet", "pl": "Profiles not loaded yet", "nl": "Profiles not loaded yet", "hr": "Profiles not loaded yet", "sq": "Profiles not loaded yet",
+      "zh": "个人资料尚未加载"
     },
     "nuvio.profiles.in_use": {
       "description": "Trailing read-out marking the Nuvio profile currently seated on this TV.",
       "en": "In use", "es": "En uso", "be": "Выкарыстоўваецца",
       "ca": "In use", "fr": "In use", "it": "In use", "pt": "In use",
-      "de": "In use", "hu": "In use", "ru": "In use", "pl": "In use", "nl": "In use", "hr": "In use", "sq": "In use"
+      "de": "In use", "hu": "In use", "ru": "In use", "pl": "In use", "nl": "In use", "hr": "In use", "sq": "In use",
+      "zh": "使用中"
     },
     "nuvio.profiles.no_pin": {
       "description": "Trailing read-out on the disabled Clear TV PIN and Forgot PIN rows: there is no PIN on the selected profile to clear or recover.",
       "en": "No PIN set", "es": "Sin PIN", "be": "PIN не ўсталяваны",
       "ca": "No PIN set", "fr": "No PIN set", "it": "No PIN set", "pt": "No PIN set",
-      "de": "No PIN set", "hu": "No PIN set", "ru": "No PIN set", "pl": "No PIN set", "nl": "No PIN set", "hr": "No PIN set", "sq": "No PIN set"
+      "de": "No PIN set", "hu": "No PIN set", "ru": "No PIN set", "pl": "No PIN set", "nl": "No PIN set", "hr": "No PIN set", "sq": "No PIN set",
+      "zh": "未设置 PIN"
     },
     "nuvio.profiles.delete_seated": {
       "description": "Trailing read-out on the disabled Delete row when the selected profile is the one in use on this TV.",
       "en": "Switch first", "es": "Cambie primero", "be": "Спачатку пераключыцеся",
       "ca": "Switch first", "fr": "Switch first", "it": "Switch first", "pt": "Switch first",
-      "de": "Switch first", "hu": "Switch first", "ru": "Switch first", "pl": "Switch first", "nl": "Switch first", "hr": "Switch first", "sq": "Switch first"
+      "de": "Switch first", "hu": "Switch first", "ru": "Switch first", "pl": "Switch first", "nl": "Switch first", "hr": "Switch first", "sq": "Switch first",
+      "zh": "请先切换"
     },
     "nuvio.profiles.delete_question": {
       "description": "Title of the confirmation alert before a Nuvio profile is deleted.",
       "en": "Delete this profile?", "es": "¿Eliminar este perfil?", "be": "Выдаліць гэты профіль?",
       "ca": "Delete this profile?", "fr": "Delete this profile?", "it": "Delete this profile?", "pt": "Delete this profile?",
-      "de": "Delete this profile?", "hu": "Delete this profile?", "ru": "Delete this profile?", "pl": "Delete this profile?", "nl": "Delete this profile?", "hr": "Delete this profile?", "sq": "Delete this profile?"
+      "de": "Delete this profile?", "hu": "Delete this profile?", "ru": "Delete this profile?", "pl": "Delete this profile?", "nl": "Delete this profile?", "hr": "Delete this profile?", "sq": "Delete this profile?",
+      "zh": "删除此个人资料？"
     },
     "nuvio.profiles.delete_body": {
       "description": "Body of the confirmation alert before a Nuvio profile is deleted: what goes away and that it cannot be undone.",
       "en": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "es": "El perfil y su historial local en este TV se eliminarán. Esto no se puede deshacer.", "be": "Профіль і яго лакальная гісторыя на гэтым тэлевізары будуць выдалены. Гэта нельга адмяніць.",
       "ca": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "fr": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "it": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "pt": "The profile and its local watch history on this TV will be removed. This cannot be undone.",
-      "de": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "hu": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "ru": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "pl": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "nl": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "hr": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "sq": "The profile and its local watch history on this TV will be removed. This cannot be undone."
+      "de": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "hu": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "ru": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "pl": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "nl": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "hr": "The profile and its local watch history on this TV will be removed. This cannot be undone.", "sq": "The profile and its local watch history on this TV will be removed. This cannot be undone.",
+      "zh": "此个人资料及其在此电视上的本地观看记录将被移除。此操作无法撤销。"
     },
     "nuvio.profiles.write_failed": {
       "description": "Read-out shown when a profile change could not be saved.",
       "en": "That change couldn't be saved. Try again.", "es": "No se pudo guardar el cambio. Inténtelo de nuevo.", "be": "Змены не ўдалося захаваць. Паспрабуйце яшчэ раз.",
       "ca": "That change couldn't be saved. Try again.", "fr": "That change couldn't be saved. Try again.", "it": "That change couldn't be saved. Try again.", "pt": "That change couldn't be saved. Try again.",
-      "de": "That change couldn't be saved. Try again.", "hu": "That change couldn't be saved. Try again.", "ru": "That change couldn't be saved. Try again.", "pl": "That change couldn't be saved. Try again.", "nl": "That change couldn't be saved. Try again.", "hr": "That change couldn't be saved. Try again.", "sq": "That change couldn't be saved. Try again."
+      "de": "That change couldn't be saved. Try again.", "hu": "That change couldn't be saved. Try again.", "ru": "That change couldn't be saved. Try again.", "pl": "That change couldn't be saved. Try again.", "nl": "That change couldn't be saved. Try again.", "hr": "That change couldn't be saved. Try again.", "sq": "That change couldn't be saved. Try again.",
+      "zh": "无法保存该更改。请重试。"
     },
     "nuvio.profiles.pin_wrong": {
       "description": "Read-out shown when the current TV PIN entered on the profile page did not match.",
       "en": "Wrong PIN — nothing was changed.", "es": "PIN incorrecto: no se cambió nada.", "be": "Няправільны PIN — нічога не зменена.",
       "ca": "Wrong PIN — nothing was changed.", "fr": "Wrong PIN — nothing was changed.", "it": "Wrong PIN — nothing was changed.", "pt": "Wrong PIN — nothing was changed.",
-      "de": "Wrong PIN — nothing was changed.", "hu": "Wrong PIN — nothing was changed.", "ru": "Wrong PIN — nothing was changed.", "pl": "Wrong PIN — nothing was changed.", "nl": "Wrong PIN — nothing was changed.", "hr": "Wrong PIN — nothing was changed.", "sq": "Wrong PIN — nothing was changed."
+      "de": "Wrong PIN — nothing was changed.", "hu": "Wrong PIN — nothing was changed.", "ru": "Wrong PIN — nothing was changed.", "pl": "Wrong PIN — nothing was changed.", "nl": "Wrong PIN — nothing was changed.", "hr": "Wrong PIN — nothing was changed.", "sq": "Wrong PIN — nothing was changed.",
+      "zh": "PIN 错误 — 未做任何更改。"
     },
     "nuvio.profiles.avatar_none": {
       "description": "Read-out on the avatar picker page when the avatar catalog could not be loaded.",
       "en": "No avatars available", "es": "No hay avatares disponibles", "be": "Аватараў няма",
       "ca": "No avatars available", "fr": "No avatars available", "it": "No avatars available", "pt": "No avatars available",
-      "de": "No avatars available", "hu": "No avatars available", "ru": "No avatars available", "pl": "No avatars available", "nl": "No avatars available", "hr": "No avatars available", "sq": "No avatars available"
+      "de": "No avatars available", "hu": "No avatars available", "ru": "No avatars available", "pl": "No avatars available", "nl": "No avatars available", "hr": "No avatars available", "sq": "No avatars available",
+      "zh": "没有可用的头像"
     },
     "nuvio.profiles.primary_detail": {
       "description": "Sub-line under the Share main addons toggle: what sharing the main profile's addons means.",
       "en": "Use profile 1's addons instead of this profile's own", "es": "Usar los addons del perfil 1", "be": "Выкарыстоўваць дадаткі профілю 1 замест уласных",
       "ca": "Use profile 1's addons instead of this profile's own", "fr": "Use profile 1's addons instead of this profile's own", "it": "Use profile 1's addons instead of this profile's own", "pt": "Use profile 1's addons instead of this profile's own",
-      "de": "Use profile 1's addons instead of this profile's own", "hu": "Use profile 1's addons instead of this profile's own", "ru": "Use profile 1's addons instead of this profile's own", "pl": "Use profile 1's addons instead of this profile's own", "nl": "Use profile 1's addons instead of this profile's own", "hr": "Use profile 1's addons instead of this profile's own", "sq": "Use profile 1's addons instead of this profile's own"
+      "de": "Use profile 1's addons instead of this profile's own", "hu": "Use profile 1's addons instead of this profile's own", "ru": "Use profile 1's addons instead of this profile's own", "pl": "Use profile 1's addons instead of this profile's own", "nl": "Use profile 1's addons instead of this profile's own", "hr": "Use profile 1's addons instead of this profile's own", "sq": "Use profile 1's addons instead of this profile's own",
+      "zh": "使用个人资料 1 的插件，而非此个人资料自己的插件"
     },
     "nuvio.profiles.retry": {
       "description": "Button on the profile management page while the roster has not loaded: ask for it again.",
       "en": "Try again", "es": "Intentar de nuevo", "be": "Паспрабаваць яшчэ раз",
       "ca": "Try again", "fr": "Try again", "it": "Try again", "pt": "Try again",
-      "de": "Try again", "hu": "Try again", "ru": "Try again", "pl": "Try again", "nl": "Try again", "hr": "Try again", "sq": "Try again"
+      "de": "Try again", "hu": "Try again", "ru": "Try again", "pl": "Try again", "nl": "Try again", "hr": "Try again", "sq": "Try again",
+      "zh": "重试"
     },
     "nuvio.profiles.pin_mismatch": {
       "description": "Read-out shown when the two entries of a new TV PIN do not match.",
       "en": "Those PINs didn't match — nothing was changed.", "es": "Los PIN no coinciden: no se cambió nada.", "be": "PIN не супадаюць — нічога не зменена.",
       "ca": "Those PINs didn't match — nothing was changed.", "fr": "Those PINs didn't match — nothing was changed.", "it": "Those PINs didn't match — nothing was changed.", "pt": "Those PINs didn't match — nothing was changed.",
-      "de": "Those PINs didn't match — nothing was changed.", "hu": "Those PINs didn't match — nothing was changed.", "ru": "Those PINs didn't match — nothing was changed.", "pl": "Those PINs didn't match — nothing was changed.", "nl": "Those PINs didn't match — nothing was changed.", "hr": "Those PINs didn't match — nothing was changed.", "sq": "Those PINs didn't match — nothing was changed."
+      "de": "Those PINs didn't match — nothing was changed.", "hu": "Those PINs didn't match — nothing was changed.", "ru": "Those PINs didn't match — nothing was changed.", "pl": "Those PINs didn't match — nothing was changed.", "nl": "Those PINs didn't match — nothing was changed.", "hr": "Those PINs didn't match — nothing was changed.", "sq": "Those PINs didn't match — nothing was changed.",
+      "zh": "两次输入的 PIN 不一致 — 未做任何更改。"
     },
     "nuvio.profiles.pin_confirm": {
       "description": "Prompt for the second entry of a new TV PIN.",
       "en": "Enter new PIN again", "es": "Introduce el PIN nuevo otra vez", "be": "Увядзіце новы PIN яшчэ раз",
       "ca": "Enter new PIN again", "fr": "Enter new PIN again", "it": "Enter new PIN again", "pt": "Enter new PIN again",
-      "de": "Enter new PIN again", "hu": "Enter new PIN again", "ru": "Enter new PIN again", "pl": "Enter new PIN again", "nl": "Enter new PIN again", "hr": "Enter new PIN again", "sq": "Enter new PIN again"
+      "de": "Enter new PIN again", "hu": "Enter new PIN again", "ru": "Enter new PIN again", "pl": "Enter new PIN again", "nl": "Enter new PIN again", "hr": "Enter new PIN again", "sq": "Enter new PIN again",
+      "zh": "再次输入新 PIN"
     },
     "browse.list.add": {
       "description": "Nuvio account My List action/status.",
@@ -509,7 +557,8 @@
       "hu": "Add to My List",
       "ru": "Add to My List",
       "pl": "Add to My List",
-      "nl": "Add to My List", "hr": "Add to My List", "sq": "Add to My List"
+      "nl": "Add to My List", "hr": "Add to My List", "sq": "Add to My List",
+      "zh": "添加到我的列表"
     },
     "browse.list.remove": {
       "description": "Nuvio account My List action/status.",
@@ -524,7 +573,8 @@
       "hu": "Remove from My List",
       "ru": "Remove from My List",
       "pl": "Remove from My List",
-      "nl": "Remove from My List", "hr": "Remove from My List", "sq": "Remove from My List"
+      "nl": "Remove from My List", "hr": "Remove from My List", "sq": "Remove from My List",
+      "zh": "从我的列表移除"
     },
     "browse.list.retry": {
       "description": "Nuvio account My List action/status.",
@@ -539,7 +589,8 @@
       "hu": "Retry My List",
       "ru": "Retry My List",
       "pl": "Retry My List",
-      "nl": "Retry My List", "hr": "Retry My List", "sq": "Retry My List"
+      "nl": "Retry My List", "hr": "Retry My List", "sq": "Retry My List",
+      "zh": "重试我的列表"
     },
     "browse.list.saving": {
       "description": "Nuvio account My List action/status.",
@@ -554,7 +605,8 @@
       "hu": "Syncing My List…",
       "ru": "Syncing My List…",
       "pl": "Syncing My List…",
-      "nl": "Syncing My List…", "hr": "Syncing My List…", "sq": "Syncing My List…"
+      "nl": "Syncing My List…", "hr": "Syncing My List…", "sq": "Syncing My List…",
+      "zh": "正在同步我的列表…"
     },
     "browse.list.signin": {
       "description": "Nuvio account My List action/status.",
@@ -569,7 +621,8 @@
       "hu": "Sign in for My List",
       "ru": "Sign in for My List",
       "pl": "Sign in for My List",
-      "nl": "Sign in for My List", "hr": "Sign in for My List", "sq": "Sign in for My List"
+      "nl": "Sign in for My List", "hr": "Sign in for My List", "sq": "Sign in for My List",
+      "zh": "登录以使用我的列表"
     },
     "browse.streams.empty": {
       "description": "Addon stream picker status",
@@ -584,7 +637,8 @@
       "hu": "No playable streams found.",
       "ru": "No playable streams found.",
       "pl": "No playable streams found.",
-      "nl": "No playable streams found.", "hr": "No playable streams found.", "sq": "No playable streams found."
+      "nl": "No playable streams found.", "hr": "No playable streams found.", "sq": "No playable streams found.",
+      "zh": "未找到可播放的流。"
     },
     "browse.streams.failed": {
       "description": "Addon stream picker status",
@@ -599,7 +653,8 @@
       "hu": "Couldn’t load streams.",
       "ru": "Couldn’t load streams.",
       "pl": "Couldn’t load streams.",
-      "nl": "Couldn’t load streams.", "hr": "Couldn’t load streams.", "sq": "Couldn’t load streams."
+      "nl": "Couldn’t load streams.", "hr": "Couldn’t load streams.", "sq": "Couldn’t load streams.",
+      "zh": "无法加载流。"
     },
     "browse.streams.loading": {
       "description": "Addon stream picker status",
@@ -614,7 +669,8 @@
       "hu": "Finding streams…",
       "ru": "Finding streams…",
       "pl": "Finding streams…",
-      "nl": "Finding streams…", "hr": "Finding streams…", "sq": "Finding streams…"
+      "nl": "Finding streams…", "hr": "Finding streams…", "sq": "Finding streams…",
+      "zh": "正在查找流…"
     },
     "browse.streams.other": {
       "description": "Fallback group name for streams whose addon returned no name",
@@ -629,7 +685,8 @@
       "hu": "Other sources",
       "ru": "Other sources",
       "pl": "Other sources",
-      "nl": "Other sources", "hr": "Other sources", "sq": "Other sources"
+      "nl": "Other sources", "hr": "Other sources", "sq": "Other sources",
+      "zh": "其他来源"
     },
     "library_header.catalogs": {
       "description": "Library header control: opens the menu of addon catalogs this library can list (Netflix Movies, Top Rated, ...). It is the label alone — the menu’s check marks the catalog in force — so keep it to one short word.",
@@ -644,7 +701,8 @@
       "hu": "Katalógusok",
       "ru": "Catalogs",
       "pl": "Catalogs",
-      "nl": "Catalogs", "hr": "Catalogs", "sq": "Catalogs"
+      "nl": "Catalogs", "hr": "Catalogs", "sq": "Catalogs",
+      "zh": "目录"
     },
     "settings.addons.detail": {
       "description": "Settings, account, onboarding or privacy UI: settings.addons.detail",
@@ -659,7 +717,8 @@
       "hu": "Enable or disable installed addons for this session",
       "ru": "Enable or disable installed addons for this session",
       "pl": "Enable or disable installed addons for this session",
-      "nl": "Enable or disable installed addons for this session", "hr": "Enable or disable installed addons for this session", "sq": "Enable or disable installed addons for this session"
+      "nl": "Enable or disable installed addons for this session", "hr": "Enable or disable installed addons for this session", "sq": "Enable or disable installed addons for this session",
+      "zh": "为此会话启用或禁用已安装的插件"
     },
     "settings.addons.section": {
       "description": "Settings, account, onboarding or privacy UI: settings.addons.section",
@@ -674,7 +733,8 @@
       "hu": "Addons",
       "ru": "Addons",
       "pl": "Addons",
-      "nl": "Addons", "hr": "Addons", "sq": "Addons"
+      "nl": "Addons", "hr": "Addons", "sq": "Addons",
+      "zh": "插件"
     },
     "settings.addons.title": {
       "description": "Settings, account, onboarding or privacy UI: settings.addons.title",
@@ -689,14 +749,16 @@
       "hu": "Addons",
       "ru": "Addons",
       "pl": "Addons",
-      "nl": "Addons", "hr": "Addons", "sq": "Addons"
+      "nl": "Addons", "hr": "Addons", "sq": "Addons",
+      "zh": "插件"
     },
     "settings.home_catalogues.title": {
       "description": "Settings row and page title: the addon catalogs that stand on Home and in what order. Short.",
       "en": "Home catalogs", "es": "Catálogos del inicio", "be": "Каталогі на галоўнай",
       "ca": "Catàlegs a l'inici", "fr": "Catalogues de l'accueil",
       "it": "Home catalogs", "pt": "Home catalogs", "de": "Home catalogs", "hu": "Home catalogs",
-      "ru": "Home catalogs", "pl": "Home catalogs", "nl": "Home catalogs", "hr": "Home catalogs", "sq": "Home catalogs"
+      "ru": "Home catalogs", "pl": "Home catalogs", "nl": "Home catalogs", "hr": "Home catalogs", "sq": "Home catalogs",
+      "zh": "主页目录"
     },
     "settings.home_catalogues.detail": {
       "description": "Sentence beside the Settings root while the Home catalogs row has focus, and the page's subtitle: what the page chooses. One sentence.",
@@ -713,28 +775,32 @@
       "pl": "Choose which addon catalogs stand on Home, and the order they stand in.",
       "nl": "Choose which addon catalogs stand on Home, and the order they stand in.",
       "hr": "Choose which addon catalogs stand on Home, and the order they stand in.",
-      "sq": "Choose which addon catalogs stand on Home, and the order they stand in."
+      "sq": "Choose which addon catalogs stand on Home, and the order they stand in.",
+      "zh": "选择哪些插件目录显示在主页，以及它们的排列顺序。"
     },
     "settings.home_catalogues.value_default": {
       "description": "Trailing read-out of the Home catalogs row when no preference is recorded: the catalogs stand in the order their addons list them. Short.",
       "en": "Addon order", "es": "Orden del addon", "be": "Парадак дадатку",
       "ca": "Ordre de l'addon", "fr": "Ordre de l'addon",
       "it": "Addon order", "pt": "Addon order", "de": "Addon order", "hu": "Addon order",
-      "ru": "Addon order", "pl": "Addon order", "nl": "Addon order", "hr": "Addon order", "sq": "Addon order"
+      "ru": "Addon order", "pl": "Addon order", "nl": "Addon order", "hr": "Addon order", "sq": "Addon order",
+      "zh": "插件顺序"
     },
     "settings.home_catalogues.value_custom": {
       "description": "Trailing read-out of the Home catalogs row when a preference is in effect but no catalog stands on Home to name first. Short.",
       "en": "Custom order", "es": "Orden personalizado", "be": "Свой парадак",
       "ca": "Ordre personalitzat", "fr": "Ordre personnalisé",
       "it": "Custom order", "pt": "Custom order", "de": "Custom order", "hu": "Custom order",
-      "ru": "Custom order", "pl": "Custom order", "nl": "Custom order", "hr": "Custom order", "sq": "Custom order"
+      "ru": "Custom order", "pl": "Custom order", "nl": "Custom order", "hr": "Custom order", "sq": "Custom order",
+      "zh": "自定义顺序"
     },
     "settings.home_catalogues.reset": {
       "description": "Button row at the end of the Home catalogs page: puts every catalog back in addon order and shows them all. Short imperative.",
       "en": "Reset to addon order", "es": "Restablecer al orden del addon", "be": "Скінуць да парадку дадатку",
       "ca": "Restablir a l'ordre de l'addon", "fr": "Rétablir l'ordre de l'addon",
       "it": "Reset to addon order", "pt": "Reset to addon order", "de": "Reset to addon order", "hu": "Reset to addon order",
-      "ru": "Reset to addon order", "pl": "Reset to addon order", "nl": "Reset to addon order", "hr": "Reset to addon order", "sq": "Reset to addon order"
+      "ru": "Reset to addon order", "pl": "Reset to addon order", "nl": "Reset to addon order", "hr": "Reset to addon order", "sq": "Reset to addon order",
+      "zh": "重置为插件顺序"
     },
     "settings.home_catalogues.state_idle": {
       "description": "Sentence on the Home catalogs page while a catalog row has focus: OK picks it up to move, Right shows or hides it on Home.",
@@ -751,7 +817,8 @@
       "pl": "Press OK to move this catalog up or down. Right shows or hides it on Home.",
       "nl": "Press OK to move this catalog up or down. Right shows or hides it on Home.",
       "hr": "Press OK to move this catalog up or down. Right shows or hides it on Home.",
-      "sq": "Press OK to move this catalog up or down. Right shows or hides it on Home."
+      "sq": "Press OK to move this catalog up or down. Right shows or hides it on Home.",
+      "zh": "按 OK 可上下移动此目录。向右可显示或隐藏主页上的此目录。"
     },
     "settings.home_catalogues.state_moving": {
       "description": "Sentence on the Home catalogs page while a catalog has been picked up to be moved. Up and Down, OK and Back name the remote's buttons.",
@@ -768,7 +835,8 @@
       "pl": "Moving this catalog. Up and Down move it, OK puts it here, and Back puts it back.",
       "nl": "Moving this catalog. Up and Down move it, OK puts it here, and Back puts it back.",
       "hr": "Moving this catalog. Up and Down move it, OK puts it here, and Back puts it back.",
-      "sq": "Moving this catalog. Up and Down move it, OK puts it here, and Back puts it back."
+      "sq": "Moving this catalog. Up and Down move it, OK puts it here, and Back puts it back.",
+      "zh": "正在移动此目录。上、下可移动，OK 将其放在此处，返回则放回原处。"
     },
     "settings.home_catalogues.state_confirm": {
       "description": "Sentence on the Home catalogs page after OK on Reset: the second OK resets, any other button cancels.",
@@ -785,7 +853,8 @@
       "pl": "Press OK again to put every catalog back in addon order and show them all. Any other button keeps yours.",
       "nl": "Press OK again to put every catalog back in addon order and show them all. Any other button keeps yours.",
       "hr": "Press OK again to put every catalog back in addon order and show them all. Any other button keeps yours.",
-      "sq": "Press OK again to put every catalog back in addon order and show them all. Any other button keeps yours."
+      "sq": "Press OK again to put every catalog back in addon order and show them all. Any other button keeps yours.",
+      "zh": "再按一次 OK 将所有目录恢复为插件顺序并全部显示。按其他任何按键保留你的顺序。"
     },
     "settings.home_catalogues.state_reset": {
       "description": "Sentence on the Home catalogs page while the Reset row has focus.",
@@ -802,7 +871,8 @@
       "pl": "Puts every catalog back in addon order and shows them all.",
       "nl": "Puts every catalog back in addon order and shows them all.",
       "hr": "Puts every catalog back in addon order and shows them all.",
-      "sq": "Puts every catalog back in addon order and shows them all."
+      "sq": "Puts every catalog back in addon order and shows them all.",
+      "zh": "将所有目录恢复为插件顺序并全部显示。"
     },
     "settings.home_catalogues.state_reset_done": {
       "description": "Sentence on the Home catalogs page right after the reset.",
@@ -819,7 +889,8 @@
       "pl": "Your catalogs are back in addon order, all shown.",
       "nl": "Your catalogs are back in addon order, all shown.",
       "hr": "Your catalogs are back in addon order, all shown.",
-      "sq": "Your catalogs are back in addon order, all shown."
+      "sq": "Your catalogs are back in addon order, all shown.",
+      "zh": "你的目录已恢复为插件顺序，并全部显示。"
     },
     "settings.home_catalogues.state_dropped": {
       "description": "Sentence on the Home catalogs page right after a catalog was put down in its new place.",
@@ -836,7 +907,8 @@
       "pl": "Put down in its new place on Home.",
       "nl": "Put down in its new place on Home.",
       "hr": "Put down in its new place on Home.",
-      "sq": "Put down in its new place on Home."
+      "sq": "Put down in its new place on Home.",
+      "zh": "已放到主页上的新位置。"
     },
     "settings.home_catalogues.empty": {
       "description": "Sentence on the Home catalogs page when no addon catalogs are installed to manage.",
@@ -853,7 +925,8 @@
       "pl": "No addon catalogs yet. Install an addon that offers catalogs first.",
       "nl": "No addon catalogs yet. Install an addon that offers catalogs first.",
       "hr": "No addon catalogs yet. Install an addon that offers catalogs first.",
-      "sq": "No addon catalogs yet. Install an addon that offers catalogs first."
+      "sq": "No addon catalogs yet. Install an addon that offers catalogs first.",
+      "zh": "尚无插件目录。请先安装提供目录的插件。"
     },
     "settings.playback.p2p": {
       "description": "Settings > Playback section heading: the peer-to-peer (torrent) streaming settings.",
@@ -868,7 +941,8 @@
       "hu": "P2P Streaming",
       "ru": "P2P Streaming",
       "pl": "P2P Streaming",
-      "nl": "P2P Streaming", "hr": "P2P Streaming", "sq": "P2P Streaming"
+      "nl": "P2P Streaming", "hr": "P2P Streaming", "sq": "P2P Streaming",
+      "zh": "P2P 串流"
     },
     "settings.playback.p2p_enable": {
       "description": "Settings > Playback toggle: whether torrent streams may be offered in the Source Picker.",
@@ -883,7 +957,8 @@
       "hu": "Enable P2P",
       "ru": "Enable P2P",
       "pl": "Enable P2P",
-      "nl": "Enable P2P", "hr": "Enable P2P", "sq": "Enable P2P"
+      "nl": "Enable P2P", "hr": "Enable P2P", "sq": "Enable P2P",
+      "zh": "启用 P2P"
     },
     "settings.playback.p2p_enable.detail": {
       "description": "Settings > Playback: what the Enable P2P toggle does.",
@@ -898,7 +973,8 @@
       "hu": "Offer torrents in the Source Picker.",
       "ru": "Offer torrents in the Source Picker.",
       "pl": "Offer torrents in the Source Picker.",
-      "nl": "Offer torrents in the Source Picker.", "hr": "Offer torrents in the Source Picker.", "sq": "Offer torrents in the Source Picker."
+      "nl": "Offer torrents in the Source Picker.", "hr": "Offer torrents in the Source Picker.", "sq": "Offer torrents in the Source Picker.",
+      "zh": "在来源选择器中提供种子下载。"
     },
     "settings.playback.p2p_off": {
       "description": "Settings > Playback read-out for the P2P switch when it is off.",
@@ -913,7 +989,8 @@
       "hu": "Off",
       "ru": "Off",
       "pl": "Off",
-      "nl": "Off", "hr": "Off", "sq": "Off"
+      "nl": "Off", "hr": "Off", "sq": "Off",
+      "zh": "关闭"
     },
     "settings.playback.p2p_on": {
       "description": "Settings > Playback read-out for the P2P switch when it is on.",
@@ -928,7 +1005,8 @@
       "hu": "On",
       "ru": "On",
       "pl": "On",
-      "nl": "On", "hr": "On", "sq": "On"
+      "nl": "On", "hr": "On", "sq": "On",
+      "zh": "开启"
     },
     "settings.playback.audio_conversion": {
       "description": "Settings > Playback row directly below Dolby Vision: how surround audio the TV cannot decode itself is converted. PCM Stereo is the default; AC-3 5.1 keeps the surround channels.",
@@ -943,7 +1021,8 @@
       "hu": "Audio Conversion",
       "ru": "Конвертация аудио",
       "pl": "Konwersja audio",
-      "nl": "Audio Conversion", "hr": "Audio Conversion", "sq": "Audio Conversion"
+      "nl": "Audio Conversion", "hr": "Audio Conversion", "sq": "Audio Conversion",
+      "zh": "音频转换"
     },
     "settings.playback.audio_conversion.copy": {
       "description": "Explanation of the Audio Conversion setting, directly below Dolby Vision. PCM Stereo downmixes surround tracks the TV cannot decode to stereo; AC-3 5.1 encodes them on the TV and keeps up to 5.1 channels. Tracks the TV decodes itself are never converted either way.",
@@ -958,7 +1037,8 @@
       "hu": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
       "ru": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
       "pl": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
-      "nl": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.", "hr": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.", "sq": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted."
+      "nl": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.", "hr": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.", "sq": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
+      "zh": "电视自身无法解码的环绕声会在电视上转换。PCM 立体声会以立体声播放；AC-3 5.1 会保留环绕声道。电视能自行解码的声音永远不会被转换。"
     },
     "settings.playback.audio_conversion.pcm_stereo": {
       "description": "Choice for the Audio Conversion setting: surround sound the TV cannot decode itself is decoded in the app and played in stereo PCM.",
@@ -973,7 +1053,8 @@
       "hu": "PCM Stereo",
       "ru": "PCM Stereo",
       "pl": "PCM Stereo",
-      "nl": "PCM Stereo", "hr": "PCM Stereo", "sq": "PCM Stereo"
+      "nl": "PCM Stereo", "hr": "PCM Stereo", "sq": "PCM Stereo",
+      "zh": "PCM 立体声"
     },
     "settings.playback.audio_conversion.ac3_surround": {
       "description": "Choice for the Audio Conversion setting: surround sound the TV cannot decode itself is encoded to AC-3 5.1 on the TV, keeping the surround channels.",
@@ -988,7 +1069,8 @@
       "hu": "AC-3 5.1",
       "ru": "AC-3 5.1",
       "pl": "AC-3 5.1",
-      "nl": "AC-3 5.1", "hr": "AC-3 5.1", "sq": "AC-3 5.1"
+      "nl": "AC-3 5.1", "hr": "AC-3 5.1", "sq": "AC-3 5.1",
+      "zh": "AC-3 5.1"
     }
   }
 }
