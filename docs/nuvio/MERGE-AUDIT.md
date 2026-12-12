@@ -45,6 +45,33 @@ edit carrying a `Fork Nuvio:` marker beside it:
   so the sealed sim/TV loops (whose signed-out root never shows the row) can still
   boot straight to the page.
 
+## Browse Catalogs menu refresh on addon toggle (current tree)
+
+Fork fix: disabling an addon in Settings > Addons now refreshes the Movies/TV
+Shows Catalogs dropdown (and its sort menu) in the same run, instead of only
+after an app restart. The behavior itself lives in the fork-owned
+`data/src/browse/catalog.rs`: `land_catalogs` clears list and choice on a
+`Some` empty landing (the server answering with no catalogues), and
+`BrowseState::addon_set_changed` forgets catalog sections' sort menus and
+re-lists them when the captured addon generation moves. The upstream-owned
+surface a merge must re-apply, each edit carrying a `Fork Nuvio:` marker beside
+it:
+
+- `data/src/browse/mod.rs`: the `addon_gen` field on `BrowseRosterInput` and on
+  `BrowseState` (with its `Default` and `reset_with` baseline), the move
+  detector in `sync_roster_owned` that calls `addon_set_changed`, and the
+  `fetch_listing_page` catalog extraction now yielding `Some` empty (meta
+  answered, no catalogues advertised) distinct from `None` (no meta).
+- `src/app/bridge.rs`: `BrowseContext`'s `addon_gen` field, captured from
+  `super::nuvio::addon_generation()` beside the roster and handed through
+  `BrowseContext::input`.
+- Every other `BrowseRosterInput` literal (the test and test-support sites in
+  `data/src/browse/*_tests.rs`, `browse_test_support.rs`, `section_hubs.rs`,
+  `data/src/stores/browse.rs`, `data/src/stores/mod.rs`,
+  `screens/src/onboard.rs`, and the app test files) gains `addon_gen: None`
+  with a marker: only the Bridge capture carries the real generation, exactly
+  as the Live TV input's field is filled.
+
 ## HLS from addon streams and Live TV (current tree)
 
 The fork plays two HLS shapes the bundled FFmpeg cannot open by itself (it ships no `hls`

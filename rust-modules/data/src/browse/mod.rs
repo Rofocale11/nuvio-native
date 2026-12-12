@@ -319,6 +319,11 @@ pub struct BrowseRosterInput<'a> {
     pub seat: &'a plx_plex::plex::session::Seat,
     pub live_tv_channels: usize,
     pub live_tv_source: Option<ServerId>,
+    // Fork Nuvio: the shim's addon-set generation, captured by the Bridge beside the
+    // roster (`app::nuvio::addon_generation`); `None` outside a Nuvio boot (every
+    // test construction). A move means the shim's advertised catalogs may have
+    // changed under sections that carry them — `sync_roster_owned` re-lists them.
+    pub addon_gen: Option<u64>,
 }
 
 impl BrowseRosterInput<'_> {
@@ -1123,6 +1128,9 @@ pub struct BrowseState {
     live_tv_channels: usize,
     live_tv_source: Option<ServerId>,
     live_tv_pinned: bool,
+    // Fork Nuvio: the last addon generation the roster sync observed; the move
+    // detector `sync_roster_owned` reads (see `BrowseRosterInput::addon_gen`).
+    addon_gen: Option<u64>,
 }
 
 /// **What the last `ApplyPins` came to**: `seq` counts the commits this store has run (a screen
@@ -1315,6 +1323,7 @@ impl Default for BrowseState {
             live_tv_channels: 0,
             live_tv_source: None,
             live_tv_pinned: true,
+            addon_gen: None,
             preference_writes: Default::default(),
             session_generation: 0,
             current_sid: ServerId::UNSET,
@@ -3291,6 +3300,9 @@ impl BrowseState {
         self.live_tv_channels = 0;
         self.live_tv_source = None;
         self.live_tv_pinned = true;
+        // Fork Nuvio: a reset baselines the addon generation again, so the next
+        // capture only re-baselines instead of invalidating the fresh tables.
+        self.addon_gen = None;
         // The read out belonged to the tables just dropped (its answer is epoch-gated and its
         // claim was cleared with the adapter's mailbox), so its record goes with them.
         self.hubs_flight = None;
@@ -3336,6 +3348,18 @@ impl BrowseState {
             if live_tv_changed && !retire_adapter {
                 self.bump_sections_gen();
             }
+        }
+        // Fork Nuvio: the installed addon set moved since the last capture (the
+        // Settings > Addons toggle; see `BrowseRosterInput::addon_gen`). The first
+        // capture only baselines, as Live TV's does. Marked here, in the sync every
+        // pump runs before its needs-work check, so the re-list is admitted this pass.
+        let addon_set_changed =
+            matches!((self.addon_gen, input.addon_gen), (Some(old), Some(new)) if old != new);
+        if let Some(gen) = input.addon_gen {
+            self.addon_gen = Some(gen);
+        }
+        if addon_set_changed && self.addon_set_changed() {
+            changed = true;
         }
         let known = self.sources.len();
         for sid in keys.slots() {
@@ -4126,7 +4150,9 @@ fn fetch_listing_page(
                 }).collect())
     });
     // Fork Nuvio: the catalog list travels on the same includeMeta page as the sort menu.
-    let catalogs = container.meta.as_ref().and_then(catalog::from_meta); // Fork Nuvio: parse lives in catalog.rs.
+    // A meta answer that advertises no catalogues is `Some` empty (every catalog addon
+    // off), distinct from no meta at all (`None`): the landing clears with it.
+    let catalogs = container.meta.as_ref().map(|meta| catalog::from_meta(meta).unwrap_or_default()); // Fork Nuvio: parse lives in catalog.rs.
     // **The order of the first page is ONE decision**, made against the menu it has just brought
     // back, and the page is re-asked in that order before anything is published — the unsorted
     // page never reaches the grid, so nothing reorders on screen:
@@ -4277,7 +4303,7 @@ fn ensure_sections_with(
     let session = plx_plex::plex::session::peek();
     let profile_key = plx_plex::plex::session::current_profile_key();
     let seat = plx_plex::plex::session::current_seat();
-    let input = BrowseRosterInput { tenure: 0,
+    let input = BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: 0,
         keys: &keys, session: &session,
         visible_generation: plx_plex::plex::session::visible_generation(),
         settled: plx_plex::plex::session::peek_settled().is_some(), profile_key: &profile_key,
@@ -4657,7 +4683,7 @@ pub fn queue_discovery_for_owner_test(
         plx_plex::plex::client_for, plx_plex::plex::server_facts, plx_plex::plex::server_probe_result);
     let session = plx_plex::plex::session::peek();
     let seat = plx_plex::plex::session::current_seat();
-    let _ = state.sync_roster_owned(&BrowseRosterInput { tenure: 0,
+    let _ = state.sync_roster_owned(&BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: 0,
         keys: &keys, session: &session, visible_generation: plx_plex::plex::session::visible_generation(),
         settled: plx_plex::plex::session::peek_settled().is_some(),
         profile_key: &plx_plex::plex::session::current_profile_key(),

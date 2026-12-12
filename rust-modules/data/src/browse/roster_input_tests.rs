@@ -13,7 +13,7 @@ fn fill(keys: &mut ClientKeys, current: ServerId, facts: Option<&'static plx_ple
         |_| None, |_| facts, |_| None);
 }
 fn input<'a>(keys: &'a ClientKeys, session: &'a plx_plex::plex::session::Session) -> BrowseRosterInput<'a> {
-    BrowseRosterInput { tenure: 0, keys, session, visible_generation: 0, settled: false, profile_key: "profile", seat: &plx_plex::plex::session::Seat::Unseated, live_tv_channels: 0, live_tv_source: None }
+    BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: 0, keys, session, visible_generation: 0, settled: false, profile_key: "profile", seat: &plx_plex::plex::session::Seat::Unseated, live_tv_channels: 0, live_tv_source: None }
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn settled_input<'a>(
     profile_key: &'a str,
     seat: &'a plx_plex::plex::session::Seat,
 ) -> BrowseRosterInput<'a> {
-    BrowseRosterInput {
+    BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None,
         tenure: 0,
         keys,
         session,

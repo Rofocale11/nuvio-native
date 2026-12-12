@@ -44,10 +44,19 @@ impl SecState {
     }
 
     /// A shim section's catalogs replace the upstream LibraryType menu. Keep a choice the server
-    /// still advertises; otherwise seat the active one (or the first). An empty answer is a
-    /// section that advertised none, not a reason to drop a choice on this same section.
+    /// still advertises; otherwise seat the active one (or the first). `None` (no meta rode
+    /// this page) changes nothing; `Some` empty is the server answering with NO catalogues —
+    /// every catalog addon off — and clears the list and the choice with it, instead of
+    /// keeping the vanished addons' rows until a restart.
     pub(super) fn land_catalogs(&mut self, catalogs: Option<Vec<CatalogEntry>>) {
-        let Some(catalogs) = catalogs.filter(|catalogs| !catalogs.is_empty()) else { return };
+        let Some(catalogs) = catalogs else { return };
+        if catalogs.is_empty() {
+            if !self.catalogs.is_empty() || self.catalog.is_some() {
+                self.catalogs = Arc::new(Vec::new());
+                self.catalog = None;
+            }
+            return;
+        }
         self.catalogs = Arc::new(catalogs);
         self.library_type = LibraryType::Primary;
         if self.catalog.as_ref().is_none_or(|key| !self.catalogs.iter().any(|c| &c.key == key)) {
@@ -91,6 +100,51 @@ impl BrowseState {
         state.genre_resolved = true;
         self.requery();
         true
+    }
+
+    /// The installed addon set changed under the catalog-carrying sections
+    /// (`BrowseRosterInput::addon_gen` moved between roster syncs; the Settings >
+    /// Addons toggle is the press that moves it). The advertised catalogs ride ONLY
+    /// the `includeMeta=1` fetch, which a landed sort menu suppresses — so without
+    /// this the Movies/TV Catalogs dropdown (and the sort menu) kept listing a
+    /// disabled addon's catalogues until a restart asked fresh. Forget each such
+    /// section's sort menu so its next fetch re-discovers, re-list the open section
+    /// in place (its rows stand until the replacement lands, and a choice naming a
+    /// vanished catalogue re-seats on the fresh landing), and membership-stale the
+    /// rest so their next visit fetches afresh: the `listings_changed` shape.
+    /// Sections advertising no catalogues are untouched. True when anything marked.
+    pub(super) fn addon_set_changed(&mut self) -> bool {
+        let current = self.cur();
+        let mut relist = false;
+        let mut hit = false;
+        for i in 0..self.states.len() {
+            if self.states[i].catalogs.is_empty() {
+                continue;
+            }
+            let state = &mut self.states[i];
+            state.sorts = Arc::default();
+            if i != current {
+                state.membership_changed();
+                hit = true;
+            } else if state.relist {
+                // One is owed already: the one out is kept, and one more follows it.
+                state.relist_again = true;
+            } else if state.total >= 0 {
+                state.relist = true;
+                relist = true;
+            } else if state.fetch == SecFetch::Loading {
+                // The read out was asked under the old set; keep it, but do not let
+                // its pre-toggle answer be final.
+                state.relist = true;
+                state.relist_again = true;
+                hit = true;
+            }
+        }
+        if relist {
+            // A page still out for the old listing is dropped when it lands.
+            self.refetch_gen();
+        }
+        relist || hit
     }
 }
 

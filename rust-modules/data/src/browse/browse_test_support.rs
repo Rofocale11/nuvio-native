@@ -135,7 +135,7 @@ impl TestBrowse {
         self.refill();
         let profile_key = plx_plex::plex::session::current_profile_key();
         let seat = plx_plex::plex::session::current_seat();
-        let input = BrowseRosterInput { tenure: plx_plex::plex::session::tenure(),
+        let input = BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: plx_plex::plex::session::tenure(),
             keys: &self.keys, session: &session,
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
@@ -203,7 +203,7 @@ impl TestBrowse {
         let session = plx_plex::plex::session::peek();
         let profile_key = plx_plex::plex::session::current_profile_key();
         let seat = plx_plex::plex::session::current_seat();
-        let input = BrowseRosterInput { tenure: plx_plex::plex::session::tenure(),
+        let input = BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: plx_plex::plex::session::tenure(),
             keys: &self.keys, session: &session,
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),

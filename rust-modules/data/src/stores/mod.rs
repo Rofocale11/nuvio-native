@@ -193,7 +193,7 @@ impl Stores {
     /// the pin write was observed.
     #[cfg(any(test, feature = "test-support"))]
     pub fn browse_run_for_test(&self, cmd: browse::BrowseCmd) -> bool {
-        self.browse_run(cmd, &browse::BrowseRosterInput { tenure: 0,
+        self.browse_run(cmd, &browse::BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: 0,
             keys: &Default::default(), session: &Default::default(),
             visible_generation: 0, settled: false, profile_key: "",
             seat: &plx_plex::plex::session::Seat::Unseated,

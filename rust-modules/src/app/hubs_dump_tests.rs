@@ -178,7 +178,7 @@ fn the_controlled_home_discovery_take_waits_for_a_request_it_owes_under_dump_mod
     // answer.
     rig.stores.browse.borrow().observe_pin_write();
     crate::app::adapters::stores::refill_client_keys(&mut rig.retained.client_keys);
-    let input = plx_data::browse::BrowseRosterInput { tenure: 0,
+    let input = plx_data::browse::BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: 0,
         keys: &rig.retained.client_keys, session: &plx_plex::plex::session::peek(),
         visible_generation: plx_plex::plex::session::visible_generation(),
         settled: plx_plex::plex::session::peek_settled().is_some(),

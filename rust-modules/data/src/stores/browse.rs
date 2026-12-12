@@ -190,7 +190,7 @@ impl BrowseStore {
             return false;
         }
         let session = plx_plex::plex::session::Session::default();
-        self.run_with_input(cmd, &BrowseRosterInput { tenure: 0,
+        self.run_with_input(cmd, &BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: 0,
             keys, session: &session, visible_generation: 0, settled: false, profile_key: "",
             seat: &plx_plex::plex::session::Seat::Unseated,
             live_tv_channels: 0,
@@ -253,7 +253,7 @@ impl BrowseStore {
         self.observe_pin_write();
         let session = plx_plex::plex::session::peek();
         let seat = plx_plex::plex::session::current_seat();
-        self.run_with_input(cmd, &BrowseRosterInput { tenure: plx_plex::plex::session::tenure(),
+        self.run_with_input(cmd, &BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: plx_plex::plex::session::tenure(),
             keys: &ClientKeys::default(), session: &session,
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
@@ -302,7 +302,7 @@ impl BrowseStore {
         keys.refill_roster(plx_plex::plex::current_server(), plx_plex::plex::server_roster_gen(),
             plx_plex::plex::server_facts_gen(), plx_plex::plex::server_ids(),
             plx_plex::plex::client_for, plx_plex::plex::server_facts, plx_plex::plex::server_probe_result);
-        self.pump_with_gate(plx_machine::landgate::fixture_gate(), &BrowseRosterInput { tenure: plx_plex::plex::session::tenure(),
+        self.pump_with_gate(plx_machine::landgate::fixture_gate(), &BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: plx_plex::plex::session::tenure(),
             keys: &keys, session: &session,
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
@@ -343,7 +343,7 @@ impl BrowseStore {
         keys.refill_roster(plx_plex::plex::current_server(), plx_plex::plex::server_roster_gen(),
             plx_plex::plex::server_facts_gen(), plx_plex::plex::server_ids(),
             plx_plex::plex::client_for, plx_plex::plex::server_facts, plx_plex::plex::server_probe_result);
-        self.discover_pump_with_gate(plx_machine::landgate::fixture_gate(), &BrowseRosterInput { tenure: plx_plex::plex::session::tenure(),
+        self.discover_pump_with_gate(plx_machine::landgate::fixture_gate(), &BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: plx_plex::plex::session::tenure(),
             keys: &keys, session: &session,
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
@@ -994,7 +994,7 @@ mod contract_tests {
         let session = plx_plex::plex::session::peek();
         let profile_key = plx_plex::plex::session::current_profile_key();
         let seat = plx_plex::plex::session::current_seat();
-        let input = BrowseRosterInput { tenure: 0,
+        let input = BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: 0,
             keys: &keys, session: &session,
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(), profile_key: &profile_key,
@@ -1250,7 +1250,7 @@ mod contract_tests {
             plx_plex::plex::server_probe_result,
         );
         let seat = plx_plex::plex::session::current_seat();
-        let input = BrowseRosterInput { tenure: 0,
+        let input = BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: 0,
             keys: &keys, session: &plx_plex::plex::session::peek(),
             visible_generation: plx_plex::plex::session::visible_generation(),
             settled: plx_plex::plex::session::peek_settled().is_some(),
@@ -1410,7 +1410,7 @@ mod contract_tests {
         let target = SectionAddress { epoch: id.epoch, sid: id.sid, section: id.section };
         let keys = ClientKeys::default();
         let session = plx_plex::plex::session::Session::default();
-        let input = BrowseRosterInput { tenure: 0, keys: &keys, session: &session,
+        let input = BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: 0, keys: &keys, session: &session,
             visible_generation: 0, settled: false, profile_key: "", seat: &plx_plex::plex::session::Seat::Unseated, live_tv_channels: 0, live_tv_source: None };
         let ask = |store: &mut BrowseStore, target, work| store.run_with_input_outcome(
             BrowseCmd::Addressed { target, work }, &input);

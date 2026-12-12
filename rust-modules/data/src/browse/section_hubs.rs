@@ -2729,7 +2729,7 @@ mod tests {
         );
         let mut state = BrowseState::default();
         let seat = plx_plex::plex::session::Seat::Seated { user: String::new(), stamp: stamp.clone() };
-        let inp = BrowseRosterInput {
+        let inp = BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None,
             tenure: 0,
             keys: &keys,
             session: &session,
@@ -2836,7 +2836,7 @@ mod tests {
         );
         let mut state = BrowseState::default();
         let seat = plx_plex::plex::session::Seat::Seated { user: String::new(), stamp: stamp.clone() };
-        let inp = BrowseRosterInput {
+        let inp = BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None,
             tenure: 0,
             keys: &keys,
             session: &session,

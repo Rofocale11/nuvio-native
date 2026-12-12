@@ -12,6 +12,24 @@ mod tests {
         CatalogEntry { key: key.into(), title: title.into(), active }
     }
 
+    fn sort() -> SortEntry {
+        SortEntry {
+            key: "addedAt".into(), desc_key: String::new(), title: "Date Added".into(),
+            default_desc: true,
+        }
+    }
+
+    fn input_with_gen<'a>(
+        keys: &'a ClientKeys,
+        session: &'a plx_plex::plex::session::Session,
+        addon_gen: Option<u64>,
+    ) -> BrowseRosterInput<'a> {
+        BrowseRosterInput { addon_gen, tenure: 0, keys, session, visible_generation: 0,
+            settled: false, profile_key: "p",
+            seat: &plx_plex::plex::session::Seat::Unseated,
+            live_tv_channels: 0, live_tv_source: None }
+    }
+
     #[test]
     fn catalogs_are_parsed_only_from_meta_rows_carrying_a_catalog_key() {
         let body = r#"{"MediaContainer":{"Meta":{"Type":[
@@ -130,5 +148,119 @@ mod tests {
         ]);
         assert_eq!(view.catalog(), Some("cine/imdb"), "the server's active row is seated");
         assert_eq!(view.library_type(), LibraryType::Primary);
+    }
+
+    /// The regression this pins: disabling an addon in Settings > Addons moved the
+    /// shim's addon generation, but the Movies/TV Catalogs menu (and its sort menu)
+    /// kept listing the disabled addon's catalogues until the app restarted —
+    /// restart only worked because a fresh store asks includeMeta again. A moved
+    /// generation must forget the sort menus of catalog-carrying sections (so the
+    /// next fetch carries includeMeta and lands the fresh list) and re-list the
+    /// open one; sections not on screen forget their pages like a membership change.
+    #[test]
+    fn an_addon_set_change_relists_catalog_sections_and_forgets_their_sort_menus() {
+        let _guard = plx_base::testlock::serial();
+        let mut state = BrowseState::default();
+        seed_two_source_table_for_owner_test(&mut state);
+        state.set_cur(1);
+        seed_catalogs_for_owner_test(&mut state,
+            vec![catalog("cine/top", "Popular", true), catalog("cine/imdb", "Top Rated", false)],
+            Some("cine/imdb"));
+        {
+            let other = &mut state.states[0];
+            other.catalogs = Arc::new(vec![catalog("cine/top", "Popular", true)]);
+            other.sorts = Arc::new(vec![sort()]);
+            other.total = 5;
+        }
+        {
+            let current = &mut state.states[1];
+            current.sorts = Arc::new(vec![sort()]);
+            current.total = 5;
+            current.fetch = SecFetch::Ready;
+        }
+
+        let mut keys = ClientKeys::default();
+        keys.refill_roster(ServerId::UNSET, 1, 1, [ServerId::UNSET, ServerId::UNSET],
+            |_| None, |_| None, |_| None);
+        let session = plx_plex::plex::session::Session::default();
+
+        // First capture only baselines the generation.
+        state.sync_roster_owned(&input_with_gen(&keys, &session, Some(1)));
+        assert!(!state.states[1].sorts.is_empty() && !state.states[1].relist,
+            "the baseline capture changes no listing");
+        assert!(!state.states[0].sorts.is_empty());
+
+        // The addon set moves (a toggle in Settings > Addons).
+        assert!(state.sync_roster_owned(&input_with_gen(&keys, &session, Some(2))).changed);
+        assert!(state.states[1].sorts.is_empty(),
+            "the open section's sort menu is forgotten, so its re-list asks includeMeta again");
+        assert!(state.states[1].relist, "the open catalog section re-lists in place");
+        assert_eq!(state.states[1].catalog.as_deref(), Some("cine/imdb"),
+            "the choice stands until the fresh list lands and re-seats it");
+        assert!(state.states[0].sorts.is_empty(),
+            "the other catalog section forgets its sort menu too");
+        assert_eq!(state.states[0].total, -1,
+            "the other section forgets its pages, so its next visit fetches afresh");
+
+        // The same generation again does not re-mark anything.
+        state.sync_roster_owned(&input_with_gen(&keys, &session, Some(2)));
+        assert!(!state.states[1].relist_again, "an unchanged generation owes no second re-list");
+    }
+
+    /// A landing that advertises NO catalogues (every catalog addon is off) is an
+    /// answer, not an absence of one: the dropdown empties and the choice clears,
+    /// instead of keeping the disabled addon's rows until restart.
+    #[test]
+    fn a_landing_with_no_catalogs_clears_the_dropdown_and_the_choice() {
+        let _guard = plx_base::testlock::serial();
+        let (_cleanup, mut browse, _sid, client) = loopback_page_source();
+        let state = &mut browse.state;
+        seed_catalogs_for_owner_test(state,
+            vec![catalog("cine/top", "Popular", true), catalog("cine/imdb", "Top Rated", false)],
+            Some("cine/imdb"));
+        let adapter = &browse.adapter;
+        adapter.page.claim(0);
+        let gen = state.query_gen();
+        adapter.page.post(PageResult {
+            client, token_gen: client.token_gen(), gen, sec: 0, start: 0,
+            items: Vec::new(), total: 0,
+            sorts: None, restored: None, genres: None, genre: None,
+            catalogs: Some(Vec::new()),
+            resolved: Default::default(),
+        }, |_| true);
+        let _ = state.pump_owned(adapter);
+
+        let snapshot = state.listing_snapshot();
+        let view = snapshot.view();
+        assert!(view.catalogs().is_empty(), "no catalogues are advertised any more");
+        assert_eq!(view.catalog(), None, "the choice on a vanished catalogue clears");
+    }
+
+    /// A choice whose catalogue left the advertised list is re-seated on the
+    /// server's active row when the fresh list lands.
+    #[test]
+    fn a_landing_without_the_chosen_catalog_reseats_on_the_active_one() {
+        let _guard = plx_base::testlock::serial();
+        let (_cleanup, mut browse, _sid, client) = loopback_page_source();
+        let state = &mut browse.state;
+        seed_catalogs_for_owner_test(state,
+            vec![catalog("cine/top", "Popular", true), catalog("cine/imdb", "Top Rated", false)],
+            Some("cine/imdb"));
+        let adapter = &browse.adapter;
+        adapter.page.claim(0);
+        let gen = state.query_gen();
+        adapter.page.post(PageResult {
+            client, token_gen: client.token_gen(), gen, sec: 0, start: 0,
+            items: Vec::new(), total: 0,
+            sorts: None, restored: None, genres: None, genre: None,
+            catalogs: Some(vec![catalog("cine/top", "Popular", true)]),
+            resolved: Default::default(),
+        }, |_| true);
+        let _ = state.pump_owned(adapter);
+
+        let snapshot = state.listing_snapshot();
+        let view = snapshot.view();
+        assert_eq!(view.catalogs().to_vec(), vec![catalog("cine/top", "Popular", true)]);
+        assert_eq!(view.catalog(), Some("cine/top"), "the vanished choice re-seats on the active row");
     }
 }

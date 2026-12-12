@@ -100,6 +100,9 @@ struct BrowseContext {
     seat: plx_plex::plex::session::Seat,
     live_tv_channels: usize,
     live_tv_source: Option<plx_plex::plex::ServerId>,
+    // Fork Nuvio: the shim's addon-set generation at capture time, handed to
+    // Browse beside the roster so an addon toggle re-lists its catalog sections.
+    addon_gen: Option<u64>,
 }
 
 impl BrowseContext {
@@ -121,11 +124,14 @@ impl BrowseContext {
             seat: plx_plex::plex::session::current_seat(),
             live_tv_channels,
             live_tv_source,
+            // Fork Nuvio: read at this same capture boundary as the roster above
+            // (the Live TV input's `addon_gen` reads it the same way).
+            addon_gen: super::nuvio::addon_generation(),
         }
     }
 
     fn input<'a>(&'a self, keys: &'a plx_plex::plex::ClientKeys) -> plx_data::browse::BrowseRosterInput<'a> {
-        plx_data::browse::BrowseRosterInput { tenure: self.tenure,
+        plx_data::browse::BrowseRosterInput { addon_gen: self.addon_gen, tenure: self.tenure,
             keys, session: &self.session, visible_generation: self.visible_generation,
             settled: self.settled, profile_key: &self.profile_key,
             seat: &self.seat,
@@ -1089,7 +1095,7 @@ impl BridgeRetained {
         companion: super::adapters::companion::CompanionOwner) -> (super::runtime_owners::RuntimeOwners, Self) {
         let stores = plx_data::stores::Stores::default();
         let mut directory = plx_data::stores::browse::DirectorySnapshot::default();
-        let browse = stores.capture_browse(&mut directory, &plx_data::browse::BrowseRosterInput { tenure: plx_plex::plex::session::tenure(),
+        let browse = stores.capture_browse(&mut directory, &plx_data::browse::BrowseRosterInput { /* Fork Nuvio: addon_gen None here; only the Bridge capture carries the real generation (see browse/mod.rs). */ addon_gen: None, tenure: plx_plex::plex::session::tenure(),
             keys: &Default::default(), session: &init.persisted,
             visible_generation: 0, settled: false, profile_key: "",
             seat: &plx_plex::plex::session::Seat::Unseated,
