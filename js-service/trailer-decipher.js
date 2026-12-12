@@ -6,8 +6,9 @@
  * System Node (/usr/bin/node, floor v16.20.2 on the dev set) runs this as a
  * long-lived child, like the P2P server.js pattern: no bundled runtime, no
  * embedded JS engine in the app. Rust spawns it lazily on the first trailer
- * warm and keeps it for the process (10 s per-request timeout, kill +
- * respawn on expiry; single-flight + cache stay in plx_pmsshim), speaking
+ * warm and keeps it for the process (10 s warm / 20 s cold per-request
+ * budget, kill + respawn on expiry; single-flight + cache stay in
+ * plx_pmsshim), speaking
  * one JSON line per request/response. stderr is for logs only; stdout
  * carries answers only. Without PLX_TRAILER_PERSISTENT it keeps the old
  * one-shot behaviour (argv/stdin id → one JSON line → exit), which host

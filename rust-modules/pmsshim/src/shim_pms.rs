@@ -18755,8 +18755,11 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for FixedResolver {
-        fn resolve(&self, _youtube_id: &str) -> Option<crate::shim_trailer::TrailerResolved> {
-            self.resolved.clone()
+        fn resolve(&self, _youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+            match &self.resolved {
+                Some(r) => crate::shim_trailer::ResolveOutcome::Resolved(r.clone()),
+                None => crate::shim_trailer::ResolveOutcome::Refused,
+            }
         }
     }
 
@@ -19003,10 +19006,14 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for MapResolver {
-        fn resolve(&self, youtube_id: &str) -> Option<crate::shim_trailer::TrailerResolved> {
+        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let height = *self.heights.get(youtube_id)?;
-            Some(resolved_at(youtube_id, height))
+            match self.heights.get(youtube_id) {
+                Some(height) => crate::shim_trailer::ResolveOutcome::Resolved(
+                    resolved_at(youtube_id, *height),
+                ),
+                None => crate::shim_trailer::ResolveOutcome::Refused,
+            }
         }
         fn max_height(&self) -> i64 {
             self.ceiling
@@ -19020,10 +19027,14 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for DimsResolver {
-        fn resolve(&self, youtube_id: &str) -> Option<crate::shim_trailer::TrailerResolved> {
+        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let (width, height) = *self.dims.get(youtube_id)?;
-            Some(resolved_dims(youtube_id, width, height))
+            match self.dims.get(youtube_id) {
+                Some((width, height)) => crate::shim_trailer::ResolveOutcome::Resolved(
+                    resolved_dims(youtube_id, *width, *height),
+                ),
+                None => crate::shim_trailer::ResolveOutcome::Refused,
+            }
         }
         fn max_height(&self) -> i64 {
             2160
@@ -19038,13 +19049,13 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for HdrResolver {
-        fn resolve(&self, youtube_id: &str) -> Option<crate::shim_trailer::TrailerResolved> {
+        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut resolved = resolved_at(youtube_id, 1080);
             if let Some(dash) = resolved.dash.as_mut() {
                 dash.hdr = self.hdr.get(youtube_id).copied().unwrap_or(false);
             }
-            Some(resolved)
+            crate::shim_trailer::ResolveOutcome::Resolved(resolved)
         }
         fn max_height(&self) -> i64 {
             2160
@@ -19343,17 +19354,11 @@ mod trailer_tests {
         }));
         let shim = Arc::new(shim);
         // MPD shape matches the dash.rs parser contract verbatim.
-        let mpd = super::dash_manifest(
-            shim.trailers.resolver
-                .resolve("x")
-                .as_ref()
-                .unwrap()
-                .dash
-                .as_ref()
-                .unwrap(),
-            None,
-            None,
-        );
+        let resolved = match shim.trailers.resolver.resolve("x") {
+            crate::shim_trailer::ResolveOutcome::Resolved(r) => r,
+            other => panic!("the fixed resolver answers, got {other:?}"),
+        };
+        let mpd = super::dash_manifest(resolved.dash.as_ref().unwrap(), None, None);
         assert!(mpd.contains("<MPD"));
         assert!(mpd.contains("type=\"static\""));
         assert!(mpd.contains("mediaPresentationDuration=\"PT145S\""));
@@ -19430,8 +19435,10 @@ mod trailer_tests {
         let dash_part_id = clip.0 * 1000 + 998;
         let muxed_part_id = clip.0 * 1000 + 999;
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
-        shim.trailers.resolver = Box::new(FixedResolver {
+        let calls = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(CountingResolver {
             resolved: Some(dash_resolved()),
+            calls: calls.clone(),
         });
         // Video-track probe refuses (e.g. a 403 on the video-only URL): the
         // DASH Media must not ship, the verified muxed row replaces it.
@@ -19454,6 +19461,11 @@ mod trailer_tests {
         );
         // The refused DASH part never entered the map.
         assert_eq!(shim.part(dash_part_id).status, 404);
+        // Publishing via the muxed fallback keeps the cached decipher
+        // answer (one of its URLs demonstrably works): a second publish
+        // reuses it instead of reminting.
+        assert!(shim.trailer_row(parent).is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "muxed success keeps the cache");
     }
 
     /// The 4K rung. YouTube's only 2160p formats are VP9/AV1, and its VP9
@@ -19633,6 +19645,188 @@ mod trailer_tests {
         assert_eq!(shim.part(dash_part_id).status, 404, "no MPD was registered");
     }
 
+    /// Regression (stable-build log, 2026-12-13): a decipher answer whose
+    /// signed URLs all fail to OPEN (403s) must not sit in the positive
+    /// cache for 30 min re-refusing every retry. The failed publish evicts
+    /// it, so the next attempt remints — the app-restart recovery, scoped
+    /// to the one title.
+    #[test]
+    fn open_failed_publish_evicts_cached_decipher_and_retry_remints() {
+        let (shim, parent) = parent_with_trailer();
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let calls = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(CountingResolver {
+            resolved: Some(dash_resolved()),
+            calls: calls.clone(),
+        });
+        let fail_open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail_clone = fail_open.clone();
+        shim.probes.set_prober(Arc::new(move |_url: &str, _deadline| {
+            if fail_clone.load(Ordering::SeqCst) {
+                Err("Status(403)".to_string())
+            } else {
+                Ok(ok_probe("mp4", "h264"))
+            }
+        }));
+        let shim = Arc::new(shim);
+        assert!(shim.trailer_row(parent).is_none(), "every URL refuses to open");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            shim.trailers.cache.get("dQw4w9WgXcQ"),
+            None,
+            "the dead decipher answer must be evicted, not cached for 30 min"
+        );
+        fail_open.store(false, Ordering::SeqCst);
+        assert!(shim.trailer_row(parent).is_some(), "the reminted answer publishes");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the retry re-minted");
+    }
+
+    /// The other half of the split: a publish refused because the tracks
+    /// OPEN but identify as undecodable keeps the cached answer — fresh
+    /// URLs would return the same formats, so reminting buys nothing.
+    #[test]
+    fn identified_refusal_keeps_cached_decipher() {
+        let (shim, parent) = parent_with_trailer();
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let calls = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(CountingResolver {
+            resolved: Some(dash_resolved()),
+            calls: calls.clone(),
+        });
+        shim.probes
+            .set_prober(Arc::new(|_url: &str, _deadline| Ok(ok_probe("avi", "h264"))));
+        let shim = Arc::new(shim);
+        assert!(shim.trailer_row(parent).is_none());
+        assert!(shim.trailer_row(parent).is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no remint for identified refusals");
+    }
+
+    /// Discriminating case for the eviction flag: the DASH opens fail but
+    /// the muxed track OPENS and is identified-refused (avi). Eviction can
+    /// only come from the dash open failures alone — deleting the flag (or
+    /// regressing either Err mapping) keeps this red.
+    #[test]
+    fn dash_open_failed_alone_evicts_even_when_muxed_identified_refused() {
+        let (shim, parent) = parent_with_trailer();
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let calls = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(CountingResolver {
+            resolved: Some(dash_resolved()),
+            calls: calls.clone(),
+        });
+        shim.probes.set_prober(Arc::new(|url: &str, _deadline| {
+            if url.contains("muxed") {
+                Ok(ok_probe("avi", "h264"))
+            } else {
+                Err("Status(403)".to_string())
+            }
+        }));
+        let shim = Arc::new(shim);
+        assert!(shim.trailer_row(parent).is_none());
+        assert_eq!(
+            shim.trailers.cache.get("dQw4w9WgXcQ"),
+            None,
+            "dash open failures alone must evict"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The empty-muxed_url exit: every pair failed to open and the answer
+    /// carries no muxed fallback at all — still evict, so the next click
+    /// remints instead of re-walking the dead pairs.
+    #[test]
+    fn dash_open_failed_with_no_muxed_url_evicts() {
+        let (shim, parent) = parent_with_trailer();
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let mut dead = dash_resolved();
+        dead.muxed_url = None;
+        dead.url = String::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(CountingResolver {
+            resolved: Some(dead),
+            calls: calls.clone(),
+        });
+        shim.probes
+            .set_prober(Arc::new(|_url: &str, _deadline| Err("Status(403)".to_string())));
+        let shim = Arc::new(shim);
+        assert!(shim.trailer_row(parent).is_none());
+        assert_eq!(shim.trailers.cache.get("dQw4w9WgXcQ"), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The muxed-only candidate (no DASH pair at all) whose single URL
+    /// fails to open: evict on the muxed gate's OpenFailed, and the retry
+    /// remints and publishes.
+    #[test]
+    fn muxed_only_open_failed_evicts_and_retry_publishes() {
+        let (shim, parent) = parent_with_trailer();
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let calls = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(CountingResolver {
+            resolved: Some(muxed_resolved()),
+            calls: calls.clone(),
+        });
+        let fail_open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fail_clone = fail_open.clone();
+        shim.probes.set_prober(Arc::new(move |_url: &str, _deadline| {
+            if fail_clone.load(Ordering::SeqCst) {
+                Err("Status(403)".to_string())
+            } else {
+                Ok(ok_probe("mp4", "h264"))
+            }
+        }));
+        let shim = Arc::new(shim);
+        assert!(shim.trailer_row(parent).is_none());
+        assert_eq!(
+            shim.trailers.cache.get("dQw4w9WgXcQ"),
+            None,
+            "the muxed-only OpenFailed must evict"
+        );
+        fail_open.store(false, Ordering::SeqCst);
+        assert!(shim.trailer_row(parent).is_some(), "the reminted muxed answer publishes");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A1 characterization: every pair passes its head probe but fails the
+    /// tail reach, and the muxed fallback is identified-refused — a total
+    /// refusal on reach alone. The signed URLs are dead (the JS child
+    /// returns pairs whose tails both refused), so this evicts too and
+    /// the retry remints (the 60 s reach verdict on the same URLs still
+    /// refuses that attempt; the mint count is the pin).
+    #[test]
+    fn reach_only_total_refusal_evicts_and_retry_remints() {
+        let (shim, parent) = parent_with_trailer();
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let calls = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(CountingResolver {
+            resolved: Some(dash_resolved()),
+            calls: calls.clone(),
+        });
+        shim.trailers.set_reacher(Arc::new(|_url: &str, at: i64, _deadline| {
+            if at == 0 {
+                Ok(2_000_000)
+            } else {
+                Err("Status(403)".to_string())
+            }
+        }));
+        shim.probes.set_prober(Arc::new(|url: &str, _deadline| {
+            if url.contains("muxed") {
+                Ok(ok_probe("avi", "h264"))
+            } else {
+                Ok(ok_probe("mp4", "h264"))
+            }
+        }));
+        let shim = Arc::new(shim);
+        assert!(shim.trailer_row(parent).is_none(), "tail-refused with no working muxed");
+        assert_eq!(
+            shim.trailers.cache.get("dQw4w9WgXcQ"),
+            None,
+            "reach-only total refusal must evict"
+        );
+        assert!(shim.trailer_row(parent).is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the retry reminted fresh URLs");
+    }
+
     #[test]
     fn trailer_dash_probe_uses_direct_googlevideo_baseurls() {
         let (shim, parent) = parent_with_trailer();
@@ -19792,9 +19986,12 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for CountingResolver {
-        fn resolve(&self, _youtube_id: &str) -> Option<crate::shim_trailer::TrailerResolved> {
+        fn resolve(&self, _youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.resolved.clone()
+            match &self.resolved {
+                Some(r) => crate::shim_trailer::ResolveOutcome::Resolved(r.clone()),
+                None => crate::shim_trailer::ResolveOutcome::Refused,
+            }
         }
     }
 
@@ -19806,9 +20003,13 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for FirstBlocked {
-        fn resolve(&self, youtube_id: &str) -> Option<crate::shim_trailer::TrailerResolved> {
+        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            (youtube_id != self.blocked).then(|| self.resolved.clone())
+            if youtube_id != self.blocked {
+                crate::shim_trailer::ResolveOutcome::Resolved(self.resolved.clone())
+            } else {
+                crate::shim_trailer::ResolveOutcome::Refused
+            }
         }
         fn blocked(&self, youtube_id: &str) -> bool {
             youtube_id == self.blocked
@@ -19961,12 +20162,12 @@ mod trailer_tests {
             seen: Arc<Mutex<Vec<String>>>,
         }
         impl crate::shim_trailer::TrailerResolver for Recorder {
-            fn resolve(&self, youtube_id: &str) -> Option<crate::shim_trailer::TrailerResolved> {
+            fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
                 self.seen
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push(youtube_id.to_string());
-                Some(dash_resolved())
+                crate::shim_trailer::ResolveOutcome::Resolved(dash_resolved())
             }
         }
         let seen = Arc::new(Mutex::new(Vec::new()));

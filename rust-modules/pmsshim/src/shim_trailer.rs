@@ -26,17 +26,30 @@
 //!   keeps ONE persistent system Node child (`/usr/bin/node`, fallback
 //!   `node` on `PATH`) on the shipped script, spawned lazily on the first
 //!   resolve: a line-delimited request/response protocol with a 10 s
-//!   per-request timeout (expiry kills and respawns it). The child caches
-//!   its YouTube visitor token across resolves, which is what makes a warm
-//!   resolve a single POST instead of a spawn + a homepage fetch + a POST.
+//!   per-request timeout on the warm child (expiry kills and respawns it)
+//!   and a longer cold budget for the first request after a spawn — Node
+//!   boot plus the visitor probe, the player POST and the child's own tail
+//!   checks can sum past 10 s on a slow set, and killing the child for it
+//!   used to refuse the first trailer of a fresh launch (issue #5). A
+//!   transport failure (spawn/write/timeout/desync/disconnect) is
+//!   `Transient`, never a negative cache entry: only the child's own
+//!   protocol refusal is cached, so the retry click after a cold timeout
+//!   resolves on the now-warm child instead of reading the blip back from
+//!   a 60 s negative entry. The child caches its YouTube visitor token
+//!   across resolves, which is what makes a warm resolve a single POST
+//!   instead of a spawn + a homepage fetch + a POST.
 //! - `TrailerCache` holds at most 256 entries: positive answers 30 min
-//!   (signed URLs expire in hours, like `ProbeCache`'s 30-min host+path TTL),
-//!   negative answers 60 s (a blip must not freeze a trailer for half an
-//!   hour). `resolve_cached` wraps the resolver with `Flight` single-flight,
-//!   the same loop `meta()` uses for addon fetches.
-//! - A failed spawn, a non-zero exit, a timeout, unparseable stdout, or
-//!   `{"ok":false}` is `None`, never an error string with a URL body: the
-//!   caller degrades to thumbnail-only. The URL itself is never logged.
+//!   (signed URLs expire in hours, like `ProbeCache`'s 30-min host+path TTL;
+//!   a publish walk that fails entirely on open errors evicts its entry
+//!   early — see [`ProbeGate::OpenFailed`]),
+//!   protocol-refusal negative answers 60 s (a blip must not freeze a
+//!   trailer for half an hour). `resolve_cached` wraps the resolver with
+//!   `Flight` single-flight, the same loop `meta()` uses for addon fetches.
+//! - A protocol `{"ok":false}` is `Refused` (cached); a failed spawn, a
+//!   non-zero exit, a timeout, desync or unparseable stdout is `Transient`
+//!   (uncached). Either way the caller sees `None` for this attempt —
+//!   never an error string with a URL body — and degrades to
+//!   thumbnail-only or the next candidate. The URL itself is never logged.
 
 use crate::rating_key::RatingKey;
 use std::collections::HashMap;
@@ -201,23 +214,36 @@ const TRAILER_WALK_BUDGET: Duration = Duration::from_secs(30);
 
 /// How many decipher attempts the autoplay scan may spend walking past dead
 /// candidates (bot-walled `formats=0`, age-gated, deleted ids — each a paced
-/// decipher request behind the process-wide gate, failures negative-cached
-/// 60s). The scan settles after [`crate::shim_pms::TRAILER_QUALITY_SCAN`]
+/// decipher request behind the process-wide gate, protocol refusals
+/// negative-cached 60s; transient transport failures are not cached, so a
+/// later retry re-asks the id on the respawned child). The scan settles
+/// after [`crate::shim_pms::TRAILER_QUALITY_SCAN`]
 /// *resolved* candidates; this bounds the failures it walks through to get
 /// there, so two dead ids at the head of a 30-candidate shelf cannot strand a
 /// title whose working trailer sits fifth. Decipher stays sequential — the
 /// gate exists because concurrent spawns throttle the TV IP into `formats=0`.
 const DECIPHER_TRIES: usize = 6;
 
-/// The publish gate's verdict on one DASH pair's head probe (see `probe_dash_logged`).
+/// The publish gate's verdict on one track's head probe (see
+/// `probe_dash_logged`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProbeGate {
     /// Answered promptly and identifies as a decodable track.
     Ok,
     /// Answered but took longer than [`TRAILER_PROBE_SLOW_MS`]: demote like a refusal.
     Slow,
-    /// Failed, unrecognised, or not decodable here: demote.
+    /// Opened and identified, but unrecognised or not decodable here:
+    /// demote. (The muxed gate's no-prober case also lands here, unopened.)
+    /// Fresh URLs would identify the same, so a total refusal on this
+    /// verdict alone keeps the cached decipher answer.
     Refused,
+    /// The open itself failed (e.g. `Status(403)` from googlevideo):
+    /// demote, and if this candidate's whole publish then fails, its
+    /// cached decipher answer is evicted — those signed URLs are dead
+    /// (throttled edge, refused session), and the next attempt must mint
+    /// fresh ones instead of re-walking them for 30 min (issue #5's
+    /// second act, seen on the stable build 2026-12-13).
+    OpenFailed,
 }
 
 impl TrailerState {
@@ -360,20 +386,22 @@ impl TrailerState {
     }
 
     /// Muxed trailer probe: `mp4`/`mov` + `h264` + decodable `aac`. Hard-gated
-    /// (the muxed `Media` is only served when true); logs the verdict.
-    pub(crate) fn probe_ok_muxed_logged(&self, d: &TrailerDeps, url: &str) -> bool {
+    /// (the muxed `Media` is only served on `Ok`); logs the verdict. The
+    /// `OpenFailed`/`Refused` split is the publish walk's eviction signal
+    /// (see [`ProbeGate::OpenFailed`]).
+    pub(crate) fn probe_ok_muxed_logged(&self, d: &TrailerDeps, url: &str) -> ProbeGate {
         // The bounded head probe suffices here too (container + stream roster come from the
         // header), and the muxed row is the walk's last resort: a slow head must not spend
         // the movie probe's unbounded window on the autoplay path, and there is no rendition
         // below it to demote to, so the elapsed is logged through the failure line only.
         let Some((res, _ms)) = d.probes.probe_head(url) else {
             plx_base::eventlog::log("trailer: muxed probe no prober");
-            return false;
+            return ProbeGate::Refused;
         };
         match res {
             Err(e) => {
                 plx_base::eventlog::log(&format!("trailer: muxed probe failed: {e}"));
-                false
+                ProbeGate::OpenFailed
             }
             Ok(p) => {
                 let ok = (p.container == "mp4" || p.container == "mov")
@@ -386,7 +414,7 @@ impl TrailerState {
                     p.video.as_ref().map(|v| v.codec.as_str()).unwrap_or("-"),
                     p.audio.iter().any(|a| a.codec == "aac")
                 ));
-                ok
+                if ok { ProbeGate::Ok } else { ProbeGate::Refused }
             }
         }
     }
@@ -394,8 +422,10 @@ impl TrailerState {
     /// DASH video-track probe: `mp4`/`mov`/`mkv` + `h264`/`vp9`/`av1` +
     /// decodable video. Probes the raw video-track URL the player will actually open.
     /// `None` = no prober (unverified: the caller publishes the DASH as
-    /// before); `Some(Refused)` = a known refusal (e.g. a 403 on the
-    /// video-only URL), which must not ship as a playable `Media`;
+    /// before); `Some(OpenFailed)` = the open itself failed (e.g. a 403 on
+    /// the video-only URL), which must not ship as a playable `Media` and
+    /// marks the signed URLs dead for the walk's eviction decision;
+    /// `Some(Refused)` = opened but unrecognised/undecodable here;
     /// `Some(Slow)` = the pair answered but its head took longer than
     /// [`TRAILER_PROBE_SLOW_MS`] to arrive — a crawling edge that would
     /// publish and then stall mid-playback, so the walk demotes it like a
@@ -416,7 +446,7 @@ impl TrailerState {
         match res {
             Err(e) => {
                 plx_base::eventlog::log(&format!("trailer: dash probe failed ms={probe_ms}: {e}"));
-                Some(ProbeGate::Refused)
+                Some(ProbeGate::OpenFailed)
             }
             Ok(p) => {
                 let ok = matches!(p.container.as_str(), "mp4" | "mov" | "webm" | "mkv")
@@ -759,6 +789,17 @@ impl TrailerState {
         self.publish_trailer(d, parent, index, resolved, candidate)
     }
 
+    /// Evict one candidate's cached decipher answer after a publish walk
+    /// failed on open errors: the signed URLs it minted are dead, and the
+    /// next attempt (retry click, next detail open) must mint fresh ones
+    /// rather than re-walking the dead set until the positive TTL runs out.
+    fn evict_dead_urls(&self, parent: RatingKey, youtube_id: &str) {
+        self.cache.invalidate(youtube_id);
+        plx_base::eventlog::log(&format!(
+            "trailer: evicted cached decipher for {youtube_id} rk={parent} — dead URLs, reminting on next attempt"
+        ));
+    }
+
     /// Probe/tail-gate one resolved candidate and build its clip row, or
     /// `None` when it must not be served. DASH pairs are walked in the
     /// child's ranked order (top pair, then `dash_alternates`): the first
@@ -790,6 +831,11 @@ impl TrailerState {
             pairs
         };
         let walk_started = Instant::now();
+        // Any pair whose open failed marks this candidate's signed URLs as
+        // possibly dead; if the walk then publishes nothing, the cached
+        // decipher answer is evicted so the next attempt mints fresh URLs
+        // instead of re-walking dead ones for 30 min (see `ProbeGate`).
+        let mut saw_open_failure = false;
         for dash in &ranked {
             if walk_started.elapsed() > TRAILER_WALK_BUDGET {
                 plx_base::eventlog::log(&format!(
@@ -815,7 +861,9 @@ impl TrailerState {
             // its head took seconds to arrive — the same crawling edge that then holds
             // mid-playback in long silence holds. Walking costs one rendition; publishing
             // costs the trailer. (Measured elapsed travels with the cached head verdict, so
-            // this is the same call on every publish that shares the entry.)
+            // this is the same call on every publish that shares the entry.) Slow alone
+            // never sets `saw_open_failure`: its verdict expires in 10 s and the muxed
+            // probe ignores elapsed, so a slow-only total self-recovers without a remint.
             match probed {
                 Some(ProbeGate::Slow) => {
                     plx_base::eventlog::log(&format!(
@@ -831,7 +879,22 @@ impl TrailerState {
                     ));
                     continue;
                 }
+                Some(ProbeGate::OpenFailed) => {
+                    saw_open_failure = true;
+                    plx_base::eventlog::log(&format!(
+                        "trailer: dash pair open failed itag={} height={} rk={parent} — walking to the next rendition",
+                        dash.video_itag, dash.height
+                    ));
+                    continue;
+                }
                 Some(ProbeGate::Ok) if !reachable => {
+                    // The head opened but the tail refused (or the reach open
+                    // failed): the signed URLs are as dead as an open
+                    // failure — the JS child returns a first pair whose
+                    // tails both refused, and this gate is the only thing
+                    // catching it. Count it for eviction so a total refusal
+                    // remints instead of re-walking the dead pair for 30 min.
+                    saw_open_failure = true;
                     plx_base::eventlog::log(&format!(
                         "trailer: dash pair refused itag={} height={} rk={parent} — walking to the next rendition",
                         dash.video_itag, dash.height
@@ -842,13 +905,20 @@ impl TrailerState {
                     let mut publishable = resolved.clone();
                     publishable.dash = Some(dash.clone());
                     publishable.dash_alternates.clear();
-                    return self.build_trailer_row(
+                    let row = self.build_trailer_row(
                         parent,
                         index,
                         &publishable,
                         youtube_id,
                         &candidate.title,
                     );
+                    // Unreachable today (a Some dash always builds media);
+                    // defensive, so a future empty-media path cannot strand
+                    // dead URLs in the positive cache.
+                    if row.is_none() && saw_open_failure {
+                        self.evict_dead_urls(parent, youtube_id);
+                    }
+                    return row;
                 }
             }
         }
@@ -861,24 +931,35 @@ impl TrailerState {
                 .clone()
                 .unwrap_or_else(|| resolved.url.clone());
             if muxed_url.is_empty() {
+                if saw_open_failure {
+                    self.evict_dead_urls(parent, youtube_id);
+                }
                 return None;
             }
-            if !self.probe_ok_muxed_logged(d, &muxed_url) {
+            let muxed_gate = self.probe_ok_muxed_logged(d, &muxed_url);
+            if muxed_gate != ProbeGate::Ok {
                 plx_base::eventlog::log(&format!(
                     "trailer: muxed probe refusal rk={parent} (dash fallback)"
                 ));
+                if saw_open_failure || muxed_gate == ProbeGate::OpenFailed {
+                    self.evict_dead_urls(parent, youtube_id);
+                }
                 return None;
             }
             let mut muxed_only = resolved.clone();
             muxed_only.dash = None;
             muxed_only.dash_alternates.clear();
-            return self.build_trailer_row(
+            let row = self.build_trailer_row(
                 parent,
                 index,
                 &muxed_only,
                 youtube_id,
                 &candidate.title,
             );
+            if row.is_none() && saw_open_failure {
+                self.evict_dead_urls(parent, youtube_id);
+            }
+            return row;
         }
         let muxed_url = resolved
             .muxed_url
@@ -887,17 +968,25 @@ impl TrailerState {
         if muxed_url.is_empty() {
             return None;
         }
-        if !self.probe_ok_muxed_logged(d, &muxed_url) {
+        let muxed_gate = self.probe_ok_muxed_logged(d, &muxed_url);
+        if muxed_gate != ProbeGate::Ok {
             plx_base::eventlog::log(&format!("trailer: muxed probe refusal rk={parent}"));
+            if muxed_gate == ProbeGate::OpenFailed {
+                self.evict_dead_urls(parent, youtube_id);
+            }
             return None;
         }
-        self.build_trailer_row(
+        let row = self.build_trailer_row(
             parent,
             index,
             &resolved,
             youtube_id,
             &candidate.title,
-        )
+        );
+        if row.is_none() && saw_open_failure {
+            self.evict_dead_urls(parent, youtube_id);
+        }
+        row
     }
 
     pub(crate) fn shelf_row_at(
@@ -958,9 +1047,24 @@ impl TrailerState {
     }
 }
 
-/// The decipher seam. `None` = no playable trailer (thumbnail-only).
+/// One decipher attempt's verdict. `Refused` is the child's own protocol
+/// answer (`ok:false` — age gate, bot wall, no formats): the id is refused
+/// for the negative-cache TTL and the shelf walks to the next candidate.
+/// `Transient` is a transport failure (spawn, write, timeout, desync, a
+/// child that exited): it says nothing about the id, so `resolve_cached`
+/// must not cache it — caching it froze a cold-start blip into a 60 s
+/// refusal that even the viewer's retry click read back (issue #5).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResolveOutcome {
+    Resolved(TrailerResolved),
+    Refused,
+    Transient,
+}
+
+/// The decipher seam. `Refused`/`Transient` = no playable trailer this
+/// attempt (thumbnail-only unless the caller walks on).
 pub trait TrailerResolver: Send + Sync {
-    fn resolve(&self, youtube_id: &str) -> Option<TrailerResolved>;
+    fn resolve(&self, youtube_id: &str) -> ResolveOutcome;
 
     /// True when this id was refused in a way no retry can fix (YouTube's
     /// anonymous `LOGIN_REQUIRED` age gate). The shim uses it to decide whether
@@ -980,12 +1084,12 @@ pub trait TrailerResolver: Send + Sync {
     }
 }
 
-/// Always `None`. The default in tests and on hosts without Node/script.
+/// Always `Refused`. The default in tests and on hosts without Node/script.
 pub struct NullTrailerResolver;
 
 impl TrailerResolver for NullTrailerResolver {
-    fn resolve(&self, _youtube_id: &str) -> Option<TrailerResolved> {
-        None
+    fn resolve(&self, _youtube_id: &str) -> ResolveOutcome {
+        ResolveOutcome::Refused
     }
 }
 
@@ -1004,7 +1108,15 @@ const BLOCK_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 pub struct NodeTrailerResolver {
     node: String,
     script: PathBuf,
+    /// Per-request budget on the warm child.
     timeout: Duration,
+    /// Per-request budget for the first request after a spawn: Node boot
+    /// is inside it, and the child's cold legs (visitor probe POST, player
+    /// POST, its tail checks, possibly a second attempt) sum past the warm
+    /// budget on a slow set. Killing that first request at the warm budget
+    /// refused the fresh launch's first trailer even though the same
+    /// resolve succeeds seconds later on the respawned child (issue #5).
+    cold_timeout: Duration,
     /// Ids YouTube will not serve to any anonymous client. Re-asking costs a
     /// decipher round-trip and answers the same `LOGIN_REQUIRED`, so the shim remembers
     /// and walks straight to the title's next trailer candidate.
@@ -1032,6 +1144,7 @@ impl NodeTrailerResolver {
             node,
             script,
             timeout: Duration::from_secs(10),
+            cold_timeout: Duration::from_secs(20),
             blocked: Mutex::new(HashMap::new()),
             codecs: "h264".to_string(),
             max_height: 1080,
@@ -1097,9 +1210,9 @@ impl NodeTrailerResolver {
 }
 
 impl TrailerResolver for NodeTrailerResolver {
-    fn resolve(&self, youtube_id: &str) -> Option<TrailerResolved> {
+    fn resolve(&self, youtube_id: &str) -> ResolveOutcome {
         if youtube_id.is_empty() || self.is_blocked(youtube_id) {
-            return None;
+            return ResolveOutcome::Refused;
         }
         // Pace youtubei: one decipher request at a time, >=300ms between starts.
         // Hold the gate across the request so browsing bursts cannot run N
@@ -1123,18 +1236,56 @@ impl TrailerResolver for NodeTrailerResolver {
         // Two attempts: a child that died while idle (or was killed by an
         // earlier timeout) is replaced and the request retried once. A
         // timeout kills without retrying — the caller walks to its next
-        // candidate, exactly as a timed-out spawn used to.
+        // candidate, exactly as a timed-out spawn used to. Every transport
+        // failure below is `Transient` (uncached), never `Refused`: a cold
+        // or crowded first spawn must not freeze the id for 60 s (issue #5).
+        // One deadline bounds the whole call: each attempt's wait is capped
+        // at what remains of the first attempt's budget, so a disconnect
+        // retry after a long wait cannot stack a second full budget (and
+        // blow the /decision client's own 30 s deadline) behind the first.
+        let mut deadline: Option<Instant> = None;
         for attempt in 0..2 {
-            if slot.is_none() {
+            // The first request after a spawn gets the cold budget: Node
+            // boot plus the visitor probe, player POST and tail checks sum
+            // past the warm 10 s on a slow set, and the timeout used to
+            // kill exactly that first resolve of a fresh launch. A child
+            // whose first answer came from a fallback branch without ever
+            // minting its visitor token is still cold on the next request.
+            let fresh = match &*slot {
+                None => true,
+                Some(child) => !child.answered_resolved,
+            };
+            if fresh {
                 match spawn_persistent(&self.node, &self.script, &self.codecs, self.max_height) {
                     Ok(p) => *slot = Some(p),
                     Err(reason) => {
                         plx_base::eventlog::log(&format!(
                             "trailer: decipher child spawn failed ({youtube_id}) — {reason}"
                         ));
-                        return None;
+                        // A spawn refused under boot-burst fork pressure can
+                        // succeed moments later; spend the second attempt on
+                        // it instead of refusing the id outright.
+                        if attempt == 0 {
+                            std::thread::sleep(Duration::from_millis(250));
+                            continue;
+                        }
+                        return ResolveOutcome::Transient;
                     }
                 }
+            }
+            let budget = if fresh { self.cold_timeout } else { self.timeout };
+            let until = *deadline.get_or_insert_with(|| Instant::now() + budget);
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let child = slot.as_mut().expect("just spawned");
+                let excerpt = child.kill();
+                *slot = None;
+                plx_base::eventlog::log(&format!(
+                    "trailer: decipher child budget exhausted ({youtube_id}) \
+                     stderr={}",
+                    log_excerpt(&excerpt)
+                ));
+                return ResolveOutcome::Transient;
             }
             let child = slot.as_mut().expect("just spawned");
             if let Err(error) = writeln!(child.stdin, "{request}").and_then(|()| child.stdin.flush()) {
@@ -1146,9 +1297,9 @@ impl TrailerResolver for NodeTrailerResolver {
                     log_excerpt(&excerpt)
                 ));
                 if attempt == 0 { continue; }
-                return None;
+                return ResolveOutcome::Transient;
             }
-            match child.lines.recv_timeout(self.timeout) {
+            match child.lines.recv_timeout(remaining) {
                 Ok(line) => {
                     let echoed = serde_json::from_str::<Value>(line.as_str()).ok()
                         .and_then(|v| v.get("id").and_then(|x| x.as_u64()));
@@ -1160,20 +1311,24 @@ impl TrailerResolver for NodeTrailerResolver {
                              expected {seq}; respawning stderr={}",
                             log_excerpt(&excerpt)
                         ));
-                        return None;
+                        return ResolveOutcome::Transient;
                     }
-                    return self.answer(&line, youtube_id);
+                    let outcome = self.answer(&line, youtube_id);
+                    if matches!(outcome, ResolveOutcome::Resolved(_)) {
+                        child.answered_resolved = true;
+                    }
+                    return outcome;
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     let excerpt = child.kill();
                     *slot = None;
                     plx_base::eventlog::log(&format!(
-                        "trailer: decipher child timeout ({youtube_id}) after {}s \
+                        "trailer: decipher child timeout ({youtube_id}) after {}ms \
                          stderr={}",
-                        self.timeout.as_secs(),
+                        remaining.as_millis(),
                         log_excerpt(&excerpt)
                     ));
-                    return None;
+                    return ResolveOutcome::Transient;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     let excerpt = child.kill();
@@ -1184,11 +1339,11 @@ impl TrailerResolver for NodeTrailerResolver {
                         log_excerpt(&excerpt)
                     ));
                     if attempt == 0 { continue; }
-                    return None;
+                    return ResolveOutcome::Transient;
                 }
             }
         }
-        None
+        ResolveOutcome::Transient
     }
 
     fn blocked(&self, youtube_id: &str) -> bool {
@@ -1204,17 +1359,24 @@ impl NodeTrailerResolver {
     /// One protocol answer from the live child: parse it, log it, and apply
     /// the age-gate block on a `login_required` refusal. A non-ok answer is
     /// a valid protocol reply — the child stays up.
-    fn answer(&self, line: &str, youtube_id: &str) -> Option<TrailerResolved> {
+    fn answer(&self, line: &str, youtube_id: &str) -> ResolveOutcome {
         if let Some(resolved) = parse_resolved(line) {
             plx_base::eventlog::log(&format!(
                 "trailer: node resolved (youtube={youtube_id} itag={} height={})",
                 resolved.itag, resolved.height
             ));
-            return Some(resolved);
+            return ResolveOutcome::Resolved(resolved);
         }
-        let err = extract_error(line).unwrap_or_else(|| {
-            format!("<no parseable json, {} bytes>", line.len())
-        });
+        // A parseable `ok:false` refusal carries its error string. Anything
+        // else that reached here (malformed success, protocol drift) says
+        // nothing about the id: Transient, uncached, retried next click.
+        let Some(err) = extract_error(line) else {
+            plx_base::eventlog::log(&format!(
+                "trailer: node answer unparseable (youtube={youtube_id}, {} bytes)",
+                line.len()
+            ));
+            return ResolveOutcome::Transient;
+        };
         plx_base::eventlog::log(&format!(
             "trailer: node returned non-ok (youtube={youtube_id}): {err}"
         ));
@@ -1229,7 +1391,7 @@ impl NodeTrailerResolver {
                  — skipping it for 6h"
             ));
         }
-        None
+        ResolveOutcome::Refused
     }
 
     fn blocked_id(&self, youtube_id: &str) -> bool {
@@ -1268,6 +1430,11 @@ struct PersistentChild {
     stdin: ChildStdin,
     lines: Receiver<String>,
     err_reader: Option<std::thread::JoinHandle<String>>,
+    /// True once this child has answered a resolve successfully. Until
+    /// then its next request still pays cold legs (a first answer served
+    /// by a fallback branch may never have minted the visitor token), so
+    /// it keeps the cold budget.
+    answered_resolved: bool,
 }
 
 impl Drop for PersistentChild {
@@ -1362,7 +1529,7 @@ fn spawn_persistent(
             }
         }
     });
-    Ok(PersistentChild { child, stdin, lines, err_reader })
+    Ok(PersistentChild { child, stdin, lines, err_reader, answered_resolved: false })
 }
 
 /// Bytes of a Node child's stdout/stderr kept for the log and the parse.
@@ -1610,6 +1777,16 @@ impl TrailerCache {
         (at.elapsed() < ttl).then(|| answer.clone())
     }
 
+    /// Drop one id's entry (positive or negative) so the next resolve
+    /// re-asks the resolver. The publish walk calls this when every URL a
+    /// cached answer handed it failed to open: those signed URLs are dead,
+    /// and keeping them for the 30 min positive TTL re-refuses every retry
+    /// until a remint (issue #5's second act). A no-op when absent.
+    pub fn invalidate(&self, youtube_id: &str) {
+        let mut g = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        g.remove(youtube_id);
+    }
+
     pub fn insert(&self, youtube_id: &str, answer: Option<TrailerResolved>) {
         let mut g = self.rows.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -1631,25 +1808,50 @@ impl TrailerCache {
 }
 
 /// Cached, single-flight resolve: the `meta()` loop shape. Callers re-check
-/// the cache after `Flight::claim` returns `None`; a failed fetch releases
-/// the key and the waiter retries rather than reading the failure as final.
+/// the cache after `Flight::claim` returns `None` (a leader finished while
+/// they waited); a waiter that still finds no entry shares that leader's
+/// failure and returns `None` rather than leading a second attempt inside
+/// the same call — the next caller is the retry.
+///
+/// Only a protocol refusal is cached (the 60 s negative entry). A transient
+/// transport failure caches nothing: the next caller retries on the
+/// respawned child, instead of every caller inside the minute reading the
+/// cold blip back as a refusal (issue #5).
 pub fn resolve_cached(
     resolver: &dyn TrailerResolver,
     cache: &TrailerCache,
     flight: &crate::shim_flight::Flight,
     youtube_id: &str,
 ) -> Option<TrailerResolved> {
+    // A caller that waited on another leader and still finds no cache entry
+    // shares that leader's failure instead of becoming a second leader: on
+    // a Transient the re-lead would pay a fresh cold spawn behind the same
+    // click, and stacked attempts overrun the /decision client's deadline.
+    // A NEW caller re-asks from scratch, which is the retry that recovers.
+    let mut waited = false;
     loop {
         if let Some(answer) = cache.get(youtube_id) {
             return answer;
         }
+        if waited {
+            return None;
+        }
         let gate = format!("trailer\0{youtube_id}");
         let Some(_turn) = flight.claim(&gate) else {
+            waited = true;
             continue;
         };
-        let answer = resolver.resolve(youtube_id);
-        cache.insert(youtube_id, answer.clone());
-        return answer;
+        return match resolver.resolve(youtube_id) {
+            ResolveOutcome::Resolved(resolved) => {
+                cache.insert(youtube_id, Some(resolved.clone()));
+                Some(resolved)
+            }
+            ResolveOutcome::Refused => {
+                cache.insert(youtube_id, None);
+                None
+            }
+            ResolveOutcome::Transient => None,
+        };
     }
 }
 
@@ -1709,10 +1911,10 @@ mod tests {
             calls: std::sync::atomic::AtomicUsize,
         }
         impl TrailerResolver for SlowResolver {
-            fn resolve(&self, _youtube_id: &str) -> Option<TrailerResolved> {
+            fn resolve(&self, _youtube_id: &str) -> ResolveOutcome {
                 self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(80));
-                Some(resolved())
+                ResolveOutcome::Resolved(resolved())
             }
         }
         let resolver = SlowResolver {
@@ -1732,6 +1934,181 @@ mod tests {
             }
         });
         assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Regression (issue #5): a transient transport failure must not enter
+    /// the negative cache. The next caller re-asks the resolver and gets
+    /// the now-warm answer, instead of reading the blip back for 60 s.
+    #[test]
+    fn transient_is_not_cached_and_retry_resolves() {
+        struct FlakyResolver {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl TrailerResolver for FlakyResolver {
+            fn resolve(&self, _youtube_id: &str) -> ResolveOutcome {
+                if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    ResolveOutcome::Transient
+                } else {
+                    ResolveOutcome::Resolved(resolved())
+                }
+            }
+        }
+        let resolver = FlakyResolver {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let cache = TrailerCache::new();
+        let flight = crate::shim_flight::Flight::default();
+        assert_eq!(resolve_cached(&resolver, &cache, &flight, "youtube123"), None);
+        assert_eq!(cache.get("youtube123"), None, "a transient caches nothing");
+        assert_eq!(
+            resolve_cached(&resolver, &cache, &flight, "youtube123"),
+            Some(resolved()),
+            "the retry re-asks instead of reading a cached refusal"
+        );
+        assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// The other half of the split: the child's own protocol refusal is
+    /// still cached negatively, so a dead id costs one decipher, not one
+    /// per click.
+    #[test]
+    fn refused_is_still_cached() {
+        struct RefusingResolver {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl TrailerResolver for RefusingResolver {
+            fn resolve(&self, _youtube_id: &str) -> ResolveOutcome {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ResolveOutcome::Refused
+            }
+        }
+        let resolver = RefusingResolver {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let cache = TrailerCache::new();
+        let flight = crate::shim_flight::Flight::default();
+        assert_eq!(resolve_cached(&resolver, &cache, &flight, "youtube123"), None);
+        assert_eq!(resolve_cached(&resolver, &cache, &flight, "youtube123"), None);
+        assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A caller that waited on a leader whose attempt failed transiently
+    /// shares that failure (one attempt per joined group); a NEW caller
+    /// after the group is the retry and resolves. Pins the no-stampede
+    /// rule: waiters must not each become a fresh cold leader in turn.
+    #[test]
+    fn flight_waiter_shares_leader_transient_then_new_caller_retries() {
+        struct SlowFlakyResolver {
+            calls: std::sync::atomic::AtomicUsize,
+            entered: std::sync::atomic::AtomicBool,
+        }
+        impl TrailerResolver for SlowFlakyResolver {
+            fn resolve(&self, _youtube_id: &str) -> ResolveOutcome {
+                self.entered.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+                if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    ResolveOutcome::Transient
+                } else {
+                    ResolveOutcome::Resolved(resolved())
+                }
+            }
+        }
+        let resolver = Arc::new(SlowFlakyResolver {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            entered: std::sync::atomic::AtomicBool::new(false),
+        });
+        let cache = Arc::new(TrailerCache::new());
+        let flight = Arc::new(crate::shim_flight::Flight::default());
+        let leader = {
+            let (resolver, cache, flight) = (resolver.clone(), cache.clone(), flight.clone());
+            std::thread::spawn(move || resolve_cached(&*resolver, &cache, &flight, "youtube123"))
+        };
+        // Wait until the leader is inside resolve(), so the waiter below
+        // deterministically joins its flight instead of leading itself.
+        while !resolver.entered.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let waiter = {
+            let (resolver, cache, flight) = (resolver.clone(), cache.clone(), flight.clone());
+            std::thread::spawn(move || resolve_cached(&*resolver, &cache, &flight, "youtube123"))
+        };
+        assert_eq!(leader.join().expect("leader thread"), None);
+        assert_eq!(waiter.join().expect("waiter thread"), None);
+        assert_eq!(
+            resolver.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the joined group spent one attempt, not one per caller"
+        );
+        assert_eq!(
+            resolve_cached(&*resolver, &cache, &flight, "youtube123"),
+            Some(resolved()),
+            "a new caller retries and resolves"
+        );
+        assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// The cold budget applies to the first request after a spawn only:
+    /// a child answering slower than the warm budget resolves cold, then
+    /// times out warm on the very next request. Regression for the
+    /// selection the shared stub test masks by setting both budgets equal.
+    #[test]
+    fn cold_budget_covers_first_request_after_spawn_only() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("plx-trailer-cold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        let script = dir.join("stub.js");
+        std::fs::write(
+            &script,
+            r##"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  setTimeout(() => {
+    const video = { url: 'https://example.com/v', itag: 401, width: 3840, height: 1080, fps: 24, mime: 'video/mp4; codecs="av01.0.12M.08"', bitrate: 8000000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+    const audio = { url: 'https://example.com/a', itag: 140, mime: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: 'dash', video, audio, durationSec: 10 }) + '\n');
+  }, 700);
+});
+"##,
+        )
+        .expect("stub script");
+        let mut resolver = NodeTrailerResolver::new("node".to_string(), script);
+        resolver.timeout = Duration::from_millis(200);
+        resolver.cold_timeout = Duration::from_secs(5);
+        assert!(
+            matches!(resolver.resolve("abc1234567"), ResolveOutcome::Resolved(_)),
+            "the first (fresh) request gets the cold budget"
+        );
+        assert_eq!(
+            resolver.resolve("def9876543"),
+            ResolveOutcome::Transient,
+            "the second (warm) request is capped by the warm budget"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A missing Node binary is a transport failure, not a refusal: the
+    /// spawn is retried once, then Transient (uncached by resolve_cached).
+    #[test]
+    fn a_missing_node_binary_is_transient_not_refused() {
+        let resolver = NodeTrailerResolver::new(
+            "/nonexistent/node-plx-test".to_string(),
+            std::path::PathBuf::from("js-service/trailer-decipher.js"),
+        );
+        let started = Instant::now();
+        assert_eq!(resolver.resolve("abc1234567"), ResolveOutcome::Transient);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "two spawn attempts must not hang: {:?}",
+            started.elapsed()
+        );
     }
 
     /// YouTube refuses age-restricted trailers to every anonymous client, so a
@@ -1901,14 +2278,26 @@ rl.on('line', (line) => {
         .expect("stub script");
         let mut resolver = NodeTrailerResolver::new("node".to_string(), script);
         resolver.timeout = Duration::from_millis(400);
-        let a = resolver.resolve("abc1234567").expect("first resolve answers");
+        resolver.cold_timeout = Duration::from_millis(400);
+        let a = match resolver.resolve("abc1234567") {
+            ResolveOutcome::Resolved(r) => r,
+            other => panic!("first resolve answers, got {other:?}"),
+        };
         assert_eq!(a.height, 1001);
-        let b = resolver.resolve("def9876543").expect("second resolve answers");
+        let b = match resolver.resolve("def9876543") {
+            ResolveOutcome::Resolved(r) => r,
+            other => panic!("second resolve answers, got {other:?}"),
+        };
         assert_eq!(b.height, 1002, "the same child process answered again");
-        assert!(resolver.resolve("hang000001").is_none(), "a hung request times out");
-        let c = resolver
-            .resolve("ghi5555555")
-            .expect("a fresh child answers after the kill");
+        assert_eq!(
+            resolver.resolve("hang000001"),
+            ResolveOutcome::Transient,
+            "a hung request times out transiently (uncached)"
+        );
+        let c = match resolver.resolve("ghi5555555") {
+            ResolveOutcome::Resolved(r) => r,
+            other => panic!("a fresh child answers after the kill, got {other:?}"),
+        };
         assert_eq!(c.height, 1001, "the respawned child's counter restarted");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1949,16 +2338,18 @@ rl.on('line', (line) => {
         .expect("stub script");
         let resolver = Arc::new(NodeTrailerResolver::new("node".to_string(), script));
         let spawning = resolver.clone();
-        let first = std::thread::spawn(move || {
-            spawning.resolve("abc1234567").map(|resolved| resolved.height)
+        let first = std::thread::spawn(move || match spawning.resolve("abc1234567") {
+            ResolveOutcome::Resolved(r) => Some(r.height),
+            _ => None,
         })
         .join()
         .expect("spawning thread");
         assert_eq!(first, Some(1001));
         // The spawning thread has exited; the same child must still answer.
-        let second = resolver
-            .resolve("def9876543")
-            .expect("the same child answers after its spawner died");
+        let second = match resolver.resolve("def9876543") {
+            ResolveOutcome::Resolved(r) => r,
+            other => panic!("the same child answers after its spawner died, got {other:?}"),
+        };
         assert_eq!(second.height, 1002, "no respawn: the counter climbed in the same process");
         drop(resolver);
         let _ = std::fs::remove_dir_all(&dir);

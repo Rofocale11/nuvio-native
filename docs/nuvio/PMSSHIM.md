@@ -525,10 +525,13 @@ Cinemeta meta, then an IMDb-keyed fallback (`shim_pms.rs:4280-4446`), capped at 
 is `5B + parent + index*10B`, with DASH part `clip*1000+998` and muxed `+999` (`:78`, `:127-198`).
 
 Resolving a clip asks the persistent Node decipher child (`js-service/trailer-decipher.js`, spawned
-lazily, lifetime bounded by its stdin pipe; 10 s per-request cap, ≥300 ms pacing) and accepts
+lazily, lifetime bounded by its stdin pipe; 10 s warm / 20 s first-after-spawn per-request budget,
+≥300 ms pacing) and accepts
 only `https://` URLs from its JSON contract
 (`shim_trailer.rs:128-206`, `:209-291`, `:436-543`). `LOGIN_REQUIRED` marks an id blocked for 6 h
-(`:270-315`). Results are cached for 30 min positive / 60 s negative with single-flight
+(`:270-315`). Results are cached for 30 min positive (evicted early when a publish fails entirely on open
+errors — dead signed URLs remint on the next attempt) / 60 s negative (protocol refusals only —
+transport failures are transient and uncached) with single-flight
 (`:545-625`). `publish_trailer` probes the DASH video in parallel with a ranged reachability check
 on both tracks (each verdict cached 60 s); a bad DASH pair falls back to a verified muxed row
 (`shim_pms.rs:4526-4655`, `:4921-4990`). `dash_manifest()` emits a static SegmentBase MPD whose

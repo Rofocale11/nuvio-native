@@ -74,11 +74,16 @@ Part ids are bounded well below `i64::MAX` (there is a debug assertion for it).
   16.20.2 floor) runs `js-service/trailer-decipher.js`, found beside the binary under
   `js-service/`, spawned lazily on the first resolve and kept for the process: line-delimited
   JSON requests (`{"id":n,"youtubeId":…}`) each answered with one JSON line (the `id` echoed,
-  so a desync is caught), stderr log-only. The per-request cap is 10 s; expiry, a dead pipe
-  or a desync kills the child and the next resolve respawns it (a write to a just-died child
-  retries once on the fresh one). A spawn failure, non-zero exit, timeout or unparseable
-  answer becomes `None`, never an error string containing a URL. The one-shot argv/stdin
-  mode survives for host debugging.
+  so a desync is caught), stderr log-only. The per-request budget is 10 s on the warm child
+  and 20 s for the first request after a spawn (Node boot plus the visitor probe, player
+  POST and the child's own tail checks can sum past 10 s on a slow set — killing that first
+  resolve refused a fresh launch's first trailer, issue #5), bounded by one deadline per
+  resolve call so in-call retries cannot stack budgets. Expiry, a dead pipe or a desync
+  kills the child and the next resolve respawns it (a write to a just-died child, and a
+  failed spawn, each retry once). A spawn failure, non-zero exit, timeout or unparseable
+  answer is a transient outcome — never cached, never an error string containing a URL;
+  only the child's own `ok:false` refusal is cached. The one-shot argv/stdin mode survives
+  for host debugging.
 - **Pacing.** A process-wide gate holds one decipher request at a time with at least 300 ms
   between starts; holding it across the request avoids a burst of youtubei POSTs throttling
   the TV's IP into zero formats. (Inside the child the three client attempts still start
@@ -118,8 +123,8 @@ that needs it. Only built-in `https`, no npm deps, no disk write.
 | Item | Value |
 |---|---|
 | Cache entries | 256 max; at the cap, expired rows go first, then the oldest surviving id |
-| Positive answer | 30 min (signed URLs live for hours) |
-| Negative answer | 60 s (a blip must not freeze a tile for half an hour) |
+| Positive answer | 30 min (signed URLs live for hours); evicted early when a publish walk fails entirely on open errors (dead signed URLs — the next attempt remints instead of re-walking them) |
+| Negative answer | 60 s, protocol refusals only (a blip must not freeze a tile for half an hour); transport failures are transient and uncached, so the next caller retries |
 | Single-flight | `Flight` on youtube id, like the addon meta loop |
 | `LOGIN_REQUIRED` id | Blocked for `BLOCK_TTL = 6 h`; the shelf walks to the next candidate |
 
@@ -147,9 +152,11 @@ autoplay fetch at 0.3 s of hero stillness. `trailer_row` is the autoplay resolve
   counts *resolved* candidates: decipher attempts past dead ids (bot-walled `formats=0`,
   age-gated, deleted) are walked through up to `DECIPHER_TRIES = 6` attempts total, so two
   dead head ids cannot strand a title with a working trailer fifth in line. Worst case is
-  therefore ~6 sequential Node timeouts (10 s each) before failure — ~60 s in the background
-  warm thread on a fully dead shelf, usually far less because failures answer fast and are
-  negative-cached 60 s; a decision waiter single-flights onto the same walk. Decipher stays
+  therefore ~6 sequential Node timeouts before failure — up to ~120 s in the background
+  warm thread on a fully dead shelf if every attempt paid the cold budget, usually far
+  less because protocol failures answer fast and are negative-cached 60 s (transient
+  transport failures are not cached, so a later retry re-asks); a decision waiter
+  single-flights onto the same walk and shares its outcome. Decipher stays
   sequential behind the process-wide Node gate (concurrent requests throttle the TV IP into
   `formats=0`).
 - `trailer_rung(width, height)` uses width as well as height, so a 3840×1600 trailer is still 4K.
@@ -188,6 +195,13 @@ muxed row publishes only when every ranked pair refused, so
 autoplay still plays at 360p rather than erroring on idx0. A muxed row itself requires
 `mp4`/`mov` + h264 + decodable AAC (`trailer_probe_ok_muxed_logged`). The URLs are never logged;
 only verdicts are (`trailer: dash pair refused itag=… height=…`).
+
+If a candidate's whole publish fails on **open errors** — probe opens refused (403s), tail
+reaches refused, or the muxed open refused — its cached decipher answer is evicted
+(`trailer: evicted cached decipher for …`), so the next attempt remints fresh signed URLs
+instead of re-walking dead ones for the 30-minute positive TTL. A total refusal on
+*identified* grounds (tracks open but are undecodable, or slow-only demotions whose verdict
+expires in 10 s) keeps the cache: fresh URLs would identify the same.
 
 Index 0 is therefore *"the title's best-resolved trailer"*, not "candidate 0". `trailer_row_at`
 resolves **exactly** the clicked index for every other tile and leaves its Part 404 rather than
@@ -324,7 +338,7 @@ the observed `playing item: rk=<trailer>` followed by a 404 and fps 0 in the own
 | `DASH_PAIR_CAP` | 4 | ranked DASH pairs per resolve before the per-codec guarantee (JS child) |
 | `BLOCK_TTL` | 6 h | age-gated id skipped |
 | positive / negative cache | 30 min / 60 s | 256 entries, single-flight |
-| Node request timeout / start gap | 10 s / ≥300 ms | persistent child, one request at a time; timeout kills + respawns |
+| Node request timeout / start gap | 10 s warm, 20 s first-after-spawn / ≥300 ms | persistent child, one request at a time, one deadline per resolve call; timeout kills + respawns |
 | tail-reach probe | last 64 KiB, 3 s | both tracks in parallel |
 | `DASH_RANGE_CHUNK_BYTES` | 8 MiB | finite range size per trailer track fetch (googlevideo paces large open-ended responses to ~realtime; §5) |
 | `TRAILER_PROBE_SLOW_MS` | 3000 ms | head-probe elapsed over which a DASH pair is rate-demoted in the publish walk (§4) |
