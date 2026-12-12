@@ -43,6 +43,9 @@ pub(super) fn base_root_inputs() -> RootInputs {
         language: plx_os::i18n::Preference::System,
         under_posters: plx_plex::plex::session::UnderPosters::DEFAULT, plaintext: Vec::new(),
         library_order: plx_os::i18n::msg::library_order_value_server().to_string(),
+        // Fork Nuvio: the Home catalogues row stands, so its label and value are fit-tested (see settings.rs RootInputs).
+        home_catalogues: plx_os::i18n::msg::settings_home_catalogues_value_default().to_string(),
+        home_catalogues_visible: true,
     }
 }
 

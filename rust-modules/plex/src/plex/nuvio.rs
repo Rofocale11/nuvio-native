@@ -97,12 +97,49 @@ use std::sync::{Arc, OnceLock};
 
 /// Runtime control over the installed addon set, registered by the app at boot (the screens
 /// layer may not name `pmsshim` directly). `installed` returns `(key, display name, enabled)`.
+/// One Home catalogue for Settings > Home catalogues: its stable key
+/// (`addon-id/type/catalog-id`), the shelf heading Home itself shows, the name of
+/// the addon it came from, and whether it stands on Home. The list is every
+/// Home-eligible catalogue in effective Home order, hidden ones included in
+/// place — the page toggles and reorders what it shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomeCatalogRow {
+    pub key: String,
+    pub title: String,
+    pub addon: String,
+    pub shown: bool,
+}
+
 pub trait AddonControl: Send + Sync {
     fn installed(&self) -> Vec<(String, String, bool)>;
     fn set_enabled(&self, key: String, enabled: bool) -> bool;
     /// Settings ▸ Addons ▸ Sync Addons. Pull the account's addon rows and
     /// reconcile locally; returns whether the work was queued. A pull only — never a cloud push.
     fn sync(&self) -> bool;
+    /// Settings > Home catalogues' rows, in effective Home order. The default (no
+    /// catalogue control registered) answers none, like every quiet seam above.
+    fn home_catalogs(&self) -> Vec<HomeCatalogRow> {
+        Vec::new()
+    }
+    /// Whether a Home catalogue preference is in effect (the page's Reset row is
+    /// offered while one is recorded, exactly as Library order's is).
+    fn home_catalogs_custom(&self) -> bool {
+        false
+    }
+    /// The rows and the custom flag under ONE lock acquisition: a worker landing
+    /// between two separate reads would hand the caller a mismatched pair for one
+    /// rebuild. The default composes the two reads above for controls that cache
+    /// nothing.
+    fn home_catalog_snapshot(&self) -> (Vec<HomeCatalogRow>, bool) {
+        (self.home_catalogs(), self.home_catalogs_custom())
+    }
+    /// Record a Home catalogue write: `order` is the catalogue keys in displayed
+    /// order, `hidden` the keys switched off among them. Empty order and empty
+    /// hidden is Reset. Returns whether the write was taken (queued optimistically
+    /// where the control caches, as `set_enabled` does).
+    fn set_home_catalogs(&self, _order: Vec<String>, _hidden: Vec<String>) -> bool {
+        false
+    }
 }
 
 static ADDON_CONTROL: OnceLock<Arc<dyn AddonControl>> = OnceLock::new();
@@ -125,6 +162,28 @@ pub fn sync_addons() -> bool {
     ADDON_CONTROL.get().map(|c| c.sync()).unwrap_or(false)
 }
 
+/// Settings > Home catalogues' rows. No-op (empty) before the app registers a
+/// control, so unit tests and pre-boot screens never invent account work.
+pub fn home_catalogs() -> Vec<HomeCatalogRow> {
+    ADDON_CONTROL.get().map(|c| c.home_catalogs()).unwrap_or_default()
+}
+
+/// Whether a Home catalogue preference is in effect.
+pub fn home_catalogs_custom() -> bool {
+    ADDON_CONTROL.get().is_some_and(|c| c.home_catalogs_custom())
+}
+
+/// Record a Home catalogue write (see [`AddonControl::set_home_catalogs`]).
+pub fn set_home_catalogs(order: Vec<String>, hidden: Vec<String>) -> bool {
+    ADDON_CONTROL.get().is_some_and(|c| c.set_home_catalogs(order, hidden))
+}
+
+/// The rows and custom flag as ONE snapshot (see
+/// [`AddonControl::home_catalog_snapshot`]).
+pub fn home_catalog_snapshot() -> (Vec<HomeCatalogRow>, bool) {
+    ADDON_CONTROL.get().map(|c| c.home_catalog_snapshot()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     /// before the app registers its boot control (the state of every unit-test
@@ -135,5 +194,8 @@ mod tests {
         assert!(super::installed_addons().is_empty());
         assert!(!super::set_addon_enabled("https://addon.example/manifest.json".into(), true));
         assert!(!super::sync_addons());
+        assert!(super::home_catalogs().is_empty());
+        assert!(!super::home_catalogs_custom());
+        assert!(!super::set_home_catalogs(vec!["a".into()], Vec::new()));
     }
 }

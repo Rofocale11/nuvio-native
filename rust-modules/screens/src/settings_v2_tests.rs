@@ -16,6 +16,9 @@ fn inputs(signed_in: bool) -> RootInputs {
         language: plx_os::i18n::Preference::System,
         under_posters: plx_plex::plex::session::UnderPosters::DEFAULT, plaintext: Vec::new(),
         library_order: plx_os::i18n::msg::library_order_value_server().to_string(),
+        // Fork Nuvio: the Home catalogues row stands in the signed-in bases below.
+        home_catalogues: plx_os::i18n::msg::settings_home_catalogues_value_default().to_string(),
+        home_catalogues_visible: true,
     }
 }
 
@@ -36,6 +39,8 @@ fn the_root_is_four_groups_of_rows_without_sub_lines() {
         RootId::Playback, RootId::AudioSubtitles,
         // Fork Nuvio: the Addons row sits between Playback and System.
         RootId::Addons,
+        // Fork Nuvio: Home catalogues stands beside Addons in the same signed-in group.
+        RootId::HomeCatalogues,
         // Fork Nuvio: Nuvio profile management lives in the same signed-in group.
         RootId::NuvioProfiles,
         RootId::Language, RootId::AutoSignIn, RootId::DetailAutoplay,
@@ -71,7 +76,8 @@ fn the_signed_out_root_drops_every_signed_in_row() {
 // (measured with the real table builder); the Nuvio Profiles root row adds one 60px pitch, and
 // upstream's Library order row adds another.
 // Fork Nuvio: the Addons row adds one row to the longest root, moving the scroll-to-About pin.
-const ALL_ROWS_SCROLL: f32 = 490.0;
+// Fork Nuvio: the Home catalogues row adds one more row (one 60px pitch: 490 -> 550, measured).
+const ALL_ROWS_SCROLL: f32 = 550.0;
 const ALL_ROWS_SCROLL_TOLERANCE: f32 = 6.0;
 
 /// Sv2s-R2: every conditional row at once is the board's longest root, and it scrolls.

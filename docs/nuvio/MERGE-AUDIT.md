@@ -10,6 +10,41 @@ audit rotation.
 Worktree branch `merge/upstream-2026-12-07`, merge commit `efe626363`. Product-branch landing
 commit: `0cdbe4697` (the squash), with `9fb67a843` recording upstream as an ancestor.
 
+## Home catalogues (current tree)
+
+Fork work layered on the merge: Settings > Home catalogues shows or hides each addon
+catalogue on Home and orders them, per Nuvio profile. The feature itself is fork-owned
+(`pmsshim/src/shim_catalog_prefs.rs` and its `Shim` methods in `shim_pms.rs`, the
+`catalog_hubs` presentation-order parameter there, `plex/src/plex/nuvio.rs`'s
+`AddonControl` catalogue methods, `src/app/nuvio_addons.rs`'s cached view and worker
+write, the new `screens/src/settings_home_catalogues.rs` page modelled on Library
+order's move mode, and the `settings.home_catalogues.*` strings in the fork-owned
+`nuvio-locales/brand.json`). The upstream-owned surface a merge must re-apply, each
+edit carrying a `Fork Nuvio:` marker beside it:
+
+- `screens/src/settings.rs`: the `RootId::HomeCatalogues` row (key 22) in the fork
+  Addons section of `root_form`, its `sentence_for` arm, the two `RootInputs` fields
+  and their gathering in the root rebuild, the `mount_page` arm, and the `mod`
+  declaration for the fork page.
+- `screens/src/family.rs`: the `SettingsPage::HomeCatalogues` variant, ScreenId 127,
+  the canonical-state write and probe arms, and its entry in the own-ScreenId test.
+- `screens/src/registry.rs`: the `home-catalogues` route word, the a11y coverage arm,
+  the every-arm census (57 → 58) and its list entry.
+- `screens/src/settings_v2_tests.rs`: the new row in the root-anatomy expectation and
+  the scroll-to-About pin (one more row pitch); `settings_text_fit_tests.rs`,
+  `settings_root_navigation_tests.rs` and `settings_under_posters_tests.rs`: the two
+  new `RootInputs` fields in their base constructors;
+  `settings_nav_structure_tests.rs`: the no-door structural test for the new page.
+- `tests/fixtures/replay/ALPHABET.json` (non-commentable JSON, recorded here):
+  `home-catalogues` added to the accessibility-id namespace pattern, alphabetically
+  after `home`.
+- `ci/module-layers.ini`: `shim_catalog_prefs` placed in the shim layer's members
+  (with its `Fork Nuvio:` placement note), which the layer gate requires of any new
+  shim module.
+- `src/dev/scenarios.rs`: the `home-catalogues` boot target in `settings_boot_page`,
+  so the sealed sim/TV loops (whose signed-out root never shows the row) can still
+  boot straight to the page.
+
 ## HLS from addon streams and Live TV (current tree)
 
 The fork plays two HLS shapes the bundled FFmpeg cannot open by itself (it ships no `hls`

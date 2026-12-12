@@ -5514,9 +5514,10 @@ impl Shim {
     /// True between a profile-switch request and the incoming addon set landing. Catalog and hub
     /// reads may only use the incoming profile's cached data in that window: the backend still
     /// describes the outgoing profile.
-    // pub(crate): the Live TV lineup read (`shim_livetv`) must refuse a definitive answer
-    // while a switch hold is up, the same window every other hold-aware read serves.
-    pub(crate) fn switching_profiles(&self) -> bool {
+    // Pub: the Live TV lineup read (`shim_livetv`) must refuse a definitive answer
+    // while a switch hold is up, the same window every other hold-aware read serves;
+    // the app's catalogue worker reads it to skip its view recompute in that window.
+    pub fn switching_profiles(&self) -> bool {
         self.lock_hold().in_flight
     }
 
@@ -5692,6 +5693,7 @@ impl Shim {
         }) else {
             // A switch to a profile with the SAME addon set still has to end, and that profile
             // still needs its own snapshot for the next switch away from it.
+            *self.catalog_state.list.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let ns = self.catalog_state.ns.read().unwrap_or_else(|e| e.into_inner()).clone();
             self.record_active_profile_catalogs(ns);
             self.release_hold_unless_pull_pending();
@@ -5861,11 +5863,15 @@ impl Shim {
         // do we answer empty (and let `/hubs` hold the request so Home shows Loading).
         let hold = self.hold_snapshot();
         if hold.in_flight {
-            return hold
-                .override_catalogs
-                .as_ref()
-                .map(|s| s.home.clone())
-                .unwrap_or_default();
+            // The snapshot stays the raw addon truth; the TARGET profile's Home
+            // catalogue preferences lens it here too, so a hold never paints
+            // unfiltered shelves — and never the outgoing profile's order either
+            // (`active_index()` still names the outgoing profile until the switch
+            // seats the incoming one, long after the hold is raised).
+            return self.home_catalogs_with_prefs(
+                hold.override_catalogs.as_ref().map(|s| s.home.clone()).unwrap_or_default(),
+                hold.profile,
+            );
         }
         let mut g = self.catalog_state.list.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, v)) = g.as_ref() {
@@ -5873,9 +5879,120 @@ impl Shim {
                 return v.clone();
             }
         }
-        let v = self.backend.catalogs();
+        if self.switching_profiles() {
+            // The snapshot above raced a hold raise (it was taken before this lock):
+            // fill from the hold instead of baking the outgoing backend + old
+            // profile's prefs into the cache for the whole TTL.
+            let hold = self.hold_snapshot();
+            return self.home_catalogs_with_prefs(
+                hold.override_catalogs.as_ref().map(|s| s.home.clone()).unwrap_or_default(),
+                hold.profile,
+            );
+        }
+        let v = self.home_catalogs_with_prefs(self.backend.catalogs(), self.account.active_index());
         *g = Some((Instant::now(), v.clone()));
         v
+    }
+
+    /// The active profile's Home catalogue preferences (which addon catalogues stand
+    /// on Home, in what order). A missing or unreadable record reads as the default
+    /// (every catalogue, addon order), never as an error — the same posture as the
+    /// per-profile catalogue snapshot beside it. See `shim_catalog_prefs`.
+    pub fn home_catalog_prefs(&self) -> crate::shim_catalog_prefs::HomeCatalogPrefs {
+        self.home_catalog_prefs_for(self.account.active_index())
+    }
+
+    /// One profile's Home catalogue preferences, by slot — the hold branch reads the
+    /// target profile's record through here while `active_index()` still names the
+    /// outgoing one.
+    pub(crate) fn home_catalog_prefs_for(
+        &self,
+        profile: u32,
+    ) -> crate::shim_catalog_prefs::HomeCatalogPrefs {
+        let Some(bytes) = self.profile_pref_get(&crate::shim_catalog_prefs::prefs_key(profile)) else {
+            return Default::default();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    /// Record a Home catalogue write from Settings > Home catalogues: `order` is the
+    /// catalogue keys in displayed order, `hidden` the keys switched off among them.
+    /// Merged over the stored record (orphans kept, see `shim_catalog_prefs`); a write
+    /// that ends at the default stores the empty record Reset stores. Busts the cached
+    /// Home list and moves the content generation, so the next `/hubs` read stands the
+    /// new shelves. The caller runs this on a worker: the store write is IO.
+    pub fn set_home_catalog_prefs(&self, order: Vec<String>, hidden: Vec<String>) -> bool {
+        // Refused while a profile switch hold is up: the backend still describes the
+        // outgoing profile and `active_index()` has not seated the incoming one, so
+        // neither `present` nor the record's owner could be named honestly. The
+        // caller (the app's catalogue control) surfaces the refusal; the screen
+        // re-reads the held view on its next rebuild.
+        if self.switching_profiles() {
+            plx_base::eventlog::log("nuvio: home catalogue write refused — profile switch in flight");
+            return false;
+        }
+        // The profile is captured ONCE: the record read, the merge's present set and
+        // the put all name this profile, even if a switch seats another mid-write
+        // (the worker that called us is off-frame; a switch can land between lines).
+        let profile = self.account.active_index();
+        let present: Vec<String> = self.backend.catalogs().iter().map(|c| c.key.clone()).collect();
+        // An empty write is Reset and only Reset (the screen always sends its full
+        // shown list otherwise): it stores the default record outright, orphans
+        // included — the one write that drops them.
+        let merged = if order.is_empty() && hidden.is_empty() {
+            Default::default()
+        } else {
+            let stored = self.home_catalog_prefs_for(profile);
+            let merged = crate::shim_catalog_prefs::merged_prefs(&stored, &present, order, hidden);
+            if crate::shim_catalog_prefs::says_nothing(&merged, &present) {
+                Default::default()
+            } else {
+                merged
+            }
+        };
+        let stored_ok = match (self.store(), serde_json::to_vec(&merged)) {
+            (Some(store), Ok(bytes)) => {
+                match store.put(
+                    plx_nuvio_store::Table::InstallPrefs,
+                    &crate::shim_catalog_prefs::prefs_key(profile),
+                    &bytes,
+                ) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        plx_base::eventlog::log(&format!(
+                            "nuvio: home catalogue prefs put failed for profile {profile}: {e}"
+                        ));
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
+        *self.catalog_state.list.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.bump_content();
+        stored_ok
+    }
+
+    /// The raw Home-eligible list (hold-aware, NO preference lens): what Live TV
+    /// reads its `tv` catalogues from, so hiding a catalogue on Home hides only its
+    /// Home shelf — never its channels.
+    pub(crate) fn catalog_list_raw(&self) -> Vec<CatalogInfo> {
+        let hold = self.hold_snapshot();
+        if hold.in_flight {
+            return hold.override_catalogs.as_ref().map(|s| s.home.clone()).unwrap_or_default();
+        }
+        self.backend.catalogs()
+    }
+
+    /// A raw Home list with one profile's preferences applied: the one door
+    /// `catalog_list` reads both its branches (the backend fill and the switch-hold
+    /// snapshot) through, each naming its own profile.
+    pub(crate) fn home_catalogs_with_prefs(
+        &self,
+        raw: Vec<CatalogInfo>,
+        profile: u32,
+    ) -> Vec<CatalogInfo> {
+        crate::shim_catalog_prefs::apply_home_catalogs(raw, &self.home_catalog_prefs_for(profile))
     }
 
     fn first_catalog(&self, section: i64) -> Option<CatalogInfo> {
@@ -10676,6 +10793,11 @@ impl Shim {
     /// whole filtered list, because that index is what `/hubs/nuvio/{i}` resolves. Ignoring the
     /// window is what made a Recommended page take a minute: the client reads it a window at a
     /// time, and every window used to re-fetch every catalog.
+    ///
+    /// `order`, when given, is the presentation order of catalogue keys (Home's, after the
+    /// profile's Home catalogue preferences): the filtered rows stand in that order — the
+    /// window slices the ORDERED sequence — while `i` stays each row's index in `list`, because
+    /// `/hubs/nuvio/{i}` resolves against the browse list, never the presentation order.
     fn catalog_hubs(
         self: &Arc<Self>,
         list: &[CatalogInfo],
@@ -10684,6 +10806,7 @@ impl Shim {
         pageable: bool,
         budget: Duration,
         window: Option<(usize, usize)>,
+        order: Option<&[String]>,
     ) -> (Vec<Value>, usize) {
         let hold = self.hold_snapshot();
         if hold.in_flight && hold.override_catalogs.is_none() {
@@ -10691,12 +10814,19 @@ impl Shim {
             // the outgoing backend or draw empty headings. `/hubs` holds the request in this case.
             return (Vec::new(), 0);
         }
-        let all: Vec<(usize, CatalogInfo)> = list
+        let mut all: Vec<(usize, CatalogInfo)> = list
             .iter()
             .cloned()
             .enumerate()
             .filter(|(_, c)| filter(c))
             .collect();
+        if let Some(keys) = order {
+            let rank: std::collections::HashMap<&str, usize> =
+                keys.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
+            // Stable: a catalogue the order does not name keeps its list place among
+            // the unranked, behind every ranked one.
+            all.sort_by_key(|(_, c)| rank.get(c.key.as_str()).copied().unwrap_or(usize::MAX));
+        }
         let total = all.len();
         let cats: Vec<(usize, CatalogInfo)> = match window {
             Some((start, size)) => all.into_iter().skip(start).take(size).collect(),
@@ -10769,7 +10899,7 @@ impl Shim {
                 plx_base::task::yield_to_frame_thread();
                 let _ = me.account.saved_library(false);
                 let list = me.catalog_list();
-                let _ = me.catalog_hubs(&list, |_| true, 12, true, Duration::from_secs(60), None);
+                let _ = me.catalog_hubs(&list, |_| true, 12, true, Duration::from_secs(60), None, None);
                 // `/hubs` gives each catalog 4 s and leaves the late ones out of that answer.
                 // A client that already asked may be holding one of those partial answers, so a
                 // finished warm is itself a content change worth re-reading.
@@ -11295,6 +11425,9 @@ impl Shim {
                 let home = self.catalog_list();
                 let browse = self.all_catalogs();
                 let lead = usize::from(!skip_cw);
+                // Presentation order is the Home list's (the profile's catalogue
+                // preferences applied); the hub indices stay browse indices.
+                let order: Vec<String> = home.iter().map(|c| c.key.clone()).collect();
                 let (rows, total) = self.catalog_hubs(
                     &browse,
                     |c| home.iter().any(|h| h.key == c.key),
@@ -11302,6 +11435,7 @@ impl Shim {
                     true,
                     HUBS_BUDGET,
                     Some((start.saturating_sub(lead), size.saturating_sub(hubs.len()))),
+                    Some(&order),
                 );
                 hubs.extend(rows);
                 let mut body = json!({
@@ -11371,6 +11505,7 @@ impl Shim {
                     false,
                     HUBS_BUDGET,
                     Some((start.saturating_sub(1), size.saturating_sub(hubs.len()))),
+                    None,
                 );
                 hubs.extend(rows);
                 let mut body = json!({
@@ -22086,16 +22221,112 @@ mod slice4_tests {
     fn cached_complete_hubs_serve_without_a_thread_spawn() {
         let shim = slice4_shim();
         let list = shim.backend.catalogs();
-        let first = shim.catalog_hubs(&list, |_| true, 2, true, Duration::from_secs(10), None);
+        let first = shim.catalog_hubs(&list, |_| true, 2, true, Duration::from_secs(10), None, None);
         assert_eq!(first.0.len(), 1, "the seeded catalog paints one hub: {:?}", first.0);
         let spawns_after_first = shim.catalog_spawns.load(Ordering::Relaxed);
-        let second = shim.catalog_hubs(&list, |_| true, 2, true, Duration::from_secs(10), None);
+        let second = shim.catalog_hubs(&list, |_| true, 2, true, Duration::from_secs(10), None, None);
         assert_eq!(
             shim.catalog_spawns.load(Ordering::Relaxed),
             spawns_after_first,
             "a fully cached repaint must not spawn a thread per catalog"
         );
         assert_eq!(serde_json::to_string(&second.0).unwrap(), serde_json::to_string(&first.0).unwrap());
+    }
+
+    /// Presentation order (Settings > Home catalogues): the filtered rows stand in
+    /// the given catalogue order and the window slices THAT sequence, while each
+    /// hub's index stays its browse-list index — `/hubs/nuvio/{i}` still resolves
+    /// the catalogue the hub previewed.
+    #[test]
+    fn catalog_hubs_stand_in_presentation_order_over_browse_indices() {
+        struct OrderedBackend;
+        impl Backend for OrderedBackend {
+            fn catalogs(&self) -> Vec<CatalogInfo> {
+                vec![
+                    CatalogInfo { key: "a/movie/top".into(), title: "Alpha".into(), type_: "movie".into(), genres: vec![] },
+                    CatalogInfo { key: "b/movie/top".into(), title: "Beta".into(), type_: "movie".into(), genres: vec![] },
+                    CatalogInfo { key: "c/movie/top".into(), title: "Gamma".into(), type_: "movie".into(), genres: vec![] },
+                ]
+            }
+            fn catalog_page(&self, key: &str, skip: u32, _genre: Option<&str>) -> Fetch<MetaPreview> {
+                if skip == 0 {
+                    let id = match key {
+                        "a/movie/top" => "tt3100001",
+                        "b/movie/top" => "tt3100002",
+                        _ => "tt3100003",
+                    };
+                    Fetch::ok(vec![preview(id, "movie", "A Film")], 1, 1)
+                } else {
+                    Fetch::ok(Vec::new(), 1, 1)
+                }
+            }
+            fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
+                Vec::new()
+            }
+            fn meta(&self, type_: &str, id: &str) -> Fetch<Meta> {
+                Fetch::ok(vec![Meta { id: id.into(), type_: type_.into(), ..Default::default() }], 1, 1)
+            }
+            fn streams(
+                &self,
+                _type_: &str,
+                _id: &str,
+                _deadline: Duration,
+                _on_batch: &mut dyn FnMut(&[Stream]),
+            ) -> Vec<Stream> {
+                Vec::new()
+            }
+            fn subtitles(&self, _type_: &str, _id: &str) -> Vec<Subtitle> {
+                Vec::new()
+            }
+            fn poster(&self, _id: &str, _original: Option<&str>) -> Option<String> {
+                None
+            }
+        }
+
+        let shim = Arc::new(Shim::new(Arc::new(OrderedBackend), Config::default()));
+        let browse = shim.backend.catalogs();
+        let order: Vec<String> = vec!["c/movie/top".into(), "a/movie/top".into(), "b/movie/top".into()];
+        let titles_keys = |rows: &[Value]| -> Vec<(String, String)> {
+            rows.iter()
+                .map(|h| (h["title"].as_str().unwrap().to_string(), h["key"].as_str().unwrap().to_string()))
+                .collect()
+        };
+
+        let (rows, total) = shim.catalog_hubs(
+            &browse,
+            |_| true,
+            1,
+            false,
+            Duration::from_secs(10),
+            Some((0, 2)),
+            Some(&order),
+        );
+        assert_eq!(total, 3);
+        assert_eq!(
+            titles_keys(&rows),
+            vec![
+                ("Gamma".to_string(), "/hubs/nuvio/2".to_string()),
+                ("Alpha".to_string(), "/hubs/nuvio/0".to_string()),
+            ],
+            "the window stands in presentation order; indices stay browse indices (browse[2] is Gamma)"
+        );
+        assert_eq!(browse[2].key, "c/movie/top");
+
+        let (rows, total) = shim.catalog_hubs(
+            &browse,
+            |_| true,
+            1,
+            false,
+            Duration::from_secs(10),
+            Some((2, 2)),
+            Some(&order),
+        );
+        assert_eq!(total, 3);
+        assert_eq!(
+            titles_keys(&rows),
+            vec![("Beta".to_string(), "/hubs/nuvio/1".to_string())],
+            "the next window continues the presentation order"
+        );
     }
 
     /// (B) The hub-body stamp leaves Continue Watching hubs byte-identical (their rows

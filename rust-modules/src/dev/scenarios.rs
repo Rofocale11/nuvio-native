@@ -1370,6 +1370,9 @@ pub(crate) fn settings_boot_page(target: &str) -> Option<plx_screens::family::Se
         // selects on it.
         "about" => SettingsPage::About,
         "library-order" => SettingsPage::LibraryOrder,
+        // Fork Nuvio: Home catalogues, so the sim/TV loops can boot straight to the page
+        // (its root row stands only on a signed-in root, which the sealed loops never are).
+        "home-catalogues" => SettingsPage::HomeCatalogues,
         "under-posters" => SettingsPage::UnderPosters,
         // root → Under posters → the details picker of one kind (`SettingsPage::boot_trail`)
         "under-posters-movie" => SettingsPage::UnderPostersDetails(PosterKind::Movie),

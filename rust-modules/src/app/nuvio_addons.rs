@@ -16,11 +16,90 @@
 //!
 //! Recorded in `docs/nuvio/MERGE-AUDIT.md`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use plx_base::eventlog::log;
+use plx_plex::plex::nuvio::HomeCatalogRow;
 
 type Row = (String, String, bool);
+
+/// The frame-safe Home catalogues view (Settings > Home catalogues), in the same
+/// cached-view pattern as the addon rows above: reads clone under a short mutex,
+/// writes flip optimistically and persist on a worker. `raw_order` is the addon
+/// order the effective order is laid over, kept so an optimistic write can say
+/// whether it landed back at the default.
+#[derive(Clone, Default)]
+struct CatalogView {
+    rows: Vec<HomeCatalogRow>,
+    custom: bool,
+    raw_order: Vec<String>,
+}
+
+struct CatalogShared {
+    view: Mutex<CatalogView>,
+    shim: Arc<plx_pmsshim::shim_pms::Shim>,
+    backend: Arc<plx_pmsshim::AddonBackend>,
+    /// Serialises catalogue writes (persist + authoritative re-lay-out) so two
+    /// rapid writes cannot land out of order: a worker that finds itself stale
+    /// under this lock drops its snapshot instead of overwriting the newer press.
+    write_lock: Mutex<()>,
+    /// The newest write's sequence, bumped per accepted `set_home_catalogs`.
+    write_seq: AtomicU64,
+}
+
+fn catalog_view_of(
+    set: &plx_stremio::AddonSet,
+    prefs: &plx_pmsshim::shim_catalog_prefs::HomeCatalogPrefs,
+) -> CatalogView {
+    // (key, bare title, addon name) in addon order — the shim's own rows over the
+    // GIVEN set (never a backend snapshot): a view rebuilt for an incoming set,
+    // before it replaces the live one, must row the incoming catalogues, not the
+    // outgoing set's. The title words exactly as the shim words it and the addon
+    // line is the manifest's display name, never re-derived here.
+    let infos = plx_pmsshim::shim_backend::home_view_rows_of(set);
+    let raw_order: Vec<String> = infos.iter().map(|(key, _, _)| key.clone()).collect();
+    let order = plx_pmsshim::shim_catalog_prefs::effective_order(&raw_order, prefs);
+    let by_key: std::collections::HashMap<&str, &(String, String, String)> =
+        infos.iter().map(|row| (row.0.as_str(), row)).collect();
+    let rows = order
+        .iter()
+        .filter_map(|key| by_key.get(key.as_str()))
+        .map(|(key, title, addon)| HomeCatalogRow {
+            key: key.clone(),
+            title: title.clone(),
+            addon: addon.clone(),
+            shown: !prefs.hides(key),
+        })
+        .collect();
+    // Custom is the shim's own definition (`says_nothing` over the raw order), so
+    // the root row, the cache and the shim's canonicalisation never disagree.
+    let custom = !plx_pmsshim::shim_catalog_prefs::says_nothing(prefs, &raw_order);
+    CatalogView { rows, custom, raw_order }
+}
+
+/// Lay `shared`'s view out again over `set` and the shim's current prefs record.
+/// Off-frame only (account sink, toggle/boot workers): the prefs read is IO.
+fn store_catalog_view(shared: &CatalogShared, set: &plx_stremio::AddonSet) {
+    let view = catalog_view_of(set, &shared.shim.home_catalog_prefs());
+    if let Ok(mut held) = shared.view.lock() {
+        *held = view;
+    }
+}
+
+fn catalog_shared(
+    backend: Arc<plx_pmsshim::AddonBackend>,
+    shim: Arc<plx_pmsshim::shim_pms::Shim>,
+) -> Arc<CatalogShared> {
+    let view = catalog_view_of(&backend.snapshot(), &shim.home_catalog_prefs());
+    Arc::new(CatalogShared {
+        view: Mutex::new(view),
+        shim,
+        backend,
+        write_lock: Mutex::new(()),
+        write_seq: AtomicU64::new(0),
+    })
+}
 
 fn view_of(set: &plx_stremio::AddonSet) -> Vec<Row> {
     set.addons
@@ -38,6 +117,10 @@ fn view_of(set: &plx_stremio::AddonSet) -> Vec<Row> {
 /// Settings > Addons list. Replace-on-register keeps exactly one current view.
 static VIEW: Mutex<Option<Arc<Mutex<Vec<Row>>>>> = Mutex::new(None);
 
+/// The registered control's catalogues state, replaceable at `register` beside
+/// [`VIEW`], for the same reason: one current state, refreshed by `refresh`.
+static CATALOG_SHARED: Mutex<Option<Arc<CatalogShared>>> = Mutex::new(None);
+
 /// Refresh the frame-safe view after an off-frame replacement of the whole set (account sink).
 pub(crate) fn refresh(set: &plx_stremio::AddonSet) {
     let view = VIEW.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -46,6 +129,15 @@ pub(crate) fn refresh(set: &plx_stremio::AddonSet) {
             *rows = view_of(set);
         }
     }
+    // The catalogues view follows the set: laid out over the GIVEN set (callers
+    // refresh before `replace`, so a backend snapshot would still describe the
+    // outgoing set) under the now-active profile's preferences (the account worker
+    // seats that profile before the sink, so the prefs read names the incoming
+    // profile). `refresh` runs off-frame, like the set replacement it follows.
+    let shared = CATALOG_SHARED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(shared) = shared {
+        store_catalog_view(&shared, set);
+    }
 }
 
 /// Register the control. Called at boot with the durable backend already resolved; the initial
@@ -53,13 +145,21 @@ pub(crate) fn refresh(set: &plx_stremio::AddonSet) {
 pub(crate) fn register(backend: Arc<plx_pmsshim::AddonBackend>, shim: Arc<plx_pmsshim::shim_pms::Shim>) {
     let view = Arc::new(Mutex::new(view_of(&backend.snapshot())));
     *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&view));
-    plx_plex::plex::nuvio::register_addon_control(Arc::new(Ctl { backend, shim, view }));
+    let catalogs = catalog_shared(Arc::clone(&backend), Arc::clone(&shim));
+    *CATALOG_SHARED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&catalogs));
+    plx_plex::plex::nuvio::register_addon_control(Arc::new(Ctl {
+        backend,
+        shim,
+        view,
+        catalogs,
+    }));
 }
 
 struct Ctl {
     backend: Arc<plx_pmsshim::AddonBackend>,
     shim: Arc<plx_pmsshim::shim_pms::Shim>,
     view: Arc<Mutex<Vec<Row>>>,
+    catalogs: Arc<CatalogShared>,
 }
 
 impl plx_plex::plex::nuvio::AddonControl for Ctl {
@@ -83,6 +183,7 @@ impl plx_plex::plex::nuvio::AddonControl for Ctl {
         let backend = Arc::clone(&self.backend);
         let shim = Arc::clone(&self.shim);
         let view = Arc::clone(&self.view);
+        let catalogs = Arc::clone(&self.catalogs);
         let k = key.clone();
         plx_base::eventlog::log("nuvio: addon toggle on worker");
         let queued = plx_base::task::spawn("nuvio-addon-toggle", move || {
@@ -105,6 +206,10 @@ impl plx_plex::plex::nuvio::AddonControl for Ctl {
                 log(&format!("nuvio: addon toggle refused — {k} is not installed"));
                 return;
             }
+            // The catalogues view follows the set being replaced (built over the
+            // incoming set, so refresh-before-replace is correct): a disabled
+            // addon's catalogues leave the page with the addon.
+            store_catalog_view(&catalogs, &set);
             backend.replace(set);
             shim.account.set_addon_enabled(&k, enabled);
             shim.addons_changed();
@@ -119,6 +224,94 @@ impl plx_plex::plex::nuvio::AddonControl for Ctl {
                 }
             }
             log("nuvio: addon toggle refused — no worker thread available");
+            return false;
+        }
+        true
+    }
+
+    fn home_catalogs(&self) -> Vec<HomeCatalogRow> {
+        self.catalogs.view.lock().unwrap_or_else(|e| e.into_inner()).rows.clone()
+    }
+
+    fn home_catalogs_custom(&self) -> bool {
+        self.catalogs.view.lock().unwrap_or_else(|e| e.into_inner()).custom
+    }
+
+    fn home_catalog_snapshot(&self) -> (Vec<HomeCatalogRow>, bool) {
+        let view = self.catalogs.view.lock().unwrap_or_else(|e| e.into_inner());
+        (view.rows.clone(), view.custom)
+    }
+
+    fn set_home_catalogs(&self, order: Vec<String>, hidden: Vec<String>) -> bool {
+        // Optimistic, in the set_enabled pattern: the screen rebuilds from
+        // `home_catalogs()` on this same press, so the drop/toggle must read back
+        // at once. The durable write (and the authoritative re-lay-out) follow on
+        // a worker; a refused spawn restores the held view.
+        let previous = {
+            let mut view = self.catalogs.view.lock().unwrap_or_else(|e| e.into_inner());
+            let reset = order.is_empty() && hidden.is_empty();
+            // An empty Reset write still goes through with no rows (it clears an
+            // orphan-only record); any other write over no rows names nothing.
+            if view.rows.is_empty() && !reset {
+                return false;
+            }
+            let previous = view.clone();
+            if reset {
+                // Reset: back to the addon order, everything shown.
+                let raw = view.raw_order.clone();
+                view.rows.sort_by_key(|row| raw.iter().position(|k| k == &row.key).unwrap_or(usize::MAX));
+                for row in &mut view.rows {
+                    row.shown = true;
+                }
+                view.custom = false;
+            } else {
+                view.rows.sort_by_key(|row| order.iter().position(|k| k == &row.key).unwrap_or(usize::MAX));
+                for row in &mut view.rows {
+                    row.shown = !hidden.iter().any(|k| k == &row.key);
+                }
+                // The shim's one definition, over the write as sent (orphans it
+                // cannot name ride along in the stored record and are the worker's
+                // authoritative re-lay-out to judge, below).
+                let supplied = plx_pmsshim::shim_catalog_prefs::HomeCatalogPrefs {
+                    order: order.clone(),
+                    hidden: hidden.clone(),
+                };
+                view.custom =
+                    !plx_pmsshim::shim_catalog_prefs::says_nothing(&supplied, &view.raw_order);
+            }
+            previous
+        };
+        // This write's sequence, taken after the optimistic flip: a worker that
+        // finds a newer sequence under the write lock drops its snapshot instead
+        // of overwriting the newer press (writers are full order+hidden snapshots).
+        let seq = self.catalogs.write_seq.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let shim = Arc::clone(&self.shim);
+        let shared = Arc::clone(&self.catalogs);
+        plx_base::eventlog::log("nuvio: home catalogues write on worker");
+        let queued = plx_base::task::spawn("nuvio-home-catalogues", move || {
+            let _gate = shared.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if shared.write_seq.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            if !shim.set_home_catalog_prefs(order, hidden) {
+                log("nuvio: home catalogues write was not stored (see shim log)");
+            }
+            // The shim's record is now the truth: re-lay the view over it, so an
+            // optimistic custom/orphan nuance never outlives the write. Skipped
+            // while a profile switch hold is up: the sink's own refresh (over the
+            // incoming set, before its replace) already stored the correct view,
+            // and recomputing here from the still-outgoing backend snapshot would
+            // overwrite it with outgoing rows under the new profile's prefs.
+            if !shim.switching_profiles() {
+                store_catalog_view(&shared, &shared.backend.snapshot());
+            }
+        });
+        if queued.is_none() {
+            if let Ok(mut view) = self.catalogs.view.lock() {
+                *view = previous;
+            }
+            log("nuvio: home catalogues write refused — no worker thread available");
             return false;
         }
         true
@@ -167,18 +360,61 @@ mod tests {
         set.addons.push(plx_stremio::addons::builtin_cinemeta());
         let key = set.addons[0].transport_url.clone();
         let backend = Arc::new(plx_pmsshim::AddonBackend::new(set));
+        let dir = std::env::temp_dir().join(format!(
+            "nuvio-addon-ctl-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let shim = Arc::new(plx_pmsshim::shim_pms::Shim::new(
             Arc::clone(&backend) as Arc<dyn plx_pmsshim::Backend>,
-            plx_pmsshim::Config::default(),
+            plx_pmsshim::Config {
+                store: Some(plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap()),
+                ..Default::default()
+            },
         ));
         let ctl = Ctl {
             backend: Arc::clone(&backend),
-            shim,
+            catalogs: catalog_shared(Arc::clone(&backend), Arc::clone(&shim)),
+            shim: Arc::clone(&shim),
             view: Arc::new(Mutex::new(view_of(&backend.snapshot()))),
         };
 
         let _frame = plx_base::task::FrameScope::enter();
         assert_eq!(ctl.installed().len(), 1);
+
+        // The Home catalogues view reads the same cached way: Cinemeta's catalogues
+        // stand in addon order, nothing custom recorded, and a write flips the cache
+        // before its worker persists. (Before the addon toggle below: disabling the
+        // only catalogue addon rightly empties this view, which would race these
+        // assertions.)
+        let rows = ctl.home_catalogs();
+        assert!(!rows.is_empty(), "Cinemeta carries Home catalogues");
+        assert!(rows.iter().all(|r| r.shown));
+        assert!(rows.iter().all(|r| r.addon == "Cinemeta"), "every row names its addon: {rows:?}");
+        assert!(!ctl.home_catalogs_custom());
+        let keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
+        let mut reversed = keys.clone();
+        reversed.reverse();
+        assert!(ctl.set_home_catalogs(reversed, vec![keys[0].clone()]));
+        let after = ctl.home_catalogs();
+        assert_eq!(after[0].key, *keys.last().unwrap(), "the reversed write reads back at once");
+        let last = after.last().unwrap();
+        assert_eq!(last.key, keys[0]);
+        assert!(!last.shown, "the hidden catalogue keeps its place, switched off");
+        assert!(after[..after.len() - 1].iter().all(|r| r.shown));
+
+        // And the worker lands it durably: the shim's record holds the write and
+        // the authoritative cache reads custom, whoever won the spawn race.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while shim.home_catalog_prefs().hidden != vec![keys[0].clone()] {
+            assert!(std::time::Instant::now() < deadline, "the catalogue worker did not persist");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ctl.home_catalogs_custom(), "the landed record reads custom");
+
         assert!(ctl.set_enabled(key, false));
         // The cached view flips before the worker returns, so the screen's immediate rebuild
         // still shows the press; durable state follows on the worker.

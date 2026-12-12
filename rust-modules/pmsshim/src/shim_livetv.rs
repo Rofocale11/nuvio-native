@@ -227,16 +227,18 @@ fn clean_name(raw: &str) -> String {
 /// what remains of it. (Per-catalog waits let 32 slow catalogs hold a handler thread for
 /// ~64 s — past the client's whole loopback budget — on a first guide open.)
 ///
-/// The declarations come from `Shim::catalog_list`, not the backend directly: during a
-/// profile-switch hold the backend still describes the OUTGOING profile, and reading its
-/// catalogs answered the incoming profile's lineup from the wrong addon set (empty, when
-/// the outgoing profile had no TV catalogs — which the client then latched as a definitive
-/// empty lineup). The hold-aware list serves the incoming profile's snapshot instead, and
-/// `catalog_range` below already serves only its durable rows in that window.
+/// The declarations come from `Shim::catalog_list_raw`, not the backend directly:
+/// during a profile-switch hold the backend still describes the OUTGOING profile, and
+/// reading its catalogs answered the incoming profile's lineup from the wrong addon
+/// set (empty, when the outgoing profile had no TV catalogs — which the client then
+/// latched as a definitive empty lineup). The hold-aware raw list serves the incoming
+/// profile's snapshot instead, and `catalog_range` below already serves only its
+/// durable rows in that window. Raw, not `catalog_list`: the Home catalogue
+/// preferences hide a catalogue's Home shelf only, never its channels.
 fn entries(shim: &Arc<Shim>) -> Vec<Entry> {
     let deadline = Instant::now() + CATALOG_WAIT;
     let catalogs: Vec<_> = shim
-        .catalog_list()
+        .catalog_list_raw()
         .into_iter()
         .filter(|c| matches!(c.type_.as_str(), "tv" | "channel" | "sport"))
         .take(MAX_SOURCE_CATALOGS)

@@ -511,6 +511,8 @@ fn mount_page(
         SettingsPage::Diagnostics => Box::new(diagnostics::DiagnosticsPage::new(entry)),
         // Fork Nuvio: the Addons page is mounted from its own root row, like Diagnostics.
         SettingsPage::Addons => Box::new(addons::AddonsPage::new(entry)),
+        // Fork Nuvio: Home catalogues, from its own root row beside Addons.
+        SettingsPage::HomeCatalogues => Box::new(home_catalogues::HomeCataloguesPage::new(entry)),
         // Fork Nuvio: profile management, reached from its own Settings root row.
         SettingsPage::NuvioProfiles => Box::new(nuvio_profiles::ProfilesPage::new(entry, &cx.views.inputs)),
         // Fork Nuvio: the avatar choice list pushed from the profiles page.
@@ -1108,6 +1110,8 @@ enum RootId {
     Diagnostics,
     // Fork Nuvio: the Addons root row opens the fork's addon enable/disable page.
     Addons,
+    // Fork Nuvio: the Home catalogues root row opens the catalogue show/hide + order page.
+    HomeCatalogues,
     // Fork Nuvio: the Profiles root row opens the Nuvio profile manager.
     NuvioProfiles,
     Legal,
@@ -1137,6 +1141,8 @@ impl FormId for RootId {
             RootId::Addons => 20,
             // Fork Nuvio: another forward key, past the Addons row.
             RootId::NuvioProfiles => 21,
+            // Fork Nuvio: another forward key, past the Profiles row.
+            RootId::HomeCatalogues => 22,
             // the base; `root_form` adds the position (`item_keyed`)
             RootId::Plaintext(_) => PLAINTEXT_KEY_BASE,
         })
@@ -1157,6 +1163,7 @@ impl FormId for RootId {
             RootId::Privacy => "privacy",
             RootId::Diagnostics => "diagnostics",
             RootId::Addons => "addons",
+            RootId::HomeCatalogues => "home_catalogues",
             RootId::NuvioProfiles => "nuvio_profiles",
             RootId::Legal => "legal",
             RootId::About => "about",
@@ -1288,6 +1295,12 @@ struct RootInputs {
     under_posters: plx_plex::plex::session::UnderPosters,
     /// The Library order row's value ("Server order", "Anime first"), read from the Browse publication.
     library_order: String,
+    // Fork Nuvio: the Home catalogues row's value ("Addon order", or the first shown
+    // catalogue), read from the registered addon control's cached view.
+    home_catalogues: String,
+    /// Whether the Home catalogues row stands at all: no home catalogues, no row
+    /// (the plaintext section's rule).
+    home_catalogues_visible: bool,
     /// Unencrypted-connection switches, in row order — empty when signed out or when nobody has
     /// an answered/offered plaintext question.
     plaintext: Vec<PlaintextRowInput>,
@@ -1331,6 +1344,8 @@ fn sentence_for(id: Option<&RootId>) -> Cow<'static, str> {
         Some(RootId::Diagnostics) => Cow::Borrowed(msg::settings_diagnostics_detail()),
         // Fork Nuvio: the Addons row states what the page it opens is for.
         Some(RootId::Addons) => Cow::Borrowed(msg::settings_addons_detail()),
+        // Fork Nuvio: the Home catalogues row states what its page does.
+        Some(RootId::HomeCatalogues) => Cow::Borrowed(msg::settings_home_catalogues_detail()),
         // Fork Nuvio: "Change profile" alone did not say what the page offers. The fork-owned
         // sentence names add, rename, lock and switch without naming a Plex account.
         Some(RootId::NuvioProfiles) => Cow::Borrowed(msg::nuvio_profiles_detail()),
@@ -1399,6 +1414,17 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
             RowKind::Nav(SettingsPage::Addons),
             Action::Door,
             Row::new(plx_os::i18n::msg::settings_addons_title()).chevron(true),
+        )
+        // Fork Nuvio: Home catalogues stands in this signed-in section beside the
+        // addons its catalogues come from; hidden while no catalogue stands to manage.
+        .item_if(
+            inputs.home_catalogues_visible,
+            RootId::HomeCatalogues,
+            RowKind::Nav(SettingsPage::HomeCatalogues),
+            Action::Door,
+            Row::new(plx_os::i18n::msg::settings_home_catalogues_title())
+                .value(&inputs.home_catalogues)
+                .chevron(true),
         )
         // Fork Nuvio: manage the account's 1..=6 Nuvio profiles from the same signed-in
         // section. The picker's own "Who's watching?" label is already shipped in every language.
@@ -1557,11 +1583,24 @@ impl RootPage {
         self.state.language = self.inputs.install_language;
         self.state.under_posters = self.inputs.preference::<plx_plex::plex::session::UnderPostersPref>();
         let plaintext = if signed_in { self.plaintext_inputs() } else { Vec::new() };
+        // Fork Nuvio: the Home catalogues row's value, from the addon control's cached
+        // view (a short clone, no IO): "Addon order" until a preference is in effect,
+        // then the first shown catalogue's heading, as Library order words its value.
+        let (home_rows, home_custom) = plx_plex::plex::nuvio::home_catalog_snapshot();
+        let home_catalogues_visible = signed_in && !home_rows.is_empty();
+        let home_catalogues = if !home_custom {
+            plx_os::i18n::msg::settings_home_catalogues_value_default().to_string()
+        } else if let Some(first) = home_rows.iter().find(|row| row.shown) {
+            plx_os::i18n::msg::library_order_value_first(&first.title)
+        } else {
+            plx_os::i18n::msg::settings_home_catalogues_value_custom().to_string()
+        };
         let form = root_form(&RootInputs {
             trace: self.state.trace,
             signed_in, multi_user, library_count: directory.pinned_count() as i64,
             auto_sign_in, detail_autoplay, resolution, resolution_offered, language: self.state.language,
-            under_posters: self.state.under_posters, library_order: library_order::root_value(directory), plaintext,
+            under_posters: self.state.under_posters, library_order: library_order::root_value(directory),
+            home_catalogues, home_catalogues_visible, plaintext,
         });
         let keep = self.form.selected_id().cloned();
         self.form.set(form, keep.as_ref());
@@ -1942,6 +1981,11 @@ mod diagnostics;
 // the diff to this upstream file is just this declaration, the mount arm and the root row.
 #[path = "settings_addons.rs"]
 mod addons;
+// Fork Nuvio: Settings > Home catalogues is a fork-owned page (which addon catalogues
+// stand on Home, in what order), modelled on Library order's move mode; the diff to
+// this upstream file is just this declaration, the mount arm and the root row.
+#[path = "settings_home_catalogues.rs"]
+mod home_catalogues;
 // Fork Nuvio: Settings > Profiles manages the Nuvio account's 1..=6 profile slots. The
 // fork-owned page keeps every account call behind the registered control, like Addons does.
 #[path = "settings_nuvio_profiles.rs"]

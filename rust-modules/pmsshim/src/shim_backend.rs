@@ -352,6 +352,14 @@ impl AddonBackend {
         self.set.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The Home-eligible catalogues as Settings > Home catalogues rows them:
+    /// `(key, bare shelf title, addon display name)` in addon order. The title is
+    /// [`info`]'s heading without its multi-addon `· {addon}` suffix — the page
+    /// carries the addon as its own line, so the suffix would say it twice.
+    pub fn home_catalog_view_rows(&self) -> Vec<(String, String, String)> {
+        home_view_rows_of(&self.snapshot())
+    }
+
     fn apply_overrides(&self, overrides: &serde_json::Map<String, serde_json::Value>) -> bool {
         let mut set = (*self.snapshot()).clone();
         if apply_addon_overrides(&mut set, overrides) {
@@ -363,17 +371,37 @@ impl AddonBackend {
     }
 }
 
-fn info(set: &plx_stremio::addons::AddonSet, c: &plx_stremio::addons::CatalogRef) -> CatalogInfo {
-    let addon = &set.addons[c.addon].manifest;
-    let genres = c.decl.extra.iter().find(|e| e.name == "genre").map(|e| e.options.clone()).unwrap_or_default();
+/// A catalogue's bare shelf title: its own name (else its id), with the kind word
+/// appended when the name does not already carry it — "Popular - Movies" is how
+/// Stremio itself titles a shelf; Cinemeta's names are bare ("Popular").
+fn bare_title(c: &plx_stremio::addons::CatalogRef) -> String {
     let base = c.decl.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| c.decl.id.clone());
     let kind = match c.decl.type_.as_str() {
         "movie" => "Movies",
         "series" => "Series",
         other => other,
     };
-    // "Popular - Movies" is how Stremio itself titles a shelf; Cinemeta's names are bare ("Popular").
-    let title = if base.to_lowercase().contains(&kind.to_lowercase()) { base } else { format!("{base} {kind}") };
+    if base.to_lowercase().contains(&kind.to_lowercase()) { base } else { format!("{base} {kind}") }
+}
+
+/// [`AddonBackend::home_catalog_view_rows`] over a caller-held set, so a view being
+/// rebuilt for an incoming set (before it replaces the live one) rows the incoming
+/// catalogues, never the outgoing backend's.
+pub fn home_view_rows_of(set: &plx_stremio::addons::AddonSet) -> Vec<(String, String, String)> {
+    set.home_catalogs()
+        .iter()
+        .map(|c| {
+            let addon = &set.addons[c.addon];
+            let name = addon.display_name.clone().unwrap_or_else(|| addon.manifest.name.clone());
+            (c.key(set), bare_title(c), name)
+        })
+        .collect()
+}
+
+fn info(set: &plx_stremio::addons::AddonSet, c: &plx_stremio::addons::CatalogRef) -> CatalogInfo {
+    let addon = &set.addons[c.addon].manifest;
+    let genres = c.decl.extra.iter().find(|e| e.name == "genre").map(|e| e.options.clone()).unwrap_or_default();
+    let title = bare_title(c);
     let title = if set.addons.len() > 1 && addon.id != "com.linvo.cinemeta" { format!("{title} · {}", addon.name) } else { title };
     CatalogInfo { key: c.key(set), title, type_: c.decl.type_.clone(), genres }
 }

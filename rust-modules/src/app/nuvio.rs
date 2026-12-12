@@ -531,6 +531,10 @@ pub(crate) fn boot() {
                 let mut set = (*addons.snapshot()).clone();
                 if set.refresh_manifests(std::time::Duration::from_secs(20)) > 0 {
                     let _ = save_addons(&set, &addons_path);
+                    // Both cached views follow the recovered set (built over the
+                    // incoming set, so refresh-before-replace is correct): without
+                    // this the boot-built views keep describing the stub set.
+                    crate::app::nuvio_addons::refresh(&set);
                     addons.replace(set);
                     shim.addons_changed();
                     shim.warm();

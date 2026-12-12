@@ -707,6 +707,9 @@ fn inputs_for(signed_in: bool) -> RootInputs {
         language: plx_os::i18n::Preference::System,
         under_posters: plx_plex::plex::session::UnderPosters::DEFAULT, plaintext: Vec::new(),
         library_order: plx_os::i18n::msg::library_order_value_server().to_string(),
+        // Fork Nuvio: the Home catalogues row's inputs (the row stands signed-in).
+        home_catalogues: plx_os::i18n::msg::settings_home_catalogues_value_default().to_string(),
+        home_catalogues_visible: true,
     }
 }
 

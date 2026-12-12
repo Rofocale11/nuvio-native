@@ -199,6 +199,12 @@ fn the_library_order_page_declares_no_door() {
     assert_eq!(super::library_order::nav_items_for_test(), [], "its rows pick a library up or reset the order");
 }
 
+/// Fork Nuvio: Home catalogues' rows are actions, not doors, for the same reason.
+#[test]
+fn the_home_catalogues_page_declares_no_door() {
+    assert_eq!(super::home_catalogues::nav_items_for_test(), [], "its rows pick a catalog up, toggle it, or reset the order");
+}
+
 #[test]
 fn the_under_posters_details_rows_push_their_pickers() {
     let _g = plx_base::testlock::serial();

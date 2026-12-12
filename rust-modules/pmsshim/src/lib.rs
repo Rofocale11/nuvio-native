@@ -46,6 +46,9 @@ pub mod shim_core;
 // catalog pages survive a TV relaunch for one 15-minute window, keyed by the addon
 // fingerprint and the installed manifests' catalog declarations so a change always misses.
 pub mod shim_catalog_cache;
+// per-profile Home catalogue show/hide + order (Settings > Home catalogues): the
+// record, its merge rule and the list lens, in a fork-owned file beside the cache.
+pub mod shim_catalog_prefs;
 // best-effort crowd-sourced outro timestamps for titles whose file has no
 // chapter atoms. Kept in its own file so the merge surface is this one line plus a field and a
 // routing branch in shim_pms.rs.
