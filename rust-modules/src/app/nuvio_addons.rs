@@ -360,14 +360,10 @@ mod tests {
         set.addons.push(plx_stremio::addons::builtin_cinemeta());
         let key = set.addons[0].transport_url.clone();
         let backend = Arc::new(plx_pmsshim::AddonBackend::new(set));
-        let dir = std::env::temp_dir().join(format!(
-            "nuvio-addon-ctl-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        // testscratch, not a hand-rolled temp dir: the check wrapper fails a
+        // binary that leaves anything in its private TMPDIR, and this dir's
+        // redb outlives the test on the workers it spawned.
+        let dir = plx_base::testscratch::process_dir("nuvio-addon-ctl-test");
         let shim = Arc::new(plx_pmsshim::shim_pms::Shim::new(
             Arc::clone(&backend) as Arc<dyn plx_pmsshim::Backend>,
             plx_pmsshim::Config {
