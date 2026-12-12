@@ -721,6 +721,12 @@ fn run_probe(
                     // this the shim refuses DTS/TrueHD/Opus before the player ever opens them.
                     decodable: caps.audio_supports(&a.codec, i64::from(a.channels))
                         || caps.app_decodes_lossy_track(&a.codec, i64::from(a.channels), 0, false),
+                    // The set's own decoder plays it (no app conversion): the shim's initial
+                    // pick prefers such a track over an app-converted default. Rate-fit is
+                    // part of "native" here (the route's own gate applies both): a track the
+                    // set's decoder would refuse for its rate is not a native candidate.
+                    native: caps.audio_supports(&a.codec, i64::from(a.channels))
+                        && plx_os::devcaps::audio_track_fits(&a.codec, i64::from(a.channels), i64::from(a.sample_rate)),
                 })
                 .collect(),
             subtitles: m

@@ -730,6 +730,66 @@
       "ru": "On",
       "pl": "On",
       "nl": "On", "hr": "On", "sq": "On"
+    },
+    "settings.playback.audio_conversion": {
+      "description": "Settings > Playback row directly below Dolby Vision: how surround audio the TV cannot decode itself is converted. PCM Stereo is the default; AC-3 5.1 keeps the surround channels.",
+      "en": "Audio Conversion",
+      "es": "Conversión de audio",
+      "be": "Канверсія аўдыё",
+      "ca": "Audio Conversion",
+      "fr": "Audio Conversion",
+      "it": "Audio Conversion",
+      "pt": "Audio Conversion",
+      "de": "Audio Conversion",
+      "hu": "Audio Conversion",
+      "ru": "Конвертация аудио",
+      "pl": "Konwersja audio",
+      "nl": "Audio Conversion", "hr": "Audio Conversion", "sq": "Audio Conversion"
+    },
+    "settings.playback.audio_conversion.copy": {
+      "description": "Explanation of the Audio Conversion setting, directly below Dolby Vision. PCM Stereo downmixes surround tracks the TV cannot decode to stereo; AC-3 5.1 encodes them on the TV and keeps up to 5.1 channels. Tracks the TV decodes itself are never converted either way.",
+      "en": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
+      "es": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
+      "be": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
+      "ca": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
+      "fr": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
+      "it": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
+      "pt": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
+      "de": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
+      "hu": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
+      "ru": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
+      "pl": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.",
+      "nl": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.", "hr": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted.", "sq": "Surround sound the TV cannot decode itself is converted on the TV. PCM Stereo plays it in stereo; AC-3 5.1 keeps the surround channels. Sound the TV decodes itself is never converted."
+    },
+    "settings.playback.audio_conversion.pcm_stereo": {
+      "description": "Choice for the Audio Conversion setting: surround sound the TV cannot decode itself is decoded in the app and played in stereo PCM.",
+      "en": "PCM Stereo",
+      "es": "PCM Stereo",
+      "be": "PCM Stereo",
+      "ca": "PCM Stereo",
+      "fr": "PCM Stereo",
+      "it": "PCM Stereo",
+      "pt": "PCM Stereo",
+      "de": "PCM Stereo",
+      "hu": "PCM Stereo",
+      "ru": "PCM Stereo",
+      "pl": "PCM Stereo",
+      "nl": "PCM Stereo", "hr": "PCM Stereo", "sq": "PCM Stereo"
+    },
+    "settings.playback.audio_conversion.ac3_surround": {
+      "description": "Choice for the Audio Conversion setting: surround sound the TV cannot decode itself is encoded to AC-3 5.1 on the TV, keeping the surround channels.",
+      "en": "AC-3 5.1",
+      "es": "AC-3 5.1",
+      "be": "AC-3 5.1",
+      "ca": "AC-3 5.1",
+      "fr": "AC-3 5.1",
+      "it": "AC-3 5.1",
+      "pt": "AC-3 5.1",
+      "de": "AC-3 5.1",
+      "hu": "AC-3 5.1",
+      "ru": "AC-3 5.1",
+      "pl": "AC-3 5.1",
+      "nl": "AC-3 5.1", "hr": "AC-3 5.1", "sq": "AC-3 5.1"
     }
   }
 }

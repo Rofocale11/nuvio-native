@@ -126,10 +126,12 @@ fn every_playback_field_pushes_its_picker() {
         // are hidden on this fork (no shim transcoder), and so is RemoteControl (the companion
         // surface is not offered on Nuvio content).
         [SettingsPage::Picker(PickerKind::DolbyVision),
+         // Fork Nuvio: Audio Conversion sits directly below Dolby Vision.
+         SettingsPage::Picker(PickerKind::AudioConversion),
          SettingsPage::Picker(PickerKind::SkipInterval), SettingsPage::Picker(PickerKind::InstantDpadSeeking), SettingsPage::Picker(PickerKind::HdrOverlay),
          SettingsPage::PlayerHud,
          SettingsPage::Picker(PickerKind::NextEpisode), SettingsPage::Picker(PickerKind::DeckPress)],
-        "Video: Dolby Vision. Player: skip interval, D-pad seeking, HDR overlay, the HUD page. Up next: next episode, continue watching");
+        "Video: Dolby Vision, Audio Conversion. Player: skip interval, D-pad seeking, HDR overlay, the HUD page. Up next: next episode, continue watching");
     assert_every_nav_item_pushes_exactly_its_dest("playback", &items, &|| consent_opened(SettingsPage::Playback));
 }
 
@@ -383,6 +385,7 @@ fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
     r::restore_remote_control(*ses::RemoteControl::LADDER.last().unwrap());
     r::restore_uri_engine(*ses::UriEngine::LADDER.last().unwrap());
     r::restore_dolby_vision_mode(*ses::DolbyVisionMode::LADDER.last().unwrap());
+    r::restore_audio_conversion(*ses::AudioConversion::LADDER.last().unwrap()); // Fork Nuvio: the fork's audio-conversion row opens on its checked line too
     let captured = ses::ProfilePrefs {
         playback_quality: Some(quality), direct_play_mode: Some(r::DirectPlayMode::Disabled),
         subtitle_size: ses::SubtitleSize::LADDER.last().copied(), subtitle_position: ses::SubtitlePosition::LADDER.last().copied(),
@@ -391,6 +394,7 @@ fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
         skip_interval: ses::SkipInterval::LADDER.last().copied(), instant_dpad_seeking: ses::InstantDpadSeeking::LADDER.last().copied(),
         remote_control: ses::RemoteControl::LADDER.last().copied(),
         uri_engine: ses::UriEngine::LADDER.last().copied(), dolby_vision_mode: ses::DolbyVisionMode::LADDER.last().copied(),
+        audio_conversion: ses::AudioConversion::LADDER.last().copied(), // Fork Nuvio: captured like every other pick
         ..Default::default()
     };
     let lines = |kind: PickerKind| match kind {
@@ -407,13 +411,14 @@ fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
         PickerKind::RemoteControl => ladder_last(ses::RemoteControl::LADDER.len()),
         PickerKind::UriEngine => ladder_last(ses::UriEngine::LADDER.len()),
         PickerKind::DolbyVision => ladder_last(ses::DolbyVisionMode::LADDER.len()),
+        PickerKind::AudioConversion => ladder_last(ses::AudioConversion::LADDER.len()), // Fork Nuvio: the fork's audio-conversion row
         other => panic!("{other:?} is not a local picker"),
     };
     let playback = super::super::preferences::nav_items_for_test(super::super::preferences::Kind::Playback, None);
     // Fork Nuvio: upstream's RemoteControl row is hidden like Quality, Direct Play and Playback
-    // Engine, and there is no rating-source picker any more, so the count is 7: four pickers,
-    // the HUD page and two Up-next pickers.
-    assert_eq!(playback.len(), 7, "every visible Playback picker and the Player HUD page are in the table: {playback:?}");
+    // Engine, and there is no rating-source picker any more, so the count is 8: five pickers
+    // (incl. Audio Conversion below Dolby Vision), the HUD page and two Up-next pickers.
+    assert_eq!(playback.len(), 8, "every visible Playback picker and the Player HUD page are in the table: {playback:?}");
     assert_eq!(playback.iter().filter(|(_, d)| *d == SettingsPage::PlayerHud).count(), 1, "the Player HUD row is the one that is not a picker");
     for &(row, dest) in playback.iter().filter(|(_, d)| *d != SettingsPage::PlayerHud) {
         let SettingsPage::Picker(kind) = dest else { panic!("a Playback row pushes a picker: {dest:?}") };

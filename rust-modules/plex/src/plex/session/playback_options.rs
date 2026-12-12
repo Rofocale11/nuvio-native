@@ -111,6 +111,45 @@ impl DolbyVisionMode {
     }
 }
 
+// Fork Nuvio: NEW type — how this fork converts surround audio the set cannot decode natively.
+// Upstream lets the Plex server convert it (AC-3, channels kept); the Nuvio shim has no
+// transcoder, so the fork's fallback is local: decode to stereo PCM, or encode AC-3 5.1 on the
+// TV and feed the set's own AC-3 decoder. One per profile, like [`DolbyVisionMode`]. Absence is
+// `PcmStereo`, the behaviour every build before the preference had.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioConversion {
+    #[default]
+    #[serde(rename = "pcm_stereo")]
+    PcmStereo,
+    #[serde(rename = "ac3_surround")]
+    Ac3Surround,
+}
+
+impl AudioConversion {
+    pub const DEFAULT: Self = Self::PcmStereo;
+    /// Every option, the order the picker lists them in.
+    pub const LADDER: [AudioConversion; 2] = [AudioConversion::PcmStereo, AudioConversion::Ac3Surround];
+
+    pub fn from_index(i: u8) -> AudioConversion {
+        Self::LADDER.get(i as usize).copied().unwrap_or_default()
+    }
+
+    pub fn index(self) -> u8 {
+        Self::LADDER.iter().position(|&m| m == self).unwrap_or(0) as u8
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether this pick encodes surround audio the set cannot decode natively to AC-3 5.1 on
+    /// the TV instead of downmixing it to stereo PCM. Only the route's app-decode decision
+    /// reads it, and only for a track wider than stereo with no native path.
+    pub fn encodes_ac3_surround(self) -> bool {
+        self == Self::Ac3Surround
+    }
+}
+
 /// Whether Plex Companion remote-control listeners and remote playback commands are enabled
 /// for this profile (Settings > Playback > Remote control). Default: Off.
 ///

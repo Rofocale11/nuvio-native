@@ -55,6 +55,13 @@ pub struct Audio {
     pub default: bool,
     /// The TV decodes this track directly (the app's verdict).
     pub decodable: bool,
+    /// The set's own decoder plays this track natively, as opposed to `decodable` only because
+    /// the app converts it (stereo PCM, or AC-3 5.1 with the pick on). The initial pick prefers
+    /// a native track over an app-converted default so a file with both a DTS default and an
+    /// AC-3 sibling plays the sibling's surround instead of a downmix. Defaulted so a probe
+    /// cache written before the field existed still parses (as app-only, the safe read).
+    #[serde(default)]
+    pub native: bool,
 }
 
 /// What the viewer chose at Settings > Audio > Language. Only a NAMED language overrides the
@@ -965,7 +972,24 @@ pub fn apply_with(media: &mut Value, p: &ProbeInfo, pref: &AudioLanguage) {
     let default_or_first = || {
         // A release that flags a commentary track as the container default still means the
         // original-language DIALOGUE, not the commentary: skip it when another track can serve.
-        p.audio.iter().position(|a| a.default && a.decodable && !commentary(a))
+        // A natively decoded track outranks an app-converted one at the same language: the
+        // app's conversion is a downmix (or a re-encode), the set's own decoder is the file.
+        // Width is the guard: a native STEREO sibling does not outrank a surround default the
+        // app would convert (kept surround by the AC-3 lane, or mixed by the PCM lane exactly
+        // as before this preference existed).
+        let converted = p.audio.iter()
+            .find(|a| a.default && a.decodable && !a.native && !commentary(a));
+        let converted_width = converted.map(|a| a.channels);
+        // Tier 2 must also stay in the converted default's language: an English native
+        // sibling does not outrank a German DTS default in Original mode.
+        let converted_lang = converted.map(|a| crate::shim_media::lang_key(&a.language));
+        let native_ok = |a: &Audio| {
+            converted_width.map_or(true, |w| a.channels >= w)
+                && converted_lang.as_ref().map_or(true, |l| l.is_empty() || crate::shim_media::lang_key(&a.language) == *l)
+        };
+        p.audio.iter().position(|a| a.default && a.native && !commentary(a) && native_ok(a))
+            .or_else(|| p.audio.iter().position(|a| a.native && !commentary(a) && native_ok(a)))
+            .or_else(|| p.audio.iter().position(|a| a.default && a.decodable && !commentary(a)))
             .or_else(|| p.audio.iter().position(|a| a.decodable && !commentary(a)))
             .or_else(|| p.audio.iter().position(|a| a.default && a.decodable))
             .or_else(|| p.audio.iter().position(|a| a.decodable))
@@ -975,10 +999,21 @@ pub fn apply_with(media: &mut Value, p: &ProbeInfo, pref: &AudioLanguage) {
         AudioLanguage::Original => default_or_first(),
         AudioLanguage::Named(want) => {
             let code = crate::shim_media::lang_key(want);
+            // A native track in the wanted language outranks an app-converted one in it, for
+            // the same reason (and width guard) as the default pick above.
+            let converted_width = p.audio.iter()
+                .find(|a| a.decodable && !a.native && !commentary(a)
+                    && !code.is_empty() && crate::shim_media::lang_key(&a.language) == code)
+                .map(|a| a.channels);
             p.audio.iter().position(|a| {
-                !code.is_empty() && a.decodable && !commentary(a)
+                !code.is_empty() && a.native && !commentary(a)
+                    && converted_width.map_or(true, |w| a.channels >= w)
                     && crate::shim_media::lang_key(&a.language) == code
             })
+            .or_else(|| p.audio.iter().position(|a| {
+                !code.is_empty() && a.decodable && !commentary(a)
+                    && crate::shim_media::lang_key(&a.language) == code
+            }))
             .unwrap_or_else(default_or_first)
         }
     };
@@ -1522,6 +1557,57 @@ mod tests {
         let s = &m["Part"][0]["Stream"];
         assert_eq!(s[1]["selected"], false);
         assert_eq!(s[2]["selected"], true);
+    }
+
+    /// A default DTS the app must convert (no native path) does not outrank a native AC-3
+    /// sibling in the same language: the sibling plays its own surround, the DTS would be
+    /// downmixed to stereo (or re-encoded). An explicit player pick still outranks this.
+    #[test]
+    fn a_native_sibling_beats_an_app_converted_default() {
+        let mut p = p7(6);
+        p.audio = vec![
+            Audio { codec: "dts".into(), channels: 6, language: "eng".into(), default: true, decodable: true, native: false, ..Default::default() },
+            Audio { codec: "ac3".into(), channels: 6, language: "eng".into(), decodable: true, native: true, ..Default::default() },
+        ];
+        let mut m = json!({"Part": [{"id": 5}]});
+        apply_with(&mut m, &p, &AudioLanguage::Original);
+        let s = &m["Part"][0]["Stream"];
+        assert_eq!(s[1]["selected"], false, "the app-converted DTS default is not picked");
+        assert_eq!(s[2]["selected"], true, "the native AC-3 sibling is picked");
+    }
+
+    /// The width guard on that preference: a native STEREO sibling does not outrank a
+    /// surround default the app converts — the conversion (AC-3 lane, or the PCM downmix as
+    /// before) keeps more of the track than the stereo sibling plays.
+    #[test]
+    fn a_narrower_native_sibling_does_not_beat_a_surround_default_it_would_convert() {
+        let mut p = p7(6);
+        p.audio = vec![
+            Audio { codec: "dts".into(), channels: 6, language: "eng".into(), default: true, decodable: true, native: false, ..Default::default() },
+            Audio { codec: "aac".into(), channels: 2, language: "eng".into(), decodable: true, native: true, ..Default::default() },
+        ];
+        let mut m = json!({"Part": [{"id": 5}]});
+        apply_with(&mut m, &p, &AudioLanguage::Original);
+        let s = &m["Part"][0]["Stream"];
+        assert_eq!(s[1]["selected"], true, "the surround DTS default stays picked");
+        assert_eq!(s[2]["selected"], false);
+    }
+
+    /// Tier 2 keeps the converted default's language: an English native sibling does not
+    /// outrank a German surround default in Original mode (the width guard alone would
+    /// have let it, at equal widths).
+    #[test]
+    fn a_native_sibling_in_another_language_does_not_beat_the_converted_default() {
+        let mut p = p7(6);
+        p.audio = vec![
+            Audio { codec: "dts".into(), channels: 6, language: "ger".into(), default: true, decodable: true, native: false, ..Default::default() },
+            Audio { codec: "ac3".into(), channels: 6, language: "eng".into(), decodable: true, native: true, ..Default::default() },
+        ];
+        let mut m = json!({"Part": [{"id": 5}]});
+        apply_with(&mut m, &p, &AudioLanguage::Original);
+        let s = &m["Part"][0]["Stream"];
+        assert_eq!(s[1]["selected"], true, "the German DTS default stays picked");
+        assert_eq!(s[2]["selected"], false);
     }
 
     /// The player's fork lanes read the track's own rate off the Media: the AC3 encode lane

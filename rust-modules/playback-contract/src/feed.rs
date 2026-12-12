@@ -182,6 +182,10 @@ pub struct OpenStream {
     pub video_codec: String,
     pub audio_codec: String,
     pub pcm_is_lossy: bool,
+    // Fork Nuvio: the app encodes the source audio to AC-3 on the TV (the Load declares AC-3,
+    // `audio_codec` already rewritten by the capture); the demuxer decodes + encodes instead of
+    // decoding + downmixing to PCM. False on every upstream path.
+    pub ac3_encode: bool,
     pub audio_channels: i64,
     pub feed_payload: PayloadFacts,
     pub payload_options: PayloadOptions,

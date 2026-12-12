@@ -36,7 +36,7 @@
 //! frozen top-level keys: no pick in this module ever writes one.
 use super::plan::{supported_quality, Quality, QUALITY_LADDER};
 use plx_plex::plex::session::{
-    DetailAutoplay, DetailAutoplayPref, MarkerSkipMode, IntroSkipPref, CreditsSkipPref, DolbyVisionMode, DolbyVisionModePref, InstantDpadSeeking, InstantDpadSeekingPref, RemoteControl, RemoteControlPref, UriEngine, UriEnginePref, effective, own_prefs, persist_profile_pref, AudioEnhancementsPref, DeckPress, DeckPressPref, DirectPlayMode,
+    DetailAutoplay, DetailAutoplayPref, MarkerSkipMode, IntroSkipPref, CreditsSkipPref, DolbyVisionMode, DolbyVisionModePref, InstantDpadSeeking, InstantDpadSeekingPref, RemoteControl, RemoteControlPref, UriEngine, UriEnginePref, effective, own_prefs, persist_profile_pref, AudioEnhancementsPref, DeckPress, DeckPressPref, DirectPlayMode, AudioConversion, AudioConversionPref, // Fork Nuvio: AudioConversion for the fork's audio-conversion row
     DirectPlayModePref, HdrOverlayBrightness, HdrOverlayBrightnessPref, NextEpisodeMode, NextEpisodeModePref, Preferences, ProfilePrefs, ProfilePrefsRecord,
     ProfileSetting, ProfileWrite, QualityPref, Row, Setting, SkipInterval, SkipIntervalPref, SubtitlePosition,
     SubtitlePositionPref, SubtitleSize, SubtitleSizePref, SubtitleTone, SubtitleTonePref, TrailerAutoplayPref, HudEndTimePref, UnderPosters,
@@ -145,7 +145,7 @@ macro_rules! packed_by_index {
 }
 // Fork Nuvio: SubtitlePosition's seed is 1, not 0 — Auto now heads the LADDER (index 0), and
 // the seed must stay the default rung (Low) so an unrestored cell reads Low, never Auto.
-packed_by_index!(DetailAutoplay = 0, MarkerSkipMode = 1, DolbyVisionMode = 0, InstantDpadSeeking = 0, RemoteControl = 0, UriEngine = 0, NextEpisodeMode = 0, SkipInterval = 1, DeckPress = 0, SubtitleSize = 1, SubtitlePosition = 1, SubtitleTone = 0, HdrOverlayBrightness = 1);
+packed_by_index!(DetailAutoplay = 0, MarkerSkipMode = 1, DolbyVisionMode = 0, InstantDpadSeeking = 0, RemoteControl = 0, UriEngine = 0, NextEpisodeMode = 0, SkipInterval = 1, DeckPress = 0, SubtitleSize = 1, SubtitlePosition = 1, SubtitleTone = 0, HdrOverlayBrightness = 1, AudioConversion = 0); // Fork Nuvio: AudioConversion packs by its ladder index, seed PcmStereo
 
 impl Packed for DirectPlayMode {
     const SEED: u16 = 0;
@@ -240,6 +240,8 @@ live_cell!(pub(super) URI_ENGINE: UriEngine, "playback engine");
 live_cell!(pub(super) INTRO_SKIP: MarkerSkipMode, "intro skip");
 live_cell!(pub(super) CREDITS_SKIP: MarkerSkipMode, "credits skip");
 live_cell!(pub(super) DOLBY_VISION_MODE: DolbyVisionMode, "Dolby Vision mode");
+// Fork Nuvio: the fork's audio-conversion pick; read once per resolve into the route snapshot.
+live_cell!(pub(super) AUDIO_CONVERSION: AudioConversion, "audio conversion");
 
 // ---- the cells ------------------------------------------------------------------------------
 
@@ -347,6 +349,7 @@ live_setting!(UriEnginePref, URI_ENGINE, "playback engine");
 live_setting!(IntroSkipPref, INTRO_SKIP, "intro skip");
 live_setting!(CreditsSkipPref, CREDITS_SKIP, "credits skip");
 live_setting!(DolbyVisionModePref, DOLBY_VISION_MODE, "Dolby Vision mode");
+live_setting!(AudioConversionPref, AUDIO_CONVERSION, "audio conversion"); // Fork Nuvio: the fork's audio-conversion row
 live_setting!(DeckPressPref, DECK_PRESS, "deck press");
 live_setting!(UnderPostersPref, UNDER_POSTERS, "under posters");
 live_setting!(SubtitleSizePref, SUBTITLE_SIZE, "subtitle size");
@@ -423,6 +426,7 @@ pub const LIVE_ROWS: &[LiveRow] = &[
     LiveRow::of::<RemoteControlPref>(),
     LiveRow::of::<UriEnginePref>(),
     LiveRow::of::<DolbyVisionModePref>(),
+    LiveRow::of::<AudioConversionPref>(), // Fork Nuvio: the fork's audio-conversion row
     LiveRow::of::<IntroSkipPref>(),
     LiveRow::of::<CreditsSkipPref>(),
     LiveRow::of::<DeckPressPref>(),
@@ -863,6 +867,7 @@ choices! {
     RemoteControl => RemoteControlPref,
     UriEngine => UriEnginePref,
     DolbyVision => DolbyVisionModePref,
+    AudioConversion => AudioConversionPref, // Fork Nuvio: the fork's audio-conversion row
     IntroSkip => IntroSkipPref,
     CreditsSkip => CreditsSkipPref,
     DeckPress => DeckPressPref,
@@ -999,6 +1004,11 @@ pub fn restore_uri_engine(engine: UriEngine) { restore_live::<UriEnginePref>(eng
 
 pub fn dolby_vision_mode() -> DolbyVisionMode { DolbyVisionModePref::live() }
 pub fn restore_dolby_vision_mode(mode: DolbyVisionMode) { restore_live::<DolbyVisionModePref>(mode) }
+
+// Fork Nuvio: the seated profile's audio-conversion pick. Read once per resolve into
+// `ResolveEnv` (like [`dolby_vision_mode`]); a mid-play change applies from the next play.
+pub fn audio_conversion() -> AudioConversion { AudioConversionPref::live() }
+pub fn restore_audio_conversion(mode: AudioConversion) { restore_live::<AudioConversionPref>(mode) }
 
 pub fn skip_interval() -> SkipInterval { SkipIntervalPref::live() }
 pub fn restore_skip_interval(interval: SkipInterval) { restore_live::<SkipIntervalPref>(interval) }

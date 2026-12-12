@@ -160,6 +160,24 @@ SAME(AV_SAMPLE_FMT_FLTP, 8, "speed_audio::SampleFormat::from_av FLTP");
 SAME(AV_SAMPLE_FMT_DBLP, 9, "speed_audio::SampleFormat::from_av DBLP");
 SAME64(offsetof(AVFrame, pts), 136, "OFF_FRAME_PTS != 96 (ARM EABI int64 alignment) [host]");
 
+/* --- AVCodecContext: poked by the fork's AC-3 encode lane (ff_pcm) on an encoder context it
+       allocates itself. Fork Nuvio: proven by an offsetof probe compiled for both widths
+       against these same headers (host cc + the NDK cross gcc object dump). --- */
+SAME32(offsetof(AVCodecContext, bit_rate), 40, "OFF_ACODEC_BIT_RATE != 40");
+SAME64(offsetof(AVCodecContext, bit_rate), 56, "OFF_ACODEC_BIT_RATE != 56 [host]");
+SAME32(offsetof(AVCodecContext, time_base), 64, "OFF_ACODEC_TIME_BASE != 64");
+SAME64(offsetof(AVCodecContext, time_base), 84, "OFF_ACODEC_TIME_BASE != 84 [host]");
+SAME32(offsetof(AVCodecContext, sample_rate), 300, "OFF_ACODEC_SAMPLE_RATE != 300");
+SAME64(offsetof(AVCodecContext, sample_rate), 344, "OFF_ACODEC_SAMPLE_RATE != 344 [host]");
+SAME32(offsetof(AVCodecContext, sample_fmt), 304, "OFF_ACODEC_SAMPLE_FMT != 304");
+SAME64(offsetof(AVCodecContext, sample_fmt), 348, "OFF_ACODEC_SAMPLE_FMT != 348 [host]");
+SAME32(offsetof(AVCodecContext, ch_layout), 312, "OFF_ACODEC_CH_LAYOUT != 312");
+SAME64(offsetof(AVCodecContext, ch_layout), 352, "OFF_ACODEC_CH_LAYOUT != 352 [host]");
+SAME32(offsetof(AVCodecContext, initial_padding), 356, "OFF_ACODEC_INITIAL_PADDING != 356");
+SAME64(offsetof(AVCodecContext, initial_padding), 396, "OFF_ACODEC_INITIAL_PADDING != 396 [host]");
+SAME32(offsetof(AVCodecContext, frame_size), 336, "OFF_ACODEC_FRAME_SIZE != 336");
+SAME64(offsetof(AVCodecContext, frame_size), 376, "OFF_ACODEC_FRAME_SIZE != 376 [host]");
+
 /* --- AVPacket: modelled field-by-field in media-codecs/src/ffi.rs. Never allocated by us (av_packet_alloc does),
        but a short model would be a silent overread. sizeof went 72 -> 80 at FFmpeg 5.0:
        convergence_duration left with FF_API_CONVERGENCE_DURATION, opaque/opaque_ref/time_base

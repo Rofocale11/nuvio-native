@@ -19,20 +19,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 pub use plx_media_codecs::ffi::*;
 
-fn audio_declaration_mismatch(declared: u8, actual: u8) -> bool {
+fn audio_declaration_mismatch(declared: u8, actual: u8, ac3_encode: bool) -> bool {
     // PCM describes decoded output; the container still carries the compressed input.
-    declared != 0 && declared != 5 && actual != 0 && declared != actual
+    // Fork Nuvio: so does an AC-3 declaration on the encode lane — the app encodes the
+    // source itself, so declaring AC-3 over a DTS container is the design, not a lie.
+    declared != 0 && declared != 5 && actual != 0 && declared != actual && !ac3_encode
 }
 
 #[test]
 fn pcm_output_does_not_mismatch_the_compressed_source() {
     for codec in ["ac3", "eac3", "aac", "dts"] {
         let actual = crate::audio_payload_codec(codec).unwrap().1;
-        assert!(!audio_declaration_mismatch(5, actual), "{codec} is decoded before PCM is fed");
-        assert!(!audio_declaration_mismatch(actual, actual));
+        assert!(!audio_declaration_mismatch(5, actual, false), "{codec} is decoded before PCM is fed");
+        assert!(!audio_declaration_mismatch(actual, actual, false));
     }
-    assert!(audio_declaration_mismatch(2, 3));
-    assert!(!audio_declaration_mismatch(0, 3));
+    assert!(audio_declaration_mismatch(2, 3, false));
+    assert!(!audio_declaration_mismatch(0, 3, false));
+    // Fork Nuvio: AC-3 declared over a DTS source mismatches only off the encode lane.
+    assert!(audio_declaration_mismatch(1, 4, false));
+    assert!(!audio_declaration_mismatch(1, 4, true), "the encode lane declares its own output");
 }
 
 /// Captured by the media composition and moved into one demux worker. Authorization is checked
@@ -85,6 +90,18 @@ pub fn set_pcm_out(f: Option<crate::ff_pcm::PcmOut>, lossy: bool) {
 }
 fn pcm_lossy() -> bool {
     PCM_OUT.load(Ordering::Relaxed) & PCM_LOSSY_BIT != 0
+}
+
+// Fork Nuvio: the Load declared AC-3 for audio the app encodes itself (the route's AC-3
+// encode lane, Audio Conversion = AC-3 5.1), so a lossy stream is the app's to decode AND
+// encode here, never native and never the stereo PCM lane. Set beside `set_pcm_out` at the
+// Load (`native_executor`), cleared with it on every other Load.
+static AC3_ENCODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_ac3_encode(on: bool) {
+    AC3_ENCODE.store(on, Ordering::Relaxed);
+}
+fn ac3_encode() -> bool {
+    AC3_ENCODE.load(Ordering::Relaxed)
 }
 fn pcm_out() -> Option<crate::ff_pcm::PcmOut> {
     let v = PCM_OUT.load(Ordering::Relaxed);
@@ -7679,7 +7696,7 @@ pub fn demux(
                 // Fork Nuvio: avcodec_get_name can return NULL for an unnamed id, and
                 // CStr::from_ptr(NULL) is UB; a nameless track is not DTS, so this wanted-codec
                 // test fails closed without synthesising a name it could match.
-                let dts_audio = ai >= 0 && !pcm_lossy() && {
+                let dts_audio = ai >= 0 && !pcm_lossy() && !ac3_encode() && { // Fork Nuvio: the AC-3 encode lane decodes DTS in the app too, never native
                     let name_ptr = avcodec_get_name(
                         (*stream_codecpar(*streams.add(ai as usize))).codec_id
                     );
@@ -7713,7 +7730,7 @@ pub fn demux(
                     // A lossy codec is the app's only when the Load declared PCM for it (the attempt
                     // decodes it in the app); otherwise it is native audio and the set's decoder takes it.
                     plx_os::devcaps::app_decoded_by_ffmpeg_name(&name)
-                        .filter(|c| !c.lossy || pcm_lossy())
+                        .filter(|c| !c.lossy || pcm_lossy() || ac3_encode()) // Fork Nuvio: the AC-3 encode lane decodes lossy in the app too
                         .map(|_| name.into_owned())
                 } else {
                     None
@@ -7747,16 +7764,24 @@ pub fn demux(
                 if let Some(name) = app_decoded.as_deref().filter(|_| {
                     FEED_AUDIO.load(Ordering::Relaxed) && speed_permille == crate::shared::RATE_NORMAL
                 }) {
-                    let opened = match pcm_out() {
-                        Some(out) => crate::ff_pcm::PcmDecoder::open(
-                            stream_codecpar(*streams.add(ai as usize)), out,
-                        ),
-                        None => Err(format!("the Load declared no PCM for a {name} track")),
+                    // Fork Nuvio: on the AC-3 encode lane the Load declared AC-3, so the decoder
+                    // opens its encoder instead of the PCM shape; every failure refuses the same way.
+                    let opened = if ac3_encode() {
+                        crate::ff_pcm::PcmDecoder::open_ac3(stream_codecpar(*streams.add(ai as usize)))
+                    } else {
+                        match pcm_out() {
+                            Some(out) => crate::ff_pcm::PcmDecoder::open(
+                                stream_codecpar(*streams.add(ai as usize)), out,
+                            ),
+                            None => Err(format!("the Load declared no PCM for a {name} track")),
+                        }
                     };
                     match opened {
                         Ok(d) => {
                             session.media().record(&format!(
-                                "ff: {name} -> PCM decoding on{}",
+                                // Fork Nuvio: the encode lane's line names its own output.
+                                "ff: {name} -> {}{}",
+                                if ac3_encode() { "AC-3 encode on" } else { "PCM decoding on" },
                                 if d.core_only() { " (core only)" } else { "" }
                             ));
                             pcm_dec = Some(d);
@@ -7772,12 +7797,14 @@ pub fn demux(
                 }
                 // Decoded blocks shorter than 10 ms (TrueHD's 1/1200 s access units) go to the lane
                 // gathered into AUs of about that length (`ff_pcm::AuBatcher`).
-                let mut pcm_batch = pcm_dec.as_ref().map(|d| d.au_batcher());
+                // Fork Nuvio: encoded AC-3 frames are AUs already (self-framing, ~32 ms), so
+                // the PCM batcher — which gathers by PCM byte math — never sees this lane.
+                let mut pcm_batch = if ac3_encode() { None } else { pcm_dec.as_ref().map(|d| d.au_batcher()) };
                 // Fork Nuvio: app-decoded Opus carries sparse source timestamps (20 ms of audio
                 // stamped 160 ms apart). Both the converter clock and AuBatcher re-anchor on a >20 ms
                 // gap, so the PCM feed gets 160 ms-spaced AUs and stutters. Re-stamp this lane from a
                 // continuous clock; every other app-decoded codec keeps its source-derived pts.
-                let reframe_opus_pcm = app_decoded.as_deref() == Some("opus");
+                let reframe_opus_pcm = app_decoded.as_deref() == Some("opus") && !ac3_encode(); // Fork Nuvio: the encode lane stamps from its encoder sample clock (anchored once on the first packet), so the sparse Opus pts never reach a later AU
                 let mut opus_clock = opus_reframe::OpusReframe::new();
                 if let Some((fi, ch)) = aac_adts {
                     session.media().record(&format!(
@@ -7913,7 +7940,12 @@ pub fn demux(
                 } else {
                     (0, String::new())
                 };
-                let mismatch_a = audio_declaration_mismatch(declared_a, actual_a);
+                // Fork Nuvio: the exemption is only for a source the app actually encodes; a
+                // container lying about a codec the Load code space can name (ac3/eac3/aac/dts)
+                // still gets its ProbeActual retry.
+                let enc_exempt = ac3_encode()
+                    && plx_os::devcaps::app_decoded_by_ffmpeg_name(&a_name).map_or(false, |e| e.lossy);
+                let mismatch_a = audio_declaration_mismatch(declared_a, actual_a, enc_exempt);
                 if mismatch_v || mismatch_a {
                     // The conditional probe's answer: what the file REALLY is, in the Load's own
                     // code space, for every axis that lied. The pump's one-shot retry reloads with
@@ -8212,6 +8244,16 @@ pub fn demux(
                                 || state.drain_wire(),
                             );
                         }
+                        // Fork Nuvio: the encoder's held-back tail (under one AC-3 frame) is
+                        // the encode lane's batcher tail: flush it onto the lane the same way.
+                        if ac3_encode() {
+                            if let Some((au_pts, au)) = pcm_dec.as_mut().and_then(|d| d.flush_ac3()) {
+                                crate::aq::aq_push_gated(
+                                    aqa_p, au.as_ptr(), au.len() as c_int, au_pts, 1, 2, audio_push_gate(aq_p, headroom.video_reach_ns()),
+                                    || state.drain_wire(),
+                                );
+                            }
+                        }
                         break;
                     }
                     // A subtitle was turned on since the image packets held below were read: decode
@@ -8450,12 +8492,26 @@ pub fn demux(
                                 let frame_bytes = shape.map_or(4, |o| (o.bits / 8) * o.channels);
                                 pcm_pts = opus_clock.stamp(pts, pcm.len(), rate, frame_bytes);
                             }
-                            match pcm_batch.as_mut().and_then(|b| b.push(pcm_pts, pcm)) {
-                                None => 0,
-                                Some((au_pts, au)) => crate::aq::aq_push_gated(
-                                    aqa_p, au.as_ptr(), au.len() as c_int, au_pts, 1, 2, gate,
-                                    || state.drain_wire(),
-                                ),
+                            // Fork Nuvio: encoded AC-3 frames push straight onto the lane,
+                            // stamped by the encoder's own packet pts (delay already
+                            // compensated in it); an empty decode (encoder priming) is no AU.
+                            if ac3_encode() {
+                                if pcm.is_empty() {
+                                    0
+                                } else {
+                                    crate::aq::aq_push_gated(
+                                        aqa_p, pcm.as_ptr(), pcm.len() as c_int, pcm_pts, 1, 2, gate,
+                                        || state.drain_wire(),
+                                    )
+                                }
+                            } else {
+                                match pcm_batch.as_mut().and_then(|b| b.push(pcm_pts, pcm)) {
+                                    None => 0,
+                                    Some((au_pts, au)) => crate::aq::aq_push_gated(
+                                        aqa_p, au.as_ptr(), au.len() as c_int, au_pts, 1, 2, gate,
+                                        || state.drain_wire(),
+                                    ),
+                                }
                             }
                         } else if dts_audio {
                             let raw = std::slice::from_raw_parts((*pkt).data, (*pkt).size.max(0) as usize);

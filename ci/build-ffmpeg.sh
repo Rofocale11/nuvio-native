@@ -243,6 +243,11 @@ set -- "$@" \
   --enable-decoder=pgssub,dvdsub,dvbsub,ass,srt,subrip,text,mov_text,webvtt \
   --enable-decoder=aac,ac3,eac3,dca,mp3,mp2,flac,opus,vorbis,truehd,mlp,alac,pcm_s16le,pcm_s24le,pcm_s16be,pcm_s24be,pcm_s32le,pcm_s32be \
   --enable-protocol=file
+# Fork Nuvio: the native AC-3 encoder, so the app can re-encode surround audio the set cannot
+# decode (DTS/TrueHD/Opus with no native path) to AC-3 5.1 when the viewer's Audio Conversion
+# pick asks for it — the shim has no transcoder to convert it instead. RELEASE too: unlike the
+# mpeg1video capture encoder below, this one ships.
+set -- "$@" --enable-encoder=ac3
 
 if [ "${RELEASE:-}" = "1" ]; then
   set -- "$@" --disable-swscale

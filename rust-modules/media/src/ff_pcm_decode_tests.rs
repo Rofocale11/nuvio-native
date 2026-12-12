@@ -183,6 +183,111 @@ unsafe fn decode_blocks_with(path: &Path, out: PcmOut, inspect: impl FnOnce(&Pcm
     result
 }
 
+/// Fork Nuvio: the AC-3 encode lane end to end — a DTS 5.1(side) file decoded by
+/// `PcmDecoder::open_ac3` comes out as real AC-3 frames (syncwords, ~1 s of them) that decode
+/// back to the same six channels, tones intact, stamped from the first packet without priming
+/// going negative. Needs the `ac3` encoder in the bundled host build (`ci/build-ffmpeg.sh`).
+#[test]
+#[ignore = "requires the bundled host FFmpeg and the ffmpeg tool; run make check-ffmpeg"]
+fn a_dts_51_encodes_to_ac3_51_through_the_bundled_encoder() {
+    let _g = plx_base::testlock::serial();
+    if skip() {
+        return;
+    }
+    let _ffmpeg = bind_host_ffmpeg();
+    unsafe {
+    let scratch = Scratch::new("dts-ac3-encode");
+    // Per-channel tones: lossy coding keeps them, and a swapped channel cannot hide.
+    let frames = 48_000usize;
+    let mut samples: Vec<i32> = Vec::with_capacity(frames * 6);
+    for i in 0..frames {
+        for c in 0..6usize {
+            let t = i as f64 / 48_000.0;
+            let hz = 200.0 + 100.0 * c as f64;
+            samples.push((0.4 * (2.0 * std::f64::consts::PI * hz * t).sin() * 2_147_483_647.0) as i32);
+        }
+    }
+    let file = encode_layout(&scratch.0, "a.mkv", S32, 48_000, 6, Some("5.1(side)"), &samples, "dca", &["-strict", "-2"]);
+    let c_path = CString::new(file.to_str().unwrap()).unwrap();
+    let mut fmt = avformat_alloc_context();
+    assert!(avformat_open_input(&mut fmt, c_path.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut()) >= 0);
+    assert!(avformat_find_stream_info(fmt, std::ptr::null_mut()) >= 0);
+    let streams = (*fmt).streams;
+    let ai = (0..(*fmt).nb_streams as usize)
+        .find(|&i| (*stream_codecpar(*streams.add(i))).codec_type == 1)
+        .expect("an audio stream");
+    let mut dec = PcmDecoder::open_ac3(stream_codecpar(*streams.add(ai))).expect("open_ac3");
+    assert!(dec.core_only(), "DTS decodes its core only on the encode lane too");
+    let mut pkt = av_packet_alloc();
+    let mut blocks: Vec<Block> = Vec::new();
+    while av_read_frame(fmt, pkt) >= 0 {
+        if (*pkt).stream_index as usize == ai {
+            let packet_pts = pts_ns(pkt, *streams.add(ai));
+            let (stamp, ac3) = dec.decode(pkt, packet_pts).expect("decode+encode");
+            blocks.push(Block { packet_pts, stamp, pcm: ac3.to_vec() });
+        }
+        av_packet_unref(pkt);
+    }
+    av_packet_free(&mut pkt);
+    avformat_close_input(&mut fmt);
+    if let Some((stamp, tail)) = dec.flush_ac3() {
+        blocks.push(Block { packet_pts: stamp, stamp, pcm: tail });
+    }
+    let ac3: Vec<u8> = blocks.iter().flat_map(|b| b.pcm.iter().copied()).collect();
+    assert!(!ac3.is_empty(), "the encoder produced nothing");
+    assert_eq!(&ac3[0..2], &[0x0b, 0x77], "the output starts with an AC-3 syncword");
+    let first = blocks.iter().find(|b| !b.pcm.is_empty()).expect("a non-empty block");
+    let stream_start = blocks.iter().map(|b| b.packet_pts).min().expect("a packet");
+    assert!(
+        (first.stamp - stream_start).abs() <= 2_000_000,
+        "the first stamp {} is the stream start {} (priming clamped, not carried)",
+        first.stamp, stream_start
+    );
+    // Every later non-empty AU steps by one encoder frame (1536 samples = 32 ms): the stamp
+    // clock advances with the samples, never repeating or running backwards.
+    let mut prev: Option<i64> = None;
+    for b in blocks.iter().filter(|b| !b.pcm.is_empty()) {
+        if let Some(p) = prev {
+            let step = b.stamp - p;
+            assert!(
+                (16_000_000..=48_000_000).contains(&step),
+                "AU stamps step by one 32 ms frame: {p} -> {} (step {step})",
+                b.stamp
+            );
+        }
+        prev = Some(b.stamp);
+    }
+    // Decode the AC-3 back with the ffmpeg tool and hold each channel to its tone.
+    let ac3_path = scratch.0.join("out.ac3");
+    std::fs::write(&ac3_path, &ac3).unwrap();
+    let raw_path = scratch.0.join("out.raw");
+    let status = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y", "-i"])
+        .arg(&ac3_path)
+        .args(["-f", "s16le", "-ac", "6"])
+        .arg(&raw_path)
+        .status()
+        .expect("run ffmpeg decode");
+    assert!(status.success(), "ffmpeg could not decode the produced AC-3");
+    let back = std::fs::read(&raw_path).unwrap();
+    let got: Vec<i16> = back.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    let got_frames = got.len() / 6;
+    assert!((45_000..=51_000).contains(&got_frames), "about a second survives the round trip: {got_frames} frames");
+    for c in 0..6usize {
+        let (mut num, mut d_src, mut d_got) = (0.0f64, 0.0f64, 0.0f64);
+        for i in 0..got_frames.min(frames) {
+            let src = samples[i * 6 + c] as f64 / 2_147_483_648.0;
+            let g = got[i * 6 + c] as f64 / 32_768.0;
+            num += src * g;
+            d_src += src * src;
+            d_got += g * g;
+        }
+        let corr = num / (d_src.sqrt() * d_got.sqrt()).max(1e-12);
+        assert!(corr > 0.9, "channel {c} tone survives AC-3 encode+decode (corr {corr:.3})");
+    }
+    }
+}
+
 struct Case {
     name: &'static str,
     file: &'static str,

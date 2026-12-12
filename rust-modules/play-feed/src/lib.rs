@@ -28,7 +28,7 @@ pub mod ff_pcm;
 // because media's hostsim rigs construct Engines and need the same types.
 pub mod prime_profile;
 mod ff;
-pub use ff::{boot, demux, pushed_any, set_feed_audio, set_pcm_out, DemuxTransport};
+pub use ff::{boot, demux, pushed_any, set_ac3_encode, set_feed_audio, set_pcm_out, DemuxTransport}; // Fork Nuvio: set_ac3_encode for the AC-3 encode lane
 pub use ff::native_audio;
 
 /// Physical mechanisms exercised by media's integration fixtures. This module exports no raw

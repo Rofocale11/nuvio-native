@@ -37,7 +37,7 @@
 //! [`RecentChannelEntry`]) are the other tenants of the door and are declared the same way
 //! ([`SubtitleOffsetsPref`], [`VersionChoicesPref`], [`RecentChannelsPref`]).
 use super::{
-    DetailAutoplay, MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, RemoteControl, UriEngine, DeckPress, DirectPlayMode, HdrOverlayBrightness, LastLibrary, LibraryOrder, LibraryViews, NativeAudioRefusal, NextEpisodeMode, OpaqueExtensions,
+    DetailAutoplay, MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, RemoteControl, UriEngine, DeckPress, DirectPlayMode, HdrOverlayBrightness, LastLibrary, LibraryOrder, LibraryViews, NativeAudioRefusal, NextEpisodeMode, OpaqueExtensions, AudioConversion, // Fork Nuvio: AudioConversion for the fork's audio-conversion setting
     PlaintextConsent, HoldHintTaught, PlaybackQuality, ServerKeyPin, Session, SkipInterval, SubtitleOffsetEntry, SubtitleOffsets, SubtitlePosition,
     SubtitleSize, SubtitleTone, UiResolution, UnderPosters, VersionChoiceEntry, VersionChoices,
 };
@@ -139,6 +139,13 @@ pub struct Preferences {
     /// Dolby Vision override (`Auto` or `Off`); `Auto` by default.
     #[serde(default, deserialize_with = "de_soft_dolby_vision_mode", skip_serializing_if = "DolbyVisionMode::is_default")]
     pub dolby_vision_mode: DolbyVisionMode,
+    // Fork Nuvio: the fork's surround-audio conversion pick (`PcmStereo` or `Ac3Surround`); see
+    // [`AudioConversion`]. A frozen fallback like [`Preferences::dolby_vision_mode`]: each profile
+    // keeps its own pick in `profile_prefs`. Absence is `PcmStereo`, what every build before the
+    // fork setting did. Skipped at the default so a session predating this field serializes
+    // exactly as it did before.
+    #[serde(default, deserialize_with = "de_soft_audio_conversion", skip_serializing_if = "AudioConversion::is_default")]
+    pub audio_conversion: AudioConversion,
     #[serde(default, deserialize_with = "de_soft_marker_skip", skip_serializing_if = "MarkerSkipMode::is_default")]
     pub intro_skip: MarkerSkipMode,
     #[serde(default, deserialize_with = "de_soft_marker_skip", skip_serializing_if = "MarkerSkipMode::is_default")]
@@ -598,6 +605,10 @@ setting!(CreditsSkipPref: MarkerSkipMode = credits_skip, "credits_skip", Profile
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
 setting!(DolbyVisionModePref: DolbyVisionMode = dolby_vision_mode, "dolby_vision_mode", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
+// Fork Nuvio: the fork's audio-conversion row (see [`AudioConversion`]); live so a pick applies
+// from the next play, like every other playback pick.
+setting!(AudioConversionPref: AudioConversion = audio_conversion, "audio_conversion", Profile fallback LegacyInstallKey,
+    account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
 setting!(RemoteControlPref: RemoteControl = remote_control, "remote_control", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
 setting!(SkipIntervalPref: SkipInterval = skip_interval, "skip_interval", Profile fallback LegacyInstallKey,
@@ -780,6 +791,7 @@ pub const DESCRIPTORS: &[Descriptor] = &[
     Descriptor::of::<InstantDpadSeekingPref>(),
     Descriptor::of::<UriEnginePref>(),
     Descriptor::of::<DolbyVisionModePref>(),
+    Descriptor::of::<AudioConversionPref>(), // Fork Nuvio: descriptor for the fork's audio-conversion row
     Descriptor::of::<IntroSkipPref>(),
     Descriptor::of::<CreditsSkipPref>(),
     Descriptor::of::<RemoteControlPref>(),
@@ -1755,6 +1767,17 @@ where
         return Ok(DolbyVisionMode::default());
     };
     Ok(serde_json::from_value::<DolbyVisionMode>(v).unwrap_or_default())
+}
+
+// Fork Nuvio: the audio-conversion pick is a preference too, soft-parsed like every other row.
+fn de_soft_audio_conversion<'de, D>(d: D) -> Result<AudioConversion, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Ok(v) = serde_json::Value::deserialize(d) else {
+        return Ok(AudioConversion::default());
+    };
+    Ok(serde_json::from_value::<AudioConversion>(v).unwrap_or_default())
 }
 
 /// Remote control is a preference too: a spelling this build does not know degrades to On.

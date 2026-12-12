@@ -1432,6 +1432,11 @@ pub struct ResolveEnv {
     /// cross-compatible base layer plays that layer, and one without (Profile 5) is refused
     /// direct play.
     pub dolby_vision_mode: plx_plex::plex::session::DolbyVisionMode,
+    // Fork Nuvio: the seated profile's audio-conversion pick, captured with the modes above.
+    // `Ac3Surround` lets the app-decode decision encode surround audio to AC-3 5.1 on the TV
+    // (the fork's substitute for the server conversion upstream Auto gets); `PcmStereo` keeps
+    // the downmix every build before the pick had.
+    pub audio_conversion: plx_plex::plex::session::AudioConversion,
     /// The seated profile's playback engine, captured with the modes above for the same reason.
     /// `On` is the viewer's opt-in to the URI engine: it reaches the qualifier as
     /// [`OriginalRequest::uri_opt_in`](super::uri_preflight::OriginalRequest::uri_opt_in), so a
@@ -1653,6 +1658,8 @@ pub(super) fn resolve_src_kbps(
 #[derive(Default)]
 pub struct Plan {
     pub direct_play_mode: DirectPlayMode,
+    // Fork Nuvio: the resolve's captured audio-conversion pick (see `ResolveEnv::audio_conversion`).
+    pub audio_conversion: plx_plex::plex::session::AudioConversion,
     /// The server this plan was resolved against — copied straight from [`ResolveEnv::sid`], so
     /// what `apply_plan` installs as `cur_sid` is the id the request captured and not a re-read of
     /// whatever became current while the worker ran. `UNSET` only on the default `Plan` a panicking
@@ -1932,6 +1939,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             return Plan {
                 sid: env.sid,
                 direct_play_mode: env.direct_play_mode,
+                audio_conversion: env.audio_conversion, // Fork Nuvio: carry the captured pick into the plan
                 verdict: Some(PlayVerdict::DirectPlayDisabled),
                 part_id: part_id_of(part),
                 src_vcodec: vcodec.to_string(),
@@ -1949,6 +1957,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             return Plan {
                 sid: env.sid,
                 direct_play_mode: env.direct_play_mode,
+                audio_conversion: env.audio_conversion, // Fork Nuvio: carry the captured pick into the plan
                 part_id: part_id_of(part),
                 src_vcodec: vcodec.to_string(),
                 src_acodec: acodec.to_string(),
@@ -1966,6 +1975,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                         return Plan {
                             sid: env.sid,
                             direct_play_mode: env.direct_play_mode,
+                            audio_conversion: env.audio_conversion, // Fork Nuvio: carry the captured pick into the plan
                             part_id: part_id_of(part),
                             src_vcodec: vcodec.to_string(),
                             src_acodec: acodec.to_string(),
@@ -1980,6 +1990,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                 None => return Plan {
                     sid: env.sid,
                     direct_play_mode: env.direct_play_mode,
+                    audio_conversion: env.audio_conversion, // Fork Nuvio: carry the captured pick into the plan
                     part_id: part_id_of(part),
                     src_vcodec: vcodec.to_string(),
                     src_acodec: acodec.to_string(),
@@ -2025,6 +2036,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
         let base_plan = || Plan {
             sid: env.sid,
             direct_play_mode: env.direct_play_mode,
+            audio_conversion: env.audio_conversion, // Fork Nuvio: carry the captured pick into the plan
             part_id: part_id_of(part),
             src_vcodec: vcodec.to_string(),
             src_acodec: acodec.to_string(),

@@ -100,7 +100,9 @@ impl FeedOpenRequest {
         let feed_payload = payload.to_feed();
         let payload_options = payload_options(&feed_payload);
         let original_dv = original_dv(payload.dovi);
-        let audio_codec = route::stream_acodec(ps);
+        // Fork Nuvio: on the AC-3 encode lane the Load declares the ENCODED codec, so the TV's
+        // own AC-3 decoder takes what the demuxer feeds it (the source codec never reaches it).
+        let audio_codec = if route::stream_ac3_encode(ps) { "ac3".to_string() } else { route::stream_acodec(ps) };
         let audio_channels = if audio_codec.eq_ignore_ascii_case("opus") {
             let lane = route::opus_lane(ps);
             let kind = if lane.converted { "converted" } else { "copy" };
@@ -131,6 +133,7 @@ impl FeedOpenRequest {
                 video_codec: route::stream_vcodec(ps),
                 audio_codec,
                 pcm_is_lossy: route::stream_pcm_is_lossy(ps),
+                ac3_encode: route::stream_ac3_encode(ps), // Fork Nuvio: the AC-3 encode lane
                 audio_channels,
                 feed_payload,
                 payload_options,

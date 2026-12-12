@@ -19,7 +19,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver};
 use plx_appkit::skip_policy::MarkerPrefsView;
-use plx_plex::plex::session::{MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, RemoteControl, UiResolution, UriEngine, DetailAutoplay, QualityPref, DirectPlayModePref, SubtitleSizePref, SubtitlePositionPref, SubtitleTonePref, HdrOverlayBrightnessPref, NextEpisodeModePref, DeckPressPref, SkipIntervalPref, InstantDpadSeekingPref, RemoteControlPref, UriEnginePref, DolbyVisionModePref, DetailAutoplayPref};
+use plx_plex::plex::session::{MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, RemoteControl, UiResolution, UriEngine, DetailAutoplay, QualityPref, DirectPlayModePref, SubtitleSizePref, SubtitlePositionPref, SubtitleTonePref, HdrOverlayBrightnessPref, NextEpisodeModePref, DeckPressPref, SkipIntervalPref, InstantDpadSeekingPref, RemoteControlPref, UriEnginePref, DolbyVisionModePref, DetailAutoplayPref, AudioConversion, AudioConversionPref}; // Fork Nuvio: AudioConversion for the fork's audio-conversion row
 use plx_plex::plex::account::{AudioPreferences, PreferenceError, PreferenceRequest, PreferenceSnapshot, PreferenceUpdate};
 use plx_media::route::{Choice, DeckPress, DirectPlayMode, NextEpisodeMode, Quality, SkipInterval, SubtitlePosition, SubtitleSize, SubtitleTone, HdrOverlayBrightness};
 use plx_ui::form::{Form, FormId, FormSection, FormTable, RowKey, RowKind};
@@ -56,6 +56,8 @@ impl PickerKind {
         Self::InstantDpadSeeking => plx_os::i18n::msg::settings_playback_instant_dpad_seeking(),
         Self::UriEngine => plx_os::i18n::msg::settings_playback_uri_engine(),
         Self::DolbyVision => plx_os::i18n::msg::settings_playback_dolby_vision(),
+        // Fork Nuvio: the fork's audio-conversion row, directly below Dolby Vision.
+        Self::AudioConversion => plx_os::i18n::msg::settings_playback_audio_conversion(),
         Self::IntroSkip => plx_os::i18n::msg::settings_playback_intro_skip(),
         Self::CreditsSkip => plx_os::i18n::msg::settings_playback_credits_skip(),
         Self::RemoteControl => plx_os::i18n::msg::settings_playback_remote_control(),
@@ -79,6 +81,8 @@ impl PickerKind {
         Self::InstantDpadSeeking => plx_os::i18n::msg::settings_playback_instant_dpad_seeking_copy(),
         Self::UriEngine => plx_os::i18n::msg::settings_playback_uri_engine_copy(),
         Self::DolbyVision => plx_os::i18n::msg::settings_playback_dolby_vision_copy(),
+        // Fork Nuvio: the fork's audio-conversion row, directly below Dolby Vision.
+        Self::AudioConversion => plx_os::i18n::msg::settings_playback_audio_conversion_copy(),
         Self::IntroSkip => plx_os::i18n::msg::settings_playback_intro_skip_copy(),
         Self::CreditsSkip => plx_os::i18n::msg::settings_playback_credits_skip_copy(),
         Self::RemoteControl => plx_os::i18n::msg::settings_playback_remote_control_copy(),
@@ -89,7 +93,7 @@ impl PickerKind {
     /// The field-list page this field belongs to; `None` for a field the Settings root lists itself.
     fn kind(self) -> Option<Kind> {
         match self {
-            Self::Quality | Self::DirectPlay | Self::HdrOverlay | Self::NextEpisode | Self::DeckPress | Self::SkipInterval | Self::InstantDpadSeeking | Self::RemoteControl | Self::UriEngine | Self::DolbyVision | Self::IntroSkip | Self::CreditsSkip => Some(Kind::Playback),
+            Self::Quality | Self::DirectPlay | Self::HdrOverlay | Self::NextEpisode | Self::DeckPress | Self::SkipInterval | Self::InstantDpadSeeking | Self::RemoteControl | Self::UriEngine | Self::DolbyVision | Self::AudioConversion | Self::IntroSkip | Self::CreditsSkip => Some(Kind::Playback), // Fork Nuvio: AudioConversion listed below Dolby Vision
             Self::AudioLanguage | Self::SubtitleMode | Self::SubtitleLanguage | Self::ForcedSubtitles | Self::SubtitleSize | Self::SubtitlePosition | Self::SubtitleColor => Some(Kind::AudioSubtitles),
             Self::UiResolution | Self::DetailAutoplay => None,
         }
@@ -117,7 +121,7 @@ impl Kind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 // Fork Nuvio: the old `Value::RatingSource` variant was removed with its picker; the remaining
 // variants are upstream's local-preference values (plus the fork's P2P toggle below).
-enum Value { IntroSkip(MarkerSkipMode, u64), CreditsSkip(MarkerSkipMode, u64), InstantDpadSeeking(InstantDpadSeeking), RemoteControl(RemoteControl), UriEngine(UriEngine), DolbyVision(DolbyVisionMode), DetailAutoplay(DetailAutoplay), Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), SubtitleTone(SubtitleTone), HdrOverlay(HdrOverlayBrightness), NextEpisode(NextEpisodeMode), DeckPress(DeckPress), SkipInterval(SkipInterval), UiResolution(UiResolution), Language(String), Mode(i64), Forced(i64),
+enum Value { IntroSkip(MarkerSkipMode, u64), CreditsSkip(MarkerSkipMode, u64), InstantDpadSeeking(InstantDpadSeeking), RemoteControl(RemoteControl), UriEngine(UriEngine), DolbyVision(DolbyVisionMode), AudioConversion(AudioConversion), DetailAutoplay(DetailAutoplay), Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), SubtitleTone(SubtitleTone), HdrOverlay(HdrOverlayBrightness), NextEpisode(NextEpisodeMode), DeckPress(DeckPress), SkipInterval(SkipInterval), UiResolution(UiResolution), Language(String), Mode(i64), Forced(i64), // Fork Nuvio: AudioConversion variant for the fork's audio-conversion row
     // Fork Nuvio: the P2P switch writes the shim's install policy through its own command.
     P2pEnabled(bool) }
 
@@ -299,6 +303,7 @@ impl Txn {
             Value::RemoteControl(mode) => PreferenceCmd::Choose(Choice::RemoteControl(mode), reply),
             Value::UriEngine(engine) => PreferenceCmd::Choose(Choice::UriEngine(engine), reply),
             Value::DolbyVision(mode) => PreferenceCmd::Choose(Choice::DolbyVision(mode), reply),
+            Value::AudioConversion(mode) => PreferenceCmd::Choose(Choice::AudioConversion(mode), reply), // Fork Nuvio: the fork's audio-conversion row
             Value::DetailAutoplay(mode) => PreferenceCmd::Choose(Choice::DetailAutoplay(mode), reply),
             Value::SkipInterval(interval) => PreferenceCmd::Choose(Choice::SkipInterval(interval), reply),
             // Install-wide, not a seated profile's live setting, so it has no `Choice`.
@@ -390,6 +395,8 @@ impl FormId for RowId {
             Self::Field(PickerKind::DetailAutoplay) => 19,
             Self::Field(PickerKind::InstantDpadSeeking) => 10,
             Self::Field(PickerKind::DolbyVision) => 11,
+            // Fork Nuvio: 22 is past every key this page had (RemoteControl's 21 was the last).
+            Self::Field(PickerKind::AudioConversion) => 22,
             Self::Field(PickerKind::UriEngine) => 17,
             Self::PlayerHud => 12,
             Self::Field(PickerKind::IntroSkip) => 13,
@@ -422,6 +429,7 @@ impl FormId for RowId {
             Self::Field(PickerKind::InstantDpadSeeking) => "instant_dpad_seeking",
             Self::Field(PickerKind::UriEngine) => "uri_engine",
             Self::Field(PickerKind::DolbyVision) => "dolby_vision",
+            Self::Field(PickerKind::AudioConversion) => "audio_conversion", // Fork Nuvio: a11y id for the fork's audio-conversion row
             Self::Field(PickerKind::IntroSkip) => "intro_skip",
             Self::Field(PickerKind::CreditsSkip) => "credits_skip",
             Self::Field(PickerKind::RemoteControl) => "remote_control",
@@ -588,7 +596,7 @@ fn groups_of(kind: Kind) -> [(&'static str, &'static [PickerKind]); 3] {
     use plx_os::i18n::msg;
     match kind {
         Kind::Playback => [
-            (msg::settings_playback_group_video(), &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::DolbyVision, PickerKind::UriEngine]),
+            (msg::settings_playback_group_video(), &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::DolbyVision, PickerKind::AudioConversion, PickerKind::UriEngine]), // Fork Nuvio: AudioConversion directly below Dolby Vision
             (msg::settings_playback_group_player(), &[PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::HdrOverlay, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::RemoteControl]),
             (msg::settings_playback_group_up_next(), &[PickerKind::NextEpisode, PickerKind::DeckPress]),
         ],
@@ -674,6 +682,7 @@ fn resolve_value(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
         PickerKind::RemoteControl => Value::RemoteControl(local.preference::<RemoteControlPref>()),
         PickerKind::UriEngine => Value::UriEngine(local.preference::<UriEnginePref>()),
         PickerKind::DolbyVision => Value::DolbyVision(local.preference::<DolbyVisionModePref>()),
+        PickerKind::AudioConversion => Value::AudioConversion(local.preference::<AudioConversionPref>()), // Fork Nuvio: the fork's audio-conversion row
         PickerKind::DetailAutoplay => Value::DetailAutoplay(local.preference::<DetailAutoplayPref>()),
         PickerKind::UiResolution => unreachable!("resolution requires the retained inputs"),
         // A deprecated code (`pb`) resolves to its replacement so the picker checks that entry.
@@ -711,6 +720,8 @@ fn field_options(field: PickerKind, _quality: Quality, _direct_play: DirectPlayM
             .map(|m| (uri_engine_label(m).into(), Value::UriEngine(m))).collect(),
         PickerKind::DolbyVision => DolbyVisionMode::LADDER.into_iter()
             .map(|m| (dolby_vision_label(m).into(), Value::DolbyVision(m))).collect(),
+        PickerKind::AudioConversion => AudioConversion::LADDER.into_iter()
+            .map(|m| (audio_conversion_label(m).into(), Value::AudioConversion(m))).collect(), // Fork Nuvio: the fork's audio-conversion row
         PickerKind::DetailAutoplay => [DetailAutoplay::Trailers, DetailAutoplay::ThemeMusic, DetailAutoplay::Off]
             .into_iter().map(|m| (detail_autoplay_label(m).into(), Value::DetailAutoplay(m))).collect(),
         PickerKind::SkipInterval => SkipInterval::LADDER.into_iter()
@@ -869,6 +880,13 @@ fn dolby_vision_label(mode: DolbyVisionMode) -> &'static str {
     match mode {
         DolbyVisionMode::Auto => plx_os::i18n::msg::settings_playback_auto(),
         DolbyVisionMode::Off => plx_os::i18n::msg::settings_playback_dolby_vision_off(),
+    }
+}
+// Fork Nuvio: labels for the fork's audio-conversion row, directly below Dolby Vision.
+fn audio_conversion_label(mode: AudioConversion) -> &'static str {
+    match mode {
+        AudioConversion::PcmStereo => plx_os::i18n::msg::settings_playback_audio_conversion_pcm_stereo(),
+        AudioConversion::Ac3Surround => plx_os::i18n::msg::settings_playback_audio_conversion_ac3_surround(),
     }
 }
 pub(crate) fn detail_autoplay_label(mode: DetailAutoplay) -> &'static str {

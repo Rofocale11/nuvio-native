@@ -1551,6 +1551,7 @@ fn a_retry_keeps_the_subtitle_offset_a_new_item_does_not() {
     crate::player::set_subtitle_offset(2_000);
     let retry = RetryContext {
             direct_play_mode: DirectPlayMode::Auto,
+            audio_conversion: plx_plex::plex::session::AudioConversion::PcmStereo, // Fork Nuvio: the retry carries the attempt's pick
         resume_ns: 0,
         candidate_purpose: CandidatePurpose::ReopenCurrent,
         selection: Some(HeldSelection { part_id: 0, audio_sid: 17, sub_sid: 23 }),
@@ -1617,6 +1618,7 @@ fn a_refused_retry_keeps_its_position_and_full_request_for_the_next_quality() {
         current_retry_context(&ps, 3_600_000_000_000),
         RetryContext {
             direct_play_mode: DirectPlayMode::Auto,
+            audio_conversion: plx_plex::plex::session::AudioConversion::PcmStereo, // Fork Nuvio: the retry carries the attempt's pick
             resume_ns: 3_600_000_000_000,
             candidate_purpose: CandidatePurpose::ReopenCurrent,
             selection: Some(HeldSelection { part_id: 0, audio_sid: 17, sub_sid: 23 }),

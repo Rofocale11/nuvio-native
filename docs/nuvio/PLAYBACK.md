@@ -202,6 +202,34 @@ natively keeps using its own decoder, because the app arm only fires when there 
 path. A stream that is unprobed, has undecodable video, or has no playable audio at all is still
 refused by the shim as before.
 
+Two refinements on top of that path:
+
+- **The initial pick prefers a native sibling.** The probe now also records whether the set
+  decodes a track itself (`native`, from the same supports-plus-rate-fit test the route
+  applies), and `apply_with` prefers a native track over an app-converted one at the same
+  language (container default first, then any native, then the old decodable tiers) — but
+  only when the native track is at least as wide as the converted default it would displace,
+  so a stereo sibling never outranks a surround default. A file whose default DTS would be
+  downmixed but which carries an AC-3 5.1 sibling therefore plays the sibling's own surround.
+  An explicit player pick still outranks this.
+- **Settings > Playback > Audio Conversion (below Dolby Vision): PCM Stereo | AC-3 5.1.** The
+  fork always plays Auto/Standard (the Direct Play and Playback engine rows are hidden), so
+  this pick is the fork's substitute for upstream's server conversion. With AC-3 5.1 chosen, a
+  surround (>2 ch) DTS/TrueHD/Opus track at 48 kHz that the app would decode anyway takes the
+  encode lane instead: `route::stream_ac3_encode` suppresses the PCM declaration, the Load
+  declares AC-3, and `ff_pcm` decodes the core, remaps by layout to an AC-3 layout (7.1 folds
+  to 5.1; a DTS-HD 7.1 arrives as its 5.1 core), and encodes with the bundled native `ac3`
+  encoder (1536-sample blocks; the encoder's
+  own initial padding is already compensated in packet pts). The track menu does not label it
+  "played in stereo". Everything else keeps the PCM lane exactly: stereo tracks, non-48 kHz
+  tracks, the pick off (the default), and any track the set decodes natively. The route gate
+  and layout mapping are host-tested; the DTS→AC-3→decode roundtrip runs under
+  `make check-ffmpeg` (macOS staging) and has not run yet. **Owner-tested on the 7500PSC
+  (2026-12-12):** a TrueHD track took the lane (event log: `ff: truehd -> AC-3 encode on`,
+  `ff: ac3 encoder open (delay 256 samples)`) and played through — the owner reports it works.
+  The DTS-HD MA core-shape path and frame-accurate lip-sync are unmeasured; no sync claim is
+  made beyond that playback.
+
 **Verified on the 7500PSC (owner, 2026-11-25):** DTS, TrueHD and Opus tracks each played through
 that in-app stereo PCM path. This set has no native path for those tracks, so this is an
 observation on this set — not a rule that overrides a TV's native decoder.

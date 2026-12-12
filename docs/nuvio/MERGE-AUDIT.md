@@ -883,3 +883,77 @@ the current tree; the exact commit is recoverable from `git log`.
 - **No PR was opened**, so no `make build-bench` before/after table exists for the `Makefile`,
   `Cargo.toml`, lockfile and workflow changes this merge carries. One is required if this lands as
   a PR rather than the product branch's own squash.
+
+## Post-merge fork work: Audio Conversion setting and the AC-3 encode lane
+
+Settings > Playback gains **Audio Conversion** (PCM Stereo | AC-3 5.1), directly below Dolby
+Vision, and with AC-3 5.1 picked a surround DTS/TrueHD/Opus track at 48 kHz that the app would
+decode anyway is encoded to AC-3 5.1 on the TV instead of downmixed to stereo PCM (the fork's
+substitute for upstream Auto's server conversion; the shim has no transcoder). The shim's
+initial pick also prefers a native track over an app-converted default. Upstream-owned files
+edited, each beside a `Fork Nuvio:` marker (the behaviour must be re-applied here on merge):
+
+- `rust-modules/plex/src/plex/session/playback_options.rs` — the `AudioConversion` type.
+- `rust-modules/plex/src/plex/session/prefs.rs` — `Preferences::audio_conversion` field, its
+  soft-parse, the `AudioConversionPref` row and its descriptor.
+- `rust-modules/plex/src/plex/session/prefs/profile_prefs.rs` — the per-profile field, row
+  registration and `fill_absent` copy.
+- `rust-modules/plex/src/plex/session.rs` — re-exports of the type and marker.
+- `rust-modules/media/src/route/prefs.rs` — packed/live cell, `LiveRow`, `Choice` variant,
+  getters.
+- `rust-modules/media/src/route/plan.rs` — `ResolveEnv::audio_conversion` snapshot and the
+  `Plan` carry (five literal sites).
+- `rust-modules/media/src/route/decision.rs` — `PlaybackSession::audio_conversion` snapshot
+  (+ `RetryContext` carry, `publication()` copy, IDLE), `stream_ac3_encode` gate,
+  `stream_pcm` suppression, `audio_decoded_in_app` exclusion, and the new gate test.
+- `rust-modules/media/src/player/feed_open.rs` — the capture rewrites the Load codec to `ac3`
+  and sets the open's `ac3_encode` on the lane.
+- `rust-modules/playback-contract/src/feed.rs` — `OpenStream::ac3_encode`.
+- `rust-modules/play-feed/src/open.rs` — `PhysicalOpen::ac3_encode` carry.
+- `rust-modules/play-feed/src/native_executor.rs` — `set_ac3_encode` beside `set_pcm_out`
+  (never at a playback speed).
+- `rust-modules/play-feed/src/ff.rs` — the demuxer's `AC3_ENCODE` gate (app-decode filter,
+  native-DTS exclusion, `open_ac3` open, encoder flush at EOF, no PCM batcher/reframe).
+- `rust-modules/play-feed/src/ff_pcm.rs` — `PcmDecoder::open_ac3`, `Ac3Enc` (parameters-seeded
+  encoder context, 1536-sample accumulator, remap coefficients), layout mapping + tests.
+- `rust-modules/play-feed/src/lib.rs` — `set_ac3_encode` export.
+- `rust-modules/media-codecs/src/ffi.rs` — `OFF_ACODEC_*` context offsets (proven below).
+- `rust-modules/screens/src/preferences.rs` — the picker row below Dolby Vision (stable key
+  22, a11y id, options/readout/save arms); `preferences/picker.rs` (local-save arm);
+  `family.rs` (`PickerKind::AudioConversion` + parent).
+- `rust-modules/src/app/preferences.rs` — the `Choice::AudioConversion` write-door arm.
+- `ci/build-ffmpeg.sh` — `--enable-encoder=ac3` for every build (the native encoder, inside
+  the existing LGPL libavcodec; the dev-only `mpeg1video` gate is unchanged).
+- `ci/ffabi-assert.c` — `OFF_ACODEC_*` asserts on both pointer widths.
+- `ci/list-caps.ini` — two `format` classifications for the new encode lane's cap-shaped sites
+  (`ac3_channel_names` truncate, `send_block` slice); the file's own header is the record.
+
+Non-commentable edits recorded here instead: `nuvio-locales/brand.json` gains four `add` keys
+(`settings.playback.audio_conversion[.copy|.pcm_stereo|.ac3_surround]`, all fourteen languages,
+English except the title's es/be/ru/pl) for the row above. Test-file census updates ride along
+in the same files (`prefs_tests`, `profile_prefs_tests`, `preferences_tests`,
+`decision_resolve_route_tests`, `decision_version_tests`, `ff_pcm_decode_tests`,
+`pmsshim/src/shim_pms.rs` fixtures), each beside its edit.
+
+Offsets were proven, not assumed: an offsetof probe compiled against the vendored headers for
+host 64-bit and for ARM32 (NDK cross gcc, read back from the object), then the `ffabi-assert.c`
+table above compiled clean at both widths (host cc against `vendor/ffmpeg-prefix-host`, cross
+cc against the cache ARM build tree — the vendor ARM prefix is a trimmed staging with no
+`avformat.h`). The encoder steps (parameters seeding, time_base/sample_fmt/sample_rate/bit_rate/
+layout pokes, frame_size 1536 gate, initial_padding 256, packet pts = frame pts − padding) were
+exercised against the rebuilt bundled host libraries by a C harness using the same numeric
+offsets; the Rust roundtrip test (`a_dts_51_encodes_to_ac3_51_through_the_bundled_encoder`)
+runs under `make check-ffmpeg`, whose staging is macOS-only — on this Linux host every
+`ff::pcm_decode_tests` case fails identically at the dynlib loader, pre-existing and unrelated.
+**Device-tested by the owner 2026-12-12** (debug deploy from this tree, 7500PSC): a TrueHD
+track with the pick on took the lane — event log shows `start_bufferfeed: app AC-3 encode on`,
+`ff: truehd -> AC-3 encode on`, `ff: ac3 encoder open (delay 256 samples)` — and played
+through; the owner reports it works. No AVR format readout or lip-sync measurement was
+recorded, and the DTS-HD MA core-shape path (lazy encoder init from the decoded core frame)
+has not had a device run. The lane defaults off (PCM Stereo), so no behaviour changes until a
+viewer picks AC-3 5.1. Deliberately NOT done: `ui_preferences` in
+`src/app/bootstrap.rs` does not capture `audio_conversion` (its 13-field census `SHAPE` would
+have to bump and every committed replay recording would refuse; the field serializes absent at
+the default, so old recordings still validate). Consequence, accepted for this slice: no
+recording/replay can capture `Ac3Surround`, so the lane has no replay coverage until someone
+re-records on the simulator with the bumped shape.

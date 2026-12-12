@@ -2435,6 +2435,9 @@ pub fn prepare_native_open(
     // dev A/B: /tmp/plxnative-noaudio feeds video only (needAudio:false + skip es=2) to isolate
     // whether the audio ES (E-AC3/Atmos) is what stalls the sink on 4K HEVC.
     crate::set_feed_audio(!no_audio);
+    // Fork Nuvio: cleared here so a refused Load (or the sample arm) can never inherit the
+    // previous play's encode lane; the stream arm sets it again from the open below.
+    crate::set_ac3_encode(false);
     let stream_payload;
     // Every arm below assigns this — the static payloads through `static_envelope`, the streamed
     // one through `sink_envelope_now` — so a new arm that forgets it fails to compile.
@@ -2523,6 +2526,12 @@ pub fn prepare_native_open(
                 }),
                 pcm.is_some() && open.pcm_is_lossy,
             );
+            // Fork Nuvio: the AC-3 encode lane (never at a playback speed, where the speed
+            // decoder owns the audio and both lanes would decode one stream).
+            crate::set_ac3_encode(open.ac3_encode && session_rate == crate::shared::RATE_NORMAL);
+            if open.ac3_encode && session_rate == crate::shared::RATE_NORMAL {
+                plx_base::eventlog::log("start_bufferfeed: app AC-3 encode armed (Audio Conversion = AC-3 5.1)");
+            }
             if let Some(f) = pcm {
                 plx_base::eventlog::log(&crate::pcm_decode_line(&codec, &f));
             }

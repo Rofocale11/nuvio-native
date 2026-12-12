@@ -116,6 +116,9 @@ struct RetryContext {
     selection: Option<HeldSelection>,
     sub_offset_ms: i64,
     direct_play_mode: DirectPlayMode,
+    // Fork Nuvio: the audio-conversion pick this playback began on, carried into the retry's
+    // environment like the direct-play mode (a retry repeats the attempt, pick included).
+    audio_conversion: plx_plex::plex::session::AudioConversion,
     /// Issue #266: resolve this retry WITHOUT the audio enhancement. Set only by a start-failure
     /// rescue ([`retry_current_play`]) of a playback that was enhanced: an enhanced `start.mkv`
     /// that failed to open is the one failure a plain retry would repeat verbatim.
@@ -206,6 +209,10 @@ pub struct PlaybackSession {
     reconfigure_pause_goal: Option<bool>,
     /// Frozen for one logical playback, including its retries and track changes.
     direct_play_mode: DirectPlayMode,
+    // Fork Nuvio: the audio-conversion pick frozen with the direct-play mode above. The
+    // app-decode decision (`stream_pcm_is_lossy` and its AC-3 sibling) reads this snapshot,
+    // never the live cell, so a mid-play Settings change applies from the next play.
+    audio_conversion: plx_plex::plex::session::AudioConversion,
     /// This playback was refused by the cached device sandbox preflight. No Engine exists.
     /// Cleared with the playback verdict on exit/reset, never a process-global error latch.
     pub jail_load_blocked: bool,
@@ -2108,6 +2115,7 @@ impl PlaybackSession {
         backends: plx_playback_contract::BackendSet::FEED,
         uri_preflight_port: None,
         direct_play_mode: DirectPlayMode::Auto,
+        audio_conversion: plx_plex::plex::session::AudioConversion::PcmStereo, // Fork Nuvio: IDLE reads the default pick
         jail_load_blocked: false,
         native_start_refused: None,
         engine_failure: None,
@@ -2233,6 +2241,7 @@ impl PlaybackSession {
             backends,
             uri_preflight_port: _,
             direct_play_mode,
+            audio_conversion, // Fork Nuvio: the publication carries the captured pick, like the mode
             jail_load_blocked,
             native_start_refused,
             engine_failure,
@@ -2344,6 +2353,7 @@ impl PlaybackSession {
             uri_preflight_port: None,
             side_link_port: None,
             direct_play_mode: *direct_play_mode,
+            audio_conversion: *audio_conversion, // Fork Nuvio: the publication carries the captured pick, like the mode
             jail_load_blocked: *jail_load_blocked,
             native_start_refused: *native_start_refused,
             engine_failure: *engine_failure,
@@ -8318,6 +8328,10 @@ pub fn stream_audio(ps: &PlaybackSession) -> Option<crate::player::recovery::Str
     (!codec.is_empty()).then(|| crate::player::recovery::StreamAudio {
         codec,
         channels: u32::try_from(stream_achannels(ps)).unwrap_or(0),
+        // Fork Nuvio: the AC-3 encode lane counts here exactly like the PCM lane — the app
+        // decoded the source itself and the pipeline was never fed its native codec, so
+        // naming a facet would learn a refusal against a decoder that never saw the stream.
+        // (The rescue retry drops the pick instead; see `rescue_retry_context`.)
         app_decoded_lossy: stream_pcm_is_lossy(ps),
     })
 }
@@ -8566,6 +8580,11 @@ impl PcmFormat {
 /// `Some(Err(why))` when it IS, but the facts the Load needs are missing or outside the PCM path:
 /// the caller refuses the Load rather than declare a rate the decoder would contradict.
 pub fn stream_pcm(ps: &PlaybackSession) -> Option<Result<PcmFormat, String>> {
+    // Fork Nuvio: the AC-3 encode lane replaces the PCM declaration for the same tracks (the
+    // Load declares AC-3 instead; see `stream_ac3_encode`).
+    if stream_ac3_encode(ps) {
+        return None;
+    }
     let id = plx_os::devcaps::audio_codec_id(&ps.stream_acodec);
     if plx_os::devcaps::PCM_AUDIO_CODECS.split(',').any(|c| c == id) {
         return Some(pcm_format_of(ps.cur_audio.as_ref(), &id));
@@ -8584,6 +8603,26 @@ pub fn stream_pcm(ps: &PlaybackSession) -> Option<Result<PcmFormat, String>> {
 pub fn stream_pcm_is_lossy(ps: &PlaybackSession) -> bool {
     let (channels, rate) = carried_audio_of_stream(ps).map_or((0, 0), |a| (a.channels, a.sample_rate));
     ps.attempt_caps().app_decodes_lossy_track(&ps.stream_acodec, channels, rate, forced_direct_play(ps))
+}
+
+// Fork Nuvio: whether the app encodes this track to AC-3 5.1 on the TV instead of downmixing
+// it to stereo PCM — the pick is `Ac3Surround`, the track is surround at 48 kHz (the encode
+// lane's one rate in this slice), and the attempt would decode it in the app anyway (no native
+// path, or a codec put in force by a refusal). Everything else keeps the PCM lane exactly as
+// before: a stereo track has nothing to keep, and an unstated rate is not guessed at.
+fn ac3_encode_applies(ps: &PlaybackSession, codec: &str, channels: i64, sample_rate: i64) -> bool {
+    ps.audio_conversion.encodes_ac3_surround()
+        && channels > 2
+        && sample_rate == 48_000
+        && ps.attempt_caps().app_decodes_lossy_track(codec, channels, sample_rate, forced_direct_play(ps))
+}
+
+/// Fork Nuvio: whether the stream now being fed takes the AC-3 encode lane (see
+/// [`ac3_encode_applies`]) rather than the stereo PCM decode. The Load then declares AC-3 (the
+/// capture rewrites the codec name), and `ff` decodes + encodes instead of decoding + downmixing.
+pub fn stream_ac3_encode(ps: &PlaybackSession) -> bool {
+    let (channels, rate) = carried_audio_of_stream(ps).map_or((0, 0), |a| (a.channels, a.sample_rate));
+    ac3_encode_applies(ps, &ps.stream_acodec, channels, rate)
 }
 
 /// PURE half of [`stream_pcm`]: the carried track must be the same codec, with a stated rate and
@@ -8773,6 +8812,36 @@ mod pcm_format_tests {
         assert!(stream_pcm_is_lossy(&ps));
         set_carried_audio_for_test(&mut ps, vorbis(96_000));
         assert!(!stream_pcm_is_lossy(&ps), "above the rate bound the server converts it");
+    }
+
+    /// Fork Nuvio: with the Audio Conversion pick on AC-3 5.1, a surround track the app would
+    /// decode anyway (in force here, the recovery rung's value) takes the encode lane instead
+    /// of the PCM declaration — and the track menu does not call it stereo. The pick off, a
+    /// stereo track, a non-48 kHz track and a natively decoded track all keep the old answers.
+    #[test]
+    fn ac3_surround_pick_takes_the_encode_lane_over_the_pcm_declaration() {
+        use plx_os::devcaps::{AppLossy, Caps};
+        use plx_plex::plex::session::AudioConversion;
+        let in_force = Caps { app_lossy: AppLossy::Measured, ..Caps::assumed() }.with_app_lossy_for("dts");
+        let shape = |pick: AudioConversion, channels: i64, rate: i64| {
+            let mut ps = PlaybackSession::IDLE;
+            ps.audio_conversion = pick;
+            ps.begin_attempt(std::sync::Arc::new(in_force.clone()));
+            set_stream_codecs(&mut ps, "h264", "dca");
+            set_carried_audio_for_test(&mut ps, CarriedAudio { codec: "dca".into(), ..flac(channels, rate, 0) });
+            (stream_ac3_encode(&ps), stream_pcm(&ps), audio_decoded_in_app(&ps, "dca", channels, rate))
+        };
+        let stereo = Some(Ok(PcmFormat::STEREO_48K));
+        assert_eq!(shape(AudioConversion::Ac3Surround, 6, 48_000), (true, None, false),
+            "surround 48 kHz with the pick on: encode, no PCM declaration, no stereo mark");
+        assert_eq!(shape(AudioConversion::PcmStereo, 6, 48_000), (false, stereo.clone(), true),
+            "the pick off: the downmix exactly as before");
+        assert_eq!(shape(AudioConversion::Ac3Surround, 2, 48_000), (false, stereo.clone(), true),
+            "a stereo track has nothing to keep: PCM either way");
+        assert_eq!(shape(AudioConversion::Ac3Surround, 6, 96_000), (false, stereo.clone(), true),
+            "above the lane's one rate: PCM resamples it as before");
+        assert_eq!(shape(AudioConversion::Ac3Surround, 0, 48_000), (false, stereo.clone(), true),
+            "an unstated width is not guessed at");
     }
 
     /// **The no-downmix rule reads the carried track's width whichever spelling names the codec**: the
@@ -10490,7 +10559,10 @@ pub fn audio_converted_by_server(ps: &PlaybackSession, codec: &str, channels: i6
 /// the `appdecodelossy` debug trigger): Force Direct Play never mixes one down. Reads the ATTEMPT, as
 /// [`audio_converted_by_server`] does.
 pub fn audio_decoded_in_app(ps: &PlaybackSession, codec: &str, channels: i64, sample_rate: i64) -> bool {
+    // Fork Nuvio: a track the AC-3 encode lane takes plays in surround, not in stereo, so the
+    // "played in stereo" mark does not apply to it.
     ps.attempt_caps().app_decodes_lossy_track(codec, channels, sample_rate, forced_direct_play(ps))
+        && !ac3_encode_applies(ps, codec, channels, sample_rate)
 }
 
 /// Select a rung. MAIN THREAD (it writes the session).
@@ -11464,6 +11536,7 @@ impl ResolveEnv {
             quality: quality(),
             direct_play_mode: direct_play_mode(),
             dolby_vision_mode: dolby_vision_mode(),
+            audio_conversion: audio_conversion(), // Fork Nuvio: snapshot the seated profile's pick at the request
             uri_engine: uri_engine(),
             dv_capability: plx_os::devcaps::dv::capability(),
             edid_dts: plx_os::devcaps::edid::capability(),
@@ -12482,11 +12555,11 @@ fn request_play_with_queue(
         // forever.
         let plan = std::panic::catch_unwind(|| {
             if !live_ready || (env.live.is_some() && PLAY_GEN.load(Ordering::SeqCst) != gen) {
-                return Plan { direct_play_mode: env.direct_play_mode, ..Default::default() };
+                return Plan { direct_play_mode: env.direct_play_mode, audio_conversion: env.audio_conversion, ..Default::default() }; // Fork Nuvio: keep the captured pick on the fallback plan too
             }
             build_stream(off, &rk, &part, &vc, &ac, &env)
         })
-            .unwrap_or_else(|_| Plan { direct_play_mode: env.direct_play_mode, ..Default::default() });
+            .unwrap_or_else(|_| Plan { direct_play_mode: env.direct_play_mode, audio_conversion: env.audio_conversion, ..Default::default() }); // Fork Nuvio: keep the captured pick on the fallback plan too
         let landing = PlayLanding {
             gen,
             trace_generation,
@@ -12649,6 +12722,7 @@ fn current_retry_context(ps: &PlaybackSession, resume_ns: i64) -> RetryContext {
         selection: held_pick(ps).or_else(|| standing_selection(ps)),
         sub_offset_ms: crate::player::subtitle_offset_ms(),
         direct_play_mode: ps.direct_play_mode,
+        audio_conversion: ps.audio_conversion, // Fork Nuvio: a retry repeats the attempt's pick
         suppress_enhancement: false,
         sub_mode: ps.sub_mode,
     }
@@ -12800,17 +12874,28 @@ pub fn retry_failed_uri_after_release(ps: &mut PlaybackSession,
 /// contract-change re-resolve (which also builds a `RetryContext`), because that one is not a
 /// failure and must keep the viewer's enhancement.
 fn rescue_retry_context(ps: &PlaybackSession, resume_ns: i64) -> RetryContext {
-    RetryContext {
+    let mut retry = RetryContext {
         suppress_enhancement: ps.cur_contract.audio.any(),
         candidate_purpose: CandidatePurpose::NewCandidate,
         ..current_retry_context(ps, resume_ns)
+    };
+    // Fork Nuvio: a rescue repeats a FAILED attempt, so it must not re-freeze the AC-3 encode
+    // pick that may have caused the failure (the Load declared AC-3; there is no PCM lane
+    // behind it). Dropping to PCM Stereo here keeps the stereo fallback reachable without a
+    // Settings trip; the viewer's pick itself is untouched for the next fresh play. Only an
+    // attempt that actually took the encode lane drops it — an unrelated transient failure
+    // keeps the viewer's surround pick for the retry.
+    if retry.audio_conversion.encodes_ac3_surround() && stream_ac3_encode(ps) {
+        retry.audio_conversion = plx_plex::plex::session::AudioConversion::PcmStereo;
     }
+    retry
 }
 
 /// Everything a retry overrides in the resolve environment it is about to hand the worker.
 fn apply_retry(env: &mut ResolveEnv, retry: RetryContext) {
     apply_retry_enhancement(env, retry);
     env.direct_play_mode = retry.direct_play_mode;
+    env.audio_conversion = retry.audio_conversion; // Fork Nuvio: the retry repeats the attempt's pick
     // `request_play` resets the live selection because that is correct for a new item.  A
     // retry is the SAME item: override the fresh defaults with the selection captured before
     // that reset so a rescue does not silently turn subtitles/audio back to server default.
@@ -13382,6 +13467,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             uri_preflight_port: s.uri_preflight_port.clone(),
             side_link_port: s.side_link_port.clone(),
             direct_play_mode: plan.direct_play_mode,
+            audio_conversion: plan.audio_conversion, // Fork Nuvio: install the resolve's captured pick
             jail_load_blocked: false,
             native_start_refused: None,
             engine_failure: None,

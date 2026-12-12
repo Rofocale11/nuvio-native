@@ -622,6 +622,39 @@ pub const OFF_AFRAME_CH_ORDER: usize = 384;
 #[cfg(target_pointer_width = "64")]
 pub const OFF_AFRAME_CH_MASK: usize = 392;
 
+// Fork Nuvio: the AVCodecContext fields the AC-3 encode lane (`ff_pcm`) pokes on the encoder
+// context it allocates itself. The context stays opaque (above); these offsets are proven
+// against the bundled headers in `ci/ffabi-assert.c` on both pointer widths, like the frame
+// table. `ch_layout` is the embedded `AVChannelLayout` (order +0, nb_channels +4, mask +8).
+#[cfg(target_pointer_width = "32")]
+pub const OFF_ACODEC_BIT_RATE: usize = 40;
+#[cfg(target_pointer_width = "32")]
+pub const OFF_ACODEC_TIME_BASE: usize = 64;
+#[cfg(target_pointer_width = "32")]
+pub const OFF_ACODEC_SAMPLE_RATE: usize = 300;
+#[cfg(target_pointer_width = "32")]
+pub const OFF_ACODEC_SAMPLE_FMT: usize = 304;
+#[cfg(target_pointer_width = "32")]
+pub const OFF_ACODEC_CH_LAYOUT: usize = 312;
+#[cfg(target_pointer_width = "32")]
+pub const OFF_ACODEC_INITIAL_PADDING: usize = 356;
+#[cfg(target_pointer_width = "32")]
+pub const OFF_ACODEC_FRAME_SIZE: usize = 336;
+#[cfg(target_pointer_width = "64")]
+pub const OFF_ACODEC_BIT_RATE: usize = 56;
+#[cfg(target_pointer_width = "64")]
+pub const OFF_ACODEC_TIME_BASE: usize = 84;
+#[cfg(target_pointer_width = "64")]
+pub const OFF_ACODEC_SAMPLE_RATE: usize = 344;
+#[cfg(target_pointer_width = "64")]
+pub const OFF_ACODEC_SAMPLE_FMT: usize = 348;
+#[cfg(target_pointer_width = "64")]
+pub const OFF_ACODEC_CH_LAYOUT: usize = 352;
+#[cfg(target_pointer_width = "64")]
+pub const OFF_ACODEC_INITIAL_PADDING: usize = 396;
+#[cfg(target_pointer_width = "64")]
+pub const OFF_ACODEC_FRAME_SIZE: usize = 376;
+
 /// `AV_CHANNEL_ORDER_NATIVE`: the layout is a bit mask, channels in ascending bit order
 /// (`ci/ffabi-assert.c` proves the value).
 const CH_ORDER_NATIVE: c_int = 1;
