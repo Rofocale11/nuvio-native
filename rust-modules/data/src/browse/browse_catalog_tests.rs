@@ -174,10 +174,17 @@ mod tests {
         }
         {
             let current = &mut state.states[1];
-            current.sorts = Arc::new(vec![sort()]);
+            current.sorts = Arc::new(vec![sort(), sort()]);
+            current.sort_idx = 1;
+            current.sort_desc = true;
+            current.genre = Some(Arc::new(GenreEntry { id: "7".into(), title: "Drama".into() }));
+            current.genres = Arc::new(vec![GenreEntry { id: "7".into(), title: "Drama".into() }]);
+            current.genres_done = true;
             current.total = 5;
             current.fetch = SecFetch::Ready;
         }
+        super::super::section_hubs::seed_shelves_for_owner_test(&mut state, 1, &["Popular"], 2);
+        assert!(!state.states[1].hubs.needs_tick(), "premise: the seeded shelves owe nothing");
 
         let mut keys = ClientKeys::default();
         keys.refill_roster(ServerId::UNSET, 1, 1, [ServerId::UNSET, ServerId::UNSET],
@@ -197,6 +204,19 @@ mod tests {
         assert!(state.states[1].relist, "the open catalog section re-lists in place");
         assert_eq!(state.states[1].catalog.as_deref(), Some("cine/imdb"),
             "the choice stands until the fresh list lands and re-seats it");
+        // The genre filter and sort index belonged to the old catalogue's menus:
+        // they clear with the sort menu (remembered sort/genre re-restore from
+        // the view memory on the re-discovery fetch, as after a catalog pick).
+        assert!(state.states[1].genre.is_none(), "the old catalogue's genre filter clears");
+        assert!(state.states[1].genres.is_empty() && !state.states[1].genres_done,
+            "the old catalogue's genre list is forgotten");
+        assert_eq!(state.states[1].sort_idx, 0);
+        assert!(!state.states[1].sort_desc);
+        // The section shelves owe a fresh read (they may name the disabled
+        // addon's catalogues), but the committed ones stand until it lands.
+        assert!(state.states[1].hubs.needs_tick(), "the shelves owe a re-read after the toggle");
+        assert!(!state.states[1].hubs.committed.is_empty(),
+            "the committed shelves are held, not blanked, until the re-read lands");
         assert!(state.states[0].sorts.is_empty(),
             "the other catalog section forgets its sort menu too");
         assert_eq!(state.states[0].total, -1,
@@ -262,5 +282,68 @@ mod tests {
         let view = snapshot.view();
         assert_eq!(view.catalogs().to_vec(), vec![catalog("cine/top", "Popular", true)]);
         assert_eq!(view.catalog(), Some("cine/top"), "the vanished choice re-seats on the active row");
+    }
+
+    fn catalog_section_state() -> BrowseState {
+        let mut state = BrowseState::default();
+        seed_two_source_table_for_owner_test(&mut state);
+        state.set_cur(1);
+        seed_catalogs_for_owner_test(&mut state,
+            vec![catalog("cine/top", "Popular", true), catalog("cine/imdb", "Top Rated", false)],
+            Some("cine/imdb"));
+        state
+    }
+
+    fn unset_roster() -> ClientKeys {
+        let mut keys = ClientKeys::default();
+        keys.refill_roster(ServerId::UNSET, 1, 1, [ServerId::UNSET, ServerId::UNSET],
+            |_| None, |_| None, |_| None);
+        keys
+    }
+
+    /// A first page in flight when the toggle lands was asked under the old set
+    /// (with includeMeta, since its sort menu had not landed). Dropping it by
+    /// generation is what stops its stale catalogues/sorts landing and then
+    /// suppressing the owed re-discovery fetch's includeMeta.
+    #[test]
+    fn a_gen_move_drops_a_first_page_in_flight_for_the_old_set() {
+        let _guard = plx_base::testlock::serial();
+        let mut state = catalog_section_state();
+        state.states[1].sorts = Arc::new(vec![sort()]);
+        assert_eq!(state.states[1].fetch, SecFetch::Loading, "premise: the first read is out");
+        let keys = unset_roster();
+        let session = plx_plex::plex::session::Session::default();
+        state.sync_roster_owned(&input_with_gen(&keys, &session, Some(1)));
+        let gen = state.query_gen();
+
+        state.sync_roster_owned(&input_with_gen(&keys, &session, Some(2)));
+        assert_ne!(state.query_gen(), gen, "the pre-toggle page is dropped by generation");
+        assert!(state.states[1].relist && state.states[1].relist_again,
+            "one more read follows the kept one, under the new set");
+        assert!(state.states[1].sorts.is_empty());
+    }
+
+    /// The same drop applies when a re-list is already owed: the page out for it
+    /// predates the toggle, so the generation moves and one more follows.
+    #[test]
+    fn a_gen_move_drops_a_relist_page_in_flight_for_the_old_set() {
+        let _guard = plx_base::testlock::serial();
+        let mut state = catalog_section_state();
+        {
+            let current = &mut state.states[1];
+            current.sorts = Arc::new(vec![sort()]);
+            current.total = 5;
+            current.fetch = SecFetch::Ready;
+            current.relist = true;
+        }
+        let keys = unset_roster();
+        let session = plx_plex::plex::session::Session::default();
+        state.sync_roster_owned(&input_with_gen(&keys, &session, Some(1)));
+        let gen = state.query_gen();
+
+        state.sync_roster_owned(&input_with_gen(&keys, &session, Some(2)));
+        assert_ne!(state.query_gen(), gen, "the pre-toggle re-list page is dropped by generation");
+        assert!(state.states[1].relist && state.states[1].relist_again);
+        assert!(state.states[1].sorts.is_empty());
     }
 }

@@ -572,6 +572,21 @@ impl SecHubs {
         }
     }
 
+    /// Fork Nuvio: the installed addon set changed (a Settings > Addons toggle), so
+    /// this section's shelves may name a disabled addon's catalogues. Owe a fresh
+    /// read the way `hubs_invalidate` does, but keep the committed shelves standing
+    /// until the new set lands (the staged publish), so the toggle never blanks
+    /// them. Returns whether a read is now owed.
+    pub(super) fn owe_after_addon_change(&mut self) -> bool {
+        if !self.armed {
+            return false;
+        }
+        self.fails = 0;
+        self.retry_left = 0;
+        self.owed = true;
+        true
+    }
+
     /// A failed landing. It **preserves both** the staged success and the last committed set: a
     /// transient failure must never be able to subtract shelves, which is `pms::Src::last`'s rule
     /// at the same join. It arms the backoff and nothing else.

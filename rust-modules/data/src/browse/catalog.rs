@@ -108,14 +108,24 @@ impl BrowseState {
     /// the `includeMeta=1` fetch, which a landed sort menu suppresses — so without
     /// this the Movies/TV Catalogs dropdown (and the sort menu) kept listing a
     /// disabled addon's catalogues until a restart asked fresh. Forget each such
-    /// section's sort menu so its next fetch re-discovers, re-list the open section
+    /// section's sort menu (and with it the sort index and the genre filter/list,
+    /// which belonged to the old catalogue's menus; the remembered sort/genre
+    /// re-restore on the re-discovery fetch, as after a catalog pick) so its next
+    /// fetch re-discovers, owe its shelves a fresh read, re-list the open section
     /// in place (its rows stand until the replacement lands, and a choice naming a
     /// vanished catalogue re-seats on the fresh landing), and membership-stale the
-    /// rest so their next visit fetches afresh: the `listings_changed` shape.
-    /// Sections advertising no catalogues are untouched. True when anything marked.
+    /// rest so their next visit fetches afresh: the `listings_changed` shape, plus
+    /// the generation drop below. Sections advertising no catalogues are untouched.
+    /// True when anything marked.
     pub(super) fn addon_set_changed(&mut self) -> bool {
         let current = self.cur();
         let mut relist = false;
+        // A page out for the re-list was asked under the old set: with the sort
+        // menu just forgotten, landing it would re-seat the stale catalogues and
+        // sorts and then suppress the owed re-discovery's includeMeta. Unlike
+        // `listings_changed` (whose answer cannot change what it re-lists), every
+        // branch here drops the in-flight page by generation.
+        let mut drop_out = false;
         let mut hit = false;
         for i in 0..self.states.len() {
             if self.states[i].catalogs.is_empty() {
@@ -123,25 +133,35 @@ impl BrowseState {
             }
             let state = &mut self.states[i];
             state.sorts = Arc::default();
+            state.sort_idx = 0;
+            state.sort_desc = false;
+            state.genre = None;
+            state.genres = Arc::default();
+            state.genres_done = false;
+            if state.hubs.owe_after_addon_change() {
+                hit = true;
+            }
             if i != current {
                 state.membership_changed();
                 hit = true;
             } else if state.relist {
-                // One is owed already: the one out is kept, and one more follows it.
+                // One is owed already: the one out is dropped, and one more follows it.
                 state.relist_again = true;
+                drop_out = true;
             } else if state.total >= 0 {
                 state.relist = true;
                 relist = true;
+                drop_out = true;
             } else if state.fetch == SecFetch::Loading {
-                // The read out was asked under the old set; keep it, but do not let
-                // its pre-toggle answer be final.
+                // The read out was asked under the old set; drop it and do not let
+                // a pre-toggle answer be final.
                 state.relist = true;
                 state.relist_again = true;
                 hit = true;
+                drop_out = true;
             }
         }
-        if relist {
-            // A page still out for the old listing is dropped when it lands.
+        if drop_out {
             self.refetch_gen();
         }
         relist || hit

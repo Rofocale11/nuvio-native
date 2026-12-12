@@ -52,25 +52,35 @@ Shows Catalogs dropdown (and its sort menu) in the same run, instead of only
 after an app restart. The behavior itself lives in the fork-owned
 `data/src/browse/catalog.rs`: `land_catalogs` clears list and choice on a
 `Some` empty landing (the server answering with no catalogues), and
-`BrowseState::addon_set_changed` forgets catalog sections' sort menus and
-re-lists them when the captured addon generation moves. The upstream-owned
-surface a merge must re-apply, each edit carrying a `Fork Nuvio:` marker beside
-it:
+`BrowseState::addon_set_changed` forgets catalog sections' sort menus (with
+the sort index and genre menu), owes their shelves a fresh read, drops any
+page in flight for the old set by generation, and re-lists them when the
+captured addon generation moves. The upstream-owned surface a merge must
+re-apply, each edit carrying a `Fork Nuvio:` marker beside it:
 
 - `data/src/browse/mod.rs`: the `addon_gen` field on `BrowseRosterInput` and on
   `BrowseState` (with its `Default` and `reset_with` baseline), the move
-  detector in `sync_roster_owned` that calls `addon_set_changed`, and the
+  detector in `sync_roster_owned` that calls `addon_set_changed`, the
   `fetch_listing_page` catalog extraction now yielding `Some` empty (meta
-  answered, no catalogues advertised) distinct from `None` (no meta).
+  answered, no catalogues advertised) distinct from `None` (no meta), and
+  `addon_gen: None` at the two literals in its own cfg(test) helpers
+  (`ensure_sections_with`, `queue_discovery_for_owner_test`).
+- `data/src/browse/section_hubs.rs`: `SecHubs::owe_after_addon_change`, owing
+  a shelf re-read (committed shelves held until it lands) on an addon-set move.
 - `src/app/bridge.rs`: `BrowseContext`'s `addon_gen` field, captured from
   `super::nuvio::addon_generation()` beside the roster and handed through
-  `BrowseContext::input`.
-- Every other `BrowseRosterInput` literal (the test and test-support sites in
-  `data/src/browse/*_tests.rs`, `browse_test_support.rs`, `section_hubs.rs`,
-  `data/src/stores/browse.rs`, `data/src/stores/mod.rs`,
-  `screens/src/onboard.rs`, and the app test files) gains `addon_gen: None`
-  with a marker: only the Bridge capture carries the real generation, exactly
-  as the Live TV input's field is filled.
+  `BrowseContext::input`; the controlled-home literal there gains
+  `addon_gen: None` with a marker.
+- Every other `BrowseRosterInput` literal gains `addon_gen: None` with a
+  marker: only the Bridge capture carries the real generation, exactly as the
+  Live TV input's field is filled. The sites are the test/test-support files
+  `data/src/browse/{browse_discovery_lifecycle_tests,
+  browse_home_and_tabs_tests,browse_library_order_tests,browse_test_support,
+  listing_jobs_tests,roster_input_tests,section_hubs,
+  section_hubs_job_tests,view_roster_tests}.rs`,
+  `data/src/stores/{browse,mod}.rs`, `screens/src/onboard.rs`, and
+  `src/app/{adapters/stores,bootstrap/tests,hubs_dump_tests,
+  library_switch_route_tests,session_dispatch_tests}.rs`.
 
 ## HLS from addon streams and Live TV (current tree)
 

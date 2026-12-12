@@ -131,7 +131,7 @@ impl BrowseContext {
     }
 
     fn input<'a>(&'a self, keys: &'a plx_plex::plex::ClientKeys) -> plx_data::browse::BrowseRosterInput<'a> {
-        plx_data::browse::BrowseRosterInput { addon_gen: self.addon_gen, tenure: self.tenure,
+        plx_data::browse::BrowseRosterInput { addon_gen: self.addon_gen, /* Fork Nuvio: the captured generation (see BrowseContext::addon_gen). */ tenure: self.tenure,
             keys, session: &self.session, visible_generation: self.visible_generation,
             settled: self.settled, profile_key: &self.profile_key,
             seat: &self.seat,

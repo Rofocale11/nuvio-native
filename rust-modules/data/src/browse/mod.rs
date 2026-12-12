@@ -1323,7 +1323,7 @@ impl Default for BrowseState {
             live_tv_channels: 0,
             live_tv_source: None,
             live_tv_pinned: true,
-            addon_gen: None,
+            addon_gen: None, // Fork Nuvio: baselined here; the roster sync observes the Bridge-captured generation (see the field).
             preference_writes: Default::default(),
             session_generation: 0,
             current_sid: ServerId::UNSET,
