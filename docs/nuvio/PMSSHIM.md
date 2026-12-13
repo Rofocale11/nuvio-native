@@ -375,13 +375,19 @@ TMDB vote. `TMDB.md` states the contract.
 
 This is the actual artwork behavior in the shipped code, which is narrower than some older prose:
 
-- A row's `thumb` is `poster_url(id, original)` (`shim_pms.rs:4067`, `:6386-6399`). It passes the
-  item's **own** id to `Backend::poster`; `AddonBackend::poster` rewrites only a literal `tt…` id
-  with at least seven digits to `https://btttr.cc/poster/imdb/poster-default/{id}.jpg?rs=RT`, and
-  returns the addon's original for every other id, including `tmdb:603`
-  (`shim_backend.rs:158-162`). `imdb_base` is **not** on this path. Tests:
-  `better_posters_apply_to_titles_from_other_catalogs` (`shim_backend.rs:192`) and
-  `the_items_own_id_is_the_poster_lookup_identity` (`shim_pms.rs:9285`).
+- A row's `thumb` is `poster_url(type, id, original)` in `shim_pms.rs`. It passes the
+  item's **own** id to `Backend::poster`; `AddonBackend::poster` rewrites a literal `tt…` id
+  with at least seven digits to `https://btttr.cc/poster/imdb/poster-default/{id}.jpg?rs=RT`
+  (`shim_backend.rs:565-569`), and `poster_url` itself rewrites a `tmdb:<n>` id to the TMDB form
+  of the same generated poster, `https://btttr.cc/poster/tmdb/poster-default/{movie|series}-{n}.jpg?rs=RT`
+  — btttr resolves the TMDB id server-side (byte-identical images in verification), so a synthetic
+  related/collection/detail card's poster needs no IMDb pairing lookup and no network call to
+  build, cold or warm; the URL is stable for the title's life and the URL-keyed image cache
+  reuses the one fetched image. Every other id keeps the addon's original. Either rewrite
+  registers the original as the `/photo` fallback (`register_poster_fallback`). `imdb_base` is
+  **not** on this path. Tests: `better_posters_apply_to_titles_from_other_catalogs`
+  (`shim_backend.rs` poster tests) and `the_items_own_id_is_the_poster_lookup_identity` plus the
+  canonical-card pins in `poster_provider_tests` (`shim_pms.rs`).
 - `art` and `clearLogo` are built from the addon's `background` and `logo` verbatim
   (`preview_row`, `episode_row`); enrichment does not overwrite them. TMDB backdrops/logos are
   written only on **synthetic TMDB detail rows** (`tmdb_details_row`/`tmdb_show_details_row` via

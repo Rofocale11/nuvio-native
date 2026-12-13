@@ -128,14 +128,20 @@ TMDB is **only** for the detail page and its children: cast, title logo (`clearL
 as `themoviedb://image.rating`, merged into the detail row's `Rating[]` beside any IMDb/RT entries
 the addon sent; a missing or zero vote emits no entry). It is never used while building a hub.
 
-No TMDB image is used for a **real catalog or Home** hub row. The one exception is the synthetic
-related/collection fallback row (`tmdb_fallback_row`), which may publish a TMDB `thumb`/`art` for a
-detail-page child shelf; it is not an addon catalog row. For real rows the poster is chosen by the
+No TMDB image is published as a `thumb` on any title row. The synthetic
+related/collection fallback row (`tmdb_fallback_row`) may publish a TMDB `art` for a
+detail-page child shelf; it is not an addon catalog row. The poster is chosen by the
 item's **own** id, not by a
-resolved IMDb id: `poster_url(id, original)` calls `Backend::poster(id, original)`, and
-`AddonBackend::poster` rewrites only a literal `tt…` id of at least seven digits to the
-BetterPosters `?rs=RT` URL; every other id — including Recommended's `tmdb:<n>` catalogs — keeps the
-addon's original (`shim_pms.rs:6386-6399`, `shim_backend.rs:158-162`). `imdb_base` is **not** called
+resolved IMDb id, in `poster_url(type, id, original)`: a literal `tt…` id of at least seven digits
+is rewritten by `AddonBackend::poster` to the BetterPosters IMDb-form `?rs=RT` URL, and a
+`tmdb:<n>` id is rewritten in `poster_url` itself to the TMDB form of the same generated poster
+(`https://btttr.cc/poster/tmdb/poster-default/{movie|series}-{n}.jpg?rs=RT` — btttr resolves the
+TMDB id server-side; the bytes are identical to the IMDb form). The TMDB form is a pure string
+build from the id the card already carries: stable for the title's life, so the URL-keyed image
+cache reuses the one fetched image, and no IMDb pairing is ever looked up for a poster. The
+original addon/TMDB poster is registered as the `/photo` fallback either way. Every other id
+keeps the addon's original (`shim_backend.rs` `AddonBackend::poster`; `poster_url` in
+`shim_pms.rs`). `imdb_base` is **not** called
 on the poster path; it serves account identity/watch mirroring and `addon_id_for` translation
 (`shim_pms.rs:2929-2948`, `:3692-3734`). The in-memory `Shim::imdb_ids` map (512 entries, negatives
 cached) and the durable `IMDB_TMDB` table are those two directions, not a poster lookup.

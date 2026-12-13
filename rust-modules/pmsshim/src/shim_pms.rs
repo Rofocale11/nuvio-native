@@ -3393,7 +3393,10 @@ mod tmdb_metadata_tests {
         assert_eq!(related["ratingKey"], "1000000603", "the TMDB fallback key");
         assert_eq!(related["key"], "/library/metadata/1000000603");
         assert_eq!(related["title"], "The Matrix");
-        assert_eq!(related["thumb"], "https://image.tmdb.org/t/p/w300/matrix.jpg");
+        assert_eq!(
+            related["thumb"], "https://btttr.cc/poster/tmdb/poster-default/movie-603.jpg?rs=RT",
+            "the card's poster is the BetterPoster TMDB form (poster_url on the tmdb: preview id)"
+        );
         assert!(
             shim.metas.get("movie", "tmdb:603").is_none(),
             "the card asked no addon for metadata"
@@ -3862,7 +3865,8 @@ mod tmdb_metadata_tests {
         assert_eq!(fallback["year"], 2008);
         assert_eq!(
             fallback["thumb"],
-            "https://image.tmdb.org/t/p/w300/poster.jpg"
+            "https://btttr.cc/poster/tmdb/poster-default/series-1396.jpg?rs=RT",
+            "the canonical show card draws the BetterPoster TMDB form"
         );
 
         let details = TmdbShowDetails {
@@ -7768,7 +7772,7 @@ impl Shim {
         } else {
             SECTION_MOVIES
         };
-        let poster = self.poster_url(&p.id, p.poster.as_deref());
+        let poster = self.poster_url(&p.type_, &p.id, p.poster.as_deref());
         // A catalog entry is thin: Cinemeta's `metas` carry a runtime, Nuvio's carry neither it nor
         // a rating. The title's own `meta` (asked when its detail page opened in this run) has
         // both, so a thin entry borrows them rather than leaving the card's Length and Age rating
@@ -9302,12 +9306,12 @@ impl Shim {
             release_info: movie.release_date.clone(),
             ..MetaPreview::default()
         };
+        // `thumb` is final from `preview_row_card`: `poster_url` rewrites the
+        // `tmdb:` preview id to its BetterPoster TMDB form and registers the
+        // TMDB poster above as the fetch fallback.
         let mut row = self.preview_row_card(&preview, false);
         row["ratingKey"] = json!(fallback_key.to_string());
         row["key"] = json!(format!("/library/metadata/{fallback_key}"));
-        if let Some(poster) = poster {
-            row["thumb"] = json!(poster);
-        }
         self.restamp_synthetic_watch(&mut row, fallback_key);
         row
     }
@@ -9563,12 +9567,10 @@ impl Shim {
             release_info: show.first_air_date.clone(),
             ..MetaPreview::default()
         };
+        // `thumb` is final from `preview_row_card` (see `poster_url`).
         let mut row = self.preview_row_card(&preview, false);
         row["ratingKey"] = json!(fallback_key.to_string());
         row["key"] = json!(format!("/library/metadata/{fallback_key}"));
-        if let Some(poster) = preview.poster {
-            row["thumb"] = json!(poster);
-        }
         row
     }
 
@@ -10377,7 +10379,11 @@ impl Shim {
             Ident::Title { type_, id } => {
                 let m = self.metas.get(&type_, &id)?;
                 Some(match kind {
-                    "thumb" => field(Some(self.poster_url(&m.id, m.poster.as_deref()))),
+                    // `m.id`, not the ident id: `meta_row` builds its preview from
+                    // `preview_from_meta(m, &m.id)`, so the cheap thumb names the
+                    // same poster URL the row build stamps even when an addon
+                    // answers with a meta id different from the one asked for.
+                    "thumb" => field(Some(self.poster_url(&type_, &m.id, m.poster.as_deref()))),
                     "art" => field(Some(m.background.clone().unwrap_or_default())),
                     "clearLogo" => field(m.logo.clone()),
                     _ => None,
@@ -11118,24 +11124,54 @@ impl Shim {
 
     // ---- hubs ------------------------------------------------------------------------------
 
-    fn poster_url(&self, id: &str, original: Option<&str>) -> String {
-        let poster = self.backend.poster(id, original).unwrap_or_default();
-        if let Some(original) = original.filter(|u| *u != poster) {
-            let mut fallbacks = self.handoff_state
-                .poster_fallbacks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            // The common tt-row case re-derives the same fallback on every repaint;
-            // only an absent or CHANGED mapping pays for the two fresh Strings (and the
-            // at-capacity clear only ever preceded a real insert, as here).
-            if fallbacks.get(poster.as_str()).is_some_and(|v| v.as_str() == original) {
-                return poster;
-            }
-            if fallbacks.len() >= 4096 {
-                fallbacks.clear();
-            }
-            fallbacks.insert(poster.clone(), original.to_string());
+    /// Remember the art a rewritten poster should fall back to when its fetch
+    /// fails (`/photo` tries the fallback after the rewritten URL). The common
+    /// case re-derives the same mapping on every repaint; only an absent or
+    /// CHANGED mapping pays for the two fresh Strings (and the at-capacity
+    /// clear only ever precedes a real insert, as here).
+    fn register_poster_fallback(&self, poster: &str, original: Option<&str>) {
+        let Some(original) = original.filter(|u| !u.is_empty() && *u != poster) else {
+            return;
+        };
+        let mut fallbacks = self.handoff_state
+            .poster_fallbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if fallbacks.get(poster).is_some_and(|v| v.as_str() == original) {
+            return;
         }
+        if fallbacks.len() >= 4096 {
+            fallbacks.clear();
+        }
+        fallbacks.insert(poster.to_string(), original.to_string());
+    }
+
+    fn poster_url(&self, type_: &str, id: &str, original: Option<&str>) -> String {
+        // A TMDB-identified title (a synthetic/canonical card, or a `tmdb:`
+        // catalog row) draws its BetterPoster from btttr's TMDB form: the
+        // server resolves the TMDB id to the same generated poster the IMDb
+        // form serves (byte-identical in verification), CDN-cached, so the
+        // URL is a pure string build from the id the card already carries —
+        // no IMDb pairing lookup and no network call on this path, cold or
+        // warm. The URL is therefore stable for the life of the title, and
+        // the app's URL-keyed image cache reuses the one fetched image. The
+        // addon/TMDB poster stays registered as the `/photo` fallback.
+        if let Some(n) = id.strip_prefix("tmdb:").filter(|n| {
+            // Canonical tmdb ids are formatted from a u64 by our builders, so
+            // require exactly that shape: a round-tripping positive parse
+            // rejects degenerate forms (empty, `tmdb:0`, leading zeros, a
+            // leading `+`) that would only build a btttr URL that 404s.
+            matches!(n.parse::<u64>(), Ok(v) if v > 0 && v.to_string() == *n)
+        }) {
+            let poster = format!(
+                "https://btttr.cc/poster/tmdb/poster-default/{}-{n}.jpg?rs=RT",
+                if is_series(type_) { "series" } else { "movie" }
+            );
+            self.register_poster_fallback(&poster, original);
+            return poster;
+        }
+        let poster = self.backend.poster(id, original).unwrap_or_default();
+        self.register_poster_fallback(&poster, original);
         poster
     }
 
@@ -11234,11 +11270,13 @@ impl Shim {
                     row["duration"] = json!(w.duration_ms);
                 }
                 if let Some(ident) = &ident {
-                    let id = match ident {
-                        Ident::Title { id, .. } => id,
-                        Ident::Season { series, .. } | Ident::Episode { series, .. } => series,
+                    let (type_, id) = match ident {
+                        Ident::Title { type_, id } => (type_.as_str(), id.as_str()),
+                        Ident::Season { series, .. } | Ident::Episode { series, .. } => {
+                            ("series", series.as_str())
+                        }
                     };
-                    row["thumb"] = json!(self.poster_url(&id, row["thumb"].as_str()));
+                    row["thumb"] = json!(self.poster_url(type_, id, row["thumb"].as_str()));
                 }
                 // Speak PMS for the deck's baked card: the app derives the card's composite key
                 // (`/plx/card/…`) only from a server-relative `art` and a stamped clearLogo in
@@ -11521,7 +11559,7 @@ impl Shim {
             year: year_of(p.release_info.as_deref()).and_then(|y| i32::try_from(y).ok()),
             release: p.release_info.clone(),
             rating: rating_of(p.imdb_rating.as_deref()).map(|r| r as f32),
-            thumb: self.poster_url(&p.id, p.poster.as_deref()),
+            thumb: self.poster_url(&p.type_, &p.id, p.poster.as_deref()),
         }
     }
 
@@ -19210,7 +19248,9 @@ mod poster_provider_tests {
     }
 
     /// keep the old fork's poster rule intact — the provider's identity is the
-    /// item's own id. A `tmdb:` id keeps the addon's artwork; a `tt…` id gets a BetterPoster.
+    /// item's own id. A `tt…` id gets the IMDb-form BetterPoster; a `tmdb:` id
+    /// gets the TMDB form of the same generated poster (btttr resolves the
+    /// TMDB id server-side), with the addon's poster kept as the fetch fallback.
     #[test]
     fn the_items_own_id_is_the_poster_lookup_identity() {
         let backend = Arc::new(crate::shim_backend::AddonBackend::new(
@@ -19218,12 +19258,138 @@ mod poster_provider_tests {
         ));
         let shim = Shim::new(backend, Config::default());
         assert_eq!(
-            shim.poster_url("tmdb:603", Some("https://addon/poster.jpg")),
-            "https://addon/poster.jpg"
+            shim.poster_url("movie", "tmdb:603", Some("https://addon/poster.jpg")),
+            "https://btttr.cc/poster/tmdb/poster-default/movie-603.jpg?rs=RT"
         );
+        assert_eq!(
+            shim.poster_url("series", "tmdb:1399", Some("https://addon/poster.jpg")),
+            "https://btttr.cc/poster/tmdb/poster-default/series-1399.jpg?rs=RT"
+        );
+        // Degenerate tmdb forms are not canonical ids: they keep the original
+        // instead of building a btttr URL that can only 404.
+        for degenerate in ["tmdb:0", "tmdb:0603", "tmdb:", "tmdb:603:1:1"] {
+            assert_eq!(
+                shim.poster_url("movie", degenerate, Some("https://addon/poster.jpg")),
+                "https://addon/poster.jpg",
+                "{degenerate} is not a canonical tmdb id"
+            );
+        }
         assert!(shim
-            .poster_url("tt1254207", Some("https://addon/poster.jpg"))
+            .poster_url("movie", "tt1254207", Some("https://addon/poster.jpg"))
             .starts_with("https://btttr.cc/poster/imdb/poster-default/tt1254207.jpg"));
+        let fallbacks = shim.handoff_state.poster_fallbacks.lock().unwrap();
+        assert_eq!(
+            fallbacks.get("https://btttr.cc/poster/tmdb/poster-default/movie-603.jpg?rs=RT").map(String::as_str),
+            Some("https://addon/poster.jpg"),
+            "the TMDB form keeps the addon's poster as its /photo fallback"
+        );
+    }
+
+    fn better_poster_shim() -> Arc<Shim> {
+        Arc::new(Shim::new(
+            Arc::new(crate::shim_backend::AddonBackend::new(
+                plx_stremio::addons::AddonSet::defaults(),
+            )),
+            Config::default(),
+        ))
+    }
+
+    /// Every canonical (synthetic TMDB-keyed) card draws its BetterPoster from
+    /// the TMDB form — cold, with no pairing known and no lookup made: the URL
+    /// is a string build from the card's own TMDB id.
+    #[test]
+    fn a_related_movie_card_draws_the_tmdb_form_betterposter_cold() {
+        let shim = better_poster_shim();
+        let row = shim.tmdb_recommendation_row(&plx_stremio::addons_tmdb::TmdbMovie {
+            id: 603,
+            title: "The Matrix".into(),
+            poster_path: Some("/matrix.jpg".into()),
+            ..Default::default()
+        });
+        assert_eq!(row["ratingKey"], "1000000603");
+        assert_eq!(
+            row["thumb"], "https://btttr.cc/poster/tmdb/poster-default/movie-603.jpg?rs=RT",
+            "the canonical card draws the BetterPoster, not the TMDB poster: {row:?}"
+        );
+        let fallbacks = shim.handoff_state.poster_fallbacks.lock().unwrap();
+        assert_eq!(
+            fallbacks.get("https://btttr.cc/poster/tmdb/poster-default/movie-603.jpg?rs=RT").map(String::as_str),
+            Some("https://image.tmdb.org/t/p/w300/matrix.jpg"),
+            "the TMDB poster is the fetch fallback"
+        );
+    }
+
+    /// The show twin, and the stability pin: learning the IMDb pairing later
+    /// does NOT change the URL — the same link serves the cached image forever
+    /// (the app's image cache is keyed by URL), instead of refetching under
+    /// the IMDb form.
+    #[test]
+    fn a_related_show_card_draws_the_tmdb_form_and_keeps_it_when_paired() {
+        let shim = better_poster_shim();
+        let show = plx_stremio::addons_tmdb::TmdbShow {
+            id: 1399,
+            name: "A Show".into(),
+            poster_path: Some("/show.jpg".into()),
+            ..Default::default()
+        };
+        let cold = shim.tmdb_show_recommendation_row(&show);
+        assert_eq!(cold["ratingKey"], "2000001399");
+        assert_eq!(
+            cold["thumb"], "https://btttr.cc/poster/tmdb/poster-default/series-1399.jpg?rs=RT"
+        );
+        shim.seed_imdb_cache("series", 1399, "tt1399001");
+        let warm = shim.tmdb_show_recommendation_row(&show);
+        assert_eq!(
+            warm["thumb"], cold["thumb"],
+            "the pairing arriving later does not switch forms or refetch: {warm:?}"
+        );
+    }
+
+    /// A canonical card whose TMDB answer carried no poster at all still gets
+    /// a poster: the TMDB-form URL exists independently of `poster_path`.
+    #[test]
+    fn a_related_card_without_a_tmdb_poster_still_draws_a_betterposter() {
+        let shim = better_poster_shim();
+        let row = shim.tmdb_recommendation_row(&plx_stremio::addons_tmdb::TmdbMovie {
+            id: 603,
+            title: "The Matrix".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            row["thumb"], "https://btttr.cc/poster/tmdb/poster-default/movie-603.jpg?rs=RT",
+            "{row:?}"
+        );
+    }
+
+    /// The canonical detail row (built from the persisted record, whose header
+    /// poster is the TMDB image) draws from the same TMDB form.
+    #[test]
+    fn a_canonical_detail_row_draws_the_tmdb_form_betterposter() {
+        let shim = better_poster_shim();
+        shim.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                header: Some(TitleHeader {
+                    title: "The Matrix".into(),
+                    poster: Some("https://image.tmdb.org/t/p/w300/matrix.jpg".into()),
+                    imdb_id: Some("tt0133093".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let row = shim.synthetic_cached_row(rk, "movie", 603).expect("the canonical row");
+        assert_eq!(
+            row["thumb"], "https://btttr.cc/poster/tmdb/poster-default/movie-603.jpg?rs=RT",
+            "even with the IMDb pairing known, the canonical detail poster is the stable TMDB form: {row:?}"
+        );
     }
 }
 
