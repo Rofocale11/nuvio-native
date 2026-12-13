@@ -72,23 +72,31 @@ Part ids are bounded well below `i64::MAX` (there is a debug assertion for it).
 
 - **One persistent child.** System `/usr/bin/node` (fallback `node` on `PATH`, Node
   16.20.2 floor) runs `js-service/trailer-decipher.js`, found beside the binary under
-  `js-service/`, spawned lazily on the first resolve and kept for the process: line-delimited
+  `js-service/`, primed at boot (a `{"prime":true}` request on a background thread spawns
+  the child and mints its visitor token while the viewer is still on Home) and kept for
+  the process; if the prime never ran, the first resolve spawns it lazily: line-delimited
   JSON requests (`{"id":n,"youtubeId":…}`) each answered with one JSON line (the `id` echoed,
   so a desync is caught), stderr log-only. The per-request budget is 10 s on the warm child
-  and 20 s for the first request after a spawn (Node boot plus the visitor probe, player
-  POST and the child's own tail checks can sum past 10 s on a slow set — killing that first
-  resolve refused a fresh launch's first trailer, issue #5), bounded by one deadline per
+  and 20 s for the first request after an unprimed spawn (Node boot plus the visitor probe
+  and player POST can sum past 10 s on a slow set — killing that first resolve refused a
+  fresh launch's first trailer, issue #5; a primed first click takes the warm budget), bounded by one deadline per
   resolve call so in-call retries cannot stack budgets. Expiry, a dead pipe or a desync
   kills the child and the next resolve respawns it (a write to a just-died child, and a
   failed spawn, each retry once). A spawn failure, non-zero exit, timeout or unparseable
   answer is a transient outcome — never cached, never an error string containing a URL;
-  only the child's own `ok:false` refusal is cached. The one-shot argv/stdin mode survives
+  only the child's own `ok:false` refusal is cached. The innertube POSTs run through the
+  system curl binary (Node https only when no curl binary exists; a present-but-failing
+  curl logs once and does not fall back): measured on the dev set, URLs minted by
+  TV Node 16's TLS stack received prefix-only grants (heads served, tails 403 from any
+  fetcher) while curl-minted URLs (OpenSSL 3) served to the end — the grant keys on the
+  minting TLS fingerprint. The one-shot argv/stdin mode survives
   for host debugging.
 - **Pacing.** A process-wide gate holds one decipher request at a time with at least 300 ms
-  between starts; holding it across the request avoids a burst of youtubei POSTs throttling
+  between starts (the boot prime takes a gate turn like any request); holding it across the request avoids a burst of youtubei POSTs throttling
   the TV's IP into zero formats. (Inside the child the three client attempts still start
   together, but a ready VISIONOS dash no longer waits for the slower branches: it answers
-  after a 400 ms grace race for the Android muxed attach — measured on the television
+  after a grace race for the Android muxed attach (budget ~1.5 s measured from the resolve's
+  entry, 400 ms minimum after the VISIONOS answer) — measured on the television
   2026-12-11, the all-branches barrier alone added up to 3.3 s to a resolve. The child's
   life is bounded by its stdin pipe, not `PDEATHSIG`, which fires on the spawning
   thread's death and killed it between titles.)
@@ -103,7 +111,8 @@ no-identity POST answers `LOGIN_REQUIRED` in a few hundred bytes but its `respon
 carries a fresh `visitorData`, which the child caches for its life and refreshes only when a
 POST with it answers `LOGIN_REQUIRED` again (measured on host 2026-12-11; the old whole-
 homepage fetch survives in the script only as the fallback for a response that stops carrying
-one, and a keep-alive agent reuses the POST connections). That client is the one anonymous
+one, and the POSTs run via the system curl — a fresh handshake each; the keep-alive agent
+serves only the homepage fallback and the no-curl native fallback). That client is the one anonymous
 client measured to serve adaptive tracks to their **end**; every other anonymous client grants
 only the first 60 s. The child ranks DASH pairs by height, then HDR over SDR at equal height
 (the `qualityLabel` HDR mark, carried as `hdr` on each track and de-duped per
@@ -116,7 +125,7 @@ walk always ends at that codec's best rendition. It ranks the original audio tra
 auto-dubs (`isAutoDubbed` ranks last but is not excluded — it can still win when no non-dubbed
 mp4a track exists), and falls back first to IOS adaptive and then to the ANDROID muxed
 itag-18/360p file. It does not run a `signatureCipher` decipher: no measured client returns one
-that needs it. Only built-in `https`, no npm deps, no disk write.
+that needs it. Only Node builtins (`https`, `child_process`), no npm deps, no disk write.
 
 **Caching and age gate** (`shim_trailer::TrailerCache` / `resolve_cached`):
 
@@ -194,7 +203,11 @@ AV1 → VP9 → h264, with every listed codec's best pair guaranteed in the walk
 muxed row publishes only when every ranked pair refused, so
 autoplay still plays at 360p rather than erroring on idx0. A muxed row itself requires
 `mp4`/`mov` + h264 + decodable AAC (`trailer_probe_ok_muxed_logged`). The URLs are never logged;
-only verdicts are (`trailer: dash pair refused itag=… height=…`).
+only verdicts are (`trailer: dash pair refused itag=… height=…`). The JS child deliberately does
+not tail-check the pair it returns: this gate is the single verifier, so a primed resolve's
+critical path is one player POST plus this gate's parallel probe+reach (a cold or stale-token
+resolve still pays the visitor probe first, and the Android muxed attach races a ~1.5 s grace
+measured from the resolve's entry).
 
 If a candidate's whole publish fails on **open errors** — probe opens refused (403s), tail
 reaches refused, or the muxed open refused — its cached decipher answer is evicted
@@ -338,7 +351,7 @@ the observed `playing item: rk=<trailer>` followed by a 404 and fps 0 in the own
 | `DASH_PAIR_CAP` | 4 | ranked DASH pairs per resolve before the per-codec guarantee (JS child) |
 | `BLOCK_TTL` | 6 h | age-gated id skipped |
 | positive / negative cache | 30 min / 60 s | 256 entries, single-flight |
-| Node request timeout / start gap | 10 s warm, 20 s first-after-spawn / ≥300 ms | persistent child, one request at a time, one deadline per resolve call; timeout kills + respawns |
+| Node request timeout / start gap | 10 s warm, 20 s unprimed-first-request / ≥300 ms | persistent child primed at boot, one request at a time, one deadline per resolve call; timeout kills + respawns |
 | tail-reach probe | last 64 KiB, 3 s | both tracks in parallel |
 | `DASH_RANGE_CHUNK_BYTES` | 8 MiB | finite range size per trailer track fetch (googlevideo paces large open-ended responses to ~realtime; §5) |
 | `TRAILER_PROBE_SLOW_MS` | 3000 ms | head-probe elapsed over which a DASH pair is rate-demoted in the publish walk (§4) |

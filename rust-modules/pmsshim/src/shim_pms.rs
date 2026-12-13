@@ -8072,10 +8072,40 @@ impl Shim {
         self.trailers.set_reacher(r);
     }
 
+    /// Kick off the decipher boot prime (spawn + visitor token) on a
+    /// background thread, once per process. Boot calls this right after
+    /// wiring the shim, while the viewer is still on Home; the prime
+    /// holds the decipher gate only while priming, so a trailer click
+    /// that somehow beats it queues behind the prime and then rides the
+    /// minted token. Failure is silent — the first resolve takes the
+    /// cold path as before this existed.
+    pub fn prime_trailer_decipher(self: &Arc<Self>) {
+        if self
+            .trailers
+            .prime_started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let me = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("trailer-prime".into())
+            .spawn(move || {
+                let _guard = me.worker_guard();
+                me.trailers.resolver.prime();
+            });
+        if spawned.is_err() {
+            self.trailers
+                .prime_started
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Start resolving the first trailer in the background as soon as the
     /// detail shelf is served. The screen commits its fetch at `COMMIT_S` (0.3 s), and
-    /// the resolve is the slow half (Node spawn, visitor fetch, player call,
-    /// tail checks); doing it here means the player's first Part request finds
+    /// the resolve is the slow half (player call, then the publish gate's
+    /// probe + tail reach; Node spawn and the visitor token are already
+    /// primed at boot); doing it here means the player's first Part request finds
     /// the MPD already in `trailer_dash` instead of waiting for it.
     ///
     /// Only the autoplay tile is warmed — though it may resolve several

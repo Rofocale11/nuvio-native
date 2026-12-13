@@ -24,20 +24,24 @@
 //! - Dependency-injected as `TrailerResolver` so tests use a fake and never
 //!   spawn Node. Production resolves through `NodeTrailerResolver`, which
 //!   keeps ONE persistent system Node child (`/usr/bin/node`, fallback
-//!   `node` on `PATH`) on the shipped script, spawned lazily on the first
-//!   resolve: a line-delimited request/response protocol with a 10 s
-//!   per-request timeout on the warm child (expiry kills and respawns it)
-//!   and a longer cold budget for the first request after a spawn — Node
-//!   boot plus the visitor probe, the player POST and the child's own tail
-//!   checks can sum past 10 s on a slow set, and killing the child for it
-//!   used to refuse the first trailer of a fresh launch (issue #5). A
+//!   `node` on `PATH`) on the shipped script, primed at boot (spawn +
+//!   visitor-token mint on a background thread, so no click pays them)
+//!   and otherwise spawned lazily on the first resolve: a line-delimited
+//!   request/response protocol with a 10 s per-request timeout on the
+//!   warm child (expiry kills and respawns it) and a longer cold budget
+//!   for the first request after an unprimed spawn — Node boot plus the
+//!   visitor probe and player POST can sum past 10 s on a slow set, and
+//!   killing the child for it used to refuse the first trailer of a
+//!   fresh launch (issue #5). A child respawned after a kill is unprimed
+//!   again; its next request is cold. A
 //!   transport failure (spawn/write/timeout/desync/disconnect) is
 //!   `Transient`, never a negative cache entry: only the child's own
 //!   protocol refusal is cached, so the retry click after a cold timeout
 //!   resolves on the now-warm child instead of reading the blip back from
 //!   a 60 s negative entry. The child caches its YouTube visitor token
 //!   across resolves, which is what makes a warm resolve a single POST
-//!   instead of a spawn + a homepage fetch + a POST.
+//!   instead of a spawn + a homepage fetch + a POST; the boot prime
+//!   ([`TrailerResolver::prime`]) mints that token before any click.
 //! - `TrailerCache` holds at most 256 entries: positive answers 30 min
 //!   (signed URLs expire in hours, like `ProbeCache`'s 30-min host+path TTL;
 //!   a publish walk that fails entirely on open errors evicts its entry
@@ -160,6 +164,9 @@ pub(crate) struct TrailerState {
     pub(crate) warm: Mutex<std::collections::HashSet<RatingKey>>,
     /// The decipher seam. Production is the Node child; tests swap in a fake.
     pub(crate) resolver: Box<dyn TrailerResolver>,
+    /// Boot prime already kicked off (once per process); see
+    /// `Shim::prime_trailer_decipher`.
+    pub(crate) prime_started: std::sync::atomic::AtomicBool,
     /// Test seam for the live TMDB-videos fallback `fetch_tmdb_videos` on
     /// the `Shim` reads: replaces the real `movie/tv_details_with` fetch and
     /// returns `Some(videos)` for a settled answer (`videos` itself `None`
@@ -260,6 +267,7 @@ impl TrailerState {
             #[cfg(not(test))]
             warm: Mutex::new(std::collections::HashSet::new()),
             resolver: Box::new(NodeTrailerResolver::default_paths()),
+            prime_started: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             trailer_tmdb_fetch: Mutex::new(None),
             #[cfg(test)]
@@ -1066,6 +1074,16 @@ pub enum ResolveOutcome {
 pub trait TrailerResolver: Send + Sync {
     fn resolve(&self, youtube_id: &str) -> ResolveOutcome;
 
+    /// Boot prime: spawn the decipher child and mint its visitor token
+    /// now, in the background, so the first trailer click pays neither —
+    /// spawn + probe otherwise sit inside that click's latency (and, on
+    /// a slow set, past the warm budget: issue #5). Default no-op (test
+    /// fakes, `NullTrailerResolver`). Any failure is silent: the first
+    /// real resolve falls back to the cold path exactly as before prime
+    /// existed. Called once at startup on its own thread; the process
+    /// decipher gate serializes it against resolves.
+    fn prime(&self) {}
+
     /// True when this id was refused in a way no retry can fix (YouTube's
     /// anonymous `LOGIN_REQUIRED` age gate). The shim uses it to decide whether
     /// asking TMDB for the title's other trailers is worth a network hop; a
@@ -1094,9 +1112,11 @@ impl TrailerResolver for NullTrailerResolver {
 }
 
 /// Persistent decipher child: system `/usr/bin/node` + the shipped
-/// `js-service/trailer-decipher.js`, spawned lazily on the first resolve
-/// and kept for the process (its lifetime bounded by the stdin pipe — see
-/// `spawn_persistent`). The resident Node is the accepted cost of not
+/// `js-service/trailer-decipher.js`, primed at boot (spawn + visitor
+/// token on a background thread) and kept for the process (its lifetime
+/// bounded by the stdin pipe — see `spawn_persistent`); if the prime
+/// never ran or the child died, the first resolve spawns it lazily as
+/// before. The resident Node is the accepted cost of not
 /// re-spawning + re-fetching per title; the OOM guard behind the TV RSS
 /// gate is the one-child-at-a-time gate above.
 /// How long an id YouTube refused anonymously (`LOGIN_REQUIRED`, the
@@ -1105,17 +1125,29 @@ impl TrailerResolver for NullTrailerResolver {
 /// changed policy) is picked up the same evening.
 const BLOCK_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
+/// The prime's total budget (spawn + wait, from prime entry): the shorter
+/// of the cold budget and 10 s. The prime's legs are a strict subset of a
+/// cold resolve's (spawn + visitor probe, no player POST), so it never
+/// needs the full cold budget — and capping it bounds the stack a click
+/// queued behind a hung prime can hit (prime wait + its own cold resolve
+/// against the /decision client's 30 s deadline).
+fn prime_budget(cold_timeout: Duration) -> Duration {
+    cold_timeout.min(Duration::from_secs(10))
+}
+
 pub struct NodeTrailerResolver {
     node: String,
     script: PathBuf,
     /// Per-request budget on the warm child.
     timeout: Duration,
-    /// Per-request budget for the first request after a spawn: Node boot
-    /// is inside it, and the child's cold legs (visitor probe POST, player
-    /// POST, its tail checks, possibly a second attempt) sum past the warm
-    /// budget on a slow set. Killing that first request at the warm budget
-    /// refused the fresh launch's first trailer even though the same
-    /// resolve succeeds seconds later on the respawned child (issue #5).
+    /// Per-request budget for the first request after an unprimed spawn:
+    /// Node boot is inside it, and the child's cold legs (visitor probe
+    /// POST, player POST) sum past the warm budget on a slow set.
+    /// Killing that first request at the warm budget refused the fresh
+    /// launch's first trailer even though the same resolve succeeds
+    /// seconds later on the respawned child (issue #5). The boot prime
+    /// normally makes the first click take the warm budget instead;
+    /// this remains the net for respawns after a kill.
     cold_timeout: Duration,
     /// Ids YouTube will not serve to any anonymous client. Re-asking costs a
     /// decipher round-trip and answers the same `LOGIN_REQUIRED`, so the shim remembers
@@ -1245,15 +1277,17 @@ impl TrailerResolver for NodeTrailerResolver {
         // blow the /decision client's own 30 s deadline) behind the first.
         let mut deadline: Option<Instant> = None;
         for attempt in 0..2 {
-            // The first request after a spawn gets the cold budget: Node
-            // boot plus the visitor probe, player POST and tail checks sum
-            // past the warm 10 s on a slow set, and the timeout used to
-            // kill exactly that first resolve of a fresh launch. A child
-            // whose first answer came from a fallback branch without ever
-            // minting its visitor token is still cold on the next request.
+            // The first request after an unprimed spawn gets the cold
+            // budget: Node boot plus the visitor probe and player POST
+            // sum past the warm 10 s on a slow set, and the timeout used
+            // to kill exactly that first resolve of a fresh launch. The
+            // boot prime (spawn + token) or a resolve that minted the
+            // token makes the child warm; a child whose answer came from
+            // a fallback branch without ever minting its visitor token
+            // is still cold on the next request.
             let fresh = match &*slot {
                 None => true,
-                Some(child) => !child.answered_resolved,
+                Some(child) => !child.answered_resolved && !child.token_primed,
             };
             if fresh {
                 match spawn_persistent(&self.node, &self.script, &self.codecs, self.max_height) {
@@ -1346,6 +1380,119 @@ impl TrailerResolver for NodeTrailerResolver {
         ResolveOutcome::Transient
     }
 
+    fn prime(&self) {
+        // Same gate + pacing as a resolve: one decipher at a time, and a
+        // resolve that arrives mid-prime waits here, then rides the
+        // minted token instead of paying spawn + probe itself.
+        let mut gate = decipher_gate().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = *gate {
+            let elapsed = last.elapsed();
+            let gap = Duration::from_millis(300);
+            if elapsed < gap {
+                std::thread::sleep(gap - elapsed);
+            }
+        }
+        *gate = Some(Instant::now());
+        let _gate = gate;
+        // The budget clock starts once the gate is ours (spawn included);
+        // time queued behind another decipher is that waiter's own wait,
+        // exactly as a resolve's deadline starts after gate acquisition.
+        let started = Instant::now();
+        let mut slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(child) = slot.as_ref() {
+            if child.answered_resolved || child.token_primed {
+                return;
+            }
+        }
+        if slot.is_none() {
+            match spawn_persistent(&self.node, &self.script, &self.codecs, self.max_height) {
+                Ok(p) => *slot = Some(p),
+                Err(reason) => {
+                    // Silent by design: the first real resolve retries
+                    // the spawn on the cold path, exactly as pre-prime.
+                    plx_base::eventlog::log(&format!("trailer: prime spawn failed — {reason}"));
+                    return;
+                }
+            }
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let request = json!({"id": seq, "prime": true}).to_string();
+        let child = slot.as_mut().expect("just spawned");
+        if let Err(error) = writeln!(child.stdin, "{request}").and_then(|()| child.stdin.flush()) {
+            let excerpt = child.kill();
+            *slot = None;
+            plx_base::eventlog::log(&format!(
+                "trailer: prime write failed — {error} stderr={}",
+                log_excerpt(&excerpt)
+            ));
+            return;
+        }
+        let budget = prime_budget(self.cold_timeout);
+        let remaining = budget.saturating_sub(started.elapsed());
+        match child.lines.recv_timeout(remaining) {
+            Ok(line) => {
+                let parsed = serde_json::from_str::<Value>(line.as_str()).ok();
+                let echoed = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("id"))
+                    .and_then(|x| x.as_u64());
+                if echoed != Some(seq) {
+                    let excerpt = child.kill();
+                    *slot = None;
+                    plx_base::eventlog::log(&format!(
+                        "trailer: prime desync — answer id {echoed:?}, expected {seq} \
+                         stderr={}",
+                        log_excerpt(&excerpt)
+                    ));
+                    return;
+                }
+                let primed = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("ok"))
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false)
+                    && parsed
+                        .and_then(|v| v.get("primed").and_then(|x| x.as_bool()))
+                        .unwrap_or(false);
+                if primed {
+                    child.token_primed = true;
+                    plx_base::eventlog::log(
+                        "trailer: decipher primed (child spawned, visitor token minted)",
+                    );
+                } else {
+                    // No token was minted, so this child has nothing the
+                    // next resolve needs: kill it now rather than holding
+                    // an idle Node resident and letting the resolve's
+                    // fresh-spawn overwrite pay a second boot anyway.
+                    let excerpt = child.kill();
+                    *slot = None;
+                    plx_base::eventlog::log(&format!(
+                        "trailer: prime refused by child — first resolve respawns cold \
+                         stderr={}",
+                        log_excerpt(&excerpt)
+                    ));
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let excerpt = child.kill();
+                *slot = None;
+                plx_base::eventlog::log(&format!(
+                    "trailer: prime timeout after {}ms stderr={}",
+                    budget.as_millis(),
+                    log_excerpt(&excerpt)
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let excerpt = child.kill();
+                *slot = None;
+                plx_base::eventlog::log(&format!(
+                    "trailer: prime child exited stderr={}",
+                    log_excerpt(&excerpt)
+                ));
+            }
+        }
+    }
+
     fn blocked(&self, youtube_id: &str) -> bool {
         self.blocked_id(youtube_id)
     }
@@ -1435,6 +1582,10 @@ struct PersistentChild {
     /// by a fallback branch may never have minted the visitor token), so
     /// it keeps the cold budget.
     answered_resolved: bool,
+    /// True once the boot prime minted this child's visitor token. The
+    /// next resolve is then a single player POST — warm legs — so it
+    /// takes the warm budget even though no resolve has answered yet.
+    token_primed: bool,
 }
 
 impl Drop for PersistentChild {
@@ -1529,7 +1680,14 @@ fn spawn_persistent(
             }
         }
     });
-    Ok(PersistentChild { child, stdin, lines, err_reader, answered_resolved: false })
+    Ok(PersistentChild {
+        child,
+        stdin,
+        lines,
+        err_reader,
+        answered_resolved: false,
+        token_primed: false,
+    })
 }
 
 /// Bytes of a Node child's stdout/stderr kept for the log and the parse.
@@ -2090,6 +2248,286 @@ rl.on('line', (line) => {
             resolver.resolve("def9876543"),
             ResolveOutcome::Transient,
             "the second (warm) request is capped by the warm budget"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Boot prime pays the spawn + visitor-token legs ahead of any click:
+    /// after a successful prime the first real resolve takes the *warm*
+    /// budget (the stub's 700 ms answer times out warm but resolves
+    /// cold). A prime against a missing binary is a silent no-op — the
+    /// resolve after it falls back to the cold spawn path.
+    #[test]
+    fn prime_makes_first_resolve_warm_and_missing_node_prime_is_noop() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("plx-trailer-prime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        let script = dir.join("stub.js");
+        std::fs::write(
+            &script,
+            r##"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.prime) {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, primed: true }) + '\n');
+    return;
+  }
+  setTimeout(() => {
+    const video = { url: 'https://example.com/v', itag: 401, width: 3840, height: 1080, fps: 24, mime: 'video/mp4; codecs="av01.0.12M.08"', bitrate: 8000000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+    const audio = { url: 'https://example.com/a', itag: 140, mime: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: 'dash', video, audio, durationSec: 10 }) + '\n');
+  }, 700);
+});
+"##,
+        )
+        .expect("stub script");
+        let mut resolver = NodeTrailerResolver::new("node".to_string(), script);
+        resolver.timeout = Duration::from_millis(200);
+        resolver.cold_timeout = Duration::from_secs(5);
+        resolver.prime();
+        assert_eq!(
+            resolver.resolve("abc1234567"),
+            ResolveOutcome::Transient,
+            "a primed child is warm: the 700 ms answer exceeds the warm budget"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dead = NodeTrailerResolver::new(
+            "/nonexistent/node-plx-test".to_string(),
+            std::path::PathBuf::from("js-service/trailer-decipher.js"),
+        );
+        dead.prime();
+        let started = Instant::now();
+        assert_eq!(dead.resolve("abc1234567"), ResolveOutcome::Transient);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "prime + cold resolve against a missing binary must not hang: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A refused prime minted no token: the child is dropped and the next
+    /// resolve takes the cold path (700 ms answer resolves inside the
+    /// cold budget, where a wrongly-warm child would time out warm).
+    #[test]
+    fn prime_refused_then_resolve_takes_cold_path() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("plx-trailer-prime-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        let script = dir.join("stub.js");
+        std::fs::write(
+            &script,
+            r##"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.prime) {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: 'prime failed', primed: false }) + '\n');
+    return;
+  }
+  setTimeout(() => {
+    const video = { url: 'https://example.com/v', itag: 401, width: 3840, height: 1080, fps: 24, mime: 'video/mp4; codecs="av01.0.12M.08"', bitrate: 8000000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+    const audio = { url: 'https://example.com/a', itag: 140, mime: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: 'dash', video, audio, durationSec: 10 }) + '\n');
+  }, 700);
+});
+"##,
+        )
+        .expect("stub script");
+        let mut resolver = NodeTrailerResolver::new("node".to_string(), script);
+        resolver.timeout = Duration::from_millis(200);
+        resolver.cold_timeout = Duration::from_secs(5);
+        resolver.prime();
+        assert!(
+            resolver
+                .child
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "a refused prime drops the child instead of holding it idle-resident"
+        );
+        assert!(
+            matches!(resolver.resolve("abc1234567"), ResolveOutcome::Resolved(_)),
+            "a refused prime leaves the child cold: the resolve takes the cold budget"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The prime budget cap itself: a cold budget above 10 s is clamped,
+    /// one below passes through (the timeout integration test below sets
+    /// cold=1 s and cannot distinguish the cap by behavior alone).
+    #[test]
+    fn prime_budget_is_capped_at_ten_seconds() {
+        assert_eq!(prime_budget(Duration::from_secs(20)), Duration::from_secs(10));
+        assert_eq!(prime_budget(Duration::from_secs(10)), Duration::from_secs(10));
+        assert_eq!(prime_budget(Duration::from_secs(5)), Duration::from_secs(5));
+    }
+
+    /// `ok:true` without `primed:true` is still a refusal: no token was
+    /// minted, so the child is dropped and the next resolve is cold.
+    #[test]
+    fn prime_ok_without_primed_counts_as_refused() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("plx-trailer-prime-half-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        let script = dir.join("stub.js");
+        std::fs::write(
+            &script,
+            r##"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.prime) {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, primed: false }) + '\n');
+    return;
+  }
+  setTimeout(() => {
+    const video = { url: 'https://example.com/v', itag: 401, width: 3840, height: 1080, fps: 24, mime: 'video/mp4; codecs="av01.0.12M.08"', bitrate: 8000000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+    const audio = { url: 'https://example.com/a', itag: 140, mime: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: 'dash', video, audio, durationSec: 10 }) + '\n');
+  }, 700);
+});
+"##,
+        )
+        .expect("stub script");
+        let mut resolver = NodeTrailerResolver::new("node".to_string(), script);
+        resolver.timeout = Duration::from_millis(200);
+        resolver.cold_timeout = Duration::from_secs(5);
+        resolver.prime();
+        assert!(
+            resolver
+                .child
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none(),
+            "ok without primed mints nothing: the child is dropped"
+        );
+        assert!(
+            matches!(resolver.resolve("abc1234567"), ResolveOutcome::Resolved(_)),
+            "the resolve after a half-primed answer takes the cold budget"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A prime that never answers inside its budget kills the child: the
+    /// next resolve respawns and answers on the new pipe. (If the timed-out
+    /// child survived, the resolve would consume its late prime answer and
+    /// desync to Transient.)
+    #[test]
+    fn prime_timeout_kills_child_and_next_resolve_respawns() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("plx-trailer-prime-timeout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        let script = dir.join("stub.js");
+        std::fs::write(
+            &script,
+            r##"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.prime) {
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({ id: req.id, ok: true, primed: true }) + '\n');
+    }, 2000);
+    return;
+  }
+  const video = { url: 'https://example.com/v', itag: 401, width: 3840, height: 1080, fps: 24, mime: 'video/mp4; codecs="av01.0.12M.08"', bitrate: 8000000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+  const audio = { url: 'https://example.com/a', itag: 140, mime: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+  process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: 'dash', video, audio, durationSec: 10 }) + '\n');
+});
+"##,
+        )
+        .expect("stub script");
+        let mut resolver = NodeTrailerResolver::new("node".to_string(), script);
+        resolver.timeout = Duration::from_secs(5);
+        resolver.cold_timeout = Duration::from_millis(1000);
+        resolver.prime();
+        assert!(
+            matches!(resolver.resolve("abc1234567"), ResolveOutcome::Resolved(_)),
+            "the resolve after a prime timeout answers on a respawned child"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Prime against a live but unprimed child (a first resolve that
+    /// refused and left both flags clear): the prime rides the existing
+    /// child — stub state proves continuity — and marks it warm.
+    #[test]
+    fn prime_on_live_unprimed_child_marks_it_warm() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("plx-trailer-prime-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("stub dir");
+        let script = dir.join("stub.js");
+        std::fs::write(
+            &script,
+            r##"
+const readline = require('readline');
+const rl = readline.createInterface({ input: process.stdin });
+let resolves = 0;
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.prime) {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, primed: true }) + '\n');
+    return;
+  }
+  resolves += 1;
+  if (resolves === 1) {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: 'boom' }) + '\n');
+    return;
+  }
+  setTimeout(() => {
+    const video = { url: 'https://example.com/v', itag: 401, width: 3840, height: 1080, fps: 24, mime: 'video/mp4; codecs="av01.0.12M.08"', bitrate: 8000000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+    const audio = { url: 'https://example.com/a', itag: 140, mime: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000, range: { init: { start: 0, end: 10 }, index: { start: 11, end: 20 }, contentLength: 1000000 } };
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, kind: 'dash', video, audio, durationSec: 10 }) + '\n');
+  }, 700);
+});
+"##,
+        )
+        .expect("stub script");
+        let mut resolver = NodeTrailerResolver::new("node".to_string(), script);
+        resolver.timeout = Duration::from_millis(200);
+        resolver.cold_timeout = Duration::from_secs(5);
+        assert_eq!(resolver.resolve("abc1234567"), ResolveOutcome::Refused);
+        resolver.prime();
+        assert_eq!(
+            resolver.resolve("abc1234567"),
+            ResolveOutcome::Transient,
+            "prime on the live child marks it warm (and reuses it: stub state survives)"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

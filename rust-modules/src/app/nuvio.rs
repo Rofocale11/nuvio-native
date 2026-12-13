@@ -437,6 +437,14 @@ pub(crate) fn boot() {
     // serves some signed URLs only up to a prefix, and such a pair passes the probe and then fails
     // mid-playback (see `Shim::trailer_tracks_reachable`).
     handle.shim.set_trailer_reacher(trailer_reacher());
+    // Prime the trailer decipher child now (spawn + visitor token, background
+    // thread): the viewer is still on Home, so the first trailer click finds a
+    // warm child instead of paying spawn + probe inside its own latency. Fake
+    // boots stay network-free and deterministic, so they never prime; Live is
+    // sealed but network-real and primes like Normal.
+    if mode != nuvio_debug::Mode::Fake {
+        handle.shim.prime_trailer_decipher();
+    }
     // DTS/TrueHD/Opus are converted by the app in Auto when this TV has no
     // native path, so the shim's stream ranking must not mark those tracks unplayable.
     handle.shim.set_audio_codecs(

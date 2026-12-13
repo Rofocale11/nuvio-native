@@ -524,8 +524,9 @@ Trailer candidates come from cached TMDB `videos` (trailers before teasers, YouT
 Cinemeta meta, then an IMDb-keyed fallback (`shim_pms.rs:4280-4446`), capped at 12. A clip's own key
 is `5B + parent + index*10B`, with DASH part `clip*1000+998` and muxed `+999` (`:78`, `:127-198`).
 
-Resolving a clip asks the persistent Node decipher child (`js-service/trailer-decipher.js`, spawned
-lazily, lifetime bounded by its stdin pipe; 10 s warm / 20 s first-after-spawn per-request budget,
+Resolving a clip asks the persistent Node decipher child (`js-service/trailer-decipher.js`, primed
+at boot — spawn + visitor token on a background thread — lifetime bounded by its stdin pipe;
+10 s warm / 20 s unprimed-first-request per-request budget,
 ≥300 ms pacing) and accepts
 only `https://` URLs from its JSON contract
 (`shim_trailer.rs:128-206`, `:209-291`, `:436-543`). `LOGIN_REQUIRED` marks an id blocked for 6 h

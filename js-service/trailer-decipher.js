@@ -5,14 +5,16 @@
  *
  * System Node (/usr/bin/node, floor v16.20.2 on the dev set) runs this as a
  * long-lived child, like the P2P server.js pattern: no bundled runtime, no
- * embedded JS engine in the app. Rust spawns it lazily on the first trailer
- * warm and keeps it for the process (10 s warm / 20 s cold per-request
- * budget, kill + respawn on expiry; single-flight + cache stay in
- * plx_pmsshim), speaking
+ * embedded JS engine in the app. Rust primes it at boot (spawn + visitor
+ * token on a background thread, so no trailer click pays either) and
+ * keeps it for the process (10 s warm / 20 s cold per-request budget,
+ * kill + respawn on expiry; single-flight + cache stay in plx_pmsshim),
+ * speaking
  * one JSON line per request/response. stderr is for logs only; stdout
  * carries answers only. Without PLX_TRAILER_PERSISTENT it keeps the old
  * one-shot behaviour (argv/stdin id → one JSON line → exit), which host
- * runs and debugging still use.
+ * runs and debugging still use. The prime request is persistent-mode
+ * only; one-shot mode has no boot to prime for.
  *
  * Interface:
  *   input : youtubeId as argv[2], or JSON on stdin {"youtubeId":"..."} /
@@ -40,7 +42,9 @@
  *      list. That token is cached for the life of the process and only
  *      refreshed when a POST answers `LOGIN_REQUIRED` again (the homepage
  *      fetch below survives only as the fallback if a response ever stops
- *      carrying one). Measured 2026-11-06: VISIONOS is the only client
+ *      carrying one). The POSTs go through the system curl, not Node https
+ *      (see httpsPostJson): TV Node 16 mints get prefix-only grants, curl
+ *      mints serve to the end. Measured 2026-11-06: VISIONOS is the only client
  *      served a trailer's adaptive tracks to their END. Every other
  *      anonymous client (IOS, ANDROID 20/21, iPad, MWEB) is granted exactly
  *      the first 60.0 s of those tracks and answers `403` past it — which
@@ -60,10 +64,11 @@
  *      response that would need the WEB `signatureCipher` + `n` JS decipher,
  *      which is still not run here (brittle on Node 16 builtins alone).
  *
- * Builtins only (`https`), ES2020 syntax for Node 16, no global `fetch`, no
+ * Builtins only (`https`, `child_process`), ES2020 syntax for Node 16, no global `fetch`, no
  * npm deps. Read-only fetch to `www.youtube.com`, stdout only. No disk write.
  */
 var https = require('https');
+var execFile = require('child_process').execFile;
 var INNERTUBE_KEY = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
 // One ANDROID attempt: it only supplies the muxed 360p fallback row now.
 var ANDROID_VERSIONS = ['20.10.38'];
@@ -74,17 +79,23 @@ var TRAILER_MAXH = parseInt(process.env.PLX_TRAILER_MAXH || '1080', 10);
 // Persistent mode (PLX_TRAILER_PERSISTENT=1, set by the shim's resolver):
 // stay alive after one answer and serve line-delimited requests on stdin
 // ({"id":n,"youtubeId":"..."} → one JSON line per request on stdout), so a
-// resolve costs no Node spawn and the visitor token + TLS sessions below
-// survive between resolves. The shim spawns lazily on the first trailer
-// warm and kills/respawns on timeout; see shim_trailer.rs.
+// resolve costs no Node spawn and the visitor token below survives
+// between resolves (each curl POST is a fresh handshake). The shim
+// primes this child at boot ({"prime":
+// true} → handlePrime) and kills/respawns on timeout; see shim_trailer.rs.
 var PERSISTENT = !!process.env.PLX_TRAILER_PERSISTENT;
 // The visitor token, cached across requests in this process (see step 1
 // above). Refreshed only when a POST with it answers LOGIN_REQUIRED again.
 var cachedVisitor = '';
-// One keep-alive agent for the player POSTs: a resolve makes 2–4 of them
-// (visitor probe, player, client fallbacks, the tail-retry), and on the
-// television every fresh TLS handshake to youtube.com is real time. The
-// googlevideo tail asks keep their destroy-on-headers behaviour instead.
+// Placeholder id for the boot prime's visitor probe: the token rides in
+// responseContext regardless of the video's validity (verified
+// 2026-12-13: a bogus id answers ERROR but still carries visitorData),
+// so the prime needs no real title.
+var PRIME_VIDEO_ID = 'AAAAAAAAAAA';
+// One keep-alive agent for the homepage fallback fetch and the native
+// fallback POSTs (the player POSTs normally go through curl — see
+// httpsPostJson): on the television every fresh TLS handshake to
+// youtube.com is real time.
 var KEEPALIVE = new https.Agent({ keepAlive: true, maxSockets: 4 });
 // Per-request age-gate flag: set on the caller's `state` when YouTube tells
 // us the id needs a signed-in account (age-restricted / members-only). No
@@ -137,7 +148,90 @@ function pickId(argv, stdinText) {
   }
   return '';
 }
+// Innertube POSTs go through the system curl, not Node https. Measured on
+// the dev set: URLs minted by TV Node 16's TLS stack receive prefix-only
+// grants (heads served, tails 403 from any fetcher), while the same POSTs
+// via the TV's curl (OpenSSL 3) mint URLs served to the end — the grant
+// keys on the minting TLS fingerprint. Node https remains the fallback
+// when no curl binary exists (hosts without one keep working).
+var curlBin = null; // null = undecided, false = no curl, string = path
+var curlLogged = false;
+var curlFailLogged = false;
+function curlPost(bin, urlStr, bodyStr, headers, timeoutMs) {
+  return new Promise(function (resolve, reject) {
+    // The body rides as an argv value, not stdin: execFile's `input` option
+    // never delivers EOF to curl's `--data-binary @-` read (measured: the
+    // call hangs until killed), while an inline argv body works everywhere.
+    // Every body here is JSON.stringify(...) output starting with '{', so
+    // curl can never mistake it for an '@file' read. The visitor token in
+    // the body rides argv too — visible in /proc cmdline while curl runs,
+    // acceptable: it is an unauthenticated per-process visitor id, not a
+    // credential. Verified end-to-end (prime + resolve + tail fetch) on
+    // host and the dev set; no automated harness exercises this JS yet.
+    var args = ['-q', '-s', '--max-time', String(Math.max(1, Math.ceil(timeoutMs / 1000))),
+      '-w', '\n__HTTP__%{http_code}', '--data-binary', bodyStr];
+    for (var k in headers) {
+      if (String(k).toLowerCase() === 'content-length') { continue; } // curl sets it from the body
+      args.push('-H', k + ': ' + headers[k]);
+    }
+    args.push('--', urlStr);
+    execFile(bin, args, {
+      timeout: timeoutMs + 2000,
+      maxBuffer: 16 * 1024 * 1024
+    }, function (err, stdout) {
+      if (err) { reject(err); return; }
+      var idx = stdout.lastIndexOf('\n__HTTP__');
+      if (idx < 0) { reject(new Error('curl: no http code')); return; }
+      var code = parseInt(stdout.slice(idx + 9), 10); // len('\n__HTTP__') === 9
+      if (code !== 200) { reject(new Error('http ' + code)); return; }
+      if (!curlLogged) {
+        curlLogged = true;
+        console.error('trailer-decipher: innertube POSTs via ' + bin);
+        // Version class decides the mint grant (see httpsPostJson), and sets
+        // differ — name both versions once so a field log is diagnosable.
+        execFile(bin, ['--version'], { timeout: 3000 }, function (verErr, verOut) {
+          if (!verErr && verOut) {
+            console.error('trailer-decipher: ' + String(verOut).split('\n')[0] +
+              ' | node ' + process.version);
+          }
+        });
+      }
+      resolve(stdout.slice(0, idx));
+    });
+  });
+}
 function httpsPostJson(urlStr, bodyStr, headers, timeoutMs) {
+  if (curlBin === false) { return httpsPostJsonNative(urlStr, bodyStr, headers, timeoutMs); }
+  var bins = curlBin ? [curlBin] : ['/usr/bin/curl', 'curl'];
+  function attempt(i) {
+    if (i >= bins.length) {
+      curlBin = false;
+      return httpsPostJsonNative(urlStr, bodyStr, headers, timeoutMs);
+    }
+    return curlPost(bins[i], urlStr, bodyStr, headers, timeoutMs).then(function (text) {
+      curlBin = bins[i];
+      return text;
+    }).catch(function (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'EACCES')) {
+        if (i + 1 < bins.length) { return attempt(i + 1); }
+        curlBin = false;
+        return httpsPostJsonNative(urlStr, bodyStr, headers, timeoutMs);
+      }
+      // A present-but-failing curl does not fall back (on the TV the native
+      // mint would be prefix-only anyway) — but say so once, or a curl CLI
+      // breakage reads as generic trailer refusals with no diagnosable line.
+      if (!curlFailLogged) {
+        curlFailLogged = true;
+        var label = err && err.code !== undefined && err.code !== null ? err.code
+          : (err && err.signal) || 'error';
+        console.error('trailer-decipher: curl POST failed (' + label + '), no native fallback');
+      }
+      throw err;
+    });
+  }
+  return attempt(0);
+}
+function httpsPostJsonNative(urlStr, bodyStr, headers, timeoutMs) {
   return new Promise(function (resolve, reject) {
     var u;
     try { u = new URL(urlStr); } catch (e) { reject(e); return; }
@@ -336,62 +430,26 @@ function fetchVisitorData() {
     req.on('error', function () { resolve(''); });
   });
 }
-// Ask a signed media URL for its LAST 64 KiB. googlevideo grants only the
-// first 60 s of a trailer's adaptive track to most clients; such a track
-// answers its head and `403`s at the end, which the player experiences as
-// "playback failed" mid-clip. A 200/206 here is the grant that matters.
-function tailServed(url, size, depth) {
-  depth = depth || 0;
-  return new Promise(function (resolve) {
-    if (!url || !(size > 0)) { resolve(false); return; }
-    var start = Math.max(0, size - 65536);
-    var u;
-    try { u = new URL(url); } catch (e) { resolve(false); return; }
-    var settled = false;
-    function finish(v) { if (!settled) { settled = true; resolve(v); } }
-    var req = https.request({
-      hostname: u.hostname,
-      path: u.pathname + u.search,
-      port: 443,
-      method: 'GET',
-      headers: { 'Range': 'bytes=' + start + '-' + (size - 1) },
-      timeout: 2500
-    }, function (res) {
-      var code = res.statusCode;
-      res.destroy();
-      if (code === 206 || code === 200) { finish(true); return; }
-      if ((code === 301 || code === 302) && res.headers.location && depth < 2) {
-        tailServed(res.headers.location, size, depth + 1).then(finish);
-        return;
-      }
-      finish(false);
-    });
-    req.on('timeout', function () { req.destroy(); finish(false); });
-    req.on('error', function () { finish(false); });
-    req.end();
-  });
-}
-function pairServed(pair) {
-  return Promise.all([
-    tailServed(pair.video.url, pair.video.range.contentLength),
-    tailServed(pair.audio.url, pair.audio.range.contentLength)
-  ]).then(function (r) { return r[0] && r[1]; });
-}
-// One resolve, with one retry: the grant is per-request, so a limited answer
-// is worth a second ask before conceding to the 360p row.
+// One VISIONOS attempt, answered as soon as the pair is picked. There is
+// deliberately no JS tail check here: the shim's publish gate head-probes
+// and tail-reaches every ranked pair before serving it, so tailing the
+// pair here too only duplicated that gate on the critical path of every
+// resolve. Its old remint-retry changed the winner only when the first
+// mint's tails were dead — the gate now demotes those pairs and evicts
+// the dead answer, and the next click remints.
 function resolveViaVisionos(videoId, state) {
-  return visionosAttempt(videoId, state).then(function (first) {
-    if (!first) { return null; }
-    return pairServed(first).then(function (ok) {
-      if (ok) { return first; }
-      return visionosAttempt(videoId, state).then(function (second) {
-        if (!second) { return first; }
-        return pairServed(second).then(function (ok2) {
-          return ok2 ? second : first;
-        });
-      });
-    });
-  });
+  return visionosAttempt(videoId, state);
+}
+// Boot prime: mint the visitor token now, while the viewer is still
+// browsing Home, so the first trailer click never pays spawn + probe.
+// The shim sends {"prime":true} once at startup and marks the child
+// token-primed on a primed answer; a resolve arriving mid-prime queues
+// behind the shim's gate and then rides the minted token.
+function handlePrime() {
+  if (cachedVisitor) { return Promise.resolve({ ok: true, primed: true }); }
+  return refreshVisitor(PRIME_VIDEO_ID).then(function (tok) {
+    return tok ? { ok: true, primed: true } : { ok: false, error: 'prime failed', primed: false };
+  }).catch(function () { return { ok: false, error: 'prime failed', primed: false }; });
 }
 // One VISIONOS player POST. `visitor` empty = the no-identity probe whose
 // LOGIN_REQUIRED answer still hands back a fresh token (see refreshVisitor).
@@ -537,7 +595,11 @@ function resolveViaAndroid(videoId, state) {
         lastErr = hasCipher ? 'signatureCipher only (decipher fallback not run)' : 'no muxed mp4 (formats=' + fmts.length + ')';
         return null;
       }).catch(function (e) {
-        lastErr = String(e && e.message || e).slice(0, 80);
+        // Numeric execFile codes are curl exit statuses: name the code, never
+        // the message (Node's execFile message embeds the full command line,
+        // body included, and this string reaches the device log via Rust).
+        lastErr = e && typeof e.code === 'number' ? 'curl exit ' + e.code
+          : String(e && e.message || e).slice(0, 80);
         return null;
       });
     };
@@ -562,6 +624,9 @@ function handleOne(id) {
   if (!(id && id.length >= 6 && id.length <= 64 && /^[A-Za-z0-9_-]+$/.test(id))) {
     return Promise.resolve({ ok: false, error: id ? 'invalid youtubeId' : 'missing youtubeId' });
   }
+  // Entry stamp for the Android grace below: the attach budget is measured
+  // from here, not from the VISIONOS answer.
+  var enteredAt = Date.now();
   // Per-request state (age-gate flag): threaded through every branch so an
   // abandoned branch settling late cannot flag a later request.
   var state = { login: false };
@@ -601,9 +666,15 @@ function handleOne(id) {
       // the television that residual measured up to 3.3 s (2026-12-11 log).
       // Give Android a short grace to attach its muxed fallback, then answer
       // without waiting the branches out; only the every-pair-refused path
-      // loses its 360p floor in that case. IOS is not raced at all: with a
-      // VISIONOS dash in hand it has nothing to add.
-      var grace = new Promise(function (res) { setTimeout(function () { res({ done: false }); }, 400); });
+      // loses its 360p floor in that case. The budget is measured from
+      // handleOne entry (~1.5 s total, 400 ms minimum after this answer),
+      // not from this answer alone: the deleted
+      // JS tail checks used to pad the window by seconds, and a grace that
+      // starts only now would usually lose the attach the shim's muxed
+      // fallback depends on. IOS is not raced at all: with a VISIONOS dash
+      // in hand it has nothing to add.
+      var graceMs = Math.max(400, enteredAt + 1500 - Date.now());
+      var grace = new Promise(function (res) { setTimeout(function () { res({ done: false }); }, graceMs); });
       return Promise.race([androidSettled, grace]).then(function (r) {
         return finish(dashV, r.done ? r.v : null);
       });
@@ -630,7 +701,8 @@ if (PERSISTENT) {
     chain = chain.then(function () {
       var req = {};
       try { req = JSON.parse(line) || {}; } catch (e) { req = { youtubeId: String(line || '').trim() }; }
-      return handleOne(req.youtubeId || req.videoId || '').then(function (out) {
+      var pending = req.prime ? handlePrime() : handleOne(req.youtubeId || req.videoId || '');
+      return pending.then(function (out) {
         out.id = req.id;
         process.stdout.write(JSON.stringify(out) + '\n');
       }).catch(function () {
