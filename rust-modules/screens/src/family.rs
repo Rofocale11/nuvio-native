@@ -167,7 +167,7 @@ impl SettingsPage {
             | SettingsPage::Picker(_)
             | SettingsPage::Diagnostics
             | SettingsPage::Addons
-            // Fork Nuvio: Home catalogues is pushed from the Addons section like Addons.
+            // Fork Nuvio: Home catalogues is pushed from the Libraries section like Under posters.
             | SettingsPage::HomeCatalogues
             | SettingsPage::NuvioProfiles
             | SettingsPage::NuvioAvatarPicker(_)

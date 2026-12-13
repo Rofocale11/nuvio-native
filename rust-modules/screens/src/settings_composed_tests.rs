@@ -505,8 +505,9 @@ fn the_hud_pages_address_field_raises_and_lowers_the_television_keyboard() {
 /// leaves a real remembered cursor for `ContainerGroup` to (wrongly) read back.
 ///
 /// Fixture choice: the SIGNED-OUT root, like every other test in this file — its Legal notices
-/// row (by identity: its `RowKey`, not an index). A signed-in root prepends Favourites
-/// and moves Legal down, which would still prove the same thing but is not what `opened()` boots.
+/// row (by identity: its `RowKey`, not an index). A signed-in root prepends Account's row and
+/// the Libraries rows and moves Legal down, which would still prove the same thing but is not
+/// what `opened()` boots. (Fork Nuvio: those signed-in prepends are the fork's own sections.)
 #[test]
 fn a_real_push_seats_the_new_page_fresh_and_a_pop_restores_the_row_that_opened_it() {
     let _g = plx_base::testlock::serial();
@@ -740,13 +741,12 @@ fn audio_subtitles_pushed_from_the_root_seats_its_first_row_when_rows_land() {
     plx_plex::plex::session::publish_profile_for_test(Some(user.clone()), 72);
     let (request, snapshot) = PreferenceRequest::fixture_for_test(user, 72, AudioPreferences::default());
     let (mut d, mut rig, id) = opened();
-    // Audio & Subtitles is the signed-in root's fifth row (Favorite libraries, Library order, Under
-    // posters, Video & playback, Audio & subtitles): walk DOWN four times.
-    let mut ms = 32;
-    for _ in 0..4 {
-        frame(&mut d, &mut rig, ms, vec![key(Key::Down, tick(ms))]);
-        ms += 16;
-    }
+    // Walk DOWN to Audio & subtitles by its key rather than counting rows.
+    // Fork Nuvio: Account's Who's watching? opens the root now and Home catalogues stands in
+    // Libraries when catalogues are installed, so how many DOWNs that takes is the fixture's
+    // business, not this test's.
+    let mut ms = walk_to(&mut d, &mut rig, 32, root_key(RootId::AudioSubtitles));
+    ms += 16;
     let audio_row = d.focus().expect("a root row is focused").elem;
     assert_eq!(audio_row, root_key(RootId::AudioSubtitles),
         "the premise: Audio & subtitles is the root's row, not the page's first row");
@@ -872,10 +872,12 @@ fn a_pop_after_the_list_changed_reseats_on_the_row_the_page_landed_on() {
 
 /// **Detail page autoplay is the seated profile's, through the one write door.** The row shows the
 /// SEATED profile's choice (`u-1`'s own `trailer_autoplay=true` migrated to `Trailers` over the TV's
-/// `false`); OK opens the 3-way picker; selecting `ThemeMusic` asks the host for
-/// `Choice::DetailAutoplay(DetailAutoplay::ThemeMusic)`. A refused write keeps the picker open and
-/// writes nothing; a durable write pops back to the root, shows `ThemeMusic`, and writes `u-1`'s
+/// `false`); OK opens the 2-way picker; selecting `Off` asks the host for
+/// `Choice::DetailAutoplay(DetailAutoplay::Off)`. A refused write keeps the picker open and
+/// writes nothing; a durable write pops back to the root, shows `Off`, and writes `u-1`'s
 /// `detail_autoplay` + `trailer_autoplay=false` without ever writing the legacy key.
+/// (Fork Nuvio: Theme music is not offered — the shim serves no theme fetch — so this drives
+/// Off, at the same index ThemeMusic held, instead of the mode upstream picked here.)
 #[test]
 fn the_detail_autoplay_picker_is_the_seated_profiles_and_claims_nothing_until_saved() {
     use plx_plex::plex::session::{put_own, DetailAutoplay, DetailAutoplayPref, TrailerAutoplayPref};
@@ -901,7 +903,7 @@ fn the_detail_autoplay_picker_is_the_seated_profiles_and_claims_nothing_until_sa
     assert!(path(&d, id).contains("detail_autoplay=Trailers"), "u-1's migrated Trailers over the TV's off: {}", path(&d, id));
     ms = walk_to(&mut d, &mut rig, ms, root_key(RootId::DetailAutoplay));
 
-    // Open the 3-way picker and move down to Theme music (index 1).
+    // Open the 2-way picker and move down to Off (index 1).
     frame(&mut d, &mut rig, ms + 16, vec![key(Key::Ok, tick(ms + 16))]);
     ms = settle_frames(&mut d, &mut rig, ms + 16);
     assert!(path(&d, id).contains("picker DetailAutoplay"), "OK pushed Detail page autoplay picker: {}", path(&d, id));
@@ -911,8 +913,8 @@ fn the_detail_autoplay_picker_is_the_seated_profiles_and_claims_nothing_until_sa
     // A refused write: the picker waits and stays open when the host rejects the save.
     frame(&mut d, &mut rig, ms + 16, vec![key(Key::Ok, tick(ms + 16))]);
     ms += 16;
-    let Some(registry::PreferenceCmd::Choose(plx_media::route::Choice::DetailAutoplay(DetailAutoplay::ThemeMusic), reply)) =
-        rig.preference_commands.pop() else { panic!("OK on Theme music asks the host to choose DetailAutoplay::ThemeMusic") };
+    let Some(registry::PreferenceCmd::Choose(plx_media::route::Choice::DetailAutoplay(DetailAutoplay::Off), reply)) =
+        rig.preference_commands.pop() else { panic!("OK on Off asks the host to choose DetailAutoplay::Off") };
     reply.send(false).unwrap();
     ms = settle_frames(&mut d, &mut rig, ms);
     assert!(path(&d, id).contains("picker DetailAutoplay"), "a refused write keeps the picker open: {}", path(&d, id));
@@ -921,9 +923,9 @@ fn the_detail_autoplay_picker_is_the_seated_profiles_and_claims_nothing_until_sa
     // A durable write: the host's door persists for the seated profile, then replies true.
     frame(&mut d, &mut rig, ms + 16, vec![key(Key::Ok, tick(ms + 16))]);
     ms += 16;
-    let Some(registry::PreferenceCmd::Choose(plx_media::route::Choice::DetailAutoplay(DetailAutoplay::ThemeMusic), reply)) =
+    let Some(registry::PreferenceCmd::Choose(plx_media::route::Choice::DetailAutoplay(DetailAutoplay::Off), reply)) =
         rig.preference_commands.pop() else { panic!("the second OK asks again") };
-    assert!(plx_media::route::confirm::<DetailAutoplayPref>(DetailAutoplay::ThemeMusic), "the door saves it for u-1");
+    assert!(plx_media::route::confirm::<DetailAutoplayPref>(DetailAutoplay::Off), "the door saves it for u-1");
     plx_base::storage_worker::drain_for_test();
     reply.send(true).unwrap();
     ms = settle_frames(&mut d, &mut rig, ms);
@@ -931,10 +933,10 @@ fn the_detail_autoplay_picker_is_the_seated_profiles_and_claims_nothing_until_sa
     let landed = path(&d, id);
     assert!(landed.starts_with("settings/root:") && !landed.contains("picker DetailAutoplay"),
         "a durable write pops back to root: {landed}");
-    assert!(landed.contains("detail_autoplay=ThemeMusic"), "root reflects the saved ThemeMusic pick: {landed}");
+    assert!(landed.contains("detail_autoplay=Off"), "root reflects the saved Off pick: {landed}");
     let after = plx_plex::plex::session::peek();
     assert!(!after.prefs.trailer_autoplay, "the TV's key is still off: the Settings picker never writes it");
     let own = plx_plex::plex::session::own_prefs(&after.prefs.profile_prefs, "u-1", &stamp).expect("u-1's record");
-    assert_eq!(own.detail_autoplay, Some(DetailAutoplay::ThemeMusic));
+    assert_eq!(own.detail_autoplay, Some(DetailAutoplay::Off));
     assert_eq!(own.trailer_autoplay, Some(false));
 }

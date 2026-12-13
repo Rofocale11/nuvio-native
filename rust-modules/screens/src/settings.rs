@@ -511,7 +511,7 @@ fn mount_page(
         SettingsPage::Diagnostics => Box::new(diagnostics::DiagnosticsPage::new(entry)),
         // Fork Nuvio: the Addons page is mounted from its own root row, like Diagnostics.
         SettingsPage::Addons => Box::new(addons::AddonsPage::new(entry)),
-        // Fork Nuvio: Home catalogues, from its own root row beside Addons.
+        // Fork Nuvio: Home catalogues, from its own root row in Libraries above Under posters.
         SettingsPage::HomeCatalogues => Box::new(home_catalogues::HomeCataloguesPage::new(entry)),
         // Fork Nuvio: profile management, reached from its own Settings root row.
         SettingsPage::NuvioProfiles => Box::new(nuvio_profiles::ProfilesPage::new(entry, &cx.views.inputs)),
@@ -1365,9 +1365,29 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
     //
     // The Libraries section is Libraries and its first row is Favorite libraries: the switch governs
     // the whole app — Home's shelves, the top tab strip and the Library's Sources picker.
-    let libraries = FormSection::new(plx_os::i18n::msg::settings_libraries_section())
+    // Fork Nuvio: Favorite libraries and Library order are not offered — the fork's shim serves
+    // exactly two synthetic sections (Movies, TV Shows) from its one in-process server, so there
+    // is no set of real Plex libraries to choose among or to order (that copy still names the
+    // viewer's servers). The pages, pins and order machinery stay dormant underneath, both
+    // sections favourite in shim order; the choice that is real in the fork — addon catalogues —
+    // lives in Home catalogues and the Library header's Catalogs selector.
+    // Fork Nuvio: Account stands first on the signed-in root — who is watching (the Nuvio
+    // profiles row) comes before what the libraries show. Its heading reuses the shipped
+    // settings.account.title word, already localized in every language, so no new string is
+    // needed; the signed-in order is then Account, Libraries, Playback, Addons, System,
+    // Unencrypted connections when present, Support.
+    let account = FormSection::new(plx_os::i18n::msg::settings_account_title())
         .visible(signed_in)
         .item(
+            RootId::NuvioProfiles,
+            RowKind::Nav(SettingsPage::NuvioProfiles),
+            Action::Door,
+            Row::new(plx_os::i18n::msg::settings_profiles_title()).chevron(true),
+        );
+    let libraries = FormSection::new(plx_os::i18n::msg::settings_libraries_section())
+        .visible(signed_in)
+        .item_if(
+            false,
             RootId::Favourites,
             RowKind::Nav(SettingsPage::Favourites),
             Action::Door,
@@ -1375,12 +1395,25 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
                 .value(plx_os::i18n::msg::settings_libraries_count(inputs.library_count))
                 .chevron(true),
         )
-        .item(
+        .item_if(
+            false,
             RootId::LibraryOrder,
             RowKind::Nav(SettingsPage::LibraryOrder),
             Action::Door,
             Row::new(plx_os::i18n::msg::library_order_title())
                 .value(&inputs.library_order)
+                .chevron(true),
+        )
+        // Fork Nuvio: Home catalogues stands in Libraries above Under posters — which addon
+        // catalogues show on Home is a library-display choice; hidden while no catalogue
+        // stands to manage.
+        .item_if(
+            inputs.home_catalogues_visible,
+            RootId::HomeCatalogues,
+            RowKind::Nav(SettingsPage::HomeCatalogues),
+            Action::Door,
+            Row::new(plx_os::i18n::msg::settings_home_catalogues_title())
+                .value(&inputs.home_catalogues)
                 .chevron(true),
         )
         .item(
@@ -1407,6 +1440,8 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
         );
     // Fork Nuvio: the Nuvio addon inventory is account-scoped, so the Addons row joins the
     // signed-in root between Playback and System, exactly where the authoritative fork put it.
+    // Fork Nuvio: Home catalogues stands in Libraries and the profiles row in Account (above);
+    // this section keeps only the addon inventory switchboard itself.
     let addons = FormSection::new(plx_os::i18n::msg::settings_addons_section())
         .visible(signed_in)
         .item(
@@ -1414,25 +1449,6 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
             RowKind::Nav(SettingsPage::Addons),
             Action::Door,
             Row::new(plx_os::i18n::msg::settings_addons_title()).chevron(true),
-        )
-        // Fork Nuvio: Home catalogues stands in this signed-in section beside the
-        // addons its catalogues come from; hidden while no catalogue stands to manage.
-        .item_if(
-            inputs.home_catalogues_visible,
-            RootId::HomeCatalogues,
-            RowKind::Nav(SettingsPage::HomeCatalogues),
-            Action::Door,
-            Row::new(plx_os::i18n::msg::settings_home_catalogues_title())
-                .value(&inputs.home_catalogues)
-                .chevron(true),
-        )
-        // Fork Nuvio: manage the account's 1..=6 Nuvio profiles from the same signed-in
-        // section. The picker's own "Who's watching?" label is already shipped in every language.
-        .item(
-            RootId::NuvioProfiles,
-            RowKind::Nav(SettingsPage::NuvioProfiles),
-            Action::Door,
-            Row::new(plx_os::i18n::msg::settings_profiles_title()).chevron(true),
         );
     let system = FormSection::new(plx_os::i18n::msg::settings_system_section())
         .item(
@@ -1520,6 +1536,8 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
             Row::new(plx_os::i18n::msg::settings_about_title()).chevron(true),
         );
     Form::new()
+        // Fork Nuvio: Account first on the signed-in root (hidden while signed out).
+        .section(account)
         .section(libraries)
         .section(playback)
         .section(addons)
@@ -1574,7 +1592,8 @@ impl RootPage {
         let signed_in = sess.account(self.inputs.profile.user.as_ref()).signed_in;
         let auto_sign_in = self.pending_auto.as_ref().map_or_else(|| sess.auto_sign_in(), |(value, _)| *value);
         // The SEATED profile's own setting, else the TV's older key, else Trailers (`DetailAutoplayPref`).
-        let detail_autoplay = self.inputs.preference::<plx_plex::plex::session::DetailAutoplayPref>();
+        // Fork Nuvio: a stored ThemeMusic reads as the offered Off (see offered_detail_autoplay).
+        let detail_autoplay = super::preferences::offered_detail_autoplay(self.inputs.preference::<plx_plex::plex::session::DetailAutoplayPref>());
         let resolution = sess.ui_resolution();
         let resolution_offered = self.inputs.resolution_offered;
         let multi_user = sess.home_users.len() > 1;
@@ -1778,6 +1797,8 @@ impl Machine<InnerHost> for RootPage {
                 // Under posters page asks for the same posters itself once it is pushed.
                 // The Favorite libraries fan reads the same cache, so it asks too while it has no
                 // poster to draw (a page entered from Home has no library listing of its own).
+                // Fork Nuvio: that ask and the LibraryOrder preview below are dormant with
+                // their hidden rows; only Under posters can still seat either arm.
                 let owed = match self.form.selected_id() {
                     Some(RootId::UnderPosters) => true,
                     Some(RootId::Favourites) => cx.views.directory.sample(1).next().is_none(),
@@ -1795,7 +1816,9 @@ impl Machine<InnerHost> for RootPage {
                 let mut landed = self.session_watch != Some(key)
                     || self.state.language != self.inputs.install_language
                     || self.state.under_posters != self.inputs.preference::<plx_plex::plex::session::UnderPostersPref>()
-                    || self.state.detail_autoplay != self.inputs.preference::<plx_plex::plex::session::DetailAutoplayPref>();
+                    // Fork Nuvio: the same offered-mode mapping as the gather above, or a stored
+                    // ThemeMusic would rebuild the root every tick.
+                    || self.state.detail_autoplay != super::preferences::offered_detail_autoplay(self.inputs.preference::<plx_plex::plex::session::DetailAutoplayPref>());
                 self.session_watch = Some(key);
                 if let Some((value, ticket)) = &self.pending_auto {
                     if self.auto_receipt.is_none() {
@@ -1942,6 +1965,7 @@ impl Screen<InnerHost> for RootPage {
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, InnerHost>) {
         // The picture slot: only Favorite libraries and Under posters wear one (Settings v2), built
         // from the focused row alone and the library's own first posters.
+        // Fork Nuvio: the Favorite libraries fan below is built but never seats — its row is hidden.
         let posters: Vec<&plx_data::pms::PmsMovie> = f.cx.views.directory.sample(PICTURE_POSTERS).collect();
         let fan = plx_ui::follow_copy::PosterFan { arts: posters.iter().map(|m| plx_ui::widgets::Art::Poster(Some(super::registry::tile_facts::of(m)))).collect() };
         let kind_posters = under_posters::preview_posters(f.cx);

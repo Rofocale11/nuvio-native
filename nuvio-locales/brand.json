@@ -230,6 +230,22 @@
       "pl": "Auto używa Dolby Vision, gdy telewizor go obsługuje. Wyłącz odtwarza warstwę HDR10. Pliki bez warstwy HDR10 mogą się nie odtwarzać.",
       "nl": "Auto gebruikt Dolby Vision als de tv dit ondersteunt. Uit speelt de HDR10-laag af. Bestanden zonder HDR10-laag worden mogelijk niet afgespeeld."
     },
+    "settings.detail_autoplay.detail": {
+      "en": "Play trailers automatically on a title page.",
+      "es": "Reproduce automáticamente tráileres en la ficha.",
+      "be": "Што прайграваць аўтаматычна на старонцы твора: трэйлер.",
+      "ca": "Reprodueix automàticament tràilers a la fitxa.",
+      "fr": "Lire automatiquement les bandes-annonces sur la fiche.",
+      "it": "Riproduce automaticamente i trailer nella scheda.",
+      "pt": "Reproduzir trailers automaticamente na página.",
+      "de": "Auf der Titelseite automatisch Trailer abspielen.",
+      "hu": "Előzetesek automatikus lejátszása az adatlapon.",
+      "ru": "Автоматически включать трейлер на странице тайтла.",
+      "pl": "Automatycznie odtwarzaj zwiastuny na stronie tytułu.",
+      "nl": "Speel trailers automatisch af op een titelpagina.",
+      "hr": "Automatski reproduciraj najave na stranici naslova.",
+      "sq": "Luaj automatikisht trailerat në faqen e titullit."
+    },
     "widgets.menu.quality_converted_note": {
       "en": "This video needs conversion to play here.",
       "es": "Este vídeo necesita conversión.",

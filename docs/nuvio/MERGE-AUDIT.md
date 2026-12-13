@@ -22,8 +22,9 @@ order's move mode, and the `settings.home_catalogues.*` strings in the fork-owne
 `nuvio-locales/brand.json`). The upstream-owned surface a merge must re-apply, each
 edit carrying a `Fork Nuvio:` marker beside it:
 
-- `screens/src/settings.rs`: the `RootId::HomeCatalogues` row (key 22) in the fork
-  Addons section of `root_form`, its `sentence_for` arm, the two `RootInputs` fields
+- `screens/src/settings.rs`: the `RootId::HomeCatalogues` row (key 22) in `root_form`'s
+  Libraries section above Under posters (it stood in the fork Addons section until the
+  rearrangement in "Settings root" below), its `sentence_for` arm, the two `RootInputs` fields
   and their gathering in the root rebuild, the `mount_page` arm, and the `mod`
   declaration for the fork page.
 - `screens/src/family.rs`: the `SettingsPage::HomeCatalogues` variant, ScreenId 127,
@@ -44,6 +45,55 @@ edit carrying a `Fork Nuvio:` marker beside it:
 - `src/dev/scenarios.rs`: the `home-catalogues` boot target in `settings_boot_page`,
   so the sealed sim/TV loops (whose signed-out root never shows the row) can still
   boot straight to the page.
+
+## Settings root: library rows hidden, Account first (current tree)
+
+Fork work layered on the merge: the Settings root no longer offers Favorite libraries or
+Library order. The shim serves exactly two synthetic sections (Movies, TV Shows) from its
+one in-process server, so there is no set of real Plex libraries to choose among or order
+(that copy still names the viewer's servers). The pages, the pins and the order record stay
+dormant underneath — both sections remain favourite in shim order — and the catalogue choice
+that is real in the fork lives in Home catalogues (above) and the Library header's Catalogs
+selector. In the same rearrangement the signed-in root gained an Account section first,
+holding the Who's watching? (Nuvio profiles) row — its heading reuses the shipped
+`settings.account.title` word, so no new string was needed — and Home catalogues moved from
+the fork Addons section into Libraries, above Under posters, leaving the Addons section with
+only the addon inventory row. The signed-in order is now Account, Libraries (Home catalogues,
+Under posters), Playback, Addons, System, Unencrypted connections when present, Support.
+The Detail page autoplay picker likewise no longer offers Theme music (the shim serves no
+theme fetch for it to play), and its description no longer claims it. The upstream-owned
+surface a merge must re-apply, each edit carrying a `Fork Nuvio:` marker beside it:
+
+- `screens/src/settings.rs`: the Favorite libraries and Library order rows in `root_form`'s
+  Libraries section gated with `item_if(false, …)` (their values are still gathered, so
+  restoring the rows is ungating them); the new Account section (Who's watching?) first in
+  the `Form::new()` assembly; the Home catalogues row in Libraries above Under posters; the
+  Home catalogues and profiles rows out of the Addons section; the stored-ThemeMusic-to-Off
+  mapping at the root gather and its landed-compare, and the mount/Tick/draw comment updates
+  that name the new arrangement.
+- `screens/src/family.rs`: the Home catalogues arm's `Fork Nuvio:` comment now names the
+  Libraries section (the arm itself unchanged).
+- `screens/src/preferences.rs`: Theme music out of the Detail page autoplay picker's
+  options (the mode stays in the record and its label); a stored ThemeMusic resolves to the
+  offered Off through `offered_detail_autoplay` at the picker resolve, so row, sentence and
+  picker check agree (the disk record stays ThemeMusic until the viewer picks a mode). The
+  picker's and the root row's shared description
+  (`settings.detail_autoplay.detail`) is corrected fork-side in the fork-only
+  `nuvio-locales/brand.json` whole-value override — “Play trailers automatically on a title
+  page.” in every shipped language, upstream phrasing minus the theme-music clause — so no
+  upstream locale file moves.
+- `screens/src/settings_v2_tests.rs`: the signed-in root-anatomy expectation in the new
+  order, the scroll-to-About pin (550 → 496, two rows out, one section header in), and the
+  poster-ask test focusing Under posters itself (the root now opens on Who's watching?);
+  `settings_root_navigation_tests.rs`: Favorite libraries out of the back-from-each-door
+  list, and Under posters as the vanished-row example in the rebuild-identity test;
+  `settings_library_order_tests.rs`: the root-row test rewritten to pin the hiding;
+  `settings_under_posters_tests.rs`: Playback as the neighbouring row that asks for no poster;
+  `settings_composed_tests.rs`: the root walk to Audio & subtitles by row key instead of by
+  counting DOWNs, and its detail-autoplay picker test retargeted from ThemeMusic to Off;
+  `preferences/picker_tests.rs`: the detail-autoplay picker lists two modes (Off checked at
+  index 1), the pick drives Off, and a stored ThemeMusic pins to checked-Off;
+  `settings_draw_and_lifecycle_tests.rs`: the signed-in root's row count (14 → 12).
 
 ## Browse Catalogs menu refresh on addon toggle (current tree)
 

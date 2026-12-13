@@ -683,7 +683,7 @@ fn resolve_value(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
         PickerKind::UriEngine => Value::UriEngine(local.preference::<UriEnginePref>()),
         PickerKind::DolbyVision => Value::DolbyVision(local.preference::<DolbyVisionModePref>()),
         PickerKind::AudioConversion => Value::AudioConversion(local.preference::<AudioConversionPref>()), // Fork Nuvio: the fork's audio-conversion row
-        PickerKind::DetailAutoplay => Value::DetailAutoplay(local.preference::<DetailAutoplayPref>()),
+        PickerKind::DetailAutoplay => Value::DetailAutoplay(offered_detail_autoplay(local.preference::<DetailAutoplayPref>())), // Fork Nuvio: stored ThemeMusic resolves to the offered Off, like the deprecated-code arm below
         PickerKind::UiResolution => unreachable!("resolution requires the retained inputs"),
         // A deprecated code (`pb`) resolves to its replacement so the picker checks that entry.
         PickerKind::AudioLanguage => Value::Language(prefs.and_then(|p| p.stated_language.as_deref()).map(plx_plex::plex::languages::canonical).unwrap_or_default().to_string()),
@@ -722,7 +722,10 @@ fn field_options(field: PickerKind, _quality: Quality, _direct_play: DirectPlayM
             .map(|m| (dolby_vision_label(m).into(), Value::DolbyVision(m))).collect(),
         PickerKind::AudioConversion => AudioConversion::LADDER.into_iter()
             .map(|m| (audio_conversion_label(m).into(), Value::AudioConversion(m))).collect(), // Fork Nuvio: the fork's audio-conversion row
-        PickerKind::DetailAutoplay => [DetailAutoplay::Trailers, DetailAutoplay::ThemeMusic, DetailAutoplay::Off]
+        // Fork Nuvio: Theme music is not offered — the shim serves no Plex theme fetch for it
+        // to play. The mode stays in the record (a stored pick still parses and labels), the
+        // picker just never offers it; a stored ThemeMusic opens with nothing checked.
+        PickerKind::DetailAutoplay => [DetailAutoplay::Trailers, DetailAutoplay::Off]
             .into_iter().map(|m| (detail_autoplay_label(m).into(), Value::DetailAutoplay(m))).collect(),
         PickerKind::SkipInterval => SkipInterval::LADDER.into_iter()
             .map(|i| (skip_interval_label(i), Value::SkipInterval(i))).collect(),
@@ -887,6 +890,17 @@ fn audio_conversion_label(mode: AudioConversion) -> &'static str {
     match mode {
         AudioConversion::PcmStereo => plx_os::i18n::msg::settings_playback_audio_conversion_pcm_stereo(),
         AudioConversion::Ac3Surround => plx_os::i18n::msg::settings_playback_audio_conversion_ac3_surround(),
+    }
+}
+// Fork Nuvio: the mode the fork offers for a stored pick. Theme music is not offered (the
+// shim serves no theme fetch), so a stored ThemeMusic reads as Off — the other half of that
+// pick, opting out of trailers, which Off keeps. The disk record stays ThemeMusic until the
+// viewer picks Trailers or Off (OK on the mapped Off writes nothing). Every screens read
+// site goes through here so the root row, its sentence and the picker's check agree.
+pub(crate) fn offered_detail_autoplay(mode: DetailAutoplay) -> DetailAutoplay {
+    match mode {
+        DetailAutoplay::ThemeMusic => DetailAutoplay::Off,
+        other => other,
     }
 }
 pub(crate) fn detail_autoplay_label(mode: DetailAutoplay) -> &'static str {

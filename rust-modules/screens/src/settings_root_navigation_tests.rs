@@ -838,7 +838,7 @@ fn back_from_each_root_door_reseats_focus_on_the_same_root_id() {
     let _g = plx_base::testlock::serial();
     let _sess = multi_user_session("root-back-reseat");
     for (id, dest) in [
-        (RootId::Favourites, SettingsPage::Favourites),
+        // Fork Nuvio: Favorite libraries is hidden, so it has no root door to re-seat from.
         (RootId::Playback, SettingsPage::Playback),
         (RootId::AudioSubtitles, SettingsPage::AudioSubtitles),
         (RootId::Language, SettingsPage::Language),
@@ -867,9 +867,11 @@ fn back_from_each_root_door_reseats_focus_on_the_same_root_id() {
     }
 }
 
-/// A rebuild keeps focus on the row by identity; a row that disappears (sign-out drops Favorite
-/// libraries, Audio & subtitles and the switches) lands on its NEXT surviving neighbour in the
-/// old order, and the page's own state follows.
+/// A rebuild keeps focus on the row by identity; a row that disappears (sign-out drops the
+/// Libraries group, Audio & subtitles and the switches) lands on its NEXT surviving neighbour
+/// in the old order, and the page's own state follows.
+// Fork Nuvio: Favorite libraries is hidden, so Under posters is the vanished-row example that
+// still stands on the signed-in root.
 #[test]
 fn a_rebuild_keeps_the_row_by_id_and_a_vanished_row_falls_to_its_neighbour() {
     let _g = plx_base::testlock::serial();
@@ -883,7 +885,7 @@ fn a_rebuild_keeps_the_row_by_id_and_a_vanished_row_falls_to_its_neighbour() {
     for (from, lands) in [
         (RootId::AudioSubtitles, RootId::Language),
         (RootId::DetailAutoplay, RootId::Privacy),
-        (RootId::Favourites, RootId::Playback),
+        (RootId::UnderPosters, RootId::Playback),
         (RootId::About, RootId::About),
     ] {
         select_root(&mut page, from.clone());

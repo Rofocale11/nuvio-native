@@ -28,21 +28,23 @@ fn ids(inputs: &RootInputs) -> Vec<RootId> {
     (0..form.table.n_rows() as usize).filter_map(|i| form.id_at(i).cloned()).collect()
 }
 
-/// The board's root (Sv2-1): the upstream groups in order plus the fork's Addons group, every row
-/// for a signed-in multi-profile set — and no row carries a sub-line, because the sentence lives
-/// beside the table. (Fork Nuvio: the Addons row sits between Playback and System.)
+/// The board's root (Sv2-1): the upstream groups in order plus the fork's Account section first
+/// and Addons group, every row for a signed-in multi-profile set — and no row carries a sub-line,
+/// because the sentence lives beside the table. (Fork Nuvio: Account and Libraries lead; the
+/// Addons row sits between Playback and System.)
 #[test]
 fn the_root_is_four_groups_of_rows_without_sub_lines() {
     let inputs = RootInputs { multi_user: true, ..inputs(true) };
     assert_eq!(ids(&inputs), vec![
-        RootId::Favourites, RootId::LibraryOrder, RootId::UnderPosters,
+        // Fork Nuvio: Account stands first (Who's watching?), then Libraries; Favorite
+        // libraries and Library order are hidden (see root_form).
+        RootId::NuvioProfiles,
+        // Fork Nuvio: Home catalogues stands in Libraries above Under posters.
+        RootId::HomeCatalogues,
+        RootId::UnderPosters,
         RootId::Playback, RootId::AudioSubtitles,
         // Fork Nuvio: the Addons row sits between Playback and System.
         RootId::Addons,
-        // Fork Nuvio: Home catalogues stands beside Addons in the same signed-in group.
-        RootId::HomeCatalogues,
-        // Fork Nuvio: Nuvio profile management lives in the same signed-in group.
-        RootId::NuvioProfiles,
         RootId::Language, RootId::AutoSignIn, RootId::DetailAutoplay,
         RootId::Privacy, RootId::Diagnostics, RootId::Legal, RootId::About,
     ]);
@@ -72,12 +74,10 @@ fn the_signed_out_root_drops_every_signed_in_row() {
 /// metrics, in the Settings layout's own table frame), and how far it may drift before this test
 /// says the row heights or the section break moved. It is a pin of our geometry, not a number
 /// read off the board.
-// Fork Nuvio: the Addons row adds one row to the longest root, moving the scroll-to-About pin
-// (measured with the real table builder); the Nuvio Profiles root row adds one 60px pitch, and
-// upstream's Library order row adds another.
-// Fork Nuvio: the Addons row adds one row to the longest root, moving the scroll-to-About pin.
-// Fork Nuvio: the Home catalogues row adds one more row (one 60px pitch: 490 -> 550, measured).
-const ALL_ROWS_SCROLL: f32 = 550.0;
+// Fork Nuvio: the Addons, Home catalogues and Nuvio Profiles rows each added one 60px pitch to
+// the longest root; hiding Favorite libraries and Library order removes two pitches and the new
+// Account section header adds its own height (550 -> 496, measured with the real table builder).
+const ALL_ROWS_SCROLL: f32 = 496.0;
 const ALL_ROWS_SCROLL_TOLERANCE: f32 = 6.0;
 
 /// Sv2s-R2: every conditional row at once is the board's longest root, and it scrolls.
@@ -122,11 +122,31 @@ fn the_sentence_follows_the_focused_row_and_falls_back_to_the_pages() {
 #[test]
 fn the_root_opens_on_its_first_rows_sentence_with_nothing_fading() {
     let _serial = plx_base::testlock::serial();
+    // Fork Nuvio: install a signed-in session so the opener pin below does not read
+    // whichever session another test happened to leave in the process global.
+    let _sess = multi_user_session("root-opens-on-first-row");
     let root = RootPage::new(EntryId(0), cx(None).views.directory, &crate::registry::capture_fixture());
     let first = root.form.selected_id().cloned();
     assert!(first.is_some(), "the root seats a row on mount");
+    // Fork Nuvio: Account stands first, so Who's watching? is the signed-in opener.
+    assert_eq!(first, Some(RootId::NuvioProfiles), "the signed-in root opens on Who's watching?");
     assert_eq!(root.follow.text(), sentence_for(first.as_ref()).as_ref());
     assert_eq!(root.follow.arrival(), 1.0, "nothing is fading right after mount");
+}
+
+// Fork Nuvio: a profile that stored ThemeMusic before the fork stopped offering it reads
+// as Off in the root — the row value, the sentence beside it and the picker all agree.
+#[test]
+fn the_root_reads_a_stored_theme_music_as_off() {
+    let _serial = plx_base::testlock::serial();
+    let _sess = multi_user_session("root-theme-music-off");
+    let mut inputs = crate::registry::capture_fixture();
+    let mut prefs = inputs.session.prefs.clone();
+    prefs.detail_autoplay = Some(plx_plex::plex::session::DetailAutoplay::ThemeMusic);
+    inputs.session = std::sync::Arc::new(plx_plex::plex::session::Session { prefs, ..(*inputs.session).clone() });
+    let root = RootPage::new(EntryId(0), cx(None).views.directory, &inputs);
+    assert_eq!(root.state.detail_autoplay, plx_plex::plex::session::DetailAutoplay::Off,
+        "stored ThemeMusic resolves to the offered Off at the root gather");
 }
 
 #[test]
@@ -233,12 +253,14 @@ fn cached_poster(title: &str) -> plx_data::pms::PmsMovie {
     plx_data::pms::PmsMovie { title: title.into(), thumb: format!("/library/metadata/{title}/thumb"), ..Default::default() }
 }
 
-/// **The Favorite libraries fan has art on entry.** Settings is entered from Home, which lists
+/// **The root picture's poster fan has art on entry.** Settings is entered from Home, which lists
 /// shelves, not a library: the current library's listing is empty, yet the store holds posters
 /// (the very ones the Under posters picture draws). The fan used to read the listing alone, so it
 /// stayed empty until focus went down to Under posters, whose ask loaded the shelves, and back up.
+/// (Fork Nuvio: no root row shows the fan now that Favorite libraries is hidden; the store's
+/// sample rule beneath it is still the picture's own, and stays pinned here.)
 #[test]
-fn the_favorite_libraries_fan_reads_the_cache_the_picture_reads_not_the_current_listing_alone() {
+fn the_root_picture_fan_reads_the_cache_the_picture_reads_not_the_current_listing_alone() {
     let _guard = plx_base::testlock::serial();
     let shelves = plx_data::stores::browse::DirectorySnapshot::fixture(0, 0, Vec::new())
         .with_shelf_sample(vec![cached_poster("Alpha"), cached_poster("Bravo")]);
@@ -249,10 +271,13 @@ fn the_favorite_libraries_fan_reads_the_cache_the_picture_reads_not_the_current_
     assert_eq!(listing.view().sample(PICTURE_POSTERS).count(), PICTURE_POSTERS, "a full fan is capped");
 }
 
-/// A root entered with nothing cached asks for the posters while Favorite libraries has focus, so
-/// the fan fills on its own, and stops asking once it has one.
+/// A root entered with nothing cached asks for the posters while Under posters has focus, so
+/// the picture fills on its own, and stops asking for a kind once a poster or its published
+/// shelves answer it.
+// Fork Nuvio: the signed-in root opens on Account's Who's watching? row, so this test focuses
+// Under posters itself — the row whose focus asks.
 #[test]
-fn the_root_asks_for_posters_while_favorite_libraries_has_focus_and_the_fan_is_empty() {
+fn the_root_asks_for_posters_while_under_posters_has_focus_until_each_kind_is_answered() {
     use plx_data::browse::SecKind;
     use plx_data::stores::browse::{DirectorySnapshot, SectionView, SrcRow};
     use plx_machine::present::Present;
@@ -262,7 +287,8 @@ fn the_root_asks_for_posters_while_favorite_libraries_has_focus_and_the_fan_is_e
     let section = |key, kind| SectionView { sid: Some(sid), key, kind, row: SrcRow { pinned: true, ..Default::default() } };
     let empty = DirectorySnapshot::fixture(7, 0, vec![section(1, SecKind::Movie), section(2, SecKind::Show)]);
     let mut root = RootPage::new(EntryId(0), empty.view(), &crate::registry::capture_fixture());
-    assert_eq!(root.form.selected_id(), Some(&RootId::Favourites), "premise: the root opens on Favorite libraries");
+    select_root(&mut root, RootId::UnderPosters);
+    assert_eq!(root.form.selected_id(), Some(&RootId::UnderPosters), "premise: Under posters has focus");
     let focus = Some(FocusKey { entry: EntryId(0), elem: root.state.sel.0 });
     let tick = |root: &mut RootPage, snapshot: &DirectorySnapshot| {
         let mut out = Vec::new();
@@ -274,10 +300,15 @@ fn the_root_asks_for_posters_while_favorite_libraries_has_focus_and_the_fan_is_e
     let asked = |effects: Vec<Stamped<InnerHost>>| effects.iter().filter(|e| matches!(&e.fx, Fx::App(AppFx::Store(
         plx_data::stores::StoreId::Browse, plx_data::stores::StoreCmd::Browse(plx_data::stores::browse::BrowseCmd::Addressed {
             work: plx_data::stores::browse::LibraryWork::Hubs { .. }, .. }))))).count();
-    assert_eq!(asked(tick(&mut root, &empty)), 2, "both kinds' shelves are asked for while the fan is empty");
-    let filled = DirectorySnapshot::fixture(7, 0, vec![section(1, SecKind::Movie), section(2, SecKind::Show)])
+    assert_eq!(asked(tick(&mut root, &empty)), 2, "both kinds' shelves are asked for while neither kind is answered");
+    // Fork Nuvio: Under posters asks per kind until a poster or published shelves answer it.
+    // A movie poster alone stops only the movie ask; the show ask stands until its shelves are
+    // published (answered with no poster to find).
+    let poster_only = DirectorySnapshot::fixture(7, 0, vec![section(1, SecKind::Movie), section(2, SecKind::Show)])
         .with_shelf_sample(vec![cached_poster("Alpha")]);
-    assert_eq!(asked(tick(&mut root, &filled)), 0, "a fan with a poster asks for nothing");
+    assert_eq!(asked(tick(&mut root, &poster_only)), 1, "the movie poster answers the movie ask; the show ask stands");
+    let filled = poster_only.with_kind_shelves_published(SecKind::Show);
+    assert_eq!(asked(tick(&mut root, &filled)), 0, "published show shelves answer the last ask: nothing asked");
 }
 
 // ---- accessibility ids -----------------------------------------------------------------------
