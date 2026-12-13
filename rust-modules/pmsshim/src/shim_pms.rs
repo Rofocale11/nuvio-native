@@ -275,7 +275,28 @@ fn push_candidate(rows: &mut Vec<TrailerCandidate>, youtube_id: String, title: &
     });
 }
 
+/// Whether an addon-supplied trailer entry may reach the shelf. An entry that
+/// names its kind (`trailers[]` objects carry `"type": "Trailer"`) is held to
+/// the same rule TMDB's list is: trailers and teasers only — a `Clip`,
+/// `Featurette` or behind-the-scenes entry an addon filed under its trailers
+/// is not a trailer tile. An entry with no kind (a bare id/url, or a
+/// `trailerStreams[]` row, which carries only a name) keeps the old trust:
+/// the field it arrived in already promised a trailer.
+fn addon_video_wanted(value: &Value) -> bool {
+    match value.get("type").and_then(Value::as_str).map(str::trim) {
+        Some(kind) if !kind.is_empty() => {
+            kind.eq_ignore_ascii_case("trailer") || kind.eq_ignore_ascii_case("teaser")
+        }
+        // No kind named (absent, blank, or not a string): the field the entry
+        // arrived in already promised a trailer.
+        _ => true,
+    }
+}
+
 /// TMDB's `videos` list as shelf candidates: trailers first, then teasers.
+/// Every other TMDB kind — Clip, Featurette, Behind the Scenes, Bloopers —
+/// is dropped: TMDB typically lists 1–5 trailers for a title against a
+/// long tail of scene clips, and the shelf is a trailer shelf.
 fn video_candidates(videos: Option<&plx_stremio::addons_tmdb::TmdbVideos>) -> Vec<TrailerCandidate> {
     let mut out = Vec::new();
     let Some(videos) = videos else {
@@ -2635,8 +2656,11 @@ fn tmdb_role(cast: &TmdbCast) -> Option<Value> {
 }
 
 /// The Plex `Role` array for a TMDB cast list; left off the row when TMDB named nobody.
+/// Twenty billed cast: TMDB credits far more (81 on Spectre, 139 on The Dark Knight),
+/// and the detail page's cast shelf is the place the viewer meets the ensemble — the
+/// addon-only `tags` path was already capped at the same twenty names.
 fn set_roles(row: &mut Value, cast: &[TmdbCast]) {
-    let roles: Vec<Value> = cast.iter().filter_map(tmdb_role).take(10).collect();
+    let roles: Vec<Value> = cast.iter().filter_map(tmdb_role).take(20).collect();
     if !roles.is_empty() {
         row["Role"] = Value::Array(roles);
     }
@@ -2718,6 +2742,28 @@ fn person_credit_group(kind: &str, title: &str, mut rows: Vec<Value>) -> Value {
         "size": rows.len() as i64,
         "Credit": rows,
     })
+}
+
+/// TMDB recommendations that may tile the Related shelf, in TMDB order: a
+/// usable id, not the page itself or one of its collection members (`excluded`
+/// carries both), and not already taken (`seen` carries the ids survivors
+/// from earlier pages claimed, so a later page never repeats a tile). Pure —
+/// the page walks are the caller's.
+fn related_survivor_movies(
+    movies: &[TmdbMovie],
+    excluded: &[u64],
+    seen: &mut std::collections::HashSet<u64>,
+) -> Vec<TmdbMovie> {
+    movies
+        .iter()
+        .filter(|movie| {
+            movie.id > 0
+                && !excluded.contains(&movie.id)
+                && movie.id <= i64::MAX as u64 - TMDB_FALLBACK_KEY_BASE.0 as u64
+                && seen.insert(movie.id)
+        })
+        .cloned()
+        .collect()
 }
 
 fn related_hub_json(kind: &str, rows: Vec<Value>) -> Value {
@@ -8040,8 +8086,11 @@ impl Shim {
         // must not tax every play attempt (and every fallback candidate) in full.
         // Roles are this fill's whole job, so their presence — not the detail row's
         // completeness (related shelf + videos + score) — is what gates the free path.
+        // A pre-wide-cast row (kept at ten) does not gate it: it takes the budgeted
+        // fetch below and converges to twenty like every other surface.
         let cached = self.enrich.get(&type_, &id).is_some_and(|e| {
-            e.roles.as_ref().and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+            e.cast_wide
+                && e.roles.as_ref().and_then(Value::as_array).is_some_and(|a| !a.is_empty())
         });
         if !cached {
             if budget_ms < 400 {
@@ -8267,6 +8316,7 @@ impl Shim {
                     learned.related = Some(RelatedSource::Shows(details.recommendations.results));
                     learned.score = details.show.vote_average;
                     learned.score_fetched = true;
+                    learned.cast_wide = true;
                     learned.header = Some(header_from_show(
                         &details.show,
                         details.images.as_ref(),
@@ -8297,6 +8347,7 @@ impl Shim {
                     learned.related = Some(RelatedSource::Movies(details.recommendations.results));
                     learned.score = details.movie.vote_average;
                     learned.score_fetched = true;
+                    learned.cast_wide = true;
                     learned.collection_ref = details.movie.belongs_to_collection.clone();
                     learned.header = Some(header_from_movie(
                         &details.movie,
@@ -8612,6 +8663,7 @@ impl Shim {
                             .trailer_streams
                             .iter()
                             .chain(&imdb_meta.trailers)
+                            .filter(|value| addon_video_wanted(value))
                             .filter_map(youtube_id)
                         {
                             push_candidate(&mut out, yid, "Official Trailer");
@@ -8633,6 +8685,9 @@ impl Shim {
         let mut out = Vec::new();
         if let Some(meta) = self.meta(type_, id) {
             for value in meta.trailer_streams.iter().chain(&meta.trailers) {
+                if !addon_video_wanted(value) {
+                    continue;
+                }
                 let Some(yid) = youtube_id(value) else { continue; };
                 let label = value
                     .get("name")
@@ -8666,6 +8721,9 @@ impl Shim {
         };
         if let Some(meta) = self.meta(&type_, &id) {
             for value in meta.trailer_streams.iter().chain(&meta.trailers) {
+                if !addon_video_wanted(value) {
+                    continue;
+                }
                 let Some(yid) = youtube_id(value) else { continue; };
                 let label = value
                     .get("name")
@@ -8909,6 +8967,37 @@ impl Shim {
         (Response::json(&container(json!({"Metadata": rows}))), candidates)
     }
 
+    /// Fetch further TMDB recommendation pages (2, then 3) until the movie
+    /// survivors reach the shelf's ten or TMDB stops answering — a franchise
+    /// can fill most of page 1 (14 of Casino Royale's first 20 recommendations
+    /// are Bond films, leaving 6; page 2 completes the ten). A failed page
+    /// ends the walk with whatever the shelf already has: a short shelf is
+    /// still a shelf, never an error page.
+    fn top_up_related_movies(
+        &self,
+        client: &TmdbClient,
+        tmdb_id: u64,
+        excluded: &[u64],
+        seen: &mut std::collections::HashSet<u64>,
+        survivors: &mut Vec<TmdbMovie>,
+    ) {
+        if tmdb_id == 0 {
+            return;
+        }
+        for page in 2..=3u32 {
+            if survivors.len() >= 10 {
+                break;
+            }
+            let Ok(movies) = client.recommendations_page(tmdb_id, page) else {
+                break;
+            };
+            if movies.is_empty() {
+                break;
+            }
+            survivors.extend(related_survivor_movies(&movies, excluded, seen));
+        }
+    }
+
     fn related_hub(&self, rk: RatingKey) -> Response {
         // A synthetic key or a title ident decides the kind; anything else has no hub.
         let series = rk.synthetic_show_tmdb_id().is_some()
@@ -8946,26 +9035,72 @@ impl Shim {
         if let Some((type_, id)) = enrich_key {
             if let Some(cached) = self.enrich.get(&type_, &id) {
                 if let Some(source) = &cached.related {
+                    // The franchise first: Related is capped at ten AFTER the page's own
+                    // collection members (and the page itself) are removed, so a franchise
+                    // title — whose TMDB recommendations are mostly the franchise itself —
+                    // still fills the shelf. Taking ten first and letting the page dedup
+                    // afterwards left franchise titles with 0-4 tiles (measured on Bond).
+                    // Its films are attached by the fresh path below (and reattached here
+                    // when an older entry only kept the reference), so the next open
+                    // builds the shelf from disk too.
+                    let parts = cached.collection.clone().or_else(|| {
+                        cached.collection_ref.as_ref().and_then(|collection| {
+                            self.tmdb_collection(collection.id).map(|parts| {
+                                self.remember_collection(&parts);
+                                self.enrich.remember_collection(&type_, &id, &parts);
+                                parts
+                            })
+                        })
+                    });
+                    let mut excluded: Vec<u64> = vec![cached.tmdb_id];
+                    if let Some(parts) = &parts {
+                        excluded.extend(parts.parts.iter().map(|movie| movie.id));
+                    }
                     let (kind, rows): (&str, Vec<Value>) = match source {
-                        RelatedSource::Movies(movies) => (
-                            "movie",
-                            movies
-                                .iter()
-                                .filter(|movie| {
-                                    movie.id > 0
-                                        && movie.id
-                                            <= i64::MAX as u64 - TMDB_FALLBACK_KEY_BASE.0 as u64
-                                })
-                                .take(10)
-                                .map(|movie| self.tmdb_recommendation_row(movie))
-                                .collect(),
-                        ),
+                        RelatedSource::Movies(movies) => {
+                            let mut seen = std::collections::HashSet::new();
+                            let mut survivors =
+                                related_survivor_movies(movies, &excluded, &mut seen);
+                            // Page 1 alone can leave a franchise title short of ten
+                            // non-members; top up from TMDB's next pages and keep them
+                            // beside the shelf they completed, so later opens are
+                            // disk-only again. No client (unconfigured TMDB) simply
+                            // serves the short shelf.
+                            if survivors.len() < 10 {
+                                if let Some(client) = TmdbClient::from_env() {
+                                    let before = survivors.len();
+                                    self.top_up_related_movies(
+                                        &client,
+                                        cached.tmdb_id,
+                                        &excluded,
+                                        &mut seen,
+                                        &mut survivors,
+                                    );
+                                    if survivors.len() > before {
+                                        self.enrich.remember_related_movies(
+                                            &type_,
+                                            &id,
+                                            &survivors[before..],
+                                        );
+                                    }
+                                }
+                            }
+                            (
+                                "movie",
+                                survivors
+                                    .iter()
+                                    .take(10)
+                                    .map(|movie| self.tmdb_recommendation_row(movie))
+                                    .collect(),
+                            )
+                        }
                         RelatedSource::Shows(shows) => (
                             "show",
                             shows
                                 .iter()
                                 .filter(|show| {
                                     show.id > 0
+                                        && show.id != cached.tmdb_id
                                         && show.id <= i64::MAX as u64 - TMDB_SHOW_KEY_BASE.0 as u64
                                 })
                                 .take(10)
@@ -8974,22 +9109,14 @@ impl Shim {
                         ),
                     };
                     let mut hubs = vec![related_hub_json(kind, rows)];
-                    // The franchise shelf. Its films are attached by the fresh path below (and
-                    // reattached here when an older entry only kept the reference), so the next
-                    // open builds it from disk too.
-                    if let Some(parts) = cached.collection.as_ref() {
+                    if let Some(parts) = &parts {
                         self.remember_collection(parts);
-                        hubs.extend(self.collection_hub_json(parts, cached.tmdb_id, &parts.name));
-                    } else if let Some(collection) = &cached.collection_ref {
-                        if let Some(parts) = self.tmdb_collection(collection.id) {
-                            self.remember_collection(&parts);
-                            hubs.extend(self.collection_hub_json(
-                                &parts,
-                                cached.tmdb_id,
-                                &collection.name,
-                            ));
-                            self.enrich.remember_collection(&type_, &id, &parts);
-                        }
+                        let fallback = cached
+                            .collection_ref
+                            .as_ref()
+                            .map(|collection| collection.name.as_str())
+                            .unwrap_or(&parts.name);
+                        hubs.extend(self.collection_hub_json(parts, cached.tmdb_id, fallback));
                     }
                     return Response::json(&container(json!({"Hub": hubs})));
                 }
@@ -9047,7 +9174,11 @@ impl Shim {
                 .results
                 .iter()
                 .filter(|show| {
-                    show.id > 0 && show.id <= i64::MAX as u64 - TMDB_SHOW_KEY_BASE.0 as u64
+                    // The page itself never tiles its own Related row; filtered
+                    // before the cap for the same reason as the movie branch.
+                    show.id > 0
+                        && show.id != tmdb_id
+                        && show.id <= i64::MAX as u64 - TMDB_SHOW_KEY_BASE.0 as u64
                 })
                 .take(10)
                 .map(|show| self.tmdb_show_recommendation_row(show))
@@ -9065,17 +9196,34 @@ impl Shim {
                     );
                 }
             };
-            let rows = details
-                .recommendations
-                .results
+            // The franchise before the rows, for the cached path's reason: its
+            // member ids (and this film's own) are removed BEFORE the ten-cap,
+            // so the shelf shows ten non-members whenever TMDB listed ten.
+            let (hub, mut excluded) = match self.collection_hub(rk, &details, &client) {
+                Some((hub, members)) => (Some(hub), members),
+                None => (None, Vec::new()),
+            };
+            excluded.push(tmdb_id);
+            let mut seen = std::collections::HashSet::new();
+            let mut survivors = related_survivor_movies(
+                &details.recommendations.results,
+                &excluded,
+                &mut seen,
+            );
+            if survivors.len() < 10 {
+                // Not persisted here: this path runs precisely when no enrichment
+                // row (or no related list in it) exists yet for
+                // `remember_related_movies` to append to, and `enrich_row`'s own
+                // learning lands the page-1 row separately. The next opens take
+                // the cached path, whose top-up does persist — a first-ever open
+                // may therefore pay pages 2-3 twice, never more.
+                self.top_up_related_movies(&client, tmdb_id, &excluded, &mut seen, &mut survivors);
+            }
+            let rows = survivors
                 .iter()
-                .filter(|movie| {
-                    movie.id > 0 && movie.id <= i64::MAX as u64 - TMDB_FALLBACK_KEY_BASE.0 as u64
-                })
                 .take(10)
                 .map(|movie| self.tmdb_recommendation_row(movie))
                 .collect();
-            let hub = self.collection_hub(rk, &details, &client);
             (rows, hub)
         };
         let mut hubs = vec![related_hub_json(kind, rows)];
@@ -9093,12 +9241,14 @@ impl Shim {
     /// app's collection store resolves; the franchise itself is kept in `tmdb_state.collections` so
     /// the heading's page (`/library/sections/{s}/collections` → header → children) answers
     /// without a second TMDB round trip.
+    /// The hub plus the franchise's TMDB member ids: the caller removes those
+    /// ids from Related before its cap (see `related_hub`).
     fn collection_hub(
         &self,
         rk: RatingKey,
         details: &TmdbMovieDetails,
         client: &TmdbClient,
-    ) -> Option<Value> {
+    ) -> Option<(Value, Vec<u64>)> {
         let collection = details
             .movie
             .belongs_to_collection
@@ -9114,7 +9264,8 @@ impl Shim {
             self.enrich.remember_collection(&type_, &key, &parts);
         }
         let hub = self.collection_hub_json(&parts, details.movie.id, &collection.name)?;
-        Some(hub)
+        let members = parts.parts.iter().map(|movie| movie.id).collect();
+        Some((hub, members))
     }
 
     /// The shelf itself, from the franchise TMDB returned: **PURE**, so the two things that can be
@@ -9466,6 +9617,7 @@ impl Shim {
                 collection,
                 score: details.movie.vote_average,
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -9517,6 +9669,7 @@ impl Shim {
                 related: Some(RelatedSource::Shows(details.recommendations.results.clone())),
                 score: details.show.vote_average,
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -9701,6 +9854,15 @@ impl Shim {
         // from the cached meta now (persisted), so this surface draws the same
         // wordmark/certification/rating a catalog open of the same title draws.
         let rec = self.backfill_header_from_cached_meta(kind, tmdb_id, rec);
+        // A record persisted while cast was capped at ten must not answer a
+        // synthetic open either: serving it here would keep the narrow cast
+        // until a catalog open happened to refresh it. Returning None sends
+        // the caller down its live-fetch branch, whose
+        // `remember_synthetic_*_enrichment` rebuilds the row wide (its guard
+        // requires a complete record, so the narrow one never blocks it).
+        if !rec.cast_wide {
+            return None;
+        }
         let header = rec.header.as_ref()?;
         if let Some(imdb) = &header.imdb_id {
             self.seed_imdb_cache(kind, tmdb_id, imdb);
@@ -9737,13 +9899,14 @@ impl Shim {
         let mut row = self.preview_row_card(&preview, false);
         row["ratingKey"] = json!(rk.to_string());
         row["key"] = json!(format!("/library/metadata/{rk}"));
+        // The same twenty-billed cap `set_roles` applies (see there).
         row["Role"] = Value::Array(
             details
                 .credits
                 .cast
                 .iter()
                 .filter_map(tmdb_role)
-                .take(10)
+                .take(20)
                 .collect(),
         );
         row["Genre"] = tags(&preview.genres, false);
@@ -14757,6 +14920,7 @@ mod enrich_cache_tests {
                 // the vote was asked for and kept too: a complete row, score included.
                 score: Some(8.4),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -14802,6 +14966,7 @@ mod enrich_cache_tests {
                 related: Some(RelatedSource::Movies(Vec::new())),
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -14856,6 +15021,7 @@ mod enrich_cache_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 score: Some(8.4),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -14939,6 +15105,7 @@ mod enrich_cache_tests {
                 related: Some(RelatedSource::Movies(Vec::new())),
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -14976,6 +15143,218 @@ mod enrich_cache_tests {
         let hub = &body["MediaContainer"]["Hub"][0];
         assert_eq!(hub["title"], "More Like This");
         assert_eq!(hub["Metadata"][0]["title"], "Recommended");
+    }
+
+    /// A franchise title's recommendations are mostly the franchise itself, so
+    /// the ten-cap must run AFTER the collection members (and the page itself)
+    /// are removed: fourteen members and the page ahead of ten outsiders still
+    /// fill the shelf with the ten outsiders, and the franchise keeps its own hub.
+    #[test]
+    fn a_related_shelf_dedups_collection_members_before_its_ten_cap() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt-bond".into(),
+        });
+        let member = |id: u64| TmdbMovie {
+            id,
+            title: format!("Member {id}"),
+            ..Default::default()
+        };
+        let outsider = |id: u64| TmdbMovie {
+            id,
+            title: format!("Outsider {id}"),
+            ..Default::default()
+        };
+        let members: Vec<u64> = (100..=113).collect();
+        let mut related = vec![member(999)];
+        related.extend(members.iter().map(|id| member(*id)));
+        related.extend((200..=209).map(outsider));
+        let mut parts = vec![member(999)];
+        parts.extend(members.iter().map(|id| member(*id)));
+        shim.enrich.insert(
+            "movie",
+            "tt-bond",
+            Enrichment {
+                tmdb_id: 999,
+                related: Some(RelatedSource::Movies(related)),
+                collection: Some(plx_stremio::addons_tmdb::TmdbCollection {
+                    id: 10,
+                    name: "Saga".into(),
+                    parts,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let response = shim.related_hub(rk);
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let hubs = body["MediaContainer"]["Hub"].as_array().expect("hubs");
+        let rows = hubs[0]["Metadata"].as_array().expect("related rows");
+        assert_eq!(rows.len(), 10, "ten survivors after dedup, not ten-minus-members");
+        assert_eq!(rows[0]["title"], "Outsider 200");
+        assert_eq!(rows[9]["title"], "Outsider 209");
+        let rks: Vec<&str> = rows.iter().filter_map(|row| row["ratingKey"].as_str()).collect();
+        for id in members.iter().chain(std::iter::once(&999u64)) {
+            let member_rk = (TMDB_FALLBACK_KEY_BASE.0 + *id as i64).to_string();
+            assert!(!rks.contains(&member_rk.as_str()), "member {id} is not a Related tile");
+        }
+        assert_eq!(hubs.len(), 2, "the franchise keeps its own shelf");
+        assert_eq!(hubs[1]["title"], "Saga");
+    }
+
+    /// TMDB cast is kept at twenty billed names on both row builders — the
+    /// enrichment path (`set_roles`, persisted) and the synthetic detail row.
+    #[test]
+    fn tmdb_cast_is_kept_at_twenty_billed() {
+        let cast: Vec<plx_stremio::addons_tmdb::TmdbCast> = (1..=25u64)
+            .map(|id| plx_stremio::addons_tmdb::TmdbCast {
+                id,
+                name: format!("Actor {id}"),
+                character: "Role".into(),
+                profile_path: None,
+            })
+            .collect();
+        let mut row = json!({});
+        set_roles(&mut row, &cast);
+        let roles = row["Role"].as_array().expect("roles");
+        assert_eq!(roles.len(), 20);
+        assert_eq!(roles[0]["tag"], "Actor 1");
+        assert_eq!(roles[19]["tag"], "Actor 20");
+
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 700);
+        let details = TmdbMovieDetails {
+            movie: TmdbMovie {
+                id: 700,
+                title: "Ensemble".into(),
+                ..Default::default()
+            },
+            credits: plx_stremio::addons_tmdb::TmdbCredits {
+                cast,
+                crew: Vec::new(),
+            },
+            recommendations: plx_stremio::addons_tmdb::TmdbRecommendations::default(),
+            videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+            ..Default::default()
+        };
+        let row = shim.tmdb_details_row(&details, rk);
+        assert_eq!(row["Role"].as_array().expect("roles").len(), 20);
+    }
+
+    /// The top-up walk's pure half: survivors accumulate across TMDB pages
+    /// without repeating a tile or admitting a collection member, and pages
+    /// fetched to complete a shelf are remembered in the persisted related
+    /// list (once — a second remember does not duplicate them).
+    #[test]
+    fn related_survivors_accumulate_across_pages_and_extras_are_remembered() {
+        let movie = |id: u64| TmdbMovie {
+            id,
+            title: format!("Movie {id}"),
+            ..Default::default()
+        };
+        let excluded = vec![999u64, 100, 101];
+        let mut seen = std::collections::HashSet::new();
+        let page1 = vec![movie(999), movie(100), movie(200), movie(101), movie(201)];
+        let first = related_survivor_movies(&page1, &excluded, &mut seen);
+        let first_ids: Vec<u64> = first.iter().map(|m| m.id).collect();
+        assert_eq!(first_ids, vec![200, 201]);
+        // Page 2 repeats 200 and the member 100; only the new outsider survives.
+        let page2 = vec![movie(200), movie(100), movie(202)];
+        let second = related_survivor_movies(&page2, &excluded, &mut seen);
+        let second_ids: Vec<u64> = second.iter().map(|m| m.id).collect();
+        assert_eq!(second_ids, vec![202]);
+
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.enrich.insert(
+            "movie",
+            "tt-topup",
+            Enrichment {
+                tmdb_id: 999,
+                related: Some(RelatedSource::Movies(page1)),
+                ..Default::default()
+            },
+        );
+        shim.enrich.remember_related_movies("movie", "tt-topup", &second);
+        shim.enrich.remember_related_movies("movie", "tt-topup", &second);
+        let cached = shim.enrich.get("movie", "tt-topup").expect("the topped-up row");
+        match &cached.related {
+            Some(RelatedSource::Movies(list)) => {
+                let ids: Vec<u64> = list.iter().map(|m| m.id).collect();
+                assert_eq!(ids, vec![999, 100, 200, 101, 201, 202]);
+            }
+            other => panic!("expected the persisted movie shelf, got {other:?}"),
+        }
+    }
+
+    /// A show's own id is removed before the ten-cap on the cached path too:
+    /// the page itself first in TMDB's list still leaves a full shelf of ten.
+    #[test]
+    fn a_related_show_shelf_skips_the_page_itself_before_its_ten_cap() {
+        use plx_stremio::addons_tmdb::TmdbShow;
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = RatingKey(TMDB_SHOW_KEY_BASE.0 + 1399);
+        let mut shows = vec![TmdbShow {
+            id: 1399,
+            name: "The Show Itself".into(),
+            ..Default::default()
+        }];
+        shows.extend((1400..=1409).map(|id| TmdbShow {
+            id,
+            name: format!("Other Show {id}"),
+            ..Default::default()
+        }));
+        shim.enrich.insert(
+            "series",
+            "tmdb:1399",
+            Enrichment {
+                tmdb_id: 1399,
+                related: Some(RelatedSource::Shows(shows)),
+                ..Default::default()
+            },
+        );
+        let response = shim.related_hub(rk);
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let rows = body["MediaContainer"]["Hub"][0]["Metadata"]
+            .as_array()
+            .expect("related rows");
+        assert_eq!(rows.len(), 10);
+        assert_eq!(rows[0]["title"], "Other Show 1400");
+        assert!(rows.iter().all(|row| row["title"] != "The Show Itself"));
+    }
+
+    /// A canonical record persisted at the ten-cast cap does not answer a
+    /// synthetic open: `synthetic_cached_row` declines it (the live branch
+    /// rebuilds it wide), while the same record marked wide answers again.
+    #[test]
+    fn a_synthetic_cached_row_declines_a_record_kept_at_the_ten_cast_cap() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let record = |cast_wide: bool| Enrichment {
+            tmdb_id: 603,
+            header: Some(TitleHeader {
+                title: "The Matrix".into(),
+                ..Default::default()
+            }),
+            roles: Some(json!([{"tag": "Keanu Reeves"}])),
+            related: Some(RelatedSource::Movies(Vec::new())),
+            videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+            score_fetched: true,
+            cast_wide,
+            ..Default::default()
+        };
+        shim.enrich.insert("movie", "tmdb:603", record(false));
+        assert!(
+            shim.synthetic_cached_row(rk, "movie", 603).is_none(),
+            "a narrow-cast record is declined so the live branch rebuilds it wide"
+        );
+        shim.enrich.insert("movie", "tmdb:603", record(true));
+        let row = shim
+            .synthetic_cached_row(rk, "movie", 603)
+            .expect("a wide record answers from disk");
+        assert_eq!(row["Role"][0]["tag"], "Keanu Reeves");
     }
 
     /// A synthetic (related) key's shelf answers from the enrichment its item read
@@ -15075,6 +15454,7 @@ mod enrich_cache_tests {
                 related: Some(RelatedSource::Movies(Vec::new())),
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -15200,6 +15580,7 @@ mod enrich_cache_tests {
                 related: Some(RelatedSource::Shows(Vec::new())),
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -15222,6 +15603,7 @@ mod enrich_cache_tests {
             Enrichment {
                 tmdb_id: 604,
                 roles: Some(json!([{"tag": "Partial Actor", "thumb": "https://image.tmdb.org/t/p/w185/p.jpg"}])),
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -15240,6 +15622,7 @@ mod enrich_cache_tests {
                 related: Some(RelatedSource::Movies(Vec::new())),
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -15273,6 +15656,7 @@ mod enrich_cache_tests {
                 collection_ref: Some(saga()),
                 collection: Some(parts()),
                 score_fetched: true,
+                cast_wide: true,
                 header: Some(TitleHeader {
                     title: "The Matrix".into(),
                     ..Default::default()
@@ -15646,6 +16030,7 @@ mod enrich_cache_tests {
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score: Some(8.7),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -15739,6 +16124,7 @@ mod enrich_cache_tests {
                 }),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -15789,6 +16175,7 @@ mod enrich_cache_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -15832,6 +16219,7 @@ mod enrich_cache_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -15864,6 +16252,7 @@ mod enrich_cache_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -15914,6 +16303,7 @@ mod enrich_cache_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -15962,6 +16352,7 @@ mod enrich_cache_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -16015,6 +16406,7 @@ mod enrich_cache_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -16047,6 +16439,7 @@ mod enrich_cache_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -16093,6 +16486,7 @@ mod enrich_cache_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Shows(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -16388,6 +16782,7 @@ mod enrich_cache_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -16573,6 +16968,7 @@ mod enrich_cache_tests {
                 }),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -17936,6 +18332,7 @@ mod playback_regressions {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -18407,6 +18804,7 @@ mod rating_tests {
             videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
             score: Some(8.4),
             score_fetched: true,
+            cast_wide: true,
             ..Default::default()
         });
         shim.enrich_row(rk, &mut row);
@@ -19381,6 +19779,7 @@ mod poster_provider_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -21130,6 +21529,7 @@ mod continue_watching_paging_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -21200,6 +21600,7 @@ mod continue_watching_paging_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -21252,6 +21653,7 @@ mod continue_watching_paging_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Shows(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -21312,6 +21714,7 @@ mod continue_watching_paging_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Shows(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -21367,6 +21770,7 @@ mod continue_watching_paging_tests {
                 videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
                 related: Some(RelatedSource::Movies(Vec::new())),
                 score_fetched: true,
+                cast_wide: true,
                 ..Default::default()
             },
         );
@@ -23584,6 +23988,20 @@ mod trailer_tests {
                     type_: "Trailer".into(),
                     ..Default::default()
                 },
+                TmdbVideo {
+                    key: "CCCCCCCCCCC".into(),
+                    name: "A Scene Clip".into(),
+                    site: "YouTube".into(),
+                    type_: "Clip".into(),
+                    ..Default::default()
+                },
+                TmdbVideo {
+                    key: "DDDDDDDDDDD".into(),
+                    name: "Making Of".into(),
+                    site: "YouTube".into(),
+                    type_: "Featurette".into(),
+                    ..Default::default()
+                },
             ],
         };
         let rk = RatingKey(TMDB_SHOW_KEY_BASE.0 + 1396);
@@ -23596,6 +24014,88 @@ mod trailer_tests {
         // the details-in-hand path, so check the row shape directly.
         assert_eq!(trailer_extras(rk, &candidates)["Video"][0]["title"], "Official Trailer");
         assert_eq!(rows.len(), 0, "no TMDB key/meta in this test: nothing to resolve");
+    }
+
+    /// An addon that files a clip (or featurette) under its trailer list, with
+    /// the kind spelled in the entry's `type`, must not put a clip tile on the
+    /// shelf; untyped entries and Trailer/Teaser entries keep the old trust.
+    #[test]
+    fn an_addon_typed_clip_never_reaches_the_trailer_shelf() {
+        let (shim, parent) = parent_with_trailer();
+        let shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.metas.insert(
+            "movie",
+            "tt9990001",
+            Arc::new(Meta {
+                id: "tt9990001".into(),
+                type_: "movie".into(),
+                name: "Trailer Host".into(),
+                trailer_streams: vec![
+                    json!({"name": "Scene Clip", "ytId": "AAAAAAAAAAA", "type": "Clip"}),
+                    json!("https://www.youtube.com/watch?v=BBBBBBBBBBB"),
+                ],
+                trailers: vec![
+                    json!({"source": "CCCCCCCCCCC", "type": "Clip"}),
+                    json!({"source": "DDDDDDDDDDD", "type": "Featurette"}),
+                    json!({"source": "EEEEEEEEEEE", "type": "Trailer"}),
+                    json!({"source": "FFFFFFFFFFF", "type": "Teaser"}),
+                ],
+                ..Default::default()
+            }),
+        );
+        let shim = Arc::new(shim);
+        let candidates = shim.trailer_candidates_from_videos(parent, None);
+        let ids: Vec<&str> = candidates.iter().map(|c| c.youtube_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["BBBBBBBBBBB", "EEEEEEEEEEE", "FFFFFFFFFFF"],
+            "typed clips/featurettes dropped, untyped + Trailer + Teaser kept"
+        );
+        // The meta_candidates loop (the detail-open picker) applies the same rule.
+        let meta_ids: Vec<String> = shim
+            .meta_candidates("movie", "tt9990001")
+            .iter()
+            .map(|c| c.youtube_id.clone())
+            .collect();
+        assert_eq!(meta_ids, vec!["BBBBBBBBBBB", "EEEEEEEEEEE", "FFFFFFFFFFF"]);
+    }
+
+    /// The IMDb-fallback loop is the third place addon entries become
+    /// candidates; a typed clip filed on the IMDb-keyed meta is dropped there
+    /// too, while its typed trailer still answers.
+    #[test]
+    fn an_imdb_fallback_typed_clip_never_reaches_the_trailer_shelf() {
+        let (shim, parent) = parent_with_trailer();
+        let shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.metas.insert(
+            "movie",
+            "tt9990001",
+            Arc::new(Meta {
+                id: "tt9990001".into(),
+                type_: "movie".into(),
+                name: "Trailer Host".into(),
+                imdb_id: Some("tt8880001".into()),
+                ..Default::default()
+            }),
+        );
+        shim.metas.insert(
+            "movie",
+            "tt8880001",
+            Arc::new(Meta {
+                id: "tt8880001".into(),
+                type_: "movie".into(),
+                name: "Trailer Host".into(),
+                trailers: vec![
+                    json!({"source": "AAAAAAAAAAA", "type": "Clip"}),
+                    json!({"source": "BBBBBBBBBBB", "type": "Trailer"}),
+                ],
+                ..Default::default()
+            }),
+        );
+        let shim = Arc::new(shim);
+        let candidates = shim.trailer_candidates(parent, true);
+        let ids: Vec<&str> = candidates.iter().map(|c| c.youtube_id.as_str()).collect();
+        assert_eq!(ids, vec!["BBBBBBBBBBB"]);
     }
 
     #[test]

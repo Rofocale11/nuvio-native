@@ -620,6 +620,15 @@ impl TmdbClient {
         Ok(response.results)
     }
 
+    /// One numbered page of `GET /movie/{id}/recommendations` (20 a page).
+    /// The details append only ever carries page 1, which a franchise can
+    /// almost entirely fill — the Related shelf's top-up walks pages 2+ when
+    /// page 1 leaves it short of non-members.
+    pub fn recommendations_page(&self, movie_id: u64, page: u32) -> Result<Vec<TmdbMovie>> {
+        let response: TmdbRecommendations = self.get(&format!("/movie/{movie_id}/recommendations?page={page}"))?;
+        Ok(response.results)
+    }
+
     pub fn movie_external_ids(&self, id: u64) -> Result<Option<String>> {
         let response: ExternalIdsResponse = self.get(&format!("/movie/{id}/external_ids"))?;
         Ok(trimmed_imdb_id(&response))

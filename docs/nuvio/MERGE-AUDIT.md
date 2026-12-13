@@ -10,6 +10,24 @@ audit rotation.
 Worktree branch `merge/upstream-2026-12-07`, merge commit `efe626363`. Product-branch landing
 commit: `0cdbe4697` (the squash), with `9fb67a843` recording upstream as an ancestor.
 
+## Related dedup-before-cap, Cast 20, trailer kinds (current tree)
+
+Fork work layered on the merge, all in fork-owned shim code (`pmsshim/src/shim_pms.rs`,
+`pmsshim/src/shim_store.rs`): the More Like This hub removes the page's own collection
+members (and the page itself) from TMDB's recommendations before its up-to-ten cap, on both
+the persisted-enrichment and fresh paths, so franchise titles fill the shelf (a movie shelf
+page 1 still leaves short tops up from TMDB recommendations pages 2–3 via the fork-only
+`TmdbClient::recommendations_page` in `stremio/src/addons_tmdb.rs`, persisted back on the
+cached path by `EnrichCache::remember_related_movies`; shows have no top-up, and a failed
+collection or page fetch degrades to a shorter shelf); TMDB cast is kept at twenty billed
+names on both row builders, with `Enrichment::cast_wide` joining `is_complete` so rows
+persisted at the old ten-cap refresh once, and `synthetic_cached_row` declining a narrow
+record so synthetic opens converge too; addon-supplied trailer entries are held to
+Trailer/Teaser when they name a `type` (`addon_video_wanted`), closing the Clip leak the
+TMDB list never had. The one upstream-owned surface a merge must re-apply (recorded here):
+`ci/list-caps.ini` — the `related_hub`, `set_roles` and `tmdb_details_row` reach-cap reasons
+updated to the dedup-before-cap up-to-ten and the twenty-credit cast.
+
 ## Home catalogues (current tree)
 
 Fork work layered on the merge: Settings > Home catalogues shows or hides each addon

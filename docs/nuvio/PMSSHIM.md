@@ -320,13 +320,33 @@ hot tier only, rows past it stay in redb under the store's 50 MiB budget and `ge
 them back (republishing into RAM) instead of refetching; boot loads only the newest rows into
 RAM (`MetaCache::open_with_store`/`EnrichCache::open_with_store`, `get()` read-through guarded
 by a purge generation so an in-flight snapshot cannot resurrect a purged row). Enrichment is refreshed if an older
-row lacks the related shelf, the raw videos, or the TMDB vote (`Enrichment::is_complete`: a row
-written before the vote was kept has `score_fetched` false and refreshes once, while a
-fetched-without-vote row is complete and never refetches per open). Single-flight gates prevent a
+row lacks the related shelf, the raw videos, the TMDB vote, or a wide-cast keep
+(`Enrichment::is_complete`: a row written before the vote was kept has `score_fetched` false
+and refreshes once, a row written while cast was capped at ten has `cast_wide` false and
+refreshes once, while a fetched-without-vote row is complete and never refetches per open).
+Cast is kept at twenty billed names (`set_roles`; the synthetic detail row applies the same
+cap, and the addon-only `tags` path was already twenty). A narrow persisted record also does
+not answer a synthetic open — `synthetic_cached_row` declines `cast_wide: false` records so
+the live branch rebuilds them wide — and the play-read cast fill takes the budgeted fetch
+path for one. Single-flight gates prevent a
 prefetch and the click that warmed it from issuing two addon/TMDB fetches (`shim_flight.rs:1-25`;
 `shim_pms.rs:8415`). TMDB is used **only** on detail pages and their children: cast, title logo,
 landscape `art`, trailers, More Like This, franchise collections and the audience score
 (`TMDB.md:83-101`).
+
+The Related shelf holds **up to ten titles after de-duplication**: the page's own collection
+members (and the page itself) are removed from TMDB's recommendations before the ten-cap, on
+both the persisted-enrichment path and the fresh path, so a franchise title does not shrink to
+the handful of non-members that happened to land in TMDB's first ten. Page 1 alone can still
+leave a movie shelf short (14 of Casino Royale's first 20 recommendations are Bond films), so
+it tops up from TMDB's recommendations pages 2–3 (`top_up_related_movies`,
+`TmdbClient::recommendations_page`); fetched pages are remembered in the persisted related
+list on the cached path (the fresh path runs before any row exists to append to, so a
+first-ever open can pay pages 2–3 twice). Still short when TMDB's first sixty recommendations
+hold fewer than ten non-members, when a page fetch fails (the walk stops there rather than
+erroring), when TMDB is unconfigured, or when the collection itself could not be fetched and
+only the page itself is excluded. Shows get the own-title exclusion before the cap but no
+top-up. (The app's `related_rows` still dedups by ratingKey as a second belt.)
 
 Related and franchise-shelf cards are rendered from **TMDB alone**: `tmdb_recommendation_row` /
 `tmdb_show_recommendation_row` build each card from the TMDB answer the route already holds and never

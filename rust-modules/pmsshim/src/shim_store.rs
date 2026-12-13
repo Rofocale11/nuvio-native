@@ -2887,6 +2887,13 @@ pub struct Enrichment {
     /// related shelf — while a fetched-without-vote row (`score_fetched`, no score) is
     /// complete and never refetches on every open.
     pub score_fetched: bool,
+    /// Whether this fetch kept cast at the wide cap (20 billed). Rows written
+    /// while the cap was 10 deserialize with this `false` (the container
+    /// default), so the detail read treats them as incomplete and refreshes
+    /// once — the same one-time convergence `score_fetched` gave the vote.
+    /// A fetch TMDB answered with no cast still sets it: the cap was applied,
+    /// there was simply nobody to keep.
+    pub cast_wide: bool,
     /// The display header for the canonical-record detail build (`None` on rows
     /// written before it was kept — those refresh once and gain one).
     pub header: Option<TitleHeader>,
@@ -2907,10 +2914,11 @@ impl Enrichment {
     }
 
     /// Whether this row answers a detail open without another TMDB fetch: the related shelf
-    /// and the raw videos are kept, and the vote was asked for at least once (see
-    /// `score_fetched` for why a voteless answer still counts as complete).
+    /// and the raw videos are kept, the vote was asked for at least once (see
+    /// `score_fetched` for why a voteless answer still counts as complete), and the cast
+    /// was kept at the wide cap (see `cast_wide`).
     pub fn is_complete(&self) -> bool {
-        self.related.is_some() && self.videos.is_some() && self.score_fetched
+        self.related.is_some() && self.videos.is_some() && self.score_fetched && self.cast_wide
     }
 }
 
@@ -3222,6 +3230,43 @@ impl EnrichCache {
         let mut updated = (*current).clone();
         updated.collection = Some(parts.clone());
         self.insert(type_, id, updated);
+    }
+
+    /// Append recommendation pages the Related shelf fetched to top a
+    /// franchise-short shelf up to ten (see `related_hub`), so the next open
+    /// builds the shelf from disk again instead of paying the extra pages on
+    /// every visit. Ids already kept are not duplicated, and a call that
+    /// appends nothing writes nothing. Only the cached related path persists
+    /// this way — the fresh path runs before any row exists to append to.
+    ///
+    /// Accepted race: a concurrent `enrich_row` insert carrying a page-1-only
+    /// related list can land after this append and overwrite it (the same
+    /// clone-insert window `remember_collection` already lives with). That
+    /// costs one re-top-up on a later open; no wrong shelf is ever served
+    /// from it, because the cached path re-derives survivors on every read.
+    pub fn remember_related_movies(
+        self: &Arc<Self>,
+        type_: &str,
+        id: &str,
+        extra: &[plx_stremio::addons_tmdb::TmdbMovie],
+    ) {
+        let Some(current) = self.get(type_, id) else { return };
+        if !matches!(&current.related, Some(RelatedSource::Movies(_))) {
+            return;
+        }
+        let mut updated = (*current).clone();
+        let mut appended = false;
+        if let Some(RelatedSource::Movies(list)) = updated.related.as_mut() {
+            for movie in extra {
+                if !list.iter().any(|kept| kept.id == movie.id) {
+                    list.push(movie.clone());
+                    appended = true;
+                }
+            }
+        }
+        if appended {
+            self.insert(type_, id, updated);
+        }
     }
 
     /// Forget everything — the addon set changed, so a type and id may now name other content.
@@ -3913,8 +3958,19 @@ mod tests {
             "related": {"Movies": []},
             "videos": {"results": []},
             "score_fetched": true,
+            "cast_wide": true,
         })).unwrap();
         assert!(fetched.is_complete(), "fetched-without-vote is complete, not a refetch loop");
+        // A pre-wide-cast row (the same shape, minus `cast_wide`) is incomplete
+        // the same way a pre-vote row is: it refreshes once and gains cast 11..20.
+        let narrow: Enrichment = serde_json::from_value(serde_json::json!({
+            "tmdb_id": 157336,
+            "related": {"Movies": []},
+            "videos": {"results": []},
+            "score_fetched": true,
+        })).unwrap();
+        assert!(!narrow.cast_wide);
+        assert!(!narrow.is_complete(), "a pre-wide-cast row refreshes once");
     }
 
     #[test]

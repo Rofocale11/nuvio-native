@@ -50,6 +50,13 @@ ordered, de-duplicated list of `(youtube_id, title)`:
 **`MAX_TRAILERS = 12`**. `push_candidate` dedupes by id. `docs/nuvio/MERGE-AUDIT-HISTORY.md` records why
 the enrichment-cache read is a fork edit.
 
+Addon-supplied entries are held to the same kinds rule (`addon_video_wanted`): an entry that
+names its `type` reaches the shelf only as a Trailer or Teaser — a `Clip`, `Featurette` or
+behind-the-scenes entry filed under an addon's trailer list is dropped. An entry with no
+`type` keeps the old trust (the `trailer_streams`/`trailers` field it arrived in already
+promised a trailer). TMDB's own list never admits those kinds either: a title typically has
+1–5 TMDB trailers against a long tail of scene clips, and the shelf is a trailer shelf.
+
 ## 2. Keys and Part ids
 
 | Value | Rule | Where |
