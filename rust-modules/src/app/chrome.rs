@@ -70,6 +70,10 @@ pub(crate) struct ChromeSnapshot {
     live_tv: bool,
     labels_generation: u32,
     profile_generation: Option<u32>,
+    // Fork Nuvio: the Nuvio profiles snapshot generation the chip was last built from. A
+    // rename/avatar change in Settings lands there, not in a profile switch (which is what
+    // `profile_generation` tracks), so the chip watches both.
+    profiles_generation: Option<u64>,
     session_watch: plx_plex::plex::session::VisibleSessionWatch,
     faces: Vec<TabFace>,
     pub(crate) keys: Vec<u32>,
@@ -149,14 +153,41 @@ impl ChromeSnapshot {
         }
         let generation = captured.map_or_else(plx_plex::plex::session::current_gen, |(profile, _)| profile.generation);
         let session_changed = captured.is_none() && self.session_watch.changed();
+        // Fork Nuvio: a Settings rename/avatar landing moves only the profiles snapshot.
+        let profiles_generation = plx_plex::plex::nuvio_profiles::generation();
+        let profiles_changed = self.profiles_generation != Some(profiles_generation);
+        self.profiles_generation = Some(profiles_generation);
         let mut profile_changed = false;
-        if self.profile_generation != Some(generation) || session_changed {
+        if self.profile_generation != Some(generation) || session_changed || profiles_changed {
             let current = captured.map_or_else(plx_plex::plex::session::current, |(profile, _)| profile.user.clone());
-            let account = if let Some((_, saved)) = captured { saved.account(current.as_ref()) }
-                else { plx_plex::plex::session::peek().account(current.as_ref()) };
-            self.thumb = current.map(|user| user.thumb).unwrap_or_default();
-            self.label = plx_screens::account_menu::chip_label(&account);
-            self.initial_text = account.name.as_deref().and_then(|name| name.chars().next())
+            let peeked = captured.is_none().then(plx_plex::plex::session::peek);
+            let saved: &plx_plex::plex::session::Session = match captured {
+                Some((_, saved)) => saved,
+                None => peeked.as_deref().unwrap(),
+            };
+            let account = saved.account(current.as_ref());
+            // Fork Nuvio: the seated profile's published record is built at sign-in/switch
+            // time, so it cannot know a rename made since. The profiles snapshot holds the
+            // account's current name/avatar for the seated slot — display only; identity and
+            // credentials stay the published record's. A faulted roster fetch publishes an
+            // empty snapshot, so fall back to the persisted tile (kept current by the
+            // snapshot sync) instead of reverting to the published record's face.
+            let mut display_name = account.name.clone();
+            let mut thumb = current.as_ref().map(|user| user.thumb.clone()).unwrap_or_default();
+            if let Some(user) = &current {
+                if let Some(row) = plx_plex::plex::nuvio_profiles::profile_for_uuid(&user.uuid) {
+                    if !row.name.is_empty() { display_name = Some(row.name.clone()); }
+                    thumb = row.avatar_url.clone();
+                } else if let Some(tile) = saved.home_users.iter().find(|u| u.uuid == user.uuid) {
+                    if !tile.title.is_empty() { display_name = Some(tile.title.clone()); }
+                    thumb = tile.thumb.clone();
+                }
+            }
+            self.thumb = thumb;
+            self.label = plx_screens::account_menu::chip_label(&plx_plex::plex::session::Account {
+                name: display_name.clone(), signed_in: account.signed_in, can_switch: account.can_switch,
+            });
+            self.initial_text = display_name.as_deref().and_then(|name| name.chars().next())
                 .map(|c| c.to_uppercase().to_string()).unwrap_or_default();
             self.profile_generation = Some(generation);
             profile_changed = true;
@@ -555,6 +586,55 @@ mod tests {
         assert_eq!(snapshot.widths, no_tv_widths);
         assert_eq!(snapshot.labels().generation, tv_generation.wrapping_add(1));
         assert_eq!(snapshot.tabs_generation, Some(directory.view().tabs_gen()));
+    }
+
+    // Fork Nuvio: a rename/avatar change in Settings > Who's watching? lands in the profiles
+    // snapshot, not in a profile switch — the chip must follow it without a restart.
+    #[test]
+    fn the_chip_follows_a_profile_rename_without_a_profile_switch() {
+        let _serial = plx_base::testlock::serial();
+        // The snapshot is process-global: restore it on exit or later tests inherit this roster.
+        let saved_profiles = plx_plex::plex::nuvio_profiles::profiles();
+        let saved_avatars = plx_plex::plex::nuvio_profiles::avatars();
+        let directory = directory(&[SecKind::Movie]);
+        let saved = plx_plex::plex::session::Session {
+            home_users: vec![plx_plex::plex::session::HomeUserRef {
+                uuid: "nuvio-profile-1".into(), title: "Renamed".into(), thumb: "new.png".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let profile = plx_plex::plex::session::CurrentProfile {
+            user: Some(plx_plex::plex::session::UserRef {
+                uuid: "nuvio-profile-1".into(), title: "Old".into(), thumb: "old.png".into(),
+                ..Default::default()
+            }),
+            generation: 7, stamp: String::new(),
+        };
+        let captured = Some((&profile, &saved));
+        let measure = &plx_ui::fixture::FixtureMeasure;
+        let row = |name: &str, url: &str| plx_plex::plex::nuvio_profiles::ProfileView {
+            profile_index: 1, name: name.into(), avatar_url: url.into(), ..Default::default()
+        };
+        plx_plex::plex::nuvio_profiles::publish_for_test(vec![row("Renamed", "new.png")], vec![]);
+        let mut snapshot = ChromeSnapshot::default();
+        snapshot.refresh_with_profile(measure, directory.view(), false, captured);
+        assert_eq!(snapshot.profile().thumb, "new.png", "the chip wears the avatar the account holds now");
+        assert_eq!(snapshot.profile().name.to_str().unwrap(), "Renamed", "the chip names the profile it now is");
+        assert_eq!(snapshot.profile().initial.to_str().unwrap(), "R");
+
+        plx_plex::plex::nuvio_profiles::publish_for_test(vec![row("Second", "second.png")], vec![]);
+        snapshot.refresh_with_profile(measure, directory.view(), false, captured);
+        assert_eq!(snapshot.profile().thumb, "second.png", "a later snapshot landing re-presents the chip");
+        assert_eq!(snapshot.profile().name.to_str().unwrap(), "Second");
+
+        // A faulted fetch publishes an empty snapshot: the chip falls back to the persisted
+        // tile (kept current by the snapshot sync) instead of reverting to the published face.
+        plx_plex::plex::nuvio_profiles::publish_for_test(vec![], vec![]);
+        snapshot.refresh_with_profile(measure, directory.view(), false, captured);
+        assert_eq!(snapshot.profile().thumb, "new.png", "the tile backs the chip when the snapshot is empty");
+        assert_eq!(snapshot.profile().name.to_str().unwrap(), "Renamed");
+        plx_plex::plex::nuvio_profiles::publish_for_test(saved_profiles, saved_avatars);
     }
 
     #[test]

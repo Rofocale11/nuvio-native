@@ -335,7 +335,10 @@ impl plx_plex::plex::nuvio::AddonControl for Ctl {
                 .is_some_and(|old| old != fp.as_bytes());
             if changed {
                 plx_base::eventlog::log("nuvio: addon sync — cloud set changed, reloading");
-                shim.account.load_profile(None);
+                // The seated profile, not the first: `load_profile(None)` here reinstalled
+                // profile 1's set on a secondary profile, so Sync could never apply a
+                // share-main-addons flip made account-side.
+                shim.account.reload_seated_profile();
             } else {
                 plx_base::eventlog::log("nuvio: addon sync — unchanged, refreshing catalogs");
                 shim.refresh_catalogs();

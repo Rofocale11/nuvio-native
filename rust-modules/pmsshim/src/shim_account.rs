@@ -24,8 +24,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Receives a profile's addon set when the user picks it in the who's-watching picker. The app
-/// persists it and swaps it into the running backend.
-pub type AddonSink = Arc<dyn Fn(plx_stremio::addons::AddonSet) + Send + Sync>;
+/// persists it and swaps it into the running backend, and reports whether the durable persist
+/// landed: the load worker stamps the account fingerprint only on `true`, so a failed persist
+/// leaves the stored baseline stale and the next boot/Sync probe re-resolves the set instead
+/// of blessing the borrowed durable file forever.
+pub type AddonSink = Arc<dyn Fn(plx_stremio::addons::AddonSet) -> bool + Send + Sync>;
 
 /// Receives a nudge when a profile has been selected (the shim then merges the account's resume
 /// points into its local watch state).
@@ -430,6 +433,28 @@ impl Account {
         let session = self.fresh_session()?;
         let pid = self.profile_id(&session).ok()?;
         plx_stremio::nuvio::addons_fingerprint(&session, &pid).ok()
+    }
+
+    /// Reload the profile the shim currently has seated, instead of the account's first
+    /// profile. The boot/Sync fingerprint probes and the *Share main addons* save check call
+    /// this: `load_profile(None)` resolves the first profile, so on a secondary profile
+    /// those probes reinstalled the main set and re-stamped the fingerprint with it, hiding
+    /// the account-side change from every later probe. With nothing seated yet (before the
+    /// first pick/sign-in resolves one) this is the first profile, exactly as
+    /// `load_profile(None)` does today.
+    pub fn reload_seated_profile(&self) {
+        // Snapshot the pid AND the generation in one hold, and gate the load's generation
+        // bump on it: a profile switch landing between this snapshot and the bump (the
+        // load path may spend seconds refreshing the session token first) must win, not
+        // be superseded by a stale seated reload installing the wrong profile's addons.
+        let (seated, generation) = {
+            let context = self.library.lock().unwrap_or_else(|e| e.into_inner());
+            (context.profile.clone(), context.generation)
+        };
+        match seated {
+            Some(pid) => self.load_profile_gated(Some(&pid), Some(generation)),
+            None => self.load_profile_gated(None, Some(generation)),
+        }
     }
 
     /// The account's subtitle language (`defaultSubtitleLanguage`: the picker's 2-letter code, as
@@ -1001,8 +1026,11 @@ impl Account {
     fn user_profile(&self, req: &Request) -> Response {
         match req.method.as_str() {
             "GET" => {
-                let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
+                // Snapshot the index BEFORE taking `prefs`: `active_index` locks `library`,
+                // and the seat now holds library across its prefs assignment (write ->
+                // library -> prefs) — this was the last prefs->library nested edge.
                 let index = self.active_index();
+                let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
                 Response::json(&json!({
                     "id": index, "uuid": shim_profiles::uuid(index), "title": "Nuvio Native", "email": "",
                     "thumb": "", "authToken": self.token,
@@ -1188,6 +1216,13 @@ impl Account {
     /// Fetch a profile's addons (the first profile when `None`) and hand them to the sink, off the
     /// request: manifests are fetched per addon.
     pub fn load_profile(&self, profile: Option<&str>) {
+        self.load_profile_gated(profile, None);
+    }
+
+    /// [`load_profile`](Self::load_profile) with an optional generation gate on the bump:
+    /// when `expected_generation` is `Some`, the load abandons itself if the library
+    /// generation moved since the caller snapshotted it (a newer load owns the context).
+    fn load_profile_gated(&self, profile: Option<&str>, expected_generation: Option<u64>) {
         let Some(session) = self.fresh_session() else {
             plx_stremio::nuvio::log_account_event("nuvio: profile load skipped — no account session");
             return;
@@ -1207,6 +1242,11 @@ impl Account {
         // Mark unresolved immediately, so no request can retain the previous profile's library.
         let generation = {
             let mut context = library.lock().unwrap_or_else(|e| e.into_inner());
+            if expected_generation.is_some_and(|expected| context.generation != expected) {
+                plx_stremio::nuvio::log_account_event(
+                    "nuvio: seated reload skipped — the profile changed while it was queued");
+                return;
+            }
             context.generation = context.generation.wrapping_add(1);
             context.profile = profile.clone();
             context.cached = None;
@@ -1304,26 +1344,60 @@ fn run_profile_load(
     // blob. Both calls are network-bound and run before any store lock is taken.
     if switching { sync_settings_out(&session, previous, &prefs); }
     let incoming = sync_settings_in(&session, index, switching, &prefs);
+    if !seat_loaded_prefs(&session, &pid, generation, incoming, &library, &prefs, &write_lock, store.as_deref()) {
+        return;
+    }
+    activate_loaded_profile(
+        store.as_deref(), &library, generation, index, explicit, &prefs, &sink, watch_sink, hold_arm,
+        || plx_stremio::nuvio::addons(&session, &pid),
+    );
+}
+
+/// Seat a resolved profile: publish its id as the active one, replace the in-memory prefs
+/// with the pulled blob (or keep the current ones when the pull faulted), and persist the
+/// session document. Returns `false` when this load was superseded (a newer load owns the
+/// library context) and must install nothing.
+///
+/// The write lock is the same one `write_prefs` takes: a preference saved while the profile
+/// resolves must not be overwritten by a snapshot taken before it.
+///
+/// **Lock order is write-then-library, matching `write_prefs`/`try_save`, and neither guard
+/// outlives this fn.** The write lock is taken FIRST — taking `library` and then waiting
+/// for the write lock deadlocked against a prefs save (reproduced on the host by
+/// `a_profile_seat_and_a_prefs_save_cannot_deadlock_on_lock_order`, and seen live on the TV
+/// as load workers parked with no fetch in flight). The library guard is then held across
+/// the generation recheck, the profile publication, the prefs assignment and the durable
+/// save, so a switch or sign-out landing mid-seat cannot be overwritten by this load's
+/// snapshot; both guards drop on return, before the caller fetches manifests (holding the
+/// write lock across the fetch parked every later reload and prefs save behind the
+/// slowest manifest).
+#[allow(clippy::too_many_arguments)]
+fn seat_loaded_prefs(
+    session: &plx_stremio::nuvio::Session,
+    pid: &str,
+    generation: u64,
+    incoming: Option<serde_json::Map<String, Value>>,
+    library: &Arc<Mutex<LibraryContext>>,
+    prefs: &Arc<Mutex<AccountPrefs>>,
+    write_lock: &Arc<Mutex<()>>,
+    store: Option<&plx_nuvio_store::Store>,
+) -> bool {
+    let writing = write_lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut context = library.lock().unwrap_or_else(|e| e.into_inner());
-    if context.generation != generation { return; }
-    context.profile = Some(pid.clone());
-    // Same write lock as `write_prefs`: a preference saved while the profile resolves
-    // must not be overwritten by a snapshot taken before it.
-    let _writing = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    // A newer load may have superseded this one while it waited for the write lock: its
+    // seat already landed (or will), and this snapshot must touch nothing.
+    if context.generation != generation { return false; }
+    context.profile = Some(pid.to_string());
     let p = incoming
         .map(|m| AccountPrefs::from_map(&m))
         .unwrap_or_else(|| prefs.lock().unwrap_or_else(|e| e.into_inner()).clone());
     *prefs.lock().unwrap_or_else(|e| e.into_inner()) = p.clone();
-    if let Err(e) = save_session_file(store.as_deref(), Some(&session), Some(&pid), &p) {
+    if let Err(e) = save_session_file(store, Some(session), Some(pid), &p) {
         log_prefs_error(&e);
     }
-    // The sink's merge path pulls the account's resume points, which wants `library`:
-    // drop the guard first or the two deadlock.
     drop(context);
-    activate_loaded_profile(
-        store.as_deref(), &library, generation, index, &prefs, &sink, watch_sink, hold_arm,
-        || plx_stremio::nuvio::addons(&session, &pid),
-    );
+    drop(writing);
+    true
 }
 
 /// The profile id a sign-in prime pulls for: the cached one if the snapshot named one,
@@ -1442,6 +1516,10 @@ fn sync_settings_in(session: &plx_stremio::nuvio::Session, index: u32, fresh: bo
 /// the shim's hold defers its release until that pull finishes: the first paint then
 /// carries the merged Continue Watching instead of painting durable rows and repainting
 /// when the merge lands. Arming is a no-op when no hold is up.
+///
+/// `explicit` marks a load the viewer (or a seated reload) asked for by slot, as opposed to
+/// the implicit first-profile load: only an explicit load installs an empty resolved set
+/// (see the branch below).
 // Eight injected seams, each graded by the tests below; bundling them into a struct
 // would hide the ordering this fn exists to pin.
 #[allow(clippy::too_many_arguments)]
@@ -1450,6 +1528,7 @@ fn activate_loaded_profile<F>(
     library: &Mutex<LibraryContext>,
     generation: u64,
     index: u32,
+    explicit: bool,
     prefs: &Mutex<AccountPrefs>,
     sink: &AddonSink,
     watch_sink: Option<WatchSink>,
@@ -1480,10 +1559,10 @@ fn activate_loaded_profile<F>(
         // remember the ACCOUNT's addon fingerprint BEFORE local enable/disable
         // overrides are applied. The boot probe reads the account's rows and must compare like
         // with like, or a viewer's local toggle would force a full account re-fetch every launch.
+        // Computed now, stamped only after the sink reports its durable persist landed:
+        // stamping first blessed a set whose file write failed, and the boot probe then
+        // compared equal against the stale durable set forever.
         let account_fp = plx_stremio::nuvio::addon_set_fingerprint(&addons);
-        if let Some(store) = store {
-            let _ = store.put(plx_nuvio_store::Table::InstallPrefs, "account_addons_fp", account_fp.as_bytes());
-        }
         let mut set = plx_stremio::addons::AddonSet { addons };
         if !set.addons.is_empty() {
             // Apply session-scoped enable/disable overrides from the session document. The same
@@ -1494,13 +1573,46 @@ fn activate_loaded_profile<F>(
                 .addon_overrides_map();
             crate::shim_backend::apply_addon_overrides(&mut set, &overrides);
             plx_stremio::nuvio::log_account_event("nuvio: profile addons installed");
+            // Re-check immediately before arming/installing: a newer load that completed
+            // its whole fetch in the gap above owns the backend now.
+            if library.lock().unwrap_or_else(|e| e.into_inner()).generation != generation {
+                return;
+            }
             if !armed {
                 if let Some(arm) = &arm {
                     arm();
                 }
                 armed = true;
             }
-            sink(set);
+            if sink(set) {
+                if let Some(store) = store {
+                    let _ = store.put(plx_nuvio_store::Table::InstallPrefs, "account_addons_fp", account_fp.as_bytes());
+                }
+            }
+        } else if explicit {
+            // An explicit load (a profile pick, or a seated reload after a *Share main
+            // addons* flip) resolved the account's real set and it is empty: installing the
+            // empty set is what clears the borrowed set and its catalogues. Installing
+            // nothing left the previous profile's addons live indefinitely. An implicit
+            // first load keeps the boot set standing (below) — a transient empty answer
+            // there must not wipe a warm install, and its fingerprint probe re-resolves
+            // once the backend answers again.
+            plx_stremio::nuvio::log_account_event(
+                "nuvio: profile addons empty — installing the empty set");
+            if library.lock().unwrap_or_else(|e| e.into_inner()).generation != generation {
+                return;
+            }
+            if !armed {
+                if let Some(arm) = &arm {
+                    arm();
+                }
+                armed = true;
+            }
+            if sink(set) {
+                if let Some(store) = store {
+                    let _ = store.put(plx_nuvio_store::Table::InstallPrefs, "account_addons_fp", account_fp.as_bytes());
+                }
+            }
         } else {
             plx_stremio::nuvio::log_account_event(
                 "nuvio: profile addons empty — no addon set installed");
@@ -1991,13 +2103,13 @@ mod tests {
         let library = Mutex::new(LibraryContext { profile: Some("1".into()), generation: 7, cached: None, ..Default::default() });
         let prefs = Mutex::new(AccountPrefs::default());
         let sink_order = Arc::clone(&order);
-        let sink: AddonSink = Arc::new(move |_set| sink_order.lock().unwrap().push("addons"));
+        let sink: AddonSink = Arc::new(move |_set| { sink_order.lock().unwrap().push("addons"); true });
         let watch_order = Arc::clone(&order);
         let watch: WatchSink = Arc::new(move |_| watch_order.lock().unwrap().push("watch"));
         let arm_order = Arc::clone(&order);
         let arm: HoldArm = Arc::new(move || arm_order.lock().unwrap().push("arm"));
 
-        activate_loaded_profile(None, &library, 7, 1, &prefs, &sink, Some(watch), Some(arm), || Ok(vec![test_addon()]));
+        activate_loaded_profile(None, &library, 7, 1, false, &prefs, &sink, Some(watch), Some(arm), || Ok(vec![test_addon()]));
 
         // Arm first: the sink's hold release is deferred until the pull that follows
         // this install finishes, so the first paint carries the merged CW.
@@ -2012,17 +2124,123 @@ mod tests {
         let library = Mutex::new(LibraryContext { profile: None, generation: 7, cached: None, ..Default::default() });
         let prefs = Mutex::new(AccountPrefs::default());
         let sink_order = Arc::clone(&order);
-        let sink: AddonSink = Arc::new(move |_set| sink_order.lock().unwrap().push("addons"));
+        let sink: AddonSink = Arc::new(move |_set| { sink_order.lock().unwrap().push("addons"); true });
         let watch_order = Arc::clone(&order);
         let watch: WatchSink = Arc::new(move |_| watch_order.lock().unwrap().push("watch"));
         let arm_order = Arc::clone(&order);
         let arm: HoldArm = Arc::new(move || arm_order.lock().unwrap().push("arm"));
 
-        activate_loaded_profile(None, &library, 7, 1, &prefs, &sink, Some(watch), Some(arm), || Ok(Vec::new()));
+        activate_loaded_profile(None, &library, 7, 1, false, &prefs, &sink, Some(watch), Some(arm), || Ok(Vec::new()));
 
         // Nothing installed, but the arm still fires before the pull so its finish
         // releases the hold instead of the watchdog.
         assert_eq!(*order.lock().unwrap(), ["arm", "watch"]);
+    }
+
+    /// The explicit twin of the test above: a pick (or a seated reload after *Share main
+    /// addons* turned off) that resolves an empty set installs that empty set through the
+    /// sink, arm first, so the borrowed set and its catalogues actually clear.
+    #[test]
+    fn an_explicit_empty_answer_installs_the_empty_set() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let installed = Arc::new(Mutex::new(Vec::new()));
+        let library = Mutex::new(LibraryContext { profile: Some("2".into()), generation: 7, cached: None, ..Default::default() });
+        let prefs = Mutex::new(AccountPrefs::default());
+        let sink_order = Arc::clone(&order);
+        let sink_installed = Arc::clone(&installed);
+        let sink: AddonSink = Arc::new(move |set: plx_stremio::addons::AddonSet| {
+            sink_installed.lock().unwrap().push(set.addons.len());
+            sink_order.lock().unwrap().push("addons");
+            true
+        });
+        let watch_order = Arc::clone(&order);
+        let watch: WatchSink = Arc::new(move |_| watch_order.lock().unwrap().push("watch"));
+        let arm_order = Arc::clone(&order);
+        let arm: HoldArm = Arc::new(move || arm_order.lock().unwrap().push("arm"));
+
+        activate_loaded_profile(None, &library, 7, 2, true, &prefs, &sink, Some(watch), Some(arm), || Ok(Vec::new()));
+
+        assert_eq!(*installed.lock().unwrap(), vec![0], "the empty set reaches the sink");
+        assert_eq!(*order.lock().unwrap(), ["arm", "addons", "watch"]);
+    }
+
+    /// **The seat must not invert the prefs save's lock order.** `write_prefs` takes the
+    /// write lock and then reads `library`; a profile load that holds `library` while it
+    /// waits for the write lock deadlocks against it — observed live on the TV as profile
+    /// load workers parked forever, no fetch in flight, the re-resolved addon set never
+    /// installed. Choreography: hold the write lock (the save has won it), start a seat,
+    /// then take the save's next step (read `library`) on a thread with a timeout. The seat
+    /// must complete once the write lock is released.
+    #[test]
+    fn a_profile_seat_and_a_prefs_save_cannot_deadlock_on_lock_order() {
+        let store = test_store();
+        let dir = temp_dir();
+        let account = super::Account::new(Some(store.clone()), Some(&dir), "tok");
+        {
+            let mut context = account.library.lock().unwrap_or_else(|e| e.into_inner());
+            context.profile = Some("2".into());
+            context.generation = 7;
+        }
+        let session = plx_stremio::nuvio::Session {
+            access_token: "tok".into(), refresh_token: String::new(),
+            user_id: "user".into(), expires_at_unix: 0,
+        };
+        // The prefs save wins the write lock first (its established order).
+        let writing = account.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        let loader_library = Arc::clone(&account.library);
+        let loader_prefs = Arc::clone(&account.prefs);
+        let loader_write_lock = Arc::clone(&account.write_lock);
+        let loader_store = Arc::clone(&store);
+        let loader_session = session.clone();
+        std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let seated = seat_loaded_prefs(
+                &loader_session, "2", 7, None,
+                &loader_library, &loader_prefs, &loader_write_lock, Some(loader_store.as_ref()),
+            );
+            let _ = done_tx.send(seated);
+        });
+        started_rx.recv().expect("the seat thread starts");
+        // Wait until the seat reaches its lock wait instead of a fixed sleep: on the old
+        // order it then holds `library` parked on the write lock (a stable state until we
+        // release the write lock below), so poll for exactly that. On the fixed order the
+        // seat waits holding nothing and the poll simply expires.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match account.library.try_lock() {
+                Ok(guard) => {
+                    drop(guard);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => break,
+            }
+        }
+        // The save's next step under the write lock: read the active profile id.
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
+        let writer_library = Arc::clone(&account.library);
+        std::thread::spawn(move || {
+            let context = writer_library.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = acquired_tx.send(());
+            drop(context);
+        });
+        if acquired_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            panic!("deadlock: the profile seat holds `library` while waiting for the write lock, \
+                inverting the prefs save's write-then-library order");
+        }
+        drop(writing);
+        let seated = done_rx.recv_timeout(Duration::from_secs(10))
+            .expect("the seat finishes once the write lock is released");
+        assert!(seated, "generation 7 is still current, so the seat lands");
+        assert_eq!(
+            account.library.lock().unwrap_or_else(|e| e.into_inner()).profile.as_deref(),
+            Some("2"),
+            "the seat published the loaded profile"
+        );
+        let doc = read_session_doc(Some(store.as_ref())).expect("the seat persisted the session document");
+        assert_eq!(doc["profile_id"].as_str(), Some("2"), "the durable document names the seated profile");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A newer profile load wins even when it lands before this worker fetches anything.
@@ -2032,11 +2250,11 @@ mod tests {
         let library = Mutex::new(LibraryContext { profile: None, generation: 8, cached: None, ..Default::default() });
         let prefs = Mutex::new(AccountPrefs::default());
         let sink_order = Arc::clone(&order);
-        let sink: AddonSink = Arc::new(move |_set| sink_order.lock().unwrap().push("addons"));
+        let sink: AddonSink = Arc::new(move |_set| { sink_order.lock().unwrap().push("addons"); true });
         let watch_order = Arc::clone(&order);
         let watch: WatchSink = Arc::new(move |_| watch_order.lock().unwrap().push("watch"));
 
-        activate_loaded_profile(None, &library, 7, 1, &prefs, &sink, Some(watch), None,
+        activate_loaded_profile(None, &library, 7, 1, false, &prefs, &sink, Some(watch), None,
             || -> plx_stremio::model::Result<Vec<plx_stremio::model::Addon>> {
                 panic!("a superseded load must not fetch")
             });
@@ -2052,12 +2270,12 @@ mod tests {
         let library = Arc::new(Mutex::new(LibraryContext { profile: Some("1".into()), generation: 7, cached: None, ..Default::default() }));
         let prefs = Mutex::new(AccountPrefs::default());
         let sink_order = Arc::clone(&order);
-        let sink: AddonSink = Arc::new(move |_set| sink_order.lock().unwrap().push("addons"));
+        let sink: AddonSink = Arc::new(move |_set| { sink_order.lock().unwrap().push("addons"); true });
         let watch_order = Arc::clone(&order);
         let watch: WatchSink = Arc::new(move |_| watch_order.lock().unwrap().push("watch"));
         let newer = Arc::clone(&library);
 
-        activate_loaded_profile(None, &library, 7, 1, &prefs, &sink, Some(watch), None, move || {
+        activate_loaded_profile(None, &library, 7, 1, false, &prefs, &sink, Some(watch), None, move || {
             newer.lock().unwrap().generation = 8;
             Ok(vec![test_addon()])
         });

@@ -463,7 +463,8 @@ pub(crate) fn boot() {
         let (backend, shim, path) = (addons, shim.clone(), addons_path.clone());
         shim.clone().account.set_sink(Arc::new(move |set: plx_stremio::AddonSet| {
             log(&format!("nuvio: account addons: {}", describe(&set)));
-            if !save_addons(&set, &path) {
+            let saved = save_addons(&set, &path);
+            if !saved {
                 log("nuvio: could not persist account addons");
             }
             // keep the frame-safe Settings view in step with an off-frame
@@ -473,6 +474,10 @@ pub(crate) fn boot() {
             backend.replace(set);
             shim.addons_changed();
             shim.warm();
+            // The in-memory install stands either way this session; the account worker
+            // withholds its fingerprint stamp on `false`, so the next boot/Sync probe
+            // re-resolves instead of trusting the stale durable file.
+            saved
         }));
     }
     // the old fork's addon-enable seam, adapted to this tree's single redb store
@@ -565,7 +570,10 @@ pub(crate) fn boot() {
                         }
                         Some(old) if old != fp.as_bytes() => {
                             log("nuvio: account addons changed — reloading addon set");
-                            shim.account.load_profile(None);
+                            // The seated profile, not the first: `load_profile(None)` here
+                            // reinstalled profile 1's set on a secondary profile and
+                            // re-stamped the fingerprint with it.
+                            shim.account.reload_seated_profile();
                         }
                         _ => {}
                     }

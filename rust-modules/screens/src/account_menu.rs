@@ -287,7 +287,14 @@ impl AccountMenuScreen {
         }
         let Some(sess) = inputs.settled_session() else { return };
         self.built = true;
-        let acc = sess.account(inputs.profile.user.as_ref());
+        let mut acc = sess.account(inputs.profile.user.as_ref());
+        // Fork Nuvio: the published profile predates a Settings rename/avatar change; the
+        // Nuvio profiles snapshot holds the name the account holds now (the chip's rule).
+        if let Some(user) = &inputs.profile.user {
+            if let Some(row) = plx_plex::plex::nuvio_profiles::profile_for_uuid(&user.uuid) {
+                if !row.name.is_empty() { acc.name = Some(row.name.clone()); }
+            }
+        }
         self.switch_refused = switch_refused;
         let (header, form) = account_form(&AccountInputs::of(&acc, switch_refused));
         self.header = header;
@@ -1165,5 +1172,30 @@ mod retained_input_tests {
         assert!(menu.built);
         assert!(menu.menu.form().index_of(&Action::SignIn).is_some());
         assert!(menu.menu.form().index_of(&Action::SignOut).is_none());
+    }
+
+    // Fork Nuvio: the header is built from the snapshot's current name for the seated Nuvio
+    // slot, not the title the published profile carried since sign-in/switch.
+    #[test]
+    fn the_header_follows_the_snapshot_name_for_a_nuvio_profile() {
+        let _serial = plx_base::testlock::serial();
+        // The snapshot is process-global: restore it on exit or later tests inherit this roster.
+        let saved_profiles = plx_plex::plex::nuvio_profiles::profiles();
+        let saved_avatars = plx_plex::plex::nuvio_profiles::avatars();
+        let old = plx_plex::plex::session::UserRef { uuid: "nuvio-profile-1".into(), title: "Old".into(), ..Default::default() };
+        let mut inputs = crate::registry::ScreenInputs::default();
+        inputs.settled = true;
+        inputs.session = std::sync::Arc::new(plx_plex::plex::session::Session { user: old.clone(), ..Default::default() });
+        inputs.profile = std::sync::Arc::new(plx_plex::plex::session::CurrentProfile {
+            user: Some(old), generation: 1, stamp: String::new(),
+        });
+        plx_plex::plex::nuvio_profiles::publish_for_test(vec![
+            plx_plex::plex::nuvio_profiles::ProfileView {
+                profile_index: 1, name: "Renamed".into(), ..Default::default()
+            }], vec![]);
+        let mut menu = AccountMenuScreen::new(EntryId(0));
+        menu.build(&inputs, false);
+        assert_eq!(menu.header, "Renamed", "the menu heads itself with the name the account holds now");
+        plx_plex::plex::nuvio_profiles::publish_for_test(saved_profiles, saved_avatars);
     }
 }

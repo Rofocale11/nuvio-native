@@ -192,6 +192,25 @@ pub fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// The snapshot row for the slot a stored profile uuid names (`nuvio-profile-<n>`), if the
+/// snapshot holds it. Display surfaces that read the owner-published profile (built from the
+/// roster at sign-in/switch time) ask here for the name/avatar the account holds NOW.
+pub fn profile_for_uuid(uuid: &str) -> Option<ProfileView> {
+    let slot = slot_of(uuid)?;
+    profiles().into_iter().find(|p| p.profile_index == slot)
+}
+
+/// Test seam, mirroring `session::publish_profile_for_test`: publish a snapshot directly so a
+/// screen test can step the generation a worker refresh would have landed.
+#[cfg(any(test, feature = "test-support"))]
+pub fn publish_for_test(profiles: Vec<ProfileView>, avatars: Vec<AvatarView>) {
+    // Mirrors `publish_seat_for_test`: the snapshot is process-global, so a publisher must
+    // hold the serial lock — and restore the previous snapshot before dropping it, or every
+    // later test in the binary inherits this one's roster.
+    plx_base::testlock::assert_held("nuvio profiles snapshot fixture");
+    publish(profiles, avatars);
+}
+
 /// Whether a snapshot has ever been published. A screen that reads an empty roster before the
 /// first publish cannot tell "still loading" from "the account has no profiles to show", and
 /// the writes that page offers are full-roster replacements — so it must treat empty as
@@ -216,7 +235,8 @@ pub fn refresh() {
             REFRESH_DIRTY.store(false, Ordering::Release);
             let profiles = control.profiles();
             let avatars = control.avatars();
-            publish(profiles, avatars);
+            publish(profiles.clone(), avatars);
+            sync_session_tiles(&profiles);
             if !REFRESH_DIRTY.load(Ordering::Acquire) { break; }
         }
         REFRESHING.store(false, Ordering::Release);
@@ -228,6 +248,72 @@ pub fn refresh() {
         REFRESHING.store(false, Ordering::Release);
         REFRESH_DIRTY.store(false, Ordering::Release);
     }
+}
+
+/// Mirror the freshest snapshot rows into the persisted session's tiles, seated user and
+/// cached switch records. Those records are what the boot picker seeds from, what a stored
+/// boot resumes as, and what offline seating republishes — all built from the roster at
+/// sign-in/switch time, so a rename or avatar change made in Settings otherwise surfaced
+/// only after a restart's fresh fetch. Display fields only (`title`/`thumb`): identity,
+/// tokens, the owner-set `protected` flag and server records are the session owner's, and
+/// this queued edit merges under IO against the current record, discarding itself across an
+/// account change once a populated account was captured (the `queue_update` contract). An
+/// empty fetch syncs nothing — it is a failed read, never a roster of nobody. Best-effort
+/// display state: a refused queue is dropped until the next refresh (boot, write, Retry)
+/// re-runs the sync — the named loss class.
+fn sync_session_tiles(profiles: &[ProfileView]) {
+    if profiles.is_empty() { return; }
+    // Nothing persisted to mirror into yet (boot before the owner fills the cache, before a
+    // first sign-in): queueing against an empty captured account would lose the mismatch
+    // guard (`queue_update` only discards on client/token mismatch when the capture is
+    // populated), and a sign-in landing meanwhile could apply this roster's rows to the new
+    // account's tiles — slot uuids collide across accounts by design. The login/boot
+    // refresh re-runs this sync with a populated cache. An already-mirrored roster queues
+    // nothing either (`learn_server_key`'s pre-check pattern).
+    let peeked = super::session::peek();
+    if peeked.client_id.is_empty() && peeked.account_token.is_empty() { return; }
+    if with_profile_tiles(&peeked, profiles).is_none() { return; }
+    let rows = profiles.to_vec();
+    let _ = super::session::queue_update(move |cur| with_profile_tiles(cur, &rows));
+}
+
+/// [`sync_session_tiles`]' edit, pure so it is gradable without a store: the current record
+/// with every row the snapshot names applied to the tile, seated user and cached switch
+/// record of the same `nuvio-profile-<n>` uuid, or `None` when nothing would change (no
+/// write, no generation bump). Rows with no tile invent none.
+fn with_profile_tiles(cur: &super::session::Session, rows: &[ProfileView]) -> Option<super::session::Session> {
+    if rows.is_empty() { return None; }
+    let mut next = cur.clone();
+    let mut changed = false;
+    for row in rows {
+        let uuid = format!("nuvio-profile-{}", row.profile_index);
+        let name = (!row.name.is_empty()).then_some(row.name.as_str());
+        for tile in next.home_users.iter_mut().filter(|u| u.uuid == uuid) {
+            if let Some(name) = name.filter(|n| tile.title != *n) {
+                tile.title = name.to_string();
+                changed = true;
+            }
+            if tile.thumb != row.avatar_url {
+                tile.thumb = row.avatar_url.clone();
+                changed = true;
+            }
+        }
+        let mut apply = |title: &mut String, thumb: &mut String| {
+            if let Some(name) = name.filter(|n| title.as_str() != *n) {
+                *title = name.to_string();
+                changed = true;
+            }
+            if thumb.as_str() != row.avatar_url.as_str() {
+                *thumb = row.avatar_url.clone();
+                changed = true;
+            }
+        };
+        if next.user.uuid == uuid { apply(&mut next.user.title, &mut next.user.thumb); }
+        for creds in next.profiles.iter_mut().filter(|c| c.uuid == uuid) {
+            apply(&mut creds.user.title, &mut creds.user.thumb);
+        }
+    }
+    changed.then_some(next)
 }
 
 /// Run one write off the frame, record whether the control accepted it, then refresh the
@@ -267,6 +353,7 @@ pub fn forgot_pin(index: u32) -> bool {
 /// identity — non-Nuvio profiles simply have no TV PIN on this fork.
 fn slot_of(uuid: &str) -> Option<u32> {
     uuid.strip_prefix("nuvio-profile-").and_then(|s| s.parse::<u32>().ok())
+        .filter(|n| (1..=6).contains(n))
 }
 
 /// True when a durable TV PIN verifier exists for the slot named by a stored Nuvio profile.
@@ -356,6 +443,56 @@ mod tests {
         plx_nuvio_store::pins::remove(&store, 3).unwrap();
         assert!(!must_show_picker_in(Some(&store), "nuvio-profile-3"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fresh_snapshot_row_rewrites_only_the_display_fields_of_its_records() {
+        use super::super::session::{HomeUserRef, ProfileCreds, Session, UserRef};
+        let cur = Session {
+            home_users: vec![
+                HomeUserRef { id: 1, uuid: "nuvio-profile-1".into(), title: "Old".into(),
+                    thumb: "old.png".into(), protected: true, admin: true, ..Default::default() },
+                HomeUserRef { id: 2, uuid: "nuvio-profile-2".into(), title: "Kids".into(),
+                    thumb: "kids.png".into(), ..Default::default() },
+            ],
+            user: UserRef { uuid: "nuvio-profile-1".into(), title: "Old".into(),
+                thumb: "old.png".into(), token: "tok".into(), ..Default::default() },
+            profiles: vec![ProfileCreds {
+                uuid: "nuvio-profile-1".into(),
+                user: UserRef { uuid: "nuvio-profile-1".into(), title: "Old".into(),
+                    thumb: "old.png".into(), token: "tok".into(), ..Default::default() },
+                pin: Some(super::super::session::PinVerifier::new("1234")),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rows = vec![ProfileView { profile_index: 1, name: "Renamed".into(),
+            avatar_url: "new.png".into(), ..Default::default() }];
+        let next = with_profile_tiles(&cur, &rows).expect("a rename is a change");
+        assert_eq!(next.home_users[0].title, "Renamed");
+        assert_eq!(next.home_users[0].thumb, "new.png");
+        assert!(next.home_users[0].protected && next.home_users[0].admin && next.home_users[0].id == 1,
+            "identity and lock fields are the session owner's, never the snapshot's");
+        assert_eq!(next.home_users[1].title, "Kids", "unnamed rows are untouched");
+        assert_eq!(next.user.title, "Renamed");
+        assert_eq!(next.user.thumb, "new.png");
+        assert_eq!(next.user.token, "tok", "credentials are never rewritten here");
+        assert_eq!(next.profiles[0].user.title, "Renamed");
+        assert_eq!(next.profiles[0].user.thumb, "new.png");
+        assert!(with_profile_tiles(&next, &rows).is_none(), "already in sync: no write, no generation bump");
+        assert!(with_profile_tiles(&cur, &[]).is_none(), "an empty fetch is a failed read, never a roster of nobody");
+        let stranger = vec![ProfileView { profile_index: 9, name: "Ghost".into(),
+            avatar_url: "g.png".into(), ..Default::default() }];
+        assert!(with_profile_tiles(&cur, &stranger).is_none(), "a row with no record invents none");
+        assert!(next.profiles[0].pin.as_ref().is_some_and(|p| p.verify("1234")),
+            "the cached switch PIN verifier rides along untouched");
+        // An empty name never blanks a title; an empty avatar_url is the no-avatar answer
+        // (the shim's avatar_url derivation treats "" the same way) and clears the thumb.
+        let blank = vec![ProfileView { profile_index: 2, name: String::new(),
+            avatar_url: String::new(), ..Default::default() }];
+        let blanked = with_profile_tiles(&next, &blank).expect("clearing a thumb is a change");
+        assert_eq!(blanked.home_users[1].title, "Kids", "an empty name keeps the old title");
+        assert_eq!(blanked.home_users[1].thumb, "", "an empty avatar_url clears the thumb");
     }
 
     #[test]

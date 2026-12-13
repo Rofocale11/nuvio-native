@@ -10989,10 +10989,61 @@ impl Shim {
         self.route(req)
     }
 
+    /// Whether the seated profile's resolved addon set moved since the last install: the
+    /// fingerprint remembered at that install (`account_addons_fp`, written by the profile
+    /// load) differs from the account's current resolved fingerprint. Pure, so the save
+    /// route's reload decision is gradable without a backend.
+    fn resolution_moved(stored: Option<&[u8]>, now: &str) -> bool {
+        stored != Some(now.as_bytes())
+    }
+
+    /// After a profiles save lands account-side, re-resolve the seated profile off the
+    /// request path if its addon resolution moved (*Share main addons* flip). The check
+    /// itself is backend reads and the reload a manifest-fetching profile load: doing
+    /// either inline held the route's 200 for seconds of sequential RPCs — past the app's
+    /// whole-transfer cutoff, so a landed save reported as failed (and the toggle spun).
+    /// Comparing against the stored fingerprint needs no before-read at all. A faulted
+    /// fingerprint read skips — the boot/sync probe re-resolves later; a rename or avatar
+    /// save fingerprints identically to the stored one and reloads nothing.
+    fn reload_seated_if_changed_async(self: &Arc<Self>) {
+        let me = Arc::clone(self);
+        let fallback = Arc::clone(self);
+        // Guard created before the spawn (the `load_profile` precedent) so a shutdown
+        // drain between spawn and closure entry cannot miss this worker.
+        let guard = me.worker_guard();
+        let spawned = std::thread::Builder::new().name("pmsshim-profile-save".into()).spawn(move || {
+            let _guard = guard;
+            Self::reload_seated_if_changed(&me);
+        });
+        if spawned.is_err() {
+            Self::reload_seated_if_changed(&fallback);
+        }
+    }
+
+    fn reload_seated_if_changed(shim: &Shim) {
+        let Some(fp) = shim.account.account_addons_fingerprint() else {
+            plx_stremio::nuvio::log_account_event(
+                "nuvio: profile save check — fingerprint unavailable, not reloading");
+            return;
+        };
+        let stored = shim.store()
+            .and_then(|s| s.get(plx_nuvio_store::Table::InstallPrefs, "account_addons_fp"));
+        let stored_text: String = stored.as_ref()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_else(|| "<none>".to_string());
+        let moved = Self::resolution_moved(stored.as_deref(), &fp);
+        plx_stremio::nuvio::log_account_event(&format!(
+            "nuvio: profile save check — now={fp} stored={stored_text} moved={moved}"));
+        if !moved { return; }
+        plx_stremio::nuvio::log_account_event(
+            "nuvio: profile save moved the seated addons — reloading the seated profile");
+        shim.account.reload_seated_profile();
+    }
+
     /// Fork-owned profile management. The Settings screen calls these over the same loopback
     /// server; every account write is a full-roster or full-blob operation, so the pure helpers
     /// validate the payload before any request leaves the box.
-    fn nuvio_profiles_route(&self, req: &Request, segs: &[&str]) -> Response {
+    fn nuvio_profiles_route(self: &Arc<Self>, req: &Request, segs: &[&str]) -> Response {
         match (req.method.as_str(), segs) {
             ("GET", ["nuvio", "profiles"]) => {
                 let Some(session) = self.account.session() else {
@@ -11029,8 +11080,16 @@ impl Shim {
                 let Some(edits) = shim_profiles::profile_edits_from_json(&payload) else {
                     return Response::json_status(400, &json!({"error": "invalid profile roster"}));
                 };
+                // The push can move the seated profile's addon resolution (*Share main
+                // addons*): until now nothing re-resolved it, so the flip applied only
+                // after a manual Sync plus a restart (and off did not clear the borrowed
+                // catalogues at all). The re-resolve check runs off this request path —
+                // see `reload_seated_if_changed_async`.
                 match plx_stremio::nuvio::push_profiles(&session, &edits) {
-                    Ok(()) => Response::json(&json!({"saved": edits.len()})),
+                    Ok(()) => {
+                        self.reload_seated_if_changed_async();
+                        Response::json(&json!({"saved": edits.len()}))
+                    },
                     Err(e) => { crate::shim_account::log_failure("profile save", &e);
                         Response::json_status(503, &json!({"error": "profiles not saved"})) },
                 }
@@ -17125,6 +17184,22 @@ mod profile_switch_cache_tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// The seated reload after a save fires exactly when the account's current resolved
+    /// fingerprint differs from the one the last install remembered — share-main-addons
+    /// flips reload, renames/avatars (same fingerprint) do not, and a never-installed
+    /// baseline reloads (the boot probe's seed-or-reload rule, one comparison).
+    #[test]
+    fn a_resolution_moved_compares_now_against_the_stored_fingerprint() {
+        assert!(Shim::resolution_moved(Some(b"own"), "primary"),
+            "share on: stored own fingerprint, now primary reloads");
+        assert!(Shim::resolution_moved(Some(b"primary"), "own"),
+            "share off: stored primary, now own reloads (and the own set installs, empty or not)");
+        assert!(!Shim::resolution_moved(Some(b"same"), "same"),
+            "a rename/avatar save leaves the resolution alone");
+        assert!(Shim::resolution_moved(None, "primary"),
+            "no install remembered yet: resolving now is the install");
     }
 
     fn cat(key: &str) -> CatalogInfo {

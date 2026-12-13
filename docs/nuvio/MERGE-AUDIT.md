@@ -1079,3 +1079,59 @@ have to bump and every committed replay recording would refuse; the field serial
 the default, so old recordings still validate). Consequence, accepted for this slice: no
 recording/replay can capture `Ac3Surround`, so the lane has no replay coverage until someone
 re-records on the simulator with the bumped shape.
+
+## Post-merge fork work: a profile rename/avatar applies without a restart
+
+Settings > Who's watching? writes landed (the account held the new name/avatar, a restart
+proved it) but nothing in the running app showed them: the Settings page reloaded its form on
+the snapshot tick without presenting a frame, and every other surface reads display identity
+from records built at sign-in/switch time — the session's persisted tiles/seated user and the
+owner-published profile behind the chip — which no profile save ever refreshed. Three fork
+mechanisms now close it, each riding an existing door: the page and avatar picker invalidate
+on a landed generation (the root page's landing rule); the profiles snapshot refresh mirrors
+its rows into the persisted session records through the queued session update (display fields
+only — identity, tokens and the owner-set lock flag are untouched, and an empty fetch syncs
+nothing); the chip and the account menu header overlay the seated slot's snapshot row for
+display, since the owner-published profile only the session owner may republish. Upstream-owned
+files edited, each beside a `Fork Nuvio:` marker (re-apply on merge):
+
+- `rust-modules/src/app/chrome.rs` — `ChromeSnapshot::profiles_generation` watch beside
+  `session_watch`; in `refresh_with_profile`'s profile branch the seated slot's snapshot
+  name/thumb overlay (identity/credentials stay the published record's).
+- `rust-modules/screens/src/account_menu.rs` — the same name overlay in `AccountMenuScreen::build`
+  (the menu's logical header string, rebuilt on the visible-session landing the sync raises;
+  the drawn head is dropped when it repeats the chip, so the visible surface is the chip).
+
+Fork-only files in the same slice (no marker, no merge surface):
+`plex/src/plex/nuvio_profiles.rs` (`profile_for_uuid`, `with_profile_tiles` +
+`sync_session_tiles` on the refresh publish, `publish_for_test` seam) and
+`screens/src/settings_nuvio_profiles.rs` (the two tick invalidations).
+
+## Post-merge fork work: Share main addons applies (and un-applies) in place
+
+Toggling *Share main addons* on a secondary profile saved account-side but re-resolved
+nothing in the running app: the profiles push never reloaded the seated profile, the manual
+Sync and boot fingerprint probes reloaded profile 1 (`load_profile(None)` resolves the first
+profile) instead of the seated one and re-stamped the fingerprint with the main set, and an
+explicit load resolving an empty set installed nothing — so the borrowed set and its
+catalogues stayed live after turning share off, until a restart plus a fresh pick
+re-resolved the profile. Now the save route, after the push lands, checks the seated
+resolution off the request path against the fingerprint the last install remembered and
+reloads the seated profile when it moved (renames/avatars fingerprint identically and
+reload nothing; the check must not run inline — sequential backend reads held the 200 past
+the app's transfer cutoff and a landed save reported as failed); the boot probe and Sync
+reload the seated profile through `Account::reload_seated_profile`; and an explicit load
+installs even an empty resolved set (the implicit first load keeps the boot set standing,
+as before). The profile-load worker's seat (`seat_loaded_prefs`) takes the locks in the
+prefs save's order — write lock first, then library held across the seat's
+recheck/publish/persist, both dropped before the manifest fetch — where the old order
+(library held into the write lock, write lock held across the fetch) deadlocked
+same-profile reloads against prefs saves; the host test
+`a_profile_seat_and_a_prefs_save_cannot_deadlock_on_lock_order` was observed hanging on the
+extracted old order (RED) and pins the fix. The fingerprint stamp lands only after the sink
+reports its durable persist succeeded, so a failed file write cannot bless a borrowed
+durable set past the next boot probe. All fork-only files, no upstream surface:
+`pmsshim/src/shim_account.rs` (`reload_seated_profile`, the `explicit` install rule,
+`seat_loaded_prefs`), `pmsshim/src/shim_pms.rs` (`resolution_moved` + the route's async
+stored-fingerprint check), `src/app/nuvio.rs` and `src/app/nuvio_addons.rs` (the two
+probe/sync callers).

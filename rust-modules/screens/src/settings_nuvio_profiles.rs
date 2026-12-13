@@ -871,6 +871,11 @@ impl Machine<InnerHost> for ProfilesPage {
                     // `reload` keeps the row the engine is on: a worker answer arriving under the
                     // cursor must never re-seat focus on the first profile.
                     self.reload(None);
+                    // A landed roster changed what the page draws (a rename, a new avatar):
+                    // damage the page or the old face stays on screen — the keepalive would
+                    // rescue it seconds later, and a viewer who backs straight out never sees
+                    // the change land at all.
+                    fx.invalidate(Provenance::Landing(MachineId::Session));
                 }
                 self.alert.update(t.dt());
                 self.form.table.update(t.dt(), RouteLayout::screen().sectioned_table().h);
@@ -1185,6 +1190,8 @@ impl Machine<InnerHost> for AvatarPickerPage {
                     self.state.avatars = control::avatars();
                     self.state.checked = avatar_checked(&self.state.profiles, &self.state.avatars, self.state.slot);
                     self.rebuild(self.form.selected_id().cloned());
+                    // The landing changed the checked row: present it (the profiles page's rule).
+                    fx.invalidate(Provenance::Landing(MachineId::Session));
                 }
                 self.form.table.update(t.dt(), RouteLayout::screen().sectioned_table().h);
                 Handled::Yes
@@ -1453,6 +1460,36 @@ mod tests {
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].name, "Parent");
         assert_eq!(edits[0].profile_index, 2);
+    }
+
+    /// A write lands on the worker (`control::save` → refresh → publish). The tick that sees
+    /// the new generation must rebuild from it AND present a frame: reloading the form without
+    /// damage left the old name/avatar on screen until the app restarted.
+    #[test]
+    fn a_worker_refresh_after_a_write_rebuilds_the_page_and_presents_it() {
+        use plx_machine::machine::Tick;
+        let _serial = plx_base::testlock::serial();
+        // The snapshot is process-global: restore it on exit or later tests inherit this roster.
+        let saved_profiles = control::profiles();
+        let saved_avatars = control::avatars();
+        let avatars = vec![
+            control::AvatarView { id: "a".into(), display_name: "Alpha".into(), ..Default::default() },
+            control::AvatarView { id: "b".into(), display_name: "Beta".into(), ..Default::default() },
+        ];
+        let mut page = page(state(vec![profile(1, "Main", false), profile(2, "Kids", false)]));
+        page.state.avatars = avatars.clone();
+        let mut renamed = profile(1, "Renamed", false);
+        renamed.avatar_id = Some("b".into());
+        control::publish_for_test(vec![renamed, profile(2, "Kids", false)], avatars);
+        page.last_gen = control::generation().wrapping_sub(1);
+        let (mut out, mut present) = fx();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(0)), &mut present);
+        let c = super::super::test_support::cx(None);
+        <ProfilesPage as Machine<InnerHost>>::step(&mut page, &ScreenEvent::Tick(Tick::default()), &c, &mut fx);
+        assert_eq!(page.state.profiles[0].name, "Renamed", "the tick reloads the landed roster");
+        assert_eq!(page.avatar_label(), "Beta", "the avatar row follows the landed roster too");
+        assert!(present.page_damaged(), "the landed rename must present a frame, or the old name stays on screen");
+        control::publish_for_test(saved_profiles, saved_avatars);
     }
 
     #[test]
