@@ -13,15 +13,19 @@ use crate::shim_http::{pct_encode, Request, Response};
 use crate::shim_media::{self, Classified, SubRef, PART_STRIDE};
 use crate::shim_profiles;
 use crate::shim_store::{
-    now_secs, EnrichCache, Enrichment, Ident, Keys, LastStream, MetaCache, RelatedSource, Watch,
-    WatchOutbox, WatchOutboxKind, WatchOutboxOp, WatchState,
+    now_secs, EnrichCache, Enrichment, Ident, Keys, LastStream, MetaCache, RelatedSource, TitleHeader,
+    Watch, WatchOutbox, WatchOutboxKind, WatchOutboxOp, WatchState,
 };
 use crate::shim_trailer::TrailerCandidate;
 // name the image-origin helper through the registered `addons_tmdb` module;
 // the layer gate classifies a bare `plx_stremio::` root item as [app], which [pmsshim] may not use.
+// `DETAIL_APPENDS_ENRICH` is referenced only by `fetch_tmdb_videos`'s `not(test)` body,
+// so it reads unused under test builds only.
+#[cfg_attr(test, allow(unused_imports))]
 use plx_stremio::addons_tmdb::{
     tmdb_image_base, TmdbCast, TmdbClient, TmdbCollection, TmdbCredit, TmdbImages, TmdbMovie,
     TmdbMovieDetails, TmdbPerson, TmdbShow, TmdbShowDetails, DETAIL_APPENDS_ENRICH,
+    DETAIL_APPENDS_TILE,
 };
 use plx_stremio::model::{Meta, MetaPreview, Stream, Video};
 use serde_json::{json, Map, Value};
@@ -674,6 +678,262 @@ fn synthetic_ident(rk: RatingKey) -> Option<Ident> {
         type_: type_.into(),
         id,
     })
+}
+
+/// The permanent-map prefix for a kind, matching `shim_tmdb_ids`' forward-row spelling.
+fn imdb_map_prefix(kind: &str) -> &'static str {
+    if is_series(kind) { "show" } else { "movie" }
+}
+
+/// The display header a canonical record is built from at shutdown of a live fetch:
+/// exactly the fields the live TMDB row builders derive, plus the two facts only an
+/// addon meta carries. URLs are stored as the live builders emit them.
+fn header_from_movie(
+    movie: &TmdbMovie,
+    images: Option<&TmdbImages>,
+    imdb_id: Option<String>,
+    certification: Option<String>,
+    imdb_rating: Option<String>,
+    meta_logo: Option<String>,
+) -> TitleHeader {
+    TitleHeader {
+        title: movie.title.clone(),
+        poster: tmdb_image(movie.poster_path.as_deref()),
+        backdrop: tmdb_image(movie.backdrop_path.as_deref()),
+        // `enrich_row` drops the images append when the addon meta already has a
+        // wordmark, so a catalog-warmed header must fall back to the meta logo or
+        // the canonical record would freeze a logo-less header for 30 days.
+        logo: tmdb_logo(images).or_else(|| meta_logo.filter(|s| !s.is_empty())),
+        overview: movie.overview.clone(),
+        genres: movie.genres.iter().map(|genre| genre.name.clone()).collect(),
+        release_date: movie.release_date.clone(),
+        runtime_ms: movie.runtime.filter(|minutes| *minutes > 0).map(|minutes| i64::from(minutes) * 60_000).unwrap_or(0),
+        imdb_id,
+        certification,
+        imdb_rating,
+    }
+}
+
+/// The show twin of [`header_from_movie`]; a show row's duration is the episode
+/// default, so no runtime is kept.
+fn header_from_show(
+    show: &TmdbShow,
+    images: Option<&TmdbImages>,
+    imdb_id: Option<String>,
+    certification: Option<String>,
+    imdb_rating: Option<String>,
+    meta_logo: Option<String>,
+) -> TitleHeader {
+    TitleHeader {
+        title: show.name.clone(),
+        poster: tmdb_image(show.poster_path.as_deref()),
+        backdrop: tmdb_image(show.backdrop_path.as_deref()),
+        logo: tmdb_logo(images).or_else(|| meta_logo.filter(|s| !s.is_empty())),
+        overview: show.overview.clone(),
+        genres: show.genres.iter().map(|genre| genre.name.clone()).collect(),
+        release_date: show.first_air_date.clone(),
+        runtime_ms: 0,
+        imdb_id,
+        certification,
+        imdb_rating,
+    }
+}
+
+impl Shim {
+    /// The IMDb id paired with a TMDB id, cache-only: the in-memory map `imdb_base`
+    /// maintains first, then the durable reverse permanent map. No TMDB call is ever
+    /// made to answer this.
+    fn cached_imdb_for_tmdb(&self, kind: &str, tmdb_id: u64) -> Option<String> {
+        let key = (kind.to_string(), format!("tmdb:{tmdb_id}"));
+        if let Some(hit) = self.tmdb_state.imdb_ids.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+            if let Some(imdb) = hit {
+                return Some(imdb);
+            }
+        }
+        crate::shim_tmdb_ids::imdb_for_tmdb(self.store_arc().as_deref(), imdb_map_prefix(kind), tmdb_id)
+    }
+
+    /// Persist both directions of a learned IMDb↔TMDB pairing.
+    fn persist_imdb_tmdb_pair(&self, kind: &str, tmdb_id: u64, imdb_id: &str) {
+        crate::shim_tmdb_ids::persist_id_pair(self.store_arc().as_deref(), imdb_map_prefix(kind), tmdb_id, imdb_id);
+    }
+
+    /// The one canonical enrichment record for a title: looked up by its IMDb id
+    /// (permanent reverse map, then the in-RAM rows by TMDB id), falling back to the
+    /// legacy `tmdb:<id>` key rows written before canonical keying. Every surface —
+    /// catalog `tt`, catalog `tmdb:`, synthetic related/collection/filmography —
+    /// reads the same record from here.
+    fn canonical_record(&self, kind: &str, tmdb_id: u64) -> Option<Arc<Enrichment>> {
+        if let Some(imdb) = self.cached_imdb_for_tmdb(kind, tmdb_id) {
+            if let Some(rec) = self.enrich.get(kind, &imdb) {
+                // A poisoned reverse pair must not build another film's row: only a
+                // record that agrees on the TMDB id (or predates keeping it) counts.
+                if rec.tmdb_id == 0 || rec.tmdb_id == tmdb_id {
+                    return Some(rec);
+                }
+            }
+        }
+        if let Some((_, rec)) = self.enrich.find_by_tmdb_id(kind, tmdb_id) {
+            return Some(rec);
+        }
+        self.enrich.get(kind, &format!("tmdb:{tmdb_id}"))
+    }
+
+    /// The enrichment-cache key a title ident canonicalises to: its IMDb id when it
+    /// has one (an IMDb ident itself, or the permanently paired one for a `tmdb:`
+    /// ident), else the id as-is. Cache-only; a miss simply means the legacy key.
+    fn canonical_key_for(&self, type_: &str, id: &str) -> String {
+        if is_imdb_id(id) {
+            return id.to_string();
+        }
+        if let Some(tmdb_id) = tmdb_content_number(id) {
+            if let Some(imdb) = self.cached_imdb_for_tmdb(type_, tmdb_id) {
+                return imdb;
+            }
+            if let Some((key, _)) = self.enrich.find_by_tmdb_id(type_, tmdb_id) {
+                return key;
+            }
+        }
+        id.to_string()
+    }
+
+    /// Seed the in-memory IMDb map `imdb_base` consults, so a marker warm for a
+    /// synthetic title resolves its join key from the canonical record's stored
+    /// IMDb id instead of a live external-ids call.
+    fn seed_imdb_cache(&self, kind: &str, tmdb_id: u64, imdb_id: &str) {
+        self.imdb_map_store(
+            (kind.to_string(), format!("tmdb:{tmdb_id}")),
+            Some(imdb_id.to_string()),
+        );
+    }
+
+    /// Insert into the in-memory IMDb map `imdb_base` consults, with its
+    /// clear-at-512 bound — the one door for learned pairs and seeded ones alike.
+    fn imdb_map_store(&self, key: (String, String), value: Option<String>) {
+        let mut g = self.tmdb_state.imdb_ids.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() > 512 {
+            g.clear();
+        }
+        g.insert(key, value);
+    }
+
+    /// Resolve a synthetic title's IMDb id live (one external-ids call, TMDB-cached),
+    /// persist the pair in both directions, and seed the in-memory map — the synthetic
+    /// item arms' shared warm-up, so the marker warm and every later surface resolve
+    /// from cache. `None` when TMDB names no IMDb id (nothing canonical can be named).
+    fn learn_imdb_pair(&self, kind: &str, tmdb_id: u64, client: &TmdbClient) -> Option<String> {
+        let imdb_id = if kind == "series" {
+            client.tv_external_ids(tmdb_id)
+        } else {
+            client.movie_external_ids(tmdb_id)
+        }
+        .ok()
+        .flatten()
+        .filter(|s| is_imdb_id(s));
+        if let Some(imdb) = &imdb_id {
+            self.persist_imdb_tmdb_pair(kind, tmdb_id, imdb);
+            self.seed_imdb_cache(kind, tmdb_id, imdb);
+        }
+        imdb_id
+    }
+
+    /// The canonical watch key for a handed-out ratingKey: the synthetic title key
+    /// (`1B/2B + tmdb-id`) whenever the title's TMDB id is known cache-only — a
+    /// synthetic key itself, a `tmdb:` ident, or an IMDb ident whose TMDB number is
+    /// in its cached meta, its canonical record, or the permanent map. Episodes
+    /// (already keyed by their shared ident on every surface) and unresolvable keys
+    /// pass through unchanged. Watch records written under the handed key before
+    /// canonicalization are read as a fallback by the watch-fields pick below.
+    pub(crate) fn canonical_watch_key(&self, rk: RatingKey) -> RatingKey {
+        if rk.synthetic_tmdb_id().is_some() || rk.synthetic_show_tmdb_id().is_some() {
+            return rk;
+        }
+        let Some(Ident::Title { type_, id }) = self.keys.ident(rk) else {
+            return rk;
+        };
+        // Trust order: the canonical record's own TMDB id and the permanent map
+        // (both derived from TMDB/`/find` answers) outrank an addon meta's
+        // `moviedb_id`, which now also decides where watch writes land.
+        let tmdb_id = tmdb_content_number(&id).or_else(|| {
+            if !is_imdb_id(&id) {
+                return None;
+            }
+            self.enrich.get(&type_, &id).and_then(|e| (e.tmdb_id > 0).then_some(e.tmdb_id))
+                .or_else(|| crate::shim_tmdb_ids::tmdb_for_imdb(self.store_arc().as_deref(), imdb_map_prefix(&type_), &id))
+                .or_else(|| self.metas.get(&type_, &id).and_then(|m| m.moviedb_id))
+        });
+        match tmdb_id.filter(|n| *n > 0) {
+            Some(n) => {
+                let base = if is_series(&type_) { TMDB_SHOW_KEY_BASE } else { TMDB_FALLBACK_KEY_BASE };
+                // A corrupt/buggy source naming a TMDB id near u64::MAX must not wrap
+                // into a garbage key (panic in debug, wrong film in release): bound it
+                // per base like the recommendation-row builders, else pass through.
+                if n <= (i64::MAX - base.0) as u64 {
+                    RatingKey(base.0 + n as i64)
+                } else {
+                    rk
+                }
+            }
+            None => rk,
+        }
+    }
+
+    /// The slot key a title is also known by, when one is already interned: the
+    /// catalog-flavoured twin of a synthetic key (or vice versa). Resolution is
+    /// best-effort by design — it needs a known IMDb pair (reverse map or seeded
+    /// map) or a RAM enrich row, plus an already-interned slot; a title played
+    /// pre-canonicalization without ever being enriched can miss its twin here and
+    /// shows its legacy resume only from the next live open, when the pair is
+    /// persisted. The record itself is never lost meanwhile.
+    fn slot_twin_key(&self, canon: RatingKey) -> Option<RatingKey> {
+        let (kind, tmdb_id) = if let Some(n) = canon.synthetic_show_tmdb_id() {
+            ("series", n)
+        } else if let Some(n) = canon.synthetic_tmdb_id() {
+            ("movie", n)
+        } else {
+            return None;
+        };
+        let twin_id = self.cached_imdb_for_tmdb(kind, tmdb_id)
+            .or_else(|| self.enrich.find_by_tmdb_id(kind, tmdb_id).map(|(key_id, _)| key_id));
+        let key_id = twin_id?;
+        self.keys.existing_key_of(&Ident::Title {
+            type_: kind.to_string(),
+            id: key_id,
+        })
+    }
+
+    /// The watch record every reader (resume stamp, remembered torrent, source
+    /// promotion) must agree on: the canonical record, unless a legacy twin's
+    /// stamp is strictly newer — pulled/cloud state written under a slot key then
+    /// wins over a stale canonical resume, and ties keep the canonical record
+    /// (matching the dual-written scrobble/clear stamps). One pick for offsets
+    /// and `last_stream` alike, so resume-warm cannot split-brain from progress.
+    fn picked_watch(&self, rk: RatingKey) -> Watch {
+        let canon = self.canonical_watch_key(rk);
+        let mut best = self.watch_sync.watch.get(canon);
+        let mut twins = vec![rk];
+        if let Some(slot) = self.slot_twin_key(canon) {
+            twins.push(slot);
+        }
+        for twin in twins {
+            if twin == canon {
+                continue;
+            }
+            let w = self.watch_sync.watch.get(twin);
+            if w.last_viewed_at > best.last_viewed_at {
+                best = w;
+            }
+        }
+        // A pulled twin record carries no source fingerprint (local-only by design):
+        // when the winning record has none but the canonical record remembers a
+        // source for this resume, keep that fingerprint rather than losing the warm.
+        if best.last_stream.is_none() && best.offset_ms > 0 {
+            if let Some(last) = self.watch_sync.watch.get(canon).last_stream {
+                best.last_stream = Some(last);
+            }
+        }
+        best
+    }
 }
 
 /// The catalog-reading state, grouped: the in-memory per-catalog windows, the
@@ -1818,8 +2078,7 @@ impl WatchSync {
         ));
     }
 
-    fn watch_fields(&self, row: &mut Value, rk: RatingKey) {
-        let w: Watch = self.watch.get(rk);
+    fn watch_fields(&self, row: &mut Value, w: &Watch) {
         if w.offset_ms > 0 {
             row["viewOffset"] = json!(w.offset_ms);
         }
@@ -1978,8 +2237,20 @@ fn timeline_worker_loop(queue: Arc<TimelineQueue>, weak: std::sync::Weak<Shim>) 
                 // resume point nor the account mirror may take it. The next
                 // playing report (submitted after the scrobble) applies normally.
                 if report.gen == me.watch_sync.watch.scrobble_generation() {
-                    let row = me.row(report.rk);
-                    me.watch_sync.watch.progress(report.rk, report.offset_ms, report.duration_ms, row);
+                    // The snapshot row is what makes the report visible in Continue
+                    // Watching (`in_progress` drops snapshot-less records), and `row()`
+                    // answers None for a synthetic key (never in the key table) — so a
+                    // related title's progress was recorded with no snapshot and never
+                    // surfaced. Fall back to the synthetic builders: the in-memory
+                    // fallback row first, then the memoized TMDB row. This worker may
+                    // fetch; the reporting request never does.
+                    let row = me.row(report.rk)
+                        .or_else(|| me.tmdb_fallback_movie(report.rk).map(|movie| me.tmdb_fallback_row(&movie, report.rk)))
+                        .or_else(|| me.tmdb_synthetic_row(report.rk));
+                    // Recorded under the canonical title key, whichever surface's
+                    // ratingKey the player reported in with.
+                    let canon = me.canonical_watch_key(report.rk);
+                    me.watch_sync.watch.progress(canon, report.offset_ms, report.duration_ms, row);
                     let pushed = me.push_watch_progress(
                         report.rk,
                         report.offset_ms,
@@ -6659,11 +6930,12 @@ impl Shim {
                 }
             })
             .filter(|imdb| is_imdb_id(imdb));
-        let mut g = self.tmdb_state.imdb_ids.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() > 512 {
-            g.clear();
+        self.imdb_map_store(key, imdb.clone());
+        // A pair learned here (account push, marker warm) is canonical knowledge:
+        // persist it so canonical resolution finds it after a restart too.
+        if let Some(imdb) = &imdb {
+            self.persist_imdb_tmdb_pair(type_, tmdb_id, imdb);
         }
-        g.insert(key, imdb.clone());
         imdb
     }
 
@@ -7271,7 +7543,7 @@ impl Shim {
             }
         }
         if selected.is_none() {
-            let last = self.watch_sync.watch.get(rk).last_stream;
+            let last = self.picked_watch(rk).last_stream;
             Self::promote_last_stream(&mut out, last.as_ref(), false);
             // a Next handoff lands on a NEW ratingKey, so the per-item memory
             // above cannot help. Promote the source played for another episode of this series,
@@ -7306,9 +7578,29 @@ impl Shim {
 
     // ---- rows -------------------------------------------------------------------------------
 
-    /// Shim wrapper delegating to `WatchSync::watch_fields` (see there).
+    /// Shim wrapper delegating to `WatchSync::watch_fields` (see there), picking the
+    /// record by canonical key first: post-canonicalization writes land there, and a
+    /// legacy handed-key record is consulted only when the canonical record was
+    /// never viewed, so pre-canonicalization progress still shows on every surface.
     fn watch_fields(&self, row: &mut Value, rk: RatingKey) {
-        self.watch_sync.watch_fields(row, rk);
+        let w = self.picked_watch(rk);
+        self.watch_sync.watch_fields(row, &w);
+    }
+
+    /// Re-stamp a synthetic row's watch fields under its synthetic key.
+    /// `preview_row_card` stamps them under the slot key it allocates for the
+    /// preview's `tmdb:<id>` ident, and the synthetic row builders then
+    /// overwrite `ratingKey` with the synthetic key — so without this the row
+    /// a related title's detail is built from carries another key's progress
+    /// (or none), and a resume point recorded under the synthetic key never
+    /// shows on its own detail page.
+    fn restamp_synthetic_watch(&self, row: &mut Value, rk: RatingKey) {
+        if let Some(o) = row.as_object_mut() {
+            o.remove("viewOffset");
+            o.remove("viewCount");
+            o.remove("lastViewedAt");
+        }
+        self.watch_fields(row, rk);
     }
 
     fn preview_row(&self, p: &MetaPreview) -> Value {
@@ -7561,25 +7853,52 @@ impl Shim {
         let (title_rk, type_, id) = match ident {
             Ident::Title { type_, id } => (rk, type_.clone(), id.clone()),
             Ident::Episode { series, .. } | Ident::Season { series, .. } => {
+                // A synthetic show's episodes are keyed by the IMDb series id, but the
+                // show's enrichment is persisted under its `tmdb:<id>` identity (the
+                // synthetic item read has no IMDb id to key by). Resolve that identity
+                // from the CACHED series meta first — on the play path the title key is
+                // always already interned by the leaf build, so an existing-key miss
+                // must not be the only road to it.
+                let tmdb_id = self.metas.get("series", &series)
+                    .and_then(|m| m.moviedb_id)
+                    .map(|n| format!("tmdb:{n}"));
                 match self.keys.existing_key_of(&Ident::Title {
                     type_: "series".into(),
                     id: series.clone(),
                 }) {
-                    Some(key) => (key, "series".into(), series.clone()),
-                    None => return,
+                    Some(key) => (key, "series".into(), tmdb_id.unwrap_or_else(|| series.clone())),
+                    None => match self.series_of(&series) {
+                        Some((key, m)) => (
+                            key,
+                            "series".into(),
+                            tmdb_id.unwrap_or_else(|| {
+                                m.moviedb_id
+                                    .map(|n| format!("tmdb:{n}"))
+                                    .unwrap_or_else(|| series.clone())
+                            }),
+                        ),
+                        None => return,
+                    },
                 }
             }
         };
-        // The network leg is budgeted and throttled: a complete cached enrichment
-        // applies for free, but a miss may pay TMDB only inside the play read's
+        // The canonical (IMDb) key: a synthetic or `tmdb:` identity reads the same
+        // record a catalog title wrote, and vice versa.
+        let id = self.canonical_key_for(&type_, &id);
+        // The network leg is budgeted and throttled: a cached enrichment carrying
+        // roles applies for free, but a miss may pay TMDB only inside the play read's
         // remaining budget and at most once a minute per title — a failing TMDB
         // must not tax every play attempt (and every fallback candidate) in full.
-        let cached = self.enrich.get(&type_, &id).is_some_and(|e| e.is_complete());
+        // Roles are this fill's whole job, so their presence — not the detail row's
+        // completeness (related shelf + videos + score) — is what gates the free path.
+        let cached = self.enrich.get(&type_, &id).is_some_and(|e| {
+            e.roles.as_ref().and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+        });
         if !cached {
             if budget_ms < 400 {
                 return;
             }
-            let key = (type_, id);
+            let key = (type_.clone(), id.clone());
             let mut attempts = self.role_fill_attempts.lock().unwrap_or_else(|e| e.into_inner());
             if attempts.get(&key).is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
                 return;
@@ -7591,7 +7910,18 @@ impl Shim {
         // SHOW's key for an episode) — neither belongs on a play row.
         let extras = row.get("Extras").cloned();
         let rating = row.get("Rating").cloned();
-        self.enrich_row(title_rk, row);
+        if cached {
+            // Apply the persisted roles directly: `enrich_row` only applies a COMPLETE
+            // row and otherwise goes to the network, which would tax the play read for
+            // cast that is already on disk (and, for a synthetic key, re-derive an ident
+            // the key table never held). The check above already resolved this title's
+            // `(type, id)`, synthetic or real.
+            if let Some(c) = self.enrich.get(&type_, &id) {
+                c.apply(row);
+            }
+        } else {
+            self.enrich_row(title_rk, row);
+        }
         match extras {
             Some(v) => row["Extras"] = v,
             None => {
@@ -7618,10 +7948,20 @@ impl Shim {
     /// falls back to the Cinemeta trailer and is retried next time, rather than freezing a
     /// transient failure for a month.
     fn enrich_row(&self, rk: RatingKey, row: &mut Value) {
-        let Some(Ident::Title { type_, id }) = self.keys.ident(rk) else {
+        // A synthetic (related) key is never written to the key table, so it resolves
+        // through `synthetic_ident` to its `tmdb:<id>` identity — the same row the
+        // synthetic item read persists. Without the fallback this whole function
+        // returned at once for related titles, leaving their play rows cast-less.
+        let real_ident = self.keys.ident(rk);
+        let synthetic = real_ident.is_none();
+        let Some(Ident::Title { type_, id }) = real_ident.or_else(|| synthetic_ident(rk)) else {
             return;
         };
-        if let Some(cached) = self.enrich.get(&type_, &id) {
+        // The canonical key is the IMDb id when one is known (an IMDb ident itself, or
+        // the permanently paired one for a `tmdb:` ident): every surface reads and
+        // writes the same record under it.
+        let canon_id = self.canonical_key_for(&type_, &id);
+        if let Some(cached) = self.enrich.get(&type_, &canon_id) {
             // A row written before the related shelf was kept has no recommendations in it: treat
             // it as incomplete and refresh it, so an upgraded install converges after one open.
             // a row written before the raw `videos` were kept is incomplete too —
@@ -7630,14 +7970,80 @@ impl Shim {
             // incomplete the same way; a fetched-without-vote row is complete (see
             // `Enrichment::is_complete`), so the refresh happens once, never per open.
             if cached.is_complete() {
+                // A synthetic-warmed header never learned the meta-only facts
+                // (certification, IMDb rating, wordmark): backfill them from the
+                // cached meta this caller already has, once, so the record stops
+                // diverging by which surface warmed it first.
+                let needs_backfill = cached.header.as_ref().is_some_and(|h| {
+                    h.certification.is_none() || h.imdb_rating.is_none() || h.logo.is_none()
+                });
+                let cached = if needs_backfill {
+                    match self.metas.get(&type_, &canon_id) {
+                        // Only a real gain earns the clone + durable insert (and its
+                        // TTL reset): a meta missing the same fields must not turn
+                        // every detail open into a write.
+                        Some(m) if {
+                            let h = cached.header.as_ref().expect("needs_backfill implies a header");
+                            (h.certification.is_none() && m.certification.is_some())
+                                || (h.imdb_rating.is_none() && m.imdb_rating.is_some())
+                                || (h.logo.is_none() && m.logo.as_ref().is_some_and(|s| !s.is_empty()))
+                        } => {
+                            let mut fixed = (*cached).clone();
+                            if let Some(hd) = &mut fixed.header {
+                                if hd.certification.is_none() {
+                                    hd.certification = m.certification.clone();
+                                }
+                                if hd.imdb_rating.is_none() {
+                                    hd.imdb_rating = m.imdb_rating.clone();
+                                }
+                                if hd.logo.is_none() {
+                                    hd.logo = m.logo.clone();
+                                }
+                            }
+                            self.enrich.insert(&type_, &canon_id, fixed.clone());
+                            Arc::new(fixed)
+                        }
+                        _ => cached,
+                    }
+                } else {
+                    cached
+                };
                 cached.apply(row);
+                self.stamp_extras_from_cached_videos(rk, row, &cached);
                 return;
             }
         }
-        let series = is_series(&type_);
-        let Some(meta) = self.meta(&type_, &id) else {
-            return;
+        // Legacy alias: a complete row under the other id form (a `tmdb:` row for an
+        // IMDb title whose cached meta names its TMDB number) applies and backfills
+        // under the canonical key, so the two folders converge on first use.
+        let alias_id = if is_imdb_id(&id) {
+            self.metas.get(&type_, &id).and_then(|m| m.moviedb_id).map(|n| format!("tmdb:{n}"))
+        } else {
+            None
         };
+        if let Some(alias) = alias_id.filter(|a| a != &canon_id) {
+            if let Some(cached) = self.enrich.get(&type_, &alias) {
+                if cached.is_complete() {
+                    self.enrich.insert(&type_, &canon_id, (*cached).clone());
+                    self.enrich.remove(&type_, &alias);
+                    cached.apply(row);
+                    self.stamp_extras_from_cached_videos(rk, row, &cached);
+                    return;
+                }
+            }
+        }
+        let series = is_series(&type_);
+        // A synthetic title's TMDB id is in its key and it has no addon meta worth a
+        // live sweep: borrow the cached meta (if any) for the fills patch below and
+        // never call `meta()` for a `tmdb:<id>` here.
+        let meta: Option<Arc<Meta>> = if synthetic {
+            self.metas.get(&type_, &id)
+        } else {
+            self.meta(&type_, &id)
+        };
+        if !synthetic && meta.is_none() {
+            return;
+        }
         let Some(client) = TmdbClient::from_env() else {
             let candidates = self.trailer_candidates(rk, false);
             if !candidates.is_empty() {
@@ -7645,17 +8051,22 @@ impl Shim {
             }
             return;
         };
-        // an IMDb id maps to one TMDB id forever; persist any `/find` answer so a
-        // later open (or a restart) never pays that call again. The moviedb_id fast path and the
-        // fallback order inside the resolvers are unchanged.
-        let persistent = crate::shim_tmdb_ids::PersistentIdLookup::new(&client, self.store_arc());
-        let tmdb_id = match if series {
-            resolve_tmdb_series_id(&persistent, &id, meta.imdb_id.as_deref(), meta.moviedb_id)
+        let tmdb_id = if synthetic {
+            rk.synthetic_show_tmdb_id().or_else(|| rk.synthetic_tmdb_id())
         } else {
-            resolve_tmdb_movie_id(&persistent, &id, meta.imdb_id.as_deref(), meta.moviedb_id)
-        } {
-            Ok(id) => id,
-            Err(_) => None,
+            // an IMDb id maps to one TMDB id forever; persist any `/find` answer so a
+            // later open (or a restart) never pays that call again. The moviedb_id fast path and the
+            // fallback order inside the resolvers are unchanged.
+            let meta = meta.as_ref().expect("a real title's meta was required above");
+            let persistent = crate::shim_tmdb_ids::PersistentIdLookup::new(&client, self.store_arc());
+            match if series {
+                resolve_tmdb_series_id(&persistent, &id, meta.imdb_id.as_deref(), meta.moviedb_id)
+            } else {
+                resolve_tmdb_movie_id(&persistent, &id, meta.imdb_id.as_deref(), meta.moviedb_id)
+            } {
+                Ok(id) => id,
+                Err(_) => None,
+            }
         };
         let Some(tmdb_id) = tmdb_id else {
             let candidates = self.trailer_candidates(rk, false);
@@ -7664,6 +8075,16 @@ impl Shim {
             }
             return;
         };
+        // Both directions of the pairing are now known: persist them so every later
+        // surface resolves this title from disk alone.
+        let imdb_candidate = meta.as_ref()
+            .and_then(|m| m.imdb_id.clone())
+            .filter(|s| is_imdb_id(s))
+            .or_else(|| if is_imdb_id(&id) { Some(id.clone()) } else { None });
+        if let Some(imdb) = &imdb_candidate {
+            self.persist_imdb_tmdb_pair(&type_, tmdb_id, imdb);
+        }
+        let insert_id = imdb_candidate.clone().unwrap_or_else(|| canon_id.clone());
 
         let mut learned = Enrichment {
             tmdb_id,
@@ -7674,7 +8095,13 @@ impl Shim {
         // every trailer/teaser (`append_to_response=…,videos`). The old split
         // spent a second call per movie on `/movie/{id}/videos` just to pick
         // the first one; the shelf needs them all anyway.
-        let appends = self.enrich_appends(&type_, &id);
+        // A synthetic title asks for the TILE set its item read uses, so this fetch
+        // shares that download instead of paying for a second URL.
+        let appends = if synthetic {
+            DETAIL_APPENDS_TILE.to_string()
+        } else {
+            self.enrich_appends(&type_, &id)
+        };
         let mut fills: Vec<(&'static str, String)> = Vec::new();
         let videos = if series {
             match client.tv_details_with(tmdb_id, &appends) {
@@ -7691,6 +8118,14 @@ impl Shim {
                     learned.related = Some(RelatedSource::Shows(details.recommendations.results));
                     learned.score = details.show.vote_average;
                     learned.score_fetched = true;
+                    learned.header = Some(header_from_show(
+                        &details.show,
+                        details.images.as_ref(),
+                        imdb_candidate.clone(),
+                        meta.as_ref().and_then(|m| m.certification.clone()),
+                        meta.as_ref().and_then(|m| m.imdb_rating.clone()),
+                        meta.as_ref().and_then(|m| m.logo.clone()),
+                    ));
                     details.videos
                 }
                 Err(_) => {
@@ -7713,7 +8148,15 @@ impl Shim {
                     learned.related = Some(RelatedSource::Movies(details.recommendations.results));
                     learned.score = details.movie.vote_average;
                     learned.score_fetched = true;
-                    learned.collection_ref = details.movie.belongs_to_collection;
+                    learned.collection_ref = details.movie.belongs_to_collection.clone();
+                    learned.header = Some(header_from_movie(
+                        &details.movie,
+                        details.images.as_ref(),
+                        imdb_candidate.clone(),
+                        meta.as_ref().and_then(|m| m.certification.clone()),
+                        meta.as_ref().and_then(|m| m.imdb_rating.clone()),
+                        meta.as_ref().and_then(|m| m.logo.clone()),
+                    ));
                     details.videos
                 }
                 Err(_) => {
@@ -7725,23 +8168,27 @@ impl Shim {
         // Put the filled fields back into the meta cache: a later open (and every listing card
         // built from that meta) carries them without another TMDB request. The addon's own values
         // are never overwritten — only the blanks are.
+        // A synthetic title may have no cached meta to patch (its row came from TMDB
+        // alone); the fills still landed on this row above.
         if !fills.is_empty() {
-            let mut patched = (*meta).clone();
-            for (key, value) in &fills {
-                match *key {
-                    "summary" => patched.description = Some(value.clone()),
-                    "thumb" => patched.poster = Some(value.clone()),
-                    "art" => patched.background = Some(value.clone()),
-                    "clearLogo" => patched.logo = Some(value.clone()),
-                    _ => {}
+            if let Some(meta) = &meta {
+                let mut patched = (**meta).clone();
+                for (key, value) in &fills {
+                    match *key {
+                        "summary" => patched.description = Some(value.clone()),
+                        "thumb" => patched.poster = Some(value.clone()),
+                        "art" => patched.background = Some(value.clone()),
+                        "clearLogo" => patched.logo = Some(value.clone()),
+                        _ => {}
+                    }
                 }
-            }
-            // Preserve the fetched row's clock: this patch filled blanks, it
-            // did not revalidate the episode list, so re-stamping `now`
-            // would suppress a due series revalidation for 3 h.
-            match self.metas.row_at(&type_, &id) {
-                Some(at) => self.metas.insert_with_at(&type_, &id, Arc::new(patched), at),
-                None => self.metas.insert(&type_, &id, Arc::new(patched)),
+                // Preserve the fetched row's clock: this patch filled blanks, it
+                // did not revalidate the episode list, so re-stamping `now`
+                // would suppress a due series revalidation for 3 h.
+                match self.metas.row_at(&type_, &id) {
+                    Some(at) => self.metas.insert_with_at(&type_, &id, Arc::new(patched), at),
+                    None => self.metas.insert(&type_, &id, Arc::new(patched)),
+                }
             }
         }
         // keep the raw videos beside the rendered Extras. The `/extras` route
@@ -7759,7 +8206,11 @@ impl Shim {
             row["Extras"] = trailer_extras(rk, &candidates);
             // `row` keeps its Extras for the reply and `learned` keeps a copy for the
             // cache: both live after this call, so this one clone cannot be a move.
-            learned.extras = row.get("Extras").cloned();
+            // A synthetic title's Extras embed synthetic-parent clip keys, which must
+            // not be persisted onto the shared `tmdb:<id>` row a real title may apply.
+            if !synthetic {
+                learned.extras = row.get("Extras").cloned();
+            }
         }
         // Move (not clone) the videos into the cache row: every reader above borrowed
         // them, and `videos` is dead after this point.
@@ -7768,7 +8219,22 @@ impl Shim {
         // `preview_row` already put on this row (a no-vote answer emits nothing).
         crate::shim_store::merge_tmdb_rating(row, learned.score);
         if complete {
-            self.enrich.insert(&type_, &id, learned);
+            self.enrich.insert(&type_, &insert_id, learned);
+        }
+    }
+
+    /// Stamp the inline trailer `Extras` from a cached record's raw videos when the
+    /// record itself stores none — a synthetic-warmed record deliberately keeps
+    /// `extras: None` (its clip keys embed the synthetic parent), but a real title
+    /// resolving to that shared record must still get the Extras a fresh enrichment
+    /// would have stamped on this row, under this row's own key.
+    fn stamp_extras_from_cached_videos(&self, rk: RatingKey, row: &mut Value, rec: &Enrichment) {
+        if rec.extras.is_some() {
+            return;
+        }
+        let candidates = self.trailer_candidates_from_videos(rk, rec.videos.as_ref());
+        if !candidates.is_empty() {
+            row["Extras"] = trailer_extras(rk, &candidates);
         }
     }
 
@@ -7821,7 +8287,10 @@ impl Shim {
     /// `None`), `None` when there is no settled answer to cache — no client,
     /// no resolvable TMDB id, a failed call, or (host tests) no seam
     /// installed. Production is the `DETAIL_APPENDS_ENRICH` details call the
-    /// enrichment row would have paid for; tests swap in a counting fake.
+    /// enrichment row would have paid for — except a synthetic key, which asks
+    /// for the TILE set its item read uses, so the extras leg shares that one
+    /// TMDB download instead of paying for a second URL; tests swap in a
+    /// counting fake.
     fn fetch_tmdb_videos(
         &self,
         type_: &str,
@@ -7846,22 +8315,34 @@ impl Shim {
         {
             let _ = (type_, id);
             let client = TmdbClient::from_env()?;
+            // A synthetic key's TMDB id is in the key itself: resolve it before
+            // `meta()`. TMDB-native addons do declare `tmdb:`, but their answer can
+            // only redundantly name the id the key already carries — and a miss is
+            // never cached, so asking first taxed every extras call whose candidate
+            // cache had lapsed.
+            let synthetic_id = rk.synthetic_show_tmdb_id().or_else(|| rk.synthetic_tmdb_id());
+            let canon_id = self.canonical_key_for(type_, id);
             let tmdb_id = self
                 .enrich
-                .get(type_, id)
+                .get(type_, &canon_id)
                 .map(|enrich| enrich.tmdb_id)
+                .filter(|tmdb_id| *tmdb_id > 0)
+                .or_else(|| synthetic_id)
                 .or_else(|| self.meta(type_, id).and_then(|m| m.moviedb_id))
-                .or_else(|| rk.synthetic_show_tmdb_id())
-                .or_else(|| rk.synthetic_tmdb_id())
                 .or_else(|| tmdb_id(id, series))?;
+            let appends = if synthetic_id.is_some() {
+                DETAIL_APPENDS_TILE
+            } else {
+                DETAIL_APPENDS_ENRICH
+            };
             if series {
                 client
-                    .tv_details_with(tmdb_id, DETAIL_APPENDS_ENRICH)
+                    .tv_details_with(tmdb_id, appends)
                     .ok()
                     .map(|d| d.videos)
             } else {
                 client
-                    .movie_details_with(tmdb_id, DETAIL_APPENDS_ENRICH)
+                    .movie_details_with(tmdb_id, appends)
                     .ok()
                     .map(|d| d.videos)
             }
@@ -7920,7 +8401,8 @@ impl Shim {
             // unlike the network fallback it runs under test too.
             // Borrow the cached videos out of the shared `Arc<Enrichment>` instead of
             // cloning the whole TMDB videos answer per trailer ask.
-            let cached_enrich = self.enrich.get(&type_, &id);
+            let canon_id = self.canonical_key_for(&type_, &id);
+            let cached_enrich = self.enrich.get(&type_, &canon_id);
             // The TMDB-derived candidates, from (in order) the enrichment
             // row, the dedicated candidates cache, or one live fetch whose
             // settled answer is stored in that cache — so the shelf build,
@@ -8301,7 +8783,18 @@ impl Shim {
         // A title this shim enriched before answers its shelf from the persisted enrichment — no
         // TMDB call, and no key needed. The rows are still rebuilt through the normal builders,
         // because building one is what registers the fallback key a click on that card needs.
-        if let Some(Ident::Title { type_, id }) = self.keys.ident(rk) {
+        // A synthetic key resolves through `synthetic_ident` and the canonical key
+        // (its IMDb id when paired) to the same record its item read persists (see
+        // `remember_synthetic_*_enrichment`), so a related title's shelf is a disk
+        // hit on every later open, like a catalog title's.
+        let enrich_key = match self.keys.ident(rk).or_else(|| synthetic_ident(rk)) {
+            Some(Ident::Title { type_, id }) => {
+                let key = self.canonical_key_for(&type_, &id);
+                Some((type_, key))
+            }
+            _ => None,
+        };
+        if let Some((type_, id)) = enrich_key {
             if let Some(cached) = self.enrich.get(&type_, &id) {
                 if let Some(source) = &cached.related {
                     let (kind, rows): (&str, Vec<Value>) = match source {
@@ -8381,10 +8874,12 @@ impl Shim {
         };
         // The same append rule as `enrich_row`, from the same cached meta: identical URLs mean the
         // item read and this shelf share ONE TMDB request, whether or not the enrichment landed
-        // first. A synthetic key has no addon meta and asks for the whole enrich set.
+        // first. A synthetic key has no addon meta; it asks for the TILE set its item read
+        // (`movie_details`/`tv_details` defaults) already used, so the two parallel legs share
+        // one download instead of paying for two different URLs.
         let appends = match self.keys.ident(rk) {
             Some(Ident::Title { type_, id }) => self.enrich_appends(&type_, &id),
-            _ => DETAIL_APPENDS_ENRICH.to_string(),
+            _ => DETAIL_APPENDS_TILE.to_string(),
         };
         let (rows, collection_hub): (Vec<Value>, Option<Value>) = if series {
             let details = match client.tv_details_with(tmdb_id, &appends) {
@@ -8463,9 +8958,11 @@ impl Shim {
         let parts = client.collection_details(collection.id).ok()?;
         self.remember_collection(&parts);
         // Attach the films to the persisted enrichment, so the next open builds this shelf from
-        // disk instead of asking TMDB again.
-        if let Some(Ident::Title { type_, id }) = self.keys.ident(rk) {
-            self.enrich.remember_collection(&type_, &id, &parts);
+        // disk instead of asking TMDB again. A synthetic key attaches under its canonical
+        // (IMDb) key, the record its item read persists.
+        if let Some(Ident::Title { type_, id }) = self.keys.ident(rk).or_else(|| synthetic_ident(rk)) {
+            let key = self.canonical_key_for(&type_, &id);
+            self.enrich.remember_collection(&type_, &key, &parts);
         }
         let hub = self.collection_hub_json(&parts, details.movie.id, &collection.name)?;
         Some(hub)
@@ -8666,6 +9163,7 @@ impl Shim {
         if let Some(poster) = poster {
             row["thumb"] = json!(poster);
         }
+        self.restamp_synthetic_watch(&mut row, fallback_key);
         row
     }
 
@@ -8718,6 +9216,17 @@ impl Shim {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Some(row);
         }
+        // The canonical record on disk answers first (photo art and the timeline
+        // snapshot stay available with no TMDB key); the live fetch is the fallback.
+        if let Some(tmdb_id) = rk.synthetic_show_tmdb_id() {
+            if let Some(row) = self.synthetic_cached_row(rk, "series", tmdb_id) {
+                return Some(row);
+            }
+        } else if let Some(tmdb_id) = rk.synthetic_tmdb_id() {
+            if let Some(row) = self.synthetic_cached_row(rk, "movie", tmdb_id) {
+                return Some(row);
+            }
+        }
         let client = TmdbClient::from_env()?;
         if let Some(tmdb_id) = rk.synthetic_show_tmdb_id() {
             let details = client.tv_details(tmdb_id).ok()?;
@@ -8725,6 +9234,103 @@ impl Shim {
         }
         let details = client.movie_details(rk.synthetic_tmdb_id()?).ok()?;
         Some(self.tmdb_details_row(&details, rk))
+    }
+
+    /// Persist a synthetic movie's canonical record — enrichment plus display header —
+    /// under its IMDb id when one resolves (else the legacy `tmdb:<id>` key), the same
+    /// row `enrich_row` writes for a catalog title (`shim_pms.rs::enrich_row`). Learned
+    /// from the details answer the item read already paid for, so no second TMDB call
+    /// is spent. Until this existed a synthetic key could never populate the canonical
+    /// cache: its shelf, trailer candidates, cast fill and (after a restart) its own
+    /// item row re-asked TMDB on every open, while a catalog title answered from disk.
+    fn remember_synthetic_movie_enrichment(&self, tmdb_id: u64, details: &TmdbMovieDetails, row: &Value, imdb_id: Option<&str>) {
+        // The canonical key is the IMDb id when resolved; a title TMDB has no IMDb
+        // id for keeps the legacy `tmdb:<id>` key (nothing canonical can be named).
+        let id = imdb_id.map(str::to_string).unwrap_or_else(|| format!("tmdb:{tmdb_id}"));
+        let existing = self.enrich.get("movie", &id);
+        // `enrich_row` parity: a complete persisted row carrying a header is left
+        // alone, so a franchise `collection` attached by the related read survives
+        // and the row's TTL is not reset by every detail open. (Re-inserting
+        // unconditionally wiped the attached collection whenever the item leg landed
+        // after the attach; a header-less row still refreshes once to gain one.)
+        if existing.as_ref().is_some_and(|e| e.is_complete() && e.header.is_some()) {
+            // The canonical record supersedes any legacy `tmdb:` twin: drop it so the
+            // two folders cannot drift apart as separate copies.
+            if imdb_id.is_some() {
+                self.enrich.remove("movie", &format!("tmdb:{tmdb_id}"));
+            }
+            return;
+        }
+        // Carry an attached franchise over from the target row — or, when the target
+        // has none, from the legacy `tmdb:` twin it is about to supersede (the removal
+        // below would otherwise delete the only copy before the shelf re-attaches).
+        let legacy_collection = |e: &Enrichment| match (&e.collection_ref, &details.movie.belongs_to_collection) {
+            (Some(old), Some(new)) if old.id == new.id => e.collection.clone(),
+            _ => None,
+        };
+        let collection = existing.as_ref().and_then(|e| legacy_collection(e))
+            .or_else(|| self.enrich.get("movie", &format!("tmdb:{tmdb_id}")).and_then(|e| legacy_collection(&e)));
+        self.store_tmdb_candidates("movie", &format!("tmdb:{tmdb_id}"), video_candidates(details.videos.as_ref()));
+        self.enrich.insert(
+            "movie",
+            &id,
+            Enrichment {
+                tmdb_id,
+                header: Some(header_from_movie(&details.movie, details.images.as_ref(), imdb_id.map(str::to_string), None, None, None)),
+                // An empty cast array must not be stored: applied to a same-title addon
+                // row it would erase real cast names. No `extras`: the synthetic row's
+                // embed synthetic-parent clip keys, and no synthetic reader applies them.
+                roles: match row.get("Role") {
+                    Some(r) if r.as_array().is_some_and(|a| !a.is_empty()) => Some(r.clone()),
+                    _ => None,
+                },
+                videos: details.videos.clone(),
+                related: Some(RelatedSource::Movies(details.recommendations.results.clone())),
+                collection_ref: details.movie.belongs_to_collection.clone(),
+                collection,
+                score: details.movie.vote_average,
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        if imdb_id.is_some() {
+            self.enrich.remove("movie", &format!("tmdb:{tmdb_id}"));
+        }
+    }
+
+    /// The show twin of [`Self::remember_synthetic_movie_enrichment`], under the
+    /// show's IMDb id when resolved (else the legacy `tmdb:<id>` key).
+    fn remember_synthetic_show_enrichment(&self, tmdb_id: u64, details: &TmdbShowDetails, row: &Value, imdb_id: Option<&str>) {
+        let id = imdb_id.map(str::to_string).unwrap_or_else(|| format!("tmdb:{tmdb_id}"));
+        // Same complete-plus-header guard as the movie twin (and legacy-twin cleanup).
+        if self.enrich.get("series", &id).is_some_and(|e| e.is_complete() && e.header.is_some()) {
+            if imdb_id.is_some() {
+                self.enrich.remove("series", &format!("tmdb:{tmdb_id}"));
+            }
+            return;
+        }
+        self.store_tmdb_candidates("series", &format!("tmdb:{tmdb_id}"), video_candidates(details.videos.as_ref()));
+        self.enrich.insert(
+            "series",
+            &id,
+            Enrichment {
+                tmdb_id,
+                header: Some(header_from_show(&details.show, details.images.as_ref(), imdb_id.map(str::to_string), None, None, None)),
+                // See the movie twin: no empty cast array, no synthetic-keyed extras.
+                roles: match row.get("Role") {
+                    Some(r) if r.as_array().is_some_and(|a| !a.is_empty()) => Some(r.clone()),
+                    _ => None,
+                },
+                videos: details.videos.clone(),
+                related: Some(RelatedSource::Shows(details.recommendations.results.clone())),
+                score: details.show.vote_average,
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        if imdb_id.is_some() {
+            self.enrich.remove("series", &format!("tmdb:{tmdb_id}"));
+        }
     }
 
     /// Auto-fetch addon streams for a synthetic movie when its detail page opens.
@@ -8818,6 +9424,96 @@ impl Shim {
         row
     }
 
+    /// A synthetic movie row assembled from its canonical record (header + enrichment)
+    /// instead of a live TMDB details answer — field-for-field what
+    /// `tmdb_details_row` derives from that answer, stamped with the caller's key.
+    fn build_cached_movie_row(&self, rk: RatingKey, header: &TitleHeader, rec: &Enrichment) -> Value {
+        let preview = MetaPreview {
+            id: format!("tmdb:{}", rec.tmdb_id),
+            type_: "movie".into(),
+            name: header.title.clone(),
+            poster: header.poster.clone(),
+            background: header.backdrop.clone(),
+            description: header.overview.clone(),
+            release_info: header.release_date.clone(),
+            genres: header.genres.clone(),
+            logo: header.logo.clone(),
+            imdb_rating: header.imdb_rating.clone(),
+            certification: header.certification.clone(),
+            ..MetaPreview::default()
+        };
+        let mut row = self.preview_row_card(&preview, false);
+        row["ratingKey"] = json!(rk.to_string());
+        row["key"] = json!(format!("/library/metadata/{rk}"));
+        if let Some(roles) = &rec.roles {
+            row["Role"] = roles.clone();
+        }
+        row["duration"] = json!(if header.runtime_ms > 0 { header.runtime_ms } else { DEFAULT_MOVIE_MS });
+        if let Some(date) = date_of(header.release_date.as_deref()) {
+            row["originallyAvailableAt"] = json!(date);
+        }
+        crate::shim_store::merge_tmdb_rating(&mut row, rec.score);
+        let candidates = self.trailer_candidates_from_videos(rk, rec.videos.as_ref());
+        if !candidates.is_empty() {
+            row["Extras"] = trailer_extras(rk, &candidates);
+        }
+        self.restamp_synthetic_watch(&mut row, rk);
+        row
+    }
+
+    /// The show twin of [`Self::build_cached_movie_row`], mirroring
+    /// `tmdb_show_details_row` (episode default duration, no detail-level watch stamp).
+    fn build_cached_show_row(&self, rk: RatingKey, header: &TitleHeader, rec: &Enrichment) -> Value {
+        let preview = MetaPreview {
+            id: format!("tmdb:{}", rec.tmdb_id),
+            type_: "series".into(),
+            name: header.title.clone(),
+            poster: header.poster.clone(),
+            background: header.backdrop.clone(),
+            description: header.overview.clone(),
+            release_info: header.release_date.clone(),
+            genres: header.genres.clone(),
+            logo: header.logo.clone(),
+            imdb_rating: header.imdb_rating.clone(),
+            certification: header.certification.clone(),
+            ..MetaPreview::default()
+        };
+        let mut row = self.preview_row_card(&preview, false);
+        row["ratingKey"] = json!(rk.to_string());
+        row["key"] = json!(format!("/library/metadata/{rk}"));
+        if let Some(roles) = &rec.roles {
+            row["Role"] = roles.clone();
+        }
+        row["duration"] = json!(DEFAULT_EPISODE_MS);
+        if let Some(date) = date_of(header.release_date.as_deref()) {
+            row["originallyAvailableAt"] = json!(date);
+        }
+        crate::shim_store::merge_tmdb_rating(&mut row, rec.score);
+        let candidates = self.trailer_candidates_from_videos(rk, rec.videos.as_ref());
+        if !candidates.is_empty() {
+            row["Extras"] = trailer_extras(rk, &candidates);
+        }
+        row
+    }
+
+    /// The canonical-record fast path for a synthetic detail open: `Some(row)` when the
+    /// title's canonical record carries a header, built and stamped for this key with
+    /// no fetch on the response path (the background facts fill the preview builder
+    /// may spawn is parity with the live builders). The IMDb map is seeded from the
+    /// header so the caller's marker warm resolves its join key without a live call.
+    fn synthetic_cached_row(&self, rk: RatingKey, kind: &str, tmdb_id: u64) -> Option<Value> {
+        let rec = self.canonical_record(kind, tmdb_id)?;
+        let header = rec.header.as_ref()?;
+        if let Some(imdb) = &header.imdb_id {
+            self.seed_imdb_cache(kind, tmdb_id, imdb);
+        }
+        Some(if kind == "series" {
+            self.build_cached_show_row(rk, header, &rec)
+        } else {
+            self.build_cached_movie_row(rk, header, &rec)
+        })
+    }
+
     fn tmdb_details_row(&self, details: &TmdbMovieDetails, rk: RatingKey) -> Value {
         let movie = &details.movie;
         let image_url = |path: Option<&str>| {
@@ -8873,6 +9569,7 @@ impl Shim {
         if !candidates.is_empty() {
             row["Extras"] = trailer_extras(rk, &candidates);
         }
+        self.restamp_synthetic_watch(&mut row, rk);
         row
     }
 
@@ -9780,7 +10477,7 @@ impl Shim {
                     // Remember the source the viewer actually plays, so a
                     // resume re-selects it while it is still offered.
                     if let Some(Ok(_)) = r.clone() {
-                        self.watch_sync.watch.set_last_stream(rk, Self::last_stream_of(c));
+                        self.watch_sync.watch.set_last_stream(self.canonical_watch_key(rk), Self::last_stream_of(c));
                         // remember this source for the SERIES too, so the next
                         // episode keeps the season-pack torrent instead of re-ranking into a
                         // direct/debrid URL that may already be expired.
@@ -10255,6 +10952,64 @@ impl Shim {
         } else {
             self.watch_sync.watch.in_progress()
         };
+        // One card per canonical title: a pre-canonicalization record under a handed
+        // key and its canonical twin are the same film — keep the canonical-keyed
+        // entry when both exist (writes land there now), else the newest first wins
+        // as before. Episodes canonicalise to themselves, so grouping is unaffected.
+        let mut deduped: Vec<(RatingKey, Watch, Value)> = Vec::new();
+        let mut canon_pos: HashMap<RatingKey, usize> = HashMap::new();
+        for (rk, w, row) in in_progress {
+            let canon = self.canonical_watch_key(rk);
+            match canon_pos.get(&canon) {
+                None => {
+                    canon_pos.insert(canon, deduped.len());
+                    deduped.push((rk, w, row));
+                }
+                Some(&i) => {
+                    if rk == canon && deduped[i].0 != canon {
+                        deduped[i] = (rk, w, row);
+                    }
+                }
+            }
+        }
+        let in_progress = deduped;
+        // Stamp-aware twin consult (active profile only; the durable hold read above
+        // cannot consult the outgoing profile's in-memory twins): a strictly newer
+        // twin record wins over the kept entry — including an offset-0 twin (a remote
+        // watched/cleared state), which drops the card instead of resurrecting it.
+        let in_progress = if hold.in_flight {
+            in_progress
+        } else {
+            let mut kept: Vec<(RatingKey, Watch, Value)> = Vec::new();
+            for (rk, w, row) in in_progress {
+                let canon = self.canonical_watch_key(rk);
+                let mut best = w;
+                let mut twins = vec![canon, rk];
+                if let Some(slot) = self.slot_twin_key(canon) {
+                    if !twins.contains(&slot) {
+                        twins.push(slot);
+                    }
+                }
+                // The newest twin overall decides: an offset-0 record drops the card
+                // only when it is the newest stamp — a still-newer resume on another
+                // flavour (pulled after a local clear) keeps it.
+                let entry_stamp = best.last_viewed_at;
+                for twin in twins {
+                    if twin == rk {
+                        continue;
+                    }
+                    let tw = self.watch_sync.watch.get(twin);
+                    if tw.last_viewed_at > best.last_viewed_at {
+                        best = tw;
+                    }
+                }
+                let drop_card = best.last_viewed_at > entry_stamp && best.offset_ms == 0;
+                if !drop_card {
+                    kept.push((rk, best, row));
+                }
+            }
+            kept
+        };
         // A real PMS hub lists ONE episode per show. The client's cross-server grouping
         // (`stores::deck_group`) is a no-op with the shim's single server, so collapse here instead:
         // `in_progress()` is already sorted newest-first, so the first episode of a show wins and
@@ -10289,7 +11044,11 @@ impl Shim {
                 // (`/plx/card/…`) only from a server-relative `art` and a stamped clearLogo in
                 // `Image[]`, and it names the SAME art/logo on the item's detail row (see
                 // `speak_pms_art`), so the picture does not change identity when the page lands.
-                self.speak_pms_art(&mut row, rk);
+                // Stamp under the snapshot row's OWN ratingKey (the flavour the click
+                // opens), not the file key it was stored under — they differ exactly
+                // for canonical-keyed records of catalog titles.
+                let stamp_rk = row["ratingKey"].as_str().and_then(|s| s.parse::<RatingKey>().ok()).unwrap_or(rk);
+                self.speak_pms_art(&mut row, stamp_rk);
 
                 if row.get("UltraBlurColors").is_none() {
                     row["UltraBlurColors"] = blur_colors(row["thumb"].as_str().unwrap_or_default());
@@ -11249,6 +12008,16 @@ impl Shim {
                         })));
                     }
                     if let Some(tmdb_id) = key.synthetic_show_tmdb_id() {
+                        // Canonical fast path: the record already on disk answers with
+                        // no fetch on the response path — the same open a catalog title gets.
+                        if let Some(mut row) = self.synthetic_cached_row(key, "series", tmdb_id) {
+                            if let Some(deck) = self.synthetic_show_on_deck(key, tmdb_id) {
+                                row["OnDeck"] = json!({"Metadata": deck});
+                            }
+                            return Response::json(&container(json!({
+                                "Metadata": [row]
+                            })));
+                        }
                         let Some(client) = TmdbClient::from_env() else {
                             return Response::json_status(
                                 503,
@@ -11258,9 +12027,29 @@ impl Shim {
                             );
                         };
                         return match client.tv_details(tmdb_id) {
-                            Ok(details) => Response::json(&container(json!({
-                                "Metadata": [self.tmdb_show_details_row(&details, key)]
-                            }))),
+                            Ok(details) => {
+                                let mut row = self.tmdb_show_details_row(&details, key);
+                                // Resolve the IMDb identity this title is canonical under
+                                // (one external-ids call, TMDB-cached, permanent after):
+                                // every fetching surface needs it, and the record is
+                                // stored under it so later opens never re-resolve.
+                                let imdb_id = self.learn_imdb_pair("series", tmdb_id, &client);
+                                // Persist the canonical record this answer already paid for, so
+                                // the shelf, extras, cast fill and later item opens answer
+                                // from disk (see `remember_synthetic_show_enrichment`).
+                                self.remember_synthetic_show_enrichment(tmdb_id, &details, &row, imdb_id.as_deref());
+                                // The resume episode, as the real show path stamps it below:
+                                // without an OnDeck the page opens on S1E1 and a synthetic
+                                // show's watch progress is invisible on its own detail.
+                                // Cache-only (see `synthetic_show_on_deck`): never a live
+                                // addon sweep on the item leg.
+                                if let Some(deck) = self.synthetic_show_on_deck(key, tmdb_id) {
+                                    row["OnDeck"] = json!({"Metadata": deck});
+                                }
+                                Response::json(&container(json!({
+                                    "Metadata": [row]
+                                })))
+                            }
                             Err(error) => Response::json_status(
                                 503,
                                 &container(json!({
@@ -11271,6 +12060,18 @@ impl Shim {
                         };
                     }
                     if let Some(tmdb_id) = key.synthetic_tmdb_id() {
+                        // Canonical fast path: the record already on disk answers with
+                        // no fetch on the response path — the same open a catalog title gets.
+                        if let Some(row) = self.synthetic_cached_row(key, "movie", tmdb_id) {
+                            self.warm_synthetic_streams(key);
+                            if let Some(ident) = synthetic_ident(key) {
+                                let duration_ms = row["duration"].as_i64().unwrap_or(0);
+                                self.warm_markers_background(&ident, duration_ms);
+                            }
+                            return Response::json(&container(json!({
+                                "Metadata": [row]
+                            })));
+                        }
                         let Some(client) = TmdbClient::from_env() else {
                             return Response::json_status(
                                 503,
@@ -11289,6 +12090,15 @@ impl Shim {
                                 // deduped by the slot map + `STREAM_TTL`.
                                 self.warm_synthetic_streams(key);
                                 let row = self.tmdb_details_row(&details, key);
+                                // Resolve the IMDb identity this title is canonical under
+                                // (one external-ids call, TMDB-cached, permanent after):
+                                // every fetching surface needs it, and the record is
+                                // stored under it so later opens never re-resolve.
+                                let imdb_id = self.learn_imdb_pair("movie", tmdb_id, &client);
+                                // Persist the canonical record this answer already paid for, so
+                                // the shelf, extras, cast fill and later item opens answer
+                                // from disk (see `remember_synthetic_movie_enrichment`).
+                                self.remember_synthetic_movie_enrichment(tmdb_id, &details, &row, imdb_id.as_deref());
                                 // Same background marker warm as an addon movie's
                                 // detail open (see `item_probed_warm`): this branch
                                 // never reaches it, and a Related-movie play would
@@ -11733,8 +12543,36 @@ impl Shim {
                             }
                         }
                     }
+                    // A synthetic show key never resolves through the key table, so the
+                    // expansion above misses it entirely — marking such a show watched
+                    // marked nothing (locally or in the cloud push, whose per-episode
+                    // identities are the only thing a series scrobble can send). Expand
+                    // from the same meta the seasons leg resolves, keyed by the meta's
+                    // own series id like every other surface's episodes.
+                    if let Some(tmdb_id) = rk.synthetic_show_tmdb_id() {
+                        if let Some(m) = self.synthetic_show_meta(tmdb_id) {
+                            for (_, _, v) in episodes_of(&m) {
+                                keys.push(self.episode_key(&m.id, &v.id));
+                            }
+                        }
+                    }
                     let watched = p == "/:/scrobble";
-                    self.watch_sync.watch.scrobble_many(&keys, watched);
+                    // Locally the title lands under its canonical key AND the handed
+                    // key (when they differ), so no legacy-flavoured record can
+                    // resurrect the resume point the scrobble just cleared. Episodes
+                    // in `keys` are already canonical by ident and pass through.
+                    let canon = self.canonical_watch_key(rk);
+                    let mut store_keys = vec![canon];
+                    if canon != rk {
+                        store_keys.push(rk);
+                    }
+                    if let Some(slot) = self.slot_twin_key(canon) {
+                        if !store_keys.contains(&slot) {
+                            store_keys.push(slot);
+                        }
+                    }
+                    store_keys.extend(keys.iter().skip(1).copied());
+                    self.watch_sync.watch.scrobble_many(&store_keys, watched);
                     // Mirror the manual mark to the account's watched history
                     // (per leaf key, from the identity the progress push binds).
                     // The local scrobble already landed; a failed mirror queues
@@ -11745,7 +12583,16 @@ impl Shim {
             }
             (_, ["actions", "removeFromContinueWatching"]) => {
                 if let Some(rk) = req.q("ratingKey").and_then(|v| v.parse().ok()) {
-                    self.watch_sync.watch.clear_progress(rk);
+                    let canon = self.canonical_watch_key(rk);
+                    let mut clear_keys = vec![canon, rk];
+                    if let Some(slot) = self.slot_twin_key(canon) {
+                        if !clear_keys.contains(&slot) {
+                            clear_keys.push(slot);
+                        }
+                    }
+                    for key in clear_keys {
+                        self.watch_sync.watch.clear_progress(key);
+                    }
                     // Delete the account's resume point outright. The local
                     // clear and its tombstone stamp stand regardless of the
                     // outcome (a failed delete queues in the watch outbox), and
@@ -11871,7 +12718,7 @@ impl Shim {
     /// `None` with no resume point or no remembered torrent source — the
     /// shared extraction for the swarm warm.
     fn remembered_torrent(&self, rk: RatingKey) -> Option<(String, Option<u32>)> {
-        let watch = self.watch_sync.watch.get(rk);
+        let watch = self.picked_watch(rk);
         if watch.offset_ms <= 0 {
             return None;
         }
@@ -12304,17 +13151,53 @@ impl Shim {
         }
     }
 
+    /// The addon meta behind a synthetic show: TMDB's external ids name the IMDb id the
+    /// addons serve episodes under, falling back to the `tmdb:<id>` meta a TMDB-native
+    /// addon may answer. Shared by the synthetic seasons/leaves reads only — the item
+    /// read's OnDeck is cache-only (`synthetic_show_on_deck`), never a live sweep.
+    fn synthetic_show_meta(&self, tmdb_id: u64) -> Option<Arc<Meta>> {
+        let client = TmdbClient::from_env();
+        let mut meta = client
+            .as_ref()
+            .and_then(|client| client.tv_external_ids(tmdb_id).ok().flatten())
+            .and_then(|imdb_id| self.meta("series", &imdb_id));
+        if meta.is_none() {
+            meta = self.meta("series", &format!("tmdb:{tmdb_id}"));
+        }
+        meta
+    }
+
+    /// The OnDeck episode for a synthetic show's item read, from CACHE ONLY. The item
+    /// leg must not pay `synthetic_show_meta`'s live addon sweep (a miss is never
+    /// negatively cached, so an unserved show would re-pay it on every open, before
+    /// the detail paints): the seasons leg running beside this read populates `metas`
+    /// with the same meta, and any show with real progress has it cached already. A
+    /// cache miss simply omits OnDeck this open; the next open nominates correctly.
+    fn synthetic_show_on_deck(&self, rk: RatingKey, tmdb_id: u64) -> Option<Value> {
+        // Canonical order, mirroring `synthetic_show_meta`: the IMDb meta first (the
+        // identity leaves/episodes are keyed by), the `tmdb:` meta as fallback. The
+        // IMDb id comes from the permanent reverse map or the seeded in-memory map —
+        // cache only, no live external-ids call on this fast path.
+        let meta = self.cached_imdb_for_tmdb("series", tmdb_id)
+            .and_then(|imdb| self.metas.get("series", &imdb))
+            .or_else(|| {
+                // The `tmdb:` meta only nominates when its episodes are keyed the
+                // canonical (IMDb) way — otherwise the leaves leg, which live-fetches
+                // the IMDb meta, keys episodes differently and this open's OnDeck
+                // would pick against the wrong watch records.
+                self.metas.get("series", &format!("tmdb:{tmdb_id}")).filter(|m| {
+                    match self.cached_imdb_for_tmdb("series", tmdb_id) {
+                        Some(imdb) => m.id == imdb,
+                        None => is_imdb_id(&m.id),
+                    }
+                })
+            })?;
+        self.on_deck_row(rk, &meta)
+    }
+
     fn children(&self, rk: RatingKey) -> Vec<Value> {
         if let Some(tmdb_id) = rk.synthetic_show_tmdb_id() {
-            let client = TmdbClient::from_env();
-            let mut meta = client
-                .as_ref()
-                .and_then(|client| client.tv_external_ids(tmdb_id).ok().flatten())
-                .and_then(|imdb_id| self.meta("series", &imdb_id));
-            if meta.is_none() {
-                meta = self.meta("series", &format!("tmdb:{tmdb_id}"));
-            }
-            let Some(m) = meta else { return Vec::new() };
+            let Some(m) = self.synthetic_show_meta(tmdb_id) else { return Vec::new() };
             return self.season_rows(rk, &m);
         }
         match self.keys.ident(rk) {
@@ -12383,15 +13266,7 @@ impl Shim {
 
     fn leaves(&self, rk: RatingKey) -> Vec<Value> {
         if let Some(tmdb_id) = rk.synthetic_show_tmdb_id() {
-            let client = TmdbClient::from_env();
-            let mut meta = client
-                .as_ref()
-                .and_then(|client| client.tv_external_ids(tmdb_id).ok().flatten())
-                .and_then(|imdb_id| self.meta("series", &imdb_id));
-            if meta.is_none() {
-                meta = self.meta("series", &format!("tmdb:{tmdb_id}"));
-            }
-            let Some(m) = meta else { return Vec::new() };
+            let Some(m) = self.synthetic_show_meta(tmdb_id) else { return Vec::new() };
             return self.episode_rows(rk, &m, episodes_of(&m));
         }
         match self.keys.ident(rk) {
@@ -12755,7 +13630,8 @@ impl Shim {
             // a Part index minted before a restart can be stale when this slot
             // is rebuilt in a different arrival order. Fall back to the remembered source's
             // stable identity in the fresh ranking rather than answering 502 on a valid resume.
-            Self::part_stream(&ranked, by_index, self.watch_sync.watch.get(rk).last_stream.as_ref())
+            let picked = self.picked_watch(rk);
+            Self::part_stream(&ranked, by_index, picked.last_stream.as_ref())
         };
         // A Part id is a stream's arrival index: the player asks for the
         // Media it was given. Preferring the remembered stream here would
@@ -13744,6 +14620,1431 @@ mod enrich_cache_tests {
         let hub = &body["MediaContainer"]["Hub"][0];
         assert_eq!(hub["title"], "More Like This");
         assert_eq!(hub["Metadata"][0]["title"], "Recommended");
+    }
+
+    /// A synthetic (related) key's shelf answers from the enrichment its item read
+    /// persisted under `("movie", "tmdb:<id>")` — the test binary has no TMDB key, so a
+    /// 200 with the card proves no live fetch was needed and the card carries the
+    /// synthetic key a click opens.
+    #[test]
+    fn a_synthetic_related_shelf_answers_from_persisted_enrichment_without_tmdb() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 999);
+        shim.enrich.insert(
+            "movie",
+            "tmdb:999",
+            Enrichment {
+                tmdb_id: 999,
+                related: Some(RelatedSource::Movies(vec![TmdbMovie {
+                    id: 603,
+                    title: "Recommended".into(),
+                    ..Default::default()
+                }])),
+                ..Default::default()
+            },
+        );
+        let response = shim.related_hub(rk);
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let card = &body["MediaContainer"]["Hub"][0]["Metadata"][0];
+        assert_eq!(card["title"], "Recommended");
+        assert_eq!(card["ratingKey"], (TMDB_FALLBACK_KEY_BASE.0 + 603).to_string());
+    }
+
+    /// The synthetic item answer persists its enrichment: the row built from the details
+    /// just fetched is the cache row, complete enough that no later read re-asks TMDB.
+    #[test]
+    fn a_synthetic_item_answer_persists_its_enrichment() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let details = TmdbMovieDetails {
+            movie: TmdbMovie {
+                id: 603,
+                title: "The Matrix".into(),
+                vote_average: Some(8.7),
+                ..Default::default()
+            },
+            credits: plx_stremio::addons_tmdb::TmdbCredits {
+                cast: vec![plx_stremio::addons_tmdb::TmdbCast {
+                    id: 6384,
+                    name: "Keanu Reeves".into(),
+                    character: "Neo".into(),
+                    profile_path: Some("/keanu.jpg".into()),
+                }],
+                crew: Vec::new(),
+            },
+            recommendations: plx_stremio::addons_tmdb::TmdbRecommendations {
+                results: vec![TmdbMovie {
+                    id: 604,
+                    title: "Sequel".into(),
+                    ..Default::default()
+                }],
+            },
+            videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+            ..Default::default()
+        };
+        let row = shim.tmdb_details_row(&details, rk);
+        shim.remember_synthetic_movie_enrichment(603, &details, &row, Some("tt0133093"));
+        let cached = shim.enrich.get("movie", "tt0133093").expect("the canonical persisted row");
+        assert!(cached.is_complete(), "related + videos + score were all kept");
+        let header = cached.header.as_ref().expect("the header was kept");
+        assert_eq!(header.title, "The Matrix");
+        assert_eq!(header.imdb_id.as_deref(), Some("tt0133093"));
+        assert_eq!(header.runtime_ms, 0, "no runtime named: the builder substitutes the default");
+        assert_eq!(cached.roles.as_ref().unwrap()[0]["tag"], "Keanu Reeves");
+        match &cached.related {
+            Some(RelatedSource::Movies(movies)) => assert_eq!(movies[0].title, "Sequel"),
+            other => panic!("expected the persisted movie shelf, got {other:?}"),
+        }
+    }
+
+    /// The play-read cast fill for a synthetic key: the row it is handed is the bare
+    /// fallback preview (no `Role`), and `enrich_row` would bail on the key's missing
+    /// key-table ident — the persisted enrichment must land on the row instead, so the
+    /// in-player Cast panel shows somebody.
+    #[test]
+    fn the_play_read_fills_cast_for_a_synthetic_title() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        shim.enrich.insert(
+            "movie",
+            "tmdb:603",
+            Enrichment {
+                tmdb_id: 603,
+                roles: Some(json!([{
+                    "tag": "Keanu Reeves",
+                    "role": "Neo",
+                    "thumb": "https://image.tmdb.org/t/p/w185/keanu.jpg"
+                }])),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let ident = synthetic_ident(rk).expect("a synthetic ident");
+        let mut row = json!({"title": "The Matrix"});
+        shim.fill_play_roles(rk, &ident, &mut row, 1_000);
+        assert_eq!(row["Role"][0]["tag"], "Keanu Reeves", "the cast fill landed");
+        assert_eq!(row["Role"][0]["thumb"], "https://image.tmdb.org/t/p/w185/keanu.jpg");
+        assert!(row.get("Extras").is_none(), "a play row keeps roles only");
+    }
+
+    /// A resume point recorded under a synthetic key shows on that title's own rows:
+    /// `preview_row_card` stamps watch fields under the slot key it allocates for the
+    /// `tmdb:<id>` ident, so the synthetic builders must re-stamp under the synthetic
+    /// key they hand out — and another key's progress must not leak onto the row.
+    #[test]
+    fn a_synthetic_row_carries_its_own_watch_progress() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        shim.watch_sync.watch.progress(rk, 120_000, 1_000_000, None);
+        let row = shim.tmdb_fallback_row(
+            &TmdbMovie {
+                id: 603,
+                title: "The Matrix".into(),
+                ..Default::default()
+            },
+            rk,
+        );
+        assert_eq!(row["ratingKey"], rk.to_string());
+        assert_eq!(row["viewOffset"], 120_000, "the synthetic key's resume point");
+        // Progress under the slot key the preview allocated is a different title-key's
+        // record: it must not appear on the synthetic row.
+        let other = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 604);
+        let slot = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tmdb:604".into(),
+        });
+        shim.watch_sync.watch.progress(slot, 300_000, 1_000_000, None);
+        let row = shim.tmdb_fallback_row(
+            &TmdbMovie {
+                id: 604,
+                title: "Sequel".into(),
+                ..Default::default()
+            },
+            other,
+        );
+        assert!(row.get("viewOffset").is_none(), "the slot key's progress stays off this row");
+        // The detail builder itself (`tmdb_details_row`) re-stamps the same way.
+        let det_rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 605);
+        shim.watch_sync.watch.progress(det_rk, 240_000, 1_000_000, None);
+        let details = TmdbMovieDetails {
+            movie: TmdbMovie {
+                id: 605,
+                title: "Third".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let row = shim.tmdb_details_row(&details, det_rk);
+        assert_eq!(row["viewOffset"], 240_000, "the detail row's resume point");
+    }
+
+    /// H1: a synthetic movie's timeline report must land in Continue Watching. The
+    /// worker's snapshot row used to be `row(rk)` alone — `None` for a synthetic key —
+    /// so the offset was stored with no snapshot and `in_progress` dropped it forever.
+    #[test]
+    fn a_synthetic_timeline_report_lands_in_continue_watching() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        shim.insert_tmdb_fallback(
+            rk,
+            TmdbMovie {
+                id: 603,
+                title: "The Matrix".into(),
+                ..Default::default()
+            },
+        );
+        shim.submit_timeline(rk, 120_000, 1_000_000, "paused".into());
+        shim.timeline_drain();
+        let rows = shim.continue_rows(None);
+        assert!(
+            rows.iter().any(|r| r["ratingKey"] == rk.to_string() && r["viewOffset"] == 120_000),
+            "the synthetic report is on Continue Watching: {rows:?}"
+        );
+    }
+
+    /// M1: an episode play read fills cast from the synthetic show's `tmdb:<id>` row,
+    /// through `item_probed` — the path that interns the series title key while
+    /// building the leaf, so the fill must resolve the TMDB identity from the cached
+    /// meta rather than from a key-table miss that never happens.
+    #[test]
+    fn an_episode_play_read_fills_cast_from_the_synthetic_show_row() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.metas.insert(
+            "series",
+            "tt8501",
+            Arc::new(Meta {
+                id: "tt8501".into(),
+                type_: "series".into(),
+                name: "Show".into(),
+                moviedb_id: Some(1399),
+                cast: vec!["Addon Actor".into()],
+                videos: vec![Video {
+                    id: "tt8501:1:1".into(),
+                    title: Some("Pilot".into()),
+                    season: Some(1),
+                    episode: Some(1),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        );
+        shim.enrich.insert(
+            "series",
+            "tmdb:1399",
+            Enrichment {
+                tmdb_id: 1399,
+                roles: Some(json!([{
+                    "tag": "TMDB Actor",
+                    "role": "Lead",
+                    "thumb": "https://image.tmdb.org/t/p/w185/actor.jpg"
+                }])),
+                related: Some(RelatedSource::Shows(Vec::new())),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let ep_rk = shim.episode_key("tt8501", "tt8501:1:1");
+        let (row, _, _) = shim.item_probed(ep_rk, Some(0)).expect("the episode leaf");
+        assert_eq!(row["Role"][0]["tag"], "TMDB Actor", "cast came from the tmdb: row");
+        assert_eq!(row["Role"][0]["thumb"], "https://image.tmdb.org/t/p/w185/actor.jpg");
+    }
+
+    /// M4: stored roles fill the play row even when the enrichment row is incomplete
+    /// (no related shelf/videos kept) — roles are the fill's whole job — and
+    /// `enrich_row` itself applies a complete cached row for a synthetic key.
+    #[test]
+    fn incomplete_cached_roles_still_fill_and_enrich_row_applies_for_synthetic() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 604);
+        shim.enrich.insert(
+            "movie",
+            "tmdb:604",
+            Enrichment {
+                tmdb_id: 604,
+                roles: Some(json!([{"tag": "Partial Actor", "thumb": "https://image.tmdb.org/t/p/w185/p.jpg"}])),
+                ..Default::default()
+            },
+        );
+        let ident = synthetic_ident(rk).expect("a synthetic ident");
+        let mut row = json!({"title": "Sequel"});
+        shim.fill_play_roles(rk, &ident, &mut row, 1_000);
+        assert_eq!(row["Role"][0]["tag"], "Partial Actor", "incomplete row, roles present");
+        // `enrich_row` direct: a complete row applies under the synthetic key.
+        let rk2 = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 700);
+        shim.enrich.insert(
+            "movie",
+            "tmdb:700",
+            Enrichment {
+                tmdb_id: 700,
+                roles: Some(json!([{"tag": "Complete Actor"}])),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let mut row = json!({"ratingKey": rk2.0});
+        shim.enrich_row(rk2, &mut row);
+        assert_eq!(row["Role"][0]["tag"], "Complete Actor");
+    }
+
+    /// M3: re-remembering a synthetic movie must not wipe a franchise collection the
+    /// related read attached — a complete row is left alone, and an incomplete row
+    /// carries its collection over when the franchise ref still matches.
+    #[test]
+    fn remembering_a_synthetic_movie_preserves_its_collection() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let saga = || plx_stremio::addons_tmdb::TmdbCollectionRef { id: 10, name: "Saga".into() };
+        let parts = || plx_stremio::addons_tmdb::TmdbCollection {
+            id: 10,
+            name: "Saga".into(),
+            ..Default::default()
+        };
+        // Complete existing row: the re-remember is a no-op for it.
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        shim.enrich.insert(
+            "movie",
+            "tmdb:603",
+            Enrichment {
+                tmdb_id: 603,
+                roles: Some(json!([{"tag": "Old Actor"}])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                collection_ref: Some(saga()),
+                collection: Some(parts()),
+                score_fetched: true,
+                header: Some(TitleHeader {
+                    title: "The Matrix".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let details = TmdbMovieDetails {
+            movie: TmdbMovie {
+                id: 603,
+                title: "The Matrix".into(),
+                belongs_to_collection: Some(saga()),
+                ..Default::default()
+            },
+            videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+            ..Default::default()
+        };
+        let row = shim.tmdb_details_row(&details, rk);
+        shim.remember_synthetic_movie_enrichment(603, &details, &row, None);
+        let cached = shim.enrich.get("movie", "tmdb:603").expect("the kept row");
+        assert_eq!(cached.roles.as_ref().unwrap()[0]["tag"], "Old Actor", "a complete row is not rewritten");
+        assert_eq!(cached.collection.as_ref().map(|c| c.id), Some(10), "the franchise survived");
+        // Incomplete existing row: roles refresh, the collection carries over.
+        let rk2 = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 604);
+        shim.enrich.insert(
+            "movie",
+            "tmdb:604",
+            Enrichment {
+                tmdb_id: 604,
+                related: Some(RelatedSource::Movies(Vec::new())),
+                collection_ref: Some(saga()),
+                collection: Some(parts()),
+                ..Default::default()
+            },
+        );
+        let details2 = TmdbMovieDetails {
+            movie: TmdbMovie {
+                id: 604,
+                title: "Sequel".into(),
+                belongs_to_collection: Some(saga()),
+                ..Default::default()
+            },
+            credits: plx_stremio::addons_tmdb::TmdbCredits {
+                cast: vec![plx_stremio::addons_tmdb::TmdbCast {
+                    id: 1,
+                    name: "New Actor".into(),
+                    character: "Hero".into(),
+                    profile_path: None,
+                }],
+                crew: Vec::new(),
+            },
+            videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+            ..Default::default()
+        };
+        let row2 = shim.tmdb_details_row(&details2, rk2);
+        shim.remember_synthetic_movie_enrichment(604, &details2, &row2, None);
+        let cached2 = shim.enrich.get("movie", "tmdb:604").expect("the refreshed row");
+        assert_eq!(cached2.collection.as_ref().map(|c| c.id), Some(10), "the franchise carried over");
+        assert_eq!(cached2.roles.as_ref().unwrap()[0]["tag"], "New Actor", "roles refreshed");
+    }
+
+    /// M2: the synthetic show's OnDeck comes from the cached meta only, nominating the
+    /// first unwatched episode — a cache miss omits it rather than sweeping addons on
+    /// the item leg.
+    #[test]
+    fn a_synthetic_show_on_deck_comes_from_the_cached_meta() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.metas.insert(
+            "series",
+            "tmdb:1399",
+            Arc::new(Meta {
+                id: "tt8501".into(),
+                type_: "series".into(),
+                name: "Show".into(),
+                videos: vec![
+                    Video {
+                        id: "tt8501:1:1".into(),
+                        title: Some("Pilot".into()),
+                        season: Some(1),
+                        episode: Some(1),
+                        ..Default::default()
+                    },
+                    Video {
+                        id: "tt8501:1:2".into(),
+                        title: Some("Second".into()),
+                        season: Some(1),
+                        episode: Some(2),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+        );
+        let first = shim.episode_key("tt8501", "tt8501:1:1");
+        shim.watch_sync.watch.progress(first, 950_000, 1_000_000, None);
+        let rk = RatingKey(TMDB_SHOW_KEY_BASE.0 + 1399);
+        let deck = shim.synthetic_show_on_deck(rk, 1399).expect("the next unwatched episode");
+        assert_eq!(deck["ratingKey"], shim.episode_key("tt8501", "tt8501:1:2").to_string());
+        assert!(shim.synthetic_show_on_deck(rk, 7777).is_none(), "a cache miss omits OnDeck");
+        // Canonical-first: an IMDb-keyed meta (the identity leaves are keyed by) wins
+        // via the seeded IMDb map, with no live external-ids call.
+        shim.metas.insert(
+            "series",
+            "tt8502",
+            Arc::new(Meta {
+                id: "tt8502".into(),
+                type_: "series".into(),
+                name: "Other Show".into(),
+                videos: vec![
+                    Video {
+                        id: "tt8502:1:1".into(),
+                        title: Some("Pilot".into()),
+                        season: Some(1),
+                        episode: Some(1),
+                        ..Default::default()
+                    },
+                    Video {
+                        id: "tt8502:1:2".into(),
+                        title: Some("Second".into()),
+                        season: Some(1),
+                        episode: Some(2),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+        );
+        shim.seed_imdb_cache("series", 1400, "tt8502");
+        let first2 = shim.episode_key("tt8502", "tt8502:1:1");
+        shim.watch_sync.watch.progress(first2, 950_000, 1_000_000, None);
+        let rk2 = RatingKey(TMDB_SHOW_KEY_BASE.0 + 1400);
+        let deck2 = shim.synthetic_show_on_deck(rk2, 1400).expect("the canonical OnDeck");
+        assert_eq!(deck2["ratingKey"], shim.episode_key("tt8502", "tt8502:1:2").to_string());
+        // Both metas cached for one show: the IMDb-keyed meta wins (episodes keyed the
+        // canonical way), and a tmdb:-id'd meta is refused once the pair is known.
+        shim.metas.insert(
+            "series",
+            "tt8503",
+            Arc::new(Meta {
+                id: "tt8503".into(),
+                type_: "series".into(),
+                name: "Competing Show".into(),
+                videos: vec![
+                    Video { id: "tt8503:1:1".into(), season: Some(1), episode: Some(1), ..Default::default() },
+                    Video { id: "tt8503:1:2".into(), season: Some(1), episode: Some(2), ..Default::default() },
+                ],
+                ..Default::default()
+            }),
+        );
+        shim.metas.insert(
+            "series",
+            "tmdb:1401",
+            Arc::new(Meta {
+                id: "tmdb:1401".into(),
+                type_: "series".into(),
+                name: "Competing Show".into(),
+                videos: vec![
+                    Video { id: "tmdb:1401:1:1".into(), season: Some(1), episode: Some(1), ..Default::default() },
+                    Video { id: "tmdb:1401:1:2".into(), season: Some(1), episode: Some(2), ..Default::default() },
+                ],
+                ..Default::default()
+            }),
+        );
+        shim.seed_imdb_cache("series", 1401, "tt8503");
+        let first3 = shim.episode_key("tt8503", "tt8503:1:1");
+        shim.watch_sync.watch.progress(first3, 950_000, 1_000_000, None);
+        let deck3 = shim.synthetic_show_on_deck(RatingKey(TMDB_SHOW_KEY_BASE.0 + 1401), 1401).expect("the canonical OnDeck");
+        assert_eq!(deck3["ratingKey"], shim.episode_key("tt8503", "tt8503:1:2").to_string(), "the IMDb meta nominates");
+        shim.metas.insert(
+            "series",
+            "tmdb:1402",
+            Arc::new(Meta {
+                id: "tmdb:1402".into(),
+                type_: "series".into(),
+                name: "Tmdb Only".into(),
+                videos: vec![Video { id: "tmdb:1402:1:1".into(), season: Some(1), episode: Some(1), ..Default::default() }],
+                ..Default::default()
+            }),
+        );
+        shim.seed_imdb_cache("series", 1402, "tt8504");
+        assert!(
+            shim.synthetic_show_on_deck(RatingKey(TMDB_SHOW_KEY_BASE.0 + 1402), 1402).is_none(),
+            "a tmdb-keyed meta is refused once the IMDb pair is known"
+        );
+        // Same show, both metas cached with different episode-id flavours: the
+        // canonical (IMDb) meta nominates — its watched E1 advances to its E2,
+        // never the tmdb-flavoured E1.
+        shim.metas.insert(
+            "series",
+            "tt8505",
+            Arc::new(Meta {
+                id: "tt8505".into(),
+                type_: "series".into(),
+                name: "Flavour Show".into(),
+                videos: vec![
+                    Video { id: "tt8505:1:1".into(), season: Some(1), episode: Some(1), ..Default::default() },
+                    Video { id: "tt8505:1:2".into(), season: Some(1), episode: Some(2), ..Default::default() },
+                ],
+                ..Default::default()
+            }),
+        );
+        shim.metas.insert(
+            "series",
+            "tmdb:1403",
+            Arc::new(Meta {
+                id: "tmdb:1403".into(),
+                type_: "series".into(),
+                name: "Flavour Show".into(),
+                videos: vec![
+                    Video { id: "tmdb:1403:1:1".into(), season: Some(1), episode: Some(1), ..Default::default() },
+                    Video { id: "tmdb:1403:1:2".into(), season: Some(1), episode: Some(2), ..Default::default() },
+                ],
+                ..Default::default()
+            }),
+        );
+        shim.seed_imdb_cache("series", 1403, "tt8505");
+        let first5 = shim.episode_key("tt8505", "tt8505:1:1");
+        shim.watch_sync.watch.progress(first5, 950_000, 1_000_000, None);
+        let deck5 = shim.synthetic_show_on_deck(RatingKey(TMDB_SHOW_KEY_BASE.0 + 1403), 1403).expect("the canonical OnDeck");
+        assert_eq!(deck5["ratingKey"], shim.episode_key("tt8505", "tt8505:1:2").to_string());
+    }
+
+    /// The show twin persists under `("series", "tmdb:<id>")` and its shelf answers
+    /// from that row — the synthetic show key a click on the card carries.
+    #[test]
+    fn a_synthetic_show_answer_persists_and_answers_its_shelf() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = RatingKey(TMDB_SHOW_KEY_BASE.0 + 1399);
+        let details = TmdbShowDetails {
+            show: TmdbShow {
+                id: 1399,
+                name: "A Show".into(),
+                vote_average: Some(9.0),
+                ..Default::default()
+            },
+            credits: plx_stremio::addons_tmdb::TmdbCredits {
+                cast: vec![plx_stremio::addons_tmdb::TmdbCast {
+                    id: 2,
+                    name: "Lead Actor".into(),
+                    character: "Lead".into(),
+                    profile_path: Some("/lead.jpg".into()),
+                }],
+                crew: Vec::new(),
+            },
+            recommendations: plx_stremio::addons_tmdb::TmdbShowRecommendations {
+                results: vec![TmdbShow {
+                    id: 1400,
+                    name: "Sequel Show".into(),
+                    ..Default::default()
+                }],
+            },
+            videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+            ..Default::default()
+        };
+        let row = shim.tmdb_show_details_row(&details, rk);
+        shim.remember_synthetic_show_enrichment(1399, &details, &row, Some("tt8501"));
+        let cached = shim.enrich.get("series", "tt8501").expect("the canonical persisted show row");
+        assert!(cached.is_complete());
+        let response = shim.related_hub(rk);
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let card = &body["MediaContainer"]["Hub"][0]["Metadata"][0];
+        assert_eq!(card["title"], "Sequel Show");
+        assert_eq!(card["ratingKey"], (TMDB_SHOW_KEY_BASE.0 + 1400).to_string());
+        // Show parity: the cached build matches the live-built row's display fields.
+        let cached = shim.synthetic_cached_row(rk, "series", 1399).expect("the canonical show row");
+        for field in ["ratingKey", "title", "thumb", "art", "duration", "Role"] {
+            assert_eq!(cached[field], row[field], "show field {field} matches the live row");
+        }
+    }
+
+    /// B5: a row built from the canonical record matches the live-built row field for
+    /// field, and building it seeds the IMDb join key the marker warm consumes — so a
+    /// restart open is both fast and marker-warmable with no live resolution.
+    #[test]
+    fn a_cached_row_matches_the_live_row_and_seeds_the_imdb_key() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let details = TmdbMovieDetails {
+            movie: TmdbMovie {
+                id: 603,
+                title: "The Matrix".into(),
+                poster_path: Some("/m.jpg".into()),
+                backdrop_path: Some("/b.jpg".into()),
+                runtime: Some(136),
+                vote_average: Some(8.7),
+                genres: vec![plx_stremio::addons_tmdb::TmdbGenre {
+                    name: "Sci-Fi".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            credits: plx_stremio::addons_tmdb::TmdbCredits {
+                cast: vec![plx_stremio::addons_tmdb::TmdbCast {
+                    id: 6384,
+                    name: "Keanu Reeves".into(),
+                    character: "Neo".into(),
+                    profile_path: Some("/k.jpg".into()),
+                }],
+                crew: Vec::new(),
+            },
+            images: Some(plx_stremio::addons_tmdb::TmdbImages {
+                logos: vec![plx_stremio::addons_tmdb::TmdbLogo {
+                    file_path: Some("/logo.png".into()),
+                    iso_639_1: Some("en".into()),
+                }],
+            }),
+            videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+            ..Default::default()
+        };
+        let live = shim.tmdb_details_row(&details, rk);
+        shim.remember_synthetic_movie_enrichment(603, &details, &live, Some("tt0133093"));
+        let cached = shim.synthetic_cached_row(rk, "movie", 603).expect("the canonical fast path");
+        for field in ["ratingKey", "title", "thumb", "art", "clearLogo", "duration", "Role", "Genre", "Rating"] {
+            assert_eq!(cached[field], live[field], "field {field} matches the live row");
+        }
+        assert_eq!(
+            shim.skipdb_key(&synthetic_ident(rk).unwrap()),
+            Some(("tt0133093".to_string(), None, None)),
+            "the marker join key resolves from the stored IMDb id"
+        );
+    }
+
+    /// B5 cross-surface: a record warmed under the IMDb key (as a Home/catalog open
+    /// writes it) answers a synthetic related shelf — one cache for the same title
+    /// whichever surface warmed it.
+    #[test]
+    fn a_synthetic_shelf_answers_from_the_imdb_keyed_record() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                related: Some(RelatedSource::Movies(vec![TmdbMovie {
+                    id: 604,
+                    title: "Sequel".into(),
+                    ..Default::default()
+                }])),
+                ..Default::default()
+            },
+        );
+        let response = shim.related_hub(RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603));
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let card = &body["MediaContainer"]["Hub"][0]["Metadata"][0];
+        assert_eq!(card["title"], "Sequel");
+        assert_eq!(card["ratingKey"], (TMDB_FALLBACK_KEY_BASE.0 + 604).to_string());
+    }
+
+    /// B5 route level: a synthetic detail open answered from the canonical record
+    /// alone — this binary has no TMDB key, so the pre-B5 code could only 503 here.
+    #[test]
+    fn a_synthetic_detail_open_answers_from_the_canonical_record_without_tmdb() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                header: Some(TitleHeader {
+                    title: "The Matrix".into(),
+                    poster: Some("https://image.tmdb.org/t/p/w300/m.jpg".into()),
+                    genres: vec!["Sci-Fi".into()],
+                    runtime_ms: 8_160_000,
+                    imdb_id: Some("tt0133093".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([{"tag": "Keanu Reeves", "thumb": "https://image.tmdb.org/t/p/w300/k.jpg"}])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score: Some(8.7),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let response = shim.handle(&Request {
+            method: "GET".into(),
+            path: format!("/library/metadata/{rk}"),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        });
+        assert_eq!(response.status, 200, "the canonical record answered with no TMDB key");
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let row = &body["MediaContainer"]["Metadata"][0];
+        assert_eq!(row["title"], "The Matrix");
+        assert_eq!(row["ratingKey"], rk.to_string());
+        assert_eq!(row["duration"], 8_160_000);
+        assert_eq!(row["Role"][0]["tag"], "Keanu Reeves");
+    }
+
+    /// H1: a catalog-warmed header whose TMDB answer carried no images (the addon
+    /// meta already had a wordmark, so `enrich_row` skipped the append) falls back
+    /// to the meta logo instead of freezing a logo-less record; a TMDB logo when
+    /// present still wins.
+    #[test]
+    fn a_header_falls_back_to_the_meta_logo_when_tmdb_has_none() {
+        let movie = TmdbMovie {
+            id: 603,
+            title: "The Matrix".into(),
+            ..Default::default()
+        };
+        let fallback = header_from_movie(
+            &movie,
+            None,
+            None,
+            None,
+            None,
+            Some("https://meta.example/logo.png".into()),
+        );
+        assert_eq!(fallback.logo.as_deref(), Some("https://meta.example/logo.png"));
+        let with_images = header_from_movie(
+            &movie,
+            Some(&plx_stremio::addons_tmdb::TmdbImages {
+                logos: vec![plx_stremio::addons_tmdb::TmdbLogo {
+                    file_path: Some("/tmdb-logo.png".into()),
+                    iso_639_1: Some("en".into()),
+                }],
+            }),
+            None,
+            None,
+            None,
+            Some("https://meta.example/logo.png".into()),
+        );
+        assert_eq!(with_images.logo.as_deref(), Some("https://image.tmdb.org/t/p/w500/tmdb-logo.png"));
+    }
+
+    /// H2: a real title resolving to a synthetic-warmed record (extras deliberately
+    /// not stored) still gets its inline trailer Extras stamped from the cached
+    /// videos, under its own key.
+    #[test]
+    fn a_real_title_gets_inline_extras_from_a_synthetic_warmed_record() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                ..Default::default()
+            }),
+        );
+        shim.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                roles: Some(json!([{"tag": "Keanu Reeves"}])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos {
+                    results: vec![plx_stremio::addons_tmdb::TmdbVideo {
+                        id: "v1".into(),
+                        key: "dQw4w9WgXcQ".into(),
+                        site: "YouTube".into(),
+                        name: "Official Trailer".into(),
+                        type_: "Trailer".into(),
+                    }],
+                }),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let mut row = json!({"ratingKey": rk.to_string(), "title": "The Matrix"});
+        shim.enrich_row(rk, &mut row);
+        assert_eq!(row["Role"][0]["tag"], "Keanu Reeves");
+        assert_eq!(row["Extras"]["size"], 1, "the inline shelf was stamped from cached videos");
+        assert!(
+            row["Extras"]["Video"][0]["thumb"].as_str().unwrap().contains("dQw4w9WgXcQ"),
+            "the trailer is the cached one: {row:?}"
+        );
+    }
+
+    /// F2: a complete synthetic-warmed record gains the meta-only header facts
+    /// (certification, IMDb rating, logo) from the cached meta on the next real
+    /// read, instead of staying divergent for the record's whole life.
+    #[test]
+    fn a_complete_record_backfills_its_header_from_the_cached_meta() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                logo: Some("https://meta.example/logo.png".into()),
+                certification: Some("R".into()),
+                imdb_rating: Some("8.7".into()),
+                ..Default::default()
+            }),
+        );
+        shim.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                header: Some(TitleHeader {
+                    title: "The Matrix".into(),
+                    imdb_id: Some("tt0133093".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([{"tag": "Keanu Reeves"}])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let mut row = json!({"ratingKey": rk.to_string()});
+        shim.enrich_row(rk, &mut row);
+        let header = shim.enrich.get("movie", "tt0133093").unwrap().header.clone().expect("the header");
+        assert_eq!(header.certification.as_deref(), Some("R"));
+        assert_eq!(header.imdb_rating.as_deref(), Some("8.7"));
+        assert_eq!(header.logo.as_deref(), Some("https://meta.example/logo.png"));
+    }
+
+    /// F5 durable leg: a canonical record + reverse pair written by one Shim instance
+    /// answer a synthetic open from a fresh instance over the same store — the
+    /// post-restart path with no TMDB key configured.
+    #[test]
+    fn a_canonical_record_survives_into_a_fresh_shim_over_the_same_store() {
+        let store = temp_test_store();
+        let cfg = Config { store: Some(store.clone()), ..Default::default() };
+        let shim1 = Arc::new(Shim::new(Arc::new(NoBackend), cfg));
+        shim1.persist_imdb_tmdb_pair("movie", 603, "tt0133093");
+        shim1.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                header: Some(TitleHeader {
+                    title: "The Matrix".into(),
+                    runtime_ms: 8_160_000,
+                    imdb_id: Some("tt0133093".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([{"tag": "Keanu Reeves"}])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let shim2 = Arc::new(Shim::new(
+            Arc::new(NoBackend),
+            Config { store: Some(store), ..Default::default() },
+        ));
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let row = shim2.synthetic_cached_row(rk, "movie", 603).expect("the durable canonical row");
+        assert_eq!(row["title"], "The Matrix");
+        assert_eq!(row["duration"], 8_160_000);
+    }
+
+    /// F5 show route: a synthetic show detail open answered from the canonical
+    /// record, with OnDeck nominated from the cache-only meta.
+    #[test]
+    fn a_synthetic_show_detail_open_answers_from_the_canonical_record() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.metas.insert(
+            "series",
+            "tt8501",
+            Arc::new(Meta {
+                id: "tt8501".into(),
+                type_: "series".into(),
+                name: "A Show".into(),
+                videos: vec![
+                    Video { id: "tt8501:1:1".into(), season: Some(1), episode: Some(1), ..Default::default() },
+                    Video { id: "tt8501:1:2".into(), season: Some(1), episode: Some(2), ..Default::default() },
+                ],
+                ..Default::default()
+            }),
+        );
+        shim.enrich.insert(
+            "series",
+            "tt8501",
+            Enrichment {
+                tmdb_id: 1399,
+                header: Some(TitleHeader {
+                    title: "A Show".into(),
+                    imdb_id: Some("tt8501".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([{"tag": "Lead Actor"}])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Shows(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let first = shim.episode_key("tt8501", "tt8501:1:1");
+        shim.watch_sync.watch.progress(first, 950_000, 1_000_000, None);
+        let rk = RatingKey(TMDB_SHOW_KEY_BASE.0 + 1399);
+        let response = shim.handle(&Request {
+            method: "GET".into(),
+            path: format!("/library/metadata/{rk}"),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        });
+        assert_eq!(response.status, 200, "the canonical show record answered with no TMDB key");
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let row = &body["MediaContainer"]["Metadata"][0];
+        assert_eq!(row["title"], "A Show");
+        assert_eq!(row["OnDeck"]["Metadata"]["ratingKey"], shim.episode_key("tt8501", "tt8501:1:2").to_string());
+    }
+
+    /// B6: an IMDb title's canonical watch key is its synthetic key, resolved from
+    /// the cached meta's TMDB number; synthetic keys and episode keys pass through.
+    #[test]
+    fn a_watch_key_canonicalises_a_tt_title_to_its_synthetic_key() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                moviedb_id: Some(603),
+                ..Default::default()
+            }),
+        );
+        let slot = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        let synth = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        assert_eq!(shim.canonical_watch_key(slot), synth);
+        assert_eq!(shim.canonical_watch_key(synth), synth);
+        let ep = shim.episode_key("tt0133093", "tt0133093:1:1");
+        assert_eq!(shim.canonical_watch_key(ep), ep, "episodes are already canonical by ident");
+        let unknown = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "local:1".into(),
+        });
+        assert_eq!(shim.canonical_watch_key(unknown), unknown, "unresolvable keys pass through");
+    }
+
+    /// B6: progress recorded under one surface's key shows on a row built for the
+    /// other surface's key — and a legacy handed-key record still reads when no
+    /// canonical record exists yet.
+    #[test]
+    fn watch_fields_read_across_surfaces_and_fall_back_to_legacy() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                moviedb_id: Some(603),
+                ..Default::default()
+            }),
+        );
+        let slot = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        let synth = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        shim.watch_sync.watch.progress(synth, 120_000, 1_000_000, None);
+        let mut row = json!({});
+        shim.watch_fields(&mut row, slot);
+        assert_eq!(row["viewOffset"], 120_000, "related-recorded progress shows on the Home row");
+        // Legacy only: the handed-key record still answers for a synthetic row.
+        let shim2 = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim2.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                moviedb_id: Some(603),
+                ..Default::default()
+            }),
+        );
+        let slot2 = shim2.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        // The record a Home-warmed title carries (its tmdb_id names the twin).
+        shim2.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                ..Default::default()
+            },
+        );
+        shim2.watch_sync.watch.progress(slot2, 100_000, 1_000_000, None);
+        let mut row2 = json!({});
+        shim2.watch_fields(&mut row2, synth);
+        assert_eq!(row2["viewOffset"], 100_000, "pre-canonical progress still shows");
+    }
+
+    /// B6: Continue Watching shows one card per canonical title, preferring the
+    /// canonical-keyed record over its legacy twin.
+    #[test]
+    fn continue_watching_dedupes_a_title_across_key_flavours() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                moviedb_id: Some(603),
+                ..Default::default()
+            }),
+        );
+        let slot = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        let synth = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let snap = |rk: RatingKey| {
+            Some(json!({
+                "ratingKey": rk.to_string(),
+                "title": "The Matrix",
+                "librarySectionID": 1,
+            }))
+        };
+        shim.watch_sync.watch.progress(slot, 100_000, 1_000_000, snap(slot));
+        shim.watch_sync.watch.progress(synth, 200_000, 1_000_000, snap(synth));
+        let rows = shim.continue_rows(None);
+        let matrix: Vec<_> = rows.iter().filter(|r| r["title"] == "The Matrix").collect();
+        assert_eq!(matrix.len(), 1, "one card for the one film: {rows:?}");
+        assert_eq!(matrix[0]["viewOffset"], 200_000, "the canonical record wins");
+    }
+
+    /// B6: a scrobble through one surface's key marks both records, so no
+    /// legacy-flavoured copy can resurrect the resume point afterwards.
+    #[test]
+    fn a_scrobble_marks_the_canonical_and_handed_keys() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                moviedb_id: Some(603),
+                ..Default::default()
+            }),
+        );
+        let slot = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        let synth = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        shim.watch_sync.watch.progress(slot, 100_000, 1_000_000, None);
+        let response = shim.handle(&Request {
+            method: "GET".into(),
+            path: "/:/scrobble".into(),
+            query: HashMap::from([
+                ("ratingKey".into(), slot.to_string()),
+                ("key".into(), format!("/library/metadata/{slot}")),
+            ]),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        });
+        assert_eq!(response.status, 200);
+        assert_eq!(shim.watch_sync.watch.get(slot).view_count, 1);
+        assert_eq!(shim.watch_sync.watch.get(synth).view_count, 1, "the canonical twin was marked too");
+        assert_eq!(shim.watch_sync.watch.get(synth).offset_ms, 0, "and its resume point cleared");
+    }
+
+    /// HIGH-1: the remembered torrent reads through the picked record — progress
+    /// and its source recorded under the canonical key warm a resume opened
+    /// through the catalog (slot) key, instead of seeing offset 0.
+    #[test]
+    fn a_remembered_torrent_reads_across_key_flavours() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                moviedb_id: Some(603),
+                ..Default::default()
+            }),
+        );
+        let slot = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        let synth = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        shim.watch_sync.watch.progress(synth, 500_000, 1_000_000, None);
+        shim.watch_sync.watch.set_last_stream(
+            synth,
+            LastStream {
+                info_hash: Some(hash.into()),
+                file_idx: Some(2),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            shim.remembered_torrent(slot),
+            Some((hash.to_string(), Some(2))),
+            "the slot surface finds the canonical record's torrent"
+        );
+    }
+
+    /// MEDIUM-1: a scrobble handed in through the synthetic key also marks the
+    /// slot twin, so its resume cannot resurrect the Continue Watching card.
+    #[test]
+    fn a_synthetic_handed_scrobble_marks_the_slot_twin() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                moviedb_id: Some(603),
+                ..Default::default()
+            }),
+        );
+        shim.seed_imdb_cache("movie", 603, "tt0133093");
+        let slot = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        let synth = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        shim.watch_sync.watch.progress(slot, 100_000, 1_000_000, None);
+        let response = shim.handle(&Request {
+            method: "GET".into(),
+            path: "/:/scrobble".into(),
+            query: HashMap::from([
+                ("ratingKey".into(), synth.to_string()),
+                ("key".into(), format!("/library/metadata/{synth}")),
+            ]),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        });
+        assert_eq!(response.status, 200);
+        assert_eq!(shim.watch_sync.watch.get(slot).view_count, 1, "the slot twin was marked");
+        assert_eq!(shim.watch_sync.watch.get(slot).offset_ms, 0, "and its resume point cleared");
+        assert_eq!(shim.watch_sync.watch.get(synth).view_count, 1);
+    }
+
+    /// MEDIUM-2: a header backfill that gains nothing from the cached meta does not
+    /// rewrite the record (no clone, no durable insert, no TTL reset) on every open.
+    #[test]
+    fn a_no_gain_header_backfill_leaves_the_record_untouched() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                ..Default::default()
+            }),
+        );
+        shim.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                header: Some(TitleHeader {
+                    title: "The Matrix".into(),
+                    imdb_id: Some("tt0133093".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([{"tag": "Keanu Reeves"}])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let before = shim.enrich.get("movie", "tt0133093").unwrap();
+        let mut row = json!({"ratingKey": rk.to_string()});
+        shim.enrich_row(rk, &mut row);
+        let after = shim.enrich.get("movie", "tt0133093").unwrap();
+        assert!(Arc::ptr_eq(&before, &after), "no gain, no rewrite");
+    }
+
+    /// HIGH-2 freshness: a legacy twin with a strictly newer stamp beats an older
+    /// canonical record (pulled state is never shadowed by a stale canonical resume).
+    #[test]
+    fn watch_fields_pick_the_strictly_newer_twin() {
+        let store = temp_test_store();
+        let item = |offset_ms: i64, last_viewed_at: i64| {
+            json!({
+                "offset_ms": offset_ms,
+                "duration_ms": 1_000_000,
+                "last_viewed_at": last_viewed_at,
+                "view_count": 0,
+                "last_stream": null,
+            })
+        };
+        // Placeholder slot/synth decimals are resolved after interning below via a
+        // first shim over the same store is overkill: slot keys are sequential from
+        // the Keys table the shim opens over this store, so seed by opening one.
+        let seed_shim = Arc::new(Shim::new(
+            Arc::new(NoBackend),
+            Config { store: Some(store.clone()), ..Default::default() },
+        ));
+        let slot = seed_shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        let synth = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let file = json!({
+            "items": {
+                slot.to_string(): item(222_000, 2_000),
+                synth.to_string(): item(111_000, 1_000),
+            },
+            "rows": {},
+            "account_keys": {},
+        });
+        store
+            .put(
+                plx_nuvio_store::Table::Watch,
+                "state:1",
+                &serde_json::to_vec(&file).unwrap(),
+            )
+            .unwrap();
+        let shim = Arc::new(Shim::new(
+            Arc::new(NoBackend),
+            Config { store: Some(store), ..Default::default() },
+        ));
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                moviedb_id: Some(603),
+                ..Default::default()
+            }),
+        );
+        shim.seed_imdb_cache("movie", 603, "tt0133093");
+        let slot2 = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        assert_eq!(slot2, slot, "the slot key is stable across instances over one store");
+        let mut row = json!({});
+        shim.watch_fields(&mut row, slot2);
+        assert_eq!(row["viewOffset"], 222_000, "the newer legacy record wins over the older canonical");
+        let mut row2 = json!({});
+        shim.watch_fields(&mut row2, synth);
+        assert_eq!(row2["viewOffset"], 222_000, "from the synthetic surface too");
+    }
+
+    /// LOW-5: the enrich-record and permanent-map branches of canonical resolution.
+    #[test]
+    fn a_watch_key_resolves_via_the_enrich_record_and_the_permanent_map() {
+        // Enrich-record branch: no meta, the record's own tmdb_id names the pair.
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let slot = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        shim.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                ..Default::default()
+            },
+        );
+        assert_eq!(shim.canonical_watch_key(slot), RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603));
+        // Permanent-map branch: only the durable pair, no meta, no enrich record.
+        let store = temp_test_store();
+        crate::shim_tmdb_ids::persist_id_pair(Some(&store), "movie", 603, "tt0133093");
+        let shim2 = Arc::new(Shim::new(
+            Arc::new(NoBackend),
+            Config { store: Some(store), ..Default::default() },
+        ));
+        let slot2 = shim2.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        assert_eq!(shim2.canonical_watch_key(slot2), RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603));
+    }
+
+    /// L-d: removing from Continue Watching through the synthetic key clears the
+    /// slot twin too, so its card cannot resurrect on the next read.
+    #[test]
+    fn a_remove_from_continue_watching_clears_the_slot_twin() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                moviedb_id: Some(603),
+                ..Default::default()
+            }),
+        );
+        shim.seed_imdb_cache("movie", 603, "tt0133093");
+        let slot = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        let synth = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        shim.watch_sync.watch.progress(slot, 100_000, 1_000_000, None);
+        shim.watch_sync.watch.progress(synth, 120_000, 1_000_000, None);
+        let response = shim.handle(&Request {
+            method: "GET".into(),
+            path: "/actions/removeFromContinueWatching".into(),
+            query: HashMap::from([("ratingKey".into(), synth.to_string())]),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        });
+        assert_eq!(response.status, 200);
+        assert_eq!(shim.watch_sync.watch.get(slot).offset_ms, 0, "the slot twin cleared");
+        assert_eq!(shim.watch_sync.watch.get(synth).offset_ms, 0, "the canonical record cleared");
+    }
+
+    /// L-d: the alias-backfill path stamps inline Extras under the caller's key
+    /// (the second stamp call site) and retires the legacy twin it copied from.
+    #[test]
+    fn an_alias_backfilled_record_stamps_extras_and_retires_the_twin() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                moviedb_id: Some(603),
+                ..Default::default()
+            }),
+        );
+        shim.enrich.insert(
+            "movie",
+            "tmdb:603",
+            Enrichment {
+                tmdb_id: 603,
+                roles: Some(json!([{"tag": "Keanu Reeves"}])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos {
+                    results: vec![plx_stremio::addons_tmdb::TmdbVideo {
+                        id: "v1".into(),
+                        key: "dQw4w9WgXcQ".into(),
+                        site: "YouTube".into(),
+                        name: "Official Trailer".into(),
+                        type_: "Trailer".into(),
+                    }],
+                }),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let mut row = json!({"ratingKey": rk.to_string(), "title": "The Matrix"});
+        shim.enrich_row(rk, &mut row);
+        assert_eq!(row["Extras"]["size"], 1, "the alias record's videos stamped inline Extras");
+        assert!(shim.enrich.get("movie", "tt0133093").is_some(), "backfilled under the canonical key");
+        assert!(shim.enrich.get("movie", "tmdb:603").is_none(), "the legacy twin was retired");
+    }
+
+    /// A synthetic show-title scrobble expands to its episodes: locally every
+    /// episode is marked, and each episode key resolves to the IMDb series
+    /// identity the cloud push needs (a series row itself pushes nothing).
+    #[test]
+    fn a_synthetic_show_scrobble_expands_to_its_episodes() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.metas.insert(
+            "series",
+            "tmdb:1399",
+            Arc::new(Meta {
+                id: "tt8501".into(),
+                type_: "series".into(),
+                name: "A Show".into(),
+                videos: vec![
+                    Video { id: "tt8501:1:1".into(), season: Some(1), episode: Some(1), ..Default::default() },
+                    Video { id: "tt8501:1:2".into(), season: Some(1), episode: Some(2), ..Default::default() },
+                ],
+                ..Default::default()
+            }),
+        );
+        let rk = RatingKey(TMDB_SHOW_KEY_BASE.0 + 1399);
+        let ep1 = shim.episode_key("tt8501", "tt8501:1:1");
+        let ep2 = shim.episode_key("tt8501", "tt8501:1:2");
+        let response = shim.handle(&Request {
+            method: "GET".into(),
+            path: "/:/scrobble".into(),
+            query: HashMap::from([
+                ("ratingKey".into(), rk.to_string()),
+                ("key".into(), format!("/library/metadata/{rk}")),
+            ]),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        });
+        assert_eq!(response.status, 200);
+        assert_eq!(shim.watch_sync.watch.get(ep1).view_count, 1, "episode 1 marked");
+        assert_eq!(shim.watch_sync.watch.get(ep2).view_count, 1, "episode 2 marked");
+        assert_eq!(shim.watch_sync.watch.get(rk).view_count, 1, "the show record marked too");
+        let identity = shim.nuvio_watch_identity(ep1).expect("a cloud identity");
+        assert_eq!(identity.content_id, "tt8501");
+        assert_eq!(identity.season, Some(1));
+        assert_eq!(identity.episode, Some(1));
     }
 }
 
@@ -20632,7 +22933,7 @@ mod trailer_tests {
         assert_eq!(
             calls.load(Ordering::SeqCst),
             3,
-            "the synthetic title's fallback is cached too (enrichment can never hold it)"
+            "the synthetic title's fallback is cached too (no item read persisted enrichment for it)"
         );
     }
 

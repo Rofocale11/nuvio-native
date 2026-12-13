@@ -2832,6 +2832,31 @@ pub enum RelatedSource {
 /// The related titles are kept as TMDB returned them and rebuilt into rows on each request: a row
 /// builder registers the fallback key a click on that card depends on, so a stored row would be a
 /// dead card after a restart.
+/// The display header of a title, kept beside its enrichment so a detail row can be
+/// built from the one canonical (IMDb-keyed) record with no TMDB or addon fetch —
+/// the fields `tmdb_details_row`/`tmdb_show_details_row` derive from a live details
+/// answer, plus the facts only an addon meta carries (certification, IMDb rating).
+/// URLs are stored as the live builders emit them. `None` on rows written before
+/// the header existed: they refresh once and gain one.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TitleHeader {
+    pub title: String,
+    pub poster: Option<String>,
+    pub backdrop: Option<String>,
+    pub logo: Option<String>,
+    pub overview: Option<String>,
+    pub genres: Vec<String>,
+    pub release_date: Option<String>,
+    /// Runtime in milliseconds as the live row publishes it (`0` when TMDB named none).
+    pub runtime_ms: i64,
+    /// The IMDb id behind this title, when resolved — the external-facing identity
+    /// streams, subtitles, markers, and the Nuvio account all require.
+    pub imdb_id: Option<String>,
+    pub certification: Option<String>,
+    pub imdb_rating: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Enrichment {
@@ -2862,6 +2887,9 @@ pub struct Enrichment {
     /// related shelf — while a fetched-without-vote row (`score_fetched`, no score) is
     /// complete and never refetches on every open.
     pub score_fetched: bool,
+    /// The display header for the canonical-record detail build (`None` on rows
+    /// written before it was kept — those refresh once and gain one).
+    pub header: Option<TitleHeader>,
 }
 
 impl Enrichment {
@@ -3109,6 +3137,41 @@ impl EnrichCache {
         }
         rows.insert(key, (row.at, Arc::clone(&enrich)));
         Some(enrich)
+    }
+
+    /// The RAM-resident row for one TMDB id, whichever id form it was stored under
+    /// (the canonical IMDb id, or a legacy `tmdb:<id>` key) — the in-memory half of
+    /// canonical resolution. An IMDb-keyed row wins over a legacy twin. Durable-only
+    /// rows evicted from RAM are found through the permanent reverse map instead
+    /// (`shim_tmdb_ids`), so this scan never touches the store.
+    pub fn find_by_tmdb_id(&self, type_: &str, tmdb_id: u64) -> Option<(String, Arc<Enrichment>)> {
+        let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found: Option<(String, Arc<Enrichment>)> = None;
+        for ((t, id), (at, enrich)) in rows.iter() {
+            if t == type_ && enrich.tmdb_id == tmdb_id && now_secs().saturating_sub(*at) < ENRICH_TTL.as_secs() as i64 {
+                let prefer = id.starts_with("tt");
+                match &found {
+                    Some((existing_id, _)) if !existing_id.starts_with("tt") && !prefer => {}
+                    _ => found = Some((id.clone(), Arc::clone(enrich))),
+                }
+                if prefer {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// Drop one title's row from RAM and the durable store (the legacy-key cleanup
+    /// when a canonical IMDb record supersedes a `tmdb:<id>`-keyed twin). The
+    /// generation bump keeps an in-flight `get` that already read the durable bytes
+    /// from republishing the removed row into RAM, as `clear` does.
+    pub fn remove(&self, type_: &str, id: &str) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.rows.lock().unwrap_or_else(|e| e.into_inner()).remove(&(type_.to_string(), id.to_string()));
+        if let Some(store) = self.store.as_deref() {
+            let _ = store.remove(plx_nuvio_store::Table::EnrichCache, &cache_key(type_, id));
+        }
     }
 
     pub fn insert(self: &Arc<Self>, type_: &str, id: &str, enrich: Enrichment) {

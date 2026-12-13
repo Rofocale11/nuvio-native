@@ -70,6 +70,33 @@ impl<L: TmdbIdLookup> TmdbIdLookup for PersistentIdLookup<'_, L> {
     }
 }
 
+/// The IMDb id permanently paired with `tmdb_id`, read cache-only (no TMDB call):
+/// the reverse direction of the rows above, keyed `tmdbrev:{prefix}:{tmdb_id}` with
+/// the IMDb id's bytes as the value. `prefix` is `"movie"` or `"show"`, matching the
+/// forward rows' spelling. Negatives are never stored (as forward), so a miss here
+/// means "not resolved yet", never "no IMDb id exists".
+pub(crate) fn imdb_for_tmdb(store: Option<&plx_nuvio_store::Store>, prefix: &str, tmdb_id: u64) -> Option<String> {
+    let bytes = store?.get(Table::ImdbTmdb, &format!("tmdbrev:{prefix}:{tmdb_id}"))?;
+    String::from_utf8(bytes).ok().filter(|s| s.len() > 2 && s.starts_with("tt"))
+}
+
+/// The TMDB id permanently paired with an IMDb id, read cache-only (the forward
+/// rows above, without going through a lookup wrapper): `None` when never learned.
+pub(crate) fn tmdb_for_imdb(store: Option<&plx_nuvio_store::Store>, prefix: &str, imdb_id: &str) -> Option<u64> {
+    let bytes = store?.get(Table::ImdbTmdb, &format!("{prefix}:{imdb_id}"))?;
+    Some(u64::from_be_bytes(bytes.try_into().ok()?))
+}
+
+/// Persist both directions of one learned pairing. A durable failure must never fail
+/// the read that learned it, so writes are best-effort, as in `persist` above.
+pub(crate) fn persist_id_pair(store: Option<&plx_nuvio_store::Store>, prefix: &str, tmdb_id: u64, imdb_id: &str) {
+    let Some(store) = store else { return };
+    if imdb_id.len() > 2 && imdb_id.starts_with("tt") {
+        let _ = store.put(Table::ImdbTmdb, &format!("{prefix}:{imdb_id}"), &tmdb_id.to_be_bytes());
+        let _ = store.put(Table::ImdbTmdb, &format!("tmdbrev:{prefix}:{tmdb_id}"), imdb_id.as_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +167,30 @@ mod tests {
         assert_eq!(PersistentIdLookup::new(&lookup, Some(store.clone())).movie_id("tt9900004").unwrap(), Some(1004));
         assert_eq!(lookup.movies.load(Ordering::Relaxed), 1);
         assert_eq!(store.get(Table::ImdbTmdb, "movie:tt9900004").unwrap(), 1004u64.to_be_bytes());
+    }
+
+    /// The reverse direction round-trips under both prefixes, and a pair persisted in
+    /// the forward direction only is not mistaken for a reverse row.
+    #[test]
+    fn a_pair_round_trips_in_both_directions_under_both_prefixes() {
+        let _guard = serial();
+        let store = test_store();
+        assert_eq!(imdb_for_tmdb(Some(&store), "movie", 603), None, "unresolved reads as a miss");
+        persist_id_pair(Some(&store), "movie", 603, "tt0133093");
+        persist_id_pair(Some(&store), "show", 1399, "tt8501");
+        assert_eq!(imdb_for_tmdb(Some(&store), "movie", 603).as_deref(), Some("tt0133093"));
+        assert_eq!(imdb_for_tmdb(Some(&store), "show", 1399).as_deref(), Some("tt8501"));
+        assert_eq!(tmdb_for_imdb(Some(&store), "movie", "tt0133093"), Some(603), "the forward direction reads back");
+        assert_eq!(tmdb_for_imdb(Some(&store), "show", "tt0133093"), None, "prefixes do not cross");
+        assert_eq!(imdb_for_tmdb(Some(&store), "movie", 1399), None, "prefixes do not cross");
+        assert_eq!(imdb_for_tmdb(Some(&store), "show", 603), None, "prefixes do not cross");
+        // Forward rows keep the established shape the wrapper reads.
+        assert_eq!(store.get(Table::ImdbTmdb, "movie:tt0133093").unwrap(), 603u64.to_be_bytes());
+        assert_eq!(store.get(Table::ImdbTmdb, "show:tt8501").unwrap(), 1399u64.to_be_bytes());
+        // A fresh wrapper still answers the forward direction from the pair's row.
+        let lookup = CountingLookup::default();
+        assert_eq!(PersistentIdLookup::new(&lookup, Some(store.clone())).movie_id("tt0133093").unwrap(), Some(603));
+        assert_eq!(lookup.movies.load(Ordering::Relaxed), 0);
     }
 
     #[test]
