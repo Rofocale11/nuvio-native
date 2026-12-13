@@ -396,8 +396,12 @@ This is the actual artwork behavior in the shipped code, which is narrower than 
   re-keyed its backdrop and clear logo when the item landed. `/photo` still resolves the row's
   absolute values, so serving is unchanged, and `thumb` (posters) stays the addon URL.
 - `UltraBlurColors` is derived from the poster actually chosen (`shim_pms.rs:4080`).
-- A missing TMDB logo omits `clearLogo` on a synthetic row instead of substituting the poster
-  (`shim_pms.rs:952-967`).
+- A missing TMDB logo on a synthetic row falls back to the same title's cached addon-meta
+  wordmark (the synthetic item leg fetches that one meta when TMDB named none and the IMDb
+  identity is known); with neither source the row omits `clearLogo` instead of substituting
+  the poster. A synthetic `/photo` clearLogo ask that arrives before any meta for the title
+  was seen answers retryable 503 rather than a latching 404. (`tmdb_logo`, `cached_meta_logo`,
+  `fill_synthetic_row_logo`, `synthetic_logo_unresolved` in `shim_pms.rs`.)
 
 The remaining PMS-shaped fields the client reads are answered from shim-owned state; fields that cannot be
 known from an addon are omitted rather than replaced with fake source data where possible. Known

@@ -66,7 +66,7 @@ fails a whole response. The fields are exactly:
 
 | Constant | Append | Used by |
 | --- | --- | --- |
-| `DETAIL_APPENDS_TILE` | `credits,recommendations,images,videos` | a **synthetic** TMDB detail row (`tmdb_details_row`, `tmdb_show_details_row`): it has no addon `meta` behind it, so `images.logos` is its only logo |
+| `DETAIL_APPENDS_TILE` | `credits,recommendations,images,videos` | a **synthetic** TMDB detail row (`tmdb_details_row`, `tmdb_show_details_row`): no addon `meta` is consulted first, so `images.logos` is its first logo source; when TMDB names none, the same title's cached (or once-fetched) meta wordmark is the fallback |
 | `DETAIL_APPENDS_ENRICH` | `credits,recommendations,videos` | the default for a key with no addon `meta` behind it (a synthetic card); a real addon-backed read builds its own set, below |
 
 A real addon-backed read builds its set per title in `shim_pms.rs::enrich_appends`, from the `Meta`
@@ -142,8 +142,10 @@ cached) and the durable `IMDB_TMDB` table are those two directions, not a poster
 
 `art` and `clearLogo` on real rows are the addon's `background` and `logo` verbatim
 (`shim_pms.rs:4077`, `:4082-4085`). TMDB backdrops and logos are published only on synthetic TMDB
-detail rows (`shim_pms.rs:5580-5585`, `:5639-5644` via `tmdb_image`/`tmdb_logo` at `:947-967`);
-enrichment never overwrites a real row's artwork (`:4174-4268`). `UltraBlurColors` is derived from
+detail rows (`shim_pms.rs:5580-5585`, `:5639-5644` via `tmdb_image`/`tmdb_logo` at `:947-967`), with
+one fallback: when TMDB names no logo, a synthetic row draws the same title's addon-meta wordmark
+instead of omitting `clearLogo`; enrichment never overwrites a real row's artwork
+(`:4174-4268`). `UltraBlurColors` is derived from
 the poster actually chosen. The complete shipped behavior, including `/photo` fallbacks and
 app-side logo ink fitting, is in `PMSSHIM.md` §7–8.
 

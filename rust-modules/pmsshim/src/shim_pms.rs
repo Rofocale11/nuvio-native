@@ -797,6 +797,151 @@ impl Shim {
         id.to_string()
     }
 
+    /// The cached addon meta's wordmark for a TMDB title, cache-only: by the
+    /// explicit or permanently paired IMDb id first, then the `tmdb:<id>` key a
+    /// TMDB-native catalog meta is filed under. This is the fallback logo source
+    /// for synthetic surfaces when TMDB itself named no logo — the same meta a
+    /// catalog open draws its `clearLogo` from, so one title does not lose its
+    /// wordmark merely because the click arrived through a synthetic key.
+    fn cached_meta_logo(&self, kind: &str, tmdb_id: u64, imdb_id: Option<&str>) -> Option<String> {
+        let imdb = imdb_id
+            .map(str::to_string)
+            .or_else(|| self.cached_imdb_for_tmdb(kind, tmdb_id));
+        let mut candidates = Vec::new();
+        if let Some(imdb) = &imdb {
+            candidates.push(imdb.clone());
+        }
+        // The key the canonical record is filed under in RAM (when no pair is
+        // known): its meta lives under that key too.
+        if let Some((scan, _)) = self.enrich.find_by_tmdb_id(kind, tmdb_id) {
+            if !candidates.contains(&scan) {
+                candidates.push(scan);
+            }
+        }
+        candidates.push(format!("tmdb:{tmdb_id}"));
+        candidates
+            .iter()
+            .filter_map(|id| self.metas.get(kind, id))
+            // A meta that names a DIFFERENT TMDB id is some other title's answer
+            // filed under this id by a misbehaving addon: never borrow its logo.
+            .filter(|m| m.moviedb_id.is_none_or(|n| n == tmdb_id))
+            .find_map(|m| m.logo.clone())
+            .filter(|logo| !logo.trim().is_empty())
+    }
+
+    /// Stamp a synthetic row's missing `clearLogo` from the title's addon meta:
+    /// cache-only first, then — only when TMDB named no logo and the IMDb identity
+    /// is known — the one bounded `meta` fetch (cached for every later surface)
+    /// that settles the wordmark. Titles TMDB already logos never pay it.
+    fn fill_synthetic_row_logo(&self, row: &mut Value, kind: &str, tmdb_id: u64, imdb_id: Option<&str>) {
+        if row["clearLogo"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+            return;
+        }
+        if let Some(imdb) = imdb_id {
+            // `meta` caches its answer (and single-flights), so a photo retry or a
+            // catalog open of this title finds the same row afterwards.
+            let _ = self.meta(kind, imdb);
+        }
+        if let Some(logo) = self.cached_meta_logo(kind, tmdb_id, imdb_id) {
+            row["clearLogo"] = json!(logo);
+        }
+    }
+
+    /// Whether a synthetic key's missing wordmark is still UNRESOLVED rather than
+    /// settled-absent: no TMDB/meta logo was found, but no addon meta for this
+    /// title has been seen yet, so the item route (learning the IMDb pair, then
+    /// fetching the meta) or a facts fill may still produce one. `/photo` answers
+    /// these retryable (503) instead of a latching 404 — a cold synthetic hero
+    /// asks by path before its item route has necessarily landed.
+    fn synthetic_logo_unresolved(&self, rk: RatingKey) -> bool {
+        let (kind, tmdb_id) = if let Some(id) = rk.synthetic_show_tmdb_id() {
+            ("series", id)
+        } else if let Some(id) = rk.synthetic_tmdb_id() {
+            ("movie", id)
+        } else {
+            return false;
+        };
+        if self.cached_meta_logo(kind, tmdb_id, None).is_some() {
+            return false;
+        }
+        let imdb = self
+            .canonical_record(kind, tmdb_id)
+            .and_then(|r| r.header.clone().and_then(|h| h.imdb_id))
+            .or_else(|| self.cached_imdb_for_tmdb(kind, tmdb_id));
+        let mut candidates = vec![format!("tmdb:{tmdb_id}")];
+        if let Some(imdb) = imdb {
+            candidates.push(imdb);
+        }
+        !candidates.iter().any(|id| self.metas.get(kind, id).is_some())
+    }
+
+    /// Backfill a canonical record's meta-only header facts (certification, IMDb
+    /// rating, wordmark) from the cached meta, persisting only on a real gain —
+    /// the synthetic-surface twin of the backfill `enrich_row` does for a real
+    /// title. Synthetic opens bypass `enrich_row`, so without this a record a
+    /// synthetic surface warmed first (TMDB named no logo) froze logo-less even
+    /// though the cached meta for the same title carries the wordmark.
+    fn backfill_header_from_cached_meta(&self, kind: &str, tmdb_id: u64, rec: Arc<Enrichment>) -> Arc<Enrichment> {
+        let Some(header) = rec.header.as_ref() else { return rec };
+        let imdb = header
+            .imdb_id
+            .clone()
+            .or_else(|| self.cached_imdb_for_tmdb(kind, tmdb_id));
+        // The key this record lives under in RAM, when it is not the IMDb id: its
+        // meta is filed under that same key, so it is a lookup candidate too.
+        let scan_key = self.enrich.find_by_tmdb_id(kind, tmdb_id).map(|(k, _)| k);
+        let mut candidates = Vec::new();
+        if let Some(imdb) = &imdb {
+            candidates.push(imdb.clone());
+        }
+        if let Some(scan) = &scan_key {
+            if !candidates.contains(scan) {
+                candidates.push(scan.clone());
+            }
+        }
+        candidates.push(format!("tmdb:{tmdb_id}"));
+        let meta = candidates.iter().filter_map(|id| self.metas.get(kind, id)).find(|m| {
+            // Agreement guard as in `cached_meta_logo`: a meta naming another
+            // TMDB id never supplies this title's header facts.
+            m.moviedb_id.is_none_or(|n| n == tmdb_id)
+                && ((header.certification.is_none() && m.certification.is_some())
+                    || (header.imdb_rating.is_none() && m.imdb_rating.is_some())
+                    || (header.logo.is_none() && m.logo.as_ref().is_some_and(|s| !s.trim().is_empty())))
+        });
+        let Some(meta) = meta else { return rec };
+        let mut fixed = (*rec).clone();
+        if let Some(hd) = &mut fixed.header {
+            if hd.certification.is_none() {
+                hd.certification = meta.certification.clone();
+            }
+            if hd.imdb_rating.is_none() {
+                hd.imdb_rating = meta.imdb_rating.clone();
+            }
+            if hd.logo.is_none() {
+                hd.logo = meta.logo.clone().filter(|s| !s.trim().is_empty());
+            }
+        }
+        let tmdb_key = format!("tmdb:{tmdb_id}");
+        // Insert key: the IMDb id when known, else the key this record was found
+        // under in RAM (a tt-keyed row with no header IMDb and no pair must be
+        // backfilled in place, not duplicated under tmdb:<id>), else tmdb:<id>.
+        let key = imdb.or(scan_key).unwrap_or_else(|| tmdb_key.clone());
+        // A collection attached in parallel since `rec` was read must survive the
+        // clone-insert: re-read it at the target key when ours has none.
+        if fixed.collection.is_none() {
+            if let Some(current) = self.enrich.get(kind, &key) {
+                fixed.collection = current.collection.clone();
+            }
+        }
+        self.enrich.insert(kind, &key, fixed.clone());
+        // The canonical copy supersedes a legacy `tmdb:` twin carrying the same
+        // TMDB id, so the two folders cannot drift apart (the `remember_*` rule).
+        if key != tmdb_key && rec.tmdb_id == tmdb_id {
+            self.enrich.remove(kind, &tmdb_key);
+        }
+        Arc::new(fixed)
+    }
+
     /// Seed the in-memory IMDb map `imdb_base` consults, so a marker warm for a
     /// synthetic title resolves its join key from the canonical record's stored
     /// IMDb id instead of a live external-ids call.
@@ -9248,12 +9393,39 @@ impl Shim {
         // id for keeps the legacy `tmdb:<id>` key (nothing canonical can be named).
         let id = imdb_id.map(str::to_string).unwrap_or_else(|| format!("tmdb:{tmdb_id}"));
         let existing = self.enrich.get("movie", &id);
+        // Fallback logo source for a TMDB answer that named none: the cached meta's
+        // wordmark for this same title (see `cached_meta_logo`).
+        let meta_logo = self.cached_meta_logo("movie", tmdb_id, imdb_id);
+        let incoming_logo = tmdb_logo(details.images.as_ref()).or_else(|| meta_logo.clone());
         // `enrich_row` parity: a complete persisted row carrying a header is left
         // alone, so a franchise `collection` attached by the related read survives
         // and the row's TTL is not reset by every detail open. (Re-inserting
         // unconditionally wiped the attached collection whenever the item leg landed
         // after the attach; a header-less row still refreshes once to gain one.)
-        if existing.as_ref().is_some_and(|e| e.is_complete() && e.header.is_some()) {
+        // One exception: a header that froze WITHOUT a logo heals when this answer
+        // carries one — otherwise the first surface to warm the record decides the
+        // wordmark for its whole TTL and later synthetic opens draw text.
+        if let Some(e) = existing.as_ref().filter(|e| e.is_complete() && e.header.is_some()) {
+            let header_missing_logo = e
+                .header
+                .as_ref()
+                .is_some_and(|h| h.logo.as_ref().is_none_or(|s| s.trim().is_empty()));
+            if header_missing_logo {
+                if let Some(logo) = &incoming_logo {
+                    let mut healed = (**e).clone();
+                    if let Some(hd) = &mut healed.header {
+                        hd.logo = Some(logo.clone());
+                    }
+                    // Keep a collection attached in parallel since `existing` was
+                    // read (mirrors the carry-over reads below).
+                    if healed.collection.is_none() {
+                        if let Some(current) = self.enrich.get("movie", &id) {
+                            healed.collection = current.collection.clone();
+                        }
+                    }
+                    self.enrich.insert("movie", &id, healed);
+                }
+            }
             // The canonical record supersedes any legacy `tmdb:` twin: drop it so the
             // two folders cannot drift apart as separate copies.
             if imdb_id.is_some() {
@@ -9276,7 +9448,7 @@ impl Shim {
             &id,
             Enrichment {
                 tmdb_id,
-                header: Some(header_from_movie(&details.movie, details.images.as_ref(), imdb_id.map(str::to_string), None, None, None)),
+                header: Some(header_from_movie(&details.movie, details.images.as_ref(), imdb_id.map(str::to_string), None, None, meta_logo)),
                 // An empty cast array must not be stored: applied to a same-title addon
                 // row it would erase real cast names. No `extras`: the synthetic row's
                 // embed synthetic-parent clip keys, and no synthetic reader applies them.
@@ -9302,8 +9474,24 @@ impl Shim {
     /// show's IMDb id when resolved (else the legacy `tmdb:<id>` key).
     fn remember_synthetic_show_enrichment(&self, tmdb_id: u64, details: &TmdbShowDetails, row: &Value, imdb_id: Option<&str>) {
         let id = imdb_id.map(str::to_string).unwrap_or_else(|| format!("tmdb:{tmdb_id}"));
-        // Same complete-plus-header guard as the movie twin (and legacy-twin cleanup).
-        if self.enrich.get("series", &id).is_some_and(|e| e.is_complete() && e.header.is_some()) {
+        // Same complete-plus-header guard as the movie twin (and legacy-twin cleanup),
+        // including the logo-heal: a frozen logo-less header gains this answer's logo.
+        let meta_logo = self.cached_meta_logo("series", tmdb_id, imdb_id);
+        let incoming_logo = tmdb_logo(details.images.as_ref()).or_else(|| meta_logo.clone());
+        if let Some(e) = self.enrich.get("series", &id).filter(|e| e.is_complete() && e.header.is_some()) {
+            let header_missing_logo = e
+                .header
+                .as_ref()
+                .is_some_and(|h| h.logo.as_ref().is_none_or(|s| s.trim().is_empty()));
+            if header_missing_logo {
+                if let Some(logo) = &incoming_logo {
+                    let mut healed = (*e).clone();
+                    if let Some(hd) = &mut healed.header {
+                        hd.logo = Some(logo.clone());
+                    }
+                    self.enrich.insert("series", &id, healed);
+                }
+            }
             if imdb_id.is_some() {
                 self.enrich.remove("series", &format!("tmdb:{tmdb_id}"));
             }
@@ -9315,7 +9503,7 @@ impl Shim {
             &id,
             Enrichment {
                 tmdb_id,
-                header: Some(header_from_show(&details.show, details.images.as_ref(), imdb_id.map(str::to_string), None, None, None)),
+                header: Some(header_from_show(&details.show, details.images.as_ref(), imdb_id.map(str::to_string), None, None, meta_logo)),
                 // See the movie twin: no empty cast array, no synthetic-keyed extras.
                 roles: match row.get("Role") {
                     Some(r) if r.as_array().is_some_and(|a| !a.is_empty()) => Some(r.clone()),
@@ -9411,6 +9599,10 @@ impl Shim {
         }
         if let Some(logo) = tmdb_logo(details.images.as_ref()) {
             row["clearLogo"] = json!(logo);
+        } else if let Some(logo) = self.cached_meta_logo("series", show.id, None) {
+            // TMDB named no wordmark: the cached meta's logo is this title's own
+            // catalog wordmark, so a synthetic open draws the same hero art.
+            row["clearLogo"] = json!(logo);
         }
         // A synthetic row has no addon meta behind it, so TMDB's own vote is its audience score.
         crate::shim_store::merge_tmdb_rating(&mut row, show.vote_average);
@@ -9503,6 +9695,10 @@ impl Shim {
     /// header so the caller's marker warm resolves its join key without a live call.
     fn synthetic_cached_row(&self, rk: RatingKey, kind: &str, tmdb_id: u64) -> Option<Value> {
         let rec = self.canonical_record(kind, tmdb_id)?;
+        // A synthetic-warmed header never learned the meta-only facts: gain them
+        // from the cached meta now (persisted), so this surface draws the same
+        // wordmark/certification/rating a catalog open of the same title draws.
+        let rec = self.backfill_header_from_cached_meta(kind, tmdb_id, rec);
         let header = rec.header.as_ref()?;
         if let Some(imdb) = &header.imdb_id {
             self.seed_imdb_cache(kind, tmdb_id, imdb);
@@ -9561,6 +9757,10 @@ impl Shim {
             row["art"] = json!(backdrop);
         }
         if let Some(logo) = tmdb_logo(details.images.as_ref()) {
+            row["clearLogo"] = json!(logo);
+        } else if let Some(logo) = self.cached_meta_logo("movie", movie.id, None) {
+            // TMDB named no wordmark: the cached meta's logo is this title's own
+            // catalog wordmark, so a synthetic open draws the same hero art.
             row["clearLogo"] = json!(logo);
         }
         // A synthetic row has no addon meta behind it, so TMDB's own vote is its audience score.
@@ -12034,6 +12234,7 @@ impl Shim {
                                 // every fetching surface needs it, and the record is
                                 // stored under it so later opens never re-resolve.
                                 let imdb_id = self.learn_imdb_pair("series", tmdb_id, &client);
+                                self.fill_synthetic_row_logo(&mut row, "series", tmdb_id, imdb_id.as_deref());
                                 // Persist the canonical record this answer already paid for, so
                                 // the shelf, extras, cast fill and later item opens answer
                                 // from disk (see `remember_synthetic_show_enrichment`).
@@ -12089,12 +12290,13 @@ impl Shim {
                                 // from. Non-blocking (`slot()` never waits on addons), and
                                 // deduped by the slot map + `STREAM_TTL`.
                                 self.warm_synthetic_streams(key);
-                                let row = self.tmdb_details_row(&details, key);
+                                let mut row = self.tmdb_details_row(&details, key);
                                 // Resolve the IMDb identity this title is canonical under
                                 // (one external-ids call, TMDB-cached, permanent after):
                                 // every fetching surface needs it, and the record is
                                 // stored under it so later opens never re-resolve.
                                 let imdb_id = self.learn_imdb_pair("movie", tmdb_id, &client);
+                                self.fill_synthetic_row_logo(&mut row, "movie", tmdb_id, imdb_id.as_deref());
                                 // Persist the canonical record this answer already paid for, so
                                 // the shelf, extras, cast fill and later item opens answer
                                 // from disk (see `remember_synthetic_movie_enrichment`).
@@ -13834,7 +14036,7 @@ impl Shim {
                             .parse()
                             .ok()
                             .and_then(|rk| self.row(rk).or_else(|| self.tmdb_synthetic_row(rk)));
-                        let Some(row) = row else {
+                        let Some(mut row) = row else {
                             // The metadata row is not ready yet (or its TMDB rebuild answered nothing).
                             // That is a WAIT, not a missing asset: a 404 here latches in the poster store
                             // as final, so the tile stays blank even after the row lands. 5xx is the
@@ -13842,6 +14044,32 @@ impl Shim {
                             // to the 404 below.
                             return Response::bytes(503, "text/plain", Vec::new());
                         };
+                        // The memoized synthetic row may predate the wordmark becoming
+                        // known (the item route learned the pair, a meta landed): for
+                        // the logo only, rebuild fresh once instead of serving the
+                        // stale memo's settled miss. Art/thumb keep the memo above.
+                        if kind == "clearLogo"
+                            && row["clearLogo"].as_str().is_none_or(|s| s.trim().is_empty())
+                        {
+                            if let Ok(n) = rk.parse::<RatingKey>() {
+                                if let Some(fresh) = self.build_tmdb_synthetic_row(n) {
+                                    if fresh["clearLogo"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+                                        // Adopt into the memo too, so the next ask
+                                        // (any kind) serves the logo-bearing row.
+                                        let mut rows = self.tmdb_state.synthetic_rows.lock().unwrap_or_else(|e| e.into_inner());
+                                        if rows.len() >= SYNTHETIC_ROW_MAX {
+                                            rows.retain(|_, (at, _)| at.elapsed() < SYNTHETIC_ROW_TTL);
+                                            if rows.len() >= SYNTHETIC_ROW_MAX {
+                                                rows.clear();
+                                            }
+                                        }
+                                        rows.insert(n, (Instant::now(), fresh.clone()));
+                                        drop(rows);
+                                        row = fresh;
+                                    }
+                                }
+                            }
+                        }
                         row[kind]
                             .as_str()
                             .filter(|s| !s.is_empty())
@@ -13851,6 +14079,21 @@ impl Shim {
             }
             None => None,
         };
+        // A synthetic wordmark that is still unresolved (no meta for this title
+        // seen yet) is a WAIT, not a settled miss: the item route may still be
+        // learning the IMDb pair / fetching the meta that carries it, and a 404
+        // here latches in the poster store for the session. 503 is its retryable
+        // class; a synthetic row whose meta WAS seen (and named no logo) keeps
+        // the settled 404 below.
+        if resolved.is_none() {
+            if let Some((rk_str, "clearLogo")) = metadata_art(local) {
+                if let Ok(n) = rk_str.parse::<RatingKey>() {
+                    if self.synthetic_logo_unresolved(n) {
+                        return Response::bytes(503, "text/plain", Vec::new());
+                    }
+                }
+            }
+        }
         let url = resolved.as_deref().unwrap_or(source);
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Response::not_found();
@@ -15442,6 +15685,229 @@ mod enrich_cache_tests {
         assert_eq!(header.certification.as_deref(), Some("R"));
         assert_eq!(header.imdb_rating.as_deref(), Some("8.7"));
         assert_eq!(header.logo.as_deref(), Some("https://meta.example/logo.png"));
+    }
+
+    /// A synthetic-warmed canonical record whose TMDB answer carried no logo must not
+    /// stay logo-less on the synthetic surfaces: the cached meta's wordmark is the same
+    /// title's logo a catalog open would draw, so the cached-row builder backfills it
+    /// (the synthetic twin of the `enrich_row` F2 backfill, which synthetic opens bypass).
+    #[test]
+    fn a_synthetic_cached_row_backfills_a_missing_logo_from_the_cached_meta() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                logo: Some("https://meta.example/logo.png".into()),
+                ..Default::default()
+            }),
+        );
+        shim.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                header: Some(TitleHeader {
+                    title: "The Matrix".into(),
+                    imdb_id: Some("tt0133093".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([{"tag": "Keanu Reeves"}])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let row = shim.synthetic_cached_row(rk, "movie", 603).expect("the canonical row");
+        assert_eq!(
+            row["clearLogo"], "https://meta.example/logo.png",
+            "the synthetic surface draws the meta wordmark the header lacked: {row:?}"
+        );
+    }
+
+    /// A cold synthetic hero can ask `/photo` for the wordmark before the item
+    /// route has landed the meta that carries it: while no meta for the title has
+    /// been seen the answer is retryable (503), never a latching 404; once a meta
+    /// WAS seen and named no logo, the settled 404 stands.
+    #[test]
+    fn an_unresolved_synthetic_logo_answers_retryable_not_settled() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                header: Some(TitleHeader {
+                    title: "The Matrix".into(),
+                    imdb_id: Some("tt0133093".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([{"tag": "Keanu Reeves"}])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let ask = |shim: &Arc<Shim>| {
+            shim.photo(&Request {
+                method: "GET".into(),
+                path: "/photo/:/transcode".into(),
+                query: HashMap::from([(
+                    "url".into(),
+                    format!("/library/metadata/{rk}/clearLogo"),
+                )]),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+        };
+        assert_eq!(ask(&shim).status, 503, "unresolved: no meta seen yet, so a wait");
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(ask(&shim).status, 404, "settled: a meta was seen and named no logo");
+    }
+
+    /// A complete synthetic-warmed header that froze without a logo heals when a later
+    /// synthetic answer carries one (a TMDB logo, or the cached meta's wordmark): the
+    /// complete-plus-header guard must not refuse the gain for the record's whole TTL.
+    #[test]
+    fn remembering_a_synthetic_movie_heals_a_logo_less_complete_header() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                header: Some(TitleHeader {
+                    title: "The Matrix".into(),
+                    imdb_id: Some("tt0133093".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([{"tag": "Keanu Reeves"}])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let details = TmdbMovieDetails {
+            movie: TmdbMovie {
+                id: 603,
+                title: "The Matrix".into(),
+                ..Default::default()
+            },
+            images: Some(plx_stremio::addons_tmdb::TmdbImages {
+                logos: vec![plx_stremio::addons_tmdb::TmdbLogo {
+                    file_path: Some("/logo.png".into()),
+                    iso_639_1: Some("en".into()),
+                }],
+            }),
+            videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+            ..Default::default()
+        };
+        let row = shim.tmdb_details_row(&details, RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603));
+        shim.remember_synthetic_movie_enrichment(603, &details, &row, Some("tt0133093"));
+        let rec = shim.enrich.get("movie", "tt0133093").unwrap();
+        let header = rec.header.as_ref().expect("the header");
+        assert_eq!(
+            header.logo.as_deref(),
+            Some("https://image.tmdb.org/t/p/w500/logo.png"),
+            "the later TMDB logo heals the frozen header"
+        );
+    }
+
+    /// LOW-1 audit follow-up: a tt-keyed record with no header IMDb and no known
+    /// pair is backfilled IN PLACE under its scan key, not duplicated under
+    /// `tmdb:<id>` (which canonical readers would never prefer).
+    #[test]
+    fn a_backfill_inserts_under_the_scan_key_when_no_imdb_is_known() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.enrich.insert(
+            "movie",
+            "tt9999999",
+            Enrichment {
+                tmdb_id: 603,
+                header: Some(TitleHeader {
+                    title: "The Matrix".into(),
+                    ..Default::default()
+                }),
+                roles: Some(json!([{"tag": "Keanu Reeves"}])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        shim.metas.insert(
+            "movie",
+            "tt9999999",
+            Arc::new(Meta {
+                id: "tt9999999".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                logo: Some("https://meta.example/logo.png".into()),
+                ..Default::default()
+            }),
+        );
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let row = shim.synthetic_cached_row(rk, "movie", 603).expect("the canonical row");
+        assert_eq!(row["clearLogo"], "https://meta.example/logo.png");
+        let rec = shim.enrich.get("movie", "tt9999999").expect("backfilled in place");
+        assert_eq!(rec.header.as_ref().unwrap().logo.as_deref(), Some("https://meta.example/logo.png"));
+        assert!(shim.enrich.get("movie", "tmdb:603").is_none(), "no tmdb:<id> duplicate was minted");
+    }
+
+    /// LOW-4 audit follow-up: a meta filed under this title's id but naming a
+    /// DIFFERENT TMDB id never supplies the synthetic wordmark.
+    #[test]
+    fn a_meta_naming_another_tmdb_id_supplies_no_synthetic_logo() {
+        let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                moviedb_id: Some(999),
+                logo: Some("https://meta.example/wrong-logo.png".into()),
+                ..Default::default()
+            }),
+        );
+        shim.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                header: Some(TitleHeader {
+                    title: "The Matrix".into(),
+                    imdb_id: Some("tt0133093".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([{"tag": "Keanu Reeves"}])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let row = shim.synthetic_cached_row(rk, "movie", 603).expect("the canonical row");
+        assert!(row.get("clearLogo").is_none(), "the mismatched meta's logo was not borrowed: {row:?}");
     }
 
     /// F5 durable leg: a canonical record + reverse pair written by one Shim instance
@@ -17332,6 +17798,63 @@ mod playback_regressions {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the second /photo must hit the memo");
         assert_eq!(photo(RatingKey(1_000_000_604)).status, 200);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "a different key fetches again");
+        server.join().unwrap();
+    }
+
+    /// A stale logo-less synthetic memo must not settle the wordmark as missing:
+    /// once the meta carrying the logo lands, the next clearLogo ask rebuilds the
+    /// row fresh (backfilling the canonical header) and serves the logo.
+    #[test]
+    fn a_synthetic_photo_rebuilds_a_stale_logo_less_memo_for_clearlogo() {
+        let image = b"\x89PNG\r\n\x1a\nfixture".to_vec();
+        let (base, _accepts, server) = counting_image_server(image.clone(), 1);
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
+        shim.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                header: Some(TitleHeader {
+                    title: "The Matrix".into(),
+                    imdb_id: Some("tt0133093".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([{"tag": "Keanu Reeves"}])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let ask = |shim: &Arc<Shim>| {
+            shim.photo(&Request {
+                method: "GET".into(),
+                path: "/photo/:/transcode".into(),
+                query: HashMap::from([(
+                    "url".into(),
+                    format!("/library/metadata/{rk}/clearLogo"),
+                )]),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+        };
+        // First ask: row built + memoized without a logo, unresolved -> retryable.
+        assert_eq!(ask(&shim).status, 503);
+        shim.metas.insert(
+            "movie",
+            "tt0133093",
+            Arc::new(Meta {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                logo: Some(format!("{base}/logo.png")),
+                ..Default::default()
+            }),
+        );
+        let logo = ask(&shim);
+        assert_eq!(logo.status, 200, "the stale memo did not settle a miss");
+        assert_eq!(logo.body, image);
         server.join().unwrap();
     }
 
