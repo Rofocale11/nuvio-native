@@ -392,7 +392,8 @@ This is the actual artwork behavior in the shipped code, which is narrower than 
   by `speak_pms_art`: `art`/`clearLogo`/`Image[]` become
   `/library/metadata/{title_rk}/art|clearLogo/{fnv1a(source URL)}`, hashed from the item's CURRENT
   in-memory meta (never a fetch, and never a stale watch snapshot), with the show's key for an
-  episode or season. A real PMS gives every surface that one shape; without it the detail page
+  episode or season; a synthetic-keyed row has no meta lookup, so its logo hashes from the
+  canonical record's header (the wordmark the synthetic detail row draws). A real PMS gives every surface that one shape; without it the detail page
   re-keyed its backdrop and clear logo when the item landed. `/photo` still resolves the row's
   absolute values, so serving is unchanged, and `thumb` (posters) stays the addon URL.
 - `UltraBlurColors` is derived from the poster actually chosen (`shim_pms.rs:4080`).

@@ -11258,6 +11258,67 @@ impl Shim {
             .collect()
     }
 
+    /// The canonical record's wordmark for a title key, cache-only: the header
+    /// logo of the one IMDb-keyed record every surface shares (backfilled from
+    /// the cached meta on a gain, exactly as the synthetic detail row gains it),
+    /// else the cached meta's logo for the same TMDB id. This is the fallback
+    /// `speak_pms_art` needs for a synthetic-keyed snapshot: such a row has no
+    /// `Ident` (so no addon meta lookup) and the timeline fallback row carries
+    /// no `clearLogo` at all, yet the canonical header the detail page draws
+    /// from does — without it a Related-played movie's Continue Watching card
+    /// stamped only its background and baked without its logo.
+    fn canonical_header_logo(&self, rk: RatingKey, ident: &Option<Ident>) -> Option<String> {
+        let logo_from = |rec: &Enrichment| {
+            rec.header
+                .as_ref()
+                .and_then(|h| h.logo.clone())
+                .filter(|s| !s.trim().is_empty())
+        };
+        if let Some(id) = rk.synthetic_show_tmdb_id() {
+            let rec = self.canonical_record("series", id)?;
+            let imdb = rec.header.as_ref().and_then(|h| h.imdb_id.clone());
+            let rec = self.backfill_header_from_cached_meta("series", id, rec);
+            return logo_from(&rec).or_else(|| self.cached_meta_logo("series", id, imdb.as_deref()));
+        }
+        if let Some(id) = rk.synthetic_tmdb_id() {
+            let rec = self.canonical_record("movie", id)?;
+            let imdb = rec.header.as_ref().and_then(|h| h.imdb_id.clone());
+            let rec = self.backfill_header_from_cached_meta("movie", id, rec);
+            return logo_from(&rec).or_else(|| self.cached_meta_logo("movie", id, imdb.as_deref()));
+        }
+        let (kind, id) = match ident {
+            Some(Ident::Title { type_, id }) => (type_.as_str(), id.as_str()),
+            Some(Ident::Episode { series, .. }) | Some(Ident::Season { series, .. }) => {
+                ("series", series.as_str())
+            }
+            None => return None,
+        };
+        let canon = self.canonical_key_for(kind, id);
+        let rec = self
+            .enrich
+            .get(kind, &canon)
+            .or_else(|| self.enrich.get(kind, id))?;
+        // Agreement guard, mirroring `canonical_record`: a `tmdb:`-form ident
+        // must not borrow (or backfill under) a record naming a different TMDB
+        // id — a poisoned reverse pair would otherwise stamp another film's
+        // wordmark on this row.
+        if let Some(n) = tmdb_content_number(id) {
+            if rec.tmdb_id != 0 && rec.tmdb_id != n {
+                return None;
+            }
+        }
+        let tmdb_id = rec.tmdb_id;
+        let imdb = rec.header.as_ref().and_then(|h| h.imdb_id.clone());
+        let rec = if tmdb_id > 0 {
+            self.backfill_header_from_cached_meta(kind, tmdb_id, rec)
+        } else {
+            rec
+        };
+        logo_from(&rec).or_else(|| {
+            (tmdb_id > 0).then(|| self.cached_meta_logo(kind, tmdb_id, imdb.as_deref())).flatten()
+        })
+    }
+
     /// **Speak PMS dialect for artwork**: name a row's background and clearLogo by the STAMPED,
     /// server-relative paths a real PMS issues, instead of the addon's absolute CDN URLs.
     ///
@@ -11319,10 +11380,24 @@ impl Shim {
             row["art"].as_str().unwrap_or_default(),
             meta.as_ref().and_then(|m| m.background.as_deref()),
         );
-        let logo = source(
+        let from_meta_row = source(
             row["clearLogo"].as_str().unwrap_or_default(),
             meta.as_ref().and_then(|m| m.logo.as_deref()),
         );
+        // The canonical header is the fallback wordmark source when meta+row name
+        // none. For a synthetic-keyed row (no Ident, hence no meta) it goes
+        // FIRST, ahead of a snapshot row logo: the snapshot may predate a header
+        // heal, and the synthetic detail hero draws the header — stamping the
+        // stale row logo here would blink on landing.
+        let header_logo = || {
+            self.canonical_header_logo(title_rk, &ident)
+                .filter(|url| !url.trim().is_empty() && url.starts_with("http"))
+        };
+        let logo = if ident.is_none() {
+            header_logo().or(from_meta_row)
+        } else {
+            from_meta_row.or_else(header_logo)
+        };
         if art.is_none() && logo.is_none() {
             return;
         }
@@ -20857,6 +20932,294 @@ mod continue_watching_paging_tests {
             clear["url"].as_str().expect("the clearLogo url"),
             rk,
             "clearLogo",
+        );
+    }
+
+    /// A movie played from Related lands in Continue Watching under its synthetic
+    /// (canonical) key, and the timeline snapshot the worker stores is the
+    /// fallback row — which carries NO clearLogo. The CW stamp must still name
+    /// the wordmark from the canonical record's header, or the deck card bakes
+    /// without its logo and draws the title in type.
+    #[test]
+    fn a_synthetic_movie_resume_row_stamps_the_canonical_header_logo() {
+        let _watch_rows = watch_rows_serial();
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let synth = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let logo = "https://image.tmdb.org/t/p/w500/logo.png";
+        shim.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                header: Some(TitleHeader {
+                    title: "The Matrix".into(),
+                    logo: Some(logo.into()),
+                    imdb_id: Some("tt0133093".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let snapshot = shim.tmdb_fallback_row(
+            &TmdbMovie {
+                id: 603,
+                title: "The Matrix".into(),
+                backdrop_path: Some("/b.jpg".into()),
+                ..Default::default()
+            },
+            synth,
+        );
+        assert!(snapshot.get("clearLogo").is_none(), "the fallback snapshot carries no logo: {snapshot:?}");
+        shim.watch_sync.watch.progress(synth, 60_000, 7_200_000, Some(snapshot));
+        let _clean = ClearSeeded(Arc::clone(&shim), vec![synth]);
+
+        let rows = shim.continue_rows(None);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let want = format!("/library/metadata/{synth}/clearLogo/{}", fnv1a(logo));
+        assert_eq!(
+            row["clearLogo"].as_str(),
+            Some(want.as_str()),
+            "the CW card stamps the canonical header's wordmark: {row:?}"
+        );
+        let images = row["Image"].as_array().expect("the deck art Image[]");
+        let clear = images
+            .iter()
+            .find(|i| i["type"] == "clearLogo")
+            .expect("a clearLogo image entry");
+        assert_eq!(clear["url"], want, "the Image clearLogo names the same stamped path");
+    }
+
+    /// Same synthetic CW stamp, logo sourced only from the cached meta (the
+    /// canonical header froze logo-less, TMDB named none): the stamp backfills
+    /// from the meta exactly as the synthetic detail row does.
+    #[test]
+    fn a_synthetic_movie_resume_row_stamps_the_cached_meta_logo() {
+        let _watch_rows = watch_rows_serial();
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let synth = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 604);
+        let logo = "https://meta.example/logo604.png";
+        shim.metas.insert(
+            "movie",
+            "tt0133100",
+            Arc::new(Meta {
+                id: "tt0133100".into(),
+                type_: "movie".into(),
+                name: "Sequel".into(),
+                logo: Some(logo.into()),
+                ..Default::default()
+            }),
+        );
+        shim.enrich.insert(
+            "movie",
+            "tt0133100",
+            Enrichment {
+                tmdb_id: 604,
+                header: Some(TitleHeader {
+                    title: "Sequel".into(),
+                    imdb_id: Some("tt0133100".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let snapshot = shim.tmdb_fallback_row(
+            &TmdbMovie {
+                id: 604,
+                title: "Sequel".into(),
+                backdrop_path: Some("/b2.jpg".into()),
+                ..Default::default()
+            },
+            synth,
+        );
+        shim.watch_sync.watch.progress(synth, 60_000, 7_200_000, Some(snapshot));
+        let _clean = ClearSeeded(Arc::clone(&shim), vec![synth]);
+
+        let rows = shim.continue_rows(None);
+        assert_eq!(rows.len(), 1);
+        let want = format!("/library/metadata/{synth}/clearLogo/{}", fnv1a(logo));
+        assert_eq!(
+            rows[0]["clearLogo"].as_str(),
+            Some(want.as_str()),
+            "the CW card stamps the cached meta's wordmark: {:?}", rows[0]
+        );
+    }
+
+    /// The show twin: an episode played from a synthetic show's season page lands
+    /// in Continue Watching as the show's card, and its stamp must name the
+    /// SHOW's wordmark from the canonical show record — under the show's key —
+    /// even when the episode snapshot/meta carry no logo.
+    #[test]
+    fn a_synthetic_show_episode_resume_row_stamps_the_show_header_logo() {
+        let _watch_rows = watch_rows_serial();
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let logo = "https://image.tmdb.org/t/p/w500/show-logo.png";
+        shim.enrich.insert(
+            "series",
+            "tt8501",
+            Enrichment {
+                tmdb_id: 1399,
+                header: Some(TitleHeader {
+                    title: "A Show".into(),
+                    logo: Some(logo.into()),
+                    imdb_id: Some("tt8501".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Shows(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let show_rk = shim.keys.key_of(&Ident::Title {
+            type_: "series".into(),
+            id: "tt8501".into(),
+        });
+        let ep = shim.episode_key("tt8501", "tt8501:1:1");
+        let snapshot = json!({
+            "ratingKey": ep.to_string(), "type": "episode", "title": "Pilot",
+            "grandparentRatingKey": show_rk.to_string(),
+            "librarySectionID": 2,
+            "art": "https://image.tmdb.org/t/p/w1280/show-backdrop.jpg",
+        });
+        shim.watch_sync.watch.progress(ep, 120_000, 3_600_000, Some(snapshot));
+        let _clean = ClearSeeded(Arc::clone(&shim), vec![ep]);
+
+        let rows = shim.continue_rows(None);
+        assert_eq!(rows.len(), 1);
+        let want = format!("/library/metadata/{show_rk}/clearLogo/{}", fnv1a(logo));
+        assert_eq!(
+            rows[0]["clearLogo"].as_str(),
+            Some(want.as_str()),
+            "the episode CW card stamps the show's canonical wordmark under the show key: {:?}",
+            rows[0]
+        );
+        let images = rows[0]["Image"].as_array().expect("the deck art Image[]");
+        assert!(
+            images.iter().any(|i| i["type"] == "clearLogo" && i["url"] == want),
+            "the Image clearLogo names the same stamped path: {images:?}"
+        );
+    }
+
+    /// Flavour mix: an episode snapshot whose grandparent key is the SYNTHETIC
+    /// show key (played from a synthetic show's leaves, where `episode_row`
+    /// stamps the synthetic grandparent) stamps under that synthetic show key
+    /// from the same canonical series record.
+    #[test]
+    fn a_synthetic_grandparent_episode_resume_row_stamps_under_the_synthetic_show() {
+        let _watch_rows = watch_rows_serial();
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let logo = "https://image.tmdb.org/t/p/w500/show-logo.png";
+        shim.enrich.insert(
+            "series",
+            "tt8501",
+            Enrichment {
+                tmdb_id: 1399,
+                header: Some(TitleHeader {
+                    title: "A Show".into(),
+                    logo: Some(logo.into()),
+                    imdb_id: Some("tt8501".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Shows(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let synth_show = RatingKey(TMDB_SHOW_KEY_BASE.0 + 1399);
+        let ep = shim.episode_key("tt8501", "tt8501:1:1");
+        let snapshot = json!({
+            "ratingKey": ep.to_string(), "type": "episode", "title": "Pilot",
+            "grandparentRatingKey": synth_show.to_string(),
+            "librarySectionID": 2,
+            "art": "https://image.tmdb.org/t/p/w1280/show-backdrop.jpg",
+        });
+        shim.watch_sync.watch.progress(ep, 120_000, 3_600_000, Some(snapshot));
+        let _clean = ClearSeeded(Arc::clone(&shim), vec![ep]);
+
+        let rows = shim.continue_rows(None);
+        assert_eq!(rows.len(), 1);
+        let want = format!("/library/metadata/{synth_show}/clearLogo/{}", fnv1a(logo));
+        assert_eq!(
+            rows[0]["clearLogo"].as_str(),
+            Some(want.as_str()),
+            "stamped under the synthetic show key from the canonical series header: {:?}",
+            rows[0]
+        );
+    }
+
+    /// Title branch: a catalog tt resume row with NO cached meta and a logo-less
+    /// snapshot still stamps from the canonical header (the Episode branch
+    /// shares this body; this pins the Title ident path itself).
+    #[test]
+    fn a_catalog_title_resume_row_stamps_the_header_logo_without_a_meta() {
+        let _watch_rows = watch_rows_serial();
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config::default(),
+        ));
+        let slot = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        let logo = "https://image.tmdb.org/t/p/w500/logo.png";
+        shim.enrich.insert(
+            "movie",
+            "tt0133093",
+            Enrichment {
+                tmdb_id: 603,
+                header: Some(TitleHeader {
+                    title: "The Matrix".into(),
+                    logo: Some(logo.into()),
+                    imdb_id: Some("tt0133093".into()),
+                    ..Default::default()
+                }),
+                roles: Some(json!([])),
+                videos: Some(plx_stremio::addons_tmdb::TmdbVideos::default()),
+                related: Some(RelatedSource::Movies(Vec::new())),
+                score_fetched: true,
+                ..Default::default()
+            },
+        );
+        let snapshot = json!({
+            "ratingKey": slot.to_string(), "type": "movie", "title": "The Matrix",
+            "librarySectionID": 1,
+            "art": "https://image.tmdb.org/t/p/w1280/b.jpg",
+        });
+        shim.watch_sync.watch.progress(slot, 60_000, 7_200_000, Some(snapshot));
+        let _clean = ClearSeeded(Arc::clone(&shim), vec![slot]);
+
+        let rows = shim.continue_rows(None);
+        assert_eq!(rows.len(), 1);
+        let want = format!("/library/metadata/{slot}/clearLogo/{}", fnv1a(logo));
+        assert_eq!(
+            rows[0]["clearLogo"].as_str(),
+            Some(want.as_str()),
+            "stamped from the canonical header under the catalog key: {:?}",
+            rows[0]
         );
     }
 
