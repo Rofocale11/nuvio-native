@@ -81,16 +81,6 @@ use temp stores; the shim's `data_dir` field is only a legacy-migration director
 location (`PMSSHIM.md` §11). See `ARCHITECTURE.md` for the in-process backend and the migration
 limits.
 
-## The old fork's shim behavior is authoritative
-
-`pmsshim` is the old fork's shim source, ported wholesale. When a merge or a host port disagrees
-with the old fork about shim behavior — hub rows, BetterPoster selection, `/photo` fallbacks,
-poster URLs — the old fork is right and the newer tree is the regression. Port the old behavior;
-adapt only the **boundary** (storage, renamed crate APIs, types this tree no longer owns) and add a
-test that pins the behavior. Do not "improve" the shim's poster or catalog logic to match the newer
-fork's rules. `MERGE-AUDIT-HISTORY.md` records the API adaptations made in the wholesale port;
-`MERGE-AUDIT.md` is the current merge only.
-
 ## Verification and device work
 
 - **Do not run `make check` per slice.** Iterate with focused evidence only: `cargo test -p <crate> --lib <filter>`, `make test-crate`, `make test-hostsim`, `make check-nodef` when the shipping feature set matters, `python3 ci/check-module-layers.py`, `python3 ci/check-list-caps.py`; run the ARM `make` only when the cross-build itself is the question. Run `make check` once when a push train is frozen (see “Commit, squash, and push trains” below), or when the owner asks. A push requires `make check` green on the committed, clean tree.
@@ -122,12 +112,12 @@ fork's rules. `MERGE-AUDIT-HISTORY.md` records the API adaptations made in the w
 ## Commit, squash, and push trains
 
 - The product branch is `nuvio-native`; fork product work lands there by owner-approved push trains. No GitHub PRs for fork product work. `main` is a frozen/pristine reference only: never work on it or push product changes to it, and never use stale local/`origin` `main` as upstream truth — upstream state comes from the live `upstream` remote.
-- Green, standing: read/search, focused tests, `check-nodef`/layer/caps/deps checks, the sealed `nuviolive` sim and debug-TV verbs above, and local slice commits after their focused evidence is green. A local commit is a checkpoint, not published history; do not commit an incomplete or red slice as done.
-- At feature start, record a manifest: feature id, base commit, included slices and out-of-scope work, done criteria, and the evidence tier (host / sim / TV). Commit slices as they land and keep them inside that boundary. If unrelated work intervenes, give it its own boundary commit or branch/worktree — never let it drift into the feature range.
-- A feature is ready to fold only when every manifest done criterion is green, including the owner look where the criteria require one. If the boundary is unclear, do not squash: list the exact `<base>..HEAD` range for the owner instead.
-- Before a feature’s first push, fold its unpublished slices by that explicit range into one thematic commit by default. Split only at independently testable/revertible layers; keep unrelated fixes separate. Verify the folded tree equals the pre-fold tree and rerun the focused evidence. Never squash or amend pushed commits — a follow-up is a new commit.
+- Green, standing: read/search, focused tests, `check-nodef`/layer/caps/deps checks, and the sealed `nuviolive` sim and debug-TV verbs above. **Commits are not standing:** never make any commit without the owner's approval in that session, and make per-slice commits only when the owner has explicitly told you to commit slices. A local commit is a checkpoint, not published history; do not commit an incomplete or red slice as done.
+- At feature start, record a manifest: feature id, base commit, included slices and out-of-scope work, done criteria, and the evidence tier (host / sim / TV). Keep slices inside that boundary, but do not commit them as they land unless the owner has explicitly told you to make slice commits. If unrelated work intervenes, give it its own boundary — a branch/worktree, or its own commit only with the owner's approval — never let it drift into the feature range.
+- A feature is ready to fold only when every manifest done criterion is green, including the owner look where the criteria require one, and the owner has approved the commit. If the boundary is unclear, do not squash: list the exact `<base>..HEAD` range for the owner instead.
+- Before a feature’s first push, with the owner's approval to commit, fold its unpublished slices by that explicit range into one thematic commit by default. Split only at independently testable/revertible layers; keep unrelated fixes separate. Verify the folded tree equals the pre-fold tree and rerun the focused evidence. Never squash or amend pushed commits — a follow-up is a new commit, and it too needs the owner's approval.
 - Push train: freeze a small batch of folded commits, confirm a clean tree, run `make check` once, report the `test result:` lines, then wait for owner approval before pushing the green train to `origin/nuvio-native`.
-- Red, explicit per action: stable install/deploy/release, `PLX_TV_IN_USE_OK=1`, real-account or Watchlist-live writes, force-push or rewriting pushed history.
+- Red, explicit per action: any commit without the owner's approval, any per-slice commit the owner has not explicitly asked for, stable install/deploy/release, `PLX_TV_IN_USE_OK=1`, real-account or Watchlist-live writes, force-push or rewriting pushed history.
 
 ## Gotchas that cost real runs
 
@@ -155,10 +145,11 @@ this is only the fork- and session-specific residue.
   `UNIT_SUITE`. Run `CARGO_INCREMENTAL=0 cargo test --lib -p <crate>` from `rust-modules/` with
   `PATH="$HOME/.cargo/bin:$PATH"`; its toolchain file applies. Package names come from `Cargo.toml`
   (`play-feed/` is `plx_play_feed`, and that one *is* in the suite).
-- **Commit each slice as it lands, before stacking the next.** Sequential slices on one dirty tree
-  interleave hunks in shared files (`shim_pms.rs`, `shim_store.rs`); afterwards per-slice commits
-  cannot be recovered, and reconstructing them creates intermediates nobody tested — the tested
-  tree was the dirty one. If per-slice commits are wanted, commit each slice as it lands.
+- **Slice commits only when the owner has explicitly told you to — and then commit each slice as
+  it lands, before stacking the next.** Without that explicit instruction, leave slices uncommitted
+  for the owner's approval. Sequential slices on one dirty tree interleave hunks in shared files
+  (`shim_pms.rs`, `shim_store.rs`); afterwards per-slice commits cannot be recovered, and
+  reconstructing them creates intermediates nobody tested — the tested tree was the dirty one.
 - **Shim host tests share one process-wide test store.** `install_test_store()` installs one store
   per process; parallel tests claiming `ratingKey`s from separate `Keys` snapshots can clobber each
   other's durable rows (see the concurrent-key test in `shim_store.rs`). Scope durability
