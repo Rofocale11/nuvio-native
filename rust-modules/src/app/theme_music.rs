@@ -92,9 +92,11 @@ impl ThemeMusicController {
             && !pa.playback_needs_teardown(ps)
             && !pa.uri_product_plane_owned()
             && !plx_media::route::play_pending();
+        // Fork Nuvio: the silent poll — `expects_landing` logs every refusal, and this tick
+        // runs every frame, so asking it here wrote one discard line per frame while idle.
         let preview_active = plx_media::player::preview::occupies()
             || plx_media::player::preview::abandoning()
-            || plx_media::player::preview::expects_landing()
+            || plx_media::player::preview::expecting_landing()
             || plx_media::route::is_preview(ps);
 
         let fx = self.machine.step(ThemeInput::Sync {
@@ -287,7 +289,16 @@ mod tests {
         let ThemeFx::StartFetch { gen, .. } = gen[0] else { unreachable!() };
         let pcm = dummy_pcm(SAMPLE_RATE * 6);
         ctl.tx.send((gen, key.clone(), Ok(Arc::clone(&pcm)))).unwrap();
-        ctl.tick(&d, rig.stores.metadata_view(), &ps, &pa, true);
+        // Fork Nuvio: pin the silent poll — this tick runs every frame at Idle, so the
+        // logging `expects_landing` face here wrote one discard line per frame (see
+        // `preview::expecting_landing`). Reset the singleton first so Idle is this
+        // test's own fact, not another test's leavings.
+        plx_media::player::preview::reset_for_test();
+        let log = plx_base::eventlog::with_private_log(|| {
+            ctl.tick(&d, rig.stores.metadata_view(), &ps, &pa, true);
+            std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default()
+        });
+        assert!(!log.contains("landing discarded"), "idle tick logged a discard: {log}");
         assert!(ctl.sink.is_active(), "decoded theme PCM starts playback");
         assert_eq!(ctl.cache.len(), 1, "decoded PCM is retained in the 2-entry cache");
 

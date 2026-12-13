@@ -234,16 +234,6 @@ BetterPosters (`shim_backend.rs:158-162`, `shim_pms.rs:6386-6399`; `PMSSHIM.md` 
 TTL envelope as catalog/subtitle rows, so all four cache tables participate correctly in the
 boot-time purge and shed (2026-11-26; `PMSSHIM.md` §11).
 
-### Focus-warm (sans-IO)
-
-Home issues one background shim metadata GET when focus rests on a card for 750 ms, so the shim's
-cache is warm before OK. The screen is a machine: it emits the typed `MetadataCmd::Warm { sid, rk }`
-command; the application runner executes a single `client_for(sid)?.metadata(rk)` GET on a worker
-and drops the body. No Detail is installed, `current()` and the loading/generation counters are
-untouched, and no store notice is raised (a notice would relayout a mounted Detail page). The
-runner dedups by `(sid, rk)` for 60 s and releases the key if the worker is refused. A scroll step
-(300-500 ms per card) never reaches the dwell.
-
 ## App identity
 
 - appid `com.nuvionative.app` (debug: `com.nuvionative.app.debug`), title "Nuvio Native". Installs

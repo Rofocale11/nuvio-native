@@ -1573,8 +1573,9 @@ pub struct Shim {
     /// meta rows the durable cache had just loaded. Only a real change may drop the caches, and
     /// only the cache a moved role owns.
     addons_fp: Mutex<Option<crate::shim_backend::AddonRoles>>,
-    /// One addon-meta fetch per `(type, id)` at a time: the focus prefetch and the detail click
-    /// it was warming would otherwise each ask the addon for the same title.
+    /// One addon-meta fetch per `(type, id)` at a time: concurrent detail reads (the item, its
+    /// related shelf and its extras beside it) would otherwise each ask the addon for the
+    /// same title.
     meta_flight: Arc<crate::shim_flight::Flight>,
     /// Catalog windows, durable pages, namespace and browse/shelf lists
     /// (see `CatalogState`).
@@ -4277,9 +4278,8 @@ mod tmdb_metadata_tests {
     /// the same `StreamSlot` the Streams picker polled lazily now starts at the metadata
     /// route (`warm_synthetic_streams`), so clicking a Related movie no longer waits for
     /// Streams to be opened. A synthetic show has no stream id until an episode is chosen,
-    /// so it stays slotless; a collection/person never reaches the movie branch. This is
-    /// the click-time counterpart of Home's focus prefetch — it fires on the detail open
-    /// itself, not on focus, and the picker reuses the slot rather than starting a second
+    /// so it stays slotless; a collection/person never reaches the movie branch. It fires on
+    /// the detail open itself, and the picker reuses the slot rather than starting a second
     /// fetch.
     #[test]
     fn synthetic_movie_detail_open_starts_stream_fetch() {
@@ -6979,8 +6979,8 @@ impl Shim {
                 }
                 return Some(m);
             }
-            // The focus prefetch and the click that follows it miss together; the second caller
-            // waits here for the first fetch and then finds it in the cache. A refused read
+            // Concurrent detail reads miss together; the second caller waits here for the
+            // first fetch and then finds it in the cache. A refused read
             // (`None` below) releases the key, so the waiter asks again rather than reading the
             // refusal as the title not existing.
             let Some(_turn) = self.meta_flight.claim(&gate) else {
@@ -11618,8 +11618,8 @@ impl Shim {
 
     /// Stamp every item row nested anywhere in `value` — a hub list, a children list, a detail read
     /// with its `OnDeck` — through [`speak_pms_art`]. One idiom for every surface the app paints a
-    /// card or a hero from, so a card and the item's own read name one picture (and Home's dwell
-    /// probe warms the key the detail page will draw, instead of fetching the same backdrop twice).
+    /// card or a hero from, so a card and the item's own read name one picture instead of fetching
+    /// the same backdrop twice.
     /// Stamp a `/hubs` body ONCE: Continue Watching rows were already stamped at
     /// row-build time (`continue_rows` → `speak_pms_art`), and `speak_pms_art` is
     /// idempotent (the stamp-twice test pins that), so re-walking those hubs changed
@@ -14619,10 +14619,10 @@ mod meta_flight_tests {
         }
     }
 
-    /// The focus prefetch and the click it was warming ask for the same title at the same time;
-    /// the addon must see one read, and both callers must get the answered meta.
+    /// Two concurrent detail reads ask for the same title at the same time; the addon must
+    /// see one read, and both callers must get the answered meta.
     #[test]
-    fn a_prefetch_and_a_detail_read_share_one_addon_meta_fetch() {
+    fn concurrent_detail_reads_share_one_addon_meta_fetch() {
         let backend = Arc::new(SlowMetaBackend {
             calls: AtomicUsize::new(0),
             fail_empty: false,
@@ -21858,7 +21858,7 @@ mod continue_watching_paging_tests {
             "stamped from the current meta URL, not the stale snapshot"
         );
 
-        // A hub row goes through the same stamp: Home's dwell probe and the detail page must ask
+        // A hub row goes through the same stamp: the hub row and the detail page must ask
         // for ONE key, or the backdrop is fetched and uploaded twice for one picture.
         let mut hub = json!({"Hub": [{"Metadata": [shim.row(rk).expect("the item's own row")]}]});
         shim.stamp_pms_rows(&mut hub);
@@ -23878,9 +23878,8 @@ mod trailer_tests {
         }
     }
 
-    /// The detail page's `/extras` GET is on its critical path and is asked
-    /// again by every focus prefetch. It must answer the shelf row without
-    /// spawning Node; the resolve belongs to the first Part request.
+    /// The detail page's `/extras` GET is on its critical path. It must answer the shelf row
+    /// without spawning Node; the resolve belongs to the first Part request.
     #[test]
     fn the_detail_shelf_row_is_built_without_resolving_the_trailer() {
         let (shim, parent) = parent_with_trailer();

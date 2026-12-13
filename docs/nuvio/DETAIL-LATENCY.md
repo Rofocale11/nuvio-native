@@ -18,10 +18,9 @@ fresh DNS/TCP/TLS handshake; nothing was prefetched at focus).
 | 0 — app split | `data/src/metadata.rs::detail_summary_line` | prints the same four phases on the app line: `meta_ms`, `seasons_ms`, `streams_ms`, `related_ms` before the total `ms=` |
 | 1A — no stream wait on detail | `shim_pms.rs::item_probed` | a detail read passes `Duration::ZERO` to `ranked`; the Play button gets the `"Finding streams…"` placeholder Part, and the streams/subtitles fan-out starts when the slot is created, off the paint path — the detail read does not wait on it |
 | 1B — `moviedb_id` | `shim_pms.rs::resolve_tmdb_movie_id` / `…_series_id` | Cinemeta's TMDB id skips `/find`; the client lookup stays as the fallback |
-| 1C — focus warm | `screens/src/home/mod.rs` (`WARM_DWELL_MS = 750`), `data/src/stores/metadata.rs` (`MetadataCmd::Warm`), `app/bridge.rs`, `app/adapters/stores.rs` | one background shim GET after a 750 ms focus rest, deduped per `(sid, rk)` for 60 s; installs no Detail and raises no notice; logs `detail: warm rk=… — focus prefetch` |
 | 2A — persisted meta cache | `pmsshim/src/shim_store.rs::MetaCache` (`META_CACHE` in `nuvio.redb`) | both keep 30 days, series episodes revalidate in the background on every open; the old JSONL files are migrated once on first boot |
 | 2A — boot clear guard | `shim_pms.rs::addons_changed` + `shim_backend.rs::Backend::addons_fingerprint` | re-applying the same addon set at boot no longer clears the just-loaded rows; a change is now scoped by role and, for meta rows, by the provider that answered (`meta.provider`), so a streams/subtitle toggle or a still-reachable provider keeps its warm rows |
-| 2B — single-flight | `pmsshim/src/shim_flight.rs`, `stremio/src/addons_tmdb.rs` | one fetch per key; the prefetch and the click that follows share it instead of duplicating the TMDB GET |
+| 2B — single-flight | `pmsshim/src/shim_flight.rs`, `stremio/src/addons_tmdb.rs` | one fetch per key; concurrent detail reads (the item and the related/extras legs beside it) share it instead of duplicating the TMDB GET |
 | 2C — permanent id mapping | `nuvio-store` `imdb_tmdb` table, `pmsshim/src/shim_tmdb_ids.rs` | an IMDb id resolved through `/find` is stored as a plain BE u64 with no TTL; negatives are never cached |
 | 2D — persisted enrichment | `shim_store.rs::EnrichCache` (`ENRICH_CACHE`) | cast, trailer, `More Like This` and franchise shelf survive a restart, 30-day TTL |
 | 3A — connection reuse | `net/src/net.rs::share_handle` | one process-wide `CURLSH` sharing DNS and SSL-session caches across control-plane handles, with mutex callbacks; the connection cache is deliberately NOT shared (libcurl does not support that across threads); key mode, the lab's pinned transfers and resolve-pinned requests keep per-call handles |
@@ -51,7 +50,6 @@ well below the television's 7.53.1 floor.
 ```
 detail: shim rk=… meta_ms=… streams_ms=… tmdb_ms=… total_ms=…
 detail: sid=… rk=… show=… … extras=… meta_ms=… seasons_ms=… streams_ms=… related_ms=… ms=…
-detail: warm rk=… sid=… — focus prefetch
 detail: rk=… /allLeaves answered with N rows (> 2000) — using /children for this show
 ```
 
@@ -111,7 +109,8 @@ collection shelf survival across a restart were also confirmed. **Owner confirma
 (2026-11-26):** fresh cold-detail phase figures were captured and verified; the figures themselves
 are not pasted into this document. To re-run: acquire the TV lock and boot a sealed `nuviolive`
 session through `tools/nuvio-tv.py`, read the identity line, then press OK immediately after focus
-for the cold case and after >1 s of rest for the warm case. Upstream's `--guest`/mock boot cannot
+arrives for the cold case (there is no focus warm: a rest no longer changes what the click pays —
+what makes a re-open warm is the persisted meta/enrichment caches). Upstream's `--guest`/mock boot cannot
 reach this fork's Home (`AGENTS.md`, `TV-LOOP.md`), so do not use it here. Opening a detail page is
 a read — never press Play or change a real account's state during this check.
 

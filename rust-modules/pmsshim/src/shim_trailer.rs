@@ -158,8 +158,8 @@ pub(crate) struct TrailerState {
     pub(crate) dash: Mutex<HashMap<i64, String>>,
     /// `youtubeId -> resolved candidate` (the `TrailerCache` TTL split).
     pub(crate) cache: TrailerCache,
-    /// Single-flight gate for the same resolve, so a focus prefetch and the
-    /// click that follows spawn one Node child, not two.
+    /// Single-flight gate for the same resolve, so concurrent detail reads
+    /// spawn one Node child, not two.
     pub(crate) flight: crate::shim_flight::Flight,
     #[cfg(not(test))]
     pub(crate) warm: Mutex<std::collections::HashSet<RatingKey>>,

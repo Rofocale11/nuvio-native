@@ -2078,8 +2078,8 @@ pub const META_TTL_MOVIE: Duration = Duration::from_secs(30 * 24 * 3600);
 /// does not change once released.
 pub const META_SERIES_REFRESH_AFTER: Duration = Duration::from_secs(3 * 3600);
 /// The minimum gap between background revalidation spawns for one title:
-/// a detail open, its focus-warm and the row builds behind them share one
-/// fetch instead of one per caller.
+/// a detail open and the row builds behind it share one fetch instead of
+/// one per caller.
 pub const META_REFRESH_MIN_INTERVAL_SECS: i64 = 60;
 
 /// The TTL for one row. Anything that is not a series is treated as a movie: the addon types the

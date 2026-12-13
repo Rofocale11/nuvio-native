@@ -3412,8 +3412,7 @@ impl DetailScreen {
             // Fork Nuvio: the panel's own logical resolution, which is what upstream asks for.
             // A 1280x720 backdrop stretched across the 1920x1080 rect read soft; what that box
             // saved was one 8.3 MB `Residency` upload on the open frame, a scheduling cost the
-            // frame budget pays and Home's dwell probe pre-warms (same key, same box) — not a
-            // reason to ship a smaller picture.
+            // frame budget pays — not a reason to ship a smaller picture.
             plx_ui::widgets::resolve_tex_wh_on(sid.raw(), path,
                 plx_ui::detail_layout::BACKDROP_W, plx_ui::detail_layout::BACKDROP_H, 0)
         } else {

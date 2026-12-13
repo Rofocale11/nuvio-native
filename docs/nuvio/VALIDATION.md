@@ -493,8 +493,9 @@ The old fork's `204ad687f` (in the `3c4bfd60..41cf768f` push) fixed three measur
 costs, two of which were missing from this tree: the per-slot identity hash and moving the decoded
 pixel copy off the render thread onto the worker. Both are now ported into
 `rust-modules/src/app/adapters/poster.rs` with a hash regression test. The oversized-art cap from
-that commit was already present, and the 750 ms focus dwell from the companion `41cf768f` is
-present as `WARM_DWELL_MS`; the companion's off-band shelf cull was restored separately in
+that commit was already present, and the 750 ms focus dwell from the companion `41cf768f` was
+present as `WARM_DWELL_MS` (since removed with the focus warm; see `MERGE-AUDIT.md`); the
+companion's off-band shelf cull was restored separately in
 `1dbb472aa` and is in `ui/src/cards/shelf.rs`.
 
 Simulator, uncapped mode (the only mode where late frames are rare enough to resolve), same

@@ -744,6 +744,15 @@ pub fn expects_landing() -> bool {
     expects
 }
 
+/// Fork Nuvio: the silent face of [`expects_landing`] for a per-frame poll (the theme-music
+/// sync asks every frame, AtHome included, where the answer is simply "no preview"). The
+/// logging face above is for the one call site where a landing really was discarded; asking
+/// it every frame wrote `preview: landing discarded phase=Idle` into the event log once per
+/// frame for the whole time no preview ran.
+pub fn expecting_landing() -> bool {
+    with_mut(|m| m.expects_landing())
+}
+
 /// Test-only: force the process-wide singleton straight into `phase`, skipping the normal
 /// transition ladder (`start`/`admit`/`bound`/`picture`/…) so a test can probe a phase-gated
 /// predicate ([`bound_or_playing`], `DetailScreen::full_trailer()`) without wiring a live session

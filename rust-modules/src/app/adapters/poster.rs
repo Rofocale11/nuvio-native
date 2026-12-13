@@ -1509,8 +1509,8 @@ impl tex::Source for PosterSource {
         match built_key(srv, path, w, h, png) {
             Some(k) => {
                 if trace::armed() { trace::set_current(trace::draw_id(srv.raw(), path, w, h, png)); }
-                // Fork Nuvio: a hero warm (the dwell probe ahead of a click) keeps its
-                // tier through the warm path, below drawn demand (see `next_wanted`).
+                // Fork Nuvio: a hero warm keeps its tier through the warm path, below
+                // drawn demand (see `next_wanted`).
                 let r = lookup_art(srv, &k, Touch::Warm, derive, hero_request(path, w)).1;
                 if trace::armed() { trace::set_current(0); }
                 r
@@ -1616,8 +1616,8 @@ fn next_wanted(slots: &[Pslot; PT_CAP]) -> Option<usize> {
     // and clearLogo in the same first frame as a screenful of cast/related/poster demand,
     // and draw order alone let headshots take the workers while the hero ground stayed
     // blank seconds longer. Tiers, highest first: drawn hero, drawn ordinary, warming
-    // hero (a dwell probe ahead of the click), warming ordinary. Frame/LRU order applies
-    // inside a tier exactly as above, so ordinary demand keeps its anti-starvation rule.
+    // hero, warming ordinary. Frame/LRU order applies inside a tier exactly as above, so
+    // ordinary demand keeps its anti-starvation rule.
     //
     // At most ONE cover is in flight store-wide: a cover is a plex.tv read plus a fetch from Plex's
     // image host (a WAN round-trip pair, up to the transport's whole budget when the link is down),
@@ -4740,7 +4740,7 @@ mod tests {
         slots[9] = want(40, 400, true); // ordinary drawn, newest frame
         slots[20] = want(1, 1, true); // hero drawn, stalest stamps in the store
         slots[20].hero = true;
-        slots[1] = want(60, 5, false); // hero warm (dwell probe), never drawn
+        slots[1] = want(60, 5, false); // hero warm, never drawn
         slots[1].hero = true;
         slots[2] = want(60, 6, false); // ordinary warm
         assert_eq!(next_wanted(&slots), Some(20), "drawn hero beats every ordinary draw");

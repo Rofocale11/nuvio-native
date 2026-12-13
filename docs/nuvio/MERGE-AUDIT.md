@@ -1174,3 +1174,42 @@ classification section is removed with the constant (recorded here per the caps 
 (`skipped (restored swarm)` vs `skipped (same torrent)`), since the shared wording previously
 misdiagnosed restored resumes. Documented in `TORRENT-ENGINE.md` §5 and `PLAYBACK.md`
 (Startup prime).
+
+## Post-merge fork work: the focus warm is removed
+
+Fork work layered on the merge, owner-directed: the Home focus warm (a 750 ms dwell emitting
+`MetadataCmd::Warm`, executed as one background shim metadata GET before OK) is deleted
+entirely, because the detail open no longer needs the head start — the persisted 30-day
+meta/enrichment caches, the parallel `fetch_full` legs, the zero-wait stream slot and the
+meta/TMDB single-flights carry a cold open inside its ≤800 ms on-device target without it
+(`DETAIL-LATENCY.md`). Deleted: `WarmDwell`/`WARM_DWELL_MS` and its emission site, field and
+four tests in `screens/src/home/mod.rs` (plus the unhashed `warm` pattern in the canon
+destructure, which changes no replay hash); the `Warm` variant and its inert arms in
+`data/src/stores/metadata.rs` and `data/src/metadata.rs` (and `warm_detail_get`); `WarmDedup`,
+its tests, the retained field/initializer, `warm_detail` and the `app_effect` pre-check in
+`src/app/bridge.rs`; and `launch_detail_warm` in `src/app/adapters/stores.rs`. The shim
+single-flights stay (concurrent detail reads still share them); only their comments, which
+named the focus prefetch as the second caller, are reworded — and the same sweep drops the
+old "dwell probe" name for the hero warm tier in `adapters/poster.rs` and `detail/mod.rs`,
+whose actor was Home's dwell-time backdrop probe (its one live caller is now the
+return-to-Home re-probe). All five touched code files are
+upstream-owned, so this is a pure subtraction from the fork diff: measured against
+`upstream/main` at removal time, `data/src/stores/metadata.rs` becomes byte-identical to
+upstream (its whole fork diff was the warm), and the fork insertion counts fall in
+`home/mod.rs` (351→230), `bridge.rs` (262→177), `adapters/stores.rs` (42→10) and
+`data/src/metadata.rs` (343→330) — every other fork hunk in those files is untouched, and
+`ci/ports.ini` needs no change (`adapters/stores.rs` keeps its other wall-clock site).
+Documented in `ARCHITECTURE.md` (the focus-warm section is gone) and `DETAIL-LATENCY.md`
+(stage 1C and its log line removed; the dated November device runs kept as history).
+
+## Post-merge fork work: the per-frame preview-landing log spam
+
+Fork work layered on the merge, found in the stable install's event log
+(thousands of `preview: landing discarded phase=Idle` lines per sitting):
+`preview::expects_landing()` logs every refusal, and the theme-music sync — which runs every
+frame — asked it as a plain predicate, so idle browsing wrote one discard line per frame
+although no landing existed to discard. The fix adds the silent poll the sibling
+`landing_held()` already establishes (`preview::expecting_landing()` in
+`media/src/player/preview.rs`, marked) and points `app/theme_music.rs` at it (marked); the
+logging face keeps its one true caller, the run loop's stale-landing discard in
+`app/run.rs`. Both files are upstream-owned; the behaviour change is confined to the log.

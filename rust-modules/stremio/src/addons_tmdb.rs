@@ -116,10 +116,11 @@ fn shared_cache() -> Arc<ResponseCache> {
     CACHE.get_or_init(|| Arc::new(Mutex::new(HashMap::new()))).clone()
 }
 
-/// One in-flight fetch per cache key. A detail prefetch and the click it warmed both miss the
-/// cache for the same title; the second must wait for the download already running, not start a
-/// second one. upstream's `plx_base::flight` does not exist in this fork, so this
-/// is a small local Condvar-based single-flight scoped to this module's cache keys.
+/// One in-flight fetch per cache key. Concurrent detail reads (the item, related and extras
+/// legs of one open) miss the cache for the same title together; the second must wait for the
+/// download already running, not start a second one. upstream's `plx_base::flight` does not
+/// exist in this fork, so this is a small local Condvar-based single-flight scoped to this
+/// module's cache keys.
 struct Flight {
     done: Mutex<bool>,
     wake: Condvar,

@@ -328,10 +328,11 @@ Cast is kept at twenty billed names (`set_roles`; the synthetic detail row appli
 cap, and the addon-only `tags` path was already twenty). A narrow persisted record also does
 not answer a synthetic open — `synthetic_cached_row` declines `cast_wide: false` records so
 the live branch rebuilds them wide — and the play-read cast fill takes the budgeted fetch
-path for one. Single-flight gates prevent a
-prefetch and the click that warmed it from issuing two addon/TMDB fetches (`shim_flight.rs:1-25`;
-`shim_pms.rs:8415`). TMDB is used **only** on detail pages and their children: cast, title logo,
-landscape `art`, trailers, More Like This, franchise collections and the audience score
+path for one. Single-flight gates prevent concurrent detail reads (the item, related and
+extras legs of one open) from issuing two addon/TMDB fetches for one title (`shim_flight.rs`;
+`shim_pms.rs::meta`; `addons_tmdb.rs::cached_json`). TMDB is used **only** on detail pages and
+their children: cast, title logo, landscape `art`, trailers, More Like This, franchise
+collections and the audience score
 (`TMDB.md:83-101`).
 
 The Related shelf holds **up to ten titles after de-duplication**: the page's own collection

@@ -165,9 +165,10 @@ cast-only filmography the `/library/people/{id}/media` route uses.
 ## Single-flight choice
 
 This fork has **no** `plx_base::flight`, so `addons_tmdb.rs` implements a tiny local per-key
-single-flight (a `Mutex<HashMap<key, Arc<Flight>>>` of `Condvar` gates) inside the module. A detail
-prefetch and the click it warmed miss the cache together; the second waits for the first download
-instead of issuing a duplicate request. On error the key is released so a waiter retries rather
+single-flight (a `Mutex<HashMap<key, Arc<Flight>>>` of `Condvar` gates) inside the module.
+Concurrent detail reads miss the cache together — the item leg and the related/extras legs
+beside it ask for the same TMDB answers; the second waits for the first download instead of
+issuing a duplicate request. On error the key is released so a waiter retries rather
 than inheriting a failure. The `concurrent_misses_share_one_fetch` test proves one fetch for four
 simultaneous misses.
 

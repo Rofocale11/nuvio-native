@@ -2,9 +2,9 @@
 //!
 //! A check-then-fetch cache with the lock released during the fetch (the shape both the shim's
 //! addon-meta cache and the TMDB response cache use) lets two callers miss together and both go to
-//! the network. That is exactly what the detail prefetch and the click it is warming produce: the
-//! focus dwell starts a fetch, the click starts the same one, and the second caller pays for a
-//! download the first is already making.
+//! the network. That is exactly what a detail open's parallel legs produce: the item read and the
+//! related/extras reads beside it ask for the same meta and TMDB answers, and without the gate the
+//! second caller pays for a download the first is already making.
 //!
 //! [`Flight::claim`] gives one caller the turn for a key ([`Claim`]); every other caller blocks
 //! until that turn ends and then re-reads its cache. The cache itself stays the caller's: this
@@ -232,7 +232,7 @@ mod tests {
             match flight.claim("same-key") {
                 Some(_turn) => {
                     // Hold the turn until the others have arrived at the gate, so this really is
-                    // the overlap a prefetch and a click produce rather than four serial claims.
+                    // the overlap concurrent detail reads produce rather than four serial claims.
                     std::thread::sleep(Duration::from_millis(50));
                     LEADS.fetch_add(1, Ordering::SeqCst);
                 }
