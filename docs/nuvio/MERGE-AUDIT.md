@@ -1135,3 +1135,19 @@ durable set past the next boot probe. All fork-only files, no upstream surface:
 `seat_loaded_prefs`), `pmsshim/src/shim_pms.rs` (`resolution_moved` + the route's async
 stored-fingerprint check), `src/app/nuvio.rs` and `src/app/nuvio_addons.rs` (the two
 probe/sync callers).
+
+## Post-merge fork work: fast torrent resume (restored gate skip, resume seek floors)
+
+A torrent resume took 5-10 s to first picture on the dev set despite a cached probe and a
+restored swarm: the resolve prebuffer gate waited on head-of-file downloads a resume never
+plays, and the Resume prime profile demanded 3 s accepted before Play. Both are the old
+fork's settings, restored: a restored swarm skips the prebuffer gate entirely
+(`stremio/src/sbengine.rs`, `resolve_open`), and a cold resume primes at the seek floors
+(700/300 ms accepted, no rate proof — `play-feed/src/prime_profile.rs`, `Resume` policy).
+The two Rust files are fork-only (no `Fork Nuvio:` markers — they never meet upstream). The one
+upstream-owned, non-commentable surface is `ci/list-caps.ini`: the `RESUME_PRIME_BUDGET_MS`
+classification section is removed with the constant (recorded here per the caps rule; the
+`SEEK_PRIME_BUDGET_MS` section stays). The resolve log now names the skip reason
+(`skipped (restored swarm)` vs `skipped (same torrent)`), since the shared wording previously
+misdiagnosed restored resumes. Documented in `TORRENT-ENGINE.md` §5 and `PLAYBACK.md`
+(Startup prime).

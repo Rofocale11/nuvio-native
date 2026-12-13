@@ -471,10 +471,10 @@ pub fn resolve_stream(magnet: &str, ih: &str, preferred_idx: Option<u32>, timeou
 }
 
 /// `resolve_stream`, with an explicit `skip_prebuffer` hint. Retained for the
-/// caller's durable probe-cache verdict, but it no longer skips the prebuffer
-/// wait (the 924ff0274 chain: buffer 1 MiB, then serve); only a same-hash
-/// retry skips. This does not skip metadata, stream readiness, probing, or
-/// refusal.
+/// caller's durable probe-cache verdict, but the hint itself does not skip the
+/// prebuffer wait (the 924ff0274 chain: buffer 1 MiB, then serve); only a
+/// same-hash retry or a restored swarm skips it (see [`resolve_open`]). This
+/// does not skip metadata, stream readiness, probing, or refusal.
 pub fn resolve_stream_with_hint(
     magnet: &str,
     ih: &str,
@@ -713,11 +713,15 @@ fn was_restored(ih: &str) -> bool {
 /// caller), pick the file, then wait for the engine's stream URL. Split out so a re-resolve of an
 /// already-open torrent does not re-add it.
 ///
-/// The URL is returned after a short prebuffer wait (see [`wait_for_prebuffer`]): the engine
-/// prepares a stream URL as soon as priorities are set, before any piece has landed, and a URL
-/// with zero bytes in it made the probe fail before data could arrive. The wait is only enough
-/// for the header now — the engine's reads block until pieces are verified, so the player's own
-/// buffering can start while the rest of the lookahead is still in flight.
+/// Except for a same-hash retry or a restored swarm, the URL is returned after a short
+/// prebuffer wait (see [`wait_for_prebuffer`]): the engine prepares a stream URL as soon as
+/// priorities are set, before any piece has landed, and a URL with zero bytes in it made the
+/// probe fail before data could arrive. For the two skip cases that exposure is accepted and
+/// the wait moves downstream instead of disappearing: the engine's reads block per piece
+/// until pieces verify (60 s per slice in the vendored bridge) and a probe failure is not
+/// cached under its content key, so it retries rather than being pinned. The wait is only
+/// enough for the header — the player's own buffering can start while the rest of the
+/// lookahead is still in flight.
 fn resolve_open(
     ih: &str,
     preferred_idx: Option<u32>,
@@ -765,16 +769,16 @@ fn resolve_open(
                 let url = url_trim(&buf);
                 let url_wait = started.elapsed();
                 let restored = was_restored(ih);
-                // The 924ff0274 startup chain: the engine buffers 1 MiB before
-                // the URL is served, every resolve except a same-hash retry
-                // whose stream is already open. A restored swarm or a
-                // probe-cache hit does not skip the wait — the cache covers
-                // the decision, not playback staging, and skipping it served
-                // zero-byte URLs into the demuxer's probe segment on a cold
-                // swarm (dev-set log: `prebuffer skipped (same torrent)` on
-                // every restored resume).
+                // The engine buffers 1 MiB before the URL is served, except a
+                // same-hash retry (its stream is already open) and a restored swarm:
+                // a restored swarm's peers are already dialled and its metadata known,
+                // so the gate only earns its keep on a cold start. The demuxer's reads
+                // block on the engine until pieces verify either way, and the player's
+                // prime gate still holds Play.
                 let prebuffer = if retry_same {
-                    PrebufferOutcome::Skipped
+                    PrebufferOutcome::SkippedSameTorrent
+                } else if restored {
+                    PrebufferOutcome::SkippedRestored
                 } else {
                     wait_for_prebuffer(baseline, deadline)
                 };
@@ -831,15 +835,17 @@ pub fn error(ih: &str) -> String {
 /// How much the engine must have downloaded before a stream URL is handed to
 /// the player: enough for the container header plus the first units the probe
 /// reads, and no more. The URL must get to the player promptly — the player then
-/// holds Play until the sink is holding three seconds of media, which is the one
-/// startup gate. Making this wait larger only adds latency before that gate can
-/// even begin, and made both the wait and the stutter worse on the set.
+/// holds Play until the sink is holding the profile's depth of media (3 s for a
+/// fresh Play, 0.7 s for a resume), which is the one startup gate. Making this wait
+/// larger only adds latency before that gate can even begin, and made both the wait
+/// and the stutter worse on the set.
 ///
 /// 1 MiB covers the header and a keyframe; the engine's piece schedule (8 MiB
 /// critical, 32 MiB playback, up to 256 MiB readahead) keeps fetching ahead of
-/// the playhead while the player reads. A same-hash retry skips the wait
-/// entirely (its stream is already open); a restored swarm or a probe-cache
-/// hit does not — the cache covers the decision, not playback staging. The
+/// the playhead while the player reads. A same-hash retry and a restored swarm
+/// skip the wait entirely (the retry's stream is already open; the restored
+/// swarm's metadata and peers are known). A probe-cache hit alone does not
+/// skip it — the cache covers the decision, not playback staging. The
 /// exact byte count is driven by [`EngineStats::downloaded`], which the
 /// engine already reports.
 ///
@@ -848,7 +854,8 @@ pub fn error(ih: &str) -> String {
 /// `EngineStats.downloaded` is engine-wide, not per-torrent. A second title opened
 /// after the first already has dozens of MB counted, so gating on the absolute
 /// value returned immediately with zero fresh bytes for the new torrent (the
-/// `fb0cdf43dcf8` first-try failure). A same-hash retry skips the wait entirely.
+/// `fb0cdf43dcf8` first-try failure). A same-hash retry or a restored swarm skips the wait
+/// entirely.
 const PREBUFFER_BYTES: u64 = 1024 * 1024;
 /// How long the prebuffer wait may hold the URL before serving anyway. A slow
 /// swarm must still play — the wait is advisory, never a gate on playback: if
@@ -862,7 +869,8 @@ const PREBUFFER_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(1
 enum PrebufferOutcome {
     Reached { bytes: u64, elapsed: std::time::Duration },
     Capped { bytes: u64, elapsed: std::time::Duration },
-    Skipped,
+    SkippedSameTorrent,
+    SkippedRestored,
     Unavailable,
 }
 
@@ -875,7 +883,8 @@ impl PrebufferOutcome {
             Self::Capped { bytes, elapsed } => {
                 format!("cap after {}ms, only {}KiB", elapsed.as_millis(), bytes / 1024)
             }
-            Self::Skipped => "skipped (same torrent)".to_string(),
+            Self::SkippedSameTorrent => "skipped (same torrent)".to_string(),
+            Self::SkippedRestored => "skipped (restored swarm)".to_string(),
             Self::Unavailable => "no stats".to_string(),
         }
     }
@@ -1008,7 +1017,15 @@ fn _assert_c_void(_: *mut c_void) {}
 
 #[cfg(test)]
 mod budget_tests {
-    use super::{c_string, c_string_or_empty, clamp_file_count, ensure_files_cap, pick_file, remember, switch_from, ActiveStream, EngineFile, Switch, DEFAULT_MEM_CACHE_BYTES, DEFAULT_WINDOW_BYTES, ACTIVE};
+    use super::{c_string, c_string_or_empty, clamp_file_count, ensure_files_cap, pick_file, remember, switch_from, ActiveStream, EngineFile, PrebufferOutcome, Switch, DEFAULT_MEM_CACHE_BYTES, DEFAULT_WINDOW_BYTES, ACTIVE};
+
+    /// The resolve log must name WHY the gate was skipped: one shared "same
+    /// torrent" wording for both cases misdiagnosed restored resumes before.
+    #[test]
+    fn the_prebuffer_skip_names_its_reason() {
+        assert_eq!(PrebufferOutcome::SkippedSameTorrent.describe(), "skipped (same torrent)");
+        assert_eq!(PrebufferOutcome::SkippedRestored.describe(), "skipped (restored swarm)");
+    }
 
     fn engine_file(path: &str, size: u64) -> EngineFile {
         let mut f = EngineFile { size, ..EngineFile::default() };

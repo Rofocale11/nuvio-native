@@ -19,16 +19,9 @@ use std::sync::atomic::Ordering;
 /// Fresh foreground Load. Depth alone is not enough: the pipe must also outrun the file.
 pub const INITIAL_PRIME_NS: i64 = 3_000_000_000;
 pub const INITIAL_PRIME_AUDIO_NS: i64 = 2_000_000_000;
-/// Cold resume at a saved offset: ONE gate, the same 3 s video depth as a fresh Play. The depth
-/// is measured in what Starfish has ACCEPTED, not in AUs still queued in our demuxer, and there is
-/// no rate proof: a short opening burst used to release Play with only ~0.7 s actually in the
-/// pipeline, which played briefly and then took the progressive hold as a SECOND buffer.
-pub const RESUME_PRIME_NS: i64 = 3_000_000_000;
-pub const RESUME_PRIME_AUDIO_NS: i64 = 1_000_000_000;
 /// How long each profile may hold before Play. At the ceiling the floors drop to the seek floors
 /// so a source that never ramps still puts a picture on the panel instead of a black screen.
 pub const INITIAL_PRIME_BUDGET_MS: u32 = 12_000;
-pub const RESUME_PRIME_BUDGET_MS: u32 = 8_000;
 pub const SEEK_PRIME_BUDGET_MS: u32 = 3_000;
 /// Media milliseconds queued per wall second that count as keeping up (20 % headroom). Scaled by
 /// the session's playback speed at the decision.
@@ -51,7 +44,7 @@ pub enum PrimeProfile {
     Seek,
     /// A fresh foreground Load: 3 s video / 2 s audio, a rate proof, and a 12 s ceiling.
     Initial,
-    /// A cold resume: 3 s / 1 s, a rate proof, and an 8 s ceiling.
+    /// A cold resume: the seek floors (700/300 ms accepted), no rate proof. See the policy arm.
     Resume,
     /// A hero trailer: the first accepted video AU (and an audio AU when the stream has one).
     Preview,
@@ -73,8 +66,11 @@ impl PrimeProfile {
         }
     }
 
-    /// `(video floor, audio floor, wall ceiling, rate-gated?)` for this profile. One table, so a
-    /// session cannot answer "how much buffer" and "how long may I wait" from two places.
+    /// `(video floor, audio floor, wall ceiling, holds-for-depth?)` for this profile. One table,
+    /// so a session cannot answer "how much buffer" and "how long may I wait" from two places.
+    /// The fourth element is false only for Preview (whose gate returns on the first frame);
+    /// Initial and Resume carry `true` yet ignore the fill rate entirely — see the arm split in
+    /// `prime_gate_ready`.
     pub(crate) fn policy(self) -> (i64, i64, u32, bool) {
         // The seek floors are the feed's existing prime thresholds, imported rather than
         // duplicated so an upstream change to decode latency cannot desync this table.
@@ -87,13 +83,12 @@ impl PrimeProfile {
                 INITIAL_PRIME_BUDGET_MS,
                 true,
             ),
-            Self::Resume => (
-                RESUME_PRIME_NS,
-                RESUME_PRIME_AUDIO_NS,
-                RESUME_PRIME_BUDGET_MS,
-                true,
-            ),
-            Self::Seek => (PRIME_NS, PRIME_AUDIO_NS, SEEK_PRIME_BUDGET_MS, true),
+            // Resume and Seek deliberately share this tuple: a cold resume primes at the
+            // seek floors (the old fork's fast resume), with the same 3 s ceiling. They
+            // diverge in `prime_gate_ready`, not here — Resume takes the Initial|Resume
+            // accepted-only arm (no rate proof), Seek stays rate-gated on playable depth.
+            // The Resume variant itself stays: the primed log line names the profile.
+            Self::Resume | Self::Seek => (PRIME_NS, PRIME_AUDIO_NS, SEEK_PRIME_BUDGET_MS, true),
         }
     }
 }
@@ -133,10 +128,10 @@ pub struct PrimeFacts {
 /// A seek stays rate-gated and shallow so scrubbing is responsive; segmented HLS keeps its own
 /// runway controller and the accepted 700/300 ms floors, as before this port.
 pub(crate) fn prime_gate_ready(profile: PrimeProfile, f: PrimeFacts) -> bool {
-    let (floor_v, floor_a, ceiling_ms, rate_gated) = profile.policy();
+    let (floor_v, floor_a, ceiling_ms, holds_for_depth) = profile.policy();
 
     // A preview's whole contract is one accepted frame; no rate, no depth, no patience.
-    if !rate_gated {
+    if !holds_for_depth {
         return f.video_ns > 0;
     }
 
@@ -328,15 +323,52 @@ mod tests {
     }
 
     #[test]
-    fn resume_and_seek_have_their_own_floors_and_ceilings() {
+    fn resume_shares_the_seek_floors_accepted_only() {
+        // A cold resume primes at the seek floors, accepted-only, no rate proof:
+        // 700 ms accepted video + 300 ms accepted audio releases it even at rate 0.
+        let mut f = facts(PrimeProfile::Resume, 1, 1, 0, 4_000);
+        assert!(prime_gate_ready(PrimeProfile::Resume, f));
+        f.accepted_video_ns = 699_000_000;
+        assert!(!prime_gate_ready(PrimeProfile::Resume, f));
+        f.accepted_video_ns = 700_000_000;
+        f.accepted_audio_ns = 299_000_000;
+        assert!(!prime_gate_ready(PrimeProfile::Resume, f));
+        f.accepted_audio_ns = 300_000_000;
+        assert!(prime_gate_ready(PrimeProfile::Resume, f));
+        // The shared tuple is pinned directly: at the ceiling Resume's targets drop to the
+        // same seek floors, so the 3 s ceiling (not the old 8 s) is only visible here.
+        assert_eq!(PrimeProfile::Resume.policy(), PrimeProfile::Seek.policy());
+        assert_eq!(PrimeProfile::Resume.policy().2, SEEK_PRIME_BUDGET_MS);
+        // No rate sample at all (`i64::MIN`) still releases Resume on accepted depth alone;
+        // the same reading blocks Seek, which stays rate-gated. That split is the point.
         assert!(prime_gate_ready(
             PrimeProfile::Resume,
-            facts(PrimeProfile::Resume, 3, 1, 1_200, 4_000)
+            facts(PrimeProfile::Resume, 1, 1, i64::MIN, 4_000)
         ));
         assert!(!prime_gate_ready(
-            PrimeProfile::Resume,
-            facts(PrimeProfile::Resume, 2, 1, 1_200, 4_000)
-        ), "2 s is below the one-gate resume floor");
+            PrimeProfile::Seek,
+            facts(PrimeProfile::Seek, 1, 1, i64::MIN, 1_500)
+        ));
+        // Audioless: the gate releases on video alone at 700 ms. (`decoder_ready` in
+        // `native_executor::try_prime` separately demands PRIME_VIDEO_MAX_NS accepted
+        // video before Play, so the effective audioless floor in the player is higher;
+        // this pins gate-level behaviour only.)
+        let mut fa = facts(PrimeProfile::Resume, 1, 1, 0, 4_000);
+        fa.audio_expected = false;
+        fa.accepted_audio_ns = 0;
+        fa.accepted_video_ns = 699_000_000;
+        assert!(!prime_gate_ready(PrimeProfile::Resume, fa));
+        fa.accepted_video_ns = 700_000_000;
+        assert!(prime_gate_ready(PrimeProfile::Resume, fa));
+        // No rate controller (segmented HLS / rigs): Resume falls through to the queued
+        // seek floors exactly as before this change — accepted depth does not count here.
+        let mut fh = facts(PrimeProfile::Resume, 1, 1, i64::MIN, 4_000);
+        fh.rate_gate_enabled = false;
+        fh.accepted_video_ns = 0;
+        fh.accepted_audio_ns = 0;
+        assert!(prime_gate_ready(PrimeProfile::Resume, fh));
+        fh.video_ns = 699_000_000;
+        assert!(!prime_gate_ready(PrimeProfile::Resume, fh));
         assert!(prime_gate_ready(
             PrimeProfile::Seek,
             facts(PrimeProfile::Seek, 1, 1, 1_200, 1_500)

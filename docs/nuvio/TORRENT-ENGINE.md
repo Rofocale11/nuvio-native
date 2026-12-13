@@ -152,12 +152,14 @@ its PMS `Media` row `p2p: true`. An addon/debrid HTTP URL is never a marker. At 
      index if valid, else the largest file (season-pack heuristic), else the first;
    - poll `stream()` until it returns a ready loopback URL;
    - prebuffer: wait until **1 MiB more** than the baseline has been downloaded, capped at 10 s
-     and the resolve deadline. It is advisory — a slow swarm still gets its URL. Deliberately
-     small: the URL must reach the player promptly, because the player's single startup gate is
-     the one that holds Play until Starfish holds three seconds of media. A bigger torrent
-     prebuffer only delays when that gate can begin. Only a same-hash retry skips the gate (its
-     stream is already open); a restored swarm buffers like any cold resolve — the probe cache
-     covers the decision, not playback staging. The engine's HTTP reads block until pieces are verified,
+     and the resolve deadline — except a same-hash retry and a **restored swarm**, which skip
+     the gate entirely: their peers are already dialled and metadata known, so the gate only
+     earns its keep on a cold start (the old fork's behaviour, restored after dev-set logs
+     showed the gate costing 1–3 s of every torrent resume downloading head-of-file pieces a
+     resume never plays). It is advisory — a slow swarm still gets its URL. Deliberately
+     small: the URL must reach the player promptly, because the player's prime gate is the one
+     that holds Play until Starfish holds its depth of media (3 s fresh, 0.7 s on a resume —
+     `PLAYBACK.md`, Startup prime). The engine's HTTP reads block until pieces are verified,
      so the player's own buffering can start while the rest of the lookahead is still in flight.
    - One `sbengine: <hash12> metadata …ms (n files, index …) -> url …ms -> prebuffer … -> resolve
      …ms` line per stream, plus `sbengine: serving … via engine (file …)`.

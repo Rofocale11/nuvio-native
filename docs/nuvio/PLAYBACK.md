@@ -135,7 +135,7 @@ in `play-feed/src/prime_profile.rs`; the only upstream player edit is one marked
 | profile | when | playable floor | pipe must fill | ceiling |
 |---|---|---|---|---|
 | `Initial` | fresh foreground Load | 3 s video / 2 s audio | none | 12 s |
-| `Resume` | cold resume at a saved offset | 3 s / 1 s | none | 8 s |
+| `Resume` | cold resume at a saved offset | 0.7 s / 0.3 s (the seek floors) | none | 3 s |
 | `Seek` | seek, reload, in-place rebase | 0.7 s / 0.3 s | ≥ 1.2× | 3 s |
 | `Preview` | hero trailer | one accepted AU | none | none |
 
@@ -145,20 +145,26 @@ pipe, scaled by playback speed. A playable buffer of ≥ 8 s is proof on its own
 blind when the app queue is full), and at the ceiling the floors drop to the seek floors so a
 source that never ramps still shows a picture. Both lanes are required unless the demuxer proved
 the file audioless. **Where there is no rate controller — segmented HLS, which keeps its own
-runway certificate, and rigs with no demux tail — the deeper floors are not applied; the accepted
-700/300 ms floors are the start decision**, so a scrub reload cannot stall behind a film's 3 s
-gate. A landed seek restarts both the ceiling and the rate baseline at its keyframe. The
+runway certificate, and rigs with no demux tail — the deeper floors are not applied; the
+700/300 ms floors (on playable depth) are the start decision**, so a scrub reload cannot stall
+behind a film's 3 s gate. A landed seek restarts both the ceiling and the rate baseline at its keyframe. The
 `primed: … rate=<n>ms/s profile=<…> -> Play` event-log line records what released the gate;
 `-9223372036854775808` means no rate sample (not a fast pipe).
 
-**Play and Resume share the 3 s video floor so startup is one gate, not two.** The URL is handed
-to the player promptly after the torrent engine's 1 MiB prebuffer (see `TORRENT-ENGINE.md`); the
-player then holds Play until **Starfish itself is holding three seconds of media**. AUs still
-queued in our demuxer do not count, and there is no rate proof — a short opening burst used to
-release Play with only ~0.7 s actually in the pipeline, which played briefly and then took the
-progressive hold as a second buffer. The wall ceiling is the only escape, so a source that never
-stages the floor still shows a picture. The hold remains a safety net for a genuine mid-play
-stall; it is no longer the startup ramp's second gate.
+**A fresh Play waits for the 3 s floor; a cold Resume does not — it primes at the seek floors
+(0.7 s video / 0.3 s audio accepted), as it did in the old fork.** For a restored torrent swarm
+the URL reaches the player promptly: it skips the engine's 1 MiB prebuffer gate entirely (see
+`TORRENT-ENGINE.md`), and the demuxer seeks from the header + container index. A cold
+(non-restored) resume still waits out that gate like any cold resolve. Audioless is the one
+exception to the 0.7 s figure: the gate itself releases video-only at 700 ms, but
+`decoder_ready` in `native_executor::try_prime` separately demands `PRIME_VIDEO_MAX_NS`
+(2.5 s) of accepted video before Play, so an audioless resume's effective floor is 2.5 s.
+The accepted trade-off, measured on the dev set both ways: on a swarm slower than the file, a
+shallow resume can play briefly and then take the progressive hold — short rebuffers inside
+the first seconds instead of several seconds of black screen before the first frame. In the
+Initial and Resume gates the depth is measured in what Starfish has ACCEPTED, not AUs still
+queued in our demuxer; the Seek/HLS fall-through still measures playable (accepted + queued)
+depth. The hold remains a safety net for a genuine mid-play stall.
 
 A mid-play stall on a progressive stream is a separate, older mechanism: the clock-debt/dead-link
 watch pauses the sink and holds until it has a certificate. Fork Nuvio adds a second

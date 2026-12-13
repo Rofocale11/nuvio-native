@@ -14,7 +14,8 @@
 pub struct PrimePlan {
     /// A hero trailer: its first accepted AU starts the clock, with no rate check or ceiling.
     pub preview: bool,
-    /// A cold resume at a saved offset: shallower floors than a fresh Load, still rate-gated.
+    /// A cold resume at a saved offset: shallower floors than a fresh Load (the seek floors),
+    /// accepted-only with no rate proof.
     pub resume: bool,
     /// A reload for a seek/rebase. Its new Load must not pay a fresh play's deeper buffer gate.
     pub seek: bool,
