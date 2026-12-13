@@ -86,14 +86,20 @@ Part ids are bounded well below `i64::MAX` (there is a debug assertion for it).
   so a desync is caught), stderr log-only. The per-request budget is 10 s on the warm child
   and 20 s for the first request after an unprimed spawn (Node boot plus the visitor probe
   and player POST can sum past 10 s on a slow set — killing that first resolve refused a
-  fresh launch's first trailer, issue #5; a primed first click takes the warm budget), bounded by one deadline per
+  fresh launch's first trailer, issue #5; a primed first click takes the warm budget — with
+  the visitor-token TTL above, a click more than 30 s after the prime (the usual case after
+  browsing Home) pays one extra probe POST inside that warm budget; if a slow network pushed
+  that past 10 s the outcome is a transient timeout and the retry respawns cold with a fresh
+  token, never a stuck state), bounded by one deadline per
   resolve call so in-call retries cannot stack budgets. Expiry, a dead pipe or a desync
   kills the child and the next resolve respawns it (a write to a just-died child, and a
   failed spawn, each retry once). A spawn failure, non-zero exit, timeout or unparseable
   answer is a transient outcome — never cached, never an error string containing a URL;
   only the child's own `ok:false` refusal is cached. The innertube POSTs run through the
-  system curl binary (Node https only when no curl binary exists; a present-but-failing
-  curl logs once and does not fall back): measured on the dev set, URLs minted by
+  system curl binary (Node https only for a POST where no curl binary answered — the
+  choice is not latched for the child's life, so a boot-time exec failure cannot degrade
+  every later mint; a present-but-failing curl logs once and does not fall back):
+  measured on the dev set, URLs minted by
   TV Node 16's TLS stack received prefix-only grants (heads served, tails 403 from any
   fetcher) while curl-minted URLs (OpenSSL 3) served to the end — the grant keys on the
   minting TLS fingerprint. The one-shot argv/stdin mode survives
@@ -115,8 +121,17 @@ Part ids are bounded well below `i64::MAX` (there is a debug assertion for it).
 `js-service/trailer-decipher.js` POSTs `youtubei/v1/player` with the **VISIONOS** client and
 that visitor identity (`X-Goog-Visitor-Id`). The token comes from the player API itself: a
 no-identity POST answers `LOGIN_REQUIRED` in a few hundred bytes but its `responseContext`
-carries a fresh `visitorData`, which the child caches for its life and refreshes only when a
-POST with it answers `LOGIN_REQUIRED` again (measured on host 2026-12-11; the old whole-
+carries a fresh `visitorData`, which the child caches for `VISITOR_TTL_MS` (30 s, env
+`PLX_TRAILER_VISITOR_TTL_MS`) and refreshes on age or when a POST with it answers
+`LOGIN_REQUIRED` again. The age refresh exists because on the device (2026-12-13) a
+long-lived child's mints degraded to prefix-only grants without ever answering
+`LOGIN_REQUIRED` — every trailer failed its publish gate while teasers still played, and only
+a fresh child (app reboot, or a fresh one-shot/persistent process from a shell) served full
+tracks again. Token age is the best-supported cause (the script already warned a stale id
+degrades to 60 s), but a fresh child also reset the curl candidate latch (now removed in the
+same change), so the reboot evidence alone does not isolate the token; what proves the cure
+is a single long session, well past the previous failure onset, still publishing trailers.
+The original mint was measured on host 2026-12-11; the old whole-
 homepage fetch survives in the script only as the fallback for a response that stops carrying
 one, and the POSTs run via the system curl — a fresh handshake each; the keep-alive agent
 serves only the homepage fallback and the no-curl native fallback). That client is the one anonymous
@@ -359,6 +374,7 @@ the observed `playing item: rk=<trailer>` followed by a 404 and fps 0 in the own
 | `BLOCK_TTL` | 6 h | age-gated id skipped |
 | positive / negative cache | 30 min / 60 s | 256 entries, single-flight |
 | Node request timeout / start gap | 10 s warm, 20 s unprimed-first-request / ≥300 ms | persistent child primed at boot, one request at a time, one deadline per resolve call; timeout kills + respawns |
+| `VISITOR_TTL_MS` | 30 s (env `PLX_TRAILER_VISITOR_TTL_MS`) | visitor-token cache life in the child; refreshed on age or `LOGIN_REQUIRED` (see §3) |
 | tail-reach probe | last 64 KiB, 3 s | both tracks in parallel |
 | `DASH_RANGE_CHUNK_BYTES` | 8 MiB | finite range size per trailer track fetch (googlevideo paces large open-ended responses to ~realtime; §5) |
 | `TRAILER_PROBE_SLOW_MS` | 3000 ms | head-probe elapsed over which a DASH pair is rate-demoted in the publish walk (§4) |

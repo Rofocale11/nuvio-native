@@ -39,8 +39,9 @@
 //!   protocol refusal is cached, so the retry click after a cold timeout
 //!   resolves on the now-warm child instead of reading the blip back from
 //!   a 60 s negative entry. The child caches its YouTube visitor token
-//!   across resolves, which is what makes a warm resolve a single POST
-//!   instead of a spawn + a homepage fetch + a POST; the boot prime
+//!   across resolves within its 30 s TTL (`VISITOR_TTL_MS` in the child),
+//!   which is what makes a warm resolve a single POST instead of a spawn +
+//!   a homepage fetch + a POST; the boot prime
 //!   ([`TrailerResolver::prime`]) mints that token before any click.
 //! - `TrailerCache` holds at most 256 entries: positive answers 30 min
 //!   (signed URLs expire in hours, like `ProbeCache`'s 30-min host+path TTL;

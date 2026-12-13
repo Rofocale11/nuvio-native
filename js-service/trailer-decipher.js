@@ -39,8 +39,10 @@
  *      no visitor identity answers `LOGIN_REQUIRED` in a few hundred bytes
  *      but its `responseContext` carries a fresh `visitorData`; retrying
  *      with that token (header + client field) returns the full adaptive
- *      list. That token is cached for the life of the process and only
- *      refreshed when a POST answers `LOGIN_REQUIRED` again (the homepage
+ *      list. That token is cached only for VISITOR_TTL_MS (see its
+ *      declaration below — a session-lived token degrades to prefix-only
+ *      grants without ever answering `LOGIN_REQUIRED`) and refreshed at
+ *      once when a POST answers `LOGIN_REQUIRED` again (the homepage
  *      fetch below survives only as the fallback if a response ever stops
  *      carrying one). The POSTs go through the system curl, not Node https
  *      (see httpsPostJson): TV Node 16 mints get prefix-only grants, curl
@@ -85,8 +87,25 @@ var TRAILER_MAXH = parseInt(process.env.PLX_TRAILER_MAXH || '1080', 10);
 // true} → handlePrime) and kills/respawns on timeout; see shim_trailer.rs.
 var PERSISTENT = !!process.env.PLX_TRAILER_PERSISTENT;
 // The visitor token, cached across requests in this process (see step 1
-// above). Refreshed only when a POST with it answers LOGIN_REQUIRED again.
+// above) — but only for VISITOR_TTL_MS. On the dev set (2026-12-13) a
+// long-lived child's mints degraded to prefix-only grants without ever
+// answering LOGIN_REQUIRED — every trailer failed its publish gate with
+// 403 while teasers still played, and only a fresh child (app reboot, or
+// a fresh one-shot/persistent process from a shell) served full tracks
+// again. Token age is the best-supported cause (this file's own warning
+// below: a stale id degrades to 60 s), but a fresh child also reset the
+// curl candidate latch, so the two session-latched states were
+// confounded in that evidence; both are tightened here. Refreshing on
+// age — one small probe POST against a multi-second resolve — keeps the
+// token near mint time whatever its exact expiry or IP binding is. An
+// unparseable or negative TTL falls back to the default; 0 refreshes
+// every resolve (all fail-fresh, never fail-stale).
 var cachedVisitor = '';
+var cachedVisitorAt = 0;
+var VISITOR_TTL_MS = (function () {
+  var n = parseInt(process.env.PLX_TRAILER_VISITOR_TTL_MS || '30000', 10);
+  return (n === n && n >= 0) ? n : 30000;
+})();
 // Placeholder id for the boot prime's visitor probe: the token rides in
 // responseContext regardless of the video's validity (verified
 // 2026-12-13: a bogus id answers ERROR but still carries visitorData),
@@ -154,7 +173,16 @@ function pickId(argv, stdinText) {
 // via the TV's curl (OpenSSL 3) mint URLs served to the end — the grant
 // keys on the minting TLS fingerprint. Node https remains the fallback
 // when no curl binary exists (hosts without one keep working).
-var curlBin = null; // null = undecided, false = no curl, string = path
+// null = undecided (retry the candidates on the next POST), string = the
+// path that worked. Deliberately no permanent "no curl" latch: ENOENT/
+// EACCES are normally persistent, so retrying usually changes nothing —
+// but a latch forgotten at boot would degrade every mint to the native
+// prefix-only path for the child's life (see VISITOR_TTL_MS for the
+// session-long failure shape that teaches), and retrying costs only two
+// fast spawn failures per POST on a host that truly has no curl. A
+// known-good path that later ENOENTs is likewise forgotten, so the next
+// POST re-runs the full candidate list.
+var curlBin = null;
 var curlLogged = false;
 var curlFailLogged = false;
 function curlPost(bin, urlStr, bodyStr, headers, timeoutMs) {
@@ -201,11 +229,9 @@ function curlPost(bin, urlStr, bodyStr, headers, timeoutMs) {
   });
 }
 function httpsPostJson(urlStr, bodyStr, headers, timeoutMs) {
-  if (curlBin === false) { return httpsPostJsonNative(urlStr, bodyStr, headers, timeoutMs); }
   var bins = curlBin ? [curlBin] : ['/usr/bin/curl', 'curl'];
   function attempt(i) {
     if (i >= bins.length) {
-      curlBin = false;
       return httpsPostJsonNative(urlStr, bodyStr, headers, timeoutMs);
     }
     return curlPost(bins[i], urlStr, bodyStr, headers, timeoutMs).then(function (text) {
@@ -214,7 +240,7 @@ function httpsPostJson(urlStr, bodyStr, headers, timeoutMs) {
     }).catch(function (err) {
       if (err && (err.code === 'ENOENT' || err.code === 'EACCES')) {
         if (i + 1 < bins.length) { return attempt(i + 1); }
-        curlBin = false;
+        curlBin = null;
         return httpsPostJsonNative(urlStr, bodyStr, headers, timeoutMs);
       }
       // A present-but-failing curl does not fall back (on the TV the native
@@ -446,7 +472,7 @@ function resolveViaVisionos(videoId, state) {
 // token-primed on a primed answer; a resolve arriving mid-prime queues
 // behind the shim's gate and then rides the minted token.
 function handlePrime() {
-  if (cachedVisitor) { return Promise.resolve({ ok: true, primed: true }); }
+  if (cachedVisitor && Date.now() - cachedVisitorAt <= VISITOR_TTL_MS) { return Promise.resolve({ ok: true, primed: true }); }
   return refreshVisitor(PRIME_VIDEO_ID).then(function (tok) {
     return tok ? { ok: true, primed: true } : { ok: false, error: 'prime failed', primed: false };
   }).catch(function () { return { ok: false, error: 'prime failed', primed: false }; });
@@ -488,10 +514,10 @@ function postVisionos(videoId, visitor) {
 function refreshVisitor(videoId) {
   return postVisionos(videoId, '').then(function (obj) {
     var tok = obj && obj.responseContext ? String(obj.responseContext.visitorData || '') : '';
-    if (tok) { cachedVisitor = tok; return tok; }
-    return fetchVisitorData().then(function (t) { cachedVisitor = t || ''; return cachedVisitor; });
+    if (tok) { cachedVisitor = tok; cachedVisitorAt = Date.now(); console.error('trailer-decipher: visitor token refreshed'); return tok; }
+    return fetchVisitorData().then(function (t) { cachedVisitor = t || ''; cachedVisitorAt = Date.now(); console.error('trailer-decipher: visitor token refreshed'); return cachedVisitor; });
   }).catch(function () {
-    return fetchVisitorData().then(function (t) { cachedVisitor = t || ''; return cachedVisitor; });
+    return fetchVisitorData().then(function (t) { cachedVisitor = t || ''; cachedVisitorAt = Date.now(); console.error('trailer-decipher: visitor token refreshed'); return cachedVisitor; });
   });
 }
 function extractDashPair(obj) {
@@ -503,8 +529,8 @@ function extractDashPair(obj) {
   return { video: pair.video, audio: pair.audio, alternates: pair.alternates || [], durationSec: len };
 }
 function visionosAttempt(videoId, state) {
-  function attempt() {
-    return postVisionos(videoId, cachedVisitor).then(function (obj) {
+  function attempt(visitor) {
+    return postVisionos(videoId, visitor).then(function (obj) {
       if (!obj) { return null; }
       // Noted into a sub-state first: a LOGIN_REQUIRED here may mean only
       // that the cached token went stale, and noting it into `state` would
@@ -517,7 +543,7 @@ function visionosAttempt(videoId, state) {
         // The cached token no longer passes (expired or never set in this
         // process): refresh once and retry with the new one. An age-gated
         // id stays LOGIN_REQUIRED through the retry and keeps its flag.
-        var stale = cachedVisitor;
+        var stale = visitor;
         return refreshVisitor(videoId).then(function (tok) {
           if (!tok || tok === stale) {
             if (sub.login) { state.login = true; }
@@ -534,10 +560,10 @@ function visionosAttempt(videoId, state) {
       return extractDashPair(obj);
     }).catch(function () { return null; });
   }
-  if (cachedVisitor) { return attempt(); }
+  if (cachedVisitor && Date.now() - cachedVisitorAt <= VISITOR_TTL_MS) { return attempt(cachedVisitor); }
   return refreshVisitor(videoId).then(function (tok) {
     if (!tok) { return null; }
-    return attempt();
+    return attempt(tok);
   });
 }
 function resolveViaIos(videoId, state) {

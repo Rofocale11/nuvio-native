@@ -24,7 +24,12 @@ names on both row builders, with `Enrichment::cast_wide` joining `is_complete` s
 persisted at the old ten-cap refresh once, and `synthetic_cached_row` declining a narrow
 record so synthetic opens converge too; addon-supplied trailer entries are held to
 Trailer/Teaser when they name a `type` (`addon_video_wanted`), closing the Clip leak the
-TMDB list never had. The one upstream-owned surface a merge must re-apply (recorded here):
+TMDB list never had; and, from the device logs that followed, the decipher child's visitor
+token is refreshed on a 30 s TTL instead of living for the child's life, with no permanent
+no-curl latch in the same child (a long-lived child's mints degraded to prefix-only grants
+without answering LOGIN_REQUIRED — trailers failed, teasers played, reboot recovered; token
+age is the best-supported cause, but a fresh child also reset the curl latch, so the two were
+confounded in that evidence and both are tightened). The one upstream-owned surface a merge must re-apply (recorded here):
 `ci/list-caps.ini` — the `related_hub`, `set_roles` and `tmdb_details_row` reach-cap reasons
 updated to the dedup-before-cap up-to-ten and the twenty-credit cast.
 
