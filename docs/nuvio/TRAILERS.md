@@ -17,6 +17,7 @@ TMDB videos / Cinemeta meta
   → candidate YouTube ids (shim_pms::trailer_candidates)
   → system Node child (shim_trailer + js-service/trailer-decipher.js)
   → TrailerResolved: DASH video+audio pair, or 360p muxed fallback
+  → [every candidate refused] → YouTube title search → new ids → same walk
   → probe + tail-reach gate (shim_pms::publish_trailer)
   → clip row with own ratingKey and Part ids (build_trailer_row)
   → GET /library/parts/<id> (MPD 200 or muxed 302)
@@ -46,9 +47,88 @@ ordered, de-duplicated list of `(youtube_id, title)`:
 3. **IMDb fallback** — when nothing else was found and the meta has a different `tt…` id, the
    same title's IMDb-keyed meta is tried.
 
-`playable_candidates` filters out ids in the resolver's blocked map and takes at most
-**`MAX_TRAILERS = 12`**. `push_candidate` dedupes by id. `docs/nuvio/MERGE-AUDIT-HISTORY.md` records why
+`shelf_candidates` takes at most **`MAX_TRAILERS = 12`** and keeps every id, including one the
+resolver's block map holds. `push_candidate` dedupes by id. `docs/nuvio/MERGE-AUDIT-HISTORY.md` records why
 the enrichment-cache read is a fork edit.
+
+### The last resort: a title search
+
+YouTube's anonymous age gate is permanent for an id — every client (VISIONOS, IOS, ANDROID, TV,
+WEB) answers `LOGIN_REQUIRED` for a red-band trailer, and no client identity changes that. The
+metadata sources name a handful of ids, so a title whose whole list is gated used to have nothing
+at all. When the resolve walk refuses **every** candidate, `TrailerState::best_row` asks the child
+for a title search (`{"search":"<title> <year> trailer"}`, the same VISIONOS innertube client, one
+`youtubei/v1/search` POST) and walks the answer's ids exactly like the metadata's: the block map,
+the 30-minute decipher cache, the quality scan and the publish gate all apply unchanged. Only the
+id list crosses the wire; nothing about the search result is trusted as playable.
+
+The searched copies are ordinary uploads and are usually **not** gated, which is the point — the
+trailer exists on YouTube under an id TMDB never listed. `TRAILER_SEARCH_TRIES = 4` bounds one
+walk's share, and because blocked ids are filtered *before* that cap, a later attempt walks further
+down the same answer instead of re-asking a refused head.
+
+The child also returns each hit's own title: the substituted row is named with it, so two chips that
+land on the same upload read as the same trailer instead of as two mysteries. And the answer is
+deduped by title, because a popular trailer appears many times as reuploads — the walk used to hand
+three Jigsaw chips three ids of one trailer. YouTube surfaces only one Jigsaw trailer, so its chips
+all substitute that one; the ranking cannot invent a teaser the search does not return.
+
+The answer is **ranked for what it is**, not for YouTube's relevance. The child sorts by tier
+first and by quality second: a hit that names the film *and* says trailer/teaser/bande-annonce,
+then a hit that names the film, then any trailer, then neutral hits, and the music videos,
+visualizers, scene clips, recaps and reactions last. Naming the film has to outrank "is a
+trailer", because a documentary *about* the film is a trailer that is not the film's: Showgirls'
+third chip was handed "You Don't Nomi OFFICIAL TRAILER" until relevance to the film became a tier
+of its own, and the first cut handed it a fan music video ("Venus Blake - Groupies … Visualizer
+Music Video 2025") because ranking ignored what the hit was. The list is wider than the resolve
+budget (`TRAILER_SEARCH_CANDIDATES = 8` against `TRAILER_SEARCH_TRIES = 4` resolves), so a head
+that is entirely gated still leaves a genuine trailer for the next tile.
+
+Two further properties, learned on the set:
+
+- **Each tile gets a different copy, and keeps it.** A refused tile's chosen id is remembered
+  per `(title, tile)`, so a re-press replays it; every id a title has played is kept in an
+  append-only list and excluded from the next tile's pick. An offset into the answer was not
+  enough: the autoplay scan can publish twice in a race (the background warm and the player's
+  first Part request), and the taller copy still fell inside the sibling's window — Irreversible's
+  two gated trailers kept playing one 4K re-upload. They now play two different uploads, each at
+  the best rendition still unclaimed.
+- **The shelf keeps every chip, deliberately** (owner decision, 2026-12-14). When a title's whole
+  trailer list is age-gated the shelf does not collapse to a single tile: the viewer sees the
+  title's real trailer list, and each chip either plays its own copy or the substitute it found.
+  For a film with only one anonymously playable trailer (Jigsaw) that means several chips showing
+  that one trailer — the HUD names the upload, and that is preferred over hiding chips.
+- **A chip never replays a copy another chip is already showing.** The autoplay tile publishes the
+  *tallest resolved candidate*, not candidate 0, so chip 1 can BE the video chip 0 shows — with no
+  refusal involved at all. Showgirls measured exactly that: chip 0 played `wGvXwCU7i10` as the
+  autoplay row and chip 1 was `wGvXwCU7i10`. `row_at` reads the per-tile published ids, and a chip
+  whose own copy another chip already plays substitutes instead (the log names the reason:
+  `that copy already plays on another tile`).
+- **A copy another chip plays is the last resort, never a 404.** When nothing unclaimed is
+  playable, the walk repeats once *without* the distinctness filter: a repeated video beats a
+  press that does nothing. The same reason lets a chip whose substitution finds nothing fall back
+  to its own copy when that copy is playable (it was only skipped because a sibling showed it).
+  A remembered substitute is forgotten if it stops playing, so a tile cannot be trapped on a dead
+  upload for the life of the process.
+- **The fallback scans for quality, not just for a first hit.** Its walk resolves up to
+  `TRAILER_SEARCH_TRIES` copies and keeps the tallest, where the metadata scan keeps the shipped
+  two-candidate budget. On the host that picked a 1080p copy over an 854p one in the same answer;
+  with the title ranking above, every substitution measured on the set has been a genuine 1080p
+  trailer rather than a re-upload or a music video.
+
+Two consequences worth stating plainly:
+
+- **It never runs on a detail open.** The search sits in the resolve walk, which is entered by the
+  player's first Part request or the background warm — the same place a decipher already ran. The
+  shelf is still metadata-only.
+- **A refused tile stays on the shelf, and substitutes on press.** The shelf used to drop every id
+  in the block map, and that changed the list under a page that had already drawn it: measured on
+  the set, the quality scan refused a title's second and third trailers while resolving the first,
+  `/extras` then answered one row while the detail page still drew three cards, and a press on
+  either vanished card resolved nothing at all (no `/library/parts` request in the event log).
+  Indices are Part keys, so the list must be stable: every metadata candidate is a tile, a blocked
+  id is skipped by the walk without a network call, and a pressed tile that cannot play its own
+  copy plays the searched one instead.
 
 Addon-supplied entries are held to the same kinds rule (`addon_video_wanted`): an entry that
 names its `type` reaches the shelf only as a Trailer or Teaser — a `Clip`, `Featurette` or
@@ -158,14 +238,17 @@ that needs it. Only Node builtins (`https`, `child_process`), no npm deps, no di
 | Negative answer | 60 s, protocol refusals only (a blip must not freeze a tile for half an hour); transport failures are transient and uncached, so the next caller retries |
 | Single-flight | `Flight` on youtube id, like the addon meta loop |
 | `LOGIN_REQUIRED` id | Blocked for `BLOCK_TTL = 6 h`; the shelf walks to the next candidate |
+| Title search | Cached per query for `SEARCH_TTL = 30 min`, `SEARCH_ENTRIES = 32` queries, single-flight per query; an empty answer is reused for `SEARCH_EMPTY_TTL = 60 s` and a transport failure is not cached |
 
 The 256 cap is a conservative bound on a low-RAM television, not a URL or memory hard limit —
 each answer holds a few signed strings. It used to `clear()` the whole table at the cap, so
 roughly 21 titles (12 candidates each) threw away every still-valid 30-minute answer and made the
 next browse re-pay a decipher round-trip per trailer. Eviction is now one id at a time.
 
-The block map is checked in `playable_candidates` as well as at resolve time, so a known
-age-gated trailer is never offered as a tile that fails on OK.
+The block map is consulted at resolve time, so a known age-gated trailer costs no network request
+— but it is not used to hide the tile. Part ids encode the tile's index, so hiding a blocked id
+renumbers the shelf under a page that has already drawn it; the tile stays and substitutes on
+press (§1).
 
 ## 4. Choosing and validating a rendition
 
@@ -190,6 +273,14 @@ autoplay fetch at 0.3 s of hero stillness. `trailer_row` is the autoplay resolve
   single-flights onto the same walk and shares its outcome. Decipher stays
   sequential behind the process-wide Node gate (concurrent requests throttle the TV IP into
   `formats=0`).
+- **When nothing resolved, the title is searched.** The fallback (§1) costs one
+  `youtubei/v1/search` POST plus the ids it contributes — up to `TRAILER_SEARCH_TRIES` resolves,
+  because it also ranks them for quality — and only a title whose metadata list
+  was already fully refused pays it. Measured on the host against the real child: 451 ms for
+  the search, 227 ms for the first searched id's resolve (warm child), ~0.68 s in total, after
+  the ~0.44 s the gated refusal itself had already cost. It runs in the warm thread that starts
+  at 0.3 s of hero stillness, so the **detail page does not wait for it**; the trailer preview
+  or the press does, by about that much.
 - `trailer_rung(width, height)` uses width as well as height, so a 3840×1600 trailer is still 4K.
   Rungs: 2160 / 1080 / 720 / 576 / 480.
 - DASH candidates are sorted tallest-first (HDR breaking an equal-rung/equal-height tie when
@@ -239,8 +330,12 @@ instead of re-walking dead ones for the 30-minute positive TTL. A total refusal 
 expires in 10 s) keeps the cache: fresh URLs would identify the same.
 
 Index 0 is therefore *"the title's best-resolved trailer"*, not "candidate 0". `trailer_row_at`
-resolves **exactly** the clicked index for every other tile and leaves its Part 404 rather than
-silently playing a different trailer.
+resolves **exactly** the clicked index for every other tile: a tile that plays plays its own copy,
+never a substituted one. When its own copy is refused, the same title search runs and the playable
+copy is published **on that tile's key** — the alternative was a 404 for a press, and the walled
+case (`formats=0`, which the block map does not hold, so the tile stays on the shelf) is exactly
+where a viewer meets it. An age-gated tile is not hidden either: it stays on the shelf, is
+skipped by every walk without a network call, and substitutes on press (§1).
 
 ## 5. The clip row and the MPD
 
@@ -372,6 +467,10 @@ the observed `playing item: rk=<trailer>` followed by a 404 and fps 0 in the own
 | `TRAILER_QUALITY_SCAN` | 2 | candidates resolved for the autoplay tile |
 | `DASH_PAIR_CAP` | 4 | ranked DASH pairs per resolve before the per-codec guarantee (JS child) |
 | `BLOCK_TTL` | 6 h | age-gated id skipped |
+| `SEARCH_TTL` / `SEARCH_ENTRIES` | 30 min / 32 | title-search answers reused, then re-asked |
+| `TRAILER_SEARCH_TRIES` / `TRAILER_SEARCH_CANDIDATES` | 4 / 8 | searched ids one walk may resolve / ids a tile may be handed |
+| `SEARCH_IDS` (child) | 12 | ids the search answer returns, ranked and title-deduped |
+| `SEARCH_EMPTY_TTL` | 60 s | an empty answer is reused briefly so presses do not re-pay the POST |
 | positive / negative cache | 30 min / 60 s | 256 entries, single-flight |
 | Node request timeout / start gap | 10 s warm, 20 s unprimed-first-request / ≥300 ms | persistent child primed at boot, one request at a time, one deadline per resolve call; timeout kills + respawns |
 | `VISITOR_TTL_MS` | 30 s (env `PLX_TRAILER_VISITOR_TTL_MS`) | visitor-token cache life in the child; refreshed on age or `LOGIN_REQUIRED` (see §3) |
@@ -385,17 +484,42 @@ the observed `playing item: rk=<trailer>` followed by a 404 and fps 0 in the own
 | `CYCLE_BUDGET` | 100 | admitted Starfish Loads per process (raised from the 14 of the source math; §6) |
 
 Useful event-log lines: `trailer: youtube ids from tmdb videos`, `trailer: node resolved`,
-`trailer: youtube id is not anonymously playable`, `trailer: dash pair served to its end`,
+`trailer: youtube id is not anonymously playable`,
+`trailer: search fallback found a playable trailer` (with the upload's title),
+`trailer: pressed tile … playing the searched copy …`, `trailer: dash pair served to its end`,
 `trailer: dash probe ok=…`, `trailer: muxed probe refusal`, `sbengine:`/player lines for the
 preview's engine. The trailers themselves never appear in the log as URLs.
 
 ## 8. Verification status
 
 - Host coverage: `plx_pmsshim` pins shelf rows built without a resolve, the quality scan and
-  autoplay Part, the age-block walk, DASH/muxed probe fallbacks, the ranked-pair walk
+  autoplay Part, the age-block walk, a refused tile staying on the shelf, the title
+  search fallback (a playable searched id publishing at index 0, a refused pressed tile playing
+  the searched copy on its own key while a playable tile keeps its own, the answer being cached,
+  and a healthy title never searching at all), DASH/muxed probe fallbacks, the ranked-pair walk
   (a refused AV1 pair demoting to VP9, every pair refused demoting to muxed), alternate
   parsing, direct BaseURLs, cache TTLs, single-flight and the log-excerpt rules. `plx_media` pins the held-play supersede. These are
   deterministic fakes — no YouTube or Node is contacted under `cfg(test)`.
+- The search fallback's network legs were measured on the host against the real child and the
+  real YouTube endpoint (2026-12-14): an age-gated red-band id is refused to every anonymous
+  client (VISIONOS, IOS, ANDROID_VR, MWEB, `web_embedded` — the last two via yt-dlp 2026.12.12,
+  which reports the bypass as "only the lowest tiers, only when embeddable"), while the title
+  search answers and its first hit resolves to a DASH pair.
+- **Device-verified (2026-12-14, debug build on the TV).** Goodfellas' second and third trailer
+  tiles are both refused to anonymous playback; pressing either logged
+  `pressed tile N rk=… — its own copy was refused — searching for a playable copy (N unclaimed
+  id(s))` and then `playing the searched
+  copy …`, and the shim served that tile's Part as an MPD (`/library/parts/…998/file.mpd`).
+  A title whose only metadata trailer was refused got a searched copy through the autoplay path
+  (`search fallback found a playable trailer`). **The fallback's latency on the set was not
+  measured.**
+- A synthetic (`tmdb:`-keyed) title used to get no query at all — its meta row is absent locally —
+  so a title whose every trailer is gated failed silently (Saw 2 on the set: two refusals, no
+  search). The query is now built lazily, so the one meta fetch a synthetic key needs is paid only
+  when the fallback actually runs, never on a detail open (`a_synthetic_key_still_gets_a_search_query`).
+- The per-tile distinctness and the wider quality scan came from the owner's Irreversible run
+  (both tiles played one 4K re-upload) and were verified on `nuviolive` afterwards: autoplay
+  published `ZoDtJjqkfxU` (1080p) and the pressed tile a different copy, both Parts 200.
 - The bounded head probe, its elapsed-caching verdicts, the slow-pair rate demotion and the
   transport's chunk abandonment are pinned on the host (`plx_nuvio_probe` sufficiency,
   `plx_pmsshim` head-cache and slow-walk tests, `plx_net` finite-rollover and

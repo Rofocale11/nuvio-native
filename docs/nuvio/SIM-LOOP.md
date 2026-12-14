@@ -249,7 +249,9 @@ plane or device frame rate.
   (subtitles drill-down, clear logo, resume, trailers); see `tests/nuvio-fork-scenes.json`. `--link-fault
   '^/stream/@attempts=1,kind=503,min_start=0'` fails the first stream fan-out per item so the
   detail picker's Retry row can be driven end to end (`fork-streams-retry` in the fork scenes).
-  Stremio paths have no page start, so `min_start` must be 0.
+  Stremio paths have no page start, so `min_start` must be 0. `--trailer <ytId>` (repeatable) puts
+  that id in every item's meta `trailer_streams`, which is how the age-gate search fallback is
+  driven on the host: name ids YouTube refuses anonymously and the resolve walk has to search.
 - `Makefile` — `sim-nuvio` / `sim-nuvio-linux` targets (fork-marked). `make check-scenes` is
   fork-owned and drives the `--gate` subset of `tests/nuvio-fork-scenes.json`.
 - `/tmp/plxnative-nuvioaccount[=<name>]` — the seed that makes a per-profile Settings scene

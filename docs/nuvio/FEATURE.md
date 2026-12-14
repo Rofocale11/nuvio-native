@@ -112,7 +112,10 @@ decode — are named in the last section and are not counted as fork additions.
   with deterministic DASH Part keys. No YouTube round-trip is on the detail page's critical path.
 - A short-lived Node child resolves the YouTube DASH video/audio pair; the adaptive stream is then
   demuxed by fork-owned Rust (`plx_nuvio_dash` and the play-feed DASH demux) from a static manifest.
-  A muxed 360p row remains as fallback, and age-restricted trailers are filtered out.
+  A muxed 360p row remains as fallback. An age-gated trailer cannot be played anonymously on any
+  client, so when every id a title's metadata names is refused the child searches YouTube for the
+  title and the walk continues over those ids — off the detail page's critical path, in the resolve
+  that the preview or the press already pays.
 - Trailer results are cached with one-at-a-time eviction and a reach gate; autoplay and full-trailer
   modes are available from the player.
 

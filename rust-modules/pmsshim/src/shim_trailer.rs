@@ -128,6 +128,15 @@ pub(crate) struct TrailerCandidate {
     pub(crate) title: String,
 }
 
+/// One hit of a title search: the id to resolve and the upload's own title,
+/// which the substituted row is named with. Two chips that end up on the same
+/// upload then read as the same trailer instead of as two mysteries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchHit {
+    pub youtube_id: String,
+    pub title: String,
+}
+
 /// All trailer state the shim publishes and resolves through, grouped so the
 /// `Shim` no longer carries ten trailer fields inline. The methods that build
 /// and publish clip rows live here too (see the `impl TrailerState` below):
@@ -158,6 +167,25 @@ pub(crate) struct TrailerState {
     pub(crate) dash: Mutex<HashMap<i64, String>>,
     /// `youtubeId -> resolved candidate` (the `TrailerCache` TTL split).
     pub(crate) cache: TrailerCache,
+    /// `query -> (asked at, ids)` for the age-gate fallback's YouTube search
+    /// ([`TrailerResolver::search`]), capped at [`SEARCH_ENTRIES`] and reused
+    /// for [`SEARCH_TTL`].
+    pub(crate) searches: Mutex<HashMap<String, (Instant, Vec<SearchHit>)>>,
+    /// `(parent, tile) -> youtube id` for the searched copy a refused tile was
+    /// given, so a re-press replays the same video.
+    pub(crate) substitutes: Mutex<HashMap<(RatingKey, usize), (Instant, String)>>,
+    /// `(parent, tile) -> youtube id` that tile's published row plays, whichever
+    /// path built it. `row_at` reads it to notice that a pressed chip is the very
+    /// video another chip already shows — the Showgirls duplicate, where the
+    /// autoplay tile had published the tallest candidate and chip 1 WAS that
+    /// candidate.
+    pub(crate) played: Mutex<HashMap<(RatingKey, usize), (Instant, String)>>,
+    /// `parent -> every id this title has played as a substitution`, oldest
+    /// first. Excluded from later picks, and append-only: the autoplay tile can
+    /// publish twice in a race (the background warm and the player's first Part
+    /// request both scan), and keeping only the last value handed that same copy
+    /// back to the sibling tile — the Irreversible "both chips, one video" report.
+    pub(crate) claimed: Mutex<HashMap<RatingKey, (Instant, Vec<String>)>>,
     /// Single-flight gate for the same resolve, so concurrent detail reads
     /// spawn one Node child, not two.
     pub(crate) flight: crate::shim_flight::Flight,
@@ -232,6 +260,52 @@ const TRAILER_WALK_BUDGET: Duration = Duration::from_secs(30);
 /// gate exists because concurrent spawns throttle the TV IP into `formats=0`.
 const DECIPHER_TRIES: usize = 6;
 
+/// How many searched ids one fallback walk may RESOLVE. The metadata list already
+/// spent its own budget; this bounds the fallback's share of a slow set's time.
+/// Refusals do not count against it, so a list of gated copies still reaches the
+/// trailer behind them.
+const TRAILER_SEARCH_TRIES: usize = 4;
+
+/// How many searched ids a tile may be handed at all. The answer's head can be
+/// entirely gated (Showgirls: two official trailers age-gated and one walled),
+/// and a second tile still needs a genuine trailer behind them — so the list is
+/// wider than the resolve budget.
+const TRAILER_SEARCH_CANDIDATES: usize = 8;
+
+/// How many searched ids are considered before the claimed ones are removed.
+/// It matches the child's `SEARCH_IDS`, so every id the search answered with is
+/// eligible and the per-tile cap is spent on ids that are actually free.
+const TRAILER_SEARCH_HEAD: usize = 12;
+
+/// How long a title search's answer is reused. Shorter than [`BLOCK_TTL`] on
+/// purpose: an id the walk was refused stays refused for six hours, so the
+/// answer is spent long before that — and the next browse re-searches instead
+/// of reading a stale list back.
+const SEARCH_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// How long an EMPTY answer is reused. Short, so a title that gains a trailer
+/// (or whose upload returns) is picked up, but long enough that pressing its
+/// chips repeatedly does not re-pay a search POST each time.
+const SEARCH_EMPTY_TTL: Duration = Duration::from_secs(60);
+
+/// Bound on remembered (title, tile) substitutions. Small and cheap (short ids);
+/// at the cap the whole table is cleared, because re-choosing a copy is a better
+/// failure than unbounded growth on a long session.
+const SUBSTITUTE_ENTRIES: usize = 128;
+
+/// Bound on remembered per-tile published ids. Cheap (a short id per tile); at
+/// the cap the table is cleared, which at worst loses the duplicate check once.
+const PLAYED_ENTRIES: usize = 256;
+
+/// Bound on titles remembered in [`TrailerState::claimed`]; at the cap the whole
+/// table is cleared, which at worst lets a one-off title reuse a copy.
+const SUBSTITUTE_TITLES: usize = 64;
+
+/// Bound on remembered title queries, like the decipher cache's own cap: the
+/// answer holds at most twelve short ids (`SEARCH_IDS` in the child), so this
+/// is a few kilobytes on a low-RAM set.
+const SEARCH_ENTRIES: usize = 32;
+
 /// The publish gate's verdict on one track's head probe (see
 /// `probe_dash_logged`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +338,10 @@ impl TrailerState {
             tmdb_candidates: Mutex::new(HashMap::new()),
             dash: Mutex::new(HashMap::new()),
             cache: TrailerCache::new(),
+            searches: Mutex::new(HashMap::new()),
+            substitutes: Mutex::new(HashMap::new()),
+            played: Mutex::new(HashMap::new()),
+            claimed: Mutex::new(HashMap::new()),
             flight: crate::shim_flight::Flight::default(),
             #[cfg(not(test))]
             warm: Mutex::new(std::collections::HashSet::new()),
@@ -657,7 +735,51 @@ impl TrailerState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(clip_rk, row.clone());
+        self.note_published(parent, index, youtube_id);
         Some(row)
+    }
+
+    /// Record that `tile` now plays `youtube_id`: the per-tile map answers "is
+    /// another chip showing this exact video", and the append-only claim list
+    /// keeps a searched substitute from picking a copy the title already plays.
+    fn note_published(&self, parent: RatingKey, tile: usize, youtube_id: &str) {
+        {
+            let mut played = self.played.lock().unwrap_or_else(|e| e.into_inner());
+            if played.len() >= PLAYED_ENTRIES && !played.contains_key(&(parent, tile)) {
+                // Evict ONE row, oldest first: clearing the table would lose the
+                // duplicate check for every title at once (the decipher cache
+                // made the same move away from `clear()`).
+                let _ = crate::shim_store::evict_oldest_by_stamp(&mut played, |(at, _)| *at);
+            }
+            played.insert((parent, tile), (Instant::now(), youtube_id.to_string()));
+        }
+        self.claim(parent, youtube_id);
+    }
+
+    /// Append `youtube_id` to the title's played set (deduped, bounded).
+    fn claim(&self, parent: RatingKey, youtube_id: &str) {
+        let mut claimed = self.claimed.lock().unwrap_or_else(|e| e.into_inner());
+        if claimed.len() >= SUBSTITUTE_TITLES && !claimed.contains_key(&parent) {
+            let _ = crate::shim_store::evict_oldest_by_stamp(&mut claimed, |(at, _)| *at);
+        }
+        let (stamp, ids) = claimed
+            .entry(parent)
+            .or_insert_with(|| (Instant::now(), Vec::new()));
+        *stamp = Instant::now();
+        if !ids.iter().any(|id| id == youtube_id) {
+            ids.push(youtube_id.to_string());
+        }
+        if ids.len() > crate::rating_key::MAX_TRAILERS {
+            ids.remove(0);
+        }
+    }
+
+    /// Whether `tile` is the one showing `youtube_id` on this title.
+    fn played_elsewhere(&self, parent: RatingKey, tile: usize, youtube_id: &str) -> bool {
+        let played = self.played.lock().unwrap_or_else(|e| e.into_inner());
+        played
+            .iter()
+            .any(|((p, t), (_, id))| *p == parent && *t != tile && id == youtube_id)
     }
 
     /// The already-published clip row for one shelf tile, when either Part
@@ -702,12 +824,73 @@ impl TrailerState {
     /// This never runs on a detail open: `/extras` answers the shelf rows from
     /// `trailer_shelf_rows`, and the resolve happens on the player's first Part
     /// request (`part`) or in the background warm that request then finds.
+    ///
+    /// When the metadata's own list yields nothing — the age-gate case, where
+    /// every id YouTube listed is refused to anonymous playback — the title is
+    /// searched once ([`TrailerResolver::search`]) and the answer walked the
+    /// same way. That is the difference between "this title's trailer is
+    /// missing" and "this title's trailer is under an id TMDB never named".
     pub(crate) fn best_row(
         &self,
         d: &TrailerDeps,
         parent: RatingKey,
         candidates: &[TrailerCandidate],
+        fallback_query: &dyn Fn() -> String,
     ) -> Option<Value> {
+        if let Some((row, _)) = self.scan(
+            d,
+            parent,
+            0,
+            candidates,
+            crate::shim_pms::TRAILER_QUALITY_SCAN,
+            DECIPHER_TRIES,
+            true,
+        ) {
+            return Some(row);
+        }
+        // The fallback exists for ids that were REFUSED; a title that named no
+        // trailer at all has nothing to search for.
+        if candidates.is_empty() {
+            return None;
+        }
+        // Only now is the query worth building: for a synthetic key it costs a
+        // meta fetch, which the detail open must not pay for every trailer Part.
+        let query = fallback_query();
+        match self.publish_fallback(d, parent, 0, &query, candidates) {
+            Some((row, id, title)) => {
+                plx_base::eventlog::log(&format!(
+                    "trailer: search fallback found a playable trailer rk={parent} \
+                     ({} metadata candidate(s) refused) — {id} \"{title}\"",
+                    candidates.len()
+                ));
+                Some(row)
+            }
+            None => {
+                plx_base::eventlog::log(&format!(
+                    "trailer: search fallback found nothing playable rk={parent}"
+                ));
+                None
+            }
+        }
+    }
+
+    /// Resolve a candidate list and publish the best row it can verify. The
+    /// budgets ([`DECIPHER_TRIES`], `TRAILER_QUALITY_SCAN`) are per call, so a
+    /// fallback search's ids get a walk of their own.
+    /// `out_index` is the shelf tile the row is published ON (0 for the autoplay
+    /// tile, the pressed index for a substitution), so a substitute lands on the
+    /// tile the viewer asked for. Returns the row and the candidate index it was
+    /// built from, which is how the caller names the copy in the log.
+    fn scan(
+        &self,
+        d: &TrailerDeps,
+        parent: RatingKey,
+        out_index: usize,
+        candidates: &[TrailerCandidate],
+        resolved_budget: usize,
+        attempt_budget: usize,
+        skip_played_by_others: bool,
+    ) -> Option<(Value, usize)> {
         let max_height = self.resolver.max_height();
         let ceiling_rung = if max_height > 0 {
             crate::shim_pms::trailer_rung(0, max_height)
@@ -719,10 +902,18 @@ impl TrailerState {
         let mut tried = 0usize;
         let mut resolved_count = 0usize;
         for (index, candidate) in candidates.iter().enumerate() {
+            // A copy another chip already shows is skipped, not resolved: this is
+            // what keeps the chips distinct when a pressed tile publishes before
+            // the autoplay tile (the reverse of the common order).
+            if skip_played_by_others
+                && self.played_elsewhere(parent, out_index, &candidate.youtube_id)
+            {
+                continue;
+            }
             // The scan budget counts RESOLVED candidates, not attempts: a dead
             // id (decipher refused) must not eat the slot a working trailer
-            // behind it needs. Attempts are bounded separately by DECIPHER_TRIES.
-            if tried >= DECIPHER_TRIES || resolved_count >= crate::shim_pms::TRAILER_QUALITY_SCAN {
+            // behind it needs. Attempts are bounded separately.
+            if tried >= attempt_budget || resolved_count >= resolved_budget {
                 break;
             }
             tried += 1;
@@ -760,17 +951,303 @@ impl TrailerState {
         }
         dash.sort_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
         for (_, index, resolved) in dash {
-            if let Some(row) = self.publish_trailer(d, parent, 0, resolved, &candidates[index]) {
-                return Some(row);
+            // The skip at loop entry is not enough: a concurrent walk (the warm
+            // thread and a press both scan) can publish between our resolve and
+            // ours. Re-checking here shrinks the window to the probe, so two
+            // chips do not end up on one upload.
+            if skip_played_by_others
+                && self.played_elsewhere(parent, out_index, &candidates[index].youtube_id)
+            {
+                continue;
+            }
+            if let Some(row) =
+                self.publish_trailer(d, parent, out_index, resolved, &candidates[index])
+            {
+                return Some((row, index));
             }
         }
         let (index, resolved) = muxed_only?;
-        self.publish_trailer(d, parent, 0, resolved, &candidates[index])
+        if skip_played_by_others
+            && self.played_elsewhere(parent, out_index, &candidates[index].youtube_id)
+        {
+            return None;
+        }
+        self.publish_trailer(d, parent, out_index, resolved, &candidates[index])
+            .map(|row| (row, index))
+    }
+
+    /// The candidates a refused tile may substitute, in the order the walk
+    /// should try them.
+    ///
+    /// A tile that was already given a copy keeps it (stable across re-presses).
+    /// Otherwise the copy is taken from the title search, minus the ids the
+    /// metadata named, the ones the block map holds, and the ones ANOTHER tile
+    /// of this title already plays. That last exclusion is the point: with a
+    /// plain "start further down the answer" offset the tallest copy still fell
+    /// inside every tile's window and Irreversible's two gated trailers kept
+    /// playing the same 4K re-upload (the quality ranking re-picked it).
+    fn fallback_candidates(
+        &self,
+        parent: RatingKey,
+        tile: usize,
+        query: &str,
+        known: &[TrailerCandidate],
+    ) -> (Vec<TrailerCandidate>, bool) {
+        if let Some(id) = self.remembered_substitute(parent, tile) {
+            if !self.resolver.blocked(&id) {
+                let title = self
+                    .search_cached_title(query, &id)
+                    .unwrap_or_else(|| query.trim().to_string());
+                return (vec![TrailerCandidate { youtube_id: id, title }], true);
+            }
+        }
+        (self.search_candidates(parent, query, known), false)
+    }
+
+    /// Every searched id a tile may use, INCLUDING the ones another tile already
+    /// plays: the last-resort list for a tile whose substitution would otherwise
+    /// find nothing. Blocked and metadata-named ids are still excluded.
+    fn all_searched_candidates(
+        &self,
+        query: &str,
+        known: &[TrailerCandidate],
+        limit: usize,
+    ) -> Vec<TrailerCandidate> {
+        let mut out = Vec::new();
+        for hit in self.search_cached(query) {
+            if out.len() >= limit {
+                break;
+            }
+            if known.iter().any(|c| c.youtube_id == hit.youtube_id)
+                || self.resolver.blocked(&hit.youtube_id)
+            {
+                continue;
+            }
+            out.push(TrailerCandidate {
+                youtube_id: hit.youtube_id,
+                title: if hit.title.trim().is_empty() {
+                    query.trim().to_string()
+                } else {
+                    hit.title.trim().to_string()
+                },
+            });
+        }
+        out
+    }
+
+    /// The upload title a search answer gave an id, when the answer is cached.
+    fn search_cached_title(&self, query: &str, youtube_id: &str) -> Option<String> {
+        let searches = self.searches.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, hits) = searches.get(query.trim())?;
+        hits.iter()
+            .find(|hit| hit.youtube_id == youtube_id)
+            .map(|hit| hit.title.clone())
+            .filter(|title| !title.trim().is_empty())
+    }
+
+    /// The fallback walk both the autoplay tile and a pressed tile use: the
+    /// tile's remembered copy first, then a fresh search when that copy no
+    /// longer plays. Returns the row, the id it plays and that upload's title.
+    fn publish_fallback(
+        &self,
+        d: &TrailerDeps,
+        parent: RatingKey,
+        out_index: usize,
+        query: &str,
+        known: &[TrailerCandidate],
+    ) -> Option<(Value, String, String)> {
+        let (mut fallback, remembered) = self.fallback_candidates(parent, out_index, query, known);
+        // An empty list is not a failure yet: every searched id may already be
+        // playing on another tile, and the last-resort pass below may still hand
+        // this tile one of them.
+        let mut picked = if fallback.is_empty() {
+            None
+        } else {
+            self.scan(
+                d,
+                parent,
+                out_index,
+                &fallback,
+                TRAILER_SEARCH_TRIES,
+                TRAILER_SEARCH_CANDIDATES,
+                true,
+            )
+        };
+        if picked.is_none() && remembered {
+            // The copy this tile was pinned to stopped playing (deleted, walled,
+            // gate-refused). Forgetting it and choosing again beats a tile that
+            // 404s on every press from now on.
+            self.forget_substitute(parent, out_index);
+            fallback = self.search_candidates(parent, query, known);
+            if !fallback.is_empty() {
+                picked = self.scan(
+                    d,
+                    parent,
+                    out_index,
+                    &fallback,
+                    TRAILER_SEARCH_TRIES,
+                    TRAILER_SEARCH_CANDIDATES,
+                    true,
+                );
+            }
+        }
+        if picked.is_none() {
+            // Nothing unclaimed is playable. A copy another chip shows beats a
+            // press that does nothing, so the walk is repeated WITHOUT the
+            // distinctness filter as a last resort.
+            let all = self.all_searched_candidates(query, known, TRAILER_SEARCH_CANDIDATES);
+            if !all.is_empty() {
+                picked = self.scan(
+                    d,
+                    parent,
+                    out_index,
+                    &all,
+                    TRAILER_SEARCH_TRIES,
+                    TRAILER_SEARCH_CANDIDATES,
+                    false,
+                );
+                if picked.is_some() {
+                    fallback = all;
+                }
+            }
+        }
+        let (row, at) = picked?;
+        let id = fallback[at].youtube_id.clone();
+        self.remember_substitute(parent, out_index, &id);
+        Some((row, id, fallback[at].title.clone()))
+    }
+
+    /// The searched ids this tile may still use: none the metadata named (they
+    /// were just tried), none the block map holds, and none another tile of the
+    /// same title already plays.
+    fn search_candidates(
+        &self,
+        parent: RatingKey,
+        query: &str,
+        known: &[TrailerCandidate],
+    ) -> Vec<TrailerCandidate> {
+        if query.trim().is_empty() {
+            return Vec::new();
+        }
+        let taken: Vec<String> = {
+            let claimed = self.claimed.lock().unwrap_or_else(|e| e.into_inner());
+            claimed
+                .get(&parent)
+                .map(|(_, ids)| ids.clone())
+                .unwrap_or_default()
+        };
+        // The cap is applied AFTER the claimed filter: the child answers up to
+        // SEARCH_IDS ids, and capping first made hits 9-12 unreachable once the
+        // earlier tiles had claimed the head.
+        self.all_searched_candidates(query, known, TRAILER_SEARCH_HEAD)
+            .into_iter()
+            .filter(|candidate| !taken.contains(&candidate.youtube_id))
+            .take(TRAILER_SEARCH_CANDIDATES)
+            .collect()
+    }
+
+    /// The copy this tile was already given, if any.
+    fn remembered_substitute(&self, parent: RatingKey, tile: usize) -> Option<String> {
+        let substitutes = self.substitutes.lock().unwrap_or_else(|e| e.into_inner());
+        substitutes.get(&(parent, tile)).map(|(_, id)| id.clone())
+    }
+
+    /// Pin a tile to the copy it played, so a re-press replays it and a sibling
+    /// tile has to take a different one.
+    fn remember_substitute(&self, parent: RatingKey, tile: usize, youtube_id: &str) {
+        let mut substitutes = self.substitutes.lock().unwrap_or_else(|e| e.into_inner());
+        if substitutes.len() >= SUBSTITUTE_ENTRIES && !substitutes.contains_key(&(parent, tile)) {
+            let _ = crate::shim_store::evict_oldest_by_stamp(&mut substitutes, |(at, _)| *at);
+        }
+        substitutes.insert((parent, tile), (Instant::now(), youtube_id.to_string()));
+    }
+
+    /// Drop a tile's remembered copy: the one it was pinned to stopped playing.
+    /// The id stays in `claimed`, so the fresh walk cannot hand it straight back.
+    fn forget_substitute(&self, parent: RatingKey, tile: usize) {
+        self.substitutes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(parent, tile));
+    }
+
+    /// The ids a title search returned, cached for [`SEARCH_TTL`].
+    ///
+    /// The cache life is deliberately shorter than [`BLOCK_TTL`]: an id that
+    /// this walk gets refused stays refused for six hours, so the whole
+    /// cached answer is useless long before it expires — and re-searching is
+    /// how a changed answer (or a title whose uploads moved) is picked up.
+    fn search_cached(&self, query: &str) -> Vec<SearchHit> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        // Single-flight on the query: the background warm and the player's first
+        // Part request miss together, and two identical POSTs cost a pacing turn
+        // on the press path for nothing. The gate is the same `Flight` the
+        // decipher resolves use, and `claim` blocks on the gate's condvar — so a
+        // waiter sleeps until the leader is done instead of polling, then takes
+        // the turn itself if the leader published nothing (a transport failure).
+        let gate = format!("trailsearch\0{query}");
+        loop {
+            if let Some(hits) = self.cached_search(query) {
+                return hits;
+            }
+            if let Some(_turn) = self.flight.claim(&gate) {
+                // Re-read first: the leader we may have just waited on could have
+                // published between our miss and the turn.
+                if let Some(hits) = self.cached_search(query) {
+                    return hits;
+                }
+                return self.search_now(query);
+            }
+        }
+    }
+
+    /// The cached answer for `query`, if it is still inside its TTL. An EMPTY
+    /// answer is cached briefly too: a title YouTube has nothing for must not
+    /// re-pay the search POST on every press.
+    fn cached_search(&self, query: &str) -> Option<Vec<SearchHit>> {
+        let searches = self.searches.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, hits) = searches.get(query)?;
+        let ttl = if hits.is_empty() { SEARCH_EMPTY_TTL } else { SEARCH_TTL };
+        (at.elapsed() < ttl).then(|| hits.clone())
+    }
+
+    /// Ask the child and cache the answer (empty included).
+    fn search_now(&self, query: &str) -> Vec<SearchHit> {
+        // A transport failure is NOT cached: the next press must be able to ask
+        // again (the 60 s empty TTL is for a search that answered and had
+        // nothing, not for a cold spawn or a timeout).
+        let Some(hits) = self.resolver.search(query) else {
+            return Vec::new();
+        };
+        let hits: Vec<SearchHit> = hits
+            .into_iter()
+            .filter(|hit| !hit.youtube_id.is_empty())
+            .collect();
+        let mut searches = self.searches.lock().unwrap_or_else(|e| e.into_inner());
+        if searches.len() >= SEARCH_ENTRIES && !searches.contains_key(query) {
+            let oldest = searches
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(key, _)| key.clone());
+            if let Some(key) = oldest {
+                searches.remove(&key);
+            }
+        }
+        searches.insert(query.to_string(), (Instant::now(), hits.clone()));
+        hits
     }
 
     /// Resolve the trailer at `index` exactly — the tile the viewer clicked,
-    /// not whichever candidate answers best. `None` leaves that Part 404 rather
-    /// than silently playing a different trailer.
+    /// not whichever candidate answers best.
+    ///
+    /// A tile that plays always plays its own copy. When that copy is refused,
+    /// the title search substitutes one rather than 404 the press — the same
+    /// substitution the autoplay tile makes, and the only reason a walled tile
+    /// (one the block map does not hold, like a `formats=0` upload) still
+    /// leads anywhere.
     ///
     /// Index 0 is the AUTOPLAY tile, and it is deliberately not "candidate 0":
     /// it is the title's best-resolved trailer ([`Self::best_row`]), so the
@@ -782,20 +1259,94 @@ impl TrailerState {
         parent: RatingKey,
         index: usize,
         candidates: &[TrailerCandidate],
+        fallback_query: &dyn Fn() -> String,
     ) -> Option<Value> {
         if index == 0 {
-            return self.best_row(d, parent, candidates);
+            return self.best_row(d, parent, candidates, fallback_query);
         }
-        let candidate = candidates.get(index)?;
-        let resolved = resolve_cached(
-            self.resolver.as_ref(),
-            &self.cache,
-            &self.flight,
-            &candidate.youtube_id,
-        )?;
-        // The viewer pressed THIS tile; a refusal leaves it 404 rather than
-        // silently playing a different trailer.
-        self.publish_trailer(d, parent, index, resolved, candidate)
+        let mut duplicate = false;
+        let mut own_unpublishable = false;
+        match candidates.get(index) {
+            Some(candidate) => {
+                // When another chip of this title already plays this exact id,
+                // pressing this one would show the same video twice. The autoplay
+                // tile publishes the TALLEST resolved candidate rather than
+                // candidate 0, so that collision is real: Showgirls' first trailer
+                // plays `wGvXwCU7i10` as the autoplay row and its second chip IS
+                // `wGvXwCU7i10`. A chip that plays its own copy when nobody else
+                // shows it keeps doing so.
+                let elsewhere = self.played_elsewhere(parent, index, &candidate.youtube_id);
+                if elsewhere {
+                    duplicate = true;
+                } else if let Some(resolved) = resolve_cached(
+                    self.resolver.as_ref(),
+                    &self.cache,
+                    &self.flight,
+                    &candidate.youtube_id,
+                ) {
+                    if let Some(row) =
+                        self.publish_trailer(d, parent, index, resolved, candidate)
+                    {
+                        return Some(row);
+                    }
+                    // It resolved, but no rendition passed the publish gate — the
+                    // dead/crawling signed URLs this whole walk exists for. The
+                    // substitution below is exactly what such a tile needs, so
+                    // this must not be the end of the press.
+                    own_unpublishable = true;
+                }
+            }
+            // A real shelf never holds more than MAX_TRAILERS, so an index below
+            // that IS a tile whose list changed under the page that drew it (a
+            // metadata refresh). Substituting is better than a press that does
+            // nothing; anything larger is not a trailer Part at all.
+            None if index < crate::rating_key::MAX_TRAILERS => {}
+            None => return None,
+        }
+        // The pressed tile's own copy is refused (the age gate, a walled id), or
+        // another chip is already showing it. A playable trailer on this tile
+        // beats a 404: the viewer asked to watch this title's trailer, not for
+        // that particular upload.
+        let query = fallback_query();
+        let (fallback, _) = self.fallback_candidates(parent, index, &query, candidates);
+        plx_base::eventlog::log(&format!(
+            "trailer: pressed tile {index} rk={parent} — {} — searching for a \
+             playable copy ({} unclaimed id(s))",
+            if duplicate {
+                "that copy already plays on another tile"
+            } else if own_unpublishable {
+                "its own copy would not publish"
+            } else {
+                "its own copy was refused"
+            },
+            fallback.len()
+        ));
+        // The same ranked walk the autoplay tile uses, so this tile gets the
+        // tallest copy among the ids it is allowed, not merely the first that
+        // opens.
+        if let Some((row, id, title)) = self.publish_fallback(d, parent, index, &query, candidates) {
+            plx_base::eventlog::log(&format!(
+                "trailer: pressed tile {index} rk={parent} — playing the searched \
+                 copy {id} \"{title}\""
+            ));
+            return Some(row);
+        }
+        // The substitution found nothing. When the reason was duplication (not a
+        // refusal) its own copy is playable, and a repeated video is better than
+        // a press that does nothing.
+        if duplicate {
+            if let Some(candidate) = candidates.get(index) {
+                if let Some(resolved) = resolve_cached(
+                    self.resolver.as_ref(),
+                    &self.cache,
+                    &self.flight,
+                    &candidate.youtube_id,
+                ) {
+                    return self.publish_trailer(d, parent, index, resolved, candidate);
+                }
+            }
+        }
+        None
     }
 
     /// Evict one candidate's cached decipher answer after a publish walk
@@ -1093,6 +1644,19 @@ pub trait TrailerResolver: Send + Sync {
         false
     }
 
+    /// YouTube's own title search, used only when EVERY metadata candidate was
+    /// refused (the anonymous age gate, a bot wall, a deleted id).
+    ///
+    /// The metadata sources name a handful of ids; when all of them are dead
+    /// the title's trailer is usually still on YouTube under an id nobody
+    /// listed, and that copy is usually not age-gated. Returns the ids in the
+    /// answer's own relevance order; `Some(empty)` means the search answered and
+    /// had nothing, `None` means the transport failed and the caller may retry.
+    /// Default `None`: test fakes and `NullTrailerResolver` never search.
+    fn search(&self, _query: &str) -> Option<Vec<SearchHit>> {
+        None
+    }
+
     /// The tallest rendition this host decodes — the device's own ceiling — or
     /// `0` when unknown. The autoplay quality scan stops as soon as a candidate
     /// resolves at this height, so a 1080p-only set does not pay a second Node
@@ -1242,11 +1806,27 @@ impl NodeTrailerResolver {
     }
 }
 
-impl TrailerResolver for NodeTrailerResolver {
-    fn resolve(&self, youtube_id: &str) -> ResolveOutcome {
-        if youtube_id.is_empty() || self.is_blocked(youtube_id) {
-            return ResolveOutcome::Refused;
-        }
+impl NodeTrailerResolver {
+    /// One line request → one answer line through the persistent child, under
+    /// the process-wide decipher gate and its pacing. `label` only names the
+    /// request in log lines (the youtube id, or the search query).
+    ///
+    /// `None` is a TRANSIENT transport outcome — a spawn refusal, a write
+    /// failure, a timeout, a desync, or a child that exited twice — never a
+    /// protocol refusal, so no caller caches it. Two attempts: a child that
+    /// died while idle (or was killed by an earlier timeout) is replaced and
+    /// the request retried once. A timeout kills without retrying (the caller
+    /// walks to its next candidate, exactly as a timed-out spawn used to). One
+    /// deadline bounds the whole call: each attempt's wait is capped at what
+    /// remains of the first attempt's budget, so a disconnect retry after a
+    /// long wait cannot stack a second full budget (and blow the /decision
+    /// client's own 30 s deadline) behind the first.
+    /// `mark_resolved_on_ok` records a resolve answer as the child's warmth while
+    /// the child lock is still held. Marking it AFTER the exchange (the first cut)
+    /// let a concurrent request see an unprimed child, replace it, and then have
+    /// the late mark applied to the replacement — the next resolve then took the
+    /// warm budget with no minted visitor token (the issue-#5 cold-kill shape).
+    fn exchange(&self, request: &Value, label: &str, mark_resolved_on_ok: bool) -> Option<String> {
         // Pace youtubei: one decipher request at a time, >=300ms between starts.
         // Hold the gate across the request so browsing bursts cannot run N
         // concurrent decipher POST pairs and throttle the TV IP into
@@ -1260,22 +1840,12 @@ impl TrailerResolver for NodeTrailerResolver {
             }
         }
         *gate = Some(Instant::now());
-        // `_gate` holds the lock until this function returns (drop at scope end),
-        // serializing all decipher starts process-wide.
+        // `_gate` holds the lock until this function returns (drop at scope
+        // end), serializing all decipher starts process-wide.
         let _gate = gate;
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let request = json!({"id": seq, "youtubeId": youtube_id}).to_string();
+        let seq = request.get("id").and_then(Value::as_u64);
+        let text = request.to_string();
         let mut slot = self.child.lock().unwrap_or_else(|e| e.into_inner());
-        // Two attempts: a child that died while idle (or was killed by an
-        // earlier timeout) is replaced and the request retried once. A
-        // timeout kills without retrying — the caller walks to its next
-        // candidate, exactly as a timed-out spawn used to. Every transport
-        // failure below is `Transient` (uncached), never `Refused`: a cold
-        // or crowded first spawn must not freeze the id for 60 s (issue #5).
-        // One deadline bounds the whole call: each attempt's wait is capped
-        // at what remains of the first attempt's budget, so a disconnect
-        // retry after a long wait cannot stack a second full budget (and
-        // blow the /decision client's own 30 s deadline) behind the first.
         let mut deadline: Option<Instant> = None;
         for attempt in 0..2 {
             // The first request after an unprimed spawn gets the cold
@@ -1295,7 +1865,7 @@ impl TrailerResolver for NodeTrailerResolver {
                     Ok(p) => *slot = Some(p),
                     Err(reason) => {
                         plx_base::eventlog::log(&format!(
-                            "trailer: decipher child spawn failed ({youtube_id}) — {reason}"
+                            "trailer: decipher child spawn failed ({label}) — {reason}"
                         ));
                         // A spawn refused under boot-burst fork pressure can
                         // succeed moments later; spend the second attempt on
@@ -1304,7 +1874,7 @@ impl TrailerResolver for NodeTrailerResolver {
                             std::thread::sleep(Duration::from_millis(250));
                             continue;
                         }
-                        return ResolveOutcome::Transient;
+                        return None;
                     }
                 }
             }
@@ -1316,69 +1886,156 @@ impl TrailerResolver for NodeTrailerResolver {
                 let excerpt = child.kill();
                 *slot = None;
                 plx_base::eventlog::log(&format!(
-                    "trailer: decipher child budget exhausted ({youtube_id}) \
-                     stderr={}",
+                    "trailer: decipher child budget exhausted ({label}) stderr={}",
                     log_excerpt(&excerpt)
                 ));
-                return ResolveOutcome::Transient;
+                return None;
             }
             let child = slot.as_mut().expect("just spawned");
-            if let Err(error) = writeln!(child.stdin, "{request}").and_then(|()| child.stdin.flush()) {
+            if let Err(error) = writeln!(child.stdin, "{text}").and_then(|()| child.stdin.flush()) {
                 let excerpt = child.kill();
                 *slot = None;
                 plx_base::eventlog::log(&format!(
-                    "trailer: decipher child write failed ({youtube_id}) — {error} \
+                    "trailer: decipher child write failed ({label}) — {error} \
                      stderr={}",
                     log_excerpt(&excerpt)
                 ));
-                if attempt == 0 { continue; }
-                return ResolveOutcome::Transient;
+                if attempt == 0 {
+                    continue;
+                }
+                return None;
             }
             match child.lines.recv_timeout(remaining) {
                 Ok(line) => {
-                    let echoed = serde_json::from_str::<Value>(line.as_str()).ok()
+                    let echoed = serde_json::from_str::<Value>(line.as_str())
+                        .ok()
                         .and_then(|v| v.get("id").and_then(|x| x.as_u64()));
-                    if echoed != Some(seq) {
+                    if echoed != seq {
                         let excerpt = child.kill();
                         *slot = None;
                         plx_base::eventlog::log(&format!(
-                            "trailer: decipher child desync ({youtube_id}) — answer id {echoed:?}, \
-                             expected {seq}; respawning stderr={}",
+                            "trailer: decipher child desync ({label}) — answer id {echoed:?}, \
+                             expected {seq:?}; respawning stderr={}",
                             log_excerpt(&excerpt)
                         ));
-                        return ResolveOutcome::Transient;
+                        return None;
                     }
-                    let outcome = self.answer(&line, youtube_id);
-                    if matches!(outcome, ResolveOutcome::Resolved(_)) {
+                    if mark_resolved_on_ok && parse_resolved(&line).is_some() {
                         child.answered_resolved = true;
                     }
-                    return outcome;
+                    return Some(line);
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     let excerpt = child.kill();
                     *slot = None;
                     plx_base::eventlog::log(&format!(
-                        "trailer: decipher child timeout ({youtube_id}) after {}ms \
+                        "trailer: decipher child timeout ({label}) after {}ms \
                          stderr={}",
                         remaining.as_millis(),
                         log_excerpt(&excerpt)
                     ));
-                    return ResolveOutcome::Transient;
+                    return None;
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     let excerpt = child.kill();
                     *slot = None;
                     plx_base::eventlog::log(&format!(
-                        "trailer: decipher child exited ({youtube_id}) \
-                         stderr={}",
+                        "trailer: decipher child exited ({label}) stderr={}",
                         log_excerpt(&excerpt)
                     ));
-                    if attempt == 0 { continue; }
-                    return ResolveOutcome::Transient;
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return None;
                 }
             }
         }
-        ResolveOutcome::Transient
+        None
+    }
+
+}
+
+impl TrailerResolver for NodeTrailerResolver {
+    fn resolve(&self, youtube_id: &str) -> ResolveOutcome {
+        if youtube_id.is_empty() || self.is_blocked(youtube_id) {
+            return ResolveOutcome::Refused;
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let request = json!({"id": seq, "youtubeId": youtube_id});
+        let Some(line) = self.exchange(&request, youtube_id, true) else {
+            return ResolveOutcome::Transient;
+        };
+        self.answer(&line, youtube_id)
+    }
+
+    /// The title search behind the age-gate fallback: one innertube search,
+    /// under the same process-wide gate and pacing as a resolve (a burst of
+    /// searches throttles the TV's IP exactly as a burst of players does).
+    /// The ids are returned in the answer's own relevance order; an empty
+    /// answer is a fallback that found nothing, never an error the caller
+    /// has to tell apart from "no fallback".
+    fn search(&self, query: &str) -> Option<Vec<SearchHit>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return None;
+        }
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let request = json!({"id": seq, "search": query});
+        // The label is the query itself: a failed search is otherwise
+        // indistinguishable from a failed resolve in the log, and the query
+        // is the title the viewer already sees.
+        let label = format!("search {query}");
+        // A search is not a resolve: it must not mark the child warm, because it
+        // may have spawned it without minting the visitor token.
+        // None = the transport failed (timeout, desync, spawn); Some(empty) = the
+        // search answered and had nothing. The caller caches only the second.
+        let line = self.exchange(&request, &label, false)?;
+        let value = serde_json::from_str::<Value>(&line).ok()?;
+        if value.get("ok").and_then(Value::as_bool) != Some(true) {
+            plx_base::eventlog::log(&format!(
+                "trailer: {query} search refused — {}",
+                value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("no reason")
+            ));
+            return Some(Vec::new());
+        }
+        // `videos` carries the upload's title; a child that only answers `ids`
+        // (or a title-less renderer) still resolves, with an empty title.
+        if let Some(rows) = value.get("videos").and_then(Value::as_array) {
+            return Some(
+                rows.iter()
+                    .filter_map(|row| {
+                        let id = row.get("id").and_then(Value::as_str)?.to_string();
+                        (!id.is_empty()).then(|| SearchHit {
+                            youtube_id: id,
+                            title: row
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        Some(
+            value
+                .get("ids")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(|id| SearchHit {
+                            youtube_id: id.to_string(),
+                            title: String::new(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        )
     }
 
     fn prime(&self) {

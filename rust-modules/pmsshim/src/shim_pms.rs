@@ -8736,15 +8736,73 @@ impl Shim {
         out
     }
 
-    /// The candidates the shelf may show: YouTube's anonymous age gate
-    /// (`LOGIN_REQUIRED`) is permanent for an id, so a blocked one is dropped
-    /// rather than offered as a tile that fails on OK.
-    fn playable_candidates(&self, parent: RatingKey) -> Vec<TrailerCandidate> {
+    /// The candidates the shelf may show.
+    ///
+    /// Every id the metadata named stays a tile, including one YouTube refused
+    /// anonymously. The refusal is remembered for six hours and the resolve walk
+    /// skips it without a network call, but the tile itself must stay: filtering
+    /// the blocked ids out changed the list under a page that had already drawn
+    /// it. Measured on the set with Goodfellas — the quality scan refused the
+    /// title's second and third trailers while resolving the first, `/extras`
+    /// then returned one row while the detail page still drew three cards, and a
+    /// press on either vanished card resolved nothing at all (no `/library/parts`
+    /// request in the log). A refused tile now substitutes on press instead
+    /// (`TrailerState::row_at`).
+    fn shelf_candidates(&self, parent: RatingKey) -> Vec<TrailerCandidate> {
         self.trailer_candidates(parent, true)
             .into_iter()
-            .filter(|candidate| !self.trailers.resolver.blocked(&candidate.youtube_id))
             .take(MAX_TRAILERS)
             .collect()
+    }
+
+    /// The title-search query the age-gate fallback uses, or empty when there is
+    /// no local name to search for.
+    ///
+    /// A real key reads the meta row the detail open already filled, so this
+    /// costs no network. A synthetic key's `tmdb:` id has no local meta row, so
+    /// it pays one addon fetch — but the caller only asks when the fallback is
+    /// actually running (every metadata trailer refused), never on a detail
+    /// open. Without it a synthetic title could not search at all, which is how
+    /// Saw 2's two gated chips failed silently on the set.
+    fn trailer_search_query(&self, parent: RatingKey) -> String {
+        // A synthetic SHOW is keyed by TMDB id, and an IMDb-keyed addon needs the
+        // external-id hop first — `synthetic_show_meta` is the repo's existing
+        // answer to that, so a show does not silently get no query.
+        let meta = match self.keys.ident(parent) {
+            Some(Ident::Title { type_, id }) => self.meta(&type_, &id),
+            // A season or episode names no trailer of its own.
+            Some(Ident::Season { .. }) | Some(Ident::Episode { .. }) => None,
+            None => match parent.synthetic_show_tmdb_id() {
+                Some(tmdb) => self.synthetic_show_meta(tmdb),
+                None => {
+                    let Some(Ident::Title { type_, id }) = synthetic_ident(parent) else {
+                        return String::new();
+                    };
+                    self.meta(&type_, &id)
+                }
+            },
+        };
+        let Some(meta) = meta else {
+            return String::new();
+        };
+        let name = meta.name.trim();
+        if name.is_empty() {
+            return String::new();
+        }
+        let year = meta
+            .release_info
+            .as_deref()
+            .or(meta.released.as_deref())
+            .unwrap_or("");
+        let year = year
+            .get(0..4)
+            .filter(|y| y.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or("");
+        if year.is_empty() {
+            format!("{name} trailer")
+        } else {
+            format!("{name} {year} trailer")
+        }
     }
 
     /// The beside-state deps the trailer publish path on `TrailerState`
@@ -8890,17 +8948,21 @@ impl Shim {
     /// Shim wrapper delegating to `TrailerState::best_row` with this
     /// shim's playable candidates (see there for the scan contract).
     fn trailer_row(&self, parent: RatingKey) -> Option<Value> {
-        let candidates = self.playable_candidates(parent);
+        let candidates = self.shelf_candidates(parent);
+        // Deferred: the query is only built when every candidate was refused, so
+        // a synthetic key's meta fetch is paid on the fallback path, not per Part.
+        let query = || self.trailer_search_query(parent);
         self.trailers
-            .best_row(&self.trailer_deps(), parent, &candidates)
+            .best_row(&self.trailer_deps(), parent, &candidates, &query)
     }
 
     /// Shim wrapper delegating to `TrailerState::row_at` with this shim's
     /// playable candidates (see there).
     fn trailer_row_at(&self, parent: RatingKey, index: usize) -> Option<Value> {
-        let candidates = self.playable_candidates(parent);
+        let candidates = self.shelf_candidates(parent);
+        let query = || self.trailer_search_query(parent);
         self.trailers
-            .row_at(&self.trailer_deps(), parent, index, &candidates)
+            .row_at(&self.trailer_deps(), parent, index, &candidates, &query)
     }
 
     /// Shim wrapper delegating to `TrailerState::publish_trailer` (see there).
@@ -8936,9 +8998,9 @@ impl Shim {
     /// Shelf rows plus the candidate list they were built from, so the
     /// `/extras` caller can hand that list to
     /// [`prefetch_trailer`](Self::prefetch_trailer) instead of asking
-    /// `playable_candidates` a second time on the same request.
+    /// `shelf_candidates` a second time on the same request.
     fn trailer_shelf_rows_counted(&self, parent: RatingKey) -> (Vec<Value>, Vec<TrailerCandidate>) {
-        let candidates = self.playable_candidates(parent);
+        let candidates = self.shelf_candidates(parent);
         let rows = candidates
             .iter()
             .enumerate()
@@ -23864,6 +23926,184 @@ mod trailer_tests {
         calls: Arc<AtomicUsize>,
     }
 
+    /// A tile whose own copy is refused but is NOT in the block map (a walled
+    /// id — `formats=0`), which is what keeps it on the shelf after the
+    /// refusal. The search still answers with one playable id.
+    struct WalledThenSearch {
+        walled: String,
+        searched: Vec<String>,
+        resolved: crate::shim_trailer::TrailerResolved,
+        searches: Arc<AtomicUsize>,
+    }
+
+    impl crate::shim_trailer::TrailerResolver for WalledThenSearch {
+        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+            if youtube_id == self.walled {
+                crate::shim_trailer::ResolveOutcome::Refused
+            } else {
+                crate::shim_trailer::ResolveOutcome::Resolved(self.resolved.clone())
+            }
+        }
+        fn search(&self, _query: &str) -> Option<Vec<crate::shim_trailer::SearchHit>> {
+            self.searches.fetch_add(1, Ordering::SeqCst);
+            Some(
+                self.searched
+                    .iter()
+                    .map(|id| crate::shim_trailer::SearchHit {
+                        youtube_id: id.clone(),
+                        title: String::new(),
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    /// Every `gated` id is refused (the anonymous age gate) and the title
+    /// search answers with one id that plays — the fallback's own shape.
+    struct GatedThenSearch {
+        gated: Vec<String>,
+        searched: Vec<String>,
+        resolved: crate::shim_trailer::TrailerResolved,
+        searches: Arc<AtomicUsize>,
+    }
+
+    /// The pressed tile's own id RESOLVES but cannot publish (a resolved answer
+    /// whose muxed url is empty, the dead-URL shape); every searched id plays.
+    struct OwnUnpublishable {
+        own: String,
+        searched: Vec<String>,
+        good: crate::shim_trailer::TrailerResolved,
+        searches: Arc<AtomicUsize>,
+    }
+
+    impl crate::shim_trailer::TrailerResolver for OwnUnpublishable {
+        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+            if youtube_id == self.own {
+                let mut broken = self.good.clone();
+                broken.dash = None;
+                broken.muxed_url = None;
+                broken.url = String::new();
+                return crate::shim_trailer::ResolveOutcome::Resolved(broken);
+            }
+            if self.searched.iter().any(|id| id == youtube_id) {
+                return crate::shim_trailer::ResolveOutcome::Resolved(self.good.clone());
+            }
+            crate::shim_trailer::ResolveOutcome::Refused
+        }
+        fn search(&self, _query: &str) -> Option<Vec<crate::shim_trailer::SearchHit>> {
+            self.searches.fetch_add(1, Ordering::SeqCst);
+            Some(
+                self.searched
+                    .iter()
+                    .map(|id| crate::shim_trailer::SearchHit {
+                        youtube_id: id.clone(),
+                        title: String::new(),
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    /// Metadata ids always refused; the first searched id plays ONCE and then
+    /// dies; a second searched id always plays. The tile must forget the dead
+    /// copy and choose again rather than 404 on every later press.
+    struct FlakySearch {
+        refuse: Vec<String>,
+        died: String,
+        other: String,
+        resolved: crate::shim_trailer::TrailerResolved,
+        died_calls: Arc<AtomicUsize>,
+    }
+
+    impl crate::shim_trailer::TrailerResolver for FlakySearch {
+        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+            if self.refuse.iter().any(|id| id == youtube_id) {
+                return crate::shim_trailer::ResolveOutcome::Refused;
+            }
+            if youtube_id == self.died {
+                return if self.died_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    crate::shim_trailer::ResolveOutcome::Resolved(self.resolved.clone())
+                } else {
+                    crate::shim_trailer::ResolveOutcome::Refused
+                };
+            }
+            crate::shim_trailer::ResolveOutcome::Resolved(self.resolved.clone())
+        }
+        fn search(&self, _query: &str) -> Option<Vec<crate::shim_trailer::SearchHit>> {
+            Some(
+                [&self.died, &self.other]
+                    .iter()
+                    .map(|id| crate::shim_trailer::SearchHit {
+                        youtube_id: (*id).clone(),
+                        title: String::new(),
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    /// Candidate id -> its rendition height; anything else (a searched id)
+    /// resolves at 1080. Lets the autoplay tile publish the taller candidate even
+    /// when it is not candidate 0.
+    struct TieredAndSearch {
+        tiers: Vec<(String, i64)>,
+        searched: Vec<String>,
+        searches: Arc<AtomicUsize>,
+    }
+
+    impl crate::shim_trailer::TrailerResolver for TieredAndSearch {
+        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+            let height = self
+                .tiers
+                .iter()
+                .find(|(id, _)| id == youtube_id)
+                .map(|(_, h)| *h)
+                .unwrap_or(1080);
+            crate::shim_trailer::ResolveOutcome::Resolved(resolved_at(youtube_id, height))
+        }
+        fn search(&self, _query: &str) -> Option<Vec<crate::shim_trailer::SearchHit>> {
+            self.searches.fetch_add(1, Ordering::SeqCst);
+            Some(
+                self.searched
+                    .iter()
+                    .map(|id| crate::shim_trailer::SearchHit {
+                        youtube_id: id.clone(),
+                        title: String::new(),
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    impl crate::shim_trailer::TrailerResolver for GatedThenSearch {
+        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+            if self.gated.iter().any(|id| id == youtube_id) {
+                crate::shim_trailer::ResolveOutcome::Refused
+            } else {
+                crate::shim_trailer::ResolveOutcome::Resolved(self.resolved.clone())
+            }
+        }
+        fn blocked(&self, youtube_id: &str) -> bool {
+            self.gated.iter().any(|id| id == youtube_id)
+        }
+        fn search(&self, query: &str) -> Option<Vec<crate::shim_trailer::SearchHit>> {
+            self.searches.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                query.contains("Trailer Host"),
+                "the query names the title: {query:?}"
+            );
+            Some(
+                self.searched
+                    .iter()
+                    .map(|id| crate::shim_trailer::SearchHit {
+                        youtube_id: id.clone(),
+                        title: String::new(),
+                    })
+                    .collect(),
+            )
+        }
+    }
+
     impl crate::shim_trailer::TrailerResolver for FirstBlocked {
         fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -23951,10 +24191,349 @@ mod trailer_tests {
                 .contains("CCCCCCCCCCC"),
             "the row names the candidate that actually plays"
         );
-        // The blocked id is filtered before the resolve, so no Node spawn is
-        // spent re-learning a permanent refusal: only the playable candidate
-        // is asked for.
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "only the playable candidate");
+        // The blocked id is still walked (it stays a tile), but the production
+        // resolver answers a blocked id without a Node request (`is_blocked`
+        // refuses before the gate), so the walk costs no network; the fake
+        // counts the call, and the playable candidate is asked second.
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the refused head and the playable candidate"
+        );
+    }
+
+    /// Every id the metadata named is refused to anonymous playback (the
+    /// age-gate case). Every tile stays on the shelf, and the autoplay walk
+    /// must run the title search instead of giving up: the searched copy is
+    /// what plays.
+    #[test]
+    fn every_candidate_age_gated_falls_back_to_the_title_search() {
+        let (shim, parent) = parent_with_trailers(&["GGGGGGGGGGG", "HHHHHHHHHHH"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let searches = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(GatedThenSearch {
+            gated: vec!["GGGGGGGGGGG".into(), "HHHHHHHHHHH".into()],
+            searched: vec!["SSSSSSSSSSS".into()],
+            resolved: dash_resolved(),
+            searches: searches.clone(),
+        });
+        let shim = Arc::new(shim);
+        // Both tiles stay: a shelf that changed under an already-drawn page is
+        // what made the presses on the set resolve nothing at all.
+        assert_eq!(
+            shim.shelf_candidates(parent).len(),
+            2,
+            "a refused id stays a tile"
+        );
+        let row = shim.trailer_row(parent).expect("the searched copy plays");
+        assert!(
+            row["thumb"].as_str().unwrap().contains("SSSSSSSSSSS"),
+            "the row names the searched trailer, not a refused metadata id"
+        );
+        assert_eq!(searches.load(Ordering::SeqCst), 1, "one search for the title");
+        // A second open reads the cached search answer: the id is resolved
+        // from the decipher cache and the search is not asked again.
+        let again = shim.trailer_row(parent).expect("still playable");
+        assert!(again["thumb"].as_str().unwrap().contains("SSSSSSSSSSS"));
+        assert_eq!(
+            searches.load(Ordering::SeqCst),
+            1,
+            "the search answer is cached"
+        );
+    }
+
+    /// A playable metadata candidate is the whole answer: the search must not
+    /// even be asked, so a healthy title pays nothing for the fallback.
+    #[test]
+    fn a_playable_candidate_never_pays_for_a_search() {
+        let (shim, parent) = parent_with_trailer();
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let searches = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(GatedThenSearch {
+            gated: Vec::new(),
+            searched: vec!["SSSSSSSSSSS".into()],
+            resolved: dash_resolved(),
+            searches: searches.clone(),
+        });
+        let shim = Arc::new(shim);
+        let row = shim.trailer_row(parent).expect("the metadata candidate plays");
+        assert!(row["thumb"].as_str().unwrap().contains("dQw4w9WgXcQ"));
+        assert_eq!(searches.load(Ordering::SeqCst), 0, "no search was needed");
+    }
+
+    /// A pressed tile whose own copy is refused searches like the autoplay
+    /// tile does, and publishes the playable copy on THAT tile's key. A tile
+    /// that plays keeps its own copy — the substitution is a refusal path only.
+    #[test]
+    fn a_refused_pressed_tile_plays_the_searched_copy() {
+        let (shim, parent) = parent_with_trailers(&["AAAAAAAAAAA", "WWWWWWWWWWW"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let searches = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(WalledThenSearch {
+            walled: "WWWWWWWWWWW".into(),
+            searched: vec!["SSSSSSSSSSS".into()],
+            resolved: dash_resolved(),
+            searches: searches.clone(),
+        });
+        let shim = Arc::new(shim);
+        // Both tiles are still on the shelf, refused or not: the index a Part
+        // names has to keep meaning the same trailer.
+        assert_eq!(shim.shelf_candidates(parent).len(), 2, "a refused id stays");
+        // Tile 1's own copy is refused, so the searched copy plays on it.
+        let searched = shim.trailer_row_at(parent, 1).expect("a playable substitute");
+        assert!(
+            searched["thumb"].as_str().unwrap().contains("SSSSSSSSSSS"),
+            "the refused tile plays the searched copy"
+        );
+        assert_eq!(searches.load(Ordering::SeqCst), 1);
+        // Tile 0 plays its own copy and never asks for a search.
+        let own = shim.trailer_row_at(parent, 0).expect("its own copy");
+        assert!(own["thumb"].as_str().unwrap().contains("AAAAAAAAAAA"));
+        assert_eq!(
+            searches.load(Ordering::SeqCst),
+            1,
+            "a playable tile is never substituted"
+        );
+    }
+
+    /// Two refused tiles of one title must not replay the same substitute:
+    /// Irreversible's two gated trailers both played the one 4K re-upload on the
+    /// set. Each tile starts at a different place in the search answer.
+    #[test]
+    fn two_refused_tiles_play_different_searched_copies() {
+        let (shim, parent) = parent_with_trailers(&["GGGGGGGGGGG", "HHHHHHHHHHH"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let searches = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(GatedThenSearch {
+            gated: vec!["GGGGGGGGGGG".into(), "HHHHHHHHHHH".into()],
+            searched: vec!["SSSSSSSSSS1".into(), "SSSSSSSSSS2".into()],
+            resolved: dash_resolved(),
+            searches: searches.clone(),
+        });
+        let shim = Arc::new(shim);
+        // Autoplay (tile 0) takes the head of the answer...
+        let first = shim.trailer_row_at(parent, 0).expect("autoplay substitute");
+        assert!(first["thumb"].as_str().unwrap().contains("SSSSSSSSSS1"));
+        // ...and keeps it on the next request instead of re-ranking the answer.
+        let first_again = shim.trailer_row_at(parent, 0).expect("stable autoplay copy");
+        assert!(first_again["thumb"].as_str().unwrap().contains("SSSSSSSSSS1"));
+        // Tile 1 cannot take the copy tile 0 already plays, so it is a
+        // different video — the Irreversible failure.
+        let second = shim.trailer_row_at(parent, 1).expect("substitute");
+        assert!(second["thumb"].as_str().unwrap().contains("SSSSSSSSSS2"));
+        // And a re-press of the same tile is stable, not a third video.
+        let again = shim.trailer_row_at(parent, 1).expect("stable substitute");
+        assert!(again["thumb"].as_str().unwrap().contains("SSSSSSSSSS2"));
+        assert_eq!(
+            searches.load(Ordering::SeqCst),
+            1,
+            "one search read serves both tiles"
+        );
+    }
+
+    /// The autoplay tile plays the TALLEST candidate, so chip 0 and chip 1 can be
+    /// different candidates — and chip 1 can be the very video chip 0 shows.
+    /// Pressing it must substitute, or the page plays one trailer twice
+    /// (Showgirls on the set).
+    #[test]
+    fn a_tile_whose_copy_another_tile_plays_substitutes() {
+        let (shim, parent) = parent_with_trailers(&["LOWLOWLOWLO", "HIGHLIGHIGH"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let searches = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(TieredAndSearch {
+            tiers: vec![("LOWLOWLOWLO".into(), 720), ("HIGHLIGHIGH".into(), 1080)],
+            searched: vec!["SSSSSSSSSSS".into()],
+            searches: searches.clone(),
+        });
+        let shim = Arc::new(shim);
+        let autoplay = shim.trailer_row_at(parent, 0).expect("the tallest candidate");
+        assert!(
+            autoplay["thumb"].as_str().unwrap().contains("HIGHLIGHIGH"),
+            "autoplay publishes the tallest, not candidate 0"
+        );
+        let pressed = shim.trailer_row_at(parent, 1).expect("a substitute");
+        assert!(
+            pressed["thumb"].as_str().unwrap().contains("SSSSSSSSSSS"),
+            "chip 1 must not replay the video chip 0 already shows"
+        );
+        assert_eq!(searches.load(Ordering::SeqCst), 1);
+    }
+
+    /// A remembered substitute that dies must not trap the tile forever: it is
+    /// forgotten and the fresh search is walked instead of 404ing every press.
+    #[test]
+    fn a_dead_remembered_substitute_is_replaced() {
+        let (shim, parent) = parent_with_trailers(&["AAAAAAAAAAA"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.trailers.resolver = Box::new(FlakySearch {
+            refuse: vec!["AAAAAAAAAAA".into()],
+            died: "SSSSSSSSSS1".into(),
+            other: "SSSSSSSSSS2".into(),
+            resolved: dash_resolved(),
+            died_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let shim = Arc::new(shim);
+        let first = shim.trailer_row_at(parent, 1).expect("the searched copy");
+        assert!(first["thumb"].as_str().unwrap().contains("SSSSSSSSSS1"));
+        // The copy dies at the URL level, not in the 30-minute decipher cache:
+        // the publish walk evicts a dead answer, which is what lets the next
+        // press reach the resolver again.
+        shim.trailers.cache.invalidate("SSSSSSSSSS1");
+        let second = shim
+            .trailer_row_at(parent, 1)
+            .expect("a replacement after the copy died");
+        assert!(
+            second["thumb"].as_str().unwrap().contains("SSSSSSSSSS2"),
+            "the dead remembered copy must be forgotten, not replayed as 404"
+        );
+    }
+
+    /// A duplicate tile whose substitution finds nothing still plays its own
+    /// copy: a repeated video beats a press that does nothing.
+    #[test]
+    fn a_duplicate_tile_with_no_substitute_plays_its_own_copy() {
+        let (shim, parent) = parent_with_trailers(&["LOWLOWLOWLO", "HIGHLIGHIGH"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.trailers.resolver = Box::new(TieredAndSearch {
+            tiers: vec![("LOWLOWLOWLO".into(), 720), ("HIGHLIGHIGH".into(), 1080)],
+            searched: Vec::new(),
+            searches: Arc::new(AtomicUsize::new(0)),
+        });
+        let shim = Arc::new(shim);
+        let autoplay = shim.trailer_row_at(parent, 0).expect("the tallest");
+        assert!(autoplay["thumb"].as_str().unwrap().contains("HIGHLIGHIGH"));
+        let pressed = shim
+            .trailer_row_at(parent, 1)
+            .expect("its own copy when nothing can substitute");
+        assert!(pressed["thumb"].as_str().unwrap().contains("HIGHLIGHIGH"));
+    }
+
+    /// The reverse order pins the distinctness too: a pressed tile publishes
+    /// first, and the autoplay tile must then pick a different candidate.
+    #[test]
+    fn a_press_before_autoplay_still_keeps_the_chips_distinct() {
+        let (shim, parent) = parent_with_trailers(&["LOWLOWLOWLO", "HIGHLIGHIGH"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.trailers.resolver = Box::new(TieredAndSearch {
+            tiers: vec![("LOWLOWLOWLO".into(), 720), ("HIGHLIGHIGH".into(), 1080)],
+            searched: Vec::new(),
+            searches: Arc::new(AtomicUsize::new(0)),
+        });
+        let shim = Arc::new(shim);
+        let pressed = shim.trailer_row_at(parent, 1).expect("its own copy first");
+        assert!(pressed["thumb"].as_str().unwrap().contains("HIGHLIGHIGH"));
+        let autoplay = shim.trailer_row_at(parent, 0).expect("the other candidate");
+        assert!(
+            autoplay["thumb"].as_str().unwrap().contains("LOWLOWLOWLO"),
+            "autoplay must not replay the video the pressed tile shows"
+        );
+    }
+
+    /// When the search has exactly one playable copy and another tile already
+    /// shows it, the pressed tile takes that copy rather than 404: a repeated
+    /// video is better than a press that does nothing.
+    #[test]
+    fn the_last_resort_reuses_a_copy_another_tile_plays() {
+        let (shim, parent) = parent_with_trailers(&["AAAAAAAAAAA", "BBBBBBBBBBB"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.trailers.resolver = Box::new(GatedThenSearch {
+            gated: vec!["AAAAAAAAAAA".into(), "BBBBBBBBBBB".into()],
+            searched: vec!["SSSSSSSSSSS".into()],
+            resolved: dash_resolved(),
+            searches: Arc::new(AtomicUsize::new(0)),
+        });
+        let shim = Arc::new(shim);
+        let autoplay = shim.trailer_row_at(parent, 0).expect("the only playable copy");
+        assert!(autoplay["thumb"].as_str().unwrap().contains("SSSSSSSSSSS"));
+        let pressed = shim
+            .trailer_row_at(parent, 1)
+            .expect("the same copy, rather than nothing");
+        assert!(pressed["thumb"].as_str().unwrap().contains("SSSSSSSSSSS"));
+    }
+
+    /// A pressed tile whose own copy resolves but cannot publish (dead signed
+    /// URLs, every rendition gate-refused) must still substitute. It used to
+    /// return the failed publish and 404.
+    #[test]
+    fn a_tile_whose_own_copy_will_not_publish_substitutes() {
+        let (shim, parent) = parent_with_trailers(&["AAAAAAAAAAA", "BBBBBBBBBBB"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.trailers.resolver = Box::new(OwnUnpublishable {
+            own: "BBBBBBBBBBB".into(),
+            searched: vec!["SSSSSSSSSSS".into()],
+            good: dash_resolved(),
+            searches: Arc::new(AtomicUsize::new(0)),
+        });
+        let shim = Arc::new(shim);
+        let row = shim
+            .trailer_row_at(parent, 1)
+            .expect("a searched copy when its own will not publish");
+        assert!(row["thumb"].as_str().unwrap().contains("SSSSSSSSSSS"));
+    }
+
+    /// Ten fully gated chips must reach ten different searched copies: the
+    /// per-tile cap applies AFTER the ids other tiles claimed are removed, so
+    /// the answer's ids 9-12 are not spent on ids that are already taken.
+    #[test]
+    fn ten_gated_chips_reach_ten_searched_copies() {
+        let metadata: Vec<String> = (0..10).map(|i| format!("GATED{i:06}")).collect();
+        let searched: Vec<String> = (0..12).map(|i| format!("SEARCHED{i:03}")).collect();
+        let ids: Vec<&str> = metadata.iter().map(String::as_str).collect();
+        let (shim, parent) = parent_with_trailers(&ids);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.trailers.resolver = Box::new(GatedThenSearch {
+            gated: metadata.clone(),
+            searched: searched.clone(),
+            resolved: dash_resolved(),
+            searches: Arc::new(AtomicUsize::new(0)),
+        });
+        let shim = Arc::new(shim);
+        let mut seen = std::collections::HashSet::new();
+        for tile in 0..10 {
+            let row = shim
+                .trailer_row_at(parent, tile)
+                .unwrap_or_else(|| panic!("tile {tile} must play a searched copy"));
+            let thumb = row["thumb"].as_str().unwrap();
+            let hit = searched
+                .iter()
+                .find(|id| thumb.contains(id.as_str()))
+                .unwrap_or_else(|| panic!("tile {tile} played a metadata id: {thumb}"));
+            assert!(seen.insert(hit.clone()), "tile {tile} replayed {hit}");
+        }
+    }
+
+    /// A synthetic (TMDB-keyed) title has no local meta row. The fallback still
+    /// has to build a query, or both of its gated chips fail silently — Saw 2
+    /// on the set: two refusals and no search at all.
+    #[test]
+    fn a_synthetic_key_still_gets_a_search_query() {
+        let backend = Arc::new(TrailerMetaBackend {
+            calls: AtomicUsize::new(0),
+            trailer: String::new(),
+        });
+        let shim = Shim::new(backend, Config::default());
+        let rk = RatingKey(crate::rating_key::TMDB_FALLBACK_KEY_BASE.0 + 215);
+        assert_eq!(shim.trailer_search_query(rk), "Trailer Host trailer");
+    }
+
+    /// The query the fallback sends names the title and, when the meta states
+    /// one, the year — the difference between the 2016 film's trailer and
+    /// every other title of the same name.
+    #[test]
+    fn the_search_query_names_the_title_and_its_year() {
+        let (shim, parent) = parent_with_trailer();
+        shim.metas.insert(
+            "movie",
+            "tt9990001",
+            Arc::new(Meta {
+                id: "tt9990001".into(),
+                type_: "movie".into(),
+                name: "Deadpool".into(),
+                release_info: Some("2016-02-12".into()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(shim.trailer_search_query(parent), "Deadpool 2016 trailer");
     }
 
     /// Every trailer a title lists becomes its own shelf tile, each with its
@@ -24490,7 +25069,7 @@ mod trailer_tests {
 
     /// Slice 6 A: `/extras` builds the shelf from one candidate list and
     /// hands that same list to the prefetch — the prefetch must not re-ask
-    /// `playable_candidates` (a second full pass, pre-cache a second fetch).
+    /// `shelf_candidates` (a second full pass, pre-cache a second fetch).
     #[test]
     fn prefetch_reuses_the_shelf_candidate_list() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));

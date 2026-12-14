@@ -18,7 +18,8 @@
  *
  * Interface:
  *   input : youtubeId as argv[2], or JSON on stdin {"youtubeId":"..."} /
- *           {"videoId":"..."} / {"id":"..."}
+ *           {"videoId":"..."} / {"id":"..."}; persistent mode additionally
+ *           takes {"prime":true} and {"search":"<title query>"}
  *   output: {"ok":true,"kind":"muxed","url":"https://…","itag":18,"height":360}
  *            — best MUXED mp4/H264/AAC (the only progressive YouTube still
  *            ships above 144p), or
@@ -32,6 +33,11 @@
  *            that list + AAC. The best pair is `video`/`audio`; the next
  *            ranked pairs ride along as `alternates` for the shim to walk
  *            when the top pair fails its probe/tail gate, or
+ *           {"ok":true,"ids":["…"],"videos":[{"id":"…","title":"…"}]} — the
+ *            title search's ids in ranked order (trailers first, music videos
+ *            and scene clips last, deduped by title) plus each upload's title,
+ *            which names the substituted row (the age-gate fallback; the shim
+ *            resolves each id itself), or
  *           {"ok":false,"error":"<short reason>"} — fail soft, never throw.
  *
  * How it resolves (VISIONOS-first, no third-party proxy):
@@ -642,6 +648,117 @@ function resolveViaAndroid(videoId, state) {
     return { best: best, err: lastErr };
   });
 }
+// Title search: the age-gate fallback. Some ids are refused to every
+// anonymous client permanently, and the metadata sources only name a handful
+// of trailers, so a title whose whole list is gated has nothing left to play.
+// A search is the one source that is both anonymous and unbounded, and its
+// results are ordinary uploads that usually are not gated. Only the id list
+// crosses the wire: the shim resolves each id through the normal path, so the
+// block map, the decipher cache and the quality scan all apply unchanged.
+var SEARCH_IDS = 12;
+// A search answer is ranked by relevance, and relevance happily puts a fan
+// music video above a gated official trailer — measured on the set, Showgirls'
+// substitute was "Venus Blake - Groupies [Showgirls - 1995 Movie] Visualizer
+// Music Video 2025". The walk takes the first few ids, so the ranking here IS
+// the quality of the substitute. Trailers first, then anything neutral, and
+// the likes of music videos and scene clips last (never dropped: a title whose
+// every hit is noise still needs something to play).
+var TRAILER_WORDS = /(trailer|teaser|bande[- ]annonce|tráiler|trailer oficial|official trailer)/;
+var NOISE_WORDS = /(music video|visualizer|lyrics|lyric video|\bsong\b|soundtrack|\bost\b|remix|reaction|\breview\b|recap|behind the scenes|interview|commentary|explained|breakdown|analysis|\bscene\b|podcast|\bedit\b|best movie|why .* is)/;
+var QUALITY_WORDS = /(official|\bhd\b|\b4k\b|\b2160p?\b|\b1080p?\b|remaster|restaur(?:é|e|ed|ation)|restored)/;
+// Ranking is by TIER first, then by quality:
+//   named + trailer  >  named  >  trailer  >  neutral  >  noise
+// Naming the film has to outrank "is a trailer", because a documentary ABOUT
+// the film ("You Don't Nomi OFFICIAL TRAILER" for Showgirls) is a trailer that
+// is not the film's, and it used to tie with the real ones and win by document
+// order. The query names the film, so a hit that never mentions it is a tangent.
+function searchScore(title, query) {
+  var t = String(title || '').toLowerCase();
+  var words = String(query || '').toLowerCase().split(/\s+/).filter(function (w) {
+    // A bare year is not a name: every 2017 upload would "name" the 2017 film.
+    return w.length >= 3 && !/^\d{4}$/.test(w)
+      && !/^(trailer|teaser|the|and|official|movie)$/.test(w);
+  });
+  var named = 0;
+  for (var i = 0; i < words.length; i++) {
+    if (t.indexOf(words[i]) >= 0) { named++; }
+  }
+  var score = 0;
+  if (named > 0) { score += 4000 + Math.min(30, named * 15); }
+  if (TRAILER_WORDS.test(t)) { score += 1000; }
+  // One point, not two hundred: "Official/HD/4K" only breaks a tie between two
+  // hits of the same tier, it never promotes a hit past a better-named one.
+  if (QUALITY_WORDS.test(t)) { score += 1; }
+  // Noise loses to everything, including a neutral hit: "Official Trailer |
+  // Reaction" is a reaction, and a music video is not a trailer at all.
+  if (NOISE_WORDS.test(t)) { score -= 5000; }
+  return score;
+}
+function handleSearch(query) {
+  var q = String(query || '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+  if (!q) { return Promise.resolve({ ok: false, error: 'missing searchQuery' }); }
+  var url = 'https://www.youtube.com/youtubei/v1/search?key=' + INNERTUBE_KEY + '&prettyPrint=false';
+  var body = JSON.stringify({ context: { client: VISIONOS_CLIENT }, query: q });
+  var headers = {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(body),
+    'User-Agent': SAFARI_UA
+  };
+  return httpsPostJson(url, body, headers, 5000).then(function (text) {
+    var obj;
+    try { obj = JSON.parse(text); } catch (e) { return { ok: false, error: 'search unparseable' }; }
+    // Walk in document order and keep the renderers that carry a video id, with
+    // the title that decides their rank. A playlist or channel id never appears
+    // as `videoId`, so no filter beyond the id shape is needed.
+    var found = [];
+    var seen = Object.create(null);
+    var FULL = 200;
+    (function walk(node) {
+      if (!node || typeof node !== 'object' || found.length >= FULL) { return; }
+      if (Array.isArray(node)) { for (var i = 0; i < node.length; i++) { walk(node[i]); } return; }
+      var id = node.videoId;
+      var title = node.title && (node.title.simpleText
+        || (node.title.runs || []).map(function (r) { return r.text; }).join(''));
+      // Only a video RENDERER carries a title beside its id. A bare
+      // `watchEndpoint.videoId` (a playlist's first item, a channel's featured
+      // video) has none; taking it would rank it above real hits and, via
+      // `seen`, could even hide the same id's titled copy later in the answer.
+      if (typeof id === 'string' && /^[A-Za-z0-9_-]{11}$/.test(id) && title && !seen[id]) {
+        seen[id] = 1;
+        found.push({ id: id, title: title, score: searchScore(title, q) });
+      }
+      for (var k in node) {
+        if (k !== 'videoId' && found.length < FULL) { walk(node[k]); }
+      }
+    })(obj);
+    // Stable sort: equal scores keep the answer's own relevance order.
+    found.sort(function (a, b) { return b.score - a.score; });
+    // One id per TITLE. A popular trailer appears many times as reuploads with
+    // the same title, and handing those to different tiles plays one video on
+    // every chip — Jigsaw's three trailer chips did exactly that. Keeping the
+    // best-scoring copy of each title leaves the genuinely different trailers
+    // (teaser, TV spot, trailer 2) for the next tile.
+    var seenTitle = Object.create(null);
+    var ids = [];
+    var videos = [];
+    for (var i = 0; i < found.length && ids.length < SEARCH_IDS; i++) {
+      var key = String(found[i].title || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      if (key) {
+        if (seenTitle[key]) { continue; }
+        seenTitle[key] = 1;
+      }
+      ids.push(found[i].id);
+      videos.push({ id: found[i].id, title: String(found[i].title || '') });
+    }
+    if (!ids.length) { return { ok: false, error: 'search returned no videos' }; }
+    // `videos` carries the upload's own title: the shim names the substituted
+    // row with it, so two chips that land on the same trailer read as the same
+    // upload instead of pretending to be different trailers.
+    return { ok: true, ids: ids, videos: videos };
+  }).catch(function (e) {
+    return { ok: false, error: 'search failed: ' + String(e && e.message || e).slice(0, 60) };
+  });
+}
 // Resolve one id to its output object (never throws). VISIONOS adaptive
 // first (the only client served the whole track), then IOS adaptive, then
 // the ANDROID muxed file — run together, as before. Best available wins:
@@ -727,7 +844,7 @@ if (PERSISTENT) {
     chain = chain.then(function () {
       var req = {};
       try { req = JSON.parse(line) || {}; } catch (e) { req = { youtubeId: String(line || '').trim() }; }
-      var pending = req.prime ? handlePrime() : handleOne(req.youtubeId || req.videoId || '');
+      var pending = req.prime ? handlePrime() : req.search ? handleSearch(req.search) : handleOne(req.youtubeId || req.videoId || '');
       return pending.then(function (out) {
         out.id = req.id;
         process.stdout.write(JSON.stringify(out) + '\n');

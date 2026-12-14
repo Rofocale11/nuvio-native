@@ -732,7 +732,11 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
   tombstone floor covers a dropped scrobble op meanwhile. The bounded session maps
   (`TMDB_FALLBACK_MAX` 512, `SUB_URL_MAX` 1024, `RESOLVED_URL_MAX` 512 in `shim_pms.rs`) are
   classed `work` the same way: hits refresh an entry's sequence so the playing item is never
-  the eviction victim, and every eviction cost is a rebuild, a re-search, or a re-resolve.
+  the eviction victim, and every eviction cost is a rebuild, a re-search, or a re-resolve. The
+  age-gate fallback's per-tile candidate bound (`shim_trailer.rs::search_candidates`) is classed
+  `work` with the same spelling: it bounds deciphers and probes for one fallback walk, every shelf
+  chip stays reachable, and the eight ids it keeps are the nearest-matching uploads of the twelve
+  the search answered with.
 - `ci/module-layers.ini` — upstream-owned: `[pmsshim]` members gains `legacy` and `rating_key`
   (with the why-comment inline, which ini comments allow) because the layer gate fails a new shim
   module that is in no layer; both are pmsshim-internal modules from the quality stack (the
@@ -1234,3 +1238,21 @@ although no landing existed to discard. The fix adds the silent poll the sibling
 `media/src/player/preview.rs`, marked) and points `app/theme_music.rs` at it (marked); the
 logging face keeps its one true caller, the run loop's stale-landing discard in
 `app/run.rs`. Both files are upstream-owned; the behaviour change is confined to the log.
+
+## Post-merge fork work: the age-gate trailer search fallback
+
+YouTube's anonymous age gate is permanent per id (every client identity answers
+`LOGIN_REQUIRED`), so a title whose whole metadata trailer list is red-band used to have nothing to
+play. When the resolve walk refuses every metadata candidate the shim searches YouTube for the
+title through the existing Node child (`{"search": ...}`, one `youtubei/v1/search`), ranks the
+answer for what each hit is, and walks those ids through the same block map, decipher cache,
+quality scan and publish gate. Details and device evidence: `docs/nuvio/TRAILERS.md` §1 and §8.
+
+Every touched code path is fork-owned (`pmsshim/` and `js-service/`), so the edits carry plain
+why-comments and no `Fork Nuvio:` marker. The two upstream-owned surfaces this slice touches are
+non-commentable: `ci/list-caps.ini` gains the `search_candidates` section recorded above, and
+`tests/nuvio-fork-scenes.json`'s "behaviors with no host scenario" gains the fallback's entry. The
+new shim state (`substitutes`, `played`, `claimed`, `searches`) is bounded with one-entry eviction
+and the search seam answers `Option`: `None` is a transport failure (uncached, retried), `Some(empty)`
+is an answer with nothing (cached for 60 s). `TrailerResolver::search` therefore returns
+`Option<Vec<SearchHit>>`; the test fakes in `shim_pms.rs` were updated with it.

@@ -190,7 +190,9 @@ class Fixture:
             "cast": ["Fixture Actor A", "Fixture Actor B", "Fixture Actor C"],
             "director": ["Fixture Director"], "imdbRating": "7.4",
             "moviedb_id": int(digest(self.seed, item_id, "tmdb")[:8], 16) % 900000,
-            "trailers": [], "videos": [],
+            "trailers": [],
+            "trailer_streams": [{"source": f"https://www.youtube.com/watch?v={yt}"} for yt in self.args.trailer],
+            "videos": [],
         }
         if item["type"] == "series":
             for season in range(1, self.args.seasons + 1):
@@ -431,6 +433,9 @@ def parse_args(argv: list[str]):
     p.add_argument("--featured", default="tt33764258")
     p.add_argument("--media", help="local MP4 served with Range support")
     p.add_argument("--sources", type=int, default=8, help="source rows in the detail picker")
+    p.add_argument("--trailer", action="append", default=[], metavar="YTID",
+                   help="a YouTube trailer id every item's meta names (repeatable); "
+                        "refused ids are what the age-gate search fallback exists for")
     p.add_argument("--subs-per-lang", type=int, default=4)
     p.add_argument("--languages", default="eng,alb,ind,spa")
     p.add_argument("--episodes-per-season", type=int, default=6)
