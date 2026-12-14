@@ -724,7 +724,7 @@ fn header_from_movie(
         // `enrich_row` drops the images append when the addon meta already has a
         // wordmark, so a catalog-warmed header must fall back to the meta logo or
         // the canonical record would freeze a logo-less header for 30 days.
-        logo: tmdb_logo(images).or_else(|| meta_logo.filter(|s| !s.is_empty())),
+        logo: tmdb_logo(images).or_else(|| meta_logo.filter(|s| !s.trim().is_empty() && drawable_logo(s))),
         overview: movie.overview.clone(),
         genres: movie.genres.iter().map(|genre| genre.name.clone()).collect(),
         release_date: movie.release_date.clone(),
@@ -749,7 +749,7 @@ fn header_from_show(
         title: show.name.clone(),
         poster: tmdb_image(show.poster_path.as_deref()),
         backdrop: tmdb_image(show.backdrop_path.as_deref()),
-        logo: tmdb_logo(images).or_else(|| meta_logo.filter(|s| !s.is_empty())),
+        logo: tmdb_logo(images).or_else(|| meta_logo.filter(|s| !s.trim().is_empty() && drawable_logo(s))),
         overview: show.overview.clone(),
         genres: show.genres.iter().map(|genre| genre.name.clone()).collect(),
         release_date: show.first_air_date.clone(),
@@ -846,8 +846,13 @@ impl Shim {
             // A meta that names a DIFFERENT TMDB id is some other title's answer
             // filed under this id by a misbehaving addon: never borrow its logo.
             .filter(|m| m.moviedb_id.is_none_or(|n| n == tmdb_id))
-            .find_map(|m| m.logo.clone())
-            .filter(|logo| !logo.trim().is_empty())
+            // Filter INSIDE the scan: a first candidate whose logo is blank or vector must not
+            // end the search, or a raster wordmark under a later candidate is never seen.
+            .find_map(|m| {
+                m.logo
+                    .clone()
+                    .filter(|logo| !logo.trim().is_empty() && drawable_logo(logo))
+            })
     }
 
     /// Stamp a synthetic row's missing `clearLogo` from the title's addon meta:
@@ -855,7 +860,9 @@ impl Shim {
     /// is known — the one bounded `meta` fetch (cached for every later surface)
     /// that settles the wordmark. Titles TMDB already logos never pay it.
     fn fill_synthetic_row_logo(&self, row: &mut Value, kind: &str, tmdb_id: u64, imdb_id: Option<&str>) {
-        if row["clearLogo"].as_str().is_some_and(|s| !s.trim().is_empty()) {
+        // A stored SVG is not a logo (see `drawable_logo`): treat it as absent so the meta
+        // fetch below can replace it with the addon's raster wordmark.
+        if row["clearLogo"].as_str().is_some_and(|s| !s.trim().is_empty() && drawable_logo(s)) {
             return;
         }
         if let Some(imdb) = imdb_id {
@@ -927,7 +934,8 @@ impl Shim {
             m.moviedb_id.is_none_or(|n| n == tmdb_id)
                 && ((header.certification.is_none() && m.certification.is_some())
                     || (header.imdb_rating.is_none() && m.imdb_rating.is_some())
-                    || (header.logo.is_none() && m.logo.as_ref().is_some_and(|s| !s.trim().is_empty())))
+                    || (header.logo.as_deref().is_none_or(|s| s.trim().is_empty() || !drawable_logo(s))
+                        && m.logo.as_deref().is_some_and(|s| !s.trim().is_empty() && drawable_logo(s))))
         });
         let Some(meta) = meta else { return rec };
         let mut fixed = (*rec).clone();
@@ -938,8 +946,10 @@ impl Shim {
             if hd.imdb_rating.is_none() {
                 hd.imdb_rating = meta.imdb_rating.clone();
             }
-            if hd.logo.is_none() {
-                hd.logo = meta.logo.clone().filter(|s| !s.trim().is_empty());
+            // An undrawable (vector) logo reads as missing, and a replacement must itself be
+            // one the poster pipeline can decode — otherwise the heal would keep a dead URL.
+            if hd.logo.as_deref().is_none_or(|s| s.trim().is_empty() || !drawable_logo(s)) {
+                hd.logo = meta.logo.clone().filter(|s| !s.trim().is_empty() && drawable_logo(s));
             }
         }
         let tmdb_key = format!("tmdb:{tmdb_id}");
@@ -2571,21 +2581,66 @@ fn tmdb_image(path: Option<&str>) -> Option<String> {
         .map(|path| format!("{}/w300{path}", tmdb_image_base()))
 }
 
+/// Whether a wordmark URL is one the app can actually draw.
+///
+/// The poster pipeline decodes with the `image` crate, which has no SVG support — the only
+/// rasterizer in the app (`plx_gfx::nrasterize`) is wired to bundled icon assets, never to a
+/// fetched picture. TMDB lists a vector wordmark ahead of the PNG on many titles (`Saw II`,
+/// `Lights Out`, `The Matrix`), so picking one left the detail hero drawing text while its row
+/// still claimed a `clearLogo`. An SVG is therefore not a logo here: it is skipped when choosing,
+/// and a stored one reads as missing so the addon's PNG can replace it.
+pub(crate) fn drawable_logo(url: &str) -> bool {
+    let url = url.trim();
+    if url.is_empty() {
+        return false;
+    }
+    let path = url.split(['?', '#']).next().unwrap_or(url).trim_end_matches('/');
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let ext = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    // The poster decoder ships JPEG, PNG and WebP only (`rust-modules/gfx/Cargo.toml`): a vector
+    // wordmark and an animated GIF both decode to nothing. An extension-less URL (MetaHub's
+    // `/logo/medium/tt…/img`) is raster by construction and stays eligible.
+    !(ext.eq_ignore_ascii_case("svg") || ext.eq_ignore_ascii_case("gif"))
+}
+
+/// A TMDB logo's path when the app can draw it (see [`drawable_logo`]).
+fn raster_logo_path(logo: &plx_stremio::addons_tmdb::TmdbLogo) -> Option<&str> {
+    logo.file_path.as_deref().filter(|path| drawable_logo(path))
+}
+
+/// Remove a row field whose URL the poster decoder cannot read, so a stale Continue Watching
+/// snapshot's vector wordmark or backdrop does not keep claiming an image once no drawable
+/// source replaced it. Stamped local paths (`/library/metadata/…/clearLogo/…`) are extension-less
+/// and stay untouched, which keeps [`Shim::speak_pms_art`] idempotent.
+fn drop_undrawable_art(row: &mut Value, field: &str) {
+    let dead = row[field]
+        .as_str()
+        .is_some_and(|url| !url.trim().is_empty() && !drawable_logo(url));
+    if dead {
+        if let Some(object) = row.as_object_mut() {
+            object.remove(field);
+        }
+    }
+}
+
 /// TMDB's `images.logos` as the row's `clearLogo`: the English logotype when TMDB has one, else
 /// the first logo it lists (a wordmark in another language still beats the text fallback).
+///
+/// Only a raster wordmark is eligible — TMDB often lists an SVG first, and the app cannot decode
+/// one (see [`drawable_logo`]); an SVG-only title answers `None` so the addon's PNG can win.
 ///
 /// `None` when the response carried no logo, and the row is then sent with no `clearLogo` at all —
 /// which is exactly what a real server sends for an item that has none, so the hero falls back to
 /// the text title through its ordinary absent-logo path rather than through a second rule here.
 fn tmdb_logo(images: Option<&TmdbImages>) -> Option<String> {
     let logos = &images?.logos;
+    // Raster only: an SVG answer is discarded so the caller's addon-meta fallback
+    // (`cached_meta_logo` / `fill_synthetic_row_logo`) supplies the PNG instead.
     let pick = logos
         .iter()
-        .find(|logo| logo.iso_639_1.as_deref() == Some("en") && logo.file_path.is_some())
-        .or_else(|| logos.iter().find(|logo| logo.file_path.is_some()))?;
-    pick.file_path
-        .as_deref()
-        .map(|path| format!("{}/w500{path}", tmdb_image_base()))
+        .find(|logo| logo.iso_639_1.as_deref() == Some("en") && raster_logo_path(logo).is_some())
+        .or_else(|| logos.iter().find(|logo| raster_logo_path(logo).is_some()))?;
+    raster_logo_path(pick).map(|path| format!("{}/w500{path}", tmdb_image_base()))
 }
 
 /// Fill the fields this title's addon left **empty** from the TMDB answer the same read already
@@ -2627,7 +2682,12 @@ fn tmdb_fill(
             out.push(("art", url.clone()));
         }
     }
-    if blank(row, "clearLogo") {
+    // An undrawable logo is blank for this purpose: an addon that handed back a vector wordmark
+    // gets TMDB's raster one instead of freezing a URL nothing can decode.
+    if row["clearLogo"]
+        .as_str()
+        .is_none_or(|logo| logo.trim().is_empty() || !drawable_logo(logo))
+    {
         if let Some(logo) = tmdb_logo(images) {
             row["clearLogo"] = json!(logo);
             out.push(("clearLogo", logo.clone()));
@@ -3421,6 +3481,237 @@ mod tmdb_metadata_tests {
         assert!(fills.is_empty(), "nothing is overwritten: {fills:?}");
         assert_eq!(full["summary"], "The addon's own");
         assert_eq!(full["thumb"], "https://addon.example/p.jpg");
+    }
+
+    /// TMDB lists a vector wordmark ahead of the PNG on many titles (`Saw II`, `Lights Out`,
+    /// `The Matrix`). The poster pipeline cannot decode SVG — `image` has no vector decoder and
+    /// `plx_gfx::nrasterize` only serves bundled icons — so the first English raster must win.
+    #[test]
+    fn a_vector_wordmark_never_wins_over_tmdb_s_raster() {
+        let images = plx_stremio::addons_tmdb::TmdbImages {
+            logos: vec![
+                plx_stremio::addons_tmdb::TmdbLogo {
+                    file_path: Some("/wordmark.svg".into()),
+                    iso_639_1: Some("en".into()),
+                },
+                plx_stremio::addons_tmdb::TmdbLogo {
+                    file_path: Some("/wordmark.png".into()),
+                    iso_639_1: Some("en".into()),
+                },
+            ],
+        };
+        let url = tmdb_logo(Some(&images)).expect("the raster wordmark is picked");
+        assert!(url.ends_with("/w500/wordmark.png"), "{url}");
+    }
+
+    /// A title whose only TMDB wordmark is vector has no logo: returning the SVG would stamp a
+    /// URL the decoder always rejects *and* suppress the addon-meta fallback that has a PNG.
+    #[test]
+    fn a_vector_only_wordmark_reads_as_no_logo() {
+        let images = plx_stremio::addons_tmdb::TmdbImages {
+            logos: vec![plx_stremio::addons_tmdb::TmdbLogo {
+                file_path: Some("/wordmark.svg".into()),
+                iso_639_1: Some("en".into()),
+            }],
+        };
+        assert_eq!(tmdb_logo(Some(&images)), None);
+        // `tmdb_fill` therefore leaves the field empty for the addon's own logo to win.
+        let mut row = json!({"title": "A"});
+        let fills = tmdb_fill(&mut row, None, None, None, Some(&images));
+        assert!(row.get("clearLogo").is_none(), "{row}");
+        assert!(fills.is_empty(), "{fills:?}");
+        assert!(!drawable_logo("https://image.tmdb.org/t/p/w500/wordmark.svg"));
+        assert!(drawable_logo("https://images.metahub.space/logo/medium/tt1/img"));
+    }
+
+    /// A record that froze an SVG before this rule learns the addon's PNG on the next open: the
+    /// heal used to see a non-empty logo and leave the dead URL in place.
+    #[test]
+    fn a_frozen_vector_wordmark_heals_from_the_cached_addon_meta() {
+        let shim = Arc::new(Shim::new(Arc::new(TmdbMetaBackend), Config::default()));
+        shim.metas.insert(
+            "movie",
+            "tt9900100",
+            Arc::new(Meta {
+                id: "tt9900100".into(),
+                type_: "movie".into(),
+                name: "Saw II".into(),
+                moviedb_id: Some(215),
+                logo: Some("https://images.metahub.space/logo/medium/tt9900100/img".into()),
+                ..Default::default()
+            }),
+        );
+        let rec = Arc::new(Enrichment {
+            tmdb_id: 215,
+            header: Some(TitleHeader {
+                title: "Saw II".into(),
+                logo: Some("https://image.tmdb.org/t/p/w500/wordmark.svg".into()),
+                imdb_id: Some("tt9900100".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let healed = shim.backfill_header_from_cached_meta("movie", 215, rec);
+        assert_eq!(
+            healed.header.as_ref().and_then(|h| h.logo.as_deref()),
+            Some("https://images.metahub.space/logo/medium/tt9900100/img")
+        );
+        // The heal is PERSISTED: the next fast-path open reads the raster, not the vector.
+        assert_eq!(
+            shim.enrich
+                .get("movie", "tt9900100")
+                .and_then(|rec| rec.header.clone())
+                .and_then(|header| header.logo),
+            Some("https://images.metahub.space/logo/medium/tt9900100/img".into())
+        );
+    }
+
+    /// A header frozen with a vector wordmark and a meta that carries none: the dead URL is
+    /// dropped rather than kept, so the row falls back to text instead of a failed fetch.
+    #[test]
+    fn a_frozen_vector_wordmark_is_dropped_when_no_raster_exists() {
+        let shim = Arc::new(Shim::new(Arc::new(TmdbMetaBackend), Config::default()));
+        shim.metas.insert(
+            "movie",
+            "tt9900110",
+            Arc::new(Meta {
+                id: "tt9900110".into(),
+                type_: "movie".into(),
+                name: "Saw III".into(),
+                moviedb_id: Some(216),
+                certification: Some("R".into()),
+                ..Default::default()
+            }),
+        );
+        let rec = Arc::new(Enrichment {
+            tmdb_id: 216,
+            header: Some(TitleHeader {
+                title: "Saw III".into(),
+                logo: Some("https://image.tmdb.org/t/p/w500/wordmark.svg".into()),
+                imdb_id: Some("tt9900110".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let healed = shim.backfill_header_from_cached_meta("movie", 216, rec);
+        assert_eq!(healed.header.as_ref().and_then(|h| h.certification.as_deref()), Some("R"));
+        assert_eq!(
+            healed.header.as_ref().and_then(|h| h.logo.as_deref()),
+            None,
+            "an undrawable wordmark is not worth keeping"
+        );
+    }
+
+    /// The poisoned-cache recovery: a meta whose stored logo is a vector must still ask TMDB for
+    /// `images`, which is the only way `tmdb_fill` can replace it with a raster.
+    #[test]
+    fn a_vector_logo_in_the_meta_cache_still_requests_tmdb_images() {
+        let shim = Arc::new(Shim::new(Arc::new(TmdbMetaBackend), Config::default()));
+        shim.metas.insert(
+            "movie",
+            "tt9900120",
+            Arc::new(Meta {
+                id: "tt9900120".into(),
+                type_: "movie".into(),
+                name: "Saw IV".into(),
+                logo: Some("https://image.tmdb.org/t/p/w500/wordmark.svg".into()),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            shim.enrich_appends("movie", "tt9900120"),
+            "credits,recommendations,videos,images",
+            "an SVG is not a wordmark: the images leg must still run"
+        );
+    }
+
+    /// The user-visible path: a detail row built from an svg-first TMDB answer carries the PNG,
+    /// never the vector that the poster decoder would reject.
+    #[test]
+    fn a_synthetic_detail_row_skips_a_vector_wordmark() {
+        let shim = Arc::new(Shim::new(Arc::new(TmdbMetaBackend), Config::default()));
+        let details = plx_stremio::addons_tmdb::TmdbMovieDetails {
+            movie: plx_stremio::addons_tmdb::TmdbMovie {
+                id: 215,
+                title: "Saw II".into(),
+                ..Default::default()
+            },
+            images: Some(plx_stremio::addons_tmdb::TmdbImages {
+                logos: vec![
+                    plx_stremio::addons_tmdb::TmdbLogo {
+                        file_path: Some("/vector.svg".into()),
+                        iso_639_1: Some("en".into()),
+                    },
+                    plx_stremio::addons_tmdb::TmdbLogo {
+                        file_path: Some("/raster.png".into()),
+                        iso_639_1: Some("en".into()),
+                    },
+                ],
+            }),
+            ..Default::default()
+        };
+        let row = shim.tmdb_details_row(&details, RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 215));
+        let logo = row["clearLogo"].as_str().expect("a wordmark");
+        assert!(logo.ends_with("/w500/raster.png"), "{logo}");
+    }
+
+    /// The fast path serves a record frozen with a vector wordmark without a logo at all: the
+    /// row build must not re-emit the dead URL just because it is non-empty.
+    #[test]
+    fn a_frozen_vector_header_is_not_served_from_the_synthetic_fast_path() {
+        let shim = Arc::new(Shim::new(Arc::new(TmdbMetaBackend), Config::default()));
+        shim.enrich.insert(
+            "movie",
+            "tt9900130",
+            Enrichment {
+                tmdb_id: 217,
+                header: Some(TitleHeader {
+                    title: "Saw V".into(),
+                    logo: Some("https://image.tmdb.org/t/p/w500/wordmark.svg".into()),
+                    imdb_id: Some("tt9900130".into()),
+                    ..Default::default()
+                }),
+                cast_wide: true,
+                ..Default::default()
+            },
+        );
+        let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 217);
+        let row = shim.synthetic_cached_row(rk, "movie", 217).expect("the cached row");
+        assert!(row.get("clearLogo").is_none(), "{row}");
+    }
+
+    /// The URL shapes TMDB and addons actually hand over, plus the formats the decoder ships.
+    #[test]
+    fn the_wordmark_predicate_matches_what_the_decoder_can_read() {
+        assert!(drawable_logo("https://image.tmdb.org/t/p/w500/wordmark.png"));
+        assert!(drawable_logo("https://image.tmdb.org/t/p/w500/WORDMARK.PNG#frag"));
+        assert!(drawable_logo(" https://images.metahub.space/logo/medium/tt1/img "));
+        assert!(!drawable_logo("https://image.tmdb.org/t/p/w500/wordmark.svg"));
+        assert!(!drawable_logo("https://image.tmdb.org/t/p/w500/WORDMARK.SVG?x=1"));
+        assert!(!drawable_logo("https://cdn.example/animated.gif"));
+        assert!(!drawable_logo("https://cdn.example/wordmark.svg/"));
+        assert!(drawable_logo("https://cdn.example/wordmark.png/"));
+        assert!(!drawable_logo(""));
+    }
+
+    /// The `tmdb_fill` replacement branch: a row that already carries a vector is blank for this
+    /// purpose, so the raster from the same TMDB answer overwrites it and is reported as a fill
+    /// (the caller writes that back into the meta cache, healing the poisoned entry for good).
+    #[test]
+    fn a_vector_logo_on_the_row_is_replaced_by_tmdb_s_raster() {
+        let images = plx_stremio::addons_tmdb::TmdbImages {
+            logos: vec![plx_stremio::addons_tmdb::TmdbLogo {
+                file_path: Some("/wordmark.png".into()),
+                iso_639_1: Some("en".into()),
+            }],
+        };
+        let mut row = json!({
+            "title": "Saw II",
+            "clearLogo": "https://image.tmdb.org/t/p/w500/wordmark.svg",
+        });
+        let fills = tmdb_fill(&mut row, None, None, None, Some(&images));
+        assert!(row["clearLogo"].as_str().unwrap().ends_with("/w500/wordmark.png"));
+        assert!(fills.iter().any(|(key, _)| *key == "clearLogo"), "{fills:?}");
     }
 
     /// A Related card is rendered from TMDB alone — no addon is asked for its `tmdb:` meta. An
@@ -7864,7 +8155,7 @@ impl Shim {
         });
         // The addon's title logo is PMS's `clearLogo`; `/photo/…?url=…/clearLogo` resolves it back
         // out of this row, so the heroes get real title art instead of the text fallback.
-        if let Some(logo) = p.logo.as_deref().filter(|logo| !logo.is_empty()) {
+        if let Some(logo) = p.logo.as_deref().filter(|logo| drawable_logo(logo)) {
             row["clearLogo"] = json!(logo);
         }
         if let Some(y) = year_of(p.release_info.as_deref()) {
@@ -8020,9 +8311,15 @@ impl Shim {
     /// addon's own `meta.logo`.
     fn enrich_appends(&self, type_: &str, id: &str) -> String {
         let meta = self.metas.get(type_, id);
-        let blank = |value: Option<&str>| value.is_none_or(|value| value.trim().is_empty());
+        // A stored vector wordmark is blank for this purpose: the decoder cannot draw it, so the
+        // `images` leg must still be requested — that is what lets `tmdb_fill` replace a cache
+        // entry the old writer poisoned with an SVG (see `drawable_logo`).
+        let logo_blank = meta
+            .as_ref()
+            .and_then(|meta| meta.logo.as_deref())
+            .is_none_or(|logo| logo.trim().is_empty() || !drawable_logo(logo));
         let mut legs = vec!["credits", "recommendations", "videos"];
-        if meta.as_ref().is_none_or(|meta| blank(meta.logo.as_deref())) {
+        if logo_blank {
             legs.push("images");
         }
         legs.join(",")
@@ -8173,7 +8470,9 @@ impl Shim {
                 // cached meta this caller already has, once, so the record stops
                 // diverging by which surface warmed it first.
                 let needs_backfill = cached.header.as_ref().is_some_and(|h| {
-                    h.certification.is_none() || h.imdb_rating.is_none() || h.logo.is_none()
+                    h.certification.is_none()
+                        || h.imdb_rating.is_none()
+                        || h.logo.as_deref().is_none_or(|s| s.trim().is_empty() || !drawable_logo(s))
                 });
                 let cached = if needs_backfill {
                     match self.metas.get(&type_, &canon_id) {
@@ -8184,7 +8483,8 @@ impl Shim {
                             let h = cached.header.as_ref().expect("needs_backfill implies a header");
                             (h.certification.is_none() && m.certification.is_some())
                                 || (h.imdb_rating.is_none() && m.imdb_rating.is_some())
-                                || (h.logo.is_none() && m.logo.as_ref().is_some_and(|s| !s.is_empty()))
+                                || (h.logo.as_deref().is_none_or(|s| s.trim().is_empty() || !drawable_logo(s))
+                                    && m.logo.as_deref().is_some_and(|s| !s.trim().is_empty() && drawable_logo(s)))
                         } => {
                             let mut fixed = (*cached).clone();
                             if let Some(hd) = &mut fixed.header {
@@ -8194,8 +8494,10 @@ impl Shim {
                                 if hd.imdb_rating.is_none() {
                                     hd.imdb_rating = m.imdb_rating.clone();
                                 }
-                                if hd.logo.is_none() {
-                                    hd.logo = m.logo.clone();
+                                // Same rule as `backfill_header_from_cached_meta`: an undrawable
+                                // logo reads as missing, and only a drawable one may replace it.
+                                if hd.logo.as_deref().is_none_or(|s| s.trim().is_empty() || !drawable_logo(s)) {
+                                    hd.logo = m.logo.clone().filter(|s| !s.trim().is_empty() && drawable_logo(s));
                                 }
                             }
                             self.enrich.insert(&type_, &canon_id, fixed.clone());
@@ -9626,7 +9928,7 @@ impl Shim {
             let header_missing_logo = e
                 .header
                 .as_ref()
-                .is_some_and(|h| h.logo.as_ref().is_none_or(|s| s.trim().is_empty()));
+                .is_some_and(|h| h.logo.as_deref().is_none_or(|s| s.trim().is_empty() || !drawable_logo(s)));
             if header_missing_logo {
                 if let Some(logo) = &incoming_logo {
                     let mut healed = (**e).clone();
@@ -9700,7 +10002,7 @@ impl Shim {
             let header_missing_logo = e
                 .header
                 .as_ref()
-                .is_some_and(|h| h.logo.as_ref().is_none_or(|s| s.trim().is_empty()));
+                .is_some_and(|h| h.logo.as_deref().is_none_or(|s| s.trim().is_empty() || !drawable_logo(s)));
             if header_missing_logo {
                 if let Some(logo) = &incoming_logo {
                     let mut healed = (*e).clone();
@@ -9846,7 +10148,7 @@ impl Shim {
             description: header.overview.clone(),
             release_info: header.release_date.clone(),
             genres: header.genres.clone(),
-            logo: header.logo.clone(),
+            logo: header.logo.clone().filter(|s| !s.trim().is_empty() && drawable_logo(s)),
             imdb_rating: header.imdb_rating.clone(),
             certification: header.certification.clone(),
             ..MetaPreview::default()
@@ -9882,7 +10184,7 @@ impl Shim {
             description: header.overview.clone(),
             release_info: header.release_date.clone(),
             genres: header.genres.clone(),
-            logo: header.logo.clone(),
+            logo: header.logo.clone().filter(|s| !s.trim().is_empty() && drawable_logo(s)),
             imdb_rating: header.imdb_rating.clone(),
             certification: header.certification.clone(),
             ..MetaPreview::default()
@@ -10539,7 +10841,7 @@ impl Shim {
         // The show's logo rides the episode snapshot: this row is stored whole as the
         // Continue Watching card, and a deck card's title art is baked from the show's
         // clearLogo (see `continue_rows`), so a snapshot without it could never grow one.
-        if let Some(logo) = m.logo.as_deref().filter(|logo| !logo.is_empty()) {
+        if let Some(logo) = m.logo.as_deref().filter(|logo| drawable_logo(logo)) {
             row["clearLogo"] = json!(logo);
         }
         if let Some(d) = date_of(v.released.as_deref()) {
@@ -10610,7 +10912,9 @@ impl Shim {
                     // answers with a meta id different from the one asked for.
                     "thumb" => field(Some(self.poster_url(&type_, &m.id, m.poster.as_deref()))),
                     "art" => field(Some(m.background.clone().unwrap_or_default())),
-                    "clearLogo" => field(m.logo.clone()),
+                    // `/photo` must not hand the decoder a format it cannot read (see
+                    // `drawable_logo`): an SVG reads exactly like an absent logo here.
+                    "clearLogo" => field(m.logo.clone().filter(|logo| drawable_logo(logo))),
                     _ => None,
                 })
             }
@@ -10645,7 +10949,7 @@ impl Shim {
                             .unwrap_or_default(),
                     )),
                     "art" => field(Some(m.background.clone().unwrap_or_default())),
-                    "clearLogo" => field(m.logo.clone()),
+                    "clearLogo" => field(m.logo.clone().filter(|logo| drawable_logo(logo))),
                     _ => None,
                 })
             }
@@ -11535,7 +11839,7 @@ impl Shim {
             rec.header
                 .as_ref()
                 .and_then(|h| h.logo.clone())
-                .filter(|s| !s.trim().is_empty())
+                .filter(|s| !s.trim().is_empty() && drawable_logo(s))
         };
         if let Some(id) = rk.synthetic_show_tmdb_id() {
             let rec = self.canonical_record("series", id)?;
@@ -11633,10 +11937,14 @@ impl Shim {
             None => None,
         };
         let source = |on_row: &str, on_meta: Option<&str>| {
+            let usable = |url: &&str| {
+                !url.trim().is_empty() && url.starts_with("http") && drawable_logo(url)
+            };
+            // Filter each SOURCE, not the winner: a vector meta logo must fall through to the
+            // row's raster (or the header) instead of being picked and then discarded.
             on_meta
-                .filter(|url| !url.is_empty())
-                .or(Some(on_row).filter(|url| !url.is_empty()))
-                .filter(|url| url.starts_with("http"))
+                .filter(usable)
+                .or(Some(on_row).filter(usable))
                 .map(str::to_string)
         };
         let art = source(
@@ -11661,21 +11969,26 @@ impl Shim {
         } else {
             from_meta_row.or_else(header_logo)
         };
-        if art.is_none() && logo.is_none() {
-            return;
-        }
         let mut images = Vec::new();
         if let Some(art) = &art {
             let path = format!("/library/metadata/{title_rk}/art/{}", fnv1a(art));
             images.push(json!({"type": "background", "url": path}));
             row["art"] = json!(path);
+        } else {
+            // No drawable source won: a stale snapshot's vector backdrop must not keep
+            // claiming an image the app can never decode.
+            drop_undrawable_art(row, "art");
         }
         if let Some(logo) = &logo {
             let path = format!("/library/metadata/{title_rk}/clearLogo/{}", fnv1a(logo));
             images.push(json!({"type": "clearLogo", "url": path}));
             row["clearLogo"] = json!(path);
+        } else {
+            drop_undrawable_art(row, "clearLogo");
         }
-        row["Image"] = json!(images);
+        if !images.is_empty() {
+            row["Image"] = json!(images);
+        }
     }
 
     /// Stamp every item row nested anywhere in `value` — a hub list, a children list, a detail read
@@ -14436,6 +14749,13 @@ impl Shim {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Response::not_found();
         }
+        // The last gate before bytes leave: a vector wordmark can still arrive from a stale
+        // Continue Watching snapshot, an addon meta or a caller-supplied URL. The app's decoder
+        // ships JPEG/PNG/WebP only, so serving an SVG is a guaranteed decode failure — an honest
+        // 404 (the settled-miss class) beats a fetch the hero cannot draw.
+        if !drawable_logo(url) {
+            return Response::not_found();
+        }
         // Logos are served exactly as they came: the app sizes and windows the mark by
         // its ink box (found on its poster worker, `Derive::INK` + `hero_logo::fit_ink`),
         // so there is no crop, re-encode or baked crop cache on this route any more.
@@ -14449,7 +14769,12 @@ impl Shim {
             .unwrap_or_else(|e| e.into_inner())
             .get(url)
             .cloned();
-        let urls = photo_candidates(sized, url, fallback, box_width);
+        // Fallback candidates (a provider's original poster) are tried after the primary, so
+        // they take the same format gate: a vector candidate is never fetched.
+        let urls: Vec<String> = photo_candidates(sized, url, fallback, box_width)
+            .into_iter()
+            .filter(|candidate| drawable_logo(candidate))
+            .collect();
         let mut status = 502;
         for url in urls {
             if let Some(r) = plx_net::net::request(
@@ -18004,6 +18329,29 @@ mod playback_regressions {
         out
     }
 
+    /// A vector wordmark must never leave `/photo`: the poster decoder ships JPEG/PNG/WebP only, so
+    /// the honest answer is the settled-miss class rather than bytes the hero cannot draw. This is
+    /// the last gate — a stale Continue Watching snapshot, an addon meta or a caller-supplied URL
+    /// can still name an SVG after every row builder has filtered.
+    #[test]
+    fn the_photo_route_refuses_a_vector_wordmark() {
+        let shim = Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default());
+        let ask = |url: &str| Request {
+            method: "GET".into(),
+            path: "/photo/:/transcode".into(),
+            query: HashMap::from([("url".into(), url.to_string())]),
+            headers: HashMap::new(),
+            body: vec![],
+        };
+        for url in [
+            "https://image.tmdb.org/t/p/w500/wordmark.svg",
+            "https://image.tmdb.org/t/p/w500/WORDMARK.SVG?x=1",
+            "https://cdn.example/animated.gif",
+        ] {
+            assert_eq!(shim.photo(&ask(url)).status, 404, "{url} must not be served");
+        }
+    }
+
     /// **The `photo` route serves a clearLogo exactly as it came** — the app never asks
     /// for a logo by CDN URL, it asks for `/library/metadata/{rk}/clearLogo`, and that is
     /// the path this route sees. The ink sizing/windowing happens app-side on the poster
@@ -21368,6 +21716,55 @@ mod my_list_removal_tests {
 #[cfg(test)]
 mod continue_watching_paging_tests {
     use super::*;
+
+    /// A vector meta logo must not shadow the row's raster: the stamp names the PNG, never an SVG
+    /// that was picked first and then discarded.
+    #[test]
+    fn a_vector_meta_logo_does_not_starve_the_rows_raster() {
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
+        shim.metas.insert(
+            "movie",
+            "tt1",
+            Arc::new(Meta {
+                id: "tt1".into(),
+                type_: "movie".into(),
+                name: "A".into(),
+                logo: Some("https://cdn.example/vector.svg".into()),
+                ..Default::default()
+            }),
+        );
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1".into(),
+        });
+        let mut row = json!({
+            "ratingKey": rk.to_string(),
+            "clearLogo": "https://cdn.example/raster.png",
+        });
+        shim.speak_pms_art(&mut row, rk);
+        let want = format!("/library/metadata/{rk}/clearLogo/{}", fnv1a("https://cdn.example/raster.png"));
+        assert_eq!(row["clearLogo"].as_str(), Some(want.as_str()), "{row}");
+    }
+
+    /// A snapshot that claims a vector wordmark or backdrop with no drawable source left: the
+    /// field is dropped, so the app draws text instead of fetching bytes it cannot decode.
+    #[test]
+    fn a_stale_vector_snapshot_field_is_dropped() {
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt2".into(),
+        });
+        let mut row = json!({
+            "ratingKey": rk.to_string(),
+            "clearLogo": "https://cdn.example/vector.svg",
+            "art": "https://cdn.example/vector.svg",
+        });
+        shim.speak_pms_art(&mut row, rk);
+        assert!(row.get("clearLogo").is_none(), "{row}");
+        assert!(row.get("art").is_none(), "{row}");
+        assert!(row.get("Image").is_none(), "{row}");
+    }
 
     fn request(path: &str, query: &[(&str, &str)]) -> Request {
         Request {

@@ -275,7 +275,17 @@ impl Worker {
             if blank_opt(meta.background.as_ref()) && !blank_opt(rated.background.as_ref()) {
                 meta.background.clone_from(&rated.background);
             }
-            if blank_opt(meta.logo.as_ref()) && !blank_opt(rated.logo.as_ref()) {
+            // The merge must not copy a vector wordmark into the cache: the poster decoder is
+            // raster-only, and a stored SVG would read as a wordmark to `enrich_appends` (see
+            // `crate::shim_pms::drawable_logo`). The base-side test is drawable-aware too, so a
+            // provider's raster heals a cache entry an older writer poisoned with an SVG.
+            let base_logo_missing = meta
+                .logo
+                .as_deref()
+                .is_none_or(|logo| logo.trim().is_empty() || !crate::shim_pms::drawable_logo(logo));
+            if base_logo_missing
+                && rated.logo.as_deref().is_some_and(crate::shim_pms::drawable_logo)
+            {
                 meta.logo.clone_from(&rated.logo);
             }
             if blank_opt(meta.description.as_ref()) && !blank_opt(rated.description.as_ref()) {

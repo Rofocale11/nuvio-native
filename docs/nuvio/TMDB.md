@@ -151,7 +151,10 @@ cached) and the durable `IMDB_TMDB` table are those two directions, not a poster
 detail rows (`shim_pms.rs:5580-5585`, `:5639-5644` via `tmdb_image`/`tmdb_logo` at `:947-967`), with
 one fallback: when TMDB names no logo, a synthetic row draws the same title's addon-meta wordmark
 instead of omitting `clearLogo`; enrichment never overwrites a real row's artwork
-(`:4174-4268`). `UltraBlurColors` is derived from
+(`:4174-4268`). A vector (`.svg`) wordmark is not a candidate on either side: the app's decoder
+is raster-only, so `tmdb_logo` (and every later serve/backfill decision, `drawable_logo`) skips
+the vectors TMDB often lists first and takes the raster, or the addon's raster logo.
+`UltraBlurColors` is derived from
 the poster actually chosen. The complete shipped behavior, including `/photo` fallbacks and
 app-side logo ink fitting, is in `PMSSHIM.md` §7–8.
 

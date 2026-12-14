@@ -413,7 +413,11 @@ This is the actual artwork behavior in the shipped code, which is narrower than 
   (`preview_row`, `episode_row`); enrichment does not overwrite them. TMDB backdrops/logos are
   written only on **synthetic TMDB detail rows** (`tmdb_details_row`/`tmdb_show_details_row` via
   `tmdb_image`/`tmdb_logo`). There is no linear "TMDB first, then BetterPosters, then metahub"
-  selector.
+  selector. One exception is format, not source: the app's poster decoder ships JPEG/PNG/WebP
+  only, so a vector (`.svg`) wordmark is treated as absent at row build, in the TMDB logo pick,
+  in the enrichment backfill and at `/photo` (`drawable_logo`), and the title's raster wordmark
+  replaces it when any source has one. TMDB lists a vector ahead of the PNG on many films, which
+  is why this rule exists.
 - **The two surfaces a viewer names the same title across name ONE art identity.** A Continue
   Watching row and a single-key `/library/metadata/{rk}` response are stamped, response copy only,
   by `speak_pms_art`: `art`/`clearLogo`/`Image[]` become
