@@ -240,6 +240,26 @@ DEFAULT_MOCK_ARGS = ["--movies", "300", "--shows", "12", "--home-hubs", "41",
                      "--section-hubs", "2", "--cw-art-fixture", "--sources", "8"]
 
 
+def gate_scene(scene: dict) -> bool:
+    """Whether a scene belongs in `make check-scenes` (`--gate`).
+
+    The gate must be decidable from the tree alone: a scene that needs the optional host torrent
+    engine, a downloaded fixture MP4 or a frame-rate reading either skips on a machine that lacks
+    the piece or fails for a reason the change under test cannot cause. Everything else — the
+    behavior scenes whose pass evidence is a log line or an a11y id — is a gate.
+    """
+    if not scene.get("behavior"):
+        return False
+    if scene.get("host_engine"):
+        return False
+    if scene.get("loop_floor") is not None or scene.get("fps_floor") is not None:
+        return False
+    if any(a == "--media" or "@FIXTURE_MEDIA@" in a for a in scene.get("mock_addon_args") or []):
+        return False
+    return bool(scene.get("expect_lines") or scene.get("expect_regex")
+                or scene.get("expect_absent") or scene.get("a11y_checks"))
+
+
 def run_scene(tv, scene: dict, scenes_path: Path, addons: Path | None, *,
               timeout: int, max_run_s: float, pms_port: int = 32400,
               fast: float = 1.0, local: bool = True) -> tuple[bool, str, str | None]:
@@ -364,7 +384,17 @@ def main(argv: list[str] | None = None) -> int:
                         help="parallel sealed boots (default 1; >1 makes host fps numbers noisy)")
     parser.add_argument("--fast", type=float, default=None,
                         help="multiply settle/key-gap/run windows (e.g. 0.5 for a quick pass)")
+    parser.add_argument("--gate", action="store_true",
+                        help="the `make check-scenes` subset: behavior scenes that need no host "
+                             "engine, no fixture MP4 and no fps reading")
     args = parser.parse_args(argv)
+    if args.gate:
+        # A gate that needs an optional local build (the host engine), a media fixture or a
+        # frame-rate reading is not a gate: it either skips silently on a machine that lacks the
+        # piece or fails for a reason the change under test cannot cause. `--quick` unless told.
+        args.jobs = args.jobs if args.jobs is not None else 2
+        args.fast = args.fast if args.fast is not None else 0.5
+
     if args.quick:
         args.jobs = args.jobs if args.jobs is not None else 3
         args.fast = args.fast if args.fast is not None else 0.5
@@ -382,6 +412,13 @@ def main(argv: list[str] | None = None) -> int:
         if not scenes:
             print(f"nuvio-sim-scenes: no scene named {args.scene!r}", file=sys.stderr)
             return 2
+    if args.gate:
+        scenes = [s for s in scenes if gate_scene(s)]
+        if not scenes:
+            print("nuvio-sim-scenes: --gate selected no scene", file=sys.stderr)
+            return 2
+        print(f"nuvio-sim-scenes: gate — {len(scenes)} behavior scenes, no host engine, "
+              "no fixture media, no fps floor", flush=True)
     # Each parallel boot needs its own PMS port: the shim binds the argv port, so two sims on
     # 32400 would fight over the socket. Addon and TMDB fixtures already take free loopback ports.
     used_ports: set[int] = set()

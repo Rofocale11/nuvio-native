@@ -250,6 +250,63 @@ pub(crate) fn pickuser_index() -> Option<usize> {
     plx_base::devtrig::read("pickuser").and_then(|s| s.parse().ok())
 }
 
+/// `/tmp/plxnative-nuvioaccount[=<profile name>]` — seed a synthetic signed-in account for a
+/// sealed boot.
+///
+/// Fork Nuvio: the per-profile Settings surfaces are read-only while nobody is seated (Playback's
+/// rows are the seated profile's own picks) and a sealed boot has no account to seat. This reads
+/// the trigger's value as the profile's name, defaulting to `Guest`, so a host scene can drive
+/// those picks without a household account. The identity lives in memory only: the session row is
+/// never written, and the shim's own account stays signed out, so nothing account-shaped leaves
+/// the process.
+#[cfg(feature = "devtriggers")]
+pub(crate) fn seeded_account_name() -> Option<String> {
+    let raw = plx_base::devtrig::read("nuvioaccount")?;
+    let name = raw.trim();
+    Some(if name.is_empty() { "Guest".to_string() } else { name.to_string() })
+}
+
+/// Point a captured session at one synthetic profile whose server is the in-process shim, so the
+/// stored-session boot arm seats it. See [`seeded_account_name`] for what arms this.
+#[cfg(feature = "devtriggers")]
+pub(crate) fn seed_synthetic_account(
+    session: &mut plx_plex::plex::session::Session,
+    name: &str,
+    host: &str,
+    port: i32,
+    token: &str,
+) {
+    use plx_plex::plex::session::{HomeUserRef, ServerRef, UserRef};
+    const UUID: &str = "nuvio-sealed-profile";
+    let origin = plx_plex::plex::Origin::http(host, port);
+    session.account_token = "nuvio-sealed".to_string();
+    session.server = ServerRef {
+        name: "Nuvio".to_string(),
+        address: host.to_string(),
+        port: i64::from(port),
+        token: token.to_string(),
+        tier: Some(plx_plex::plex::probe::configured_tier(host)),
+        origin_url: origin.base(),
+        ..Default::default()
+    };
+    session.user = UserRef {
+        id: 1,
+        uuid: UUID.to_string(),
+        title: name.to_string(),
+        token: token.to_string(),
+        ..Default::default()
+    };
+    // One home user: `boot_shows_picker` short-circuits at one, so the boot resumes straight into
+    // the profile instead of stopping at who's-watching.
+    session.home_users = vec![HomeUserRef {
+        id: 1,
+        uuid: UUID.to_string(),
+        title: name.to_string(),
+        admin: true,
+        ..Default::default()
+    }];
+}
+
 /// `/tmp/plxnative-logintest` — validate the plex.tv account path end to end on the device.
 pub(crate) fn arm_logintest() {
     if plx_base::devtrig::flag("logintest") {
@@ -1373,6 +1430,10 @@ pub(crate) fn settings_boot_page(target: &str) -> Option<plx_screens::family::Se
         // Fork Nuvio: Home catalogues, so the sim/TV loops can boot straight to the page
         // (its root row stands only on a signed-in root, which the sealed loops never are).
         "home-catalogues" => SettingsPage::HomeCatalogues,
+        // Fork Nuvio: the addon inventory and the profile manager, bootable for the same reason —
+        // both root rows stand only on a signed-in root, so a sealed boot cannot walk to them.
+        "addons" => SettingsPage::Addons,
+        "nuvio-profiles" => SettingsPage::NuvioProfiles,
         "under-posters" => SettingsPage::UnderPosters,
         // root → Under posters → the details picker of one kind (`SettingsPage::boot_trail`)
         "under-posters-movie" => SettingsPage::UnderPostersDetails(PosterKind::Movie),

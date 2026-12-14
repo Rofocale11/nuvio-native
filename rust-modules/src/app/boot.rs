@@ -1132,8 +1132,35 @@ pub(crate) unsafe fn construct(
         }
     });
     let dev_extras = captured_dev_sources(&dev_servers.unwrap_or_default());
+    // Fork Nuvio: `/tmp/plxnative-nuvioaccount[=<name>]` seeds a synthetic signed-in account on a
+    // sealed boot, so the per-profile Settings surfaces (Playback's picks, the profile chip) can be
+    // driven on the host at all — with nobody seated they are read-only by design. See
+    // `dev::scenarios::seed_synthetic_account`; nothing is persisted and the shim's account stays
+    // signed out, so no account request leaves the process.
+    let seeded_account = {
+        #[cfg(feature = "devtriggers")]
+        {
+            if synthetic_boot { crate::dev::scenarios::seeded_account_name() } else { None }
+        }
+        #[cfg(not(feature = "devtriggers"))]
+        {
+            None::<String>
+        }
+    };
+    #[cfg(feature = "devtriggers")]
+    let mut session = session;
+    #[cfg(feature = "devtriggers")]
+    if let Some(name) = seeded_account.as_deref() {
+        crate::dev::scenarios::seed_synthetic_account(&mut session, name, &host_s, pms_port, &dev_token);
+        log("nuvio: seeded synthetic account — Settings reads the seated profile");
+    }
     let session_init = match &initial {
         Some(initial) => initial.session.clone(),
+        // Fork Nuvio: a seeded account boots as an Account authority, so the stored-session arm
+        // below seats the profile instead of the dev bootstrap taking it to Home signed out.
+        None if synthetic_boot && seeded_account.is_some() => {
+            captured_nuvio_boot(session.clone(), dev_extras.clone())
+        }
         // Fork Nuvio: synthetic boots are deliberately DevPms boots. `captured_boot` cleans
         // the persisted credentials, so even a TV with a signed-in household account cannot leak
         // that identity into a headless run.
@@ -1197,7 +1224,7 @@ pub(crate) unsafe fn construct(
     // seated, so a Nuvio boot resumes its stored sign-in (or opens the Nuvio QR sign-in) instead.
     // A SYNTHETIC boot is the one exception: it has no account to resume, so it deliberately uses
     // the shim's dev identity to reach Home. This is the only change to the upstream boot gate.
-    } else if !dev_token.is_empty() && (!nuvio_local || synthetic_boot) {
+    } else if !dev_token.is_empty() && (!nuvio_local || synthetic_boot) && seeded_account.is_none() {
         // `Origin::http` names the assumption out loud: the host and port compiled into the
         // C shim are a plaintext address, with no scheme to read off them.
         //

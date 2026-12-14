@@ -1755,6 +1755,25 @@ check-unlocked:
 	@# `target`.
 	$(CARGO_SEED) harvest target rust-modules/target --env-var CARGO_TARGET_DIR --env-base rust-modules
 
+# `make check-scenes` — the fork's scene gate, deliberately NOT part of `make check`. It builds and
+# then drives the simulator, so it does not belong in the host unit gate (and CI runs it from the
+# macOS simulator job, which already has that binary). `tests/nuvio-fork-scenes.json` is the
+# executable inventory of fork-only behavior, and until this target it was only ever run by hand
+# (the release audit records its numbers). It runs the subset the tree can decide on its own:
+# behavior scenes whose pass evidence is a log line or an a11y id, with no host torrent engine, no
+# downloaded fixture MP4 and no frame-rate reading, because each of those is either absent on a
+# fresh clone or measures the machine rather than the change. `tools/nuvio-sim-scenes.py --gate`
+# selects them and fails the run if a scene it selected does not pass; the full set (engine, media,
+# fps) stays a hand run and a release-audit number.
+#
+# The simulator is a host build of the real app, so this target depends on it: `sim-nuvio` on
+# macOS, `sim-nuvio-linux` on Linux/WSLg (the macOS-only host FFmpeg is not staged there).
+SCENES_SIM := $(if $(filter Darwin,$(shell uname -s)),sim-nuvio,sim-nuvio-linux)
+
+.PHONY: check-scenes
+check-scenes: $(SCENES_SIM)
+	@python3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --gate
+
 # `check-cargo` is the serial union of three targets, in this order, and each is also a CI job
 # (.github/workflows/ci.yml runs them as parallel jobs on separate runners; ci/test_ci_split.py
 # pins that every cargo gate lives in exactly one of them and that CI runs each). A gate added to

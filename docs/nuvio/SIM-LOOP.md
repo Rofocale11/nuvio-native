@@ -242,10 +242,19 @@ plane or device frame rate.
 - `tests/nuvio-public-addons.json` — tracked public addon URLs.
 - `tools/nuvio-sim.py` — the one-command agent driver.
 - `tools/nuvio-sim-scenes.py` — host-first runner for the generated fork and upstream scene sets.
+  `--gate` is what `make check-scenes` runs: the behavior scenes whose evidence is a log line or an
+  a11y id, without the host engine, the fixture MP4 or an fps floor, so it is decidable on any
+  checkout that can build the simulator.
 - `tools/nuvio-fixture-addon.py` — loopback Stremio addon for checks that need a real ratingKey
   (subtitles drill-down, clear logo, resume, trailers); see `tests/nuvio-fork-scenes.json`. `--link-fault
   '^/stream/@attempts=1,kind=503,min_start=0'` fails the first stream fan-out per item so the
   detail picker's Retry row can be driven end to end (`fork-streams-retry` in the fork scenes).
   Stremio paths have no page start, so `min_start` must be 0.
-- `Makefile` — `sim-nuvio` / `sim-nuvio-linux` targets (fork-marked).
+- `Makefile` — `sim-nuvio` / `sim-nuvio-linux` targets (fork-marked). `make check-scenes` is
+  fork-owned and drives the `--gate` subset of `tests/nuvio-fork-scenes.json`.
+- `/tmp/plxnative-nuvioaccount[=<name>]` — the seed that makes a per-profile Settings scene
+  possible: a sealed boot has no account, and Playback's rows are the seated profile's own picks,
+  so without a seat the page is read-only and the Audio Conversion picker cannot open. The seed is
+  memory-only (no session row, no account request; the shim's own account stays signed out) and is
+  read by `src/dev/scenarios.rs` + the boot arm in `src/app/boot.rs`.
 - `docs/nuvio/MERGE-AUDIT.md` — exact upstream surface for this feature.

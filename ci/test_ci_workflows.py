@@ -598,6 +598,9 @@ class HostLibraryCaches(unittest.TestCase):
         # cached build of the same inputs is the same thing, and every build step is still there.
         self.assertIn("make check-ffmpeg", job_body("simulators.yml", "macos-host-tests"))
         self.assertIn("make check-ass", job_body("simulators.yml", "macos-host-tests"))
+        # `make check`'s third branch (fork scenes) needs the sim,devtriggers binary, which no Linux
+        # `make check-*` target builds: the macOS simulator job is the CI half of that gate.
+        self.assertIn("make check-scenes", job_body("simulators.yml", "macos"))
         self.assertIn("make sim-macos", job_body("simulators.yml", "macos"))
         self.assertIn("make sim-linux", job_body("simulators.yml", "linux"))
 

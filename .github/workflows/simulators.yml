@@ -234,6 +234,13 @@ jobs:
             ${{ runner.temp }}/plxnative-replay/**/process.json
           if-no-files-found: ignore
           retention-days: 7
+      - name: Fork scene gate
+        # `make check-scenes` is a target of its own, not a branch of `make check`: it builds and
+        # drives the simulator, which none of the Linux `make check-*` targets do. This job is the CI
+        # half of that gate. The gate subset excludes the host torrent engine, the downloaded fixture
+        # MP4 and every fps floor, so it needs nothing this job does not already install (SDL2, the
+        # host FFmpeg, the host libass).
+        run: make check-scenes
       - name: Launch and capture 1080p frame
         run: |
           python3 tools/sim-smoke.py \

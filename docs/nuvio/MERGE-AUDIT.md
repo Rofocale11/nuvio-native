@@ -69,6 +69,27 @@ edit carrying a `Fork Nuvio:` marker beside it:
   so the sealed sim/TV loops (whose signed-out root never shows the row) can still
   boot straight to the page.
 
+## Settings scenes (current tree)
+
+Fork work layered on the merge: the Settings surfaces that had no host pin now have scenes in
+`tests/nuvio-fork-scenes.json` (`fork-settings-home-catalogues`, `fork-settings-addons`). Two of
+the four intended surfaces — Playback's Audio Conversion picker and Who's watching? — need a
+seated profile and a roster, which the sealed loop does not have, so they are not pinned yet. The
+sealed loop reaches the other two through boot targets, because their root rows stand only on a
+signed-in root. The upstream-owned surface a merge must re-apply is one file:
+
+- `src/dev/scenarios.rs`: the `addons` and `nuvio-profiles` boot targets in `settings_boot_page`,
+  each carrying a `Fork Nuvio:` marker beside it. `nuvio-profiles` is the door an account-seeded
+  scene will use; nothing walks through it today.
+- `src/app/boot.rs`: the `/tmp/plxnative-nuvioaccount[=<name>]` seed arm — when armed on a sealed
+  boot it points the captured session at one synthetic profile whose server is the in-process shim,
+  boots as an `Account` authority, and skips the dev bootstrap so the stored-session arm seats it.
+  The per-profile Settings surfaces (Playback's picks) are read-only while nobody is seated, so
+  without this no host scene can open the Audio Conversion picker. Nothing is persisted and the
+  shim's own account stays signed out.
+- `src/dev/scenarios.rs` again: `seeded_account_name` and `seed_synthetic_account`, the two helpers
+  that arm reads.
+
 ## Settings root: library rows hidden, Account first (current tree)
 
 Fork work layered on the merge: the Settings root no longer offers Favorite libraries or
