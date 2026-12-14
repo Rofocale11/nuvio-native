@@ -857,10 +857,12 @@ impl TrailerState {
         // meta fetch, which the detail open must not pay for every trailer Part.
         let query = fallback_query();
         match self.publish_fallback(d, parent, 0, &query, candidates) {
-            Some((row, id, title)) => {
+            Some((row, id, _title)) => {
+                // The upload title is viewing content (`eventlog::scrub`); the id names the video
+                // and the parent key names the item we were asked about.
                 plx_base::eventlog::log(&format!(
                     "trailer: search fallback found a playable trailer rk={parent} \
-                     ({} metadata candidate(s) refused) — {id} \"{title}\"",
+                     ({} metadata candidate(s) refused) — {id}",
                     candidates.len()
                 ));
                 Some(row)
@@ -1324,10 +1326,12 @@ impl TrailerState {
         // The same ranked walk the autoplay tile uses, so this tile gets the
         // tallest copy among the ids it is allowed, not merely the first that
         // opens.
-        if let Some((row, id, title)) = self.publish_fallback(d, parent, index, &query, candidates) {
+        if let Some((row, id, _title)) =
+            self.publish_fallback(d, parent, index, &query, candidates)
+        {
             plx_base::eventlog::log(&format!(
                 "trailer: pressed tile {index} rk={parent} — playing the searched \
-                 copy {id} \"{title}\""
+                 copy {id}"
             ));
             return Some(row);
         }
