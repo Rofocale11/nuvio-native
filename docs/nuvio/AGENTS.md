@@ -202,7 +202,7 @@ this is only the fork- and session-specific residue.
 - `docs/nuvio/PLAYBACK.md` — probe, route and shim playback contract.
 - `docs/nuvio/PMSSHIM.md` — end-to-end shim walkthrough: boot, HTTP, identity, catalog, artwork,
   playback, trailers, store, synthetic mode, tests and open code decisions.
-- `docs/nuvio/TRAILERS.md` — trailer ids, Node decipher, MPD/Feed demux, autoplay and full-trailer
+- `docs/nuvio/TRAILERS.md` — trailer ids, innertube resolve, MPD/Feed demux, autoplay and full-trailer
   modes, and the held-play supersede rule.
 - `docs/nuvio/TORRENT-ENGINE.md` — the `libsbengine.so` / Nuvio Engine layers, budgets, stream
   resolve, warm and settings.

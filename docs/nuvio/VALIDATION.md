@@ -46,7 +46,7 @@ stable package built from `84a00aa68` was deployed with `make FLAVOR=stable RELE
 
 YouTube's anonymous age gate is permanent per id, so a title whose whole metadata trailer list is
 red-band had nothing to play. When the resolve walk refuses every metadata candidate the shim now
-searches YouTube for the title (one `youtubei/v1/search` POST through the existing Node child),
+searches YouTube for the title (one `youtubei/v1/search` POST through the innertube resolver),
 ranks the answer for what each hit is (naming the film and being a trailer first, music videos and
 scene clips last), and walks those ids through the same block map, decipher cache, quality scan and
 publish gate. Design and device log evidence: `docs/nuvio/TRAILERS.md` §§1, 8.
@@ -57,12 +57,13 @@ substitutes the restored French trailer `n_EiSpPjOFM`, chip 2 `4Ui0mBoIXig` ("Sh
 all three `http=200` and three different uploads; Irreversible chips play the 2K-restoration
 official trailer, a German dub and a 2019 trailer, all `http=200`; Jigsaw's chips all land on the
 one anonymously playable Jigsaw trailer, each `http=200` — YouTube surfaces no other Jigsaw upload,
-so the ranking cannot invent a teaser. `plx_pmsshim` 554 unit tests include the fallback walk
+so the ranking cannot invent a teaser. `plx_pmsshim`'s unit suite includes the fallback walk
 (searched id publishes, healthy title never searches, refused tile substitutes on its own key, two
 tiles keep different copies, a chip whose copy a sibling shows substitutes, a copy that another chip
 plays is reused rather than 404'd, a dead remembered substitute is replaced, a resolved-but-
 unpublishable own copy substitutes, ten gated chips reach ten searched copies, synthetic-key query).
-The child's own parser is pinned by the live runs above rather than by a stub child.
+The resolver's own payload parsing and ranking are pinned by unit fixtures plus the
+`#[ignore]`d live smoke above, not by a stub child.
 
 Device evidence, owner-run: Irreversible's two gated chips play two different videos (confirmed on
 the set), and Goodfellas' second and third chips are both refused metadata ids that each substituted

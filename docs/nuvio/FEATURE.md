@@ -110,10 +110,11 @@ decode — are named in the last section and are not counted as fork additions.
 
 - A title's detail page lists trailers from TMDB videos, with Cinemeta as fallback, as clip rows
   with deterministic DASH Part keys. No YouTube round-trip is on the detail page's critical path.
-- A short-lived Node child resolves the YouTube DASH video/audio pair; the adaptive stream is then
+- The in-process innertube resolver (through the platform's libcurl) resolves the YouTube DASH
+  video/audio pair; the adaptive stream is then
   demuxed by fork-owned Rust (`plx_nuvio_dash` and the play-feed DASH demux) from a static manifest.
   A muxed 360p row remains as fallback. An age-gated trailer cannot be played anonymously on any
-  client, so when every id a title's metadata names is refused the child searches YouTube for the
+  client, so when every id a title's metadata names is refused the resolver searches YouTube for the
   title and the walk continues over those ids — off the detail page's critical path, in the resolve
   that the preview or the press already pays.
 - Trailer results are cached with one-at-a-time eviction and a reach gate; autoplay and full-trailer
@@ -180,8 +181,8 @@ These exist to build, verify and drive the app; none of them is a product featur
 The previous fork's file described an earlier tree. The following are no longer true here:
 addon configuration in a DB8 kind via the authenticated storage helper (now one `nuvio.redb`, no
 permissions); a P2P webOS service or Node streaming server (both retired, in-process C++ engine
-only); trailer demuxing by upstream's demuxer (now fork-owned Rust, though the Node resolver for
-the YouTube pair remains); runtime knobs from `/media/developer/plxnative-fork.conf` (no longer
+only); trailer demuxing by upstream's demuxer (now fork-owned Rust, with the YouTube pair
+resolved in-process); runtime knobs from `/media/developer/plxnative-fork.conf` (no longer
 referenced); 50 MiB video / 4 MiB audio decode buffers (current engine budgets are 32 MiB window
 plus 8 MiB cache); and a Collections count with an ellipsis menu in the library header (the header
 now has a Catalogs selector, while the Collections page remains openable by command, restored view

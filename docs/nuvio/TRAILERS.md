@@ -15,7 +15,7 @@ detail open) and `docs/trailer-ux-plan.md` (the original UX investigation, not t
 ```
 TMDB videos / Cinemeta meta
   → candidate YouTube ids (shim_pms::trailer_candidates)
-  → system Node child (shim_trailer + js-service/trailer-decipher.js)
+  → in-process innertube resolver (shim_trailer::InnertubeResolver)
   → TrailerResolved: DASH video+audio pair, or 360p muxed fallback
   → [every candidate refused] → YouTube title search → new ids → same walk
   → probe + tail-reach gate (shim_pms::publish_trailer)
@@ -56,8 +56,8 @@ the enrichment-cache read is a fork edit.
 YouTube's anonymous age gate is permanent for an id — every client (VISIONOS, IOS, ANDROID, TV,
 WEB) answers `LOGIN_REQUIRED` for a red-band trailer, and no client identity changes that. The
 metadata sources name a handful of ids, so a title whose whole list is gated used to have nothing
-at all. When the resolve walk refuses **every** candidate, `TrailerState::best_row` asks the child
-for a title search (`{"search":"<title> <year> trailer"}`, the same VISIONOS innertube client, one
+at all. When the resolve walk refuses **every** candidate, `TrailerState::best_row` asks the resolver
+for a title search (the `<title> <year> trailer` query, the same VISIONOS innertube client, one
 `youtubei/v1/search` POST) and walks the answer's ids exactly like the metadata's: the block map,
 the 30-minute decipher cache, the quality scan and the publish gate all apply unchanged. Only the
 id list crosses the wire; nothing about the search result is trusted as playable.
@@ -67,13 +67,13 @@ trailer exists on YouTube under an id TMDB never listed. `TRAILER_SEARCH_TRIES =
 walk's share, and because blocked ids are filtered *before* that cap, a later attempt walks further
 down the same answer instead of re-asking a refused head.
 
-The child also returns each hit's own title: the substituted row is named with it, so two chips that
+The resolver also returns each hit's own title: the substituted row is named with it, so two chips that
 land on the same upload read as the same trailer instead of as two mysteries. And the answer is
 deduped by title, because a popular trailer appears many times as reuploads — the walk used to hand
 three Jigsaw chips three ids of one trailer. YouTube surfaces only one Jigsaw trailer, so its chips
 all substitute that one; the ranking cannot invent a teaser the search does not return.
 
-The answer is **ranked for what it is**, not for YouTube's relevance. The child sorts by tier
+The answer is **ranked for what it is**, not for YouTube's relevance. The resolver sorts by tier
 first and by quality second: a hit that names the film *and* says trailer/teaser/bande-annonce,
 then a hit that names the film, then any trailer, then neutral hits, and the music videos,
 visualizers, scene clips, recaps and reactions last. Naming the film has to outrank "is a
@@ -154,80 +154,64 @@ Part ids are bounded well below `i64::MAX` (there is a debug assertion for it).
 
 ## 3. Resolving the id (the slow half)
 
-`rust-modules/pmsshim/src/shim_trailer.rs` defines the `TrailerResolver` seam. Production uses
-`NodeTrailerResolver::default_paths()`:
+`rust-modules/pmsshim/src/shim_trailer.rs` defines the `TrailerResolver` seam. Production is
+`InnertubeResolver` (`shim_trailer/innertube.rs`), which POSTs the player API through `plx_net`
+(the platform's own libcurl):
 
-- **One persistent child.** System `/usr/bin/node` (fallback `node` on `PATH`, Node
-  16.20.2 floor) runs `js-service/trailer-decipher.js`, found beside the binary under
-  `js-service/`, primed at boot (a `{"prime":true}` request on a background thread spawns
-  the child and mints its visitor token while the viewer is still on Home) and kept for
-  the process; if the prime never ran, the first resolve spawns it lazily: line-delimited
-  JSON requests (`{"id":n,"youtubeId":…}`) each answered with one JSON line (the `id` echoed,
-  so a desync is caught), stderr log-only. The per-request budget is 10 s on the warm child
-  and 20 s for the first request after an unprimed spawn (Node boot plus the visitor probe
-  and player POST can sum past 10 s on a slow set — killing that first resolve refused a
-  fresh launch's first trailer, issue #5; a primed first click takes the warm budget — with
-  the visitor-token TTL above, a click more than 30 s after the prime (the usual case after
-  browsing Home) pays one extra probe POST inside that warm budget; if a slow network pushed
-  that past 10 s the outcome is a transient timeout and the retry respawns cold with a fresh
-  token, never a stuck state), bounded by one deadline per
-  resolve call so in-call retries cannot stack budgets. Expiry, a dead pipe or a desync
-  kills the child and the next resolve respawns it (a write to a just-died child, and a
-  failed spawn, each retry once). A spawn failure, non-zero exit, timeout or unparseable
-  answer is a transient outcome — never cached, never an error string containing a URL;
-  only the child's own `ok:false` refusal is cached. The innertube POSTs run through the
-  system curl binary (Node https only for a POST where no curl binary answered — the
-  choice is not latched for the child's life, so a boot-time exec failure cannot degrade
-  every later mint; a present-but-failing curl logs once and does not fall back):
-  measured on the dev set, URLs minted by
-  TV Node 16's TLS stack received prefix-only grants (heads served, tails 403 from any
-  fetcher) while curl-minted URLs (OpenSSL 3) served to the end — the grant keys on the
-  minting TLS fingerprint. The one-shot argv/stdin mode survives
-  for host debugging.
+- **One in-process resolve.** There is no child process to spawn, prime, kill or respawn. The
+  boot prime (`TrailerResolver::prime`) mints the visitor token on a background thread while the
+  viewer is still on Home; a resolve under the process-wide decipher gate is one player POST
+  (plus a probe POST when the token is older than its 30 s TTL), bounded by one 10 s deadline
+  per call so nothing can stack budgets. A transport failure, a timeout or an unparseable
+  answer is a transient outcome — never cached, never an error string containing a URL; only an
+  answer that parsed and refused the id is cached.
+- **The mint carries the television's TLS fingerprint.** Measured on the dev set, URLs minted by
+  Node 16's TLS stack received prefix-only grants (heads served, tails 403 from any fetcher)
+  while URLs minted through the platform's libcurl/OpenSSL were served to the end — the grant
+  keys on the minting fingerprint. `plx_net` is that same libcurl, so the full-grant path is
+  kept without the curl binary the Node child had to exec.
 - **Pacing.** A process-wide gate holds one decipher request at a time with at least 300 ms
-  between starts (the boot prime takes a gate turn like any request); holding it across the request avoids a burst of youtubei POSTs throttling
-  the TV's IP into zero formats. (Inside the child the three client attempts still start
-  together, but a ready VISIONOS dash no longer waits for the slower branches: it answers
-  after a grace race for the Android muxed attach (budget ~1.5 s measured from the resolve's
-  entry, 400 ms minimum after the VISIONOS answer) — measured on the television
-  2026-12-11, the all-branches barrier alone added up to 3.3 s to a resolve. The child's
-  life is bounded by its stdin pipe, not `PDEATHSIG`, which fires on the spawning
-  thread's death and killed it between titles.)
+  between starts (the boot prime takes a gate turn like any request); holding it across the
+  request avoids a burst of youtubei POSTs throttling the TV's IP into zero formats. The three
+  anonymous clients still run together, but a ready VISIONOS pair does not wait for the slower
+  branches: it answers after a grace race for the Android muxed attach (budget ~1.5 s measured
+  from the resolve's entry) — measured on the television 2026-12-11, the all-branches barrier
+  alone added up to 3.3 s to a resolve.
 - **Device ceilings.** `with_device_limits()` reads `plx_os::devcaps` and lists codecs in
   preference order — AV1, then VP9, then h264 — including AV1/VP9 only when that row exists;
-  h264 is always listed, last. `PLX_TRAILER_MAXH` is the highest listed decoder row clamped
-  to 1080–2160. `extract_error` and `log_excerpt` keep reasons short and URL-free.
+  h264 is always listed, last. The highest listed decoder row (clamped to 1080–2160) is the
+  rendition ceiling, so a 4K set gets 4K trailers. The publish walk is single-flight per tile
+  (one probe/tail walk, not one per caller): the detail warm, the shelf read and the player's
+  first Part request all ask for the same tile, and the duplicate walks used to contend for the
+  reach transport until a healthy pair's 3 s tail check timed out and demoted it.
 
-`js-service/trailer-decipher.js` POSTs `youtubei/v1/player` with the **VISIONOS** client and
-that visitor identity (`X-Goog-Visitor-Id`). The token comes from the player API itself: a
-no-identity POST answers `LOGIN_REQUIRED` in a few hundred bytes but its `responseContext`
-carries a fresh `visitorData`, which the child caches for `VISITOR_TTL_MS` (30 s, env
-`PLX_TRAILER_VISITOR_TTL_MS`) and refreshes on age or when a POST with it answers
-`LOGIN_REQUIRED` again. The age refresh exists because on the device (2026-12-13) a
-long-lived child's mints degraded to prefix-only grants without ever answering
-`LOGIN_REQUIRED` — every trailer failed its publish gate while teasers still played, and only
-a fresh child (app reboot, or a fresh one-shot/persistent process from a shell) served full
-tracks again. Token age is the best-supported cause (the script already warned a stale id
-degrades to 60 s), but a fresh child also reset the curl candidate latch (now removed in the
-same change), so the reboot evidence alone does not isolate the token; what proves the cure
-is a single long session, well past the previous failure onset, still publishing trailers.
-The original mint was measured on host 2026-12-11; the old whole-
-homepage fetch survives in the script only as the fallback for a response that stops carrying
-one, and the POSTs run via the system curl — a fresh handshake each; the keep-alive agent
-serves only the homepage fallback and the no-curl native fallback). That client is the one anonymous
-client measured to serve adaptive tracks to their **end**; every other anonymous client grants
-only the first 60 s. The child ranks DASH pairs by height, then HDR over SDR at equal height
-(the `qualityLabel` HDR mark, carried as `hdr` on each track and de-duped per
-codec+height+HDR so HDR twins survive), then codec preference in `PLX_TRAILER_CODECS`
-(AV1 before VP9 before h264, each only where the set can decode it), and returns the best pair
-as `video`/`audio` with the next ranked pairs as `alternates` for the shim to walk on refusal.
-The ranked list is capped at `DASH_PAIR_CAP = 4` plus the best pair of any listed codec the
-cap crowded out, so the
-walk always ends at that codec's best rendition. It ranks the original audio track (`audioIsDefault`) above untagged audio and
-auto-dubs (`isAutoDubbed` ranks last but is not excluded — it can still win when no non-dubbed
-mp4a track exists), and falls back first to IOS adaptive and then to the ANDROID muxed
-itag-18/360p file. It does not run a `signatureCipher` decipher: no measured client returns one
-that needs it. Only Node builtins (`https`, `child_process`), no npm deps, no disk write.
+The resolver POSTs `youtubei/v1/player` with the **VISIONOS** client and that visitor identity
+(`X-Goog-Visitor-Id`). The token comes from the player API itself: a no-identity POST answers
+`LOGIN_REQUIRED` in a few hundred bytes but its `responseContext` carries a fresh `visitorData`,
+which the resolver caches for `VISITOR_TTL` (30 s, env `PLX_TRAILER_VISITOR_TTL_MS`) and
+refreshes on age or when a POST with it answers `LOGIN_REQUIRED` again. The age refresh exists
+because on the device (2026-12-13) a long-lived token's mints degraded to prefix-only grants
+without ever answering `LOGIN_REQUIRED` — every trailer failed its publish gate while teasers
+still played, and only a fresh child (app reboot, or a fresh one-shot process from a shell)
+served full tracks again. Token age is the best-supported cause, but the old evidence was
+confounded with a curl candidate latch that is now gone; what proves the cure is a single long
+session, well past the previous failure onset, still publishing trailers. That VISIONOS client
+is the one anonymous client measured to serve adaptive tracks to their **end**; every other
+anonymous client grants only the first 60 s. The resolver ranks DASH pairs by height, then HDR
+over SDR at equal height (the `qualityLabel` HDR mark, de-duped per codec+height+HDR so HDR
+twins survive), then codec preference in the device table (AV1 before VP9 before h264, each
+only where the set can decode it), and returns the best pair with the next ranked pairs as
+`alternates` for the shim to walk on refusal. The ranked list is capped at `DASH_PAIRS = 4`
+plus the best pair of any listed codec the cap crowded out, so the walk always ends at that
+codec's best rendition. It ranks the original audio track (`audioIsDefault`) above untagged
+audio and auto-dubs (`isAutoDubbed` ranks last but is not excluded — it can still win when no
+non-dubbed mp4a track exists), and falls back first to IOS adaptive and then to the ANDROID
+muxed itag-18/360p file. The muxed attach is best-effort: a host check on 2026-12-14 found the
+ANDROID client answering `formats` empty (26 adaptive rows instead), so when no progressive row
+is offered, a resolve whose every DASH pair is refused ends with no trailer rather than a 360p
+fallback. The homepage fetch survives only as the fallback for a token mint that stops carrying a
+`visitorData`. It does not run a `signatureCipher` decipher: no measured client returns one that
+needs it.
 
 **Caching and age gate** (`shim_trailer::TrailerCache` / `resolve_cached`):
 
@@ -266,17 +250,16 @@ autoplay fetch at 0.3 s of hero stillness. `trailer_row` is the autoplay resolve
   counts *resolved* candidates: decipher attempts past dead ids (bot-walled `formats=0`,
   age-gated, deleted) are walked through up to `DECIPHER_TRIES = 6` attempts total, so two
   dead head ids cannot strand a title with a working trailer fifth in line. Worst case is
-  therefore ~6 sequential Node timeouts before failure — up to ~120 s in the background
-  warm thread on a fully dead shelf if every attempt paid the cold budget, usually far
-  less because protocol failures answer fast and are negative-cached 60 s (transient
-  transport failures are not cached, so a later retry re-asks); a decision waiter
-  single-flights onto the same walk and shares its outcome. Decipher stays
-  sequential behind the process-wide Node gate (concurrent requests throttle the TV IP into
-  `formats=0`).
+  therefore ~6 sequential 10 s deadlines — up to ~60 s in the background warm thread on a
+  fully dead shelf, usually far less because protocol failures answer fast and are
+  negative-cached 60 s (transient transport failures are not cached, so a later retry
+  re-asks); a decision waiter single-flights onto the same walk and shares its outcome.
+  Decipher stays sequential behind the process-wide gate (concurrent requests throttle the
+  TV IP into `formats=0`).
 - **When nothing resolved, the title is searched.** The fallback (§1) costs one
   `youtubei/v1/search` POST plus the ids it contributes — up to `TRAILER_SEARCH_TRIES` resolves,
   because it also ranks them for quality — and only a title whose metadata list
-  was already fully refused pays it. Measured on the host against the real child: 451 ms for
+  was already fully refused pays it. Measured on the host against the then-current child (2026-12-14): 451 ms for
   the search, 227 ms for the first searched id's resolve (warm child), ~0.68 s in total, after
   the ~0.44 s the gated refusal itself had already cost. It runs in the warm thread that starts
   at 0.3 s of hero stillness, so the **detail page does not wait for it**; the trailer preview
@@ -286,7 +269,7 @@ autoplay fetch at 0.3 s of hero stillness. `trailer_row` is the autoplay resolve
 - DASH candidates are sorted tallest-first (HDR breaking an equal-rung/equal-height tie when
   both candidates were resolved anyway; the ceiling early-break above is unchanged, so this
   never buys an extra resolve) and published at index 0; within one candidate the
-  child's ranked pairs are walked in order, and the first verified muxed row is the fallback
+  resolver's ranked pairs are walked in order, and the first verified muxed row is the fallback
   only when no DASH pair survives.
 
 `publish_trailer` runs two independent checks in parallel for a DASH pair:
@@ -316,7 +299,7 @@ AV1 → VP9 → h264, with every listed codec's best pair guaranteed in the walk
 muxed row publishes only when every ranked pair refused, so
 autoplay still plays at 360p rather than erroring on idx0. A muxed row itself requires
 `mp4`/`mov` + h264 + decodable AAC (`trailer_probe_ok_muxed_logged`). The URLs are never logged;
-only verdicts are (`trailer: dash pair refused itag=… height=…`). The JS child deliberately does
+only verdicts are (`trailer: dash pair refused itag=… height=…`). The resolver deliberately does
 not tail-check the pair it returns: this gate is the single verifier, so a primed resolve's
 critical path is one player POST plus this gate's parallel probe+reach (a cold or stale-token
 resolve still pays the visitor probe first, and the Android muxed attach races a ~1.5 s grace
@@ -417,7 +400,7 @@ warm revisits until the shelf landed. Each accepted preview spends one of the 10
 process-lifetime admitted Loads (raised from 14 after a device session exhausted 14
 mid-browsing and every later title blocked `BudgetSpent`; §7); 0 would spend one on every
 browsed-past hero and exhaust the budget for the run. A 1 s trial was reverted: the device log showed `preview: start`
-while the prefetch's Node decipher was still in flight, so the shorter gate only moved the wait
+while the prefetch's decipher was still in flight, so the shorter gate only moved the wait
 into `dwell_ms` and spent the Loads sooner. A later fix parks the demux on teardown instead of
 joining it on the key frame (`play-feed/src/preview_teardown.rs`, `ParkedDemux`); a reaper drains
 one parked demux per frame so a late preview cannot stall the next key press.
@@ -465,15 +448,15 @@ the observed `playing item: rk=<trailer>` followed by a 404 and fps 0 in the own
 | `MAX_TRAILERS` | 12 | shelf tiles per title |
 | `TRAILER_KEY_BASE` / span | 5B / 10B | clip key space |
 | `TRAILER_QUALITY_SCAN` | 2 | candidates resolved for the autoplay tile |
-| `DASH_PAIR_CAP` | 4 | ranked DASH pairs per resolve before the per-codec guarantee (JS child) |
+| `DASH_PAIRS` | 4 | ranked DASH pairs per resolve before the per-codec guarantee |
 | `BLOCK_TTL` | 6 h | age-gated id skipped |
 | `SEARCH_TTL` / `SEARCH_ENTRIES` | 30 min / 32 | title-search answers reused, then re-asked |
 | `TRAILER_SEARCH_TRIES` / `TRAILER_SEARCH_CANDIDATES` | 4 / 8 | searched ids one walk may resolve / ids a tile may be handed |
-| `SEARCH_IDS` (child) | 12 | ids the search answer returns, ranked and title-deduped |
+| `SEARCH_HITS` | 12 | ids the search answer returns, ranked and title-deduped |
 | `SEARCH_EMPTY_TTL` | 60 s | an empty answer is reused briefly so presses do not re-pay the POST |
 | positive / negative cache | 30 min / 60 s | 256 entries, single-flight |
-| Node request timeout / start gap | 10 s warm, 20 s unprimed-first-request / ≥300 ms | persistent child primed at boot, one request at a time, one deadline per resolve call; timeout kills + respawns |
-| `VISITOR_TTL_MS` | 30 s (env `PLX_TRAILER_VISITOR_TTL_MS`) | visitor-token cache life in the child; refreshed on age or `LOGIN_REQUIRED` (see §3) |
+| Resolve deadline / start gap | 10 s / ≥300 ms | one POST (plus a probe on a stale token), one deadline per call, one resolve at a time |
+| `VISITOR_TTL` | 30 s (env `PLX_TRAILER_VISITOR_TTL_MS`) | visitor-token cache life in the resolver; refreshed on age or `LOGIN_REQUIRED` (see §3) |
 | tail-reach probe | last 64 KiB, 3 s | both tracks in parallel |
 | `DASH_RANGE_CHUNK_BYTES` | 8 MiB | finite range size per trailer track fetch (googlevideo paces large open-ended responses to ~realtime; §5) |
 | `TRAILER_PROBE_SLOW_MS` | 3000 ms | head-probe elapsed over which a DASH pair is rate-demoted in the publish walk (§4) |
@@ -483,7 +466,7 @@ the observed `playing item: rk=<trailer>` followed by a 404 and fps 0 in the own
 | `PUBLISH_AGE_S` | 2.0 s | extra presence that alone makes a trailer warm (the publish window) |
 | `CYCLE_BUDGET` | 100 | admitted Starfish Loads per process (raised from the 14 of the source math; §6) |
 
-Useful event-log lines: `trailer: youtube ids from tmdb videos`, `trailer: node resolved`,
+Useful event-log lines: `trailer: youtube ids from tmdb videos`, `trailer: innertube resolved`,
 `trailer: youtube id is not anonymously playable`,
 `trailer: search fallback found a playable trailer` (with the upload's title),
 `trailer: pressed tile … playing the searched copy …`, `trailer: dash pair served to its end`,
@@ -498,10 +481,13 @@ preview's engine. The trailers themselves never appear in the log as URLs.
   the searched copy on its own key while a playable tile keeps its own, the answer being cached,
   and a healthy title never searching at all), DASH/muxed probe fallbacks, the ranked-pair walk
   (a refused AV1 pair demoting to VP9, every pair refused demoting to muxed), alternate
-  parsing, direct BaseURLs, cache TTLs, single-flight and the log-excerpt rules. `plx_media` pins the held-play supersede. These are
-  deterministic fakes — no YouTube or Node is contacted under `cfg(test)`.
-- The search fallback's network legs were measured on the host against the real child and the
-  real YouTube endpoint (2026-12-14): an age-gated red-band id is refused to every anonymous
+  parsing, direct BaseURLs, cache TTLs, single-flight and the ranking rules. `plx_media` pins the held-play supersede. These are
+  deterministic fakes — the suite contacts no network, and the innertube resolver's payload,
+  ranking and search functions are unit-tested from JSON fixtures. `live_innertube_smoke` is
+  `#[ignore]`d: run it by hand against the real endpoint after a payload or ranking change
+  (`cargo test -p plx_pmsshim --lib live_innertube_smoke -- --ignored --nocapture`).
+- The search fallback's network legs were measured on the host against the real YouTube
+  endpoint through the then-current Node child (2026-12-14): an age-gated red-band id is refused to every anonymous
   client (VISIONOS, IOS, ANDROID_VR, MWEB, `web_embedded` — the last two via yt-dlp 2026.12.12,
   which reports the bypass as "only the lowest tiers, only when embeddable"), while the title
   search answers and its first hit resolves to a DASH pair.
@@ -531,4 +517,4 @@ preview's engine. The trailers themselves never appear in the log as URLs.
 - **Owner-confirmed (2026-11-26):** a filmed device run of an actual trailer reaching its end at
   each rendition, and a measurement of the two-candidate quality scan's latency on the set, are
   verified. No command or log was attached to this document. VISIONOS "serves to the end" remains a
-  measured 2026-11-06 host fact recorded in the decipher script's header, not a firmware matrix.
+  measured 2026-11-06 host fact recorded in the innertube resolver's module docs, not a firmware matrix.

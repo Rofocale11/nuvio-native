@@ -737,6 +737,13 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
   `work` with the same spelling: it bounds deciphers and probes for one fallback walk, every shelf
   chip stays reachable, and the eight ids it keeps are the nearest-matching uploads of the twelve
   the search answered with.
+  Post-merge (trailer resolver port): the title-query text bound
+  (`shim_trailer/innertube.rs::clean_query`) is classed `not-a-list` — it cuts a search query to
+  120 characters before the POST and truncates no list — and the deleted
+  `shim_trailer.rs::log_excerpt` section is removed with the Node child it described.
+  The Makefile's `js-service` staging/deploy/verify lines and `js-service/trailer-decipher.js`
+  itself are deleted (no marker survives a deletion); the upstream-owned `boot.rs` comment that
+  named the removed child now carries a `Fork Nuvio:` marker.
 - `ci/module-layers.ini` — upstream-owned: `[pmsshim]` members gains `legacy` and `rating_key`
   (with the why-comment inline, which ini comments allow) because the layer gate fails a new shim
   module that is in no layer; both are pmsshim-internal modules from the quality stack (the

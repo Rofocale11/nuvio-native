@@ -748,9 +748,10 @@ pub(crate) fn stop_sbengine() {
     }
 }
 
+// Fork Nuvio: the trailer resolver is in-process, so there is no trailer child to spawn here.
 /// Start the C torrent engine on a parked thread, behind the UI, never on the boot thread and
-/// never on a controlled/replay boot. `js-service/server.js` is NOT spawned — engine only. The
-/// trailer decipher child is separate and owned by the trailer resolver.
+/// never on a controlled/replay boot. There is no Node service to spawn — engine only. The
+/// trailer resolver primes its visitor token separately, in-process.
 pub(crate) fn start_p2p_service() {
     #[cfg(all(target_os = "linux", target_arch = "arm", not(feature = "sim"), not(test)))]
     {

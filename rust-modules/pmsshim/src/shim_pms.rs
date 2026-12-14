@@ -210,7 +210,7 @@ fn insert_bounded<K, V>(
 
 
 /// How many shelf candidates the AUTOPLAY tile's quality scan may resolve
-/// before it settles. Each resolve is a paced Node spawn, so this is a budget,
+/// before it settles. Each resolve is a paced innertube call, so this is a budget,
 /// not a full ranking: TMDB commonly lists a 1080p cut first and the 4K
 /// rendition second. Every 4K trailer measured on the dev set was the first or
 /// second candidate, so two buys the quality without turning the detail open's
@@ -9121,13 +9121,12 @@ impl Shim {
         self.trailers.set_reacher(r);
     }
 
-    /// Kick off the decipher boot prime (spawn + visitor token) on a
-    /// background thread, once per process. Boot calls this right after
-    /// wiring the shim, while the viewer is still on Home; the prime
-    /// holds the decipher gate only while priming, so a trailer click
-    /// that somehow beats it queues behind the prime and then rides the
-    /// minted token. Failure is silent — the first resolve takes the
-    /// cold path as before this existed.
+    /// Kick off the decipher boot prime (visitor token) on a background
+    /// thread, once per process. Boot calls this right after wiring the shim,
+    /// while the viewer is still on Home; the prime holds the decipher gate
+    /// only while priming, so a trailer click that somehow beats it queues
+    /// behind the prime and then rides the minted token. Failure is silent —
+    /// the first resolve refreshes the token itself.
     pub fn prime_trailer_decipher(self: &Arc<Self>) {
         if self
             .trailers
@@ -9153,8 +9152,8 @@ impl Shim {
     /// Start resolving the first trailer in the background as soon as the
     /// detail shelf is served. The screen commits its fetch at `COMMIT_S` (0.3 s), and
     /// the resolve is the slow half (player call, then the publish gate's
-    /// probe + tail reach; Node spawn and the visitor token are already
-    /// primed at boot); doing it here means the player's first Part request finds
+    /// probe + tail reach; the visitor token is already primed at boot);
+    /// doing it here means the player's first Part request finds
     /// the MPD already in `trailer_dash` instead of waiting for it.
     ///
     /// Only the autoplay tile is warmed — though it may resolve several
@@ -23624,7 +23623,7 @@ mod trailer_tests {
         let clip = trailer_rk(parent);
         assert_ne!(clip, parent);
         assert_eq!(trailer_parent_rk(clip), Some(parent));
-        // Replace the Node resolver with a muxed fake and install a good prober.
+        // Replace the resolver with a muxed fake and install a good prober.
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
         shim.trailers.resolver = Box::new(FixedResolver {
             resolved: Some(muxed_resolved()),
@@ -24546,7 +24545,7 @@ mod trailer_tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0, "the shelf must not resolve");
 
-        // The player's first byte request is where the Node child runs.
+        // The player's first byte request is where the resolver runs.
         let mpd = shim.part(clip.0 * 1000 + 998);
         assert_eq!(mpd.status, 200, "the lazy resolve produced the MPD");
         assert_eq!(calls.load(Ordering::SeqCst), 1);

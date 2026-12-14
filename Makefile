@@ -1497,9 +1497,6 @@ deploy: pkg/plxnative $(FFMPEG_STAGED) $(SENTRY_NATIVE_STAMP) $(APPINFO) release
 	# television with no separate line to remember here — which is what `pkg/splash.png` needed and
 	# never got: it was staged into every `.ipk` and never scp'd by this recipe.
 	$(SCP) $(DEPLOY_FILES) tv:$(APPDIR)/
-	@# Fork Nuvio: the trailer JS children ride in the app directory's own js-service folder.
-	$(SSH) 'mkdir -p $(APPDIR)/js-service'
-	$(SCP) $(JS_SERVICE_FILES) tv:$(APPDIR)/js-service/
 	@# Fork Nuvio: the C engine sits beside the binary. Absent means torrents unavailable.
 	@if [ -f "$(SBENGINE_SO)" ]; then $(SCP) "$(SBENGINE_SO)" tv:$(APPDIR)/libsbengine.so; \
 	 elif [ -f "$(SBENGINE_SO_ALT)" ]; then $(SCP) "$(SBENGINE_SO_ALT)" tv:$(APPDIR)/libsbengine.so; \
@@ -1534,14 +1531,13 @@ deploy: pkg/plxnative $(FFMPEG_STAGED) $(SENTRY_NATIVE_STAMP) $(APPINFO) release
 # the crash handler and the FFmpeg libraries take their own path to the device above and are just
 # as capable of silently drifting, so they are verified too.
 VERIFY_FILES = pkg/plxnative $(SENTRY_HANDLER) $(FFMPEG_STAGED) $(DEPLOY_FILES) \
-               $(SUBS_FONT_FILES) $(JS_SERVICE_FILES) $(SBENGINE_STAGED) $(if $(LAB),pkg/lab.json,)
+               $(SUBS_FONT_FILES) $(SBENGINE_STAGED) $(if $(LAB),pkg/lab.json,)
 verify-deploy: tv-lock-require
 	@echo "verify-deploy: comparing $(words $(VERIFY_FILES)) files against $(APPID) [$(FLAVOR)]"
 	@# Fork Nuvio: libsbengine.so is in VERIFY_FILES but must stay in the main md5sum group —
 	@# filtering it out here left no group that hashed it, so deploy always failed with
 	@# "libsbengine.so: MISSING" even after a correct copy. The engine lands in APPDIR itself.
-	@$(SSH) 'cd $(APPDIR) && md5sum $(notdir $(filter-out $(SUBS_FONT_FILES) $(JS_SERVICE_FILES),$(VERIFY_FILES))) 2>&1; \
-	         cd $(APPDIR)/js-service && md5sum $(notdir $(JS_SERVICE_FILES)) 2>&1; \
+	@$(SSH) 'cd $(APPDIR) && md5sum $(notdir $(filter-out $(SUBS_FONT_FILES),$(VERIFY_FILES))) 2>&1; \
 	         cd $(APPDIR)/$(SUBS_FONT_DIR) && md5sum $(notdir $(SUBS_FONT_FILES)) 2>&1' | \
 	  python3 ci/verify-deploy.py $(VERIFY_FILES)
 
@@ -2279,10 +2275,6 @@ IPK         := pkg/$(APPID)_$(IPK_VERSION)_arm.ipk
 # equals the staged `appinfo.json`'s `id`.
 STAGE       := ipkroot/data/usr/palm/applications/$(APPID)
 
-# Fork Nuvio: the trailer decipher/proxy children run under system Node, spawned per-resolve
-# from `paths::app_dir()/js-service`. The P2P `server.js` is retired — the in-process C engine is
-# the only streaming path. Trailer JS stays because the trailer resolver still needs it.
-JS_SERVICE_FILES = js-service/trailer-decipher.js
 # Fork Nuvio: libsbengine.so is a CMake artifact beside the binary, dlopened by
 # `plx_stremio::sbengine`. Missing is not a build error; it means torrents are unavailable.
 SBENGINE_SO ?= build/sbengine/libsbengine.so
@@ -2389,9 +2381,7 @@ ipk: pkg/plxnative $(APPINFO) release-guard
 	cp $(APP_FILES) $(STAGE)/
 	mkdir -p $(STAGE)/$(SUBS_FONT_DIR) && cp $(SUBS_FONT_FILES) $(STAGE)/$(SUBS_FONT_DIR)/
 	cp $(LICENSE_FILES) $(STAGE)/licenses/
-	@# Fork Nuvio: trailer JS children and the C engine are payload of the app directory.
-	@mkdir -p $(STAGE)/js-service
-	cp $(JS_SERVICE_FILES) $(STAGE)/js-service/
+	@# Fork Nuvio: the C engine is payload of the app directory.
 	@if [ -f "$(SBENGINE_SO)" ]; then cp "$(SBENGINE_SO)" "$(STAGE)/libsbengine.so"; \
 	 elif [ -f "$(SBENGINE_SO_ALT)" ]; then cp "$(SBENGINE_SO_ALT)" "$(STAGE)/libsbengine.so"; \
 	 else echo "note: libsbengine.so not built — the package has no torrent engine"; fi
