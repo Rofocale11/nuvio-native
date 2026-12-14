@@ -62,6 +62,10 @@ Your watch progress lives in your account, so you'll pick up where you left off.
 <td align="center" width="560" style="width: 560px;"><img src="docs/nuvio/screenshot/whos-watching.png" width="560" style="width: 560px;" alt="Profile picker"><br><strong>Profiles</strong></td>
 <td align="center" width="560" style="width: 560px;"><img src="docs/nuvio/screenshot/detail-enrichment.png" width="560" style="width: 560px;" alt="Cast and extras"><br><strong>Cast &amp; extras</strong></td>
 </tr>
+<tr>
+<td align="center" width="560" style="width: 560px;"><img src="docs/nuvio/screenshot/settings.png" width="560" style="width: 560px;" alt="Settings"><br><strong>Settings</strong></td>
+<td align="center" width="560" style="width: 560px;"><img src="docs/nuvio/screenshot/search.png?v=2" width="560" style="width: 560px;" alt="Search"><br><strong>Search</strong></td>
+</tr>
 </table>
 
 Screenshots from the stable app on an LG webOS TV with real addon data. Posters and clips belong
