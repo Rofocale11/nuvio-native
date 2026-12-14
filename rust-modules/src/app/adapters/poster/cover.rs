@@ -39,6 +39,13 @@ use plx_plex::plex::ArtFetch;
 /// it changes meaning.
 pub(super) const COVER_KIND: &str = "cover.1";
 /// The kind of the sibling "this title has no cover" marker.
+// Fork Nuvio: both kinds stay at .1, reset for the fork's covers: the shim now answers the
+// cover read (its PostersPlus landscape `coverArt`) where it previously 404'd every read,
+// and the briefly deployed `.2` entries were wiped with the imgcache clear, so `.1` here
+// names a fresh cache on that install. On an install that never wiped, the pre-feature
+// `.1` no-cover markers resurface and suppress the new covers for at most `REFRESH_AFTER`
+// per title, after which the refresh lane rebakes them — a bounded delay the owner accepted
+// over a kind bump. Bump again, to .2, if what is stored changes meaning again.
 pub(super) const COVER_NONE_KIND: &str = "cover-none.1";
 /// The marker's body: fixed and NON-EMPTY, because the disk tier refuses an empty body
 /// (`imgcache::write_locked`).

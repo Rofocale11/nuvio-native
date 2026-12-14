@@ -6,8 +6,7 @@ use crate::rating_key::{trailer_key_parts, trailer_part_at, trailer_rk_at, Ratin
     TMDB_COLLECTION_KEY_BASE, TMDB_FALLBACK_KEY_BASE, TMDB_PERSON_KEY_BASE, TMDB_SHOW_KEY_BASE,};
 #[cfg(test)]
 use crate::shim_backend::Fetch;
-use crate::shim_backend::{Backend,CatalogInfo
-};
+use crate::shim_backend::{postersplus_landscape_url, postersplus_portrait_tmdb_url, Backend, CatalogInfo};
 use crate::shim_core::{Config, MACHINE_ID};
 use crate::shim_http::{pct_encode, Request, Response};
 use crate::shim_media::{self, Classified, SubRef, PART_STRIDE};
@@ -699,6 +698,33 @@ fn synthetic_ident(rk: RatingKey) -> Option<Ident> {
         type_: type_.into(),
         id,
     })
+}
+
+/// The 12 catalog-id bytes behind a 24-digit hex segment, or `None` for any other shape.
+fn decode_catalog_hex(seg: &str) -> Option<[u8; 12]> {
+    if seg.len() != 24 {
+        return None;
+    }
+    let mut out = [0u8; 12];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(seg.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The ratingKey a catalog hex names: `NVIO` + the key big-endian, the fork's catalog-id
+/// encoding (`plx_plex::plex::models::hex_of_rating_key`, which this crate may not name —
+/// the layer gate keeps `plx_plex` out of the shim, so the decode lives here and the
+/// Discover test pins the shape). `None` for a hex that is not one of ours.
+fn rating_key_of_catalog_hex(bytes: &[u8; 12]) -> Option<i64> {
+    if bytes[0] != b'N' || bytes[1] != b'V' || bytes[2] != b'I' || bytes[3] != b'O' {
+        return None;
+    }
+    let mut key: u64 = 0;
+    for &b in bytes.iter().skip(4) {
+        key = (key << 8) | u64::from(b);
+    }
+    Some(key as i64)
 }
 
 /// The permanent-map prefix for a kind, matching `shim_tmdb_ids`' forward-row spelling.
@@ -3732,8 +3758,8 @@ mod tmdb_metadata_tests {
         assert_eq!(related["key"], "/library/metadata/1000000603");
         assert_eq!(related["title"], "The Matrix");
         assert_eq!(
-            related["thumb"], "https://btttr.cc/poster/tmdb/poster-default/movie-603.jpg?rs=RT",
-            "the card's poster is the BetterPoster TMDB form (poster_url on the tmdb: preview id)"
+            related["thumb"], postersplus_portrait_tmdb_url("movie", "603"),
+            "the card's poster is the PostersPlus TMDB form (poster_url on the tmdb: preview id)"
         );
         assert!(
             shim.metas.get("movie", "tmdb:603").is_none(),
@@ -4203,8 +4229,8 @@ mod tmdb_metadata_tests {
         assert_eq!(fallback["year"], 2008);
         assert_eq!(
             fallback["thumb"],
-            "https://btttr.cc/poster/tmdb/poster-default/series-1396.jpg?rs=RT",
-            "the canonical show card draws the BetterPoster TMDB form"
+            postersplus_portrait_tmdb_url("series", "1396"),
+            "the canonical show card draws the PostersPlus TMDB form"
         );
 
         let details = TmdbShowDetails {
@@ -9821,7 +9847,7 @@ impl Shim {
             ..MetaPreview::default()
         };
         // `thumb` is final from `preview_row_card`: `poster_url` rewrites the
-        // `tmdb:` preview id to its BetterPoster TMDB form and registers the
+        // `tmdb:` preview id to its PostersPlus TMDB form and registers the
         // TMDB poster above as the fetch fallback.
         let mut row = self.preview_row_card(&preview, false);
         row["ratingKey"] = json!(fallback_key.to_string());
@@ -11676,31 +11702,58 @@ impl Shim {
 
     fn poster_url(&self, type_: &str, id: &str, original: Option<&str>) -> String {
         // A TMDB-identified title (a synthetic/canonical card, or a `tmdb:`
-        // catalog row) draws its BetterPoster from btttr's TMDB form: the
-        // server resolves the TMDB id to the same generated poster the IMDb
-        // form serves (byte-identical in verification), CDN-cached, so the
-        // URL is a pure string build from the id the card already carries —
-        // no IMDb pairing lookup and no network call on this path, cold or
-        // warm. The URL is therefore stable for the life of the title, and
-        // the app's URL-keyed image cache reuses the one fetched image. The
-        // addon/TMDB poster stays registered as the `/photo` fallback.
+        // catalog row) draws its poster from PostersPlus' TMDB form: the
+        // server selects artwork and metadata by the TMDB id directly (and
+        // reads the IMDb id back out of TMDB's metadata for its IMDb-keyed
+        // enrichment), so the URL is a pure string build from the id the
+        // card already carries — no IMDb pairing lookup and no network call
+        // on this path, cold or warm. The URL is therefore stable for the
+        // life of the title, and the app's URL-keyed image cache reuses the
+        // one fetched image. The addon/TMDB poster stays registered as the
+        // `/photo` fallback.
         if let Some(n) = id.strip_prefix("tmdb:").filter(|n| {
             // Canonical tmdb ids are formatted from a u64 by our builders, so
             // require exactly that shape: a round-tripping positive parse
             // rejects degenerate forms (empty, `tmdb:0`, leading zeros, a
-            // leading `+`) that would only build a btttr URL that 404s.
+            // leading `+`) that would only build a poster URL that 404s.
             matches!(n.parse::<u64>(), Ok(v) if v > 0 && v.to_string() == *n)
         }) {
-            let poster = format!(
-                "https://btttr.cc/poster/tmdb/poster-default/{}-{n}.jpg?rs=RT",
-                if is_series(type_) { "series" } else { "movie" }
-            );
+            let poster = postersplus_portrait_tmdb_url(if is_series(type_) { "series" } else { "movie" }, n);
             self.register_poster_fallback(&poster, original);
             return poster;
         }
         let poster = self.backend.poster(id, original).unwrap_or_default();
         self.register_poster_fallback(&poster, original);
         poster
+    }
+
+    /// The Discover metadata read for one catalog hex (`/library/metadata/{hex}`), answering
+    /// only the cover. In this fork the Discover base is this shim, so the poster worker's
+    /// cover bake — the Continue Watching deck's first rung, Plex's own 16:9 cover with the
+    /// title baked in — reads here. The `coverArt` it finds is the title's PostersPlus
+    /// landscape render (backdrop with the logo already composited), which is why a deck
+    /// card no longer needs the app-side stamp of clearLogo over the backdrop: that
+    /// composite stays only as the lower rung when this read or the render fails. A segment
+    /// that is not one of our NVIO hexes is not claimed (`None`) and falls through to the
+    /// numeric-key metadata route; an NVIO hex whose key names no known title answers 404,
+    /// which the worker records as a definitive no-cover for that hex.
+    fn discover_cover(&self, seg: &str) -> Option<Response> {
+        let rk = RatingKey(rating_key_of_catalog_hex(&decode_catalog_hex(seg)?)?);
+        let ident = synthetic_ident(rk).or_else(|| self.keys.ident(rk));
+        let Some(Ident::Title { type_, id }) = ident else {
+            return Some(Response::json_status(404, &container(json!({"Metadata": []}))));
+        };
+        let (type_word, plex_kind) = if is_series(&type_) { ("series", "show") } else { ("movie", "movie") };
+        let title = self.metas.get(&type_, &id).map(|m| m.name.clone()).unwrap_or_default();
+        Some(Response::json(&container(json!({
+            "Metadata": [{
+                "type": plex_kind,
+                "ratingKey": seg,
+                "guid": format!("plex://{plex_kind}/{seg}"),
+                "title": title,
+                "Image": [{"type": "coverArt", "url": postersplus_landscape_url(type_word, &id)}],
+            }]
+        }))))
     }
 
     fn continue_rows(&self, section: Option<i64>) -> Vec<Value> {
@@ -12838,6 +12891,9 @@ impl Shim {
                 self.section(req, k.parse().unwrap_or(0), rest)
             }
             (_, ["library", "metadata", rk]) => {
+                if let Some(cover) = self.discover_cover(rk) {
+                    return cover;
+                }
                 if let Some(key) = tmdb_rating_key(rk) {
                     if let Some(row) = self.item(key) {
                         return Response::json(&container(json!({"Metadata": [row]})));
@@ -18445,7 +18501,7 @@ mod playback_regressions {
         );
     }
 
-    /// Counts addon `meta` reads and rewrites `tt…` posters (BetterPosters shape), so a
+    /// Counts addon `meta` reads and rewrites `tt…` posters (PostersPlus shape), so a
     /// test can tell a title `thumb` (poster_url) from a season `thumb` (raw poster).
     struct CountingMetaBackend {
         calls: std::sync::atomic::AtomicUsize,
@@ -20055,9 +20111,9 @@ mod poster_provider_tests {
     }
 
     /// keep the old fork's poster rule intact — the provider's identity is the
-    /// item's own id. A `tt…` id gets the IMDb-form BetterPoster; a `tmdb:` id
-    /// gets the TMDB form of the same generated poster (btttr resolves the
-    /// TMDB id server-side), with the addon's poster kept as the fetch fallback.
+    /// item's own id. A `tt…` id gets the IMDb-form PostersPlus poster; a
+    /// `tmdb:` id gets the TMDB form (PostersPlus selects by TMDB id
+    /// server-side), with the addon's poster kept as the fetch fallback.
     #[test]
     fn the_items_own_id_is_the_poster_lookup_identity() {
         let backend = Arc::new(crate::shim_backend::AddonBackend::new(
@@ -20066,14 +20122,14 @@ mod poster_provider_tests {
         let shim = Shim::new(backend, Config::default());
         assert_eq!(
             shim.poster_url("movie", "tmdb:603", Some("https://addon/poster.jpg")),
-            "https://btttr.cc/poster/tmdb/poster-default/movie-603.jpg?rs=RT"
+            postersplus_portrait_tmdb_url("movie", "603")
         );
         assert_eq!(
             shim.poster_url("series", "tmdb:1399", Some("https://addon/poster.jpg")),
-            "https://btttr.cc/poster/tmdb/poster-default/series-1399.jpg?rs=RT"
+            postersplus_portrait_tmdb_url("series", "1399")
         );
         // Degenerate tmdb forms are not canonical ids: they keep the original
-        // instead of building a btttr URL that can only 404.
+        // instead of building a poster URL that can only 404.
         for degenerate in ["tmdb:0", "tmdb:0603", "tmdb:", "tmdb:603:1:1"] {
             assert_eq!(
                 shim.poster_url("movie", degenerate, Some("https://addon/poster.jpg")),
@@ -20083,16 +20139,16 @@ mod poster_provider_tests {
         }
         assert!(shim
             .poster_url("movie", "tt1254207", Some("https://addon/poster.jpg"))
-            .starts_with("https://btttr.cc/poster/imdb/poster-default/tt1254207.jpg"));
+            .starts_with("https://postersplus.cc/poster?imdb_id=tt1254207&"));
         let fallbacks = shim.handoff_state.poster_fallbacks.lock().unwrap();
         assert_eq!(
-            fallbacks.get("https://btttr.cc/poster/tmdb/poster-default/movie-603.jpg?rs=RT").map(String::as_str),
+            fallbacks.get(&postersplus_portrait_tmdb_url("movie", "603")).map(String::as_str),
             Some("https://addon/poster.jpg"),
             "the TMDB form keeps the addon's poster as its /photo fallback"
         );
     }
 
-    fn better_poster_shim() -> Arc<Shim> {
+    fn postersplus_shim() -> Arc<Shim> {
         Arc::new(Shim::new(
             Arc::new(crate::shim_backend::AddonBackend::new(
                 plx_stremio::addons::AddonSet::defaults(),
@@ -20101,12 +20157,12 @@ mod poster_provider_tests {
         ))
     }
 
-    /// Every canonical (synthetic TMDB-keyed) card draws its BetterPoster from
+    /// Every canonical (synthetic TMDB-keyed) card draws its PostersPlus poster from
     /// the TMDB form — cold, with no pairing known and no lookup made: the URL
     /// is a string build from the card's own TMDB id.
     #[test]
-    fn a_related_movie_card_draws_the_tmdb_form_betterposter_cold() {
-        let shim = better_poster_shim();
+    fn a_related_movie_card_draws_the_tmdb_form_postersplus_cold() {
+        let shim = postersplus_shim();
         let row = shim.tmdb_recommendation_row(&plx_stremio::addons_tmdb::TmdbMovie {
             id: 603,
             title: "The Matrix".into(),
@@ -20115,12 +20171,12 @@ mod poster_provider_tests {
         });
         assert_eq!(row["ratingKey"], "1000000603");
         assert_eq!(
-            row["thumb"], "https://btttr.cc/poster/tmdb/poster-default/movie-603.jpg?rs=RT",
-            "the canonical card draws the BetterPoster, not the TMDB poster: {row:?}"
+            row["thumb"], postersplus_portrait_tmdb_url("movie", "603"),
+            "the canonical card draws the PostersPlus poster, not the TMDB poster: {row:?}"
         );
         let fallbacks = shim.handoff_state.poster_fallbacks.lock().unwrap();
         assert_eq!(
-            fallbacks.get("https://btttr.cc/poster/tmdb/poster-default/movie-603.jpg?rs=RT").map(String::as_str),
+            fallbacks.get(&postersplus_portrait_tmdb_url("movie", "603")).map(String::as_str),
             Some("https://image.tmdb.org/t/p/w300/matrix.jpg"),
             "the TMDB poster is the fetch fallback"
         );
@@ -20132,7 +20188,7 @@ mod poster_provider_tests {
     /// the IMDb form.
     #[test]
     fn a_related_show_card_draws_the_tmdb_form_and_keeps_it_when_paired() {
-        let shim = better_poster_shim();
+        let shim = postersplus_shim();
         let show = plx_stremio::addons_tmdb::TmdbShow {
             id: 1399,
             name: "A Show".into(),
@@ -20142,7 +20198,7 @@ mod poster_provider_tests {
         let cold = shim.tmdb_show_recommendation_row(&show);
         assert_eq!(cold["ratingKey"], "2000001399");
         assert_eq!(
-            cold["thumb"], "https://btttr.cc/poster/tmdb/poster-default/series-1399.jpg?rs=RT"
+            cold["thumb"], postersplus_portrait_tmdb_url("series", "1399")
         );
         shim.seed_imdb_cache("series", 1399, "tt1399001");
         let warm = shim.tmdb_show_recommendation_row(&show);
@@ -20155,15 +20211,15 @@ mod poster_provider_tests {
     /// A canonical card whose TMDB answer carried no poster at all still gets
     /// a poster: the TMDB-form URL exists independently of `poster_path`.
     #[test]
-    fn a_related_card_without_a_tmdb_poster_still_draws_a_betterposter() {
-        let shim = better_poster_shim();
+    fn a_related_card_without_a_tmdb_poster_still_draws_a_postersplus_poster() {
+        let shim = postersplus_shim();
         let row = shim.tmdb_recommendation_row(&plx_stremio::addons_tmdb::TmdbMovie {
             id: 603,
             title: "The Matrix".into(),
             ..Default::default()
         });
         assert_eq!(
-            row["thumb"], "https://btttr.cc/poster/tmdb/poster-default/movie-603.jpg?rs=RT",
+            row["thumb"], postersplus_portrait_tmdb_url("movie", "603"),
             "{row:?}"
         );
     }
@@ -20171,8 +20227,8 @@ mod poster_provider_tests {
     /// The canonical detail row (built from the persisted record, whose header
     /// poster is the TMDB image) draws from the same TMDB form.
     #[test]
-    fn a_canonical_detail_row_draws_the_tmdb_form_betterposter() {
-        let shim = better_poster_shim();
+    fn a_canonical_detail_row_draws_the_tmdb_form_postersplus() {
+        let shim = postersplus_shim();
         shim.enrich.insert(
             "movie",
             "tt0133093",
@@ -20195,9 +20251,80 @@ mod poster_provider_tests {
         let rk = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
         let row = shim.synthetic_cached_row(rk, "movie", 603).expect("the canonical row");
         assert_eq!(
-            row["thumb"], "https://btttr.cc/poster/tmdb/poster-default/movie-603.jpg?rs=RT",
+            row["thumb"], postersplus_portrait_tmdb_url("movie", "603"),
             "even with the IMDb pairing known, the canonical detail poster is the stable TMDB form: {row:?}"
         );
+    }
+
+    /// The Discover cover read the Continue Watching deck's poster worker makes
+    /// (`GET /library/metadata/{hex}` on this shim) answers the title's PostersPlus
+    /// landscape as its `coverArt`, so the deck draws that render — logo already
+    /// composited — instead of the app-side backdrop+clearLogo stamp.
+    #[test]
+    fn a_discover_cover_read_answers_the_postersplus_landscape() {
+        let shim = postersplus_shim();
+        let hex_of = |rk: RatingKey| -> String {
+            // The fork's catalog-id encoding (`NVIO` + key, big-endian), spelled out here
+            // because the shim may not name the crate that defines it.
+            let mut bytes = [0u8; 12];
+            bytes[..4].copy_from_slice(b"NVIO");
+            bytes[4..].copy_from_slice(&rk.0.to_be_bytes());
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let get = |seg: &str| {
+            shim.handle(&Request {
+                method: "GET".into(),
+                path: format!("/library/metadata/{seg}"),
+                query: HashMap::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            })
+        };
+        // A canonical synthetic movie key: no keys.tsv row, resolved by synthetic_ident.
+        let movie = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let resp = get(&hex_of(movie));
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        let image = &body["MediaContainer"]["Metadata"][0]["Image"][0];
+        assert_eq!(image["type"], "coverArt");
+        assert_eq!(
+            image["url"],
+            postersplus_landscape_url("movie", "tmdb:603"),
+            "the cover is the PostersPlus landscape render for the title: {body}"
+        );
+        // A canonical synthetic show key takes the series form.
+        let show = RatingKey(TMDB_SHOW_KEY_BASE.0 + 1396);
+        let resp = get(&hex_of(show));
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(
+            body["MediaContainer"]["Metadata"][0]["Image"][0]["url"],
+            postersplus_landscape_url("series", "tmdb:1396"),
+            "a show's CW cover is the show's landscape: {body}"
+        );
+        // An NVIO hex whose key was never interned names no title: a definitive
+        // no-cover (404), not a fall-through to the numeric route's empty answer.
+        let unknown = get(&hex_of(RatingKey(999_999)));
+        assert_eq!(unknown.status, 404);
+        // Segments that are not a single NVIO hex are not claimed here at all, so the
+        // numeric/tmdb/CSV listing routes below keep their answers: a numeric key, a
+        // `tmdb:` key, a CSV batch and a non-NVIO 24-hex all fall through.
+        for seg in ["10069", "tmdb:603", "10069,10070", "000000000000000000000000"] {
+            assert!(shim.discover_cover(seg).is_none(), "{seg} is not a cover read");
+        }
+        // A handed (non-synthetic) title key resolves through the keys table to its
+        // IMDb form.
+        let handed = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt9999999".into() });
+        let resp = get(&hex_of(handed));
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(
+            body["MediaContainer"]["Metadata"][0]["Image"][0]["url"],
+            postersplus_landscape_url("movie", "tt9999999"),
+            "a handed IMDb title's cover is the IMDb-form landscape: {body}"
+        );
+        // A Season ident is not a title cover: a definitive miss, claimed as 404.
+        let season = shim.keys.key_of(&Ident::Season { series: "tt9999999".into(), n: 1 });
+        assert_eq!(shim.discover_cover(&hex_of(season)).map(|r| r.status), Some(404));
     }
 }
 
@@ -27327,7 +27454,7 @@ mod slice4_tests {
         let cards_after_first = shim.handoff_state.cards.lock().unwrap().clone();
         let fallbacks_after_first = shim.handoff_state.poster_fallbacks.lock().unwrap().clone();
         assert_eq!(cards_after_first.len(), 1);
-        assert_eq!(fallbacks_after_first.len(), 1, "the BetterPoster fallback is recorded once");
+        assert_eq!(fallbacks_after_first.len(), 1, "the PostersPlus fallback is recorded once");
 
         let again = shim.preview_row(&p);
         assert_eq!(again, row);

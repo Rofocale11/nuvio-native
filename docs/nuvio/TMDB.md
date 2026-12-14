@@ -133,10 +133,10 @@ related/collection fallback row (`tmdb_fallback_row`) may publish a TMDB `art` f
 detail-page child shelf; it is not an addon catalog row. The poster is chosen by the
 item's **own** id, not by a
 resolved IMDb id, in `poster_url(type, id, original)`: a literal `tt…` id of at least seven digits
-is rewritten by `AddonBackend::poster` to the BetterPosters IMDb-form `?rs=RT` URL, and a
+is rewritten by `AddonBackend::poster` to the PostersPlus IMDb-form portrait URL, and a
 `tmdb:<n>` id is rewritten in `poster_url` itself to the TMDB form of the same generated poster
-(`https://btttr.cc/poster/tmdb/poster-default/{movie|series}-{n}.jpg?rs=RT` — btttr resolves the
-TMDB id server-side; the bytes are identical to the IMDb form). The TMDB form is a pure string
+(`https://postersplus.cc/poster?tmdb_id={n}&type={movie|series}&…` — PostersPlus selects by
+TMDB id server-side). The TMDB form is a pure string
 build from the id the card already carries: stable for the title's life, so the URL-keyed image
 cache reuses the one fetched image, and no IMDb pairing is ever looked up for a poster. The
 original addon/TMDB poster is registered as the `/photo` fallback either way. Every other id

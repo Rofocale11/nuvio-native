@@ -36,7 +36,7 @@ Your watch progress lives in your account, so you'll pick up where you left off.
   TV, inside a bounded memory window. The stream picker shows resolution, codec, HDR, size and
   bitrate before you choose, so you know what you're getting.
 - **Detail pages with the extras.** Cast and crew, trailers, collections and person pages, with
-  TMDB metadata and BetterPosters artwork. Skip-intro and skip-credits buttons show up when
+  TMDB metadata and PostersPlus artwork. Skip-intro and skip-credits buttons show up when
   timings exist for that file. Not every title has them — when they don't, nothing is hidden
   about that.
 - **Live TV from your addons.** Channel catalogues from your addons become a Live TV lineup you
@@ -106,7 +106,7 @@ Nuvio Native is a fork of Płyń, formerly PlxNative (GPL-3.0-or-later); upstrea
 contributors.
 
 This product uses the TMDB API but is not endorsed or certified by TMDB. Posters by
-BetterPosters; Rotten Tomatoes scores come from that addon. Torrent playback is powered by
+PostersPlus. Torrent playback is powered by
 [Nuvio Engine](https://github.com/NuvioMedia/nuvio-engine) (GPL-3.0-or-later), built on
 libtorrent; third-party notices ship with each release.
 

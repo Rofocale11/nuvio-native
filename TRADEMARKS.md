@@ -42,14 +42,15 @@ software interoperates with.
 
 ## Third-party data and artwork attribution (Fork Nuvio)
 
-Nuvio Native uses The Movie Database (TMDB) API for metadata and artwork and BetterPosters
-(`btttr.cc`) for hub posters. TMDB and the TMDB logo are trademarks of The Movie Database;
-BetterPosters is a third-party Stremio addon. The app's About page carries the required notice:
+Nuvio Native uses The Movie Database (TMDB) API for metadata and artwork and PostersPlus
+(`postersplus.cc`) for hub posters. TMDB and the TMDB logo are trademarks of The Movie Database;
+PostersPlus is a third-party poster service. The app's About page carries the required notice:
 
 > This product uses the TMDB API but is not endorsed or certified by TMDB.
 
-and a link to <https://www.themoviedb.org>. Posters by BetterPosters are credited there too; Rotten
-Tomatoes scores on those posters come from that addon, not from an official Rotten Tomatoes API.
+and a link to <https://www.themoviedb.org>. Posters by PostersPlus are credited there too; a
+poster's score is that service's weighted blend of its rating sources (Letterboxd and Trakt for
+movies, Trakt and Rotten Tomatoes for TV), not any one provider's official API figure.
 
 ## Other marks
 

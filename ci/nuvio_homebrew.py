@@ -135,7 +135,7 @@ def description_html(*, version: str, tag: str, repo: str) -> str:
         "<p>Native torrent playback — an in-process C engine with a bounded 32 MiB window; no Node "
         "server and no companion service.</p>",
         "<p>Rich detail pages — cast &amp; crew, trailers, collections and person pages from TMDB, "
-        "with artwork from BetterPosters.</p>",
+        "with artwork from PostersPlus.</p>",
         "<p>Streams picker — choose the addon, then the stream, with resolution, codec, HDR, size "
         "and bitrate shown up front.</p>",
         "<p>Account features — Watchlist sync, watch progress, up to six profiles with local TV "
@@ -146,7 +146,7 @@ def description_html(*, version: str, tag: str, repo: str) -> str:
         "© Gleb Linnik and contributors.</p>",
         "<p>This product uses the TMDB API but is not endorsed or certified by TMDB. · "
         "www.themoviedb.org</p>",
-        "<p>Posters by BetterPosters (btttr.cc); Rotten Tomatoes scores come from that addon.</p>",
+        "<p>Posters by PostersPlus (postersplus.cc).</p>",
         "<p>Torrent playback is powered by Nuvio Engine (GPL-3.0-or-later), built on libtorrent; "
         "its third-party notices ship with each release.</p>",
         "<p>Independent and unofficial; not affiliated with Plex, Inc., LG Electronics Inc., "

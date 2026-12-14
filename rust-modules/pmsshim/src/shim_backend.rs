@@ -60,6 +60,78 @@ pub(crate) fn baked_meta_providers() -> [&'static str; 2] {
     [plx_stremio::addons::CINEMETA_URL, plx_stremio::addons::NUVIO_CATALOG_URL]
 }
 
+/// The public PostersPlus instance every generated poster URL points at. It needs no key in
+/// the URL (its `/server-caps` reports its own TMDB/MDBList keys set), so a URL is a pure
+/// string build from the title's id — no network call and no credential on the wire. Every
+/// render parameter below is pinned in the URL rather than left to that instance's operator
+/// settings, so the look cannot drift when the instance is reconfigured.
+pub(crate) const POSTERSPLUS_ORIGIN: &str = "https://postersplus.cc";
+
+/// The portrait render's parameter set, owner-chosen: no sash pill, Clean display mode
+/// (`rating_display_mode=2`, a regular-weight `Genre ★ score` line at the bottom), a
+/// poster-tinted fade top and bottom, the logo low (`logo_bottom_ratio=0.13`) with a strong
+/// shadow, and the weighted score — movies Letterboxd-heavy, TV Trakt/RT — rather than
+/// Rotten Tomatoes alone. Textless art with the logo composited is the default, so
+/// `textless` is not sent. The `landscape_*` parameters in the set are inert on a portrait
+/// render and are kept only because they came in with the owner's configuration.
+pub(crate) const POSTERSPLUS_PORTRAIT_PARAMS: &str = "primary_client=stremio_tv_nuvio&top_gradient=off&bottom_gradient=custom&bottom_gradient_height=0.30&bottom_gradient_opacity=0.75&top_vignette_sash_only=false&vignette_poster_color_top=true&vignette_poster_color_bottom=true&vignette_color_local=false&sash_mode=hidden&landscape_sash_mode=sash&badge_pos=top_left&fallback_to_imdb=true&rating_display_mode=2&numeric_score_y_offset=0.94&numeric_score_font_size_ratio=0.078&movie_weights=letterboxd:.99,trakt:.01&tv_weights=trakt:.8,tomatoes:.2&logo_priority=original_native&fallback_bg_style=photoreal&logo_bottom_ratio=0.13&logo_shadow=strong&landscape_sash_priority=default2,premiere@24,cancelled@25,ended@26,physical@27&badge_display_mode=0&vignette_color_style=muted&vignette_color_blur=0.10&vignette_color_lightness=0.95&vignette_color_saturation=1.4";
+
+/// The landscape render's own parameters (the `shape=landscape` switch is added by
+/// [`postersplus_landscape_url`]): the dedicated 16:9 backdrop layout, logo only — the
+/// genre/year/rating line is hidden, the bottom band is the low custom band in the muted
+/// style, and the score weights are Rotten-Tomatoes-only (`tomatoes:1`), unlike the
+/// weighted portrait. `landscape_info_scale` is inert while the line is hidden.
+pub(crate) const POSTERSPLUS_LANDSCAPE_PARAMS: &str = "movie_weights=tomatoes:1&tv_weights=tomatoes:1&landscape_sash_mode=hidden&landscape_info_scale=1.625&landscape_hide_genre=true&landscape_hide_year=true&landscape_hide_rating=true&landscape_bottom_gradient=custom&landscape_bottom_gradient_height=0.30&landscape_bottom_gradient_opacity=0.75&landscape_vignette_poster_color_bottom=true&landscape_vignette_color_blur=0.10&landscape_vignette_color_lightness=0.95&landscape_vignette_color_saturation=1.4&landscape_vignette_color_style=muted";
+
+/// The portrait URL for an IMDb id. No `type` is sent: PostersPlus resolves the id through
+/// TMDB's find and takes TMDB's type when the two disagree, so a series renders as a series
+/// without the caller (the [`Backend::poster`] seam carries no type) having to know it.
+pub(crate) fn postersplus_portrait_imdb_url(id: &str) -> String {
+    format!("{POSTERSPLUS_ORIGIN}/poster?imdb_id={id}&{POSTERSPLUS_PORTRAIT_PARAMS}")
+}
+
+/// The portrait URL for a TMDB id. `type_word` is `movie` or `series`.
+pub(crate) fn postersplus_portrait_tmdb_url(type_word: &str, tmdb_id: &str) -> String {
+    format!("{POSTERSPLUS_ORIGIN}/poster?tmdb_id={tmdb_id}&type={type_word}&{POSTERSPLUS_PORTRAIT_PARAMS}")
+}
+
+/// The landscape URL for one title id, in whichever form the caller carries it: a `tmdb:<n>`
+/// id selects by TMDB id, a literal `tt…` by IMDb id, and anything else (an anime-native or
+/// addon-scheme id) goes as PostersPlus' `stremio_id`, which unwraps the namespace itself.
+/// `type_word` is `movie` or `series`.
+pub(crate) fn postersplus_landscape_url(type_word: &str, id: &str) -> String {
+    // The TMDB form gets the same canonical-id guard as `poster_url` in shim_pms: a
+    // degenerate `tmdb:` id (empty, `0`, leading zeros) would emit a bogus `tmdb_id=`
+    // and fall through to the raw-id form below instead.
+    let canonical_tmdb = |n: &str| matches!(n.parse::<u64>(), Ok(v) if v > 0 && v.to_string() == n);
+    let identity = if let Some(n) = id.strip_prefix("tmdb:").filter(|n| canonical_tmdb(n)) {
+        format!("tmdb_id={n}")
+    } else if id.strip_prefix("tt").is_some_and(|d| d.len() >= 7 && d.bytes().all(|b| b.is_ascii_digit())) {
+        format!("imdb_id={id}")
+    } else {
+        format!("stremio_id={}", postersplus_stremio_id(id))
+    };
+    format!("{POSTERSPLUS_ORIGIN}/poster?{identity}&type={type_word}&shape=landscape&{POSTERSPLUS_LANDSCAPE_PARAMS}")
+}
+
+/// Percent-encode the query-breaking characters in a raw Stremio id (`%` first), leaving
+/// the namespace colon PostersPlus unwraps intact. An addon id carrying a raw `&`, `#`,
+/// `?` or space would otherwise corrupt the query the URL is built into.
+fn postersplus_stremio_id(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for c in id.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '&' => out.push_str("%26"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            ' ' => out.push_str("%20"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub trait Backend: Send + Sync {
     /// A fingerprint of the addon set, used only to decide whether a cache-clearing addon change
     /// actually happened. The concrete `AddonBackend` overrides this with the transport urls and
@@ -564,7 +636,7 @@ impl Backend for AddonBackend {
     }
     fn poster(&self, id: &str, original: Option<&str>) -> Option<String> {
         if id.strip_prefix("tt").is_some_and(|digits| digits.len() >= 7 && digits.bytes().all(|b| b.is_ascii_digit())) {
-            Some(format!("https://btttr.cc/poster/imdb/poster-default/{id}.jpg?rs=RT"))
+            Some(postersplus_portrait_imdb_url(id))
         } else { original.map(str::to_string) }
     }
     fn streams(&self, type_: &str, id: &str, deadline: Duration, on_batch: &mut dyn FnMut(&[Stream])) -> Vec<Stream> {
@@ -596,13 +668,51 @@ impl Backend for AddonBackend {
 mod poster_tests {
     use super::*;
     #[test]
-    fn better_posters_apply_to_titles_from_other_catalogs() {
+    fn postersplus_applies_to_titles_from_other_catalogs() {
         let backend = AddonBackend::new(plx_stremio::addons::AddonSet::defaults());
         let p = backend.poster("tt0133093", Some("https://example.invalid/original.jpg")).unwrap();
-        assert!(p.starts_with("https://btttr.cc/poster/imdb/poster-default/tt0133093.jpg"));
-        assert!(p.ends_with("rs=RT"));
+        assert_eq!(
+            p,
+            format!("https://postersplus.cc/poster?imdb_id=tt0133093&{POSTERSPLUS_PORTRAIT_PARAMS}"),
+            "the IMDb form is a pure string build on the public instance's pinned parameters"
+        );
         assert_eq!(backend.poster("tmdb:123", Some("original")), Some("original".into()));
         assert_eq!(backend.poster("tt123?credential", Some("original")), Some("original".into()));
+    }
+
+    /// The parameter sets themselves, pinned literally: the builder tests interpolate the
+    /// consts, so a typo'd parameter name or drifted value would pass them unnoticed.
+    #[test]
+    fn the_parameter_sets_are_pinned_literally() {
+        assert_eq!(
+            POSTERSPLUS_PORTRAIT_PARAMS,
+            "primary_client=stremio_tv_nuvio&top_gradient=off&bottom_gradient=custom&bottom_gradient_height=0.30&bottom_gradient_opacity=0.75&top_vignette_sash_only=false&vignette_poster_color_top=true&vignette_poster_color_bottom=true&vignette_color_local=false&sash_mode=hidden&landscape_sash_mode=sash&badge_pos=top_left&fallback_to_imdb=true&rating_display_mode=2&numeric_score_y_offset=0.94&numeric_score_font_size_ratio=0.078&movie_weights=letterboxd:.99,trakt:.01&tv_weights=trakt:.8,tomatoes:.2&logo_priority=original_native&fallback_bg_style=photoreal&logo_bottom_ratio=0.13&logo_shadow=strong&landscape_sash_priority=default2,premiere@24,cancelled@25,ended@26,physical@27&badge_display_mode=0&vignette_color_style=muted&vignette_color_blur=0.10&vignette_color_lightness=0.95&vignette_color_saturation=1.4"
+        );
+        assert_eq!(
+            POSTERSPLUS_LANDSCAPE_PARAMS,
+            "movie_weights=tomatoes:1&tv_weights=tomatoes:1&landscape_sash_mode=hidden&landscape_info_scale=1.625&landscape_hide_genre=true&landscape_hide_year=true&landscape_hide_rating=true&landscape_bottom_gradient=custom&landscape_bottom_gradient_height=0.30&landscape_bottom_gradient_opacity=0.75&landscape_vignette_poster_color_bottom=true&landscape_vignette_color_blur=0.10&landscape_vignette_color_lightness=0.95&landscape_vignette_color_saturation=1.4&landscape_vignette_color_style=muted"
+        );
+    }
+
+    #[test]
+    fn postersplus_url_builders_pin_both_shapes() {
+        assert_eq!(
+            postersplus_portrait_tmdb_url("movie", "603"),
+            format!("https://postersplus.cc/poster?tmdb_id=603&type=movie&{POSTERSPLUS_PORTRAIT_PARAMS}")
+        );
+        assert_eq!(
+            postersplus_landscape_url("movie", "tmdb:603"),
+            format!("https://postersplus.cc/poster?tmdb_id=603&type=movie&shape=landscape&{POSTERSPLUS_LANDSCAPE_PARAMS}")
+        );
+        assert_eq!(
+            postersplus_landscape_url("series", "tt0903747"),
+            format!("https://postersplus.cc/poster?imdb_id=tt0903747&type=series&shape=landscape&{POSTERSPLUS_LANDSCAPE_PARAMS}")
+        );
+        assert_eq!(
+            postersplus_landscape_url("series", "kitsu:7442"),
+            format!("https://postersplus.cc/poster?stremio_id=kitsu:7442&type=series&shape=landscape&{POSTERSPLUS_LANDSCAPE_PARAMS}"),
+            "an id in neither namespace rides as the raw Stremio id PostersPlus unwraps"
+        );
     }
 }
 

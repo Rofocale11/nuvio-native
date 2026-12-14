@@ -2191,7 +2191,7 @@ fn request_box(key: &str) -> Option<(c_int, c_int)> {
 const CAP_BOX_MAX_PX: i64 = 500 * 750;
 
 /// Fork Nuvio: downscale a decoded RGBA image in place (the old fork's `cap_dims` follow-up).
-/// Some addon CDNs (btttr.cc) answer 500×750 for a 250×375 card: 1.5 MB of RGBA, over
+/// Some addon CDNs (postersplus.cc) answer 500×750 for a 250×375 card: 1.5 MB of RGBA, over
 /// `tex::RESIDENCY_BYTES`, which makes every fast-scroll poster a solo `Residency` frame (fps
 /// 44–54 with `budget …/solo:residency` on the TV). Keeping it under the threshold leaves it an
 /// ordinary `Poster` take — no spinner, no frame stall.
@@ -2350,7 +2350,7 @@ fn poster_worker() {
                 let loaded = load_art(client, srv, &key_s, cache_gen, decode_owned_rgba);
                 raw = loaded.art.map(|(dw, dh, buf)| {
                     // Fork Nuvio: the old fork's oversized-art cap, now on owned buffers. Without
-                    // it a btttr.cc card decode is a solo `Residency` take on every fast scroll.
+                    // it a postersplus.cc card decode is a solo `Residency` take on every fast scroll.
                     match request_box(&key_s).and_then(|(bw, bh)| cap_dims(dw, dh, bw, bh)) {
                         Some((cw, ch)) => {
                             let (b, cw, ch) = downscale_owned(buf, dw, dh, cw, ch);

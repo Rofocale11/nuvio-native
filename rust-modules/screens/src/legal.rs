@@ -756,7 +756,9 @@ mod tests {
         // Nuvio account, the Stremio addons and the two artwork providers, and points at this repo.
         assert!(PRIVACY.contains("Stremio addons"));
         assert!(PRIVACY.contains("TMDB"));
-        assert!(PRIVACY.contains("BetterPosters"));
+        // Fork Nuvio: hub posters are rendered by PostersPlus now, so the policy names it
+        // where it used to name BetterPosters.
+        assert!(PRIVACY.contains("PostersPlus"));
         assert!(!PRIVACY.to_ascii_lowercase().contains("plex"), "the policy describes no Plex service");
         assert!(PRIVACY.contains("github.com/Rofocale11/nuvio-native"));
         assert!(!TRADEMARKS.contains("used under licence"));

@@ -363,6 +363,7 @@ fn the_cover_identity_carries_the_language_and_neither_a_server_nor_a_profile() 
 /// The kinds are versioned strings, pinned: a change in what is stored under them must bump them.
 #[test]
 fn the_kinds_and_the_marker_are_pinned() {
+    // Fork Nuvio: reset to .1 for the fork's covers (see cover.rs).
     assert_eq!((COVER_KIND, COVER_NONE_KIND), ("cover.1", "cover-none.1"));
     assert_eq!(NO_COVER_MARKER, b"plx-no-cover-1");
 }

@@ -82,8 +82,8 @@ conflict surface is in `MERGE-AUDIT-HISTORY.md`.
   shim carries the token but validates nothing (`shim_core.rs:26-27`; `PMSSHIM.md` §2–3).
 - Rating-source preference lives in the native canonical session record; the shim
   retains supplied IMDb and Rotten Tomatoes scores so cached details can switch
-  providers. It does not replace a missing RT detail score with IMDb. BetterPosters
-  image URLs request RT directly; these baked-in poster scores are independent of
+  providers. It does not replace a missing RT detail score with IMDb. PostersPlus
+  image URLs carry the service's weighted score; these baked-in poster scores are independent of
   the native detail-score preference. Original artwork is retained as a fetch fallback.
 - My List uses Nuvio's `sync_pull_library`, `sync_push_library_items` and
   `sync_delete_library_items` RPCs. Writes contain one title and the active profile,
@@ -226,8 +226,9 @@ sidecar:
 The opposite direction (`tmdb:<n>` → `tt…`, used by `imdb_base()` for account identity/watch mirroring
 and addon id translation, **not** for hub posters) is deliberately **not** a redb row in this tree:
 `Shim::imdb_ids` is a bounded in-memory map (512 entries, negative answers cached too). A hub row's
-poster is `poster_url(id, original)` with the item's own id; only a literal `tt…` id is rewritten to
-BetterPosters (`shim_backend.rs:158-162`, `shim_pms.rs:6386-6399`; `PMSSHIM.md` §7). See
+poster is `poster_url(type, id, original)` with the item's own id: a literal `tt…` id is rewritten to
+PostersPlus by `AddonBackend::poster`, and a `tmdb:<n>` id is rewritten to the TMDB form by
+`poster_url` itself (`shim_backend.rs`; `PMSSHIM.md` §7). See
 `ID-MANAGEMENT.md` and `TMDB.md`. The 50 MiB soft budget sheds expired and oldest cache rows only;
 `IMDB_TMDB` and the durable tables are never discarded to meet it. Meta/enrich rows carry the same
 TTL envelope as catalog/subtitle rows, so all four cache tables participate correctly in the

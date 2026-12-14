@@ -10,6 +10,34 @@ audit rotation.
 Worktree branch `merge/upstream-2026-12-07`, merge commit `efe626363`. Product-branch landing
 commit: `0cdbe4697` (the squash), with `9fb67a843` recording upstream as an ancestor.
 
+## PostersPlus posters and CW covers (current tree)
+
+Fork work layered on the merge, all in fork-owned shim code (`pmsshim/src/shim_backend.rs`,
+`pmsshim/src/shim_pms.rs`): hub/detail posters are rendered by the public PostersPlus instance
+instead of BetterPosters — `AddonBackend::poster` and `Shim::poster_url` build
+`postersplus.cc/poster` portrait URLs (IMDb and TMDB forms) with the whole BetterPosters-like
+parameter set pinned in `POSTERSPLUS_PORTRAIT_PARAMS` (owner-chosen Clean mode, weighted
+score, no sash pill, `Genre ★ score` line), and the shim answers the Discover cover read the Continue
+Watching deck's poster worker makes (`GET /library/metadata/{NVIO hex}`) with an `Image[]`
+`coverArt` entry holding the PostersPlus landscape URL, so CW cards draw that render directly
+instead of the app-side backdrop+clearLogo stamp (the composite stays as the fallback rung).
+Non-commentable fork files carrying the provider change, recorded here because they cannot
+hold a `Fork Nuvio:` marker: `nuvio-locales/brand.json` (About, privacy and trademarks credit
+in every shipped language), `TRADEMARKS.md` (attribution section), and
+`tests/nuvio-fork-scenes.json` (the S8 expected About copy and the fork inventory rows). The
+one upstream-owned surface a merge must re-apply, carrying a `Fork Nuvio:` marker:
+`screens/src/legal.rs` — the privacy test's provider assertion now expects PostersPlus; and
+`src/app/adapters/poster/cover.rs` (+ its `cover/tests.rs` pin) — `COVER_KIND`/`COVER_NONE_KIND`
+reset to `.1` for the fork's covers: the shim's previous 404 answers persisted `.1` no-cover
+markers that would suppress the new `coverArt` for up to `REFRESH_AFTER` (24 h) per title, and
+the briefly deployed `.2` entries are wiped with the owner's imgcache clear, so `.1` names a
+fresh cache on that install. On an install that never wiped, those markers resurface and delay
+the new covers by at most `REFRESH_AFTER` per title before the refresh lane rebakes them — a
+bounded delay accepted over a kind bump. (No further bump for the sash-pill removal, for the
+same wipe.) (A doubled CW baked box was tried and reverted at the owner's direction, so
+the deck bakes at the upstream 420x236 again; the baked identity names the box dims, so
+the revert needs no kind bump either.)
+
 ## Related dedup-before-cap, Cast 20, trailer kinds (current tree)
 
 Fork work layered on the merge, all in fork-owned shim code (`pmsshim/src/shim_pms.rs`,
@@ -629,8 +657,9 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
   surface ships.
 - **About attribution**: `settings.about.body` names the upstream project by its post-rename name —
   "a fork of Płyń (formerly PlxNative) under GPL-3.0-or-later" — in English, and `Płyń` in the other
-  eleven locales, which is the fork's own rule now that upstream is Płyń. The TMDB notice, the
-  BetterPosters credit and upstream's © Gleb Linnik line are unchanged.
+  eleven locales, which is the fork's own rule now that upstream is Płyń. The TMDB notice and
+  upstream's © Gleb Linnik line are unchanged; the poster credit has since moved from
+  BetterPosters to PostersPlus (see "PostersPlus posters and CW covers" above).
 - **Brand**: the transform follows upstream's rename — `brand.json` maps `plyn-tv`/`plyn`,
   `plyn.tv` and `Płyń`/`Plyn` to the fork's URLs and name, and the catalog scan fails on a
   surviving upstream brand.

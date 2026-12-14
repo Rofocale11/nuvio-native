@@ -398,21 +398,37 @@ This is the actual artwork behavior in the shipped code, which is narrower than 
 
 - A row's `thumb` is `poster_url(type, id, original)` in `shim_pms.rs`. It passes the
   item's **own** id to `Backend::poster`; `AddonBackend::poster` rewrites a literal `tt…` id
-  with at least seven digits to `https://btttr.cc/poster/imdb/poster-default/{id}.jpg?rs=RT`
-  (`shim_backend.rs:565-569`), and `poster_url` itself rewrites a `tmdb:<n>` id to the TMDB form
-  of the same generated poster, `https://btttr.cc/poster/tmdb/poster-default/{movie|series}-{n}.jpg?rs=RT`
-  — btttr resolves the TMDB id server-side (byte-identical images in verification), so a synthetic
-  related/collection/detail card's poster needs no IMDb pairing lookup and no network call to
-  build, cold or warm; the URL is stable for the title's life and the URL-keyed image cache
-  reuses the one fetched image. Every other id keeps the addon's original. Either rewrite
-  registers the original as the `/photo` fallback (`register_poster_fallback`). `imdb_base` is
-  **not** on this path. Tests: `better_posters_apply_to_titles_from_other_catalogs`
+  with at least seven digits to the PostersPlus IMDb form
+  `https://postersplus.cc/poster?imdb_id={id}&{POSTERSPLUS_PORTRAIT_PARAMS}`, and `poster_url`
+  itself rewrites a `tmdb:<n>` id to the TMDB form
+  `https://postersplus.cc/poster?tmdb_id={n}&type={movie|series}&{POSTERSPLUS_PORTRAIT_PARAMS}`
+  (`shim_backend.rs` `postersplus_portrait_*_url`) — PostersPlus selects artwork and metadata
+  by TMDB id server-side, so a synthetic related/collection/detail card's poster needs no
+  IMDb pairing lookup and no network call to build, cold or warm; the URL is stable for the
+  title's life and the URL-keyed image cache reuses the one fetched image. The parameter set
+  is pinned in the URL (owner-chosen, expanded long names: no sash pill, Clean display mode
+  with a regular-weight `Genre ★ score` line, a poster-tinted fade top and bottom, the logo
+  low with a strong shadow, and PostersPlus' weighted score — Letterboxd-heavy movies,
+  Trakt/RT TV — instead of Rotten Tomatoes alone), so the public instance's operator settings
+  cannot drift the look. Every other id keeps the
+  addon's original. Either rewrite registers the original as the `/photo` fallback
+  (`register_poster_fallback`). `imdb_base` is **not** on this path. Tests:
+  `postersplus_applies_to_titles_from_other_catalogs` and `postersplus_url_builders_pin_both_shapes`
   (`shim_backend.rs` poster tests) and `the_items_own_id_is_the_poster_lookup_identity` plus the
   canonical-card pins in `poster_provider_tests` (`shim_pms.rs`).
+- The Continue Watching deck's first art rung is the Plex cover, read from Discover — and in
+  this fork the Discover base is this shim. `discover_cover` (`shim_pms.rs`) answers
+  `GET /library/metadata/{hex}` for an NVIO catalog hex with an `Image[]` `coverArt` entry
+  holding the title's PostersPlus landscape URL (`postersplus_landscape_url` in
+  `shim_backend.rs`: the dedicated 16:9 render with the logo already composited, RT-only
+  score). A deck card therefore draws that render directly instead of the app-side stamp of
+  its clearLogo over the backdrop; the composite remains the fallback rung when the cover
+  read or the render fails. Test: `a_discover_cover_read_answers_the_postersplus_landscape`
+  (`poster_provider_tests`).
 - `art` and `clearLogo` are built from the addon's `background` and `logo` verbatim
   (`preview_row`, `episode_row`); enrichment does not overwrite them. TMDB backdrops/logos are
   written only on **synthetic TMDB detail rows** (`tmdb_details_row`/`tmdb_show_details_row` via
-  `tmdb_image`/`tmdb_logo`). There is no linear "TMDB first, then BetterPosters, then metahub"
+  `tmdb_image`/`tmdb_logo`). There is no linear "TMDB first, then PostersPlus, then metahub"
   selector. One exception is format, not source: the app's poster decoder ships JPEG/PNG/WebP
   only, so a vector (`.svg`) wordmark is treated as absent at row build, in the TMDB logo pick,
   in the enrichment backfill and at `/photo` (`drawable_logo`), and the title's raster wordmark

@@ -79,14 +79,15 @@ would re-poll forever.
 
 ## Artwork ids
 
-A row's `thumb` is `poster_url(id, original)` (`shim_pms.rs:6386-6399`): the item's **own** id is
+A row's `thumb` is `poster_url(type, id, original)` (`shim_pms.rs`): the item's **own** id is
 passed to `Backend::poster`. `AddonBackend::poster` rewrites only a literal `tt…` id with at least
-seven digits to `https://btttr.cc/poster/imdb/poster-default/{id}.jpg?rs=RT`; every other id,
-including `tmdb:<n>` and Recommended's "Streaming Catalogs" rows, keeps the addon's original poster
-(`shim_backend.rs:158-162`). `imdb_base` is not on this path; it is used for account identity/watch
-mirroring and addon id translation. Tests pin both rules:
-`better_posters_apply_to_titles_from_other_catalogs` (`shim_backend.rs:192`) and
-`the_items_own_id_is_the_poster_lookup_identity` (`shim_pms.rs:9285`).
+seven digits to the PostersPlus IMDb-form portrait URL
+(`https://postersplus.cc/poster?imdb_id={id}&…`), and `poster_url` itself rewrites a `tmdb:<n>` id
+to the PostersPlus TMDB form; every other id keeps the addon's original poster
+(`shim_backend.rs` `AddonBackend::poster`; `shim_pms.rs` `poster_url`). `imdb_base` is not on this
+path; it is used for account identity/watch mirroring and addon id translation. Tests pin both rules:
+`postersplus_applies_to_titles_from_other_catalogs` (`shim_backend.rs`) and
+`the_items_own_id_is_the_poster_lookup_identity` (`shim_pms.rs`).
 
 No TMDB image is used for a real catalog or Home hub row. Real rows publish the addon's
 `background` and `logo` as `art` and `clearLogo` (`shim_pms.rs:4077`, `:4082-4085`); TMDB

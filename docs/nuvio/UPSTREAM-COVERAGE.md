@@ -134,7 +134,7 @@ full bench window are listed as deferred.
 | `sc-s2-person` | S2: cast card opens a person page served by the shim from the local TMDB fixture. | NOT RUN |  |
 | `sc-s5-playback-pipeline` | S5: demux/framing/clock with a real ratingKey from the local addon; picture is black by design. | NOT RUN |  |
 | `sc-s6-dead-addon` | S6: one dead addon degrades gracefully; the local addon still lands a populated Home. | NOT RUN |  |
-| `sc-s8-brand-about` | S8: About page opens; copy must be read from the shot (GPL, upstream attribution, TMDB notice, BetterPosters). | NOT RUN |  |
+| `sc-s8-brand-about` | S8: About page opens; copy must be read from the shot (GPL, upstream attribution, TMDB notice, PostersPlus). | NOT RUN |  |
 | `sc-s11-p2p-gate` | S11: toggle Enable P2P off in the SAME boot, then open Sources; the toggle state and the empty-picker text must be read from sc-s11-p2p-off-1.png (log-only proof is unreliable for a visual setting). | NOT RUN |  |
 | `sc-s12-resume` | S12: stop a partial playback, back to Home, and assert the Continue Watching card; the Resume pill label must be read from the shot. | NOT RUN |  |
 | `sc-s14-logo-plot` | S14: Home hero plot and player clear logo are VISUAL pins — open sc-s14-home-hero-1.png; no log-only proof. | NOT RUN |  |
