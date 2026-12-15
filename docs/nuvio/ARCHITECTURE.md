@@ -63,17 +63,18 @@ conflict surface is in `MERGE-AUDIT-HISTORY.md`.
   `language.json`) are read once as migration sources and written into redb. DB8 records cannot
   be migrated — no helper is available to read them — so anything that lived only there starts
   fresh.
-- Torrents (`infoHash`): played through the **in-process C++ engine** (`libsbengine.so`, `dlopen`ed
-  beside the binary by `plx_stremio::sbengine`, never linked). `boot::start_p2p_service` starts it
-  on a parked thread with durable swarm state and a RAM-backed payload window; the shim resolves a
-  stream with `sbengine::resolve_stream` and serves it on the engine's own loopback Range URL.
-  When the library cannot load, torrents are unavailable — there is deliberately no Node fallback.
+- Torrents (`infoHash`): played through the **in-process seedpipe engine** (pure Rust, vendored
+  at `vendor/seedpipe`, linked into the app; `docs/nuvio/TORRENT-ENGINE.md` is the contract).
+  `boot::start_p2p_service` starts it on a parked thread with the upstream TV profile (32 MiB
+  RAM slab pool, burst off, in-memory state); the shim resolves a stream with
+  `torrentengine::resolve_stream` and serves it on the engine's own loopback Range URL. When the
+  engine cannot start, torrents are unavailable — there is deliberately no Node fallback.
   Debrid-resolved HTTP links from Torrentio/AIOStreams play directly and need no engine. Trailers
   are resolved in-process by `shim_trailer::InnertubeResolver` through the platform's libcurl;
   there is no child process, no Node dependency and no shipped JavaScript.
-  `ci/build-sbengine.sh` builds the engine (Nuvio Engine + libtorrent 2.0.12 + statically linked
-  OpenSSL 1.1.1) and the Makefile stages it in both `deploy` and the `.ipk`, where its bytes are
-  pinned by `pkg/link-evidence/<flavour>/unreceipted.sha256`.
+  The engine is ordinary Rust in the ARM staticlib — no separate `.so`, no firmware grading;
+  neither the Makefile nor the CI package workflows stage the retired `libsbengine.so`
+  any more (see TORRENT-ENGINE.md §8).
 - Release discovery permits plaintext credentials for the registered in-process shim
   only when its origin, token and machine identity match the boot registration and
   its address is literal loopback. Identity probing and authenticated library admission

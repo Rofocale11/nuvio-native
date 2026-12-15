@@ -4,7 +4,7 @@
 //! handoff is a DIFFERENT ratingKey. Ranking then runs from scratch and `shim_media::rank` floats
 //! any direct/debrid HTTP stream ahead of torrents, so a viewer who was playing a season pack can
 //! land on an unrelated (and often expired) debrid URL on the next episode — measured on the
-//! stable set as `curlio: status=404` with no `sbengine:` line at all.
+//! stable set as `curlio: status=404` with no `torrentengine:` line at all.
 //!
 //! Stremio's answer is `behaviorHints.bingeGroup`: implicitly pick the next episode's stream with
 //! the same group. This module keeps the same idea in a small in-memory map keyed by the series

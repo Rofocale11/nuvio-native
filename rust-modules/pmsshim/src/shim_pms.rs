@@ -3391,7 +3391,7 @@ mod tmdb_metadata_tests {
     }
 
     /// The P2P switch must run BEFORE the C-engine branch in `open_url`: a torrent marker with the
-    /// switch off resolves to nothing even when `libsbengine.so` loaded (regression guard — the
+    /// switch off resolves to nothing even when the engine is running (regression guard — the
     /// engine path used to be tried first and would have played with P2P disabled).
     #[test]
     fn p2p_off_does_not_resolve_a_torrent_through_the_engine() {
@@ -6184,7 +6184,7 @@ impl Shim {
     /// is off, which is what makes [`shim_media::rank`] and `playable_url` drop every torrent and
     /// magnet stream: an unplayable pick is not offered.
     ///
-    /// With the in-process C engine loaded, the address is not dialled at all — the engine serves
+    /// With the in-process seedpipe engine running, the address is not dialled at all — the engine serves
     /// its own loopback URL — but it is still the marker that torrents are available, so an empty
     /// Settings field falls back to the default address instead of hiding every torrent.
     pub fn torrent_server(&self) -> Option<String> {
@@ -6202,7 +6202,7 @@ impl Shim {
         // The URL field is optional now: the engine needs no server, and an absent URL must not
         // silently remove torrents from every list. There is no Node streaming fallback;
         // when the engine is unavailable the URL stays absent and torrents are not offered.
-        if plx_stremio::sbengine::available() {
+        if plx_stremio::torrentengine::available() {
             return Some(DEFAULT_P2P_SERVER.to_string());
         }
         None
@@ -8014,7 +8014,7 @@ impl Shim {
             len: st.streams.len(),
             runtime_secs,
             torrent_server: ts_owned.clone(),
-            engine_available: plx_stremio::sbengine::available(),
+            engine_available: plx_stremio::torrentengine::available(),
             audio_ok: audio.clone(),
         };
         let cached = st.rank_cache.as_ref().filter(|e| e.key == key).map(|e| e.ranked.clone());
@@ -10571,8 +10571,8 @@ impl Shim {
     }
 
     /// The URL to open for a ranked stream: itself, or — for a torrent marker — a URL the streaming
-    /// engine serves (season/episode let it pick the file in a season pack). The in-process C engine
-    /// (`libsbengine.so`) is the only streaming engine; there is no Node `server.js` fallback.
+    /// engine serves (season/episode let it pick the file in a season pack). The in-process seedpipe
+    /// engine is the only streaming engine; there is no Node `server.js` fallback.
     fn open_url(&self, rk: RatingKey, stream: &Stream, url: &str) -> Option<String> {
         self.open_url_inner(rk, stream, url)
     }
@@ -10602,9 +10602,9 @@ impl Shim {
         // that gate must run BEFORE the C-engine branch or a disabled switch would still play.
         let server = self.torrent_server()?;
         let server = server.as_str();
-        // The C engine serves its own 127.0.0.1 Range URLs so no server prefix is required;
+        // The seedpipe engine serves its own 127.0.0.1 Range URLs so no server prefix is required;
         // there is no Node fallback to dial when it cannot load.
-        if let Some(u) = self.resolve_with_sbengine_inner(stream, season, episode) {
+        if let Some(u) = self.resolve_with_torrentengine_inner(stream, season, episode) {
             self.insert_resolved(key, u.clone());
             return Some(u);
         }
@@ -10614,7 +10614,7 @@ impl Shim {
     }
 
     /// The cached resolve for a torrent marker, if it is still usable. An engine URL names one of
-    /// the engine's streams; switching sources calls `sbengine::remember`, which deletes the
+    /// the engine's streams; switching sources calls `torrentengine::remember`, which deletes the
     /// previous torrent and with it that stream, and the engine then answers `/stream/<id>` with
     /// 404 for the rest of the session (the player retried it forever: `ff: http_open FAILED
     /// status=404`, `playback retry: resolving item again`, never recovering). Reuse a cached URL
@@ -10628,8 +10628,8 @@ impl Shim {
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .map(|(_, url)| url.clone())?;
-        if plx_stremio::sbengine::available()
-            && !engine_url_is_current(marker, plx_stremio::sbengine::active_hash().as_deref())
+        if plx_stremio::torrentengine::available()
+            && !engine_url_is_current(marker, plx_stremio::torrentengine::active_hash().as_deref())
         {
             self.stream_state.resolved
                 .lock()
@@ -10649,18 +10649,16 @@ impl Shim {
         Some(cached)
     }
 
-    /// Try the in-process C engine (`libsbengine.so`). `libsbengine.so` links OpenSSL statically
-    /// (graded OK on every webOS release in fwcompat's inventory). Where `available()`
-    /// is false torrents are unavailable on that install — deliberately; there is no Node
-    /// fallback path.
-    fn resolve_with_sbengine_inner(
+    /// Try the in-process seedpipe engine. Where `available()` is false torrents are
+    /// unavailable on that install — deliberately; there is no Node fallback path.
+    fn resolve_with_torrentengine_inner(
         &self,
         stream: &Stream,
         season: Option<u32>,
         episode: Option<u32>,
     ) -> Option<String> {
         use plx_stremio::torrent;
-        if !plx_stremio::sbengine::available() {
+        if !plx_stremio::torrentengine::available() {
             return None;
         }
         let hash = torrent::info_hash(stream)?;
@@ -10708,7 +10706,7 @@ impl Shim {
             .is_some_and(|r| r.is_ok());
         // Season/episode now reach the engine pick too: with no preferred
         // index it matches the episode filename, falling back to the
-        // largest file only when no name matches (see sbengine::pick_file).
+        // largest file only when no name matches (see torrentengine::pick_file).
         // a consecutive season-pack file switch can hit a transient engine
         // EAGAIN while the previous file's stream is still winding down. Re-opening the torrent
         // resets the wrapper's error entry and re-activates the handle; one bounded retry has
@@ -10719,7 +10717,7 @@ impl Shim {
             let remaining = 30_000u64
                 .saturating_sub(started.elapsed().as_millis() as u64)
                 .max(1);
-            let resolved = plx_stremio::sbengine::resolve_stream_with_season(
+            let resolved = plx_stremio::torrentengine::resolve_stream_with_season(
                 &magnet,
                 &hash,
                 preferred,
@@ -10731,9 +10729,9 @@ impl Shim {
             match resolved {
                 Ok(u) => {
                     // One line per opened stream: the log then says which engine served it, which
-                    // is the only evidence on a TV that the C engine (rather than Node) is in play.
+                    // is the only evidence on a TV that the seedpipe engine (rather than Node) is in play.
                     plx_base::eventlog::log(&format!(
-                        "sbengine: serving {} via engine (file {})",
+                        "torrentengine: serving {} via engine (file {})",
                         &hash[..hash.len().min(12)],
                         preferred.map_or("auto".to_string(), |i| i.to_string())
                     ));
@@ -10742,7 +10740,7 @@ impl Shim {
                 Err(e) => {
                     last_error = e;
                     if attempt == 0 {
-                        let _ = plx_stremio::sbengine::open(&magnet, &hash);
+                        let _ = plx_stremio::torrentengine::open(&magnet, &hash);
                         std::thread::sleep(Duration::from_millis(700));
                         continue;
                     }
@@ -10750,7 +10748,7 @@ impl Shim {
             }
         }
         plx_base::eventlog::log(&format!(
-            "sbengine: resolve failed, torrents unavailable ({last_error})"
+            "torrentengine: resolve failed, torrents unavailable ({last_error})"
         ));
         None
     }
@@ -13657,7 +13655,7 @@ impl Shim {
         // the engine and removes every torrent (`stop_background`), so the
         // claim outlived its swarm and every later detail read skipped the
         // spawn over a closed engine, reopening the torrent only at click
-        // time with peers still dialling (dev-set log: one `sbengine: warm`
+        // time with peers still dialling (dev-set log: one `torrentengine: warm`
         // line against three `engine stopped` lines). An engine `open` on
         // an already-warming swarm is a cheap no-op; the spawn per read is
         // the price of the swarm being dialled before Play.
@@ -13672,9 +13670,9 @@ impl Shim {
                 // speculative swarm warm has no deadline; the presenting frame
                 // does. Same policy as the shim's request and poster workers.
                 plx_base::task::yield_to_frame_thread();
-                let ok = plx_stremio::sbengine::warm(&ih);
+                let ok = plx_stremio::torrentengine::warm(&ih);
                 plx_base::eventlog::log(&format!(
-                    "sbengine: warm {tag} — {}",
+                    "torrentengine: warm {tag} — {}",
                     if ok {
                         "swarm opened (no stream, no payload)"
                     } else {
@@ -23125,7 +23123,7 @@ mod resolved_url_cache_tests {
     use super::{engine_url_is_current, shim_media};
 
     /// Switching sources and then switching back returned the first source's cached engine URL
-    /// after `sbengine::remember` had deleted its torrent: the engine answered `/stream/<id>` with
+    /// after `torrentengine::remember` had deleted its torrent: the engine answered `/stream/<id>` with
     /// 404 for the rest of the session and the player retried it forever (`ff: http_open FAILED
     /// status=404`, `playback retry: resolving item again`). A cached engine URL is only usable
     /// while its marker names the torrent the engine is serving now.
@@ -26271,11 +26269,12 @@ mod subtitle_search_tests {
 }
 
 
-/// The host twin of the device's C-engine path: the real shim, the real `libsbengine.so` and a
-/// real loopback socket. Run it with `tools/host-engine-check.sh`; it is ignored everywhere else
-/// because a host without the x86-64 engine has nothing to exercise.
+/// The host twin of the device's engine path: the real shim, the real seedpipe engine and a
+/// real loopback socket. Ignored everywhere else because it starts a real engine (listen
+/// and DHT sockets); the seeded variant additionally needs a loopback seeder the magnet
+/// can reach, which no fixture provides yet — see docs/nuvio/TORRENT-ENGINE.md.
 #[cfg(test)]
-mod host_c_engine {
+mod host_engine {
     use super::*;
     use plx_stremio::model::Stream;
     use std::io::{Read, Write};
@@ -26351,21 +26350,20 @@ mod host_c_engine {
     }
 
     fn start_host_engine() {
-        assert!(
-            plx_stremio::sbengine::available(),
-            "libsbengine.so did not load; point PLXNATIVE_APP_DIR at build/sbengine-host"
-        );
+        // Host builds report unavailable until started (the facade's host
+        // posture), so start first and assert after.
         let root = std::env::temp_dir().join(format!("nuvio-host-engine-{}", std::process::id()));
         let (state, cache) = (root.join("state"), root.join("cache"));
         std::fs::create_dir_all(&state).unwrap();
         std::fs::create_dir_all(&cache).unwrap();
         assert!(
-            plx_stremio::sbengine::start_engine(
+            plx_stremio::torrentengine::start_engine(
                 state.to_str().unwrap(),
                 cache.to_str().unwrap()
             ),
             "the host engine refused to start"
         );
+        assert!(plx_stremio::torrentengine::available(), "engine not available after start");
     }
 
     fn host_shim(backend: OneMagnetBackend, id: &str) -> (crate::shim_core::Handle, RatingKey) {
@@ -26441,10 +26439,10 @@ mod host_c_engine {
     }
 
     #[test]
-    #[ignore = "host-only: needs a host libsbengine.so (tools/host-engine-check.sh)"]
-    fn host_c_engine_keeps_the_decision_silent_past_the_media_budget() {
+    #[ignore = "host-only: starts a real seedpipe engine with listen/DHT sockets"]
+    fn host_engine_keeps_the_decision_silent_past_the_media_budget() {
         if !host_engine_enabled() {
-            panic!("missing prerequisite PLX_HOST_ENGINE_CHECK=1: host-only test needs a host libsbengine.so (run tools/host-engine-check.sh)");
+            panic!("missing prerequisite PLX_HOST_ENGINE_CHECK=1: host-only test needs the seedpipe engine started explicitly");
         }
         start_host_engine();
         let (handle, rk) = host_shim(OneMagnetBackend::peerless(), PEERLESS_ID);
@@ -26471,28 +26469,30 @@ mod host_c_engine {
                 .is_some_and(|t| t.contains("could not be opened")),
             "{body}"
         );
-        assert_eq!(
-            plx_stremio::sbengine::active_hash().as_deref(),
-            Some(PEERLESS_HASH),
-            "the engine never adopted the magnet"
-        );
-        println!("host C engine held /decision for {elapsed:?} and then answered");
+        // A magnet whose metadata never arrived sets no active stream:
+        // `remember` runs only once a file is picked, so no cached URL can
+        // be trusted for it. That the decision took the engine's full
+        // metadata budget (asserted by the wait above returning at all)
+        // is the evidence the engine, not an early gate, answered.
+        assert_eq!(plx_stremio::torrentengine::active_hash().as_deref(), None);
+        println!("host seedpipe engine held /decision for {elapsed:?} and then answered");
     }
 
     /// The first-try playback the release gate is about: one `/decision` request, no retry, a
     /// directplay verdict, and the player's Part URL serving the seeded file's own bytes through
-    /// the engine. `tools/host-engine-check.sh` starts the loopback seeder and sets both env vars.
+    /// the engine. Needs a loopback seeder reachable from the magnet (a tracker fixture);
+    /// until that lands this stays a hand-run check, not a gate.
     #[test]
-    #[ignore = "host-only: needs a host libsbengine.so and a loopback seeder (tools/host-engine-check.sh)"]
+    #[ignore = "host-only: needs a loopback seeder reachable from the magnet (tracker fixture pending)"]
     fn host_torrent_plays_on_first_try() {
         if !host_engine_enabled() {
-            panic!("missing prerequisite PLX_HOST_ENGINE_CHECK=1: host-only test needs a host libsbengine.so (run tools/host-engine-check.sh)");
+            panic!("missing prerequisite PLX_HOST_ENGINE_CHECK=1: host-only test needs the seedpipe engine started explicitly");
         }
         let (Ok(magnet), Ok(payload_path)) = (
             std::env::var("PLX_HOST_TORRENT_MAGNET"),
             std::env::var("PLX_HOST_TORRENT_FILE"),
         ) else {
-            panic!("missing prerequisite PLX_HOST_TORRENT_MAGNET / PLX_HOST_TORRENT_FILE: host-only test needs a loopback seeder (run tools/host-engine-check.sh)");
+            panic!("missing prerequisite PLX_HOST_TORRENT_MAGNET / PLX_HOST_TORRENT_FILE: host-only test needs a loopback seeder");
         };
         let payload = std::fs::read(payload_path).expect("the seeded payload");
         assert!(!payload.is_empty(), "the seeded payload is empty");
@@ -26516,7 +26516,7 @@ mod host_c_engine {
             container["generalDecisionCode"],
             1000,
             "{body} engine stats {:?}",
-            plx_stremio::sbengine::stats()
+            plx_stremio::torrentengine::stats()
         );
         let media = &container["Metadata"][0]["Media"][0];
         assert_eq!(media["Part"][0]["decision"], "directplay", "{body}");

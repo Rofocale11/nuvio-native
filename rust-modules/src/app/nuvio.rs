@@ -394,9 +394,9 @@ pub(crate) fn boot() {
         data_dir: Some(data.join("shim")),
         torrent_server: settings.torrent_server.clone(),
         // the persisted Settings switch is now authoritative, but the engine is
-        // still the only streaming path, so a build without libsbengine.so never lists picks it
+        // still the only streaming path, so a build whose engine failed to start never lists picks it
         // cannot play. An absent `p2pEnabled` key deserializes ON, preserving today's behavior.
-        p2p_enabled: settings.p2p_enabled && plx_stremio::sbengine::available(),
+        p2p_enabled: settings.p2p_enabled && plx_stremio::torrentengine::available(),
         ..Default::default()
     };
     // the devtrig choice was latched before the session was read. Fake gets a

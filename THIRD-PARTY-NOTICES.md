@@ -321,57 +321,123 @@ stated; election does not alter your rights under the other arms.
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | Jonas Schievink, oyvindln |
 | aes | 0.8.4 | MIT OR Apache-2.0 | 2018 Artyom Pavlov |
 | anyhow | 1.0.104 | MIT OR Apache-2.0 | David Tolnay |
+| arc-swap | 1.9.5 | MIT OR Apache-2.0 | 2017 arc-swap developers |
+| arrayvec | 0.7.9 | MIT OR Apache-2.0 | Ulrik Sverdrup "bluss" 2015-2023 |
+| atomic-waker | 1.1.2 | Apache-2.0 OR MIT | The `atomic-waker` authors |
+| base64 | 0.23.1 | MIT OR Apache-2.0 | 2025 Alice Maz, Marshall Pierce |
 | bitflags | 2.13.0 | MIT OR Apache-2.0 | 2014 The Rust Project Developers |
 | bitstream-io | 4.10.0 | MIT/Apache-2.0 | 2017 Brian Langenberger |
 | block-padding | 0.3.3 | MIT OR Apache-2.0 | 2018-2019 The RustCrypto Project Developers |
 | bytemuck | 1.25.0 | Zlib OR Apache-2.0 OR MIT | 2019 Daniel "Lokathor" Gee |
+| byteorder | 1.5.1 | Unlicense OR MIT | 2015 Andrew Gallant |
 | byteorder-lite | 0.1.0 | Unlicense OR MIT | 2015 Andrew Gallant |
 | cbc | 0.1.2 | MIT OR Apache-2.0 | 2018-2022 RustCrypto Developers |
 | cfg-if | 1.0.4 | MIT OR Apache-2.0 | 2014 Alex Crichton |
+| chacha20 | 0.10.2 | MIT OR Apache-2.0 | 2019-2026 The RustCrypto Project Developers |
 | chardetng | 1.0.0 | Apache-2.0 OR MIT | Mozilla Foundation |
+| chrono | 0.4.46 | MIT OR Apache-2.0 | 2014--2026, Kang Seonghoon and |
 | cipher | 0.4.4 | MIT OR Apache-2.0 | 2016-2020 RustCrypto Developers |
-| cpufeatures | 0.2.17 | MIT OR Apache-2.0 | 2020-2025 The RustCrypto Project Developers |
 | crc | 3.4.0 | MIT OR Apache-2.0 | 2017 crc-rs Developers |
 | crc-catalog | 2.5.0 | MIT OR Apache-2.0 | Akhil Velagapudi |
 | crc32fast | 1.5.0 | MIT OR Apache-2.0 | 2018 Sam Rijs, Alex Crichton and contributors |
+| crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 | 2019 The Crossbeam Project Developers |
 | crypto-common | 0.1.7 | MIT OR Apache-2.0 | 2021 RustCrypto Developers |
+| directories | 6.0.0 | MIT OR Apache-2.0 | 2018 directories-rs contributors |
+| dirs-sys | 0.5.0 | MIT OR Apache-2.0 | 2018-2019 dirs-rs contributors |
+| dontfrag | 1.0.2 | MIT OR Apache-2.0 | 2023 Nicolas Nattis |
 | ed25519-compact | 2.6.1 | MIT | 2020-2026 Frank Denis |
 | either | 1.18.0 | MIT OR Apache-2.0 | Copyright (c) 2015 (the upstream notice names no holder) |
 | encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause | Mozilla Foundation. Its encoding tables derive from the WHATWG Encoding Standard, whose data files are BSD-3-Clause (`licenses/WHATWG-BSD-3-Clause.txt`) |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT | 2016–2023 The equivalent authors |
+| errno | 0.3.15 | MIT OR Apache-2.0 | 2014 Chris Wong |
+| fastrand | 2.5.0 | Apache-2.0 OR MIT | The `fastrand` authors |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | The image-rs Developers |
 | flate2 | 1.1.9 | MIT OR Apache-2.0 | 2014-2026 Alex Crichton |
+| form_urlencoded | 1.2.3 | MIT OR Apache-2.0 | 2013-2016 The rust-url developers |
+| futures | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton |
+| futures-channel | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton |
+| futures-core | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton |
+| futures-executor | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton |
+| futures-io | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton |
+| futures-sink | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton |
+| futures-task | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton |
+| futures-util | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton |
 | generic-array | 0.14.7 | MIT | 2015 Bartłomiej Kamiński |
-| getrandom | 0.4.3 and 0.2.17 | MIT OR Apache-2.0 | 2018–2026 The rust-random Project Developers; 2014 The Rust Project Developers |
+| getrandom | 0.4.3 and 0.3.4 and 0.2.17 | MIT OR Apache-2.0 | 2018–2026 The rust-random Project Developers; 2014 The Rust Project Developers |
 | gimli | 0.34.0 | MIT OR Apache-2.0 | The `gimli` authors |
-| hashbrown | 0.17.1 | MIT OR Apache-2.0 | Amanieu d'Antras |
+| hashbrown | 0.17.1 and 0.14.5 | MIT OR Apache-2.0 | Amanieu d'Antras |
+| hex | 0.4.3 | MIT OR Apache-2.0 | 2013-2014 The Rust Project Developers. |
+| http | 1.6.0 | MIT OR Apache-2.0 | 2017 http-rs authors |
+| httparse | 1.10.1 | MIT OR Apache-2.0 | 2015-2025 Sean McArthur |
+| httpdate | 1.0.4 | MIT OR Apache-2.0 | 2016 Pyfisch |
+| hyper-rustls | 0.27.10 | Apache-2.0 OR ISC OR MIT | 2016 Joseph Birr-Pixton <jpixton@gmail.com> |
+| iana-time-zone | 0.1.65 | MIT OR Apache-2.0 | 2020 Andrew D. Straw |
+| idna | 1.1.0 | MIT OR Apache-2.0 | 2013-2025 The rust-url developers |
+| idna_adapter | 1.2.1 | Apache-2.0 OR MIT | The rust-url developers |
 | image | 0.25.10 | MIT OR Apache-2.0 | The image-rs Developers |
 | image-webp | 0.2.4 | MIT OR Apache-2.0 | The image-rs Developers |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT | 2016–2017 The indexmap authors |
 | inout | 0.1.4 | MIT OR Apache-2.0 | 2022 The RustCrypto Project Developers |
+| ipnet | 2.12.3 | MIT OR Apache-2.0 | 2017 Juniper Networks, Inc. |
+| itertools | 0.15.0 | MIT OR Apache-2.0 | 2015 |
 | itoa | 1.0.18 | MIT OR Apache-2.0 | David Tolnay |
+| lazy_static | 1.5.0 | MIT OR Apache-2.0 | 2010 The Rust Project Developers |
+| leaky-bucket | 1.1.5 | MIT OR Apache-2.0 | 2019 John-John Tedro |
 | libc | 0.2.191 and 0.2.189 | MIT OR Apache-2.0 | The Rust Project Developers |
+| lock_api | 0.5.0 and 0.4.14 | MIT OR Apache-2.0 | 2016 The Rust Project Developers |
+| log | 0.4.35 | MIT OR Apache-2.0 | 2014 The Rust Project Developers |
+| matchit | 0.8.4 | MIT AND BSD-3-Clause | 2022 Ibraheem Ahmed |
 | memchr | 2.8.3 and 2.8.2 | Unlicense OR MIT | 2015 Andrew Gallant |
+| mime | 0.3.18 | MIT OR Apache-2.0 | 2014 Sean McArthur |
 | miniz_oxide | 0.9.1 and 0.8.9 | MIT OR Zlib OR Apache-2.0 | 2013-2014 RAD Game Tools and Valve Software; 2010-2014 Rich Geldreich and Tenacious Software LLC; (c) 2017 Frommi; (c) 2017-2024 oyvindln |
+| network-interface | 2.0.5 | MIT OR Apache-2.0 | 2021 Esteban Borai and Contributors |
 | no_std_io2 | 0.9.4 | Apache-2.0 OR MIT | 2020-2021 Brendan Molloy |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 | 2014 The Rust Project Developers |
 | object | 0.39.1 | Apache-2.0 OR MIT | The `object` authors |
+| once_cell | 1.21.4 | MIT OR Apache-2.0 | The `once_cell` authors |
+| openssl-probe | 0.2.2 | MIT OR Apache-2.0 | 2014 Alex Crichton |
+| parking_lot | 0.13.0 and 0.12.5 | MIT OR Apache-2.0 | 2016 The Rust Project Developers |
+| parking_lot_core | 0.10.0 and 0.9.12 | MIT OR Apache-2.0 | 2016 The Rust Project Developers |
+| percent-encoding | 2.3.2 | MIT OR Apache-2.0 | 2013-2025 The rust-url developers |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | The `pin-project-lite` authors |
 | png | 0.18.1 | MIT OR Apache-2.0 | 2015 nwin |
+| ppv-lite86 | 0.2.21 | MIT OR Apache-2.0 | 2019 The CryptoCorrosion Contributors |
 | quick-error | 2.0.1 | MIT/Apache-2.0 | 2015 The quick-error Developers |
+| rand | 0.10.5 and 0.9.5 | MIT OR Apache-2.0 | 2018 Developers of the Rand project |
+| rand_chacha | 0.9.0 | MIT OR Apache-2.0 | 2018 Developers of the Rand project |
+| rand_core | 0.10.1 and 0.9.5 | MIT OR Apache-2.0 | 2018-2026 The Rand Project Developers |
 | redb | 4.6.0 | MIT OR Apache-2.0 | 2021 Christopher Berner |
+| reqwest | 0.13.5 | MIT OR Apache-2.0 | 2016-2026 Sean McArthur |
 | ring | 0.17.14 | Apache-2.0 AND ISC | 2015-2025 Brian Smith (ISC); BoringSSL contributors (Apache-2.0) |
+| ringbuf | 0.4.8 | MIT/Apache-2.0 | 2019 Alexey Gerasev |
 | rustc-demangle | 0.1.28 | MIT/Apache-2.0 | Alex Crichton |
+| rustc-hash | 2.1.4 | Apache-2.0 OR MIT | The `rustc-hash` authors |
+| rustls | 0.23.49 | Apache-2.0 OR ISC OR MIT | 2016 Joseph Birr-Pixton <jpixton@gmail.com> |
+| rustls-native-certs | 0.8.5 | Apache-2.0 OR ISC OR MIT | 2016 Joseph Birr-Pixton <jpixton@gmail.com> |
+| rustls-pki-types | 1.15.1 | MIT OR Apache-2.0 | 2023 Dirkjan Ochtman <dirkjan@ochtman.nl> |
+| rustls-platform-verifier | 0.7.1 | MIT OR Apache-2.0 | 2022 1Password |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 | 2016-2019 Ulrik Sverdrup "bluss" and scopeguard developers |
-| serde | 1.0.229 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
-| serde_json | 1.0.154 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
-| smallvec | 1.16.2 | MIT OR Apache-2.0 | Copyright (c) 2018 The Servo Project Developers |
+| serde | 1.0.230 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
+| serde_core | 1.0.230 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | Erick Tryzelaar, David Tolnay |
+| serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 | The `serde_path_to_error` authors |
+| serde_urlencoded | 0.7.1 | MIT/Apache-2.0 | 2016 Anthony Ramine |
+| serde_with | 3.25.0 | MIT OR Apache-2.0 | 2015 |
+| signal-hook-registry | 1.4.9 | MIT OR Apache-2.0 | 2017 tokio-jsonrpc developers |
+| smallvec | 1.16.6 | MIT OR Apache-2.0 | Copyright (c) 2018 The Servo Project Developers |
+| socket2 | 0.6.7 | MIT OR Apache-2.0 | 2014 Alex Crichton |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 | Copyright (c) 2017 Robert Grosse |
+| thiserror | 2.0.21 | MIT OR Apache-2.0 | David Tolnay |
 | tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT | 2019 Daniel "Lokathor" Gee |
+| tokio-rustls | 0.26.6 | MIT OR Apache-2.0 | 2017 quininer kel |
 | typed-path | 0.13.0 | MIT OR Apache-2.0 | The typed-path authors |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | 2014 Paho Lurie-Gregg |
-| untrusted | 0.9.0 | ISC | 2015-2016 Brian Smith |
-| version_check | 0.9.5 | MIT/Apache-2.0 | 2017-2018 Sergio Benitez |
+| untrusted | 0.9.0 and 0.7.1 | ISC | 2015-2016 Brian Smith |
+| url | 2.5.9 | MIT OR Apache-2.0 | 2013-2025 The rust-url developers |
+| utf8_iter | 1.1.0 | Apache-2.0 OR MIT | Mozilla Foundation |
+| utf_types | 1.0.0 | Apache-2.0 OR MIT | Mozilla Foundation |
+| zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | 2023 The Fuchsia Authors |
+| zeroize | 1.9.0 | Apache-2.0 OR MIT | 2018-2026 The RustCrypto Project Developers |
 | zip | 9.2.2 | MIT | 2014 Mathijs van de Nes |
 | zune-core | 0.5.1 | MIT OR Apache-2.0 OR Zlib | The zune-image developers |
 | zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib | The zune-image developers |
@@ -384,33 +450,87 @@ stated; election does not alter your rights under the other arms.
 
 | Package | Version | Copyright |
 |---|---|---|
+| async-stream | 0.3.6 | Copyright (c) 2019 Carl Lerche |
+| atoi | 3.1.1 | Copyright (c) 2017 |
+| axum | 0.8.9 | Copyright (c) 2019 axum Contributors |
+| axum-core | 0.5.6 | Copyright (c) 2019–2025 axum Contributors |
 | bitvec | 1.1.1 | Copyright (c) 2018 myrrlyn (Alexander Payne) |
 | bitvec_helpers | 4.0.2 | Copyright (c) 2026 quietvoid |
+| bytes | 1.12.2 | Copyright (c) 2018 Carl Lerche |
 | core_maths | 0.1.1 | Copyright (c) 2024 Robert Bastian |
+| dashmap | 6.2.1 | Copyright (c) 2019 Acrimon |
+| data-encoding | 2.11.1 | Copyright (c) 2015-2020 Julien Cretin |
 | dolby_vision | 3.4.0 | Copyright (c) 2026 quietvoid. Parses and rewrites Dolby Vision RPUs for the Profile 7 to 8.1 conversion (`plx_play_feed`'s `ff.rs`); used unmodified, with no optional features |
 | funty | 2.0.0 | Copyright (c) 2020 myrrlyn (Alexander Payne) |
+| http-body | 1.1.0 | Copyright (c) 2019-2026 Sean McArthur & Hyper Contributors |
+| http-body-util | 0.1.5 | Copyright (c) 2019-2026 Sean McArthur & Hyper Contributors |
+| hyper | 1.13.1 | Copyright (c) 2014-2026 Sean McArthur |
+| hyper-util | 0.1.22 | Copyright (c) 2023-2025 Sean McArthur |
 | libm | 0.2.16 | Copyright (c) 2018 Jorge Aparicio and the third-party copyright notices preserved verbatim in `licenses/libm.txt` |
+| mio | 1.2.6 | Copyright (c) 2014 Carl Lerche and other MIO contributors |
+| multer | 3.1.0 | Copyright (c) 2020 Rousan Ali |
 | qrcodegen | 1.8.0 | Copyright (c) Project Nayuki. The complete upstream MIT notice is preserved in `licenses/qrcodegen.txt` |
 | radium | 0.7.0 | Copyright (c) 2019 kneecaw (Nika Layzell) |
 | simd-adler32 | 0.3.9 | (c) 2021 Marvin Countryman |
+| slab | 0.4.12 | Copyright (c) 2019 Carl Lerche |
+| spin | 0.9.9 | Copyright (c) 2014 Mathijs van de Nes |
 | tap | 1.0.1 | Copyright (c) 2017 Elliot Linder |
+| tokio | 1.54.2 | Copyright (c) Tokio Contributors |
+| tokio-stream | 0.1.19 | Copyright (c) Tokio Contributors |
+| tokio-util | 0.7.20 | Copyright (c) Tokio Contributors |
+| tower | 0.5.3 | Copyright (c) 2019 Tower Contributors |
+| tower-http | 0.6.11 | Copyright (c) 2019-2021 Tower Contributors |
+| tower-layer | 0.3.3 | Copyright (c) 2019 Tower Contributors |
+| tower-service | 0.3.3 | Copyright (c) 2019 Tower Contributors |
+| tracing | 0.1.45 | Copyright (c) 2019 Tokio Contributors |
+| tracing-core | 0.1.37 | Copyright (c) 2019 Tokio Contributors |
+| try-lock | 0.2.5 | Copyright (c) 2018-2023 Sean McArthur |
+| urlencoding | 2.1.3 | The `urlencoding` authors |
+| want | 0.3.2 | Copyright (c) 2018-2019 Sean McArthur |
 | wyz | 0.5.1 | Copyright (c) 2018 myrrlyn (Alexander Payne) |
 | zmij | 1.0.21 | David Tolnay (a Rust port of Victor Zverovich's C++ `zmij`) |
 | rust-lang/libm — compiled *inside* `compiler_builtins` and exposed as intrinsics on this target | as vendored in rustc 1.100.1 | (c) 2018 Jorge Aparicio; musl libc (c) 2005-2020 Rich Felker, et al.; CORE-MATH; and the fdlibm-derived notice: (c) 1993, 2004 Sun Microsystems; (c) 2003-2011 David Schultz; (c) 2003-2009 Steven G. Kargl; (c) 2003-2009 Bruce D. Evans; (c) 2008 Stephen L. Moshier; (c) 2017-2018 Arm Limited |
 
 <!-- END GENERATED notices:mit-only -->
 
-**Apache-2.0** (`licenses/Apache-2.0.txt`) — elected for `moxcms` and `pxfm`; the sole declared licence of `calendrical_calculations`:
+**Apache-2.0** (`licenses/Apache-2.0.txt`) — elected for `moxcms` and `pxfm`; the sole declared licence of `calendrical_calculations`; and the ISC-and-Apache family of the `aws-lc` crates (shown with their full declared licences):
 
 <!-- BEGIN GENERATED notices:apache (edit ci/third-party-crates.json, run python3 ci/gen-third-party-notices.py) -->
 
 | Package | Version | Declared licence | Copyright |
 |---|---|---|---|
+| aws-lc-rs | 1.20.0 | ISC AND (Apache-2.0 OR ISC) | Amazon.com, Inc. or its affiliates |
+| aws-lc-sys | 0.48.0 | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | Amazon.com, Inc. or its affiliates. All Rights Reserved. |
+| backon | 1.7.0 | Apache-2.0 | The `backon` authors |
 | calendrical_calculations | 0.2.4 | Apache-2.0 | Copyright 2023 The Unicode Consortium |
+| librqbit-buffers | 9.1.0 | Apache-2.0 | The `librqbit-buffers` authors |
+| librqbit-clone-to-owned | 9.1.0 | Apache-2.0 | The `librqbit-clone-to-owned` authors |
+| librqbit-core | 9.1.0 | Apache-2.0 | The `librqbit-core` authors |
+| librqbit-peer-protocol | 9.1.0 | Apache-2.0 | The `librqbit-peer-protocol` authors |
+| librqbit-sha1-wrapper | 9.1.0 | Apache-2.0 | The `librqbit-sha1-wrapper` authors |
+| librqbit-tracker-comms | 9.1.0 | Apache-2.0 | The `librqbit-tracker-comms` authors |
+| librqbit-utp | 0.7.0 | Apache-2.0 | 2021 Igor Katson |
 | moxcms | 0.8.1 | BSD-3-Clause OR Apache-2.0 | (c) Radzivon Bartoshyk |
 | pxfm | 0.1.29 | BSD-3-Clause OR Apache-2.0 | (c) Radzivon Bartoshyk |
+| ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 | David Tolnay |
+| sync_wrapper | 1.0.3 | Apache-2.0 | The `sync_wrapper` authors |
 
 <!-- END GENERATED notices:apache -->
+
+**Other permissive licences** — Zlib (`licenses/Zlib.txt`) and MPL-2.0 (`licenses/MPL-2.0.txt`), shown with their declared licences:
+
+<!-- BEGIN GENERATED notices:other (edit ci/third-party-crates.json, run python3 ci/gen-third-party-notices.py) -->
+
+| Package | Version | Declared licence | Copyright |
+|---|---|---|---|
+| assert_cfg | 0.1.0 | Zlib | The `assert_cfg` authors |
+| const_panic | 0.2.17 | Zlib | 2021 Matias Rodriguez |
+| option-ext | 0.2.0 | MPL-2.0 | Simon Ochsenreither |
+| rustls-webpki | 0.103.17 | ISC | 2015 Brian Smith |
+| subtle | 2.6.1 | BSD-3-Clause | 2016-2017 Isis Agora Lovecruft, Henry de Valence |
+| typewit | 1.15.2 | Zlib | 2023 Matias Rodriguez |
+
+<!-- END GENERATED notices:other -->
 
 **ICU4X code and compiled locale data — Unicode-3.0** (`licenses/ICU4X.txt`).
 These packages provide locale parsing, plural selection, regional number/date formatting and
@@ -437,9 +557,13 @@ verbatim in `licenses/ICU4X.txt`, including both notices:
 | icu_locale | 2.1.1 |
 | icu_locale_core | 2.4.0 |
 | icu_locale_data | 2.1.2 |
+| icu_normalizer | 2.1.1 |
+| icu_normalizer_data | 2.1.1 |
 | icu_pattern | 0.4.2 |
 | icu_plurals | 2.1.1 |
 | icu_plurals_data | 2.1.1 |
+| icu_properties | 2.1.2 |
+| icu_properties_data | 2.1.2 |
 | icu_provider | 2.4.0 |
 | icu_time | 2.1.1 |
 | icu_time_data | 2.1.1 |
@@ -680,27 +804,25 @@ build starts a watch party, so a release `plxnative` may leave the list out. The
 
 ---
 
-### 2.9 Nuvio Engine (`libsbengine.so`) — redistributed inside this package
+### 2.9 seedpipe (vendored torrent engine) — linked into the binary
 
-<!-- Fork Nuvio: this fork ships libsbengine.so, which upstream's notice never mentions. The
-vendored engine notice describes other platforms and pins a different OpenSSL, so this section
-records what the webOS build actually links. -->
-`libsbengine.so` is built by `ci/build-sbengine.sh` from the pinned Nuvio Engine 0.1.5 (`99a1860`)
-source tree and is staged in the application directory beside `plxnative`. Nuvio Engine itself is
-GPL-3.0-or-later, the same licence as this application. The separately licensed inputs linked into
-this webOS build are:
+<!-- Fork Nuvio: this fork's torrent engine is seedpipe, vendored from upstream, which
+upstream's notice never mentions. This section records what replaced libsbengine.so. -->
+Torrent playback uses [seedpipe](https://github.com/lieranderl/seedpipe) 1.0.1
+(Apache-2.0), vendored at `vendor/seedpipe` and linked into `plxnative` itself — there is
+no separate engine `.so` any more. The licence text is at `vendor/seedpipe/LICENSE` in the
+source tree. Seedpipe's own patched forks of three librqbit crates (bencode, DHT,
+dualstack-sockets) ride along under `vendor/seedpipe/vendor/`, also Apache-2.0. The
+registry crates seedpipe pulls in (tokio, axum, hyper, rustls/ring and aws-lc for librqbit's
+SHA-1, and their transitive dependencies) are classified with the other Rust crates in
+§2.4; Apache-2.0 is compatible with this application's GPL-3.0-or-later terms for that
+combination.
 
-| Component | Pinned version | Licence | Text in this package |
-|---|---|---|---|
-| libtorrent | 2.0.12 (`740a0b9aeabe00e762cc0efe4a0f27593db2550b`) | BSD 3-Clause | `licenses/BSD-3-Clause.txt` |
-| Boost (headers only) | 1.86.0 | Boost Software License 1.0 | `licenses/BSL-1.0.txt` |
-| OpenSSL | 1.1.1w, built statically by `ci/build-openssl.sh` from the pin in `ci/dependencies.json` | OpenSSL + original SSLeay licence | `licenses/OpenSSL.txt` |
-| libstdc++, libgcc | NDK 12.2.0, linked statically | GPL-3.0-or-later WITH GCC Runtime Library Exception | `LICENSE`, `licenses/GCC-exception-3.1.txt` |
-
-The upstream notice at `vendor/engine-sources/nuvio-engine/THIRD_PARTY_NOTICES.md` documents
-Android, Apple, Linux and Windows packages and pins OpenSSL 3.5.7; that line does not describe this
-build. `Text::Template` and llvm-mingw are build-time inputs on other platforms and are not shipped
-here.
+The former C++ engine (`libsbengine.so`: Nuvio Engine/libtorrent, Boost headers, statically
+linked OpenSSL 1.1.1w and libstdc++/libgcc) is retired: no recipe or workflow stages it any
+more and the binary does not load it. Its source tree remains at `vendor/engine-sources`
+untouched, and the `licenses/BSD-3-Clause.txt`, `licenses/BSL-1.0.txt` and
+`licenses/OpenSSL.txt` texts below are still staged with the package for that residue.
 
 ---
 
@@ -780,9 +902,9 @@ runtime notices listed below:
 | `licenses/FreeType.txt` | FreeType's elected FTL and contributed module notices (§1.2) |
 | `licenses/HarfBuzz-Old-MIT.txt` | HarfBuzz and its copyright holders (§1.2) |
 | `licenses/libunibreak-Zlib.txt` | libunibreak, complete upstream licence with its copyright holders (§1.2) |
-| `licenses/BSD-3-Clause.txt` | libtorrent in `libsbengine.so` (§2.9) |
-| `licenses/BSL-1.0.txt` | Boost 1.86 headers used by libtorrent (§2.9) |
-| `licenses/OpenSSL.txt` | OpenSSL 1.1.1w statically linked into `libsbengine.so` (§2.9) |
+| `licenses/BSD-3-Clause.txt` | libtorrent in the retired `libsbengine.so` (§2.9) |
+| `licenses/BSL-1.0.txt` | Boost 1.86 headers used by libtorrent in the retired `libsbengine.so` (§2.9) |
+| `licenses/OpenSSL.txt` | OpenSSL 1.1.1w statically linked into the retired `libsbengine.so` (§2.9) |
 | `licenses/MPL-2.0.txt` | `public-roots.pem`, the Mozilla CA list shipped in this package (§2.7) |
 
 `OFL.txt` (SIL Open Font License 1.1, for **Inter, Noto Sans CJK KR and the Noto Sans script faces** — §2.3) already ships at

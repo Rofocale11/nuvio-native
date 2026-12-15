@@ -1,0 +1,60 @@
+<main id="main" class="mx-auto flex max-w-6xl flex-wrap items-start gap-6 px-4 py-6 sm:px-6 sm:py-8"
+      data-signals="{_seen: {playback: false, network: false, access: false}, _top: {playback: false, network: false, access: false}}">
+  <h1 class="basis-full text-3xl font-bold tracking-tight">Settings</h1>
+
+  <!-- The current section is the first one whose heading is on screen, else the
+       first one with any part on screen. -->
+  <nav aria-label="Settings sections" class="flex-[1_1_12rem] lg:sticky lg:top-6 lg:max-w-56"
+       data-computed:_section="$_top.playback ? 'playback' : $_top.network ? 'network' : $_top.access ? 'access' : $_seen.playback ? 'playback' : $_seen.network ? 'network' : $_seen.access ? 'access' : ''">
+    <ul class="menu w-full rounded-box border border-base-300 bg-base-100">
+      <li><a class="dark:aria-[current=location]:inset-ring dark:aria-[current=location]:inset-ring-base-content/45" href="#playback-settings-heading" data-attr:aria-current="$_section == 'playback' &amp;&amp; 'location'">Playback</a></li>
+      <li><a class="dark:aria-[current=location]:inset-ring dark:aria-[current=location]:inset-ring-base-content/45" href="#daemon-settings-heading" data-attr:aria-current="$_section == 'network' &amp;&amp; 'location'">Network &amp; cache</a></li>
+      <li><a class="dark:aria-[current=location]:inset-ring dark:aria-[current=location]:inset-ring-base-content/45" href="#access-heading" data-attr:aria-current="$_section == 'access' &amp;&amp; 'location'">Security &amp; access</a></li>
+    </ul>
+    <ul class="mt-4 flex flex-col gap-2 px-2 text-xs text-base-content/75">
+      <li class="flex items-center gap-2"><span class="badge badge-xs badge-success badge-soft">Live</span>applies right away</li>
+      <li class="flex items-center gap-2"><span class="badge badge-xs badge-warning badge-soft">Restart</span>set when the daemon starts</li>
+      <li class="flex items-center gap-2"><span class="badge badge-xs badge-ghost border-base-300">Set at launch</span>fixed by a launch option</li>
+    </ul>
+  </nav>
+
+  <div class="flex min-w-0 flex-[999_1_32rem] flex-col gap-6">
+    <section class="card border border-base-300 bg-base-100" aria-labelledby="playback-settings-heading"
+             data-on-intersect="$_seen.playback = true" data-on-intersect__exit="$_seen.playback = false">
+      <div class="card-body gap-4">
+        <h2 id="playback-settings-heading" class="card-title scroll-mt-6"
+            data-on-intersect="$_top.playback = true" data-on-intersect__exit="$_top.playback = false">Playback</h2>
+        {{form}}
+      </div>
+    </section>
+
+    <section class="card border border-base-300 bg-base-100" aria-labelledby="daemon-settings-heading"
+             data-on-intersect="$_seen.network = true" data-on-intersect__exit="$_seen.network = false">
+      <div class="card-body gap-4">
+        <div>
+          <h2 id="daemon-settings-heading" class="card-title scroll-mt-6"
+              data-on-intersect="$_top.network = true" data-on-intersect__exit="$_top.network = false">Network &amp; cache</h2>
+          <p class="text-sm text-base-content/75">Engine settings that apply when it starts.</p>
+        </div>
+        {{effective}}
+      </div>
+    </section>
+
+    <section class="card border border-base-300 bg-base-100" aria-labelledby="access-heading"
+             data-on-intersect="$_seen.access = true" data-on-intersect__exit="$_seen.access = false">
+      <div class="card-body gap-4">
+        <h2 id="access-heading" class="card-title scroll-mt-6"
+            data-on-intersect="$_top.access = true" data-on-intersect__exit="$_top.access = false">Security &amp; access</h2>
+        {{access}}
+        {{network_access}}
+      </div>
+    </section>
+
+    <section class="card border border-base-300 bg-base-100" aria-labelledby="about-heading">
+      <div class="card-body gap-4">
+        <h2 id="about-heading" class="card-title scroll-mt-6">About</h2>
+        {{about}}
+      </div>
+    </section>
+  </div>
+</main>

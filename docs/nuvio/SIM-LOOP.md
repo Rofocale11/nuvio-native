@@ -146,24 +146,13 @@ and 6 for a 2026 movie instead of 433 and 54; the live picker showed **Torrentio
 2026 movie. Every source is still a torrent/magnet,
 and the shim deliberately drops all torrent
 and magnet streams when `p2p_enabled` is false (`shim_media::playable_url` / `rank`). A plain host
-build has no `libsbengine.so` in `pkg/`, so the Streams pill correctly says "No playable streams
-found" — that is the engine gate, not a missing addon.
+build does not start the (compiled-in, seedpipe) engine — the facade's host posture — so the
+Streams pill correctly says "No playable streams found" for torrent-only addons. That is the
+engine gate, not a missing addon.
 
-Stage the already-built HOST engine to exercise the picker:
-
-```sh
-python3 tools/nuvio-sim.py --host-engine --keep --trigger detail=10005
-```
-
-`--host-engine` makes a private app dir of symlinks to `pkg/` plus
-`build/sbengine-host/libsbengine.so`; the ARM library `make deploy` ships is untouched. The detail
-pill then shows a bounded **Torrentio** source count for a Cinemeta movie, and pressing an episode
-still (`detail.episodes.still.0` on a show page) opens the same picker carrying that episode's
-ratingKey. Build the host engine with `tools/host-engine-check.sh --build-only` if
-`build/sbengine-host/libsbengine.so` is missing.
-
-Listing sources is hermetic — it is an addon HTTP read. **Picking a source is not**: it opens the
-real engine against public peers. Do not press a source row unless that is intended.
+The old `--host-engine` staging flag is retired with the C++ `.so` it staged: it now fails
+fast. Exercising the picker against live torrent sources on a host sim needs an opt-in sim
+engine start that does not exist yet (follow-up; the TV loop is the device proof path).
 
 ## What this does NOT prove
 

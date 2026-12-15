@@ -1497,10 +1497,9 @@ deploy: pkg/plxnative $(FFMPEG_STAGED) $(SENTRY_NATIVE_STAMP) $(APPINFO) release
 	# television with no separate line to remember here — which is what `pkg/splash.png` needed and
 	# never got: it was staged into every `.ipk` and never scp'd by this recipe.
 	$(SCP) $(DEPLOY_FILES) tv:$(APPDIR)/
-	@# Fork Nuvio: the C engine sits beside the binary. Absent means torrents unavailable.
-	@if [ -f "$(SBENGINE_SO)" ]; then $(SCP) "$(SBENGINE_SO)" tv:$(APPDIR)/libsbengine.so; \
-	 elif [ -f "$(SBENGINE_SO_ALT)" ]; then $(SCP) "$(SBENGINE_SO_ALT)" tv:$(APPDIR)/libsbengine.so; \
-	 else echo "note: libsbengine.so not built — torrents unavailable (no Node fallback)"; fi
+	@# Fork Nuvio: seedpipe is linked into the binary, so no engine .so is deployed; a stale
+	@# libsbengine.so from an older install is removed so the directory matches the package.
+	$(SSH) 'rm -f $(APPDIR)/libsbengine.so'
 	@# The subtitle faces go to their own directory (see SUBS_FONT_FILES), in one more connection.
 	$(SSH) 'mkdir -p $(APPDIR)/$(SUBS_FONT_DIR)'
 	$(SCP) $(SUBS_FONT_FILES) tv:$(APPDIR)/$(SUBS_FONT_DIR)/
@@ -1531,12 +1530,11 @@ deploy: pkg/plxnative $(FFMPEG_STAGED) $(SENTRY_NATIVE_STAMP) $(APPINFO) release
 # the crash handler and the FFmpeg libraries take their own path to the device above and are just
 # as capable of silently drifting, so they are verified too.
 VERIFY_FILES = pkg/plxnative $(SENTRY_HANDLER) $(FFMPEG_STAGED) $(DEPLOY_FILES) \
-               $(SUBS_FONT_FILES) $(SBENGINE_STAGED) $(if $(LAB),pkg/lab.json,)
+               $(SUBS_FONT_FILES) $(if $(LAB),pkg/lab.json,)
 verify-deploy: tv-lock-require
 	@echo "verify-deploy: comparing $(words $(VERIFY_FILES)) files against $(APPID) [$(FLAVOR)]"
-	@# Fork Nuvio: libsbengine.so is in VERIFY_FILES but must stay in the main md5sum group —
-	@# filtering it out here left no group that hashed it, so deploy always failed with
-	@# "libsbengine.so: MISSING" even after a correct copy. The engine lands in APPDIR itself.
+	@# Fork Nuvio: libsbengine.so is not deployed or verified any more (seedpipe is linked
+	@# into the binary); `deploy` removes a stale copy from the install directory.
 	@$(SSH) 'cd $(APPDIR) && md5sum $(notdir $(filter-out $(SUBS_FONT_FILES),$(VERIFY_FILES))) 2>&1; \
 	         cd $(APPDIR)/$(SUBS_FONT_DIR) && md5sum $(notdir $(SUBS_FONT_FILES)) 2>&1' | \
 	  python3 ci/verify-deploy.py $(VERIFY_FILES)
@@ -2275,11 +2273,8 @@ IPK         := pkg/$(APPID)_$(IPK_VERSION)_arm.ipk
 # equals the staged `appinfo.json`'s `id`.
 STAGE       := ipkroot/data/usr/palm/applications/$(APPID)
 
-# Fork Nuvio: libsbengine.so is a CMake artifact beside the binary, dlopened by
-# `plx_stremio::sbengine`. Missing is not a build error; it means torrents are unavailable.
-SBENGINE_SO ?= build/sbengine/libsbengine.so
-SBENGINE_SO_ALT := build/sbengine/build/libsbengine.so
-SBENGINE_STAGED = $(if $(wildcard $(SBENGINE_SO)),$(SBENGINE_SO),$(if $(wildcard $(SBENGINE_SO_ALT)),$(SBENGINE_SO_ALT),))
+# Fork Nuvio: the torrent engine is seedpipe, linked into the binary from vendor/seedpipe.
+# The retired C++ libsbengine.so is not built, staged or deployed by any recipe here.
 
 # The .ipk is REPRODUCIBLE: same commit + same toolchain -> same sha256. That matters because the
 # manifest carries that hash and every user's TV verifies it at install time (there is no code
@@ -2381,11 +2376,7 @@ ipk: pkg/plxnative $(APPINFO) release-guard
 	cp $(APP_FILES) $(STAGE)/
 	mkdir -p $(STAGE)/$(SUBS_FONT_DIR) && cp $(SUBS_FONT_FILES) $(STAGE)/$(SUBS_FONT_DIR)/
 	cp $(LICENSE_FILES) $(STAGE)/licenses/
-	@# Fork Nuvio: the C engine is payload of the app directory.
-	@if [ -f "$(SBENGINE_SO)" ]; then cp "$(SBENGINE_SO)" "$(STAGE)/libsbengine.so"; \
-	 elif [ -f "$(SBENGINE_SO_ALT)" ]; then cp "$(SBENGINE_SO_ALT)" "$(STAGE)/libsbengine.so"; \
-	 else echo "note: libsbengine.so not built — the package has no torrent engine"; fi
-	@if [ -f "$(STAGE)/libsbengine.so" ]; then chmod 755 "$(STAGE)/libsbengine.so"; fi
+	@# Fork Nuvio: no engine payload beside the binary — seedpipe is linked in (vendor/seedpipe).
 	@# Strip the STAGED copy only, never pkg/plxnative. ~2.4 MB of .symtab+.strtab (30% of the
 	@# download, on a device whose app partition is 615 MB total and shared with every other app).
 	@# It must not be pkg/plxnative because tools/crash-report.sh symbolizes a crash PC against
@@ -2398,11 +2389,8 @@ ipk: pkg/plxnative $(APPINFO) release-guard
 	  python3 ci/stage-link-evidence.py "$$source" "$(STAGE)/$$(basename "$$source")" --stripped \
 	    --evidence-base "pkg/link-evidence/$(FLAVOR)/$$(basename "$$source")" || exit $$?; \
 	done
-	@# Fork Nuvio: libsbengine.so is built by CMake, outside the Rust link receipt path.
-	@# Pin the exact bytes this package carries so the packaging gate still proves provenance.
-	@if [ -f "$(STAGE)/libsbengine.so" ]; then \
-	  ( cd "$(STAGE)" && $(SHA256SUM) libsbengine.so ) > pkg/link-evidence/$(FLAVOR)/unreceipted.sha256; \
-	fi
+	@# Fork Nuvio: libsbengine.so is no longer payload (seedpipe is linked in), so there is
+	@# no unreceipted engine artifact to pin for this package.
 	@# Only THIS flavour's artifact — packaging one must never delete the other's.
 	rm -f pkg/$(APPID)_*_arm.ipk
 	FLAVOR=$(FLAVOR) python3 ci/mkipk.py

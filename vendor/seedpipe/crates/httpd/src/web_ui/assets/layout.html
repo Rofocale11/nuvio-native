@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{title}} · seedpipe</title>
+  <link rel="icon" type="image/svg+xml" href="{{icon}}">
+  <link rel="stylesheet" href="{{css}}">
+  <script src="{{login}}" defer></script>
+  {{script}}
+</head>
+<body class="min-h-screen bg-base-200 text-base-content">
+  <a class="btn btn-sm absolute left-4 -top-16 z-60 bg-base-100 focus:top-2" href="#main">Skip to content</a>
+  <header class="navbar min-h-0 border-b border-base-300 bg-base-100 px-0 py-2">
+    <div class="mx-auto flex w-full max-w-6xl flex-wrap items-center gap-x-4 gap-y-1 px-4 sm:px-6">
+      <a href="/ui" class="flex items-center gap-2 text-xl font-bold tracking-tight">
+        <img class="shrink-0 translate-y-0.5" src="{{icon}}" width="30" height="22" alt="">
+        seedpipe
+      </a>
+      <nav aria-label="Main navigation" class="order-last w-full sm:order-none sm:w-auto">
+        <ul class="menu menu-horizontal gap-1 p-0">{{navigation}}</ul>
+      </nav>
+      <div class="flex-1"></div>
+      {{language}}
+      {{logout}}
+    </div>
+  </header>
+  {{sprite}}
+  {{body}}
+  <footer class="mx-auto max-w-6xl px-4 py-6 text-xs text-base-content/70 sm:px-6"><span translate="no">seedpipe {{version}}</span></footer>
+</body>
+</html>

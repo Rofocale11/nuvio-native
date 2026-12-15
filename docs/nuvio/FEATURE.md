@@ -35,10 +35,11 @@ decode — are named in the last section and are not counted as fork additions.
 - **Streams instead of "Play Version".** A two-level picker — addon, then that addon's streams —
   is shared by the detail page's Streams pill, the player's `…` menu and Home hero Play. Back walks
   one level at a time. Source rows are grouped by addon; the upstream quality ladder is not used.
-- Torrents are resolved and played by an **in-process C++ engine** (`libsbengine.so`) loaded by the
-  app itself. It is the only streaming engine: there is no Node `server.js` and no separate webOS
-  service. If the library cannot load, torrents are unavailable on that install rather than
-  silently falling back. Debrid-resolved HTTP URLs play directly.
+- Torrents are resolved and played by an **in-process pure-Rust seedpipe engine** behind the
+  `torrentengine` facade, linked into the app itself. It is the only streaming engine: there is no
+  Node `server.js` and no separate webOS service. If the engine cannot start, torrents are
+  unavailable on that install rather than silently falling back. Debrid-resolved HTTP URLs
+  play directly.
 - Settings > Playback has a P2P switch (on when the key is absent) and settings for the engine;
   no server-address row is needed. Settings > Addons lists installed addons and lets the viewer
   enable or disable them. Upstream's Quality, Direct Play and Playback engine rows are hidden,

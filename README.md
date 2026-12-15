@@ -109,8 +109,10 @@ contributors.
 
 This product uses the TMDB API but is not endorsed or certified by TMDB. Posters by
 PostersPlus. Torrent playback is powered by
-[Nuvio Engine](https://github.com/NuvioMedia/nuvio-engine) (GPL-3.0-or-later), built on
-libtorrent; third-party notices ship with each release.
+[seedpipe](https://github.com/lieranderl/seedpipe) (Apache-2.0), a pure-Rust BitTorrent
+engine vendored in this repository; third-party notices ship with each release.
+<!-- Fork Nuvio: the torrent engine changed from Nuvio Engine/libtorrent (libsbengine.so)
+to vendored seedpipe; attribution follows the engine that actually ships. -->
 
 Independent and unofficial; not affiliated with Plex, Inc., LG Electronics Inc., Stremio or Nuvio.
 

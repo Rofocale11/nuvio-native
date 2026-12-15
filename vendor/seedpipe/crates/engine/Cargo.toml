@@ -1,0 +1,58 @@
+[package]
+name = "seedpipe-engine"
+description = "seedpipe engine: torrent actor, peer tasks, hash pool and file readers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seedpipe-types.workspace = true
+seedpipe-sched.workspace = true
+seedpipe-store.workspace = true
+seedpipe-wire.workspace = true
+seedpipe-discovery = { path = "../discovery" }
+librqbit-core.workspace = true
+librqbit-bencode = "9.1.0"
+librqbit-sha1-wrapper.workspace = true
+bytes = "1.12.2"
+futures.workspace = true
+smallvec.workspace = true
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time", "io-util"] }
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+# The client of `Engine::http_client` (already linked through discovery).
+reqwest.workspace = true
+# Lists the interface addresses for network change detection, and finds the
+# subnet for the NAT-PMP gateway guess.
+network-interface = "2.0.5"
+# Already linked (librqbit-core, with thread_rng): the PCP mapping nonce.
+rand = { workspace = true, features = ["thread_rng"] }
+
+[features]
+# Egress control: peers, trackers and the DHT only through an interface, an
+# address or a SOCKS5 proxy (`EngineConfig::egress`).
+proxy = ["seedpipe-wire/proxy", "seedpipe-discovery/proxy"]
+# Hooks for the engine's own integration tests (an injected actor panic).
+test-hooks = []
+# Protocol encryption (MSE/PE) for peer connections; see `EngineConfig::encryption`.
+mse = ["seedpipe-wire/mse"]
+# An IP blocklist file for peer connections; see `EngineConfig::blocklist`.
+blocklist = ["seedpipe-discovery/blocklist"]
+# Exposes the container probers to the `container` fuzz target (fuzz/).
+fuzzing = []
+
+[dev-dependencies]
+seedpipe-engine = { path = ".", features = ["test-hooks"] }
+futures.workspace = true
+librqbit-sha1-wrapper.workspace = true
+proptest.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "test-util", "io-util"] }
+
+[lints]
+workspace = true

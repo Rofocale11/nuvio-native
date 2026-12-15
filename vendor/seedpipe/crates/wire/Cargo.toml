@@ -1,0 +1,40 @@
+[package]
+name = "seedpipe-wire"
+description = "BitTorrent peer framing, handshakes and transport for Seedpipe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seedpipe-types.workspace = true
+librqbit-core.workspace = true
+librqbit-peer-protocol.workspace = true
+librqbit-sha1-wrapper.workspace = true
+librqbit-utp.workspace = true
+librqbit-dualstack-sockets.workspace = true
+futures.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time", "macros"] }
+tokio-util.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+socket2.workspace = true
+dontfrag.workspace = true
+rand = { workspace = true, optional = true, features = ["thread_rng"] }
+
+[features]
+# BitTorrent Message Stream Encryption (MSE/PE). Off by default.
+mse = ["dep:rand"]
+# Egress control: bind peer traffic to an interface or address, or send it
+# through a SOCKS5 proxy (`Egress`).
+proxy = []
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+
+[lints]
+workspace = true

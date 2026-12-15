@@ -1,0 +1,110 @@
+<div data-signals="{_addOpen: false, _dialogOpen: false, _copyMessage: '', _category: '', _search: '', _libraryRevision: 0, _toast: '', _toastError: '', _dialogFailed: false, _addLink: '', _addInvalid: false, _liveLost: false, _dialogLoading: false, sort: '{{sort}}'}"
+     data-on:click="{{click}}"
+     data-on:datastar-fetch="const kind = evt.detail.type; const live = evt.detail.el?.matches?.('#main, #library-sort, [data-events-reconnect]'); ['error', 'retries-failed'].includes(kind) &amp;&amp; live &amp;&amp; ($_liveLost = true); ['error', 'retrying', 'retries-failed'].includes(kind) &amp;&amp; !live &amp;&amp; ($_dialogFailed = true, $_toastError = kind === 'error' ? 'The server refused that request (' + (evt.detail.argsRaw?.status ?? 'error') + '). Reload the page and try again.' : 'Could not reach Seedpipe. Check the connection and try again.')"
+     data-on:click__window="document.querySelectorAll('details.dropdown[open]').forEach((m) => (!m.contains(evt.target) || evt.target.closest('.dropdown-content button, .dropdown-content a')) &amp;&amp; (m.open = false))"
+     data-on:keydown__window="const m = evt.key === 'Escape' &amp;&amp; evt.target.closest?.('details.dropdown[open]'); m &amp;&amp; (m.open = false, m.querySelector('summary')?.focus())"
+     data-on:paste__window="const text = (evt.clipboardData?.getData('text') ?? '').trim(); !evt.target.closest('input, textarea') &amp;&amp; (text.startsWith('magnet:') || /^[0-9a-f]{40}/i.test(text)) &amp;&amp; ($_addLink = text, $_addInvalid = false, $_addOpen = true)"
+     data-on:dragover__window="evt.dataTransfer?.types?.includes('Files') &amp;&amp; evt.preventDefault()"
+     data-on:drop__window="const input = document.querySelector('#add-torrent input[name=torrent]'); evt.dataTransfer?.files?.length &amp;&amp; input &amp;&amp; (evt.preventDefault(), input.files = evt.dataTransfer.files, $_addLink = '', $_addInvalid = false, $_addOpen = true)">
+  <main id="main" class="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-5 sm:px-6 sm:py-8" data-init="{{events}}">
+    {{update}}
+    <section id="stream-activity" class="card border border-transparent bg-neutral text-neutral-content dark:border-[#3d424b] has-[[data-streams-idle]]:hidden" aria-labelledby="activity-heading">
+      <div class="card-body gap-2 p-3 sm:p-4">
+        <h2 id="activity-heading" class="text-xs font-semibold uppercase tracking-widest text-neutral-content/80">Now streaming</h2>
+        {{playback}}
+      </div>
+    </section>
+
+    <section class="flex flex-col gap-4" aria-labelledby="library-heading">
+      <div class="flex flex-wrap items-end justify-between gap-3">
+        <h1 id="library-heading" tabindex="-1" class="text-3xl font-bold tracking-tight outline-none">Library</h1>
+        <div class="flex gap-2">
+        <button class="btn btn-outline hidden touch:inline-flex" type="button" aria-haspopup="dialog"
+                data-on:click="const open = () => $_addOpen = true; navigator.clipboard?.readText ? navigator.clipboard.readText().then((text) => { $_addLink = text.trim(); open() }).catch(open) : open()">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 14h8"/><path d="M16 4h2a2 2 0 0 1 2 2v2.37"/><path d="m17 17 3-3-3-3"/><path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-.37"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
+          Paste link
+        </button>
+        <button class="btn btn-primary" type="button" aria-haspopup="dialog" data-on:click="$_addOpen = true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg>
+          Add torrent
+        </button>
+        </div>
+      </div>
+      <p id="message" role="status" class="text-sm empty:hidden"></p>
+      <div role="alert" class="alert alert-warning alert-soft hidden" data-class:hidden="!$_liveLost">
+        <span>Live updates stopped, so this page may be out of date.</span>
+        <button class="btn btn-sm" type="button" data-on:click="location.reload()">Reload</button>
+      </div>
+      <button type="button" class="hidden w-full cursor-pointer items-center justify-center gap-2 rounded-box border border-dashed border-base-content/25 bg-base-100/60 px-4 py-3 text-sm text-base-content/75 hover:border-base-content/50 hover:bg-base-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary [@media(hover:hover)_and_(pointer:fine)]:flex"
+              data-on:click="document.getElementById('add-torrent-file')?.click()">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m17 8-5-5-5 5"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/></svg>
+        <span>Drop a <strong class="text-base-content">.torrent</strong> file anywhere or <span class="underline">choose one</span>, or paste a magnet link with <kbd class="kbd kbd-sm" data-text="/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘V' : 'Ctrl+V'">Ctrl+V</kbd></span>
+      </button>
+      <div id="library-filters" class="flex flex-wrap items-center gap-3 [&:has(+#library_[data-library-empty])]:hidden" data-effect="seedpipe.filter($_search, $_category, $_libraryRevision)">
+        <label class="input min-w-0 flex-[1_1_18rem]">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" class="opacity-60"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+          <span class="sr-only">Search torrents</span>
+          <input id="library-search" type="search" class="grow" data-bind:_search placeholder="Title, torrent name or info hash">
+        </label>
+        <form class="flex items-center gap-2" action="/ui" method="get">
+          <label class="text-sm text-base-content/75" for="library-sort">Sort</label>
+          <select id="library-sort" name="sort" class="select w-auto" autocomplete="off" data-bind:sort data-on:change="const u = new URL(location.href); u.searchParams.set('sort', $sort); history.replaceState(history.state, '', u); {{events}}">{{sorts}}</select>
+          <noscript><button class="btn" type="submit">Apply</button></noscript>
+        </form>
+        <div class="flex flex-wrap gap-2" role="radiogroup" aria-label="Filter by category">
+          {{categories}}
+        </div>
+      </div>
+      {{library}}
+    </section>
+  </main>
+
+  <template id="card-menu">
+    <li><button type="button" data-act="files">Files</button></li>
+    <li><button type="button" data-act="playlist">Playlist link (.m3u)</button></li>
+    <li><button type="button" data-act="magnet">Copy magnet link</button></li>
+    <li data-menu="description"><a target="_blank" rel="noopener noreferrer">Description page</a></li>
+    <li><button type="button" data-act="edit">Edit details</button></li>
+    <li data-menu="debug"><a>Debug report</a></li>
+    <li><button type="button" class="text-error" data-act="remove">Remove…</button></li>
+  </template>
+  <dialog id="add-dialog" class="modal dark:open:bg-black/70" aria-labelledby="add-heading"
+          data-effect="$_addOpen ? (el.open || el.showModal()) : (el.open &amp;&amp; el.close())"
+          data-on:close="$_addOpen = false; $_addInvalid = false; document.getElementById('add-message')?.replaceChildren()">
+    <div class="modal-box max-w-2xl">
+      <div class="flex items-center justify-between gap-3">
+        <h2 id="add-heading" class="text-lg font-semibold">Add torrent</h2>
+        <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost touch:size-11" aria-label="Close add torrent">✕</button></form>
+      </div>
+      {{add-form}}
+    </div>
+    <form method="dialog" class="modal-backdrop"><button tabindex="-1">Close</button></form>
+  </dialog>
+  <dialog id="torrent-dialog" class="modal dark:open:bg-black/70" aria-labelledby="dialog-heading"
+          data-attr:aria-labelledby="$_dialogLoading ? 'dialog-loading-heading' : 'dialog-heading'"
+          data-effect="$_dialogOpen ? (el.open || el.showModal()) : (el.open &amp;&amp; el.close())"
+          data-on:close="$_dialogOpen = false">
+    <!-- The loading shell, shown while a dialog request runs: the server's
+         answer clears $_dialogLoading. Both wrappers are `contents`, so the
+         modal still lays out a modal-box; DaisyUI shows a box only as the
+         open modal's direct child, hence in-open:*:. -->
+    <div class="contents in-open:*:scale-100 in-open:*:opacity-100" data-show="$_dialogLoading">
+      <div class="modal-box max-w-xl" aria-busy="true">
+        <div class="flex items-start justify-between gap-3">
+          <h2 id="dialog-loading-heading" class="flex items-center gap-2 self-center text-lg font-semibold"><span class="loading loading-spinner loading-sm" aria-hidden="true"></span>Loading…</h2>
+          <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost touch:size-11" aria-label="Close dialog">✕</button></form>
+        </div>
+        <div class="skeleton mt-4 h-24" aria-hidden="true" data-class:hidden="$_dialogFailed"></div>
+        <p role="alert" class="mt-4 hidden text-sm text-error" data-class:hidden="!$_dialogFailed">Could not load this. Check the connection, then close this and try again.</p>
+      </div>
+    </div>
+    <div class="contents in-open:*:scale-100 in-open:*:opacity-100" data-show="!$_dialogLoading">
+      <div id="dialog-content" class="modal-box max-w-xl"></div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button tabindex="-1">Close</button></form>
+  </dialog>
+  <div role="status" class="toast toast-end z-50" data-effect="$_toast &amp;&amp; setTimeout(() => $_toast = '', 2500)">
+    <div class="alert alert-success alert-soft hidden" data-class:hidden="$_toast === ''"><span data-text="$_toast"></span></div>
+    <div role="alert" class="alert alert-warning alert-soft hidden" data-class:hidden="$_toastError === ''" data-effect="$_toastError &amp;&amp; setTimeout(() => $_toastError = '', 6000)"><span data-text="$_toastError"></span></div>
+  </div>
+</div>

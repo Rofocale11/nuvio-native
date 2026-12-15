@@ -1,0 +1,36 @@
+<form class="flex flex-col gap-2" method="post" action="/ui/torrents/{{ih}}/edit"
+      data-indicator:_editing data-on:submit__prevent="@post('/ui/torrents/{{ih}}/edit', {contentType: 'form', retryMaxCount: 0})">
+  <fieldset class="fieldset">
+    <label class="fieldset-legend" for="edit-category">Category</label>
+    <select id="edit-category" name="category" class="select w-full">{{categories}}</select>
+  </fieldset>
+  <div class="grid gap-x-4 sm:grid-cols-2">
+    <fieldset class="fieldset min-w-0">
+      <label class="fieldset-legend" for="edit-title">Title</label>
+      <input id="edit-title" name="title" class="input w-full" maxlength="512" data-init="el.closest('dialog').open &amp;&amp; el.focus()" value="{{title}}" placeholder="{{name}}" translate="no">
+    </fieldset>
+    <fieldset class="fieldset min-w-0">
+      <label class="fieldset-legend" for="edit-original-title">Original title</label>
+      <input id="edit-original-title" name="original_title" class="input w-full" maxlength="512" value="{{original_title}}" placeholder="Optional">
+    </fieldset>
+    <fieldset class="fieldset min-w-0 sm:col-span-2">
+      <label class="fieldset-legend" for="edit-poster-url">Poster URL</label>
+      <div class="flex items-start gap-3">
+        <img id="edit-poster-preview" class="h-24 w-16 shrink-0 rounded-field bg-base-300 object-cover" alt="Poster preview" referrerpolicy="no-referrer" {{poster_preview}}
+             data-on:error="el.hidden = true">
+        <input id="edit-poster-url" name="poster_url" class="input w-full min-w-0" type="url" maxlength="2048" value="{{poster_url}}" placeholder="https://…"
+               data-on:change="const preview = document.getElementById('edit-poster-preview'); const url = el.value.trim(); preview.hidden = !/^https?:\/\//i.test(url); preview.hidden || (preview.src = url)">
+      </div>
+    </fieldset>
+    <fieldset class="fieldset min-w-0 sm:col-span-2">
+      <label class="fieldset-legend" for="edit-description-url">Description URL</label>
+      <input id="edit-description-url" name="description_url" class="input w-full" type="url" maxlength="2048" value="{{description_url}}" placeholder="https://…">
+    </fieldset>
+  </div>
+  {{error}}
+  <div class="modal-action mt-2">
+    <button class="btn btn-ghost" type="button" data-on:click="$_dialogOpen = false">Cancel</button>
+    <button type="submit" class="btn btn-primary" data-attr:disabled="$_editing"
+            data-text="$_editing ? 'Saving…' : 'Save details'">Save details</button>
+  </div>
+</form>

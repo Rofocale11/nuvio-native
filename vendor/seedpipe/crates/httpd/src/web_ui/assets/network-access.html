@@ -1,0 +1,27 @@
+<form method="post" action="/ui/settings/network-access#network-access" enctype="multipart/form-data" class="flex flex-col gap-4">
+  <label class="flex items-center gap-3"><input class="toggle toggle-primary" type="checkbox" name="enabled"{{enabled}}><span>Enable HTTPS</span></label>
+  <div class="grid gap-x-6 gap-y-2 sm:grid-cols-2">
+    <fieldset class="fieldset min-w-0">
+      <label class="fieldset-legend" for="network-hostname">Certificate hostname</label>
+      <input id="network-hostname" class="input w-full" type="text" name="hostname" value="{{hostname}}" placeholder="seedpipe.example.net" maxlength="253" autocapitalize="none" spellcheck="false">
+    </fieldset>
+    <fieldset class="fieldset min-w-0">
+      <label class="fieldset-legend" for="network-port">HTTPS port</label>
+      <input id="network-port" class="input w-full" type="number" name="port" value="{{port}}" min="1" max="65535" required>
+    </fieldset>
+    <fieldset class="fieldset min-w-0">
+      <label class="fieldset-legend" for="network-certificate">Certificate chain (PEM)</label>
+      <input id="network-certificate" class="file-input w-full" type="file" name="certificate" accept=".pem,.crt,.cer" aria-describedby="network-pem-hint">
+    </fieldset>
+    <fieldset class="fieldset min-w-0">
+      <label class="fieldset-legend" for="network-key">Private key (PEM)</label>
+      <input id="network-key" class="file-input w-full" type="file" name="key" accept=".pem,.key" aria-describedby="network-pem-hint">
+    </fieldset>
+  </div>
+  <p id="network-pem-hint" class="text-sm text-base-content/75">Import both PEM files to install or replace the certificate. Leave both blank to keep the current certificate.</p>
+  <fieldset class="fieldset min-w-0">
+    <label class="fieldset-legend" for="network-origins">Allowed web origins, one per line</label>
+    <textarea id="network-origins" class="textarea w-full" name="origins" rows="3" placeholder="https://app.example.net" autocapitalize="none" spellcheck="false">{{origins}}</textarea>
+  </fieldset>
+  <button class="btn btn-primary self-start" type="submit">Save network settings</button>
+</form>

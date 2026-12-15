@@ -1,0 +1,25 @@
+<section id="movie-torrent-stats" class="movie-info" aria-labelledby="movie-stats-heading" data-torrent-stats hidden>
+  <h2 id="movie-stats-heading">Torrent statistics</h2>
+  <p class="movie-info-status" data-stats-status>Loading…</p>
+  <dl data-stats-values hidden>
+    <div><dt>Download speed</dt><dd data-stat="download_bytes_per_sec"></dd></div>
+    <div><dt>Upload speed</dt><dd data-stat="upload_bytes_per_sec"></dd></div>
+    <div><dt>Connected seeders</dt><dd data-stat="connected_seeders"></dd></div>
+    <div><dt>Connected peers</dt><dd data-stat="peers"></dd></div>
+    <div><dt>File size</dt><dd data-stat="file_size"></dd></div>
+    <div><dt>Torrent size</dt><dd data-stat="torrent_size"></dd></div>
+    <div><dt>Downloaded this session</dt><dd data-stat="bytes_received"></dd></div>
+    <div><dt>Pieces in memory</dt><dd data-stat="pieces_resident"></dd></div>
+  </dl>
+</section>
+<section id="movie-media-info" class="movie-info" aria-labelledby="movie-info-heading" data-media-info hidden>
+  <h2 id="movie-info-heading">Media info</h2>
+  <dl>
+    <div><dt>File format</dt><dd data-info-format></dd></div>
+    <div><dt>Duration</dt><dd data-info-duration></dd></div>
+    <div data-info-video hidden><dt>Resolution</dt><dd data-info-resolution></dd></div>
+    <div><dt>Playback</dt><dd data-info-transport></dd></div>
+  </dl>
+  <p class="movie-info-status" data-track-status hidden></p>
+  <ul class="movie-tracks" data-info-tracks hidden></ul>
+</section>

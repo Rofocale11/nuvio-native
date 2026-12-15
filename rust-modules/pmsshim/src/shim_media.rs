@@ -24,7 +24,7 @@ pub const TORRENT_SCHEME: &str = "torrent:";
 /// The URL the TV should open, a [`TORRENT_SCHEME`] marker for a torrent still to resolve, or None
 /// when this stream cannot play here (YouTube, external links, a torrent with no streaming server).
 pub fn playable_url(s: &Stream, torrent_server: Option<&str>) -> Option<String> {
-    playable_url_with(s, torrent_server, plx_stremio::sbengine::available())
+    playable_url_with(s, torrent_server, plx_stremio::torrentengine::available())
 }
 
 /// [`playable_url`] with the engine's availability passed in, so the branch this exists for — a
@@ -685,7 +685,7 @@ mod tests {
         assert_eq!(subs.iter().map(|s| s.selected).collect::<Vec<_>>(), [true, false]);
     }
 
-    /// With the C engine loaded, a torrent with a known file index must still become the
+    /// With the engine available, a torrent with a known file index must still become the
     /// `torrent:` marker: the Node-style `/{hash}/{idx}` URL is not dialled (no Node is spawned)
     /// and produced `curlio: transport failed rc=7 — could not connect` on the television.
     #[test]

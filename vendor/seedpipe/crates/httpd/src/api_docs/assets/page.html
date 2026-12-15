@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>seedpipe API</title>
+<link rel="icon" href="{{icon}}" type="image/svg+xml">
+<link rel="stylesheet" href="{{css}}">
+<script type="module" src="{{datastar}}"></script>
+<script src="{{js}}" defer></script>
+</head>
+<body class="min-h-screen bg-base-200 text-base-content"
+  data-signals="{_q: '', _method: '', _current: '', _token: '', _showToken: false}"
+  data-computed:_words="$_q.toLowerCase().split(/\s+/).filter(Boolean)"
+  data-init="(() =&gt; { let id = location.hash.slice(1); try { id = decodeURIComponent(id) } catch {} const target = id &amp;&amp; document.getElementById(id); if (target &amp;&amp; target.tagName === 'DETAILS') { target.open = true; $_current = id } })()"
+  data-on:hashchange__window="document.getElementById('nav').checked = false; (() =&gt; { let id = location.hash.slice(1); try { id = decodeURIComponent(id) } catch {} const target = id &amp;&amp; document.getElementById(id); if (target &amp;&amp; target.tagName === 'DETAILS') { if (!target.offsetParent) { $_q = ''; $_method = '' } target.open = true; $_current = id; setTimeout(() =&gt; target.scrollIntoView()) } })()"
+  data-on:keydown__window="evt.key === 'Escape' &amp;&amp; document.getElementById('nav').checked ? (document.getElementById('nav').checked = false, document.getElementById('menu').focus()) : evt.key === '/' &amp;&amp; !evt.ctrlKey &amp;&amp; !evt.metaKey &amp;&amp; !evt.altKey &amp;&amp; !evt.target.closest('input, textarea, select') &amp;&amp; (evt.preventDefault(), document.getElementById('filter').offsetParent || (document.getElementById('nav').checked = true), setTimeout(() =&gt; document.getElementById('filter').select()))">
+<a class="btn btn-sm absolute -left-[100vw] z-50 focus:left-4 focus:top-2" href="#main">Skip to content</a>
+<div class="drawer lg:drawer-open">
+<input id="nav" type="checkbox" class="drawer-toggle" aria-label="Show the endpoint list">
+<div class="drawer-content min-w-0">
+<header class="navbar sticky top-0 z-30 min-h-14 flex-wrap gap-x-3 gap-y-2 border-b border-base-300 bg-base-100 px-4 py-2">
+<label id="menu" for="nav" class="btn btn-ghost btn-sm lg:hidden" tabindex="0" data-on:keydown="(evt.key === 'Enter' || evt.key === ' ') &amp;&amp; (evt.preventDefault(), el.click())"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>Endpoints</label>
+<a class="flex items-center gap-2 text-lg font-bold tracking-tight" href="#overview"><img class="translate-y-0.5" src="{{icon}}" width="26" height="19" alt=""> seedpipe <span class="font-medium text-base-content/60">API</span></a>
+<div class="flex min-w-0 flex-[1_1_22rem] items-center justify-end gap-2">
+<label class="input input-sm min-w-0 flex-1 sm:max-w-80">
+<span class="label hidden sm:inline">API token</span>
+<input id="token" class="min-w-0 font-mono" type="password" placeholder="Paste the token to try calls" autocomplete="off" spellcheck="false" aria-describedby="token-d" aria-label="API token"
+  data-bind:_token
+  data-attr:type="$_showToken ? 'text' : 'password'"
+  data-init="(() =&gt; { try { $_token = sessionStorage.getItem('seedpipe-api-token') || '' } catch {} })()"
+  data-on:input="(() =&gt; { try { $_token.trim() ? sessionStorage.setItem('seedpipe-api-token', $_token.trim()) : sessionStorage.removeItem('seedpipe-api-token') } catch {} })()">
+</label>
+<button type="button" class="btn btn-ghost btn-sm" data-on:click="$_showToken = !$_showToken" data-text="$_showToken ? 'Hide' : 'Show'">Show</button>
+<button type="button" class="btn btn-ghost btn-sm" data-on:click="$_token = ''; (() =&gt; { try { sessionStorage.removeItem('seedpipe-api-token') } catch {} })(); document.getElementById('token').focus()">Forget</button>
+<span class="badge badge-sm hidden whitespace-nowrap md:inline-flex" data-class:badge-success="$_token.trim()" data-text="$_token.trim() ? 'Token set' : 'No token'">No token</span>
+</div>
+</header>
+<main id="main" class="mx-auto max-w-5xl px-4 pt-6 pb-24 lg:px-8">
+<section id="overview" class="scroll-mt-20" aria-labelledby="title">
+<h1 id="title" class="text-3xl font-bold tracking-tight">seedpipe API</h1>
+<p class="mt-1 text-sm text-base-content/60">API v{{version}} · seedpipe {{app_version}} · OpenAPI {{openapi}} · {{total}} endpoints</p>
+<p class="mt-3 max-w-prose">Every endpoint this server answers, grouped by what it does. Open one to read its parameters and responses, and send it from this page.</p>
+<noscript><div role="alert" class="alert alert-warning mt-4">Try it and the filter need JavaScript; the reference below reads without it.</div></noscript>
+<div class="mt-5 grid gap-4 md:grid-cols-2">
+<section class="card card-border bg-base-100" aria-labelledby="try-h"><div class="card-body gap-2 text-sm">
+<h2 id="try-h" class="card-title text-base">Try it</h2>
+<ol class="list-decimal space-y-1 pl-5"><li>Paste the API token at the top (leave it empty if the server runs without one).</li><li>Open an endpoint, fill in its fields.</li><li>Press <b>Send request</b>: the answer shows under the form, with a <code>curl</code> command.</li></ol>
+<p id="token-d" class="text-xs text-base-content/70">The token is sent only to this server, as <code>Authorization: Bearer …</code>, and kept only in this tab until you press Forget or close it; never in the address or on disk. A request that can change something (POST, PUT, PATCH, DELETE) asks first.</p>
+</div></section>
+<section class="card card-border bg-base-100" aria-labelledby="spec-h"><div class="card-body gap-2 text-sm">
+<h2 id="spec-h" class="card-title text-base">OpenAPI document</h2>
+<p><a class="link link-primary" href="/api/v1/openapi.yaml">/api/v1/openapi.yaml</a> describes every endpoint on this page. It needs the token like the rest of the API.</p>
+<p class="flex flex-wrap items-center gap-2"><button type="button" id="download" class="btn btn-sm">Download with the token</button> <span id="download-status" role="status"></span></p>
+<pre class="overflow-x-auto rounded-box bg-base-200 p-3 text-xs whitespace-pre-wrap break-all">curl -H "Authorization: Bearer $TOKEN" -o seedpipe-openapi.yaml <span data-text="location.origin">http://127.0.0.1:7373</span>/api/v1/openapi.yaml</pre>
+<p class="text-xs text-base-content/70">Import it into Bruno, Postman, Insomnia or Hoppscotch for a ready-made collection, grouped like this page, and set the token there as a Bearer token.</p>
+</div></section>
+</div>
+<details class="collapse collapse-arrow mt-4 border border-base-300 bg-base-100"><summary class="collapse-title font-semibold">Authentication, access and CORS</summary><div class="collapse-content max-w-prose text-sm text-base-content/75">{{description}}</div></details>
+</section>
+<div class="mt-8 flex justify-end gap-2">
+<button type="button" class="btn btn-ghost btn-sm" data-on:click="document.querySelectorAll('details[data-m]').forEach(d =&gt; d.offsetParent &amp;&amp; (d.open = true))">Expand all</button>
+<button type="button" class="btn btn-ghost btn-sm" data-on:click="document.querySelectorAll('details[data-m]').forEach(d =&gt; d.open = false)">Collapse all</button>
+</div>
+<p class="hidden py-10 text-center text-base-content/60" data-class:hidden="!($_words.length || $_method) || [...document.querySelectorAll('details[data-m]')].some(d =&gt; $_words.every(w =&gt; d.dataset.q.includes(w)) &amp;&amp; (!$_method || d.dataset.m === $_method))">No endpoints match the filter.</p>
+{{groups}}
+<section id="schemas" class="mt-10 scroll-mt-20" data-show="!$_method &amp;&amp; ($_words, [...el.querySelectorAll('details')].some(d =&gt; $_words.every(w =&gt; d.dataset.q.includes(w))))" aria-labelledby="schemas-h">
+<div class="flex items-baseline gap-3 border-b border-base-300 pb-2"><h2 id="schemas-h" class="text-xl font-bold">Schemas</h2><span class="text-sm text-base-content/60">{{schema_count}} schemas</span></div>
+<p class="mt-2 mb-3 text-sm text-base-content/70">The JSON shapes requests and responses use; an endpoint links to the ones it takes or returns.</p>
+<div class="space-y-2">{{schemas}}</div>
+</section>
+</main>
+</div>
+<div class="drawer-side z-40">
+<label for="nav" aria-label="Close the endpoint list" class="drawer-overlay"></label>
+<nav class="flex min-h-full w-72 flex-col border-r border-base-300 bg-base-100" aria-label="API sections">
+<div class="sticky top-0 z-10 space-y-2 border-b border-base-300 bg-base-100 p-3">
+<label class="input input-sm w-full">
+<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" class="opacity-60"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+<input id="filter" type="search" class="grow" placeholder="Filter endpoints" aria-label="Filter endpoints by path, name or method" aria-keyshortcuts="/" autocomplete="off" spellcheck="false"
+  data-bind:_q
+  data-on:keydown="evt.key === 'Escape' &amp;&amp; $_q ? (evt.stopPropagation(), $_q = '') : evt.key === 'Enter' &amp;&amp; ((d) =&gt; d &amp;&amp; (d.open = true, $_current = d.id, history.replaceState(null, '', '#' + d.id), document.getElementById('nav').checked = false, d.scrollIntoView(), d.querySelector('summary').focus()))([...document.querySelectorAll('details[data-m]')].find(d =&gt; d.offsetParent))">
+<kbd class="kbd kbd-sm">/</kbd>
+</label>
+<form class="filter" aria-label="Show only one method">
+<input class="btn btn-xs filter-reset" type="radio" name="method" value="" aria-label="All" data-bind="_method">
+<input class="btn btn-xs font-mono" type="radio" name="method" value="get" aria-label="GET" data-bind="_method">
+<input class="btn btn-xs font-mono" type="radio" name="method" value="post" aria-label="POST" data-bind="_method">
+<input class="btn btn-xs font-mono" type="radio" name="method" value="put" aria-label="PUT" data-bind="_method">
+<input class="btn btn-xs font-mono" type="radio" name="method" value="patch" aria-label="PATCH" data-bind="_method">
+<input class="btn btn-xs font-mono" type="radio" name="method" value="delete" aria-label="DELETE" data-bind="_method">
+<input class="btn btn-xs font-mono" type="radio" name="method" value="head" aria-label="HEAD" data-bind="_method">
+</form>
+<p class="text-xs text-base-content/60" role="status" data-text="($_words.length || $_method) ? [...document.querySelectorAll('details[data-m]')].filter(d =&gt; $_words.every(w =&gt; d.dataset.q.includes(w)) &amp;&amp; (!$_method || d.dataset.m === $_method)).length + ' of {{total}} endpoints' : ''"></p>
+</div>
+<ul class="menu menu-sm w-full pb-10" data-on:click="evt.target.closest('a') &amp;&amp; (document.getElementById('nav').checked = false, evt.target.closest('a').hash === location.hash &amp;&amp; window.dispatchEvent(new HashChangeEvent('hashchange')))">
+<li><a href="#overview" class="font-semibold">Overview</a></li>
+{{nav}}
+<li class="menu-title mt-3 flex-row items-center justify-between" data-show="!$_method"><a class="hover:text-base-content" href="#schemas">Schemas</a><span class="badge badge-ghost badge-xs">{{schema_count}}</span></li>
+</ul>
+</nav>
+</div>
+</div>
+</body>
+</html>

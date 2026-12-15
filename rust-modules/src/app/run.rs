@@ -344,14 +344,14 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
             // the event log synchronously. On a frame it is an unbounded one-shot hitch leaving a
             // film. Run it on an application worker; ordering with a later Start is safe because
             // `resolve_stream` re-lifts the limits at its head after any restored swarm.
-            plx_base::eventlog::log("sbengine: stop queued on worker");
-            if plx_base::task::spawn("sbengine-stop", plx_stremio::sbengine::stop_background).is_none() {
-                plx_base::eventlog::log("sbengine: stop worker refused — engine left running");
+            plx_base::eventlog::log("torrentengine: stop queued on worker");
+            if plx_base::task::spawn("torrentengine-stop", plx_stremio::torrentengine::stop_background).is_none() {
+                plx_base::eventlog::log("torrentengine: stop worker refused — engine left running");
             }
         } else if !was_player && playing {
             // Fork Nuvio: limits + event-log write are IO, not frame work.
-            plx_base::eventlog::log("sbengine: resume queued on worker");
-            let _ = plx_base::task::spawn("sbengine-resume", plx_stremio::sbengine::resume_foreground);
+            plx_base::eventlog::log("torrentengine: resume queued on worker");
+            let _ = plx_base::task::spawn("torrentengine-resume", plx_stremio::torrentengine::resume_foreground);
         }
         content_requests(app, fr);
         crate::dev::scenarios::advance_content_boot(app, fr);

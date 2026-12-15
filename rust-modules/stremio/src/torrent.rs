@@ -183,7 +183,7 @@ fn at_boundary(b: &[u8], i: usize) -> bool {
 /// patterns for both torrent paths: the Node streaming server gets the pair
 /// as `guessFileIdx` (see [`resolve`]) and guesses on its side, while the
 /// in-process engine applies these same spellings locally via
-/// `sbengine::pick_file` — one implementation so the two paths cannot drift
+/// `torrentengine::pick_file` — one implementation so the two paths cannot drift
 /// on what counts as the wanted episode. Recognised spellings:
 ///
 /// * `S01E02` / `s1e2` (separators around the `e` allowed, e.g. `S01 E02`),
@@ -417,7 +417,7 @@ mod tests {
 
     #[test]
     fn season_episode_filename_patterns_are_the_shared_spellings() {
-        // The spellings sbengine::pick_file and this module's Node-side guess agree on.
+        // The spellings torrentengine::pick_file and this module's Node-side guess agree on.
         for p in [
             "Show.S01E02.1080p.mkv",
             "show.s1e2.mkv",

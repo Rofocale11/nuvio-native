@@ -1,0 +1,39 @@
+[package]
+name = "seedpipe-discovery"
+description = "Tracker, DHT, PEX and manual peer discovery for Seedpipe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seedpipe-wire.workspace = true
+librqbit-core.workspace = true
+librqbit-dht.workspace = true
+librqbit-dualstack-sockets.workspace = true
+librqbit-tracker-comms.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+# Already linked by librqbit-dht: seeds its routing table from saved nodes.
+serde = "1.0.230"
+serde_json = "1.0.157"
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio-util.workspace = true
+url.workspace = true
+tracing.workspace = true
+
+[features]
+# Trackers through a SOCKS5 proxy, an interface or an address (`TrackerEgress`).
+proxy = ["seedpipe-wire/proxy", "reqwest/socks"]
+# `Blocklist`: IP ranges read from P2P, DAT or CIDR list files.
+blocklist = []
+
+[dev-dependencies]
+librqbit-sha1-wrapper.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
+
+[lints]
+workspace = true

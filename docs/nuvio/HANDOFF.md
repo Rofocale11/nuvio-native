@@ -17,8 +17,9 @@ reverted. Facts that supersede the snapshot:
 - Every durable record is in **one `nuvio.redb`** — no DB8, no `plxstorage` helper, no DB8
   permission grant. Self-heal quarantines unreadable canonical records; a 50 MiB soft budget
   sheds only cache rows. References to DB8 restoration below describe the pre-migration builds.
-- Torrents run through the **in-process C++ engine** (`libsbengine.so`, no Node fallback), not a
-  separate Stremio-compatible server. Settings > Playback has a P2P switch (absent key means ON)
+- Torrents run through the **in-process pure-Rust seedpipe engine** (no Node fallback), not a
+  separate Stremio-compatible server. See `TORRENT-ENGINE.md` for the TV profile and the
+  verification still owed on the set. Settings > Playback has a P2P switch (absent key means ON)
   and Settings > Addons lists/flips installed addons; Default quality, Direct Play and Playback
   engine rows are hidden, not deleted. A torrent/debrid diagnostics panel replaced the inert
   playback-controller placeholders.
@@ -30,7 +31,7 @@ reverted. Facts that supersede the snapshot:
   nothing for playback now that the player holds Play until Starfish has three seconds. The ~3.8 s
   reclaim is implemented as a hint: when `ProbeCache::cached_for` has a successful durable
   content-keyed entry for this torrent+file (`probe-cache.json` in `shim_probe.rs`), `shim_pms`
-  passes `skip_prebuffer` into `sbengine::resolve_stream_with_hint`, skipping only the engine
+  passes `skip_prebuffer` into `torrentengine::resolve_stream_with_hint`, skipping only the engine
   prebuffer wait. Metadata, stream readiness, probing and refusal still gate play. Device timing
   evidence is still required before claiming a measured speedup on the TV.
 - Live TV is served from the installed addon `tv` catalogs (`pmsshim/src/shim_livetv.rs`): each

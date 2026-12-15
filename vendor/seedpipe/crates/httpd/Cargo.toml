@@ -1,0 +1,82 @@
+[package]
+name = "seedpipe-httpd"
+description = "seedpipe HTTP surface: byte-range streaming of torrent files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seedpipe-engine = { path = "../engine" }
+seedpipe-types.workspace = true
+seedpipe-wire.workspace = true
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query", "multipart"] }
+datastar = { version = "=0.4.3", features = ["axum"], optional = true }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+futures.workspace = true
+hex = "0.4.3"
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "service"] }
+ring = "0.17.14"
+rustls-webpki = { version = "0.103.17", default-features = false }
+tokio = { workspace = true, features = ["net", "rt", "macros", "time", "sync", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tracing.workspace = true
+url.workspace = true
+# Fetches .torrent links (already linked through the engine's HTTP client).
+reqwest.workspace = true
+# Inflates the build-time gzipped assets and OpenAPI document for the rare
+# client that does not accept gzip; only the inflater is linked.
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+# The DLNA server's SSDP socket (shared port 1900); already in the tree
+# through the wire crate.
+socket2 = { workspace = true, features = ["all"], optional = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# Desktop HLS conversion uses a separate worker and private temporary files.
+tempfile = { version = "3.27.0", optional = true }
+tokio-util = { workspace = true, features = ["io"], optional = true }
+tokio = { workspace = true, features = ["process", "fs"] }
+
+[build-dependencies]
+# docs/openapi.yaml is parsed, and the API docs page rendered, at build time
+# (api-docs); static assets are gzipped then. Neither ships in the binary.
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+serde_json = { version = "1.0.157", optional = true }
+yaml_serde = { version = "0.10.7", optional = true }
+
+[features]
+web-ui = ["dep:datastar", "axum/form", "hls"]
+# Desktop HLS (not on Android): MKV converted on demand by
+# seedpipe-hls-worker, for the console and the API (`serve --web-hls`).
+hls = ["dep:tempfile", "dep:tokio-util"]
+# GET /api/docs: the API reference with a Try-it form per operation, rendered
+# from docs/openapi.yaml at build time; works with or without the console.
+api-docs = ["dep:yaml_serde", "dep:serde_json"]
+# GET /seedpipe.js: the plugin for the Lampa media app (integrations/lampa),
+# gzipped at build time; a few KiB.
+lampa = []
+# A read-only DLNA / UPnP AV MediaServer (SSDP and ContentDirectory) for smart
+# TVs; `serve --dlna` turns it on.
+dlna = ["dep:socket2"]
+# The engine's egress control, which `.torrent` fetches go through. The engine
+# alone decides the path, so a build need not turn this on; the tests of
+# fetches through an egress need it.
+proxy = ["seedpipe-engine/proxy", "seedpipe-wire/proxy"]
+
+[dev-dependencies]
+# An injected actor panic, to test how a failed torrent is reported.
+seedpipe-engine = { path = "../engine", features = ["test-hooks"] }
+proptest.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "macros", "io-util", "time", "test-util"] }
+librqbit-sha1-wrapper.workspace = true
+librqbit-bencode = "9.1.0"
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+# The OpenAPI contract test parses docs/openapi.yaml in every build.
+yaml_serde = "0.10.7"
+
+[lints]
+workspace = true

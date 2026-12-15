@@ -2,7 +2,7 @@
 //!
 //! The upstream diagnostics panel describes a Plex adaptive session: its right column is nine
 //! controller rows, and a URI playback that has no controller shows nine `unknown` placeholders.
-//! Nuvio never opens an adaptive session. A torrent is fed by the local libtorrent engine, and a
+//! Nuvio never opens an adaptive session. A torrent is fed by the local seedpipe engine, and a
 //! debrid or addon link is a plain download; this child module ports the old fork's exact three-way
 //! switch so each shows the facts it actually has — swarm counters for a torrent, file/rate/quality
 //! for a link — instead of inert placeholders. `abr_rows` and the controller's own rows stay in the
@@ -13,12 +13,12 @@
 use plx_media::player::Diag;
 use plx_media::route::PlaybackSession;
 use plx_os::i18n::msg;
-use plx_stremio::sbengine::EngineStats;
+use plx_stremio::torrentengine::EngineStats;
 use plx_ui::widgets::Field;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// the two fork-specific samples are IO (a C++ mutex-guarded FFI call and a
+/// the two fork-specific samples are IO (an engine stats clone-out and a
 /// `/proc/meminfo` read). The diagnostics panel re-samples at 2 Hz ON THE FRAME THREAD, so both
 /// are taken by a worker and read back from here. A short mutex over a copy of plain values is
 /// all the frame pays.
@@ -38,7 +38,7 @@ fn fork_sample() -> ForkSample {
         let worker_cell = Arc::clone(cell);
         let spawned = plx_base::task::spawn("nuvio-diag-sample", move || loop {
             let sample = ForkSample {
-                stats: plx_stremio::sbengine::stats(),
+                stats: plx_stremio::torrentengine::stats(),
                 mem: mem_usage(),
             };
             if let Ok(mut held) = worker_cell.lock() {

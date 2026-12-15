@@ -1,0 +1,199 @@
+@import "tailwindcss" source(none);
+@source "../views.rs";
+/* The API docs page (/api/docs) shares this stylesheet. */
+@source "../../api_docs/render.rs";
+@source "../../api_docs/assets/page.html";
+@source "../../api_docs/assets/try.js";
+@source "../actions.rs";
+@source "../settings.rs";
+@source "../engine_settings.rs";
+@source "../network_access.rs";
+@source "./network-access.html";
+@source "./layout.html";
+@source "./settings.html";
+@source "./settings-form.html";
+@source "./pair-form.html";
+@source "./index.html";
+/* Toggled by data-class:…, which Tailwind reads as a variant, not a class. */
+@source inline("input-error file-input-error badge-success");
+@source "./add.html";
+@source "./edit.html";
+@source "./login.html";
+@plugin "daisyui" {
+  themes: false;
+  include: button, input, toggle, fileinput, select, textarea, range, card, badge, modal, dropdown, menu, navbar, filter, toast, alert, progress, kbd, fieldset, label, join, status, divider, link, loading, collapse, drawer, skeleton;
+  logs: false;
+}
+
+/* Brand themes: the logo red, with button colours that keep 4.5:1 for their text. */
+@plugin "daisyui/theme" {
+  name: "seedpipe";
+  default: true;
+  color-scheme: light;
+  --color-base-100: #ffffff;
+  --color-base-200: #f4f3f0;
+  --color-base-300: #e4e2dd;
+  --color-base-content: #16181c;
+  --color-primary: #c4391f;
+  --color-primary-content: #ffffff;
+  --color-secondary: #2f5a5a;
+  --color-secondary-content: #ffffff;
+  --color-accent: #db4025;
+  --color-accent-content: #ffffff;
+  --color-neutral: #16181c;
+  --color-neutral-content: #f4f3f0;
+  --color-info: #2b6cb0;
+  --color-info-content: #ffffff;
+  --color-success: #1a7650;
+  --color-success-content: #ffffff;
+  --color-warning: #9a5b00;
+  --color-warning-content: #ffffff;
+  --color-error: #b42318;
+  --color-error-content: #ffffff;
+  --radius-selector: 2rem;
+  --radius-field: 0.625rem;
+  --radius-box: 0.875rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+  /* The ring on the current menu item (see the rule below the themes). */
+}
+
+@plugin "daisyui/theme" {
+  name: "seedpipe-dark";
+  prefersdark: true;
+  color-scheme: dark;
+  --color-base-100: #1a1d22;
+  --color-base-200: #0f1114;
+  --color-base-300: #2a2e35;
+  --color-base-content: #f2f1ee;
+  --color-primary: #e4573a;
+  --color-primary-content: #0f1114;
+  --color-secondary: #5fa8a8;
+  --color-secondary-content: #0f1114;
+  --color-accent: #ff8a70;
+  --color-accent-content: #0f1114;
+  --color-neutral: #2a2e35;
+  --color-neutral-content: #f2f1ee;
+  --color-info: #6aa7e8;
+  --color-info-content: #0f1114;
+  --color-success: #3ecf8e;
+  --color-success-content: #0f1114;
+  --color-warning: #f0a43a;
+  --color-warning-content: #0f1114;
+  --color-error: #ff6b5e;
+  --color-error-content: #0f1114;
+  --radius-selector: 2rem;
+  --radius-field: 0.625rem;
+  --radius-box: 0.875rem;
+  --size-selector: 0.25rem;
+  --size-field: 0.25rem;
+  --border: 1px;
+  --depth: 0;
+  --noise: 0;
+  /* The neutral pill sits close to the bar behind it: ring it. */
+}
+
+/* An unchecked toggle's track is barely lighter than the dark page: give it a
+   visible border and knob. */
+[data-theme="seedpipe-dark"] .toggle:not(:checked),
+:root:not([data-theme]) .toggle:not(:checked) {
+  @media (prefers-color-scheme: dark) {
+    border-color: color-mix(in oklab, var(--color-base-content) 45%, transparent);
+    color: color-mix(in oklab, var(--color-base-content) 70%, transparent);
+  }
+}
+
+/* Touch screens (phones, the TV remote's pointer): `touch:btn-md` and the like. */
+@custom-variant touch (@media (hover: none));
+
+@media (width < 40rem) {
+  .btn, .input, .select, .file-input {
+    min-height: 2.75rem;
+  }
+
+  .input, .select, .file-input, .textarea {
+    font-size: 1rem;
+  }
+
+  .modal-box {
+    max-height: calc(100dvh - 1.5rem);
+  }
+}
+
+/* Library cards (views.rs card_parts): a class per part rather than a list
+   of utilities on every card, which repeated about 1 KB per torrent (WEB-5).
+   Below 40rem (sm) a card is a row; from there a poster tile. The cover's
+   veil shows on hover (where the device can hover) or keyboard focus. */
+.sp-card {
+  @apply flex items-center gap-3 rounded-box border border-base-300 bg-base-100 p-2
+    sm:flex-col sm:items-stretch sm:gap-2 sm:border-0 sm:bg-transparent sm:p-0;
+}
+
+.sp-cover {
+  @apply relative w-14 shrink-0 cursor-pointer overflow-hidden rounded-field
+    focus-visible:outline-3 focus-visible:outline-offset-2 focus-visible:outline-primary
+    sm:w-full sm:rounded-box;
+}
+
+.sp-veil {
+  @apply absolute inset-0 flex items-center justify-center bg-black/35
+    sm:bg-black/50 sm:opacity-0 sm:transition-opacity
+    sm:[.sp-card:focus-within_&]:opacity-100
+    sm:[@media(hover:hover)]:[.sp-card:hover_&]:opacity-100;
+}
+
+.sp-body {
+  @apply flex min-w-0 flex-1 items-start gap-1 touch:items-center touch:gap-2 sm:flex-wrap sm:justify-end;
+}
+
+.sp-text {
+  @apply min-w-0 flex-1 sm:basis-full;
+}
+
+.sp-title {
+  @apply truncate font-semibold sm:line-clamp-2 sm:whitespace-normal sm:wrap-anywhere;
+}
+
+.sp-sub {
+  @apply truncate text-xs text-base-content/70;
+}
+
+.sp-sub.text-primary {
+  @apply text-primary;
+}
+
+.sp-meta {
+  @apply flex flex-wrap items-center gap-x-1.5 text-xs text-base-content/75;
+}
+
+.sp-state {
+  @apply inline-flex basis-full items-center gap-1.5;
+}
+
+.sp-menu {
+  @apply z-20 mt-1 w-44 rounded-box border border-base-300 bg-base-100 p-1 shadow-lg touch:[&_li>*]:py-3;
+}
+
+/* A card's poster placeholder (no poster URL). */
+.sp-ph {
+  @apply flex aspect-2/3 w-full items-center justify-center text-white/45 sm:aspect-4/3;
+}
+
+/* A card added while the page is open (a keyed insert) flashes once; with
+   reduced motion it keeps an outline instead. */
+[data-new] {
+  @apply animate-[sp-new_2.4s_ease-out]
+    motion-reduce:animate-none motion-reduce:outline-2 motion-reduce:outline-offset-2 motion-reduce:outline-primary;
+}
+
+@keyframes sp-new {
+  from {
+    box-shadow: 0 0 0 3px var(--color-primary);
+  }
+  to {
+    box-shadow: 0 0 0 3px transparent;
+  }
+}

@@ -19,6 +19,14 @@ live-tests = []
 [dependencies]
 plx_base = { path = "../base" }
 plx_net = { path = "../net" }
+# The torrent engine: vendored pure-Rust seedpipe (vendor/seedpipe), run in-process
+# behind this crate's torrentengine facade. `mse` is seedpipe's shipped default (protocol
+# encryption preferred); httpd is built with no optional surfaces (no web UI, docs,
+# DLNA or Lampa) — only its loopback byte-range stream routes are used.
+seedpipe-engine = { path = "../../vendor/seedpipe/crates/engine", features = ["mse"] }
+seedpipe-types = { path = "../../vendor/seedpipe/crates/types" }
+seedpipe-httpd = { path = "../../vendor/seedpipe/crates/httpd" }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync"] }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc", "std"] }
 

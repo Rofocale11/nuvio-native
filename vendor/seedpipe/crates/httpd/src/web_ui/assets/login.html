@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · seedpipe</title>
+  <link rel="icon" type="image/svg+xml" href="{{icon}}">
+  <link rel="stylesheet" href="{{css}}">
+  <script src="{{login}}" defer></script>
+</head>
+<body class="flex min-h-screen items-start justify-center bg-base-200 px-4 py-12 text-base-content sm:items-center">
+  <main class="card w-full max-w-md border border-base-300 bg-base-100">
+    <div class="card-body gap-5">
+      <div class="flex items-center gap-3">
+        <img src="{{icon}}" width="34" height="25" alt="">
+        <h1 class="flex-1 text-2xl font-bold tracking-tight">Sign in to seedpipe</h1>
+        {{language}}
+      </div>
+      <form method="post" action="/ui/session" class="flex flex-col gap-4">
+        <fieldset class="fieldset">
+          <label class="fieldset-legend" for="login-token">Management token</label>
+          <input id="login-token" name="token" type="password" autocomplete="current-password" class="input w-full" required autofocus>
+          <p class="text-xs text-base-content/70">Shown on your TV under Phone, or set with <kbd class="kbd kbd-xs">--token</kbd> on the daemon.</p>
+        </fieldset>
+        <button class="btn btn-primary" type="submit">Sign in</button>
+      </form>
+{{pairing}}      {{error}}
+    </div>
+  </main>
+</body>
+</html>

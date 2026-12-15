@@ -1,0 +1,86 @@
+[workspace]
+resolver = "2"
+members = ["crates/types", "crates/sched", "crates/wire", "crates/discovery", "crates/store", "crates/engine", "crates/httpd"]
+exclude = ["vendor/librqbit-bencode", "vendor/librqbit-dht", "vendor/librqbit-dualstack-sockets"]
+
+[workspace.package]
+version = "1.0.1"
+edition = "2024"
+# 1.95: Atomic*::try_update (engine), and the highest any locked dependency
+# needs (leaky-bucket 1.1.4 with parking_lot 0.13; windows-core 0.100 on
+# Windows). Also redb 5 1.90; File::try_lock (persist-redb) 1.89; let chains
+# 1.88.
+rust-version = "1.95"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+seedpipe-types = { path = "crates/types" }
+seedpipe-sched = { path = "crates/sched" }
+seedpipe-wire = { path = "crates/wire" }
+seedpipe-store = { path = "crates/store" }
+smallvec = { version = "1.16.6", features = ["union", "const_generics"] }
+proptest = "1.12.0"
+rand = { version = "0.10.5", default-features = false, features = ["std"] }
+librqbit-core = { version = "=9.1.0", default-features = false, features = ["sha1-ring"] }
+librqbit-peer-protocol = "=9.1.0"
+librqbit-sha1-wrapper = { version = "=9.1.0", default-features = false, features = ["sha1-ring"] }
+librqbit-utp = "=0.7.0"
+librqbit-dualstack-sockets = "=0.7.0"
+librqbit-dht = "=9.1.0"
+librqbit-tracker-comms = "=9.1.0"
+futures = "0.3.34"
+tokio = "1.54.1"
+tokio-util = "0.7.20"
+# TLS on ring, which httpd already links for HMAC. aws-lc stays linked for piece
+# SHA-1: librqbit-sha1-wrapper's `sha1-ring` feature is aws-lc despite its name.
+# Every client needs `seedpipe_discovery::install_crypto_provider` first, which
+# `http_client` does.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+url = "2.5.9"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+libc = "0.2.191"
+socket2 = "0.6.7"
+dontfrag = "1.0.2"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+await_holding_lock = "deny"
+
+[profile.release]
+# Fat, not thin: about 1.2 MB off the executable (macOS arm64 13.58 to 12.40
+# MB, Android aarch64 13.03 to 11.93 MB on 2026-12-02); the Android .so barely
+# changes. The nightly benchmarks (bench_fill, loopback throughput, cache-hit
+# TTFB) were no slower on macOS arm64; the Android executables are unmeasured.
+# The nightly perf series (`cargo test --release`, so this profile) switches
+# from thin to fat at this change; its history rows carry the commit. Release
+# builds take about a fifth longer.
+lto = "fat"
+codegen-units = 1
+# About 2.3 MB off the binary and 3.7 MB off the Android .so. Panic messages
+# keep their file and line; backtraces lose function names. JNI exports stay
+# (they are dynamic symbols).
+strip = "symbols"
+
+# The simulation tests run the scheduler with every invariant checked after each
+# event: unoptimised, sim_seeds alone took hours. Optimising these two crates keeps
+# debug assertions and overflow checks (only opt-level changes).
+[profile.dev.package.seedpipe-sched]
+opt-level = 2
+
+[profile.dev.package.seedpipe-testkit]
+opt-level = 2
+
+[profile.bench]
+debug = true
+
+[patch.crates-io]
+librqbit-bencode = { path = "vendor/librqbit-bencode" }
+librqbit-dht = { path = "vendor/librqbit-dht" }
+librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }

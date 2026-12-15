@@ -39,7 +39,6 @@ ADDONS_FILE = REPO / "tests/nuvio-public-addons.json"
 DEBUG_MODULE = REPO / "rust-modules/src/app/nuvio/nuvio_debug.rs"
 LOCAL_ENV = REPO / "rust-modules/stremio/nuvio.local.env"
 FIXTURE_SERVER = REPO / "tests/serve_fixtures.py"
-HOST_ENGINE = REPO / "build/sbengine-host/libsbengine.so"
 
 LIVE_TRIGGER = "nuviolive"
 ADDONS_TRIGGER = "nuvioaddons"
@@ -237,23 +236,11 @@ def run(args: argparse.Namespace) -> None:
     env["PLXNATIVE_RUNTIME_DIR"] = str(runtime)
     app_dir = REPO / "pkg"
     if args.host_engine:
-        # The shim drops every torrent/magnet source when p2p is off, and p2p is off whenever
-        # libsbengine.so cannot be opened from the app dir. A private app dir with symlinks to
-        # pkg plus the HOST engine makes real addon torrent sources visible in the Streams
-        # picker without overwriting the ARM library that `make deploy` ships.
-        if not HOST_ENGINE.is_file():
-            fail(f"host engine not found: {HOST_ENGINE}. Build it with tools/host-engine-check.sh --build-only")
-        app_dir = runtime / "app"
-        app_dir.mkdir(exist_ok=True)
-        for entry in (REPO / "pkg").iterdir():
-            link = app_dir / entry.name
-            if not link.exists():
-                link.symlink_to(entry.resolve())
-        engine_link = app_dir / "libsbengine.so"
-        if engine_link.is_symlink() or engine_link.exists():
-            engine_link.unlink()
-        engine_link.symlink_to(HOST_ENGINE.resolve())
-        say(f"nuvio-sim: host engine staged in {app_dir} — torrent sources stay playable")
+        # Retired with the seedpipe swap: the engine is compiled in (no .so to stage), but
+        # host/sim builds deliberately do not start it (torrentengine's host posture), so the
+        # Streams picker still drops torrent sources here. Fail fast instead of staging a
+        # library nothing loads; an opt-in sim engine start is a follow-up.
+        fail("--host-engine is retired: seedpipe is compiled in and host sims do not start it yet")
     env["PLXNATIVE_APP_DIR"] = str(app_dir)
     if args.shot:
         env["PLXNATIVE_SHOT"] = str(runtime / f"{args.shot}.png")
@@ -380,7 +367,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--vcodec", default="h264", help="playurl video declaration (default h264)")
     p.add_argument("--acodec", default="aac", help="playurl audio declaration (default aac)")
     p.add_argument("--host-engine", action="store_true",
-                   help="stage the host libsbengine.so in a private app dir so torrent sources show")
+                   help="retired: seedpipe is compiled in and host sims do not start it yet")
     p.add_argument("--keep", action="store_true",
                    help="leave the simulator running (prints its pid) for tools/a11y.py inspection")
     return p

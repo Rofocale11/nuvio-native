@@ -4,8 +4,8 @@
 //! `*_decodable` verdicts it takes from the TV's codec table (`devcaps`).
 //!
 //! `docs/nuvio/PLAYBACK.md` is the contract: probe at decision time, cache per content (a torrent's
-//! info hash + file index — the C engine mints a random `/stream/<token>` per resolve, so a URL key
-//! never survives a replay — and per host+path for everything else, with signed query params such as
+//! info hash + file index — an engine URL is only stable within one engine run (its port is
+//! ephemeral), so a URL key never survives a restart — and per host+path for everything else, with signed query params such as
 //! debrid expiry stripped), emit the real fields, and refuse (never "transcode") a stream the TV
 //! cannot decode.
 
@@ -353,9 +353,9 @@ fn cache_key(url: &str) -> String {
 /// right one.
 ///
 /// A `torrent:<hash>` marker names the **content**, so it is the key — with the file, because a
-/// season pack holds one probe per episode. The C engine mints a random `/stream/<32 hex>` on
-/// every resolve (`libtorrent_stream_bridge.cpp` `register_stream`), so a URL-keyed entry can
-/// never be reused: every replay re-probed, and since `remove()` on a source switch leaves no
+/// season pack holds one probe per episode. An engine URL is deterministic within a run but
+/// its port changes every restart, so a URL-keyed entry cannot be reused across runs — and
+/// since `remove()` on a source switch leaves no
 /// payload, each probe re-read the container header **and the tail cues** from the swarm. On a
 /// 4K remux that was 5.7 s and then 10.7 s for the same part, spent before DIRECT PLAY.
 ///
@@ -1339,8 +1339,8 @@ mod tests {
         assert_eq!(fail_calls.load(Ordering::SeqCst), 2);
     }
 
-    /// The C engine mints a random `/stream/<32 hex>` on every resolve, so the same
-    /// torrent file arrives under a NEW URL each replay. Keyed by content it probes
+    /// The same torrent file can arrive under a different engine URL after a restart
+    /// (ephemeral port), so a URL key misses. Keyed by content it probes
     /// once; without that the TV re-read the container header and the tail cues from
     /// the swarm on every replay (5.7 s, then 10.7 s, on one part).
     #[test]

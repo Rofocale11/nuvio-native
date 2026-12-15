@@ -1,0 +1,2253 @@
+openapi: 3.1.0
+info:
+  title: Seedpipe Control API
+  version: '1'
+  description: >-
+    Management is available on loopback and over HTTPS with a configured token.
+    With LAN control on (serve --lan-control, or Control from network on the
+    TV), it is also available over plain HTTP to other devices with the token;
+    otherwise a non-loopback client over plain HTTP gets 403 local-control-only.
+    With token authentication enabled, send a Bearer or X-Seedpipe-Token header;
+    a token in the query string is never accepted for management. A wrong header
+    token from a non-loopback client makes that client wait about a second: its
+    requests with a header token get 429 too-many-attempts (Retry-After) until
+    then, a limit shared with the web console sign-in. Clients that already gave
+    the right token keep their own limit while many other addresses fail.
+    A browser page's cross-site request over loopback (Origin or
+    Sec-Fetch-Site naming another site) is limited the same way, per page
+    origin. CORS for every origin (serve --cors-origin '*') never covers
+    /api/v1/pairing.
+    Signed playback URLs authorize only media reads; so do the signed /hls
+    paths of a desktop HLS session, which carry their credential in the path.
+    Without a token, management requests must name localhost or an IP address
+    in Host (DNS-rebinding guard), and state-changing requests carrying a
+    foreign Origin or a Sec-Fetch-Site other than same-origin are refused with
+    403.
+
+    CORS is off unless the daemon lists origins (serve --cors-origin). Then
+    requests from a listed Origin to /api/v1, /stream, /playlist, /hls and /metrics
+    get Access-Control-Allow-Origin and the exposed headers (Content-Range,
+    ETag, Location, Retry-After, X-Next-Cursor, X-Total-Count and others), and
+    preflights are answered. Credentials stay in headers or signed URLs;
+    cookies are never honoured cross-origin. Without a token, a listed origin
+    also passes the cross-site check above. With a token, serve --cors-origin
+    '*' (or Web apps on the TV) admits every origin, null included; it never
+    passes the cross-site check. A preflight carrying
+    Access-Control-Request-Private-Network: true is answered with
+    Access-Control-Allow-Private-Network: true.
+servers:
+  - url: http://127.0.0.1:7373
+tags:
+  - name: Library
+    description: "Register, list, edit and remove torrents; list their files; follow library changes live."
+  - name: 'Magnet adds'
+    description: "Magnet links resolve their metadata in the background: follow, cancel or dismiss those adds."
+  - name: Playback
+    description: "Turn a link or a registered file into a playable URL, inspect media, and warm a file before playback."
+  - name: 'Watch progress'
+    description: "Resume positions, watched marks and the Continue watching list."
+  - name: Streaming
+    description: "Media reads: byte-range streams, subtitles as WebVTT and M3U playlists. Signed playback URLs authorize these."
+  - name: HLS
+    description: "Desktop HLS (serve --web-hls): convert a Matroska file for browsers on demand, then play it with hls.js through signed paths that need no header. GET /api/v1/status reports whether it is on (hls)."
+  - name: Pairing
+    description: "Hand the management token to another device with a short one-time code."
+  - name: Server
+    description: "Daemon status, engine settings, restart and shutdown, and this API description."
+  - name: Diagnostics
+    description: "Health checks, Prometheus metrics and per-torrent internals for troubleshooting."
+security:
+  - bearer: []
+  - seedpipeToken: []
+  - {}
+paths:
+  /api/v1/torrents:
+    get:
+      tags: [Library]
+      operationId: listTorrents
+      summary: List registered torrents
+      parameters:
+        - name: category
+          in: query
+          schema: {$ref: '#/components/schemas/TorrentCategory'}
+          description: Omit for all categories. Use none for uncategorized torrents.
+        - name: q
+          in: query
+          schema: {type: string}
+          description: >-
+            Words to find in the display title, original title, torrent name or
+            info hash. Case, accents and strokes of Latin letters (including
+            Vietnamese; `ß` is `ss`, `ł` is `l`) and separators are ignored
+            (dots, dashes, underscores and spaces all split words), and every
+            word must occur, so `test movie` finds `Test.Movie.2024`.
+        - name: sort
+          in: query
+          schema: {type: string, enum: [hash, name, added, size], default: hash}
+          description: 'Sort key, then info hash: name is the display title (title, else name) in natural order ignoring case; added is added_at; size is size_bytes.'
+        - name: order
+          in: query
+          schema: {type: string, enum: [asc, desc], default: asc}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 500}
+          description: At most this many torrents per page. Without it, every match is returned.
+        - name: cursor
+          in: query
+          schema: {type: string}
+          description: >-
+            X-Next-Cursor from the previous page, with the same sort and order.
+            It names the last torrent of that page by its key and hash, so
+            adding or removing torrents between pages skips or repeats nothing
+            (unless a torrent's own sort key changed).
+      responses:
+        '200':
+          description: Registered torrents, including stored ones, in the requested order.
+          headers:
+            X-Total-Count:
+              required: true
+              description: Torrents matching category and q, across all pages.
+              schema: {$ref: '#/components/schemas/Count'}
+            X-Next-Cursor:
+              description: Present when more torrents follow; pass it as cursor.
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/Torrent'}}
+        '400':
+          description: 'invalid-category: an unknown category; invalid-page: a bad sort, order, limit or cursor.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+    post:
+      tags: [Library]
+      operationId: addTorrent
+      summary: Register a torrent
+      description: The request body may be at most 16 MiB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/AddTorrentJson'}
+          application/x-bittorrent:
+            schema: {type: string, format: binary}
+          multipart/form-data:
+            schema: {$ref: '#/components/schemas/AddTorrentForm'}
+      responses:
+        '200':
+          description: Torrent already registered. The original display information is retained.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Torrent'}
+        '201':
+          description: Torrent registered.
+          headers:
+            Location:
+              required: true
+              schema: {type: string, format: uri-reference}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Torrent'}
+        '413':
+          description: 'invalid-body: the request body exceeds 16 MiB.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '422':
+          description: >-
+            piece-too-large: four pieces exceed the payload memory limit (the
+            cache size, or 256 MiB if that is larger).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '400':
+          description: >-
+            invalid-torrent: not a magnet, info hash, http(s) link or valid
+            torrent file (or both a link and a file); invalid-category: an unknown category;
+            invalid-torrent-details: a title or URL that is too long, not
+            HTTP(S), or the wrong type.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '502':
+          description: >-
+            metadata-unavailable: the magnet's metadata could not be fetched
+            (no way to find peers, or peers sent metadata that does not match
+            the info hash). Upload the .torrent file, or retry later.
+            torrent-fetch-failed: an http(s) link could not be fetched as a
+            .torrent (unreachable, an error status, too large, too many
+            redirects, or not a torrent), or it, or a redirect, leads to a
+            loopback, LAN, link-local or other non-public address while the
+            daemon runs without serve --fetch-private.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '409':
+          description: 'add-cancelled: DELETE /api/v1/adds/{ih} (or on the torrent) stopped the add.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503':
+          description: >-
+            torrent-unavailable: metadata is still resolving after 20 s, or the
+            engine is briefly busy. Resolution continues in the background (up
+            to the metadata timeout, 60 s by default); retry with the same link
+            to join it, follow its job at Location, or cancel it there.
+          headers:
+            Retry-After:
+              required: true
+              schema: {type: string}
+            Location:
+              description: The add's job (/api/v1/adds/{ih}), while a magnet is resolving.
+              schema: {type: string, format: uri-reference}
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '504':
+          description: >-
+            metadata-timeout: no peer sent the magnet's metadata within the
+            metadata timeout, so the engine stopped looking. A retry starts a
+            new lookup.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/torrents/{ih}:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+    get:
+      tags: [Library]
+      operationId: getTorrent
+      summary: Get a torrent summary
+      responses:
+        '200':
+          description: Torrent summary.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Torrent'}
+        default: {$ref: '#/components/responses/Problem'}
+    patch:
+      tags: [Library]
+      operationId: editTorrent
+      summary: Edit a torrent's category, titles and artwork links
+      description: Omitted fields are preserved. An empty string or null clears an optional text field. Use none to clear the category.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TorrentDetailsEdit'}
+      responses:
+        '200':
+          description: Updated torrent summary.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Torrent'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '503': {$ref: '#/components/responses/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      tags: [Library]
+      operationId: removeTorrent
+      summary: Remove a torrent, or cancel its magnet add
+      description: >-
+        While the torrent's magnet is still fetching metadata (it is in GET
+        /api/v1/adds), this cancels that add instead.
+      responses:
+        '204': {description: Torrent removed, or its add cancelled.}
+        '503': {$ref: '#/components/responses/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/adds:
+    get:
+      tags: ['Magnet adds']
+      operationId: listAddJobs
+      summary: List magnet adds in flight and recently failed
+      description: >-
+        Adds still fetching metadata (newest first), then those that failed in
+        the last ten minutes (at most 16, newest first). The info hash is the
+        job's id: adding the same link again joins a running add. Cheap to
+        poll; Cache-Control is no-store.
+      responses:
+        '200':
+          description: Add jobs.
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/AddJob'}}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/adds/{ih}:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+    get:
+      tags: ['Magnet adds']
+      operationId: getAddJob
+      summary: Get a magnet add's progress or failure
+      responses:
+        '200':
+          description: The add job. Cache-Control is no-store.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AddJob'}
+        '404':
+          description: 'add-not-found: no add is running or recently failed for this hash (it may have finished: see /api/v1/torrents/{ih}).'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      tags: ['Magnet adds']
+      operationId: cancelAddJob
+      summary: Cancel a running magnet add, or dismiss a failed one
+      description: >-
+        Callers waiting on the add get 409 add-cancelled. An add whose metadata
+        arrived at that moment may still register the torrent; remove it then.
+      responses:
+        '204': {description: Cancelled or dismissed.}
+        '404':
+          description: add-not-found.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/torrents/{ih}/files:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+    get:
+      tags: [Library]
+      operationId: listTorrentFiles
+      summary: List files in a torrent
+      responses:
+        '200':
+          description: Files in torrent order, excluding padding.
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/TorrentFile'}}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/torrents/{ih}/files/{file}/info:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+      - $ref: '#/components/parameters/FileIndex'
+    get:
+      tags: [Playback]
+      operationId: getMediaInfo
+      summary: What a media file is, from what is already in memory
+      description: >-
+        The container by its signature and the duration its header states,
+        read from the file's first bytes when they are in memory (after a
+        stream or prebuffer of its start), else the duration a player
+        reported. Never fetches and never loads a stored torrent: until the
+        header is in memory, header_resident is false and container is null.
+        Matroska/WebM track metadata is reported when the Tracks element is resident.
+      responses:
+        '200':
+          description: Media info. Cache-Control is no-store.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MediaInfo'}
+        '404':
+          description: torrent-not-found or file-not-found.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/torrents/{ih}/files/{file}/tracks:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+      - $ref: '#/components/parameters/FileIndex'
+    get:
+      tags: [Playback]
+      operationId: getMediaTracks
+      summary: A Matroska file's tracks, with the ids desktop HLS takes
+      description: >-
+        The tracks of a Matroska or WebM file, read from its header. A loaded
+        torrent's header is fetched if it is not in memory, waiting up to 3 s:
+        until it arrives, and for a stored torrent, the state is pending (ask
+        again). Other media files are unavailable. An audio track's id is the
+        audio of POST /api/v1/torrents/{ih}/files/{file}/hls.
+      responses:
+        '200':
+          description: The tracks. Cache-Control is no-store.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/MediaTracks'}
+        '404':
+          description: torrent-not-found, or file-not-found (also for a file that is not media).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/torrents/{ih}/files/{file}/hls:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+      - $ref: '#/components/parameters/FileIndex'
+    post:
+      tags: [HLS]
+      operationId: startHls
+      summary: Start converting a Matroska file to HLS
+      description: >-
+        Starts a session that converts the file from start_ms, at the pace of
+        playback, with the audio track given (the worker picks one without).
+        At most 2 sessions run at once; a session nobody reads or polls for
+        45 s ends and its files are removed. Poll status until it is ready,
+        then load stream with hls.js (it plays from the session's start, so
+        seek by starting a new session at the new position and closing the
+        old one). Web apps on another origin need serve --cors-origin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/HlsRequest'}
+      responses:
+        '202':
+          description: Started. Location is the status URL. Cache-Control is no-store.
+          headers:
+            Location:
+              required: true
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HlsStarted'}
+        '400':
+          description: 'invalid-start: start_ms over 30 days; invalid-audio: audio is not a track number; invalid-hls-request: malformed JSON.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '404':
+          description: 'not-convertible: no such torrent, or the file is not a Matroska video; hls-unavailable: desktop HLS is off.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '415':
+          description: 'invalid-hls-request: the body is not application/json.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '422':
+          description: 'invalid-hls-request: unknown fields or wrong types.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '429':
+          description: 'hls-busy: both sessions are in use; close one or wait for one to expire.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503':
+          description: 'hls-failed-to-start: no randomness, clock or temporary directory for the session.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/hls/{id}:
+    parameters:
+      - $ref: '#/components/parameters/HlsSession'
+    get:
+      tags: [HLS]
+      operationId: getHlsStatus
+      summary: Follow an HLS session
+      description: Polling counts as activity, so a polled session does not expire.
+      responses:
+        '200':
+          description: The session's state. Cache-Control is no-store.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HlsStatus'}
+        '404':
+          description: 'hls-session-not-found: closed or expired; hls-unavailable: desktop HLS is off.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      tags: [HLS]
+      operationId: closeHls
+      summary: Stop an HLS session and remove its files
+      description: Answers 204 for a session that is already gone too.
+      responses:
+        '204': {description: Closed.}
+        '404':
+          description: 'hls-unavailable: desktop HLS is off.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/hls/{id}/rate:
+    parameters:
+      - $ref: '#/components/parameters/HlsSession'
+    post:
+      tags: [HLS]
+      operationId: setHlsRate
+      summary: Match the conversion's pace to the playback rate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/HlsRate'}
+      responses:
+        '204': {description: Set.}
+        '400':
+          description: 'invalid-rate: percent (a whole number from 0 to 65535) outside 50 to 200, or a body that is not JSON.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '415':
+          description: 'invalid-rate: the body is not application/json.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '422':
+          description: 'invalid-rate: percent missing or not a whole number from 0 to 65535, or unknown fields.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '404':
+          description: 'hls-session-not-found or hls-unavailable.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/torrents/{ih}/files/{file}/prebuffer:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+      - $ref: '#/components/parameters/FileIndex'
+    post:
+      tags: [Playback]
+      operationId: startPrebuffer
+      summary: Start or refresh warming a file before playback
+      description: >-
+        Fetches the file from start_bytes as a player would, without serving bytes, so
+        playback starts smoothly. Each file has one shared session: calling again
+        refreshes it and may move its start or length, whoever calls. With
+        new_session true the caller gets a session of its own instead, which
+        others do not move; address it at
+        /api/v1/torrents/{ih}/files/{file}/prebuffer/{session} with its
+        session_id (at most four per torrent: 503 prebuffer-sessions-full). The session ends 60 seconds after the last POST or
+        GET, about 5 seconds after a player opens the file (the player inherits the
+        warmed data), or on DELETE. A stored torrent is loaded first.
+        The request must send Content-Type application/json even when the body is
+        empty (an empty body means all defaults), so a cross-site form or text/plain
+        POST cannot start a download; any other or missing type gets 415.
+      requestBody:
+        required: false
+        description: Optional JSON object; an empty body with Content-Type application/json uses the defaults.
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrebufferRequest'}
+      responses:
+        '200':
+          description: Session progress. Cache-Control is no-store.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Prebuffer'}
+        '400': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '415':
+          description: Content-Type is missing or not application/json.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '500':
+          description: 'The torrent failed (torrent-failed): its actor kept panicking. Remove it and add it again; retrying does not help.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503': {$ref: '#/components/responses/Retry'}
+        default: {$ref: '#/components/responses/Problem'}
+    get:
+      tags: [Playback]
+      operationId: getPrebuffer
+      summary: Poll the file's shared prebuffer session
+      description: Also refreshes the session's lease. Does not load a stored torrent.
+      responses:
+        '200':
+          description: Session progress. Cache-Control is no-store.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Prebuffer'}
+        '404':
+          description: No such torrent or file, or no live session for the file.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '500':
+          description: 'The torrent failed (torrent-failed): its actor kept panicking. Remove it and add it again; retrying does not help.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      tags: [Playback]
+      operationId: cancelPrebuffer
+      summary: End the file's shared prebuffer session
+      description: Warmed data stays cached. Succeeds when no session is live. Sessions of callers' own are left alone.
+      responses:
+        '204': {description: No shared session is warming the file.}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/torrents/{ih}/files/{file}/prebuffer/{session}:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+      - $ref: '#/components/parameters/FileIndex'
+      - name: session
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/Count'}
+        description: A session_id from a prebuffer response.
+    post:
+      tags: [Playback]
+      operationId: refreshPrebufferSession
+      summary: Refresh or move one prebuffer session
+      description: >-
+        The same body as starting one, without new_session: moves this session
+        to start_bytes and seconds and extends its lease. Content-Type must be
+        application/json (415 otherwise).
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PrebufferRequest'}
+      responses:
+        '200':
+          description: Session progress. Cache-Control is no-store.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Prebuffer'}
+        '400': {$ref: '#/components/responses/Problem'}
+        '404':
+          description: prebuffer-not-found (the session ended), torrent-not-found or file-not-found.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '415':
+          description: Content-Type is missing or not application/json.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503': {$ref: '#/components/responses/Retry'}
+        default: {$ref: '#/components/responses/Problem'}
+    get:
+      tags: [Playback]
+      operationId: getPrebufferSession
+      summary: Poll one prebuffer session
+      description: Also refreshes its lease.
+      responses:
+        '200':
+          description: Session progress. Cache-Control is no-store.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Prebuffer'}
+        '404':
+          description: prebuffer-not-found, torrent-not-found or file-not-found.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      tags: [Playback]
+      operationId: cancelPrebufferSession
+      summary: End one prebuffer session
+      description: Warmed data stays cached.
+      responses:
+        '204': {description: Ended.}
+        '404':
+          description: prebuffer-not-found (no such live session), torrent-not-found or file-not-found.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/torrents/{ih}/files/{file}/resume:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+      - $ref: '#/components/parameters/FileIndex'
+    put:
+      tags: ['Watch progress']
+      operationId: saveResumePosition
+      summary: Save where playback stopped
+      description: >-
+        Players that report their position (VLC, MX Player and others) send it
+        when they stop. The file list then offers resume_position_ms. Within the
+        last 2% or the last minute of duration_ms, the file counts as finished: its
+        mark is cleared and it is marked watched. While a file streams, seedpipe also notes its byte
+        offset; once the stream moves on, the reported time gives way to that
+        offset scaled by the known duration.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ResumeRequest'}
+      responses:
+        '204': {description: Saved.}
+        '400': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/ResumeUnavailable'}
+        '503': {$ref: '#/components/responses/ResumeNotSaved'}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      tags: ['Watch progress']
+      operationId: clearResumePosition
+      summary: Forget where playback stopped
+      description: Also clears watched. The file plays from the start until it streams again.
+      responses:
+        '204': {description: Cleared, or there was no mark.}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/ResumeUnavailable'}
+        '503': {$ref: '#/components/responses/ResumeNotSaved'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/torrents/{ih}/files/{file}/watched:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+      - $ref: '#/components/parameters/FileIndex'
+    put:
+      tags: ['Watch progress']
+      operationId: markWatched
+      summary: Mark a file watched
+      description: Clears its resume mark, so it leaves GET /api/v1/resume. No body.
+      responses:
+        '204': {description: Marked.}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/ResumeUnavailable'}
+        '503': {$ref: '#/components/responses/ResumeNotSaved'}
+        default: {$ref: '#/components/responses/Problem'}
+    delete:
+      tags: ['Watch progress']
+      operationId: markUnwatched
+      summary: Mark a file unwatched
+      description: A resume mark at the end goes too; one part-way is kept and returns to GET /api/v1/resume.
+      responses:
+        '204': {description: Marked.}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/ResumeUnavailable'}
+        '503': {$ref: '#/components/responses/ResumeNotSaved'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/resume:
+    get:
+      tags: ['Watch progress']
+      operationId: listContinueWatching
+      summary: Continue watching
+      description: >-
+        Unwatched files across the library that stopped part-way, newest resume_at first.
+        Read from memory, so it is cheap to poll. A file counts as finished, and
+        is left out, once a player-reported time reaches 95% of its duration,
+        or, without a reported time and duration, once resume_offset reaches 97%
+        of the file. Marks under 1% read with no player-reported time are left
+        out too, even with an estimated time. Empty
+        when persistence is off. Forget one with DELETE
+        /api/v1/torrents/{ih}/files/{file}/resume.
+      parameters:
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 0, default: 20}
+          description: At most this many entries; values above 100 are treated as 100.
+      responses:
+        '200':
+          description: Files with a resume mark, newest first.
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/ResumeEntry'}}
+        '400':
+          description: limit is not a whole number (invalid-limit).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/play:
+    post:
+      tags: [Playback]
+      operationId: play
+      summary: From a link to a playable URL in one call
+      description: >-
+        Registers the link unless it already is (waiting up to 20 s for a
+        magnet's metadata, like POST /api/v1/torrents), picks the file (the
+        largest media file unless file is given), starts warming it from
+        start_bytes (default: the file's resume offset when it has an
+        in-progress mark, else 0) and returns signed URLs for the file and
+        the torrent's playlist. Poll the prebuffer session at
+        /api/v1/torrents/{ih}/files/{file}/prebuffer, or just open url.
+        Content-Type must be application/json (415 otherwise), so a
+        cross-site form cannot start a download. The body may be at most
+        64 KiB.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PlayRequest'}
+      responses:
+        '200':
+          description: The torrent was already registered. Cache-Control is no-store.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Play'}
+        '201':
+          description: This call registered the torrent. Cache-Control is no-store.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Play'}
+        '400':
+          description: 'invalid-play-request: not a JSON object of these fields, negative prebuffer_seconds, or start_bytes past the file; invalid-torrent: not a magnet, info hash or http(s) link; invalid-playback-ttl.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '404':
+          description: 'file-not-found: no such (non-padding) file, or the torrent has none.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '409':
+          description: 'add-cancelled: the add was cancelled while this call waited.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '415':
+          description: Content-Type is missing or not application/json.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '422':
+          description: piece-too-large, as for POST /api/v1/torrents.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '502':
+          description: metadata-unavailable or torrent-fetch-failed, as for POST /api/v1/torrents.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503':
+          description: >-
+            torrent-unavailable: the magnet is still resolving after 20 s (its
+            add job is at Location; retry to join it) or the torrent is busy.
+          headers:
+            Retry-After:
+              required: true
+              schema: {type: string}
+            Location:
+              description: The add's job, while a magnet is resolving.
+              schema: {type: string, format: uri-reference}
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '504':
+          description: metadata-timeout, as for POST /api/v1/torrents.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/torrents/{ih}/playback:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+    post:
+      tags: [Playback]
+      operationId: createPlaybackLink
+      summary: Create a file or playlist playback link
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PlaybackRequest'}
+      responses:
+        '200':
+          description: Playback link. Cache-Control is no-store.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PlaybackLink'}
+        '400':
+          description: 'invalid-playback-request: not a JSON object of these fields; invalid-playback-ttl: ttl_seconds out of range.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '404':
+          description: torrent-not-found or file-not-found.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503':
+          description: 'playback-link-unavailable: links cannot be signed (no signing key or no clock).'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/events:
+    get:
+      tags: [Library]
+      operationId: streamEvents
+      summary: Follow library changes as Server-Sent Events
+      description: >-
+        A text/event-stream that never ends on its own. The server compares the
+        library about once a second while anyone listens and sends what
+        changed, so a stream shorter than that may go unreported. Each event
+        has a name, an increasing id within the connection and JSON data:
+        ready ({}) once subscribed (fetch the state after it, then apply
+        events); torrent.added (info_hash, state); torrent.state (info_hash,
+        state, previous); torrent.removed (info_hash); stream.started and
+        stream.stopped (info_hash, stream_id, file_index, prebuffer);
+        add.started (info_hash); add.failed (info_hash, error). state is
+        stored, asleep, awake or failed. A client that falls more than 256
+        events behind gets resync (missed) instead of what it missed: refetch
+        the state. Comment lines keep the connection alive. At most 32 clients
+        at once. Authentication is the same as the rest of the API: browsers'
+        EventSource cannot send a token header, so with a token use a
+        streaming fetch.
+      responses:
+        '200':
+          description: The event stream. Cache-Control is no-store.
+          content:
+            text/event-stream:
+              schema: {type: string}
+        '503':
+          $ref: '#/components/responses/Retry'
+          description: 'too-many-event-clients: 32 clients are already reading.'
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/status:
+    get:
+      tags: [Server]
+      operationId: getDaemonStatus
+      summary: Inspect daemon status
+      responses:
+        '200':
+          description: Daemon snapshot. Cache-Control is no-store.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DaemonStatus'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/settings:
+    get:
+      tags: [Server]
+      operationId: getEngineSettings
+      summary: Read engine settings
+      description: >-
+        Saved settings apply when the engine next starts (rate limits and update_check at once). Launch options (flags,
+        environment, config file) win over saved values; those fields are listed in
+        locked. Cache-Control is no-store.
+      responses:
+        '200':
+          description: Saved, default and running settings.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EngineSettingsView'}
+        default: {$ref: '#/components/responses/Problem'}
+    put:
+      tags: [Server]
+      operationId: saveEngineSettings
+      summary: Replace saved engine settings
+      description: >-
+        Replaces every saved value: an omitted or null field returns to its default.
+        Values for locked fields are ignored and not saved. Rate limits and
+        update_check apply at once; restart the engine (or seedpipe) to apply the rest.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EngineSettings'}
+      responses:
+        '200':
+          description: The settings after saving.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EngineSettingsView'}
+        '400':
+          description: Not a JSON object of known fields, or a number that does not fit its field (invalid-settings).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '409':
+          description: Persistence is off (persistence-disabled).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '422':
+          description: A value is out of range (invalid-settings).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/network-access:
+    get:
+      tags: [Server]
+      operationId: getNetworkAccess
+      summary: Read the TV app's HTTPS and web origin settings
+      description: >-
+        Served by the Android TV app only, and only to apps on the same device
+        (loopback, never to a page on another origin). The certificate and key
+        are write-only. Cache-Control is no-store.
+      responses:
+        '200':
+          description: The settings and the state of the HTTPS listener.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NetworkAccessView'}
+        '403':
+          description: The client is another device or a page on another origin (local-app-only).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+    put:
+      tags: [Server]
+      operationId: saveNetworkAccess
+      summary: Replace the TV app's HTTPS and web origin settings
+      description: >-
+        Applies at once, without a restart. The certificate, its key and
+        hostname are checked and a new port is bound first: on any failure
+        the running listener and the saved settings stay as they were.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NetworkAccess'}
+      responses:
+        '200':
+          description: The settings after saving.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/NetworkAccessView'}
+        '400':
+          description: Not a JSON object of these fields (invalid-network-access).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '403':
+          description: The client is another device or a page on another origin (local-app-only).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '422':
+          description: A value, the certificate or its key was refused, or the port could not be bound (invalid-network-access).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/restart:
+    post:
+      tags: [Server]
+      operationId: restartEngine
+      summary: Restart the engine to apply saved settings
+      description: >-
+        Available where seedpipe restarts in place (serve and the Android TV
+        app). Streams stop, and the API answers again within a few seconds on
+        the same port.
+        Console sign-ins stay valid: the token and the stored session key do not
+        change.
+      responses:
+        '202': {description: Restart started.}
+        '501':
+          description: This host cannot restart the engine (restart-unsupported); restart seedpipe instead.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/shutdown:
+    post:
+      tags: [Server]
+      operationId: shutdownServer
+      summary: Stop seedpipe serve
+      description: Stops gracefully, as on SIGTERM (seedpipe stop); streams end and state is saved.
+      responses:
+        '202': {description: Stopping.}
+        '501':
+          description: The host manages the server's lifecycle (shutdown-unsupported), as on the TV.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/pairing:
+    post:
+      tags: [Pairing]
+      operationId: issuePairingCode
+      summary: Issue a one-time pairing code
+      description: >-
+        Served only with a token. The code redeems once for the token within
+        expires_in_secs; a new code replaces the live one. Cache-Control is
+        no-store.
+      responses:
+        '201':
+          description: The code.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PairingCode'}
+        '503':
+          description: no-random-source.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/pairing/redeem:
+    post:
+      tags: [Pairing]
+      operationId: redeemPairingCode
+      summary: Exchange a pairing code for the management token
+      description: >-
+        Served only with a token; needs no credential. Case, dashes and spaces
+        are ignored, O reads as 0 and I or L as 1. Five wrong codes in total
+        burn the live code. Cache-Control is no-store.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: {type: string, examples: [ABCD-1234]}
+      responses:
+        '200':
+          description: The management token.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token]
+                properties:
+                  token: {type: string}
+        '400':
+          description: 'invalid-pairing-request: not a JSON object with code.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '403':
+          description: 'pairing-code-invalid: wrong, used or expired; local-control-only: a non-loopback client over plain HTTP without LAN control.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '429':
+          $ref: '#/components/responses/Retry'
+          description: 'too-many-attempts: this client (address, or IPv6 /64; a web page on this host, by its origin) tried within the last second.'
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/torrents/{ih}/status:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+    get:
+      tags: [Diagnostics]
+      operationId: getTorrentStatus
+      summary: Inspect a torrent and its streams
+      responses:
+        '200':
+          description: Torrent snapshot. Cache-Control is no-store.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AnyTorrentStatus'}
+        '503': {$ref: '#/components/responses/Retry'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/torrents/{ih}/debug:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+    get:
+      tags: [Diagnostics]
+      operationId: getTorrentDebug
+      summary: Scheduler diagnostics as text (unstable)
+      description: >-
+        What the scheduler sees right now, for diagnosing stalls on hosts that keep no
+        logs (the Android TV app): each stream's first missing piece and which peers
+        hold its blocks, the readers' plans, partial pieces and the busiest peers. The
+        format may change between releases; do not parse it.
+      responses:
+        '200':
+          description: Plain-text report. Cache-Control is no-store.
+          content:
+            text/plain:
+              schema: {type: string}
+        '409':
+          description: The torrent is stored, asleep or closing; play it to load it.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503': {$ref: '#/components/responses/Retry'}
+        default: {$ref: '#/components/responses/Problem'}
+  /stream:
+    parameters:
+      - name: link
+        in: query
+        required: true
+        schema: {type: string}
+        description: Magnet URI or hexadecimal info hash of a registered torrent.
+      - name: file
+        in: query
+        schema: {$ref: '#/components/schemas/Count'}
+        description: Zero-based file index. Defaults to the largest media file (by extension), or the largest non-padding file when none is media.
+    get:
+      tags: [Streaming]
+      operationId: redirectToStream
+      summary: Resolve a registered magnet or hash to a stream URL
+      security: [{playback: []}, {bearer: []}, {seedpipeToken: []}, {}]
+      responses:
+        '302':
+          description: Redirect to the file's canonical stream path. Cache-Control is no-store.
+          headers:
+            Location:
+              required: true
+              schema: {type: string, format: uri-reference}
+        default: {$ref: '#/components/responses/Problem'}
+    head:
+      tags: [Streaming]
+      operationId: inspectStreamRedirect
+      summary: The same redirect as GET, without a body
+      security: [{playback: []}, {bearer: []}, {seedpipeToken: []}, {}]
+      responses:
+        '302':
+          description: Redirect to the file's canonical stream path. Cache-Control is no-store.
+          headers:
+            Location:
+              required: true
+              schema: {type: string, format: uri-reference}
+        default:
+          description: The status GET would answer, without a body.
+  /stream/{ih}/{file}:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+      - $ref: '#/components/parameters/FileIndex'
+    get:
+      tags: [Streaming]
+      operationId: streamFile
+      summary: Stream a torrent file
+      description: >-
+        Supports single byte-range requests (the bytes unit is case-insensitive)
+        and If-Range with the ETag. Responses carry X-Content-Type-Options:
+        nosniff and Content-Security-Policy: sandbox. Without a token, only
+        requests addressed to an IP address, localhost, a local name or a name
+        allowed with --allow-host are answered (403 host-not-allowed otherwise).
+        A stored torrent is loaded on its first stream. An error after the
+        headers resets the connection rather than ending the body short.
+      security: [{playback: []}, {bearer: []}, {seedpipeToken: []}, {}]
+      parameters:
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/IfRange'
+      responses:
+        '200': {$ref: '#/components/responses/Media'}
+        '206': {$ref: '#/components/responses/PartialMedia'}
+        '401': {$ref: '#/components/responses/PlaybackUnauthorized'}
+        '403': {$ref: '#/components/responses/HostNotAllowed'}
+        '404': {$ref: '#/components/responses/MediaNotFound'}
+        '416': {$ref: '#/components/responses/RangeNotSatisfiable'}
+        '422': {$ref: '#/components/responses/PiecesTooLarge'}
+        '500': {$ref: '#/components/responses/TorrentFailed'}
+        '503': {$ref: '#/components/responses/StreamBusy'}
+    head:
+      tags: [Streaming]
+      operationId: inspectStream
+      summary: Read a file's headers without opening a stream
+      description: >-
+        Answered from the torrent's file list (stored or loaded): it never loads
+        a stored torrent, opens a reader or contacts peers. Range and If-Range
+        are honoured as for GET.
+      security: [{playback: []}, {bearer: []}, {seedpipeToken: []}, {}]
+      parameters:
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/IfRange'
+      responses:
+        '200': {$ref: '#/components/responses/MediaHead'}
+        '206': {$ref: '#/components/responses/MediaHead'}
+        '401': {$ref: '#/components/responses/PlaybackUnauthorized'}
+        '403': {$ref: '#/components/responses/HostNotAllowed'}
+        '404': {$ref: '#/components/responses/MediaNotFound'}
+        '416': {$ref: '#/components/responses/RangeNotSatisfiable'}
+  /stream/{ih}/{file}/{name}:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+      - $ref: '#/components/parameters/FileIndex'
+      - name: name
+        in: path
+        required: true
+        schema: {type: string}
+        description: >-
+          The file's name, percent-encoded; ignored by the server. Players pick
+          the title and the format from it. This is the canonical form (the
+          stream field of the file list).
+    get:
+      tags: [Streaming]
+      operationId: streamNamedFile
+      summary: Stream a torrent file under its name
+      description: Identical to GET /stream/{ih}/{file}.
+      security: [{playback: []}, {bearer: []}, {seedpipeToken: []}, {}]
+      parameters:
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/IfRange'
+      responses:
+        '200': {$ref: '#/components/responses/Media'}
+        '206': {$ref: '#/components/responses/PartialMedia'}
+        '401': {$ref: '#/components/responses/PlaybackUnauthorized'}
+        '403': {$ref: '#/components/responses/HostNotAllowed'}
+        '404': {$ref: '#/components/responses/MediaNotFound'}
+        '416': {$ref: '#/components/responses/RangeNotSatisfiable'}
+        '422': {$ref: '#/components/responses/PiecesTooLarge'}
+        '500': {$ref: '#/components/responses/TorrentFailed'}
+        '503': {$ref: '#/components/responses/StreamBusy'}
+    head:
+      tags: [Streaming]
+      operationId: inspectNamedStream
+      summary: Read a named file's headers without opening a stream
+      description: Identical to HEAD /stream/{ih}/{file}.
+      security: [{playback: []}, {bearer: []}, {seedpipeToken: []}, {}]
+      parameters:
+        - $ref: '#/components/parameters/Range'
+        - $ref: '#/components/parameters/IfRange'
+      responses:
+        '200': {$ref: '#/components/responses/MediaHead'}
+        '206': {$ref: '#/components/responses/MediaHead'}
+        '401': {$ref: '#/components/responses/PlaybackUnauthorized'}
+        '403': {$ref: '#/components/responses/HostNotAllowed'}
+        '404': {$ref: '#/components/responses/MediaNotFound'}
+        '416': {$ref: '#/components/responses/RangeNotSatisfiable'}
+  /stream/{ih}/{file}.vtt:
+    parameters:
+      - $ref: '#/components/parameters/InfoHash'
+      - $ref: '#/components/parameters/FileIndex'
+    get:
+      tags: [Streaming]
+      operationId: streamSubtitle
+      summary: A subtitle file (SRT or WebVTT) as WebVTT
+      description: >-
+        The subtitles url of the file list. SRT is converted; legacy code pages
+        are decoded to UTF-8. No Range support. Authorized and guarded like
+        /stream/{ih}/{file} (a file credential covers its own .vtt).
+      security: [{playback: []}, {bearer: []}, {seedpipeToken: []}, {}]
+      responses:
+        '200':
+          description: The subtitle.
+          content:
+            text/vtt:
+              schema: {type: string}
+        '401': {$ref: '#/components/responses/PlaybackUnauthorized'}
+        '403': {$ref: '#/components/responses/HostNotAllowed'}
+        '404':
+          description: No such torrent, or the file is not an SRT or WebVTT file.
+          content:
+            text/plain:
+              schema: {type: string}
+        '422':
+          description: The file is over 4 MiB.
+          content:
+            text/plain:
+              schema: {type: string}
+        '503': {$ref: '#/components/responses/StreamBusy'}
+    head:
+      tags: [Streaming]
+      operationId: inspectSubtitle
+      summary: The subtitle's headers, without converting it
+      security: [{playback: []}, {bearer: []}, {seedpipeToken: []}, {}]
+      responses:
+        '200': {description: As GET, without a body.}
+        default:
+          description: The status GET would answer, without a body.
+  /playlist/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: {type: string}
+        description: Torrent info hash with an optional .m3u or .m3u8 suffix (the same playlist either way).
+    get:
+      tags: [Streaming]
+      operationId: getPlaylist
+      summary: Download the torrent's M3U playlist
+      description: >-
+        Media files (by extension) in natural order of their paths, as extended
+        M3U in UTF-8, with the request's playback credential appended to each
+        entry. Entries are absolute URLs on the daemon's public origin (serve
+        --public-origin) when one is set, else on the scheme and Host the
+        request used. X-Forwarded-Host, X-Forwarded-Proto and Forwarded count
+        only when the daemon trusts its proxy (serve --trust-proxy): then,
+        behind a proxy, the host comes from X-Forwarded-Host, else from the
+        host= of the first Forwarded element. Without a usable
+        host they are root-relative (/stream/...). A video with subtitles gets
+        one as #EXTVLCOPT:sub-file, in the Accept-Language language when there
+        is one. A stored torrent is listed
+        without loading it. The same headers and Host rule as
+        /stream/{ih}/{file} apply.
+      security: [{playback: []}, {bearer: []}, {seedpipeToken: []}, {}]
+      responses:
+        '200':
+          description: Playlist of media files. Cache-Control is no-store.
+          content:
+            audio/x-mpegurl:
+              schema: {type: string}
+        '401': {$ref: '#/components/responses/PlaybackUnauthorized'}
+        '403': {$ref: '#/components/responses/HostNotAllowed'}
+        '404':
+          description: Torrent does not exist.
+          content:
+            text/plain:
+              schema: {type: string}
+  /hls/{id}/{expires}/{signature}/{file}:
+    parameters:
+      - $ref: '#/components/parameters/HlsSession'
+      - $ref: '#/components/parameters/HlsExpires'
+      - $ref: '#/components/parameters/HlsSignature'
+      - name: file
+        in: path
+        required: true
+        schema: {type: string, examples: [index.m3u8, segment00000.ts]}
+        description: index.m3u8, or a segment it names (segment then 5 to 10 digits, .ts).
+    get:
+      tags: [HLS]
+      operationId: getHlsMedia
+      summary: An HLS session's manifest or segment
+      description: >-
+        The stream URL of a session, and the segments its manifest names
+        (relative, so they keep the signed path). The path is the credential:
+        no header is needed, and it opens this session only, until it expires
+        or the session ends. Without a token on the server, only loopback
+        clients are answered (as for /stream). Cache-Control is no-store;
+        responses carry X-Content-Type-Options nosniff, a sandbox CSP and
+        Referrer-Policy no-referrer.
+      security: [{}]
+      responses:
+        '200':
+          description: The manifest (application/vnd.apple.mpegurl) or a segment (video/mp2t).
+          content:
+            application/vnd.apple.mpegurl:
+              schema: {type: string}
+            video/mp2t:
+              schema: {type: string, format: binary}
+        '401': {$ref: '#/components/responses/PlaybackUnauthorized'}
+        '403':
+          description: 'invalid-signature: the signature does not match this session, or has expired.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '404':
+          description: The session ended, the manifest is not published yet, or no such segment; hls-unavailable when desktop HLS is off.
+  /hls/{id}/{expires}/{signature}/subs/{file}:
+    parameters:
+      - $ref: '#/components/parameters/HlsSession'
+      - $ref: '#/components/parameters/HlsExpires'
+      - $ref: '#/components/parameters/HlsSignature'
+      - name: file
+        in: path
+        required: true
+        schema: {type: string, examples: [3.vtt]}
+        description: A text subtitle track's Matroska number, then .vtt.
+    get:
+      tags: [HLS]
+      operationId: getHlsSubtitle
+      summary: A subtitle track of an HLS session, as WebVTT
+      description: >-
+        The subtitles prefix of a session followed by {track}.vtt, for a text
+        track the tracks route lists. Authorized like the session's media.
+        The conversion writes cues as it goes: until the first, the answer is
+        204 (ask again). At most 4 MiB.
+      security: [{}]
+      responses:
+        '200':
+          description: The cues so far. Cache-Control is no-store.
+          content:
+            text/vtt:
+              schema: {type: string}
+        '204': {description: 'No cue yet; ask again. Cache-Control is no-store. A track the conversion does not write (anything but a supported text track of the tracks route) answers 204 for as long as the session lives, so ask only for those.'}
+        '401': {$ref: '#/components/responses/PlaybackUnauthorized'}
+        '403':
+          description: 'invalid-signature: the signature does not match this session, or has expired.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '404':
+          description: The session ended, the name is not a positive track number with .vtt, or the track is over 4 MiB.
+  /healthz:
+    get:
+      tags: [Diagnostics]
+      operationId: healthCheck
+      summary: Check whether the HTTP server responds
+      security: []
+      responses:
+        '200':
+          description: The server is responding.
+          content:
+            text/plain:
+              schema: {type: string, enum: [ok]}
+  /api/v1/openapi.yaml:
+    get:
+      tags: [Server]
+      operationId: getOpenApi
+      summary: Download this OpenAPI description
+      description: >-
+        Served by every build, with the same authentication as the rest of the
+        API. Stored gzipped: a client that accepts gzip gets it with
+        `Content-Encoding: gzip`, others the plain text (`Vary:
+        Accept-Encoding`). The `ETag` hashes the content, so `If-None-Match`
+        revalidates with a 304.
+      parameters:
+        - {name: Accept-Encoding, in: header, schema: {type: string}, description: '`gzip` (or `*`) gets the compressed document.'}
+        - {name: If-None-Match, in: header, schema: {type: string}, description: An `ETag` from an earlier response.}
+      responses:
+        '200':
+          description: OpenAPI 3.1 document in YAML.
+          headers:
+            ETag: {schema: {type: string}, description: 'A hash of the document; `-gzip` is appended for the gzipped representation.'}
+          content:
+            application/yaml:
+              schema: {type: string}
+        '304':
+          description: The client's copy (named by `If-None-Match`) is current.
+        default: {$ref: '#/components/responses/Problem'}
+  /metrics:
+    get:
+      tags: [Diagnostics]
+      operationId: getMetrics
+      summary: Scrape Prometheus metrics
+      responses:
+        '200':
+          description: Metrics in Prometheus text format.
+          content:
+            text/plain:
+              schema: {type: string}
+        default: {$ref: '#/components/responses/Problem'}
+      description: >-
+        Prometheus text format 0.0.4; every family has HELP and TYPE, and _total counters never drop
+        while the engine runs. Families: seedpipe_build_info{version, commit (empty when unknown), profile}, seedpipe_engine_uptime_seconds; torrents
+        (seedpipe_torrents, _asleep, _stored, seedpipe_torrent_wakes_total, seedpipe_actor_panics_total); peers (seedpipe_peers,
+        _seeders, _unchoked, seedpipe_dials_in_flight, seedpipe_peer_target, seedpipe_peer_dials_total{result},
+        seedpipe_known_peer_dials_total{result}, seedpipe_peers_discovered_total,
+        seedpipe_inbound_connections_total{transport,result}, seedpipe_banned_ips, seedpipe_peer_bans_total,
+        seedpipe_blocked_peers_total{direction}, seedpipe_encrypted_connections_total{direction}, seedpipe_blocklist_ranges);
+        magnets (seedpipe_magnets_resolving, seedpipe_magnet_resolutions_total{result}); player streams
+        (seedpipe_streams_active, _paused, _waiting, _stalled, _slow, seedpipe_stream_opens_total{kind},
+        seedpipe_stream_served_bytes_total, seedpipe_stream_first_byte_seconds histogram,
+        seedpipe_stream_watchdog_escalations_total{level}, seedpipe_stall_warnings_total,
+        seedpipe_stream_failures_total) and seedpipe_prebuffers_active; transfer (seedpipe_downloaded_bytes_total,
+        seedpipe_uploaded_bytes_total, seedpipe_upload_queued_bytes, seedpipe_duplicate_received_bytes_total, seedpipe_pieces_verified_total,
+        seedpipe_hash_failures_total); scheduler (seedpipe_sched_*_total with kind, result and reason labels,
+        seedpipe_requests_on_wire, seedpipe_pieces_resident, seedpipe_pieces_partial; copied about once a second);
+        cache (seedpipe_cache_*_bytes, seedpipe_cache_arenas and the cache counters); network (seedpipe_bt_listening,
+        seedpipe_bt_port, seedpipe_dht_running, seedpipe_dht_nodes); store (seedpipe_store_write_failures_total,
+        seedpipe_store_last_save_timestamp_seconds, seedpipe_store_pending_records,
+        seedpipe_persistence_enabled{reason}); seedpipe_config_*; HTTP (seedpipe_http_connections, _limit,
+        _per_client_limit, seedpipe_http_connections_refused_total{reason}, seedpipe_http_connections_dropped_total,
+        seedpipe_http_requests_total{family,code} and the seedpipe_http_request_duration_seconds{family} histogram, time to
+        the response headers; family is stream, playlist, events, api, console, metrics, health or other, code 1xx to 5xx); and
+        process and host (process_resident_memory_bytes, process_virtual_memory_bytes,
+        seedpipe_process_resident_memory_peak_bytes, process_cpu_seconds_total, seedpipe_process_threads,
+        process_open_fds, process_max_fds, process_start_time_seconds, seedpipe_host_memory_total_bytes,
+        seedpipe_host_memory_available_bytes, seedpipe_host_cache_limit_bytes, seedpipe_host_state_free_bytes; a value the platform cannot
+        read is omitted, never reported as 0). Labels take fixed values only. On a
+        loopback-only control listener (serve without --lan-control, or the TV without Control from network),
+        a non-loopback client of a server with a token may scrape this route over plain HTTP
+        with the management token in an Authorization bearer header, which sends that token in
+        cleartext; X-Seedpipe-Token and query credentials get 403, and wrong tokens share the console
+        sign-in's one-attempt-per-second limit per client (429).
+components:
+  headers:
+    ContentLength:
+      required: true
+      schema: {$ref: '#/components/schemas/Count'}
+    ContentRange:
+      required: true
+      schema: {type: string, examples: ['bytes 0-1023/1048576']}
+    ETag:
+      required: true
+      schema: {type: string}
+      description: Strong validator built from the info hash, file index and length; use it in If-Range.
+    AcceptRanges:
+      required: true
+      schema: {type: string, enum: [bytes]}
+    StreamId:
+      schema: {$ref: '#/components/schemas/Count'}
+      description: The reader's id, as in the torrent status streams list.
+  securitySchemes:
+    bearer: {type: http, scheme: bearer}
+    seedpipeToken: {type: apiKey, in: header, name: X-Seedpipe-Token}
+    playback: {type: apiKey, in: query, name: playback, description: Expiring credential from a signed playback URL.}
+  parameters:
+    InfoHash:
+      name: ih
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/InfoHash'}
+    Range:
+      name: Range
+      in: header
+      schema: {type: string, examples: ['bytes=0-1023']}
+      description: Byte ranges. Overlapping or touching ranges are merged into one; others get the whole file with 200.
+    IfRange:
+      name: If-Range
+      in: header
+      schema: {type: string}
+      description: The ETag of an earlier response; a different value gets the whole file.
+    FileIndex:
+      name: file
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/Count'}
+      description: Zero-based file index.
+    HlsSession:
+      name: id
+      in: path
+      required: true
+      schema: {type: string, pattern: '^[0-9a-f]{64}$'}
+      description: The session id from startHls (32 random bytes in hex).
+    HlsExpires:
+      name: expires
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/Count'}
+      description: When the signature expires (Unix seconds), 12 hours after the start or status call that gave the path.
+    HlsSignature:
+      name: signature
+      in: path
+      required: true
+      schema: {type: string, pattern: '^[0-9a-f]{64}$'}
+      description: HMAC-SHA256 of the session id and expires, under a key the server makes at start.
+  responses:
+    Media:
+      description: The whole file (no Range, or one the server ignores).
+      headers:
+        Content-Length: {$ref: '#/components/headers/ContentLength'}
+        ETag: {$ref: '#/components/headers/ETag'}
+        Accept-Ranges: {$ref: '#/components/headers/AcceptRanges'}
+        X-Stream-Id: {$ref: '#/components/headers/StreamId'}
+      content:
+        application/octet-stream:
+          schema: {type: string, format: binary}
+    PartialMedia:
+      description: The requested byte range.
+      headers:
+        Content-Range: {$ref: '#/components/headers/ContentRange'}
+        Content-Length: {$ref: '#/components/headers/ContentLength'}
+        ETag: {$ref: '#/components/headers/ETag'}
+        Accept-Ranges: {$ref: '#/components/headers/AcceptRanges'}
+        X-Stream-Id: {$ref: '#/components/headers/StreamId'}
+      content:
+        application/octet-stream:
+          schema: {type: string, format: binary}
+    MediaHead:
+      description: The headers GET would send (Content-Range for a range), without a body.
+      headers:
+        Content-Length: {$ref: '#/components/headers/ContentLength'}
+        ETag: {$ref: '#/components/headers/ETag'}
+        Accept-Ranges: {$ref: '#/components/headers/AcceptRanges'}
+    RangeNotSatisfiable:
+      description: No requested range overlaps the file.
+      headers:
+        Content-Range:
+          required: true
+          schema: {type: string, examples: ['bytes */1048576']}
+    PlaybackUnauthorized:
+      description: 'authentication-required: no valid token header or signed playback credential.'
+      headers:
+        WWW-Authenticate:
+          required: true
+          schema: {type: string}
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+    HostNotAllowed:
+      description: 'host-not-allowed: a tokenless request to a Host name that is not allowed.'
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+    MediaNotFound:
+      description: No such torrent, or no such (non-padding) file in it.
+      content:
+        text/plain:
+          schema: {type: string}
+    PiecesTooLarge:
+      description: A stored torrent's pieces exceed the payload memory limit; it can never load.
+      content:
+        text/plain:
+          schema: {type: string}
+    TorrentFailed:
+      description: The torrent failed (its actor kept panicking); remove it and add it again.
+      content:
+        text/plain:
+          schema: {type: string}
+    StreamBusy:
+      description: The torrent is loading or the engine is busy; retry.
+      headers:
+        Retry-After:
+          required: true
+          schema: {type: string}
+      content:
+        text/plain:
+          schema: {type: string}
+    Problem:
+      description: Management request rejected.
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+    ResumeUnavailable:
+      description: Persistence is off (resume-unavailable).
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+    ResumeNotSaved:
+      description: The store could not save the change (resume-not-saved); retry.
+      headers:
+        Retry-After:
+          required: true
+          schema: {type: string}
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+    Retry:
+      description: Temporary failure.
+      headers:
+        Retry-After:
+          required: true
+          schema: {type: string}
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, detail]
+      properties:
+        type: {type: string, format: uri}
+        title: {type: string}
+        status: {type: integer}
+        detail: {type: string}
+    Count:
+      type: integer
+      minimum: 0
+    InfoHash:
+      type: string
+      pattern: '^[0-9a-fA-F]{40}$'
+      description: BitTorrent v1 info hash in hexadecimal (responses use lowercase).
+    TorrentCategory:
+      type: string
+      enum: [movie, series, music, other, none]
+    Title:
+      type: string
+      maxLength: 512
+      description: A title without control characters. The limit is measured in UTF-8 bytes.
+    HttpUrl:
+      type: string
+      format: uri
+      maxLength: 2048
+      description: Absolute HTTP(S) URL without credentials.
+    TorrentDetails:
+      type: object
+      properties:
+        category: {$ref: '#/components/schemas/TorrentCategory', default: none}
+        title: {$ref: '#/components/schemas/Title', description: Display title.}
+        original_title: {$ref: '#/components/schemas/Title', description: Original-language title.}
+        poster_url: {$ref: '#/components/schemas/HttpUrl', description: The poster image.}
+        description_url: {$ref: '#/components/schemas/HttpUrl', description: A description page.}
+    AddTorrentJson:
+      description: A link to register, with optional display information.
+      allOf:
+        - $ref: '#/components/schemas/TorrentDetails'
+        - type: object
+          required: [link]
+          properties:
+            link: {type: string, description: 'BitTorrent v1 magnet, hexadecimal info hash, or http(s) URL of a .torrent file, which the server fetches (16 MiB, 20 s, 5 redirects; a redirect to a magnet is followed; only public addresses, on every hop, unless the daemon runs with serve --fetch-private).'}
+    AddTorrentForm:
+      description: A link or an uploaded .torrent file (exactly one), with optional display information.
+      allOf:
+        - $ref: '#/components/schemas/TorrentDetails'
+        - type: object
+          properties:
+            link: {type: string, description: 'BitTorrent v1 magnet, hexadecimal info hash, or http(s) URL of a .torrent file, which the server fetches (16 MiB, 20 s, 5 redirects; a redirect to a magnet is followed; only public addresses, on every hop, unless the daemon runs with serve --fetch-private).'}
+            torrent: {type: string, format: binary}
+    PrebufferRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        start_bytes: {$ref: '#/components/schemas/Count', default: 0, description: File-relative offset to warm from; must be below the file size.}
+        seconds: {type: number, minimum: 0, default: 10, description: Seconds of media to warm. Values above 600 are capped.}
+        new_session: {type: boolean, default: false, description: 'Open a session of the caller''s own, which other callers do not move (POST on the file''s prebuffer only).'}
+    ResumeRequest:
+      type: object
+      additionalProperties: false
+      required: [position_ms]
+      properties:
+        position_ms: {$ref: '#/components/schemas/Count'}
+        duration_ms: {type: integer, minimum: 1, description: The file's playback duration, when the player knows it.}
+    PlaybackRequest:
+      type: object
+      properties:
+        file: {type: [integer, 'null'], minimum: 0, maximum: 4294967295, description: Omit for the torrent playlist.}
+        ttl_seconds: {type: [integer, 'null'], minimum: 1, maximum: 43200, default: 14400}
+    PlayRequest:
+      type: object
+      additionalProperties: false
+      required: [link]
+      properties:
+        link: {type: string, description: 'BitTorrent v1 magnet, hexadecimal info hash, or http(s) URL of a .torrent file, which the server fetches (16 MiB, 20 s, 5 redirects; a redirect to a magnet is followed; only public addresses, on every hop, unless the daemon runs with serve --fetch-private).'}
+        file: {type: integer, minimum: 0, maximum: 4294967295, description: Zero-based file index. Default the largest media file (by extension), else the largest file.}
+        start_bytes: {$ref: '#/components/schemas/Count', description: 'File-relative offset to warm from. Default: the resume offset of an in-progress mark, else 0.'}
+        prebuffer_seconds: {type: number, minimum: 0, default: 10, description: Seconds of media to warm; 0 starts no session. Values above 600 are capped.}
+        ttl_seconds: {type: integer, minimum: 1, maximum: 43200, default: 14400, description: Lifetime of the signed URLs.}
+    Play:
+      type: object
+      required: [info_hash, created, file_index, file_name, size_bytes, url, playlist, expires_in_seconds, start_bytes]
+      properties:
+        info_hash: {$ref: '#/components/schemas/InfoHash'}
+        created: {type: boolean, description: Whether this call registered the torrent.}
+        file_index: {$ref: '#/components/schemas/Count'}
+        file_name: {type: string}
+        size_bytes: {$ref: '#/components/schemas/Count', description: The file's size.}
+        url: {type: string, format: uri-reference, description: 'The file''s stream URL with its signed credential: absolute on the origin /playlist would use, root-relative without a usable host.'}
+        playlist: {type: string, format: uri-reference, description: The torrent's M3U playlist with a signed credential, absolute like url.}
+        expires_in_seconds: {type: [integer, 'null'], minimum: 1, description: Null when token auth is disabled.}
+        start_bytes: {$ref: '#/components/schemas/Count', description: Where warming starts.}
+        resume_position_ms: {$ref: '#/components/schemas/Count', description: 'Present when the file has an in-progress resume mark: where to seek.'}
+        prebuffer: {$ref: '#/components/schemas/Prebuffer', description: The warming session; absent with prebuffer_seconds 0.}
+    PlaybackLink:
+      type: object
+      required: [path, expires_in_seconds]
+      properties:
+        path: {type: string, format: uri-reference, description: Root-relative URL with the signed playback credential in its query.}
+        expires_in_seconds: {type: [integer, 'null'], minimum: 1, description: Null when token auth is disabled.}
+    TorrentDetailsEdit:
+      type: object
+      additionalProperties: false
+      properties:
+        category: {$ref: '#/components/schemas/TorrentCategory'}
+        title: {type: [string, 'null'], maxLength: 512}
+        original_title: {type: [string, 'null'], maxLength: 512}
+        poster_url: {type: [string, 'null'], maxLength: 2048, description: Absolute HTTP(S) poster URL or empty to clear.}
+        description_url: {type: [string, 'null'], maxLength: 2048, description: Absolute HTTP(S) description URL or empty to clear.}
+    StreamHealth:
+      type: string
+      enum: [unknown, ok, marginal, too_slow]
+      description: >-
+        Whether the download keeps up with playback, judged about once a second from the
+        download rate and the media bitrate. unknown during the first 5 seconds of a
+        stream or while there is too little to judge.
+    Prebuffer:
+      type: object
+      required: [session_id, shared, file_index, start_bytes, ready_bytes, target_bytes, percent, ready, health, needed_bytes_per_sec, download_bytes_per_sec, eta_ms]
+      properties:
+        session_id: {$ref: '#/components/schemas/Count', description: 'The session''s id: its stream id in the torrent status, and the {session} of its own URL.'}
+        shared: {type: boolean, description: 'Whether this is the file''s shared session (moved by every caller) rather than a caller''s own.'}
+        file_index: {$ref: '#/components/schemas/Count'}
+        start_bytes: {$ref: '#/components/schemas/Count', description: File-relative offset the session warms from.}
+        ready_bytes: {$ref: '#/components/schemas/Count', description: Contiguous verified bytes from start_bytes, up to target_bytes.}
+        target_bytes: {$ref: '#/components/schemas/Count', description: Bytes to warm. At least 1 MiB unless the rest of the file is smaller and at most the readahead the server protects.}
+        percent: {type: integer, minimum: 0, maximum: 100, description: 100 only once ready.}
+        ready: {type: boolean}
+        health: {$ref: '#/components/schemas/StreamHealth'}
+        needed_bytes_per_sec: {type: [integer, 'null'], minimum: 0, description: Media bitrate estimate. Null until known.}
+        download_bytes_per_sec: {$ref: '#/components/schemas/Count'}
+        eta_ms: {type: [integer, 'null'], minimum: 0, description: Time to the target at the current download rate. Null when ready or nothing is arriving.}
+    Torrent:
+      type: object
+      required: [info_hash, name, size_bytes, category, asleep, loaded, peers, known_peers, connected_seeders, pieces_resident, pieces_total, streams, health, magnet_uri, added_at, download_bytes_per_sec, upload_bytes_per_sec, file_count]
+      properties:
+        info_hash: {type: string}
+        name: {type: string}
+        category: {$ref: '#/components/schemas/TorrentCategory'}
+        title: {$ref: '#/components/schemas/Title'}
+        original_title: {$ref: '#/components/schemas/Title'}
+        poster_url: {$ref: '#/components/schemas/HttpUrl'}
+        description_url: {$ref: '#/components/schemas/HttpUrl'}
+        size_bytes: {$ref: '#/components/schemas/Count', description: Total torrent bytes, including padding.}
+        connected_seeders: {$ref: '#/components/schemas/Count', description: Connected peers that advertise all pieces, sampled once per second.}
+        asleep: {type: boolean}
+        loaded: {type: boolean, description: 'Whether the engine has loaded the full torrent. Turns false again when an idle torrent is unloaded (serve --idle-unload).'}
+        persisted: {type: boolean, description: Whether the store confirmed the add. Omitted when state is disabled.}
+        peers: {$ref: '#/components/schemas/Count', description: Connected peers.}
+        known_peers: {$ref: '#/components/schemas/Count', description: 'Peer addresses trackers, the DHT, the LAN and other peers have named so far, connected or not.'}
+        pieces_resident: {$ref: '#/components/schemas/Count'}
+        pieces_total: {$ref: '#/components/schemas/Count'}
+        streams: {$ref: '#/components/schemas/Count'}
+        added_at: {$ref: '#/components/schemas/Count', description: 'When the torrent was added, in Unix seconds (without persistence: when this process registered it).'}
+        download_bytes_per_sec: {$ref: '#/components/schemas/Count', description: Payload download rate over the last second; 0 while asleep or stored.}
+        upload_bytes_per_sec: {$ref: '#/components/schemas/Count', description: Payload upload rate over the last second; 0 while asleep or stored.}
+        file_count: {$ref: '#/components/schemas/Count', description: Files, excluding padding.}
+        health: {$ref: '#/components/schemas/StreamHealth', description: The worst health of the open streams.}
+        magnet_uri: {type: string, description: 'BitTorrent v1 magnet link with the info hash, the torrent name (dn) and its trackers (tr), values percent-encoded.'}
+        error: {type: string, description: 'Present when the torrent failed (its actor kept panicking): why. It serves nothing until removed and added again.'}
+    MediaInfo:
+      type: object
+      required: [file_index, path, size_bytes, content_type, header_resident, container, duration_ms, duration_source]
+      properties:
+        file_index: {$ref: '#/components/schemas/Count'}
+        path: {type: array, items: {type: string}}
+        size_bytes: {$ref: '#/components/schemas/Count'}
+        content_type: {type: string, description: By file extension.}
+        header_resident: {type: boolean, description: Whether the file's first bytes are in memory.}
+        container:
+          type: [string, 'null']
+          enum: [matroska, webm, mp4, mov, mpegts, mpegps, avi, flv, ogg, asf, flac, mp3, wav, null]
+          description: By the file's signature; null until the header is in memory or when unrecognized.
+        duration_ms: {type: [integer, 'null'], minimum: 0}
+        duration_source: {type: [string, 'null'], enum: [header, player, null], description: 'header: the container states it (Matroska/WebM Info, MP4/MOV mvhd); player: a player reported it.'}
+        tracks:
+          type: [array, 'null']
+          items: {$ref: '#/components/schemas/MediaTrack'}
+          description: Null when unavailable or for containers other than Matroska/WebM.
+    MediaTrack:
+      type: object
+      properties:
+        kind: {type: string, enum: [video, audio, subtitle]}
+        codec: {type: [string, 'null']}
+        language: {type: [string, 'null']}
+        name: {type: [string, 'null']}
+        width: {type: [integer, 'null'], minimum: 0}
+        height: {type: [integer, 'null'], minimum: 0}
+        hdr_transfer: {type: [string, 'null'], enum: [PQ, HLG, null]}
+    AddJob:
+      type: object
+      required: [info_hash, state, elapsed_ms, peers_found, peers_connected]
+      properties:
+        info_hash: {$ref: '#/components/schemas/InfoHash'}
+        state: {type: string, enum: [resolving, failed]}
+        elapsed_ms: {$ref: '#/components/schemas/Count', description: Since the add started; for a failed add, how long it ran.}
+        peers_found: {$ref: '#/components/schemas/Count', description: 'Peer addresses discovery offered so far (trackers, DHT; not PEX), repeats included. 0 for long means no source knows the swarm.'}
+        peers_connected: {$ref: '#/components/schemas/Count', description: 'Peers the metadata lookup connected to, PEX-learned ones included. Addresses offered but never connected point at stale trackers or a firewall.'}
+        last_error: {type: string, description: 'The latest peer the lookup could not connect to or handshake with, and why (address: reason). Absent until a dial fails.'}
+        error: {type: string, description: 'Present when failed: why (for example metadata: timed out, or no peers).'}
+    TorrentFile:
+      type: object
+      required: [index, path, bytes, stream, watched]
+      properties:
+        index: {$ref: '#/components/schemas/Count'}
+        path: {type: array, items: {type: string}}
+        bytes: {$ref: '#/components/schemas/Count'}
+        stream: {type: string, format: uri-reference}
+        resume_offset: {$ref: '#/components/schemas/Count', description: File-relative byte offset where the last long-running stream was.}
+        resume_at: {$ref: '#/components/schemas/Count', description: When the mark was last updated, in Unix seconds.}
+        resume_position_ms: {$ref: '#/components/schemas/Count', description: 'Where to resume: the time a player reported, else resume_offset scaled by duration_ms (a player that reports nothing, like VLC). Absent when neither is known.'}
+        resume_estimated: {type: boolean, description: 'Present with resume_position_ms: true when it is resume_offset scaled by duration_ms rather than a time a player reported. Byte offsets run ahead of the picture by the player''s buffer, so clients may start a little earlier.'}
+        resume_duration_ms: {$ref: '#/components/schemas/Count', description: The file's duration as a player reported it.}
+        duration_ms: {$ref: '#/components/schemas/Count', description: 'The file''s playback duration, for a file with a resume mark: resume_duration_ms, else read once from the container header (Matroska/WebM Info, MP4/MOV mvhd) when those bytes are already in memory. The server never fetches for it; absent until known.'}
+        resume_finished: {type: boolean, description: 'Present with a resume mark: whether it counts as watched to the end (95% of a reported time, else 97% of the bytes), so it is not in GET /api/v1/resume. Clients show it as watched rather than offering to resume.'}
+        resume_in_progress: {type: boolean, description: 'Present with a resume mark: whether it is worth offering to resume (not finished, and a player-reported time past zero or at least 1% read). GET /api/v1/resume lists the file when this is true and watched is false.'}
+        watched: {type: boolean, description: 'Whether the file was watched to the end. It stays so when a later stream goes back, until DELETE .../watched or .../resume.'}
+        watched_at: {$ref: '#/components/schemas/Count', description: When it was marked watched, in Unix seconds; absent unless watched.}
+        subtitles:
+          type: array
+          description: Sidecar subtitles of a video, matched by file name; absent when none.
+          items: {$ref: '#/components/schemas/Subtitle'}
+    Subtitle:
+      type: object
+      required: [file, lang, label, format, url]
+      properties:
+        file: {$ref: '#/components/schemas/Count', description: The subtitle's own file index.}
+        lang: {type: [string, 'null'], description: ISO 639-1 code from the file name; null when it does not say.}
+        label: {type: string}
+        format: {type: string, enum: [srt, vtt, ass, ssa]}
+        url: {type: string, format: uri-reference, description: 'Root-relative, authorized like stream: /stream/{ih}/{file}.vtt for SRT and WebVTT, the plain stream path for ASS/SSA.'}
+    PairingCode:
+      type: object
+      required: [code, expires_in_secs]
+      properties:
+        code: {type: string, pattern: '^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$', description: Crockford base32.}
+        expires_in_secs: {$ref: '#/components/schemas/Count'}
+        https_port: {type: integer, minimum: 1, maximum: 65535, description: The HTTPS listener of serve --tls-self-signed; absent otherwise.}
+        tls_fingerprint: {type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 of that listener's certificate (DER), to pin; absent otherwise.}
+    ResumeEntry:
+      type: object
+      required: [info_hash, file_index, name, display_title, category, torrent_files, path, file_name, size_bytes, stream, resume_offset, resume_at]
+      properties:
+        info_hash: {type: string}
+        file_index: {$ref: '#/components/schemas/Count'}
+        name: {type: string, description: The torrent's own name.}
+        title: {$ref: '#/components/schemas/Title'}
+        display_title: {type: string, description: title, else name.}
+        category: {$ref: '#/components/schemas/TorrentCategory'}
+        poster_url: {$ref: '#/components/schemas/HttpUrl'}
+        torrent_files: {$ref: '#/components/schemas/Count', description: 'How many files the torrent has, excluding padding (clients name the file when there are several).'}
+        path: {type: array, items: {type: string}}
+        file_name: {type: string, description: The last path component.}
+        size_bytes: {$ref: '#/components/schemas/Count', description: The file's size.}
+        stream: {type: string, format: uri-reference}
+        resume_offset: {$ref: '#/components/schemas/Count', description: File-relative byte offset where the last long-running stream was.}
+        resume_at: {$ref: '#/components/schemas/Count', description: When the mark was last updated, in Unix seconds.}
+        resume_position_ms: {$ref: '#/components/schemas/Count', description: 'Where to resume: the time a player reported, else resume_offset scaled by duration_ms. Absent when neither is known.'}
+        resume_estimated: {type: boolean, description: 'Present with resume_position_ms: true when it is resume_offset scaled by duration_ms rather than a reported time.'}
+        duration_ms: {$ref: '#/components/schemas/Count', description: 'The file''s playback duration, when known (see TorrentFile.duration_ms).'}
+        percent: {type: integer, minimum: 0, maximum: 100, description: 'How far in: resume_position_ms over duration_ms when a player reported the time, else resume_offset over size_bytes.'}
+    EngineSettings:
+      type: object
+      additionalProperties: false
+      description: Overrides of the profile defaults. Null or omitted means the default.
+      properties:
+        cache_mib: {type: [integer, 'null'], minimum: 16, maximum: 4096, description: 'Payload memory cache in MiB. 32-bit builds (for example armeabi-v7a TV boxes) allow at most 512, and the TV app clamps the cache to a quarter of the device''s RAM at start.'}
+        cache_burst_mib: {type: [integer, 'null'], minimum: 0, maximum: 4096, description: 'The most the cache may grow to, in MiB, while a stream reads as fast as the swarm delivers; it goes back to cache_mib about 10 s after. 0, or not above cache_mib, turns it off; else at least 16. Within half the memory free beyond 1 GiB on desktop, and the memory the TV app grants.'}
+        peers: {type: [integer, 'null'], minimum: 1, maximum: 500, description: Connected peers to aim for per torrent.}
+        bt_port: {type: [integer, 'null'], minimum: 0, maximum: 65535, description: BitTorrent port; 0 picks a free port at every start.}
+        dht: {type: [boolean, 'null'], description: DHT peer discovery.}
+        public_trackers: {type: [boolean, 'null'], description: 'Also ask a built-in list of public trackers for peers of every torrent not known to be private (a magnet does not say until its metadata has arrived). Not while dht is off. On by default.'}
+        upnp: {type: [boolean, 'null'], description: UPnP mapping of the BitTorrent port.}
+        natpmp: {type: [boolean, 'null'], description: NAT-PMP/PCP mapping of the BitTorrent port.}
+        stall_timeout_secs: {type: [integer, 'null'], minimum: 11, maximum: 600, description: A stream fails after waiting this long for data.}
+        download_limit_kib: {type: [integer, 'null'], minimum: 0, maximum: 4194304, description: 'Engine-wide download limit in KiB/s: 0 for none, else at least 16. Applies at once.'}
+        upload_limit_kib: {type: [integer, 'null'], minimum: 0, maximum: 4194304, description: 'Engine-wide upload limit in KiB/s: 0 for none, else at least 16. Applies at once.'}
+        update_check: {type: [boolean, 'null'], description: 'Ask GitHub once a day whether a newer stable release is out (see DaemonStatus.update). On by default. Applies at once.'}
+    NetworkAccess:
+      type: object
+      required: [enabled, hostname, port, origins]
+      properties:
+        enabled: {type: boolean, description: Whether to serve HTTPS.}
+        hostname:
+          type: string
+          description: >-
+            The DNS name or IP address clients use. Send an empty string to infer
+            the hostname from a certificate with one non-wildcard DNS name.
+        port: {type: integer, minimum: 1, maximum: 65535}
+        origins:
+          type: array
+          maxItems: 32
+          description: Exact web origins allowed to call the HTTPS listener (CORS); no wildcard.
+          items: {type: string, examples: ['https://moviestracker.net']}
+        certificate: {type: string, description: PEM certificate chain, leaf first, at most 64 KiB. Omit it and key to keep the saved pair.}
+        key: {type: string, description: Unencrypted PEM private key, at most 64 KiB.}
+    NetworkAccessView:
+      type: object
+      required: [enabled, hostname, port, origins, https_url, certificate_expires, error]
+      properties:
+        enabled: {type: boolean}
+        hostname: {type: string}
+        port: {type: integer}
+        origins: {type: array, items: {type: string}}
+        https_url: {type: [string, 'null'], description: The address to enter in a web app; null while HTTPS is not served.}
+        certificate_expires: {type: [string, 'null'], description: The served certificate's last day (UTC, YYYY-MM-DD).}
+        error: {type: [string, 'null'], description: Why saved settings could not be applied at start, or that the certificate has expired.}
+    EngineSettingsView:
+      type: object
+      required: [saved, defaults, running, locked, persisted, restart_supported, restart_required]
+      properties:
+        saved: {$ref: '#/components/schemas/EngineSettings'}
+        defaults: {$ref: '#/components/schemas/EngineSettings', description: Profile defaults with launch options applied; every field present.}
+        running: {$ref: '#/components/schemas/EngineSettings', description: What the engine runs with now; bt_port is the bound port.}
+        locked:
+          type: array
+          description: Fields fixed by launch options; saved values for them are ignored.
+          items: {type: string, enum: [cache_mib, cache_burst_mib, peers, bt_port, dht, public_trackers, upnp, natpmp, stall_timeout_secs, download_limit_kib, upload_limit_kib, update_check]}
+        persisted: {type: boolean, description: Whether settings can be saved (persistence is on).}
+        restart_supported: {type: boolean, description: Whether POST /api/v1/restart works on this host.}
+        restart_required: {type: boolean, description: Whether the next start would run with different settings. A bt_port this start failed to bind does not count; see bt_port_error.}
+        bt_port_error: {type: [string, 'null'], description: 'Why the configured BitTorrent port could not be bound (in use, or privileged). The engine then listens on a free port (running.bt_port), or, with none, runs outbound-only (running.bt_port 0): no inbound peers or port mapping, trackers announced with port 0. Null when it bound the port.'}
+        persistence_error: {type: [string, 'null'], description: 'Why persistence is off although a state directory was configured (the default one failed to open). Null otherwise.'}
+    MediaTracks:
+      type: object
+      description: 'pending: the header is not in memory yet (ask again); unavailable: not Matroska or WebM; ready: tracks lists them.'
+      required: [state]
+      properties:
+        state: {type: string, enum: [pending, unavailable, ready]}
+        tracks:
+          type: array
+          items: {$ref: '#/components/schemas/MediaTrackEntry'}
+    MediaTrackEntry:
+      type: object
+      required: [id, kind, codec, language, name, default, forced, enabled, supported]
+      properties:
+        id: {type: string, description: The Matroska track number, as given to startHls in audio., examples: ['2']}
+        kind: {type: string, enum: [video, audio, subtitle]}
+        codec: {type: string, description: Matroska codec id., examples: [A_AC3]}
+        language: {type: string, examples: [eng]}
+        name: {type: [string, 'null']}
+        default: {type: boolean}
+        forced: {type: boolean}
+        enabled: {type: boolean}
+        supported: {type: boolean, description: 'Whether desktop HLS plays this codec: H.264 and HEVC video; AAC, AC-3, E-AC-3 and DTS audio; text subtitles (UTF-8, ASS, SSA, WebVTT).'}
+    HlsRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        start_ms: {$ref: '#/components/schemas/Count', description: 'Where to start, in ms (at most 30 days); the conversion starts at the keyframe before it. Default 0.'}
+        audio:
+          description: The audio track's id from the tracks route (a string, or the number).
+          oneOf:
+            - {type: string, pattern: '^[1-9][0-9]*$'}
+            - {type: integer, minimum: 1}
+    HlsStarted:
+      type: object
+      required: [id, status, stream, subtitles]
+      properties:
+        id: {type: string, description: The session id (64 hex digits).}
+        status: {type: string, description: 'The status URL, /api/v1/hls/{id}.'}
+        stream: {type: string, description: 'The signed manifest path, /hls/{id}/{expires}/{signature}/index.m3u8. It answers 404 until the session is ready.'}
+        subtitles: {type: string, description: 'The signed prefix of subtitle tracks: append {track}.vtt.'}
+    HlsStatus:
+      type: object
+      required: [state]
+      properties:
+        state: {type: string, enum: [starting, ready, failed]}
+        stream: {type: string, description: 'Ready: the signed manifest path, as in HlsStarted, signed anew (12 hours on) at each poll; earlier paths stay valid until they expire.'}
+        subtitles: {type: string, description: 'Ready: the signed subtitles prefix, as in HlsStarted.'}
+        start_ms: {$ref: '#/components/schemas/Count', description: 'Ready: where the conversion actually starts (the keyframe at or before start_ms).'}
+        duration_ms: {$ref: '#/components/schemas/Count', description: 'Ready: the whole file''s duration.'}
+        audio: {type: [string, 'null'], description: 'Ready: the audio track converted.'}
+        error: {type: string, enum: [conversion, unsupported, seek], description: 'Failed: the conversion failed, the codecs are not supported, or start_ms could not be reached.'}
+    HlsRate:
+      type: object
+      additionalProperties: false
+      required: [percent]
+      properties:
+        percent: {type: integer, minimum: 50, maximum: 200, description: The playback rate in percent.}
+    DaemonStatus:
+      type: object
+      required: [sampled_at_unix_ms, version, build, uptime_ms, profile, torrents, cache, streams, limits, network, hls]
+      properties:
+        sampled_at_unix_ms: {$ref: '#/components/schemas/Count'}
+        version: {type: string, description: 'The seedpipe version, such as 0.1.0. The API contract version is the /api/v1 path, not this.', examples: ['0.1.0']}
+        build:
+          type: object
+          description: What the daemon was built from. Release builds know both; a plain cargo build knows neither.
+          required: [commit, date]
+          properties:
+            commit: {type: [string, 'null'], description: The commit, abbreviated to 12 hex digits by the release workflow.}
+            date: {type: [string, 'null'], description: The commit date, YYYY-MM-DD.}
+        uptime_ms: {$ref: '#/components/schemas/Count'}
+        profile: {type: [string, 'null']}
+        torrents: {$ref: '#/components/schemas/Count'}
+        cache:
+          type: object
+          required: [configured_bytes, budget_bytes, charged_bytes, live_bytes, hot_free_bytes, orphan_bytes, cross_torrent_evictions, burst]
+          properties:
+            budget_bytes: {$ref: '#/components/schemas/Count', description: 'The cap in effect: configured_bytes, raised for large pieces, or grown by the burst.'}
+            burst: {$ref: '#/components/schemas/CacheBurst'}
+          additionalProperties: {$ref: '#/components/schemas/Count'}
+        streams:
+          type: object
+          description: Player streams by state; prebuffer sessions are counted only in prebuffers.
+          required: [active, paused, waiting, stalled, slow, stall_warnings_total]
+          properties:
+            prebuffers: {$ref: '#/components/schemas/Count', description: Prebuffer sessions in progress.}
+          additionalProperties: {$ref: '#/components/schemas/Count'}
+        limits:
+          type: object
+          required: [peers_per_torrent, dials_per_torrent, http_connections, stall_warning_ms, stall_timeout_ms]
+          additionalProperties: {$ref: '#/components/schemas/Count'}
+        network:
+          type: object
+          required: [bt_port, bt_port_error, dht, public_trackers, upnp, natpmp, lsd, egress]
+          properties:
+            bt_port: {$ref: '#/components/schemas/Count', description: 'The bound port, perhaps a fallback (see bt_port_error); 0 when none could be bound.'}
+            bt_port_error: {type: [string, 'null'], description: Why the configured port could not be bound. See EngineSettingsView.bt_port_error.}
+            dht: {type: boolean}
+            public_trackers: {type: boolean, description: Whether torrents that are not private also ask the built-in public trackers.}
+            upnp: {type: boolean}
+            natpmp: {type: boolean}
+            lsd: {type: boolean, description: Local service discovery.}
+            egress: {type: [string, 'null'], description: 'Where peer traffic leaves (proxy builds): SOCKS5 proxy HOST:PORT, interface NAME or address IP. Null without one.'}
+        persistence:
+          type: object
+          description: Whether torrents, links and resume positions survive a restart.
+          required: [enabled, status]
+          properties:
+            enabled: {type: boolean}
+            status: {type: string, enum: [ok, 'off', error], description: 'ok; off (no state directory configured); or error (the default state directory failed to open; an explicit one stops the daemon instead).'}
+            error: {type: [string, 'null'], description: Why the store failed to open.}
+        hls: {type: boolean, description: 'Whether desktop HLS is on: serve --web-hls was given and its worker passed its check. The /api/v1/hls routes answer hls-unavailable when it is off.'}
+        update:
+          type: [object, 'null']
+          description: >-
+            The update check: about once a day the daemon asks GitHub for the latest stable
+            release (drafts and prereleases skipped). Only the version is read; nothing is
+            downloaded or installed. Null where nothing checks (one-shot commands).
+          required: [enabled, latest, available, url, checked_at_unix_ms, error]
+          properties:
+            enabled: {type: boolean, description: Whether the check is on (the update_check setting).}
+            latest: {type: [string, 'null'], description: 'The latest release GitHub named, such as 0.3.0. Null until a check succeeds.', examples: ['0.3.0']}
+            available: {type: boolean, description: Whether latest is newer than this daemon and the check is on.}
+            url: {type: [string, 'null'], format: uri, description: 'The GitHub page of latest, built from its version. Null with latest.'}
+            checked_at_unix_ms: {type: [integer, 'null'], minimum: 0, description: When the last check finished, successful or not. Null before the first.}
+            error: {type: [string, 'null'], description: Why the last check failed; null after a successful one.}
+    AnyTorrentStatus:
+      description: A loaded, stored or failed torrent's snapshot, told apart by state.
+      oneOf:
+        - $ref: '#/components/schemas/TorrentStatus'
+        - $ref: '#/components/schemas/StoredTorrentStatus'
+        - $ref: '#/components/schemas/FailedTorrentStatus'
+      discriminator:
+        propertyName: state
+        mapping:
+          active: '#/components/schemas/TorrentStatus'
+          quiet: '#/components/schemas/TorrentStatus'
+          asleep: '#/components/schemas/TorrentStatus'
+          stored: '#/components/schemas/StoredTorrentStatus'
+          failed: '#/components/schemas/FailedTorrentStatus'
+    StoredTorrentStatus:
+      type: object
+      required: [sampled_at_unix_ms, info_hash, name, state, size_bytes, piece_size_bytes, cache, streams]
+      properties:
+        sampled_at_unix_ms: {$ref: '#/components/schemas/Count'}
+        info_hash: {type: string}
+        name: {type: string}
+        state: {type: string, enum: [stored]}
+        size_bytes: {$ref: '#/components/schemas/Count'}
+        piece_size_bytes: {$ref: '#/components/schemas/Count'}
+        cache:
+          type: object
+          required: [pieces_total, pieces_verified_resident]
+          properties:
+            pieces_total: {$ref: '#/components/schemas/Count'}
+            pieces_verified_resident: {const: 0}
+        streams: {type: array, maxItems: 0}
+    CacheBurstState:
+      type: string
+      enum: ['off', idle, active, shrinking]
+      description: 'off: no burst (not configured, or no memory allowance); idle: at the configured cap; active: grown while a stream reads as fast as the swarm delivers; shrinking: going back, dropping pieces already read.'
+    CacheBurst:
+      type: object
+      description: 'The cache burst: one budget above the configured cache, shared by every torrent (DESIGN.md §6.4).'
+      required: [state, base_bytes, target_bytes, limit_bytes, max_bytes, allowance_bytes]
+      properties:
+        state: {$ref: '#/components/schemas/CacheBurstState'}
+        base_bytes: {$ref: '#/components/schemas/Count', description: 'The cap without the burst: the configured cache, raised for large pieces.'}
+        target_bytes: {$ref: '#/components/schemas/Count', description: The cap the burst is heading for.}
+        limit_bytes: {$ref: '#/components/schemas/Count', description: 'The most it may grow to now: the configured burst within base plus the allowance.'}
+        max_bytes: {$ref: '#/components/schemas/Count', description: The configured burst (cache_burst).}
+        allowance_bytes: {type: [integer, 'null'], minimum: 0, description: 'The memory the platform allows above the base; null for no limit.'}
+    FailedTorrentStatus:
+      type: object
+      description: A torrent whose actor kept panicking. It serves nothing until removed and added again.
+      required: [sampled_at_unix_ms, info_hash, name, state, error, size_bytes, piece_size_bytes, streams]
+      properties:
+        sampled_at_unix_ms: {$ref: '#/components/schemas/Count'}
+        info_hash: {type: string}
+        name: {type: string}
+        state: {type: string, enum: [failed]}
+        error: {type: string}
+        size_bytes: {$ref: '#/components/schemas/Count'}
+        piece_size_bytes: {$ref: '#/components/schemas/Count'}
+        streams: {type: array, maxItems: 0}
+    TorrentStatus:
+      type: object
+      required: [sampled_at_unix_ms, info_hash, name, state, size_bytes, piece_size_bytes, peers, transfer, cache, requests, stall_warnings, streams]
+      properties:
+        sampled_at_unix_ms: {$ref: '#/components/schemas/Count'}
+        info_hash: {type: string}
+        name: {type: string}
+        state: {type: string, enum: [active, quiet, asleep], description: 'active: a reader is playing; quiet: no reader, peers kept until it sleeps; asleep: peers dropped until the next stream or prebuffer.'}
+        size_bytes: {$ref: '#/components/schemas/Count'}
+        piece_size_bytes: {$ref: '#/components/schemas/Count'}
+        peers:
+          type: object
+          required: [connected, unchoked, inbound, outbound, target, dials_in_flight, dropped_slow, known, seeders]
+          description: 'known: peer addresses named so far, connected or not. seeders: connected peers that have every piece.'
+          additionalProperties: {$ref: '#/components/schemas/Count'}
+        dial_results:
+          type: object
+          description: 'Finished outbound connection attempts by outcome since the torrent was loaded: ok, timeout, refused, reset, unreachable, handshake_failed, closed_early and other.'
+          additionalProperties: {$ref: '#/components/schemas/Count'}
+        transfer:
+          type: object
+          required: [download_bytes_per_sec, upload_bytes_per_sec, downloaded_bytes, uploaded_bytes, duplicate_bytes]
+          additionalProperties: {$ref: '#/components/schemas/Count'}
+        cache:
+          type: object
+          required: [reserved_bytes, pieces_total, pieces_verified_resident, pieces_partial, hash_failures, evictions, cap_bytes, burst, bound_readahead_secs]
+          properties:
+            cap_bytes: {$ref: '#/components/schemas/Count', description: 'The cap the torrent''s scheduler works with: the process-wide cache cap, burst included, as of its last turn.'}
+            burst: {$ref: '#/components/schemas/CacheBurstState'}
+            bound_readahead_secs: {type: [number, 'null'], description: 'Seconds of reading the readahead of the least-covered stream that reads as fast as the swarm delivers covers; the burst grows the cache while this is under 20. Null when no stream is download-bound.'}
+          additionalProperties: {$ref: '#/components/schemas/Count'}
+        requests:
+          type: object
+          required: [on_wire, target_depth, timeouts, rescue_retracts, rescue_dups]
+          additionalProperties: {$ref: '#/components/schemas/Count'}
+        stall_warnings: {$ref: '#/components/schemas/Count'}
+        streams: {type: array, items: {$ref: '#/components/schemas/Stream'}}
+    Stream:
+      type: object
+      required: [id, file_index, file_path, range_start_bytes, range_end_bytes_exclusive, read_offset_bytes, bytes_served, age_ms, waiting_ms, paused, buffer_ready_bytes, buffer_scan_limited, target_window_bytes, watchdog_stage, health, needed_bytes_per_sec, buffer_seconds, prebuffer]
+      properties:
+        id: {$ref: '#/components/schemas/Count'}
+        file_index: {$ref: '#/components/schemas/Count'}
+        file_path: {type: [array, 'null'], items: {type: string}}
+        range_start_bytes: {$ref: '#/components/schemas/Count'}
+        range_end_bytes_exclusive: {$ref: '#/components/schemas/Count'}
+        read_offset_bytes: {$ref: '#/components/schemas/Count'}
+        bytes_served: {$ref: '#/components/schemas/Count'}
+        age_ms: {$ref: '#/components/schemas/Count'}
+        waiting_ms: {type: [integer, 'null'], minimum: 0}
+        paused: {type: boolean}
+        buffer_ready_bytes: {$ref: '#/components/schemas/Count'}
+        buffer_scan_limited: {type: boolean}
+        target_window_bytes: {type: [integer, 'null'], minimum: 0}
+        watchdog_stage: {type: [integer, 'null'], minimum: 0}
+        health: {$ref: '#/components/schemas/StreamHealth'}
+        needed_bytes_per_sec: {type: [integer, 'null'], minimum: 0, description: Media bitrate estimate probed from the container or sampled from playback.}
+        buffer_seconds: {type: [number, 'null'], minimum: 0, description: Seconds of media in buffer_ready_bytes. Null while the bitrate is unknown.}
+        prebuffer: {type: boolean, description: A prebuffer session rather than a player.}

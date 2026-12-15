@@ -1,0 +1,40 @@
+[package]
+name = "seedpipe-store"
+description = "RAM piece store for seedpipe: slab pool, partial and verified pieces, waiters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+seedpipe-types.workspace = true
+arc-swap = "1.9.5"
+bytes = "1.12.2"
+librqbit-sha1-wrapper.workspace = true
+
+# mmap/madvise for the slab arena (src/mem.rs).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Memory"] }
+
+[dev-dependencies]
+proptest.workspace = true
+sha1_smol = "1.0.1"
+
+[target.'cfg(miri)'.dependencies]
+sha1_smol = "1.0.1"
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7.3"
+
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+await_holding_lock = "deny"

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 223 163" role="img" aria-labelledby="title">
+  <title id="title">Seedpipe icon</title>
+  <defs><linearGradient id="sp" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f2856a"/><stop offset="1" stop-color="#db4025"/></linearGradient></defs>
+  <g fill="#db4025">
+    <g opacity="0.9"><rect x="95" y="22" width="14" height="14" rx="4"/><rect x="95" y="43" width="14" height="14" rx="4"/><rect x="95" y="64" width="14" height="14" rx="4"/><rect x="95" y="85" width="14" height="14" rx="4"/><rect x="95" y="106" width="14" height="14" rx="4"/></g>
+    <g opacity="0.7"><rect x="74" y="22" width="14" height="14" rx="4"/><rect x="74" y="43" width="14" height="14" rx="4"/><rect x="74" y="64" width="14" height="14" rx="4"/><rect x="74" y="85" width="14" height="14" rx="4"/><rect x="74" y="127" width="14" height="14" rx="4"/></g>
+    <g opacity="0.45"><rect x="53" y="1" width="14" height="14" rx="4"/><rect x="53" y="22" width="14" height="14" rx="4"/><rect x="53" y="64" width="14" height="14" rx="4"/><rect x="53" y="85" width="14" height="14" rx="4"/><rect x="53" y="106" width="14" height="14" rx="4"/><rect x="53" y="148" width="14" height="14" rx="4"/></g>
+    <g opacity="0.35"><rect x="17" y="75" width="12" height="12" rx="3"/></g>
+    <g opacity="0.3"><rect x="29" y="21" width="10" height="10" rx="3"/></g>
+    <g opacity="0.25"><rect x="31" y="113" width="8" height="8" rx="3"/></g>
+    <g opacity="0.2"><rect x="1" y="49" width="7" height="7" rx="3"/></g>
+    <g opacity="0.18"><rect x="3" y="101" width="6" height="6" rx="3"/></g>
+  </g>
+  <path fill="url(#sp)" stroke="url(#sp)" stroke-width="14" stroke-linejoin="round" d="M123 19.6 L215 71 L123 122.4 Z"/>
+</svg>

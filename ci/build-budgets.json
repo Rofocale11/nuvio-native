@@ -6,46 +6,46 @@
       "what": "Size in bytes of the STRIPPED ARM plxnative binary that `make ipk FLAVOR=debug` stages into the package (ipkroot/data/usr/palm/applications/<appid>/plxnative), as the CI cross-build job builds it: `make ipk FLAVOR=debug` with RELEASE unset, so the Makefile's dev feature set (both playback backends plus devtools, devtriggers and threadcheck), the fat-LTO `release` cargo profile (CI selects it by itself) and a stripped binary. The shipped RELEASE=1 binary is built with the shipping feature set (no devtools, devtriggers or threadcheck) and is smaller; this is the number CI can measure on every PR.",
       "unit": "bytes",
       "mode": "fail",
-      "limit": 26000000,
-      "measured": 23570672,
-      "measured_on": "2026-12-08",
-      "headroom": "9.3% over the 2026-12-08 measured debug build. The growth since the 2026-11-29 baseline (+2,062,192 bytes) is the upstream merge: the companion/GDM runtime and the owp watch-party crate are compiled into the app, and the fork hides the companion surface rather than feature-gating it out. Raised from 22,000,000 to 26,000,000 by the owner's decision during the v0.1.3 release, to leave room for the rest of the 0.1.x line; not to make a red run green without a stated cause."
+      "limit": 36000000,
+      "measured": 33071316,
+      "measured_on": "2026-12-15",
+      "headroom": "8.9% over the seedpipe-swap measured debug build. The growth since the 2026-12-08 baseline (+9,500,644 bytes) is the vendored seedpipe torrent engine and its HTTP surface (tokio/axum/hyper/rustls/aws-lc for librqbit SHA-1) linked into the binary, replacing the separate libsbengine.so payload; it cannot be smaller without dropping seedpipe's proven HTTP range server or replacing librqbit's SHA-1 backend. Raised from 26,000,000 with the engine swap that grew it, for the same reason as the 2026-12-08 raise."
     },
     "packages_default": {
       "what": "Third-party (registry/git) packages the app crate compiles for armv7-unknown-linux-gnueabi with its DEFAULT features: normal + build dependencies, dev-dependencies excluded, workspace members excluded.",
       "unit": "packages",
       "mode": "fail",
-      "limit": 105,
-      "measured": 102,
-      "measured_on": "2026-11-29",
-      "headroom": "2.9% over the v0.1.0 tagged graph. The 2026-11-05 baseline predates the fork's in-process shim, Stremio client, TMDB client, Nuvio probe/store/dash crates and multi-profile work, which are part of the shipped binary. Raised from 93 to 105 from the measured 102, not to make a red run green."
+      "limit": 266,
+      "measured": 263,
+      "measured_on": "2026-12-15",
+      "headroom": "+3 over the seedpipe-swap measured graph. The growth since the v0.1.0 tagged graph is the vendored seedpipe engine: its HTTP surface and discovery stack (tokio, axum, hyper, rustls, aws-lc and transitive crates) replaced libsbengine.so's separate payload, so the package count lands in the app graph instead. Raised from 105 with the engine swap that grew it."
     },
     "packages_no_default_features": {
       "what": "The same count with the shipping feature set: the Makefile's `RELEASE=1` flags (--no-default-features plus the playback backends, asked of `make print-playback-config`), which is what every shipped binary is built with.",
       "unit": "packages",
       "mode": "fail",
-      "limit": 105,
-      "measured": 102,
-      "measured_on": "2026-11-29",
-      "headroom": "2.9% over the v0.1.0 tagged graph. The 2026-11-05 baseline predates the fork's in-process shim, Stremio client, TMDB client, Nuvio probe/store/dash crates and multi-profile work, which are part of the shipped binary. Raised from 93 to 105 from the measured 102, not to make a red run green."
+      "limit": 266,
+      "measured": 263,
+      "measured_on": "2026-12-15",
+      "headroom": "+3 over the seedpipe-swap measured graph. The growth since the v0.1.0 tagged graph is the vendored seedpipe engine: its HTTP surface and discovery stack (tokio, axum, hyper, rustls, aws-lc and transitive crates) replaced libsbengine.so's separate payload, so the package count lands in the app graph instead. Raised from 105 with the engine swap that grew it."
     },
     "duplicate_versions_default": {
       "what": "Crate names present in more than one version in the NORMAL-edge graph for the default feature set (the set `cargo tree -d --edges normal --target armv7-unknown-linux-gnueabi` prints).",
       "unit": "crate names",
       "mode": "fail",
-      "limit": 4,
-      "measured": 1,
-      "measured_on": "2026-10-02",
-      "headroom": "+3"
+      "limit": 13,
+      "measured": 10,
+      "measured_on": "2026-12-15",
+      "headroom": "+3 over the seedpipe-swap measured graph (seedpipe's pinned dependency versions double up several widely-used crates against the app's existing ones). Raised from 4 with the engine swap that grew it."
     },
     "duplicate_versions_no_default_features": {
       "what": "The same count with the shipping feature set (see packages_no_default_features).",
       "unit": "crate names",
       "mode": "fail",
-      "limit": 4,
-      "measured": 1,
-      "measured_on": "2026-10-02",
-      "headroom": "+3"
+      "limit": 13,
+      "measured": 10,
+      "measured_on": "2026-12-15",
+      "headroom": "+3 over the seedpipe-swap measured graph (seedpipe's pinned dependency versions double up several widely-used crates against the app's existing ones). Raised from 4 with the engine swap that grew it."
     },
     "source_lines": {
       "what": "Lines of Rust under rust-modules/src, rust-modules/base/src, rust-modules/machine/src, rust-modules/net/src, rust-modules/os/src, rust-modules/gfx/src, rust-modules/ui/src, rust-modules/plex/src, rust-modules/telemetry/src, rust-modules/data/src, rust-modules/session/src, rust-modules/media/src, rust-modules/playback-contract/src, rust-modules/media-codecs/src, rust-modules/play-feed/src, rust-modules/play-uri/src, rust-modules/appkit/src, rust-modules/screens/src, rust-modules/shell-sdl/src, rust-modules/platform-webos/src, rust-modules/platform-desktop/src, rust-modules/platform-tizen/src and rust-modules/owp/src (every .rs file). Informational: exceeding it warns and never fails, because a growing feature is not a build-health defect by itself.",

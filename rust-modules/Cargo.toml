@@ -391,6 +391,15 @@ codegen-units = 16
 [profile.test]
 debug = "line-tables-only"
 
+# Fork Nuvio: seedpipe (vendor/seedpipe) carries patched forks of three librqbit crates;
+# patch sections in a dependency's own workspace are ignored, so the same three patches must
+# be declared in this top-level workspace or the registry originals would silently replace
+# seedpipe's — the piece-reclaim behaviour the engine swap is for rides on them.
+[patch.crates-io]
+librqbit-bencode = { path = "../vendor/seedpipe/vendor/librqbit-bencode" }
+librqbit-dht = { path = "../vendor/seedpipe/vendor/librqbit-dht" }
+librqbit-dualstack-sockets = { path = "../vendor/seedpipe/vendor/librqbit-dualstack-sockets" }
+
 [dev-dependencies]
 # The `cfg(test)` fixtures of the base layer (`testlock`, `testnet`, ...): a dependency is never
 # built `cfg(test)`, so the tests here ask for them by feature.

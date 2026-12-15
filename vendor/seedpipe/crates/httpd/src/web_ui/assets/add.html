@@ -1,0 +1,53 @@
+<form id="add-torrent" class="mt-4 flex flex-col gap-4"
+      enctype="multipart/form-data" method="post" action="/ui/torrents"
+      data-indicator:_adding
+      data-on:submit__prevent="@post('/ui/torrents', {contentType: 'form', retryMaxCount: 0})">
+  <fieldset class="fieldset">
+    <label class="fieldset-legend" for="add-link">Magnet link, info hash or .torrent link</label>
+    <input id="add-link" name="link" class="input w-full font-mono text-sm" autocomplete="off" autocapitalize="off" spellcheck="false" autofocus
+           aria-describedby="add-message" placeholder="magnet:?xt=urn:btih:…" data-bind="_addLink"
+           data-attr:aria-invalid="$_addInvalid ? 'true' : 'false'" data-class:input-error="$_addInvalid"
+           data-on:input="$_addInvalid = false">
+  </fieldset>
+  <div class="divider my-0 text-xs text-base-content/60">or</div>
+  <fieldset class="fieldset min-w-0">
+    <label class="fieldset-legend" for="add-torrent-file">Upload a .torrent file</label>
+    <input id="add-torrent-file" name="torrent" class="file-input w-full" type="file" accept=".torrent,application/x-bittorrent" aria-describedby="add-message"
+           data-attr:aria-invalid="$_addInvalid ? 'true' : 'false'" data-class:file-input-error="$_addInvalid"
+           data-effect="$_addLink.trim() &amp;&amp; (el.value = '')" data-on:change="el.files.length &amp;&amp; ($_addLink = '', $_addInvalid = false, $_addOpen = true)">
+  </fieldset>
+  <fieldset class="fieldset sm:max-w-xs">
+    <label class="fieldset-legend" for="add-category">Category</label>
+    <select id="add-category" name="category" class="select w-full">{{categories}}</select>
+  </fieldset>
+  <details class="group rounded-box border border-base-300 px-4">
+    <summary class="flex cursor-pointer list-none items-center gap-2 py-3 text-sm font-medium [&::-webkit-details-marker]:hidden">
+      <svg class="shrink-0 transition-transform group-open:rotate-90" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+      Title and artwork (optional)
+    </summary>
+    <div class="grid gap-x-4 pb-4 sm:grid-cols-2">
+      <fieldset class="fieldset">
+        <label class="fieldset-legend" for="add-title">Title</label>
+        <input id="add-title" name="title" class="input w-full" maxlength="512" placeholder="Defaults to the torrent name">
+      </fieldset>
+      <fieldset class="fieldset">
+        <label class="fieldset-legend" for="add-original-title">Original title</label>
+        <input id="add-original-title" name="original_title" class="input w-full" maxlength="512" placeholder="Optional">
+      </fieldset>
+      <fieldset class="fieldset">
+        <label class="fieldset-legend" for="add-poster-url">Poster URL</label>
+        <input id="add-poster-url" name="poster_url" class="input w-full" type="url" maxlength="2048" placeholder="https://…">
+      </fieldset>
+      <fieldset class="fieldset">
+        <label class="fieldset-legend" for="add-description-url">Description URL</label>
+        <input id="add-description-url" name="description_url" class="input w-full" type="url" maxlength="2048" placeholder="https://…">
+      </fieldset>
+    </div>
+  </details>
+  <p id="add-message" role="alert" class="text-sm text-error empty:hidden"></p>
+  <div class="modal-action mt-0">
+    <button class="btn btn-ghost" type="button" data-on:click="$_addOpen = false">Cancel</button>
+    <button class="btn btn-primary" type="submit" data-attr:disabled="$_adding"
+            data-text="$_adding ? 'Adding torrent…' : 'Add torrent'">Add torrent</button>
+  </div>
+</form>

@@ -1,0 +1,8 @@
+      <form method="post" action="/ui/pair" class="flex flex-col gap-4">
+        <fieldset class="fieldset">
+          <label class="fieldset-legend" for="pair-code">Or a pairing code</label>
+          <input id="pair-code" name="code" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="12" placeholder="XXXX-XXXX" class="input w-full font-mono uppercase tracking-widest" required>
+          <p class="text-xs text-base-content/70">Scan the QR code that <kbd class="kbd kbd-xs">seedpipe serve</kbd> or <kbd class="kbd kbd-xs">seedpipe pair</kbd> prints, or type its code. A code works once, for five minutes.</p>
+        </fieldset>
+        <button class="btn btn-outline" type="submit">Pair this device</button>
+      </form>

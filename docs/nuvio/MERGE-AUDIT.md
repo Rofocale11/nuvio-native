@@ -10,6 +10,47 @@ audit rotation.
 Worktree branch `merge/upstream-2026-12-07`, merge commit `efe626363`. Product-branch landing
 commit: `0cdbe4697` (the squash), with `9fb67a843` recording upstream as an ancestor.
 
+## Seedpipe torrent engine (current tree, uncommitted)
+
+Fork work layered on the merge: the C++ `libsbengine.so` engine is replaced by the vendored
+pure-Rust seedpipe behind the existing `plx_stremio::torrentengine` facade (TV profile verbatim,
+burst off, update check off, in-memory store; `docs/nuvio/TORRENT-ENGINE.md` is the contract).
+Fork-owned surfaces: `vendor/seedpipe/` (new vendored tree — seedpipe's library crates and
+its three patched librqbit forks, Apache-2.0; provenance in its `README.vendored.md`),
+`rust-modules/stremio/src/torrentengine.rs` (facade rewrite onto seedpipe + tokio),
+`rust-modules/stremio/Cargo.toml` (the two seedpipe path deps and tokio), the pmsshim
+comment/host-test updates, `tools/nuvio-sim.py` (`--host-engine` retired, it staged the old
+`.so`), and the docs named in TORRENT-ENGINE.md §8. The facade module was then renamed
+`sbengine` → `torrentengine` throughout (module, file, log prefix, boot/run/diagnostics
+callers, layer and list-caps keys, scene expectations); `tools/update-seedpipe.sh` now
+refreshes the vendored tree from an upstream checkout in one command (TORRENT-ENGINE.md
+§9), and the About open-source credit names seedpipe (non-commentable:
+`nuvio-locales/brand.json` English body and `tests/nuvio-fork-scenes.json` S3/S11, recorded
+here; root `README.md` carries an HTML-comment marker).
+Upstream-owned surfaces a merge must re-apply, each carrying a `Fork Nuvio:` marker beside
+the edit: `rust-modules/Cargo.toml` — the `[patch.crates-io]` table re-declaring seedpipe's
+three librqbit fork patches (a dependency workspace's own patch table is ignored, so the
+registry originals would otherwise replace the forks); `ci/list-caps.ini` — the
+`DEFAULT_WINDOW_BYTES` section removed with the C++ window and the `files_into` reason
+rebased 256 → 4096; `src/app/boot.rs` — the seedpipe log lines inside the existing fork
+engine block; `THIRD-PARTY-NOTICES.md` §2.9 — rewritten from libsbengine to the vendored
+seedpipe.
+Non-commentable fork files carrying the change, recorded here because they cannot hold a
+`Fork Nuvio:` marker: `rust-modules/Cargo.lock` — regenerated for the vendored dependencies
+(shared crates moved where seedpipe's exact-version workspace requirements forced them, e.g.
+serde's floor and url/idna). Done in the same commit: classification of the ~180 new lockfile crates in
+`ci/third-party-crates.json` (shipping rows by licence group with copyrights harvested from
+registry LICENSE files; `gen-third-party-notices --check --verify-graph` green) and the
+`ci/build-budgets.json` raises (stripped binary measured 33,071,316 -> limit 36,000,000;
+packages 263 -> 266; duplicates 10 -> 13). Still owed, as a separate commit: removal of the
+retired engine's remaining tree (`vendor/engine-sources`, `ci/build-sbengine.sh`,
+`ci/build-openssl.sh`, `tools/host-engine-check.sh`, the OpenSSL pin, dead licence texts),
+and the host loopback-seeder fixture TORRENT-ENGINE.md §8 lists (on-TV verification is done:
+the owner ran five titles through this build with no resolve failures). The TOML `Cargo.toml`
+in `vendor/seedpipe/` is vendored upstream text, trimmed only in its workspace member list;
+it is not an upstream-owned path of this repo (it does not exist on `upstream/main`), so it
+carries no marker — see `vendor/seedpipe/README.vendored.md`.
+
 ## PostersPlus posters and CW covers (current tree)
 
 Fork work layered on the merge, all in fork-owned shim code (`pmsshim/src/shim_backend.rs`,
