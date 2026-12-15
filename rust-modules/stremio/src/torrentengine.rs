@@ -1439,9 +1439,7 @@ pub fn stats() -> Option<EngineStats> {
         let is_active = active.as_ref().is_some_and(|a| {
             a.hash.eq_ignore_ascii_case(&handle.info_hash().as_string())
         });
-        if is_active {
-            out.piece_bytes = piece_len;
-        } else if out.piece_bytes == 0 {
+        if is_active || out.piece_bytes == 0 {
             out.piece_bytes = piece_len;
         }
         // `connecting` is a peer count for the diagnostics panel, so it counts
