@@ -124,6 +124,9 @@ impl Drop for Pem {
     }
 }
 
+// Test-only ring provider + deprecated builder (see net.rs
+// `ring_provider_once` for why ring stays in fixtures).
+#[allow(deprecated)]
 fn certificate(alpn: &[&[u8]]) -> (Arc<rustls::ServerConfig>, Pem) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let rcgen::CertifiedKey { cert, signing_key } =

@@ -1319,6 +1319,11 @@ mod loopback_pms {
         }
     }
 
+    // The ring provider is deliberate here (test fixtures only; aws-lc is
+    // the large alternative rustls now steers to). Deprecated in rustls
+    // 0.23.49 for lacking post-quantum key exchange — irrelevant to a
+    // loopback test TLS server that never leaves the test process.
+    #[allow(deprecated)]
     fn ring_provider_once() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
@@ -1326,6 +1331,9 @@ mod loopback_pms {
         });
     }
 
+    // See `ring_provider_once`: the deprecated builder selects the default
+    // provider installed there (ring); test fixtures only.
+    #[allow(deprecated)]
     fn tls_config(cert: &TestCert) -> Arc<rustls::ServerConfig> {
         ring_provider_once();
         let mut certs = vec![cert.cert_der.clone()];

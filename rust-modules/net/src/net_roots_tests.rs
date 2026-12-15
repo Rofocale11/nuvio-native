@@ -606,6 +606,9 @@ DKrIb2EKk5NpOpE6/XttQYZV/3gilB9l+Cc/DOVwmyg=\n\
         roots
     }
 
+    // Test-only ring algorithms (deprecated alias in rustls 0.23.49; see
+    // net.rs `ring_provider_once` for why ring stays in fixtures).
+    #[allow(deprecated)]
     fn verifies(roots: &rustls::RootCertStore, leaf: &str, intermediate: &str) -> Result<(), rustls::Error> {
         let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
         let ee = CertificateDer::from(der_of(leaf));
