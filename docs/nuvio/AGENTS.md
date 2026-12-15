@@ -83,7 +83,7 @@ limits.
 
 ## Verification and device work
 
-- **Do not run `make check` per slice.** Iterate with focused evidence only: `cargo test -p <crate> --lib <filter>`, `make test-crate`, `make test-hostsim`, `make check-nodef` when the shipping feature set matters, `python3 ci/check-module-layers.py`, `python3 ci/check-list-caps.py`, and `make check-scenes` for anything that moves a screen the fork's scene inventory pins; run the ARM `make` only when the cross-build itself is the question. Run `make check` once when a push train is frozen (see “Commit, squash, and push trains” below), or when the owner asks. A push requires `make check` green on the committed, clean tree.
+- **Do not run `make check` per slice.** Iterate with focused evidence only: `cargo test -p <crate> --lib <filter>`, `make test-crate`, `make test-hostsim`, `make check-nodef` when the shipping feature set matters, `python3 ci/check-module-layers.py`, `python3 ci/check-list-caps.py`, and `make check-scenes` for anything that moves a screen the fork's scene inventory pins; run the ARM `make` only when the cross-build itself is the question. Run `make check` only when the owner explicitly says to push. Never run it per slice or off a commit approval.
 - **`make check-scenes` is its own target, never a branch of `make check`.** It builds the
   `sim,devtriggers` simulator and drives it, which is not what the host unit gate is for. It runs
   `tests/nuvio-fork-scenes.json` through `tools/nuvio-sim-scenes.py --gate`, which selects the
@@ -118,14 +118,14 @@ limits.
   identity and an **ordinary** boot needs a stored Nuvio sign-in to reach Home (`PMSSHIM.md` §4).
   A synthetic boot is the deliberate exception. Playback is the only remaining device need and is
   already verified; a simulator result is never a device claim.
-## Commit, squash, and push trains
+## Commit and push
 
-- The product branch is `nuvio-native`; fork product work lands there by owner-approved push trains. No GitHub PRs for fork product work. `main` is a frozen/pristine reference only: never work on it or push product changes to it, and never use stale local/`origin` `main` as upstream truth — upstream state comes from the live `upstream` remote.
+- The product branch is `nuvio-native`; fork product work lands there by owner-approved pushes. No GitHub PRs for fork product work. `main` is a pristine reference only: never work on it or push product changes to it, and never use stale local/`origin` `main` as upstream truth — upstream state comes from the live `upstream` remote.
 - Green, standing: read/search, focused tests, `check-nodef`/layer/caps/deps checks, and the sealed `nuviolive` sim and debug-TV verbs above. **Commits are not standing:** never make any commit without the owner's approval in that session, and make per-slice commits only when the owner has explicitly told you to commit slices. A local commit is a checkpoint, not published history; do not commit an incomplete or red slice as done.
 - At feature start, record a manifest: feature id, base commit, included slices and out-of-scope work, done criteria, and the evidence tier (host / sim / TV). Keep slices inside that boundary, but do not commit them as they land unless the owner has explicitly told you to make slice commits. If unrelated work intervenes, give it its own boundary — a branch/worktree, or its own commit only with the owner's approval — never let it drift into the feature range.
 - A feature is ready to fold only when every manifest done criterion is green, including the owner look where the criteria require one, and the owner has approved the commit. If the boundary is unclear, do not squash: list the exact `<base>..HEAD` range for the owner instead.
 - Before a feature’s first push, with the owner's approval to commit, fold its unpublished slices by that explicit range into one thematic commit by default. Split only at independently testable/revertible layers; keep unrelated fixes separate. Verify the folded tree equals the pre-fold tree and rerun the focused evidence. Never squash or amend pushed commits — a follow-up is a new commit, and it too needs the owner's approval.
-- Push train: freeze a small batch of folded commits, confirm a clean tree, run `make check` once, report the `test result:` lines, then wait for owner approval before pushing the green train to `origin/nuvio-native`.
+- Push only on the owner's explicit instruction in that session (that instruction also approves the one commit being pushed; if the tree is dirty, commit it first): confirm a clean tree, run `make check` once, report the `test result:` lines; if it is red, fix and amend every fix into that same unpublished commit, then re-run; push only when green.
 - Red, explicit per action: any commit without the owner's approval, any per-slice commit the owner has not explicitly asked for, stable install/deploy/release, `PLX_TV_IN_USE_OK=1`, real-account or Watchlist-live writes, force-push or rewriting pushed history.
 
 ## Gotchas that cost real runs
