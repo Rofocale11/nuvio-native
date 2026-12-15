@@ -101,11 +101,20 @@ bound's honesty mechanism rather than tuning knobs:
   it is loaded (plus at most one emergency piece transiently) and the
   cap drops back when it unloads. No torrent is refused for its piece
   size below a 64 MiB piece.
-- **No persistence.** The engine runs on upstream's in-memory `NoStore`:
-  nothing about a torrent — metadata, peers, pieces — survives a restart
-  or a `remove`. Seedpipe's own resume store is a separate redb file and
-  would break the fork's one-store rule (`nuvio.redb`); adopting it is a
-  later decision that needs cold-metadata-after-restart evidence first.
+- **Persistence via `Engine::restore`, in the one store.** The engine
+  starts with `Engine::start_with_store` over a `MetaStore` backed by a
+  `torrent_engine` table in `nuvio.redb` (records, info dictionaries and
+  named values; record format ported from upstream persist-redb), falling
+  back to upstream's in-memory `MemStore` when no app store is installed
+  (host tests). `restore()` registers stored records unloaded at start;
+  `add_link` loads them on demand, so a torrent present at exit comes back
+  with metadata and saved peers instead of a cold fetch. Player-leave and
+  source switches *retire* torrents rather than removing them: the engine's
+  idle sweeper unloads idle actors back to their records (`idle_unload` is
+  zero in the TV config — slept, peer-disconnected, pool charge freed,
+  record kept), so the next play and the next launch both restore instead
+  of fetching cold. Only an explicit `remove` deletes a record. Payload
+  pieces themselves are never persisted (RAM pool only).
 
 Upload is capped at 2 MiB/s (`torrentengine::limits`, applied by
 `resume_foreground` at every play head); download is unlimited there.
@@ -124,7 +133,7 @@ seedpipe's budgets are `EngineConfig` fields fixed at start.
 | `remove(ih)` / `remove_all()` | `Engine::remove`, run to completion (bounded 5 s) from non-runtime threads so the next resolve's baseline cannot count the removed torrent's last bytes. |
 | `stats()` | per-torrent counters summed; pool stats converted from 64 KiB slabs to bytes (`window`/`mem_cache_used` both read the one charged-payload figure — seedpipe keeps a single copy); `scheduled` counts pieces left in the active stream's range; rates are sampled from counter deltas. |
 | `error(ih)` | the recorded add failure, else the handle's actor failure, else empty. |
-| `is_restored(ih)` | always `Some(false)` while running: nothing is restored, ever, in this build. The prebuffer gate's restored-swarm skip is retained as a named outcome but never fires. |
+| stored records | kept newest-first by `added_at`, bounded (`MAX_STORED_TORRENTS`); removal deletes a record, retirement (player-leave/switch) keeps it. |
 
 `pick_file`, the `(hash, file_idx)` active-stream identity, `remember`,
 and the play-head sweep are unchanged pure logic and keep their tests.
@@ -146,7 +155,7 @@ time:
 4. `torrentengine::resolve_stream_with_season(…, 30_000)`:
    - `reset_session_download()` and `resume_foreground()` (download
      unlimited, upload 2 MiB/s);
-   - `sweep_others(ih)` removes every OTHER torrent this facade has open
+   - `sweep_others(ih)` retires every OTHER torrent this facade has open
      — the previous title and every swarm warmed while browsing — before
      the metadata wait, so nothing else pulls through Preparing;
    - `open()` starts (or joins) the add; poll `files_into` every 100 ms
@@ -168,7 +177,7 @@ time:
      `torrentengine: serving … via engine (file …)` from the shim.
 
 **Cached URLs are torrent-scoped**, as they were under the C++ engine:
-`remember` removes the old torrent and its `/stream/{ih}/{file}` then
+`remember` retires the old torrent (actor unloaded to its stored record) and its `/stream/{ih}/{file}` then
 answers 404. `engine_url_is_current` compares the marker's hash with
 `torrentengine::active_hash()` and drops a stale cached URL so the caller
 resolves again. Note the port is ephemeral per engine start, so a cached
@@ -193,18 +202,22 @@ on a `p2p-warm` thread, requiring P2P on, a positive watch offset and a
 remembered `last_stream` with a 40-hex `info_hash`. It calls
 `torrentengine::warm(ih)` — swarm open, dial-only, no payload (see §4) — so
 the peers are connected and metadata known before Play is pressed. The
-difference from the C++ engine is that nothing is restored from disk:
-the warm only helps within the process's lifetime, which is the resume
-window it exists for. A detail read must never do more than this
+record persists in `nuvio.redb`, so across a restart the warm finds
+metadata and saved peers restored (loaded on demand); within a session the
+swarm is already dialling. Either way the warm only primes the next Play. A detail read must never do more than this
 (detail pages dial; they never pull payload through the engine).
 
 ## 7. Stopping, source changes and settings
 
-`torrentengine::stop_background()` (when the player leaves) removes every
-torrent and clears `active_hash()` — removal is cheap and a cap left
-Home stuttering. The cost moved: next play pays metadata again, with no
-resume file to restore from. `resume_foreground()` runs at the head of
-every resolve and when the player page appears.
+`torrentengine::stop_background()` (when the player leaves) untracks every
+torrent and clears `active_hash()`, but keeps their stored records: with no
+reader, seedpipe sleeps the torrent (peers disconnect) and its idle sweeper
+unloads it back to the record (`idle_unload` grace in `tv_config`), freeing the pool charge
+without deleting metadata/peers. That replaces the old remove-everything
+stop, which existed because libtorrent kept pulling its window at any cap
+and stuttered Home; seedpipe's demand-driven pull needs no removal.
+`resume_foreground()` runs at the head of every resolve and when the player
+page appears.
 
 The P2P switch lives in the one `nuvio.redb` store (`LocalSettings`, key
 `settings`, camelCase `p2pEnabled`), defaults **ON**, applies live, and

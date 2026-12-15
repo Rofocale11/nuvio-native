@@ -9,11 +9,12 @@
 //!   loopback HTTP server; `start_engine` builds both on the boot thread and
 //!   every other entry point is a cheap clone-out of the handles;
 //! - payload is seedpipe's RAM slab pool, never files: there is no window
-//!   directory and no resume file. The engine runs on its in-memory store
-//!   (upstream's `NoStore`), so nothing about a torrent survives a restart —
-//!   the fork's one-store rule (`nuvio.redb`) owns all durable state, and
-//!   seedpipe's own redb persistence can be adopted later only if cold
-//!   metadata after a restart ever hurts;
+//!   directory and no per-torrent resume file. Torrent records (metadata,
+//!   trackers, saved peers, resume marks) persist through a `MetaStore`
+//!   backed by one table in the fork's single `nuvio.redb`, and
+//!   `Engine::restore` reloads them (unloaded) at start — the `.resume` file's
+//!   successor, inside the one-store rule rather than beside it. Removing a
+//!   torrent deletes its record, as `remove` always has.
 //! - `stream()` no longer waits for a C++ "prepared stream": once metadata is
 //!   in, the URL is seedpipe's `/stream/{info_hash}/{file}` on our ephemeral
 //!   loopback port, and a reader exists only when the demuxer actually GETs.
@@ -44,7 +45,11 @@ use std::os::raw::{c_char, c_int};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use seedpipe_engine::{AddOptions, Engine, EngineConfig, Encryption, Id20, Link, TorrentHandle};
+use seedpipe_engine::{
+    AddOptions, Engine, EngineConfig, Encryption, Id20, Link, MemStore, MetaStore, Restored,
+    Resume, StoredFile, StoreError, TorrentCategory, TorrentDetails, TorrentHandle, TorrentRecord,
+    Watched,
+};
 use seedpipe_types::FileIdx;
 
 /// Upload budget, bytes/second (soft, against sharing, not against playback).
@@ -60,6 +65,14 @@ fn tv_config() -> EngineConfig {
     cfg.cache_burst_bytes = 0;
     cfg.update_check = false;
     cfg.encryption = Encryption::Prefer;
+    // Kill actors promptly, keep records: seedpipe's idle sweeper unloads a
+    // torrent back to its stored record once it has been idle (no reader, no
+    // live prebuffer) for this long, instead of our player-leave /
+    // source-switch paths deleting the record. A minute keeps a warmed
+    // swarm loaded through a normal detail-page dwell (its peers also need
+    // ~10 s to be saved as known peers) while still bounding how long
+    // dormant actors linger; peers disconnect at sleep (~3 s) regardless.
+    cfg.idle_unload = Some(std::time::Duration::from_secs(60));
     cfg
 }
 
@@ -221,6 +234,353 @@ where
     }
 }
 
+// ---------------------------------------------------------------------------
+// The seedpipe MetaStore over the one durable store (`nuvio.redb`, table
+// `torrent_engine`): records, info dictionaries and named values under
+// `rec:`/`info:`/`kv:` keys. The record byte format is upstream
+// persist-redb's (Apache-2.0): a version byte then little-endian fields,
+// strings and lists u32-length-prefixed. We always encode the current
+// version (6: watched files included) and decode 1..=6, so an upstream
+// format bump is a decode-side sync in this one place. Malformed rows are
+// skipped and counted (`Restored.skipped`), never fatal — the same posture
+// as the store's own quarantine of unreadable records.
+// ---------------------------------------------------------------------------
+
+struct EngineStore {
+    store: Arc<plx_nuvio_store::Store>,
+}
+
+/// Stored torrent records kept in `nuvio.redb`: the newest this many by
+/// `added_at`. Older records (and their info dictionaries) are dropped on
+/// save; a dropped torrent simply fetches metadata cold if played again.
+/// Retirement keeps records, so without a bound the table would grow by one
+/// record per title ever opened, past the store's 50 MiB soft budget (which
+/// sheds only TTL cache tables, never durable rows).
+const MAX_STORED_TORRENTS: usize = 256;
+
+fn rec_key(ih: &Id20) -> String { format!("rec:{}", ih.as_string()) }
+fn info_key(ih: &Id20) -> String { format!("info:{}", ih.as_string()) }
+
+fn store_err(e: String) -> StoreError {
+    StoreError(e)
+}
+
+impl EngineStore {
+    /// Drop the oldest records (by `added_at`) beyond `keep`, with their
+    /// info dictionaries. Best effort: a prune failure is logged, never
+    /// failed into the save that triggered it.
+    fn prune_to(&self, keep: usize) {
+        let mut rows: Vec<(u64, String)> = Vec::new();
+        for (key, value) in self.store.list(plx_nuvio_store::Table::TorrentEngine) {
+            let Some(hex) = key.strip_prefix("rec:") else { continue };
+            // added_at sits at offset 21 (version byte + info hash) in the
+            // record format; unparseable rows sort as oldest.
+            let added_at = record_added_at(&value).unwrap_or(0);
+            rows.push((added_at, hex.to_string()));
+        }
+        if rows.len() <= keep {
+            return;
+        }
+        rows.sort();
+        let remove: Vec<String> = rows
+            .iter()
+            .take(rows.len() - keep)
+            .flat_map(|(_, hex)| {
+                [
+                    format!("rec:{hex}"),
+                    format!("info:{hex}"),
+                    // The engine's known-peers row for this hash (its
+                    // `peers/<hash>` value key) goes with the record.
+                    format!("kv:peers/{hex}"),
+                ]
+            })
+            .collect();
+        let refs: Vec<&str> = remove.iter().map(String::as_str).collect();
+        if let Err(e) = self
+            .store
+            .put_many(plx_nuvio_store::Table::TorrentEngine, &[], &refs)
+        {
+            plx_base::eventlog::log(&format!("torrentengine: record prune failed: {e}"));
+        }
+    }
+
+}
+
+impl MetaStore for EngineStore {
+    fn load_all(&self) -> Result<Restored, StoreError> {
+        // Prune here, at restore time, before the engine registers any of
+        // these records: deleting rows from save_meta instead would strand
+        // loaded torrents whose in-memory record still says persisted.
+        self.prune_to(MAX_STORED_TORRENTS);
+        let mut out = Restored::default();
+        for (key, value) in self.store.list(plx_nuvio_store::Table::TorrentEngine) {
+            let Some(hex) = key.strip_prefix("rec:") else { continue };
+            match decode_record(&value) {
+                Some(rec) if rec.info_hash.as_string() == hex => out.torrents.push(rec),
+                _ => out.skipped += 1,
+            }
+        }
+        out.torrents.sort_by_key(|r| r.added_at);
+        Ok(out)
+    }
+
+    fn load_info(&self, ih: &Id20) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.store.get(plx_nuvio_store::Table::TorrentEngine, &info_key(ih)))
+    }
+
+    fn save_meta(&self, rec: &TorrentRecord, info: &[u8]) -> Result<(), StoreError> {
+        self.store
+            .put_many(
+                plx_nuvio_store::Table::TorrentEngine,
+                &[
+                    (rec_key(&rec.info_hash), encode_record(rec)),
+                    (info_key(&rec.info_hash), info.to_vec()),
+                ],
+                &[],
+            )
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    fn save_record(&self, rec: &TorrentRecord) -> Result<(), StoreError> {
+        // Update only: a record removed meanwhile stays removed.
+        let key = rec_key(&rec.info_hash);
+        if self.store.get(plx_nuvio_store::Table::TorrentEngine, &key).is_some() {
+            self.store
+                .put(plx_nuvio_store::Table::TorrentEngine, &key, &encode_record(rec))
+                .map_err(store_err)?;
+        }
+        Ok(())
+    }
+
+    fn save_record_durable(&self, record: &TorrentRecord) -> Result<(), StoreError> {
+        // Update-only like save_record: every put here already commits, and
+        // the trait default (load_info + save_meta) would rewrite the whole
+        // info dictionary for a resume-position tick.
+        self.save_record(record)
+    }
+
+    fn remove(&self, ih: &Id20) -> Result<(), StoreError> {
+        let rec = rec_key(ih);
+        let info = info_key(ih);
+        self.store
+            .put_many(plx_nuvio_store::Table::TorrentEngine, &[], &[&rec, &info])
+            .map_err(store_err)
+    }
+
+    fn get_value(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.store.get(plx_nuvio_store::Table::TorrentEngine, &format!("kv:{key}")))
+    }
+
+    fn put_value(&self, key: &str, value: &[u8]) -> Result<(), StoreError> {
+        self.store
+            .put(plx_nuvio_store::Table::TorrentEngine, &format!("kv:{key}"), value)
+            .map_err(store_err)
+    }
+
+    fn flush(&self) -> Result<(), StoreError> {
+        // Every put above commits its own transaction; nothing is buffered.
+        Ok(())
+    }
+}
+
+const RECORD_V1: u8 = 1;
+const RECORD_V6: u8 = 6;
+
+/// `added_at` out of an encoded record (offset 21: version + info hash),
+/// without decoding the whole record for a prune decision.
+fn record_added_at(b: &[u8]) -> Option<u64> {
+    b.get(21..29)?.try_into().ok().map(u64::from_le_bytes)
+}
+
+fn encode_record(r: &TorrentRecord) -> Vec<u8> {
+    let mut b = Vec::with_capacity(64 + r.name.len() + r.files.len() * 48);
+    b.push(RECORD_V6);
+    b.extend_from_slice(&r.info_hash.0);
+    b.extend_from_slice(&r.added_at.to_le_bytes());
+    b.extend_from_slice(&r.piece_len.to_le_bytes());
+    b.extend_from_slice(&r.pieces.to_le_bytes());
+    put_str(&mut b, &r.name);
+    put_len(&mut b, r.trackers.len());
+    for t in &r.trackers {
+        put_str(&mut b, t);
+    }
+    put_len(&mut b, r.files.len());
+    for f in &r.files {
+        put_len(&mut b, f.path.len());
+        for c in &f.path {
+            put_str(&mut b, c);
+        }
+        b.extend_from_slice(&f.len.to_le_bytes());
+        b.push(u8::from(f.padding));
+    }
+    put_len(&mut b, r.resume.len());
+    for x in &r.resume {
+        b.extend_from_slice(&x.file.to_le_bytes());
+        b.extend_from_slice(&x.offset.to_le_bytes());
+        b.extend_from_slice(&x.at.to_le_bytes());
+    }
+    for field in [
+        &r.details.title,
+        &r.details.original_title,
+        &r.details.poster_url,
+        &r.details.description_url,
+    ] {
+        b.push(u8::from(field.is_some()));
+        if let Some(value) = field {
+            put_str(&mut b, value);
+        }
+    }
+    put_str(&mut b, r.details.category.as_str());
+    for x in &r.resume {
+        b.push(
+            u8::from(x.position_ms.is_some())
+                | u8::from(x.duration_ms.is_some()) << 1
+                | u8::from(x.container_duration_ms.is_some()) << 2,
+        );
+        for ms in [x.position_ms, x.duration_ms, x.container_duration_ms]
+            .into_iter()
+            .flatten()
+        {
+            b.extend_from_slice(&ms.to_le_bytes());
+        }
+    }
+    put_len(&mut b, r.watched.len());
+    for w in &r.watched {
+        b.extend_from_slice(&w.file.to_le_bytes());
+        b.extend_from_slice(&w.at.to_le_bytes());
+    }
+    b
+}
+
+fn decode_record(b: &[u8]) -> Option<TorrentRecord> {
+    let mut d = Dec(b);
+    let version = d.u8()?;
+    if !(RECORD_V1..=RECORD_V6).contains(&version) {
+        return None;
+    }
+    let info_hash = Id20::new(d.take(20)?.try_into().ok()?);
+    let added_at = d.u64()?;
+    let piece_len = d.u32()?;
+    let pieces = d.u32()?;
+    let name = d.str()?;
+    let trackers = (0..d.len()?).map(|_| d.str()).collect::<Option<Vec<_>>>()?;
+    let files = (0..d.len()?)
+        .map(|_| {
+            let path = (0..d.len()?).map(|_| d.str()).collect::<Option<Vec<_>>>()?;
+            let len = d.u64()?;
+            let padding = d.u8()? != 0;
+            Some(StoredFile { path, len, padding })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let resume = (0..d.len()?)
+        .map(|_| {
+            Some(Resume {
+                file: d.u32()?,
+                offset: d.u64()?,
+                at: d.u64()?,
+                ..Resume::default()
+            })
+        })
+        .collect::<Option<Vec<Resume>>>()?;
+    let mut details = if version >= 2 {
+        let mut optional_string = || match d.u8()? {
+            0 => Some(None),
+            1 => Some(Some(d.str()?)),
+            _ => None,
+        };
+        TorrentDetails {
+            category: TorrentCategory::None,
+            title: optional_string()?,
+            original_title: optional_string()?,
+            poster_url: optional_string()?,
+            description_url: optional_string()?,
+        }
+    } else {
+        TorrentDetails::default()
+    };
+    if version >= 3 {
+        use std::str::FromStr;
+        details.category = TorrentCategory::from_str(&d.str()?).ok()?;
+    }
+    let mut resume = resume;
+    if version >= 4 {
+        for x in &mut resume {
+            let flags = d.u8()?;
+            let known = if version >= 5 { 0b111 } else { 0b11 };
+            if flags & !known != 0 {
+                return None;
+            }
+            x.position_ms = if flags & 1 != 0 { Some(d.u64()?) } else { None };
+            x.duration_ms = if flags & 2 != 0 { Some(d.u64()?) } else { None };
+            x.container_duration_ms = if flags & 4 != 0 { Some(d.u64()?) } else { None };
+        }
+    }
+    let watched = if version >= RECORD_V6 {
+        (0..d.len()?)
+            .map(|_| {
+                Some(Watched {
+                    file: d.u32()?,
+                    at: d.u64()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    d.0.is_empty().then_some(TorrentRecord {
+        info_hash,
+        name,
+        details,
+        added_at,
+        trackers,
+        piece_len,
+        pieces,
+        files,
+        resume,
+        watched,
+    })
+}
+
+fn put_len(b: &mut Vec<u8>, n: usize) {
+    b.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+}
+
+fn put_str(b: &mut Vec<u8>, s: &str) {
+    put_len(b, s.len());
+    b.extend_from_slice(s.as_bytes());
+}
+
+struct Dec<'a>(&'a [u8]);
+
+impl Dec<'_> {
+    fn take(&mut self, n: usize) -> Option<&[u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (a, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Some(a)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        self.take(4)?.try_into().ok().map(u32::from_le_bytes)
+    }
+    fn u64(&mut self) -> Option<u64> {
+        self.take(8)?.try_into().ok().map(u64::from_le_bytes)
+    }
+    fn len(&mut self) -> Option<usize> {
+        let n = self.u32()? as usize;
+        (n <= self.0.len()).then_some(n)
+    }
+    fn str(&mut self) -> Option<String> {
+        let n = self.u32()? as usize;
+        String::from_utf8(self.take(n)?.to_vec()).ok()
+    }
+}
+
 /// Is the engine running — or, on the television where it is compiled in,
 /// about to be? See the module doc: host builds answer false until started,
 /// so tests and the simulator see the same "no engine" posture the missing
@@ -245,12 +605,14 @@ pub fn version() -> String {
     }
 }
 
-/// Start the engine and its loopback HTTP server. `state_dir`/`cache_dir`
-/// are retained for the boot call site's sake and ignored: seedpipe's
-/// payload lives in its RAM slab pool and this build keeps no on-disk
-/// engine state (see the module doc). Idempotent: a second call while
-/// running answers true.
-pub fn start_engine(_state_dir: &str, _cache_dir: &str) -> bool {
+/// Start the engine and its loopback HTTP server. Payload lives in
+/// seedpipe's RAM slab pool; durable records go through the MetaStore
+/// (see the module doc). Idempotent: a second call while running answers true.
+pub fn start_engine() -> bool {
+    // Serialize builders: two concurrent starts must not build two engines
+    // and leak the first runtime under a later STATE write.
+    static START_GUARD: Mutex<()> = Mutex::new(());
+    let _start_guard = START_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     {
         let held = STATE.lock().unwrap_or_else(|e| e.into_inner());
         match &*held {
@@ -269,8 +631,31 @@ pub fn start_engine(_state_dir: &str, _cache_dir: &str) -> bool {
         }
     };
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    // Durable when the app store is installed (the television); seedpipe's
+    // own in-memory MemStore otherwise (host tests), which still gives the
+    // engine its persistent-mode behaviour (idle unload + reload) for the
+    // process's lifetime. `restore` registers stored records unloaded;
+    // `add_link` loads them on demand.
+    let meta_store: Arc<dyn MetaStore> = match plx_nuvio_store::get_arc() {
+        Some(store) => Arc::new(EngineStore { store }),
+        None => {
+            plx_base::eventlog::log(
+                "torrentengine: no app store installed; torrent records kept in memory only",
+            );
+            Arc::new(MemStore::default())
+        }
+    };
     let started = runtime.block_on(async {
-        let engine = Engine::start(tv_config()).await;
+        let engine = Engine::start_with_store(tv_config(), meta_store).await;
+        match engine.restore().await {
+            Ok(0) => {}
+            Ok(n) => plx_base::eventlog::log(&format!(
+                "torrentengine: restored {n} stored torrents"
+            )),
+            Err(e) => plx_base::eventlog::log(&format!(
+                "torrentengine: restore failed ({e}); starting cold"
+            )),
+        }
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.ok()?;
         let http_port = listener.local_addr().ok()?.port();
         let router = seedpipe_httpd::router(engine.clone());
@@ -349,7 +734,7 @@ pub fn open(magnet: &str, ih: &str) -> bool {
 /// reader exists, so the scheduler has nothing to pull for. The play that
 /// follows finds the handle already open (or its add already in flight),
 /// so it behaves like a seek on a live torrent instead of paying the
-/// connection ramp. With the in-memory store a warmed swarm is only warm
+/// connection ramp. A warmed swarm stays warm for the process's lifetime
 /// for this process's lifetime, which is all a resume-after-browse needs.
 /// Best effort: false when the engine is not running.
 pub fn warm(ih: &str) -> bool {
@@ -407,10 +792,23 @@ fn real_file_index(handle: &TorrentHandle, filtered: u32) -> Option<u32> {
 /// range reads from the pool and blocks each read on its pieces, so there
 /// is no prepared-stream state to wait for.
 pub fn stream(ih: &str, idx: u32, url: &mut Vec<u8>) -> Option<c_int> {
-    let (_, engine, port) = running()?;
+    let (runtime, engine, port) = running()?;
     let id = parse_id20(ih)?;
     let Some(handle) = engine.get(&id) else {
-        return Some(if engine.is_resolving(&id) { 0 } else { -1 });
+        if engine.is_resolving(&id) {
+            return Some(0);
+        }
+        // Stored but unloaded (idle-unloaded since files were listed):
+        // kick the load and report preparing, rather than failing the
+        // resolve for a torrent that is one load away from ready.
+        if matches!(engine.entry(&id), Some(seedpipe_engine::Entry::Stored(_))) {
+            let engine = engine.clone();
+            runtime.spawn(async move {
+                let _ = engine.torrent(&id).await;
+            });
+            return Some(0);
+        }
+        return Some(-1);
     };
     if handle.failure().is_some() {
         return Some(-1);
@@ -453,6 +851,18 @@ fn start_prebuffer(ih: &str, idx: u32) -> bool {
             plx_base::eventlog::log(&format!("torrentengine: prebuffer refused for {ih}: {e}"));
             false
         }
+    }
+}
+
+/// Retire a torrent's live work without deleting its record: cancel its
+/// prebuffer sessions (the only seedpipe pulling that can outlive the
+/// player) on every file. Readers belong to the player and end with it;
+/// what remains sleeps, disconnects its peers, and idle-unloads to the
+/// stored record.
+fn retire_handle(ih: &str) {
+    let Some(handle) = handle_for(ih) else { return };
+    for i in 0..handle.meta().files.len() {
+        handle.cancel_prebuffer(FileIdx(i as u32));
     }
 }
 
@@ -612,12 +1022,13 @@ pub fn active_hash() -> Option<String> {
 /// whether by a play resolve or a detail-read warm.
 /// `ACTIVE` names only the last RESOLVED stream, so without this list the
 /// warmed swarms from browsing detail pages are invisible to the
-/// switch: `remember` removes only the previously active hash, and every
+/// switch: `remember` retires only the previously active hash, and every
 /// other open torrent keeps dialling — and its pool pieces stay charged —
 /// through the next title's Preparing, competing for the same bandwidth
 /// and RAM. Tracking here is advisory (the engine registry is the truth);
-/// it exists so the play head can release every other open torrent by hash
-/// through the existing `remove` call. One 40-byte entry per opened title,
+/// it exists so the play head can retire every other open torrent by hash
+/// (cancel its prebuffers; the actor idle-unloads to its stored record).
+/// One 40-byte entry per opened title,
 /// cleared at every play sweep and player-leave stop; never persisted.
 static OPEN_TORRENTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -635,11 +1046,14 @@ fn untrack_open(ih: &str) {
     held.retain(|h| h != &key);
 }
 
-/// Release every tracked torrent except `keep` (case-insensitive), leaving
-/// only `keep` tracked when it was open. Called at the head of the play
-/// resolve — when this title's Preparing begins — so the previous title and
-/// every swarm warmed while browsing stop pulling before the new metadata
-/// wait, not after it. `remember` still removes the previously ACTIVE hash
+/// Untrack every torrent except `keep` (case-insensitive), leaving only
+/// `keep` tracked when it was open. Called at the head of the play resolve —
+/// when this title's Preparing begins — so the previous title and every swarm
+/// warmed while browsing stop competing before the new metadata wait, not
+/// after it. The torrents are retired, not removed: seedpipe sleeps and
+/// idle-unloads them back to their stored records (see `tv_config`), so they
+/// hold no peers or pool charge while keeping metadata and saved peers for
+/// the next use. `remember` retires the previously ACTIVE hash the same way
 /// later; the sweep covers the hashes `remember` cannot see (warmed-open
 /// torrents that never became the active stream).
 fn sweep_others(keep: &str) {
@@ -656,7 +1070,7 @@ fn sweep_others(keep: &str) {
         }
         others
     };
-    // If the sweep removed the torrent `ACTIVE` still names, clear it now:
+    // If the sweep retired the torrent `ACTIVE` still names, clear it now:
     // `remember` would only replace it after this title's metadata lands,
     // and a play that fails before then must not leave the shim trusting a
     // cached engine URL for a torrent that no longer exists (the dead
@@ -670,9 +1084,9 @@ fn sweep_others(keep: &str) {
         }
     }
     for other in drained {
-        remove(&other);
+        retire_handle(&other);
         plx_base::eventlog::log(&format!(
-            "torrentengine: released background torrent {} at play start",
+            "torrentengine: released background torrent {} at play start (record kept)",
             &other[..other.len().min(12)]
         ));
     }
@@ -718,8 +1132,9 @@ fn switch_from(active: Option<&ActiveStream>, ih: &str, idx: u32) -> Switch {
 /// equivalent instinct — stopping the old stream or removing the torrent —
 /// broke the handoff twice on the stable set; with seedpipe there is no
 /// per-file stream object to stop in the first place.) A different hash
-/// removes the previous torrent outright, freeing its pool charge before
-/// the new title's prebuffer session starts.
+/// retires the previous torrent outright — untracked here, actor
+/// idle-unloaded back to its stored record by the engine — before the new
+/// title's prebuffer session starts.
 fn remember(ih: &str, idx: u32) -> bool {
     let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     let decision = switch_from(active.as_ref(), ih, idx);
@@ -728,9 +1143,10 @@ fn remember(ih: &str, idx: u32) -> bool {
         Switch::Fresh => {}
         Switch::Torrent(previous) => {
             reset_session_download();
-            remove(&previous);
+            untrack_open(&previous);
+            retire_handle(&previous);
             plx_base::eventlog::log(&format!(
-                "torrentengine: released previous torrent {}",
+                "torrentengine: released previous torrent {} (record kept)",
                 &previous[..previous.len().min(12)]
             ));
         }
@@ -738,23 +1154,6 @@ fn remember(ih: &str, idx: u32) -> bool {
     }
     *active = Some(ActiveStream { hash: ih.to_string(), file_idx: idx });
     false
-}
-
-/// Whether `ih` was restored from kept state. Seedpipe runs on its
-/// in-memory store in this build, so nothing is ever restored across a
-/// restart and the answer is always `Some(false)` while running — the
-/// prebuffer gate's restored-swarm skip simply never fires, and the gate
-/// itself is a 1 MiB wait, not a correctness condition. `None` when no
-/// engine is running.
-pub fn is_restored(ih: &str) -> Option<bool> {
-    let _ = ih;
-    running()?;
-    Some(false)
-}
-
-/// Whether `ih` resolved from kept state (see [`is_restored`]).
-fn was_restored(ih: &str) -> bool {
-    is_restored(ih).unwrap_or(false)
 }
 
 /// [`resolve_stream`] once the magnet is already open: wait for metadata (30 s bound by the
@@ -818,25 +1217,18 @@ fn resolve_open(
             Some(1) => {
                 let url = url_trim(&buf);
                 let url_wait = started.elapsed();
-                let restored = was_restored(ih);
                 // The prebuffer session warms 1 MiB before the URL is
                 // served, except a same-hash retry (its stream is already
                 // open). The player's reads block on the engine until
                 // pieces verify either way, and the player's prime gate
-                // still holds Play.
+                // still holds Play. (A torrent restored from its stored
+                // record still pays this wait: its pieces are not durable,
+                // only its metadata and peers are.)
                 let prebuffer = if retry_same {
                     PrebufferOutcome::SkippedSameTorrent
-                } else if restored {
-                    PrebufferOutcome::SkippedRestored
                 } else {
                     wait_for_prebuffer(ih, idx, deadline)
                 };
-                if restored {
-                    plx_base::eventlog::log(&format!(
-                        "torrentengine: {} resumed from kept swarm state (metadata + peers restored)",
-                        &ih[..ih.len().min(12)]
-                    ));
-                }
                 // One line per opened stream: without the split, a slow start on the TV cannot be
                 // attributed to peer discovery, our prebuffer gate, or the caller's deadline.
                 plx_base::eventlog::log(&format!(
@@ -893,8 +1285,9 @@ pub fn error(ih: &str) -> String {
 /// reads. A same-hash retry skips the wait entirely (its stream is already
 /// open). A probe-cache hit alone does not skip it — the cache covers the
 /// decision, not playback staging. (The restored-swarm skip of the C++
-/// engine is gone with its resume files: seedpipe keeps no state across
-/// restarts in this build, so there is nothing to restore.)
+/// engine is gone with its resume files: records restore through the
+/// MetaStore, but a restored swarm's peers still need dialling, so the
+/// gate's skip would buy little.)
 ///
 /// The count is the session's own `ready_bytes` — contiguous verified bytes
 /// from the file start, read back through seedpipe's `prebuffer_status` — so
@@ -917,7 +1310,6 @@ enum PrebufferOutcome {
     Reached { bytes: u64, elapsed: std::time::Duration },
     Capped { bytes: u64, elapsed: std::time::Duration },
     SkippedSameTorrent,
-    SkippedRestored,
     Unavailable,
 }
 
@@ -931,7 +1323,6 @@ impl PrebufferOutcome {
                 format!("cap after {}ms, only {}KiB", elapsed.as_millis(), bytes / 1024)
             }
             Self::SkippedSameTorrent => "skipped (same torrent)".to_string(),
-            Self::SkippedRestored => "skipped (restored swarm)".to_string(),
             Self::Unavailable => "no prebuffer status".to_string(),
         }
     }
@@ -1116,8 +1507,16 @@ pub fn remove_all() {
         .clear();
     add_errors().lock().unwrap_or_else(|e| e.into_inner()).clear();
     let Some((_, engine, _)) = running() else { return };
-    for handle in engine.list() {
-        remove(&handle.info_hash().as_string());
+    let hashes: Vec<String> = engine
+        .entries()
+        .iter()
+        .map(|e| match e {
+            seedpipe_engine::Entry::Active(h) => h.info_hash().as_string(),
+            seedpipe_engine::Entry::Stored(rec) => rec.info_hash.as_string(),
+        })
+        .collect();
+    for ih in hashes {
+        remove(&ih);
     }
 }
 
@@ -1128,29 +1527,40 @@ pub fn limits(down_bps: u64, up_bps: u64) {
     }
 }
 
-/// Stop the engine's background pulling when the player leaves: remove
-/// every torrent (the pool charge goes with it) and forget the active hash.
+/// Stop the engine's background pulling when the player leaves: forget the
+/// active hash and untrack every torrent, but keep their stored records.
 ///
-/// A cap was the old answer, but a torrent left downloading at 64 KiB/s still
-/// stuttered Home and the sources screen. Removal is cheap; the cost is
-/// that the next play pays metadata again (the in-memory store keeps
-/// nothing across a removal), which the detail-read warm exists to hide
-/// when the viewer resumes from its page. Clearing [`active_hash`] is
-/// what makes that safe: the shim's `cached_open_url` drops a cached
-/// engine URL when its torrent is no longer active, so a replay resolves
-/// again rather than opening a dead `/stream/<id>` (the 404 retry loop).
+/// Under the C++ engine this removed every torrent: libtorrent kept pulling
+/// its window at any cap (even 64 KiB/s stuttered Home), and removal was
+/// cheap because the `.resume` file survived. Seedpipe pulls only for a
+/// reader or a prebuffer session, so retirement is enough now: with no
+/// reader the torrent sleeps (peers disconnect), then the engine's idle
+/// sweeper unloads it back to its durable record (`idle_unload` grace in
+/// `tv_config`), freeing its pool charge while keeping metadata and saved
+/// peers for the next play — including across a restart. Clearing
+/// [`active_hash`] is what makes that safe: the shim's `cached_open_url`
+/// drops a cached engine URL when its torrent is no longer active, so a
+/// replay reloads from the record rather than opening a dead
+/// `/stream/<id>` (the 404 retry loop).
 pub fn stop_background() {
     if running().is_some() {
         reset_session_download();
-        remove_all();
+        let tracked: Vec<String> = {
+            let mut held = OPEN_TORRENTS.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *held)
+        };
+        for ih in &tracked {
+            retire_handle(ih);
+        }
+        add_errors().lock().unwrap_or_else(|e| e.into_inner()).clear();
         *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        plx_base::eventlog::log("torrentengine: engine stopped (player left)");
+        plx_base::eventlog::log("torrentengine: engine idle (player left; records kept)");
     }
 }
 
 /// Restore foreground (unlimited down, default up) at the head of
 /// [`resolve_stream`] and from the app loop when the player page appears.
-/// Leaving the player now removes the torrents (see [`stop_background`]), so
+/// Leaving the player now retires the torrents (see [`stop_background`]), so
 /// this is a defensive reset: a torrent opened from Home must never inherit a
 /// limit set by anything else.
 pub fn resume_foreground() {
@@ -1160,24 +1570,15 @@ pub fn resume_foreground() {
     }
 }
 
-/// Apply one libtorrent setting by name. Seedpipe has no such surface —
-/// its budgets are `EngineConfig` fields, fixed at start, and rate limits
-/// go through [`limits`] — so this always answers false. Retained because
-/// the boot path's old call shape named it; nothing calls it any more.
-pub fn setting(_name: &str, _value: c_int) -> bool {
-    false
-}
-
 #[cfg(test)]
 mod budget_tests {
     use super::{pick_file, remember, switch_from, ActiveStream, EngineFile, PrebufferOutcome, Switch, ACTIVE};
 
-    /// The resolve log must name WHY the gate was skipped: one shared "same
-    /// torrent" wording for both cases misdiagnosed restored resumes before.
+    /// The resolve log must name WHY the gate was skipped.
     #[test]
     fn the_prebuffer_skip_names_its_reason() {
         assert_eq!(PrebufferOutcome::SkippedSameTorrent.describe(), "skipped (same torrent)");
-        assert_eq!(PrebufferOutcome::SkippedRestored.describe(), "skipped (restored swarm)");
+        assert_eq!(PrebufferOutcome::Unavailable.describe(), "no prebuffer status");
     }
 
     fn engine_file(path: &str, size: u64) -> EngineFile {
@@ -1244,6 +1645,11 @@ mod budget_tests {
         assert!(!cfg.update_check, "an embedded engine does not check for updates");
         assert_eq!(cfg.peer_target, 40);
         assert_eq!(cfg.hash_threads, Some(1));
+        assert_eq!(
+            cfg.idle_unload,
+            Some(std::time::Duration::from_secs(60)),
+            "idle torrents unload back to their records after a warm-length grace (kill actor, keep record)"
+        );
     }
 
     #[test]
@@ -1370,7 +1776,7 @@ mod budget_tests {
     #[test]
     #[ignore = "starts a real seedpipe engine (listen/DHT sockets)"]
     fn the_engine_starts_stops_and_times_out_a_peerless_magnet() {
-        assert!(super::start_engine("", ""), "the engine refused to start");
+        assert!(super::start_engine(), "the engine refused to start");
         assert!(super::available());
         let s = super::stats().expect("stats while running");
         assert_eq!(s.disk_capacity, 32 * 1024 * 1024, "TV profile pool cap");
@@ -1387,6 +1793,298 @@ mod budget_tests {
 
         super::stop_engine();
         assert!(!super::available(), "a stopped host engine stays unavailable");
+    }
+
+    /// The MetaStore round-trips a record + info dict through the one
+    /// store's torrent table, updates in place, and forgets on remove.
+    #[test]
+    fn the_engine_store_roundtrips_a_record() {
+        use seedpipe_engine::{Id20, MetaStore as _, Resume, StoredFile, Watched};
+        let dir = std::env::temp_dir().join(format!(
+            "torrentengine-store-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = plx_nuvio_store::Store::open_at(&dir.join("nuvio.redb")).expect("open store");
+        let engine_store = super::EngineStore { store };
+        let rec = seedpipe_engine::TorrentRecord {
+            info_hash: Id20::new([7u8; 20]),
+            name: "Movie".into(),
+            details: seedpipe_engine::TorrentDetails {
+                category: seedpipe_engine::TorrentCategory::Movie,
+                title: Some("Title".into()),
+                original_title: Some("Orig".into()),
+                poster_url: Some("http://x/p.jpg".into()),
+                description_url: None,
+            },
+            added_at: 42,
+            trackers: vec!["udp://t:6969".into()],
+            piece_len: 262_144,
+            pieces: 3,
+            files: vec![StoredFile {
+                path: vec!["Movie".into(), "f.mkv".into()],
+                len: 99,
+                padding: false,
+            }],
+            resume: vec![Resume {
+                file: 0,
+                offset: 5,
+                at: 9,
+                position_ms: Some(1_000),
+                duration_ms: Some(6_000),
+                container_duration_ms: Some(0),
+            }],
+            watched: vec![Watched { file: 1, at: 10 }],
+        };
+        engine_store.save_meta(&rec, b"info-bytes").expect("save_meta");
+        assert_eq!(
+            engine_store.load_info(&rec.info_hash).expect("load_info").as_deref(),
+            Some(b"info-bytes".as_slice())
+        );
+        let restored = engine_store.load_all().expect("load_all");
+        assert_eq!(restored.torrents, vec![rec.clone()]);
+        assert_eq!(restored.skipped, 0);
+
+        let mut updated = rec.clone();
+        updated.name = "Renamed".into();
+        engine_store.save_record(&updated).expect("save_record");
+        assert_eq!(
+            engine_store.load_all().expect("load_all").torrents[0].name,
+            "Renamed"
+        );
+
+        engine_store.put_value("k", b"v").expect("put_value");
+        assert_eq!(
+            engine_store.get_value("k").expect("get_value").as_deref(),
+            Some(b"v".as_slice())
+        );
+
+        // Pruning keeps the newest `keep` records by added_at.
+        let mut older = rec.clone();
+        older.info_hash = Id20::new([8u8; 20]);
+        older.added_at = 1;
+        engine_store.save_meta(&older, b"old-info").expect("save older");
+        engine_store.prune_to(1);
+        let kept = engine_store.load_all().expect("load_all after prune");
+        assert_eq!(kept.torrents.len(), 1);
+        assert_eq!(kept.torrents[0].info_hash, rec.info_hash, "newest record survives");
+        assert!(
+            engine_store.load_info(&older.info_hash).expect("load_info").is_none(),
+            "pruned record's info goes with it"
+        );
+
+        engine_store.remove(&rec.info_hash).expect("remove");
+        assert!(engine_store.load_all().expect("load_all").torrents.is_empty());
+        assert!(engine_store.load_info(&rec.info_hash).expect("load_info").is_none());
+
+        // Update-only save must not resurrect a removed record.
+        engine_store.save_record(&updated).expect("save after remove");
+        assert!(
+            engine_store.load_all().expect("load_all").torrents.is_empty(),
+            "save_record after remove does not resurrect"
+        );
+
+        // A corrupt stored row is skipped and counted, never trusted.
+        engine_store
+            .store
+            .put(
+                plx_nuvio_store::Table::TorrentEngine,
+                "rec:0000000000000000000000000000000000000000",
+                b"garbage",
+            )
+            .expect("put garbage");
+        let after_garbage = engine_store.load_all().expect("load_all");
+        assert_eq!(after_garbage.skipped, 1);
+        assert!(after_garbage.torrents.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    /// Golden bytes for every upstream record version (1..=6), generated
+    /// from upstream persist-redb's published layout (encode in
+    /// seedpipe's `modules/persist-redb`): our decoder must read what
+    /// upstream writes, per version, and reject truncation.
+    #[test]
+    fn decode_record_reads_upstream_golden_versions() {
+        fn bytes(hex: &str) -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
+                .collect()
+        }
+        fn base() -> seedpipe_engine::TorrentRecord {
+            seedpipe_engine::TorrentRecord {
+                info_hash: seedpipe_engine::Id20::new([7u8; 20]),
+                name: "Movie".into(),
+                details: Default::default(),
+                added_at: 42,
+                trackers: vec!["udp://t:6969".into()],
+                piece_len: 262_144,
+                pieces: 3,
+                files: vec![seedpipe_engine::StoredFile {
+                    path: vec!["Movie".into(), "f.mkv".into()],
+                    len: 99,
+                    padding: false,
+                }],
+                resume: vec![seedpipe_engine::Resume {
+                    file: 0,
+                    offset: 5,
+                    at: 9,
+                    position_ms: None,
+                    duration_ms: None,
+                    container_duration_ms: None,
+                }],
+                watched: Vec::new(),
+            }
+        }
+        let v1 = "0107070707070707070707070707070707070707072a000000000000000000040003000000050000004d6f766965010000000c0000007564703a2f2f743a363936390100000002000000050000004d6f76696505000000662e6d6b76630000000000000000010000000000000005000000000000000900000000000000";
+        assert_eq!(super::decode_record(&bytes(v1)), Some(base()));
+
+        let v2 = "0207070707070707070707070707070707070707072a000000000000000000040003000000050000004d6f766965010000000c0000007564703a2f2f743a363936390100000002000000050000004d6f76696505000000662e6d6b7663000000000000000001000000000000000500000000000000090000000000000001050000005469746c65000000";
+        let mut want = base();
+        want.details.title = Some("Title".into());
+        assert_eq!(super::decode_record(&bytes(v2)), Some(want));
+
+        let v3 = "0307070707070707070707070707070707070707072a000000000000000000040003000000050000004d6f766965010000000c0000007564703a2f2f743a363936390100000002000000050000004d6f76696505000000662e6d6b7663000000000000000001000000000000000500000000000000090000000000000000000000050000006d6f766965";
+        let mut want = base();
+        want.details.category = seedpipe_engine::TorrentCategory::Movie;
+        assert_eq!(super::decode_record(&bytes(v3)), Some(want));
+
+        let v4 = "0407070707070707070707070707070707070707072a000000000000000000040003000000050000004d6f766965010000000c0000007564703a2f2f743a363936390100000002000000050000004d6f76696505000000662e6d6b7663000000000000000001000000000000000500000000000000090000000000000000000000040000006e6f6e6501e803000000000000";
+        let mut want = base();
+        want.resume[0].position_ms = Some(1_000);
+        assert_eq!(super::decode_record(&bytes(v4)), Some(want));
+
+        let v5 = "0507070707070707070707070707070707070707072a000000000000000000040003000000050000004d6f766965010000000c0000007564703a2f2f743a363936390100000002000000050000004d6f76696505000000662e6d6b7663000000000000000001000000000000000500000000000000090000000000000000000000040000006e6f6e65047017000000000000";
+        let mut want = base();
+        want.resume[0].container_duration_ms = Some(6_000);
+        assert_eq!(super::decode_record(&bytes(v5)), Some(want));
+
+        let v6 = "0607070707070707070707070707070707070707072a000000000000000000040003000000050000004d6f766965010000000c0000007564703a2f2f743a363936390100000002000000050000004d6f76696505000000662e6d6b7663000000000000000001000000000000000500000000000000090000000000000000000000040000006e6f6e6507e8030000000000007017000000000000000000000000000001000000010000000a00000000000000";
+        let mut want = base();
+        want.resume[0].position_ms = Some(1_000);
+        want.resume[0].duration_ms = Some(6_000);
+        want.resume[0].container_duration_ms = Some(0);
+        want.watched = vec![seedpipe_engine::Watched { file: 1, at: 10 }];
+        assert_eq!(super::decode_record(&bytes(v6)), Some(want));
+
+        assert!(
+            super::decode_record(&bytes(v6)[..10]).is_none(),
+            "truncated record decodes to None, never a partial trust"
+        );
+    }
+
+    /// End-to-end through a real engine on our store: add a torrent, watch
+    /// it idle-unload back to its stored record, reload it, shut down,
+    /// then a fresh engine over the same file restores it unloaded and
+    /// loads it again by info hash.
+    #[test]
+    fn a_stored_torrent_unloads_reloads_and_restores() {
+        use seedpipe_engine::{AddOptions, Engine, EngineConfig, Entry, Meta, MetaStore as _};
+        let payload = vec![7u8; 16_384];
+        let digest = plx_base::sha1::sha1(&payload);
+        let mut info = Vec::new();
+        info.extend_from_slice(b"d6:lengthi16384e12:piece lengthi16384e4:name4:test6:pieces20:");
+        info.extend_from_slice(&digest);
+        info.extend_from_slice(b"e");
+        let mut torrent = Vec::new();
+        torrent.extend_from_slice(b"d4:info");
+        torrent.extend_from_slice(&info);
+        torrent.extend_from_slice(b"e");
+        let meta = Meta::from_torrent(&torrent).expect("meta");
+        let ih = meta.info_hash;
+
+        let dir = std::env::temp_dir().join(format!(
+            "torrentengine-restore-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store_path = dir.join("nuvio.redb");
+        let cfg = || EngineConfig {
+            cache_bytes: 1 << 20,
+            hash_threads: Some(1),
+            dht: false,
+            listen: None,
+            upnp: false,
+            natpmp: false,
+            lsd: false,
+            idle_unload: Some(std::time::Duration::from_secs(1)),
+            sleep_after: std::time::Duration::from_millis(50),
+            ..EngineConfig::default()
+        };
+
+        {
+            let store = plx_nuvio_store::Store::open_at(&store_path).expect("open store");
+            let check_store = store.clone();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let engine = Engine::start_with_store(
+                    cfg(),
+                    std::sync::Arc::new(super::EngineStore { store }),
+                )
+                .await;
+                // The add_link path registers the durable record; the direct
+                // add(meta) API deliberately bypasses persistence upstream.
+                let bytes = torrent.clone();
+                engine
+                    .add_link(&seedpipe_engine::Link::Torrent(bytes), AddOptions::default())
+                    .await
+                    .expect("add_link");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    if matches!(engine.entry(&ih), Some(Entry::Stored(_))) {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "torrent never idle-unloaded; persisted={:?} stored={} entry={:?}",
+                        engine.persisted(&ih),
+                        super::EngineStore { store: check_store.clone() }
+                            .load_all()
+                            .map(|r| r.torrents.len())
+                            .unwrap_or(999),
+                        match engine.entry(&ih) {
+                            Some(Entry::Active(h)) => format!(
+                                "active asleep={} streams={} failure={:?}",
+                                h.status().asleep,
+                                h.status().streams.len(),
+                                h.failure()
+                            ),
+                            Some(Entry::Stored(_)) => "stored".into(),
+                            None => "none".into(),
+                        }
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                let handle = engine.torrent(&ih).await.expect("reload after unload");
+                assert_eq!(handle.meta().name, "test");
+                engine.shutdown().await;
+            });
+        }
+
+        {
+            let store = plx_nuvio_store::Store::open_at(&store_path).expect("reopen store");
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let engine = Engine::start_with_store(
+                    cfg(),
+                    std::sync::Arc::new(super::EngineStore { store }),
+                )
+                .await;
+                assert_eq!(engine.restore().await.expect("restore"), 1);
+                assert!(matches!(engine.entry(&ih), Some(Entry::Stored(_))));
+                let handle = engine.torrent(&ih).await.expect("load restored");
+                assert_eq!(handle.meta().name, "test");
+                engine.shutdown().await;
+            });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The gate reads the session's own ready bytes: below 1 MiB and not

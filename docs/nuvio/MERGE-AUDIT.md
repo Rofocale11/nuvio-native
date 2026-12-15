@@ -42,7 +42,12 @@ serde's floor and url/idna). Done in the same commit: classification of the ~180
 `ci/third-party-crates.json` (shipping rows by licence group with copyrights harvested from
 registry LICENSE files; `gen-third-party-notices --check --verify-graph` green) and the
 `ci/build-budgets.json` raises (stripped binary measured 33,071,316 -> limit 36,000,000;
-packages 263 -> 266; duplicates 10 -> 13). Removed in the follow-up cleanup commit: the retired engine's remaining tree
+packages 263 -> 266; duplicates 10 -> 13). Since then (uncommitted on top): `Engine::restore` is wired — seedpipe starts on a
+`MetaStore` backed by a new `torrent_engine` table in `nuvio.redb` (`plx_nuvio_store`
+`Table::TorrentEngine`, the one upstream-owned surface a merge must re-apply is the
+`[stremio]` -> `nuvio_store` layer edge in `ci/module-layers.ini`, marked; `ci/list-caps.ini` gained the seedpipe decoder-bound and
+`MAX_STORED_TORRENTS` sections), with
+`MemStore` fallback when no app store is installed. Removed in the follow-up cleanup commit: the retired engine's remaining tree
 (`vendor/engine-sources`, `ci/build-sbengine.sh`, `ci/build-openssl.sh`,
 `ci/cmake-toolchains/webos-arm.cmake`, `tools/host-engine-check.sh`,
 `tools/host_engine_seed.cpp`, the OpenSSL pin in `ci/dependencies.json`, dead licence

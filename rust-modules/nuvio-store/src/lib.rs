@@ -87,6 +87,11 @@ pub const ADDED_AT: TableDefinition<&str, &[u8]> = TableDefinition::new("added_a
 /// one row per (family, profile, key) — the typed encoding is the shim watch store's, this
 /// crate only holds the opaque bytes like every other table.
 pub const WATCH_OUTBOX: TableDefinition<&str, &[u8]> = TableDefinition::new("watch_outbox");
+/// Seedpipe torrent records + info dictionaries for `Engine::restore`, one row per
+/// info hash (plus `kv:` values); the typed encoding is the torrent facade's, this
+/// crate only holds the opaque bytes like every other table. Durable, not a cache:
+/// rows survive until the facade removes the torrent.
+pub const TORRENT_ENGINE: TableDefinition<&str, &[u8]> = TableDefinition::new("torrent_engine");
 
 /// The tables of the single file. A new feature that needs durable state adds one here rather
 /// than a second file or a new DB8 kind.
@@ -115,6 +120,8 @@ pub enum Table {
     SubtitleCache,
     /// TTL-enveloped catalog pages; cleared when the addon set changes.
     CatalogCache,
+    /// Seedpipe `MetaStore` rows (records, info dicts, values) for torrent restore.
+    TorrentEngine,
 }
 
 /// the TTL-aware metadata caches. `cache_get` returns `None` on a miss or an
@@ -147,6 +154,7 @@ impl Table {
             Self::ImdbTmdb => IMDB_TMDB,
             Self::SubtitleCache => SUBTITLE_CACHE,
             Self::CatalogCache => CATALOG_CACHE,
+            Self::TorrentEngine => TORRENT_ENGINE,
         }
     }
 }

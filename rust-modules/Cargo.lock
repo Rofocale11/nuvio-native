@@ -2499,6 +2499,7 @@ version = "0.0.0"
 dependencies = [
  "plx_base",
  "plx_net",
+ "plx_nuvio_store",
  "seedpipe-engine",
  "seedpipe-httpd",
  "seedpipe-types",

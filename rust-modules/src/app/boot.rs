@@ -664,8 +664,9 @@ pub(crate) fn start_torrentengine() {
             return;
         }
         let p2p_root = plx_base::paths::runtime_dir().join("nuvio-p2p");
-        let cache = p2p_root.join("payload");
-        // Swarm state (KB-scale) is durable; the payload stays under the RAM-backed runtime root.
+        // Fork Nuvio: the durable state dir is the probe cache's home
+        // (probe-cache.json); seedpipe records live in nuvio.redb
+        // (Engine::restore) and payload in the RAM slab pool.
         let state = plx_base::paths::p2p_state_candidates()
             .into_iter()
             .find(|dir| std::fs::create_dir_all(dir).is_ok());
@@ -683,12 +684,8 @@ pub(crate) fn start_torrentengine() {
                 fallback
             }
         };
-        if let Err(e) = std::fs::create_dir_all(&cache) {
-            plx_base::eventlog::log(&format!("torrentengine: could not create {}: {e}", cache.display()));
-            return;
-        }
         // The /media/developer/temp candidate is world-writable: create it owner-only, as imgcache
-        // does, or the peer addresses it holds are readable by any local process.
+        // does, or the probe cache it holds is writable by any local process.
         if plx_base::paths::p2p_state_dir_is_private(&state) {
             #[cfg(unix)]
             {
@@ -696,11 +693,9 @@ pub(crate) fn start_torrentengine() {
                 let _ = std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700));
             }
         }
-        plx_base::eventlog::log(&format!("torrentengine: state {} cache {}", state.display(), cache.display()));
-        let state_s = state.to_string_lossy().into_owned();
-        let cache_s = cache.to_string_lossy().into_owned();
+        plx_base::eventlog::log(&format!("torrentengine: state {}", state.display()));
         // start builds the engine runtime and binds its loopback server; this is boot, not a per-frame poll.
-        if plx_stremio::torrentengine::start_engine(&state_s, &cache_s) {
+        if plx_stremio::torrentengine::start_engine() {
             TORRENTEGINE_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
             plx_base::eventlog::log(&format!(
                 "torrentengine: engine started ({})",
@@ -736,7 +731,7 @@ pub(crate) fn start_torrentengine() {
     }
 }
 
-/// Stop the C torrent engine. Idempotent; safe to call twice.
+/// Stop the torrent engine. Idempotent; safe to call twice.
 #[allow(dead_code)] // the call sits in stop_p2p_service's ARM-only body
 pub(crate) fn stop_torrentengine() {
     #[cfg(all(target_os = "linux", target_arch = "arm", not(feature = "sim"), not(test)))]

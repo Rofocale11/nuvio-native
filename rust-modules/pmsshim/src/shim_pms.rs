@@ -26352,15 +26352,8 @@ mod host_engine {
     fn start_host_engine() {
         // Host builds report unavailable until started (the facade's host
         // posture), so start first and assert after.
-        let root = std::env::temp_dir().join(format!("nuvio-host-engine-{}", std::process::id()));
-        let (state, cache) = (root.join("state"), root.join("cache"));
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::create_dir_all(&cache).unwrap();
         assert!(
-            plx_stremio::torrentengine::start_engine(
-                state.to_str().unwrap(),
-                cache.to_str().unwrap()
-            ),
+            plx_stremio::torrentengine::start_engine(),
             "the host engine refused to start"
         );
         assert!(plx_stremio::torrentengine::available(), "engine not available after start");
