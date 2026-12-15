@@ -72,11 +72,11 @@ discover: base=stand-in reads=open
 - On Linux/WSL2 `ff: FFmpeg unavailable` means the host FFmpeg is not staged; the recipe is in
   `SIM-LOOP.md` (`HOST=1 ./ci/build-ffmpeg.sh` + five `pkg/lib*-plx-host.so.*` copies). macOS
   `make sim-nuvio` stages it automatically.
-- Streams/source picker: plain host builds have no `libsbengine.so`, so torrent-only sources are
-  correctly dropped and the pill says "No playable streams found". Use `--host-engine` to stage the
-  host engine in a private app dir; the detail pill and an episode still then show Torrentio sources
-  from the tracked `qualityfilter=…|limit=2` endpoint (bounded, not the hundreds the bare
-  endpoint returned). Listing is hermetic; picking a source opens real public torrents.
+- Streams/source picker: plain host builds never start the (compiled-in, seedpipe) engine, so
+  torrent-only sources are correctly dropped and the pill says "No playable streams found".
+  The old `--host-engine` `.so` staging is retired (it fails fast); the bounded-list pass is
+  pinned by the shim unit tests and the device run, not this host loop. Listing is hermetic;
+  picking a source opens real public torrents.
 - Playback check: `tools/nuvio-sim.py --media <local H.264/AAC file> --shot playback`. It serves the
   file with Range, arms `playurl` + `clocksink`, and fails unless the log proves demux and HUD
   position advance. The picture is black by design — no decoder runs on the host.

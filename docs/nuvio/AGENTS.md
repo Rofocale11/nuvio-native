@@ -204,7 +204,7 @@ this is only the fork- and session-specific residue.
   playback, trailers, store, synthetic mode, tests and open code decisions.
 - `docs/nuvio/TRAILERS.md` — trailer ids, innertube resolve, MPD/Feed demux, autoplay and full-trailer
   modes, and the held-play supersede rule.
-- `docs/nuvio/TORRENT-ENGINE.md` — the `libsbengine.so` / Nuvio Engine layers, budgets, stream
+- `docs/nuvio/TORRENT-ENGINE.md` — the seedpipe torrent engine: TV profile, budgets, stream
   resolve, warm and settings.
 - `docs/nuvio/DETAIL-LATENCY.md` — detail-page phase timings, what is measured on TV and what is
   still over target.

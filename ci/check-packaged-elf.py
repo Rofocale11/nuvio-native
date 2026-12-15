@@ -5,11 +5,12 @@ Two kinds of ELF are accepted:
 
 * receipted — the Rust link path (`ci/arm-cc.py`) emitted a `.link.json` + linker map + trace,
   and the receipt still matches the shipped bytes (directly or through a verified strip).
-* digest-pinned (`--unreceipted FILE`) — an ELF built outside that path (today: the CMake-built
-  `libsbengine.so`). The file lists the exact bytes that went into this package,
-  `sha256sum`-style; a mismatch, or a digest for a file the package does not contain, fails.
-  This is not a weaker check invented at packaging time: it pins what `ci/build-sbengine.sh`
-  produced, and it exists because that artifact has no Rust-side link receipt to bind.
+* digest-pinned (`--unreceipted FILE`) — an ELF built outside that path (the retired
+  CMake-built `libsbengine.so` was the last one; no current payload uses this mode). The
+  file lists the exact bytes that went into this package, `sha256sum`-style; a mismatch, or
+  a digest for a file the package does not contain, fails. This is not a weaker check
+  invented at packaging time: it pins what an outside build produced, for an artifact with
+  no Rust-side link receipt to bind.
 """
 import argparse
 import hashlib

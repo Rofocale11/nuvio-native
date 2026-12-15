@@ -699,8 +699,8 @@ their suites directly from `rust-modules/` — `cargo test --lib -p plx_pmsshim`
 `-p plx_nuvio_store` (with `PATH` set to the cargo bin; the pinned toolchain in
 `rust-modules/rust-toolchain.toml` applies) — plus
 `make check-nodef` for the shipping feature set; an ARM `make` is required before claiming the target
-still builds (`docs/nuvio/AGENTS.md:81-90`). The two ignored engine tests run through
-`tools/host-engine-check.sh`. Device results belong to the owner and are recorded in
+still builds (`docs/nuvio/AGENTS.md:81-90`). The two ignored engine tests need a loopback seeder fixture (see `TORRENT-ENGINE.md` §8).
+Device results belong to the owner and are recorded in
 `VALIDATION.md`, `MERGE-AUDIT.md` and `HANDOFF.md`; this document does not add a device claim.
 
 ## 14. What the shim deliberately does not do

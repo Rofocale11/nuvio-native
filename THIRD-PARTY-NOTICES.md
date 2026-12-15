@@ -819,10 +819,9 @@ SHA-1, and their transitive dependencies) are classified with the other Rust cra
 combination.
 
 The former C++ engine (`libsbengine.so`: Nuvio Engine/libtorrent, Boost headers, statically
-linked OpenSSL 1.1.1w and libstdc++/libgcc) is retired: no recipe or workflow stages it any
-more and the binary does not load it. Its source tree remains at `vendor/engine-sources`
-untouched, and the `licenses/BSD-3-Clause.txt`, `licenses/BSL-1.0.txt` and
-`licenses/OpenSSL.txt` texts below are still staged with the package for that residue.
+linked OpenSSL 1.1.1w and libstdc++/libgcc) is retired and removed: its source tree, build
+scripts and licence texts are gone from this repository, no recipe or workflow stages it,
+and the binary does not load it.
 
 ---
 
@@ -902,9 +901,6 @@ runtime notices listed below:
 | `licenses/FreeType.txt` | FreeType's elected FTL and contributed module notices (§1.2) |
 | `licenses/HarfBuzz-Old-MIT.txt` | HarfBuzz and its copyright holders (§1.2) |
 | `licenses/libunibreak-Zlib.txt` | libunibreak, complete upstream licence with its copyright holders (§1.2) |
-| `licenses/BSD-3-Clause.txt` | libtorrent in the retired `libsbengine.so` (§2.9) |
-| `licenses/BSL-1.0.txt` | Boost 1.86 headers used by libtorrent in the retired `libsbengine.so` (§2.9) |
-| `licenses/OpenSSL.txt` | OpenSSL 1.1.1w statically linked into the retired `libsbengine.so` (§2.9) |
 | `licenses/MPL-2.0.txt` | `public-roots.pem`, the Mozilla CA list shipped in this package (§2.7) |
 
 `OFL.txt` (SIL Open Font License 1.1, for **Inter, Noto Sans CJK KR and the Noto Sans script faces** — §2.3) already ships at

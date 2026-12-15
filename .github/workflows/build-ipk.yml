@@ -89,7 +89,7 @@ jobs:
 
       - name: Provision the webOS NDK
         # Fork adaptation: use the repository's own pinned, cached and self-verifying action rather
-        # than a bare `make setup-env`. Its `sdk-dir` output feeds the engine build and ELF checks.
+        # than a bare `make setup-env`. Its `sdk-dir` output feeds the ARM build and ELF checks.
         id: ndk
         uses: ./.github/actions/webos-ndk
 

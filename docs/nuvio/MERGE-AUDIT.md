@@ -42,11 +42,13 @@ serde's floor and url/idna). Done in the same commit: classification of the ~180
 `ci/third-party-crates.json` (shipping rows by licence group with copyrights harvested from
 registry LICENSE files; `gen-third-party-notices --check --verify-graph` green) and the
 `ci/build-budgets.json` raises (stripped binary measured 33,071,316 -> limit 36,000,000;
-packages 263 -> 266; duplicates 10 -> 13). Still owed, as a separate commit: removal of the
-retired engine's remaining tree (`vendor/engine-sources`, `ci/build-sbengine.sh`,
-`ci/build-openssl.sh`, `tools/host-engine-check.sh`, the OpenSSL pin, dead licence texts),
-and the host loopback-seeder fixture TORRENT-ENGINE.md §8 lists (on-TV verification is done:
-the owner ran five titles through this build with no resolve failures). The TOML `Cargo.toml`
+packages 263 -> 266; duplicates 10 -> 13). Removed in the follow-up cleanup commit: the retired engine's remaining tree
+(`vendor/engine-sources`, `ci/build-sbengine.sh`, `ci/build-openssl.sh`,
+`ci/cmake-toolchains/webos-arm.cmake`, `tools/host-engine-check.sh`,
+`tools/host_engine_seed.cpp`, the OpenSSL pin in `ci/dependencies.json`, dead licence
+texts). Still owed: the host loopback-seeder fixture TORRENT-ENGINE.md §8 lists (on-TV
+verification is done: the owner ran five titles through this build with no resolve
+failures). The TOML `Cargo.toml`
 in `vendor/seedpipe/` is vendored upstream text, trimmed only in its workspace member list;
 it is not an upstream-owned path of this repo (it does not exist on `upstream/main`), so it
 carries no marker — see `vendor/seedpipe/README.vendored.md`.

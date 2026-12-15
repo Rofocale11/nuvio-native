@@ -147,7 +147,7 @@ def description_html(*, version: str, tag: str, repo: str) -> str:
         "<p>This product uses the TMDB API but is not endorsed or certified by TMDB. · "
         "www.themoviedb.org</p>",
         "<p>Posters by PostersPlus (postersplus.cc).</p>",
-        "<p>Torrent playback is powered by Nuvio Engine (GPL-3.0-or-later), built on libtorrent; "
+        "<p>Torrent playback is powered by the seedpipe engine (Apache-2.0); "
         "its third-party notices ship with each release.</p>",
         "<p>Independent and unofficial; not affiliated with Plex, Inc., LG Electronics Inc., "
         "Stremio or Nuvio</p>",

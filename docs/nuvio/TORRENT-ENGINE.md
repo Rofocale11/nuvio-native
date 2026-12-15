@@ -243,12 +243,16 @@ failed pieces, delivered from reader-served bytes.
   `MemAvailable` mid-film on the set. Until the device run happens, no
   TV claim is made for this engine: seedpipe's own published TV evidence
   is an Android TV box, not webOS.
-- Retired with the swap: `vendor/engine-sources`, `ci/build-sbengine.sh`,
-  `ci/build-openssl.sh` inputs and `tools/host-engine-check.sh` are no
-  longer load-bearing. The packaging residue is removed: neither the
-  Makefile's `ipk`/`deploy` recipes nor the CI package workflows build
-  or stage `libsbengine.so` any more (the workflows assert its absence),
-  and `deploy` deletes a stale copy from the install directory.
+- Retired with the swap and removed in the follow-up cleanup:
+  `vendor/engine-sources`, `ci/build-sbengine.sh`, `ci/build-openssl.sh`,
+  `ci/cmake-toolchains/webos-arm.cmake`, `tools/host-engine-check.sh`,
+  `tools/host_engine_seed.cpp`, the OpenSSL pin in
+  `ci/dependencies.json`, and the libtorrent/Boost/OpenSSL licence
+  texts. Neither the Makefile's `ipk`/`deploy` recipes nor the fork's
+  CI package workflow builds or stages `libsbengine.so` any more (the
+  workflow asserts its absence; the upstream `build-package.yml` is
+  not this fork's to maintain), and `deploy` deletes a stale copy
+  from the install directory.
 
 
 ## 9. Updating seedpipe from upstream

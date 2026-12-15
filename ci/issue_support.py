@@ -19,7 +19,7 @@ TOPICS = {
     "home_row": "Which Home row does this happen on, and does it move while you use the remote or after you let go?",
     "library_startup": "During a slow launch, is Home still loading, or do the rows appear with blank posters?",
     "playback_error": "Could you copy the single line at the bottom of the playback error screen? It starts with **Nuvio Native**. Fetch it before you reopen the app: the event log is emptied on every launch.",
-    "playback_quality": "Which kind of stream is it — a direct addon URL, or a torrent/debrid stream through the Nuvio Engine?",
+    "playback_quality": "Which kind of stream is it — a direct addon URL, or a torrent/debrid stream through the torrent engine?",
     "playback_scope": "Does this happen with one item or several, and does it fail before playback begins or after video has started?",
     "seek_or_resume": "Does the same item play from the beginning, and does the failure start only after seeking or resuming?",
     "event_logs": "Could you share the relevant redacted lines from the event log around when this happened? Fetch the log before reopening the app: it is emptied on every launch. Leave out tokens, addon URLs and private identifiers.",
