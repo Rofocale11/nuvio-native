@@ -645,6 +645,89 @@ impl ProbeCache {
         Some((r, ms))
     }
 
+    /// [`probe_head`](Self::probe_head) with a caller budget and abandonment: the
+    /// prober runs on a detached thread handed `budget` as its own deadline (the
+    /// production probers honour it in reads and, since the probe-open watchdog,
+    /// in opens too); if it has not answered by `budget` + a small grace the ask
+    /// returns an abandoned-error verdict at the budget's elapsed instead of
+    /// waiting the prober out. The trailer publish walk runs several pairs'
+    /// probes beside each other under one press deadline — a synchronous probe
+    /// per pair made the walk's wall time the SUM of crawling heads (38 s
+    /// measured on the set), where this bounds it by the budget. No single-flight:
+    /// the publish walk is already single-flight per tile, and a late answer from
+    /// an abandoned thread is simply dropped (its result is not cached; a later
+    /// ask re-probes within its own budget). An on-time Ok result caches exactly
+    /// like `probe_head`'s, stored elapsed included.
+    pub fn probe_head_timed(
+        &self,
+        url: &str,
+        budget: Duration,
+    ) -> Option<(Result<ProbeInfo, String>, u64)> {
+        let key = cache_key(url);
+        let hkey = format!("head:{key}");
+        {
+            let now = Instant::now();
+            let mut g = self.head_done.lock().unwrap_or_else(|e| e.into_inner());
+            g.retain(|_, (at, ms, _)| head_entry_live(at, *ms, now));
+            if let Some((_, ms, r)) = g.get(&hkey) {
+                return Some((r.clone(), *ms));
+            }
+        }
+        let head = self.head_prober.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let prober = match head {
+            Some(h) => h,
+            None => self.prober.lock().unwrap_or_else(|e| e.into_inner()).clone()?,
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<(Result<ProbeInfo, String>, u64)>();
+        let owned_url = url.to_string();
+        if std::thread::Builder::new()
+            .name("pmsshim-probe-timed".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let r = prober(&owned_url, budget);
+                let _ = tx.send((r, started.elapsed().as_millis() as u64));
+            })
+            .is_err()
+        {
+            // No thread, no verdict: report the same unknown as an abandonment
+            // (never the legacy no-prober `None`, which callers treat as
+            // unverified-and-publishable).
+            return Some((
+                Err("probe abandoned at deadline".to_string()),
+                budget.as_millis() as u64,
+            ));
+        }
+        let grace = Duration::from_millis(250);
+        match rx.recv_timeout(budget + grace) {
+            Ok((r, ms)) => {
+                // A prober honouring its deadline returns its OWN error at
+                // ~budget, beating this wrapper's timeout — that is still an
+                // abandonment (unknown pair), not a hard failure: normalise it
+                // to the sentinel so callers don't evict on it.
+                if r.is_err() && ms as u128 >= budget.as_millis() {
+                    return Some((
+                        Err("probe abandoned at deadline".to_string()),
+                        ms,
+                    ));
+                }
+                if r.is_ok() {
+                    let mut g = self.head_done.lock().unwrap_or_else(|e| e.into_inner());
+                    let now = Instant::now();
+                    g.retain(|_, (at, ms, _)| head_entry_live(at, *ms, now));
+                    if g.len() >= MAX_ENTRIES {
+                        g.clear();
+                    }
+                    g.insert(hkey, (now, ms, r.clone()));
+                }
+                Some((r, ms))
+            }
+            Err(_) => Some((
+                Err("probe abandoned at deadline".to_string()),
+                budget.as_millis() as u64,
+            )),
+        }
+    }
+
     /// Make the content-keyed half of the cache durable at `path`, loading what a previous run
     /// wrote. Called once at boot with `p2p_state_candidates()[0]/probe-cache.json`, beside the
     /// swarm state. A torrent's probe is what costs 10 s on a 4K remux (the container header and the

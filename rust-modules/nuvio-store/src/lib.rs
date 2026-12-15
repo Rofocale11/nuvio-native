@@ -53,7 +53,7 @@ const ENFORCE_PUT_INTERVAL: u64 = 128;
 
 /// The TTL-enveloped tables. `ImdbTmdb` is deliberately absent: its rows never expire and are
 /// expensive to rebuild, so they are durable data, not cache.
-const CACHE_TABLES: [Table; 4] = [Table::MetaCache, Table::EnrichCache, Table::SubtitleCache, Table::CatalogCache];
+const CACHE_TABLES: [Table; 5] = [Table::MetaCache, Table::EnrichCache, Table::SubtitleCache, Table::CatalogCache, Table::TrailerCache];
 
 /// The one file name. Kept here so boot, the shim and the in-process backend cannot disagree.
 pub const FILE_NAME: &str = "nuvio.redb";
@@ -81,6 +81,10 @@ pub const SUBTITLE_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("s
 // catalog first pages are durable for one 15-minute window so a TV relaunch with
 // an unchanged addon set does not re-fetch every Home shelf. Faults are never written here.
 pub const CATALOG_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("catalog_cache");
+// Trailer resolution memory (age-gate blocked ids, title-search answers, per-tile
+// substitutes) is a bounded TTL cache in the one store, so a restart does not re-pay
+// the gated walk for every title again. The pmsshim trailer state owns the encoding.
+pub const TRAILER_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("trailer_cache");
 /// Local first-seen timestamps for addon content; durable, not a cache.
 pub const ADDED_AT: TableDefinition<&str, &[u8]> = TableDefinition::new("added_at");
 /// Pending account-watch pushes that failed their immediate RPC and await a later drain,
@@ -120,6 +124,8 @@ pub enum Table {
     SubtitleCache,
     /// TTL-enveloped catalog pages; cleared when the addon set changes.
     CatalogCache,
+    /// TTL-enveloped trailer resolution memory (blocked ids, search answers, substitutes).
+    TrailerCache,
     /// Seedpipe `MetaStore` rows (records, info dicts, values) for torrent restore.
     TorrentEngine,
 }
@@ -134,6 +140,9 @@ pub enum NuvioCache {
     Subtitles,
     /// catalog pages; one 15-minute window, never a provider fault.
     Catalogs,
+    /// trailer resolution memory; each row carries its own TTL (blocked 6 h,
+    /// search 30 min, substitutes 30 days), shed under budget like the others.
+    Trailers,
 }
 
 impl Table {
@@ -154,6 +163,7 @@ impl Table {
             Self::ImdbTmdb => IMDB_TMDB,
             Self::SubtitleCache => SUBTITLE_CACHE,
             Self::CatalogCache => CATALOG_CACHE,
+            Self::TrailerCache => TRAILER_CACHE,
             Self::TorrentEngine => TORRENT_ENGINE,
         }
     }
@@ -284,6 +294,7 @@ impl Store {
             NuvioCache::Enrich => Table::EnrichCache,
             NuvioCache::Subtitles => Table::SubtitleCache,
             NuvioCache::Catalogs => Table::CatalogCache,
+            NuvioCache::Trailers => Table::TrailerCache,
         };
         let bytes = self.get(table, key)?;
         let (expiry, value) = bytes.split_at_checked(8)?;
@@ -299,6 +310,7 @@ impl Store {
             NuvioCache::Enrich => Table::EnrichCache,
             NuvioCache::Subtitles => Table::SubtitleCache,
             NuvioCache::Catalogs => Table::CatalogCache,
+            NuvioCache::Trailers => Table::TrailerCache,
         };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_millis() as u64;
         let expiry = now.saturating_add(ttl.as_millis() as u64).to_be_bytes();

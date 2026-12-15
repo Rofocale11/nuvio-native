@@ -148,7 +148,7 @@ pub struct SearchHit {
 ///   (production only; tests resolve inline through the fake).
 pub(crate) struct TrailerState {
     pub(crate) reach: Mutex<Option<crate::shim_probe::Reacher>>,
-    pub(crate) reach_verdicts: Mutex<HashMap<(String, String), (Instant, bool)>>,
+    pub(crate) reach_verdicts: Mutex<HashMap<(String, String), (Instant, ReachVerdict)>>,
     pub(crate) parts: Mutex<HashMap<i64, String>>,
     pub(crate) rows: Mutex<HashMap<RatingKey, serde_json::Value>>,
     pub(crate) tmdb_candidates: Mutex<HashMap<(String, String), (Instant, Vec<TrailerCandidate>)>>,
@@ -187,6 +187,12 @@ pub(crate) struct TrailerState {
     pub(crate) warm: Mutex<std::collections::HashSet<RatingKey>>,
     /// The decipher seam. Production is the in-process innertube resolver; tests swap in a fake.
     pub(crate) resolver: Box<dyn TrailerResolver>,
+    /// The one durable store when the shim was built with one: search answers and
+    /// per-tile substitutes are written through to it (see `search_now` /
+    /// `remember_substitute`) and loaded here at construction, so a restart keeps
+    /// the age-gate knowledge instead of re-walking every gated title. `None` is
+    /// memory-only (tests, host bin without a store).
+    pub(crate) store: Option<Arc<plx_nuvio_store::Store>>,
     /// Boot prime already kicked off (once per process); see
     /// `Shim::prime_trailer_decipher`.
     pub(crate) prime_started: std::sync::atomic::AtomicBool,
@@ -229,18 +235,35 @@ pub(crate) struct TrailerDeps<'a> {
     pub workers: &'a Arc<crate::shim_store::WorkerCount>,
 }
 
-/// How slow a DASH pair's HEAD probe may be before the publish walk demotes it as a crawling
-/// edge instead of publishing it. A healthy bounded head probe on the set (redirect hops, TLS,
-/// init segment, 16 KiB window) lands well under a second; the Shawshank AV1 pair that then
-/// held 75 s mid-playback measured multiple seconds even bounded. Demoting a merely-cold pair
-/// costs one rendition of quality; publishing a crawling one costs the whole trailer.
+/// How slow a DASH pair's HEAD probe may be before the publish walk tiers it as a crawling
+/// edge. A healthy bounded head probe on the set (redirect hops, TLS, init segment,
+/// 16 KiB window) lands well under a second; the Shawshank AV1 pair that then held 75 s
+/// mid-playback measured multiple seconds even bounded. Slow pairs publish below fast
+/// tiers (and below the verified muxed floor when their tail also refused) — inside the
+/// press budget, starting beats not starting (owner rule, 2026-12-15).
 const TRAILER_PROBE_SLOW_MS: u64 = 3_000;
 
-/// Total wall budget for one candidate's publish walk (probe+tail per pair, in rank
-/// order). Per-pair probes are bounded (head 10 s absolute, tail 3 s, in parallel), but
-/// up to ~6 pairs per candidate times several candidates stacked worst-case minutes in
-/// the Fetching phase; the walk breaks to the muxed fallback at this budget instead.
-const TRAILER_WALK_BUDGET: Duration = Duration::from_secs(30);
+/// Total wall budget for ONE trailer walk — resolve scan, search fallback and
+/// publish gate together, from the press (or the warm thread's start) to a
+/// published row. The owner's rule (2026-12-15, revised same day): playback
+/// starts within 10 s at ANY codec/resolution — a 65 s spinner reads as broken
+/// even when the walk eventually succeeds, but 4.5–6 s starved slow-edge
+/// publishes into fail-then-retry (measured twice on the set). Budgets only bind
+/// slow edges; a fast publish still lands in 1–3 s. Every leg is deadline-aware
+/// against the one `Instant` this budget mints: resolves (their own 4 s cap), the
+/// search (3 s), and the publish walk's parallel pair probes (abandoned at the
+/// deadline, never waited out). A walk that exhausts it fails fast; the next
+/// press re-walks on cached verdicts, which is usually instant.
+const TRAILER_PRESS_BUDGET: Duration = Duration::from_secs(10);
+
+/// Minimum window the publish gate itself gets, whatever the earlier legs spent.
+/// Measured failure (2026-12-15 device log, twice): resolve+search ate the press
+/// budget down to ~0.5–2.3 s, the pair probes were watchdog-aborted inside that
+/// remainder and scored as hard failures — and the manual retry then succeeded
+/// because cached legs left the publish walk the full budget. A press that plays
+/// at ~10 s beats one that fails at the press deadline and plays on re-press, so the leader
+/// walk's deadline is floored at walk-start + this budget.
+const MIN_PUBLISH_BUDGET: Duration = Duration::from_secs(3);
 
 /// How many decipher attempts the autoplay scan may spend walking past dead
 /// candidates (bot-walled `formats=0`, age-gated, deleted ids — each a paced
@@ -248,9 +271,10 @@ const TRAILER_WALK_BUDGET: Duration = Duration::from_secs(30);
 /// negative-cached 60s; transient transport failures are not cached, so a
 /// later retry re-asks the id). The scan settles
 /// after [`crate::shim_pms::TRAILER_QUALITY_SCAN`]
-/// *resolved* candidates; this bounds the failures it walks through to get
-/// there, so two dead ids at the head of a 30-candidate shelf cannot strand a
-/// title whose working trailer sits fifth. Decipher stays sequential — the
+/// *resolved* candidates — publish-first means that only bites when resolved
+/// candidates keep failing the publish gate; this bounds the failures it walks
+/// through to get there, so two dead ids at the head of a 30-candidate shelf
+/// cannot strand a title whose working trailer sits fifth. Decipher stays sequential — the
 /// gate exists because concurrent resolves throttle the TV IP into `formats=0`.
 const DECIPHER_TRIES: usize = 6;
 
@@ -300,6 +324,107 @@ const SUBSTITUTE_TITLES: usize = 64;
 /// is a few kilobytes on a low-RAM set.
 const SEARCH_ENTRIES: usize = 32;
 
+/// Metadata candidates the autoplay scan walks past before it stops asking the
+/// metadata list and goes straight to the title search. Two age-gated refusals in
+/// a row (both in the resolver's block map after their try) are the signature of a
+/// red-band shelf: the remaining metadata ids are the same trailer's other cuts,
+/// also gated, and each first refusal costs a resolve. Two is enough evidence;
+/// the search still substitutes a playable copy for the tile. Autoplay only —
+/// a pressed tile still resolves its own copy exactly (`row_at`).
+const GATED_BAIL: usize = 2;
+
+// Publish-as-you-go has no height floor any more (owner rule 2026-12-15: playback
+// within the press budget at ANY resolution beats a taller rung arrived late). The scan publishes
+// each resolved candidate the moment it resolves — the first candidate whose pairs
+// verify (at any tier the publish walk accepts) is the row; only a candidate with
+// no publishable pair demotes the walk to the next id. `TRAILER_PRESS_BUDGET` is
+// the outer bound that made this necessary: collecting candidates to compare
+// heights spent the press budget on resolves before publishing anything.
+
+/// How long a persisted per-tile substitute lives in the store. Long enough that
+/// the titles a household actually reopens keep their copy; the row is forgotten
+/// the moment that copy stops playing (`forget_substitute`), TTL or not.
+const SUBSTITUTE_STORE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Store key prefixes inside the trailer cache table (the table is shared by the
+/// resolver's blocked rows, which use their own prefix there).
+const SEARCH_STORE_KEY_PREFIX: &str = "search:";
+const SUBSTITUTE_STORE_KEY_PREFIX: &str = "sub:";
+
+fn trailer_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// A persisted value: 8-byte BE Unix-seconds stamp followed by the payload, so a
+/// load can backdate the in-memory `Instant` by the row's true age.
+fn stamped_value(payload: &[u8]) -> Vec<u8> {
+    let mut value = trailer_unix_secs().to_be_bytes().to_vec();
+    value.extend_from_slice(payload);
+    value
+}
+
+fn parse_stamped(value: &[u8]) -> Option<(u64, &[u8])> {
+    let head = value.get(..8)?;
+    let secs = u64::from_be_bytes(head.try_into().ok()?);
+    Some((secs, &value[8..]))
+}
+
+/// Search answers on disk: stamped `<youtubeId>\t<title>` lines (titles have their
+/// tabs/newlines flattened to spaces at encode time; an empty answer is the stamp
+/// alone, which decodes back to an empty hit list, distinct from a miss).
+fn encode_search_hits(hits: &[SearchHit]) -> Vec<u8> {
+    let mut payload = String::new();
+    for hit in hits {
+        let title: String = hit
+            .title
+            .chars()
+            .map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        payload.push_str(&hit.youtube_id);
+        payload.push('\t');
+        payload.push_str(title.trim());
+        payload.push('\n');
+    }
+    stamped_value(payload.as_bytes())
+}
+
+fn decode_search_hits(value: &[u8]) -> Option<(u64, Vec<SearchHit>)> {
+    let (secs, payload) = parse_stamped(value)?;
+    let text = std::str::from_utf8(payload).ok()?;
+    let hits = text
+        .lines()
+        .filter_map(|line| {
+            let (id, title) = line.split_once('\t')?;
+            let id = id.trim();
+            if id.is_empty() {
+                return None;
+            }
+            Some(SearchHit {
+                youtube_id: id.to_string(),
+                title: title.trim().to_string(),
+            })
+        })
+        .collect();
+    Some((secs, hits))
+}
+
+/// One pair's tail-reach outcome, split three ways: the publish tiers treat
+/// these very differently and a bare bool conflated them (verifier B5).
+/// `Served` = both tracks answered their last 64 KiB; `Refused` = a track
+/// answered with a hard error (403/prefix-only grants — the file will not
+/// serve its end no matter how long we wait); `Timeout` = no answer inside
+/// the ask's deadline (crawling edge — the chunked transport may still play
+/// it, and the next ask may serve).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReachVerdict {
+    Served,
+    Timeout,
+    Refused,
+}
+
 /// The publish gate's verdict on one track's head probe (see
 /// `probe_dash_logged`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,8 +448,8 @@ pub(crate) enum ProbeGate {
 }
 
 impl TrailerState {
-    pub(crate) fn new() -> Self {
-        TrailerState {
+    pub(crate) fn new(store: Option<Arc<plx_nuvio_store::Store>>) -> Self {
+        let state = TrailerState {
             reach: Mutex::new(None),
             reach_verdicts: Mutex::new(HashMap::new()),
             parts: Mutex::new(HashMap::new()),
@@ -340,7 +465,12 @@ impl TrailerState {
             publish_flight: crate::shim_flight::Flight::default(),
             #[cfg(not(test))]
             warm: Mutex::new(std::collections::HashSet::new()),
-            resolver: Box::new(InnertubeResolver::new().with_device_limits()),
+            resolver: Box::new(
+                InnertubeResolver::new()
+                    .with_store(store.clone())
+                    .with_device_limits(),
+            ),
+            store,
             prime_started: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             trailer_tmdb_fetch: Mutex::new(None),
@@ -348,6 +478,56 @@ impl TrailerState {
             trailer_prefetch_lens: Mutex::new(Vec::new()),
             #[cfg(test)]
             trailer_publish_count: std::sync::atomic::AtomicUsize::new(0),
+        };
+        state.load_substitutes();
+        state
+    }
+
+    /// Reload persisted per-tile substitutes (and the claimed-id lists they imply)
+    /// from the store, age-honest like the resolver's blocked load. Best effort:
+    /// a missing or malformed row only costs re-choosing that tile's copy.
+    fn load_substitutes(&self) {
+        let Some(store) = self.store.as_deref() else { return };
+        let now_secs = trailer_unix_secs();
+        let mut rows: Vec<(u64, RatingKey, usize, String)> = Vec::new();
+        for (key, _) in store.list(plx_nuvio_store::Table::TrailerCache) {
+            let Some(rest) = key.strip_prefix(SUBSTITUTE_STORE_KEY_PREFIX) else {
+                continue;
+            };
+            let Some((rk, tile)) = rest.split_once(':') else { continue };
+            let (Ok(rk), Ok(tile)) = (rk.parse::<i64>(), tile.parse::<usize>()) else {
+                continue;
+            };
+            let Some(value) = store.cache_get(plx_nuvio_store::NuvioCache::Trailers, &key) else {
+                continue;
+            };
+            let Some((at_secs, id_bytes)) = parse_stamped(&value) else { continue };
+            let age = now_secs.saturating_sub(at_secs);
+            if age >= SUBSTITUTE_STORE_TTL.as_secs() {
+                continue;
+            }
+            let Ok(id) = std::str::from_utf8(id_bytes) else { continue };
+            if id.trim().is_empty() {
+                continue;
+            }
+            rows.push((at_secs, RatingKey(rk), tile, id.to_string()));
+        }
+        rows.sort_by_key(|row| row.0);
+        if rows.len() > SUBSTITUTE_ENTRIES {
+            rows.drain(..rows.len() - SUBSTITUTE_ENTRIES);
+        }
+        let mut substitutes = self.substitutes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut claimed = self.claimed.lock().unwrap_or_else(|e| e.into_inner());
+        for (at_secs, parent, tile, id) in rows {
+            let age = now_secs.saturating_sub(at_secs);
+            let at = Instant::now()
+                .checked_sub(Duration::from_secs(age))
+                .unwrap_or_else(Instant::now);
+            substitutes.insert((parent, tile), (at, id.clone()));
+            let entry = claimed.entry(parent).or_insert_with(|| (at, Vec::new()));
+            if !entry.1.contains(&id) {
+                entry.1.push(id);
+            }
         }
     }
 }
@@ -393,6 +573,22 @@ impl TrailerState {
         audio: &str,
         deadline: Duration,
     ) -> bool {
+        self.tracks_reach_verdict(d, video, audio, deadline) == ReachVerdict::Served
+    }
+
+    /// [`tracks_reachable_with`](Self::tracks_reachable_with) as a three-way
+    /// verdict (see [`ReachVerdict`]): a hard refusal on either track refuses
+    /// the pair; anything unanswered at the deadline is a timeout; both tracks
+    /// served is `Served`. Served/Refused verdicts cache for 60 s (asks under
+    /// 1 s are not cached at all); timeouts never cache — they are a property
+    /// of the moment's budget, not of the pair.
+    pub(crate) fn tracks_reach_verdict(
+        &self,
+        d: &TrailerDeps,
+        video: &str,
+        audio: &str,
+        deadline: Duration,
+    ) -> ReachVerdict {
         let key = (video.to_string(), audio.to_string());
         let ttl = Duration::from_secs(60);
         {
@@ -402,8 +598,8 @@ impl TrailerState {
                 .unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             g.retain(|_, (at, _)| now.duration_since(*at) < ttl);
-            if let Some((_, ok)) = g.get(&key) {
-                return *ok;
+            if let Some((_, verdict)) = g.get(&key) {
+                return *verdict;
             }
         }
         let reach = self
@@ -411,8 +607,10 @@ impl TrailerState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let Some(reach) = reach else { return true };
-        let (tx, rx) = std::sync::mpsc::channel::<(&'static str, bool)>();
+        let Some(reach) = reach else {
+            return ReachVerdict::Served;
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<(&'static str, ReachVerdict)>();
         let mut expected = 0usize;
         for (label, url) in [("video", video), ("audio", audio)] {
             let reach = reach.clone();
@@ -423,67 +621,99 @@ impl TrailerState {
                 .name(format!("trailer-reach-{label}"))
                 .spawn(move || {
                     let _guard = guard;
-                    let ok = crate::shim_pms::trailer_track_reachable(&reach, label, &owned, deadline);
-                    let _ = sender.send((label, ok));
+                    let verdict =
+                        crate::shim_pms::trailer_track_reachable(&reach, label, &owned, deadline);
+                    let _ = sender.send((label, verdict));
                 });
             if spawned.is_ok() {
                 expected += 1;
             }
         }
         drop(tx);
-        // Both tracks must answer: a spawn failure is a failed gate, not a pass.
-        let mut ok = expected == 2;
+        // A spawn failure leaves a track unasked: unknown, i.e. a timeout.
+        let mut verdict = if expected == 2 {
+            ReachVerdict::Served
+        } else {
+            ReachVerdict::Timeout
+        };
         let mut answered = 0usize;
         let until = Instant::now() + deadline;
         while answered < expected {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 plx_base::eventlog::log("trailer: dash reach timed out — abandoning stalled track");
-                ok = false;
+                if verdict == ReachVerdict::Served {
+                    verdict = ReachVerdict::Timeout;
+                }
                 break;
             }
             match rx.recv_timeout(left) {
-                Ok((_, track_ok)) => {
+                Ok((_, track)) => {
                     answered += 1;
-                    ok = ok && track_ok;
+                    match (verdict, track) {
+                        (ReachVerdict::Served, t) => verdict = t,
+                        (ReachVerdict::Timeout, ReachVerdict::Refused) => {
+                            verdict = ReachVerdict::Refused
+                        }
+                        _ => {}
+                    }
                 }
                 Err(_) => {
                     plx_base::eventlog::log("trailer: dash reach timed out — abandoning stalled track");
-                    ok = false;
+                    if verdict == ReachVerdict::Served {
+                        verdict = ReachVerdict::Timeout;
+                    }
                     break;
                 }
             }
         }
-        {
+        if verdict == ReachVerdict::Served {
+            plx_base::eventlog::log("trailer: dash pair served to its end");
+        }
+        // Cache only stable facts from asks that had a real chance (see the
+        // bool wrapper's history): timeouts are budget-shaped, not pair-shaped.
+        if deadline >= Duration::from_secs(1) && verdict != ReachVerdict::Timeout {
             let mut g = self
                 .reach_verdicts
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            g.insert(key, (Instant::now(), ok));
+            g.insert(key, (Instant::now(), verdict));
         }
-        if ok {
-            plx_base::eventlog::log("trailer: dash pair served to its end");
-        }
-        ok
+        verdict
     }
 
     /// Muxed trailer probe: `mp4`/`mov` + `h264` + decodable `aac`. Hard-gated
     /// (the muxed `Media` is only served on `Ok`); logs the verdict. The
     /// `OpenFailed`/`Refused` split is the publish walk's eviction signal
     /// (see [`ProbeGate::OpenFailed`]).
-    pub(crate) fn probe_ok_muxed_logged(&self, d: &TrailerDeps, url: &str) -> ProbeGate {
+    /// The muxed gate under a caller
+    /// budget (the publish walk's press deadline): an abandoned timed probe
+    /// reports `(OpenFailed, abandoned = true)` so the walk neither publishes it
+    /// nor evicts the candidate's cached answer for it — the URLs may be fine,
+    /// just slow. `None` budget is the unbounded-by-caller head probe.
+    fn probe_ok_muxed_verdict(
+        &self,
+        d: &TrailerDeps,
+        url: &str,
+        budget: Option<Duration>,
+    ) -> (ProbeGate, bool) {
         // The bounded head probe suffices here too (container + stream roster come from the
         // header), and the muxed row is the walk's last resort: a slow head must not spend
         // the movie probe's unbounded window on the autoplay path, and there is no rendition
         // below it to demote to, so the elapsed is logged through the failure line only.
-        let Some((res, _ms)) = d.probes.probe_head(url) else {
+        let probed = match budget {
+            Some(b) => d.probes.probe_head_timed(url, b),
+            None => d.probes.probe_head(url),
+        };
+        let Some((res, _ms)) = probed else {
             plx_base::eventlog::log("trailer: muxed probe no prober");
-            return ProbeGate::Refused;
+            return (ProbeGate::Refused, false);
         };
         match res {
             Err(e) => {
+                let abandoned = e == "probe abandoned at deadline";
                 plx_base::eventlog::log(&format!("trailer: muxed probe failed: {e}"));
-                ProbeGate::OpenFailed
+                (ProbeGate::OpenFailed, abandoned)
             }
             Ok(p) => {
                 let ok = (p.container == "mp4" || p.container == "mov")
@@ -496,7 +726,14 @@ impl TrailerState {
                     p.video.as_ref().map(|v| v.codec.as_str()).unwrap_or("-"),
                     p.audio.iter().any(|a| a.codec == "aac")
                 ));
-                if ok { ProbeGate::Ok } else { ProbeGate::Refused }
+                (
+                    if ok {
+                        ProbeGate::Ok
+                    } else {
+                        ProbeGate::Refused
+                    },
+                    false,
+                )
             }
         }
     }
@@ -509,9 +746,10 @@ impl TrailerState {
     /// marks the signed URLs dead for the walk's eviction decision;
     /// `Some(Refused)` = opened but unrecognised/undecodable here;
     /// `Some(Slow)` = the pair answered but its head took longer than
-    /// [`TRAILER_PROBE_SLOW_MS`] to arrive — a crawling edge that would
-    /// publish and then stall mid-playback, so the walk demotes it like a
-    /// refusal instead of shipping the crawl.
+    /// [`TRAILER_PROBE_SLOW_MS`] to arrive — a crawling edge. The publish walk
+    /// tiers it below fast pairs (and below the verified muxed floor when its
+    /// tail also refused), but still publishes it inside the press budget when
+    /// nothing faster verified: starting slow beats not starting.
     ///
     /// `mkv` is the WebM arm: YouTube serves VP9/AV1 DASH tracks in a Matroska
     /// container, and `MediaProbe::container()` names that family `mkv` (its
@@ -523,12 +761,26 @@ impl TrailerState {
     /// verdict), so the slow test is the same on every publish that shares the entry. The
     /// unbounded movie probe measured 8594 ms on a Shawshank AV1 pair (2026-12-10 device
     /// log) and froze autoplay's Fetching phase for the duration.
-    pub(crate) fn probe_dash_logged(&self, d: &TrailerDeps, url: &str) -> Option<ProbeGate> {
-        let (res, probe_ms) = d.probes.probe_head(url)?;
+    /// The DASH gate under a caller budget: the
+    /// timed probe abandons at `budget` (see `ProbeCache::probe_head_timed`) and
+    /// reports `(OpenFailed, abandoned = true)` — the pair is unknown, not dead,
+    /// so the walk must not evict the candidate's cached answer for it.
+    fn probe_dash_verdict(
+        &self,
+        d: &TrailerDeps,
+        url: &str,
+        budget: Option<Duration>,
+    ) -> Option<(ProbeGate, bool)> {
+        let probed = match budget {
+            Some(b) => d.probes.probe_head_timed(url, b)?,
+            None => d.probes.probe_head(url)?,
+        };
+        let (res, probe_ms) = probed;
         match res {
             Err(e) => {
+                let abandoned = e == "probe abandoned at deadline";
                 plx_base::eventlog::log(&format!("trailer: dash probe failed ms={probe_ms}: {e}"));
-                Some(ProbeGate::OpenFailed)
+                Some((ProbeGate::OpenFailed, abandoned))
             }
             Ok(p) => {
                 let ok = matches!(p.container.as_str(), "mp4" | "mov" | "webm" | "mkv")
@@ -541,13 +793,16 @@ impl TrailerState {
                     p.container,
                     p.video.as_ref().map(|v| v.codec.as_str()).unwrap_or("-")
                 ));
-                Some(if !ok {
-                    ProbeGate::Refused
-                } else if probe_ms > TRAILER_PROBE_SLOW_MS {
-                    ProbeGate::Slow
-                } else {
-                    ProbeGate::Ok
-                })
+                Some((
+                    if !ok {
+                        ProbeGate::Refused
+                    } else if probe_ms > TRAILER_PROBE_SLOW_MS {
+                        ProbeGate::Slow
+                    } else {
+                        ProbeGate::Ok
+                    },
+                    false,
+                ))
             }
         }
     }
@@ -805,16 +1060,14 @@ impl TrailerState {
             .cloned()
     }
 
-    /// Resolve the BEST trailer for `parent` — the autoplay tile. The first
-    /// candidate is not necessarily the best one: TMDB routinely lists a 1080p
-    /// cut first and the 2160p VP9/AV1 rendition later, and picking candidate
-    /// 0 pinned autoplay to that 1080p trailer. So the scan resolves up to
-    /// `crate::shim_pms::TRAILER_QUALITY_SCAN` candidates (stopping at the device's ceiling)
-    /// and publishes the tallest DASH pair, trying the next-tallest if the
-    /// probe/tail gate refuses one. The first verified muxed row is kept only
-    /// when no DASH candidate survives. The result is published at index 0, so
-    /// the shelf's autoplay tile and `GET /library/metadata/{rk}/trailer`
-    /// agree.
+    /// Resolve the autoplay tile's trailer for `parent`: the FIRST candidate
+    /// that resolves and passes the publish gate, at any height/codec (owner
+    /// rule 2026-12-15: playback inside [`TRAILER_PRESS_BUDGET`] beats a taller
+    /// rendition arrived late — the old quality scan that resolved up to
+    /// `TRAILER_QUALITY_SCAN` candidates hunting the tallest is retired; the
+    /// constant now only caps how many resolved candidates a scan may spend
+    /// before the search fallback). The result is published at index 0, so the
+    /// shelf's autoplay tile and `GET /library/metadata/{rk}/trailer` agree.
     ///
     /// This never runs on a detail open: `/extras` answers the shelf rows from
     /// `trailer_shelf_rows`, and the resolve happens on the player's first Part
@@ -832,6 +1085,9 @@ impl TrailerState {
         candidates: &[TrailerCandidate],
         fallback_query: &dyn Fn() -> String,
     ) -> Option<Value> {
+        // One press budget spans the metadata scan AND any search fallback: the
+        // walk either publishes inside it or fails fast (see TRAILER_PRESS_BUDGET).
+        let deadline = Instant::now() + TRAILER_PRESS_BUDGET;
         if let Some((row, _)) = self.scan(
             d,
             parent,
@@ -840,6 +1096,8 @@ impl TrailerState {
             crate::shim_pms::TRAILER_QUALITY_SCAN,
             DECIPHER_TRIES,
             true,
+            GATED_BAIL,
+            deadline,
         ) {
             return Some(row);
         }
@@ -848,10 +1106,16 @@ impl TrailerState {
         if candidates.is_empty() {
             return None;
         }
+        // Past the press deadline a search leg cannot finish inside the budget
+        // either: fail fast here instead of stacking a search (gate wait + its
+        // own 3 s cap) on top of the expired walk.
+        if Instant::now() >= deadline {
+            return None;
+        }
         // Only now is the query worth building: for a synthetic key it costs a
         // meta fetch, which the detail open must not pay for every trailer Part.
         let query = fallback_query();
-        match self.publish_fallback(d, parent, 0, &query, candidates) {
+        match self.publish_fallback(d, parent, 0, &query, candidates, deadline) {
             Some((row, id, _title)) => {
                 // The upload title is viewing content (`eventlog::scrub`); the id names the video
                 // and the parent key names the item we were asked about.
@@ -871,9 +1135,13 @@ impl TrailerState {
         }
     }
 
-    /// Resolve a candidate list and publish the best row it can verify. The
-    /// budgets ([`DECIPHER_TRIES`], `TRAILER_QUALITY_SCAN`) are per call, so a
-    /// fallback search's ids get a walk of their own.
+    /// Resolve a candidate list and publish the FIRST row that verifies — at any
+    /// height/codec (owner rule 2026-12-15: playback inside the press budget beats a taller rung
+    /// arrived late). Each resolved DASH candidate is published the moment it
+    /// resolves; only a candidate with no publishable pair demotes the walk to the
+    /// next id. The budgets ([`DECIPHER_TRIES`], `TRAILER_QUALITY_SCAN`) are per
+    /// call, so a fallback search's ids get a walk of their own, all under the one
+    /// press `deadline` ([`TRAILER_PRESS_BUDGET`]) the caller minted.
     /// `out_index` is the shelf tile the row is published ON (0 for the autoplay
     /// tile, the pressed index for a substitution), so a substitute lands on the
     /// tile the viewer asked for. Returns the row and the candidate index it was
@@ -887,18 +1155,19 @@ impl TrailerState {
         resolved_budget: usize,
         attempt_budget: usize,
         skip_played_by_others: bool,
+        gated_bail: usize,
+        deadline: Instant,
     ) -> Option<(Value, usize)> {
-        let max_height = self.resolver.max_height();
-        let ceiling_rung = if max_height > 0 {
-            crate::shim_pms::trailer_rung(0, max_height)
-        } else {
-            0
-        };
-        let mut dash: Vec<((i64, i64, i64), usize, TrailerResolved)> = Vec::new();
         let mut muxed_only: Option<(usize, TrailerResolved)> = None;
         let mut tried = 0usize;
         let mut resolved_count = 0usize;
+        let mut gated = 0usize;
         for (index, candidate) in candidates.iter().enumerate() {
+            // The press budget is the outer bound: past it the walk fails fast
+            // (the next press re-walks on cached verdicts) instead of spinning.
+            if Instant::now() >= deadline {
+                break;
+            }
             // A copy another chip already shows is skipped, not resolved: this is
             // what keeps the chips distinct when a pressed tile publishes before
             // the autoplay tile (the reverse of the common order).
@@ -919,25 +1188,48 @@ impl TrailerState {
                 &self.cache,
                 &self.flight,
                 &candidate.youtube_id,
+                deadline,
             ) else {
+                // Age-gate bail (autoplay scan only, `gated_bail > 0`): after this
+                // many candidates land in the resolver's block map, the rest of the
+                // metadata list is the same gated trailer's other cuts — stop asking
+                // it and let the caller search. Publish-first means nothing
+                // resolved is left unpublished by the bail: a resolved candidate
+                // either already returned as the row or refused its publish.
+                if gated_bail > 0 && self.resolver.blocked(&candidate.youtube_id) {
+                    gated += 1;
+                    if gated >= gated_bail {
+                        break;
+                    }
+                }
                 continue;
             };
             resolved_count += 1;
             match &resolved.dash {
-                Some(d) => {
-                    // HDR breaks an equal-rung/equal-height tie between two
-                    // already-resolved candidates (the ceiling early-break
-                    // above still settles the scan first, so this never
-                    // buys an extra resolve).
-                    let rank = (
-                        crate::shim_pms::trailer_rung(d.width, d.height),
-                        d.height,
-                        d.hdr as i64,
-                    );
-                    dash.push((rank, index, resolved));
-                    if ceiling_rung > 0 && rank.0 >= ceiling_rung {
-                        break;
+                Some(_) => {
+                    // Publish-as-you-go: the first candidate whose pairs verify
+                    // (at any tier the publish walk accepts, any height) is the
+                    // row. A candidate with no publishable pair demotes the walk
+                    // to the next id — that demotion across copies is what keeps
+                    // one crawling upload from failing the tile (measured on the
+                    // set 2026-12-15). The skip is re-checked here: a concurrent
+                    // walk (warm + press) can publish between our resolve and now.
+                    if skip_played_by_others
+                        && self.played_elsewhere(parent, out_index, &candidate.youtube_id)
+                    {
+                        continue;
                     }
+                    if let Some(row) = self.publish_trailer(
+                        d,
+                        parent,
+                        out_index,
+                        resolved,
+                        candidate,
+                        deadline,
+                    ) {
+                        return Some((row, index));
+                    }
+                    continue;
                 }
                 None => {
                     if muxed_only.is_none() {
@@ -946,31 +1238,21 @@ impl TrailerState {
                 }
             }
         }
-        dash.sort_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
-        for (_, index, resolved) in dash {
-            // The skip at loop entry is not enough: a concurrent walk (the warm
-            // thread and a press both scan) can publish between our resolve and
-            // ours. Re-checking here shrinks the window to the probe, so two
-            // chips do not end up on one upload.
-            if skip_played_by_others
-                && self.played_elsewhere(parent, out_index, &candidates[index].youtube_id)
-            {
-                continue;
-            }
-            if let Some(row) =
-                self.publish_trailer(d, parent, out_index, resolved, &candidates[index])
-            {
-                return Some((row, index));
-            }
-        }
         let (index, resolved) = muxed_only?;
         if skip_played_by_others
             && self.played_elsewhere(parent, out_index, &candidates[index].youtube_id)
         {
             return None;
         }
-        self.publish_trailer(d, parent, out_index, resolved, &candidates[index])
-            .map(|row| (row, index))
+        self.publish_trailer(
+            d,
+            parent,
+            out_index,
+            resolved,
+            &candidates[index],
+            deadline,
+        )
+        .map(|row| (row, index))
     }
 
     /// The candidates a refused tile may substitute, in the order the walk
@@ -1052,7 +1334,14 @@ impl TrailerState {
         out_index: usize,
         query: &str,
         known: &[TrailerCandidate],
+        deadline: Instant,
     ) -> Option<(Value, String, String)> {
+        // Past the deadline nothing below can run (every scan breaks at its
+        // loop top): return without searching — and without forgetting a
+        // remembered substitute that was never actually tried this press.
+        if Instant::now() >= deadline {
+            return None;
+        }
         let (mut fallback, remembered) = self.fallback_candidates(parent, out_index, query, known);
         // An empty list is not a failure yet: every searched id may already be
         // playing on another tile, and the last-resort pass below may still hand
@@ -1068,12 +1357,16 @@ impl TrailerState {
                 TRAILER_SEARCH_TRIES,
                 TRAILER_SEARCH_CANDIDATES,
                 true,
+                0,
+                deadline,
             )
         };
-        if picked.is_none() && remembered {
+        if picked.is_none() && remembered && Instant::now() < deadline {
             // The copy this tile was pinned to stopped playing (deleted, walled,
-            // gate-refused). Forgetting it and choosing again beats a tile that
-            // 404s on every press from now on.
+            // gate-refused) — and this press actually TRIED it inside the budget.
+            // A scan that broke instantly on an expired deadline proves nothing
+            // about the copy, so it must not forget (and un-persist) it. Forgetting
+            // a genuinely dead copy beats a tile that 404s on every press.
             self.forget_substitute(parent, out_index);
             fallback = self.search_candidates(parent, query, known);
             if !fallback.is_empty() {
@@ -1085,6 +1378,8 @@ impl TrailerState {
                     TRAILER_SEARCH_TRIES,
                     TRAILER_SEARCH_CANDIDATES,
                     true,
+                    0,
+                    deadline,
                 );
             }
         }
@@ -1102,6 +1397,8 @@ impl TrailerState {
                     TRAILER_SEARCH_TRIES,
                     TRAILER_SEARCH_CANDIDATES,
                     false,
+                    0,
+                    deadline,
                 );
                 if picked.is_some() {
                     fallback = all;
@@ -1150,13 +1447,26 @@ impl TrailerState {
     }
 
     /// Pin a tile to the copy it played, so a re-press replays it and a sibling
-    /// tile has to take a different one.
+    /// tile has to take a different one. Written through to the store when one is
+    /// attached, so the pin (and the claimed exclusion it implies) survives a restart.
     fn remember_substitute(&self, parent: RatingKey, tile: usize, youtube_id: &str) {
-        let mut substitutes = self.substitutes.lock().unwrap_or_else(|e| e.into_inner());
-        if substitutes.len() >= SUBSTITUTE_ENTRIES && !substitutes.contains_key(&(parent, tile)) {
-            let _ = crate::shim_store::evict_oldest_by_stamp(&mut substitutes, |(at, _)| *at);
+        {
+            let mut substitutes = self.substitutes.lock().unwrap_or_else(|e| e.into_inner());
+            if substitutes.len() >= SUBSTITUTE_ENTRIES
+                && !substitutes.contains_key(&(parent, tile))
+            {
+                let _ = crate::shim_store::evict_oldest_by_stamp(&mut substitutes, |(at, _)| *at);
+            }
+            substitutes.insert((parent, tile), (Instant::now(), youtube_id.to_string()));
         }
-        substitutes.insert((parent, tile), (Instant::now(), youtube_id.to_string()));
+        if let Some(store) = self.store.as_deref() {
+            let _ = store.cache_put(
+                plx_nuvio_store::NuvioCache::Trailers,
+                &format!("{SUBSTITUTE_STORE_KEY_PREFIX}{}:{}", parent.0, tile),
+                SUBSTITUTE_STORE_TTL,
+                &stamped_value(youtube_id.as_bytes()),
+            );
+        }
     }
 
     /// Drop a tile's remembered copy: the one it was pinned to stopped playing.
@@ -1166,6 +1476,12 @@ impl TrailerState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&(parent, tile));
+        if let Some(store) = self.store.as_deref() {
+            let _ = store.remove(
+                plx_nuvio_store::Table::TrailerCache,
+                &format!("{SUBSTITUTE_STORE_KEY_PREFIX}{}:{}", parent.0, tile),
+            );
+        }
     }
 
     /// The ids a title search returned, cached for [`SEARCH_TTL`].
@@ -1203,15 +1519,55 @@ impl TrailerState {
 
     /// The cached answer for `query`, if it is still inside its TTL. An EMPTY
     /// answer is cached briefly too: a title YouTube has nothing for must not
-    /// re-pay the search POST on every press.
+    /// re-pay the search POST on every press. A memory miss falls through to the
+    /// persisted row (when a store is attached), which is promoted back into
+    /// memory with its true age, so a restart reuses the search instead of
+    /// re-asking it.
     fn cached_search(&self, query: &str) -> Option<Vec<SearchHit>> {
-        let searches = self.searches.lock().unwrap_or_else(|e| e.into_inner());
-        let (at, hits) = searches.get(query)?;
+        {
+            let searches = self.searches.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, hits)) = searches.get(query) {
+                let ttl = if hits.is_empty() { SEARCH_EMPTY_TTL } else { SEARCH_TTL };
+                if at.elapsed() < ttl {
+                    return Some(hits.clone());
+                }
+            }
+        }
+        let store = self.store.as_deref()?;
+        let key = format!("{SEARCH_STORE_KEY_PREFIX}{query}");
+        let value = store.cache_get(plx_nuvio_store::NuvioCache::Trailers, &key)?;
+        let (at_secs, hits) = decode_search_hits(&value)?;
         let ttl = if hits.is_empty() { SEARCH_EMPTY_TTL } else { SEARCH_TTL };
-        (at.elapsed() < ttl).then(|| hits.clone())
+        let age = trailer_unix_secs().saturating_sub(at_secs);
+        if age >= ttl.as_secs() {
+            return None;
+        }
+        let at = Instant::now()
+            .checked_sub(Duration::from_secs(age))
+            .unwrap_or_else(Instant::now);
+        self.remember_search(query, hits.clone(), at);
+        Some(hits)
     }
 
-    /// Ask the resolver and cache the answer (empty included).
+    /// Insert one search answer into the memory cache, evicting the oldest query
+    /// at the cap. Shared by the live search and the persisted-row promotion.
+    fn remember_search(&self, query: &str, hits: Vec<SearchHit>, at: Instant) {
+        let mut searches = self.searches.lock().unwrap_or_else(|e| e.into_inner());
+        if searches.len() >= SEARCH_ENTRIES && !searches.contains_key(query) {
+            let oldest = searches
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(key, _)| key.clone());
+            if let Some(key) = oldest {
+                searches.remove(&key);
+            }
+        }
+        searches.insert(query.to_string(), (at, hits));
+    }
+
+    /// Ask the resolver and cache the answer (empty included), in memory and —
+    /// when a store is attached — persisted with the same TTL split, so the next
+    /// process finds it via `cached_search` instead of searching again.
     fn search_now(&self, query: &str) -> Vec<SearchHit> {
         // A transport failure is NOT cached: the next press must be able to ask
         // again (the 60 s empty TTL is for a search that answered and had
@@ -1223,17 +1579,16 @@ impl TrailerState {
             .into_iter()
             .filter(|hit| !hit.youtube_id.is_empty())
             .collect();
-        let mut searches = self.searches.lock().unwrap_or_else(|e| e.into_inner());
-        if searches.len() >= SEARCH_ENTRIES && !searches.contains_key(query) {
-            let oldest = searches
-                .iter()
-                .min_by_key(|(_, (at, _))| *at)
-                .map(|(key, _)| key.clone());
-            if let Some(key) = oldest {
-                searches.remove(&key);
-            }
+        if let Some(store) = self.store.as_deref() {
+            let ttl = if hits.is_empty() { SEARCH_EMPTY_TTL } else { SEARCH_TTL };
+            let _ = store.cache_put(
+                plx_nuvio_store::NuvioCache::Trailers,
+                &format!("{SEARCH_STORE_KEY_PREFIX}{query}"),
+                ttl,
+                &encode_search_hits(&hits),
+            );
         }
-        searches.insert(query.to_string(), (Instant::now(), hits.clone()));
+        self.remember_search(query, hits.clone(), Instant::now());
         hits
     }
 
@@ -1261,6 +1616,8 @@ impl TrailerState {
         if index == 0 {
             return self.best_row(d, parent, candidates, fallback_query);
         }
+        // One press budget across the own-copy walk and any substitution search.
+        let deadline = Instant::now() + TRAILER_PRESS_BUDGET;
         let mut duplicate = false;
         let mut own_unpublishable = false;
         match candidates.get(index) {
@@ -1280,9 +1637,10 @@ impl TrailerState {
                     &self.cache,
                     &self.flight,
                     &candidate.youtube_id,
+                    deadline,
                 ) {
                     if let Some(row) =
-                        self.publish_trailer(d, parent, index, resolved, candidate)
+                        self.publish_trailer(d, parent, index, resolved, candidate, deadline)
                     {
                         return Some(row);
                     }
@@ -1318,11 +1676,10 @@ impl TrailerState {
             },
             fallback.len()
         ));
-        // The same ranked walk the autoplay tile uses, so this tile gets the
-        // tallest copy among the ids it is allowed, not merely the first that
-        // opens.
+        // The same first-verified walk the autoplay tile uses, inside the same
+        // press deadline: this tile plays the first searched copy that verifies.
         if let Some((row, id, _title)) =
-            self.publish_fallback(d, parent, index, &query, candidates)
+            self.publish_fallback(d, parent, index, &query, candidates, deadline)
         {
             plx_base::eventlog::log(&format!(
                 "trailer: pressed tile {index} rk={parent} — playing the searched \
@@ -1340,8 +1697,16 @@ impl TrailerState {
                     &self.cache,
                     &self.flight,
                     &candidate.youtube_id,
+                    deadline,
                 ) {
-                    return self.publish_trailer(d, parent, index, resolved, candidate);
+                    return self.publish_trailer(
+                        d,
+                        parent,
+                        index,
+                        resolved,
+                        candidate,
+                        deadline,
+                    );
                 }
             }
         }
@@ -1360,12 +1725,12 @@ impl TrailerState {
     }
 
     /// Probe/tail-gate one resolved candidate and build its clip row, or
-    /// `None` when it must not be served. DASH pairs are walked in the
-    /// resolver's ranked order (top pair, then `dash_alternates`): the first
-    /// pair passing both gates publishes, a refusal demotes to the next
-    /// rendition, and only when every pair refuses does the verified muxed
-    /// row publish. `index` names the shelf tile this candidate belongs
-    /// to, so its clip key and Part ids are that tile's.
+    /// `None` when it must not be served. The candidate's DASH pairs are
+    /// evaluated in parallel under `deadline` (the press budget) and the best
+    /// tier publishes — fast+tail-served first, then slow+tail-served, then
+    /// fast/slow with a refused tail; only when no pair is decodable does the
+    /// verified muxed row publish. `index` names the shelf tile this candidate
+    /// belongs to, so its clip key and Part ids are that tile's.
     pub(crate) fn publish_trailer(
         &self,
         d: &TrailerDeps,
@@ -1373,6 +1738,7 @@ impl TrailerState {
         index: usize,
         resolved: TrailerResolved,
         candidate: &TrailerCandidate,
+        deadline: Instant,
     ) -> Option<Value> {
         // One walk per tile: the first caller leads, the rest block until its turn ends
         // and then read the row it published. A walk that published nothing releases its
@@ -1392,7 +1758,11 @@ impl TrailerState {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&clip_rk);
-                self.publish_walk(d, parent, index, resolved, candidate)
+                // Floor the gate's own window (see MIN_PUBLISH_BUDGET): legs
+                // before this walk may have spent the press budget, but the
+                // probes must get a fair chance on the first press.
+                let deadline = deadline.max(Instant::now() + MIN_PUBLISH_BUDGET);
+                self.publish_walk(d, parent, index, resolved, candidate, deadline)
             }
             None => self
                 .rows
@@ -1410,14 +1780,12 @@ impl TrailerState {
         index: usize,
         resolved: TrailerResolved,
         candidate: &TrailerCandidate,
+        deadline: Instant,
     ) -> Option<Value> {
         let youtube_id = candidate.youtube_id.as_str();
         // Ranked DASH pairs, best first: the top pair, then the resolver's
-        // alternates. The first pair passing both gates publishes; a
-        // refusal demotes to the next rendition (av1 → vp9 → h264 at equal
-        // height), not the row. A pair with no prober (`None`) publishes
-        // unverified exactly as the single-pair gate did, so host/tests
-        // keep their old behaviour.
+        // alternates. A pair with no prober (`None`) is unverified, exactly as
+        // the single-pair gate behaved, so host/tests keep their old behaviour.
         let ranked: Vec<DashInfo> = {
             let mut pairs: Vec<DashInfo> = Vec::new();
             if let Some(top) = &resolved.dash {
@@ -1426,78 +1794,155 @@ impl TrailerState {
             pairs.extend(resolved.dash_alternates.iter().cloned());
             pairs
         };
-        let walk_started = Instant::now();
-        // Any pair whose open failed marks this candidate's signed URLs as
-        // possibly dead; if the walk then publishes nothing, the cached
-        // decipher answer is evicted so the next attempt mints fresh URLs
-        // instead of re-walking dead ones for 30 min (see `ProbeGate`).
+        // Any pair whose open failed (not abandoned — see below) marks this
+        // candidate's signed URLs as possibly dead; if the walk then publishes
+        // nothing, the cached decipher answer is evicted so the next attempt
+        // mints fresh URLs instead of re-walking dead ones for 30 min.
         let mut saw_open_failure = false;
-        for dash in &ranked {
-            if walk_started.elapsed() > TRAILER_WALK_BUDGET {
-                plx_base::eventlog::log(&format!(
-                    "trailer: dash publish walk budget exhausted rk={parent} — falling back to the muxed row"
-                ));
-                break;
+        // A tier-2/3 pair (tail timed out) held back until the verified muxed row
+        // has had its chance: a reliable 360p beats a DASH pair whose tail
+        // already failed to answer once. Hard-refused tails never tier at all.
+        let mut deferred_dash: Option<usize> = None;
+        if !ranked.is_empty() {
+            // Parallel evaluation under the one press deadline. Each pair's
+            // probe (abandoned at the deadline via `probe_head_timed`) and tail
+            // reach (abandoned at its own deadline inside
+            // `tracks_reachable_with`) run together, and every pair runs beside
+            // the others: the walk's wall time is the slowest single evaluation,
+            // not the sum over pairs. The serial walk measured 65 s+ on the set
+            // (2026-12-15), one pair burning 38 s in a probe whose open ignored
+            // its deadline; this bounds the walk by `deadline` plus the probe
+            // abandon grace.
+            struct PairVerdict {
+                gate: Option<ProbeGate>,
+                reachable: ReachVerdict,
+                abandoned: bool,
             }
-            // Direct googlevideo bytes: the manifest carries the signed https
-            // BaseURLs, and `curlio` states the bounded window those URLs
-            // require (no UA override, no proxy hop).
-            // Probe picks the codec; reach proves the file's END. A throttled
-            // pair passes the probe and then fails mid-playback, which is worse
-            // than the next rendition. Both asks are independent network
-            // reads — run them together so the gate costs one round trip, not
-            // two, on the autoplay path.
-            let (reachable, probed) = std::thread::scope(|scope| {
-                let reach =
-                    scope.spawn(|| self.tracks_reachable(d, &dash.video_url, &dash.audio_url));
-                let probe = self.probe_dash_logged(d, &dash.video_url);
-                (reach.join().unwrap_or(false), probe)
+            let verdicts: Vec<PairVerdict> = std::thread::scope(|scope| {
+                let handles: Vec<_> = ranked
+                    .iter()
+                    .map(|dash| {
+                        let workers = d.workers.clone();
+                        scope.spawn(move || {
+                            let _guard = crate::shim_store::WorkerGuard::new(&workers);
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                return PairVerdict {
+                                    gate: None,
+                                    reachable: ReachVerdict::Timeout,
+                                    abandoned: true,
+                                };
+                            }
+                            let (reachable, probed) = std::thread::scope(|inner| {
+                                let reach = inner.spawn(|| {
+                                    self.tracks_reach_verdict(
+                                        d,
+                                        &dash.video_url,
+                                        &dash.audio_url,
+                                        left,
+                                    )
+                                });
+                                let probe =
+                                    self.probe_dash_verdict(d, &dash.video_url, Some(left));
+                                (reach.join().unwrap_or(ReachVerdict::Timeout), probe)
+                            });
+                            let (gate, abandoned) = match probed {
+                                Some((gate, abandoned)) => (Some(gate), abandoned),
+                                None => (None, false),
+                            };
+                            PairVerdict {
+                                gate,
+                                reachable,
+                                abandoned,
+                            }
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or(PairVerdict {
+                            gate: None,
+                            reachable: ReachVerdict::Timeout,
+                            abandoned: true,
+                        })
+                    })
+                    .collect()
             });
-            // Slow is a demotion of its own: the pair is decodable and its tail answers, but
-            // its head took seconds to arrive — the same crawling edge that then holds
-            // mid-playback in long silence holds. Walking costs one rendition; publishing
-            // costs the trailer. (Measured elapsed travels with the cached head verdict, so
-            // this is the same call on every publish that shares the entry.) Slow alone
-            // never sets `saw_open_failure`: its verdict expires in 10 s and the muxed
-            // probe ignores elapsed, so a slow-only total self-recovers without a remint.
-            match probed {
-                Some(ProbeGate::Slow) => {
-                    plx_base::eventlog::log(&format!(
-                        "trailer: dash pair slow itag={} height={} rk={parent} — walking to the next rendition (rate demotion)",
-                        dash.video_itag, dash.height
-                    ));
+            for (dash, verdict) in ranked.iter().zip(&verdicts) {
+                match (verdict.gate, verdict.reachable) {
+                    (Some(ProbeGate::Ok) | Some(ProbeGate::Slow), ReachVerdict::Refused) => {
+                        // Decodable head, hard-refused tail (403/prefix-only):
+                        // never publishes (tier 4 below); counts for eviction.
+                        saw_open_failure = true;
+                        plx_base::eventlog::log(&format!(
+                            "trailer: dash pair refused itag={} height={} rk={parent}",
+                            dash.video_itag, dash.height
+                        ));
+                    }
+                    (Some(ProbeGate::Slow), _) => {
+                        plx_base::eventlog::log(&format!(
+                            "trailer: dash pair slow itag={} height={} rk={parent}",
+                            dash.video_itag, dash.height
+                        ));
+                    }
+                    (Some(ProbeGate::Refused), _) => {
+                        plx_base::eventlog::log(&format!(
+                            "trailer: dash pair refused itag={} height={} rk={parent}",
+                            dash.video_itag, dash.height
+                        ));
+                    }
+                    (Some(ProbeGate::OpenFailed), _) => {
+                        if !verdict.abandoned {
+                            saw_open_failure = true;
+                        }
+                        plx_base::eventlog::log(&format!(
+                            "trailer: dash pair open failed itag={} height={} rk={parent} — walking to the next rendition",
+                            dash.video_itag, dash.height
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            // Tiers, best first: fast+served, slow+served, fast+tail-timeout,
+            // slow+tail-timeout. Abandoned verdicts never publish (unknown is
+            // not playable), and neither do hard tail refusals. Within a tier
+            // the resolver's rank order wins. `gate: None` here means only the
+            // legacy no-prober case (host/tests): timed calls always produce a
+            // gate (abandoned/spawn-failed probes report OpenFailed+abandoned).
+            let tier = |v: &PairVerdict| -> u8 {
+                if v.abandoned {
+                    return 4;
+                }
+                match (v.gate, v.reachable) {
+                    (Some(ProbeGate::Ok) | None, ReachVerdict::Served) => 0,
+                    (Some(ProbeGate::Slow), ReachVerdict::Served) => 1,
+                    (Some(ProbeGate::Ok) | None, ReachVerdict::Timeout) => 2,
+                    (Some(ProbeGate::Slow), ReachVerdict::Timeout) => 3,
+                    _ => 4,
+                }
+            };
+            let mut best: Option<(u8, usize)> = None;
+            for (i, verdict) in verdicts.iter().enumerate() {
+                let t = tier(verdict);
+                if t >= 4 {
                     continue;
                 }
-                Some(ProbeGate::Refused) => {
-                    plx_base::eventlog::log(&format!(
-                        "trailer: dash pair refused itag={} height={} rk={parent} — walking to the next rendition",
-                        dash.video_itag, dash.height
-                    ));
-                    continue;
+                match best {
+                    None => best = Some((t, i)),
+                    Some((best_tier, _)) if t < best_tier => best = Some((t, i)),
+                    _ => {}
                 }
-                Some(ProbeGate::OpenFailed) => {
-                    saw_open_failure = true;
-                    plx_base::eventlog::log(&format!(
-                        "trailer: dash pair open failed itag={} height={} rk={parent} — walking to the next rendition",
-                        dash.video_itag, dash.height
-                    ));
-                    continue;
-                }
-                Some(ProbeGate::Ok) if !reachable => {
-                    // The head opened but the tail refused (or the reach open
-                    // failed): the signed URLs are as dead as an open
-                    // failure — the resolver returns a first pair whose
-                    // tails both refused, and this gate is the only thing
-                    // catching it. Count it for eviction so a total refusal
-                    // remints instead of re-walking the dead pair for 30 min.
-                    saw_open_failure = true;
-                    plx_base::eventlog::log(&format!(
-                        "trailer: dash pair refused itag={} height={} rk={parent} — walking to the next rendition",
-                        dash.video_itag, dash.height
-                    ));
-                    continue;
-                }
-                Some(ProbeGate::Ok) | None => {
+            }
+            if let Some((best_tier, bi)) = best {
+                if best_tier <= 1 {
+                    let dash = &ranked[bi];
+                    if best_tier > 0 {
+                        plx_base::eventlog::log(&format!(
+                            "trailer: dash pair published below fast tier itag={} height={} tier={best_tier} rk={parent} — first playable in budget",
+                            dash.video_itag, dash.height
+                        ));
+                    }
                     let mut publishable = resolved.clone();
                     publishable.dash = Some(dash.clone());
                     publishable.dash_alternates.clear();
@@ -1508,59 +1953,93 @@ impl TrailerState {
                         youtube_id,
                         &candidate.title,
                     );
-                    // Unreachable today (a Some dash always builds media);
-                    // defensive, so a future empty-media path cannot strand
-                    // dead URLs in the positive cache.
                     if row.is_none() && saw_open_failure {
                         self.evict_dead_urls(parent, youtube_id);
                     }
                     return row;
                 }
+                deferred_dash = Some(bi);
             }
+            // No tier-0/1 pair: the verified muxed floor gets its chance next,
+            // then a deferred tier-2/3 pair, then failure.
         }
         if !ranked.is_empty() {
-            // Every DASH pair refused (e.g. a 403 on each video-only URL):
-            // fall back to the verified muxed row so autoplay still plays
-            // 360p instead of erroring on idx0.
+            // The verified muxed row is the floor under everything except a
+            // tail-served DASH pair: autoplay still plays 360p instead of
+            // erroring on idx0, and a reliable 360p beats a tail-refused pair.
             // Only a real progressive row may be probed here. Falling back to
             // `resolved.url` on a DASH answer probes the video-ONLY track as if it were
             // muxed: it always fails the AAC check, costs a head probe on a heavy
             // rendition, and hides "there is no 360p floor" behind a generic refusal.
             // YouTube's ANDROID client now answers `formats` empty, so this is the usual
             // shape, not a corner.
-            let Some(muxed_url) = resolved.muxed_url.clone() else {
-                plx_base::eventlog::log(&format!(
-                    "trailer: no muxed row rk={parent} — the decoder has no 360p floor"
-                ));
-                if saw_open_failure {
-                    self.evict_dead_urls(parent, youtube_id);
+            let mut muxed_eviction = saw_open_failure;
+            let muxed_row = match resolved.muxed_url.clone() {
+                Some(muxed_url) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let (muxed_gate, muxed_abandoned) = if left.is_zero() {
+                        (ProbeGate::Refused, true)
+                    } else {
+                        self.probe_ok_muxed_verdict(d, &muxed_url, Some(left))
+                    };
+                    if muxed_gate == ProbeGate::OpenFailed && !muxed_abandoned {
+                        muxed_eviction = true;
+                    }
+                    if muxed_gate != ProbeGate::Ok {
+                        plx_base::eventlog::log(&format!(
+                            "trailer: muxed probe refusal rk={parent} (dash fallback)"
+                        ));
+                        None
+                    } else {
+                        let mut muxed_only = resolved.clone();
+                        muxed_only.dash = None;
+                        muxed_only.dash_alternates.clear();
+                        self.build_trailer_row(
+                            parent,
+                            index,
+                            &muxed_only,
+                            youtube_id,
+                            &candidate.title,
+                        )
+                    }
                 }
-                return None;
+                None => {
+                    plx_base::eventlog::log(&format!(
+                        "trailer: no muxed row rk={parent} — the decoder has no 360p floor"
+                    ));
+                    None
+                }
             };
-            let muxed_gate = self.probe_ok_muxed_logged(d, &muxed_url);
-            if muxed_gate != ProbeGate::Ok {
+            if let Some(row) = muxed_row {
+                return Some(row);
+            }
+            // No verified muxed row: a deferred tier-2/3 pair still publishes —
+            // first playable in budget beats an error surface.
+            if let Some(bi) = deferred_dash {
+                let dash = &ranked[bi];
                 plx_base::eventlog::log(&format!(
-                    "trailer: muxed probe refusal rk={parent} (dash fallback)"
+                    "trailer: dash pair published below fast tier itag={} height={} rk={parent} — first playable in budget",
+                    dash.video_itag, dash.height
                 ));
-                if saw_open_failure || muxed_gate == ProbeGate::OpenFailed {
+                let mut publishable = resolved.clone();
+                publishable.dash = Some(dash.clone());
+                publishable.dash_alternates.clear();
+                let row = self.build_trailer_row(
+                    parent,
+                    index,
+                    &publishable,
+                    youtube_id,
+                    &candidate.title,
+                );
+                if row.is_none() && saw_open_failure {
                     self.evict_dead_urls(parent, youtube_id);
                 }
-                return None;
+                return row;
             }
-            let mut muxed_only = resolved.clone();
-            muxed_only.dash = None;
-            muxed_only.dash_alternates.clear();
-            let row = self.build_trailer_row(
-                parent,
-                index,
-                &muxed_only,
-                youtube_id,
-                &candidate.title,
-            );
-            if row.is_none() && saw_open_failure {
+            if muxed_eviction {
                 self.evict_dead_urls(parent, youtube_id);
             }
-            return row;
+            return None;
         }
         let Some(muxed_url) = resolved.muxed_url.clone() else {
             plx_base::eventlog::log(&format!(
@@ -1568,10 +2047,15 @@ impl TrailerState {
             ));
             return None;
         };
-        let muxed_gate = self.probe_ok_muxed_logged(d, &muxed_url);
+        let left = deadline.saturating_duration_since(Instant::now());
+        let (muxed_gate, muxed_abandoned) = if left.is_zero() {
+            (ProbeGate::Refused, true)
+        } else {
+            self.probe_ok_muxed_verdict(d, &muxed_url, Some(left))
+        };
         if muxed_gate != ProbeGate::Ok {
             plx_base::eventlog::log(&format!("trailer: muxed probe refusal rk={parent}"));
-            if muxed_gate == ProbeGate::OpenFailed {
+            if muxed_gate == ProbeGate::OpenFailed && !muxed_abandoned {
                 self.evict_dead_urls(parent, youtube_id);
             }
             return None;
@@ -1664,7 +2148,10 @@ pub enum ResolveOutcome {
 /// The decipher seam. `Refused`/`Transient` = no playable trailer this
 /// attempt (thumbnail-only unless the caller walks on).
 pub trait TrailerResolver: Send + Sync {
-    fn resolve(&self, youtube_id: &str) -> ResolveOutcome;
+    /// `deadline` is the caller's press budget end: a resolve must not start
+    /// work it cannot finish inside it (the production resolver bounds its
+    /// gate wait and its internal budget by it; test fakes ignore it).
+    fn resolve(&self, youtube_id: &str, deadline: Instant) -> ResolveOutcome;
 
     /// Boot prime: mint the innertube visitor token now, in the background, so
     /// the first trailer click pays neither the probe POST nor the retry a
@@ -1682,8 +2169,10 @@ pub trait TrailerResolver: Send + Sync {
         false
     }
 
-    /// YouTube's own title search, used only when EVERY metadata candidate was
-    /// refused (the anonymous age gate, a bot wall, a deleted id).
+    /// YouTube's own title search, used only when the metadata candidates were
+    /// refused (the anonymous age gate, a bot wall, a deleted id) — or, on the
+    /// autoplay tile, when `GATED_BAIL` of them landed in the block map and the
+    /// rest of the list was skipped unasked.
     ///
     /// The metadata sources name a handful of ids; when all of them are dead
     /// the title's trailer is usually still on YouTube under an id nobody
@@ -1696,10 +2185,9 @@ pub trait TrailerResolver: Send + Sync {
     }
 
     /// The tallest rendition this host decodes — the device's own ceiling — or
-    /// `0` when unknown. The autoplay quality scan stops as soon as a candidate
-    /// resolves at this height, so a 1080p-only set does not spend a second
-    /// resolve looking for a 4K track it cannot decode. `0` (the default, and
-    /// every test fake) makes the scan settle on the first DASH candidate.
+    /// `0` when unknown. The resolver ranks pairs against it (never offering a
+    /// rendition the set cannot decode); the scan itself is publish-first and
+    /// does not chase the ceiling any more.
     fn max_height(&self) -> i64 {
         0
     }
@@ -1709,7 +2197,7 @@ pub trait TrailerResolver: Send + Sync {
 pub struct NullTrailerResolver;
 
 impl TrailerResolver for NullTrailerResolver {
-    fn resolve(&self, _youtube_id: &str) -> ResolveOutcome {
+    fn resolve(&self, _youtube_id: &str, _deadline: Instant) -> ResolveOutcome {
         ResolveOutcome::Refused
     }
 }
@@ -1798,6 +2286,7 @@ pub fn resolve_cached(
     cache: &TrailerCache,
     flight: &crate::shim_flight::Flight,
     youtube_id: &str,
+    deadline: Instant,
 ) -> Option<TrailerResolved> {
     // A caller that waited on another leader and still finds no cache entry
     // shares that leader's failure instead of becoming a second leader: on
@@ -1817,7 +2306,7 @@ pub fn resolve_cached(
             waited = true;
             continue;
         };
-        return match resolver.resolve(youtube_id) {
+        return match resolver.resolve(youtube_id, deadline) {
             ResolveOutcome::Resolved(resolved) => {
                 cache.insert(youtube_id, Some(resolved.clone()));
                 Some(resolved)
@@ -1847,6 +2336,77 @@ mod tests {
             muxed_itag: 22,
             muxed_height: 720,
         }
+    }
+
+    #[test]
+    fn search_answers_and_substitutes_persist_across_instances() {
+        struct SearchFake {
+            hits: Vec<SearchHit>,
+            searches: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl TrailerResolver for SearchFake {
+            fn resolve(&self, _youtube_id: &str, _deadline: Instant) -> ResolveOutcome {
+                ResolveOutcome::Refused
+            }
+            fn search(&self, _query: &str) -> Option<Vec<SearchHit>> {
+                self.searches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(self.hits.clone())
+            }
+        }
+        let parent = RatingKey(4242);
+        let hits = vec![SearchHit {
+            youtube_id: "SSSSSSSSSSS".into(),
+            title: "Some Film Official Trailer".into(),
+        }];
+        let dir = std::env::temp_dir().join(format!(
+            "plx_pmsshim_searchsub_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("t.redb");
+        {
+            let store = plx_nuvio_store::Store::open_at(&path).unwrap();
+            let mut state = TrailerState::new(Some(store));
+            let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            state.resolver = Box::new(SearchFake {
+                hits: hits.clone(),
+                searches: searches.clone(),
+            });
+            assert_eq!(state.search_now("Some Film 2024 trailer"), hits);
+            assert_eq!(searches.load(std::sync::atomic::Ordering::SeqCst), 1);
+            state.remember_substitute(parent, 1, "SSSSSSSSSSS");
+        }
+        {
+            let store = plx_nuvio_store::Store::open_at(&path).unwrap();
+            let mut state = TrailerState::new(Some(store));
+            let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            state.resolver = Box::new(SearchFake {
+                hits: Vec::new(),
+                searches: searches.clone(),
+            });
+            assert_eq!(
+                state.cached_search("Some Film 2024 trailer"),
+                Some(hits),
+                "the persisted search answer is reused without asking again"
+            );
+            assert_eq!(searches.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(
+                state.remembered_substitute(parent, 1).as_deref(),
+                Some("SSSSSSSSSSS"),
+                "the per-tile substitute survives the restart"
+            );
+            state.forget_substitute(parent, 1);
+        }
+        {
+            let store = plx_nuvio_store::Store::open_at(&path).unwrap();
+            let state = TrailerState::new(Some(store));
+            assert_eq!(
+                state.remembered_substitute(parent, 1),
+                None,
+                "a forgotten substitute stays forgotten after a restart"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1887,7 +2447,7 @@ mod tests {
             calls: std::sync::atomic::AtomicUsize,
         }
         impl TrailerResolver for SlowResolver {
-            fn resolve(&self, _youtube_id: &str) -> ResolveOutcome {
+            fn resolve(&self, _youtube_id: &str, _deadline: Instant) -> ResolveOutcome {
                 self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(80));
                 ResolveOutcome::Resolved(resolved())
@@ -1903,7 +2463,7 @@ mod tests {
                 let (resolver, cache, flight) = (&resolver, &cache, &flight);
                 scope.spawn(move || {
                     assert_eq!(
-                        resolve_cached(resolver, cache, flight, "youtube123"),
+                        resolve_cached(resolver, cache, flight, "youtube123", Instant::now() + Duration::from_secs(30)),
                         Some(resolved())
                     );
                 });
@@ -1921,7 +2481,7 @@ mod tests {
             calls: std::sync::atomic::AtomicUsize,
         }
         impl TrailerResolver for FlakyResolver {
-            fn resolve(&self, _youtube_id: &str) -> ResolveOutcome {
+            fn resolve(&self, _youtube_id: &str, _deadline: Instant) -> ResolveOutcome {
                 if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                     ResolveOutcome::Transient
                 } else {
@@ -1934,10 +2494,10 @@ mod tests {
         };
         let cache = TrailerCache::new();
         let flight = crate::shim_flight::Flight::default();
-        assert_eq!(resolve_cached(&resolver, &cache, &flight, "youtube123"), None);
+        assert_eq!(resolve_cached(&resolver, &cache, &flight, "youtube123", Instant::now() + Duration::from_secs(30)), None);
         assert_eq!(cache.get("youtube123"), None, "a transient caches nothing");
         assert_eq!(
-            resolve_cached(&resolver, &cache, &flight, "youtube123"),
+            resolve_cached(&resolver, &cache, &flight, "youtube123", Instant::now() + Duration::from_secs(30)),
             Some(resolved()),
             "the retry re-asks instead of reading a cached refusal"
         );
@@ -1953,7 +2513,7 @@ mod tests {
             calls: std::sync::atomic::AtomicUsize,
         }
         impl TrailerResolver for RefusingResolver {
-            fn resolve(&self, _youtube_id: &str) -> ResolveOutcome {
+            fn resolve(&self, _youtube_id: &str, _deadline: Instant) -> ResolveOutcome {
                 self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 ResolveOutcome::Refused
             }
@@ -1963,8 +2523,8 @@ mod tests {
         };
         let cache = TrailerCache::new();
         let flight = crate::shim_flight::Flight::default();
-        assert_eq!(resolve_cached(&resolver, &cache, &flight, "youtube123"), None);
-        assert_eq!(resolve_cached(&resolver, &cache, &flight, "youtube123"), None);
+        assert_eq!(resolve_cached(&resolver, &cache, &flight, "youtube123", Instant::now() + Duration::from_secs(30)), None);
+        assert_eq!(resolve_cached(&resolver, &cache, &flight, "youtube123", Instant::now() + Duration::from_secs(30)), None);
         assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
@@ -1979,7 +2539,7 @@ mod tests {
             entered: std::sync::atomic::AtomicBool,
         }
         impl TrailerResolver for SlowFlakyResolver {
-            fn resolve(&self, _youtube_id: &str) -> ResolveOutcome {
+            fn resolve(&self, _youtube_id: &str, _deadline: Instant) -> ResolveOutcome {
                 self.entered.store(true, std::sync::atomic::Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(300));
                 if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -1997,7 +2557,7 @@ mod tests {
         let flight = Arc::new(crate::shim_flight::Flight::default());
         let leader = {
             let (resolver, cache, flight) = (resolver.clone(), cache.clone(), flight.clone());
-            std::thread::spawn(move || resolve_cached(&*resolver, &cache, &flight, "youtube123"))
+            std::thread::spawn(move || resolve_cached(&*resolver, &cache, &flight, "youtube123", Instant::now() + Duration::from_secs(30)))
         };
         // Wait until the leader is inside resolve(), so the waiter below
         // deterministically joins its flight instead of leading itself.
@@ -2006,7 +2566,7 @@ mod tests {
         }
         let waiter = {
             let (resolver, cache, flight) = (resolver.clone(), cache.clone(), flight.clone());
-            std::thread::spawn(move || resolve_cached(&*resolver, &cache, &flight, "youtube123"))
+            std::thread::spawn(move || resolve_cached(&*resolver, &cache, &flight, "youtube123", Instant::now() + Duration::from_secs(30)))
         };
         assert_eq!(leader.join().expect("leader thread"), None);
         assert_eq!(waiter.join().expect("waiter thread"), None);
@@ -2016,7 +2576,7 @@ mod tests {
             "the joined group spent one attempt, not one per caller"
         );
         assert_eq!(
-            resolve_cached(&*resolver, &cache, &flight, "youtube123"),
+            resolve_cached(&*resolver, &cache, &flight, "youtube123", Instant::now() + Duration::from_secs(30)),
             Some(resolved()),
             "a new caller retries and resolves"
         );

@@ -25,9 +25,13 @@
 //!   codec order. The shim's publish walk re-probes the winner and reaches each track's
 //!   last 64 KiB before publishing the `Media`, so this module returns ranked
 //!   `alternates` for it to demote through.
-//! - **The 360p muxed file always plays.** The ANDROID client's `formats[]` row is
-//!   attached to a DASH answer when it answers inside the shim's grace window, so a
-//!   video-track refusal still has a floor.
+//! - **The 360p muxed file is opportunistic.** The ANDROID client's `formats[]` row
+//!   attaches to a DASH answer only if it has already answered when the DASH pair
+//!   lands (every client answers `formats` empty now, host-verified 2026-12-15), so
+//!   a video-track refusal usually has no floor — waiting for one taxed every resolve.
+//! - **IOS_PRODUCER is the first fallback identity.** A current cookieless client
+//!   (plain h264/mp4a URLs, tails served to the end) ranked ahead of the frozen IOS
+//!   identity in `finish`; it refuses age-gated ids like every other client.
 //! - **`signatureCipher` is never deciphered here.** No measured client returns one that
 //!   needs it, and the WEB `n` transform is not reproducible on a television.
 //!
@@ -45,7 +49,7 @@ use std::os::raw::c_long;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const INNERTUBE_KEY: &str = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
 const PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player";
@@ -63,20 +67,39 @@ const DASH_PAIRS: usize = 4;
 /// adaptive list measured just under 1 MiB; the homepage fallback is similar.
 const RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// One resolve's whole budget, from gate acquisition. A warm set answers in one POST;
-/// this bounds the rare visitor refresh + retry without nearing the /decision client's
-/// own 30 s deadline.
-const RESOLVE_BUDGET: Duration = Duration::from_secs(10);
-const SEARCH_BUDGET: Duration = Duration::from_secs(6);
+/// this bounds the rare visitor refresh + retry inside the press budget
+/// (`TRAILER_PRESS_BUDGET` in shim_trailer.rs: the whole trailer walk — resolves,
+/// search, publish gate — starts playback inside it, owner rule 2026-12-15), so
+/// a stalled resolve fails its candidate in 4 s instead of eating the press.
+const RESOLVE_BUDGET: Duration = Duration::from_secs(4);
+const SEARCH_BUDGET: Duration = Duration::from_secs(3);
 const PRIME_BUDGET: Duration = Duration::from_secs(5);
-/// How long the Android muxed attach may hold a ready DASH answer (measured from the
-/// resolve's entry). The child had the same 1.5 s window: waiting the branch out cost
-/// up to 3.3 s on the set, and losing the attach only costs the 360p floor when every
-/// ranked pair is then refused.
-const ANDROID_GRACE: Duration = Duration::from_millis(1500);
+/// No grace window for the Android muxed attach any more: every client answers
+/// `formats` empty now (host-verified 2026-12-15, ours and newest alike), so waiting
+/// up to 1.5 s for the 360p floor was pure latency on every VISIONOS success. The
+/// attach is opportunistic (`try_recv`) when a DASH answer is already in hand, and
+/// only waited out when no branch produced a DASH pair at all.
 /// The decoded visitor token's life. An eighth of the old session-long token: that one
 /// silently degraded to prefix-only grants (every tail 403) without ever answering
 /// `LOGIN_REQUIRED`.
 const VISITOR_TTL: Duration = Duration::from_secs(30);
+
+/// Store key prefix for persisted blocked ids (`blocked:<youtubeId>`); the value is
+/// the block moment as 8-byte BE Unix seconds inside the cache envelope, so a load
+/// can backdate the in-memory `Instant` by the true age.
+const BLOCKED_KEY_PREFIX: &str = "blocked:";
+
+/// A visitor token younger than this needs no refresh-and-retry on `LOGIN_REQUIRED`:
+/// the probe minted it seconds ago, so a refusal with it is the id's age gate, not
+/// token staleness. Skipping the retry saves two POSTs per gated id.
+const FRESH_TOKEN_AGE: Duration = Duration::from_secs(5);
+
+fn unix_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 /// One innertube branch's answer: a usable candidate, a parsed refusal (the id itself
 /// says no — cached), or a transport failure (says nothing about the id — not cached).
@@ -126,6 +149,10 @@ pub struct InnertubeResolver {
     /// Ids YouTube will not serve to any anonymous client. Re-asking costs a POST and
     /// answers the same `LOGIN_REQUIRED`, so remember and walk to the next trailer.
     blocked: Mutex<HashMap<String, Instant>>,
+    /// The one durable store, when the shim was built with one: blocked ids are
+    /// persisted there (6 h rows) so a restart does not re-pay the gated walk for
+    /// every title. `None` keeps the in-memory map only (tests, host bin).
+    store: Option<Arc<plx_nuvio_store::Store>>,
 }
 
 impl InnertubeResolver {
@@ -141,6 +168,50 @@ impl InnertubeResolver {
             visitor: Mutex::new(None),
             visitor_ttl,
             blocked: Mutex::new(HashMap::new()),
+            store: None,
+        }
+    }
+
+    /// Attach the durable store: blocked ids already persisted there are loaded
+    /// (age-honest, so the 6 h TTL survives the restart that prompted the load),
+    /// and future blocks are written through. Called once at construction on the
+    /// boot path, beside the other components' store opens.
+    pub fn with_store(mut self, store: Option<Arc<plx_nuvio_store::Store>>) -> InnertubeResolver {
+        self.store = store;
+        self.load_blocked();
+        self
+    }
+
+    fn load_blocked(&self) {
+        let Some(store) = self.store.as_deref() else { return };
+        let keys: Vec<String> = store
+            .list(plx_nuvio_store::Table::TrailerCache)
+            .into_iter()
+            .map(|(key, _)| key)
+            .filter(|key| key.starts_with(BLOCKED_KEY_PREFIX))
+            .collect();
+        let now_secs = unix_secs_now();
+        let mut map = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
+        for key in keys {
+            let Some(id) = key.strip_prefix(BLOCKED_KEY_PREFIX) else { continue };
+            let Some(value) = store.cache_get(plx_nuvio_store::NuvioCache::Trailers, &key) else {
+                continue;
+            };
+            let Some(at_secs) = value
+                .get(..8)
+                .and_then(|head| head.try_into().ok())
+                .map(u64::from_be_bytes)
+            else {
+                continue;
+            };
+            let age = now_secs.saturating_sub(at_secs);
+            if age >= BLOCK_TTL.as_secs() {
+                continue;
+            }
+            let at = Instant::now()
+                .checked_sub(Duration::from_secs(age))
+                .unwrap_or_else(Instant::now);
+            map.insert(id.to_string(), at);
         }
     }
 
@@ -178,9 +249,15 @@ impl InnertubeResolver {
     }
 
     fn visitor_fresh(&self) -> Option<String> {
+        self.visitor_fresh_age().map(|(token, _)| token)
+    }
+
+    fn visitor_fresh_age(&self) -> Option<(String, Duration)> {
         let g = self.visitor.lock().unwrap_or_else(|e| e.into_inner());
         match &*g {
-            Some((token, at)) if at.elapsed() < self.visitor_ttl => Some(token.clone()),
+            Some((token, at)) if at.elapsed() < self.visitor_ttl => {
+                Some((token.clone(), at.elapsed()))
+            }
             _ => None,
         }
     }
@@ -206,6 +283,17 @@ impl InnertubeResolver {
         let mut map = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, at| at.elapsed() < BLOCK_TTL);
         map.insert(youtube_id.to_string(), Instant::now());
+        drop(map);
+        // Write through so the next process starts knowing this id is gated, instead
+        // of re-walking it. Best effort: a failed put only costs the re-walk.
+        if let Some(store) = self.store.as_deref() {
+            let _ = store.cache_put(
+                plx_nuvio_store::NuvioCache::Trailers,
+                &format!("{BLOCKED_KEY_PREFIX}{youtube_id}"),
+                BLOCK_TTL,
+                &unix_secs_now().to_be_bytes(),
+            );
+        }
     }
 
     /// Take the process-wide decipher gate and keep its >=300 ms start gap while holding it.
@@ -214,6 +302,42 @@ impl InnertubeResolver {
     /// together. A poisoned lock is recovered, never propagated.
     fn gate_turn() -> std::sync::MutexGuard<'static, Option<Instant>> {
         let mut gate = decipher_gate().lock().unwrap_or_else(|e| e.into_inner());
+        Self::pace_and_stamp(&mut gate);
+        gate
+    }
+
+    /// [`gate_turn`](Self::gate_turn) bounded by a deadline: spinning on
+    /// `try_lock` instead of blocking on the mutex, so a press whose budget
+    /// expires while queued behind another walk's resolve/search gives up
+    /// (caller reports Transient) instead of stacking a fresh internal budget
+    /// on top of the wait. The pacing sleep at acquisition may overshoot the
+    /// deadline by at most the 300 ms gap.
+    fn gate_turn_until(
+        deadline: Instant,
+    ) -> Option<std::sync::MutexGuard<'static, Option<Instant>>> {
+        loop {
+            match decipher_gate().try_lock() {
+                Ok(mut gate) => {
+                    Self::pace_and_stamp(&mut gate);
+                    return Some(gate);
+                }
+                Err(std::sync::TryLockError::Poisoned(e)) => {
+                    let mut gate = e.into_inner();
+                    Self::pace_and_stamp(&mut gate);
+                    return Some(gate);
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    /// Hold the >=300 ms start gap against the previous stamp, then stamp us.
+    fn pace_and_stamp(gate: &mut Option<Instant>) {
         if let Some(last) = *gate {
             let elapsed = last.elapsed();
             let gap = Duration::from_millis(300);
@@ -222,7 +346,6 @@ impl InnertubeResolver {
             }
         }
         *gate = Some(Instant::now());
-        gate
     }
 
     /// Mint (or refresh) the visitor token. The no-identity probe is one small POST whose
@@ -275,15 +398,23 @@ impl InnertubeResolver {
     /// changed; an age-gated id stays `LOGIN_REQUIRED` through the retry and is reported
     /// to the caller so the id is remembered as blocked.
     fn visionos(&self, video_id: &str, deadline: Instant, login: &AtomicBool) -> Branch<DashPair> {
-        let token = match self.visitor_fresh() {
-            Some(token) => token,
+        let (token, token_age) = match self.visitor_fresh_age() {
+            Some(pair) => pair,
             None => match self.refresh_visitor(video_id, deadline) {
-                Some(token) => token,
+                Some(token) => (token, Duration::ZERO),
                 None => return Branch::Transport("no visitor token".to_string()),
             },
         };
         let first = self.visionos_case(video_id, &token, deadline);
         if !matches!(&first, Branch::Refused(reason) if reason == "login_required") {
+            return first;
+        }
+        // The refusal is already proven to be the id, not the token, when a parallel
+        // branch parsed the same `LOGIN_REQUIRED` for this id (its flag is shared),
+        // or when the token itself was minted moments ago. Refreshing and retrying
+        // in either case only re-asks the age gate twice; report it gated now.
+        if login.load(Ordering::SeqCst) || token_age < FRESH_TOKEN_AGE {
+            login.store(true, Ordering::SeqCst);
             return first;
         }
         let Some(fresh) = self.refresh_visitor(video_id, deadline) else {
@@ -310,32 +441,41 @@ impl InnertubeResolver {
         &self,
         youtube_id: &str,
         vision: Branch<DashPair>,
+        producer: Branch<DashPair>,
         ios: Branch<DashPair>,
         android: Branch<Muxed>,
         login: &AtomicBool,
     ) -> ResolveOutcome {
         let parsed_refusal = matches!(&vision, Branch::Refused(_))
+            || matches!(&producer, Branch::Refused(_))
             || matches!(&ios, Branch::Refused(_))
             || matches!(&android, Branch::Refused(_));
         // The log should name the branch that actually decided. Prefer the first parsed
-        // refusal (VISIONOS, then IOS, then ANDROID), else the first transport reason.
+        // refusal (VISIONOS, then IOS_PRODUCER, then IOS, then ANDROID), else the first
+        // transport reason, in the same order.
         let refused = match &vision {
             Branch::Refused(reason) => Some(reason.clone()),
-            _ => match &ios {
+            _ => match &producer {
                 Branch::Refused(reason) => Some(reason.clone()),
-                _ => match &android {
+                _ => match &ios {
                     Branch::Refused(reason) => Some(reason.clone()),
-                    _ => None,
+                    _ => match &android {
+                        Branch::Refused(reason) => Some(reason.clone()),
+                        _ => None,
+                    },
                 },
             },
         };
         let transport = match &vision {
             Branch::Transport(reason) => Some(reason.clone()),
-            _ => match &ios {
+            _ => match &producer {
                 Branch::Transport(reason) => Some(reason.clone()),
-                _ => match &android {
+                _ => match &ios {
                     Branch::Transport(reason) => Some(reason.clone()),
-                    _ => None,
+                    _ => match &android {
+                        Branch::Transport(reason) => Some(reason.clone()),
+                        _ => None,
+                    },
                 },
             },
         };
@@ -346,11 +486,16 @@ impl InnertubeResolver {
             Branch::Got(muxed) => Some(muxed),
             _ => None,
         };
+        // VISIONOS first (the widest ladder, served to the end), then IOS_PRODUCER
+        // (current identity, plain h264 ladder), then IOS (frozen pre-SABR identity).
         let dash = match vision {
             Branch::Got(pair) => Some(pair),
-            _ => match ios {
+            _ => match producer {
                 Branch::Got(pair) => Some(pair),
-                _ => None,
+                _ => match ios {
+                    Branch::Got(pair) => Some(pair),
+                    _ => None,
+                },
             },
         };
         if let Some(pair) = dash {
@@ -400,23 +545,40 @@ impl Default for InnertubeResolver {
 }
 
 impl TrailerResolver for InnertubeResolver {
-    fn resolve(&self, youtube_id: &str) -> ResolveOutcome {
+    fn resolve(&self, youtube_id: &str, press_deadline: Instant) -> ResolveOutcome {
         if !valid_id(youtube_id) || self.is_blocked(youtube_id) {
             return ResolveOutcome::Refused;
         }
         // Pace youtubei: one resolve at a time, >=300 ms between starts. A browsing burst
         // is N concurrent POST triplets and YouTube throttles the TV IP into `formats=0`;
         // the gate is held across the whole call, which is what makes the gap meaningful.
-        let _gate = Self::gate_turn();
+        // The gate wait itself is bounded by the press deadline: a walk queued behind
+        // another lane's resolve/search gives up as Transient at its own deadline
+        // instead of minting a fresh internal budget on top of the wait.
+        let Some(_gate) = Self::gate_turn_until(press_deadline) else {
+            return ResolveOutcome::Transient;
+        };
         let entered = Instant::now();
-        let deadline = entered + RESOLVE_BUDGET;
+        let deadline = std::cmp::min(press_deadline, entered + RESOLVE_BUDGET);
         let login = Arc::new(AtomicBool::new(false));
 
-        // IOS adaptive and ANDROID muxed run beside VISIONOS, as they did in the child:
-        // either may be the only answer a set is granted, and the Android row is the 360p
-        // floor under a DASH pair.
+        // IOS_PRODUCER, IOS adaptive and ANDROID muxed run beside VISIONOS: either may
+        // be the only answer a set is granted, and the Android row is the 360p floor
+        // under a DASH pair. The side branches cost no wall time on the fast path:
+        // a ready VISIONOS pair takes them only if already answered (`try_recv`).
+        let (producer_tx, producer_rx) = mpsc::channel::<Branch<DashPair>>();
         let (ios_tx, ios_rx) = mpsc::channel::<Branch<DashPair>>();
         let (android_tx, android_rx) = mpsc::channel::<Branch<Muxed>>();
+        {
+            let id = youtube_id.to_string();
+            let codecs = self.codecs.clone();
+            let max_height = self.max_height;
+            let login = login.clone();
+            spawn_branch(
+                move || producer_case(&id, &codecs, max_height, &login, deadline),
+                producer_tx,
+            );
+        }
         {
             let id = youtube_id.to_string();
             let codecs = self.codecs.clone();
@@ -430,39 +592,52 @@ impl TrailerResolver for InnertubeResolver {
             spawn_branch(move || android_case(&id, &login, deadline), android_tx);
         }
 
+        let not_needed = || Branch::Transport("not needed".to_string());
         let vision = self.visionos(youtube_id, deadline, &login);
-        let ready_dash = matches!(vision, Branch::Got(_));
-        let (ios, android) = if ready_dash {
-            // A ready VISIONOS pair is the answer: give Android only its grace window to
-            // attach the muxed floor, never the slow branch's full POST.
-            let now = Instant::now();
-            // At least 400 ms even when VISIONOS itself took longer than the window: the
-            // Android answer usually lands within it, and losing the attach costs the 360p
-            // floor exactly when the slow DASH pair is the one likely to be refused.
-            let grace = (entered + ANDROID_GRACE)
-                .saturating_duration_since(now)
-                .max(Duration::from_millis(400))
-                .min(deadline.saturating_duration_since(now));
-            let android = if grace.is_zero() {
-                Branch::Transport("no grace".to_string())
-            } else {
+        let (producer, ios, android) = if matches!(vision, Branch::Got(_)) {
+            // A ready VISIONOS pair is the answer. Take a side branch only if it has
+            // ALREADY answered (the Android muxed floor included): waiting for one
+            // would tax every fast resolve for a fallback the publish walk rarely
+            // reaches, and Android's `formats` answer empty now anyway.
+            (
+                producer_rx.try_recv().unwrap_or_else(|_| not_needed()),
+                ios_rx.try_recv().unwrap_or_else(|_| not_needed()),
                 android_rx
-                    .recv_timeout(grace)
-                    .unwrap_or_else(|_| Branch::Transport("no grace".to_string()))
-            };
-            (Branch::Transport("not needed".to_string()), android)
+                    .try_recv()
+                    .unwrap_or_else(|_| Branch::Transport("not needed".to_string())),
+            )
         } else {
+            // No VISIONOS pair: IOS_PRODUCER is next in `finish` preference, so it is
+            // waited out first; a producer pair makes the IOS wait opportunistic.
+            // Android is waited out only when no branch produced a DASH pair at all
+            // (its muxed row is then the whole answer, not a floor under one).
             let left = deadline.saturating_duration_since(Instant::now());
-            let ios = ios_rx
+            let producer = producer_rx
                 .recv_timeout(left)
                 .unwrap_or_else(|_| Branch::Transport("deadline".to_string()));
-            let left = deadline.saturating_duration_since(Instant::now());
-            let android = android_rx
-                .recv_timeout(left)
-                .unwrap_or_else(|_| Branch::Transport("deadline".to_string()));
-            (ios, android)
+            let producer_got = matches!(producer, Branch::Got(_));
+            let ios = if producer_got {
+                ios_rx.try_recv().unwrap_or_else(|_| not_needed())
+            } else {
+                let left = deadline.saturating_duration_since(Instant::now());
+                ios_rx
+                    .recv_timeout(left)
+                    .unwrap_or_else(|_| Branch::Transport("deadline".to_string()))
+            };
+            let dash_got = producer_got || matches!(ios, Branch::Got(_));
+            let android = if dash_got {
+                android_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| Branch::Transport("not needed".to_string()))
+            } else {
+                let left = deadline.saturating_duration_since(Instant::now());
+                android_rx
+                    .recv_timeout(left)
+                    .unwrap_or_else(|_| Branch::Transport("deadline".to_string()))
+            };
+            (producer, ios, android)
         };
-        self.finish(youtube_id, vision, ios, android, &login)
+        self.finish(youtube_id, vision, producer, ios, android, &login)
     }
 
     /// Boot prime: mint the visitor token while the viewer is still on Home, so the first
@@ -494,8 +669,17 @@ impl TrailerResolver for InnertubeResolver {
         if query.is_empty() {
             return None;
         }
-        let _gate = Self::gate_turn();
+        // The gate wait is part of the search's own budget: mint the deadline
+        // first and acquire bounded by it, so a queued search fails as a
+        // transport failure (caller's next press retries) instead of stacking
+        // a fresh 3 s budget behind the wait.
         let deadline = Instant::now() + SEARCH_BUDGET;
+        let Some(_gate) = Self::gate_turn_until(deadline) else {
+            plx_base::eventlog::log(&format!(
+                "trailer: {query} search failed — gate wait exceeded budget"
+            ));
+            return None;
+        };
         let body = json!({
             "context": { "client": visionos_client() },
             "query": query,
@@ -553,9 +737,18 @@ fn spawn_branch<T: Send + 'static>(
     branch: impl FnOnce() -> Branch<T> + Send + 'static,
     tx: mpsc::Sender<Branch<T>>,
 ) {
-    std::thread::spawn(move || {
-        let _ = tx.send(branch());
-    });
+    // Builder, not thread::spawn: an OS thread-creation failure must degrade
+    // to a Transport branch, not panic the resolving thread.
+    let thread_tx = tx.clone();
+    if std::thread::Builder::new()
+        .name("pmsshim-innertube-branch".into())
+        .spawn(move || {
+            let _ = thread_tx.send(branch());
+        })
+        .is_err()
+    {
+        let _ = tx.send(Branch::Transport("spawn failed".to_string()));
+    }
 }
 
 fn ios_case(
@@ -586,6 +779,50 @@ fn ios_case(
             match dash_pair(&value, codecs, max_height) {
                 Some(pair) => Branch::Got(pair),
                 None => Branch::Refused("ios: no dash pair".to_string()),
+            }
+        }
+    }
+}
+
+/// IOS_PRODUCER: YouTube's creator-upload app identity, added by yt-dlp in 2026.11
+/// as a cookieless client needing neither JS player nor PO token. Host-verified
+/// 2026-12-15: plain-URL h264/mp4a ladder to 1080p, tails served to the end — and
+/// `LOGIN_REQUIRED` on age-gated ids like every other client, so it is a fallback
+/// for ordinary refusals (bot wall, stale identity), never an age-gate bypass;
+/// the title search remains the gated path. Ranked ahead of IOS in `finish`
+/// because its identity is current while the IOS version here is frozen at the
+/// last one that still returns plain URLs (newer IOS answers SABR-only rows).
+fn producer_case(
+    youtube_id: &str,
+    codecs: &[String],
+    max_height: i64,
+    login: &AtomicBool,
+    deadline: Instant,
+) -> Branch<DashPair> {
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "IOS_PRODUCER",
+                "clientVersion": "0.147.945",
+                "deviceMake": "Apple",
+                "deviceModel": "iPhone16,2",
+                "osName": "iPhone",
+                "osVersion": "18.3.2.22D82",
+                "hl": "en",
+                "gl": "US",
+            }
+        },
+        "videoId": youtube_id,
+    })
+    .to_string();
+    let headers = vec!["Content-Type: application/json".to_string()];
+    match post_json(PLAYER_URL, body.as_bytes(), &headers, deadline) {
+        Err(reason) => Branch::Transport(reason),
+        Ok(value) => {
+            note_playability(&value, login);
+            match dash_pair(&value, codecs, max_height) {
+                Some(pair) => Branch::Got(pair),
+                None => Branch::Refused("ios_producer: no dash pair".to_string()),
             }
         }
     }
@@ -1650,6 +1887,7 @@ mod tests {
         let outcome = resolver.finish(
             "AAAAAAAAAAA",
             Branch::Transport("t1".into()),
+            Branch::Transport("t2p".into()),
             Branch::Transport("t2".into()),
             Branch::Transport("t3".into()),
             &login,
@@ -1665,6 +1903,7 @@ mod tests {
         let outcome = resolver.finish(
             "AAAAAAAAAAA",
             Branch::Refused("no dash pair".into()),
+            Branch::Transport("deadline".into()),
             Branch::Transport("deadline".into()),
             Branch::Transport("deadline".into()),
             &login,
@@ -1686,6 +1925,7 @@ mod tests {
             "AAAAAAAAAAA",
             Branch::Refused("login_required".into()),
             Branch::Transport("deadline".into()),
+            Branch::Transport("deadline".into()),
             Branch::Got(muxed),
             &login,
         );
@@ -1700,6 +1940,7 @@ mod tests {
         let outcome = resolver.finish(
             "AAAAAAAAAAA",
             Branch::Refused("login_required".into()),
+            Branch::Transport("deadline".into()),
             Branch::Transport("deadline".into()),
             Branch::Transport("deadline".into()),
             &login,
@@ -1718,6 +1959,7 @@ mod tests {
         let outcome = resolver.finish(
             "AAAAAAAAAAA",
             Branch::Got(vision),
+            Branch::Transport("deadline".into()),
             Branch::Got(ios),
             Branch::Transport("deadline".into()),
             &login,
@@ -1731,6 +1973,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn finish_prefers_producer_over_ios_when_visionos_refuses() {
+        let resolver = InnertubeResolver::new();
+        let login = AtomicBool::new(false);
+        let producer = pair_with(137, "https://example.com/producer", 1080);
+        let producer_itag = producer.top.video_itag;
+        let ios = pair_with(136, "https://example.com/ios", 720);
+        let outcome = resolver.finish(
+            "AAAAAAAAAAA",
+            Branch::Refused("no dash pair".into()),
+            Branch::Got(producer),
+            Branch::Got(ios),
+            Branch::Transport("deadline".into()),
+            &login,
+        );
+        match outcome {
+            ResolveOutcome::Resolved(resolved) => {
+                assert_eq!(resolved.itag, producer_itag);
+                assert!(resolved.is_dash);
+            }
+            other => panic!("expected the producer pair, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn blocked_ids_persist_across_resolver_instances() {
+        let dir = std::env::temp_dir().join(format!(
+            "plx_pmsshim_blocked_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("t.redb");
+        {
+            let store = plx_nuvio_store::Store::open_at(&path).unwrap();
+            let resolver = InnertubeResolver::new().with_store(Some(store));
+            let login = AtomicBool::new(true);
+            let outcome = resolver.finish(
+                "AAAAAAAAAAA",
+                Branch::Refused("login_required".into()),
+                Branch::Refused("login_required".into()),
+                Branch::Transport("deadline".into()),
+                Branch::Transport("deadline".into()),
+                &login,
+            );
+            assert_eq!(outcome, ResolveOutcome::Refused);
+            assert!(resolver.blocked("AAAAAAAAAAA"));
+        }
+        {
+            let store = plx_nuvio_store::Store::open_at(&path).unwrap();
+            let resolver = InnertubeResolver::new().with_store(Some(store));
+            assert!(
+                resolver.blocked("AAAAAAAAAAA"),
+                "the persisted block survives the restart"
+            );
+            assert!(!resolver.blocked("BBBBBBBBBBB"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Manual host smoke against the real endpoint:
     /// `cargo test -p plx_pmsshim --lib live_innertube_smoke -- --ignored --nocapture`.
     /// Ignored by default — it needs network — so the suite stays offline; run it after a
@@ -1741,7 +2042,8 @@ mod tests {
     fn live_innertube_smoke() {
         assert!(plx_net::net::global_init(), "libcurl must bind on this host");
         let resolver = InnertubeResolver::new().with_device_limits();
-        let outcome = resolver.resolve("dQw4w9WgXcQ");
+        let outcome =
+            resolver.resolve("dQw4w9WgXcQ", Instant::now() + Duration::from_secs(30));
         eprintln!(
             "live resolve: height={:?}",
             match &outcome {

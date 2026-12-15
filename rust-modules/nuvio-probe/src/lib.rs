@@ -27,7 +27,7 @@
 
 use plx_media_codecs::ffi::*;
 use std::os::raw::{c_char, c_int, c_void};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 mod hls;
 
@@ -95,6 +95,52 @@ impl plx_net::range_io::UrlAuthorizer for ProbeAuthorization {
     }
 }
 type ProbeSource = plx_net::range_io::CurlSource<ProbeAuthorization>;
+
+/// Open a probe source whose CONNECT phase honours `until`, not just its reads.
+/// The read deadline alone left the open unbounded: a crawling redirect chain or
+/// TLS handshake burned 38 s on the set (2026-12-15 log) against a nominal 10 s
+/// probe cap, because `ProbeIo`'s deadline only starts once the open returns.
+/// Same watchdog shape as the trailer reacher (`app/nuvio.rs`): the abort handle
+/// is published before the first byte (`open_private_with`) and signalled by a
+/// watchdog thread at `until`; the handle is dropped once the open lands, from
+/// where the read deadline takes over.
+fn open_probe_source(url: &str, at: i64, until: Instant) -> Result<Box<ProbeSource>, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    let slot: Arc<Mutex<Option<Arc<plx_net::range_io::Abort>>>> =
+        Arc::new(Mutex::new(None));
+    let done = Arc::new(AtomicBool::new(false));
+    let watchdog = {
+        let slot = Arc::clone(&slot);
+        let done = Arc::clone(&done);
+        std::thread::Builder::new()
+            .name("nuvio-probe-open-deadline".into())
+            .spawn(move || loop {
+                if done.load(Ordering::Relaxed) {
+                    return;
+                }
+                let now = Instant::now();
+                if now >= until {
+                    if let Some(abort) =
+                        slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    {
+                        abort.signal();
+                    }
+                    return;
+                }
+                std::thread::sleep((until - now).min(Duration::from_millis(25)));
+            })
+            .ok()
+    };
+    let opened = ProbeSource::open_private_with(url, at, &|abort| {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(abort));
+    });
+    done.store(true, Ordering::Relaxed);
+    if let Some(watchdog) = watchdog {
+        let _ = watchdog.join();
+    }
+    opened.map_err(|e| format!("{e:?}"))
+}
 
 /// One probed video track.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -369,8 +415,8 @@ unsafe fn dovi_conf(cp: *const AVCodecParameters) -> Option<AVDOVIDecoderConfigu
 /// Read one HLS manifest over the same private transfer the media probe uses. Bytes are bounded;
 /// a truncated manifest simply fails parsing rather than hanging on a feed that never ends.
 fn read_playlist(url: &str, until: Instant) -> Result<String, String> {
-    let (mut src, _abort) =
-        ProbeSource::open_private(url, 0).map_err(|e| format!("playlist open failed: {e:?}"))?;
+    let mut src =
+        open_probe_source(url, 0, until).map_err(|e| format!("playlist open failed: {e}"))?;
     let mut chunk = vec![0u8; 8192];
     let mut out = Vec::with_capacity(16 * 1024);
     while out.len() < HLS_PLAYLIST_MAX && Instant::now() < until {
@@ -476,10 +522,9 @@ fn probe_url_inner(
         (url.to_string(), 0i64)
     };
     // A private transfer: never the player's ACTIVE one, so a probe beside a playing stream cannot
-    // be woken by (or wake) the movie's teardown. Its abort handle is not needed — the deadline
-    // bounds every read.
-    let (src, _abort) =
-        ProbeSource::open_private(&source_url, 0).map_err(|e| format!("open failed: {e:?}"))?;
+    // be woken by (or wake) the movie's teardown. The open itself is deadline-bound too
+    // (`open_probe_source`'s watchdog), not just the reads after it.
+    let src = open_probe_source(&source_url, 0, until).map_err(|e| format!("open failed: {e}"))?;
     let size = src.size();
     let mut io = Box::new(ProbeIo {
         src,

@@ -5154,34 +5154,50 @@ fn profile_catalogs_key(profile: u32) -> String {
 }
 
 /// One track's tail-reach check: head open for the total size, then the last
-/// 64 KiB. `deadline` is passed to the reacher (the production one aborts at
-/// it); the caller also bounds its wait by it (see
-/// `TrailerState::tracks_reachable_with`).
+/// 64 KiB. `deadline` is the WHOLE check's budget (the production reacher
+/// aborts at the Duration it is handed, per call): the head ask gets it all,
+/// the tail ask gets what is left — handing both the full Duration let a track
+/// thread live up to 2× the caller's bound. Deadline-abort errors ("Aborted"
+/// from the reacher's watchdog) are `Timeout`; any other error (403 and
+/// friends) is a hard `Refused` (see `ReachVerdict`).
 pub(crate) fn trailer_track_reachable(
     reach: &crate::shim_probe::Reacher,
     label: &str,
     url: &str,
     deadline: Duration,
-) -> bool {
+) -> crate::shim_trailer::ReachVerdict {
+    use crate::shim_trailer::ReachVerdict;
+    fn for_err(e: &str) -> ReachVerdict {
+        if e.contains("Aborted") {
+            ReachVerdict::Timeout
+        } else {
+            ReachVerdict::Refused
+        }
+    }
+    let started = std::time::Instant::now();
     let size = match reach(url, 0, deadline) {
         Ok(size) => size,
         Err(e) => {
             plx_base::eventlog::log(&format!("trailer: dash {label} open failed: {e}"));
-            return false;
+            return for_err(&e);
         }
     };
     if size <= 0 {
-        return true;
+        return ReachVerdict::Served;
+    }
+    let left = deadline.saturating_sub(started.elapsed());
+    if left.is_zero() {
+        return ReachVerdict::Timeout;
     }
     let tail = (size - 65_536).max(0);
-    if let Err(e) = reach(url, tail, deadline) {
+    if let Err(e) = reach(url, tail, left) {
         plx_base::eventlog::log(&format!(
             "trailer: dash {label} throttled — refuses {} of {size}: {e}",
             tail
         ));
-        return false;
+        return for_err(&e);
     }
-    true
+    ReachVerdict::Served
 }
 
 impl Shim {
@@ -5237,7 +5253,7 @@ impl Shim {
             map_seq: AtomicU64::new(0),
             permits: (Mutex::new(CATALOG_PARALLEL), Condvar::new()),
             probes: crate::shim_probe::ProbeCache::default(),
-            trailers: crate::shim_trailer::TrailerState::new(),
+            trailers: crate::shim_trailer::TrailerState::new(store.clone()),
             torrent_warm_state: TorrentWarmState::new(),
             skipdb: crate::shim_credits::CreditsCache::default(),
             introdb: crate::shim_introdb::SegmentsCache::default(),
@@ -9333,6 +9349,7 @@ impl Shim {
         index: usize,
         resolved: crate::shim_trailer::TrailerResolved,
         candidate: &TrailerCandidate,
+        deadline: std::time::Instant,
     ) -> Option<Value> {
         self.trailers.publish_trailer(
             &self.trailer_deps(),
@@ -9340,6 +9357,7 @@ impl Shim {
             index,
             resolved,
             candidate,
+            deadline,
         )
     }
 
@@ -15116,12 +15134,13 @@ mod meta_flight_tests {
         );
         let opened = shim.meta("series", "tt-stale-show").expect("the series answered");
         assert_eq!(opened.name, "Stale Episodes", "the open serves stale without waiting for the fetch");
-        // The background fetch (150 ms backend) lands the fresh row.
+        // The background fetch (150 ms backend) lands the fresh row. Wait on THIS
+        // shim's refresh generation, not on the name appearing in the cache: the
+        // store is process-wide across these tests, so a parallel test's landing
+        // can make "Slow Meta" visible before this shim's own worker has landed
+        // (and bumped) — polling the name raced the bump.
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if shim.metas.get("series", "tt-stale-show").is_some_and(|m| m.name == "Slow Meta") {
-                break;
-            }
+        while shim.meta_refresh_generation() == 0 {
             assert!(Instant::now() < deadline, "the background revalidate never landed");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -23288,7 +23307,7 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for FixedResolver {
-        fn resolve(&self, _youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+        fn resolve(&self, _youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
             match &self.resolved {
                 Some(r) => crate::shim_trailer::ResolveOutcome::Resolved(r.clone()),
                 None => crate::shim_trailer::ResolveOutcome::Refused,
@@ -23539,7 +23558,7 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for MapResolver {
-        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+        fn resolve(&self, youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.heights.get(youtube_id) {
                 Some(height) => crate::shim_trailer::ResolveOutcome::Resolved(
@@ -23560,7 +23579,7 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for DimsResolver {
-        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+        fn resolve(&self, youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.dims.get(youtube_id) {
                 Some((width, height)) => crate::shim_trailer::ResolveOutcome::Resolved(
@@ -23582,7 +23601,7 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for HdrResolver {
-        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+        fn resolve(&self, youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut resolved = resolved_at(youtube_id, 1080);
             if let Some(dash) = resolved.dash.as_mut() {
@@ -23595,8 +23614,10 @@ mod trailer_tests {
         }
     }
 
-    /// A 3840x1600 trailer is 4K even though its height is below 2000: it must
-    /// rank above 1080p and settle the scan at the device ceiling on its own.
+    /// Publish-first (owner rule 2026-12-15): the first candidate that verifies
+    /// publishes at whatever raster it has — the scan no longer walks past a
+    /// playable 1080p hunting a taller rung. A widescreen 4K listed first still
+    /// publishes as 4K (width counts toward the rung label).
     #[test]
     fn a_widescreen_4k_raster_reaches_the_ceiling_by_width() {
         let (shim, parent) = parent_with_trailers(&["AAAAAAAAAAA", "BBBBBBBBBBB"]);
@@ -23613,15 +23634,15 @@ mod trailer_tests {
             .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         let shim = Arc::new(shim);
         let row = shim.trailer_row(parent).expect("a row");
-        assert_eq!(row["Media"][0]["width"], 3840);
-        assert_eq!(row["Media"][0]["height"], 1600);
-        assert_eq!(row["Media"][0]["videoResolution"], "4k");
-        // The widescreen 4K is the SECOND candidate, so the scan spends two
-        // spawns (1080p first), then stops — no third candidate exists.
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(row["Media"][0]["width"], 1920);
+        assert_eq!(row["Media"][0]["height"], 1080);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the first verified candidate publishes; the 4K second is never resolved"
+        );
 
-        // With the same raster listed FIRST, the width alone settles the scan:
-        // no second spawn for a 1080p candidate the device would never prefer.
+        // With the same raster listed FIRST, it publishes as 4K in one resolve.
         let (shim, parent) = parent_with_trailers(&["BBBBBBBBBBB", "AAAAAAAAAAA"]);
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
         let calls = Arc::new(AtomicUsize::new(0));
@@ -23640,11 +23661,10 @@ mod trailer_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    /// The scan is a budget, not a full ranking: with no 4K anywhere it stops
-    /// at [`TRAILER_QUALITY_SCAN`] candidates and publishes the first one
-    /// rather than resolving the whole shelf.
+    /// Publish-first: the first verified candidate ends the scan — autoplay
+    /// never waits for a second resolve hunting a taller rung.
     #[test]
-    fn the_scan_budget_caps_how_many_candidates_autoplay_waits_for() {
+    fn the_scan_publishes_the_first_verified_candidate_without_waiting_for_taller() {
         let (shim, parent) =
             parent_with_trailers(&["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"]);
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
@@ -23663,7 +23683,11 @@ mod trailer_tests {
         let shim = Arc::new(shim);
         let row = shim.trailer_row(parent).expect("a row");
         assert_eq!(row["Media"][0]["height"], 1080);
-        assert_eq!(calls.load(Ordering::SeqCst), TRAILER_QUALITY_SCAN);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "one resolve: the first verified candidate publishes"
+        );
     }
 
     /// The scan budget counts RESOLVED candidates: head ids whose decipher
@@ -23678,8 +23702,8 @@ mod trailer_tests {
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
         let calls = Arc::new(AtomicUsize::new(0));
         shim.trailers.resolver = Box::new(MapResolver {
-            // AAAA/BBBB decipher-refuse; CCCC resolves 1080; DDDD resolves 2160
-            // and wins the rank sort once the scan settles after two resolves.
+            // AAAA/BBBB decipher-refuse; CCCC resolves 1080 and publishes at
+            // once (publish-first); DDDD is never reached.
             heights: HashMap::from([
                 ("CCCCCCCCCCC".to_string(), 1080),
                 ("DDDDDDDDDDD".to_string(), 2160),
@@ -23691,16 +23715,17 @@ mod trailer_tests {
             .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         let shim = Arc::new(shim);
         let row = shim.trailer_row(parent).expect("a row past the dead head ids");
-        assert_eq!(row["Media"][0]["height"], 2160);
-        assert_eq!(calls.load(Ordering::SeqCst), 4,
-            "two dead attempts, then resolves keep walking until the scan settles");
+        assert_eq!(row["Media"][0]["height"], 1080);
+        assert_eq!(calls.load(Ordering::SeqCst), 3,
+            "two dead attempts, then the first working candidate publishes");
     }
 
-    /// The autoplay tile is the title's BEST trailer, not its first: TMDB
-    /// routinely lists a 1080p cut before the 4K rendition, and the old
-    /// first-resolved walk pinned autoplay to the 1080p one.
+    /// Publish-first (owner rule 2026-12-15): the autoplay tile is the FIRST
+    /// verified trailer, not the tallest — resolving on for a 4K rendition
+    /// behind a playable 1080p cost press latency the viewer feels as a broken
+    /// load. Any codec/resolution that verifies inside the press budget plays.
     #[test]
-    fn the_autoplay_tile_picks_the_tallest_resolved_trailer() {
+    fn the_autoplay_tile_publishes_the_first_verified_trailer() {
         let (shim, parent) =
             parent_with_trailers(&["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"]);
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
@@ -23722,27 +23747,26 @@ mod trailer_tests {
             }
         }));
         let shim = Arc::new(shim);
-        let row = shim.trailer_row(parent).expect("the best trailer");
+        let row = shim.trailer_row(parent).expect("the first verified trailer");
         assert!(
-            row["thumb"].as_str().unwrap().contains("BBBBBBBBBBB"),
-            "the row names the 4K candidate that actually plays"
+            row["thumb"].as_str().unwrap().contains("AAAAAAAAAAA"),
+            "the row names the first verified candidate, not the tallest"
         );
         let media = row["Media"].as_array().unwrap();
-        assert_eq!(media[0]["height"], 2160);
-        assert_eq!(media[0]["videoResolution"], "4k");
-        assert_eq!(media[0]["videoCodec"], "vp9");
-        // 1080p first, then the 2160p candidate: the scan settles at the
-        // device ceiling and never pays a third spawn for the 720p one.
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(media[0]["height"], 1080);
+        assert_eq!(media[0]["videoCodec"], "h264");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "one resolve: no second spawn hunting a taller rung"
+        );
     }
 
-    /// At equal rung and height, the HDR candidate beats the SDR one — but
-    /// only when both were resolved anyway: both candidates here are 1080p
-    /// on a 2160p set, so the scan pays both resolves and the tiebreak is
-    /// free. (The ceiling early-break is untouched: a 2160p SDR first
-    /// candidate still settles the scan without asking for a second.)
+    /// Publish-first: the SDR twin listed first publishes immediately; the HDR
+    /// twin behind it is never resolved. (The old equal-height HDR tiebreak
+    /// needed both resolves — the press budget no longer pays for it.)
     #[test]
-    fn an_hdr_twin_beats_equal_height_sdr_when_both_resolve() {
+    fn the_first_verified_candidate_wins_over_an_equal_height_hdr_twin() {
         let (shim, parent) = parent_with_trailers(&["AAAAAAAAAAA", "BBBBBBBBBBB"]);
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
         let calls = Arc::new(AtomicUsize::new(0));
@@ -23756,20 +23780,20 @@ mod trailer_tests {
         shim.probes
             .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         let shim = Arc::new(shim);
-        let row = shim.trailer_row(parent).expect("the best trailer");
+        let row = shim.trailer_row(parent).expect("the first verified trailer");
         assert!(
-            row["thumb"].as_str().unwrap().contains("BBBBBBBBBBB"),
-            "the HDR twin publishes over the equal-height SDR: {}",
+            row["thumb"].as_str().unwrap().contains("AAAAAAAAAAA"),
+            "the SDR first candidate publishes; the HDR twin is never asked: {}",
             row["thumb"]
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "both candidates resolved, tiebreak free");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one resolve, first verified wins");
     }
 
     /// The player's first Part request goes through the same scan, so the
     /// background warm and the request cannot disagree about which trailer
-    /// plays.
+    /// plays: the first verified candidate (publish-first).
     #[test]
-    fn the_autoplay_part_resolves_to_the_tallest_trailer() {
+    fn the_autoplay_part_resolves_to_the_first_verified_trailer() {
         let (shim, parent) = parent_with_trailers(&["AAAAAAAAAAA", "BBBBBBBBBBB"]);
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
         shim.trailers.resolver = Box::new(MapResolver {
@@ -23784,13 +23808,13 @@ mod trailer_tests {
             .set_prober(Arc::new(|_url: &str, _deadline|{ Ok(ok_probe("mp4", "h264"))}));
         let shim = Arc::new(shim);
         let clip = trailer_rk(parent);
-        // Asking for tile 0's Part resolves the 2160p candidate, not tile 0's
-        // own 1080p video.
+        // Asking for tile 0's Part resolves the first verified candidate (the
+        // 1080p head of the list) and publishes it at once.
         let resp = shim.part(clip.0 * 1000 + 998);
         assert_eq!(resp.status, 200);
         let mpd = String::from_utf8(resp.body).unwrap();
-        assert!(mpd.contains("BBBBBBBBBBB"), "{mpd}");
-        assert!(mpd.contains("height=\"2160\""), "{mpd}");
+        assert!(mpd.contains("AAAAAAAAAAA"), "{mpd}");
+        assert!(mpd.contains("height=\"1080\""), "{mpd}");
     }
 
     /// A 1080p set cannot decode 4K, so the scan settles on the first 1080p
@@ -23887,7 +23911,11 @@ mod trailer_tests {
         }));
         let shim = Arc::new(shim);
         // MPD shape matches the dash.rs parser contract verbatim.
-        let resolved = match shim.trailers.resolver.resolve("x") {
+        let resolved = match shim
+            .trailers
+            .resolver
+            .resolve("x", Instant::now() + Duration::from_secs(30))
+        {
             crate::shim_trailer::ResolveOutcome::Resolved(r) => r,
             other => panic!("the fixed resolver answers, got {other:?}"),
         };
@@ -24320,14 +24348,54 @@ mod trailer_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
-    /// A1 characterization: every pair passes its head probe but fails the
-    /// tail reach, and the muxed fallback is identified-refused — a total
-    /// refusal on reach alone. The signed URLs are dead (the JS child
-    /// returns pairs whose tails both refused), so this evicts too and
-    /// the retry remints (the 60 s reach verdict on the same URLs still
-    /// refuses that attempt; the mint count is the pin).
+    /// Tier order under the press budget: every pair passes its head probe, the
+    /// tail reach TIMES OUT (watchdog-style abort), and the muxed fallback is
+    /// identified-refused. The tail-timeout DASH pair PUBLISHES (tier 2 — first
+    /// playable in budget beats an error surface; the chunked transport
+    /// re-rolls crawling edges at play time, and device logs show such pairs
+    /// playing). It evicts nothing: the URLs opened fine.
     #[test]
-    fn reach_only_total_refusal_evicts_and_retry_remints() {
+    fn reach_timeout_pair_publishes_when_muxed_also_refuses() {
+        let (shim, parent) = parent_with_trailer();
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let calls = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(CountingResolver {
+            resolved: Some(dash_resolved()),
+            calls: calls.clone(),
+        });
+        shim.trailers.set_reacher(Arc::new(|_url: &str, at: i64, _deadline| {
+            if at == 0 {
+                Ok(2_000_000)
+            } else {
+                Err("Aborted".to_string())
+            }
+        }));
+        shim.probes.set_prober(Arc::new(|url: &str, _deadline| {
+            if url.contains("muxed") {
+                Ok(ok_probe("avi", "h264"))
+            } else {
+                Ok(ok_probe("mp4", "h264"))
+            }
+        }));
+        let shim = Arc::new(shim);
+        let row = shim
+            .trailer_row(parent)
+            .expect("the tail-timeout pair publishes below the muxed floor");
+        let media = row["Media"].as_array().unwrap();
+        assert_eq!(media.len(), 2, "DASH leads, muxed stays the player-side fallback");
+        assert!(
+            shim.trailers.cache.get("dQw4w9WgXcQ").is_some(),
+            "a publishing pair must not evict its own answer"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "one resolve, no remint dance");
+    }
+
+    /// The hard-refusal twin: tails answer 403 (prefix-only grants — the file
+    /// will not serve its end at any budget). Such pairs NEVER publish at any
+    /// tier; with the muxed floor also refused the walk fails, evicts the
+    /// decipher answer, and the retry remints.
+    #[test]
+    fn reach_hard_refused_pair_never_publishes_and_evicts() {
         let (shim, parent) = parent_with_trailer();
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
         let calls = Arc::new(AtomicUsize::new(0));
@@ -24350,11 +24418,44 @@ mod trailer_tests {
             }
         }));
         let shim = Arc::new(shim);
-        assert!(shim.trailer_row(parent).is_none(), "tail-refused with no working muxed");
+        assert!(
+            shim.trailer_row(parent).is_none(),
+            "a hard-refused tail never publishes past the muxed floor"
+        );
         assert_eq!(
             shim.trailers.cache.get("dQw4w9WgXcQ"),
             None,
-            "reach-only total refusal must evict"
+            "hard tail refusal evicts so the retry remints"
+        );
+        assert!(shim.trailer_row(parent).is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the retry reminted fresh URLs");
+    }
+
+    /// Eviction this side of the tiers: every open fails (403) — no pair probes
+    /// decodable and the muxed open fails too. Nothing publishes, the cached
+    /// decipher answer is evicted (dead signed URLs), and the retry remints
+    /// (mint count is the pin). An identified refusal (avi container, say)
+    /// keeps the cache instead — fresh URLs would identify the same.
+    #[test]
+    fn probe_open_failure_total_evicts_and_retry_remints() {
+        let (shim, parent) = parent_with_trailer();
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let calls = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(CountingResolver {
+            resolved: Some(dash_resolved()),
+            calls: calls.clone(),
+        });
+        shim.trailers
+            .set_reacher(Arc::new(|_url: &str, _at: i64, _deadline| Ok(42_000_000)));
+        shim.probes.set_prober(Arc::new(|_url: &str, _deadline| {
+            Err("open failed: Status(403)".to_string())
+        }));
+        let shim = Arc::new(shim);
+        assert!(shim.trailer_row(parent).is_none(), "nothing decodable anywhere");
+        assert_eq!(
+            shim.trailers.cache.get("dQw4w9WgXcQ"),
+            None,
+            "a total identified refusal evicts (dead URLs remint next press)"
         );
         assert!(shim.trailer_row(parent).is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 2, "the retry reminted fresh URLs");
@@ -24519,7 +24620,7 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for CountingResolver {
-        fn resolve(&self, _youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+        fn resolve(&self, _youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match &self.resolved {
                 Some(r) => crate::shim_trailer::ResolveOutcome::Resolved(r.clone()),
@@ -24546,7 +24647,7 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for WalledThenSearch {
-        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+        fn resolve(&self, youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
             if youtube_id == self.walled {
                 crate::shim_trailer::ResolveOutcome::Refused
             } else {
@@ -24586,7 +24687,7 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for OwnUnpublishable {
-        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+        fn resolve(&self, youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
             if youtube_id == self.own {
                 let mut broken = self.good.clone();
                 broken.dash = None;
@@ -24625,7 +24726,7 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for FlakySearch {
-        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+        fn resolve(&self, youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
             if self.refuse.iter().any(|id| id == youtube_id) {
                 return crate::shim_trailer::ResolveOutcome::Refused;
             }
@@ -24661,7 +24762,7 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for TieredAndSearch {
-        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+        fn resolve(&self, youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
             let height = self
                 .tiers
                 .iter()
@@ -24685,7 +24786,7 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for GatedThenSearch {
-        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+        fn resolve(&self, youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
             if self.gated.iter().any(|id| id == youtube_id) {
                 crate::shim_trailer::ResolveOutcome::Refused
             } else {
@@ -24714,7 +24815,7 @@ mod trailer_tests {
     }
 
     impl crate::shim_trailer::TrailerResolver for FirstBlocked {
-        fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+        fn resolve(&self, youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if youtube_id != self.blocked {
                 crate::shim_trailer::ResolveOutcome::Resolved(self.resolved.clone())
@@ -24851,6 +24952,246 @@ mod trailer_tests {
         );
     }
 
+    /// Gated metadata ids refuse (and report blocked); everything else resolves
+    /// at its tier height. Records every id it was asked to resolve, so a test
+    /// can pin exactly which ids a walk paid for.
+    struct GatedTieredSearch {
+        gated: Vec<String>,
+        tiers: Vec<(String, i64)>,
+        searched: Vec<String>,
+        searches: Arc<AtomicUsize>,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl crate::shim_trailer::TrailerResolver for GatedTieredSearch {
+        fn resolve(&self, youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
+            self.seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(youtube_id.to_string());
+            if self.gated.iter().any(|id| id == youtube_id) {
+                return crate::shim_trailer::ResolveOutcome::Refused;
+            }
+            let height = self
+                .tiers
+                .iter()
+                .find(|(id, _)| id == youtube_id)
+                .map(|(_, h)| *h)
+                .unwrap_or(1080);
+            crate::shim_trailer::ResolveOutcome::Resolved(resolved_at(youtube_id, height))
+        }
+        fn blocked(&self, youtube_id: &str) -> bool {
+            self.gated.iter().any(|id| id == youtube_id)
+        }
+        fn search(&self, _query: &str) -> Option<Vec<crate::shim_trailer::SearchHit>> {
+            self.searches.fetch_add(1, Ordering::SeqCst);
+            Some(
+                self.searched
+                    .iter()
+                    .map(|id| crate::shim_trailer::SearchHit {
+                        youtube_id: id.clone(),
+                        title: String::new(),
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    /// Two age-gated metadata refusals end the autoplay scan: the third metadata
+    /// id — playable, but behind two gated cuts of the same trailer — is never
+    /// resolved, and the title search's copy plays instead. That trade is the
+    /// latency win: two gated resolves decide a red-band shelf, not six tries.
+    #[test]
+    fn gated_bail_skips_the_remaining_metadata_candidates() {
+        let (shim, parent) =
+            parent_with_trailers(&["GGGGGGGGGGG", "HHHHHHHHHHH", "PPPPPPPPPPP"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let searches = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        shim.trailers.resolver = Box::new(GatedTieredSearch {
+            gated: vec!["GGGGGGGGGGG".into(), "HHHHHHHHHHH".into()],
+            tiers: Vec::new(),
+            searched: vec!["SSSSSSSSSSS".into()],
+            searches: searches.clone(),
+            seen: seen.clone(),
+        });
+        let shim = Arc::new(shim);
+        let row = shim.trailer_row(parent).expect("the searched copy plays");
+        assert!(
+            row["thumb"].as_str().unwrap().contains("SSSSSSSSSSS"),
+            "the searched copy substitutes after the bail"
+        );
+        assert_eq!(
+            seen.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            vec![
+                "GGGGGGGGGGG".to_string(),
+                "HHHHHHHHHHH".to_string(),
+                "SSSSSSSSSSS".to_string()
+            ],
+            "the playable third metadata id was never resolved"
+        );
+        assert_eq!(searches.load(Ordering::SeqCst), 1);
+    }
+
+    /// The search fallback stops scanning at the first verified 1080p: the taller
+    /// second searched copy is never resolved, and the 1080p copy plays. Publish
+    /// latency beats one rung of rendition on the fallback path.
+    #[test]
+    fn search_fallback_stops_at_the_first_1080p_copy() {
+        let (shim, parent) = parent_with_trailers(&["GGGGGGGGGGG"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let searches = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        shim.trailers.resolver = Box::new(GatedTieredSearch {
+            gated: vec!["GGGGGGGGGGG".into()],
+            tiers: vec![
+                ("SSSSSSSSSS1".into(), 1080),
+                ("SSSSSSSSSS2".into(), 2160),
+            ],
+            searched: vec!["SSSSSSSSSS1".into(), "SSSSSSSSSS2".into()],
+            searches: searches.clone(),
+            seen: seen.clone(),
+        });
+        let shim = Arc::new(shim);
+        let row = shim.trailer_row(parent).expect("the 1080p searched copy plays");
+        assert!(
+            row["thumb"].as_str().unwrap().contains("SSSSSSSSSS1"),
+            "the first 1080p searched copy plays"
+        );
+        assert_eq!(
+            seen.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            vec!["GGGGGGGGGGG".to_string(), "SSSSSSSSSS1".to_string()],
+            "the 2160p second copy was never resolved"
+        );
+    }
+
+    /// The first searched copy resolves at 1080p but every pair refuses at the
+    /// publish gate (opens 403, no muxed floor — the searched-copy shape
+    /// measured on the set 2026-12-15): the fallback must walk on to the next
+    /// searched id and play that, not fail the tile on the first copy.
+    struct SlowFirstSearch {
+        gated: Vec<String>,
+        slow: String,
+        searched: Vec<String>,
+        searches: Arc<AtomicUsize>,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl crate::shim_trailer::TrailerResolver for SlowFirstSearch {
+        fn resolve(&self, youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
+            self.seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(youtube_id.to_string());
+            if self.gated.iter().any(|id| id == youtube_id) {
+                return crate::shim_trailer::ResolveOutcome::Refused;
+            }
+            let mut resolved = resolved_at(youtube_id, 1080);
+            if youtube_id == self.slow {
+                resolved.muxed_url = None;
+            }
+            crate::shim_trailer::ResolveOutcome::Resolved(resolved)
+        }
+        fn blocked(&self, youtube_id: &str) -> bool {
+            self.gated.iter().any(|id| id == youtube_id)
+        }
+        fn search(&self, _query: &str) -> Option<Vec<crate::shim_trailer::SearchHit>> {
+            self.searches.fetch_add(1, Ordering::SeqCst);
+            Some(
+                self.searched
+                    .iter()
+                    .map(|id| crate::shim_trailer::SearchHit {
+                        youtube_id: id.clone(),
+                        title: String::new(),
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    #[test]
+    fn search_fallback_demotes_when_the_first_searched_copy_wont_publish() {
+        let (shim, parent) = parent_with_trailers(&["GGGGGGGGGGG"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let searches = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        shim.trailers.resolver = Box::new(SlowFirstSearch {
+            gated: vec!["GGGGGGGGGGG".into()],
+            slow: "SSSSSSSSSS1".into(),
+            searched: vec!["SSSSSSSSSS1".into(), "SSSSSSSSSS2".into()],
+            searches: searches.clone(),
+            seen: seen.clone(),
+        });
+        // The first searched copy's opens all refuse (403): no decodable pair,
+        // no muxed floor. (A merely SLOW first copy now publishes at tier 1/3
+        // instead — first playable in budget — so unpublishable means refused.)
+        shim.probes.set_head_prober(Arc::new(|url: &str, _deadline| {
+            if url.contains("SSSSSSSSSS1") {
+                Err("open failed: Status(403)".to_string())
+            } else {
+                Ok(ok_probe("mp4", "h264"))
+            }
+        }));
+        shim.set_trailer_reacher(Arc::new(|url: &str, _at: i64, _deadline| {
+            if url.contains("SSSSSSSSSS1") {
+                Err("Status(403)".to_string())
+            } else {
+                Ok(42_000_000)
+            }
+        }));
+        let shim = Arc::new(shim);
+        let row = shim
+            .trailer_row(parent)
+            .expect("the second searched copy plays");
+        assert!(
+            row["thumb"].as_str().unwrap().contains("SSSSSSSSSS2"),
+            "the walk demoted past the unpublishable first searched copy"
+        );
+        assert_eq!(
+            seen.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            vec![
+                "GGGGGGGGGGG".to_string(),
+                "SSSSSSSSSS1".to_string(),
+                "SSSSSSSSSS2".to_string()
+            ],
+        );
+    }
+
+    /// The publish gate keeps a minimum window even when the press budget
+    /// already expired in the resolve/search legs (device log 2026-12-15: two
+    /// presses failed with probes watchdog-aborted inside a ~0.5–2.3 s remainder
+    /// and succeeded on manual retry with the full budget). An expired deadline
+    /// handed straight to `publish_trailer` still publishes.
+    #[test]
+    fn publish_walk_keeps_a_minimum_window_past_the_press_deadline() {
+        let (shim, parent) = parent_with_trailer();
+        let shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.probes.set_head_prober(Arc::new(|_url: &str, _deadline| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok(ok_probe("mp4", "h264"))
+        }));
+        shim.set_trailer_reacher(Arc::new(|_url: &str, _at: i64, _deadline| {
+            Ok(42_000_000)
+        }));
+        let shim = Arc::new(shim);
+        let candidate = crate::shim_trailer::TrailerCandidate {
+            youtube_id: "dQw4w9WgXcQ".into(),
+            title: "Trailer Host".into(),
+        };
+        let row = shim.trailers.publish_trailer(
+            &shim.trailer_deps(),
+            parent,
+            0,
+            dash_resolved(),
+            &candidate,
+            Instant::now(),
+        );
+        assert!(
+            row.is_some(),
+            "the publish floor gives the gate its own window on the first press"
+        );
+    }
+
     /// A playable metadata candidate is the whole answer: the search must not
     /// even be asked, so a healthy title pays nothing for the fallback.
     #[test]
@@ -24940,10 +25281,11 @@ mod trailer_tests {
         );
     }
 
-    /// The autoplay tile plays the TALLEST candidate, so chip 0 and chip 1 can be
-    /// different candidates — and chip 1 can be the very video chip 0 shows.
-    /// Pressing it must substitute, or the page plays one trailer twice
-    /// (Showgirls on the set).
+    /// Chip 1 can be the very video chip 0 already shows (a concurrent warm
+    /// raced the press, or chip 0 substituted onto it). Pressing it must
+    /// substitute, or the page plays one trailer twice (Showgirls on the set).
+    /// Publish-first made the tallest-wins route to that collision mostly
+    /// unreachable, so the played-elsewhere state is seeded directly.
     #[test]
     fn a_tile_whose_copy_another_tile_plays_substitutes() {
         let (shim, parent) = parent_with_trailers(&["LOWLOWLOWLO", "HIGHLIGHIGH"]);
@@ -24954,12 +25296,15 @@ mod trailer_tests {
             searched: vec!["SSSSSSSSSSS".into()],
             searches: searches.clone(),
         });
+        shim.trailers
+            .played
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (parent, 0),
+                (std::time::Instant::now(), "HIGHLIGHIGH".to_string()),
+            );
         let shim = Arc::new(shim);
-        let autoplay = shim.trailer_row_at(parent, 0).expect("the tallest candidate");
-        assert!(
-            autoplay["thumb"].as_str().unwrap().contains("HIGHLIGHIGH"),
-            "autoplay publishes the tallest, not candidate 0"
-        );
         let pressed = shim.trailer_row_at(parent, 1).expect("a substitute");
         assert!(
             pressed["thumb"].as_str().unwrap().contains("SSSSSSSSSSS"),
@@ -25008,9 +25353,15 @@ mod trailer_tests {
             searched: Vec::new(),
             searches: Arc::new(AtomicUsize::new(0)),
         });
+        shim.trailers
+            .played
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (parent, 0),
+                (std::time::Instant::now(), "HIGHLIGHIGH".to_string()),
+            );
         let shim = Arc::new(shim);
-        let autoplay = shim.trailer_row_at(parent, 0).expect("the tallest");
-        assert!(autoplay["thumb"].as_str().unwrap().contains("HIGHLIGHIGH"));
         let pressed = shim
             .trailer_row_at(parent, 1)
             .expect("its own copy when nothing can substitute");
@@ -25307,7 +25658,7 @@ mod trailer_tests {
             seen: Arc<Mutex<Vec<String>>>,
         }
         impl crate::shim_trailer::TrailerResolver for Recorder {
-            fn resolve(&self, youtube_id: &str) -> crate::shim_trailer::ResolveOutcome {
+            fn resolve(&self, youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
                 self.seen
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -25938,11 +26289,16 @@ mod trailer_tests {
         let _ = shim.item_probed_warm(rk, None, true).expect("a second detail row");
         // Spin-poll (never sleep): on a host where the fetch fails transport in
         // well under a millisecond, the claim window is shorter than any sleep
-        // granularity — yielding keeps the check inside it.
-        let deadline = Instant::now() + Duration::from_secs(3);
+        // granularity — yielding keeps the check inside it. The deadline is
+        // generous (10 s) because under full-suite parallel load the spin itself
+        // can starve the very worker it waits for; the settled-attempt flags
+        // give a persistent signal whenever the fetch does land.
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let warming = shim.introdb.is_claimed(key)
                 || shim.skipdb.is_claimed(key)
+                || shim.introdb.warm_attempted(key)
+                || shim.skipdb.warm_attempted_any(key)
                 || shim.introdb.get(key).is_some()
                 || shim.skipdb.get(key).is_some();
             if warming {
@@ -25996,8 +26352,20 @@ mod trailer_tests {
         shim.insert_resolved((rk, marker.clone()), "http://127.0.0.1:9/stream".to_string());
         let entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let entered = entries.clone();
-        shim.probes.set_prober(Arc::new(move |_url: &str, _deadline| {
-            entered.fetch_add(1, Ordering::SeqCst);
+        let probed_urls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let probed_urls_in = Arc::clone(&probed_urls);
+        shim.probes.set_prober(Arc::new(move |url: &str, _deadline| {
+            // Count only ENGINE pulls (the invariant: detail dials, never pulls
+            // payload). A direct-stream leading pre-probe (spawn_preprobe) is
+            // legitimate detail behaviour and races the stream slot landing —
+            // counting it made this assertion scheduling-dependent.
+            if url == "http://127.0.0.1:9/stream" {
+                entered.fetch_add(1, Ordering::SeqCst);
+            }
+            probed_urls_in
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(url.to_string());
             Ok(ok_probe("mkv", "h264"))
         }));
 
@@ -26005,7 +26373,12 @@ mod trailer_tests {
         // Give any (hypothetical) pull thread ample time to enter the prober.
         for _ in 0..30 {
             std::thread::sleep(Duration::from_millis(10));
-            assert_eq!(entries.load(Ordering::SeqCst), 0, "the detail read pulled through the engine");
+            assert_eq!(
+                entries.load(Ordering::SeqCst),
+                0,
+                "the detail read pulled through the engine; probed urls: {:?}",
+                probed_urls.lock().unwrap_or_else(|e| e.into_inner())
+            );
         }
         assert_eq!(
             shim.torrent_warm_state.torrent_warm_spawns.load(Ordering::Relaxed),
