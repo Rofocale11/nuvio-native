@@ -512,6 +512,9 @@ impl AltSourcesScreen {
             delay_ms,
             reply: crate::registry::NuvioReply { to: fx.from(), request: req },
             retry,
+            // Fork Nuvio: the picker poll carries no playing-file duration; only the
+            // player's background poll parses late markers against one.
+            duration_ms: 0,
         })));
     }
 

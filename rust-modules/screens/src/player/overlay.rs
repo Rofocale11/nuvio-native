@@ -523,6 +523,9 @@ impl PlayerOverlayScreen {
             delay_ms,
             reply: NuvioReply { to: fx.from(), request: req },
             retry,
+            // Fork Nuvio: the menu poll carries no duration; the player screen's own
+            // background poll is the one that appends late markers/sidecars.
+            duration_ms: 0,
         })));
     }
 
@@ -613,6 +616,8 @@ impl PlayerOverlayScreen {
                         let (sid, rk, delay_ms, req, retry) = p.nuvio_arm_retry_request(plx_media::route::cur_sid(ps), &rk);
                         fx.push(Fx::App(AppFx::Nuvio(NuvioReq::Streams {
                             sid, rk, delay_ms, retry,
+                            // Fork Nuvio: duration 0 — see `request_nuvio_streams`.
+                            duration_ms: 0,
                             reply: NuvioReply { to: fx.from(), request: req },
                         })));
                     }

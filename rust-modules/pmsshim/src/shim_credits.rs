@@ -2,10 +2,11 @@
 //!
 //! Addons and debrid links carry no intro/credits markers, and most scene rips have no named
 //! chapters. SkipDB publishes crowd-sourced `outro` segments by IMDb id with a confidence and a
-//! duration-match grade; we read it best-effort on the play read under the shared 3 s marker
-//! deadline, in parallel with IntroDB (a timeout is no answer, never a playback block past the
-//! deadline, and never cached — only a definitive HTTP 200 settles in memory for the life of
-//! the process). A chapter from the file always wins (see
+//! duration-match grade; we warm it best-effort in the background off the paint path
+//! (a timeout is no answer and never cached — only a definitive HTTP 200 settles in
+//! memory for the life of the process), and the play read itself is cache-only: a
+//! still-warming answer is appended to the playing item by the player's poll. A
+//! chapter from the file always wins (see
 //! [`crate::shim_probe::credits_marker`]); this is only the fallback.
 //!
 //! The read is public and credential-free. Nothing here writes to an account, and a failure is a
@@ -21,17 +22,19 @@ use std::time::{Duration, Instant};
 /// miss — just as valuable as a hit, because it keeps a title no one has submitted from
 /// being looked up on every metadata read. The body is stored unparsed: outro
 /// acceptance is duration-relative, and a background warm only knows a guessed
-/// duration, so the play read parses the stored body under the probed file's real
+/// duration, so readers parse the stored body under the probed file's real
 /// duration. Fetches are single-flighted through `flight`: a background warm leads,
-/// and the play read joins that turn within its marker deadline instead of
-/// duplicating the GET.
+/// and a bounded caller joins that turn within its budget instead of duplicating
+/// the GET (the play read itself is cache-only and never joins).
 #[derive(Clone, Default)]
 pub struct CreditsCache {
     answers: Arc<Mutex<HashMap<String, Option<Vec<u8>>>>>,
-    /// Keys a background warm already asked and got a definitive empty (404) for:
-    /// remembered for the session so poll repeats and detail re-opens do not re-fire
-    /// the GET — without settling a miss, which only the play read may do.
-    attempted: Arc<Mutex<HashSet<String>>>,
+    /// `(key, duration_ms)` pairs a background warm already asked and got a
+    /// definitive empty (404) for, at that duration: the SkipDB URL carries the
+    /// duration, so a 404 earned under a guessed detail duration must not suppress
+    /// the one re-ask under the probed file duration. Remembered for the session so
+    /// poll repeats at the same duration do not re-fire the GET.
+    attempted: Arc<Mutex<HashSet<(String, i64)>>>,
     flight: Arc<Flight>,
 }
 
@@ -47,18 +50,33 @@ impl CreditsCache {
         self.get(key).map(|raw| raw.and_then(|body| parse_outro(&body, duration_ms)))
     }
 
-    /// Whether a background warm already earned a definitive empty for `key` this
-    /// session (see `attempted`): spawners skip re-firing the GET.
-    pub fn warm_attempted(&self, key: &str) -> bool {
-        self.attempted.lock().unwrap_or_else(|e| e.into_inner()).contains(key)
+    /// Whether a background warm already earned a definitive empty for `key` at
+    /// `duration_ms` this session (see `attempted`): spawners skip re-firing the
+    /// GET at that duration; a different duration (the probed file's, at play)
+    /// re-asks once.
+    pub fn warm_attempted(&self, key: &str, duration_ms: i64) -> bool {
+        self.attempted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(key.to_string(), duration_ms))
     }
 
-    fn mark_warm_attempted(&self, key: &str) {
+    /// Whether a warm was attempted for `key` at ANY duration (test spin-polls and
+    /// other duration-blind checks; spawners use [`warm_attempted`](Self::warm_attempted)).
+    pub fn warm_attempted_any(&self, key: &str) -> bool {
+        self.attempted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(k, _)| k == key)
+    }
+
+    fn mark_warm_attempted(&self, key: &str, duration_ms: i64) {
         let mut a = self.attempted.lock().unwrap_or_else(|e| e.into_inner());
         if a.len() > 512 {
             a.clear();
         }
-        a.insert(key.to_string());
+        a.insert((key.to_string(), duration_ms));
     }
 
     /// Whether a fetch for `key` is currently in flight (a background warm), so a
@@ -87,15 +105,12 @@ impl CreditsCache {
         self.insert(key, value.map(|o| outro_body(o)));
     }
 
-    /// The one fetch path (there is no async warm anymore): block once for the bounded
-    /// GET. A definitive answer (HTTP 200, hit or no-outro) is stored — a no-outro is a
-    /// settled miss worth keeping. A transport failure or timeout stores NOTHING: a
-    /// leg can still time out inside the shared marker deadline, and one slow
-    /// handshake must not poison this title for the whole session — the next play
-    /// retries with a fresh budget. Used on the play read under the shared marker
-    /// deadline, so a cold key publishes its credits outro on the SAME read — the old
-    /// async warm answered after the player had already read its markers, losing the
-    /// button for that whole playback.
+    /// The one bounded fetch path: block once for the GET inside `budget_ms`. A
+    /// definitive answer (HTTP 200, hit or no-outro) is stored — a no-outro is a
+    /// settled miss worth keeping. A transport failure or timeout stores NOTHING, so
+    /// one slow handshake must not poison this title for the whole session — the next
+    /// caller retries with a fresh budget. The production play read passes budget 0
+    /// (cache-only) and never calls this; it remains for bounded callers and tests.
     pub fn warm_sync_bounded(
         &self,
         key: String,
@@ -107,10 +122,10 @@ impl CreditsCache {
     }
 
     /// [`warm_sync_bounded`](Self::warm_sync_bounded) for the background warm (detail
-    /// open / episode click, off the paint path): the same single-flight fetch the
-    /// play read joins. The raw 200 body is stored unparsed (parsing happens at play
-    /// under the probed duration), but a definitive EMPTY (404) is only remembered
-    /// in `attempted` for the session, never settled as a miss by the warm.
+    /// open / episode click, off the paint path): the same single-flight fetch.
+    /// The raw 200 body is stored unparsed (parsing happens at play under the probed
+    /// duration), but a definitive EMPTY (404) is only remembered in `attempted`
+    /// for that duration, never settled as a miss by the warm.
     pub fn warm_background_bounded(
         &self,
         key: String,
@@ -158,7 +173,7 @@ impl CreditsCache {
                 if settle_empty {
                     self.insert(key.to_string(), None);
                 } else {
-                    self.mark_warm_attempted(key);
+                    self.mark_warm_attempted(key, duration_ms);
                 }
                 None
             }
@@ -224,10 +239,10 @@ impl CreditsCache {
     }
 }
 
-/// Cache-first bounded lookup shared by the play read's synchronous path and its
-/// detached parallel warm thread: a cache hit returns at once, a zero budget
-/// fetches nothing, otherwise one bounded GET whose definitive answer settles in
-/// the cache (see [`CreditsCache::warm_sync_bounded`]).
+/// Cache-first bounded lookup: a cache hit returns at once, a zero budget (the
+/// play read's cache-only path) fetches nothing, otherwise one bounded GET whose
+/// definitive answer settles in the cache (see
+/// [`CreditsCache::warm_sync_bounded`]).
 pub fn lookup(
     cache: &CreditsCache,
     key: String,
@@ -461,7 +476,8 @@ mod tests {
             None
         );
         assert!(cache.get(&key).is_none(), "a background empty stays cold for the play read");
-        assert!(cache.warm_attempted(&key), "but is remembered, so spawners do not re-fire it");
+        assert!(cache.warm_attempted(&key, 3_500_000), "but is remembered, so spawners do not re-fire it");
+        assert!(!cache.warm_attempted(&key, 3_600_000), "a different duration re-asks once");
         assert_eq!(
             cache.warm_bounded_with(key.clone(), "http://unused".into(), 3_500_000, 3_000, true, empty),
             None
@@ -594,6 +610,6 @@ mod tests {
             None
         );
         assert!(cache.get(&key).is_none(), "a background 404 settles no miss");
-        assert!(cache.warm_attempted(&key), "but is remembered for the session");
+        assert!(cache.warm_attempted(&key, 3_500_000), "but is remembered for the session");
     }
 }

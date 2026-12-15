@@ -238,6 +238,11 @@ pub enum MetadataCmd {
     /// leaf — and lands only on the same `(sid, rk)`. A stream that is the SAME subtitle as one
     /// already listed (`Stream::same_subtitle`, under a new id) replaces it rather than joining it.
     AppendPlayingSub { sid: ServerId, rk: String, stream: crate::metadata::Stream },
+    // Fork Nuvio: crowd markers that landed after the play read (the decision is
+    // cache-only now) are appended to the PLAYING item by the player's background
+    // poll — add-only per kind, so a file chapter's own times are never overwritten
+    // by crowd times. Lands only on `(sid, rk)`.
+    AppendPlayingMarkers { sid: ServerId, rk: String, markers: Vec<plx_plex::plex::nuvio::StreamMarker> },
     /// A track pick made BEFORE playback (the Audio & Subtitles panel, #1532) was taken by the
     /// server: held as the store's [`crate::metadata::PreplayPick`] for `(sid, rk)`'s file (every write
     /// of the picks goes through `metadata::pick_step`).

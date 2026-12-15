@@ -4088,9 +4088,9 @@ impl Bridge<'_> {
         let spawned = match request {
             // Fork Nuvio: `retry` bypasses the shim's fault backoff for an explicit viewer
             // Retry; an ordinary poll leaves the cached slot alone.
-            NuvioReq::Streams { sid, rk, delay_ms, retry, .. } => plx_base::task::spawn("nuvio-stream-list", move || {
+            NuvioReq::Streams { sid, rk, delay_ms, retry, duration_ms, .. } => plx_base::task::spawn("nuvio-stream-list", move || {
                 if delay_ms > 0 { std::thread::sleep(std::time::Duration::from_millis(delay_ms as u64)); }
-                let list = plx_plex::plex::client_for(sid).and_then(|c| c.nuvio_streams(&rk, retry));
+                let list = plx_plex::plex::client_for(sid).and_then(|c| c.nuvio_streams(&rk, retry, duration_ms));
                 emit(NuvioResult::Streams(list));
             }),
             NuvioReq::Select { sid, rk, index, .. } => plx_base::task::spawn("nuvio-stream-select", move || {

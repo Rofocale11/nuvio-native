@@ -42,6 +42,8 @@ use plx_ui::frame::Budget;
 use plx_machine::machine::{
     By, Canon, Cx, Edge, Effects, EntryId, Fx, FocusKey, GroupId, Handled, InputKind, InstanceId,
     LogicalState, Machine, Host,
+    // Fork Nuvio: RequestId patterns the background poll's addressed answer.
+    RequestId,
 };
 use plx_ui::cards::{CardEvent, CardSource, SectionFrame};
 use plx_ui::geom::IndexElem;
@@ -220,6 +222,19 @@ pub struct PlayerScreen {
     /// named phases stepped by keys and the frame ([`zap::Live`]). Idle on every VOD playback, which draws and
     /// answers nothing from it.
     live: zap::Live,
+    // Fork Nuvio: the background late-data poll (see `nuvio_poll_tick`): the decision
+    // read is cache-only now, so sidecars/markers still warming at the click land in
+    // the playing item through addressed `/nuvio/streams` answers instead of holding
+    // the open. Request id fences the answer; `nuvio_poll_rk` re-arms per item.
+    nuvio_poll_req: u32,
+    nuvio_poll_pending: bool,
+    nuvio_poll_attempts: u32,
+    nuvio_poll_done: bool,
+    nuvio_poll_rk: String,
+    // Fork Nuvio: the sid the in-flight ask was armed under, fenced at landing
+    // alongside the rk (a server switch mid-flight must not append cross-server).
+    nuvio_poll_sid: Option<plx_plex::plex::ServerId>,
+    nuvio_poll_auto_sub_done: bool,
 }
 
 impl PlayerScreen {
@@ -253,6 +268,13 @@ impl PlayerScreen {
             model: HudModel::default(),
             compiled,
             live: zap::Live::default(),
+            nuvio_poll_req: 0,
+            nuvio_poll_pending: false,
+            nuvio_poll_attempts: 0,
+            nuvio_poll_done: false,
+            nuvio_poll_rk: String::new(),
+            nuvio_poll_sid: None,
+            nuvio_poll_auto_sub_done: false,
         }
     }
 
@@ -1035,7 +1057,18 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 }
                 Handled::Yes
             }
+            // Fork Nuvio: the background late-data poll's addressed answer (see
+            // `nuvio_poll_tick`): appends late sidecars/markers to the playing item.
+            ScreenEvent::Async(RequestId(req), AppMsg::Nuvio(crate::registry::NuvioResult::Streams(list)))
+                if *req == self.nuvio_poll_req && self.nuvio_poll_pending =>
+            {
+                self.nuvio_poll_land(cx, fx, list.clone());
+                Handled::Yes
+            }
             ScreenEvent::Tick(tick) => {
+                // Fork Nuvio: arm the background late-data poll (a no-op until the
+                // playing item is known, and once every leg has settled).
+                self.nuvio_poll_tick(cx, fx);
                 if self.hud.nav.focus == GROUP_ROW && !self.row_enabled(self.hud.nav.btn) {
                     self.hud.nav.btn = self.row_primary();
                     Self::repair_focus(fx, GROUP_ROW);
@@ -2424,6 +2457,199 @@ impl PlayerScreen {
         match held {
             Some(card) => shelf.on_held(ev, cx, &src, fx, card),
             None => shelf.on(ev, cx, &src, fx),
+        }
+    }
+
+    // Fork Nuvio: the background late-data poll. The decision read is cache-only for
+    // sidecars and crowd markers (detail warmed them in the background), so anything
+    // still in flight at the click lands here instead of holding the open: each Tick
+    // arms one addressed `/nuvio/streams` ask while the playing item is known,
+    // answers append sidecars/markers to the playing item (auto-selecting the
+    // shim's picked sidecar once, only while no subtitle choice stands), and the
+    // poll stops when the shim reports streams, subtitles and markers all settled.
+    fn nuvio_poll_tick<H: PlayerLike + crate::registry::MetadataLike>(
+        &mut self,
+        cx: &Cx<'_, H>,
+        fx: &mut Effects<'_, H>,
+    ) {
+        let ps = H::session(cx);
+        // Live channels have no shim stream slot to poll.
+        if plx_media::route::is_live(ps) {
+            return;
+        }
+        let sid = plx_media::route::cur_sid(ps);
+        let rk = plx_media::route::cur_rk(ps);
+        if rk.is_empty() {
+            return;
+        }
+        let meta = H::metadata(cx);
+        let Some(item) = meta.playing() else { return };
+        if !plx_plex::plex::same_item((item.sid, &item.rk), (sid, &rk)) {
+            return;
+        }
+        let duration_ms = item.duration_ms.map_or(0, |d| d as i64);
+        if rk != self.nuvio_poll_rk {
+            self.nuvio_poll_rk = rk.clone();
+            self.nuvio_poll_sid = None;
+            self.nuvio_poll_attempts = 0;
+            self.nuvio_poll_done = false;
+            self.nuvio_poll_auto_sub_done = false;
+        }
+        if self.nuvio_poll_pending || self.nuvio_poll_done {
+            return;
+        }
+        // Bounded poll: a leg that never settles (a warm that keeps failing
+        // transport, a shim that never reports complete) must not spawn a worker
+        // twice a second for the whole playback. 16 asks with backoff to a 4 s
+        // worker delay covers the addons' settling window amply.
+        if self.nuvio_poll_attempts >= 16 {
+            self.nuvio_poll_done = true;
+            return;
+        }
+        self.nuvio_poll_attempts += 1;
+        self.nuvio_poll_req = self.nuvio_poll_req.wrapping_add(1).max(1);
+        self.nuvio_poll_pending = true;
+        self.nuvio_poll_sid = Some(sid);
+        let delay_ms = match self.nuvio_poll_attempts {
+            1 => 0,
+            2 => 500,
+            3 => 1_000,
+            4 => 2_000,
+            _ => 4_000,
+        };
+        fx.push(Fx::App(AppFx::Nuvio(crate::registry::NuvioReq::Streams {
+            sid,
+            rk,
+            delay_ms,
+            duration_ms,
+            reply: crate::registry::NuvioReply { to: fx.from(), request: self.nuvio_poll_req },
+            retry: false,
+        })));
+    }
+
+    // Fork Nuvio: one background-poll answer (see `nuvio_poll_tick`): append its
+    // late sidecars and crowd markers to the playing item, auto-select the shim's
+    // picked sidecar only while the session still has no subtitle choice standing
+    // (an un-memorized commit; ForcedOnly commits as forced-only, never as a Track
+    // pick, and Off never auto-selects), and stop when every leg reports settled.
+    // A refused read only clears the in-flight flag: the next Tick re-arms (bounded
+    // by the attempt cap), so a transient refusal cannot latch the poll off.
+    fn nuvio_poll_land<H: PlayerLike + crate::registry::MetadataLike>(
+        &mut self,
+        cx: &Cx<'_, H>,
+        fx: &mut Effects<'_, H>,
+        list: Option<plx_plex::plex::nuvio::StreamList>,
+    ) {
+        self.nuvio_poll_pending = false;
+        let Some(list) = list else {
+            return;
+        };
+        let ps = H::session(cx);
+        let sid = plx_media::route::cur_sid(ps);
+        let rk = plx_media::route::cur_rk(ps);
+        if rk != self.nuvio_poll_rk || self.nuvio_poll_sid.is_some_and(|armed| armed != sid) {
+            // The item (or server) changed under the poll: re-arm for the new one
+            // next Tick, appending nothing from the stale answer.
+            self.nuvio_poll_rk = rk;
+            self.nuvio_poll_sid = None;
+            self.nuvio_poll_attempts = 0;
+            self.nuvio_poll_done = false;
+            self.nuvio_poll_auto_sub_done = false;
+            return;
+        }
+        if !list.markers.is_empty() {
+            let markers = list.markers.clone();
+            fx.push(Fx::App(AppFx::Store(
+                plx_data::stores::StoreId::Metadata,
+                plx_data::stores::StoreCmd::Metadata(
+                    plx_data::stores::metadata::MetadataCmd::AppendPlayingMarkers {
+                        sid,
+                        rk: rk.clone(),
+                        markers,
+                    },
+                ),
+            )));
+        }
+        let sub_mode = plx_media::route::cur_sub_mode(ps);
+        let mut auto_commit = None;
+        if !list.subtitles.is_empty() {
+            let meta = H::metadata(cx);
+            let item = meta
+                .playing()
+                .filter(|it| plx_plex::plex::same_item((it.sid, &it.rk), (sid, &rk)))
+                .cloned();
+            if let Some(item) = item {
+                let mut probe_item = item;
+                for sub in &list.subtitles {
+                    let stream = plx_data::metadata::Stream {
+                        id: sub.id,
+                        lang: sub.lang.clone(),
+                        lang_code: sub.lang.clone(),
+                        codec: sub
+                            .codec
+                            .clone()
+                            .filter(|c| !c.is_empty())
+                            .unwrap_or_else(|| "srt".into()),
+                        title: sub.title.clone().unwrap_or_default(),
+                        external: true,
+                        key: sub
+                            .key
+                            .clone()
+                            .filter(|k| !k.is_empty())
+                            .unwrap_or_else(|| format!("/library/streams/{}.srt", sub.id)),
+                        selected: sub.selected,
+                        default: sub.selected,
+                        ..Default::default()
+                    };
+                    fx.push(Fx::App(AppFx::Store(
+                        plx_data::stores::StoreId::Metadata,
+                        plx_data::stores::StoreCmd::Metadata(
+                            plx_data::stores::metadata::MetadataCmd::AppendPlayingSub {
+                                sid,
+                                rk: rk.clone(),
+                                stream: stream.clone(),
+                            },
+                        ),
+                    )));
+                    probe_item.subs.push(stream);
+                    if sub.selected && auto_commit.is_none() {
+                        auto_commit =
+                            plx_appkit::track_menu::TrackCommit::subtitle_for_stream_id(
+                                &probe_item,
+                                sub.id,
+                            )
+                            .map(|commit| match commit {
+                                // A ForcedOnly session takes its late pick as forced-only,
+                                // never as a Track pick (which would convert the mode).
+                                plx_appkit::track_menu::TrackCommit::Subtitle {
+                                    render_ordinal,
+                                    stream_id,
+                                    ..
+                                } if sub_mode == plx_media::route::SubMode::ForcedOnly => {
+                                    plx_appkit::track_menu::TrackCommit::SubtitleForcedOnly {
+                                        render_ordinal,
+                                        stream_id,
+                                        lang: sub.lang.clone(),
+                                        changed: true,
+                                    }
+                                }
+                                other => other,
+                            });
+                    }
+                }
+            }
+        }
+        if let Some(commit) = auto_commit {
+            if !self.nuvio_poll_auto_sub_done
+                && plx_media::route::cur_sub_sid(ps) == 0
+                && sub_mode != plx_media::route::SubMode::Off
+            {
+                self.nuvio_poll_auto_sub_done = true;
+                fx.push(Fx::App(AppFx::Player(PlayerReq::CommitTrack(commit))));
+            }
+        }
+        if list.complete && list.subtitles_complete && list.markers_complete {
+            self.nuvio_poll_done = true;
         }
     }
 
@@ -6471,6 +6697,157 @@ mod repair_confirmation_tests {
         }
         out.into_iter().filter_map(|e| match e.fx { Fx::App(AppFx::Player(req)) => Some(req), _ => None }).collect()
     }
+    // Fork Nuvio: the background late-data poll arms on Tick once the playing item
+    // is known, does not re-arm while its ask is in flight, and its answer appends
+    // the late markers/sidecar (auto-selecting the shim's pick while no subtitle
+    // choice stands) before reporting settled.
+    #[test]
+    fn background_poll_arms_on_tick_and_appends_late_data() {
+        use crate::registry::{AppFx, NuvioReq, NuvioResult};
+        use plx_data::stores::metadata::MetadataCmd;
+        use plx_data::stores::{StoreCmd, StoreId};
+        let _guard = plx_base::testlock::serial();
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        let sid = plx_media::route::cur_sid(&ps);
+        plx_media::route::seed_queue_for_test(
+            &mut ps,
+            "42",
+            vec![plx_plex::plex::QueueRow { item_id: 42, sid, rk: "42".into(), kind: "movie".into(), ..Default::default() }],
+            None,
+        );
+        assert!(test_store().run(MetadataCmd::InstallPlaying(Some(plx_data::metadata::PlayingItem {
+            sid, rk: "42".into(), show_rk: String::new(), kind: "movie".into(),
+            duration_ms: Some(9_000_000), audio: Vec::new(), subs: Vec::new(),
+            video_fps: 0.0, width: 0, height: 0, bitrate: 0, video_kbps: 0,
+            dovi: Default::default(), markers: Vec::new(), chapters: Vec::new(),
+            cast: Vec::new(), hdr: false, sub_choice: Default::default(), versions: Vec::new(),
+        }))));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        let step_all = |page: &mut PlayerScreen, ev: ScreenEvent<TestHost>| {
+            super::overlay_tests::publish_presentation_fixture(
+                super::overlay_tests::presentation_fixture(&ps),
+            );
+            let mut out = Vec::new();
+            let mut present = plx_machine::present::Present::new();
+            page.step(
+                &ev,
+                &context(&ps, None),
+                &mut Effects::new(&mut out, MachineId::Instance(InstanceId(1)), &mut present),
+            );
+            out.into_iter().map(|e| e.fx).collect::<Vec<_>>()
+        };
+        let tick = |ms: u32| ScreenEvent::Tick(Tick { ms, dt_us: 16_000 });
+        let fx = step_all(&mut page, tick(1_000));
+        assert!(page.nuvio_poll_pending, "the Tick armed the poll");
+        assert!(
+            fx.iter().any(|f| matches!(
+                f,
+                Fx::App(AppFx::Nuvio(NuvioReq::Streams {
+                    rk, duration_ms: 9_000_000, retry: false, ..
+                })) if rk == "42"
+            )),
+            "first ask carries the item and its probed duration"
+        );
+        let fx = step_all(&mut page, tick(1_016));
+        assert!(
+            !fx.iter().any(|f| matches!(f, Fx::App(AppFx::Nuvio(NuvioReq::Streams { .. })))),
+            "no second ask while the first is in flight"
+        );
+        let list = plx_plex::plex::nuvio::StreamList {
+            complete: true,
+            subtitles_complete: true,
+            markers_complete: false,
+            markers: vec![plx_plex::plex::nuvio::StreamMarker {
+                kind: "intro".into(),
+                start_time_offset: 0,
+                end_time_offset: 60_000,
+                is_final: false,
+            }],
+            subtitles: vec![plx_plex::plex::nuvio::StreamSubtitle {
+                id: 9001,
+                lang: "en".into(),
+                title: Some("English".into()),
+                selected: true,
+                key: Some("/library/streams/9001.srt".into()),
+                codec: Some("srt".into()),
+            }],
+            ..Default::default()
+        };
+        let req = page.nuvio_poll_req;
+        let fx = step_all(
+            &mut page,
+            ScreenEvent::Async(RequestId(req), AppMsg::Nuvio(NuvioResult::Streams(Some(list)))),
+        );
+        assert!(!page.nuvio_poll_done, "markers still settling: the poll continues");
+        assert!(
+            fx.iter().any(|f| matches!(
+                f,
+                Fx::App(AppFx::Store(
+                    StoreId::Metadata,
+                    StoreCmd::Metadata(MetadataCmd::AppendPlayingMarkers { rk, .. })
+                )) if rk == "42"
+            )),
+            "late markers append"
+        );
+        assert!(
+            fx.iter().any(|f| matches!(
+                f,
+                Fx::App(AppFx::Store(
+                    StoreId::Metadata,
+                    StoreCmd::Metadata(MetadataCmd::AppendPlayingSub { stream, .. })
+                )) if stream.id == 9001
+            )),
+            "the late sidecar appends"
+        );
+        assert!(
+            fx.iter().any(|f| matches!(
+                f,
+                Fx::App(AppFx::Player(PlayerReq::CommitTrack(
+                    plx_appkit::track_menu::TrackCommit::Subtitle { stream_id: 9001, memo: None, .. }
+                )))
+            )),
+            "the shim's pick auto-selects while no subtitle choice stands"
+        );
+        // An incomplete answer re-arms on the next Tick with backoff, and a refused
+        // read only clears the in-flight flag — neither stops the poll (the attempt
+        // cap in `nuvio_poll_tick` bounds a leg that never settles).
+        let fx = step_all(&mut page, tick(2_000));
+        assert!(
+            fx.iter().any(|f| matches!(
+                f,
+                Fx::App(AppFx::Nuvio(NuvioReq::Streams { delay_ms: 500, .. }))
+            )),
+            "the second ask backs off"
+        );
+        let req = page.nuvio_poll_req;
+        let _ = step_all(
+            &mut page,
+            ScreenEvent::Async(RequestId(req), AppMsg::Nuvio(NuvioResult::Streams(None))),
+        );
+        assert!(!page.nuvio_poll_done && !page.nuvio_poll_pending, "a refused read re-arms");
+        let fx = step_all(&mut page, tick(3_000));
+        assert!(
+            fx.iter().any(|f| matches!(f, Fx::App(AppFx::Nuvio(NuvioReq::Streams { .. })))),
+            "the poll asks again after the refusal"
+        );
+        let req = page.nuvio_poll_req;
+        let settled = plx_plex::plex::nuvio::StreamList {
+            complete: true,
+            subtitles_complete: true,
+            markers_complete: true,
+            ..Default::default()
+        };
+        let _ = step_all(
+            &mut page,
+            ScreenEvent::Async(
+                RequestId(req),
+                AppMsg::Nuvio(NuvioResult::Streams(Some(settled))),
+            ),
+        );
+        assert!(page.nuvio_poll_done, "every leg settled: the poll stops");
+        let _ = test_store().run(MetadataCmd::InstallPlaying(None));
+    }
+
     fn key_event(sym: u32, wcode: u32) -> ScreenEvent<TestHost> {
         ScreenEvent::Input(InputEvent { kind: InputKind::Key { key: plx_machine::machine::Key::Other, sym, wcode, edge: Edge::Down, at_edge: false }, at: Tick::default(), source: Source::Sdl })
     }

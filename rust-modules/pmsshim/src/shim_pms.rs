@@ -7490,17 +7490,13 @@ impl Shim {
         }
     }
 
-    /// SkipDB's outro from the cache, or — on the play read only — one bounded
-    /// synchronous lookup under the caller's remaining marker deadline. The deadline is
-    /// SHARED with IntroDB (3 s wall total, owned by the caller) but the two lookups run
-    /// IN PARALLEL (see the play-read marker block below): each gets the full remaining
-    /// budget as its own ceiling, and the read pays the slower of the two, not the sum.
+    /// SkipDB's outro from the cache, fetching under the caller's budget when one is
+    /// given. The play read passes budget 0 (cache only — a miss is appended live by
+    /// the player's poll once the background warm lands, instead of holding the open).
     /// A spent budget skips the fetch entirely WITHOUT caching a miss it did not earn
     /// (the next play gets a fresh budget). A fetch that times out or fails in transport
     /// likewise caches nothing — only a definitive HTTP 200 settles (see
     /// `CreditsCache::warm_sync_bounded`).
-    /// (The old async warm answered after the player had read its markers, losing the
-    /// credits button for that whole playback; sync-under-budget publishes it this read.)
     fn skipdb_credits(
         &self,
         ident: &Ident,
@@ -7546,19 +7542,15 @@ impl Shim {
     /// IntroDB answer from cache, or start ONE lookup for the kinds the file's chapters
     /// did not supply.
     ///
-    /// The play-path rule: the caller is a decision/play read
-    /// (`probe_index.is_some()`), which blocks once on the bounded GET so THIS read
-    /// already carries the marker (recap/intro/outro) — a playing item's markers are
-    /// read once, and the async ordering once left them empty. `budget_ms` is the
-    /// caller's remaining share of the shared 3 s marker WALL deadline (SkipDB runs in
-    /// parallel against the same deadline — see the play-read marker block below); zero
-    /// skips the fetch without caching a miss. A background warm may already lead this
-    /// key (movie detail open / episode click — see
-    /// [`warm_markers_background`](Self::warm_markers_background)): the bounded fetch
-    /// then JOINS that flight inside the same budget instead of duplicating the GET.
-    /// Cache hits and key-less titles log nothing: the per-call lines were pure volume
-    /// on a step that runs per detail open. The one cold-key `warming` line and
-    /// `fetch`'s own outcome line remain.
+    /// The play-path rule: the decision/play read passes budget 0 — cache hits only,
+    /// never a network leg — so a still-warming answer cannot hold the open; it lands
+    /// in the playing item through the player's streams poll instead. A positive
+    /// budget joins/starts the bounded fetch (the caches' single-flight claim keeps a
+    /// background warm — movie detail open / episode click, see
+    /// [`warm_markers_background`](Self::warm_markers_background) — from duplicating
+    /// the GET). Cache hits and key-less titles log nothing: the per-call lines were
+    /// pure volume on a step that runs per detail open. The one cold-key `warming`
+    /// line and `fetch`'s own outcome line remain.
     fn introdb_segments(
         &self,
         ident: &Ident,
@@ -7580,10 +7572,10 @@ impl Shim {
     /// Start the background IntroDB+SkipDB warm for one playable item — detached, so
     /// the read that triggers it (a movie/hero-episode detail open, or the episode
     /// click that opens the source picker) never waits on the network. The play
-    /// read later finds the stored body (parsed under the probed duration), or joins
-    /// the in-flight fetch inside its marker deadline (see `warm_bounded_with` in
-    /// the marker caches); a play with no prior warm (Continue Watching straight to
-    /// the player on a cold process) still sync-fetches under that same deadline.
+    /// read later finds the stored body (parsed under the probed duration) or reads
+    /// cache-only and lets the player's poll append the answer when it lands; a play
+    /// with no prior warm (Continue Watching straight to the player on a cold
+    /// process) kicks this same background warm instead of fetching inline.
     ///
     /// Claims are taken SYNCHRONOUSLY here (`try_claim_owned`): a repeat call (picker
     /// polls, detail re-opens) sees the key claimed/settled/warm-attempted and spawns
@@ -7614,7 +7606,7 @@ impl Shim {
         let skip = self
             .skipdb_target(ident, duration_ms)
             .filter(|(key, _)| {
-                self.skipdb.get(key).is_none() && !self.skipdb.warm_attempted(key)
+                self.skipdb.get(key).is_none() && !self.skipdb.warm_attempted(key, duration_ms)
             })
             .and_then(|(key, url)| self.skipdb.try_claim_owned(&key).map(|c| (c, key, url)));
         if intro.is_none() && skip.is_none() {
@@ -7628,9 +7620,8 @@ impl Shim {
             .spawn(move || {
                 let _guard = guard;
                 // Each leg gets its own 3 s ceiling, sequentially on this detached
-                // thread; the play read joins whichever leg it needs inside its own
-                // shared deadline. The claims move with the thread and release only
-                // after their bodies are stored.
+                // thread. The claims move with the thread and release only after
+                // their bodies are stored.
                 if let Some((claim, key, url)) = intro {
                     introdb.warm_background_with_claim(claim, key, url, duration_ms, 3_000);
                 }
@@ -7649,7 +7640,7 @@ impl Shim {
     /// skip even the `row()` duration lookup. Key computation needs only the ident
     /// (an IMDb join; `tt` episodes resolve locally, `tmdb:` joins hit the cached
     /// external-ids map).
-    fn marker_warm_pending(&self, ident: &Ident) -> bool {
+    fn marker_warm_pending(&self, ident: &Ident, duration_ms: i64) -> bool {
         let Some((imdb, season, episode)) = self.skipdb_key(ident) else {
             return false;
         };
@@ -7660,27 +7651,69 @@ impl Shim {
             && !self.introdb.warm_attempted(&key))
             || (self.skipdb.get(&key).is_none()
                 && !self.skipdb.is_claimed(&key)
-                && !self.skipdb.warm_attempted(&key))
+                && !self.skipdb.warm_attempted(&key, duration_ms))
     }
 
-    /// Whether IntroDB's CACHED answer already carries an outro — no network leg, no
-    /// key guessing beyond the guards `introdb_segments` applies. The play-read marker
-    /// block spawns its parallel SkipDB thread only when this is false: a cached
-    /// IntroDB outro settles the credits question without spending a second lookup.
-    fn introdb_cached_outro(&self, ident: &Ident, duration_ms: i64) -> bool {
-        if duration_ms <= 0 {
-            return false;
+    /// The crowd markers the caches can already answer, in the play row's shape, plus
+    /// whether both legs have settled (a settled empty counts: nothing more is coming).
+    /// Cache-only by construction (budget-0 reads): this is the `/nuvio/streams` poll's
+    /// late-marker answer, so it must never wait on the network either. Preference order
+    /// matches the play read: recap, intro, then credits (IntroDB's outro over SkipDB's).
+    fn cached_markers(&self, ident: &Ident, duration_ms: i64) -> (Vec<Value>, bool) {
+        let mut markers = Vec::new();
+        let intro_target = self.introdb_target(ident, duration_ms);
+        let skip_target = self.skipdb_target(ident, duration_ms);
+        if intro_target.is_none() && skip_target.is_none() {
+            // No duration or no IMDb join key: no lookup will ever run for this title.
+            return (markers, true);
         }
-        if matches!(ident, Ident::Title { type_, .. } if is_series(type_)) {
-            return false;
+        let seg = self.introdb_segments(ident, duration_ms, 0);
+        let mut outro: Option<(i64, i64)> = None;
+        if let Some(seg) = &seg {
+            if let Some((start, end)) = seg.recap {
+                markers.push(json!({
+                    "id": 0, "type": "recap",
+                    "startTimeOffset": start, "endTimeOffset": end,
+                    "final": false, "Attributes": {"id": 0, "version": 1}
+                }));
+            }
+            if let Some((start, end)) = seg.intro {
+                markers.push(json!({
+                    "id": 0, "type": "intro",
+                    "startTimeOffset": start, "endTimeOffset": end,
+                    "final": false, "Attributes": {"id": 0, "version": 1}
+                }));
+            }
+            outro = seg.outro;
         }
-        let Some((imdb, season, episode)) = self.skipdb_key(ident) else {
-            return false;
+        if outro.is_none() {
+            outro = self.skipdb_credits(ident, duration_ms, 0);
+        }
+        if let Some((start, end)) = outro {
+            markers.push(json!({
+                "id": 0, "type": "credits",
+                "startTimeOffset": start, "endTimeOffset": end,
+                "final": true, "Attributes": {"id": 0, "version": 1}
+            }));
+        }
+        let settled =
+            |key: &str, cached: &dyn Fn(&str) -> Option<Option<Vec<u8>>>, attempted: bool| {
+                cached(key).is_some() || attempted
+            };
+        let intro_settled = match &intro_target {
+            None => true,
+            Some((key, _)) => settled(key, &|k| self.introdb.get(k), self.introdb.warm_attempted(key)),
         };
-        let key = format!("{imdb}|{season:?}|{episode:?}");
-        self.introdb
-            .get_parsed(&key, duration_ms)
-            .is_some_and(|hit| hit.is_some_and(|s| s.outro.is_some()))
+        let credits_settled = outro.is_some()
+            || match &skip_target {
+                None => true,
+                Some((key, _)) => settled(
+                    key,
+                    &|k| self.skipdb.get(k),
+                    self.skipdb.warm_attempted(key, duration_ms),
+                ),
+            };
+        (markers, intro_settled && credits_settled)
     }
 
     fn slot(&self, rk: RatingKey, ident: &Ident) -> Option<Arc<StreamSlot>> {
@@ -11149,14 +11182,15 @@ impl Shim {
         };
         let mut verdict = None;
         let mut streams_wait = Duration::ZERO;
-        // The play read's shared sync budget (markers first, then the role fill):
-        // reset where the marker fills arm it, below.
-        let mut fill_deadline = Instant::now() + Duration::from_secs(3);
         if self.stream_target(&ident).is_some() {
             let dur = row["duration"].as_i64().unwrap_or(0);
             // A detail read paints without Media: the placeholder Part below stands in while the
-            // slot's background fetch keeps answering, and a play waits the full deadline at
-            // `/decision` instead. Blocking the page on addons was the 800 ms in the click.
+            // slot's background fetch keeps answering. The play read likewise does not wait for
+            // completeness: it waits only until a playable stream exists (first playable,
+            // a recorded pick, or the slot settling), never for the subtitle grace — the
+            // owner design is fetch-everything-at-detail, and anything still loading at the
+            // click lands in the player through the `/nuvio/streams` poll instead of blocking
+            // the open. (`honor_subs=false` is the Part serve's switch, reused here.)
             let wait = if probe_index.is_some() {
                 self.cfg.stream_deadline
             } else {
@@ -11166,12 +11200,13 @@ impl Shim {
             // A listing read never touches `ranked`: no slot is spawned, so no streams or
             // subs fan-out starts for a title nobody opened (see `item_probed_warm`).
             let ranked_all = if warm {
-                self.ranked(
+                self.ranked_inner(
                     rk,
                     &ident,
                     u32::try_from(dur / 1000).ok(),
                     wait,
                     probe_index.is_some(),
+                    probe_index.is_none(),
                 )
             } else {
                 Ranked {
@@ -11316,74 +11351,16 @@ impl Shim {
             // Fill whatever the file did not name. IntroDB/SkipDB markers are consumed only
             // by the player, but they are WARMED in the background earlier — a movie at
             // detail open (the `else if` below), an episode when its source picker opens
-            // (`/nuvio/streams`) — so the play read usually finds the settled hit and
-            // never waits on the network. A cold play read still sync-fetches under the
-            // shared deadline. They publish the same PMS Marker shape as a chapter.
+            // (`/nuvio/streams`) — so the play read usually finds the settled hit. The play
+            // read itself never waits on the network for them (cache-only below): anything
+            // still warming is appended to the playing item by the player's streams poll.
+            // They publish the same PMS Marker shape as a chapter.
             let duration = row["duration"].as_i64().unwrap_or(0);
-            // One shared 3 s WALL deadline for the play read's crowd-sourced markers:
-            // IntroDB and SkipDB are independent lookups, so they run IN PARALLEL
-            // against the same deadline (SkipDB on a detached worker beside IntroDB,
-            // joined below only while its answer is still owed) and the read pays the
-            // slower of the two, not the sum. Sequential leftover budgeting starved
-            // SkipDB of whatever IntroDB had already spent — on a title with no data
-            // anywhere, the read burned the full budget in series for two fast nulls.
-            // Preference order is unchanged: chapters first, IntroDB's outro over
-            // SkipDB's, SkipDB only fills a still-missing ending. A leg that times out
-            // inside the deadline caches nothing (see `warm_sync_bounded`); playback
-            // never waits past the deadline.
-            fill_deadline = Instant::now() + Duration::from_secs(3);
-            let marker_remaining_ms = || {
-                fill_deadline.saturating_duration_since(Instant::now()).as_millis() as u64
-            };
             if warm && probe_index.is_some() && (!has_intro || !has_recap || !has_credits) {
-                // SkipDB fills only a still-missing credits outro. A CACHED IntroDB
-                // outro settles that without any network leg, so the parallel thread
-                // spawns only when the cache cannot already answer. A cold IntroDB
-                // fetch may still produce the outro; then the SkipDB answer (fetched
-                // in parallel and cached) is simply not used for the marker.
-                // Parallel only where the TLS layer can actually overlap: on
-                // serial-TLS firmware the two legs would queue on the fallback
-                // lock and each leg's timeout clock starts only after the other
-                // releases it, doubling the 3 s cap — there the sequential
-                // leftover budgeting below is the bound (the old code's shape).
-                let spawn_skipdb = !has_credits
-                    && !self.introdb_cached_outro(&ident, duration)
-                    && plx_net::net::threaded_tls_ready();
-                // A detached, named worker — this file's slot-thread pattern,
-                // worker-guarded so shutdown drains it. `task::beside` cannot
-                // express this shape: its scope joins the sibling on every
-                // exit, but here the join is owed only while IntroDB leaves
-                // the credits marker missing. When IntroDB wins, the handle
-                // drops and the lookup finishes as a background cache warm
-                // (its own ≤ deadline budget) instead of holding the play
-                // read for a discarded answer. A refused spawn falls back to
-                // the inline sequential lookup below.
-                let skip_handle = if spawn_skipdb {
-                    self.skipdb_target(&ident, duration).and_then(|(key, url)| {
-                        let budget_ms = marker_remaining_ms();
-                        let cache = self.skipdb.clone();
-                        let guard = self.worker_guard();
-                        match std::thread::Builder::new()
-                            .name("pmsshim-skipdb-markers".into())
-                            .spawn(move || {
-                                let _guard = guard;
-                                let _ = crate::shim_credits::lookup(
-                                    &cache, key, url, duration, budget_ms,
-                                );
-                            }) {
-                            Ok(h) => Some(h),
-                            Err(e) => {
-                                plx_base::eventlog::log(&format!(
-                                    "skipdb-markers: spawn refused ({e}); lookup runs after IntroDB"
-                                ));
-                                None
-                            }
-                        }
-                    })
-                } else {
-                    None
-                };
-                let intro_seg = self.introdb_segments(&ident, duration, marker_remaining_ms());
+                // Cache-only on the play read (budget 0): a settled hit parses locally,
+                // a miss publishes nothing here and is kicked into the same background
+                // warm below; the player's poll appends it when it lands.
+                let intro_seg = self.introdb_segments(&ident, duration, 0);
                 if let Some(seg) = intro_seg {
                     // Nuvio offers a distinct "Skip Recap" for the "previously
                     // on" segment. Publish the recap as its own marker rather than folding it into
@@ -11393,6 +11370,7 @@ impl Shim {
                     // through, so they coexist and share the intro's skip policy.
                     if !has_recap {
                         if let Some((start, end)) = seg.recap {
+                            has_recap = true;
                             markers.push(json!({
                                 "id": 0, "type": "recap",
                                 "startTimeOffset": start,
@@ -11404,6 +11382,7 @@ impl Shim {
                     }
                     if !has_intro {
                         if let Some((start, end)) = seg.intro {
+                            has_intro = true;
                             markers.push(json!({
                                 "id": 0, "type": "intro",
                                 "startTimeOffset": start,
@@ -11428,24 +11407,10 @@ impl Shim {
                 }
                 // SkipDB's outro is the last crowd-sourced fallback (it can grade a cut that
                 // differs in duration, which IntroDB cannot); it fills only a still-missing
-                // ending. Join the parallel worker only while that answer is owed —
-                // joining also settles its cache insert, so the budget-0 read after it
-                // is a pure cache hit. No worker (spawn refused, serial TLS, or no
-                // lookup target reachable here) runs the lookup inline under whatever
-                // of the deadline is left.
+                // ending, cache-only like IntroDB above.
                 if !has_credits {
-                    let skip_outro = match skip_handle {
-                        Some(h) => {
-                            if h.join().is_err() {
-                                plx_base::eventlog::log(
-                                    "skipdb-markers: detached lookup panicked; no credits marker",
-                                );
-                            }
-                            self.skipdb_credits(&ident, duration, 0)
-                        }
-                        None => self.skipdb_credits(&ident, duration, marker_remaining_ms()),
-                    };
-                    if let Some((start, end)) = skip_outro {
+                    if let Some((start, end)) = self.skipdb_credits(&ident, duration, 0) {
+                        has_credits = true;
                         markers.push(json!({
                             "id": 0, "type": "credits",
                             "startTimeOffset": start,
@@ -11454,6 +11419,11 @@ impl Shim {
                             "Attributes": {"id": 0, "version": 1}
                         }));
                     }
+                }
+                if !has_intro || !has_recap || !has_credits {
+                    // Still warming (or never warmed: a cold resume): start/keep the
+                    // background warm; claims dedupe, so a settled answer is a no-op.
+                    self.warm_markers_background(&ident, duration);
                 }
             } else if warm
                 && probe_index.is_none()
@@ -11475,16 +11445,12 @@ impl Shim {
                 row["Marker"] = json!(markers);
             }
         }
-        // The play read sync-fills TMDB roles when the leaf carries none: a leaf is
-        // built from the addon meta (names only), and the detail read that enriches
-        // it runs AFTER this row on a detail open — but a cold resume or direct play
-        // never opens detail, so the in-player Cast panel read names with blank
-        // headshots. `fill_play_roles` shares the marker fills' budget above: a
-        // complete cache hit is free, a network leg runs only inside what is left
-        // of it and at most once a minute per title.
+        // The play read fills TMDB roles from cache only (budget 0): the detail read's
+        // enrichment is the fill path, and a cold resume's Cast panel may read names
+        // without headshots rather than the open waiting on TMDB. A complete cache
+        // hit still applies for free inside `fill_play_roles`.
         if probe_index.is_some() {
-            let budget_ms = fill_deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
-            self.fill_play_roles(rk, &ident, &mut row, budget_ms);
+            self.fill_play_roles(rk, &ident, &mut row, 0);
         }
         Some((row, verdict, streams_wait))
     }
@@ -13542,16 +13508,20 @@ impl Shim {
                 }
                 let Ranked { streams: ranked, subs, done, subs_done, subs_faulted, faulted, failed, retry_after_ms } =
                     self.ranked(rk, &ident, None, Duration::ZERO, false);
-                // An episode click reaches this poll when the source picker opens:
-                // warm that episode's crowd markers in the background NOW, so the
-                // play that follows the pick reads settled hits (or joins the flight
-                // inside its marker deadline) instead of fetching cold at play time.
-                // After `ranked` (the poll's actual answer) and deduped inside
-                // `warm_markers_background` (settled, claimed, or warm-attempted),
-                // so repeat polls are no-ops after the first.
-                if matches!(ident, Ident::Episode { .. }) && self.marker_warm_pending(&ident) {
-                    let duration_ms =
-                        self.row(rk).and_then(|r| r["duration"].as_i64()).unwrap_or(0);
+                // Every poll (picker or player) keeps the crowd-marker warm moving:
+                // an episode click reaches this poll when its source picker opens, and
+                // a movie play's poll re-kicks a warm whose transport failed (nothing
+                // cached, nothing attempted) instead of polling a dead leg forever.
+                // Deduped inside `warm_markers_background` (settled, claimed, or
+                // warm-attempted at this duration), so repeat polls are no-ops while a
+                // warm is in flight or settled.
+                let duration_ms = req
+                    .q("durationMs")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .filter(|d| *d > 0)
+                    .or_else(|| self.row(rk).and_then(|r| r["duration"].as_i64()))
+                    .unwrap_or(0);
+                if self.marker_warm_pending(&ident, duration_ms) {
                     self.warm_markers_background(&ident, duration_ms);
                 }
                 // The sidecars ride the same answer: a play that starts before the subtitle addons
@@ -13560,12 +13530,18 @@ impl Shim {
                 // the streams — the play-start poll stops on BOTH flags, because subtitle addons
                 // routinely answer seconds after the last stream. A fault is reported separately:
                 // an empty list from a dead addon is NOT the same as a title with no streams.
+                // Each sidecar also carries the delivery key/codec its decision-time Stream row
+                // had, so a late append builds the same row. The crowd markers ride along the
+                // same way (cache-only; `markersComplete` when both legs have settled).
+                let (markers, markers_complete) = self.cached_markers(&ident, duration_ms);
                 Response::json(&json!({"ratingKey": rk.0, "complete": done,
                     "subtitlesComplete": subs_done, "subtitlesFaulted": subs_faulted,
                     "faulted": faulted, "failed": failed, "retryAfterMs": retry_after_ms,
+                    "markers": markers, "markersComplete": markers_complete,
                     "streams": ranked.iter().map(|(i, c)| shim_media::summary_json(*i, c)).collect::<Vec<_>>(),
                     "subtitles": subs.iter().map(|s| json!({
-                        "id": s.id, "lang": s.lang, "title": s.title, "selected": s.selected
+                        "id": s.id, "lang": s.lang, "title": s.title, "selected": s.selected,
+                        "key": format!("/library/streams/{}.srt", s.id), "codec": "srt"
                     })).collect::<Vec<_>>()}))
             }
             (_, ["nuvio", "select"]) => {
@@ -17835,6 +17811,37 @@ mod playback_regressions {
         assert_eq!(credits["final"], true);
     }
 
+    /// **The poll's cached-markers answer** (Fork Nuvio): unsettled legs report
+    /// incomplete with whatever is cached, and once IntroDB settles its outro wins
+    /// over SkipDB's and both legs read settled.
+    #[test]
+    fn cached_markers_reports_settled_legs_and_outro_preference() {
+        let shim = Shim::new(Arc::new(crate::shim_fake::FakeBackend), Config::default());
+        let ident = Ident::Title { type_: "movie".into(), id: "tt1254207".into() };
+        let key = "tt1254207|None|None";
+        let (markers, complete) = shim.cached_markers(&ident, 1_260_000);
+        assert!(markers.is_empty() && !complete, "cold caches: nothing, not settled");
+        shim.skipdb.put_for_test(key.into(), Some((1_200_000, 1_260_000)));
+        let (markers, complete) = shim.cached_markers(&ident, 1_260_000);
+        assert_eq!(markers.len(), 1, "the SkipDB outro rides the poll");
+        assert_eq!(markers[0]["type"], "credits");
+        assert_eq!(markers[0]["startTimeOffset"], 1_200_000);
+        assert!(!complete, "IntroDB has not settled yet");
+        shim.introdb.put_for_test(
+            key.into(),
+            Some(crate::shim_introdb::Segments {
+                intro: Some((2_500, 58_000)),
+                recap: None,
+                outro: Some((1_100_000, 1_260_000)),
+            }),
+        );
+        let (markers, complete) = shim.cached_markers(&ident, 1_260_000);
+        assert!(complete, "both legs settled");
+        let types: Vec<&str> = markers.iter().filter_map(|m| m["type"].as_str()).collect();
+        assert_eq!(types, ["intro", "credits"]);
+        assert_eq!(markers[1]["startTimeOffset"], 1_100_000, "IntroDB's outro wins over SkipDB's");
+    }
+
     /// Nuvio shows a distinct Skip Recap for the "previously on" segment. A
     /// warmed IntroDB answer that has BOTH a recap and an intro must publish both markers: the old
     /// `intro.or(recap)` shipped only the intro and dropped the recap on nearly every episode.
@@ -19783,6 +19790,87 @@ mod account_progress_tests {
             t0.elapsed() >= Duration::from_millis(550),
             "control ranked() on a filling slot should still burn the grace, took only {:?}",
             t0.elapsed()
+        );
+    }
+
+    /// **The play (decision) read must not burn the subtitle grace either.** Detail
+    /// warms the slot in the background; a click while the subtitle addons are still
+    /// pending plays the stream already in hand, and the late sidecars arrive through
+    /// the player's streams poll. The Part serve already had this exemption; the
+    /// decision read now honors it too (a playable stream in hand ends the wait).
+    #[test]
+    fn decision_does_not_wait_out_the_subtitle_grace() {
+        let cfg = Config { stream_grace: Duration::from_millis(600), ..Config::default() };
+        let shim = Arc::new(Shim::new(Arc::new(crate::shim_fake::FakeBackend), cfg));
+        shim.account.set_subtitle_prefs_for_test(2, "en");
+        let rk = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt1254207".into(),
+        });
+        shim.stream_state.streams.lock().unwrap().insert(
+            rk,
+            Arc::new(StreamSlot {
+                started: Instant::now(),
+                state: Mutex::new(SlotState {
+                    streams: vec![Stream {
+                        url: Some("https://example.invalid/media.mkv".into()),
+                        ..Default::default()
+                    }],
+                    // Streams settled, subtitle addons still pending: the old play
+                    // read burned the full grace here before answering.
+                    done: true,
+                    subs_done: false,
+                    ..Default::default()
+                }),
+                cv: Condvar::new(),
+            }),
+        );
+        shim.probes.set_prober(Arc::new(|_, _| {
+            Ok(crate::shim_probe::ProbeInfo {
+                container: "mkv".into(),
+                duration_ms: 90000,
+                size: 1000,
+                video_decodable: true,
+                video: Some(crate::shim_probe::Video {
+                    codec: "hevc".into(),
+                    width: 3840,
+                    height: 2160,
+                    fps: 23.976,
+                    ..Default::default()
+                }),
+                audio: vec![crate::shim_probe::Audio {
+                    codec: "eac3".into(),
+                    channels: 6,
+                    decodable: true,
+                    ..Default::default()
+                }],
+                subtitles: Vec::new(),
+                chapters: Vec::new(),
+            })
+        }));
+        let request = Request {
+            method: "GET".into(),
+            path: "/video/:/transcode/universal/decision".into(),
+            query: HashMap::from([
+                ("path".into(), format!("/library/metadata/{rk}")),
+                ("mediaIndex".into(), "0".into()),
+            ]),
+            headers: HashMap::new(),
+            body: vec![],
+        };
+        let t0 = Instant::now();
+        let response = shim.handle(&request);
+        assert!(
+            t0.elapsed() < Duration::from_millis(300),
+            "decision waited out the subtitle grace ({:?})",
+            t0.elapsed()
+        );
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["MediaContainer"]["generalDecisionCode"], 1000);
+        assert_eq!(
+            body["MediaContainer"]["Metadata"][0]["Media"][0]["videoCodec"],
+            "hevc"
         );
     }
 
@@ -25951,7 +26039,9 @@ mod trailer_tests {
             "a listing read warmed IntroDB"
         );
         assert!(
-            !shim.skipdb.is_claimed(key) && shim.skipdb.get(key).is_none() && !shim.skipdb.warm_attempted(key),
+            !shim.skipdb.is_claimed(key)
+                && shim.skipdb.get(key).is_none()
+                && !shim.skipdb.warm_attempted(key, DEFAULT_MOVIE_MS),
             "a listing read warmed SkipDB"
         );
     }
@@ -26018,7 +26108,7 @@ mod trailer_tests {
                 || shim.introdb.get(key).is_some()
                 || shim.skipdb.get(key).is_some()
                 || shim.introdb.warm_attempted(key)
-                || shim.skipdb.warm_attempted(key);
+                || shim.skipdb.warm_attempted_any(key);
             if engaged {
                 return true;
             }

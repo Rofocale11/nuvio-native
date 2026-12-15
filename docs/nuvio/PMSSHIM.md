@@ -504,7 +504,10 @@ alike); the deck-card baker ink-crops its decoded logo source in memory before c
    calling `Backend::streams_fetch` with batching, plus a `pmsshim-subs` thread
    (`shim_pms.rs:3736-3850`; `shim_backend.rs:169-185`).
 2. **Discovery and rank.** `ranked()` waits up to `stream_deadline` (60 s) and `stream_grace`
-   (2.5 s) after the first playable stream (`shim_core.rs:43-50`), then ranks by
+   (2.5 s) after the first playable stream (`shim_core.rs:43-50`) when subtitles are honored;
+   the play/decision read passes `honor_subs=false`, so it returns as soon as a playable stream
+   exists and late sidecars/markers land in the playing item through the player's background
+   `/nuvio/streams` poll instead of holding the open. It then ranks by
    `playable_url`, direct-first, resolution, audio-bad, seeders, HDR and size, capped at 200
    (`shim_media.rs:9-13`, `:25-49`, `:72-97`, `:3873-4038`). `ranked()` also promotes a
    still-offered source remembered from the last played position, including per-series carry for
@@ -514,7 +517,7 @@ alike); the deck-card baker ink-crops its decoded logo source in memory before c
    `id = ratingKey*1000 + index` and a `Part` whose `key` is `/library/parts/<pid>/…` and whose
    `file` is the release filename (not a filesystem path) (`shim_media.rs:334-416`, `:411`).
    Label guesses fill codec/resolution fields (`:353-393`); there are no addon-supplied chapter/intro/credit
-   markers and no `protocol` field in those rows. Fork Nuvio: a stream whose CONTAINER has a named opening or final credits chapter (common in BluRay REMUXes) contributes a PMS `Marker` row (Skip Intro / Up Next); whichever kind the chapter names did not supply is filled from IntroDB's public `/segments` reply (intro → intro, recap → its own `recap` marker with a "Skip Recap" pill, outro → credits), keyed by IMDb id + aired-order season/episode (`shim_introdb.rs`), then from SkipDB's outro as the last crowd-sourced fallback. Both crowd-sourced reads are warm-on-miss and cached off the metadata path, so the first read never waits and a file's own chapter still wins. The whole chapter list is also published as PMS `Chapter[]` rows, so the player's Chapters strip works for files that carry them — generic `Chapter N` titles do NOT become markers. The 10-second synthesized tail remains the last fallback of all.
+   markers and no `protocol` field in those rows. Fork Nuvio: a stream whose CONTAINER has a named opening or final credits chapter (common in BluRay REMUXes) contributes a PMS `Marker` row (Skip Intro / Up Next); whichever kind the chapter names did not supply is filled from IntroDB's public `/segments` reply (intro → intro, recap → its own `recap` marker with a "Skip Recap" pill, outro → credits), keyed by IMDb id + aired-order season/episode (`shim_introdb.rs`), then from SkipDB's outro as the last crowd-sourced fallback. Both crowd-sourced reads are warm-on-miss and cached off the metadata path, the play read publishes cache hits only, and a still-warming answer is appended to the playing item by the player's poll — so the first read never waits and a file's own chapter still wins. The whole chapter list is also published as PMS `Chapter[]` rows, so the player's Chapters strip works for files that carry them — generic `Chapter N` titles do NOT become markers. The 10-second synthesized tail remains the last fallback of all.
 4. **Real probe.** The app installs `prober()` (`app/nuvio.rs:303-329`, `:485-546`) backed by
    `plx_nuvio_probe::probe_url`, which opens a private curl transfer at byte 0, wraps it in AVIO and
    calls libavformat (`nuvio-probe/src/lib.rs:291-354`). There is no HEAD request.

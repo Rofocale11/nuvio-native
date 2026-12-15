@@ -945,6 +945,75 @@ fn a_pick_is_spent_by_exactly_the_playback_it_fed() {
     clear(test_state(), test_adapter());
 }
 
+/// **Late crowd markers append to the playing item, add-only per kind** (Fork Nuvio: the
+/// decision read is cache-only, so a still-warming IntroDB/SkipDB answer lands in the
+/// playing item through the player's poll): a wrong item is refused, an identical
+/// re-append changes nothing, a moved same-kind segment is NOT applied (a file
+/// chapter's own times outrank crowd times), and kinds the player has no behaviour
+/// for are dropped by the usual conversion.
+#[test]
+fn late_markers_append_to_the_playing_item_one_per_kind() {
+    use crate::stores::metadata::MetadataCmd;
+    use plx_plex::plex::nuvio::StreamMarker;
+    let _serial = plx_base::testlock::serial();
+    let keys = plx_plex::plex::ClientKeys::default();
+    let state = test_state();
+    assert!(install_landed_detail(state, test_adapter(), Some(pick_page("m1", 11)), &keys, false));
+    let playing = cached_playing(state, SRV_A, "m1").expect("the page's streams");
+    assert!(super::run(state, test_adapter(), MetadataCmd::InstallPlaying(Some(playing))));
+    let marker = |kind: &str, start: i64, end: i64, fin: bool| StreamMarker {
+        kind: kind.into(),
+        start_time_offset: start,
+        end_time_offset: end,
+        is_final: fin,
+    };
+    macro_rules! append {
+        ($rk:expr, $markers:expr) => {
+            super::run(
+                state,
+                test_adapter(),
+                MetadataCmd::AppendPlayingMarkers { sid: SRV_A, rk: $rk.into(), markers: $markers },
+            )
+        };
+    }
+    assert!(
+        !append!("m2", vec![marker("intro", 0, 60_000, false)]),
+        "another item's markers land nowhere"
+    );
+    assert!(append!(
+        "m1",
+        vec![marker("intro", 0, 60_000, false), marker("credits", 5_400_000, 5_460_000, true)]
+    ));
+    let kinds: Vec<MarkerKind> = state
+        .playing
+        .as_ref()
+        .expect("playing")
+        .markers
+        .iter()
+        .map(|m| m.kind)
+        .collect();
+    assert_eq!(kinds, [MarkerKind::Intro, MarkerKind::Credits]);
+    assert!(
+        !append!("m1", vec![marker("intro", 0, 60_000, false)]),
+        "the identical segment changes nothing"
+    );
+    assert!(
+        !append!("m1", vec![marker("intro", 5_000, 65_000, false)]),
+        "a moved same-kind segment is not applied over the listed one"
+    );
+    let (count, intro_start) = {
+        let playing = state.playing.as_ref().expect("playing");
+        (playing.markers.len(), playing.markers[0].start_ms)
+    };
+    assert_eq!(count, 2, "still one marker per kind");
+    assert_eq!(intro_start, 0, "the listed segment keeps its times");
+    assert!(
+        !append!("m1", vec![marker("commercial", 0, 30_000, false)]),
+        "a kind the player has no behaviour for drops in conversion"
+    );
+    clear(test_state(), test_adapter());
+}
+
 /// **`PreplayPick::applied` is the one read of a file's tracks under a pick**: with no pick for the file it
 /// lends the page's own streams (nothing cloned, no session audio), with one it returns the pick laid over
 /// the flags and names its audio as the session audio. A pick for another file is no pick.

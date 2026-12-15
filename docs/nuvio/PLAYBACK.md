@@ -81,10 +81,14 @@ the episode its hero Play acts on), and an episode click opening the source pick
 a detached, single-flight IntroDB+SkipDB fetch, claimed synchronously so repeat polls and
 re-opens spawn nothing. Reply bodies are stored RAW and parsed at play under the probed
 file's real duration (acceptance is duration-relative, and a warm only knows a guessed one);
-a definitive 404 from a warm is remembered for the session without settling a miss, which
-only the play read does. The play read finds the stored body, or joins the in-flight warm
-inside its shared 3 s marker deadline instead of duplicating the GET; a play with no prior
-warm (Continue Watching on a cold process) still sync-fetches under that same deadline.
+a definitive 404 from a warm is remembered for the session without settling a miss. The play
+read is cache-only for markers (and for the subtitle grace: it returns as soon as a playable
+stream exists): anything still warming does not hold the open — the player's background
+`/nuvio/streams` poll appends late sidecars and markers to the playing item (auto-selecting
+the shim's picked sidecar once, while no subtitle choice stands — as a forced-only commit in
+a ForcedOnly session, never as a Track pick, and never over an Off), and a play with no prior
+warm (Continue Watching on a cold process) kicks the same background warm instead of
+fetching inline. The Cast role fill on the play read is likewise cache-only.
 Listing and shelf reads warm nothing and series rows never warm; an episode other than the
 hero warms at its own picker poll. (A first `tmdb:`-identified title may pay one cached
 external-ids lookup on the detail/poll thread to resolve its IMDb key.) Slot stream/subtitle

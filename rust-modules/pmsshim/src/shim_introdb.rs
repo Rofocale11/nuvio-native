@@ -42,8 +42,9 @@ impl Segments {
 /// knows a guessed duration — so the play read parses the stored body under the probed
 /// file's real duration instead of serving a guess-parsed answer. Fetches are
 /// single-flighted through `flight`: a background warm (detail open / episode click)
-/// leads, and the play read joins that turn within its marker deadline instead of
-/// launching a second, duplicate GET for the same key.
+/// leads, and a bounded caller joins that turn within its budget instead of
+/// launching a second, duplicate GET for the same key (the play read itself is
+/// cache-only and never joins).
 #[derive(Clone, Default)]
 pub struct SegmentsCache {
     answers: Arc<Mutex<HashMap<String, Option<Vec<u8>>>>>,
@@ -126,11 +127,10 @@ impl SegmentsCache {
     }
 
     /// [`warm_sync_bounded`](Self::warm_sync_bounded) for the background warm (detail
-    /// open / episode click, off the paint path): the same single-flight fetch the
-    /// play read joins. The raw 200 body is stored unparsed (parsing happens at play
-    /// under the probed duration — see the cache doc), but a definitive EMPTY (404)
-    /// is not stored as a settled miss: it is only remembered in `attempted` for the
-    /// session, and the play read settles it properly with the real duration.
+    /// open / episode click, off the paint path): the same single-flight fetch.
+    /// The raw 200 body is stored unparsed (parsing happens at play under the probed
+    /// duration — see the cache doc), but a definitive EMPTY (404) is not stored as
+    /// a settled miss: it is only remembered in `attempted` for the session.
     pub fn warm_background_bounded(
         &self,
         key: String,
@@ -167,10 +167,11 @@ impl SegmentsCache {
     /// with a fresh budget instead of keeping a miss one slow handshake earned. A
     /// budget of zero fetches nothing and caches nothing.
     ///
-    /// Single-flight: if a background warm already leads this key, the play read
+    /// Single-flight: if a background warm already leads this key, a bounded caller
     /// joins its turn within the same budget (the deadline is tracked here, so the
     /// join plus a possible own fetch never outlive `budget_ms`) instead of paying
-    /// for a second duplicate GET.
+    /// for a second duplicate GET. The production play read passes budget 0 and
+    /// never calls this; it remains for bounded callers and tests.
     pub fn warm_sync_bounded(
         &self,
         key: String,

@@ -3520,6 +3520,52 @@ fn retire_playing_item(state: &mut MetadataState) {
 /// **One entry per subtitle, not per id:** PMS gives a re-downloaded subtitle a NEW stream id, so a
 /// landing that is [`Stream::same_subtitle`] as an entry already listed REPLACES it in place (its
 /// position, hence the active index, stays) instead of listing the subtitle twice until a reload.
+// Fork Nuvio: late crowd markers for the PLAYING item (the decision read is
+// cache-only; the background warm lands after the open). ADD-ONLY per kind: a
+// kind already listed — notably a file chapter's own intro/credits times, which
+// outrank crowd times graded for a different cut — is never overwritten, and a
+// re-sent decision marker is identical so it no-ops. Lands only on `(sid, rk)`.
+fn append_playing_markers(
+    state: &mut MetadataState,
+    sid: plx_plex::plex::ServerId,
+    rk: &str,
+    markers: &[plx_plex::plex::nuvio::StreamMarker],
+) -> bool {
+    let duration_ms = match &state.playing {
+        Some(pt) if plx_plex::plex::same_item((pt.sid, &pt.rk), (sid, rk)) => {
+            pt.duration_ms.map_or(0, |d| d as i64)
+        }
+        _ => return false,
+    };
+    // The wire mirror converts to the models marker `convert_markers` already reads.
+    let wire: Vec<plx_plex::plex::Marker> = markers
+        .iter()
+        .map(|m| plx_plex::plex::Marker {
+            kind: m.kind.clone(),
+            start_time_offset: m.start_time_offset,
+            end_time_offset: m.end_time_offset,
+            is_final: i64::from(m.is_final),
+        })
+        .collect();
+    let converted = convert_markers(&wire, duration_ms);
+    let mut changed = false;
+    for m in converted {
+        let pt = state.playing.as_mut().expect("playing checked above");
+        if pt.markers.iter().any(|x| x.kind == m.kind) {
+            continue;
+        }
+        pt.markers.push(m);
+        changed = true;
+    }
+    if changed {
+        plx_base::eventlog::log(&format!(
+            "playing item: rk={rk} gained {} marker(s)",
+            state.playing.as_ref().map_or(0, |p| p.markers.len())
+        ));
+    }
+    changed
+}
+
 fn append_playing_sub(state: &mut MetadataState, sid: plx_plex::plex::ServerId, rk: &str, stream: Stream) -> bool {
     let Some(pt) = state.playing.as_mut() else { return false };
     if !plx_plex::plex::same_item((pt.sid, &pt.rk), (sid, rk)) || pt.subs.iter().any(|s| s.id == stream.id) {
@@ -4959,6 +5005,10 @@ pub fn run_with_keys(state: &mut MetadataState, adapter: &std::sync::Arc<Metadat
             true
         }
         MetadataCmd::AppendPlayingSub { sid, rk, stream } => append_playing_sub(state, sid, &rk, stream),
+        // Fork Nuvio: see the variant — late crowd markers appended live.
+        MetadataCmd::AppendPlayingMarkers { sid, rk, markers } => {
+            append_playing_markers(state, sid, &rk, &markers)
+        }
         MetadataCmd::PatchTracks { sid, rk, pick } => pick_step(state, PickEvent::Chose { sid, rk: &rk, pick }),
         MetadataCmd::SpendPick { sid, rk, part_id } => pick_step(state, PickEvent::Started { sid, rk: &rk, part_id }),
         MetadataCmd::MarkSkipped(m) => {
