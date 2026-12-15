@@ -1,4 +1,4 @@
-use super::flight_tests::{cold_start_rig, Rig};
+use super::flight_tests::{cold_start_rig, fill_both_lanes, Rig};
 use crate::route::flight_rig::FlightRig;
 use plx_play_feed::ffi_host::{clock_state_for_test, host_volume_for_test, play_calls_for_test,
     reset_volume_probe_for_test, verb_order_for_test};
@@ -28,25 +28,6 @@ fn loaded(rig: &mut Rig) -> bool {
     rig.pa.engine().is_some_and(|eng| eng.stage >= Stage::Playing)
 }
 
-/// Fork Nuvio: at THIS commit a fresh film load still primes under `PrimeProfile::Initial` and
-/// the gate wants 3 s of sink-accepted video. The rig's demuxer never runs, so the shared
-/// `fill_both_lanes`'s ~2 s of accepted depth can only release the gate on its 12 s wall
-/// ceiling. Stage the runway the gate reads instead.
-fn fill_deep_lanes(rig: &mut Rig) {
-    let mut eng = rig.pa.engine().expect("the reloaded Engine");
-    let base = eng.seek_base_pts;
-    let au = [0u8; 64];
-    let video = &mut **eng.aq_video.as_mut().expect("the video lane") as *mut plx_play_feed::aq::AuQueue;
-    for i in 0..300i64 {
-        plx_play_feed::aq::aq_push(video, au.as_ptr(), au.len() as std::ffi::c_int,
-            base + i * 41_708_333, std::ffi::c_int::from(i == 0), 1);
-    }
-    let audio = &mut **eng.aq_audio.as_mut().expect("the audio lane") as *mut plx_play_feed::aq::AuQueue;
-    for i in 0..400i64 {
-        plx_play_feed::aq::aq_push(audio, au.as_ptr(), au.len() as std::ffi::c_int,
-            base + i * 32_000_000, 1, 2);
-    }
-}
 
 fn a_pause_during_the_first_load_primes_one_frame_and_ends_paused(mut rig: Rig, what: &str) {
     assert_eq!(rig.pa.backend_snapshot().phase, Phase::Starting,
@@ -63,7 +44,7 @@ fn a_pause_during_the_first_load_primes_one_frame_and_ends_paused(mut rig: Rig, 
     FEED_SHARED.frames.store(0, Relaxed);
     let plays = play_calls_for_test();
     reset_volume_probe_for_test();
-    fill_deep_lanes(&mut rig);
+    fill_both_lanes(&mut rig);
     let primed = frames_while(&mut rig, |_| play_calls_for_test() == plays);
     let (commanded, prime) = {
         let eng = rig.pa.engine().expect("the Engine");
@@ -129,7 +110,7 @@ fn a_pause_and_a_play_during_the_first_load_play_the_film(mut rig: Rig, what: &s
     assert_eq!(rig.pa.backend_viewer_paused(), Some(false), "{what}: PRECONDITION: the startup took both");
 
     assert!(frames_while(&mut rig, |r| !loaded(r)), "{what}: the Load never completed");
-    fill_deep_lanes(&mut rig);
+    fill_both_lanes(&mut rig);
     assert!(frames_while(&mut rig, |_| !clock_state_for_test().1),
         "{what}: a Pause taken back before the first Play left the film paused (FEED_TX.paused={}, preroll={})",
         FEED_TX.paused.load(Acquire), FEED_TX.seek_preroll_active());
@@ -151,7 +132,7 @@ fn a_pause_and_a_play_during_the_first_load_of_an_hls_transcode_play_the_film() 
 
 fn a_pause_after_the_first_play_is_the_driver_s_alone(mut rig: Rig, what: &str) {
     assert!(frames_while(&mut rig, |r| !loaded(r)), "{what}: the Load never completed");
-    fill_deep_lanes(&mut rig);
+    fill_both_lanes(&mut rig);
     assert!(frames_while(&mut rig, |_| !clock_state_for_test().1), "{what}: PRECONDITION: the film plays");
     assert_eq!(rig.pa.backend_viewer_paused(), Some(false), "{what}: PRECONDITION: the goal is playing");
     assert_eq!(rig.pa.backend_snapshot().phase, Phase::Active, "{what}: PRECONDITION: the startup is over");

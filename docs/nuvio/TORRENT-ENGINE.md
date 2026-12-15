@@ -175,9 +175,10 @@ time:
      target), capped at 10 s and the resolve deadline — except a
      same-hash retry, which
      skips it. Advisory, never a gate on playback: a slow swarm still
-     gets its URL, and the player's prime gate remains the one startup
-     gate. The gate is deliberately small because seedpipe reads block
-     per piece, so the player's own buffering can start while the
+     gets its URL as soon as the immutable info arrives, and the player's
+     own startup prime (upstream's accepted-depth gate) is what holds the
+     first frame. The gate is deliberately small because seedpipe reads
+     block per piece, so the player's own buffering can start while the
      lookahead is still in flight;
    - one `torrentengine: <hash12> metadata …ms (n files, index …) -> url …ms
      -> prebuffer … -> resolve …ms` line per stream, plus

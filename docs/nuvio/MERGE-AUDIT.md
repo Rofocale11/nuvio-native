@@ -968,26 +968,61 @@ the prefetch-bound and backlog tests re-based on the new constants; full app-cra
 Device fps/art-latency verification is the owner's TV test of the deployed build — no
 device claim is made from host evidence.
 
-## Post-merge fork work: restore the one-gate startup chain (1 MiB prebuffer + 3 s prime)
+## Post-merge fork work: restore the one-gate startup chain (1 MiB prebuffer)
 
 The `924ff0274` contract — click a torrent, the engine buffers 1 MiB, the
-URL is served, the player holds Play until Starfish has accepted the
-profile depth (3 s video on Play and Resume) — had two bypasses in
-practice (dev-set stable log, 2026-12-11: `prebuffer skipped (same
-torrent)` on every restored resume; `SMP Play` issued at loadCompleted on
-a fresh progressive load with no `primed:` line). Fork-owned
-`stremio/src/sbengine.rs` now buffers on every resolve except a same-hash
-retry (the probe-cache hint and the restored flag no longer skip; the
-10 s advisory cap is unchanged), and upstream-owned
-`play-feed/src/feed_pump.rs` primes before Play for fresh foreground film
-loads too (`prime_before_play(...) || prime_profile == Initial`), so a
-fresh load takes the same accepted-depth gate as a resume while seek
-reloads and trailer previews keep their existing starts. One upstream
-test rig (`media/src/player/pump.rs` native-audio-stall) drives through
-the prime gate before running its stall clock. `docs/nuvio/TORRENT-ENGINE.md`'s
+URL is served — had a bypass in practice (dev-set stable log, 2026-12-11:
+`prebuffer skipped (same torrent)` on every restored resume). Fork-owned
+`stremio/src/torrentengine.rs` now buffers on every resolve except a
+same-hash retry (the probe-cache hint and the restored flag no longer
+skip; the 10 s advisory cap is unchanged), and the Dec 15 seedpipe
+prebuffer gate polls the session's own `prebuffer_status` until the
+1 MiB is contiguous-ready before the URL is served. That prebuffer gate
+is the only startup buffering the fork now owns: the second half of this
+entry — the 3 s `PrimeProfile::Initial` gate this tree restored on
+`feed_pump.rs` — was removed on the owner's direction, so a fresh
+progressive load again issues Play at `loadCompleted` exactly as upstream
+does and the player's startup prime is upstream's 700/300 ms accepted
+depth. `docs/nuvio/TORRENT-ENGINE.md`'s
 restored-skip sentence updated to match. Host evidence: plx_play_feed,
 plx_stremio, plx_pmsshim and plx_media suites green; device verification
 is the owner's TV test of the deployed build.
+
+## Post-merge fork work: the startup gate and the stall-hold time release are removed
+
+Owner-directed, to shrink the upstream merge surface: the old fork's
+four-profile startup prime and the three-second progressive stall-hold
+release are gone from this tree, and the player, the feed and the route
+now take upstream's decisions.
+
+Deleted (all fork-only, so no marker and no upstream conflict):
+`play-feed/src/prime_profile.rs` (the policy table and rate sampler),
+`playback-contract/src/prime_plan.rs` (the route facts it read), and
+`play-feed/src/hold_resume.rs` (the time certificate on a progressive
+hold). Upstream surfaces returned to upstream's text:
+`play-feed/src/native_executor.rs` (`try_prime`'s gate term and the
+Preview arm of `decoder_ready`, the rate sampler, `restart_seek_prime` at
+a landing, `prepare_native_open`'s `prime_plan` parameter,
+`ProgressiveRelease::Time`, and the `primed:` line's `rate=`/`profile=`
+fields), `play-feed/src/feed_pump.rs` (`tick_load`'s `|| Initial` term,
+so a fresh progressive load is immediate again), `play-feed/src/feed_state.rs`
+(the four Engine fields and `restart_seek_prime`),
+`playback-contract/src/feed.rs` (`OpenRequest.prime_plan` replaced by the
+`preview` fact the trailer teardown needs), and
+`media/src/player/route_start.rs` (the `PrimePlan` construction).
+`ci/list-caps.ini` lost the three `prime_profile.rs` classifications with
+their constants (upstream-owned; recorded here per the caps rule).
+
+What that costs, stated plainly: a link slower than the file now holds
+the progressive stall once, until a queue reaches its byte cap or the
+stream ends, instead of releasing on three seconds of playable reserve.
+On the fork's torrent sources that is a longer spinner on a slow swarm
+than this tree shipped before. The claim that made the gate look
+redundant is `resolve_open`'s 1 MiB prebuffer — it is now the only thing
+between a cold click and a Play against a starved demux, which is why the
+owner tests this on the set rather than hosts.
+
+Device verification is the owner's TV test of the deployed build.
 
 ## Post-merge fork work: dwell touch-probe (one network probe)
 
@@ -1277,14 +1312,11 @@ probe/sync callers).
 
 A torrent resume took 5-10 s to first picture on the dev set despite a cached probe and a
 restored swarm: the resolve prebuffer gate waited on head-of-file downloads a resume never
-plays, and the Resume prime profile demanded 3 s accepted before Play. Both are the old
-fork's settings, restored: a restored swarm skips the prebuffer gate entirely
-(`stremio/src/sbengine.rs`, `resolve_open`), and a cold resume primes at the seek floors
-(700/300 ms accepted, no rate proof — `play-feed/src/prime_profile.rs`, `Resume` policy).
-The two Rust files are fork-only (no `Fork Nuvio:` markers — they never meet upstream). The one
-upstream-owned, non-commentable surface is `ci/list-caps.ini`: the `RESUME_PRIME_BUDGET_MS`
-classification section is removed with the constant (recorded here per the caps rule; the
-`SEEK_PRIME_BUDGET_MS` section stays). The resolve log now names the skip reason
+plays. A restored swarm now skips the prebuffer gate entirely
+(`stremio/src/torrentengine.rs`, `resolve_open`). The Resume prime profile this entry also
+restored is gone again with the startup gate (see the removal entry above), so a cold resume
+primes at upstream's 700/300 ms accepted floors like any other first play.
+The Rust files are fork-only (no `Fork Nuvio:` markers — they never meet upstream). The resolve log now names the skip reason
 (`skipped (restored swarm)` vs `skipped (same torrent)`), since the shared wording previously
 misdiagnosed restored resumes. Documented in `TORRENT-ENGINE.md` §5 and `PLAYBACK.md`
 (Startup prime).

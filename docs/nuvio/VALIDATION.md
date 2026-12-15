@@ -163,7 +163,9 @@ The owner confirmed on the LG `45UR7500PSC` (webOS 10.3.1, board `K8LPN_DVB`):
   Settings, addons, My List and watch state, the startup-prime 1.2× rate and 3 s floor, the
   3 s progressive hold's `reason=time`, the 30 s deadline-only `/decision`, the two-level
   Streams picker's native playback and slide animation, the HUD logo on device, the
-  last-played-source resume, and the in-app reset.
+  last-played-source resume, and the in-app reset. (The startup-prime and `reason=time` items
+  describe what that build did; both mechanisms were removed afterwards on the owner's
+  direction — see `MERGE-AUDIT.md` — so this line is a dated observation, not current policy.)
 - The cold first detail open now meets the ≤800 ms target, and the dedicated
   `plx_nuvio_probe` sim-probe comparison is done. No new phase figures were captured in this
   update; the `ms=1439…2061` figures below belong to the earlier snapshot.

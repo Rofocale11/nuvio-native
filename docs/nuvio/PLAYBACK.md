@@ -129,55 +129,26 @@ transport removes that inactivity timer, so a cold engine has the full 30 s to a
 deadline-bearing requests keep the watchdog. The engine's own resolve cap is also 30 s, so a
 resolve that uses its whole budget and the player's wait end together.
 
-### Startup prime (Fork Nuvio)
+### Startup prime
 
-The first Play follows one of four profiles, fixed at Engine construction and carried through a
-reload by the route's `PrimePlan`. The policy table and the rate sampler are pure, host-tested code
-in `play-feed/src/prime_profile.rs`; the only upstream player edit is one marked gate term in
-`native_executor::try_prime`.
+The first Play follows the upstream gate: `native_executor::try_prime` releases on the accepted
+depth the engine already demanded — 700 ms of video and 300 ms of audio from the sink
+(`PRIME_NS` / `PRIME_AUDIO_NS`), or `PRIME_VIDEO_MAX_NS` (2.5 s) of accepted video when the
+demuxer proved the file audioless. Segmented HLS keeps its own runway certificate, and a seek
+reload keeps the same floors so a scrub does not stall behind a film's buffer. A landed seek
+restarts the prime.
 
-| profile | when | playable floor | pipe must fill | ceiling |
-|---|---|---|---|---|
-| `Initial` | fresh foreground Load | 3 s video / 2 s audio | none | 12 s |
-| `Resume` | cold resume at a saved offset | 0.7 s / 0.3 s (the seek floors) | none | 3 s |
-| `Seek` | seek, reload, in-place rebase | 0.7 s / 0.3 s | ≥ 1.2× | 3 s |
-| `Preview` | hero trailer | one accepted AU | none | none |
+The `primed: v=<n>ms a=<n>ms runway=<n>ms -> Play` event-log line records what released the gate.
 
-The rate is sampled every 250 ms from the demuxer's published media tail (progressive streams
-publish it too), as media milliseconds per wall second: 1200 means a 20 % faster-than-realtime
-pipe, scaled by playback speed. A playable buffer of ≥ 8 s is proof on its own (the counter goes
-blind when the app queue is full), and at the ceiling the floors drop to the seek floors so a
-source that never ramps still shows a picture. Both lanes are required unless the demuxer proved
-the file audioless. **Where there is no rate controller — segmented HLS, which keeps its own
-runway certificate, and rigs with no demux tail — the deeper floors are not applied; the
-700/300 ms floors (on playable depth) are the start decision**, so a scrub reload cannot stall
-behind a film's 3 s gate. A landed seek restarts both the ceiling and the rate baseline at its keyframe. The
-`primed: … rate=<n>ms/s profile=<…> -> Play` event-log line records what released the gate;
-`-9223372036854775808` means no rate sample (not a fast pipe).
-
-**A fresh Play waits for the 3 s floor; a cold Resume does not — it primes at the seek floors
-(0.7 s video / 0.3 s audio accepted), as it did in the old fork.** For a restored torrent swarm
-the URL reaches the player promptly: it skips the engine's 1 MiB prebuffer gate entirely (see
-`TORRENT-ENGINE.md`), and the demuxer seeks from the header + container index. A cold
-(non-restored) resume still waits out that gate like any cold resolve. Audioless is the one
-exception to the 0.7 s figure: the gate itself releases video-only at 700 ms, but
-`decoder_ready` in `native_executor::try_prime` separately demands `PRIME_VIDEO_MAX_NS`
-(2.5 s) of accepted video before Play, so an audioless resume's effective floor is 2.5 s.
-The accepted trade-off, measured on the dev set both ways: on a swarm slower than the file, a
-shallow resume can play briefly and then take the progressive hold — short rebuffers inside
-the first seconds instead of several seconds of black screen before the first frame. In the
-Initial and Resume gates the depth is measured in what Starfish has ACCEPTED, not AUs still
-queued in our demuxer; the Seek/HLS fall-through still measures playable (accepted + queued)
-depth. The hold remains a safety net for a genuine mid-play stall.
+For a restored torrent swarm the URL reaches the player promptly: it skips the engine's 1 MiB
+prebuffer gate entirely (see `TORRENT-ENGINE.md`), and the demuxer seeks from the header +
+container index. A cold (non-restored) resolve still waits out that gate like any cold resolve.
 
 A mid-play stall on a progressive stream is a separate, older mechanism: the clock-debt/dead-link
-watch pauses the sink and holds until it has a certificate. Fork Nuvio adds a second
-certificate to the existing byte-cap and EOF ones: **three seconds of playable video ahead of the
-held playhead** (with 300 ms of audio when the stream has an audio lane) resumes the hold. The byte
-cap is still checked FIRST, so a remux whose queues only hold ~2 s still resumes at the cap; a
-slow source that can stage more now gets short holds instead of one 20 s hold. The resume line
-prints `reason=time`, `reason=full` or `reason=eof`. On a link slower than the file this repeats
-with duty `1 - delivered/required` — nothing here makes a slow source fast.
+watch pauses the sink and holds until it has a certificate. The certificates are upstream's — a
+queue at its byte cap (`reason=full`) or the end of the stream (`reason=eof`) — so a link slower
+than the file holds once, until a cap or EOF, and the same hold stands while the link keeps
+delivering.
 
 ### Audio
 

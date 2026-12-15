@@ -257,10 +257,11 @@ pub struct OpenRequest {
     pub requested_rate: i32,
     pub no_audio: bool,
     pub side_reader: SideReaderRequest,
-    // Fork Nuvio: the old fork's four-profile startup prime needs the route's preview/resume
-    // facts here; a neutral plan keeps this contract free of route types. Default keeps existing
-    // constructors (local samples and rigs) on the plain Initial profile.
-    pub prime_plan: crate::prime_plan::PrimePlan,
+    // Fork Nuvio: whether this Load is a hero-trailer preview. The fork's trailer teardown parks
+    // a running demux reader instead of joining it on the key frame, and it needs the route's own
+    // fact to know that; a film and a preview are indistinguishable once they reach the Engine.
+    // `Default` answers false, so every constructor that does not carry a route is a film.
+    pub preview: bool,
     /// The Dolby Vision landing guard this open's Engine starts with ([`DvLandingPlan::INERT`] for a
     /// sample, which carries no node).
     pub dv_landing: DvLandingPlan,

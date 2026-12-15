@@ -52,6 +52,9 @@ pub struct FeedResources {
     // Fork Nuvio: a preview stop hands the demux thread and every allocation it writes into to
     // this slot; the per-frame reaper releases them rather than blocking the key frame on the join.
     parked_demux: Option<crate::preview_teardown::ParkedDemux>,
+    // Fork Nuvio: this Load is a hero-trailer preview (set at the open from the route's fact),
+    // which is what lets a stop park its demux reader instead of joining it.
+    preview_load: bool,
     // Fork Nuvio: the reap worker's handle. The parked slot empties at hand-off, but the set is
     // still being freed off-frame until this worker finishes, so the exit disposition consults
     // this slot too; a later per-frame reap joins and clears it.
@@ -83,6 +86,7 @@ impl FeedResources {
             next_load_token: 0,
             abandoned_load: None,
             parked_demux: None,
+            preview_load: false,
             parked_reap: None,
             reaped_release: None,
             pending_release: RefCell::new(None),
@@ -185,6 +189,14 @@ impl FeedResources {
     pub fn has_abandoned_load(&self) -> bool { self.abandoned_load.is_some() }
     pub fn abandoned_load_mut(&mut self) -> Option<&mut feed_state::AbandonedLoad> { self.abandoned_load.as_mut() }
     pub fn take_abandoned_load(&mut self) -> Option<feed_state::AbandonedLoad> { self.abandoned_load.take() }
+
+    // Fork Nuvio: whether THIS Load is a hero-trailer preview, recorded at the open from the
+    // route's own fact. The stop needs it to decide whether a running demux reader may be parked
+    // instead of joined on the key frame; it is not derivable from the Engine (a preview and a
+    // film are the same `Source::Stream`) and `preview_abandon` only marks an abandoned Load.
+    pub(crate) fn mark_preview(&mut self) { self.preview_load = true; }
+    pub(crate) fn clear_preview(&mut self) { self.preview_load = false; }
+    pub(crate) fn is_preview_load(&self) -> bool { self.preview_load }
 
     // Fork Nuvio: the parked-demux slot is per FeedResources, never a process global, and is
     // held by the same owner that already parks an abandoned Load.

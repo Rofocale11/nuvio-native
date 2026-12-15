@@ -201,14 +201,16 @@ impl FeedOpen for FeedBackend {
             mt, self.resources.shared(), request.start_paused, request.seek_preroll,
             request.stream.map(PhysicalOpen::from), request.sample, request.is_h265,
             request.session_rate, side_reader, request.no_audio,
-            // Fork Nuvio: the four-profile prime's route facts travel with the open.
-            request.prime_plan,
             request.dv_landing, hooks,
         ).map_err(|refusal| match refusal {
             PrepareRefusal::ClockBusy | PrepareRefusal::NativeBusy => Failure::Busy,
             PrepareRefusal::Refused => Failure::Refused,
         })?;
         let epoch = prepared.native_epoch();
+        // Fork Nuvio: record whether this Load is a hero-trailer preview, so the stop can park
+        // its demux reader instead of joining it on the key frame. Taken from the request, which
+        // is where the route's own fact arrives; nothing downstream can recover it.
+        if request.preview { self.resources.mark_preview(); } else { self.resources.clear_preview(); }
         self.prepared = Some(prepared);
         Ok(epoch)
     }
@@ -905,7 +907,7 @@ pub(crate) mod tests {
             sample: Some(Box::new(crate::feed_state::SampleBuf::new(Vec::new(), Vec::new()))),
             is_h265: false, session_rate: crate::shared::RATE_NORMAL, requested_rate: 1000,
             no_audio: true, side_reader: Default::default(),
-            prime_plan: Default::default(), // Fork Nuvio: no route on a local sample.
+            preview: false, // Fork Nuvio: a local sample is never a trailer.
             dv_landing: plx_playback_contract::feed::DvLandingPlan::INERT,
         }
     }
