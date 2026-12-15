@@ -10,6 +10,21 @@ audit rotation.
 Worktree branch `merge/upstream-2026-12-07`, merge commit `efe626363`. Product-branch landing
 commit: `0cdbe4697` (the squash), with `9fb67a843` recording upstream as an ancestor.
 
+## Cherry-picked upstream commits (post-merge)
+
+Upstream fixes pulled in individually between merges, recorded per the fork rule in
+`docs/nuvio/AGENTS.md`. `upstream/main` has not been merged into this branch: git does not mark
+a picked sha as merged, so the next upstream merge replays these changes. Identical changes merge
+silently; conflicts are expected only where a pick was adapted or the surrounding fork content
+diverged. At that merge, check each row below and replace the note with what actually happened.
+
+| upstream | local | subject | note |
+|---|---|---|---|
+| `e62d1bd22` | `44ce0b7e9` | gfx: optimize hot Mali-T820 shaders (#1723) | clean pick; every changed file matches upstream's blob |
+| `2e30bc15e` | `a1ba40b5e` | Offer no skip marker until the player has reported a position (#1744) | clean 3-way apply, no pick adaptation; local blobs differ from upstream's in the changed files because the fork's surrounding content (and its `Fork Nuvio:` markers) was kept |
+| `e2528ac01` | `5b7d54e67` | fix(webos): end LG callback_forceQuit shutdown crash race (#1731) | clean 3-way apply, no pick adaptation, message upstream's verbatim; 10 changed files differ from upstream's blobs for the same reason — the fork already carries `2e30bc15e`, the trailer work and the `torrentengine` rename there |
+| `a031fef76` | `f8a73580e` | Player: a Pause the startup takes before the first Play shows a frame (#1729) | 3-way apply with a temporary adaptation: the startup gate still existed at this commit, so the pause tests carried a fork-only `fill_deep_lanes` helper. `c85494e91` deleted it and restored upstream's `fill_both_lanes`; at HEAD no pick-specific adaptation remains, only the fork's pre-existing surrounding divergence (and one extra blank line in `media/src/player/startup_pause_tests.rs`) |
+
 ## Seedpipe torrent engine (current tree, uncommitted)
 
 Fork work layered on the merge: the C++ `libsbengine.so` engine is replaced by the vendored
