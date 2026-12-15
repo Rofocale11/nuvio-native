@@ -120,7 +120,7 @@ seedpipe's budgets are `EngineConfig` fields fixed at start.
 | `warm(ih)` | `open` with a synthesized bare magnet. No prebuffer session, no reader: the swarm dials and metadata resolves, the scheduler has nothing to pull. Dial-only, as the resume contract requires. |
 | `files_into(ih, buf)` | the handle's file list, padding files filtered out, paths `/`-joined. `Ok(0)` while metadata is in flight, `Err` once the add failed or the actor did. |
 | `stream(ih, idx, url)` | `http://127.0.0.1:<port>/stream/{hash}/{real_idx}` the moment metadata exists (`real_idx` maps the filtered list back over padding). There is no prepared-stream state: reads block per piece in the engine. |
-| `resolve_open` prebuffer | opens a seedpipe prebuffer session on the picked file, then waits for the usual 1 MiB delta (§5). The session is what makes the scheduler fetch; a bare URL fetches nothing. |
+| `resolve_open` prebuffer | opens a seedpipe prebuffer session on the picked file, then waits on the session's own `prebuffer_status` for 1 MiB ready (§5). The session is what makes the scheduler fetch; a bare URL fetches nothing. |
 | `remove(ih)` / `remove_all()` | `Engine::remove`, run to completion (bounded 5 s) from non-runtime threads so the next resolve's baseline cannot count the removed torrent's last bytes. |
 | `stats()` | per-torrent counters summed; pool stats converted from 64 KiB slabs to bytes (`window`/`mem_cache_used` both read the one charged-payload figure — seedpipe keeps a single copy); `scheduled` counts pieces left in the active stream's range; rates are sampled from counter deltas. |
 | `error(ih)` | the recorded add failure, else the handle's actor failure, else empty. |
@@ -153,10 +153,11 @@ time:
      until metadata arrives or the 30 s deadline;
    - pick the file (explicit index, else season/episode name match, else
      largest), `remember()` it (removing the previously active torrent
-     on a hash switch, before the baseline), open its prebuffer session;
-   - take the loopback URL, then the prebuffer gate: wait until **1 MiB
-     more** than the post-eviction baseline has been downloaded, capped
-     at 10 s and the resolve deadline — except a same-hash retry, which
+     on a hash switch), open its prebuffer session;
+   - take the loopback URL, then the prebuffer gate: poll the session's
+     `prebuffer_status` until **1 MiB contiguous-ready** (or its whole
+     target), capped at 10 s and the resolve deadline — except a
+     same-hash retry, which
      skips it. Advisory, never a gate on playback: a slow swarm still
      gets its URL, and the player's prime gate remains the one startup
      gate. The gate is deliberately small because seedpipe reads block
