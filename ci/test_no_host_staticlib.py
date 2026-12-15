@@ -215,6 +215,13 @@ class ManifestMutationTests(unittest.TestCase):
         dest.mkdir()
         for name in WORKSPACE_FILES:
             (dest / name).symlink_to(src / name)
+        # Fork Nuvio: plx_stremio path-depends on the vendored seedpipe tree
+        # (../../vendor/seedpipe from rust-modules/stremio), which lives outside
+        # the workspace dir this harness copies; without it cargo cannot resolve
+        # the manifest graph in the throwaway copy at all.
+        vendor = Path(tmp.name) / "vendor"
+        vendor.mkdir(exist_ok=True)
+        (vendor / "seedpipe").symlink_to(ROOT / "vendor" / "seedpipe", target_is_directory=True)
         manifest = (src / "Cargo.toml").read_text()
         declared = 'crate-type = ["rlib"]'
         self.assertIn(declared, manifest, "the manifest no longer spells the lib crate-type this "

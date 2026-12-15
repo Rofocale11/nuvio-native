@@ -73,7 +73,7 @@ proptest.workspace = true
 reqwest.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "macros", "io-util", "time", "test-util"] }
 librqbit-sha1-wrapper.workspace = true
-librqbit-bencode = "9.1.0"
+librqbit-bencode.workspace = true
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 # The OpenAPI contract test parses docs/openapi.yaml in every build.
 yaml_serde = "0.10.7"

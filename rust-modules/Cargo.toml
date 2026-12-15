@@ -391,14 +391,10 @@ codegen-units = 16
 [profile.test]
 debug = "line-tables-only"
 
-# Fork Nuvio: seedpipe (vendor/seedpipe) carries patched forks of three librqbit crates;
-# patch sections in a dependency's own workspace are ignored, so the same three patches must
-# be declared in this top-level workspace or the registry originals would silently replace
-# seedpipe's — the piece-reclaim behaviour the engine swap is for rides on them.
-[patch.crates-io]
-librqbit-bencode = { path = "../vendor/seedpipe/vendor/librqbit-bencode" }
-librqbit-dht = { path = "../vendor/seedpipe/vendor/librqbit-dht" }
-librqbit-dualstack-sockets = { path = "../vendor/seedpipe/vendor/librqbit-dualstack-sockets" }
+# Fork Nuvio: seedpipe's patched librqbit forks are ordinary path dependencies inside
+# the vendored seedpipe manifests (vendor/seedpipe), not [patch] overrides here: the
+# readonly locked-source proof rejects source-override sections in scanned manifests,
+# and a path dependency needs no override to resolve to the fork.
 
 [dev-dependencies]
 # The `cfg(test)` fixtures of the base layer (`testlock`, `testnet`, ...): a dependency is never

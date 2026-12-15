@@ -353,9 +353,13 @@ class GeneratedProofTests(unittest.TestCase):
         self.change_root_release('4.5.6')
         path = self.root / 'Cargo.lock'
         original = path.read_text(encoding='utf-8')
-        old = 'name = "serde_json"\nversion = "1.0.154"'
+        # Fork Nuvio: derive the locked version from the fixture lock (seedpipe
+        # moved serde_json to 1.0.157) instead of hardcoding 1.0.154.
+        version = original.split('name = "serde_json"\nversion = "', 1)[1].split('"', 1)[0]
+        bumped = version.rsplit('.', 1)[0] + '.' + str(int(version.rsplit('.', 1)[1]) + 1)
+        old = 'name = "serde_json"\nversion = "' + version + '"'
         self.assertIn(old, original)
-        path.write_text(original.replace(old, 'name = "serde_json"\nversion = "1.0.155"'), encoding='utf-8')
+        path.write_text(original.replace(old, 'name = "serde_json"\nversion = "' + bumped + '"'), encoding='utf-8')
         self.assertFalse(self.evidence() is not None)
 
     def test_lf_and_crlf_producer_inputs_keep_identity(self):

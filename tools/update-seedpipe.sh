@@ -56,6 +56,83 @@ for fork in librqbit-bencode librqbit-dht librqbit-dualstack-sockets; do
   cp -r "$SRC/vendor/$fork" "$DEST/vendor/$fork"
 done
 
+# Upstream resolves its three patched forks through a [patch.crates-io] table in its
+# own workspace root — invisible once seedpipe is a path dependency of our workspace,
+# and our root manifest may not carry patch sections (the readonly locked-source proof
+# rejects source overrides). So the forks become ordinary path dependencies inside the
+# vendored manifests, and the three registry crates that depend on them
+# (librqbit-core, librqbit-peer-protocol, librqbit-tracker-comms, librqbit-utp) are vendored too,
+# with their fork-facing dependencies steered to the sibling paths. Fetch upstream
+# first so the registry cache holds those exact versions.
+(cd "$SRC" && cargo fetch --quiet)
+for crate in librqbit-core librqbit-peer-protocol librqbit-tracker-comms librqbit-utp; do
+  ver="$(grep -E "^$crate = " "$SRC/Cargo.toml" | grep -oE '"=[0-9]+\.[0-9]+\.[0-9]+"' | head -n 1 | tr -d '"=')"
+  if [ -z "$ver" ]; then
+    ver="$(grep -E "^$crate = " "$DEST/Cargo.toml" | grep -oE '"[0-9]+\.[0-9]+\.[0-9]+"' | head -n 1 | tr -d '"')"
+  fi
+  src_dir="$(ls -d "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"$crate-$ver" 2>/dev/null | head -n 1)"
+  if [ -z "$src_dir" ]; then
+    echo "update-seedpipe: $crate $ver not found in the cargo registry cache (run cargo fetch in $SRC first)" >&2
+    exit 2
+  fi
+  mkdir -p "$DEST/vendor/$crate"
+  cp -r "$src_dir/src" "$DEST/vendor/$crate/src"
+  cp "$src_dir/Cargo.toml" "$src_dir/Cargo.toml.orig" "$src_dir/README.md" "$DEST/vendor/$crate/"
+  for lic in "$src_dir"/LICENSE*; do [ -f "$lic" ] && cp "$lic" "$DEST/vendor/$crate/"; done
+done
+
+# Steer every fork-facing dependency to the vendored paths (idempotent).
+python3 - "$DEST" <<'PY'
+import pathlib, re, sys
+dest = pathlib.Path(sys.argv[1])
+
+def sub_file(path, pairs):
+    s = path.read_text()
+    for a, b in pairs:
+        if a in s:
+            s = s.replace(a, b, 1)
+    path.write_text(s)
+
+ws = dest / "Cargo.toml"
+sub_file(ws, [
+    ('librqbit-dualstack-sockets = "=0.7.0"', 'librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }'),
+    ('librqbit-dht = "=9.1.0"', 'librqbit-dht = { path = "vendor/librqbit-dht" }'),
+    ('librqbit-core = { version = "=9.1.0"', 'librqbit-core = { path = "vendor/librqbit-core"'),
+])
+s = ws.read_text()
+head, sep, tail = s.partition("[patch.crates-io]")
+if "librqbit-bencode = { path" not in head:
+    head = head.replace('librqbit-dht = { path = "vendor/librqbit-dht" }',
+                        'librqbit-dht = { path = "vendor/librqbit-dht" }\nlibrqbit-bencode = { path = "vendor/librqbit-bencode" }', 1)
+    s = head + sep + tail
+for name in ("librqbit-peer-protocol", "librqbit-tracker-comms", "librqbit-utp"):
+    s2 = re.sub(rf'^{re.escape(name)} = "=.*$', f'{name} = {{ path = "vendor/{name}" }}', s, count=1, flags=re.M)
+    s = s2
+s = s.replace('exclude = ["vendor/librqbit-bencode", "vendor/librqbit-dht", "vendor/librqbit-dualstack-sockets"]',
+              'exclude = ["vendor/librqbit-bencode", "vendor/librqbit-core", "vendor/librqbit-dht", "vendor/librqbit-dualstack-sockets", "vendor/librqbit-peer-protocol", "vendor/librqbit-tracker-comms", "vendor/librqbit-utp"]')
+ws.write_text(s)
+
+for crate in ("engine", "httpd"):
+    sub_file(dest / "crates" / crate / "Cargo.toml", [
+        ('librqbit-bencode = "9.1.0"', 'librqbit-bencode.workspace = true'),
+    ])
+
+# librqbit-dht fork internals
+p = dest / "vendor/librqbit-dht/Cargo.toml"; s = p.read_text()
+s = s.replace('[dependencies.bencode]\nversion = "9.1.0"', '[dependencies.bencode]\npath = "../librqbit-bencode"', 1)
+s = s.replace('[dependencies.librqbit-dualstack-sockets]\nversion = "0.7"', '[dependencies.librqbit-dualstack-sockets]\npath = "../librqbit-dualstack-sockets"', 1)
+s = s.replace('[dependencies.librqbit-core]\nversion = "9.1.0"', '[dependencies.librqbit-core]\npath = "../librqbit-core"', 1)
+p.write_text(s)
+# vendored registry crates: fork-facing deps -> sibling paths
+for crate in ("librqbit-core", "librqbit-peer-protocol", "librqbit-tracker-comms", "librqbit-utp"):
+    p = dest / "vendor" / crate / "Cargo.toml"; s = p.read_text()
+    s = s.replace('[dependencies.bencode]\nversion = "9.1.0"', '[dependencies.bencode]\npath = "../librqbit-bencode"', 1)
+    s = s.replace('[dependencies.librqbit-core]\nversion = "9.1.0"', '[dependencies.librqbit-core]\npath = "../librqbit-core"', 1)
+    s = s.replace('[dependencies.librqbit-dualstack-sockets]\nversion = "0.7"', '[dependencies.librqbit-dualstack-sockets]\npath = "../librqbit-dualstack-sockets"', 1)
+    s = s.replace('[dependencies.librqbit-dualstack-sockets]\nversion = "0.7.0"', '[dependencies.librqbit-dualstack-sockets]\npath = "../librqbit-dualstack-sockets"', 1)
+    p.write_text(s)
+PY
+
 # The vendored workspace carries only the library crates (no daemon, no
 # persist module, no testkit): trim the member list to match, exactly as
 # README.vendored.md describes.

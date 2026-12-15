@@ -216,16 +216,22 @@ class LockedJsonProofTests(unittest.TestCase):
         self.assertFalse(self.valid())
 
     def test_version_change_rejected(self):
-        self.alter('Cargo.lock', 'name = "serde_json"\nversion = "1.0.154"', 'name = "serde_json"\nversion = "1.0.155"')
+        # Fork Nuvio: derive the locked version from the certificate instead of
+        # hardcoding 1.0.154 (seedpipe moved serde_json to 1.0.157 in the lock).
+        version = self.certificate['package']['version']
+        bumped = version.rsplit('.', 1)[0] + '.' + str(int(version.rsplit('.', 1)[1]) + 1)
+        self.alter('Cargo.lock', 'name = "serde_json"\nversion = "' + version + '"', 'name = "serde_json"\nversion = "' + bumped + '"')
         self.assertFalse(self.valid())
 
     def test_registry_source_change_rejected(self):
-        self.alter('Cargo.lock', 'name = "serde_json"\nversion = "1.0.154"\nsource = "' + proof.REGISTRY + '"', 'name = "serde_json"\nversion = "1.0.154"\nsource = "git+https://example.org/json"')
+        # Fork Nuvio: locked version from the certificate (see above).
+        version = self.certificate['package']['version']
+        self.alter('Cargo.lock', 'name = "serde_json"\nversion = "' + version + '"\nsource = "' + proof.REGISTRY + '"', 'name = "serde_json"\nversion = "' + version + '"\nsource = "git+https://example.org/json"')
         self.assertFalse(self.valid())
 
     def test_duplicate_locked_package_rejected(self):
         with (self.root / 'Cargo.lock').open('a', encoding='utf-8') as out:
-            out.write('\n[[package]]\nname = "serde_json"\nversion = "1.0.154"\nsource = "' + proof.REGISTRY + '"\nchecksum = "' + '0' * 64 + '"\n')
+            out.write('\n[[package]]\nname = "serde_json"\nversion = "' + self.certificate['package']['version'] + '"\nsource = "' + proof.REGISTRY + '"\nchecksum = "' + '0' * 64 + '"\n')
         self.assertFalse(self.valid())
         with self.assertRaises(ValueError): proof._locked(self.root)
 
@@ -488,9 +494,12 @@ class LockedJsonProofTests(unittest.TestCase):
         self.change_root_release('4.5.6')
         path = self.root / 'Cargo.lock'
         original = path.read_text(encoding='utf-8')
-        old = 'name = "serde_json"\nversion = "1.0.154"'
+        # Fork Nuvio: derive the locked version from the certificate.
+        version = self.certificate['package']['version']
+        bumped = version.rsplit('.', 1)[0] + '.' + str(int(version.rsplit('.', 1)[1]) + 1)
+        old = 'name = "serde_json"\nversion = "' + version + '"'
         self.assertIn(old, original)
-        path.write_text(original.replace(old, 'name = "serde_json"\nversion = "1.0.155"'), encoding='utf-8')
+        path.write_text(original.replace(old, 'name = "serde_json"\nversion = "' + bumped + '"'), encoding='utf-8')
         self.assertFalse(self.valid())
 
 

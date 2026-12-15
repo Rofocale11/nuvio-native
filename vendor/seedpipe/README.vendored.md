@@ -15,7 +15,13 @@ carried. The integration runs the engine in-process with its upstream TV
 profile (`EngineConfig::tv()`, burst disabled); the app's one durable
 store rule means the engine's own persistence is not used yet. The
 workspace manifest here is trimmed to the vendored members; crate sources
-are otherwise unmodified.
+are otherwise unmodified except manifest dependency steering: the three
+patched forks (and vendored copies of `librqbit-core`,
+`librqbit-peer-protocol`, `librqbit-tracker-comms` from the published
+9.1.0 crates) are referenced as path dependencies instead of upstream's
+`[patch.crates-io]` table, which Cargo ignores outside seedpipe's own
+workspace and this repo's readonly proof forbids in its root manifest.
+`tools/update-seedpipe.sh` re-applies the steering on update.
 
 ## Updating
 

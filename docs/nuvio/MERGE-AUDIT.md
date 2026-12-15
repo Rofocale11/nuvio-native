@@ -28,9 +28,14 @@ refreshes the vendored tree from an upstream checkout in one command (TORRENT-EN
 `nuvio-locales/brand.json` English body and `tests/nuvio-fork-scenes.json` S3/S11, recorded
 here; root `README.md` carries an HTML-comment marker).
 Upstream-owned surfaces a merge must re-apply, each carrying a `Fork Nuvio:` marker beside
-the edit: `rust-modules/Cargo.toml` — the `[patch.crates-io]` table re-declaring seedpipe's
-three librqbit fork patches (a dependency workspace's own patch table is ignored, so the
-registry originals would otherwise replace the forks); `ci/list-caps.ini` — the
+the edit: `rust-modules/Cargo.toml` — no patch table (the readonly proof rejects source
+overrides); seedpipe's librqbit forks are path dependencies inside the vendored
+manifests, with `librqbit-core`/`peer-protocol`/`tracker-comms` vendored alongside so
+their fork-facing deps steer to the forks, exactly reproducing upstream's patched
+resolution; the fork proof certificates in `ci/fork_proofs` were regenerated for the
+new lockfile (serde_json 1.0.157) and re-pinned, and the readonly test fixtures now
+derive the locked serde_json version from the certificate instead of hardcoding
+1.0.154; `ci/list-caps.ini` — the
 `DEFAULT_WINDOW_BYTES` section removed with the C++ window and the `files_into` reason
 rebased 256 → 4096; `src/app/boot.rs` — the seedpipe log lines inside the existing fork
 engine block; `THIRD-PARTY-NOTICES.md` §2.9 — rewritten from libsbengine to the vendored

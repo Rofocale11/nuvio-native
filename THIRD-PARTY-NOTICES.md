@@ -505,11 +505,7 @@ stated; election does not alter your rights under the other arms.
 | calendrical_calculations | 0.2.4 | Apache-2.0 | Copyright 2023 The Unicode Consortium |
 | librqbit-buffers | 9.1.0 | Apache-2.0 | The `librqbit-buffers` authors |
 | librqbit-clone-to-owned | 9.1.0 | Apache-2.0 | The `librqbit-clone-to-owned` authors |
-| librqbit-core | 9.1.0 | Apache-2.0 | The `librqbit-core` authors |
-| librqbit-peer-protocol | 9.1.0 | Apache-2.0 | The `librqbit-peer-protocol` authors |
 | librqbit-sha1-wrapper | 9.1.0 | Apache-2.0 | The `librqbit-sha1-wrapper` authors |
-| librqbit-tracker-comms | 9.1.0 | Apache-2.0 | The `librqbit-tracker-comms` authors |
-| librqbit-utp | 0.7.0 | Apache-2.0 | 2021 Igor Katson |
 | moxcms | 0.8.1 | BSD-3-Clause OR Apache-2.0 | (c) Radzivon Bartoshyk |
 | pxfm | 0.1.29 | BSD-3-Clause OR Apache-2.0 | (c) Radzivon Bartoshyk |
 | ryu | 1.0.23 | Apache-2.0 OR BSL-1.0 | David Tolnay |

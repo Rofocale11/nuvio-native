@@ -28,11 +28,18 @@ module, no tests). `plx_stremio` depends on `seedpipe-engine` (with its
 `mse` feature, seedpipe's shipped default: protocol encryption preferred)
 and `seedpipe-httpd` with no optional surfaces — no web UI, API docs,
 DLNA or Lampa, only the byte-range stream routes. One deviation from a
-plain path dependency is structural: patch sections in a dependency's own
-workspace are ignored by Cargo, so `rust-modules/Cargo.toml` re-declares
-seedpipe's three librqbit patches against the vendored forks. Without
-them the registry originals would silently replace the forks the engine's
-piece reclaim rides on.
+plain path dependency is structural: upstream seedpipe resolves its three
+patched librqbit forks through a `[patch.crates-io]` table in its own
+workspace root, which Cargo ignores once seedpipe is a dependency of this
+workspace, and our root manifest may not carry patch sections (the readonly
+locked-source proof rejects source overrides). The vendored manifests
+therefore refer to the forks — and to vendored `librqbit-core`,
+`librqbit-peer-protocol` and `librqbit-tracker-comms`, whose own fork-facing
+dependencies are steered the same way — as ordinary path dependencies, which
+reproduces upstream's patched resolution exactly, registry originals
+nowhere in the fork chain (only `librqbit-utp`'s dualstack-sockets remains
+registry-sourced, byte-identical behaviour on Linux). `tools/update-seedpipe.sh`
+re-applies this steering on every update.
 
 There is no `dlopen` and therefore no firmware grading story any more:
 the engine is compiled into the app like every other crate, and the
@@ -281,16 +288,21 @@ seedpipe's API, so an upstream API change lands there and nowhere else.
 2. Run `tools/update-seedpipe.sh <checkout>`. It recopies the exact
    vendored surface (library crates, the three librqbit forks,
    `docs/openapi.yaml`, `LICENSE`), re-trims the workspace member list,
-   drops upstream test dirs and lockfiles, and restamps the commit and
-   version in `vendor/seedpipe/README.vendored.md`. Our only standing
-   deltas from upstream in the tree are that member trim and the dropped
-   test dirs — crate sources are otherwise unmodified, so a plain `diff`
-   against the upstream checkout shows upstream's own changes and ours.
+   vendors `librqbit-core`/`peer-protocol`/`tracker-comms` from the
+   registry cache, steers every fork-facing dependency to the vendored
+   paths (§1), drops upstream test dirs and lockfiles, and restamps the
+   commit and version in `vendor/seedpipe/README.vendored.md`. Our only
+   standing deltas from upstream in the tree are that member trim, the
+   dropped test dirs, and the manifest steering — crate sources are
+   otherwise unmodified, so a plain `diff` against the upstream checkout
+   shows upstream's own changes and ours.
 3. Regenerate the lockfile from `rust-modules/`
    (`CARGO_INCREMENTAL=0 cargo metadata --format-version 1 >/dev/null`).
    If upstream moved shared crates, the lockfile diff is the review
-   surface; the `[patch.crates-io]` table in `rust-modules/Cargo.toml`
-   must still point at the vendored librqbit forks.
+   surface. Then regenerate the fork proof certificates
+   (`ci/fork_proofs/pins.py` has the exact commands) and re-pin their
+   SHAs — a lockfile change invalidates both, and the machine-shape
+   proof resolves types through them.
 4. Run the gates: stremio and pmsshim tests, `make check-nodef`,
    `python3 ci/check-list-caps.py`, `python3 ci/check-module-layers.py`,
    `python3 ci/gen-third-party-notices.py --check` (classify any new

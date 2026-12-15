@@ -1,8 +1,8 @@
 {
   "archive": {
-    "bytes": 158079,
-    "sha256": "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6",
-    "url": "https://static.crates.io/crates/serde_json/serde_json-1.0.154.crate",
+    "bytes": 160492,
+    "sha256": "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc",
+    "url": "https://static.crates.io/crates/serde_json/serde_json-1.0.157.crate",
     "verified_before_inspection": true
   },
   "declarations": {
@@ -325,36 +325,36 @@
     "closure": "least finite owned JSON tree; all recursive edges cross owned containers"
   },
   "package": {
-    "checksum": "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6",
+    "checksum": "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc",
     "name": "serde_json",
     "source": "registry+https://github.com/rust-lang/crates.io-index",
-    "version": "1.0.154"
+    "version": "1.0.157"
   },
   "schema": "plx.readonly.locked-json.v1",
   "source_files": {
     "Cargo.toml": {
       "bytes": 3142,
-      "sha256": "548aafeb7c702b69b9de950033f10b59f70baf38592d275d8ca8cff19f7750c3"
+      "sha256": "eb2ec9a4646cb8f29a48474fdcf89a88db77934ffc8ecc137dde42c0487b337a"
     },
     "build.rs": {
-      "bytes": 1206,
-      "sha256": "a681e754be844c7dbef957f5d2d00b01f37c5dca160ef1055a8d8f975697a881"
+      "bytes": 1883,
+      "sha256": "e87cf487b7637484c9740ff4c90be56e82dd72acadb10c8dd7d6b54e9f371c80"
     },
     "src/lib.rs": {
-      "bytes": 14369,
-      "sha256": "e3c3f2864cea66bac10c78dfc312ed8e1de43d2b7410d83bdd352a1c4b339104"
+      "bytes": 14527,
+      "sha256": "87bed1dfddf867fd5a86bbb260e5e12e1a1d1586b4841c7456ead5c7611a4769"
     },
     "src/map.rs": {
       "bytes": 35610,
       "sha256": "1ba8afd6c643740462171713fd523966920bd726af37963cb8f21e76e9beb69f"
     },
     "src/number.rs": {
-      "bytes": 25319,
-      "sha256": "1730b1c1a9b2a75f9e52b165191ca77cb3dbd82fec3b23f41f097f4f07f3410e"
+      "bytes": 25420,
+      "sha256": "5cf1e7e46001fd46860c906d9c353d950632af742cbb7c154049ca22d3925073"
     },
     "src/value/mod.rs": {
-      "bytes": 30963,
-      "sha256": "6331d59ea362a74b6cd3d302d08114a63a73a384ff56fef737de29edea2f8d91"
+      "bytes": 32032,
+      "sha256": "7d13455b3b90b837f85ecb8177c619efc77555f6e69b6a2f0518b231cfd13e29"
     }
   },
   "trust_boundary": [
@@ -371,9 +371,9 @@
       ".cargo/config": null,
       ".cargo/config.toml": "82f061c716740e16cfee63a74d87159e0e0dc253e1092b87c54190c603515b14"
     },
-    "lock_sha256": "77083e8ba6b4ef84483c9f4ba1f28f0721b304301323fc068de08a00fdc593e2",
+    "lock_sha256": "70de30e88cbbd8cdb66a057df4c2b8b38b5163e954d5438a49d1669ea5134daa",
     "manifests": {
-      "Cargo.toml": "0de36b7adf1dfb5b39189662ea2eeda46f5ec3c353e915e19b594658ea162c09",
+      "Cargo.toml": "a88472ac234ce9b39126525de4803bb477a4e57dc945f8d3e6cf1066656f9e25",
       "appkit/Cargo.toml": "5cc1214cba7746fe0f2d4cfa5047b599e0d5124abe7bdaebe210381021b88c4a",
       "base/Cargo.toml": "70381756942ed7c9e61532bcb3bdab9a135ebcca5de2e343669b12f2d6086bc7",
       "data/Cargo.toml": "a593eb0dc89108bf0aeaa97ae81f357c45c935d55e288b9393db8f902db409dd",
@@ -401,7 +401,7 @@
       "session/Cargo.toml": "5b22f5c600e2eeef4d6d1a7568a4cf5ca0d4d402b3574fd705c4dab03b004381",
       "shell-sdl/Cargo.toml": "4aed9782cb2dd6cb8b99045e4f17d6104ef6f89560f102597a76adfea93c5f56",
       "storage/Cargo.toml": "4b8576b04a5877e95d084a49a16b30224c275ae29b4a192c40725ac819500150",
-      "stremio/Cargo.toml": "09f6813ef96e6c4f5c17d635e02a8a2e9cf978ba49b551a24a06e60aff4874e7",
+      "stremio/Cargo.toml": "58277a6c07a928b8467a16879a3f0fd7a07264d16aa5377f48988458443195fc",
       "telemetry/Cargo.toml": "6060d6073012bf11614f6fb80c04f7e9bbe6b2fad25551c45bda244b29d3bca6",
       "ui/Cargo.toml": "7375c6a73cb2558c7c0f62da7b0bd4beb2a5b78f5460ee35e93b1045c0e80eec"
     },
@@ -552,7 +552,7 @@
         ],
         "edition": "2021",
         "lib": "play-feed/src/lib.rs",
-        "lib_sha256": "c926fd40a9c55b34cc33b898a0a6fe571f7a49829394f60a98193fa665f0924b"
+        "lib_sha256": "38040027ee52e241621cdee068620d54637a99c8b8f2cf9b1e0babb3673594a3"
       },
       "play-uri/Cargo.toml": {
         "dependency": [
@@ -597,7 +597,7 @@
         ],
         "edition": "2021",
         "lib": "pmsshim/src/lib.rs",
-        "lib_sha256": "10129292ac4e45ed21b7f37b2b28b215627ddc05e243feda6c26f52ee1c82604"
+        "lib_sha256": "74ced36bfd9c5f260e11bf6bde2116ad245ecd764aa5a2d4e6e45841de04dcbb"
       },
       "screens/Cargo.toml": {
         "dependency": [
@@ -660,7 +660,7 @@
         ],
         "edition": "2021",
         "lib": "stremio/src/lib.rs",
-        "lib_sha256": "15d1bd780f6294d36727de3bbacba48ef74364b99e5051849bfe8f8d49fa5d5b"
+        "lib_sha256": "0c41f87e01c13c6f2002d2507bbad51bc8ddfa3211c14beb1529a80ba45f5139"
       },
       "telemetry/Cargo.toml": {
         "dependency": [

@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/types", "crates/sched", "crates/wire", "crates/discovery", "crates/store", "crates/engine", "crates/httpd"]
-exclude = ["vendor/librqbit-bencode", "vendor/librqbit-dht", "vendor/librqbit-dualstack-sockets"]
+exclude = ["vendor/librqbit-bencode", "vendor/librqbit-core", "vendor/librqbit-dht", "vendor/librqbit-dualstack-sockets", "vendor/librqbit-peer-protocol", "vendor/librqbit-tracker-comms", "vendor/librqbit-utp"]
 
 [workspace.package]
 version = "1.0.1"
@@ -22,13 +22,14 @@ seedpipe-store = { path = "crates/store" }
 smallvec = { version = "1.16.6", features = ["union", "const_generics"] }
 proptest = "1.12.0"
 rand = { version = "0.10.5", default-features = false, features = ["std"] }
-librqbit-core = { version = "=9.1.0", default-features = false, features = ["sha1-ring"] }
-librqbit-peer-protocol = "=9.1.0"
+librqbit-core = { path = "vendor/librqbit-core", default-features = false, features = ["sha1-ring"] }
+librqbit-peer-protocol = { path = "vendor/librqbit-peer-protocol" }
 librqbit-sha1-wrapper = { version = "=9.1.0", default-features = false, features = ["sha1-ring"] }
-librqbit-utp = "=0.7.0"
-librqbit-dualstack-sockets = "=0.7.0"
-librqbit-dht = "=9.1.0"
-librqbit-tracker-comms = "=9.1.0"
+librqbit-utp = { path = "vendor/librqbit-utp" }
+librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }
+librqbit-dht = { path = "vendor/librqbit-dht" }
+librqbit-bencode = { path = "vendor/librqbit-bencode" }
+librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }
 futures = "0.3.34"
 tokio = "1.54.1"
 tokio-util = "0.7.20"

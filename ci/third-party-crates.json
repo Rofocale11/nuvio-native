@@ -1049,29 +1049,9 @@
      "copyright": "The `librqbit-clone-to-owned` authors"
     },
     {
-     "name": "librqbit-core",
-     "licence": "Apache-2.0",
-     "copyright": "The `librqbit-core` authors"
-    },
-    {
-     "name": "librqbit-peer-protocol",
-     "licence": "Apache-2.0",
-     "copyright": "The `librqbit-peer-protocol` authors"
-    },
-    {
      "name": "librqbit-sha1-wrapper",
      "licence": "Apache-2.0",
      "copyright": "The `librqbit-sha1-wrapper` authors"
-    },
-    {
-     "name": "librqbit-tracker-comms",
-     "licence": "Apache-2.0",
-     "copyright": "The `librqbit-tracker-comms` authors"
-    },
-    {
-     "name": "librqbit-utp",
-     "licence": "Apache-2.0",
-     "copyright": "2021 Igor Katson"
     },
     {
      "name": "moxcms",

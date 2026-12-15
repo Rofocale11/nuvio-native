@@ -42,7 +42,7 @@ version = "1.5"
 features = ["tokio-sleep"]
 
 [dependencies.bencode]
-version = "9.1.0"
+path = "../librqbit-bencode"
 default-features = false
 package = "librqbit-bencode"
 
@@ -75,11 +75,11 @@ version = "2"
 version = "1.1"
 
 [dependencies.librqbit-core]
-version = "9.1.0"
+path = "../librqbit-core"
 default-features = false
 
 [dependencies.librqbit-dualstack-sockets]
-version = "0.7"
+path = "../librqbit-dualstack-sockets"
 
 [dependencies.parking_lot]
 version = "0.12"

@@ -14,7 +14,7 @@ seedpipe-store.workspace = true
 seedpipe-wire.workspace = true
 seedpipe-discovery = { path = "../discovery" }
 librqbit-core.workspace = true
-librqbit-bencode = "9.1.0"
+librqbit-bencode.workspace = true
 librqbit-sha1-wrapper.workspace = true
 bytes = "1.12.2"
 futures.workspace = true
