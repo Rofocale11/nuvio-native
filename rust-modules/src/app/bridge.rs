@@ -3901,10 +3901,8 @@ impl Bridge<'_> {
         crate::dev::watch_party_log(self.watch_party);
     }
 
-    pub(crate) fn watch_party_leave_for_exit(&mut self) {
-        self.watch_party.leave_for_exit(super::clock::now, || {
-            plx_shell_sdl::init::delay_ms(plx_machine::motion::report::IDLE_POLL_MS)
-        });
+    pub(crate) fn watch_party_leave_for_exit(&mut self, now: impl Fn() -> u32, sleep: impl Fn()) {
+        self.watch_party.leave_for_exit(now, sleep);
     }
 
     pub(crate) fn companion_set_identity(&mut self, tick_ms: u32, identity: super::companion::CompanionIdentity) {
