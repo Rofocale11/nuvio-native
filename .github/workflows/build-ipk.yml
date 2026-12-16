@@ -100,9 +100,11 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust-modules/target-release
-          key: rust-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-modules/Cargo.lock', 'rust-modules/.cargo/config.toml', 'Makefile') }}
+          # Fork Nuvio: the v2 namespace drops pre-fix target trees whose build-script
+          # fingerprints kept ring's unmapped `.S` objects across a CFLAGS-remap change.
+          key: rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-modules/Cargo.lock', 'rust-modules/.cargo/config.toml', 'Makefile') }}
           restore-keys: |
-            rust-${{ runner.os }}-${{ runner.arch }}-
+            rust-v2-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Cache bundled FFmpeg
         # The prefix AND the verified upstream tarball, keyed by the build script. A miss falls

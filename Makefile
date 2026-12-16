@@ -358,6 +358,12 @@ CFLAGS       = --sysroot=$(SYSROOT) -O2 -fno-omit-frame-pointer -funwind-tables 
 # specific order as RUST_REMAP and the same reasoning: WEBOS_SDK defaults under $(HOME) but is
 # user-overridable to anywhere.
 #
+# Keep BOTH `-fdebug-prefix-map` and `-ffile-prefix-map` for every root. `-fdebug-prefix-map` is
+# what the tagged CI toolchain (GCC 12.2) applies to preprocessed `.S` debug info (ring's ARM
+# assembly); `-ffile-prefix-map` covers preprocessor `__FILE__` too, which a C dependency
+# (aws-lc-sys) bakes into `.rodata` and `strip` cannot remove. The debug-only spelling missed
+# aws-lc-sys; the file-only spelling alone missed ring `.S` paths on the CI NDK.
+#
 # The checkout root ($(CURDIR), where every .c file and -I path this build compiles actually
 # lives) is its OWN specific mapping rather than being left to the $(HOME) catch-all, and it goes
 # LAST for the same tie-break reason RUST_REMAP's comment gives — reproduced directly against this
@@ -380,7 +386,9 @@ CFLAGS       = --sysroot=$(SYSROOT) -O2 -fno-omit-frame-pointer -funwind-tables 
 # fix, if the degradation turns out to matter, is a real directory or symlink at each remapped
 # target path, created in the CI job between the build and the upload step — not a change here.
 CFLAGS_REMAP = -fdebug-prefix-map=$(HOME)=/build -fdebug-prefix-map=$(WEBOS_SDK)=/webos-sdk \
-               -fdebug-prefix-map=$(CURDIR)=/plxnative
+               -fdebug-prefix-map=$(CURDIR)=/plxnative \
+               -ffile-prefix-map=$(HOME)=/build -ffile-prefix-map=$(WEBOS_SDK)=/webos-sdk \
+               -ffile-prefix-map=$(CURDIR)=/plxnative
 
 ifeq ($(DEBUG),1)
 # -DPLX_DEBUG lets the C shim keep core dumps enabled for a post-mortem (src/crashtrace.c's
