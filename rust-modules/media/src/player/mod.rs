@@ -73,6 +73,8 @@ mod shared_resources;
 mod subtitle_bitmap;
 use shared_resources::{AudioSwitch, Shared, Transport, AUDIO_PICK_WINDOW_MS};
 pub mod sidecar;
+// Fork Nuvio: automatic constant-shift alignment of sidecar subtitles against embedded text cues.
+pub(crate) mod subsync;
 pub mod sub_charset; // legacy-encoding text subtitles (GBK, Big5, Shift_JIS, ...) read as UTF-8; decided once per track
 pub mod subside; // the media half of the side subtitle reader (the thread is `plx_play_feed::side_reader`; dev trigger `plxnative-subside`)
 pub(crate) mod subtitle_cue; // embedded/side-reader cue bridge; caption stores remain common. Gated: it calls `push/close_subtitle_bitmap_for_generation` and `ass_source::begin_inventory`, which exist only with the Feed
@@ -2536,6 +2538,8 @@ pub fn subtitle_tone() -> plx_plex::plex::session::SubtitleTone {
 /// play; [`reset_subtitle`]
 /// (a new item) and `route::commit_subtitle_selection` (a different track) put it back to 0. A
 /// retry of the same item with the same subtitle carries it ([`restore_subtitle_offset`]).
+/// Fork Nuvio: sidecar auto-sync (`player::subsync`) writes its one-shot alignment into this same
+/// value so the Timing menu shows it; that automatic value is not persisted.
 /// `AtomicI32` rather than `I64`: the range fits trivially, and the 32-bit target gets a plain
 /// word load on the per-frame lookups.
 static SUBTITLE_OFFSET_MS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);

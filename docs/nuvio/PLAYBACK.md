@@ -238,6 +238,19 @@ the CX; the owner confirmed the fallback on the 7500PSC on 2026-11-25.
   `<key>?encoding=utf-8`, `<key>`, over the control plane, which does **not** follow redirects —
   the shim must fetch the addon URL itself and answer **200 with UTF-8 text** (gunzip, transcode
   cp1252/etc. to UTF-8). SRT and WebVTT both parse; ASS goes to libass.
+- Sidecar auto-sync (`media/src/player/subsync.rs`, fork-owned): when the container's demuxer
+  observes embedded **text** subtitle cues, those timespans are the reference for one constant
+  shift of the selected sidecar, computed with `alass-core`'s `align_nosplit` on a bounded recent
+  window. Nothing extra is read or fetched; a file with no embedded text track (or no embedded
+  cues observed yet, including image-only PGS/VOBSUB references) draws the sidecar unchanged. A
+  shift is applied once and only with at least eight matching cues spanning 20 s, at least 80% of
+  the reference sample matched (a short window can produce a coincidental offset), cue starts
+  within 500 ms and cue overlap at least 60%, and `|delta| ≤ 60 s`; it is written into the
+  player's subtitle timing offset (`player::subtitle_offset_ms`) so the in-player Timing menu
+  shows the automatic value and the viewer's own adjustment composes on top. A nonzero manual
+  offset suppresses auto-sync; the automatic value is not persisted and is cleared on sidecar
+  change, deselect, or new item (the collected reference cues stay for the next pick, so picking
+  another sidecar re-aligns at once when enough cues exist).
 
 ## What the shim must answer during playback
 

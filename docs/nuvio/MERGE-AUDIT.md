@@ -1396,3 +1396,30 @@ new shim state (`substitutes`, `played`, `claimed`, `searches`) is bounded with 
 and the search seam answers `Option`: `None` is a transport failure (uncached, retried), `Some(empty)`
 is an answer with nothing (cached for 60 s). `TrailerResolver::search` therefore returns
 `Option<Vec<SearchHit>>`; the test fakes in `shim_pms.rs` were updated with it.
+
+## Post-merge fork work: embedded-reference sidecar subtitle auto-sync
+
+Fork work layered on the merge: an addon/sidecar subtitle whose timings are off can be aligned
+once against the file's own embedded text subtitle cues, with no extra container read, network
+request or decoding — the main demuxer already observes every embedded text track, so those cue
+timespans are collected and the sidecar's ASS cue spans are matched with `alass-core`'s cheapest
+constant-shift mode (`align_nosplit`). No embedded text track (or too few cues yet) is a no-op, so
+the sidecar draws exactly as before. The applied shift is written into the player's subtitle
+timing offset (`player::subtitle_offset_ms`), so the in-player Timing menu displays the automatic
+value and the viewer's adjustment composes on top of it; the automatic value is not persisted and
+is cleared on sidecar change, deselect, or new item. A nonzero manual offset suppresses auto-sync.
+Changing to another sidecar re-arms alignment from the retained reference cues. Full contract and
+thresholds: `PLAYBACK.md` (Subtitles).
+
+- Fork-only file (no marker): `rust-modules/media/src/player/subsync.rs` (reference collection,
+  bounded recent window, worker, confidence validation, timing-offset publish, tests).
+- Upstream-owned files edited, each beside a `Fork Nuvio:` marker: `rust-modules/media/Cargo.toml`
+  (`alass-core = "2.0.0"`), `rust-modules/media/src/player/mod.rs` (module declaration and the
+  timing-offset doc note), `rust-modules/media/src/player/sidecar.rs` (cue timing parsed once on
+  the fetch worker and selection/loaded/deselect/reset hooks), `rust-modules/media/src/player/demux_session.rs`
+  (`emit` feeds text cue timings to the reference store).
+- Non-commentable fork edits recorded here: `rust-modules/Cargo.lock` (adds `alass-core`),
+  `ci/third-party-crates.json` (new `gpl` group row for `alass-core`, GPL-3.0 declared / source
+  headers GPL-3.0-or-later, copyright 2017 kaegi, shipping), `THIRD-PARTY-NOTICES.md` (§2.4 GPL
+  group alongside the generated tables), `ci/list-caps.ini` (the `ass_time_ms` timestamp-digit
+  section, class `not-a-list`).

@@ -1,5 +1,5 @@
 {
- "_comment": "Inputs of ci/gen-third-party-notices.py (THIRD-PARTY-NOTICES.md section 2.4). Versions are NOT here: they come from rust-modules/Cargo.lock and the std snapshot below. Fork Nuvio: added rows for quick-error and image-webp — both are dual MIT/Apache-2.0 crates proven by --verify-graph to reach the ARM runtime binary (image-webp via the image stack, quick-error via a transitive dependency), so they need a licence/copyright row rather than a not_shipped entry. quick-error's copyright is from its LICENSE-MIT (2015 The quick-error Developers); image-webp is an image-rs crate and is attributed like the existing image/fdeflate rows. Fork Nuvio: redb (the one redb store), getrandom, ring and untrusted all reach the ARM runtime graph per --verify-graph, so they carry licence/copyright rows; the stale not_shipped entries were removed. Fork Nuvio: seedpipe dependency rows (the vendored pure-Rust torrent engine and its transitive crates) classified by --verify-graph reachability: shipping crates carry licence/copyright rows harvested from their registry metadata and LICENSE files; proc-macro/build/dev-only and non-ARM platform crates are not_shipped.",
+ "_comment": "Inputs of ci/gen-third-party-notices.py (THIRD-PARTY-NOTICES.md section 2.4). Versions are NOT here: they come from rust-modules/Cargo.lock and the std snapshot below. Fork Nuvio: added rows for quick-error and image-webp — both are dual MIT/Apache-2.0 crates proven by --verify-graph to reach the ARM runtime binary (image-webp via the image stack, quick-error via a transitive dependency), so they need a licence/copyright row rather than a not_shipped entry. quick-error's copyright is from its LICENSE-MIT (2015 The quick-error Developers); image-webp is an image-rs crate and is attributed like the existing image/fdeflate rows. Fork Nuvio: redb (the one redb store), getrandom, ring and untrusted all reach the ARM runtime graph per --verify-graph, so they carry licence/copyright rows; the stale not_shipped entries were removed. Fork Nuvio: seedpipe dependency rows (the vendored pure-Rust torrent engine and its transitive crates) classified by --verify-graph reachability: shipping crates carry licence/copyright rows harvested from their registry metadata and LICENSE files; proc-macro/build/dev-only and non-ARM platform crates are not_shipped. Fork Nuvio: alass-core (subtitle auto-sync in plx_media) ships, so it has its own GPL-3.0 column group rather than sitting under the permissive table.",
  "toolchain": {
   "pin": "1.100.1",
   "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
@@ -1113,6 +1113,22 @@
      "name": "typewit",
      "licence": "Zlib",
      "copyright": "2023 Matias Rodriguez"
+    }
+   ]
+  },
+  {
+   "id": "gpl",
+   "columns": [
+    "Package",
+    "Version",
+    "Declared licence",
+    "Copyright"
+   ],
+   "crates": [
+    {
+     "name": "alass-core",
+     "licence": "GPL-3.0 (source headers: GPL-3.0-or-later)",
+     "copyright": "2017 kaegi"
     }
    ]
   },

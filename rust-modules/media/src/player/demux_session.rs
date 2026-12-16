@@ -107,6 +107,11 @@ impl DemuxSubtitle for PlayerDemuxSubtitle {
     fn bitmap_budget(&self) -> usize { super::SUB_BITMAP_BUDGET }
 
     fn emit(&mut self, generation: u64, raw: RawCue) {
+        // Fork Nuvio: every embedded text track the demuxer observes feeds the sidecar sync's
+        // reference timespans; image or unselected tracks without cues do nothing here.
+        if let RawCue::Bytes { track, start, end, .. } = &raw {
+            super::subsync::note_embedded_cue(*track as i32, *start, *end);
+        }
         let Some(retention) = self.observer.caption_retention() else { return; };
         let Some(tracks) = self.subtitle_tracks.as_ref() else { return; };
         let Some(bitmap_generation) = self.bitmap_generation else { return; };

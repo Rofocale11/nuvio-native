@@ -528,6 +528,18 @@ stated; election does not alter your rights under the other arms.
 
 <!-- END GENERATED notices:other -->
 
+**GPL-3.0** — `alass-core` is compiled into the application binary; its source headers state
+GPL-3.0-or-later and its crate metadata declares GPL-3.0. The full GPLv3 text ships at the package
+root as `LICENSE` (the application itself is GPL-3.0-or-later):
+
+<!-- BEGIN GENERATED notices:gpl (edit ci/third-party-crates.json, run python3 ci/gen-third-party-notices.py) -->
+
+| Package | Version | Declared licence | Copyright |
+|---|---|---|---|
+| alass-core | 2.0.0 | GPL-3.0 (source headers: GPL-3.0-or-later) | 2017 kaegi |
+
+<!-- END GENERATED notices:gpl -->
+
 **ICU4X code and compiled locale data — Unicode-3.0** (`licenses/ICU4X.txt`).
 These packages provide locale parsing, plural selection, regional number/date formatting and
 supporting data structures. Their upstream licence files are byte-identical and are reproduced
