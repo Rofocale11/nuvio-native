@@ -213,6 +213,21 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         &mut self.io
     }
 
+    /// Put whole frames back in front of the buffered input, to be read again.
+    /// False when they do not fit, or a piece payload is pending.
+    pub(crate) fn unread(&mut self, frames: &[u8]) -> bool {
+        let buffered = self.end - self.start;
+        if !matches!(self.state, State::Ready) || frames.len() + buffered > self.buffer.len() {
+            return false;
+        }
+        self.buffer.copy_within(self.start..self.end, frames.len());
+        self.buffer[..frames.len()].copy_from_slice(frames);
+        self.start = 0;
+        self.end = frames.len() + buffered;
+        self.frame_deadline = None;
+        true
+    }
+
     /// Swap the transport (e.g. for its read half) while keeping buffered bytes and
     /// any frame in progress.
     pub(crate) fn map_io<T>(self, f: impl FnOnce(R) -> T) -> FrameReader<T> {

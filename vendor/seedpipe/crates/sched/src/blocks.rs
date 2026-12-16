@@ -6,6 +6,7 @@ use seedpipe_types::{BLOCK_LEN, BitSet, BlockKey, Gen, PeerSlot, PieceIdx, Tick,
 use crate::api::Command;
 use crate::peer::{Peer, ReqState, WireReq};
 use crate::piece::{NO_AUX, PState};
+use crate::reader::CRIT;
 use crate::{NEVER, Scheduler, violation};
 
 impl Scheduler {
@@ -476,6 +477,16 @@ impl Scheduler {
             self.stats.blocks_received += 1;
             self.stats.bytes_received += len;
             self.rate_dl.add(now, len);
+            // Progress for the watchdog of a reader waiting on this piece, or with
+            // it in its critical range.
+            let pi = key.piece.0;
+            for r in &mut self.readers {
+                if r.waiting
+                    .is_some_and(|(w, _)| w.0 == pi || r.ranges[CRIT].contains(&pi))
+                {
+                    r.progress = now;
+                }
+            }
         } else if generation == pc.generation {
             self.stats.dup_blocks_received += 1;
         }

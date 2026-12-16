@@ -210,6 +210,10 @@ impl DhtSource {
 }
 
 impl PeerSource for DhtSource {
+    fn origin(&self) -> crate::Origin {
+        crate::Origin::Dht
+    }
+
     fn start(&self, info_hash: Id20, context: SourceCtx) -> BoxStream<'static, SocketAddr> {
         let guard = self.guard.clone();
         // Announce our listening port so other peers can find us; the stream is recreated
@@ -824,6 +828,10 @@ impl Drop for Listener {
 }
 
 impl PeerSource for TrackerSource {
+    fn origin(&self) -> crate::Origin {
+        crate::Origin::Tracker
+    }
+
     fn start(&self, info_hash: Id20, context: SourceCtx) -> BoxStream<'static, SocketAddr> {
         if self.urls.is_empty() {
             return stream::empty().boxed();

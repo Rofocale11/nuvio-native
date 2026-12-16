@@ -40,7 +40,7 @@ pub(super) async fn add(
                     seedpipe_engine::Link::Magnet { info_hash, .. } => Some(*info_hash),
                     seedpipe_engine::Link::Torrent(_) => None,
                 };
-                match api::resolve(&ui.engine, link, details).await {
+                match api::resolve(&ui.engine, link, details, api::ADD_WAIT).await {
                     Ok((_, true)) => Ok(Added::Created),
                     Ok((_, false)) => Ok(Added::Existing),
                     // Not a failure: the engine keeps fetching and registers it.

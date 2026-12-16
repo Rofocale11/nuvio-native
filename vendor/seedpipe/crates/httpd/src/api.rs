@@ -975,6 +975,29 @@ pub(crate) const PIECE_TOO_LARGE: Problem = Problem::new(
 /// [`STILL_RESOLVING`]; the engine keeps fetching it for up to its metadata timeout.
 pub(crate) const ADD_WAIT: Duration = Duration::from_secs(20);
 
+/// The longest metadata wait a caller may ask for with `wait_seconds`.
+pub(crate) const MAX_WAIT_SECS: u64 = 120;
+
+/// A caller's `wait_seconds`, or `default` when it gave none; `None` when out of range.
+pub(crate) fn metadata_wait(seconds: Option<u64>, default: Duration) -> Option<Duration> {
+    match seconds {
+        None => Some(default),
+        Some(s) if s <= MAX_WAIT_SECS => Some(Duration::from_secs(s)),
+        Some(_) => None,
+    }
+}
+
+const INVALID_WAIT: Problem = Problem::new(
+    StatusCode::BAD_REQUEST,
+    "invalid-wait",
+    "wait_seconds must be a whole number from 0 to 120, given once",
+);
+
+#[derive(Deserialize)]
+struct AddQuery {
+    wait_seconds: Option<u64>,
+}
+
 /// The add is still running (a magnet's metadata is being fetched) or the
 /// engine is briefly busy: a retry joins it.
 pub(crate) const STILL_RESOLVING: Problem = Problem::new(
@@ -1005,19 +1028,27 @@ const BAD_TORRENT: Problem = Problem::new(
     "the torrent file is not valid BitTorrent v1 metainfo",
 );
 
-/// Add `link`, waiting at most [`ADD_WAIT`]. A magnet keeps resolving in the
-/// engine after that (up to its metadata timeout), and a retry joins it, so
-/// slow metadata answers 503 with Retry-After until the torrent is registered,
-/// then 504 if the engine gave up.
+/// Add `link`, waiting at most `wait` for a new magnet's metadata ([`ADD_WAIT`]
+/// for anything else). A magnet keeps resolving in the engine after that (up
+/// to its metadata timeout), and a retry joins it, so slow metadata answers
+/// 503 with Retry-After until the torrent is registered, then 504 if the
+/// engine gave up. The wait ends as soon as the metadata arrives; dropping
+/// this future ends only the wait, never the lookup.
 pub(crate) async fn resolve(
     engine: &Engine,
     link: Link,
     details: TorrentDetails,
+    wait: Duration,
 ) -> Result<(TorrentHandle, bool), Problem> {
     let details = normalize_details(details)?;
     let magnet = matches!(link, Link::Magnet { .. });
+    // A known torrent only needs loading: a short wait must not refuse it.
+    let wait = match &link {
+        Link::Magnet { info_hash, .. } if engine.entry(info_hash).is_none() => wait,
+        _ => ADD_WAIT,
+    };
     match tokio::time::timeout(
-        ADD_WAIT,
+        wait,
         engine.add_link_with_details(&link, AddOptions::default(), details),
     )
     .await
@@ -1195,6 +1226,9 @@ fn upload_error(status: StatusCode) -> Problem {
 }
 
 async fn add(State(engine): State<Engine>, req: Request) -> Result<Response, Problem> {
+    // Checked before a link is fetched; a JSON body may give it instead.
+    let Query(query) = Query::<AddQuery>::try_from_uri(req.uri()).map_err(|_| INVALID_WAIT)?;
+    let mut wait = metadata_wait(query.wait_seconds, ADD_WAIT).ok_or(INVALID_WAIT)?;
     let content_type = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1226,6 +1260,12 @@ async fn add(State(engine): State<Engine>, req: Request) -> Result<Response, Pro
                 .get("link")
                 .and_then(serde_json::Value::as_str)
                 .ok_or(BAD_LINK)?;
+            // null means unset, as in a play's body.
+            if let Some(seconds) = input.get("wait_seconds").filter(|v| !v.is_null()) {
+                let seconds = seconds.as_u64().filter(|_| query.wait_seconds.is_none());
+                wait = metadata_wait(Some(seconds.ok_or(INVALID_WAIT)?), ADD_WAIT)
+                    .ok_or(INVALID_WAIT)?;
+            }
             let link = add_link(&engine, link).await?;
             if let Some(category) = input.get("category") {
                 TorrentCategory::deserialize(category).map_err(|_| INVALID_CATEGORY)?;
@@ -1246,7 +1286,7 @@ async fn add(State(engine): State<Engine>, req: Request) -> Result<Response, Pro
         Link::Magnet { info_hash, .. } => Some(*info_hash),
         _ => None,
     };
-    let (torrent, created) = match resolve(&engine, link, details).await {
+    let (torrent, created) = match resolve(&engine, link, details, wait).await {
         Ok(added) => added,
         Err(problem) => return Ok(with_add_job(&engine, problem, job)),
     };

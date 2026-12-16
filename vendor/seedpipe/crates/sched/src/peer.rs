@@ -144,6 +144,9 @@ pub(crate) struct Peer {
     pub live: u32,
     pub live_bytes: u64,
     pub crit_live: u32,
+    /// Which fill rounds an odd room's extra slot up to the prober's index
+    /// ranges (they share the room with the urgent window).
+    pub hint_turn: bool,
     /// Live plus timed-out entries.
     pub open_entries: u32,
     pub rate: RateEst,
@@ -234,6 +237,7 @@ impl Peer {
             live: 0,
             live_bytes: 0,
             crit_live: 0,
+            hint_turn: false,
             open_entries: 0,
             rate: RateEst::new(cfg.peer_rate_tau),
             bw: [0.0; 2],

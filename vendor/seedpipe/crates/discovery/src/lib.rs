@@ -9,23 +9,23 @@ mod peer_book;
 mod tls;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, hash_map::Entry},
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use futures::{
-    StreamExt,
+    FutureExt, StreamExt,
     future::{self, BoxFuture},
-    stream::{self, BoxStream},
+    stream::{self, BoxStream, FuturesUnordered},
 };
 use seedpipe_wire::{
-    Capabilities, DialError, DialStep, Dialer, Encryption, Handshake, Id20, MetadataError,
-    Patience, fetch_metadata_with_pex,
+    BoxConn, Capabilities, DialError, DialStep, Dialer, Encryption, Handshake, Id20, MetadataError,
+    Patience, PeerConnection, fetch_metadata_with_pex,
 };
 use tokio::sync::{Notify, broadcast, mpsc};
 
@@ -36,7 +36,7 @@ pub use magnet::parse_magnet;
 #[cfg(feature = "proxy")]
 pub use network::TrackerEgress;
 pub use network::{DhtNode, DhtNodes, DhtSource, TrackerClients, TrackerSource};
-pub use peer_book::PeerBook;
+pub use peer_book::{Origin, PeerBook};
 #[cfg(feature = "proxy")]
 pub use tls::http_client_via;
 pub use tls::{http_client, install_crypto_provider};
@@ -71,6 +71,11 @@ pub trait TransferStats: Send + Sync {
 pub trait PeerSource: Send + Sync {
     fn start(&self, info_hash: Id20, context: SourceCtx) -> BoxStream<'static, SocketAddr>;
 
+    /// What kind of source this is, for the order of dials and their stats.
+    fn origin(&self) -> Origin {
+        Origin::Other
+    }
+
     /// Whether loopback and link-local addresses from this source are dialled:
     /// it is configured, or vets them itself (a [`TrackerSource`] keeps them only
     /// from trackers on this host or link). Others' are dropped: a remote tracker,
@@ -98,6 +103,18 @@ pub trait PeerSource: Send + Sync {
     /// with full patience. Most sources have none.
     fn seeds(&self) -> &[SocketAddr] {
         &[]
+    }
+
+    /// Addresses that failed a moment ago: the torrent tries them after every
+    /// other one. Most sources have none.
+    fn failed(&self) -> &[SocketAddr] {
+        &[]
+    }
+
+    /// Peers the source is connected to, for the torrent to use from now on;
+    /// none are left. Most sources have none.
+    fn take_connected(&self) -> Vec<Connected> {
+        Vec::new()
     }
 
     /// The local addresses changed: the next [`PeerSource::start`] announces
@@ -145,26 +162,48 @@ impl PeerSource for ManualSource {
     }
 }
 
-/// Addresses that answered the metadata lookup a moment ago, handed to the
-/// torrent as [`PeerSource::seeds`] so they are dialled first. Discovered, not
-/// configured: local filtering stays as it is. Its stream is empty: the seeds
-/// are not discovered again on every restart of discovery.
-pub struct WarmSource(Vec<SocketAddr>);
+/// A peer connected and handshaken, and where it is.
+pub type Connected = (SocketAddr, PeerConnection<BoxConn>);
 
-impl WarmSource {
-    pub fn new(peers: Vec<SocketAddr>) -> Self {
-        Self(peers)
-    }
+/// What the metadata lookup leaves the torrent ([`MetadataProgress::take_warm`]):
+/// the peers still connected, the addresses that answered (dialled first), those that
+/// failed (dialled last), and the others it heard of. Discovered, not configured:
+/// local filtering stays as it is. Its stream has the others only once: they are not
+/// discovered again on every restart of discovery.
+#[derive(Default)]
+pub struct WarmSource {
+    seeds: Vec<SocketAddr>,
+    failed: Vec<SocketAddr>,
+    connected: Mutex<Vec<Connected>>,
+    heard_of: Mutex<Vec<SocketAddr>>,
 }
 
 impl PeerSource for WarmSource {
     fn start(&self, _: Id20, _: SourceCtx) -> BoxStream<'static, SocketAddr> {
-        stream::empty().boxed()
+        stream::iter(std::mem::take(&mut *lock(&self.heard_of))).boxed()
     }
 
     fn seeds(&self) -> &[SocketAddr] {
-        &self.0
+        &self.seeds
     }
+
+    fn failed(&self) -> &[SocketAddr] {
+        &self.failed
+    }
+
+    fn take_connected(&self) -> Vec<Connected> {
+        std::mem::take(&mut *lock(&self.connected))
+    }
+
+    fn origin(&self) -> Origin {
+        Origin::Lookup
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[derive(Clone)]
@@ -209,36 +248,37 @@ impl PeerSource for PexSource {
         })
         .boxed()
     }
+
+    fn origin(&self) -> Origin {
+        Origin::Pex
+    }
 }
 
+/// Every source's candidates, each once, with the source's [`Origin`].
 pub fn discover(
     info_hash: Id20,
     context: SourceCtx,
     sources: &[Arc<dyn PeerSource>],
-) -> BoxStream<'static, SocketAddr> {
-    dedup(
-        start_all(info_hash, context, sources)
-            .map(|addr| (addr, ()))
-            .boxed(),
-    )
-    .map(|(addr, ())| addr)
-    .boxed()
+) -> BoxStream<'static, (SocketAddr, Origin)> {
+    dedup(start_all(info_hash, context, sources))
 }
 
 fn start_all(
     info_hash: Id20,
     context: SourceCtx,
     sources: &[Arc<dyn PeerSource>],
-) -> BoxStream<'static, SocketAddr> {
+) -> BoxStream<'static, (SocketAddr, Origin)> {
     stream::select_all(sources.iter().map(|source| {
         let candidates = contained(source.as_ref(), info_hash, context.clone());
-        if source.local() {
+        let origin = source.origin();
+        let candidates = if source.local() {
             candidates
         } else {
             candidates
                 .filter(|addr| future::ready(!is_local(addr.ip())))
                 .boxed()
-        }
+        };
+        candidates.map(move |addr| (addr, origin)).boxed()
     }))
     .boxed()
 }
@@ -268,15 +308,31 @@ fn contained(
         .boxed()
 }
 
-/// Normalize, filter and deduplicate candidates; dropped duplicates drop their payload.
-fn dedup<T: Send + 'static>(
-    candidates: BoxStream<'static, (SocketAddr, T)>,
-) -> BoxStream<'static, (SocketAddr, T)> {
-    let mut seen = HashSet::new();
+/// Normalize, filter and deduplicate candidates. A repeat comes through only
+/// from a more promising source than before, so the peer book moves the
+/// address to it ([`PeerBook::add_from`]); at most once per dial class.
+fn dedup(
+    candidates: BoxStream<'static, (SocketAddr, Origin)>,
+) -> BoxStream<'static, (SocketAddr, Origin)> {
+    let mut seen = HashMap::new();
     candidates
-        .filter_map(move |(addr, payload)| {
+        .filter_map(move |(addr, origin)| {
             let addr = normalize(addr);
-            future::ready((valid_peer(addr) && seen.insert(addr)).then_some((addr, payload)))
+            let pass = valid_peer(addr)
+                && match seen.entry(addr) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(origin);
+                        true
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let better = origin.class() < entry.get().class();
+                        if better {
+                            entry.insert(origin);
+                        }
+                        better
+                    }
+                };
+            future::ready(pass.then_some((addr, origin)))
         })
         .take(MAX_DISCOVERY_PEERS)
         .boxed()
@@ -329,57 +385,212 @@ impl Drop for InflightGuard {
 const PEX_QUEUE: usize = 256;
 
 /// What a metadata lookup has done so far, for callers that report on a
-/// lookup while it runs.
-#[derive(Debug, Default)]
+/// lookup while it runs, and what it leaves behind.
+#[derive(Default)]
 pub struct MetadataProgress {
-    connected: AtomicU32,
+    /// Addresses that took a connection, whatever came of it.
+    reachable: Mutex<HashSet<SocketAddr>>,
+    /// Those whose handshake is still going on, the latest last.
+    handshaking: Mutex<Vec<SocketAddr>>,
     last_error: Mutex<Option<String>>,
-    /// Addresses that answered, at most [`WARM_PEERS`]: the torrent dials them first.
-    reached: Mutex<Vec<SocketAddr>>,
+    warm: Mutex<WarmSource>,
 }
 
 /// How many addresses that answered a metadata lookup [`MetadataProgress`] keeps.
 pub const WARM_PEERS: usize = 64;
+/// How many addresses in the middle of their handshake are dialled first too: the
+/// latest, as a silent peer stays in it longest and would hold a dial for seconds.
+const WARM_HANDSHAKES: usize = 8;
+/// How many of the addresses a metadata lookup heard of [`MetadataProgress`] keeps.
+const HEARD_OF: usize = 1024;
 
 impl MetadataProgress {
     /// Peers connected so far (PEX-learned ones included).
     pub fn connected(&self) -> u32 {
-        self.connected.load(Ordering::Relaxed)
+        lock(&self.reachable).len() as u32
     }
 
     /// The latest peer that could not be connected to or failed its handshake, and why.
     pub fn last_error(&self) -> Option<String> {
-        self.last_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock(&self.last_error).clone()
     }
 
-    /// The addresses that answered so far, at most [`WARM_PEERS`], leaving none.
-    pub fn take_reached(&self) -> Vec<SocketAddr> {
-        std::mem::take(
-            &mut *self
-                .reached
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+    /// The peers found so far, as a source for the torrent, leaving none. The
+    /// latest addresses whose handshake the end of the lookup cut short count as
+    /// having answered, after those that finished it.
+    pub fn take_warm(&self) -> WarmSource {
+        let mut warm = std::mem::take(&mut *lock(&self.warm));
+        let handshaking = std::mem::take(&mut *lock(&self.handshaking));
+        for addr in handshaking.into_iter().rev().take(WARM_HANDSHAKES) {
+            if !warm.seeds.contains(&addr) {
+                warm.seeds.push(addr);
+            }
+        }
+        warm.failed.retain(|addr| !warm.seeds.contains(addr));
+        let sorted: HashSet<_> = warm.seeds.iter().chain(&warm.failed).copied().collect();
+        lock(&warm.heard_of).retain(|addr| !sorted.contains(addr));
+        warm
     }
 
+    /// `addr` took our connection.
+    fn connected_to(&self, addr: SocketAddr) {
+        lock(&self.reachable).insert(addr);
+        let mut handshaking = lock(&self.handshaking);
+        if !handshaking.contains(&addr) {
+            handshaking.push(addr);
+        }
+    }
+
+    /// `addr` finished its handshake.
     fn reached(&self, addr: SocketAddr) {
-        let mut reached = self
-            .reached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if reached.len() < WARM_PEERS {
-            reached.push(addr);
+        lock(&self.handshaking).retain(|a| *a != addr);
+        let seeds = &mut lock(&self.warm).seeds;
+        if seeds.len() < WARM_PEERS {
+            seeds.push(addr);
+        }
+    }
+
+    fn heard_of(&self, addr: SocketAddr) {
+        let warm = lock(&self.warm);
+        let mut heard_of = lock(&warm.heard_of);
+        if heard_of.len() < HEARD_OF {
+            heard_of.push(addr);
         }
     }
 
     fn dial_failed(&self, addr: SocketAddr, error: &DialError) {
-        *self
-            .last_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{addr}: {error}"));
+        *lock(&self.last_error) = Some(format!("{addr}: {error}"));
+        lock(&self.handshaking).retain(|a| *a != addr);
+        let failed = &mut lock(&self.warm).failed;
+        if failed.len() < HEARD_OF && !failed.contains(&addr) {
+            failed.push(addr);
+        }
+    }
+}
+
+/// Failed tries of one address that keep a lookup going. Later ones are made only
+/// while something else does.
+const HOPEFUL_TRIES: u32 = 3;
+/// How often a lookup looks for addresses whose backoff is over.
+const RETRY_EVERY: Duration = Duration::from_millis(250);
+
+/// Tokio's clock, which tests can pause, as the [`PeerBook`] takes it.
+fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
+type Dialled = Result<PeerConnection<BoxConn>, DialError>;
+
+/// Whether we may not dial the address at all (the blocklist has it).
+fn forbidden(error: &DialError) -> bool {
+    matches!(error, DialError::Connect(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// The dials of a metadata lookup: fresh addresses first and with little patience,
+/// like the torrent's own, then the failed ones again with the [`PeerBook`]'s
+/// backoff. An address that answered is not dialled again.
+struct Dials<'a, F> {
+    progress: &'a MetadataProgress,
+    inflight: Arc<Inflight>,
+    candidates: BoxStream<'a, (SocketAddr, InflightGuard)>,
+    dial: F,
+    book: PeerBook,
+    /// Dialling, or answered.
+    taken: HashSet<SocketAddr>,
+    dialing: FuturesUnordered<BoxFuture<'a, (SocketAddr, Dialled)>>,
+    /// The failures of addresses that may still bring the lookup on, and the
+    /// guards that keep it going for them.
+    hopeful: HashMap<SocketAddr, (u32, InflightGuard)>,
+}
+
+impl<'a, F, D> Dials<'a, F>
+where
+    F: Fn(SocketAddr, Patience) -> D,
+    D: Future<Output = Dialled> + Send + 'a,
+{
+    fn new(
+        candidates: BoxStream<'a, (SocketAddr, InflightGuard)>,
+        dial: F,
+        progress: &'a MetadataProgress,
+        inflight: Arc<Inflight>,
+    ) -> Self {
+        Self {
+            progress,
+            inflight,
+            candidates,
+            dial,
+            book: PeerBook::new(MAX_DISCOVERY_PEERS),
+            taken: HashSet::new(),
+            dialing: FuturesUnordered::new(),
+            hopeful: HashMap::new(),
+        }
+    }
+
+    fn fill(&mut self) {
+        let room = DIAL_CONCURRENCY.saturating_sub(self.dialing.len());
+        if room == 0 || self.book.len() == self.taken.len() {
+            return;
+        }
+        let mut due = self.book.candidates(now());
+        due.retain(|addr| !self.taken.contains(addr));
+        for addr in due.into_iter().take(room) {
+            let patience = if self.book.untried(addr) {
+                Patience::Probe
+            } else {
+                Patience::Full
+            };
+            self.taken.insert(addr);
+            let dial = (self.dial)(addr, patience);
+            self.dialing.push(dial.map(move |c| (addr, c)).boxed());
+        }
+    }
+
+    fn failed(&mut self, addr: SocketAddr, error: &DialError) {
+        self.progress.dial_failed(addr, error);
+        if forbidden(error) {
+            // It stays taken: never dialled again.
+            self.hopeful.remove(&addr);
+            return;
+        }
+        self.taken.remove(&addr);
+        self.book.record_failure(addr, now());
+        if let Some((failures, _)) = self.hopeful.get_mut(&addr) {
+            *failures += 1;
+            if *failures >= HOPEFUL_TRIES {
+                self.hopeful.remove(&addr);
+            }
+        }
+    }
+
+    /// The next peer that answered; `None` once nothing can bring another.
+    async fn next(&mut self) -> Option<(PeerConnection<BoxConn>, (SocketAddr, InflightGuard))> {
+        loop {
+            self.fill();
+            let resting = self.book.len() > self.taken.len();
+            tokio::select! {
+                       candidate = self.candidates.next() => {
+                           let (addr, guard) = candidate?;
+                           let addr = normalize(addr);
+                           // A full book takes no more, so it never drops an address.
+                           if self.book.len() < MAX_DISCOVERY_PEERS && self.book.add(addr) {
+                               self.progress.heard_of(addr);
+                               self.hopeful.insert(addr, (0, guard));
+                           }
+                       }
+                       Some((addr, dialled)) = self.dialing.next() => match dialled {
+                Ok(connection) => {
+                    self.progress.reached(addr);
+                    let guard = match self.hopeful.remove(&addr) {
+                        Some((_, guard)) => guard,
+                        None => self.inflight.enter(),
+                    };
+                    return Some((connection, (addr, guard)));
+                }
+                Err(error) => self.failed(addr, &error),
+            },
+            () = tokio::time::sleep(RETRY_EVERY), if resting => {}
+                   }
+        }
     }
 }
 
@@ -421,7 +632,7 @@ pub async fn resolve_metadata_with_progress(
         let entered = inflight.clone();
         let finished = inflight.clone();
         start_all(info_hash, context, sources)
-            .map(move |addr| (addr, entered.enter()))
+            .map(move |(addr, _)| (addr, entered.enter()))
             .chain(
                 stream::once(async move { finished.finish_external() })
                     .filter_map(|()| future::ready(None)),
@@ -438,54 +649,50 @@ pub async fn resolve_metadata_with_progress(
         .take_until(async move { idle.idle().await })
     };
     let mut first_address = true;
+    let candidates = stream::select(external, learned).inspect(move |_| {
+        if std::mem::take(&mut first_address) {
+            tracing::debug!(target: "seedpipe::metadata_timing", stage = "first_peer_address");
+        }
+    });
+    let handshake = &handshake;
+    // The handshake is part of the dial, so a peer that never finishes it does
+    // not hold one of the few metadata sessions.
+    let dial = move |addr, patience| async move {
+        // With encryption required, a peer that refuses it is no use.
+        let refusable = dialer.encryption() == Encryption::Require;
+        let step = |step| {
+            if !refusable || step != DialStep::Connected {
+                progress.connected_to(addr);
+            }
+        };
+        dialer.open_peer(addr, handshake, patience, &step).await
+    };
+    let dials = Dials::new(candidates.boxed(), dial, progress, inflight.clone());
     let mut first_connection = true;
-    let connections = dedup(stream::select(external, learned).boxed())
-        .map(|(addr, guard)| {
-            if std::mem::take(&mut first_address) {
-                tracing::debug!(target: "seedpipe::metadata_timing", stage = "first_peer_address");
-            }
-            async move {
-                // The handshake is part of the dial, so a peer that never
-                // finishes it does not hold one of the few metadata sessions.
-                let answered = AtomicBool::new(false);
-                // With encryption required, a peer that refuses it is no use.
-                let refusable = dialer.encryption() == Encryption::Require;
-                let step = |step| {
-                    if refusable && step == DialStep::Connected {
-                        return;
-                    }
-                    if !answered.swap(true, Ordering::Relaxed) {
-                        progress.connected.fetch_add(1, Ordering::Relaxed);
-                        progress.reached(addr);
-                    }
-                };
-                let connection = dialer
-                    .open_peer(addr, &handshake, Patience::Full, &step)
-                    .await
-                    .inspect_err(|error| progress.dial_failed(addr, error))
-                    .ok()?;
-                // The guard keeps discovery open while the session runs.
-                Some((addr, (connection, guard)))
-            }
-        })
-        .buffer_unordered(DIAL_CONCURRENCY)
-        .filter_map(future::ready)
-        .map(|(addr, connection)| {
-            if std::mem::take(&mut first_connection) {
-                tracing::debug!(target: "seedpipe::metadata_timing", stage = "first_connection");
-            }
-            tracing::trace!(target: "seedpipe::metadata_timing", stage = "peer_connected", %addr);
-            connection
-        });
+    let connections = stream::unfold(dials, |mut dials| async move {
+        dials.next().await.map(|connected| (connected, dials))
+    })
+    .inspect(move |(_, (addr, _))| {
+        if std::mem::take(&mut first_connection) {
+            tracing::debug!(target: "seedpipe::metadata_timing", stage = "first_connection");
+        }
+        tracing::trace!(target: "seedpipe::metadata_timing", stage = "peer_connected", %addr);
+    });
     let reporter = inflight.clone();
-    fetch_metadata_with_pex(info_hash, connections, timeout, move |addr| {
+    let (info, kept) = fetch_metadata_with_pex(info_hash, connections, timeout, move |addr| {
         if !local_ok && is_local(addr.ip()) {
             return;
         }
         // A full queue drops the candidate; the session's guard keeps discovery open.
         let _ = pex.try_send((addr, reporter.enter()));
     })
-    .await
+    .await?;
+    tracing::debug!(target: "seedpipe::metadata_timing", stage = "complete", kept = kept.len());
+    let connected = kept
+        .into_iter()
+        .map(|(connection, (addr, _))| (addr, connection));
+    lock(&lock(&progress.warm).connected).extend(connected);
+    Ok(info)
 }
 
 /// A peer another peer named over PEX (BEP 11), as a dial candidate: IPv4-mapped
@@ -516,6 +723,41 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn a_lookup_leaves_each_address_once_where_it_belongs() {
+        let at = |port| SocketAddr::from(([198, 51, 100, 7], port));
+        let refused = || DialError::Connect(std::io::ErrorKind::ConnectionRefused.into());
+        let progress = MetadataProgress::default();
+        for port in 1..=20 {
+            progress.heard_of(at(port));
+        }
+        // 1 finished its handshake at the second try, 2 took the connection and hung
+        // up, 3 refused twice, 4 was not dialled yet.
+        progress.connected_to(at(1));
+        progress.connected_to(at(2));
+        for port in [1, 2, 3, 3] {
+            progress.dial_failed(at(port), &refused());
+        }
+        progress.connected_to(at(1));
+        progress.reached(at(1));
+        // 10 to 20 were in the middle of it, 20 after a first try that failed.
+        progress.dial_failed(at(20), &refused());
+        for port in 10..=20 {
+            progress.connected_to(at(port));
+        }
+        let warm = progress.take_warm();
+        let latest = (13..=20).rev().map(at);
+        assert_eq!(
+            warm.seeds,
+            [at(1)].into_iter().chain(latest).collect::<Vec<_>>()
+        );
+        assert_eq!(warm.failed, [at(2), at(3)]);
+        let untried = (4..=12).map(at).collect::<Vec<_>>();
+        assert_eq!(*lock(&warm.heard_of), untried);
+        assert_eq!(progress.connected(), 13, "still counted");
+        assert!(progress.take_warm().seeds.is_empty(), "taken once");
+    }
 
     /// CORE-24 for PEX: a peer cannot point us at this host or its link unless
     /// the user configured a source.

@@ -1,6 +1,7 @@
 use std::{future::Future, io, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
 use dontfrag::UdpSocketExt;
+use futures::{StreamExt, stream::FuturesUnordered};
 use librqbit_dualstack_sockets::{BindDevice, PollSendToVectored, UdpSocket};
 use librqbit_utp::{SocketOpts, UtpSocket, UtpSocketUdp};
 use socket2::SockRef;
@@ -168,33 +169,40 @@ impl Dialer {
 
     /// [`Dialer::connect`], waiting as `patience` says.
     pub async fn connect_with(&self, addr: SocketAddr, patience: Patience) -> io::Result<BoxConn> {
-        let (tcp_limit, utp_limit) = patience.limits();
-        let tcp = self.attempt(self.tcp.as_ref(), addr, tcp_limit);
-        tokio::pin!(tcp);
-        let Some(utp) = &self.utp else {
-            return tcp.await;
-        };
-        let utp = self.attempt(utp.as_ref(), addr, utp_limit);
-        tokio::pin!(utp);
+        Ok(self.race(addr, patience, false).await?.0)
+    }
 
-        tokio::select! {
-            biased;
-            result = &mut tcp => match result {
-                Ok(connection) => return Ok(connection),
-                Err(_) => return utp.await,
-            },
-            () = sleep(UTP_HEAD_START) => {}
-        }
-        tokio::select! {
-            result = &mut tcp => match result {
-                Ok(connection) => Ok(connection),
-                Err(_) => utp.await,
-            },
-            result = &mut utp => match result {
-                Ok(connection) => Ok(connection),
-                Err(_) => tcp.await,
-            },
-        }
+    /// Race TCP and uTP to `addr`, TCP first, or uTP first when `utp_first`
+    /// (the address answered only over uTP before); the other joins after
+    /// [`UTP_HEAD_START`]. Returns the winner, its transport, and whether the
+    /// other transport failed (rather than lost the race or never started).
+    pub(crate) async fn race(
+        &self,
+        addr: SocketAddr,
+        patience: Patience,
+        utp_first: bool,
+    ) -> io::Result<(BoxConn, crate::TransportKind, bool)> {
+        use crate::TransportKind;
+        let (tcp_limit, utp_limit) = patience.limits();
+        let tcp = async {
+            let attempt = self.attempt(self.tcp.as_ref(), addr, tcp_limit, None);
+            Ok((attempt.await?, TransportKind::Tcp))
+        };
+        let Some(utp) = &self.utp else {
+            let (connection, kind) = tcp.await?;
+            return Ok((connection, kind, false));
+        };
+        let resend = (patience == Patience::Long).then_some(UTP_SYN_EVERY);
+        let utp = async {
+            let attempt = self.attempt(utp.as_ref(), addr, utp_limit, resend);
+            Ok((attempt.await?, TransportKind::Utp))
+        };
+        let ((connection, kind), other_failed) = if utp_first {
+            head_start(utp, tcp).await?
+        } else {
+            head_start(tcp, utp).await?
+        };
+        Ok((connection, kind, other_failed))
     }
 
     /// Pass an accepted connection through the [`Transport::wrap_inbound`] of
@@ -211,16 +219,70 @@ impl Dialer {
         transport.wrap_inbound(connection).await
     }
 
+    /// One connection attempt within `limit`. With `resend`, a fresh attempt
+    /// starts that often while the earlier ones still wait, and the first to
+    /// connect wins: a lost uTP SYN is never sent again otherwise.
     async fn attempt(
         &self,
         transport: &dyn Transport,
         addr: SocketAddr,
         limit: Duration,
+        resend: Option<Duration>,
     ) -> io::Result<BoxConn> {
         let _permit = self.pending.acquire().await.map_err(io::Error::other)?;
-        timeout(limit, transport.connect(addr))
+        let connect = async {
+            let Some(every) = resend else {
+                return transport.connect(addr).await;
+            };
+            let mut tries = FuturesUnordered::new();
+            let mut next = tokio::time::Instant::now();
+            // None at the limit itself: the timeout would drop it unsent, or
+            // librqbit-utp (4 connects per address at most) refuse it.
+            let last = next + limit;
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep_until(next), if next < last => {
+                        tries.push(transport.connect(addr));
+                        next += every;
+                    }
+                    // An error is an answer (a reset): no use asking again.
+                    Some(result) = tries.next() => return result,
+                    else => return std::future::pending().await,
+                }
+            }
+        };
+        timeout(limit, connect)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer connection timed out"))?
+    }
+}
+
+/// Run `first`, and `second` too once `first` has had [`UTP_HEAD_START`] or
+/// failed; the first to connect wins, and a failure waits for the other.
+/// Returns the winner and whether the other one failed.
+async fn head_start<T>(
+    first: impl Future<Output = io::Result<T>>,
+    second: impl Future<Output = io::Result<T>>,
+) -> io::Result<(T, bool)> {
+    tokio::pin!(first);
+    tokio::pin!(second);
+    tokio::select! {
+        biased;
+        result = &mut first => match result {
+            Ok(connection) => return Ok((connection, false)),
+            Err(_) => return Ok((second.await?, true)),
+        },
+        () = sleep(UTP_HEAD_START) => {}
+    }
+    tokio::select! {
+        result = &mut first => match result {
+            Ok(connection) => Ok((connection, false)),
+            Err(_) => Ok((second.await?, true)),
+        },
+        result = &mut second => match result {
+            Ok(connection) => Ok((connection, false)),
+            Err(_) => Ok((first.await?, true)),
+        },
     }
 }
 
@@ -230,11 +292,14 @@ const TCP_CONNECT: Duration = Duration::from_secs(4);
 /// live peer answers within a round trip or not at all: waiting longer only
 /// keeps a dial slot from the next address.
 const UTP_CONNECT: Duration = Duration::from_secs(2);
+/// How often a [`Patience::Long`] dial sends a fresh uTP SYN.
+const UTP_SYN_EVERY: Duration = Duration::from_secs(1);
 /// Both limits for a first try at an address nobody has reached yet. Most such
 /// addresses (stale DHT values) never answer; a peer that misses it is backed
 /// off for a second and then dialled with [`Patience::Full`].
 const PROBE_CONNECT: Duration = Duration::from_millis(1500);
-/// TCP's head start before the uTP attempt joins the race.
+/// The first transport's head start before the other joins the race: TCP's,
+/// or uTP's for an address that answered only over uTP before.
 const UTP_HEAD_START: Duration = Duration::from_millis(300);
 
 /// How long [`Dialer::connect_with`] waits for an address to answer.
@@ -244,6 +309,10 @@ pub enum Patience {
     Probe,
     /// An address that answered before, or a second try.
     Full,
+    /// Nothing else is waiting for the dial slot: wait as long as TCP's
+    /// limit on both transports, and send a fresh uTP SYN every second, so
+    /// a lossy link or a slow host does not lose a peer of a small swarm.
+    Long,
 }
 
 impl Patience {
@@ -252,6 +321,7 @@ impl Patience {
         match self {
             Self::Probe => (PROBE_CONNECT, PROBE_CONNECT),
             Self::Full => (TCP_CONNECT, UTP_CONNECT),
+            Self::Long => (TCP_CONNECT, TCP_CONNECT),
         }
     }
 }
@@ -297,5 +367,83 @@ impl librqbit_utp::Transport for ResilientUdp {
 
     fn bind_addr(&self) -> SocketAddr {
         self.0.bind_addr()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::TransportKind;
+    use std::sync::Mutex;
+
+    /// Answers at once, and notes when it was asked.
+    struct Answering(Arc<Mutex<Vec<Duration>>>, tokio::time::Instant);
+
+    impl Transport for Answering {
+        fn connect(&self, _: SocketAddr) -> ConnectFuture<'_> {
+            self.0.lock().unwrap().push(self.1.elapsed());
+            Box::pin(async { Ok(Box::new(tokio::io::duplex(8).0) as BoxConn) })
+        }
+    }
+
+    /// Never answers: TCP blocked on the way.
+    struct Silent;
+
+    impl Transport for Silent {
+        fn connect(&self, _: SocketAddr) -> ConnectFuture<'_> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// Never answers, and counts how often it was asked.
+    struct Counting(Arc<Mutex<usize>>);
+
+    impl Transport for Counting {
+        fn connect(&self, _: SocketAddr) -> ConnectFuture<'_> {
+            *self.0.lock().unwrap() += 1;
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// Refuses at once.
+    struct Refusing;
+
+    impl Transport for Refusing {
+        fn connect(&self, _: SocketAddr) -> ConnectFuture<'_> {
+            Box::pin(async { Err(io::ErrorKind::ConnectionRefused.into()) })
+        }
+    }
+
+    /// A long dial to a silent address sends a uTP SYN each second of its
+    /// 4 s, none at the limit: four, as many as librqbit-utp tracks.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_dial_sends_at_most_four_utp_syns() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 6881));
+        for tcp in [Arc::new(Refusing) as Arc<dyn Transport>, Arc::new(Silent)] {
+            let asked = Arc::new(Mutex::new(0));
+            let dialer = Dialer::tv(tcp, Some(Arc::new(Counting(asked.clone()))));
+            assert!(dialer.connect_with(addr, Patience::Long).await.is_err());
+            assert_eq!(*asked.lock().unwrap(), 4);
+        }
+    }
+
+    /// A peer that answered over uTP before gets uTP at once; otherwise uTP
+    /// waits for TCP's head start. The race says which transport won.
+    #[tokio::test(start_paused = true)]
+    async fn a_known_utp_peer_gets_utp_without_tcp_s_head_start() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let start = tokio::time::Instant::now();
+        let utp = Arc::new(Answering(asked.clone(), start));
+        let dialer = Dialer::tv(Arc::new(Silent), Some(utp));
+        let addr = SocketAddr::from(([127, 0, 0, 1], 6881));
+        let (_, kind, tcp_failed) = dialer.race(addr, Patience::Full, false).await.unwrap();
+        assert_eq!((kind, tcp_failed), (TransportKind::Utp, false));
+        let at = start.elapsed();
+        let (_, kind, _) = dialer.race(addr, Patience::Full, true).await.unwrap();
+        assert_eq!(kind, TransportKind::Utp);
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked, [UTP_HEAD_START, at]);
     }
 }

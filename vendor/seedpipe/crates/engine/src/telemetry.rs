@@ -44,6 +44,9 @@ pub struct TorrentTelemetry {
     pub seeders: usize,
     /// Finished outbound dials by outcome, since the torrent was loaded.
     pub dial_results: Vec<(&'static str, u64)>,
+    /// The same dials by where the address came from (origins with any),
+    /// each by [`crate::metrics::DIAL_OUTCOMES`].
+    pub dial_origins: Vec<(&'static str, [u64; crate::metrics::DIAL_OUTCOMES.len()])>,
     pub request_depth: u64,
     pub requests_on_wire: u64,
     pub verified_pieces: usize,
@@ -168,6 +171,7 @@ impl TorrentHandle {
                 .load(Ordering::Relaxed)
                 .min(stats.connected),
             dial_results: counters.dial_results().collect(),
+            dial_origins: counters.dial_origins().collect(),
             request_depth: stats.depth,
             requests_on_wire: stats.on_wire,
             verified_pieces: stats.verified,

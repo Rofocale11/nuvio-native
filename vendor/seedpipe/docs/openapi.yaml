@@ -124,6 +124,14 @@ paths:
       operationId: addTorrent
       summary: Register a torrent
       description: The request body may be at most 16 MiB.
+      parameters:
+        - name: wait_seconds
+          in: query
+          schema: {type: integer, minimum: 0, maximum: 120, default: 20}
+          description: >-
+            How long to wait for a new magnet's metadata before answering 503;
+            the wait ends as soon as it arrives. A JSON body may give
+            wait_seconds instead, but not both.
       requestBody:
         required: true
         content:
@@ -165,7 +173,9 @@ paths:
             invalid-torrent: not a magnet, info hash, http(s) link or valid
             torrent file (or both a link and a file); invalid-category: an unknown category;
             invalid-torrent-details: a title or URL that is too long, not
-            HTTP(S), or the wrong type.
+            HTTP(S), or the wrong type; invalid-wait: wait_seconds is not a
+            whole number from 0 to 120, or is given in both the query and the
+            body.
           content:
             application/problem+json:
               schema: {$ref: '#/components/schemas/Problem'}
@@ -189,8 +199,8 @@ paths:
               schema: {$ref: '#/components/schemas/Problem'}
         '503':
           description: >-
-            torrent-unavailable: metadata is still resolving after 20 s, or the
-            engine is briefly busy. Resolution continues in the background (up
+            torrent-unavailable: metadata is still resolving after wait_seconds
+            (20 s by default), or the engine is briefly busy. Resolution continues in the background (up
             to the metadata timeout, 60 s by default); retry with the same link
             to join it, follow its job at Location, or cancel it there.
           headers:
@@ -753,8 +763,9 @@ paths:
       operationId: play
       summary: From a link to a playable URL in one call
       description: >-
-        Registers the link unless it already is (waiting up to 20 s for a
-        magnet's metadata, like POST /api/v1/torrents), picks the file (the
+        Registers the link unless it already is (waiting up to wait_seconds,
+        65 s by default, 5 s past the metadata timeout, for a magnet's
+        metadata; the wait ends as soon as it arrives), picks the file (the
         largest media file unless file is given), starts warming it from
         start_bytes (default: the file's resume offset when it has an
         in-progress mark, else 0) and returns signed URLs for the file and
@@ -780,7 +791,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Play'}
         '400':
-          description: 'invalid-play-request: not a JSON object of these fields, negative prebuffer_seconds, or start_bytes past the file; invalid-torrent: not a magnet, info hash or http(s) link; invalid-playback-ttl.'
+          description: 'invalid-play-request: not a JSON object of these fields, negative prebuffer_seconds, wait_seconds above 120, or start_bytes past the file; invalid-torrent: not a magnet, info hash or http(s) link; invalid-playback-ttl.'
           content:
             application/problem+json:
               schema: {$ref: '#/components/schemas/Problem'}
@@ -811,8 +822,9 @@ paths:
               schema: {$ref: '#/components/schemas/Problem'}
         '503':
           description: >-
-            torrent-unavailable: the magnet is still resolving after 20 s (its
-            add job is at Location; retry to join it) or the torrent is busy.
+            torrent-unavailable: the magnet is still resolving after
+            wait_seconds (its add job is at Location; retry to join it) or the
+            torrent is busy.
           headers:
             Retry-After:
               required: true
@@ -1499,7 +1511,8 @@ paths:
         (seedpipe_streams_active, _paused, _waiting, _stalled, _slow, seedpipe_stream_opens_total{kind},
         seedpipe_stream_served_bytes_total, seedpipe_stream_first_byte_seconds histogram,
         seedpipe_stream_watchdog_escalations_total{level}, seedpipe_stall_warnings_total,
-        seedpipe_stream_failures_total) and seedpipe_prebuffers_active; transfer (seedpipe_downloaded_bytes_total,
+        seedpipe_stream_failures_total, seedpipe_stream_stall_failures_total{cause}) and seedpipe_prebuffers_active;
+        transfer (seedpipe_downloaded_bytes_total,
         seedpipe_uploaded_bytes_total, seedpipe_upload_queued_bytes, seedpipe_duplicate_received_bytes_total, seedpipe_pieces_verified_total,
         seedpipe_hash_failures_total); scheduler (seedpipe_sched_*_total with kind, result and reason labels,
         seedpipe_requests_on_wire, seedpipe_pieces_resident, seedpipe_pieces_partial; copied about once a second);
@@ -1726,6 +1739,7 @@ components:
           required: [link]
           properties:
             link: {type: string, description: 'BitTorrent v1 magnet, hexadecimal info hash, or http(s) URL of a .torrent file, which the server fetches (16 MiB, 20 s, 5 redirects; a redirect to a magnet is followed; only public addresses, on every hop, unless the daemon runs with serve --fetch-private).'}
+            wait_seconds: {type: [integer, 'null'], minimum: 0, maximum: 120, default: 20, description: 'How long to wait for a new magnet''s metadata before answering 503; as the query parameter, which it may not repeat. null means the default.'}
     AddTorrentForm:
       description: A link or an uploaded .torrent file (exactly one), with optional display information.
       allOf:
@@ -1763,6 +1777,7 @@ components:
         start_bytes: {$ref: '#/components/schemas/Count', description: 'File-relative offset to warm from. Default: the resume offset of an in-progress mark, else 0.'}
         prebuffer_seconds: {type: number, minimum: 0, default: 10, description: Seconds of media to warm; 0 starts no session. Values above 600 are capped.}
         ttl_seconds: {type: integer, minimum: 1, maximum: 43200, default: 14400, description: Lifetime of the signed URLs.}
+        wait_seconds: {type: [integer, 'null'], minimum: 0, maximum: 120, default: 65, description: 'How long to wait for a new magnet''s metadata before answering 503 (null means the default); the wait ends as soon as it arrives. The default is 5 s past the metadata timeout, so a play that waits it out gets 504 metadata-timeout.'}
     Play:
       type: object
       required: [info_hash, created, file_index, file_name, size_bytes, url, playlist, expires_in_seconds, start_bytes]
@@ -1958,7 +1973,7 @@ components:
         public_trackers: {type: [boolean, 'null'], description: 'Also ask a built-in list of public trackers for peers of every torrent not known to be private (a magnet does not say until its metadata has arrived). Not while dht is off. On by default.'}
         upnp: {type: [boolean, 'null'], description: UPnP mapping of the BitTorrent port.}
         natpmp: {type: [boolean, 'null'], description: NAT-PMP/PCP mapping of the BitTorrent port.}
-        stall_timeout_secs: {type: [integer, 'null'], minimum: 11, maximum: 600, description: A stream fails after waiting this long for data.}
+        stall_timeout_secs: {type: [integer, 'null'], minimum: 11, maximum: 600, description: A stream fails after waiting this long with no data for the part it waits on.}
         download_limit_kib: {type: [integer, 'null'], minimum: 0, maximum: 4194304, description: 'Engine-wide download limit in KiB/s: 0 for none, else at least 16. Applies at once.'}
         upload_limit_kib: {type: [integer, 'null'], minimum: 0, maximum: 4194304, description: 'Engine-wide upload limit in KiB/s: 0 for none, else at least 16. Applies at once.'}
         update_check: {type: [boolean, 'null'], description: 'Ask GitHub once a day whether a newer stable release is out (see DaemonStatus.update). On by default. Applies at once.'}
@@ -2211,6 +2226,12 @@ components:
           type: object
           description: 'Finished outbound connection attempts by outcome since the torrent was loaded: ok, timeout, refused, reset, unreachable, handshake_failed, closed_early and other.'
           additionalProperties: {$ref: '#/components/schemas/Count'}
+        dial_sources:
+          type: object
+          description: 'The same attempts by where the address came from (tracker, lsd, pex_reachable, pex, dht, lookup, known, other; only those with any), each by outcome: ok, timeout, refused, hung_up (reset or failed handshake) and other.'
+          additionalProperties:
+            type: object
+            additionalProperties: {$ref: '#/components/schemas/Count'}
         transfer:
           type: object
           required: [download_bytes_per_sec, upload_bytes_per_sec, downloaded_bytes, uploaded_bytes, duplicate_bytes]

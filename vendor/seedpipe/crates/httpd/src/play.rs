@@ -1,12 +1,14 @@
 //! `POST /api/v1/play`: one call from a link to a playable URL (API-3).
 //!
-//! Registers the link if needed (waiting like an add), picks the file (the
+//! Registers the link if needed (waiting for a magnet's metadata up to
+//! `wait_seconds`, by default 5 s past the engine's metadata timeout, where an
+//! add waits 20 s), picks the file (the
 //! main video unless named), starts warming it, and returns a signed stream
 //! URL and playlist, so an integration needs one round trip instead of four.
 //! Inputs are checked before anything changes, except `file` and
 //! `start_bytes`, which need the metadata the add fetches.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json,
@@ -32,6 +34,18 @@ struct PlayInput {
     start_bytes: Option<u64>,
     prebuffer_seconds: Option<f64>,
     ttl_seconds: Option<u64>,
+    wait_seconds: Option<u64>,
+}
+
+/// How long a play waits past the engine's metadata timeout unless told
+/// otherwise. The engine's clock starts after the play's, so a wait equal to
+/// it would usually end first with a 503 instead of the lookup's own 504.
+const PLAY_WAIT_MARGIN: Duration = Duration::from_secs(5);
+
+/// A play's default metadata wait: the engine's whole lookup and a margin,
+/// at most `MAX_WAIT_SECS`.
+fn play_wait(metadata_timeout: Duration) -> Duration {
+    (metadata_timeout + PLAY_WAIT_MARGIN).min(Duration::from_secs(api::MAX_WAIT_SECS))
 }
 
 #[derive(Serialize)]
@@ -61,7 +75,7 @@ struct Play {
 const BAD_PLAY: Problem = Problem::new(
     StatusCode::BAD_REQUEST,
     "invalid-play-request",
-    "send a JSON object with link and optional file, start_bytes, prebuffer_seconds (0 or more) and ttl_seconds",
+    "send a JSON object with link and optional file, start_bytes, prebuffer_seconds (0 or more), ttl_seconds and wait_seconds (0 to 120)",
 );
 const PLAY_MEDIA_TYPE: Problem = Problem::new(
     StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -92,6 +106,11 @@ pub(crate) async fn play(
     }
     let ttl = input.ttl_seconds.unwrap_or(DEFAULT_PLAYBACK_TTL_SECS);
     api::check_playback_ttl(ttl).map_err(IntoResponse::into_response)?;
+    let wait = api::metadata_wait(
+        input.wait_seconds,
+        play_wait(engine.config().metadata_timeout),
+    )
+    .ok_or_else(|| BAD_PLAY.into_response())?;
     let link = api::add_link(&engine, input.link.trim())
         .await
         .map_err(IntoResponse::into_response)?;
@@ -102,7 +121,7 @@ pub(crate) async fn play(
     let (entry, created) = match hash.and_then(|ih| engine.entry(&ih)) {
         Some(entry) => (entry, false),
         None => {
-            let (torrent, created) = api::resolve(&engine, link, TorrentDetails::default())
+            let (torrent, created) = api::resolve(&engine, link, TorrentDetails::default(), wait)
                 .await
                 .map_err(|problem| api::with_add_job(&engine, problem, hash))?;
             (Entry::Active(torrent), created)
@@ -166,4 +185,20 @@ pub(crate) async fn play(
         StatusCode::OK
     };
     Ok((status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A default play outlasts the engine's lookup, so it sees how it ended.
+    #[test]
+    fn a_default_play_outwaits_the_metadata_timeout() {
+        let timeout = seedpipe_engine::EngineConfig::default().metadata_timeout;
+        assert_eq!(play_wait(timeout), timeout + Duration::from_secs(5));
+        assert_eq!(
+            play_wait(Duration::from_secs(300)),
+            Duration::from_secs(api::MAX_WAIT_SECS)
+        );
+    }
 }

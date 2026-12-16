@@ -9,7 +9,7 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use seedpipe_engine::{Engine, EngineError, StreamHealth, TorrentHandle};
+use seedpipe_engine::{Engine, EngineError, StreamHealth, TorrentHandle, metrics::DIAL_OUTCOMES};
 use serde_json::{Value, json};
 
 #[derive(Clone)]
@@ -273,6 +273,18 @@ pub(crate) async fn torrent(State(engine): State<Engine>, Path(ih): Path<String>
         .iter()
         .map(|(result, n)| ((*result).to_owned(), json!(n)))
         .collect();
+    let dial_origins: serde_json::Map<String, Value> = stats
+        .dial_origins
+        .iter()
+        .map(|(origin, counts)| {
+            let by_outcome: serde_json::Map<String, Value> = DIAL_OUTCOMES
+                .iter()
+                .zip(counts)
+                .map(|(outcome, n)| ((*outcome).to_owned(), json!(n)))
+                .collect();
+            ((*origin).to_owned(), Value::Object(by_outcome))
+        })
+        .collect();
     snapshot(json!({
         "sampled_at_unix_ms": now_ms(),
         "info_hash": torrent.info_hash().as_string(),
@@ -288,6 +300,7 @@ pub(crate) async fn torrent(State(engine): State<Engine>, Path(ih): Path<String>
             "known": stats.known_peers, "seeders": stats.seeders,
         },
         "dial_results": dial_results,
+        "dial_sources": dial_origins,
         "transfer": {
             "download_bytes_per_sec": stats.download_bytes_per_sec,
             "upload_bytes_per_sec": stats.upload_bytes_per_sec,

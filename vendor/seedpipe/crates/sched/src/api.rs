@@ -224,8 +224,24 @@ pub enum DropReason {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamError {
-    /// Waited longer than `stall_timeout` with no progress.
-    StallTimeout { holders: u32, peers: u32 },
+    /// Waited `stall_timeout` with no block of the piece (or of the reader's
+    /// critical range), or `stall_hard_limit` in all.
+    StallTimeout {
+        holders: u32,
+        peers: u32,
+        cause: StallCause,
+    },
+}
+
+/// Why the watchdog gave a reader up (index into the engine's metric labels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StallCause {
+    /// No block for `stall_timeout`, and no connected peer holds the piece.
+    NoHolder = 0,
+    /// No block for `stall_timeout`, though a connected peer holds the piece.
+    NoProgress = 1,
+    /// Blocks kept coming, but too slowly: the wait reached `stall_hard_limit`.
+    HardLimit = 2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,7 +314,12 @@ pub struct SchedConfig {
     /// holds nothing we lack may be swapped for a fresh one (`DropReason::Replaced`).
     pub replace_after: Tick,
     /// Stall watchdog ladder (seconds waiting): widen dup, poke discovery, warn, fail.
+    /// The last step (`stall_timeout`) counts from the last block of the waited
+    /// piece or of the reader's critical range, not from the start of the wait.
     pub stall_ladder: [Tick; 4],
+    /// A wait on one piece fails this long after it began even while blocks still
+    /// arrive (never less than `stall_ladder[3]`).
+    pub stall_hard_limit: Tick,
     /// Readers linger this long after close so a quick re-open (seek) inherits the plan.
     pub reader_linger: Tick,
     /// Partials no reader has wanted for this long may be abandoned to free memory.
@@ -510,6 +531,14 @@ pub struct SchedConfig {
     /// With every peer kept at depth the swarm sets the rate and more cache
     /// only holds memory (desktop and TV: 1 s; 0 off).
     pub burst_need_room: Tick,
+    /// A player-paced reader asks the cache burst for the cap that lets its
+    /// readahead cover this many seconds of playback (at most its window), when
+    /// the configured cap clamps it shorter and the download rate is at least
+    /// `burst_paced_ratio` times what the open readers consume (desktop and
+    /// TV: 20 s; 0 off).
+    pub burst_paced_secs: u64,
+    /// See `burst_paced_secs` (desktop and TV: 1.5).
+    pub burst_paced_ratio: f64,
 }
 
 impl Default for SchedConfig {
@@ -549,6 +578,7 @@ impl Default for SchedConfig {
                 ticks::secs(10),
                 ticks::secs(30),
             ],
+            stall_hard_limit: ticks::secs(300),
             reader_linger: ticks::secs(3),
             abandon_after: ticks::secs(5),
             inline_hash_max: 256 * 1024,
@@ -601,6 +631,8 @@ impl Default for SchedConfig {
             burst_min_run: ticks::secs(5),
             burst_min_run_bytes: 16 << 20,
             burst_need_room: ticks::secs(1),
+            burst_paced_secs: 20,
+            burst_paced_ratio: 1.5,
         }
     }
 }

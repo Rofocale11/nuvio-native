@@ -69,7 +69,7 @@ pub use seedpipe_discovery::http_client;
 /// Make ring the rustls crypto provider; needed before any `reqwest` client is built.
 pub use seedpipe_discovery::install_crypto_provider;
 use seedpipe_discovery::{
-    DhtNodes, DhtSource, LsdSource, ManualSource, MetadataProgress, PeerBook, PeerSource,
+    DhtNodes, DhtSource, LsdSource, ManualSource, MetadataProgress, Origin, PeerBook, PeerSource,
     SourceCtx, TrackerClients, TrackerSource, Transfer, TransferStats, WarmSource, discover,
     parse_magnet, resolve_metadata_with_progress,
 };
@@ -77,7 +77,7 @@ use seedpipe_sched::SchedConfig;
 use seedpipe_store::{PoolConfig, SlabPool, TorrentShared};
 use seedpipe_types::{Clock, FileIdx, ReaderId, Tick};
 use seedpipe_wire::{
-    Capabilities, DialError, DialStep, Dialer, Handshake, Patience, PeerConnection,
+    Capabilities, DialError, DialStep, Dialer, Handshake, Patience, PeerConnection, Route,
     SocketSupervisor, TcpTransport, Transport, TransportKind, WireError,
 };
 pub use seedpipe_wire::{Encryption, Id20};
@@ -140,7 +140,8 @@ pub struct EngineConfig {
     pub burst_allowance: u64,
     /// Connected peers per torrent.
     pub peer_target: usize,
-    /// Concurrent dials per torrent.
+    /// Concurrent dials per torrent. Up to twice as many while it has few peers
+    /// and the earlier ones do not answer.
     pub dial_concurrency: usize,
     /// Fresh connections dialled (or accepted) past the peer target at once to
     /// replace useless or slow peers (desktop 4, TV 3).
@@ -647,10 +648,10 @@ impl Engine {
             }
             (None, _) => (None, None),
         };
-        // Allow four torrents to dial at their configured concurrency, with room
-        // for both transports in each race. The connectors still enforce their
-        // individual peer and dial limits.
-        let attempts = cfg.dial_concurrency.saturating_mul(8).max(32);
+        // Allow four torrents to dial at twice their configured concurrency (what
+        // one with few peers may reach), with room for both transports in each
+        // race. The connectors still enforce their individual peer and dial limits.
+        let attempts = cfg.dial_concurrency.saturating_mul(16).max(32);
         if cfg.encryption == Encryption::Require && !Encryption::SUPPORTED {
             tracing::error!(
                 "encryption is required but this build has no protocol encryption (the mse feature); refusing every peer connection"
@@ -1209,12 +1210,12 @@ impl Engine {
         link: &Link,
         opts: &AddOptions,
         progress: Option<&Arc<adds::AddProgress>>,
-    ) -> Result<(Meta, Vec<SocketAddr>), EngineError> {
+    ) -> Result<(Meta, WarmSource), EngineError> {
         if self.inner.cancel.is_cancelled() {
             return Err(EngineError::ShuttingDown);
         }
         match link {
-            Link::Torrent(bytes) => Ok((Meta::from_torrent(bytes)?, Vec::new())),
+            Link::Torrent(bytes) => Ok((Meta::from_torrent(bytes)?, WarmSource::default())),
             Link::Magnet {
                 info_hash,
                 trackers,
@@ -1225,7 +1226,7 @@ impl Engine {
                         &t.meta().info_bytes,
                         t.meta().trackers.clone(),
                     )
-                    .map(|meta| (meta, Vec::new()))
+                    .map(|meta| (meta, WarmSource::default()))
                     .map_err(EngineError::from);
                 }
                 // Privacy is unknown until the info dict arrives.
@@ -1250,14 +1251,14 @@ impl Engine {
                 )
                 .await
                 .map_err(|e| EngineError::Metadata(e.to_string()))?;
-                // The peers that just answered, for the torrent to dial first.
-                let reached = lookup.take_reached();
+                // The peers it found, for the torrent to go on with.
+                let warm = lookup.take_warm();
                 let meta = Meta::from_info(*info_hash, &info, trackers.clone())?;
                 // Now known to be private: take it off the public trackers.
                 if let Some(public) = public.filter(|_| meta.private) {
                     public.stop().await;
                 }
-                Ok((meta, reached))
+                Ok((meta, warm))
             }
         }
     }
@@ -1395,7 +1396,7 @@ impl Engine {
         progress: Option<&Arc<adds::AddProgress>>,
     ) -> Result<(TorrentHandle, bool), EngineError> {
         // Discovery setup (DHT bind, tracker clients) counts toward the limit too.
-        let (meta, reached) = tokio::time::timeout(
+        let (meta, warm) = tokio::time::timeout(
             self.inner.cfg.metadata_timeout,
             self.resolve_meta_counted(link, &opts, progress),
         )
@@ -1405,10 +1406,10 @@ impl Engine {
             return Ok((t, false));
         }
         let mut sources = self.sources(&meta.trackers, &opts, meta.private).await;
-        // The lookup's peers, dialled first. A private torrent takes peers from
+        // The lookup's peers, used first. A private torrent takes peers from
         // its trackers only, and the lookup may have reached some over the DHT or PEX.
-        if !meta.private && !reached.is_empty() {
-            sources.insert(0, Arc::new(WarmSource::new(reached)));
+        if !meta.private {
+            sources.insert(0, Arc::new(warm));
         }
         let opts = AddOptions {
             peers: Vec::new(),
@@ -2218,7 +2219,7 @@ struct Connector {
     cancel: CancellationToken,
     activity: watch::Receiver<Option<CancellationToken>>,
     /// Peers named over PEX by this torrent's peers (BEP 11), to vet and dial.
-    learned: mpsc::Receiver<(SocketAddr, bool)>,
+    learned: mpsc::Receiver<(SocketAddr, u8)>,
     /// The local addresses changed ([`Engine::reannounce`]).
     reannounce: watch::Receiver<()>,
 }
@@ -2226,6 +2227,82 @@ struct Connector {
 /// The [`EngineError::Metadata`] reason when a magnet's metadata did not arrive
 /// within `metadata_timeout`.
 const METADATA_TIMED_OUT: &str = "timed out";
+
+/// A dial this old no longer holds one of the dial slots while the torrent has few
+/// peers ([`dial_room`]): most addresses never answer, and a near peer is connected
+/// long before.
+const LATE_DIAL: Duration = Duration::from_millis(500);
+
+/// How many dials a torrent with `peers` peers may start now, at `limit` concurrent
+/// ones, while those `started` are in progress. With few peers (less than half the
+/// limit) late ones do not count, up to twice the limit in all. The second value is
+/// when the next dial turns late, if that makes room.
+fn dial_room(
+    limit: usize,
+    peers: usize,
+    started: impl ExactSizeIterator<Item = std::time::Instant>,
+    now: std::time::Instant,
+) -> (usize, Option<std::time::Instant>) {
+    let all = started.len();
+    if peers >= limit.div_ceil(2) {
+        return (limit.saturating_sub(all), None);
+    }
+    let (mut fresh, mut next) = (0, None);
+    for late in started.map(|at| at + LATE_DIAL).filter(|&late| late > now) {
+        fresh += 1;
+        next = Some(next.map_or(late, |next: std::time::Instant| next.min(late)));
+    }
+    let spare = limit.saturating_mul(2).saturating_sub(all);
+    (
+        limit.saturating_sub(fresh).min(spare),
+        next.filter(|_| spare > 0),
+    )
+}
+
+/// How long to wait for `addr` to answer a dial: `waiting` addresses could
+/// use one of the `room` dial slots now. While some are left over, a first try
+/// at an address nobody has reached (`fresh`) gives up soon: most are stale DHT
+/// values, and each holds a dial slot while it waits. With nothing left over a
+/// long dial costs nobody a slot.
+fn dial_patience(waiting: usize, room: usize, fresh: bool) -> Patience {
+    if waiting <= room {
+        Patience::Long
+    } else if fresh {
+        Patience::Probe
+    } else {
+        Patience::Full
+    }
+}
+
+/// The longest redial backoff of an address whose [`Patience::Long`] dial
+/// timed out: with so few addresses, a lost answer is worth asking again soon.
+const SCARCE_BACKOFF: Duration = Duration::from_secs(4);
+/// [`SCARCE_BACKOFF`] holds for an address's first this many failures in a
+/// row; after that it backs off in full, so a dead one stops being redialled
+/// every few seconds.
+const SCARCE_TRIES: u32 = 5;
+
+/// How many of the book's addresses could use a dial slot: all that are not
+/// live, being dialled or refused (`banned`), whether their backoff has ended
+/// or not. Counting only those due now would call a big swarm scarce whenever
+/// its backoffs end a few at a time.
+fn dial_waiting(
+    book: &PeerBook,
+    live: &HashMap<SocketAddr, std::time::Instant>,
+    dialing: &HashMap<SocketAddr, std::time::Instant>,
+    banned: usize,
+) -> usize {
+    let busy = live.keys().chain(dialing.keys());
+    let busy = busy.filter(|&&addr| book.contains(addr)).count();
+    book.len().saturating_sub(busy + banned)
+}
+
+/// The longest backoff of a dial that failed with `why` after `failures`
+/// failures in a row; `None` for the usual one (up to 60 s).
+fn failure_cap(patience: Patience, why: &str, failures: u32) -> Option<Duration> {
+    (patience == Patience::Long && why == "connect timeout" && failures < SCARCE_TRIES)
+        .then_some(SCARCE_BACKOFF)
+}
 
 /// Candidate peers remembered per torrent.
 const BOOK_CAPACITY: usize = 2000;
@@ -2331,7 +2408,8 @@ async fn save_known(
 }
 
 /// Keep the torrent near its peer target: dial discovered peers, and redial ones
-/// that failed or dropped, with the `PeerBook` backoff (1 s doubling to 60 s).
+/// that failed or dropped, with the `PeerBook` backoff (1 s doubling to 60 s, or
+/// to [`SCARCE_BACKOFF`] after a [`Patience::Long`] dial timed out).
 async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor::CloseNote)>) {
     let ctx = SourceCtx {
         peer_id: c.peer_id,
@@ -2356,21 +2434,20 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
     let mut known = load_known(c.store.clone(), c.info_hash).await;
     {
         let now = std::time::Instant::now();
-        for (i, addr) in known.iter().enumerate() {
-            if blocked(addr) {
-                continue;
-            }
-            book.add(addr);
-            let when = now
-                .checked_sub(Duration::from_millis(i as u64))
-                .unwrap_or(now);
-            book.record_success(addr, when);
-        }
         // The metadata lookup's peers answered moments ago: ahead of known peers.
-        for &addr in c.sources.iter().flat_map(|source| source.seeds()) {
-            if !blocked(addr) {
-                book.add(addr);
-                book.record_success(addr, now);
+        let seeds = c.sources.iter().flat_map(|source| source.seeds()).copied();
+        let seeds = seeds.map(|addr| (addr, Origin::Lookup));
+        let known_ones = known.iter().map(|addr| (addr, Origin::Known));
+        for (i, (addr, origin)) in seeds.chain(known_ones).enumerate() {
+            if !blocked(addr) && book.add_from(addr, origin) {
+                let when = now.checked_sub(Duration::from_millis(i as u64));
+                book.record_success(addr, when.unwrap_or(now));
+                book.set_route(addr, known.route(addr));
+            }
+        }
+        for &addr in c.sources.iter().flat_map(|source| source.failed()) {
+            if !blocked(addr) && book.add_from(addr, Origin::Lookup) {
+                book.record_failure(addr, now);
             }
         }
     }
@@ -2379,15 +2456,54 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
     let mut last_save = std::time::Instant::now();
     // Addresses handed to the actor (with when), and dials in progress.
     let mut live: HashMap<SocketAddr, std::time::Instant> = HashMap::new();
-    let mut dialing: HashSet<SocketAddr> = HashSet::new();
+    // The metadata lookup's connections go on as this torrent's first peers.
+    // Asleep, it has no use for them.
+    let warm = c.sources.iter().flat_map(|s| s.take_connected());
+    let mut warm: Vec<_> = warm.filter(|_| active.is_some()).collect();
+    if let Some(phase) = active.clone() {
+        warm.retain(|&(addr, _)| !blocked(addr));
+        let now = std::time::Instant::now();
+        live.extend(warm.iter().map(|&(addr, _)| (addr, now)));
+        let encrypted = warm.iter().filter(|(_, c)| c.dialled_encrypted()).count();
+        let totals = &c.counters.engine.encrypted_peers;
+        (0..encrypted).for_each(|_| totals.inc(crate::metrics::OUTBOUND));
+        tracing::debug!(
+            peers = warm.len(),
+            encrypted,
+            "taking over the metadata lookup's peers"
+        );
+        let tx = c.tx.clone();
+        tokio::spawn(async move {
+            for (addr, conn) in warm {
+                let activity = Some(phase.clone());
+                let peer = ActorMsg::NewPeer {
+                    conn,
+                    addr,
+                    activity,
+                };
+                if tx.send(peer).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    let mut dialing: HashMap<SocketAddr, std::time::Instant> = HashMap::new();
+    // When a dial in progress turns late and so makes room for another.
+    let mut late_at: Option<std::time::Instant> = None;
     // Closed (or refused) before its dial reported done: applied when done arrives.
     let mut closed_early: HashSet<SocketAddr> = HashSet::new();
     let done_capacity = c
         .dials
         .saturating_mul(2)
         .clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
-    let (done_tx, mut done) =
-        mpsc::channel::<(SocketAddr, CancellationToken, Result<(), &'static str>)>(done_capacity);
+    type Done = (
+        SocketAddr,
+        CancellationToken,
+        Patience,
+        Origin,
+        Result<Route, &'static str>,
+    );
+    let (done_tx, mut done) = mpsc::channel::<Done>(done_capacity);
     // Dial failures by reason, for the debug line.
     let mut fail_why: std::collections::BTreeMap<&'static str, u64> = Default::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -2405,7 +2521,7 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
                 let now = std::time::Instant::now();
                 for (&addr, &since) in &live {
                     if now.duration_since(since) >= KNOWN_AFTER {
-                        known.note(addr);
+                        known.note(addr, book.route(addr));
                     }
                 }
                 // Removed or shutting down: leave the swarm (trackers' `stopped`).
@@ -2422,7 +2538,7 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
                 let now = std::time::Instant::now();
                 for (&addr, &since) in &live {
                     if now.duration_since(since) >= KNOWN_AFTER {
-                        known.note(addr);
+                        known.note(addr, book.route(addr));
                     }
                 }
                 noted.clear();
@@ -2466,11 +2582,11 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
                 }
             }
             a = addrs.next(), if discovering => match a {
-                Some(a) => {
+                Some((a, origin)) => {
                     found += 1;
                     c.counters.engine.peers_discovered.fetch_add(1, Ordering::Relaxed);
                     if !blocked(a) {
-                        book.add(a);
+                        book.add_from(a, origin);
                     }
                 }
                 None => discovering = false,
@@ -2495,17 +2611,17 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
                     discovering = true;
                 }
             }
-            Some((a, seed)) = c.learned.recv(), if active.is_some() => {
+            Some((a, flags)) = c.learned.recv(), if active.is_some() => {
                 if let Some(a) = seedpipe_discovery::pex_candidate(a, local_ok) {
                     found += 1;
                     c.counters.engine.peers_discovered.fetch_add(1, Ordering::Relaxed);
-                    book.add(a);
-                    if seed {
+                    book.add_from(a, pex_origin(flags));
+                    if flags & peer::PEX_SEED != 0 {
                         book.claim_seed(a);
                     }
                 }
             }
-            Some((addr, phase, res)) = done.recv() => {
+            Some((addr, phase, patience, origin, res)) = done.recv() => {
                 if phase.is_cancelled() {
                     continue;
                 }
@@ -2514,11 +2630,16 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
                 let now = std::time::Instant::now();
                 let closed_before_done = closed_early.remove(&addr);
                 let totals = &c.counters.engine;
+                // How it connected, for the next dial to skip what lost; a
+                // failed dial forgets it, so a peer that changed is relearned.
+                let route = *res.as_ref().unwrap_or(&Route::default());
+                book.set_route(addr, route);
+                known.set_route(addr, route);
                 match res {
-                    Ok(()) if !closed_before_done => {
+                    Ok(_) if !closed_before_done => {
                         // Only a connection that lasts resets the redial backoff.
                         dial_ok += 1;
-                        c.counters.dial(DialResult::Ok);
+                        c.counters.dial(DialResult::Ok, origin);
                         if known.contains(addr) {
                             totals.known_peer_dials.inc(0);
                         }
@@ -2528,8 +2649,11 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
                         let why = result.err().unwrap_or(CLOSED_EARLY);
                         *fail_why.entry(why).or_default() += 1;
                         dial_fail += 1;
-                        c.counters.dial(dial_result(why));
-                        book.record_failure(addr, now);
+                        c.counters.dial(dial_result(why), origin);
+                        match failure_cap(patience, why, book.failures(addr)) {
+                            Some(cap) => book.record_failure_within(addr, now, cap),
+                            None => book.record_failure(addr, now),
+                        }
                         // Unreachable now: no longer ahead of fresh peers once its
                         // backoff ends (a known peer or one that answered the metadata
                         // lookup), and no longer a hint for the next start.
@@ -2545,15 +2669,20 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
                 if let Some(since) = live.remove(&addr) {
                     noted.remove(&addr);
                     note_closed(&mut book, &mut known, addr, note, now.duration_since(since), now);
-                } else if dialing.contains(&addr) {
+                } else if dialing.contains_key(&addr) {
                     closed_early.insert(addr);
                 }
             }
+            () = async {
+                if let Some(at) = late_at {
+                    tokio::time::sleep_until(at.into()).await;
+                }
+            }, if late_at.is_some() => {}
             _ = tick.tick(), if active.is_some() => {
                 let now = std::time::Instant::now();
                 for (&addr, &since) in &live {
                     if now.duration_since(since) >= KNOWN_AFTER && noted.insert(addr) {
-                        known.note(addr);
+                        known.note(addr, book.route(addr));
                     }
                 }
                 if now.duration_since(last_save) >= SAVE_KNOWN_EVERY {
@@ -2563,6 +2692,7 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
             }
         }
         c.counters.known_peers.store(book.len(), Ordering::Relaxed);
+        late_at = None;
         let Some(phase) = active.as_ref().filter(|p| !p.is_cancelled()) else {
             continue;
         };
@@ -2587,9 +2717,14 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
         }
         // Handed-over peers count before the actor has taken them in.
         let cap = c.counters.peer_cap.load(Ordering::Relaxed);
+        // Tokio's clock, as the wake-up for a late dial sleeps on it.
+        let now = tokio::time::Instant::now().into_std();
+        let started = dialing.values().copied();
+        let (slots, late) = dial_room(c.dials, peers.max(live.len()), started, now);
+        late_at = late;
         let mut room = cap
             .saturating_sub(peers.max(live.len()) + dialing.len())
-            .min(c.dials.saturating_sub(dialing.len()));
+            .min(slots);
         if room == 0 && peers.max(live.len()) >= cap {
             // At the cap: a few dials look for replacements of useless or slow
             // peers. Newcomers already past the cap count against them.
@@ -2616,6 +2751,8 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
                 .filter(|&addr| bans.refuses(addr, true))
                 .collect()
         };
+        let waiting = dial_waiting(&book, &live, &dialing, banned.len());
+        let slots = room;
         for addr in candidates {
             if room == 0 {
                 break;
@@ -2625,21 +2762,18 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
                 known.forget(addr);
                 continue;
             }
-            if live.contains_key(&addr) || dialing.contains(&addr) {
+            if live.contains_key(&addr) || dialing.contains_key(&addr) {
                 continue;
             }
             room -= 1;
-            dialing.insert(addr);
+            dialing.insert(addr, now);
             c.counters
                 .dials_in_flight
                 .store(dialing.len(), Ordering::Relaxed);
-            // A first try at an address nobody has reached gives up soon: most
-            // are stale DHT values, and each holds a dial slot while it waits.
-            let patience = if book.untried(addr) && !known.contains(addr) {
-                Patience::Probe
-            } else {
-                Patience::Full
-            };
+            let fresh = book.untried(addr) && !known.contains(addr);
+            let patience = dial_patience(waiting, slots, fresh);
+            let origin = book.origin(addr);
+            let route = book.route(addr);
             let dialer = c.dialer.clone();
             let engine_totals = c.counters.engine.clone();
             let tx = c.tx.clone();
@@ -2652,8 +2786,8 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
                             engine_totals.encrypted_peers.inc(crate::metrics::OUTBOUND);
                         }
                     };
-                    let conn = dialer
-                        .open_peer(addr, &local, patience, &step)
+                    let (conn, route) = dialer
+                        .open_peer_via(addr, &local, patience, route, &step)
                         .await
                         .map_err(|e| dial_error(&e, patience))?;
                     tx.send(ActorMsg::NewPeer {
@@ -2662,15 +2796,28 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
                         activity: Some(phase.clone()),
                     })
                     .await
-                    .map_err(|_| "actor gone")
+                    .map_err(|_| "actor gone")?;
+                    Ok(route)
                 };
                 let res = tokio::select! {
                     () = phase.cancelled() => return,
                     res = connect => res,
                 };
-                let _ = done_tx.send((addr, phase, res)).await;
+                let _ = done_tx.send((addr, phase, patience, origin, res)).await;
             });
         }
+        let started = dialing.values().copied();
+        late_at = dial_room(c.dials, peers.max(live.len()), started, now).1;
+    }
+}
+
+/// Where a peer PEX named came from: a peer that connected to it (the BEP 11
+/// reachable flag), or just a peer that heard of it.
+fn pex_origin(flags: u8) -> Origin {
+    if flags & peer::PEX_REACHABLE != 0 {
+        Origin::PexReachable
+    } else {
+        Origin::Pex
     }
 }
 
@@ -2891,7 +3038,7 @@ fn note_closed(
     book.record_failure(addr, now);
     if let actor::CloseNote::Good { seed, fast } = note {
         book.hint(addr, seed, fast);
-        known.note(addr);
+        known.note(addr, book.route(addr));
     }
 }
 
@@ -2919,6 +3066,88 @@ fn settle_tracker_clients(
 #[allow(clippy::unwrap_used)]
 mod private_tests {
     use super::*;
+
+    #[test]
+    fn dials_wait_long_only_when_nothing_else_waits_for_the_slot() {
+        // A backlog: a fresh address is probed, a known one dialled in full.
+        assert_eq!(dial_patience(5, 4, true), Patience::Probe);
+        assert_eq!(dial_patience(5, 4, false), Patience::Full);
+        // As many addresses as slots, or fewer: every dial waits long.
+        assert_eq!(dial_patience(4, 4, true), Patience::Long);
+        assert_eq!(dial_patience(1, 4, false), Patience::Long);
+    }
+
+    /// A book with many addresses backing off is no small swarm, though only
+    /// a few are due at a time: they are dialled with the usual patience.
+    #[test]
+    fn addresses_backing_off_still_count_as_waiting() {
+        let now = std::time::Instant::now();
+        let a = |i: u8| SocketAddr::from(([10, 0, 0, i], 6881));
+        let mut book = PeerBook::new(BOOK_CAPACITY);
+        for i in 1..=40 {
+            book.add(a(i));
+        }
+        for i in 1..=37 {
+            book.record_failure(a(i), now);
+        }
+        assert_eq!(book.candidates(now).len(), 3);
+        let live = HashMap::from([(a(38), now), (a(99), now)]);
+        let dialing = HashMap::from([(a(39), now)]);
+        assert_eq!(dial_waiting(&book, &live, &dialing, 1), 37);
+        assert_eq!(dial_patience(37, 32, true), Patience::Probe);
+    }
+
+    /// A timed-out long dial backs off at most 4 s only for its first few
+    /// failures; a dead address then backs off in full.
+    #[test]
+    fn the_scarce_backoff_ends_after_a_few_tries() {
+        let timeout = "connect timeout";
+        assert_eq!(
+            failure_cap(Patience::Long, timeout, 0),
+            Some(SCARCE_BACKOFF)
+        );
+        assert_eq!(
+            failure_cap(Patience::Long, timeout, SCARCE_TRIES - 1),
+            Some(SCARCE_BACKOFF)
+        );
+        assert_eq!(failure_cap(Patience::Long, timeout, SCARCE_TRIES), None);
+        assert_eq!(failure_cap(Patience::Full, timeout, 0), None);
+        assert_eq!(failure_cap(Patience::Long, "connect refused", 0), None);
+    }
+
+    #[test]
+    fn late_dials_leave_their_slots_only_while_peers_are_few() {
+        let now = std::time::Instant::now() + Duration::from_secs(10);
+        let ago = |ms: u64| now - Duration::from_millis(ms);
+        let room = |limit, peers, started: &[u64]| {
+            let (room, next) = dial_room(limit, peers, started.iter().map(|&ms| ago(ms)), now);
+            (room, next.map(|at| at.duration_since(now).as_millis()))
+        };
+        assert_eq!(room(4, 0, &[]), (4, None));
+        // Fresh dials hold their slots; the oldest of them turns late first.
+        assert_eq!(room(4, 0, &[100, 499, 0, 300]), (0, Some(1)));
+        // A dial exactly 500 ms old is late.
+        assert_eq!(room(4, 1, &[500, 900, 100, 200]), (2, Some(300)));
+        // Twice the limit in all, and then no wake-up.
+        assert_eq!(room(4, 0, &[900, 900, 900, 900, 900, 900]), (2, None));
+        assert_eq!(
+            room(4, 0, &[900, 900, 900, 900, 900, 900, 100]),
+            (1, Some(400))
+        );
+        assert_eq!(
+            room(4, 0, &[900, 900, 900, 900, 100, 100, 100, 100]),
+            (0, None)
+        );
+        // With half the limit in peers, every dial counts.
+        assert_eq!(room(4, 2, &[900, 900, 900]), (1, None));
+        assert_eq!(room(4, 2, &[900, 900, 900, 900, 900]), (0, None));
+        assert_eq!(room(0, 0, &[]), (0, None));
+        assert_eq!(room(1, 0, &[900]), (1, None));
+        assert_eq!(
+            room(usize::MAX, 0, &[900, 100]),
+            (usize::MAX - 2, Some(400))
+        );
+    }
 
     /// A magnet's file selection (`so`) is never expanded: these ranges would
     /// abort the process or panic. Its info hash and trackers are still read.
@@ -2962,6 +3191,16 @@ mod private_tests {
         assert!(id[8..].iter().all(u8::is_ascii_digit));
     }
 
+    /// A PEX peer that the sender connected to (BEP 11 flag 0x10) is dialled
+    /// ahead of one it only heard of; the seed flag alone does not do that.
+    #[test]
+    fn the_pex_reachable_flag_picks_the_origin() {
+        assert_eq!(pex_origin(0x10), Origin::PexReachable);
+        assert_eq!(pex_origin(0x12), Origin::PexReachable);
+        assert_eq!(pex_origin(0x02), Origin::Pex);
+        assert_eq!(pex_origin(0), Origin::Pex);
+    }
+
     /// How a connection ended orders the next dials: a fast peer's close puts
     /// it first in the book and at the front of the known peers (saved in the
     /// same format), a slow drop holds it back for `SLOW_BACKOFF` and forgets
@@ -2974,7 +3213,7 @@ mod private_tests {
         let mut known = known_peers::KnownPeers::default();
         for i in 1..=4 {
             book.add(a(i));
-            known.note(a(i));
+            known.note(a(i), Route::default());
         }
         let long = GOOD_CONNECTION;
         note_closed(

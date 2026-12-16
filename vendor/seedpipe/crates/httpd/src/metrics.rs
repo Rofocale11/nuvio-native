@@ -237,7 +237,7 @@ fn render(engine: &Engine, profile: Option<&'static str>, out: &mut Writer) {
     );
     out.counter_vec(
         "seedpipe_encrypted_connections_total",
-        "Peer connections that completed an MSE/PE exchange, by direction (magnet metadata fetches not counted).",
+        "Peer connections that completed an MSE/PE exchange, by direction (a magnet metadata fetch counts once the torrent takes the connection over).",
         "direction",
         &totals.encrypted_peers,
     );
@@ -302,7 +302,13 @@ fn render(engine: &Engine, profile: Option<&'static str>, out: &mut Writer) {
     out.counter(
         "seedpipe_stream_failures_total",
         "Player streams ended by the watchdog after the stall timeout.",
-        load(&totals.stream_failures),
+        totals.stream_failures.iter().map(|(_, n)| n).sum::<u64>(),
+    );
+    out.counter_vec(
+        "seedpipe_stream_stall_failures_total",
+        "Player streams ended by the watchdog, by cause (no holder, holder but no progress, hard limit).",
+        "cause",
+        &totals.stream_failures,
     );
     out.counter_vec(
         "seedpipe_stream_watchdog_escalations_total",
@@ -543,8 +549,18 @@ fn render(engine: &Engine, profile: Option<&'static str>, out: &mut Writer) {
     );
     out.gauge(
         "seedpipe_config_stall_timeout_seconds",
-        "Setting: stream wait after which the stream fails.",
+        "Setting: stream wait with no progress after which the stream fails.",
         micros_to_seconds(config.sched.stall_ladder[3]),
+    );
+    out.gauge(
+        "seedpipe_config_stall_hard_limit_seconds",
+        "Setting: stream wait on one piece after which the stream fails even while data arrives.",
+        micros_to_seconds(
+            config
+                .sched
+                .stall_hard_limit
+                .max(config.sched.stall_ladder[3]),
+        ),
     );
     out.gauge(
         "seedpipe_config_hash_threads",
@@ -977,6 +993,7 @@ mod tests {
             "seedpipe_inbound_connections_total{transport=\"utp\",result=\"rejected\"} 0\n",
             "seedpipe_stream_opens_total{kind=\"prebuffer\"} 0\n",
             "seedpipe_stream_watchdog_escalations_total{level=\"3\"} 0\n",
+            "seedpipe_stream_stall_failures_total{cause=\"hard_limit\"} 0\n",
             "seedpipe_stream_first_byte_seconds_bucket{le=\"0.1\"} 0\n",
             "seedpipe_stream_first_byte_seconds_bucket{le=\"30\"} 0\n",
             "seedpipe_magnet_resolutions_total{result=\"timeout\"} 0\n",

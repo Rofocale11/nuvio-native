@@ -77,6 +77,11 @@ pub(crate) struct Reader {
     /// Maximum urgent span, frozen with the window while lingering.
     urgent_limit: u64,
     pub window_secs: u64,
+    /// The cap in bytes at which this reader's readahead would cover
+    /// `SchedConfig::burst_paced_secs` of playback at the current split of the
+    /// cache (0: download-bound, a prebuffer, not open, or off). Asked of the
+    /// cache burst (`Scheduler::burst_demand`).
+    pub paced_need: u64,
     /// Start of the last seek (the first 4 blocks after it get more duplicate copies).
     pub seek_pos: u64,
     /// When the reader last started somewhere new (a fresh open or a seek
@@ -124,12 +129,17 @@ pub(crate) struct Reader {
     /// Index class: pinned head, prober ranges, generic tail (pieces) and cursors.
     pub index: SmallVec<[Range<u32>; 6]>,
     pub index_cursors: SmallVec<[u32; 6]>,
+    /// Bit `k` set: `index[k]` is a prober range (fetched before the readahead).
+    pub index_hinted: u8,
     /// Protected piece ranges (behind+window, pinned).
     pub prot: SmallVec<[Range<u32>; 8]>,
     /// Bytes pinned for this reader's file.
     pub pinned_bytes: u64,
     pub waiting: Option<(PieceIdx, Tick)>,
     pub ladder: u8,
+    /// Last block of the waited piece or of the critical range (at least the start
+    /// of the wait): the watchdog's `stall_timeout` counts from here.
+    pub progress: Tick,
     /// Peak-hold of the torrent download rate while the reader is download-bound
     /// (half-life about 10 s; 0 otherwise), refreshed with the eta snapshots. The
     /// slow rule's deadlines run at least this fast (`slow_dl_secs`), so a stall
@@ -175,6 +185,7 @@ impl Reader {
             readahead: cfg.min_window,
             urgent_limit: cfg.min_window,
             window_secs: 0,
+            paced_need: 0,
             seek_pos: pos,
             seek_at: None,
             seek_wide: false,
@@ -189,10 +200,12 @@ impl Reader {
             cursors: [0; 3],
             index: SmallVec::new(),
             index_cursors: SmallVec::new(),
+            index_hinted: 0,
             prot: SmallVec::new(),
             pinned_bytes: 0,
             waiting: None,
             ladder: 0,
+            progress: 0,
             plan_rate: 0.0,
         }
     }
@@ -422,13 +435,32 @@ impl Reader {
         }
     }
 
+    /// When the watchdog's next step is due. The earlier steps count from the
+    /// start of the wait; the last one (fail) from the last progress, but no later
+    /// than `stall_hard_limit` after the start.
     pub fn next_ladder_due(&self, cfg: &SchedConfig) -> Tick {
-        match self.waiting {
-            Some((_, since)) if (self.ladder as usize) < cfg.stall_ladder.len() => {
-                since + cfg.stall_ladder[self.ladder as usize]
-            }
-            _ => NEVER,
+        let Some((_, since)) = self.waiting else {
+            return NEVER;
+        };
+        let step = self.ladder as usize;
+        let last = cfg.stall_ladder.len() - 1;
+        match step.cmp(&last) {
+            std::cmp::Ordering::Less => since + cfg.stall_ladder[step],
+            std::cmp::Ordering::Equal => self.stalled_at(cfg).min(self.hard_limit_at(cfg)),
+            std::cmp::Ordering::Greater => NEVER,
         }
+    }
+
+    /// `stall_timeout` after the last progress of the wait.
+    pub fn stalled_at(&self, cfg: &SchedConfig) -> Tick {
+        let since = self.waiting.map_or(NEVER, |(_, t)| t);
+        self.progress.max(since).saturating_add(cfg.stall_ladder[3])
+    }
+
+    /// `stall_hard_limit` (at least `stall_timeout`) after the start of the wait.
+    pub fn hard_limit_at(&self, cfg: &SchedConfig) -> Tick {
+        let since = self.waiting.map_or(NEVER, |(_, t)| t);
+        since.saturating_add(cfg.stall_hard_limit.max(cfg.stall_ladder[3]))
     }
 }
 
@@ -751,6 +783,7 @@ impl Scheduler {
             _ => {
                 r.waiting = Some((piece, now));
                 r.ladder = 0;
+                r.progress = now;
             }
         }
         if paused {
@@ -837,7 +870,7 @@ impl Scheduler {
         for i in 0..self.readers.len() {
             let r = &self.readers[i];
             let first_of_file = !self.readers[..i].iter().any(|o| o.file == r.file);
-            let pinned = pinned_ranges(r, cfg, pl, pin_cap);
+            let (pinned, hinted) = pinned_ranges(r, cfg, pl, pin_cap);
             let bytes: u64 = pinned.iter().map(|x| (x.end - x.start) * pl).sum();
             if first_of_file {
                 pinned_total += bytes;
@@ -854,6 +887,7 @@ impl Scheduler {
                 .iter()
                 .map(|x| x.start as u32..x.end as u32)
                 .collect();
+            r.index_hinted = hinted;
             r.pinned_bytes = bytes;
         }
         let avail = (cap * cfg.readahead_share - pinned_total as f64 - crit_total as f64).max(0.0);
@@ -905,6 +939,23 @@ impl Scheduler {
                 // Keep the urgent minimum useful without borrowing another reader's share.
                 let urgent_floor = cfg.min_window.min((cap * fraction) as u64);
                 r.urgent_limit = window.max(urgent_floor);
+                // The cap at which the window would hold its playback-sized
+                // readahead, up to `burst_paced_secs`: what is reserved, plus
+                // this reader's share of it, over the readahead share (R2).
+                r.paced_need = if r.bulk
+                    || r.prebuffer
+                    || cfg.burst_paced_secs == 0
+                    || cfg.readahead_share <= 0.0
+                {
+                    0
+                } else {
+                    let rate = r.rate.max(1.0);
+                    let want = (rate * t.min(cfg.burst_paced_secs) as f64).max(lo);
+                    let reserved = (pinned_total + crit_total) as f64;
+                    ((want / fraction + reserved) / cfg.readahead_share) as u64
+                };
+            } else {
+                r.paced_need = 0;
             }
             // The position range, the pins and one more piece to make progress with
             // fit in the cap, so this reader alone never protects all of it.
@@ -1049,12 +1100,22 @@ impl Scheduler {
 }
 
 /// Head min(4 MiB, 2 pieces), prober ranges, tail max(1 MiB, 1 piece), as piece
-/// ranges, truncated so the total stays under the pinned share of the cap.
-fn pinned_ranges(r: &Reader, cfg: &SchedConfig, pl: u64, cap: u64) -> SmallVec<[Range<u64>; 6]> {
+/// ranges, truncated so the total stays under the pinned share of the cap. The
+/// prober ranges (a seek index the player reads right after the head) take the
+/// budget after the head's first piece and before the rest of it. Every
+/// candidate skips pieces already pinned, so each piece counts once against the
+/// budget. Also the mask of entries that are prober ranges.
+fn pinned_ranges(
+    r: &Reader,
+    cfg: &SchedConfig,
+    pl: u64,
+    cap: u64,
+) -> (SmallVec<[Range<u64>; 6]>, u8) {
     let mut out: SmallVec<[Range<u64>; 6]> = SmallVec::new();
+    let mut hinted = 0u8;
     let span = r.span;
     if span.is_empty() {
-        return out;
+        return (out, hinted);
     }
     let to_pieces = |a: u64, b: u64| -> Range<u64> {
         if b <= a {
@@ -1065,32 +1126,71 @@ fn pinned_ranges(r: &Reader, cfg: &SchedConfig, pl: u64, cap: u64) -> SmallVec<[
     };
     let head_len = cfg.head_pin_bytes.min(2 * pl);
     let tail_len = cfg.tail_pin_bytes.max(pl);
-    let mut cand: SmallVec<[Range<u64>; 8]> = SmallVec::new();
-    cand.push(to_pieces(span.start, (span.start + head_len).min(span.end)));
+    let head = to_pieces(span.start, (span.start + head_len).min(span.end));
+    let head_first = head.start..(head.start + 1).min(head.end);
+    // (pieces, a prober range)
+    let mut cand: SmallVec<[(Range<u64>, bool); 8]> = SmallVec::new();
+    cand.push((head_first.clone(), false));
     for x in &r.hints.index {
         let x = x.intersect(&span);
         if !x.is_empty() {
-            cand.push(to_pieces(x.start, x.end));
+            cand.push((to_pieces(x.start, x.end), true));
         }
     }
-    cand.push(to_pieces(
-        span.end.saturating_sub(tail_len).max(span.start),
-        span.end,
-    ));
+    cand.push((head_first.end..head.end, false));
+    let tail = to_pieces(span.end.saturating_sub(tail_len).max(span.start), span.end);
+    cand.push((tail, false));
     let mut used = 0u64;
-    for c in cand {
-        if out.len() == out.inline_size() {
-            break;
+    'cand: for (c, hint) in cand {
+        // A probe range often starts in the head, and one at the end of the file
+        // overlaps the tail: count each piece once, keeping what no earlier
+        // range covers.
+        let mut parts: SmallVec<[Range<u64>; 8]> = SmallVec::new();
+        parts.push(c);
+        for o in &out {
+            let mut next: SmallVec<[Range<u64>; 8]> = SmallVec::new();
+            for p in parts {
+                if o.start >= p.end || o.end <= p.start {
+                    next.push(p);
+                    continue;
+                }
+                for q in [p.start..o.start, o.end..p.end] {
+                    if !q.is_empty() {
+                        next.push(q);
+                    }
+                }
+            }
+            parts = next;
         }
-        let room = cap.saturating_sub(used) / pl;
-        let n = (c.end - c.start).min(room);
-        if n == 0 {
-            break;
+        for c in parts {
+            // Nothing left of it (a head of one piece has no rest): not a sign
+            // that the budget ran out.
+            if c.is_empty() {
+                continue;
+            }
+            // The rest of the head joins its first piece when nothing came between.
+            let join =
+                !hint && out.len() == 1 && out[0].end == c.start && c.start == head_first.end;
+            if !join && out.len() == out.inline_size() {
+                break 'cand;
+            }
+            let room = cap.saturating_sub(used) / pl;
+            let n = (c.end - c.start).min(room);
+            if n == 0 {
+                break 'cand;
+            }
+            used += n * pl;
+            if join {
+                out[0].end = c.start + n;
+            } else {
+                if hint {
+                    hinted |= 1 << out.len();
+                }
+                out.push(c.start..c.start + n);
+            }
         }
-        used += n * pl;
-        out.push(c.start..c.start + n);
     }
-    out
+    (out, hinted)
 }
 
 /// Want ranges (rounded out to whole pieces: a piece is only useful once verified)

@@ -55,13 +55,13 @@ pub(crate) struct Swarm {
     /// PEX tells. Outbound peers are listed by the address we dialed, inbound ones
     /// once their extended handshake names their port.
     live: Mutex<HashMap<u64, SocketAddr>>,
-    /// Peers other peers named (with their PEX seed flag), for the connector
-    /// to vet and dial.
-    learned: mpsc::Sender<(SocketAddr, bool)>,
+    /// Peers other peers named (with their BEP 11 PEX flags), for the
+    /// connector to vet and dial.
+    learned: mpsc::Sender<(SocketAddr, u8)>,
 }
 
 impl Swarm {
-    pub fn new(meta: Arc<Meta>, port: u16) -> (Arc<Self>, mpsc::Receiver<(SocketAddr, bool)>) {
+    pub fn new(meta: Arc<Meta>, port: u16) -> (Arc<Self>, mpsc::Receiver<(SocketAddr, u8)>) {
         let (learned, rx) = mpsc::channel(LEARNED_QUEUE);
         let swarm = Self {
             meta,
@@ -102,9 +102,9 @@ impl Swarm {
         lock(&self.live).remove(&epoch);
     }
 
-    /// Hand peers a PEX message named, with their seed flags, to the connector
+    /// Hand peers a PEX message named, with their flags, to the connector
     /// (never for a private torrent). A full queue drops them.
-    pub fn learn(&self, peers: &[(SocketAddr, bool)]) {
+    pub fn learn(&self, peers: &[(SocketAddr, u8)]) {
         if self.private() {
             return;
         }
@@ -261,7 +261,7 @@ mod tests {
         swarm.list(1, addr(1));
         let mut sent = HashSet::new();
         assert!(swarm.pex(2, addr(2), &mut sent).is_none());
-        swarm.learn(&[(addr(3), true)]);
+        swarm.learn(&[(addr(3), 0x02)]);
         assert!(learned.try_recv().is_err());
         assert!(matches!(
             swarm.metadata(0),
@@ -293,8 +293,8 @@ mod tests {
         let pex = swarm.pex(3, addr(3), &mut sent).unwrap();
         let gone: Vec<SocketAddr> = pex.as_borrowed().dropped_peers().map(|p| p.addr).collect();
         assert_eq!(gone, [addr(1)]);
-        swarm.learn(&[(addr(7), true), (addr(8), false)]);
-        assert_eq!(learned.try_recv().unwrap(), (addr(7), true));
-        assert_eq!(learned.try_recv().unwrap(), (addr(8), false));
+        swarm.learn(&[(addr(7), 0x12), (addr(8), 0)]);
+        assert_eq!(learned.try_recv().unwrap(), (addr(7), 0x12));
+        assert_eq!(learned.try_recv().unwrap(), (addr(8), 0));
     }
 }

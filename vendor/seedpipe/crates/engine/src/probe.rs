@@ -12,7 +12,12 @@
 //!   timescale. When `moov` follows a large `mdat`, the head does not hold it;
 //!   [`mp4_tail_offset`] says where the next top-level box starts so the caller
 //!   can probe again from there.
+//!
+//! [`index_range`] says where the seek index a player reads right after opening
+//! lies, so the engine can fetch and keep it: the MKV `Cues` element the SeekHead
+//! points to, or the MP4 `moov` box.
 
+use std::ops::Range;
 use std::time::Duration;
 
 /// Elements (or boxes) looked at per level before giving up.
@@ -26,6 +31,15 @@ const EBML_INFO: u32 = 0x1549_A966;
 const EBML_CLUSTER: u32 = 0x1F43_B675;
 const EBML_TIMECODE_SCALE: u32 = 0x2A_D7B1;
 const EBML_DURATION: u32 = 0x4489;
+const EBML_SEEK_HEAD: u32 = 0x114D_9B74;
+const EBML_SEEK: u32 = 0x4DBB;
+const EBML_SEEK_ID: u32 = 0x53AB;
+const EBML_SEEK_POSITION: u32 = 0x53AC;
+const EBML_CUES: u32 = 0x1C53_BB6B;
+
+/// Longest index range [`index_range`] gives: the rest is read when the player
+/// gets there.
+pub const MAX_INDEX: u64 = 8 << 20;
 
 /// The media duration in `head` (the first bytes of a file), if it is an MKV/WebM
 /// or MP4/MOV file whose header says. `None` for other formats, damaged or
@@ -70,6 +84,24 @@ pub fn mp4_tail_offset(head: &[u8]) -> Option<u64> {
         }
     }
     None
+}
+
+/// Where the seek index lies, relative to the start of `bytes`, which hold a file
+/// from some offset on (`rest` bytes from there to its end):
+/// - MKV/WebM (`bytes` from the start of the file): the `Cues` element the first
+///   SeekHead points to. Unless its header is in `bytes`, it is taken to end where
+///   the next element the SeekHead lists starts, or at the Segment's end.
+/// - MP4/MOV: the first top-level `moov` box whose header is in `bytes`.
+///
+/// At most [`MAX_INDEX`] long and never past `rest`; `None` if `bytes` do not say.
+pub fn index_range(bytes: &[u8], rest: u64) -> Option<Range<u64>> {
+    let r = if bytes.starts_with(&EBML_MAGIC) {
+        mkv_cues(bytes, rest)?
+    } else {
+        mp4_moov(bytes, rest)?
+    };
+    let end = r.end.min(rest).min(r.start.saturating_add(MAX_INDEX));
+    (r.start < end).then_some(r.start..end)
 }
 
 /// Top-level boxes an MP4/MOV file starts with.
@@ -211,6 +243,101 @@ fn loop_elements<T>(
     None
 }
 
+/// The Cues range from the first SeekHead in `b` (see [`index_range`]).
+fn mkv_cues(b: &[u8], rest: u64) -> Option<Range<u64>> {
+    let hdr = element(b)?;
+    let pos = hdr.header.checked_add(usize::try_from(hdr.size?).ok()?)?;
+    let seg = loop_elements(b, pos, |e, at| (e.id == EBML_SEGMENT).then_some(at))?;
+    let seg_el = element(b.get(seg..)?)?;
+    let data = seg + seg_el.header;
+    let data_at = data as u64;
+    let seg_end = seg_el
+        .size
+        .and_then(|n| data_at.checked_add(n))
+        .map_or(rest, |e| e.min(rest));
+    // Segment children up to the first Cluster: the SeekHead comes first.
+    let (start, size) = loop_elements(b, data, |e, at| match e.id {
+        EBML_SEEK_HEAD => Some(Some((at + e.header, e.size))),
+        EBML_CLUSTER => Some(None),
+        _ => None,
+    })??;
+    let end = start
+        .saturating_add(usize::try_from(size?).unwrap_or(usize::MAX))
+        .min(b.len());
+    let seek_head = b.get(start..end)?;
+    let mut cues = None;
+    seek_entries(seek_head, |id, p| {
+        if id == EBML_CUES && cues.is_none() {
+            cues = Some(p);
+        }
+    });
+    let cues = data_at.checked_add(cues?)?;
+    if cues >= seg_end {
+        return None;
+    }
+    // Its own header, if the head holds it; else the next listed element bounds it.
+    if let Some(e) = usize::try_from(cues)
+        .ok()
+        .and_then(|c| b.get(c..))
+        .and_then(element)
+        .filter(|e| e.id == EBML_CUES)
+    {
+        let len = e.size.map_or(seg_end, |n| {
+            (e.header as u64).saturating_add(n).saturating_add(cues)
+        });
+        return Some(cues..len.min(seg_end));
+    }
+    let mut end = seg_end;
+    seek_entries(seek_head, |_, p| {
+        if let Some(p) = data_at.checked_add(p).filter(|&p| p > cues) {
+            end = end.min(p);
+        }
+    });
+    Some(cues..end)
+}
+
+/// Each Seek entry in a SeekHead body: the element ID it names and its position
+/// (relative to the Segment's data).
+fn seek_entries(mut b: &[u8], mut f: impl FnMut(u32, u64)) {
+    for _ in 0..MAX_ELEMENTS {
+        let Some((id, body)) = take_element(&mut b) else {
+            return;
+        };
+        if id != EBML_SEEK {
+            continue;
+        }
+        let (mut seek_id, mut seek_pos) = (None, None);
+        let mut fields = body;
+        for _ in 0..8 {
+            let Some((fid, v)) = take_element(&mut fields) else {
+                break;
+            };
+            if v.is_empty() || v.len() > 8 {
+                continue;
+            }
+            let n = v.iter().fold(0u64, |acc, &x| (acc << 8) | u64::from(x));
+            match fid {
+                EBML_SEEK_ID if v.len() <= 4 => seek_id = Some(n as u32),
+                EBML_SEEK_POSITION => seek_pos = Some(n),
+                _ => {}
+            }
+        }
+        if let (Some(id), Some(p)) = (seek_id, seek_pos) {
+            f(id, p);
+        }
+    }
+}
+
+/// The next whole element of known size in `b`: its ID and body, and `b` moves
+/// past it.
+fn take_element<'a>(b: &mut &'a [u8]) -> Option<(u32, &'a [u8])> {
+    let e = element(b)?;
+    let size = usize::try_from(e.size?).ok()?;
+    let body = b.get(e.header..e.header.checked_add(size)?)?;
+    *b = &b[e.header + size..];
+    Some((e.id, body))
+}
+
 // ---------------------------------------------------------------- MP4 / MOV
 
 struct BoxHeader {
@@ -263,6 +390,23 @@ fn mp4_duration(b: &[u8]) -> Option<f64> {
             return mvhd_in(body);
         }
         if end >= b.len() {
+            return None;
+        }
+        pos = end;
+    }
+    None
+}
+
+/// The first top-level `moov` box whose header is in `b` (see [`index_range`]).
+fn mp4_moov(b: &[u8], rest: u64) -> Option<Range<u64>> {
+    let mut pos = 0u64;
+    for _ in 0..MAX_ELEMENTS {
+        let h = box_header(b.get(usize::try_from(pos).ok()?..)?)?;
+        let end = h.size.map_or(rest, |s| pos.saturating_add(s));
+        if h.kind == *b"moov" {
+            return Some(pos..end);
+        }
+        if end >= b.len() as u64 {
             return None;
         }
         pos = end;
@@ -422,6 +566,86 @@ mod tests {
         assert_eq!(duration(&f), None, "zero scale");
     }
 
+    fn seek(id: u32, pos: u64) -> Vec<u8> {
+        let mut body = el(EBML_SEEK_ID, &id.to_be_bytes());
+        body.extend(el(EBML_SEEK_POSITION, &pos.to_be_bytes()[2..]));
+        el(EBML_SEEK, &body)
+    }
+
+    /// An MKV head whose SeekHead lists `entries` (positions in the Segment's
+    /// data), with a Segment of `seg_size` data bytes (`None`: unknown), and the
+    /// offset of the Segment's data in the file.
+    fn mkv_seek_head(entries: &[(u32, u64)], seg_size: Option<u64>) -> (Vec<u8>, u64) {
+        let mut sh = Vec::new();
+        for &(id, pos) in entries {
+            sh.extend(seek(id, pos));
+        }
+        let mut seg = el(EBML_SEEK_HEAD, &sh);
+        seg.extend(info(None, &1000.0f64.to_be_bytes()));
+        seg.extend(el_unknown(EBML_CLUSTER, &[0xA3, 0x81, 0x00]));
+        let mut v = ebml_header();
+        v.extend(ebml_id(EBML_SEGMENT));
+        match seg_size {
+            Some(n) => v.extend(ebml_size(n)),
+            None => v.push(0xFF),
+        }
+        let data = v.len() as u64;
+        v.extend(seg);
+        (v, data)
+    }
+
+    #[test]
+    fn mkv_cues_from_the_seek_head() {
+        let file_len = 4u64 << 30;
+        // Cues near the end, Tags after them: the Cues end where the Tags start.
+        let entries = [
+            (EBML_INFO, 100),
+            (EBML_CUES, 4_000_000_000),
+            (0x1254_C367, 4_003_000_000), // Tags
+            (0x1654_AE6B, 200),           // Tracks, before the Cues
+        ];
+        let (head, data) = mkv_seek_head(&entries, Some(file_len - 64));
+        assert_eq!(
+            index_range(&head, file_len),
+            Some(data + 4_000_000_000..data + 4_003_000_000)
+        );
+        // The head itself still probes.
+        assert!(duration(&head).is_some());
+        // Cues last: they end with the Segment (or the file, if its size is
+        // unknown, at most MAX_INDEX on).
+        let (head, data) = mkv_seek_head(&[(EBML_CUES, 4_290_000_000)], Some(file_len - 64));
+        assert_eq!(
+            index_range(&head, file_len),
+            Some(data + 4_290_000_000..data + file_len - 64)
+        );
+        let (head, data) = mkv_seek_head(&[(EBML_CUES, 1_000_000)], None);
+        assert_eq!(
+            index_range(&head, file_len),
+            Some(data + 1_000_000..data + 1_000_000 + MAX_INDEX)
+        );
+        // Cues past the end of the Segment, or none listed: nothing.
+        let (head, _) = mkv_seek_head(&[(EBML_CUES, 5_000)], Some(4_000));
+        assert_eq!(index_range(&head, file_len), None);
+        let (head, _) = mkv_seek_head(&[(EBML_INFO, 0)], Some(4_000));
+        assert_eq!(index_range(&head, file_len), None);
+        // The plain test file has a SeekHead of zeros.
+        let f = mkv(true, info(None, &1000.0f64.to_be_bytes()));
+        assert_eq!(index_range(&f, 1 << 30), None);
+    }
+
+    #[test]
+    fn mkv_cues_in_the_head_have_their_own_size() {
+        // Positions are fixed-width, so the file's length does not depend on them.
+        let (probe, data) = mkv_seek_head(&[(EBML_CUES, 0)], None);
+        let at = probe.len() as u64 - data;
+        let (mut head, _) = mkv_seek_head(&[(EBML_CUES, at)], None);
+        let cues = el(EBML_CUES, &[0u8; 300]);
+        let cues_len = cues.len() as u64;
+        head.extend(cues);
+        let start = data + at;
+        assert_eq!(index_range(&head, 1 << 30), Some(start..start + cues_len));
+    }
+
     // ---- MP4 builders
 
     fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -523,6 +747,38 @@ mod tests {
     }
 
     #[test]
+    fn mp4_moov_range() {
+        // moov in the head: its range.
+        let mut f = ftyp();
+        let at = f.len() as u64;
+        let m = moov(mvhd_v0(600, 600 * 7200));
+        let m_len = m.len() as u64;
+        f.extend(m);
+        f.extend(bx(b"mdat", &[0u8; 256]));
+        assert_eq!(index_range(&f, f.len() as u64), Some(at..at + m_len));
+        // moov after mdat: not in the head; the bytes from the tail offset on say.
+        let mdat_len: u64 = 700 * 1024 * 1024;
+        let mut g = ftyp();
+        g.extend((mdat_len as u32).to_be_bytes());
+        g.extend_from_slice(b"mdat");
+        g.extend([0u8; 4096]);
+        assert_eq!(index_range(&g, 1 << 30), None);
+        let mut tail = bx(b"free", &[0u8; 8]);
+        tail.extend(moov(mvhd_v0(1000, 1000 * 42)));
+        let rest = tail.len() as u64;
+        tail.truncate(40); // only the header is fetched yet
+        assert_eq!(index_range(&tail, rest), Some(16..rest));
+        // A moov running to the end of the file, and one larger than MAX_INDEX.
+        let mut h = 0u32.to_be_bytes().to_vec();
+        h.extend_from_slice(b"moov");
+        assert_eq!(index_range(&h, 5000), Some(0..5000));
+        let mut h = 1u32.to_be_bytes().to_vec();
+        h.extend_from_slice(b"moov");
+        h.extend((64u64 << 20).to_be_bytes());
+        assert_eq!(index_range(&h, 1 << 30), Some(0..MAX_INDEX));
+    }
+
+    #[test]
     fn mp4_unknown_or_zero_durations_are_none() {
         for m in [
             mvhd_v0(0, 100),
@@ -564,6 +820,7 @@ mod tests {
             for n in 0..=f.len() {
                 let _ = duration(&f[..n]);
                 let _ = mp4_tail_offset(&f[..n]);
+                let _ = index_range(&f[..n], f.len() as u64);
             }
         }
         // Random bytes, random bytes behind valid magic, and bit flips of valid files.
@@ -593,6 +850,9 @@ mod tests {
                 assert!(d.as_secs_f64() > 0.0 && d.as_secs_f64() <= MAX_DURATION_SECS);
             }
             let _ = mp4_tail_offset(&buf);
+            if let Some(r) = index_range(&buf, 1 << 40) {
+                assert!(r.start < r.end && r.end - r.start <= MAX_INDEX, "{r:?}");
+            }
         }
         // Adversarial sizes: all-ones, huge, zero-length elements.
         let mut f = EBML_MAGIC.to_vec();

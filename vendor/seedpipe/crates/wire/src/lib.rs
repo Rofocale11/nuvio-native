@@ -16,7 +16,7 @@ mod transport;
 
 #[cfg(feature = "proxy")]
 pub use egress::{Egress, EgressTransport, Socks5Proxy};
-pub use encryption::{DialError, DialStep, Encryption, accept_encrypted};
+pub use encryption::{DialError, DialStep, Encryption, Route, accept_encrypted};
 pub use extension::ExtendedHello;
 pub use frame::{
     Control, FastFrame, FastMessage, Frame, FrameHeader, FrameReader, PieceHeader, decode_control,

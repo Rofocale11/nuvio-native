@@ -45,6 +45,8 @@ struct Head {
 
 /// Inline capacity of the per-class merge: readers x ranges before spilling.
 const HEADS: usize = 16;
+/// `fill_class` marker: the Index class's prober ranges only.
+const HINTED: u8 = u8::MAX;
 
 impl Scheduler {
     /// Rescue head blocks held by slow peers, push critical blocks, fill dirty
@@ -392,7 +394,23 @@ impl Scheduler {
         let slow =
             matches!((p.eta_snap, self.best_eta), (Some(m), Some(b)) if m > b) || self.rel_slow(p);
         let mut room = depth - p.live;
-        room = self.fill_class(s, &[URG as u8], room, slow, now, budget, out);
+        // A prober's index range (MKV Cues, MP4 moov): ExoPlayer reads it right
+        // after the head, ffmpeg and mpv only at their first seek. After the
+        // critical push it shares the room with the urgent window, half each (an
+        // odd slot goes to each in turn, as a block often frees one slot), and
+        // takes whatever the urgent window leaves.
+        let turn = p.hint_turn;
+        if let Some(Some(p)) = self.peers.get_mut(s) {
+            p.hint_turn = !turn;
+        }
+        let half = (room + u32::from(turn)) / 2;
+        room = room - half + self.fill_class(s, &[HINTED], half, slow, now, budget, out);
+        if room > 0 {
+            room = self.fill_class(s, &[URG as u8], room, slow, now, budget, out);
+        }
+        if room > 0 {
+            room = self.fill_class(s, &[HINTED], room, slow, now, budget, out);
+        }
         if room > 0 {
             room = self.fill_class(s, &[RA as u8], room, slow, now, budget, out);
         }
@@ -402,7 +420,7 @@ impl Scheduler {
     }
 
     /// EDF merge over every active reader's range of the given class (`classes` empty
-    /// = the Index class).
+    /// = the Index class, [`HINTED`] = its prober ranges).
     #[allow(clippy::too_many_arguments)]
     fn fill_class(
         &mut self,
@@ -422,6 +440,12 @@ impl Scheduler {
             let n_index = self.readers[ri].index.len();
             let whiches: SmallVec<[u8; 8]> = if classes.is_empty() {
                 (0..n_index as u8).map(|i| 3 + i).collect()
+            } else if classes == [HINTED] {
+                let mask = self.readers[ri].index_hinted;
+                (0..n_index as u8)
+                    .filter(|i| mask & (1 << i) != 0)
+                    .map(|i| 3 + i)
+                    .collect()
             } else {
                 classes.iter().copied().collect()
             };

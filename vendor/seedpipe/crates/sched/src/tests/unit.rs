@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use seedpipe_types::{Admit, BitSet, BlockKey, Gen, PeerSlot, PieceIdx, ReaderId, ticks};
+use seedpipe_types::{Admit, BitSet, BlockKey, Gen, PeerSlot, PieceIdx, ReaderId, Tick, ticks};
 
 use super::{H, KIB, Link, MIB, Sim, T0, requests, requests_to};
-use crate::{Command, DropReason, Event, Poke, SchedConfig, StreamError};
+use crate::{Command, DropReason, Event, NEVER, Poke, SchedConfig, StallCause, StreamError};
 
 const BLOCK: u64 = 16 * KIB;
 
@@ -1564,7 +1564,8 @@ fn watchdog_ladder_steps() {
             reader: ReaderId(1),
             err: StreamError::StallTimeout {
                 holders: 1,
-                peers: 1
+                peers: 1,
+                cause: StallCause::NoProgress,
             }
         }));
     assert!(
@@ -1572,6 +1573,72 @@ fn watchdog_ladder_steps() {
         "the failed reader is gone"
     );
     assert_eq!(h.s.next_wakeup(), None, "idle afterwards");
+}
+
+/// Wait on piece 0 with one unchoked holder, feed it a block every `every` until
+/// `feed_until` (after the wait began), and return when the reader failed and why.
+fn watchdog_fail_with_blocks(every: Tick, feed_until: Tick) -> (Tick, StallCause) {
+    let cfg = SchedConfig {
+        stall_hard_limit: ticks::secs(300),
+        ..SchedConfig::default()
+    };
+    let mut h = H::new(MIB as u32, 64 * MIB, 64 * MIB, cfg);
+    h.join(0, None, true);
+    h.unchoke(0);
+    h.open(1, 0, None);
+    h.at(h.now + ticks::ms(10)).tick();
+    let t0 = h.now;
+    h.ev(Event::ReaderWaiting {
+        id: ReaderId(1),
+        piece: PieceIdx(0),
+    });
+    let mut feed = t0 + every;
+    let mut block = 0u16;
+    loop {
+        let w = h.s.next_wakeup().unwrap_or(NEVER).min(feed);
+        assert!(w <= t0 + ticks::secs(400), "never failed");
+        h.at(w);
+        let cmds = if w == feed && feed <= t0.saturating_add(feed_until) {
+            feed += every;
+            block += 1;
+            h.deliver(
+                0,
+                BlockKey {
+                    piece: PieceIdx(0),
+                    block: block - 1,
+                },
+            )
+        } else {
+            if w == feed {
+                feed = NEVER;
+            }
+            h.tick()
+        };
+        for c in cmds {
+            if let Command::Fail {
+                err: StreamError::StallTimeout { cause, .. },
+                ..
+            } = c
+            {
+                return (h.now - t0, cause);
+            }
+        }
+    }
+}
+
+#[test]
+fn watchdog_spares_a_piece_still_arriving_until_the_hard_limit() {
+    // One block of a 1 MiB piece every 20 s: never 30 s without progress, so only
+    // the hard limit ends the wait.
+    let (at, cause) = watchdog_fail_with_blocks(ticks::secs(20), NEVER);
+    assert_eq!((at, cause), (ticks::secs(300), StallCause::HardLimit));
+}
+
+#[test]
+fn watchdog_counts_the_stall_timeout_from_the_last_block() {
+    // Blocks for 40 s, then silence: fails 30 s after the last block.
+    let (at, cause) = watchdog_fail_with_blocks(ticks::secs(20), ticks::secs(40));
+    assert_eq!((at, cause), (ticks::secs(70), StallCause::NoProgress));
 }
 
 // ---- M3 real-swarm tuning ----
@@ -2306,6 +2373,184 @@ fn reader_hints_seed_an_unsampled_rate() {
         h.s.reader_info(ReaderId(2)).unwrap().rate_play,
         sampled.rate_play
     );
+}
+
+/// A prober's index range (an MP4 moov or MKV Cues far from the head) is
+/// requested in the first fill after the head, before the readahead, and gets the
+/// pin budget before the rest of the head: on a TV-sized cache with 2 MiB pieces
+/// the head's first piece and the index fit, the second head piece does not.
+#[test]
+fn a_probed_index_range_is_fetched_right_after_the_head() {
+    use crate::MediaHints;
+    use seedpipe_types::{ByteRange, FileIdx};
+    let open = |h: &mut H, index: &[ByteRange]| {
+        h.ev(Event::ReaderOpen {
+            id: ReaderId(1),
+            file: FileIdx(0),
+            pos: 0,
+            end: None,
+            hints: MediaHints {
+                bytes_per_sec: None,
+                index: index.iter().copied().collect(),
+            },
+        })
+    };
+    let all: Vec<u32> = (0..2048).collect();
+    let ix = ByteRange::new(400 * MIB, 400 * MIB + 512 * KIB);
+    let ix_pieces = 1600u32..1602;
+    // Two peers: the critical push fills the first one's room with the head.
+    let peers = |h: &mut H| {
+        for s in 0..2 {
+            h.join(s, Some(&all), true);
+            h.sample(s, 10e6, ticks::ms(20));
+            h.unchoke(s);
+        }
+    };
+    let mut h = H::files(256 * KIB as u32, &[512 * MIB], 64 * MIB, no_dup());
+    peers(&mut h);
+    let c = open(&mut h, &[ix]);
+    let r = &h.s.readers[0];
+    assert_eq!(r.index[1], ix_pieces, "{:?}", r.index);
+    assert_eq!(r.index_hinted, 0b10);
+    let urgent_and_readahead = (r.ranges[1].end - r.ranges[1].start) as usize
+        + (r.ranges[2].end - r.ranges[2].start) as usize;
+    let reqs = requests(&c);
+    assert!(
+        reqs.len() < urgent_and_readahead * 16,
+        "the urgent and readahead ranges alone would take every peer's room"
+    );
+    assert!(
+        reqs.iter().any(|(_, k, _)| ix_pieces.contains(&k.piece.0)),
+        "the index range in the first fill: {:?}",
+        reqs.iter().map(|(_, k, _)| k.piece.0).collect::<Vec<_>>()
+    );
+    // Without hints the first fill takes nothing near there (the generic tail
+    // comes after the readahead).
+    let mut h = H::files(256 * KIB as u32, &[512 * MIB], 64 * MIB, no_dup());
+    peers(&mut h);
+    let c = open(&mut h, &[]);
+    assert!(requests(&c).iter().all(|(_, k, _)| k.piece.0 < 1600));
+
+    // 32 MiB cache, 2 MiB pieces: 4.8 MiB of pins.
+    let mut h = H::files(2 * MIB as u32, &[512 * MIB], 32 * MIB, no_dup());
+    open(&mut h, &[ix]);
+    let r = &h.s.readers[0];
+    assert_eq!(r.index.as_slice(), [0..1, 200..201], "{:?}", r.index);
+    assert_eq!(r.index_hinted, 0b10);
+    // Without hints the head takes both pieces.
+    let mut h = H::files(2 * MIB as u32, &[512 * MIB], 32 * MIB, no_dup());
+    open(&mut h, &[]);
+    let r = &h.s.readers[0];
+    assert!(r.index.len() == 1 && r.index[0] == (0..2), "{:?}", r.index);
+    // A probe range at the head is counted once.
+    let mut h = H::files(256 * KIB as u32, &[512 * MIB], 64 * MIB, no_dup());
+    open(&mut h, &[ByteRange::new(0, 2 * MIB)]);
+    let r = &h.s.readers[0];
+    assert_eq!(
+        r.index.as_slice(),
+        [0..1, 1..8, 2044..2048],
+        "{:?}",
+        r.index
+    );
+}
+
+/// The prober's index range shares a peer's room with the urgent window instead
+/// of taking all of it: ffmpeg and mpv read the MKV Cues only at their first
+/// seek, so the start they read next must not wait behind a large index.
+#[test]
+fn a_probed_index_range_leaves_the_urgent_window_room() {
+    use crate::MediaHints;
+    use seedpipe_types::{ByteRange, FileIdx};
+    let all: Vec<u32> = (0..2048).collect();
+    let mut h = H::files(256 * KIB as u32, &[512 * MIB], 64 * MIB, no_dup());
+    for s in 0..2 {
+        h.join(s, Some(&all), true);
+        h.sample(s, 10e6, ticks::ms(20));
+        h.unchoke(s);
+    }
+    // 4 MiB of Cues: more blocks than a peer's room.
+    let ix = 1600u32..1616;
+    let c = h.ev(Event::ReaderOpen {
+        id: ReaderId(1),
+        file: FileIdx(0),
+        pos: 0,
+        end: None,
+        hints: MediaHints {
+            bytes_per_sec: None,
+            index: [ByteRange::new(400 * MIB, 404 * MIB)].into_iter().collect(),
+        },
+    });
+    let urgent = h.s.readers[0].ranges[1].clone();
+    let reqs = requests(&c);
+    // The second peer: the critical push filled the first one's room.
+    let second: Vec<u32> = reqs
+        .iter()
+        .filter(|(s, _, crit)| *s == 1 && !crit)
+        .map(|(_, k, _)| k.piece.0)
+        .collect();
+    let n_ix = second.iter().filter(|p| ix.contains(p)).count();
+    let n_urg = second.iter().filter(|p| urgent.contains(p)).count();
+    assert!(n_ix > 0 && n_urg > 0, "urgent {urgent:?}: {second:?}");
+    assert!(n_ix.abs_diff(n_urg) <= 1, "half each: {n_ix} {n_urg}");
+}
+
+/// A probe range at the end of the file (MKV Cues last, MP4 moov after mdat)
+/// overlaps the generic tail: its pieces are pinned and charged once, so they do
+/// not take readahead budget twice.
+#[test]
+fn a_probed_index_range_at_the_end_is_pinned_once() {
+    use crate::MediaHints;
+    use seedpipe_types::{ByteRange, FileIdx};
+    let open = |h: &mut H, index: &[ByteRange]| {
+        h.ev(Event::ReaderOpen {
+            id: ReaderId(1),
+            file: FileIdx(0),
+            pos: 0,
+            end: None,
+            hints: MediaHints {
+                bytes_per_sec: None,
+                index: index.iter().copied().collect(),
+            },
+        });
+    };
+    // 2 MiB pieces, 64 MiB cache: the Cues in the last 900 KiB share the tail's piece.
+    let mut h = H::files(2 * MIB as u32, &[512 * MIB], 64 * MIB, no_dup());
+    open(&mut h, &[ByteRange::new(512 * MIB - 900 * KIB, 512 * MIB)]);
+    let r = &h.s.readers[0];
+    assert_eq!(r.index.as_slice(), [0..1, 255..256, 1..2], "{:?}", r.index);
+    assert_eq!(r.pinned_bytes, 6 * MIB);
+    // 256 KiB pieces: an index inside the 1 MiB tail leaves the tail's other pieces.
+    let mut h = H::files(256 * KIB as u32, &[512 * MIB], 64 * MIB, no_dup());
+    open(
+        &mut h,
+        &[ByteRange::new(512 * MIB - 700 * KIB, 512 * MIB - 600 * KIB)],
+    );
+    let r = &h.s.readers[0];
+    assert_eq!(
+        r.index.as_slice(),
+        [0..1, 2045..2046, 1..2, 2044..2045, 2046..2048],
+        "{:?}",
+        r.index
+    );
+    assert_eq!(r.pinned_bytes, 6 * 256 * KIB);
+}
+
+/// A head that fits in one piece leaves nothing for the rest of the head: that
+/// empty part is skipped, so the generic tail is still pinned.
+#[test]
+fn a_one_piece_head_still_pins_the_tail() {
+    use crate::MediaHints;
+    use seedpipe_types::FileIdx;
+    let mut h = H::files(4 * MIB as u32, &[512 * MIB], 64 * MIB, no_dup());
+    h.ev(Event::ReaderOpen {
+        id: ReaderId(1),
+        file: FileIdx(0),
+        pos: 0,
+        end: None,
+        hints: MediaHints::default(),
+    });
+    let r = &h.s.readers[0];
+    assert_eq!(r.index.as_slice(), [0..1, 127..128], "{:?}", r.index);
 }
 
 #[test]

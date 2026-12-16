@@ -6,10 +6,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures::{Stream, StreamExt, stream};
+use futures::{FutureExt, Stream, StreamExt, stream};
 use librqbit_peer_protocol::{
     Message,
-    extended::{ExtendedMessage, handshake::ExtendedHandshake, ut_metadata::UtMetadata},
+    extended::{
+        ExtendedMessage, PeerExtendedMessageIds, handshake::ExtendedHandshake,
+        ut_metadata::UtMetadata,
+    },
 };
 use librqbit_sha1_wrapper::{ISha1, Sha1};
 use seedpipe_types::BLOCK_LEN;
@@ -19,7 +22,10 @@ use tokio::{
     time::{interval, timeout},
 };
 
-use crate::{BoxConn, Control, Frame, Handshake, Id20, PeerConnection, Role, WireError};
+use crate::{
+    BoxConn, Capabilities, Control, Frame, Handshake, Id20, PeerConnection, Role, WireError,
+    frame::BUFFER_LEN, peer::encode,
+};
 
 pub const MAX_METADATA_BYTES: u32 = 8 * 1024 * 1024;
 const MAX_METADATA_PEERS: usize = 4;
@@ -31,6 +37,13 @@ const MAX_WAITING_PEERS: usize = 16;
 const PIPELINE_DEPTH: usize = 4;
 const HEDGE_AFTER: Duration = Duration::from_millis(800);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// How long the sessions may take to hand their connections back once the
+/// metadata is complete. They only have to notice.
+const HAND_BACK: Duration = Duration::from_millis(200);
+
+/// The info bytes, and the peers still connected when they were complete.
+pub type Fetched<G> = (Vec<u8>, Vec<(PeerConnection<BoxConn>, G)>);
 
 #[derive(Debug, thiserror::Error)]
 pub enum MetadataError {
@@ -93,17 +106,20 @@ pub async fn fetch_metadata_from(
     timeout(limit, fetch(local.info_hash, peers, Arc::new(|_| {})))
         .await
         .map_err(|_| MetadataError::Timeout)?
+        .map(|(info, _)| info)
 }
 
 /// Fetch from peers whose handshake is done, reporting the peers they announce
 /// through BEP 11 meanwhile. Each peer's guard is dropped when the fetch is done
-/// with that peer.
+/// with that peer, or returned with its connection: the peers still connected at
+/// the end are ready to be used for data, what they said about their pieces and
+/// choking still to be received.
 pub async fn fetch_metadata_with_pex<G: Send + 'static>(
     info_hash: Id20,
     peers: impl Stream<Item = (PeerConnection<BoxConn>, G)>,
     limit: Duration,
     on_peer: impl Fn(SocketAddr) + Send + Sync + 'static,
-) -> Result<Vec<u8>, MetadataError> {
+) -> Result<Fetched<G>, MetadataError> {
     let peers = peers.map(|peer| std::future::ready(Some(peer)));
     timeout(limit, fetch(info_hash, peers, Arc::new(on_peer)))
         .await
@@ -118,7 +134,7 @@ async fn fetch<G: Send + 'static>(
         Item = impl Future<Output = Option<(PeerConnection<BoxConn>, G)>> + Send + 'static,
     >,
     on_peer: Arc<dyn Fn(SocketAddr) + Send + Sync>,
-) -> Result<Vec<u8>, MetadataError> {
+) -> Result<Fetched<G>, MetadataError> {
     let (events, mut inbox) = mpsc::channel(MAX_METADATA_PEERS * 2);
     let mut workers = JoinSet::new();
     let mut requests = [const { None }; MAX_METADATA_PEERS];
@@ -152,14 +168,27 @@ async fn fetch<G: Send + 'static>(
             requests[peer] = Some(sender);
             running[peer] = true;
             epochs[peer] += 1;
+            let epoch = epochs[peer];
             let events = events.clone();
             let on_peer = on_peer.clone();
             workers.spawn(async move {
-                if let Some((connection, _guard)) = opening.await {
-                    let _ =
-                        metadata_worker(peer, connection, receive, &events, on_peer.as_ref()).await;
+                let mut opened = opening.await;
+                if let Some((connection, _)) = &mut opened {
+                    let mut heard = Vec::new();
+                    let session = metadata_worker(
+                        peer,
+                        connection,
+                        receive,
+                        &events,
+                        on_peer.as_ref(),
+                        &mut heard,
+                    );
+                    if session.await.is_err() || !connection.unread(&heard) {
+                        opened = None;
+                    }
                 }
                 let _ = events.send(WorkerEvent::Closed(peer)).await;
+                (peer, epoch, opened)
             });
         }
         tokio::select! {
@@ -267,7 +296,27 @@ async fn fetch<G: Send + 'static>(
                     planner = None;
                     admitted_size = 0;
                 }
-                result => return result,
+                Err(error) => return Err(error),
+                Ok(info) => {
+                    // Peers dropped for what they sent have no request queue left.
+                    let good = requests.each_ref().map(Option::is_some);
+                    requests.fill(None);
+                    drop(inbox);
+                    let mut kept = Vec::new();
+                    let _ = timeout(HAND_BACK, async {
+                        while let Some(session) = workers.join_next().await {
+                            if let Ok((peer, epoch, Some(opened))) = session
+                                && good[peer]
+                                && epochs[peer] == epoch
+                            {
+                                kept.push(opened);
+                            }
+                        }
+                    })
+                    .await;
+                    kept.extend(waiting.into_iter().filter_map(|w| w.now_or_never()?));
+                    return Ok((info, kept));
+                }
             }
         }
         while let Some(&(peer, epoch)) = suspects.front()
@@ -282,13 +331,12 @@ async fn fetch<G: Send + 'static>(
             planner = None;
             admitted_size = 0;
         }
-        if !sizes.contains(&Some(admitted_size)) {
-            assembler = None;
-            planner = None;
+        if planner.is_none() || !sizes.contains(&Some(admitted_size)) {
             let size = match solo {
                 Some((peer, _)) => sizes[peer],
                 None => most_reported(&sizes),
             };
+            // With nobody ready, what has arrived waits for a peer with the same size.
             if let Some(size) = size {
                 let candidate = MetadataAssembler::new(info_hash, size)?;
                 planner = Some(MetadataRequests::new(candidate.piece_count())?);
@@ -367,12 +415,38 @@ fn most_reported(sizes: &[Option<u32>]) -> Option<u32> {
     best.map(|(_, size)| size)
 }
 
+/// Note a frame about the peer's pieces, choking or interest, for whoever uses
+/// the connection next.
+fn note(frame: &Frame<'_>, heard: &mut Vec<u8>) -> Result<(), WireError> {
+    if let Frame::Control(Control::Base(
+        message @ (Message::Bitfield(_)
+        | Message::Have(_)
+        | Message::Choke
+        | Message::Unchoke
+        | Message::Interested
+        | Message::NotInterested),
+    )) = frame
+        && heard.len() < BUFFER_LEN
+    {
+        encode(
+            message,
+            Capabilities::default(),
+            PeerExtendedMessageIds::default(),
+            heard,
+        )?;
+    }
+    Ok(())
+}
+
+/// Serve metadata requests until the queue closes. `heard` gets what the peer said
+/// meanwhile that matters after the metadata ([`note`]).
 async fn metadata_worker(
     peer: usize,
-    mut connection: PeerConnection<BoxConn>,
+    connection: &mut PeerConnection<BoxConn>,
     mut requests: mpsc::Receiver<u32>,
     events: &mpsc::Sender<WorkerEvent>,
     on_peer: &(dyn Fn(SocketAddr) + Send + Sync),
+    heard: &mut Vec<u8>,
 ) -> Result<(), WireError> {
     let started = Instant::now();
     connection
@@ -383,9 +457,14 @@ async fn metadata_worker(
     let mut scratch = [0; BLOCK_LEN as usize];
     let deadline = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
     let size = loop {
-        let frame = tokio::time::timeout_at(deadline, connection.receive())
-            .await
-            .map_err(|_| WireError::MessageTimeout)??;
+        let frame = tokio::select! {
+            biased;
+            // Nothing is requested before the size is known: the fetch is over.
+            _ = requests.recv() => return Ok(()),
+            frame = tokio::time::timeout_at(deadline, connection.receive()) => frame,
+        };
+        let frame = frame.map_err(|_| WireError::MessageTimeout)??;
+        note(&frame, heard)?;
         match frame {
             Frame::Control(Control::Base(Message::Extended(ExtendedMessage::Handshake(hello)))) => {
                 if let Some(size) = hello
@@ -448,6 +527,7 @@ async fn metadata_worker(
             tracing::trace!(target: "seedpipe::metadata_timing", stage = "request_timeout", peer);
             WireError::MessageTimeout
         })??;
+        note(&frame, heard)?;
         match frame {
             Frame::Control(Control::Base(Message::Extended(ExtendedMessage::UtMetadata(
                 UtMetadata::Data(data),

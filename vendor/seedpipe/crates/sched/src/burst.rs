@@ -10,6 +10,15 @@
 //! [`BurstConfig::shrink_after`] after the last download-bound reader, or at once
 //! when the limit drops.
 //!
+//! A player-paced reader whose readahead the configured cap clamps below what
+//! it would fetch (`SchedConfig::burst_paced_secs`) names the cap that would
+//! hold it ([`BurstDemand::paced_cap`]). The cap grows toward that while the
+//! swarm supplies clearly more than the readers consume
+//! ([`BurstDemand::paced_grow`]), and is held while the need is above the
+//! configured cap, a stalled swarm included: what it holds is the readahead
+//! the player reads next. Held by paced readers alone, it comes down to their
+//! need; with none it shrinks as above.
+//!
 //! [`Burst`] is only the decision. The caller owns the cap: the engine applies it
 //! to its process-wide slab pool (one burst shared by every torrent), the
 //! simulator to its budget. Growing is immediate; shrinking must never put the
@@ -56,26 +65,44 @@ pub struct BurstDemand {
     /// Seconds the readahead covers for the least-covered download-bound
     /// reader; `None` when no reader is download-bound.
     pub readahead_secs: Option<f64>,
+    /// The cap in bytes at which every player-paced reader gets the readahead
+    /// it would fetch; 0 when there is none. Held while above the base.
+    pub paced_cap: u64,
+    /// The swarm supplies clearly more than the readers consume: the cap may
+    /// grow toward `paced_cap`.
+    pub paced_grow: bool,
 }
 
 impl BurstDemand {
-    /// No reader is download-bound.
+    /// No reader asks.
     pub const NONE: Self = Self {
         readahead_secs: None,
+        paced_cap: 0,
+        paced_grow: false,
     };
 
     pub fn bound(&self) -> bool {
         self.readahead_secs.is_some()
     }
 
-    /// Both demands together: bound when either is, covered as the less covered.
+    /// Both demands together: bound when either is, covered as the less covered,
+    /// the larger paced cap (growing as that one may).
     #[must_use]
     pub fn merge(self, other: Self) -> Self {
         let readahead_secs = match (self.readahead_secs, other.readahead_secs) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        Self { readahead_secs }
+        let paced_grow = match self.paced_cap.cmp(&other.paced_cap) {
+            std::cmp::Ordering::Greater => self.paced_grow,
+            std::cmp::Ordering::Less => other.paced_grow,
+            std::cmp::Ordering::Equal => self.paced_grow || other.paced_grow,
+        };
+        Self {
+            readahead_secs,
+            paced_cap: self.paced_cap.max(other.paced_cap),
+            paced_grow,
+        }
     }
 }
 
@@ -115,6 +142,8 @@ pub struct Burst {
     target: u64,
     /// When a reader was last download-bound.
     last_bound: Option<Tick>,
+    /// When a player-paced reader last needed more than the base.
+    last_paced: Option<Tick>,
     last_step: Option<Tick>,
 }
 
@@ -127,6 +156,7 @@ impl Burst {
             limit: base,
             target: base,
             last_bound: None,
+            last_paced: None,
             last_step: None,
         }
     }
@@ -179,17 +209,33 @@ impl Burst {
     /// One decision at `now`: the readers' `demand`, the cap in effect (`cap`)
     /// and the memory charged against it (`used`). Returns the cap wanted now.
     pub fn tick(&mut self, now: Tick, demand: BurstDemand, cap: u64, used: u64) -> u64 {
+        let paced = demand.paced_cap > self.base;
         if demand.bound() {
             self.last_bound = Some(now);
         }
-        let recent = self
-            .last_bound
-            .is_some_and(|t| now.saturating_sub(t) < self.cfg.shrink_after);
-        if !recent {
+        if paced {
+            self.last_paced = Some(now);
+        }
+        let within =
+            |t: Option<Tick>| t.is_some_and(|t| now.saturating_sub(t) < self.cfg.shrink_after);
+        let (bulk_recent, paced_recent) = (within(self.last_bound), within(self.last_paced));
+        let bulk_wants = demand
+            .readahead_secs
+            .is_some_and(|secs| secs < self.cfg.target_secs);
+        let paced_wants = paced && demand.paced_grow && self.target < demand.paced_cap;
+        if !bulk_recent && !paced_recent {
             self.target = self.base;
             self.last_bound = None;
-        } else if let Some(secs) = demand.readahead_secs
-            && secs < self.cfg.target_secs
+            self.last_paced = None;
+        } else if !bulk_recent && paced {
+            // Only a paced reader holds the burst: down to what it needs, once
+            // the cap is well above that.
+            let need = slabs_up(demand.paced_cap);
+            if self.target > need.saturating_add(need / 4) {
+                self.target = need.max(self.base);
+            }
+        }
+        if (bulk_wants || paced_wants)
             && self.target < self.limit
             && cap >= self.target
             && used.saturating_add(self.cfg.min_step) >= cap
@@ -198,7 +244,12 @@ impl Burst {
                 .is_none_or(|t| now.saturating_sub(t) >= self.cfg.step_every)
         {
             let step = ((self.target as f64 * self.cfg.step_frac) as u64).max(self.cfg.min_step);
-            self.target = slabs_down(self.target.saturating_add(step)).min(self.limit);
+            let mut next = slabs_down(self.target.saturating_add(step));
+            if !bulk_wants {
+                // A paced reader asks no more than its readahead needs.
+                next = next.min(slabs_up(demand.paced_cap));
+            }
+            self.target = next.min(self.limit);
             self.last_step = Some(now);
         }
         self.target
@@ -210,6 +261,11 @@ fn slabs_down(bytes: u64) -> u64 {
     bytes / SLAB_LEN as u64 * SLAB_LEN as u64
 }
 
+/// `bytes` rounded up to whole slabs.
+fn slabs_up(bytes: u64) -> u64 {
+    bytes.div_ceil(SLAB_LEN as u64) * SLAB_LEN as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,6 +275,15 @@ mod tests {
     fn bound(secs: f64) -> BurstDemand {
         BurstDemand {
             readahead_secs: Some(secs),
+            ..BurstDemand::NONE
+        }
+    }
+
+    fn paced(cap: u64) -> BurstDemand {
+        BurstDemand {
+            readahead_secs: None,
+            paced_cap: cap,
+            paced_grow: true,
         }
     }
 
@@ -353,11 +418,78 @@ mod tests {
     }
 
     #[test]
+    fn a_paced_reader_grows_to_its_need_and_holds_it() {
+        let mut b = Burst::new(BurstConfig::default(), 32 * MIB);
+        b.set_limit(128 * MIB);
+        let need = 70 * MIB + 1;
+        let held = BurstDemand {
+            paced_grow: false,
+            ..paced(need)
+        };
+        // No spare supply: nothing grows, but nothing is asked back either.
+        assert_eq!(b.tick(0, held, 32 * MIB, 32 * MIB), 32 * MIB);
+        // Spare supply: steps up to the need (in whole slabs), no further.
+        let mut cap = 32 * MIB;
+        let t = run(
+            &mut b,
+            ticks::secs(1),
+            ticks::secs(6),
+            paced(need),
+            &mut cap,
+        );
+        assert_eq!(cap, 70 * MIB + SLAB_LEN as u64);
+        assert_eq!(b.state(cap), BurstState::Active);
+        // Supply gone (a stalled swarm): held while the reader still needs it.
+        let t = run(&mut b, t, t + ticks::secs(30), held, &mut cap);
+        assert_eq!(cap, 70 * MIB + SLAB_LEN as u64);
+        // A need at or below the base asks nothing: back 10 s after the last
+        // tick that needed more.
+        let low = paced(32 * MIB);
+        let mut s = t;
+        while s < t - ticks::ms(500) + ticks::secs(10) {
+            assert_eq!(b.tick(s, low, cap, cap), cap, "at {s}");
+            s += ticks::ms(500);
+        }
+        assert_eq!(b.tick(s, low, cap, cap), 32 * MIB);
+    }
+
+    #[test]
+    fn a_paced_reader_alone_holds_only_what_it_needs() {
+        let mut b = Burst::new(BurstConfig::default(), 32 * MIB);
+        b.set_limit(128 * MIB);
+        let mut cap = 32 * MIB;
+        let t = run(&mut b, 0, ticks::secs(5), bound(2.0), &mut cap);
+        assert_eq!(cap, 128 * MIB);
+        // The download-bound reader is gone; a player needing 60 MiB holds
+        // the burst at 128 MiB while the download's hysteresis runs...
+        let need = paced(60 * MIB);
+        assert_eq!(b.tick(t, need, cap, cap), 128 * MIB);
+        // ...and once it is over, comes down to the player's need.
+        assert_eq!(b.tick(t + ticks::secs(10), need, cap, cap), 60 * MIB);
+        // Within a quarter above the need it stays put.
+        let mut b = Burst::new(BurstConfig::default(), 32 * MIB);
+        b.set_limit(128 * MIB);
+        let mut cap = 32 * MIB;
+        run(&mut b, 0, ticks::secs(5), paced(72 * MIB), &mut cap);
+        assert_eq!(cap, 72 * MIB);
+        assert_eq!(b.tick(ticks::secs(20), paced(60 * MIB), cap, cap), 72 * MIB);
+    }
+
+    #[test]
     fn demands_merge_to_the_least_covered() {
         let none = BurstDemand::NONE;
         assert_eq!(none.merge(none), none);
         assert_eq!(none.merge(bound(3.0)), bound(3.0));
         assert_eq!(bound(5.0).merge(none), bound(5.0));
         assert_eq!(bound(5.0).merge(bound(3.0)), bound(3.0));
+        let held = BurstDemand {
+            paced_grow: false,
+            ..paced(80 * MIB)
+        };
+        // The larger need decides whether to grow.
+        assert_eq!(held.merge(paced(60 * MIB)), held);
+        assert_eq!(paced(90 * MIB).merge(held), paced(90 * MIB));
+        assert_eq!(held.merge(paced(80 * MIB)), paced(80 * MIB));
+        assert_eq!(bound(3.0).merge(held).readahead_secs, Some(3.0));
     }
 }

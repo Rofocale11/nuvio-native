@@ -195,6 +195,10 @@ async fn announce(socket: &MulticastUdpSocket, port: u16, info_hash: Id20, cooki
 }
 
 impl PeerSource for LsdSource {
+    fn origin(&self) -> crate::Origin {
+        crate::Origin::Lsd
+    }
+
     /// LAN peers that announce `info_hash`; while the stream lives it announces
     /// ours every [`INTERVAL`] (not at all without a listening port).
     fn start(&self, info_hash: Id20, context: SourceCtx) -> BoxStream<'static, SocketAddr> {

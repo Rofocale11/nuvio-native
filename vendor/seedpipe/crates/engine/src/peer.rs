@@ -223,6 +223,7 @@ async fn emit(ctx: &PeerCtx, ev: PeerEv) -> Result<(), SessionError> {
 
 pub(crate) async fn run(conn: PeerConnection<BoxConn>, ctx: PeerCtx) {
     let fast = conn.capabilities().fast;
+    let spoke = conn.spoke();
     let (rd, mut wr) = conn.into_split();
     let inflight: SharedInflight = Arc::default();
     let peer_choking = AtomicBool::new(true);
@@ -234,9 +235,13 @@ pub(crate) async fn run(conn: PeerConnection<BoxConn>, ctx: PeerCtx) {
     }
     // Either loop ending (error or cancel) stops the other at its next safe point.
     let stop = ctx.cancel.child_token();
-    if let Err(e) = announce(&ctx, fast, &mut wr).await {
+    if let Err(e) = announce(&ctx, fast, spoke, &mut wr).await {
         tracing::debug!(slot = ctx.slot.0, error = %e, "peer announce failed");
         stop.cancel();
+    }
+    // Extensions the peer offered before this session (to a metadata lookup).
+    if rd.extensions() != PeerExtendedMessageIds::default() {
+        ctx.outbox.control(Ctl::Extensions(rd.extensions()));
     }
     let mut reader = ReadLoop {
         ctx: &ctx,
@@ -292,13 +297,24 @@ pub(crate) async fn run(conn: PeerConnection<BoxConn>, ctx: PeerCtx) {
 }
 
 /// Our have state, before anything else: HaveAll / HaveNone for fast peers, else a
-/// bitfield if we have any piece. Then our extended handshake (BEP 10).
-async fn announce(ctx: &PeerCtx, fast: bool, wr: &mut Writer) -> Result<(), SessionError> {
+/// bitfield if we have any piece. On a connection that `spoke` already (a metadata
+/// lookup's) it is too late for those: a Have per piece. Then our extended
+/// handshake (BEP 10).
+async fn announce(
+    ctx: &PeerCtx,
+    fast: bool,
+    spoke: bool,
+    wr: &mut Writer,
+) -> Result<(), SessionError> {
     let n = ctx.geom.num_pieces();
     let have: Vec<bool> = (0..n).map(|p| ctx.shared.has(PieceIdx(p))).collect();
     let count = have.iter().filter(|&&h| h).count();
     let mut out = Vec::new();
-    if fast && count == n as usize {
+    if spoke {
+        for (i, _) in have.iter().enumerate().filter(|(_, h)| **h) {
+            wr.encode(&Message::Have(i as u32), &mut out)?;
+        }
+    } else if fast && count == n as usize {
         wr.encode_fast(FastMessage::HaveAll, &mut out)?;
     } else if fast && count == 0 {
         wr.encode_fast(FastMessage::HaveNone, &mut out)?;
@@ -948,8 +964,8 @@ enum Incoming {
         port: Option<u16>,
     },
     /// Peers it named over PEX.
-    /// Peers it named, each with its seed flag.
-    Pex(Vec<(SocketAddr, bool)>),
+    /// Each with its BEP 11 flags.
+    Pex(Vec<(SocketAddr, u8)>),
     /// A ut_metadata request for this piece.
     Metadata(u32),
 }
@@ -968,13 +984,15 @@ fn request_of(key: BlockKey, len: u32) -> Request {
 }
 
 /// BEP 11 `added.f`: the peer is a seed (or upload only).
-const PEX_SEED: u8 = 0x02;
+pub(crate) const PEX_SEED: u8 = 0x02;
+/// BEP 11 `added.f`: the sender connected to the peer (it is reachable).
+pub(crate) const PEX_REACHABLE: u8 = 0x10;
 
-/// The first 50 peers a PEX message adds, each with its seed flag.
-fn pex_added(pex: &UtPex<ByteBuf<'_>>) -> Vec<(SocketAddr, bool)> {
+/// The first 50 peers a PEX message adds, each with its BEP 11 flags.
+fn pex_added(pex: &UtPex<ByteBuf<'_>>) -> Vec<(SocketAddr, u8)> {
     pex.added_peers()
         .take(50)
-        .map(|p| (p.addr, p.flags & PEX_SEED != 0))
+        .map(|p| (p.addr, p.flags))
         .collect()
 }
 
@@ -983,15 +1001,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pex_seed_flag_becomes_a_seed_hint() {
-        // added: 10.0.0.1:6881 (flags 0x02, a seed) and 10.0.0.2:6881 (0x01).
+    fn pex_keeps_each_peers_flags() {
+        // added: 10.0.0.1:6881 (flags 0x12: a seed, reachable) and
+        // 10.0.0.2:6881 (0x01: prefers encryption).
         let mut msg = b"d5:added12:".to_vec();
         msg.extend_from_slice(&[10, 0, 0, 1, 0x1a, 0xe1, 10, 0, 0, 2, 0x1a, 0xe1]);
-        msg.extend_from_slice(b"7:added.f2:\x02\x01e");
+        msg.extend_from_slice(b"7:added.f2:\x12\x01e");
         let pex: UtPex<ByteBuf<'_>> = librqbit_bencode::from_bytes(&msg)
             .unwrap_or_else(|e| panic!("a valid PEX message: {e}"));
         let a = |last: u8| SocketAddr::from(([10, 0, 0, last], 6881));
-        assert_eq!(pex_added(&pex), [(a(1), true), (a(2), false)]);
+        assert_eq!(pex_added(&pex), [(a(1), 0x12), (a(2), 0x01)]);
+        assert_eq!(0x12 & PEX_SEED, PEX_SEED);
+        assert_eq!(0x12 & PEX_REACHABLE, PEX_REACHABLE);
     }
 
     #[test]

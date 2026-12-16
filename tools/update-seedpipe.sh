@@ -159,7 +159,8 @@ if [ "$COMMIT" != "unknown" ]; then
   sed -i -E "s/[0-9a-f]{40}/$COMMIT/" "$DEST/README.vendored.md"
 fi
 if [ -n "$VERSION" ]; then
-  sed -i -E "s/seedpipe [0-9]+\.[0-9]+\.[0-9]+ \(Apache-2\.0\)/seedpipe $VERSION (Apache-2.0)/" "$DEST/README.vendored.md"
+  # The README wraps the link and the version onto two lines.
+  sed -i -E "s/^[0-9]+\.[0-9]+\.[0-9]+ \(Apache-2\.0, see/$VERSION (Apache-2.0, see/" "$DEST/README.vendored.md"
 fi
 
 echo "update-seedpipe: vendored seedpipe $VERSION at $COMMIT into vendor/seedpipe"

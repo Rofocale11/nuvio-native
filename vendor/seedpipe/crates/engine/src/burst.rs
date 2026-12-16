@@ -210,12 +210,16 @@ impl Controller {
 }
 
 /// Publish what a torrent's readers ask of the burst: the readahead seconds of
-/// its least-covered download-bound reader, in ms plus one (0: none), and when.
+/// its least-covered download-bound reader, in ms plus one (0: none), the cap
+/// a player-paced reader asks for (doubled, plus one when it may grow), and
+/// when.
 pub(crate) fn publish(counters: &TorrentCounters, demand: BurstDemand, now: Tick) {
     let ms = demand.readahead_secs.map_or(0, |secs| {
         (secs * 1e3).clamp(0.0, (u64::MAX - 1) as f64) as u64 + 1
     });
     counters.burst_demand.store(ms, Ordering::Relaxed);
+    let paced = demand.paced_cap.saturating_mul(2) | u64::from(demand.paced_grow);
+    counters.burst_paced.store(paced, Ordering::Relaxed);
     counters.burst_demand_at.store(now, Ordering::Release);
 }
 
@@ -223,11 +227,14 @@ pub(crate) fn publish(counters: &TorrentCounters, demand: BurstDemand, now: Tick
 pub(crate) fn demand_of(counters: &TorrentCounters, now: Tick) -> BurstDemand {
     let at = counters.burst_demand_at.load(Ordering::Acquire);
     let ms = counters.burst_demand.load(Ordering::Relaxed);
-    if ms == 0 || now.saturating_sub(at) > STALE {
+    let paced = counters.burst_paced.load(Ordering::Relaxed);
+    if now.saturating_sub(at) > STALE {
         return BurstDemand::NONE;
     }
     BurstDemand {
-        readahead_secs: Some((ms - 1) as f64 / 1e3),
+        readahead_secs: ms.checked_sub(1).map(|ms| ms as f64 / 1e3),
+        paced_cap: paced / 2,
+        paced_grow: paced & 1 == 1,
     }
 }
 
@@ -300,6 +307,7 @@ mod tests {
     fn bound(secs: f64) -> BurstDemand {
         BurstDemand {
             readahead_secs: Some(secs),
+            ..BurstDemand::NONE
         }
     }
 

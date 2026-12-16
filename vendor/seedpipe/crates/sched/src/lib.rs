@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 pub use api::{
     Command, DropReason, Event, MediaHints, PeerInfo, Poke, ReaderInfo, SchedConfig, SchedStats,
-    StreamError, Violation,
+    StallCause, StreamError, Violation,
 };
 pub use burst::{Burst, BurstConfig, BurstDemand, BurstState};
 use seedpipe_types::{
@@ -449,33 +449,47 @@ impl Scheduler {
 
     /// What this torrent's readers ask of the cache burst: the seconds of
     /// consumption the readahead covers for the least-covered download-bound
-    /// reader. None while the engine's download limit holds the torrent back
-    /// or every peer is kept at depth (`burst_need_room`): more readahead
-    /// would not make it faster. A reader that seeked within
-    /// `burst_min_run` (`Reader::seeked_at`) does not count; a file's first
-    /// open does at once.
+    /// reader, and the largest cap a player-paced reader needs for its
+    /// readahead (`Reader::paced_need`). Nothing while the engine's download
+    /// limit holds the torrent back. A download-bound reader asks, and the
+    /// paced cap may grow, only while some peer has room (`burst_need_room`):
+    /// with every peer kept at depth more readahead would not make it faster;
+    /// the paced cap grows only while the download rate is also at least
+    /// `burst_paced_ratio` times what the open readers consume. A reader that
+    /// seeked within `burst_min_run` (`Reader::seeked_at`) does not count; a
+    /// file's first open does at once.
     pub fn burst_demand(&self) -> BurstDemand {
         let now = self.now;
-        if self.link_bound
-            || (self.cfg.burst_need_room > 0
-                && now.saturating_sub(self.room_at) > self.cfg.burst_need_room)
-        {
+        if self.link_bound {
             return BurstDemand::NONE;
         }
+        let room = self.cfg.burst_need_room == 0
+            || now.saturating_sub(self.room_at) <= self.cfg.burst_need_room;
         let dl = self.rate_dl.get(now);
         let min_run = self.cfg.burst_min_run;
-        let readahead_secs = self
-            .readers
-            .iter()
-            .filter(|r| {
+        let asking = || {
+            self.readers.iter().filter(move |r| {
                 r.st == RState::Open
-                    && r.bulk
                     && (min_run == 0
                         || r.seeked_at.is_none_or(|t| now.saturating_sub(t) >= min_run))
             })
+        };
+        let readahead_secs = asking()
+            .filter(|r| room && r.bulk)
             .map(|r| r.readahead as f64 / r.window_rate(dl, now))
             .reduce(f64::min);
-        BurstDemand { readahead_secs }
+        let paced_cap = asking().map(|r| r.paced_need).max().unwrap_or(0);
+        let consumed: f64 = self
+            .readers
+            .iter()
+            .filter(|r| r.st == RState::Open)
+            .map(|r| r.window_rate(dl, now))
+            .sum();
+        BurstDemand {
+            readahead_secs,
+            paced_cap,
+            paced_grow: room && paced_cap > 0 && dl >= self.cfg.burst_paced_ratio * consumed,
+        }
     }
 
     /// Slabs this scheduler holds reserved.

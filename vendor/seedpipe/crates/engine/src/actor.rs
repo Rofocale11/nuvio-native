@@ -12,7 +12,10 @@ use std::{
     time::Duration,
 };
 
-use seedpipe_sched::{Command, DropReason, Event, MediaHints, Poke, SchedStats, Scheduler};
+use seedpipe_discovery::Origin;
+use seedpipe_sched::{
+    Command, DropReason, Event, MediaHints, Poke, SchedStats, Scheduler, StreamError,
+};
 use seedpipe_store::TorrentStore;
 use seedpipe_types::{ByteRange, Clock, FileIdx, PeerSlot, PieceIdx, ReaderId, Tick, ticks};
 use seedpipe_wire::{BoxConn, PeerConnection};
@@ -150,6 +153,9 @@ pub struct TorrentCounters {
     pub known_peers: AtomicUsize,
     /// How this torrent's outbound dials ended, by [`DialResult`].
     pub(crate) dial_results: [AtomicU64; crate::metrics::DIAL_RESULTS.len()],
+    /// The same dials by where the address came from ([`Origin`] order), and
+    /// how they ended ([`crate::metrics::DIAL_OUTCOMES`]).
+    pub(crate) dial_origins: [[AtomicU64; crate::metrics::DIAL_OUTCOMES.len()]; Origin::ALL.len()],
     /// Scheduler totals for this torrent, and the gauges below: mirrored by the
     /// actor about once a second and when it sleeps (zero while asleep).
     pub(crate) request_timeouts: AtomicU64,
@@ -176,8 +182,10 @@ pub struct TorrentCounters {
     pub upload_bps: AtomicU64,
     /// What the readers ask of the cache burst (`burst::publish`): readahead
     /// milliseconds of the least-covered download-bound reader plus one (0:
-    /// none), and the clock tick it was published at.
+    /// none), the cap a player-paced reader asks for (doubled, plus one when
+    /// it may grow; 0: none), and the clock tick they were published at.
     pub(crate) burst_demand: AtomicU64,
+    pub(crate) burst_paced: AtomicU64,
     pub(crate) burst_demand_at: AtomicU64,
 }
 
@@ -187,9 +195,11 @@ impl TorrentCounters {
         self.dials_in_flight.load(Ordering::Relaxed)
     }
 
-    /// Count a finished outbound dial, here and in the engine totals.
-    pub(crate) fn dial(&self, result: crate::metrics::DialResult) {
+    /// Count a finished outbound dial to an address `origin` named, here and
+    /// in the engine totals.
+    pub(crate) fn dial(&self, result: crate::metrics::DialResult, origin: Origin) {
         self.dial_results[result as usize].fetch_add(1, Ordering::Relaxed);
+        self.dial_origins[origin as usize][result.outcome()].fetch_add(1, Ordering::Relaxed);
         self.engine.dial(result);
     }
 
@@ -200,6 +210,23 @@ impl TorrentCounters {
             .iter()
             .zip(&self.dial_results)
             .map(|(name, n)| (*name, n.load(Ordering::Relaxed)))
+    }
+
+    /// Outbound dials by where the address came from, for each origin that
+    /// had any: how many ended each way ([`crate::metrics::DIAL_OUTCOMES`]).
+    pub fn dial_origins(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, [u64; crate::metrics::DIAL_OUTCOMES.len()])> + '_ {
+        Origin::ALL
+            .iter()
+            .zip(&self.dial_origins)
+            .map(|(origin, counts)| {
+                (
+                    origin.name(),
+                    counts.each_ref().map(|n| n.load(Ordering::Relaxed)),
+                )
+            })
+            .filter(|(_, counts)| counts.iter().any(|&n| n > 0))
     }
 }
 
@@ -1405,13 +1432,16 @@ impl Actor {
             Probe::Tail(at) => at,
         };
         let Some(range) = self.probe_range(file, from) else {
-            self.finish_probe(file, step, None, None);
+            self.finish_probe(file, step, None, None, None);
             return;
         };
         let Some(bytes) = self.read_verified(range.start, range.end) else {
             return;
         };
         let len = self.meta.file(file).map_or(0, |f| f.len);
+        // The seek index (MKV Cues, MP4 moov), as a torrent range.
+        let index = probe::index_range(&bytes, len.saturating_sub(from))
+            .map(|r| ByteRange::new(range.start + r.start, range.start + r.end));
         if let Some(d) = probe::duration(&bytes) {
             let secs = d.as_secs_f64();
             let rate = (len as f64 / secs) as u64;
@@ -1425,20 +1455,28 @@ impl Actor {
                     "media rate probed"
                 );
             }
-            self.finish_probe(file, step, rate, None);
+            self.finish_probe(file, step, rate, None, index);
             return;
         }
         let tail = match (step, probe::mp4_tail_offset(&bytes)) {
             (Probe::Head, Some(at)) if at < len => Some(at),
             _ => None,
         };
-        self.finish_probe(file, step, None, tail);
+        self.finish_probe(file, step, None, tail, index);
     }
 
-    /// End probe `step` of `file`: unpin what it read, record the media rate, and
-    /// go on to the MP4 tail at `tail` (pinned likewise) or be done. Readers of the
-    /// file get the new hints.
-    fn finish_probe(&mut self, file: FileIdx, step: Probe, rate: Option<u64>, tail: Option<u64>) {
+    /// End probe `step` of `file`: unpin what it read, record the media rate, pin
+    /// the seek `index` it found for as long as the file is read (the scheduler
+    /// fetches it right after the head), and go on to the MP4 tail at `tail`
+    /// (pinned until probed) or be done. Readers of the file get the new hints.
+    fn finish_probe(
+        &mut self,
+        file: FileIdx,
+        step: Probe,
+        rate: Option<u64>,
+        tail: Option<u64>,
+        index: Option<ByteRange>,
+    ) {
         let from = match step {
             Probe::Done => return,
             Probe::Head => 0,
@@ -1457,6 +1495,9 @@ impl Actor {
         }
         if let Some(pin) = next_pin {
             hints.index.push(pin);
+        }
+        if let Some(ix) = index.filter(|ix| !hints.index.contains(ix)) {
+            hints.index.push(ix);
         }
         if rate.is_some() {
             hints.bytes_per_sec = rate;
@@ -1975,10 +2016,8 @@ impl Actor {
             Command::Fail { reader, err } => {
                 tracing::warn!(stream = reader.0, ?err, "stream failed: no data, giving up");
                 if let Some(st) = self.readers.get(&reader) {
-                    self.counters
-                        .engine
-                        .stream_failures
-                        .fetch_add(1, Ordering::Relaxed);
+                    let StreamError::StallTimeout { cause, .. } = err;
+                    self.counters.engine.stream_failures.inc(cause as usize);
                     st.fail(err);
                 }
             }
@@ -2141,5 +2180,28 @@ mod tests {
         assert!(b.active(t0 + BURST_EVERY));
         assert_eq!(Burst::extra(40), 10);
         assert_eq!(Burst::extra(2), 4);
+    }
+
+    #[test]
+    fn dials_are_counted_by_origin_and_outcome() {
+        use crate::metrics::DialResult;
+        let counters = TorrentCounters::default();
+        counters.dial(DialResult::Ok, Origin::Tracker);
+        counters.dial(DialResult::Timeout, Origin::Dht);
+        counters.dial(DialResult::Reset, Origin::Dht);
+        counters.dial(DialResult::HandshakeFailed, Origin::Dht);
+        counters.dial(DialResult::Refused, Origin::PexReachable);
+        counters.dial(DialResult::Unreachable, Origin::PexReachable);
+        let by_origin: Vec<_> = counters.dial_origins().collect();
+        assert_eq!(
+            by_origin,
+            [
+                ("tracker", [1, 0, 0, 0, 0]),
+                ("pex_reachable", [0, 0, 1, 0, 1]),
+                ("dht", [0, 1, 0, 2, 0]),
+            ]
+        );
+        let total: u64 = counters.dial_results().map(|(_, n)| n).sum();
+        assert_eq!(total, 6, "the totals by result count each dial too");
     }
 }

@@ -5,13 +5,17 @@
 //! | > 1 s | widen duplication to all holders of the piece, depth boost for them |
 //! | > 3 s | `Discover(Poke::Stall)`, Interested to choked holders |
 //! | > 10 s | `Escalate` level 3 (warning log, stall metric) |
-//! | > stall_timeout | `Fail{StallTimeout}`; the reader is dropped |
+//! | > stall_timeout without progress, or > stall_hard_limit | `Fail{StallTimeout}`; the reader is dropped |
+//!
+//! Progress is a block accepted for the waited piece or the reader's critical
+//! range: it restarts the `stall_timeout` clock, so a piece that is still arriving
+//! is not failed. `stall_hard_limit` still ends a wait that crawls.
 
 use seedpipe_types::{PeerSlot, SlabBudget, Tick};
 use smallvec::SmallVec;
 
 use crate::Scheduler;
-use crate::api::{Command, Poke, StreamError};
+use crate::api::{Command, Poke, StallCause, StreamError};
 
 impl Scheduler {
     pub(crate) fn reader_timers(
@@ -31,16 +35,13 @@ impl Scheduler {
         }) {
             self.replan(now, out);
         }
-        let steps = self.cfg.stall_ladder;
         let mut failed: SmallVec<[usize; 4]> = SmallVec::new();
         let mut boost = false;
         for ri in 0..self.readers.len() {
-            let Some((piece, since)) = self.readers[ri].waiting else {
+            let Some((piece, _)) = self.readers[ri].waiting else {
                 continue;
             };
-            while (self.readers[ri].ladder as usize) < steps.len()
-                && now >= since + steps[self.readers[ri].ladder as usize]
-            {
+            while now >= self.readers[ri].next_ladder_due(&self.cfg) {
                 self.readers[ri].ladder += 1;
                 let level = self.readers[ri].ladder;
                 let reader = self.readers[ri].id;
@@ -68,9 +69,20 @@ impl Scheduler {
                         let peers = self.peers.iter().flatten().count() as u32;
                         let holders =
                             self.peers.iter().flatten().filter(|pr| pr.holds(p)).count() as u32;
+                        let cause = if now < self.readers[ri].stalled_at(&self.cfg) {
+                            StallCause::HardLimit
+                        } else if holders == 0 {
+                            StallCause::NoHolder
+                        } else {
+                            StallCause::NoProgress
+                        };
                         out.push(Command::Fail {
                             reader,
-                            err: StreamError::StallTimeout { holders, peers },
+                            err: StreamError::StallTimeout {
+                                holders,
+                                peers,
+                                cause,
+                            },
                         });
                         failed.push(ri);
                         break;

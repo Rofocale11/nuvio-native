@@ -5,7 +5,7 @@
 use seedpipe_types::{BlockKey, FileIdx, PeerSlot, PieceIdx, ReaderId, Tick, ticks};
 
 use super::{H, KIB, MIB, requests, requests_to};
-use crate::{Command, Event, MediaHints, NEVER, SchedConfig};
+use crate::{BurstDemand, Command, Event, MediaHints, NEVER, SchedConfig};
 
 const PL: u64 = 256 * KIB;
 
@@ -692,6 +692,56 @@ fn burst_demand_needs_an_idle_peer() {
     let t = h.now + ticks::secs(2);
     tick_at(&mut h, t);
     assert!(bound(&mut h));
+}
+
+/// Burst demand from a player-paced reader (`burst_paced_secs`): a player
+/// whose window the cap clamps names the cap at which its readahead would
+/// cover 20 s of playback, the same whatever the cap in effect; it may grow
+/// only while the download is at least 1.5x what it consumes, and asks
+/// nothing with the switch off.
+#[test]
+fn burst_demand_names_the_cap_a_paced_player_needs() {
+    let cfg = SchedConfig {
+        burst_need_room: 0,
+        ..SchedConfig::default()
+    };
+    let play = 3.0 * MIB as f64;
+    let demand = |h: &mut H, dl: f64, cap: u64| {
+        let now = h.now;
+        h.s.rate_dl.force(dl, now);
+        h.ev(Event::CapChanged { bytes: cap });
+        assert!(!h.s.readers[0].bulk);
+        h.s.burst_demand()
+    };
+    let mut h = swarm(cfg.clone(), PL, &[5e6; 4]);
+    h.open(1, 0, Some(3 * MIB));
+    let d = demand(&mut h, 10.0 * play, 64 * MIB);
+    assert!(!d.bound() && d.paced_grow);
+    // 60 MiB of playback plus the critical reservations and pins (a few
+    // MiB), over the 0.8 share.
+    let need = d.paced_cap as f64 / MIB as f64;
+    assert!((76.0..80.0).contains(&need), "{need}");
+    assert!(h.s.readers[0].readahead < 60 * MIB, "clamped at 64 MiB");
+    // Not cap-dependent: the same at 128 MiB, where the window fits.
+    assert_eq!(
+        demand(&mut h, 10.0 * play, 128 * MIB).paced_cap,
+        d.paced_cap
+    );
+    assert_eq!(h.s.readers[0].readahead, 60 * MIB);
+    // Supply barely above playback: held, not grown.
+    let d = demand(&mut h, 1.2 * play, 64 * MIB);
+    assert!(d.paced_cap > 64 * MIB && !d.paced_grow);
+    // Off.
+    let mut h = swarm(
+        SchedConfig {
+            burst_paced_secs: 0,
+            ..cfg
+        },
+        PL,
+        &[5e6; 4],
+    );
+    h.open(1, 0, Some(3 * MIB));
+    assert_eq!(demand(&mut h, 10.0 * play, 64 * MIB), BurstDemand::NONE);
 }
 
 /// Review regression: a peer with room that holds nothing past the reader's

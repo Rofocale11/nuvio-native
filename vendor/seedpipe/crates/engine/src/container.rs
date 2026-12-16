@@ -868,6 +868,7 @@ mod tests {
             ("mkv_f64", Probed::Ms(5_400_000)),
             ("mkv_scaled_f32", Probed::Ms(3_600_000)),
             ("mkv_partial", Probed::Later),
+            ("mkv_seek_head_cues", Probed::Ms(5_400_000)),
             ("mp4_moov_first", Probed::Ms(3_723_000)),
             ("mp4_moov_last", Probed::Ms(7_200_000)),
             ("mp4_tail_not_resident", Probed::Later),
@@ -891,6 +892,15 @@ mod tests {
             });
             assert_eq!(got, want, "{name}");
         }
+        // The stream-rate prober finds the Cues its SeekHead lists, 512 KiB up to
+        // the Tags.
+        let seed = std::fs::read(dir.join("mkv_seek_head_cues")).unwrap_or_default();
+        let ix = crate::probe::index_range(seed.get(10..).unwrap_or_default(), 2 << 20);
+        assert_eq!(
+            ix.clone().map(|r| r.end - r.start),
+            Some(512 << 10),
+            "{ix:?}"
+        );
     }
 
     #[test]

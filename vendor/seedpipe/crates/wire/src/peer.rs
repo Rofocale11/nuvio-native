@@ -63,7 +63,7 @@ impl Inbound {
 }
 
 /// Append the wire encoding of `message` to `out`.
-fn encode(
+pub(crate) fn encode(
     message: &Message<'_>,
     negotiated: Capabilities,
     extensions: PeerExtendedMessageIds,
@@ -107,6 +107,8 @@ pub struct PeerConnection<S> {
     remote: Handshake,
     inbound: Inbound,
     write_failed: bool,
+    spoke: bool,
+    encrypted: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
@@ -120,7 +122,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
     #[cfg(feature = "mse")]
     pub(crate) async fn open_sent(io: S, local: &Handshake) -> Result<Self, WireError> {
         let (io, remote) = crate::handshake::handshake_sent(io, local).await?;
-        Ok(Self::new(io, local, remote))
+        Ok(Self {
+            encrypted: true,
+            ..Self::new(io, local, remote)
+        })
     }
 
     /// Accept an inbound connection for whichever torrent `lookup` knows (by the
@@ -146,6 +151,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
                 unsolicited_pieces: 0,
             },
             write_failed: false,
+            spoke: false,
+            encrypted: false,
         }
     }
 
@@ -158,6 +165,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
     pub fn metadata_size(&self) -> Option<u32> {
         self.inbound.metadata_size
     }
+    /// Whether [`PeerConnection::send`] was used: a bitfield may only be a
+    /// connection's first message (BEP 3).
+    pub fn spoke(&self) -> bool {
+        self.spoke
+    }
+
+    /// Whether we dialled it and it completed an MSE exchange.
+    pub fn dialled_encrypted(&self) -> bool {
+        self.encrypted
+    }
+
+    /// Have [`PeerConnection::receive`] return `frames` again, ahead of
+    /// everything not received yet. False when that is not possible.
+    pub(crate) fn unread(&mut self, frames: &[u8]) -> bool {
+        !self.write_failed && self.input.unread(frames)
+    }
+
     pub fn supports_metadata(&self) -> bool {
         self.inbound.extensions.ut_metadata.is_some()
     }
@@ -196,6 +220,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PeerConnection<S> {
         if self.write_failed {
             return Err(WireError::Poisoned);
         }
+        self.spoke = true;
         let mut out = Vec::with_capacity(64);
         encode(
             message,
