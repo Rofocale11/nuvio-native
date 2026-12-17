@@ -153,8 +153,9 @@ impl Scheduler {
     /// Refresh the eta snapshots behind the slow-peer rule (per peer eta and rate,
     /// `top_rate`, each reader's `plan_rate`) and the median latency used for
     /// unsampled peers, at most every `eta_refresh`. Every input of `slow_skip`
-    /// but the reader's position changes only here, so the fill and the I4 check
-    /// agree. Returns whether it did.
+    /// but the reader's position and the judged peer's own live requests
+    /// changes only here, so the fill and the I4 check agree. Returns whether
+    /// it did.
     pub(crate) fn refresh_snapshots(&mut self, now: Tick) -> bool {
         if now < self.eta_refresh_at {
             return false;
@@ -171,7 +172,9 @@ impl Scheduler {
             p.snap_rate = p.cap_rate(now).max(1.0);
             p.snap_live = p.live_bytes;
             p.snap_capped = p.bdp_blocks(&self.cfg, now) >= p.hard_max(&self.cfg);
-            p.snap_room = p.live < p.fill_depth(&self.cfg, now);
+            let depth = p.fill_depth(&self.cfg, now);
+            p.snap_room = p.live < depth;
+            p.snap_depth = depth;
             p.sat_note(now, 0, &self.cfg);
             if p.sampled() && !p.choked && !p.snubbed {
                 room |= p.snap_room;

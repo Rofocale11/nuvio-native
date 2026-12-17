@@ -17,8 +17,8 @@ use axum::{
     routing::get,
 };
 use seedpipe_engine::{
-    AddOptions, DEFAULT_PREBUFFER_SECS, Engine, EngineError, Entry, Link, PrebufferStatus,
-    ProbedTracks, TorrentCategory, TorrentDetails, TorrentHandle, TrackKind,
+    AddOptions, BufferAsk, Engine, EngineError, Entry, Link, PrebufferStatus, ProbedTracks,
+    TorrentCategory, TorrentDetails, TorrentHandle, TrackKind,
 };
 use seedpipe_types::{FileIdx, ReaderId};
 use seedpipe_wire::Id20;
@@ -1452,7 +1452,7 @@ const PREBUFFER_NOT_FOUND: Problem = Problem::new(
 const BAD_PREBUFFER: Problem = Problem::new(
     StatusCode::BAD_REQUEST,
     "invalid-prebuffer-request",
-    "send no body or a JSON object with optional start_bytes (below the file size) and non-negative seconds",
+    "send no body or a JSON object with optional start_bytes (below the file size) and seconds (non-negative, or \"auto\")",
 );
 const TORRENT_UNAVAILABLE: Problem = Problem::new(
     StatusCode::SERVICE_UNAVAILABLE,
@@ -1467,11 +1467,50 @@ const TORRENT_FAILED: Problem = Problem::new(
     "the torrent failed; remove it and add it again",
 );
 
+/// How much to buffer, as a request gives it: seconds of media (a JSON
+/// number, non-negative) or the string `"auto"` (sized from the download and
+/// media rates). Missing means Auto.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BufferInput(pub BufferAsk);
+
+impl<'de> Deserialize<'de> for BufferInput {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl serde::de::Visitor<'_> for Visit {
+            type Value = BufferInput;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a non-negative number of seconds or \"auto\"")
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<BufferInput, E> {
+                if v.is_finite() && v >= 0.0 {
+                    Ok(BufferInput(BufferAsk::Secs(v)))
+                } else {
+                    Err(E::custom("seconds must be finite and non-negative"))
+                }
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<BufferInput, E> {
+                self.visit_f64(v as f64)
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<BufferInput, E> {
+                self.visit_f64(v as f64)
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<BufferInput, E> {
+                if v.eq_ignore_ascii_case("auto") {
+                    Ok(BufferInput(BufferAsk::Auto))
+                } else {
+                    Err(E::custom("expected \"auto\""))
+                }
+            }
+        }
+        d.deserialize_any(Visit)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PrebufferInput {
     start_bytes: Option<u64>,
-    seconds: Option<f64>,
+    seconds: Option<BufferInput>,
     /// Open a session of the caller's own instead of the file's shared one.
     #[serde(default)]
     new_session: bool,
@@ -1499,12 +1538,22 @@ pub(crate) struct Prebuffer {
     pub start_bytes: u64,
     pub ready_bytes: u64,
     pub target_bytes: u64,
+    /// What was asked: the seconds at the media rate, before the memory bound.
+    pub asked_bytes: u64,
+    /// The cache holds only `target_bytes` of what was asked and cannot grow.
+    pub memory_limited: bool,
     pub percent: u8,
     pub ready: bool,
     pub health: &'static str,
     pub needed_bytes_per_sec: Option<u64>,
     pub download_bytes_per_sec: u64,
     pub eta_ms: Option<u64>,
+    /// The caller asked for `"auto"`.
+    pub auto: bool,
+    /// Seconds of media the session holds before it is ready: what was
+    /// asked, or Auto's current choice (it moves with the download rate);
+    /// null while Auto waits for the media rate.
+    pub seconds: Option<f64>,
 }
 
 impl From<PrebufferStatus> for Prebuffer {
@@ -1516,6 +1565,8 @@ impl From<PrebufferStatus> for Prebuffer {
             start_bytes: status.start,
             ready_bytes: status.ready_bytes,
             target_bytes: status.target_bytes,
+            asked_bytes: status.asked_bytes,
+            memory_limited: status.memory_limited,
             percent: percent(status.ready, status.ready_bytes, status.target_bytes),
             ready: status.ready,
             health: status.health.as_str(),
@@ -1524,6 +1575,8 @@ impl From<PrebufferStatus> for Prebuffer {
             eta_ms: status
                 .eta
                 .map(|eta| u64::try_from(eta.as_millis()).unwrap_or(u64::MAX)),
+            auto: status.auto,
+            seconds: status.seconds,
         }
     }
 }
@@ -1554,9 +1607,9 @@ pub(crate) async fn prebuffer(
     ih: &str,
     file: &str,
     start: u64,
-    seconds: f64,
+    ask: impl Into<BufferAsk>,
 ) -> Result<Prebuffer, Problem> {
-    prebuffer_in(engine, ih, file, start, seconds, Session::Shared).await
+    prebuffer_in(engine, ih, file, start, ask.into(), Session::Shared).await
 }
 
 const PREBUFFER_SESSIONS_FULL: Problem = Problem::new(
@@ -1572,7 +1625,7 @@ pub(crate) async fn prebuffer_in(
     ih: &str,
     file: &str,
     start: u64,
-    seconds: f64,
+    ask: BufferAsk,
     session: Session,
 ) -> Result<Prebuffer, Problem> {
     let entry = get_entry(engine, ih)?;
@@ -1586,9 +1639,9 @@ pub(crate) async fn prebuffer_in(
             Ok(Err(_)) | Err(_) => return Err(TORRENT_UNAVAILABLE),
         };
     let start_in = |torrent: &TorrentHandle| match &session {
-        Session::Shared => torrent.prebuffer(file, start, seconds),
-        Session::New => torrent.prebuffer_session(file, start, seconds),
-        Session::Id(id) => torrent.prebuffer_refresh(ReaderId(*id), file, start, seconds),
+        Session::Shared => torrent.prebuffer(file, start, ask),
+        Session::New => torrent.prebuffer_session(file, start, ask),
+        Session::Id(id) => torrent.prebuffer_refresh(ReaderId(*id), file, start, ask),
     };
     let mut warmed = start_in(&torrent);
     if matches!(warmed, Err(EngineError::ShuttingDown)) {
@@ -1657,7 +1710,7 @@ pub(crate) fn declares_json(headers: &header::HeaderMap) -> bool {
 fn prebuffer_input(
     headers: &header::HeaderMap,
     body: Result<Bytes, BytesRejection>,
-) -> Result<(PrebufferInput, f64), Problem> {
+) -> Result<(PrebufferInput, BufferAsk), Problem> {
     if !declares_json(headers) {
         return Err(PREBUFFER_MEDIA_TYPE);
     }
@@ -1671,11 +1724,8 @@ fn prebuffer_input(
     } else {
         serde_json::from_slice::<PrebufferInput>(&body).map_err(|_| BAD_PREBUFFER)?
     };
-    let seconds = input.seconds.unwrap_or(DEFAULT_PREBUFFER_SECS);
-    if !seconds.is_finite() || seconds < 0.0 {
-        return Err(BAD_PREBUFFER);
-    }
-    Ok((input, seconds))
+    let ask = input.seconds.map_or(BufferAsk::Auto, |s| s.0);
+    Ok((input, ask))
 }
 
 async fn start_prebuffer(
@@ -1684,14 +1734,14 @@ async fn start_prebuffer(
     headers: header::HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Problem> {
-    let (input, seconds) = prebuffer_input(&headers, body)?;
+    let (input, ask) = prebuffer_input(&headers, body)?;
     let session = if input.new_session {
         Session::New
     } else {
         Session::Shared
     };
     let start = input.start_bytes.unwrap_or(0);
-    let status = prebuffer_in(&engine, &ih, &file, start, seconds, session).await?;
+    let status = prebuffer_in(&engine, &ih, &file, start, ask, session).await?;
     Ok(no_store(status))
 }
 
@@ -1710,12 +1760,12 @@ async fn refresh_session(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Problem> {
     let id = id.parse::<u64>().map_err(|_| PREBUFFER_NOT_FOUND)?;
-    let (input, seconds) = prebuffer_input(&headers, body)?;
+    let (input, ask) = prebuffer_input(&headers, body)?;
     if input.new_session {
         return Err(BAD_PREBUFFER);
     }
     let start = input.start_bytes.unwrap_or(0);
-    let status = prebuffer_in(&engine, &ih, &file, start, seconds, Session::Id(id)).await?;
+    let status = prebuffer_in(&engine, &ih, &file, start, ask, Session::Id(id)).await?;
     Ok(no_store(status))
 }
 

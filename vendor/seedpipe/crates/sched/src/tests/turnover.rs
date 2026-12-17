@@ -94,34 +94,144 @@ fn slow_peer_is_replaceable_only_while_throughput_bound() {
 }
 
 #[test]
-fn starved_peer_is_not_judged_slow() {
+fn unfed_peer_is_judged_by_its_shown_rate() {
     let cfg = SchedConfig {
         turnover_max_share: 1.0,
         ..SchedConfig::default()
     };
     let mut peers = vec![all(5e6); 8];
     peers.extend([all(0.25e6), all(0.01e6)]);
-    let mut h = swarm(cfg, &peers);
+    let unfed = |h: &mut H, s: usize| {
+        let p = h.s.peers[s].as_mut().unwrap();
+        p.force_sat(0.0, 0);
+        assert_eq!(p.sat_rate(&h.s.cfg), None);
+    };
+    let mut h = swarm(cfg.clone(), &peers);
     starving_reader(&mut h);
     saturate(&mut h, &peers);
-    // Peer 9 was never kept at depth (a full cache, the slow rule): however low
-    // its rate, it shows no saturated rate.
-    let p9 = h.s.peers[9].as_mut().unwrap();
-    p9.force_sat(0.0, 0);
-    assert_eq!(p9.sat_rate(&h.s.cfg), None);
+    // Peer 9 was never kept at depth (the slow rule passes it over), so it
+    // shows no saturated rate: the best rate it has shown decides.
+    unfed(&mut h, 9);
+    assert_eq!(slow_set(&h), [9, 8]);
+    // One that has shown a good rate and then ran out of work is not slow.
+    h.sample(9, 5e6, ticks::ms(30));
+    unfed(&mut h, 9);
     assert_eq!(slow_set(&h), [8]);
-    // A newcomer in probation is not judged either.
+    // A newcomer in probation is not judged, fed or not.
     h.join(10, None, true);
     h.sample(10, 0.01e6, ticks::ms(30));
     h.unchoke(10);
+    h.join(11, None, true);
+    h.sample(11, 0.01e6, ticks::ms(30));
+    h.unchoke(11);
     h.s.peers[10].as_mut().unwrap().force_sat(0.01e6, 5);
     assert_eq!(slow_set(&h), [8]);
+    // Nor is a peer that has delivered nothing yet (unsampled): the fill
+    // never holds one back.
+    h.join(12, None, true);
+    h.unchoke(12);
     h.at(h.now + h.s.cfg.turnover_probation);
     saturate(&mut h, &peers);
-    h.s.peers[9].as_mut().unwrap().force_sat(0.0, 0);
+    h.sample(9, 5e6, ticks::ms(30));
+    unfed(&mut h, 9);
     h.sample(10, 0.01e6, ticks::ms(30));
     h.s.peers[10].as_mut().unwrap().force_sat(0.01e6, 5);
+    h.sample(11, 0.01e6, ticks::ms(30));
+    unfed(&mut h, 11);
+    assert!(!h.s.peers[12].as_ref().unwrap().sampled());
+    assert_eq!(slow_set(&h), [10, 11, 8]);
+    // Legacy (the idle pace not below the normal one): only a saturated rate
+    // is judged.
+    h.s.cfg.turnover_idle_every = h.s.cfg.turnover_every;
     assert_eq!(slow_set(&h), [10, 8]);
+}
+
+/// A reader that has enough verified ahead of it needs no better peers, even
+/// while it reads as fast as the download allows.
+#[test]
+fn nobody_is_slow_for_a_reader_well_ahead() {
+    let mut peers = vec![all(5e6); 4];
+    peers.extend([all(0.25e6); 6]);
+    let mut h = swarm(SchedConfig::default(), &peers);
+    starving_reader(&mut h);
+    saturate(&mut h, &peers);
+    assert_eq!(slow_set(&h).len(), 3);
+    let r = &h.s.readers[0];
+    let want =
+        ((h.s.cfg.turnover_ahead_secs * r.deadline_rate(&h.s.cfg)) as u64).min(r.readahead / 2);
+    let pieces = want.div_ceil(256 * KIB) as usize;
+    assert!(pieces >= 2, "{pieces}");
+    for p in 0..pieces - 1 {
+        h.s.pver.set(p, true);
+    }
+    assert_eq!(slow_set(&h).len(), 3, "one piece short");
+    h.s.pver.set(pieces - 1, true);
+    assert!(slow_set(&h).is_empty());
+    assert_eq!(h.s.replaceable(h.now), 0);
+    // A hole right ahead of the reader: it is not ahead at all.
+    h.s.pver.set(0, false);
+    assert_eq!(slow_set(&h).len(), 3);
+    h.s.pver.set(0, true);
+    // Off: any throughput-bound reader counts.
+    h.s.cfg.turnover_ahead_secs = 0.0;
+    assert_eq!(slow_set(&h).len(), 3);
+}
+
+/// A slow peer with no request live goes at the idle pace; one that carries
+/// requests waits for the normal one.
+#[test]
+fn idle_slow_peers_go_at_the_idle_pace() {
+    // Peers 6 and 7 hold only two pieces far past the reader's window: wanted,
+    // but nothing is asked of them yet.
+    let far = [1500u32, 1501];
+    let mut peers = vec![all(5e6); 6];
+    peers.extend([(0.05e6, Some(far.as_slice())); 2]);
+    peers.push(all(0.25e6));
+    let cfg = SchedConfig {
+        turnover_min_peers: 4,
+        turnover_max_share: 1.0,
+        ..SchedConfig::default()
+    };
+    let mut h = swarm(cfg, &peers);
+    starving_reader(&mut h);
+    saturate(&mut h, &peers);
+    for p in &h.s.peers[6..8] {
+        assert_eq!(p.as_ref().unwrap().live, 0);
+    }
+    assert!(h.s.peers[8].as_ref().unwrap().live > 0);
+    assert_eq!(slow_set(&h), [6, 7, 8]);
+    let drop = |h: &mut H| {
+        let mut out = Vec::new();
+        let now = h.now;
+        h.s.drop_worst_peers(4, true, now, &mut out);
+        h.tick();
+        out.iter()
+            .filter_map(|c| match c {
+                Command::Disconnect { peer, why } => Some((peer.0, *why)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (every, idle) = (h.s.cfg.turnover_every, h.s.cfg.turnover_idle_every);
+    assert!(idle < every);
+    assert_eq!(drop(&mut h), [(6, DropReason::Slow)]);
+    h.at(h.now + idle - ticks::ms(1));
+    saturate(&mut h, &peers);
+    assert!(drop(&mut h).is_empty(), "paced");
+    h.at(h.now + ticks::ms(1));
+    saturate(&mut h, &peers);
+    assert_eq!(drop(&mut h), [(7, DropReason::Slow)]);
+    // Peer 8 carries requests: the normal pace (doubled once, as the last
+    // drop brought no new fast peer).
+    assert_eq!(h.s.slow_backoff(h.now), 1);
+    h.at(h.now + 2 * every - ticks::ms(1));
+    saturate(&mut h, &peers);
+    assert_eq!(slow_set(&h), [8]);
+    assert!(drop(&mut h).is_empty(), "paced");
+    h.at(h.now + ticks::ms(1));
+    saturate(&mut h, &peers);
+    assert_eq!(drop(&mut h), [(8, DropReason::Slow)]);
+    assert_eq!(h.s.stats().slow_drops, 3);
 }
 
 #[test]

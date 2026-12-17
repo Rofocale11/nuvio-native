@@ -123,8 +123,8 @@ pub(super) const API: &[(&str, &str)] = &[
         "отправьте Content-Type: application/json (тело может быть пустым)",
     ),
     (
-        "send a JSON object with link and optional file, start_bytes, prebuffer_seconds (0 or more) and ttl_seconds",
-        "отправьте JSON-объект с link и необязательными file, start_bytes, prebuffer_seconds (0 или больше) и ttl_seconds",
+        "send a JSON object with link and optional file, start_bytes, prebuffer_seconds (0 or more, or \"auto\"), ttl_seconds and wait_seconds (0 to 120)",
+        "отправьте JSON-объект с link и необязательными file, start_bytes, prebuffer_seconds (0 или больше, или «auto»), ttl_seconds и wait_seconds (от 0 до 120)",
     ),
     (
         "send a JSON object with optional file and ttl_seconds",
@@ -135,8 +135,8 @@ pub(super) const API: &[(&str, &str)] = &[
         "отправьте JSON-объект с position_ms и необязательным duration_ms, в миллисекундах",
     ),
     (
-        "send no body or a JSON object with optional start_bytes (below the file size) and non-negative seconds",
-        "отправьте пустое тело или JSON-объект с необязательными start_bytes (меньше размера файла) и неотрицательным seconds",
+        "send no body or a JSON object with optional start_bytes (below the file size) and seconds (non-negative, or \"auto\")",
+        "отправьте пустое тело или JSON-объект с необязательными start_bytes (меньше размера файла) и seconds (неотрицательным, или «auto»)",
     ),
     (
         "send no body or a JSON object",
@@ -761,6 +761,12 @@ pub(super) const UI: &[(&str, &str)] = &[
     ("Buffering {n}%", "Буферизация {0}%"),
     ("{b} of {b}", "{0} из {1}"),
     ("about {n} s left", "осталось около {0} с"),
+    ("Auto: {n} s", "Авто: {0} с"),
+    ("Auto: measuring", "Авто: измерение"),
+    (
+        "Memory holds {n} s of the {n} s asked. A larger Memory cache in Settings holds more.",
+        "В памяти помещается {0} с из запрошенных {1} с. Больше вместит увеличенный кэш в памяти в настройках.",
+    ),
     ("Open Settings", "Открыть настройки"),
     (
         "Wait for buffering to finish for smooth start.",
@@ -918,6 +924,9 @@ pub(super) const UI: &[(&str, &str)] = &[
     ("Version", "Версия"),
     ("Commit", "Коммит"),
     ("Commit date", "Дата коммита"),
+    ("Recent stops", "Последние остановки"),
+    ("Recent warnings", "Последние предупреждения"),
+    ("Previous run", "Предыдущий запуск"),
     ("not recorded", "нет данных"),
     ("License", "Лицензия"),
     ("Privacy", "Конфиденциальность"),
@@ -925,6 +934,12 @@ pub(super) const UI: &[(&str, &str)] = &[
         "The developers collect no personal data.",
         "Разработчики не собирают персональные данные.",
     ),
+    ("Donate", "Поддержать проект"),
+    (
+        "seedpipe is free. Donations pay for development time and test devices.",
+        "seedpipe бесплатен. Пожертвования идут на время разработки и тестовые устройства.",
+    ),
+    ("Ways to donate", "Способы поддержать"),
     ("Updates", "Обновления"),
     ("is available.", "доступен."),
     ("Up to date.", "Установлена последняя версия."),
@@ -1007,9 +1022,11 @@ pub(super) const UI: &[(&str, &str)] = &[
     ),
     ("Buffer before play", "Буфер перед воспроизведением"),
     (
-        "How much video the console downloads before you start the player. 0 turns buffering off.",
-        "Сколько видео консоль загружает, прежде чем вы запустите плеер. 0 выключает буферизацию.",
+        "How much video to load before the player opens. Auto waits just long enough for your connection: a few seconds when it is fast, longer when it is slow. Off starts at once but may pause early.",
+        "Сколько видео загрузить до открытия плеера. «Авто» ждёт ровно столько, сколько нужно вашему соединению: несколько секунд на быстром, дольше на медленном. «Выкл.» запускает сразу, но возможны паузы в начале.",
     ),
+    ("Auto", "Авто"),
+    ("{n} s", "{0} с"),
     (
         "Save playback settings",
         "Сохранить настройки воспроизведения",
@@ -1027,8 +1044,8 @@ pub(super) const UI: &[(&str, &str)] = &[
         "Срок действия ссылки должен быть от 1 до {0} минут.",
     ),
     (
-        "Buffer before play must be between 0 and {n} seconds.",
-        "Буфер перед воспроизведением должен быть от 0 до {0} секунд.",
+        "Buffer before play must be Auto or between 0 and {n} seconds.",
+        "Буфер перед воспроизведением должен быть «Авто» или от 0 до {0} секунд.",
     ),
     (
         "Enter an HTTP(S) origin with no path, query, credentials or fragment.",
@@ -1144,7 +1161,7 @@ pub(super) const UI: &[(&str, &str)] = &[
     ("Running: {}", "Сейчас: {0t}"),
     ("Default", "По умолчанию"),
     ("On", "Вкл"),
-    ("Off", "Выкл"),
+    ("Off", "Выкл."),
     ("Memory cache for video data", "Кэш видеоданных в памяти"),
     ("{n} MiB (auto)", "{0} MiB (авто)"),
     (

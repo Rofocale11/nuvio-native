@@ -78,10 +78,14 @@ pub(crate) struct Reader {
     urgent_limit: u64,
     pub window_secs: u64,
     /// The cap in bytes at which this reader's readahead would cover
-    /// `SchedConfig::burst_paced_secs` of playback at the current split of the
-    /// cache (0: download-bound, a prebuffer, not open, or off). Asked of the
-    /// cache burst (`Scheduler::burst_demand`).
+    /// `SchedConfig::burst_paced_secs` of playback, or for a prebuffer its
+    /// `prebuffer_target`, at the current split of the cache (0:
+    /// download-bound, not open, or off). Asked of the cache burst
+    /// (`Scheduler::burst_demand`).
     pub paced_need: u64,
+    /// Bytes a prebuffer is asked to hold from its position
+    /// (`Event::PrebufferTarget`; 0: none asked).
+    pub prebuffer_target: u64,
     /// Start of the last seek (the first 4 blocks after it get more duplicate copies).
     pub seek_pos: u64,
     /// When the reader last started somewhere new (a fresh open or a seek
@@ -186,6 +190,7 @@ impl Reader {
             urgent_limit: cfg.min_window,
             window_secs: 0,
             paced_need: 0,
+            prebuffer_target: 0,
             seek_pos: pos,
             seek_at: None,
             seek_wide: false,
@@ -794,6 +799,23 @@ impl Scheduler {
     /// New prober hints for `file`: every reader of it (lingering ones included, so
     /// a re-open inherits them) takes the hints, and an unsampled playback rate is
     /// re-seeded from the media bitrate. Windows follow on the replan.
+    pub(crate) fn on_prebuffer_target(
+        &mut self,
+        id: ReaderId,
+        bytes: u64,
+        now: Tick,
+        out: &mut Vec<Command>,
+    ) {
+        let Some(r) = self.readers.iter_mut().find(|r| r.id == id && r.prebuffer) else {
+            return;
+        };
+        if r.prebuffer_target == bytes {
+            return;
+        }
+        r.prebuffer_target = bytes;
+        self.replan(now, out);
+    }
+
     pub(crate) fn on_reader_hints(
         &mut self,
         file: FileIdx,
@@ -935,6 +957,12 @@ impl Scheduler {
                     share
                 };
                 r.readahead = sized(rate, ra_share).0.max(window);
+                // A prebuffer holds what it was asked for, as far as its share
+                // goes: nobody consumes it, so its consumption rate says
+                // nothing about how far ahead the player will want.
+                if r.prebuffer {
+                    r.readahead = r.readahead.max(r.prebuffer_target.min(ra_share as u64));
+                }
                 // In a small cache the reservations above may leave little readahead.
                 // Keep the urgent minimum useful without borrowing another reader's share.
                 let urgent_floor = cfg.min_window.min((cap * fraction) as u64);
@@ -942,11 +970,19 @@ impl Scheduler {
                 // The cap at which the window would hold its playback-sized
                 // readahead, up to `burst_paced_secs`: what is reserved, plus
                 // this reader's share of it, over the readahead share (R2).
-                r.paced_need = if r.bulk
-                    || r.prebuffer
-                    || cfg.burst_paced_secs == 0
-                    || cfg.readahead_share <= 0.0
-                {
+                r.paced_need = if cfg.readahead_share <= 0.0 {
+                    0
+                } else if r.prebuffer {
+                    // Asked outright (`BurstDemand::asked_cap`), whatever the
+                    // switches for players.
+                    if r.prebuffer_target == 0 {
+                        0
+                    } else {
+                        let want = (r.prebuffer_target as f64).max(lo);
+                        let reserved = (pinned_total + crit_total) as f64;
+                        ((want / fraction + reserved) / cfg.readahead_share) as u64
+                    }
+                } else if r.bulk || cfg.burst_paced_secs == 0 {
                     0
                 } else {
                     let rate = r.rate.max(1.0);

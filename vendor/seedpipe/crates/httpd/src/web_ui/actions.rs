@@ -10,7 +10,7 @@ use axum::{
 };
 use datastar::prelude::{ElementPatchMode, PatchElements, PatchSignals};
 use futures::{Stream, StreamExt, stream};
-use seedpipe_engine::{DEFAULT_PREBUFFER_SECS, Id20, TorrentDetails};
+use seedpipe_engine::{BufferAsk, Id20, TorrentDetails};
 use serde::Deserialize;
 
 use super::{BrowserSession, Ui, views};
@@ -514,7 +514,7 @@ pub(super) async fn playback(
     Query(input): Query<PlaybackFile>,
 ) -> Response {
     let settings = ui.settings.playback(&session.link_origin).await;
-    let (origin, ttl, seconds) = (settings.origin, settings.ttl_secs, settings.prebuffer_secs);
+    let (origin, ttl, ask) = (settings.origin, settings.ttl_secs, settings.prebuffer.ask());
     // Only the canonical hash (never the request's spelling) reaches the page.
     let entry = match api::get_entry(&ui.engine, &ih) {
         Ok(entry) => entry,
@@ -544,7 +544,7 @@ pub(super) async fn playback(
     let loopback = origin
         .parse::<axum::http::Uri>()
         .is_ok_and(|uri| matches!(uri.host(), Some("127.0.0.1" | "localhost" | "[::1]")));
-    let buffering = input.file.filter(|_| seconds > 0);
+    let buffering = input.file.zip(ask);
     let content = views::playback_link(&views::PlaybackDialog {
         url: &url,
         hash,
@@ -561,13 +561,13 @@ pub(super) async fn playback(
         PatchSignals::new(DIALOG_OPEN).write_as_axum_sse_event(),
         PatchElements::new(&content).write_as_axum_sse_event(),
     ];
-    let Some(file) = buffering else {
+    let Some((file, ask)) = buffering else {
         return response(shown);
     };
     // The link shows at once; buffering progress follows when the session starts
     // (loading a stored torrent first can take a moment).
     let warm = async move {
-        let html = warm(&ui, hash, file, seconds, start_ms, start).await;
+        let html = warm(&ui, hash, file, ask, start_ms, start).await;
         PatchElements::new(&html).write_as_axum_sse_event()
     };
     stream_response(stream::iter(shown).chain(stream::once(warm)))
@@ -680,18 +680,12 @@ async fn warm(
     ui: &Ui,
     hash: Id20,
     file: u32,
-    seconds: u8,
+    ask: BufferAsk,
     start_ms: Option<u64>,
     start: u64,
 ) -> String {
-    let started = api::prebuffer(
-        &ui.engine,
-        &hash.as_string(),
-        &file.to_string(),
-        start,
-        f64::from(seconds),
-    )
-    .await;
+    let started =
+        api::prebuffer(&ui.engine, &hash.as_string(), &file.to_string(), start, ask).await;
     match started {
         Ok(progress) => views::prebuffer_progress(
             hash,
@@ -752,14 +746,17 @@ pub(super) async fn retry_prebuffer(
         return patches(views::prebuffer_failed("This torrent was removed."), None);
     };
     // Retries come from a dialog that is buffering, so a setting since turned
-    // off still finishes this session rather than leaving it half-shown.
-    let seconds = match ui.settings.prebuffer_secs().await {
-        0 => DEFAULT_PREBUFFER_SECS as u8,
-        seconds => seconds,
-    };
+    // off still finishes this session (with Auto, the default) rather than
+    // leaving it half-shown.
+    let ask = ui
+        .settings
+        .prebuffer()
+        .await
+        .ask()
+        .unwrap_or(BufferAsk::Auto);
     let start = resume_start_bytes(&ui, hash, file, input.start_ms);
     patches(
-        warm(&ui, hash, file, seconds, input.start_ms, start).await,
+        warm(&ui, hash, file, ask, input.start_ms, start).await,
         None,
     )
 }

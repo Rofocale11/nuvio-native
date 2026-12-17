@@ -162,6 +162,14 @@ pub(crate) struct Peer {
     pub ss_depth: u32,
     pub ss_epoch_start: Tick,
     pub ss_epoch_rate: f64,
+    /// `blocks_recv`, `live` and the depth before that step's doubling when
+    /// the slow-start epoch began (`SchedConfig::slow_start_drain`).
+    pub ss_epoch_blocks: u64,
+    pub ss_epoch_live: u32,
+    pub ss_epoch_depth: u32,
+    /// The last decided epoch held `slow_start_drain` of its depth and did
+    /// not deliver it.
+    pub ss_undrained: bool,
     pub timeouts_no_data: u32,
     pub snubbed: bool,
     pub last_block_at: Tick,
@@ -187,6 +195,10 @@ pub(crate) struct Peer {
     /// block back for (slow rule); a saturated one would only queue it, while
     /// the slow peer's capacity goes unused.
     pub snap_room: bool,
+    /// The fill depth when `eta_snap` was taken: the most blocks one fill hands
+    /// the peer, so the least a large piece charges it in the slow rule
+    /// (`slow_share_bytes`).
+    pub snap_depth: u32,
     /// Saturated rate (`sat_rate`): bytes that arrived, and time spent, while
     /// we kept the peer at depth; halved when the time passes 10 s. `sat_on`
     /// is whether it was at depth at `sat_mark`, the last bookkeeping point.
@@ -249,6 +261,10 @@ impl Peer {
             ss_depth: cfg.depth_start_blocks.max(1),
             ss_epoch_start: now,
             ss_epoch_rate: 0.0,
+            ss_epoch_blocks: 0,
+            ss_epoch_live: 0,
+            ss_epoch_depth: cfg.depth_start_blocks.max(1),
+            ss_undrained: false,
             timeouts_no_data: 0,
             snubbed: false,
             last_block_at: now,
@@ -262,6 +278,7 @@ impl Peer {
             snap_live: 0,
             snap_capped: false,
             snap_room: false,
+            snap_depth: 0,
             sat_bytes: 0,
             sat_time: 0,
             sat_mark: now,
@@ -464,24 +481,74 @@ impl Peer {
         });
     }
 
-    /// Slow start: double the depth once per RTT while the rate keeps growing.
+    /// Slow start: double the depth once per round trip. Without
+    /// `slow_start_drain`, while the rate keeps growing. With it, while the
+    /// peer drains its window: it delivered that share of the depth within
+    /// one unqueued round trip (`base_lat`), and the rate decides only at the
+    /// depth's ceiling (below it the estimate, an average since the first
+    /// request, grows by `slow_start_growth` per round trip by a hair or not
+    /// at all once a doubling's blocks come back a round trip late). An epoch
+    /// is judged against the depth its requests went out under
+    /// (`ss_epoch_depth`), so a peer is doubled once more before the window it
+    /// cannot drain is seen: it leaves holding up to four times the last depth
+    /// it drained. A peer that held that share and did not deliver it, twice
+    /// running (one such epoch can be an accident of where its blocks fell),
+    /// is past its bandwidth-delay product and leaves slow start; an epoch in
+    /// which we kept it under that share decides nothing. The first step only
+    /// starts the count, so the depth doubles one round trip later than under
+    /// the rate rule alone (doubling unseen there gave every slow newcomer 16
+    /// blocks).
     pub fn slow_start_step(&mut self, cfg: &SchedConfig, now: Tick) {
         if !self.slow_start {
             return;
         }
-        let epoch = self.rtt.unwrap_or(cfg.initial_rtt).max(1);
-        if now.saturating_sub(self.ss_epoch_start) < epoch {
+        let drain = cfg.slow_start_drain > 0.0;
+        // The measured round trip grows with the peer's queue, so a slow
+        // peer's epoch would stretch until it had drained any depth.
+        let epoch = match self.base_lat {
+            Some(base) if drain => base,
+            _ => self.rtt.unwrap_or(cfg.initial_rtt),
+        }
+        .max(1);
+        let elapsed = now.saturating_sub(self.ss_epoch_start);
+        if elapsed < epoch {
             return;
         }
         let r = self.rate.get(now);
         let hard = self.hard_max(cfg);
-        if self.ss_epoch_rate <= 0.0 || r >= self.ss_epoch_rate * cfg.slow_start_growth {
-            self.ss_depth = (self.ss_depth * 2).min(hard);
-        } else {
-            self.slow_start = false;
+        let first = self.ss_epoch_rate <= 0.0;
+        let had = self.ss_depth;
+        let growing = first || r >= self.ss_epoch_rate * cfg.slow_start_growth;
+        if !drain {
+            if growing {
+                self.ss_depth = (self.ss_depth * 2).min(hard);
+            } else {
+                self.slow_start = false;
+            }
+        } else if !first {
+            // Blocks per epoch, however late this step comes.
+            let got =
+                (self.blocks_recv - self.ss_epoch_blocks) as f64 * epoch as f64 / elapsed as f64;
+            let need = self.ss_epoch_depth.min(had).min(hard) as f64 * cfg.slow_start_drain;
+            if got >= need {
+                self.ss_undrained = false;
+                if had < hard || growing {
+                    self.ss_depth = (had * 2).min(hard);
+                } else {
+                    self.slow_start = false;
+                }
+            } else if self.ss_epoch_live as f64 >= need {
+                if self.ss_undrained {
+                    self.slow_start = false;
+                }
+                self.ss_undrained = true;
+            }
         }
         self.ss_epoch_start = now;
         self.ss_epoch_rate = r;
+        self.ss_epoch_blocks = self.blocks_recv;
+        self.ss_epoch_live = self.live;
+        self.ss_epoch_depth = had;
     }
 
     /// Find the entry for `key` (and `generation` if given). Arrivals and rejects prove

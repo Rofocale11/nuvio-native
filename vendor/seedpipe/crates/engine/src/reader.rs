@@ -68,6 +68,15 @@ pub(crate) struct ReaderState {
     /// deadline set when a player opened the same file elsewhere (0 = none).
     pub lease_until: AtomicU64,
     pub handoff_by: AtomicU64,
+    /// Prebuffer: the seconds of media asked for (`f64` bits; 0 = none, NaN =
+    /// Auto: one word, so the actor never reads half of a change), set by the
+    /// caller, and the bytes last told to the scheduler
+    /// (`Event::PrebufferTarget`), kept by the actor.
+    pub prebuffer_secs: AtomicU64,
+    pub prebuffer_sent: AtomicU64,
+    /// The file's container probe is over, with or without a media rate.
+    /// Written by the actor.
+    pub media_probed: AtomicBool,
 }
 
 impl ReaderState {
@@ -95,6 +104,9 @@ impl ReaderState {
             window: AtomicU64::default(),
             lease_until: AtomicU64::default(),
             handoff_by: AtomicU64::default(),
+            prebuffer_secs: AtomicU64::default(),
+            prebuffer_sent: AtomicU64::default(),
+            media_probed: AtomicBool::default(),
         }
     }
 

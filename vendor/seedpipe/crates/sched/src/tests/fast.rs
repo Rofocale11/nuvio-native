@@ -1,7 +1,7 @@
 //! The fast-seeder fill: the bandwidth-relative slow rule, its peak-hold
 //! deadlines, and the head rescue (docs/DESIGN.md §8).
 
-use seedpipe_types::{BlockKey, PeerSlot, PieceIdx, ReaderId, Tick, ticks};
+use seedpipe_types::{BLOCK_LEN, BlockKey, PeerSlot, PieceIdx, ReaderId, Tick, ticks};
 
 use super::{H, KIB, MIB, requests, requests_to};
 use crate::{Command, Event, SchedConfig};
@@ -16,6 +16,14 @@ fn legacy() -> SchedConfig {
         head_rescue_pieces: 0,
         bulk_readahead_share: d.readahead_share,
         ..d
+    }
+}
+
+/// The slow rule at whole-piece cost (`slow_share_bytes` 0).
+fn whole_piece() -> SchedConfig {
+    SchedConfig {
+        slow_share_bytes: 0,
+        ..SchedConfig::default()
     }
 }
 
@@ -98,6 +106,53 @@ fn rel_slow_peer_gets_far_readahead_with_2x_slack() {
     }
 }
 
+/// A peer with no rate yet (`unproven_ratio`): past its probe it is judged
+/// as a slow peer giving `top_rate` / 8, so it leaves a piece due soon to the
+/// fast peers and takes one due late. No rule while no peer has shown a rate,
+/// or with the switch off.
+#[test]
+fn a_peer_with_no_rate_yet_is_kept_off_pieces_due_soon() {
+    let mut h = swarm(SchedConfig::default(), &[5e6, 5e6]);
+    h.join(2, None, true);
+    h.unchoke(2);
+    let t = h.now + ticks::ms(200);
+    tick_at(&mut h, t);
+    assert!(h.s.peers[2].as_ref().unwrap().eta_snap.is_none());
+    assert_eq!(h.s.unproven_rate(), Some(h.s.top_rate / 8.0));
+    assert!(h.s.top_rate > 4e6);
+    // Its probe is never held back.
+    assert!(!h.s.slow_skip(2, 40, 0.5, true));
+    assert!(!h.s.slow_skip(2, 40, 0.0, false));
+    // Holding the probe, it is a slow peer: a 256 KiB piece is 0.42 s of its
+    // assumed rate, the fast peers have room and take 0.1 s.
+    let probe = h.s.cfg.unknown_peer_critical;
+    let me = h.s.peers[2].as_mut().unwrap();
+    (me.live, me.live_bytes) = (probe, probe as u64 * BLOCK_LEN as u64);
+    assert!(h.s.slow_skip(2, 40, 0.5, true));
+    assert!(h.s.slow_skip(2, 40, 0.0, false));
+    assert!(!h.s.slow_skip(2, 40, 60.0, true), "a piece due late is its");
+    // What it already holds counts ahead of the piece.
+    h.s.peers[2].as_mut().unwrap().live_bytes = 4 * MIB;
+    assert!(h.s.slow_skip(2, 40, 10.0, true));
+    h.s.peers[2].as_mut().unwrap().live_bytes = probe as u64 * BLOCK_LEN as u64;
+    // The sampled peers are judged as before.
+    assert!(!h.s.slow_skip(0, 40, 0.05, true));
+    h.s.cfg.unproven_ratio = 0.0;
+    assert!(!h.s.slow_skip(2, 40, 0.5, true), "off: never held back");
+
+    // A cold start: nobody has shown a rate, so nobody is held back.
+    let mut h = H::new(PL as u32, 512 * MIB, 64 * MIB, SchedConfig::default());
+    for s in 0..3 {
+        h.join(s, None, true);
+        h.unchoke(s);
+    }
+    h.tick();
+    assert_eq!(h.s.unproven_rate(), None);
+    h.s.peers[1].as_mut().unwrap().live = 8;
+    assert!(!h.s.slow_skip(1, 0, 0.0, false));
+    assert!(!h.s.slow_skip(1, 3, 0.1, true));
+}
+
 #[test]
 fn equal_rate_peers_never_skip_each_other() {
     let h = swarm(SchedConfig::default(), &[1e6; 10]);
@@ -115,6 +170,68 @@ fn equal_rate_peers_never_skip_each_other() {
     // A uniformly slow swarm is used just the same.
     let h = swarm(SchedConfig::default(), &[0.1e6; 6]);
     assert!(!h.s.slow_skip(3, 7, 0.5, true));
+}
+
+/// The class fill charges a peer with at most `slow_share_bytes` of a large
+/// piece (or its depth, if more), not the whole piece: at 4 MiB pieces a
+/// 0.4 MB/s peer would need 10 s for a piece alone, and was kept out of a
+/// fast stream's whole readahead though it never fetches a piece alone.
+/// Pieces up to that size are charged whole, as before.
+#[test]
+fn slow_rule_charges_a_share_of_a_large_piece() {
+    let build = |pl: u64, cfg: SchedConfig| {
+        let mut h = H::new(pl as u32, 64 * pl, 256 * MIB, cfg);
+        for (s, r) in [5e6, 5e6, 0.4e6].into_iter().enumerate() {
+            h.join(s as u32, None, true);
+            h.sample(s as u32, r, ticks::ms(30));
+            h.unchoke(s as u32);
+        }
+        h.tick();
+        h
+    };
+    let h = build(4 * MIB, SchedConfig::default());
+    let me = h.s.peers[2].as_ref().unwrap();
+    assert!(h.s.rel_slow(me));
+    assert!((1..64).contains(&me.snap_depth), "{}", me.snap_depth);
+    let whole = h.s.slow_eta(me, 20, true).unwrap();
+    assert!(whole > 10.0, "{whole}");
+    // 1 MiB takes it ~2.7 s: with the 2x slack a piece due in 6 s is its to
+    // share, one due in 4 s is not.
+    assert!(!h.s.slow_skip(2, 20, 6.0, true));
+    assert!(h.s.slow_skip(2, 20, 4.0, true));
+    assert!(!h.s.slow_skip(0, 20, 0.1, true));
+    // The whole piece (the share off) needs 21 s of slack.
+    let old = build(4 * MIB, whole_piece());
+    assert!(old.s.slow_skip(2, 20, 6.0, true));
+    assert!(old.s.slow_skip(2, 20, 20.0, true));
+    assert!(!old.s.slow_skip(2, 20, 22.0, true));
+    // A critical block is judged by itself either way.
+    for dl in [0.05, 0.2, 1.0] {
+        assert_eq!(
+            h.s.slow_skip(2, 20, dl, false),
+            old.s.slow_skip(2, 20, dl, false)
+        );
+    }
+    // A fast peer's depth is more than 1 MiB: charged with what one fill
+    // hands it.
+    let mut h = build(4 * MIB, SchedConfig::default());
+    h.s.peers[2].as_mut().unwrap().snap_depth = 128;
+    assert!(h.s.slow_skip(2, 20, 6.0, true));
+    assert!(!h.s.slow_skip(2, 20, 11.0, true));
+    // The relative rule off (0.7.0) keeps the whole piece.
+    let h = build(4 * MIB, legacy());
+    assert!(h.s.slow_skip(2, 20, 6.0, true));
+    // Pieces of 1 MiB or less: the whole piece, with or without the share.
+    for pl in [PL, MIB] {
+        let (new, old) = (build(pl, SchedConfig::default()), build(pl, whole_piece()));
+        for dl in [0.1, 0.5, 1.0, 2.0, 4.0, 8.0] {
+            assert_eq!(
+                new.s.slow_skip(2, 20, dl, true),
+                old.s.slow_skip(2, 20, dl, true),
+                "{pl} {dl}"
+            );
+        }
+    }
 }
 
 /// A faster holder that is busy (its pipe full at the snapshot) would only queue

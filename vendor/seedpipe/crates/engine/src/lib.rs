@@ -104,6 +104,7 @@ pub use prebuffer::{DEFAULT_PREBUFFER_SECS, PrebufferStatus};
 pub use rate::MIN_RATE as MIN_RATE_LIMIT;
 pub use reader::{FileReader, ReadError};
 pub use seedpipe_sched::BurstState;
+pub use seedpipe_sched::{AutoBuffer, BufferAsk};
 pub use settings::{
     CACHE_MIB_RANGE, ENGINE_SETTINGS_KEY, EngineSettings, Locked, PEERS_RANGE, RATE_KIB_RANGE,
     STALL_TIMEOUT_RANGE,
@@ -1586,6 +1587,7 @@ impl Engine {
                 streams: std::sync::Mutex::new(Vec::new()),
                 prebuffers: std::sync::Mutex::new(Vec::new()),
                 min_window: self.inner.cfg.sched.min_window,
+                engine: Arc::downgrade(&self.inner),
                 added_at: persist::unix_now(),
                 prebuffer_lease: self
                     .inner
@@ -1737,6 +1739,9 @@ struct TorrentInner {
     min_window: u64,
     /// Prebuffer lease in clock ticks.
     prebuffer_lease: Tick,
+    /// The engine, for its cache burst: whether a prebuffer's cache can grow
+    /// any further ([`PrebufferStatus::memory_limited`]).
+    engine: std::sync::Weak<EngineInner>,
     /// When this process registered the torrent, in Unix seconds.
     added_at: u64,
 }
@@ -2235,16 +2240,23 @@ const LATE_DIAL: Duration = Duration::from_millis(500);
 
 /// How many dials a torrent with `peers` peers may start now, at `limit` concurrent
 /// ones, while those `started` are in progress. With few peers (less than half the
-/// limit) late ones do not count, up to twice the limit in all. The second value is
-/// when the next dial turns late, if that makes room.
+/// limit, or half the `cap` of peers it wants if that is more) late ones do not
+/// count, up to twice the limit in all. The second value is when the next dial
+/// turns late, if that makes room.
+///
+/// Half the limit alone was 8 peers on TV (16 dials at once): from there on
+/// every address that never answers held its slot for the whole probe, and
+/// with five of six DHT addresses dead a 40-peer target filled at under two
+/// peers a second while a player waited.
 fn dial_room(
     limit: usize,
     peers: usize,
+    cap: usize,
     started: impl ExactSizeIterator<Item = std::time::Instant>,
     now: std::time::Instant,
 ) -> (usize, Option<std::time::Instant>) {
     let all = started.len();
-    if peers >= limit.div_ceil(2) {
+    if peers >= limit.div_ceil(2).max(cap / 2) {
         return (limit.saturating_sub(all), None);
     }
     let (mut fresh, mut next) = (0, None);
@@ -2720,7 +2732,7 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
         // Tokio's clock, as the wake-up for a late dial sleeps on it.
         let now = tokio::time::Instant::now().into_std();
         let started = dialing.values().copied();
-        let (slots, late) = dial_room(c.dials, peers.max(live.len()), started, now);
+        let (slots, late) = dial_room(c.dials, peers.max(live.len()), cap, started, now);
         late_at = late;
         let mut room = cap
             .saturating_sub(peers.max(live.len()) + dialing.len())
@@ -2807,7 +2819,7 @@ async fn connect(mut c: Connector, mut closed: mpsc::Receiver<(SocketAddr, actor
             });
         }
         let started = dialing.values().copied();
-        late_at = dial_room(c.dials, peers.max(live.len()), started, now).1;
+        late_at = dial_room(c.dials, peers.max(live.len()), cap, started, now).1;
     }
 }
 
@@ -3120,7 +3132,7 @@ mod private_tests {
         let now = std::time::Instant::now() + Duration::from_secs(10);
         let ago = |ms: u64| now - Duration::from_millis(ms);
         let room = |limit, peers, started: &[u64]| {
-            let (room, next) = dial_room(limit, peers, started.iter().map(|&ms| ago(ms)), now);
+            let (room, next) = dial_room(limit, peers, 0, started.iter().map(|&ms| ago(ms)), now);
             (room, next.map(|at| at.duration_since(now).as_millis()))
         };
         assert_eq!(room(4, 0, &[]), (4, None));
@@ -3141,6 +3153,14 @@ mod private_tests {
         // With half the limit in peers, every dial counts.
         assert_eq!(room(4, 2, &[900, 900, 900]), (1, None));
         assert_eq!(room(4, 2, &[900, 900, 900, 900, 900]), (0, None));
+        // Not while it has under half the peers it wants: a TV at 16 dials
+        // and 40 peers keeps passing late dials until it has 20.
+        let wants = |limit, peers, cap, started: &[u64]| {
+            dial_room(limit, peers, cap, started.iter().map(|&ms| ago(ms)), now).0
+        };
+        assert_eq!(wants(4, 2, 10, &[900, 900, 900]), 4);
+        assert_eq!(wants(4, 4, 10, &[900, 900, 900, 100]), 3);
+        assert_eq!(wants(4, 5, 10, &[900, 900, 900]), 1);
         assert_eq!(room(0, 0, &[]), (0, None));
         assert_eq!(room(1, 0, &[900]), (1, None));
         assert_eq!(

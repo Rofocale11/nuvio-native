@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use seedpipe_types::{Admit, BitSet, BlockKey, Gen, PeerSlot, PieceIdx, ReaderId, Tick, ticks};
+use seedpipe_types::{
+    Admit, BLOCK_LEN, BitSet, BlockKey, Gen, PeerSlot, PieceIdx, ReaderId, Tick, ticks,
+};
 
 use super::{H, KIB, Link, MIB, Sim, T0, requests, requests_to};
 use crate::{Command, DropReason, Event, NEVER, Poke, SchedConfig, StallCause, StreamError};
@@ -299,9 +301,18 @@ fn slow_start_doubles_per_rtt() {
         assert!(info.slow_start, "still in slow start at RTT {k}");
         seen.push(info.depth);
     }
-    assert_eq!(seen, vec![8, 16, 32, 64, 128], "depth by RTT");
+    // The first arrivals only start the count (`slow_start_drain`).
+    assert_eq!(seen, vec![8, 8, 16, 32, 64], "depth by RTT");
 
-    // A capacity-bound link: the rate stops growing and slow start ends.
+    // Once the depth is at its limit the rate stops growing and slow start
+    // ends, though the peer still drains its window.
+    sim.run_until(start + ticks::secs(5));
+    let info = sim.h.s.peer_info(PeerSlot(0)).unwrap();
+    assert!(!info.slow_start, "slow start must end at a plateau");
+    assert!(info.depth >= 64, "depth {} after slow start", info.depth);
+
+    // A capacity-bound link: the peer cannot drain its depth within a round
+    // trip (64 blocks/s, 50 ms) and slow start ends on the second such one.
     let h = H::simple(MIB as u32, 1024 * MIB, 1024 * MIB);
     let mut sim = Sim::new(h);
     sim.check_every = 50;
@@ -319,6 +330,128 @@ fn slow_start_doubles_per_rtt() {
         "depth {} after slow start",
         info.depth
     );
+}
+
+/// A slow peer cannot drain its start depth within a round trip, so slow
+/// start never doubles it (`slow_start_drain`); the rate rule alone doubled
+/// it while the estimate was still climbing.
+#[test]
+fn slow_start_does_not_double_a_peer_that_cannot_drain_its_depth() {
+    let peak = |drain: f64| {
+        let cfg = SchedConfig {
+            slow_start_drain: drain,
+            ..SchedConfig::default()
+        };
+        let h = H::new(MIB as u32, 1024 * MIB, 1024 * MIB, cfg);
+        let mut sim = Sim::new(h);
+        sim.check_every = 50;
+        sim.h.open(1, 0, None);
+        sim.add_peer(0, Link::new(ticks::ms(50), 100e3));
+        let start = sim.h.now;
+        let mut peak = 0;
+        for k in 1..=40u64 {
+            sim.run_until(start + ticks::ms(100 * k));
+            peak = peak.max(sim.h.s.peer_info(PeerSlot(0)).unwrap().depth);
+        }
+        assert!(!sim.h.s.peer_info(PeerSlot(0)).unwrap().slow_start);
+        peak
+    };
+    assert_eq!(peak(0.75), 8, "8 blocks are over a second of 100 kB/s");
+    assert!(peak(0.0) >= 16, "the rate rule alone: {}", peak(0.0));
+}
+
+/// Slow start must not hang on where a peer's blocks happen to fall: fast
+/// peers of any latency reach a deep window within a few round trips, and a
+/// peer whose request queue is shorter than the start depth still leaves slow
+/// start (`slow_start_drain`).
+#[test]
+fn slow_start_ramps_fast_peers_of_any_latency() {
+    for (lat, rate) in [
+        (30u64, 50e6),
+        (100, 1e9),
+        (100, 10e6),
+        (300, 5e6),
+        (400, 20e6),
+        (700, 20e6),
+    ] {
+        let h = H::simple(MIB as u32, 1024 * MIB, 1024 * MIB);
+        let mut sim = Sim::new(h);
+        sim.check_every = 50;
+        sim.h.open(1, 0, None);
+        sim.add_peer(0, Link::new(ticks::ms(lat), rate));
+        let start = sim.h.now;
+        // What the link carries in a round trip, up to the request queue.
+        let want = ((rate * lat as f64 / 1e3 / BLOCK_LEN as f64) as u32).min(250) / 2;
+        let mut peak = 0;
+        for k in 1..=8u64 {
+            sim.run_until(start + ticks::ms(lat * k + lat / 2));
+            peak = peak.max(sim.h.s.peer_info(PeerSlot(0)).unwrap().depth);
+        }
+        assert!(
+            peak >= want.min(64),
+            "{lat} ms, {rate} B/s: depth {peak} after 8 round trips, want {want}"
+        );
+    }
+    // The same with every request's latency off by up to 5%: where a peer's
+    // blocks fall within a round trip must not end its slow start. Judging
+    // every step by the rate's growth as well ended it at 16 to 64 blocks in
+    // a quarter of the 100 ms runs.
+    for (lat, rate) in [(30u64, 50e6), (100, 1e9), (100, 10e6), (300, 5e6)] {
+        let want = (((rate * lat as f64 / 1e3 / BLOCK_LEN as f64) as u32).min(250) / 2).min(64);
+        let mut short = Vec::new();
+        for seed in 0..100u64 {
+            let h = H::simple(MIB as u32, 1024 * MIB, 1024 * MIB);
+            let mut sim = Sim::new(h);
+            sim.check_every = 50;
+            sim.h.open(1, 0, None);
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut jitter = move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ticks::ms(lat) * (950 + x % 101) / 1000
+            };
+            sim.add_peer(0, Link::new(jitter(), rate));
+            let until = sim.h.now + ticks::ms(lat * 9);
+            loop {
+                sim.links[0].as_mut().unwrap().lat = jitter();
+                if sim.step(until).is_none() {
+                    break;
+                }
+            }
+            let reached = sim.h.s.peers[0].as_ref().unwrap().ss_depth;
+            if reached < want {
+                short.push((seed, reached));
+            }
+        }
+        assert!(
+            short.is_empty(),
+            "{lat} ms, {rate} B/s: slow start ended under {want} blocks in {} of 100 runs: {short:?}",
+            short.len()
+        );
+    }
+    for reqq in [4u16, 5, 6, 7] {
+        for rate in [100e3, 10e6] {
+            let h = H::simple(MIB as u32, 1024 * MIB, 1024 * MIB);
+            let mut sim = Sim::new(h);
+            sim.check_every = 50;
+            sim.h.open(1, 0, None);
+            sim.add_peer(0, Link::new(ticks::ms(50), rate));
+            sim.h.ev(Event::PeerReqq {
+                peer: PeerSlot(0),
+                reqq,
+            });
+            sim.h.s.peers[0].as_mut().unwrap().ss_depth = 8;
+            let start = sim.h.now;
+            sim.run_until(start + ticks::secs(10));
+            let info = sim.h.s.peer_info(PeerSlot(0)).unwrap();
+            assert!(
+                !info.slow_start,
+                "reqq {reqq}, {rate} B/s: still in slow start"
+            );
+            assert!(info.depth <= reqq as u32);
+        }
+    }
 }
 
 /// Reader at 0 with one deep peer; returns the requests of the first fill.

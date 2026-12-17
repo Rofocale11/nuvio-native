@@ -17,7 +17,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use seedpipe_engine::{DEFAULT_PREBUFFER_SECS, Engine, Entry, Link, TorrentDetails};
+use seedpipe_engine::{BufferAsk, Engine, Entry, Link, TorrentDetails};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -32,7 +32,7 @@ struct PlayInput {
     link: String,
     file: Option<u32>,
     start_bytes: Option<u64>,
-    prebuffer_seconds: Option<f64>,
+    prebuffer_seconds: Option<api::BufferInput>,
     ttl_seconds: Option<u64>,
     wait_seconds: Option<u64>,
 }
@@ -67,7 +67,8 @@ struct Play {
     /// The player-facing resume time, when the file has an in-progress mark.
     #[serde(skip_serializing_if = "Option::is_none")]
     resume_position_ms: Option<u64>,
-    /// The warming session; absent with `prebuffer_seconds: 0`.
+    /// The warming session; absent with `prebuffer_seconds: 0`. Missing
+    /// `prebuffer_seconds` is Auto.
     #[serde(skip_serializing_if = "Option::is_none")]
     prebuffer: Option<Prebuffer>,
 }
@@ -75,7 +76,7 @@ struct Play {
 const BAD_PLAY: Problem = Problem::new(
     StatusCode::BAD_REQUEST,
     "invalid-play-request",
-    "send a JSON object with link and optional file, start_bytes, prebuffer_seconds (0 or more), ttl_seconds and wait_seconds (0 to 120)",
+    "send a JSON object with link and optional file, start_bytes, prebuffer_seconds (0 or more, or \"auto\"), ttl_seconds and wait_seconds (0 to 120)",
 );
 const PLAY_MEDIA_TYPE: Problem = Problem::new(
     StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -100,10 +101,7 @@ pub(crate) async fn play(
     }
     let body = body.map_err(|_| BAD_PLAY.into_response())?;
     let input: PlayInput = serde_json::from_slice(&body).map_err(|_| BAD_PLAY.into_response())?;
-    let seconds = input.prebuffer_seconds.unwrap_or(DEFAULT_PREBUFFER_SECS);
-    if !seconds.is_finite() || seconds < 0.0 {
-        return Err(BAD_PLAY.into_response());
-    }
+    let ask = input.prebuffer_seconds.map_or(BufferAsk::Auto, |s| s.0);
     let ttl = input.ttl_seconds.unwrap_or(DEFAULT_PLAYBACK_TTL_SECS);
     api::check_playback_ttl(ttl).map_err(IntoResponse::into_response)?;
     let wait = api::metadata_wait(
@@ -151,10 +149,10 @@ pub(crate) async fn play(
     let playlist = api::playback_link(&engine, auth.as_ref(), &ih, None, ttl)
         .map_err(IntoResponse::into_response)?;
     // Last: a refused request must not move the shared warm position.
-    let prebuffer = if seconds > 0.0 {
+    let prebuffer = if ask != BufferAsk::Secs(0.0) {
         let file = index.to_string();
         Some(
-            api::prebuffer(&engine, &ih, &file, start, seconds)
+            api::prebuffer(&engine, &ih, &file, start, ask)
                 .await
                 .map_err(IntoResponse::into_response)?,
         )

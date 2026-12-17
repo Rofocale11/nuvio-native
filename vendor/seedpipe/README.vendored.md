@@ -1,8 +1,8 @@
 # Vendored seedpipe
 
 This tree is a vendored copy of [seedpipe](https://github.com/lieranderl/seedpipe)
-1.1.0 (Apache-2.0, see `LICENSE`), taken at upstream commit
-ac45850fea17ada5233a629064047348b108e873. It is the torrent engine for
+1.2.1 (Apache-2.0, see `LICENSE`), taken at upstream commit
+2c458d34993fc6c4a6b0dde8f49ffc6e1c9a511b. It is the torrent engine for
 Nuvio Native, replacing the C++ `libsbengine.so` (Nuvio Engine/libtorrent):
 see `docs/nuvio/TORRENT-ENGINE.md`.
 

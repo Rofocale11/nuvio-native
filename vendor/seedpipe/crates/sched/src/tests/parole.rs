@@ -628,14 +628,24 @@ fn trickle(v: Trickle) -> (Option<f64>, u32) {
     }
     c.extend(h.open(1, 0, Some(400_000)));
     let mut bad = None;
+    // The generation each request was made for: a peer answers what it was
+    // asked, also once the piece has restarted.
+    let mut asked: Vec<(usize, BlockKey, crate::Gen)> = Vec::new();
     let (mut m_sent, mut failures) = (0u32, 0u32);
     let mut phase_start = t0;
     let end = t0 + ticks::secs(3600);
     while h.now < end {
         for cmd in std::mem::take(&mut c) {
             match cmd {
-                Command::Request { peer, key, .. } => {
+                Command::Request {
+                    peer,
+                    key,
+                    generation,
+                    ..
+                } => {
                     let s = peer.0 as usize;
+                    asked.retain(|x| (x.0, x.1) != (s, key));
+                    asked.push((s, key, generation));
                     c.extend(h.ev(Event::Sent { peer, key }));
                     let start = h.now + peers[s].lat;
                     peers[s].q.push_back((key, start));
@@ -696,7 +706,10 @@ fn trickle(v: Trickle) -> (Option<f64>, u32) {
                 }
                 pr.q.pop_front();
                 pr.busy_until = done;
-                let generation = h.generation(key.piece.0);
+                let generation = asked
+                    .iter()
+                    .position(|x| (x.0, x.1) == (s, key))
+                    .map_or_else(|| h.generation(key.piece.0), |i| asked.swap_remove(i).2);
                 if key.piece.0 == 0 && s == 1 {
                     m_sent += 1;
                     if failures == 0 && (m_sent <= 4 || v.route2) {

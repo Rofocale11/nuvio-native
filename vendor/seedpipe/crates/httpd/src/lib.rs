@@ -33,6 +33,7 @@ mod playlist;
 mod precompressed;
 mod problem;
 mod range;
+pub mod recent;
 #[cfg(test)]
 mod routes;
 mod self_signed;

@@ -1381,8 +1381,11 @@ pub(super) fn prebuffer_progress(
             .eta_ms
             .map(|ms| format!(" · about {} s left", ms.div_ceil(1000)))
             .unwrap_or_default();
+        let auto = auto_choice(p.auto, p.seconds)
+            .map(|choice| format!(" · {choice}"))
+            .unwrap_or_default();
         format!(
-            r#"<p class="font-semibold">Buffering {}% · {} of {}{eta}</p>"#,
+            r#"<p class="font-semibold">Buffering {}% · {} of {}{auto}{eta}</p>"#,
             p.percent,
             bytes(p.ready_bytes),
             bytes(p.target_bytes)
@@ -1404,10 +1407,37 @@ pub(super) fn prebuffer_progress(
     } else {
         r#"<p class="text-xs text-base-content/75">Wait for buffering to finish for smooth start.</p>"#
     };
+    let memory = memory_note(p);
     format!(
-        r#"<div id="prebuffer-progress" class="{PREBUFFER_CLASS}"{poll}>{headline}<progress class="progress progress-primary w-full" max="100" value="{percent}" aria-label="Buffering progress">{percent}%</progress><p class="text-sm text-base-content/75">{rates}</p>{warning}{hint}</div>"#,
+        r#"<div id="prebuffer-progress" class="{PREBUFFER_CLASS}"{poll}>{headline}<progress class="progress progress-primary w-full" max="100" value="{percent}" aria-label="Buffering progress">{percent}%</progress><p class="text-sm text-base-content/75">{rates}</p>{memory}{warning}{hint}</div>"#,
         percent = p.percent,
         rates = rates(p.download_bytes_per_sec, p.needed_bytes_per_sec),
+    )
+}
+
+/// What an Auto session holds: "Auto: N s", or "Auto: measuring" while it
+/// waits for the media rate. None for a fixed length, which the user chose.
+fn auto_choice(auto: bool, seconds: Option<f64>) -> Option<String> {
+    auto.then(|| match seconds {
+        Some(secs) => format!("Auto: {} s", secs.round() as u64),
+        None => "Auto: measuring".to_owned(),
+    })
+}
+
+/// When the cache cannot hold all the seconds asked: how many it holds, in
+/// whole seconds at the media rate. Empty otherwise, or while the rate is
+/// unknown.
+fn memory_note(p: &crate::api::Prebuffer) -> String {
+    let Some(rate) = p
+        .needed_bytes_per_sec
+        .filter(|&r| r > 0 && p.memory_limited)
+    else {
+        return String::new();
+    };
+    let held = p.target_bytes / rate;
+    let asked = p.asked_bytes.div_ceil(rate);
+    format!(
+        r#"<p class="text-xs text-base-content/75">Memory holds {held} s of the {asked} s asked. A larger Memory cache in Settings holds more.</p>"#
     )
 }
 
@@ -1452,10 +1482,13 @@ fn health_badge(health: StreamHealth) -> &'static str {
     }
 }
 
-/// What a prebuffer session started with the default length warms: the engine's
-/// target rule (`seconds` × media rate, 1 MB/s while unknown, at least 1 MiB, at
-/// most the protected readahead and the rest of the file). Only a fallback for
-/// the panel when [`TorrentHandle::prebuffer_peek`] finds no session (it just ended).
+/// About what a prebuffer session warms: the engine's target rule for
+/// [`DEFAULT_PREBUFFER_SECS`] (`seconds` × media rate, 1 MB/s while unknown,
+/// at least 1 MiB, at most the protected readahead and the rest of the file).
+/// Only a fallback for the panel when [`TorrentHandle::prebuffer_peek`] finds
+/// no session (it just ended), so neither its fixed length nor Auto's last
+/// choice can be read: 10 s is what Auto targets while it measures and holds
+/// when the probe fails, inside Auto's range, and the next sample replaces it.
 fn default_prebuffer_target(needed: Option<u64>, window: u64, remaining: u64) -> u64 {
     let rate = needed.unwrap_or(1_000_000) as f64;
     let want = (DEFAULT_PREBUFFER_SECS * rate).min(u64::MAX as f64 / 2.0) as u64;
@@ -2147,7 +2180,7 @@ pub(super) async fn playback(engine: &Engine) -> String {
                 );
                 let state = if reader.prebuffer {
                     // The session's own figures; peeking does not extend its lease.
-                    let (ready, ready_bytes, target) =
+                    let (ready, ready_bytes, target, auto) =
                         torrent.prebuffer_peek(reader.file).map_or_else(
                             || {
                                 let target = default_prebuffer_target(
@@ -2159,15 +2192,26 @@ pub(super) async fn playback(engine: &Engine) -> String {
                                     stream.buffer_ready_bytes >= target,
                                     stream.buffer_ready_bytes,
                                     target,
+                                    None,
                                 )
                             },
-                            |p| (p.ready, p.ready_bytes, p.target_bytes),
+                            |p| {
+                                (
+                                    p.ready,
+                                    p.ready_bytes,
+                                    p.target_bytes,
+                                    auto_choice(p.auto, p.seconds),
+                                )
+                            },
                         );
                     if ready {
                         "Ready to play".to_owned()
                     } else {
+                        let auto = auto
+                            .map(|choice| format!(" · {choice}"))
+                            .unwrap_or_default();
                         format!(
-                            "Buffering {}%",
+                            "Buffering {}%{auto}",
                             crate::api::percent(ready, ready_bytes, target)
                         )
                     }
@@ -2322,13 +2366,59 @@ mod tests {
             start_bytes: 0,
             ready_bytes: if ready { 8 << 20 } else { 2 << 20 },
             target_bytes: 8 << 20,
+            asked_bytes: 8 << 20,
+            memory_limited: false,
             percent: if ready { 100 } else { 25 },
             ready,
             health: health.as_str(),
             needed_bytes_per_sec: needed,
             download_bytes_per_sec: 1 << 20,
             eta_ms: (!ready).then_some(5_500),
+            auto: false,
+            seconds: Some(4.0),
         }
+    }
+
+    /// An Auto session shows the seconds it chose while buffering, or that it
+    /// is still measuring; a fixed length shows neither, and both read in
+    /// Russian.
+    #[test]
+    fn auto_buffering_shows_its_choice() {
+        let id = Id20::new([0xab; 20]);
+        let chose = Prebuffer {
+            auto: true,
+            seconds: Some(11.6),
+            ..progress(false, StreamHealth::Ok, Some(2 << 20))
+        };
+        let chose = prebuffer_progress(id, 2, Some(&chose), false);
+        assert!(
+            chose.contains("Buffering 25% · 2.0 MiB of 8.0 MiB · Auto: 12 s · about 6 s left"),
+            "{chose}"
+        );
+        assert!(crate::i18n::html(&chose).contains("Авто: 12 с"), "{chose}");
+        let measuring = Prebuffer {
+            auto: true,
+            seconds: None,
+            ..progress(false, StreamHealth::Ok, None)
+        };
+        let measuring = prebuffer_progress(id, 2, Some(&measuring), false);
+        assert!(measuring.contains(" · Auto: measuring · "), "{measuring}");
+        assert!(
+            crate::i18n::html(&measuring).contains("Авто: измерение"),
+            "{measuring}"
+        );
+        let fixed = prebuffer_progress(
+            id,
+            2,
+            Some(&progress(false, StreamHealth::Ok, Some(2 << 20))),
+            false,
+        );
+        assert!(!fixed.contains("Auto"), "{fixed}");
+        let ready = Prebuffer {
+            auto: true,
+            ..progress(true, StreamHealth::Ok, Some(2 << 20))
+        };
+        assert!(!prebuffer_progress(id, 2, Some(&ready), false).contains("Auto"));
     }
 
     #[test]
@@ -2369,6 +2459,25 @@ mod tests {
         assert!(!ready.contains(SLOW_WARNING));
         assert!(!ready.contains(NO_PEERS_WARNING));
         assert!(!ready.contains("Wait for buffering"));
+
+        assert!(!warming.contains("Memory holds"));
+        // The cache cannot hold all that was asked: say how much it holds.
+        let limited = Prebuffer {
+            asked_bytes: 20 << 20,
+            memory_limited: true,
+            ..progress(false, StreamHealth::Ok, Some(2 << 20))
+        };
+        let limited = prebuffer_progress(id, 2, Some(&limited), false);
+        assert!(
+            limited.contains("Memory holds 4 s of the 10 s asked."),
+            "{limited}"
+        );
+        // Unknown rate: no seconds to give.
+        let unknown = Prebuffer {
+            memory_limited: true,
+            ..progress(false, StreamHealth::Ok, None)
+        };
+        assert!(!prebuffer_progress(id, 2, Some(&unknown), false).contains("Memory holds"));
 
         let gone = prebuffer_progress(id, 2, None, false);
         assert!(gone.starts_with(r#"<div id="prebuffer-progress""#));

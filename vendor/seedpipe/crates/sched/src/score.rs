@@ -10,10 +10,13 @@
 //! ([`crate::reader::Reader::throughput_bound`]), a peer past probation whose
 //! saturated rate ([`crate::peer::Peer::sat_rate`]) is far below the best
 //! peers' (`slow_set`) counts as replaceable too, so the engine dials past its
-//! cap for a better one. At most one such peer is dropped per `turnover_every`
-//! ([`DropReason::Slow`]), the slowest first; less often once enough fast
-//! peers are connected and drops stop finding more. Parole owners and the only
-//! holder of a piece a reader still needs are never slow.
+//! cap for a better one. So does a peer the fill gives no work (the slow
+//! rule passes it over, so it never shows a saturated rate) whose best shown
+//! rate is as far below: it holds a slot and delivers nothing. At most one
+//! such peer is dropped per `turnover_every` ([`DropReason::Slow`]), the
+//! slowest first, one with no request live per `turnover_idle_every`; less often once
+//! enough fast peers are connected and drops stop finding more. Parole owners
+//! and the only holder of a piece a reader still needs are never slow.
 
 use seedpipe_types::{BitSet, PeerSlot, Tick};
 use smallvec::SmallVec;
@@ -21,7 +24,7 @@ use smallvec::SmallVec;
 use crate::Scheduler;
 use crate::api::{Command, DropReason};
 use crate::peer::Peer;
-use crate::reader::RState;
+use crate::reader::{RState, Reader};
 
 /// The reference rate of the slow verdict is the `REF_RANK`-th best.
 const REF_RANK: usize = 3;
@@ -77,11 +80,7 @@ impl Scheduler {
         }
         let now = now.max(self.now);
         let next = self.paused_next();
-        let slow = if self.slow_drop_due(now) {
-            self.slow_set(now).first().copied()
-        } else {
-            None
-        };
+        let slow = self.slow_to_drop(now);
         // (tier, holds a paused reader's next piece, score, blocks delivered,
         // slot): ascending = worst first.
         let mut ranked: Vec<(Tier, bool, f64, u64, usize)> = self
@@ -143,13 +142,15 @@ impl Scheduler {
     }
 
     /// Peers that are slow under demand, slowest (by `drop_score`) first: past
-    /// `turnover_probation`, unchoked, useful, with a saturated rate below
-    /// min(`turnover_fast_enough`, max(`turnover_slow_frac` × the reference
-    /// rate, min(`turnover_slow_floor`, half the reference rate))), and not
-    /// exempt (`turnover_exempt`); at most `turnover_max_share` of the
+    /// `turnover_probation`, unchoked, useful, with a saturated rate (or,
+    /// never fed long enough to show one, a best shown rate: `unfed_slow`)
+    /// below min(`turnover_fast_enough`, max(`turnover_slow_frac` × the
+    /// reference rate, min(`turnover_slow_floor`, half the reference rate))),
+    /// and not exempt (`turnover_exempt`); at most `turnover_max_share` of the
     /// connected peers. Empty unless turnover is on, the engine's download
     /// limit is not what holds us back (`set_link_bound`), something is
-    /// lacking, a reader is throughput-bound and at least `turnover_min_peers`
+    /// lacking, a reader is throughput-bound and not comfortably ahead
+    /// (`well_ahead`), and at least `turnover_min_peers`
     /// sampled peers unchoke us. Computed on demand, never by the fill.
     pub(crate) fn slow_set(&self, now: Tick) -> SmallVec<[usize; 16]> {
         let cfg = &self.cfg;
@@ -157,7 +158,10 @@ impl Scheduler {
         if (cfg.turnover_slow_frac <= 0.0 && cfg.turnover_slow_floor == 0)
             || self.link_bound
             || !self.lacking()
-            || !self.readers.iter().any(|r| r.throughput_bound(now))
+            || !self
+                .readers
+                .iter()
+                .any(|r| r.throughput_bound(now) && !self.well_ahead(r))
         {
             return out;
         }
@@ -180,7 +184,10 @@ impl Scheduler {
                 let p = p.as_ref()?;
                 let slow = !p.choked
                     && now.saturating_sub(p.joined_at) >= cfg.turnover_probation
-                    && p.sat_rate(cfg).is_some_and(|r| r < thr)
+                    && match p.sat_rate(cfg) {
+                        Some(r) => r < thr,
+                        None => self.unfed_slow(p, thr, now),
+                    }
                     && !p.useless(cfg, now, self.peer_has_wanted_piece(p));
                 slow.then(|| (self.drop_score(p, now), s))
             })
@@ -195,6 +202,75 @@ impl Scheduler {
         let most = (cfg.turnover_max_share * connected as f64).ceil() as usize;
         out.extend(cands.into_iter().take(most).map(|c| c.1));
         out
+    }
+
+    /// Whether the download is comfortably ahead of reader `r`: the verified
+    /// pieces in a row from its position cover `turnover_ahead_secs` of its
+    /// consumption, or half its readahead extent if that is less (a small
+    /// cache holds no more). A flat-out download reads everything as it
+    /// arrives and is never ahead.
+    fn well_ahead(&self, r: &Reader) -> bool {
+        let secs = self.cfg.turnover_ahead_secs;
+        if secs <= 0.0 {
+            return false;
+        }
+        let want = ((secs * r.deadline_rate(&self.cfg)) as u64).min(r.readahead / 2);
+        let pl = self.lay.piece_len;
+        let span = self.lay.pieces_in(r.pos, r.span.end);
+        let mut have = 0u64;
+        for p in span.start as usize..span.end as usize {
+            if have >= want {
+                return true;
+            }
+            if !self.pver.get(p) {
+                return false;
+            }
+            // The piece the reader is in counts from its position.
+            have += pl
+                - if p == span.start as usize {
+                    r.pos % pl
+                } else {
+                    0
+                };
+        }
+        // Verified to the end of the file: nothing more to fetch for it.
+        true
+    }
+
+    /// A peer never kept at depth long enough to show a saturated rate, whose
+    /// best shown rate is below the slow threshold `thr`: the fill passes it
+    /// over (the slow rule) while a reader is throughput-bound, so it holds a
+    /// slot for nothing. Not an unsampled peer: it has shown nothing yet (the
+    /// fill holds it back only past its probe, `unproven_ratio`). Its shown rate does not age while it
+    /// idles, so a peer that showed more and then ran out of work (a full
+    /// cache) is not slow. Off when `turnover_idle_every` is not below
+    /// `turnover_every`.
+    fn unfed_slow(&self, p: &Peer, thr: f64, now: Tick) -> bool {
+        self.cfg.turnover_idle_every < self.cfg.turnover_every
+            && p.sampled()
+            && self.shown_rate(p, now) < thr
+    }
+
+    /// The slow peer that may be dropped now, if any: the slowest once
+    /// `turnover_every` has passed since the last slow drop, else the slowest
+    /// idle one (no request live: the fill gives it nothing, so its drop
+    /// takes nothing from the stream) once `turnover_idle_every` has; both
+    /// gaps times 2^`slow_backoff`.
+    fn slow_to_drop(&self, now: Tick) -> Option<usize> {
+        let shift = self.slow_backoff(now);
+        let due = |every: Tick| {
+            self.last_slow_drop
+                .is_none_or(|t| now >= t.saturating_add(every << shift))
+        };
+        if due(self.cfg.turnover_every) {
+            self.slow_set(now).first().copied()
+        } else if due(self.cfg.turnover_idle_every) {
+            self.slow_set(now)
+                .into_iter()
+                .find(|&s| self.peers[s].as_ref().is_some_and(|p| p.live == 0))
+        } else {
+            None
+        }
     }
 
     /// Peers turnover keeps whatever their rate, as a test on slots: a parole
@@ -296,14 +372,6 @@ impl Scheduler {
         } else {
             rate
         }
-    }
-
-    /// Whether the next slow drop may go: `turnover_every` after the last one,
-    /// times 2^`slow_backoff` (turnover settling).
-    fn slow_drop_due(&self, now: Tick) -> bool {
-        let gap = self.cfg.turnover_every << self.slow_backoff(now);
-        self.last_slow_drop
-            .is_none_or(|t| now >= t.saturating_add(gap))
     }
 
     /// Doublings of the slow-drop gap. Slow drops that find no new fast peer

@@ -6,7 +6,7 @@ use axum::{
     http::header,
     response::{Html, IntoResponse, Response},
 };
-use seedpipe_engine::{DEFAULT_PREBUFFER_SECS, MetaStore};
+use seedpipe_engine::{BufferAsk, DEFAULT_PREBUFFER_SECS, MetaStore};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -16,20 +16,111 @@ use crate::{MAX_PLAYBACK_TTL_SECS, telemetry::ProfileName};
 const SETTINGS_KEY: &str = "web_ui_playback_settings_v1";
 const MAX_MINUTES: u16 = (MAX_PLAYBACK_TTL_SECS / 60) as u16;
 /// Upper bound of the console's buffer-before-play setting, in seconds.
-pub(super) const MAX_PREBUFFER_SECS: u8 = 60;
+const MAX_PREBUFFER_SECS: u8 = 60;
+
+/// Fixed choices the form lists after Auto and Off, the same on every
+/// platform.
+const PREBUFFER_CHOICES: [u8; 7] = [5, 10, 15, 20, 30, 45, 60];
+
+/// The buffer-before-play setting: Auto, or seconds of video (0 is Off).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BufferChoice {
+    Auto,
+    Secs(u8),
+}
+
+impl BufferChoice {
+    /// What to ask the engine for; None when buffering is off.
+    pub fn ask(self) -> Option<BufferAsk> {
+        match self {
+            Self::Auto => Some(BufferAsk::Auto),
+            Self::Secs(0) => None,
+            Self::Secs(secs) => Some(BufferAsk::Secs(f64::from(secs))),
+        }
+    }
+
+    /// The form's value: "auto" or the seconds.
+    fn value(self) -> String {
+        match self {
+            Self::Auto => "auto".to_owned(),
+            Self::Secs(secs) => secs.to_string(),
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
+        }
+        // Any whole second up to the maximum: records saved from the old
+        // slider may hold values the list no longer offers (25, 35…).
+        value
+            .parse::<u8>()
+            .ok()
+            .filter(|secs| *secs <= MAX_PREBUFFER_SECS)
+            .map(Self::Secs)
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(from = "SavedPlayback", into = "SavedPlayback")]
 struct PlaybackSettings {
     origin: Option<String>,
     ttl_minutes: u16,
-    /// Seconds of video the console buffers before it offers the link; 0 turns
-    /// buffering off. Absent in settings saved before it existed.
+    prebuffer: BufferChoice,
+}
+
+/// [`PlaybackSettings`] as the store keeps it.
+#[derive(Clone, Deserialize, Serialize)]
+struct SavedPlayback {
+    origin: Option<String>,
+    ttl_minutes: u16,
+    /// Seconds of video to buffer; 0 turns buffering off. Absent in settings
+    /// saved before it existed. With Auto it holds the old default, so an
+    /// older build reading the record keeps buffering as it did.
     #[serde(default = "default_prebuffer_secs")]
     prebuffer_secs: u8,
+    /// Absent in records saved before Auto existed: those count as Auto when
+    /// they hold the old default (the form always saved it, so it was never
+    /// a choice), and as their fixed seconds otherwise.
+    #[serde(default)]
+    prebuffer_auto: Option<bool>,
 }
 
 fn default_prebuffer_secs() -> u8 {
     DEFAULT_PREBUFFER_SECS as u8
+}
+
+impl From<SavedPlayback> for PlaybackSettings {
+    fn from(saved: SavedPlayback) -> Self {
+        let auto = saved
+            .prebuffer_auto
+            .unwrap_or(saved.prebuffer_secs == default_prebuffer_secs());
+        Self {
+            origin: saved.origin,
+            ttl_minutes: saved.ttl_minutes,
+            prebuffer: if auto {
+                BufferChoice::Auto
+            } else {
+                BufferChoice::Secs(saved.prebuffer_secs)
+            },
+        }
+    }
+}
+
+impl From<PlaybackSettings> for SavedPlayback {
+    fn from(settings: PlaybackSettings) -> Self {
+        let (auto, secs) = match settings.prebuffer {
+            BufferChoice::Auto => (true, default_prebuffer_secs()),
+            BufferChoice::Secs(secs) => (false, secs),
+        };
+        Self {
+            origin: settings.origin,
+            ttl_minutes: settings.ttl_minutes,
+            prebuffer_secs: secs,
+            prebuffer_auto: Some(auto),
+        }
+    }
 }
 
 impl Default for PlaybackSettings {
@@ -37,7 +128,7 @@ impl Default for PlaybackSettings {
         Self {
             origin: None,
             ttl_minutes: 240,
-            prebuffer_secs: default_prebuffer_secs(),
+            prebuffer: BufferChoice::Auto,
         }
     }
 }
@@ -46,22 +137,21 @@ impl Default for PlaybackSettings {
 pub(super) struct Playback {
     pub origin: String,
     pub ttl_secs: u64,
-    /// Seconds to buffer before play; 0 means do not buffer.
-    pub prebuffer_secs: u8,
+    pub prebuffer: BufferChoice,
 }
 
 #[derive(Deserialize)]
 pub(super) struct SettingsInput {
     origin: String,
     ttl_minutes: String,
-    /// Optional so older forms and API clients that only send the first two
-    /// fields keep the saved value.
+    /// "auto" or seconds. Optional so older forms and API clients that only
+    /// send the first two fields keep the saved value.
     #[serde(default)]
     prebuffer_secs: Option<String>,
 }
 
 impl SettingsInput {
-    fn validate(&self, current: u8) -> Result<PlaybackSettings, String> {
+    fn validate(&self, current: BufferChoice) -> Result<PlaybackSettings, String> {
         let origin = match self.origin.trim() {
             "" => None,
             value => Some(parse_web_playback_origin(value)?),
@@ -72,22 +162,18 @@ impl SettingsInput {
             .ok()
             .filter(|value| (1..=MAX_MINUTES).contains(value))
             .ok_or_else(|| format!("Link lifetime must be between 1 and {MAX_MINUTES} minutes."))?;
-        let prebuffer_secs = match self.prebuffer_secs.as_deref().map(str::trim) {
+        let prebuffer = match self.prebuffer_secs.as_deref() {
             None => current,
-            Some(value) => value
-                .parse::<u8>()
-                .ok()
-                .filter(|value| *value <= MAX_PREBUFFER_SECS)
-                .ok_or_else(|| {
-                    format!(
-                        "Buffer before play must be between 0 and {MAX_PREBUFFER_SECS} seconds."
-                    )
-                })?,
+            Some(value) => BufferChoice::parse(value).ok_or_else(|| {
+                format!(
+                    "Buffer before play must be Auto or between 0 and {MAX_PREBUFFER_SECS} seconds."
+                )
+            })?,
         };
         Ok(PlaybackSettings {
             origin,
             ttl_minutes,
-            prebuffer_secs,
+            prebuffer,
         })
     }
 }
@@ -97,7 +183,7 @@ impl From<&PlaybackSettings> for SettingsInput {
         Self {
             origin: value.origin.clone().unwrap_or_default(),
             ttl_minutes: value.ttl_minutes.to_string(),
-            prebuffer_secs: Some(value.prebuffer_secs.to_string()),
+            prebuffer_secs: Some(value.prebuffer.value()),
         }
     }
 }
@@ -170,12 +256,12 @@ impl Settings {
         Playback {
             origin: origin.to_owned(),
             ttl_secs: u64::from(values.ttl_minutes) * 60,
-            prebuffer_secs: values.prebuffer_secs,
+            prebuffer: values.prebuffer,
         }
     }
 
-    pub async fn prebuffer_secs(&self) -> u8 {
-        self.values.lock().await.prebuffer_secs
+    pub async fn prebuffer(&self) -> BufferChoice {
+        self.values.lock().await.prebuffer
     }
 
     fn fallback_origin<'a>(&'a self, browser_origin: &'a str) -> &'a str {
@@ -212,7 +298,7 @@ async fn read_saved(store: Arc<dyn MetaStore>) -> Result<Option<PlaybackSettings
         .map(|bytes| {
             let saved = serde_json::from_slice::<PlaybackSettings>(&bytes)
                 .map_err(|error| error.to_string())?;
-            SettingsInput::from(&saved).validate(saved.prebuffer_secs)
+            SettingsInput::from(&saved).validate(saved.prebuffer)
         })
         .transpose()
 }
@@ -272,7 +358,7 @@ pub(super) async fn save(
     Extension(session): Extension<BrowserSession>,
     input: Result<Form<SettingsInput>, FormRejection>,
 ) -> Response {
-    let current = ui.settings.values.lock().await.prebuffer_secs;
+    let current = ui.settings.prebuffer().await;
     let (input, message, failed) = match input {
         Ok(Form(input)) => match input.validate(current) {
             Ok(values) => match ui.settings.update(values.clone()).await {
@@ -329,36 +415,68 @@ fn form(
         )
         .replace("{{origin}}", &views::escape(&input.origin))
         .replace("{{ttl}}", &views::escape(&input.ttl_minutes))
-        .replace("{{prebuffer_max}}", &MAX_PREBUFFER_SECS.to_string())
-        .replace(
-            "{{prebuffer_default}}",
-            &default_prebuffer_secs().to_string(),
-        )
         .replace(
             "{{ttl_default}}",
             &PlaybackSettings::default().ttl_minutes.to_string(),
         )
-        .replace("{{prebuffer}}", &prebuffer_value(input))
+        .replace("{{prebuffer_options}}", &prebuffer_options(input))
 }
 
-/// The slider's value: the submitted number when it is one (so a rejected form
-/// keeps it), else the default. Only digits ever reach the page's signal JSON.
-fn prebuffer_value(input: &SettingsInput) -> String {
-    input
+/// The select's options: Auto, Off and the fixed seconds, the submitted value
+/// selected (so a rejected form keeps it) or else the default. A saved value
+/// the list does not offer is listed too, so saving another field keeps it.
+fn prebuffer_options(input: &SettingsInput) -> String {
+    let selected = input
         .prebuffer_secs
         .as_deref()
-        .and_then(|value| value.trim().parse::<u8>().ok())
-        .unwrap_or_else(default_prebuffer_secs)
-        .to_string()
+        .and_then(BufferChoice::parse)
+        .unwrap_or(BufferChoice::Auto);
+    let mut choices = vec![BufferChoice::Auto, BufferChoice::Secs(0)];
+    choices.extend(PREBUFFER_CHOICES.map(BufferChoice::Secs));
+    if !choices.contains(&selected) {
+        choices.push(selected);
+        choices[2..].sort_by_key(|choice| match choice {
+            BufferChoice::Secs(secs) => *secs,
+            BufferChoice::Auto => 0,
+        });
+    }
+    choices
+        .into_iter()
+        .map(|choice| {
+            let label = match choice {
+                BufferChoice::Auto => "Auto".to_owned(),
+                BufferChoice::Secs(0) => "Off".to_owned(),
+                BufferChoice::Secs(secs) => format!("{secs} s"),
+            };
+            let mark = if choice == selected { " selected" } else { "" };
+            format!(
+                r#"<option value="{}"{mark}>{label}</option>"#,
+                choice.value()
+            )
+        })
+        .collect()
 }
 
 /// The project's public home, for links to its license and privacy notice.
 /// None until it is published; the About section then names them as text.
 const REPOSITORY_URL: Option<&str> = Some("https://github.com/lieranderl/seedpipe");
 
+/// An About row of the host's own text (its lines as it wrote them), or
+/// nothing when there is none.
+fn report_row(label: &str, text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    format!(
+        r#"
+  <dt class="text-base-content/75">{label}</dt><dd><pre class="max-h-80 overflow-auto whitespace-pre-wrap font-mono text-xs" translate="no">{}</pre></dd>"#,
+        views::escape(text)
+    )
+}
+
 /// The About section: this build, whether a newer one is out (with `update`,
-/// the daemon's check; `changeable` when Network & cache can turn it on) and
-/// the terms it ships under.
+/// the daemon's check; `changeable` when Network & cache can turn it on), the
+/// terms it ships under and where to donate.
 fn about(update: Option<&crate::update::UpdateCheck>, changeable: bool) -> String {
     use seedpipe_types::build;
     let value = |text: Option<&str>| match text {
@@ -376,13 +494,14 @@ fn about(update: Option<&crate::update::UpdateCheck>, changeable: bool) -> Strin
         ),
         None => format!(r#"<span translate="no">{}</span>"#, views::escape(label)),
     };
+    let now = crate::auth::unix_seconds().unwrap_or_default();
     format!(
         r#"<dl class="grid gap-x-6 gap-y-3 text-sm sm:grid-cols-[max-content_1fr]">
   <dt class="text-base-content/75">Version</dt><dd>{version}</dd>{updates}
   <dt class="text-base-content/75">Commit</dt><dd>{commit}</dd>
-  <dt class="text-base-content/75">Commit date</dt><dd>{date}</dd>
+  <dt class="text-base-content/75">Commit date</dt><dd>{date}</dd>{stops}{log}{previous}
   <dt class="text-base-content/75">License</dt><dd>{license}</dd>
-  <dt class="text-base-content/75">Privacy</dt><dd><span>The developers collect no personal data.</span> {privacy}</dd>
+  <dt class="text-base-content/75">Privacy</dt><dd><span>The developers collect no personal data.</span> {privacy}</dd>{donate}
 </dl>"#,
         version = value(Some(build::VERSION)),
         updates = update.map_or_else(String::new, |check| {
@@ -398,8 +517,18 @@ fn about(update: Option<&crate::update::UpdateCheck>, changeable: bool) -> Strin
         }),
         commit = value(build::COMMIT),
         date = value(build::DATE),
+        stops = report_row("Recent stops", &crate::recent::host_stops()),
+        log = report_row("Recent warnings", &crate::recent::this_run(now)),
+        previous = report_row("Previous run", &crate::recent::previous_run(now)),
         license = document("Apache-2.0", "LICENSE"),
         privacy = document("PRIVACY.md", "PRIVACY.md"),
+        donate = REPOSITORY_URL.map_or_else(String::new, |url| {
+            format!(
+                r#"
+  <dt class="text-base-content/75">Donate</dt><dd><span>seedpipe is free. Donations pay for development time and test devices.</span> <a class="link" href="{}#support-the-project" target="_blank" rel="noopener noreferrer">Ways to donate</a></dd>"#,
+                views::escape(url)
+            )
+        }),
     )
 }
 
@@ -495,6 +624,142 @@ fn access(ui: &Ui, persisted: bool) -> String {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    use super::{BufferChoice, PlaybackSettings, SettingsInput};
+
+    fn saved(json: serde_json::Value) -> BufferChoice {
+        serde_json::from_value::<PlaybackSettings>(json)
+            .unwrap()
+            .prebuffer
+    }
+
+    /// Records saved before Auto existed: the old default (which the form
+    /// always saved) becomes Auto, any other value stays fixed; new records
+    /// keep the choice, with the old default for older builds under Auto.
+    #[test]
+    fn saved_buffer_choices_migrate_to_auto() {
+        let old = |secs: Option<u8>| {
+            let mut record = json!({"origin": null, "ttl_minutes": 240});
+            if let Some(secs) = secs {
+                record["prebuffer_secs"] = json!(secs);
+            }
+            saved(record)
+        };
+        assert_eq!(old(None), BufferChoice::Auto);
+        assert_eq!(old(Some(10)), BufferChoice::Auto);
+        assert_eq!(old(Some(0)), BufferChoice::Secs(0));
+        assert_eq!(old(Some(25)), BufferChoice::Secs(25));
+        for choice in [
+            BufferChoice::Auto,
+            BufferChoice::Secs(0),
+            BufferChoice::Secs(10),
+            BufferChoice::Secs(45),
+        ] {
+            let settings = PlaybackSettings {
+                prebuffer: choice,
+                ..PlaybackSettings::default()
+            };
+            let record = serde_json::to_value(&settings).unwrap();
+            assert_eq!(record["prebuffer_auto"], choice == BufferChoice::Auto);
+            if choice == BufferChoice::Auto {
+                assert_eq!(record["prebuffer_secs"], 10);
+            }
+            assert_eq!(saved(record), choice);
+        }
+        assert_eq!(PlaybackSettings::default().prebuffer, BufferChoice::Auto);
+    }
+
+    /// The form takes "auto" or whole seconds up to 60, keeps the saved
+    /// choice when the field is missing, and lists Auto, Off and the fixed
+    /// seconds, plus an old value the list lacks.
+    #[test]
+    fn the_buffer_form_reads_and_lists_choices() {
+        let input = |value: Option<&str>| SettingsInput {
+            origin: String::new(),
+            ttl_minutes: "240".into(),
+            prebuffer_secs: value.map(str::to_owned),
+        };
+        let read = |value| {
+            input(value)
+                .validate(BufferChoice::Secs(30))
+                .map(|settings| settings.prebuffer)
+        };
+        assert_eq!(read(Some("auto")), Ok(BufferChoice::Auto));
+        assert_eq!(read(Some("AUTO")), Ok(BufferChoice::Auto));
+        assert_eq!(read(Some("0")), Ok(BufferChoice::Secs(0)));
+        assert_eq!(read(Some("15")), Ok(BufferChoice::Secs(15)));
+        assert_eq!(read(None), Ok(BufferChoice::Secs(30)));
+        for bad in ["61", "-5", "fast", ""] {
+            assert_eq!(
+                read(Some(bad)),
+                Err("Buffer before play must be Auto or between 0 and 60 seconds.".into())
+            );
+        }
+        assert_eq!(
+            BufferChoice::Auto.ask(),
+            Some(seedpipe_engine::BufferAsk::Auto)
+        );
+        assert_eq!(BufferChoice::Secs(0).ask(), None);
+        assert_eq!(
+            BufferChoice::Secs(5).ask(),
+            Some(seedpipe_engine::BufferAsk::Secs(5.0))
+        );
+
+        let options = super::prebuffer_options(&input(Some("auto")));
+        assert_eq!(
+            options,
+            concat!(
+                r#"<option value="auto" selected>Auto</option><option value="0">Off</option>"#,
+                r#"<option value="5">5 s</option><option value="10">10 s</option>"#,
+                r#"<option value="15">15 s</option><option value="20">20 s</option>"#,
+                r#"<option value="30">30 s</option><option value="45">45 s</option>"#,
+                r#"<option value="60">60 s</option>"#,
+            )
+        );
+        let ru = crate::i18n::html(&options);
+        assert!(ru.contains(">Авто<") && ru.contains(">Выкл.<") && ru.contains(">45 с<"));
+        let old = super::prebuffer_options(&input(Some("25")));
+        assert!(
+            old.contains(r#"<option value="20">20 s</option><option value="25" selected>25 s</option><option value="30">"#),
+            "{old}"
+        );
+        assert!(
+            super::prebuffer_options(&input(Some("0")))
+                .contains(r#"<option value="0" selected>Off</option>"#)
+        );
+    }
+
+    /// About ends with where to donate, in Russian too.
+    #[test]
+    fn about_links_to_the_ways_to_donate() {
+        let html = super::about(None, false);
+        assert!(
+            html.contains(
+                r#"href="https://github.com/lieranderl/seedpipe#support-the-project" target="_blank" rel="noopener noreferrer">Ways to donate</a>"#
+            ),
+            "{html}"
+        );
+        let ru = crate::i18n::html(&html);
+        assert!(
+            ru.contains(">Поддержать проект<")
+                && ru.contains("Пожертвования идут на время разработки")
+                && ru.contains(">Способы поддержать<"),
+            "{ru}"
+        );
+    }
+
+    /// A report row shows the host's text escaped under a label that reads in
+    /// Russian too, and there is no row without text.
+    #[test]
+    fn a_report_row_shows_the_hosts_text() {
+        assert_eq!(super::report_row("Recent stops", ""), "");
+        for label in ["Recent stops", "Recent warnings", "Previous run"] {
+            let row = super::report_row(label, "21:14 · <low memory>\n  lmk");
+            assert!(row.contains(label), "{row}");
+            assert!(row.contains("21:14 · &lt;low memory&gt;\n  lmk"), "{row}");
+            assert_eq!(crate::i18n::untranslated(&row, &[]), Vec::<String>::new());
+        }
+    }
 
     /// The About section's Updates row says what the check last found.
     #[test]

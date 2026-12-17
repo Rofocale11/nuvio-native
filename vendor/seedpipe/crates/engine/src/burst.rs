@@ -220,6 +220,9 @@ pub(crate) fn publish(counters: &TorrentCounters, demand: BurstDemand, now: Tick
     counters.burst_demand.store(ms, Ordering::Relaxed);
     let paced = demand.paced_cap.saturating_mul(2) | u64::from(demand.paced_grow);
     counters.burst_paced.store(paced, Ordering::Relaxed);
+    counters
+        .burst_asked
+        .store(demand.asked_cap, Ordering::Relaxed);
     counters.burst_demand_at.store(now, Ordering::Release);
 }
 
@@ -235,6 +238,7 @@ pub(crate) fn demand_of(counters: &TorrentCounters, now: Tick) -> BurstDemand {
         readahead_secs: ms.checked_sub(1).map(|ms| ms as f64 / 1e3),
         paced_cap: paced / 2,
         paced_grow: paced & 1 == 1,
+        asked_cap: counters.burst_asked.load(Ordering::Relaxed),
     }
 }
 

@@ -970,3 +970,50 @@ fn gate_stays_open_on_a_fast_link() {
     open_range(&mut h, 1, 1000 * PL, None);
     assert_eq!(wanted_end(&h, 1), 1016);
 }
+
+/// A prebuffer asked for more than its share holds it as far as the cap
+/// allows, and asks outright for the cap that would hold all of it
+/// (`asked_cap`), so the cache burst grows for the seconds the viewer chose.
+/// With no target it asks nothing.
+#[test]
+fn burst_demand_names_the_cap_a_prebuffer_needs() {
+    use crate::MediaHints;
+    use seedpipe_types::FileIdx;
+    let cfg = SchedConfig {
+        burst_need_room: 0,
+        ..SchedConfig::default()
+    };
+    let mut h = swarm(cfg, PL, &[5e6; 4]);
+    h.ev(Event::PrebufferOpen {
+        id: ReaderId(1),
+        file: FileIdx(0),
+        pos: 0,
+        hints: MediaHints {
+            bytes_per_sec: Some(8_000_000),
+            ..MediaHints::default()
+        },
+    });
+    let demand = |h: &mut H, dl: f64, cap: u64| {
+        let now = h.now;
+        h.s.rate_dl.force(dl, now);
+        h.ev(Event::CapChanged { bytes: cap });
+        h.s.burst_demand()
+    };
+    // No target: as before, nothing asked.
+    assert_eq!(demand(&mut h, 4e6, 64 * MIB), BurstDemand::NONE);
+    // 10 s at 8 MB/s: 80 MB, more than 64 MiB's share.
+    h.ev(Event::PrebufferTarget {
+        id: ReaderId(1),
+        bytes: 80_000_000,
+    });
+    let d = demand(&mut h, 4e6, 64 * MIB);
+    let need = d.asked_cap as f64 / MIB as f64;
+    assert!((95.0..110.0).contains(&need), "{need}");
+    // Asked outright, apart from what players ask: no growth gate applies.
+    assert_eq!((d.paced_cap, d.paced_grow), (0, false));
+    let held = h.s.readers[0].readahead;
+    assert!(held < 80_000_000 && held > 40 * MIB, "{held}");
+    // With the cap it named, it holds all of it.
+    demand(&mut h, 4e6, d.asked_cap);
+    assert!(h.s.readers[0].readahead >= 80_000_000);
+}

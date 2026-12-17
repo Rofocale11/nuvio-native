@@ -19,6 +19,7 @@ use std::{
     time::Duration,
 };
 
+use seedpipe_sched::{AutoBuffer, BufferAsk};
 use seedpipe_types::{Clock, FileIdx, ReaderId};
 
 use crate::{
@@ -26,10 +27,11 @@ use crate::{
     lock, reader::ReaderState,
 };
 
-/// Seconds of media a prebuffer warms when the caller has no preference.
+/// Seconds of media a fixed prebuffer warmed by default before Auto, and what
+/// Auto warms when the prober cannot read the file's media rate.
 pub const DEFAULT_PREBUFFER_SECS: f64 = 10.0;
 /// Media rate assumed before the container is probed (bytes/s).
-const DEFAULT_NEEDED: u64 = 1_000_000;
+pub(crate) const DEFAULT_NEEDED: u64 = 1_000_000;
 /// Smallest target (bytes), before the bounds of the window and the file.
 const MIN_TARGET: u64 = 1 << 20;
 /// Longest prebuffer asked for, in seconds of media.
@@ -54,8 +56,16 @@ pub struct PrebufferStatus {
     /// at least 1 MiB, at most what the scheduler protects for the reader and what
     /// is left of the file.
     pub target_bytes: u64,
-    /// `ready_bytes >= target_bytes`, or the rest of the file is ready.
+    /// `ready_bytes >= target_bytes`, with the target what was asked or all the
+    /// cache can hold of it (`memory_limited`).
     pub ready: bool,
+    /// What the caller asked for: `seconds` of media at the media rate (1 MB/s
+    /// while unknown), at least 1 MiB, at most the rest of the file.
+    pub asked_bytes: u64,
+    /// The target is below what was asked and the cache cannot grow any
+    /// further (it is at the cache burst's limit, or there is no burst): the
+    /// memory cache holds only `target_bytes` of it.
+    pub memory_limited: bool,
     pub health: StreamHealth,
     /// Media bitrate estimate (bytes/s), if known.
     pub needed_bps: Option<u64>,
@@ -64,13 +74,19 @@ pub struct PrebufferStatus {
     /// Time to reach the target at the current download rate (None when ready or
     /// nothing is arriving).
     pub eta: Option<Duration>,
+    /// The caller asked for Auto ([`BufferAsk::Auto`]).
+    pub auto: bool,
+    /// Seconds of media the session holds before it is ready: what was asked,
+    /// or Auto's choice from the media and download rates, which moves as they
+    /// do. None while Auto waits for the media rate (the container probe).
+    pub seconds: Option<f64>,
 }
 
 /// One session, kept by the torrent handle.
 pub(crate) struct Session {
     file: FileIdx,
     start: u64,
-    seconds: f64,
+    ask: BufferAsk,
     id: ReaderId,
     state: Arc<ReaderState>,
     /// The file's shared session (moved by every caller) or one of its own.
@@ -78,17 +94,17 @@ pub(crate) struct Session {
 }
 
 impl TorrentHandle {
-    /// Start warming `file` from `start` (file-relative) for `seconds` of media, or
-    /// refresh the session already warming it (moving its start and length to these).
-    /// Returns its progress. Each call (and each [`Self::prebuffer_status`]) extends
-    /// the lease (60 s by default).
+    /// Start warming `file` from `start` (file-relative) for `ask` (seconds of
+    /// media, or Auto), or refresh the session already warming it (moving its
+    /// start and length to these). Returns its progress. Each call (and each
+    /// [`Self::prebuffer_status`]) extends the lease (60 s by default).
     pub fn prebuffer(
         &self,
         file: FileIdx,
         start: u64,
-        seconds: f64,
+        ask: impl Into<BufferAsk>,
     ) -> Result<PrebufferStatus, EngineError> {
-        self.warm(file, start, seconds, Target::Shared)
+        self.warm(file, start, ask.into(), Target::Shared)
     }
 
     /// Open a session of the caller's own warming `file` from `start`: other
@@ -98,28 +114,28 @@ impl TorrentHandle {
         &self,
         file: FileIdx,
         start: u64,
-        seconds: f64,
+        ask: impl Into<BufferAsk>,
     ) -> Result<PrebufferStatus, EngineError> {
-        self.warm(file, start, seconds, Target::New)
+        self.warm(file, start, ask.into(), Target::New)
     }
 
-    /// Refresh session `id` of `file`, moving it to `start` and `seconds`.
+    /// Refresh session `id` of `file`, moving it to `start` and `ask`.
     /// [`EngineError::NotFound`] when no such session is live.
     pub fn prebuffer_refresh(
         &self,
         id: ReaderId,
         file: FileIdx,
         start: u64,
-        seconds: f64,
+        ask: impl Into<BufferAsk>,
     ) -> Result<PrebufferStatus, EngineError> {
-        self.warm(file, start, seconds, Target::Id(id))
+        self.warm(file, start, ask.into(), Target::Id(id))
     }
 
     fn warm(
         &self,
         file: FileIdx,
         start: u64,
-        seconds: f64,
+        ask: BufferAsk,
         target: Target,
     ) -> Result<PrebufferStatus, EngineError> {
         if let Some(refused) = self.inner.refusal() {
@@ -129,10 +145,10 @@ impl TorrentHandle {
         if start >= f.len {
             return Err(EngineError::BadRange);
         }
-        let seconds = if seconds.is_finite() && seconds >= 0.0 {
-            seconds.min(MAX_SECS)
-        } else {
-            DEFAULT_PREBUFFER_SECS
+        // A bad number of seconds is no preference: Auto.
+        let ask = match ask {
+            BufferAsk::Secs(s) if s.is_finite() && s >= 0.0 => BufferAsk::Secs(s.min(MAX_SECS)),
+            _ => BufferAsk::Auto,
         };
         let (offset, end) = (f.offset, f.offset + f.len);
         let now = self.inner.clock.now();
@@ -154,7 +170,8 @@ impl TorrentHandle {
             // Asked for again: a player that opened the file elsewhere earlier no
             // longer ends this session (a player that starts inside it still does).
             s.state.handoff_by.store(0, Ordering::Release);
-            s.seconds = seconds;
+            s.ask = ask;
+            store_ask(&s.state, ask);
             if s.start != start {
                 s.start = start;
                 let pos = offset + start;
@@ -182,6 +199,7 @@ impl TorrentHandle {
         let state = Arc::new(ReaderState::new(file, end, now, true));
         let pos = offset + start;
         state.pos.store(pos, Ordering::Release);
+        store_ask(&state, ask);
         state.lease_until.store(
             now.saturating_add(self.inner.prebuffer_lease),
             Ordering::Release,
@@ -213,7 +231,7 @@ impl TorrentHandle {
             stream = id.0,
             file = file.0,
             start,
-            seconds,
+            ?ask,
             "prebuffer started"
         );
         self.inner
@@ -224,7 +242,7 @@ impl TorrentHandle {
         let session = Session {
             file,
             start,
-            seconds,
+            ask,
             id,
             state,
             shared: matches!(target, Target::Shared),
@@ -311,10 +329,27 @@ impl TorrentHandle {
             0 => self.inner.min_window,
             w => w,
         };
-        let target = target_bytes(s.seconds, needed, window, len.saturating_sub(s.start));
+        let remaining = len.saturating_sub(s.start);
+        let probed = st.media_probed.load(Ordering::Relaxed);
+        let seconds = buffer_secs(s.ask, needed, download, probed);
+        // While Auto waits for the media rate, show the default's size.
+        let secs = seconds.unwrap_or(DEFAULT_PREBUFFER_SECS);
+        let target = target_bytes(secs, needed, window, remaining);
+        let asked = target_bytes(secs, needed, u64::MAX, remaining);
+        // Within a piece of what was asked counts as all of it: the window is
+        // planned in whole pieces.
+        let piece = meta.geometry.piece_len() as u64;
+        let short = target.saturating_add(piece) < asked;
+        let memory_limited = short
+            && self.inner.engine.upgrade().is_none_or(|engine| {
+                let burst = lock(&engine.burst).status(&engine.pool);
+                burst.cap >= burst.limit
+            });
         let from = offset + s.start;
         let ready_bytes = ready_from(&meta.geometry, &self.inner.shared(), from, from + target);
-        let ready = ready_bytes >= target;
+        // Ready once it holds what was asked, or all the cache can hold of it:
+        // while the cache may still grow toward it, the target is not final.
+        let ready = seconds.is_some() && ready_bytes >= target && (!short || memory_limited);
         let eta = (!ready && download > 0)
             .then(|| Duration::from_secs_f64((target - ready_bytes) as f64 / download as f64));
         PrebufferStatus {
@@ -325,11 +360,48 @@ impl TorrentHandle {
             ready_bytes,
             target_bytes: target,
             ready,
+            asked_bytes: asked,
+            memory_limited,
             health: st.health(),
             needed_bps: needed,
             download_bps: download,
             eta,
+            auto: s.ask == BufferAsk::Auto,
+            seconds,
         }
+    }
+}
+
+/// Tell the actor what was asked.
+fn store_ask(state: &ReaderState, ask: BufferAsk) {
+    let secs = match ask {
+        BufferAsk::Secs(s) => s,
+        BufferAsk::Auto => f64::NAN,
+    };
+    state
+        .prebuffer_secs
+        .store(secs.to_bits(), Ordering::Relaxed);
+}
+
+/// Seconds of media a prebuffer holds: what was asked, or Auto's choice from the
+/// media rate `needed` and the download rate (bytes/s). Auto without a media rate:
+/// None while the container is being probed (`probed` false), then
+/// [`DEFAULT_PREBUFFER_SECS`] (a container the prober cannot read). Auto is rounded
+/// up to whole seconds, so the scheduler's target moves only when it matters.
+pub(crate) fn buffer_secs(
+    ask: BufferAsk,
+    needed: Option<u64>,
+    download: u64,
+    probed: bool,
+) -> Option<f64> {
+    match ask {
+        BufferAsk::Secs(s) => Some(s),
+        BufferAsk::Auto => match needed {
+            Some(n) => AutoBuffer::default()
+                .secs(Some(n as f64), download as f64)
+                .map(f64::ceil),
+            None => probed.then_some(DEFAULT_PREBUFFER_SECS),
+        },
     }
 }
 
@@ -356,6 +428,30 @@ fn target_bytes(seconds: f64, needed: Option<u64>, window: u64, remaining: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_waits_for_the_probe_then_follows_the_rates() {
+        let auto = BufferAsk::Auto;
+        // Fixed seconds are what was asked, probe or not.
+        assert_eq!(buffer_secs(BufferAsk::Secs(7.5), None, 0, false), Some(7.5));
+        // Auto: not decided while the container is probed, then the default
+        // for a container the prober cannot read.
+        assert_eq!(buffer_secs(auto, None, 9_000_000, false), None);
+        assert_eq!(
+            buffer_secs(auto, None, 9_000_000, true),
+            Some(DEFAULT_PREBUFFER_SECS)
+        );
+        // A known rate: the rule, rounded up to whole seconds.
+        assert_eq!(
+            buffer_secs(auto, Some(8_000_000), 20_000_000, false),
+            Some(3.0)
+        );
+        assert_eq!(
+            buffer_secs(auto, Some(8_000_000), 5_000_000, true),
+            Some(18.0)
+        );
+        assert_eq!(buffer_secs(auto, Some(8_000_000), 0, true), Some(30.0));
+    }
 
     const MIB: u64 = 1 << 20;
 

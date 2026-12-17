@@ -115,6 +115,14 @@ pub enum Event {
         file: FileIdx,
         hints: MediaHints,
     },
+    /// How many bytes from its position prebuffer `id` is asked to hold: the
+    /// seconds the caller wants at the media rate. Its readahead takes up to
+    /// that much of its share, and the cache burst grows toward a cap that
+    /// holds it (`Reader::paced_need`). 0: no preference.
+    PrebufferTarget {
+        id: ReaderId,
+        bytes: u64,
+    },
     /// The player stopped pulling bytes (socket backpressure for a long time).
     ReaderPaused(ReaderId),
     ReaderClosed(ReaderId),
@@ -353,6 +361,18 @@ pub struct SchedConfig {
     pub depth_bdp_mult: f64,
     /// Slow start: keep doubling while the rate grew at least this much over one RTT.
     pub slow_start_growth: f64,
+    /// Slow start doubles a peer's depth only if it delivered this share of
+    /// the depth its requests went out under within one unqueued round trip,
+    /// `base_lat` (desktop and TV: 0.75); a peer that held that many and did
+    /// not, twice running, leaves slow start. Its first step only starts the
+    /// count, and the rate decides only once the depth is at its ceiling. The
+    /// rate estimate alone keeps "growing" for its first second whatever the
+    /// peer gives, so a 350 kB/s peer went from 8 to 64 blocks, three seconds
+    /// of the pieces next to the player's head. A peer is still doubled once
+    /// past the last depth it drained before that shows (the 350 kB/s peer
+    /// stops at 16 or 32). 0: the rate rule alone, and the first step doubles
+    /// unseen.
+    pub slow_start_drain: f64,
     /// RTT assumed for a peer before its first sample (timeouts, slow-start epochs).
     pub initial_rtt: Tick,
     /// Latency assumed for unsampled peers when no peer has a sample yet.
@@ -368,6 +388,28 @@ pub struct SchedConfig {
     pub slow_ratio: f64,
     /// Deadline slack a rel-slow peer needs to start a piece (desktop and TV: 2.0).
     pub slow_slack: f64,
+    /// The most of a piece the class fill's slow rule charges a peer with, in
+    /// bytes (desktop and TV: 1 MiB), or the blocks one fill hands it (its
+    /// depth at the snapshot) if that is more. Every holder fills the
+    /// earliest open piece, so a large piece is shared: at 4 MiB the
+    /// whole-piece cost (10 s for a 0.4 MB/s peer, 40 s at 16 MiB) kept most
+    /// peers out of a fast stream's readahead while the fast ones were
+    /// already at depth. Pieces up to this size are charged whole, as before.
+    /// Only with the relative rule on (`slow_ratio` finite). 0: always the
+    /// whole piece.
+    pub slow_share_bytes: u64,
+    /// A peer with no rate snapshot yet (just joined) is judged by the slow
+    /// rule as a rel-slow peer giving the second-best peer's rate over this
+    /// (desktop and TV: 8), once it holds its probe (`unknown_peer_critical`
+    /// requests, which are never held back: a peer kept off every piece
+    /// could not show a rate). Before, it was never held back, so each slow
+    /// newcomer took its slow-start depth (8 blocks, then 16) from the
+    /// earliest open piece and held the piece after the player's head for
+    /// seconds, until the head rescue moved the blocks. Its requests past the
+    /// probe now come from pieces due late enough for such a peer; one fast
+    /// enough shows it within a round trip and is judged by its own rate. No rule
+    /// while no peer has shown a rate (`top_rate` 0); 0 off.
+    pub unproven_ratio: f64,
     /// Head rescue: in each bulk or waiting reader's first this many partial
     /// critical pieces, a block whose only copy sits on a rel-slow peer is moved
     /// (unsent) or raced (on the wire) to a faster holder (desktop and TV: 2;
@@ -397,6 +439,12 @@ pub struct SchedConfig {
     /// Bytes/s at or above which a peer is never slow (desktop 2 MiB/s, TV
     /// 1 MiB/s).
     pub turnover_fast_enough: u64,
+    /// Nobody is slow for a reader that has this many seconds of its
+    /// consumption verified in a row ahead of it, or half its readahead extent
+    /// if that is less (desktop and TV: 10 s): a player that keeps up needs no
+    /// better peers, though it still reads as fast as the download allows. 0:
+    /// such a reader counts as throughput-bound too (legacy).
+    pub turnover_ahead_secs: f64,
     /// Sampled, unchoked peers needed before anyone is judged slow (desktop
     /// and TV: 8).
     pub turnover_min_peers: u32,
@@ -405,6 +453,12 @@ pub struct SchedConfig {
     pub turnover_max_share: f64,
     /// At most one slow drop per this long (desktop 2 s, TV 5 s).
     pub turnover_every: Tick,
+    /// A slow peer with no request live may go this soon after the last slow
+    /// drop instead (desktop and TV: 1 s): the fill gives it nothing, so its
+    /// drop takes nothing from the stream. At least `turnover_every` turns
+    /// this off, and with it the slow verdict on peers never kept at depth
+    /// (legacy: only a saturated rate is judged).
+    pub turnover_idle_every: Tick,
     /// Slow peers counted in `replaceable` (desktop 4, TV 3): the connector's
     /// replacement dials past the peer cap, which this mirrors.
     pub turnover_dials: u32,
@@ -594,11 +648,14 @@ impl Default for SchedConfig {
             depth_lat_pad: ticks::ms(50),
             depth_bdp_mult: 1.5,
             slow_start_growth: 1.25,
+            slow_start_drain: 0.75,
             initial_rtt: ticks::secs(1),
             default_lat: ticks::ms(100),
             eta_refresh: ticks::ms(100),
             slow_ratio: 2.0,
             slow_slack: 2.0,
+            slow_share_bytes: MIB,
+            unproven_ratio: 8.0,
             head_rescue_pieces: 2,
             rescue_retract: true,
             turnover_probation: ticks::secs(15),
@@ -606,9 +663,11 @@ impl Default for SchedConfig {
             turnover_slow_frac: 0.25,
             turnover_slow_floor: 256 * 1024,
             turnover_fast_enough: 2 * MIB,
+            turnover_ahead_secs: 10.0,
             turnover_min_peers: 8,
             turnover_max_share: 0.25,
             turnover_every: ticks::secs(2),
+            turnover_idle_every: ticks::secs(1),
             turnover_dials: 4,
             seed_bonus: 1.5,
             urgent_rearm: true,

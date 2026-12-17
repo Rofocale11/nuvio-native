@@ -816,7 +816,7 @@ build starts a watch party, so a release `plxnative` may leave the list out. The
 
 <!-- Fork Nuvio: this fork's torrent engine is seedpipe, vendored from upstream, which
 upstream's notice never mentions. This section records what replaced libsbengine.so. -->
-Torrent playback uses [seedpipe](https://github.com/lieranderl/seedpipe) 1.1.0
+Torrent playback uses [seedpipe](https://github.com/lieranderl/seedpipe) 1.2.1
 (Apache-2.0), vendored at `vendor/seedpipe` and linked into `plxnative` itself — there is
 no separate engine `.so` any more. The licence text is at `vendor/seedpipe/LICENSE` in the
 source tree. Seedpipe's own patched forks of three librqbit crates (bencode, DHT,

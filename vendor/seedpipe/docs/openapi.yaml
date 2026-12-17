@@ -791,7 +791,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/Play'}
         '400':
-          description: 'invalid-play-request: not a JSON object of these fields, negative prebuffer_seconds, wait_seconds above 120, or start_bytes past the file; invalid-torrent: not a magnet, info hash or http(s) link; invalid-playback-ttl.'
+          description: 'invalid-play-request: not a JSON object of these fields, prebuffer_seconds negative or neither a number nor "auto", wait_seconds above 120, or start_bytes past the file; invalid-torrent: not a magnet, info hash or http(s) link; invalid-playback-ttl.'
           content:
             application/problem+json:
               schema: {$ref: '#/components/schemas/Problem'}
@@ -1753,8 +1753,21 @@ components:
       additionalProperties: false
       properties:
         start_bytes: {$ref: '#/components/schemas/Count', default: 0, description: File-relative offset to warm from; must be below the file size.}
-        seconds: {type: number, minimum: 0, default: 10, description: Seconds of media to warm. Values above 600 are capped.}
+        seconds: {$ref: '#/components/schemas/BufferSeconds', description: 'Seconds of media to warm (values above 600 are capped), or auto. Default auto.'}
         new_session: {type: boolean, default: false, description: 'Open a session of the caller''s own, which other callers do not move (POST on the file''s prebuffer only).'}
+    BufferSeconds:
+      description: >-
+        How much media to load before playback: a number of seconds (0 or more), or
+        "auto" (any case). Auto waits just long enough for the connection: a few
+        seconds (3) when the download is clearly faster than the video, longer when
+        it is slower (up to 30, and never more than the memory cache holds), decided
+        again every second from the download rate and the media rate. While the
+        media rate is still being probed an Auto session is not ready; if the
+        container cannot be read, Auto holds 10 seconds.
+      default: auto
+      oneOf:
+        - {type: number, minimum: 0}
+        - {type: string, pattern: '^[Aa][Uu][Tt][Oo]$'}
     ResumeRequest:
       type: object
       additionalProperties: false
@@ -1775,7 +1788,7 @@ components:
         link: {type: string, description: 'BitTorrent v1 magnet, hexadecimal info hash, or http(s) URL of a .torrent file, which the server fetches (16 MiB, 20 s, 5 redirects; a redirect to a magnet is followed; only public addresses, on every hop, unless the daemon runs with serve --fetch-private).'}
         file: {type: integer, minimum: 0, maximum: 4294967295, description: Zero-based file index. Default the largest media file (by extension), else the largest file.}
         start_bytes: {$ref: '#/components/schemas/Count', description: 'File-relative offset to warm from. Default: the resume offset of an in-progress mark, else 0.'}
-        prebuffer_seconds: {type: number, minimum: 0, default: 10, description: Seconds of media to warm; 0 starts no session. Values above 600 are capped.}
+        prebuffer_seconds: {$ref: '#/components/schemas/BufferSeconds', description: 'Seconds of media to warm (values above 600 are capped), or auto; 0 starts no session. Default auto.'}
         ttl_seconds: {type: integer, minimum: 1, maximum: 43200, default: 14400, description: Lifetime of the signed URLs.}
         wait_seconds: {type: [integer, 'null'], minimum: 0, maximum: 120, default: 65, description: 'How long to wait for a new magnet''s metadata before answering 503 (null means the default); the wait ends as soon as it arrives. The default is 5 s past the metadata timeout, so a play that waits it out gets 504 metadata-timeout.'}
     Play:
@@ -1817,20 +1830,24 @@ components:
         stream or while there is too little to judge.
     Prebuffer:
       type: object
-      required: [session_id, shared, file_index, start_bytes, ready_bytes, target_bytes, percent, ready, health, needed_bytes_per_sec, download_bytes_per_sec, eta_ms]
+      required: [session_id, shared, file_index, start_bytes, ready_bytes, target_bytes, asked_bytes, memory_limited, percent, ready, health, needed_bytes_per_sec, download_bytes_per_sec, eta_ms, auto, seconds]
       properties:
         session_id: {$ref: '#/components/schemas/Count', description: 'The session''s id: its stream id in the torrent status, and the {session} of its own URL.'}
         shared: {type: boolean, description: 'Whether this is the file''s shared session (moved by every caller) rather than a caller''s own.'}
         file_index: {$ref: '#/components/schemas/Count'}
         start_bytes: {$ref: '#/components/schemas/Count', description: File-relative offset the session warms from.}
         ready_bytes: {$ref: '#/components/schemas/Count', description: Contiguous verified bytes from start_bytes, up to target_bytes.}
-        target_bytes: {$ref: '#/components/schemas/Count', description: Bytes to warm. At least 1 MiB unless the rest of the file is smaller and at most the readahead the server protects.}
+        target_bytes: {$ref: '#/components/schemas/Count', description: 'Bytes to warm. At least 1 MiB unless the rest of the file is smaller and at most the readahead the server protects; while the cache can still grow, the server grows it toward asked_bytes.'}
+        asked_bytes: {$ref: '#/components/schemas/Count', description: 'What was asked: seconds at the media rate (1 MB/s while unknown; 10 seconds while Auto waits for the media rate), at least 1 MiB, at most the rest of the file.'}
+        memory_limited: {type: boolean, description: 'target_bytes is below asked_bytes and the cache cannot grow any further: the memory cache holds only target_bytes of what was asked (target_bytes / needed_bytes_per_sec seconds).'}
         percent: {type: integer, minimum: 0, maximum: 100, description: 100 only once ready.}
         ready: {type: boolean}
         health: {$ref: '#/components/schemas/StreamHealth'}
         needed_bytes_per_sec: {type: [integer, 'null'], minimum: 0, description: Media bitrate estimate. Null until known.}
         download_bytes_per_sec: {$ref: '#/components/schemas/Count'}
         eta_ms: {type: [integer, 'null'], minimum: 0, description: Time to the target at the current download rate. Null when ready or nothing is arriving.}
+        auto: {type: boolean, description: The session was asked for auto.}
+        seconds: {type: [number, 'null'], minimum: 0, description: 'Seconds of media the session holds before it is ready: what was asked, or Auto''s current choice. Null while Auto waits for the media rate (the session is not ready then).'}
     Torrent:
       type: object
       required: [info_hash, name, size_bytes, category, asleep, loaded, peers, known_peers, connected_seeders, pieces_resident, pieces_total, streams, health, magnet_uri, added_at, download_bytes_per_sec, upload_bytes_per_sec, file_count]

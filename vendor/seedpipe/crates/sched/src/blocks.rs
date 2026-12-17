@@ -405,6 +405,10 @@ impl Scheduler {
                     pr.ss_depth = self.cfg.depth_start_blocks.max(1);
                     pr.ss_epoch_start = now;
                     pr.ss_epoch_rate = 0.0;
+                    pr.ss_epoch_blocks = pr.blocks_recv;
+                    pr.ss_epoch_live = pr.live;
+                    pr.ss_epoch_depth = pr.ss_depth;
+                    pr.ss_undrained = false;
                 }
                 unsnubbed = true;
             }

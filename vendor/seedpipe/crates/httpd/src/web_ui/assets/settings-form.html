@@ -1,5 +1,4 @@
 <form id="playback-settings" class="flex flex-col gap-4" method="post" action="/ui/settings"
-      data-signals="{_prebuffer: {{prebuffer}}}"
       data-indicator:_saving data-on:submit__prevent="@post('/ui/settings', {contentType: 'form', retryMaxCount: 0})">
   <div class="grid gap-x-6 gap-y-2 sm:grid-cols-2">
     <fieldset class="fieldset min-w-0">
@@ -19,12 +18,8 @@
     </fieldset>
     <fieldset class="fieldset min-w-0">
       <label class="fieldset-legend" for="settings-prebuffer-secs">Buffer before play <span class="badge badge-xs badge-success badge-soft">Live</span></label>
-      <div class="flex items-center gap-3">
-        <input id="settings-prebuffer-secs" name="prebuffer_secs" class="range range-primary range-sm flex-1" type="range" min="0" max="{{prebuffer_max}}" step="5"
-               value="{{prebuffer}}" data-bind="_prebuffer" aria-describedby="prebuffer-hint">
-        <output class="w-14 text-right font-medium" data-text="$_prebuffer + ' s'">{{prebuffer}} s</output>
-      </div>
-      <p id="prebuffer-hint" class="text-xs/normal text-base-content/72">How much video the console downloads before you start the player. 0 turns buffering off.<span class="block">Default: {{prebuffer_default}} s</span></p>
+      <select id="settings-prebuffer-secs" name="prebuffer_secs" class="select w-full" aria-describedby="prebuffer-hint">{{prebuffer_options}}</select>
+      <p id="prebuffer-hint" class="text-xs/normal text-base-content/72">How much video to load before the player opens. Auto waits just long enough for your connection: a few seconds when it is fast, longer when it is slow. Off starts at once but may pause early.<span class="block">Default: Auto</span></p>
     </fieldset>
   </div>
   <p class="text-sm text-base-content/75">{{hint}}</p>

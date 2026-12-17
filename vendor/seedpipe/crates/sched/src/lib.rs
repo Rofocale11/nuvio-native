@@ -28,6 +28,7 @@
 
 mod api;
 mod blocks;
+mod buffer;
 mod burst;
 mod dup;
 mod evict;
@@ -53,6 +54,7 @@ pub use api::{
     Command, DropReason, Event, MediaHints, PeerInfo, Poke, ReaderInfo, SchedConfig, SchedStats,
     StallCause, StreamError, Violation,
 };
+pub use buffer::{AutoBuffer, BufferAsk};
 pub use burst::{Burst, BurstConfig, BurstDemand, BurstState};
 use seedpipe_types::{
     BitSet, BlockKey, Gen, Geometry, PeerSlot, PieceIdx, ReaderId, SlabBudget, Tick,
@@ -399,6 +401,7 @@ impl Scheduler {
             Event::ReaderMoved { id, pos } => self.on_reader_moved(id, pos, now, out),
             Event::ReaderWaiting { id, piece } => self.on_reader_waiting(id, piece, now, out),
             Event::ReaderHints { file, hints } => self.on_reader_hints(file, hints, now, out),
+            Event::PrebufferTarget { id, bytes } => self.on_prebuffer_target(id, bytes, now, out),
             Event::ReaderPaused(id) => self.on_reader_paused(id, now, out),
             Event::ReaderClosed(id) => self.on_reader_closed(id, now, out),
             Event::Evicted(piece) => self.on_evicted(piece, budget),
@@ -460,8 +463,26 @@ impl Scheduler {
     /// file's first open does at once.
     pub fn burst_demand(&self) -> BurstDemand {
         let now = self.now;
+        let asking_now = |r: &Reader| {
+            r.st == RState::Open
+                && (self.cfg.burst_min_run == 0
+                    || r.seeked_at
+                        .is_none_or(|t| now.saturating_sub(t) >= self.cfg.burst_min_run))
+        };
+        // A prebuffer asks whatever the download limit: it waits on memory,
+        // not on the link.
+        let asked_cap = self
+            .readers
+            .iter()
+            .filter(|r| r.prebuffer && asking_now(r))
+            .map(|r| r.paced_need)
+            .max()
+            .unwrap_or(0);
         if self.link_bound {
-            return BurstDemand::NONE;
+            return BurstDemand {
+                asked_cap,
+                ..BurstDemand::NONE
+            };
         }
         let room = self.cfg.burst_need_room == 0
             || now.saturating_sub(self.room_at) <= self.cfg.burst_need_room;
@@ -478,17 +499,22 @@ impl Scheduler {
             .filter(|r| room && r.bulk)
             .map(|r| r.readahead as f64 / r.window_rate(dl, now))
             .reduce(f64::min);
-        let paced_cap = asking().map(|r| r.paced_need).max().unwrap_or(0);
+        let paced_cap = asking()
+            .filter(|r| !r.prebuffer)
+            .map(|r| r.paced_need)
+            .max()
+            .unwrap_or(0);
         let consumed: f64 = self
             .readers
             .iter()
-            .filter(|r| r.st == RState::Open)
+            .filter(|r| r.st == RState::Open && !r.prebuffer)
             .map(|r| r.window_rate(dl, now))
             .sum();
         BurstDemand {
             readahead_secs,
             paced_cap,
             paced_grow: room && paced_cap > 0 && dl >= self.cfg.burst_paced_ratio * consumed,
+            asked_cap,
         }
     }
 

@@ -71,6 +71,11 @@ pub struct BurstDemand {
     /// The swarm supplies clearly more than the readers consume: the cap may
     /// grow toward `paced_cap`.
     pub paced_grow: bool,
+    /// The cap a prebuffer asks for outright, to hold the seconds its caller
+    /// chose (0: none). The cap goes there at once, within the limit, with
+    /// none of the growth gates: the caller asked for exactly this much, and
+    /// the player is waiting on it. Held like `paced_cap`.
+    pub asked_cap: u64,
 }
 
 impl BurstDemand {
@@ -79,6 +84,7 @@ impl BurstDemand {
         readahead_secs: None,
         paced_cap: 0,
         paced_grow: false,
+        asked_cap: 0,
     };
 
     pub fn bound(&self) -> bool {
@@ -102,6 +108,7 @@ impl BurstDemand {
             readahead_secs,
             paced_cap: self.paced_cap.max(other.paced_cap),
             paced_grow,
+            asked_cap: self.asked_cap.max(other.asked_cap),
         }
     }
 }
@@ -209,7 +216,7 @@ impl Burst {
     /// One decision at `now`: the readers' `demand`, the cap in effect (`cap`)
     /// and the memory charged against it (`used`). Returns the cap wanted now.
     pub fn tick(&mut self, now: Tick, demand: BurstDemand, cap: u64, used: u64) -> u64 {
-        let paced = demand.paced_cap > self.base;
+        let paced = demand.paced_cap.max(demand.asked_cap) > self.base;
         if demand.bound() {
             self.last_bound = Some(now);
         }
@@ -230,10 +237,14 @@ impl Burst {
         } else if !bulk_recent && paced {
             // Only a paced reader holds the burst: down to what it needs, once
             // the cap is well above that.
-            let need = slabs_up(demand.paced_cap);
+            let need = slabs_up(demand.paced_cap.max(demand.asked_cap));
             if self.target > need.saturating_add(need / 4) {
                 self.target = need.max(self.base);
             }
+        }
+        if demand.asked_cap > self.target && self.target < self.limit {
+            self.target = slabs_up(demand.asked_cap).min(self.limit);
+            self.last_step = Some(now);
         }
         if (bulk_wants || paced_wants)
             && self.target < self.limit
@@ -284,6 +295,7 @@ mod tests {
             readahead_secs: None,
             paced_cap: cap,
             paced_grow: true,
+            asked_cap: 0,
         }
     }
 
@@ -415,6 +427,33 @@ mod tests {
         assert_eq!(b.target(), 160 * MIB, "lowered by shrinking, not at once");
         b.set_limit(128 * MIB);
         assert_eq!(b.target(), 128 * MIB);
+    }
+
+    /// A prebuffer's cap is taken at once, past every growth gate (an
+    /// unfilled cache, the step pace), up to the limit, and held while asked.
+    #[test]
+    fn an_asked_cap_is_taken_at_once_up_to_the_limit() {
+        let mut b = Burst::new(BurstConfig::default(), 64 * MIB);
+        b.set_limit(128 * MIB);
+        let ask = |cap| BurstDemand {
+            asked_cap: cap,
+            ..BurstDemand::NONE
+        };
+        // Half the cache in use: a player would not grow it yet.
+        assert_eq!(b.tick(0, ask(100 * MIB), 64 * MIB, 32 * MIB), 100 * MIB);
+        // More than the limit: the limit.
+        assert_eq!(
+            b.tick(ticks::ms(1), ask(500 * MIB), 100 * MIB, 32 * MIB),
+            128 * MIB
+        );
+        // Held while asked, back to the base once nobody asks.
+        let t = ticks::secs(5);
+        assert_eq!(b.tick(t, ask(500 * MIB), 128 * MIB, 32 * MIB), 128 * MIB);
+        let later = t + BurstConfig::default().shrink_after + 1;
+        assert_eq!(
+            b.tick(later, BurstDemand::NONE, 128 * MIB, 32 * MIB),
+            64 * MIB
+        );
     }
 
     #[test]
