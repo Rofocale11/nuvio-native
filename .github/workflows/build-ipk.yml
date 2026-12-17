@@ -100,7 +100,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust-modules/target-release
-          # Fork Nuvio: the v2 namespace drops pre-fix target trees whose build-script
+          # The v2 namespace drops pre-fix target trees whose build-script
           # fingerprints kept ring's unmapped `.S` objects across a CFLAGS-remap change.
           key: rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-modules/Cargo.lock', 'rust-modules/.cargo/config.toml', 'Makefile') }}
           restore-keys: |
@@ -117,7 +117,7 @@ jobs:
             vendor/ffmpeg-build
           key: ffmpeg-${{ runner.arch }}-${{ hashFiles('ci/build-ffmpeg.sh') }}
 
-      # Fork Nuvio: no C torrent engine build any more — seedpipe is linked into the
+      # no C torrent engine build any more — seedpipe is linked into the
       # binary (vendor/seedpipe), so there is no libsbengine.so to cache, build or stage.
       - name: Build the IPK
         shell: bash
@@ -147,7 +147,7 @@ jobs:
         run: python3 ci/check-package.py
 
       - name: The package carries no retired C engine
-        # Fork Nuvio: seedpipe is compiled into the binary; a staged libsbengine.so would
+        # seedpipe is compiled into the binary; a staged libsbengine.so would
         # be dead payload from a stale build tree, so its presence fails the job.
         run: |
           set -euo pipefail

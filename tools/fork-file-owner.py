@@ -13,6 +13,7 @@ Refresh the bookmark first (`git fetch upstream`) when the printed date is old.
 import argparse
 import pathlib
 import subprocess
+import sys
 
 
 MARKER = "Fork Nuvio:"
@@ -24,6 +25,10 @@ def git(*args):
 
 def normalize(path):
     return str(pathlib.PurePosixPath(path))
+
+
+def upstream_available():
+    return git("rev-parse", "--verify", "--quiet", "upstream/main^{commit}").returncode == 0
 
 
 def upstream_has(path):
@@ -40,20 +45,28 @@ def ref_line():
     return f"upstream/main = {short} ({date}) — refresh with `git fetch upstream` if stale"
 
 
+def tracked_files():
+    """Every path git would commit here: tracked files plus untracked non-ignored ones."""
+    out = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        capture_output=True, check=True,
+    )
+    return [normalize(p) for p in out.stdout.decode().split("\0") if p]
+
+
 def audit():
-    files = subprocess.run(
-        ["rg", "-l", MARKER, "."], capture_output=True, text=True
-    ).stdout.split()
     # Docs and JSON carry prose ABOUT the convention, not markers on edits.
     wrong = []
-    for raw in files:
-        path = normalize(raw)
+    for path in tracked_files():
         if path.startswith("docs/") or path.endswith(".json"):
             continue  # prose ABOUT the convention, not markers on edits
-        if path == "tools/fork-file-owner.py":
-            continue  # this tool holds the marker string as data, not on an edit
-        if not upstream_has(path):
-            n = pathlib.Path(path).read_text().count(MARKER)
+        if path in ("tools/fork-file-owner.py", "ci/test_fork_file_owner.py"):
+            continue  # these hold the marker string as data (and plant it), not on an edit
+        try:
+            n = pathlib.Path(path).read_text(errors="replace").count(MARKER)
+        except OSError:
+            continue
+        if n and not upstream_has(path):
             wrong.append((path, n))
     if not wrong:
         print("No misplaced markers: every marker in code is on an upstream-owned path.")
@@ -71,6 +84,13 @@ def main():
         "--audit", action="store_true", help="list fork-only files that carry the marker"
     )
     args = ap.parse_args()
+    if not upstream_available():
+        print(
+            "no upstream/main ref in this repository: run `git fetch upstream main` to "
+            "classify paths against the live upstream tree",
+            file=sys.stderr,
+        )
+        return 2
     print(ref_line())
     if args.audit:
         return audit()
@@ -78,10 +98,9 @@ def main():
         ap.error("give at least one path, or --audit")
     for path in args.paths:
         p = normalize(path)
-        label = "upstream-owned" if upstream_has(p) else "fork-only"
-        print(f"{label:15} {p}")
+        print(f"{'upstream-owned' if upstream_has(p) else 'fork-only':15} {p}")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

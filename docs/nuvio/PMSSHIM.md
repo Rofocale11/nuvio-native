@@ -55,7 +55,7 @@ The shim is the adapter that lets the unchanged client talk to that world. It ha
 
 The shim is **not** a Plex Media Server, a plex.tv service or a transcoder. It publishes upstream's
 wire identifiers unchanged (`X-Plex-*`, `ratingKey`, PMS routes, `plx_plex::plex::identity::PRODUCT`);
-rebranding never changes a byte on the wire (`docs/nuvio/AGENTS.md:13-22`).
+rebranding never changes a byte on the wire (`docs/nuvio/AGENTS.md`, "Brand and attribution").
 
 ## 2. Boot, address and lifecycle
 
@@ -209,8 +209,9 @@ sign-out alone.
 
 Normal boots keep the **Account** authority so a stored Nuvio sign-in seats a profile
 (`boot.rs:609-621`, `:1222-1225`, `:1275-1280`); only synthetic boots take the dev-PMS identity path
-to Home with nobody seated (`boot.rs:1217-1221`, `:1280-1317`). `docs/nuvio/AGENTS.md:87` is true for
-normal boots; synthetic boots are the deliberate exception (`nuvio_debug.rs:28-39`).
+to Home with nobody seated (`boot.rs:1217-1221`, `:1280-1317`). The ordinary-boot rule in
+`docs/nuvio/AGENTS.md` ("Verification and device work") holds for normal boots; synthetic boots
+are the deliberate exception (`nuvio_debug.rs:28-39`).
 
 ## 5. Catalogs, sections, hubs and search
 
@@ -702,7 +703,7 @@ their suites directly from `rust-modules/` — `cargo test --lib -p plx_pmsshim`
 `-p plx_nuvio_store` (with `PATH` set to the cargo bin; the pinned toolchain in
 `rust-modules/rust-toolchain.toml` applies) — plus
 `make check-nodef` for the shipping feature set; an ARM `make` is required before claiming the target
-still builds (`docs/nuvio/AGENTS.md:81-90`). The two ignored engine tests need a loopback seeder fixture (see `TORRENT-ENGINE.md` §8).
+still builds (`docs/nuvio/AGENTS.md`, "Verification and device work"). The two ignored engine tests need a loopback seeder fixture (see `TORRENT-ENGINE.md` §8).
 Device results belong to the owner and are recorded in
 `VALIDATION.md`, `MERGE-AUDIT.md` and `HANDOFF.md`; this document does not add a device claim.
 

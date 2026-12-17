@@ -479,3 +479,8 @@ python3 ci/nuvio_homebrew.py --selftest
 # Antigravity lifecycle hooks bridge (.agents/hooks.json -> .claude/hooks/agy-hook-bridge.py): schema, PreToolUse
 # guards, PostToolUse release-config-check / disk-low-notify / tv-lock-notify forwarding, and PreInvocation drain.
 python3 .claude/hooks/agy-hook-bridge-test.py
+# Fork Nuvio: the `Fork Nuvio:` placement rule (docs/nuvio/AGENTS.md, "Mark upstream files you touch") was prose
+# with a checker nobody ran. `tools/fork-file-owner.py --audit` fails when a fork-only path carries a marker it
+# cannot need; the cases run against throwaway repositories, and the real-tree audit skips where this checkout
+# has no `upstream/main` ref (CI checks out only the fork).
+python3 ci/test_fork_file_owner.py

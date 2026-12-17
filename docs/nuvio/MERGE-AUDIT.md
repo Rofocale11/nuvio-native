@@ -1423,3 +1423,20 @@ thresholds: `PLAYBACK.md` (Subtitles).
   headers GPL-3.0-or-later, copyright 2017 kaegi, shipping), `THIRD-PARTY-NOTICES.md` (§2.4 GPL
   group alongside the generated tables), `ci/list-caps.ini` (the `ass_time_ms` timestamp-digit
   section, class `not-a-list`).
+
+## Post-merge fork work: instruction-surface hygiene
+
+Two upstream-owned instruction surfaces change, each carrying a `Fork Nuvio:` marker:
+`AGENTS.md` gains a one-line HTML-comment pointer to `docs/nuvio/AGENTS.md` at the top, because
+root `AGENTS.md` is what the harnesses auto-load (via `CLAUDE.md`) and the fork override was not
+referenced from anything they read; `ci/check-python-steps.txt` names the new gate below. The gate
+itself is fork-owned: `ci/test_fork_file_owner.py` runs `tools/fork-file-owner.py --audit` (the
+`Fork Nuvio:` placement rule was prose with a checker nobody ran) on throwaway repositories and,
+where this checkout has an `upstream/main` ref, on the real tree; the tool now enumerates tracked
+and untracked non-ignored files instead of shelling out to `rg`, and refuses with exit 2 when no
+`upstream/main` ref exists rather than flagging every marker. The wider scan immediately caught
+three misplaced markers in fork-only `.github/workflows/build-ipk.yml`, which `rg` had skipped as
+hidden; they are plain why-comments now. `docs/nuvio/AGENTS.md` drops its
+repeated `make check` loop bullet, its restated root TV-lock sentence and the duplicated
+`check-scenes` detail (pointing at the Makefile target and scene file instead); `PMSSHIM.md`
+cites `docs/nuvio/AGENTS.md` by section name instead of line numbers that the prune moves.

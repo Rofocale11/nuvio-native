@@ -1,5 +1,5 @@
-//! Fork Nuvio: automatic timing alignment for addon (sidecar) subtitles against the file's own
-//! embedded text subtitle cues.
+//! Automatic timing alignment for addon (sidecar) subtitles against the file's own embedded text
+//! subtitle cues.
 //!
 //! The lowest-cost design: the main demuxer already reads every embedded text subtitle track while
 //! the film plays (`ff_subs` observes every text track, selected or not), so those cue timespans

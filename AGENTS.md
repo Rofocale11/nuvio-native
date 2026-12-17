@@ -1,3 +1,5 @@
+<!-- Fork Nuvio: this file is upstream PlxNative guidance. Before changing anything in this checkout read `docs/nuvio/AGENTS.md`, which overrides everything below where the two disagree. -->
+
 # Project instructions
 
 ## Project

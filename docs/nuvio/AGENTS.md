@@ -83,19 +83,13 @@ limits.
 
 ## Verification and device work
 
-- **Do not run `make check` per slice.** Iterate with focused evidence only: `cargo test -p <crate> --lib <filter>`, `make test-crate`, `make test-hostsim`, `make check-nodef` when the shipping feature set matters, `python3 ci/check-module-layers.py`, `python3 ci/check-list-caps.py`, and `make check-scenes` for anything that moves a screen the fork's scene inventory pins; run the ARM `make` only when the cross-build itself is the question. Run `make check` only when the owner explicitly says to push. Never run it per slice or off a commit approval.
+- **Do not run `make check` per slice.** Iterate with focused evidence only: `cargo test -p <crate> --lib <filter>`, `make test-crate`, `make test-hostsim`, `make check-nodef` when the shipping feature set matters, `python3 ci/check-module-layers.py`, `python3 ci/check-list-caps.py`, and `make check-scenes` for anything that moves a screen the fork's scene inventory pins; after Rust edits also run `make check-nodef`. Run the ARM `make` only when the cross-build itself is the question, and it is required before claiming the target still builds. Run `make check` only when the owner explicitly says to push. Never run it per slice or off a commit approval.
 - **`make check-scenes` is its own target, never a branch of `make check`.** It builds the
-  `sim,devtriggers` simulator and drives it, which is not what the host unit gate is for. It runs
-  `tests/nuvio-fork-scenes.json` through `tools/nuvio-sim-scenes.py --gate`, which selects the
-  behavior scenes whose pass evidence is a log line or an a11y id and deliberately excludes the
-  three things the tree cannot decide on its own: the optional host torrent engine, the downloaded
-  fixture MP4, and every fps/loop floor (those measure the machine). CI runs the same target from
-  the macOS simulator job, which already builds that binary; no Linux `make check-*` target does.
-  Adding a scene is still adding it to the file; a scene that needs the engine or media is a hand
-  run and a release-audit number, not a gate.
+  `sim,devtriggers` simulator and drives `tests/nuvio-fork-scenes.json` through
+  `tools/nuvio-sim-scenes.py --gate`; CI runs the same target from the macOS simulator job. The
+  Makefile target and the scene file say what `--gate` selects and why; a scene that needs the
+  engine or media is a hand run and a release-audit number, not a gate.
 - **Before answering anything about upstream state, read the live remote, not the local tracking ref.** `upstream` is `main` at https://github.com/plxnative/plx-native, and `upstream/main` here is only a snapshot that goes stale between fetches; reading it has produced confident but wrong "nothing to merge" answers. Run `git ls-remote upstream refs/heads/main` for the current head (or `git fetch upstream main` to refresh the ref), take the last-merged upstream point from `docs/nuvio/MERGE-AUDIT.md`, measure the real delta with `git rev-list --count <last-merged-point>..upstream/main`, and classify the changed paths with `python3 tools/fork-file-owner.py <paths>` before characterising a merge. Never put a commit hash or a dated snapshot into a standing rule — it is stale the next day.
-- Prefer focused host gates over repeated full `make check` loops. After Rust edits also run
-  `make check-nodef`; an ARM cross-build is required before claiming the target still builds.
 - **The default agent host loop is `nuviolive`, not upstream's mock and not the TV.** Load the
   `nuvio-sim-loop` skill (or read `SIM-LOOP.md`) first: `make sim-nuvio` (or `make sim-nuvio-linux`) once, then
   `python3 tools/nuvio-sim.py --shot home`. It boots the real app with real public addons and the
@@ -112,12 +106,11 @@ limits.
   interactive session (explicit override 2026-11-27). This is the permission the device verbs need. It does **not**
   extend to the stable install, to any deploy, or to `PLX_TV_IN_USE_OK=1` — those still need the
   owner in that session. `ARM_PROFILE=release` only for a graded timing scene.
-- The owner tests the TV, and only with explicit permission in the session. Acquire the TV lock for
-  any device command; release it immediately after. Never boot with a real account for screenshots.
-  Upstream's `--guest`/mock cannot do this on this fork: the in-process shim short-circuits its
-  identity and an **ordinary** boot needs a stored Nuvio sign-in to reach Home (`PMSSHIM.md` §4).
-  A synthetic boot is the deliberate exception. Playback is the only remaining device need and is
-  already verified; a simulator result is never a device claim.
+- The owner tests the TV, and only with explicit permission in the session. Never boot with a real
+  account for screenshots. Upstream's `--guest`/mock cannot do this on this fork: the in-process
+  shim short-circuits its identity and an **ordinary** boot needs a stored Nuvio sign-in to reach
+  Home (`PMSSHIM.md` §4). A synthetic boot is the deliberate exception. Playback is the only
+  remaining device need and is already verified; a simulator result is never a device claim.
 ## Commit and push
 
 - The product branch is `nuvio-native`; fork product work lands there by owner-approved pushes. No GitHub PRs for fork product work. `main` is a pristine reference only: never work on it or push product changes to it, and never use stale local/`origin` `main` as upstream truth — upstream state comes from the live `upstream` remote.
