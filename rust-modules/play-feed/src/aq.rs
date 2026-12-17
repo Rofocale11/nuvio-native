@@ -434,9 +434,9 @@ pub fn aq_set_eof(q: *mut AuQueue) {
 }
 
 /// Signal that the producer has stopped pushing AUs WITHOUT reaching true media EOF (e.g. a
-/// route handoff, an abort, or a transport failure). [`aq_producer_done`] becomes `true`, while
-/// [`aq_pop`] keeps `*eof_out = 0` so the feed pump does not push a spurious Starfish EOS that
-/// would end playback mid-transition.
+/// route handoff such as Auto Original -> HLS or HLS -> Original, an abort, or a transport
+/// failure). [`aq_producer_done`] becomes `true`, while [`aq_pop`] keeps `*eof_out = 0` so the
+/// feed pump does not push a spurious Starfish EOS that would end playback mid-transition.
 pub fn aq_set_stopped(q: *mut AuQueue) {
     if q.is_null() {
         return;
@@ -1111,5 +1111,29 @@ mod tests {
         assert_eq!(waiting.join().unwrap(), -1);
         aq_destroy(ap);
         aq_destroy(vp);
+    }
+
+    /// Issue #1746: a producer that stopped for a route handoff (Original -> HLS or HLS -> Original)
+    /// is done (`aq_producer_done == true`), but `aq_pop` must NOT report true media EOF (`eof_out == 0`).
+    #[test]
+    fn stopped_producer_is_done_without_signaling_eof() {
+        let mut q = aq_new(4096);
+        let qp = &mut *q as *mut AuQueue;
+        let au = [0xabu8; 16];
+        assert_eq!(aq_push(qp, au.as_ptr(), au.len() as c_int, 100, 1, 1), 0);
+        assert!(!aq_producer_done(qp));
+        aq_set_stopped(qp);
+        assert!(aq_producer_done(qp), "stopped producer must report producer_done");
+
+        let mut eof: c_int = -1;
+        let n = aq_pop(qp, &mut eof);
+        assert!(!n.is_null());
+        assert_eq!(eof, 0, "queued AU still present");
+        unsafe { libc::free(n as *mut c_void) };
+
+        let n = aq_pop(qp, &mut eof);
+        assert!(n.is_null(), "queue is now drained");
+        assert_eq!(eof, 0, "stopped producer must not signal true EOF on drain");
+        aq_destroy(qp);
     }
 }

@@ -7305,7 +7305,7 @@ fn hls_demux(
     hs: *mut HttpStream,
     transport: DemuxTransport,
     session: &mut dyn DemuxSession,
-) -> Result<(), HlsExit> {
+) -> Result<bool, HlsExit> {
     // The change detector is process-global, so a second playback of the same stream would
     // otherwise log nothing at all. Cleared here rather than on teardown: this is the one place
     // that runs exactly once per HLS demux, whatever ended the previous one.
@@ -7382,8 +7382,8 @@ fn hls_demux(
         };
         match adaptive_session.drive_round(off, &mut physical) {
             plx_playback_contract::adaptive::AdaptiveProgress::Continue => continue,
-            plx_playback_contract::adaptive::AdaptiveProgress::Ended
-            | plx_playback_contract::adaptive::AdaptiveProgress::OriginalPublished => break,
+            plx_playback_contract::adaptive::AdaptiveProgress::Ended => return Ok(true),
+            plx_playback_contract::adaptive::AdaptiveProgress::OriginalPublished => return Ok(false),
             plx_playback_contract::adaptive::AdaptiveProgress::Aborted =>
                 return Err(HlsExit::Aborted),
             plx_playback_contract::adaptive::AdaptiveProgress::PhysicalFailure(error) =>
@@ -7392,7 +7392,7 @@ fn hls_demux(
                 return Err(HlsExit::Failed(message)),
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Whether a demux exit that published no access unit is a playback failure — the ONE rule both
@@ -7962,7 +7962,7 @@ pub fn demux(
             hls_demux(off, &origin, &path, &acodec, abr, aq_p, aqa_p, hs_p, transport, session.as_mut())
         }));
         match outcome {
-            Ok(Ok(())) | Ok(Err(HlsExit::Aborted)) => {}
+            Ok(Ok(_)) | Ok(Err(HlsExit::Aborted)) => {}
             Ok(Err(HlsExit::Failed(why))) => {
                 session.media().record(&format!("hls: demux failed: {why}"));
                 for effect in hls_failure_effects(why, PUSHED_ANY.load(Ordering::Relaxed)) {
@@ -7990,6 +7990,9 @@ pub fn demux(
             Err(_) => {
                 session.media().record("hls: demux panicked");
                 session.media().publish(DemuxEffect::FailFault(DemuxFault::DemuxPanicked));
+                if PUSHED_ANY.load(Ordering::Relaxed) {
+                    session.media().publish(DemuxEffect::IoFailed);
+                }
             }
         }
         if unproductive_exit_failed(PUSHED_ANY.load(Ordering::Relaxed), unsafe {
@@ -7997,8 +8000,13 @@ pub fn demux(
         }) {
             session.media().publish(DemuxEffect::FailFault(DemuxFault::NoAccessUnits));
         }
-        crate::aq::aq_set_eof(aq_p);
-        crate::aq::aq_set_eof(aqa_p);
+        if matches!(outcome, Ok(Ok(true))) {
+            crate::aq::aq_set_eof(aq_p);
+            crate::aq::aq_set_eof(aqa_p);
+        } else {
+            crate::aq::aq_set_stopped(aq_p);
+            crate::aq::aq_set_stopped(aqa_p);
+        }
         session.media().record("hls: segmented demux ended");
         return;
     }
@@ -8093,6 +8101,7 @@ pub fn demux(
     // libavformat may have left broken, and a one-off leak on a path that is meant never to run is
     // cheaper than a segfault. The session ends here either way.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut reached_eof = false;
         // Run-once breakable block, NOT a retry loop: every `break` below is an early exit to the
         // EOF/cleanup tail after it. It used to be a real loop that reopened the whole
         // AVFormatContext on a fresh URL, which is how a direct-play seek was supposed to reach its
@@ -8955,7 +8964,7 @@ pub fn demux(
                         // Genuine end of stream, teardown, or an unrecovered I/O error published by
                         // `frame_read_failed`. NOT an app seek — that is serviced at the top of this
                         // loop and never surfaces as a read error.
-                        let reached_eof = !state.io_failed && !crate::aq::aq_is_aborted(aq_p);
+                        reached_eof = !state.io_failed && !crate::aq::aq_is_aborted(aq_p);
                         if let Some((au_pts, au)) = pcm_batch.as_mut().and_then(|b| b.take()) {
                             crate::aq::aq_push_gated(
                                 aqa_p, au.as_ptr(), au.len() as c_int, au_pts, 1, 2, audio_push_gate(aq_p, headroom.video_reach_ns()),
@@ -9170,6 +9179,9 @@ pub fn demux(
                         );
                         av_packet_unref(pkt);
                         if pushed != 0 {
+                            if !crate::aq::aq_is_aborted(aq_p) {
+                                session.media().publish(DemuxEffect::IoFailed);
+                            }
                             break;
                         }
                         PUSHED_ANY.store(true, Ordering::Relaxed);
@@ -9386,6 +9398,9 @@ pub fn demux(
                             break;
                         }
                         if pushed != 0 {
+                            if !crate::aq::aq_is_aborted(aq_p) && !crate::aq::aq_is_aborted(aqa_p) {
+                                session.media().publish(DemuxEffect::IoFailed);
+                            }
                             break;
                         }
                         let step = headroom.after_audio(pts);
@@ -9472,6 +9487,7 @@ pub fn demux(
             }
             break;
         }
+        reached_eof
     })); // end panic barrier. The body above is deliberately NOT re-indented into the closure: a
     // ~340-line whitespace diff would bury every real change this file ever gets again.
 
@@ -9485,7 +9501,7 @@ pub fn demux(
 }
 
 fn finish_progressive_demux(
-    outcome: &std::thread::Result<()>,
+    outcome: &std::thread::Result<bool>,
     pushed_any: bool,
     aq_p: *mut AuQueue,
     aqa_p: *mut AuQueue,
@@ -9527,7 +9543,7 @@ fn finish_progressive_demux(
         session.media().record("ff: demux produced no access units — treating as a failure");
         session.media().publish(DemuxEffect::FailFault(DemuxFault::NoAccessUnits));
     }
-    if matches!(outcome, Ok(())) {
+    if matches!(outcome, Ok(true) | Err(_)) {
         crate::aq::aq_set_eof(aq_p);
         crate::aq::aq_set_eof(aqa_p); // EOF on the audio lane too
     } else {
@@ -9628,7 +9644,7 @@ mod progressive_demux_exit_tests {
         let mut session = test_session();
         let mut aq = crate::aq::aq_new(1024);
         let mut aqa = crate::aq::aq_new(1024);
-        let panic_outcome: std::thread::Result<()> = Err(Box::new("mid-stream panic"));
+        let panic_outcome: std::thread::Result<bool> = Err(Box::new("mid-stream panic"));
 
         finish_progressive_demux(&panic_outcome, true, &mut *aq, &mut *aqa, &mut session);
 
@@ -9650,7 +9666,7 @@ mod progressive_demux_exit_tests {
         let mut session = test_session();
         let mut aq = crate::aq::aq_new(1024);
         let mut aqa = crate::aq::aq_new(1024);
-        let panic_outcome: std::thread::Result<()> = Err(Box::new("open panic"));
+        let panic_outcome: std::thread::Result<bool> = Err(Box::new("open panic"));
 
         finish_progressive_demux(&panic_outcome, false, &mut *aq, &mut *aqa, &mut session);
 
@@ -9672,7 +9688,7 @@ mod progressive_demux_exit_tests {
         let mut aq = crate::aq::aq_new(1024);
         let mut aqa = crate::aq::aq_new(1024);
 
-        finish_progressive_demux(&Ok(()), true, &mut *aq, &mut *aqa, &mut session);
+        finish_progressive_demux(&Ok(true), true, &mut *aq, &mut *aqa, &mut session);
 
         assert!(session.media.faults.is_empty());
         assert!(!session.media.io_failed);
