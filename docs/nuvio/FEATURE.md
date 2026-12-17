@@ -68,9 +68,10 @@ decode — are named in the last section and are not counted as fork additions.
   endpoint. Credentials never cross origin.
 - TLS roots-mode fallback: addon/debrid hosts are verified against the TV store first and retried
   once against bundled Mozilla roots on a missing-issuer failure.
-- Cold media streams get a first-byte grace period; a torrent resolve waits for metadata and a
-  bounded prebuffer before handing back the loopback URL, except a successful durable
-  content-keyed probe-cache hit skips only the engine prebuffer wait. Startup priming and a
+- Cold media streams get a first-byte grace period; a torrent resolve waits for metadata, starts
+  the prebuffer session and hands back the loopback URL immediately (no byte-threshold wait). The
+  durable content-keyed probe cache still saves the container/tail probe across relaunches.
+  Startup priming and a
   progressive hold smooth the first frames, and the Nuvio `/decision` uses a 30-second deadline
   with no silence watchdog so a cold engine has the full window to answer.
 - Resume plays from the saved position and promotes the still-offered source last played at that

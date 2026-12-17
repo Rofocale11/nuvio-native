@@ -10748,13 +10748,6 @@ impl Shim {
         // `torrent::info_hash` gives us the engine's lowercased hash; `open`
         // keys on it, so pass it verbatim.
         let preferred = stream.file_idx;
-        let marker = format!("{}{hash}", shim_media::TORRENT_SCHEME);
-        // A durable content-keyed probe hit already proves the container is readable; skip only
-        // the short engine prebuffer wait. Metadata/readiness and the real probe still gate play.
-        let skip_prebuffer = self
-            .probes
-            .cached_for(&marker, preferred, &magnet)
-            .is_some_and(|r| r.is_ok());
         // Season/episode now reach the engine pick too: with no preferred
         // index it matches the episode filename, falling back to the
         // largest file only when no name matches (see torrentengine::pick_file).
@@ -10775,7 +10768,6 @@ impl Shim {
                 season.map(i64::from),
                 episode.map(i64::from),
                 remaining,
-                skip_prebuffer,
             );
             match resolved {
                 Ok(u) => {

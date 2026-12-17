@@ -987,7 +987,24 @@ the prefetch-bound and backlog tests re-based on the new constants; full app-cra
 Device fps/art-latency verification is the owner's TV test of the deployed build — no
 device claim is made from host evidence.
 
-## Post-merge fork work: restore the one-gate startup chain (1 MiB prebuffer)
+## Post-merge fork work: remove the 1 MiB prebuffer gate
+
+Owner-directed, from the stable device log: on a 4 MiB-piece torrent the
+`resolve_open` prebuffer wait never reached 1 MiB (contiguous verified bytes
+cannot advance until the whole piece lands), so every cold resolve burned the
+full 10 s cap (`prebuffer cap after 10016ms, only 0KiB`) before serving the URL
+and the probe/player then waited on the same piece. Fork-only
+`stremio/src/torrentengine.rs` now opens the prebuffer session and returns the
+loopback URL as soon as metadata is in; the probe-cache `skip_prebuffer` hint
+and its plumbing in fork-only `pmsshim/src/shim_pms.rs` are removed. The gate
+helpers (`PREBUFFER_BYTES`, `PREBUFFER_MAX_WAIT`, `wait_for_prebuffer`,
+`prebuffer_met`, `PrebufferOutcome`) and their tests are deleted.
+`ci/list-caps.ini` updated the `[stremio/src/torrentengine.rs::resolve_open]`
+classification to drop the removed wait constant and keep the log-hash reason
+(upstream-owned; recorded here per the caps rule). `docs/nuvio/{TORRENT-ENGINE,HANDOFF,PLAYBACK}.md` updated to match.
+Host evidence: plx_stremio and plx_pmsshim tests plus `make check-nodef`.
+
+## Post-merge fork work: restore the one-gate startup chain (1 MiB prebuffer) (superseded)
 
 The `924ff0274` contract — click a torrent, the engine buffers 1 MiB, the
 URL is served — had a bypass in practice (dev-set stable log, 2026-12-11:
@@ -1036,10 +1053,9 @@ What that costs, stated plainly: a link slower than the file now holds
 the progressive stall once, until a queue reaches its byte cap or the
 stream ends, instead of releasing on three seconds of playable reserve.
 On the fork's torrent sources that is a longer spinner on a slow swarm
-than this tree shipped before. The claim that made the gate look
-redundant is `resolve_open`'s 1 MiB prebuffer — it is now the only thing
-between a cold click and a Play against a starved demux, which is why the
-owner tests this on the set rather than hosts.
+than this tree shipped before. The `resolve_open` 1 MiB prebuffer wait was
+later removed too (see the section above), leaving the streaming reads and
+the player's own prime as the startup path.
 
 Device verification is the owner's TV test of the deployed build.
 
@@ -1331,14 +1347,12 @@ probe/sync callers).
 
 A torrent resume took 5-10 s to first picture on the dev set despite a cached probe and a
 restored swarm: the resolve prebuffer gate waited on head-of-file downloads a resume never
-plays. A restored swarm now skips the prebuffer gate entirely
-(`stremio/src/torrentengine.rs`, `resolve_open`). The Resume prime profile this entry also
-restored is gone again with the startup gate (see the removal entry above), so a cold resume
-primes at upstream's 700/300 ms accepted floors like any other first play.
-The Rust files are fork-only (no `Fork Nuvio:` markers — they never meet upstream). The resolve log now names the skip reason
-(`skipped (restored swarm)` vs `skipped (same torrent)`), since the shared wording previously
-misdiagnosed restored resumes. Documented in `TORRENT-ENGINE.md` §5 and `PLAYBACK.md`
-(Startup prime).
+plays. A restored swarm skipped the prebuffer gate entirely (and the gate was later removed for
+every torrent; see the removal entry above). The Resume prime profile this entry also restored is
+gone again with the startup gate (see the removal entry above), so a cold resume primes at
+upstream's 700/300 ms accepted floors like any other first play. The Rust files are fork-only (no
+`Fork Nuvio:` markers — they never meet upstream). Documented in `TORRENT-ENGINE.md` §5 and
+`PLAYBACK.md` (Startup prime).
 
 ## Post-merge fork work: the focus warm is removed
 

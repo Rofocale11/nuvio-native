@@ -140,9 +140,9 @@ restarts the prime.
 
 The `primed: v=<n>ms a=<n>ms runway=<n>ms -> Play` event-log line records what released the gate.
 
-For a restored torrent swarm the URL reaches the player promptly: it skips the engine's 1 MiB
-prebuffer gate entirely (see `TORRENT-ENGINE.md`), and the demuxer seeks from the header +
-container index. A cold (non-restored) resolve still waits out that gate like any cold resolve.
+For a torrent swarm the URL reaches the player as soon as metadata is in: there is no prebuffer wait
+(see `TORRENT-ENGINE.md`), and the demuxer seeks from the header + container index while seedpipe's
+reads block per piece until pieces verify.
 
 A mid-play stall on a progressive stream is a separate, older mechanism: the clock-debt/dead-link
 watch pauses the sink and holds until it has a certificate. The certificates are upstream's — a

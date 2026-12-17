@@ -19,7 +19,8 @@
 //!   in, the URL is seedpipe's `/stream/{info_hash}/{file}` on our ephemeral
 //!   loopback port, and a reader exists only when the demuxer actually GETs.
 //!   Starting the download ahead of the probe is a seedpipe prebuffer
-//!   session, opened in `resolve_open` before the prebuffer gate;
+//!   session, opened in `resolve_open`; the URL is then served immediately
+//!   and the session keeps warming in the background;
 //! - the configuration is upstream's TV profile verbatim — 32 MiB payload
 //!   cache, 40 peers, 16 dials, one hash thread, the TV scheduler — with the
 //!   burst disabled (`cache_burst_bytes = 0`: the TV profile nominally
@@ -841,16 +842,11 @@ fn handle_for(ih: &str) -> Option<TorrentHandle> {
 /// the probe and the player's first reads need are already landing when
 /// the URL is handed over. Best effort — a refused session only means the
 /// first reads pay for their own pieces, as they would without warming.
-/// Returns whether a session is now warming the file.
-fn start_prebuffer(ih: &str, idx: u32) -> bool {
-    let Some(handle) = handle_for(ih) else { return false };
-    let Some(real) = real_file_index(&handle, idx) else { return false };
-    match handle.prebuffer(FileIdx(real), 0, seedpipe_engine::DEFAULT_PREBUFFER_SECS) {
-        Ok(_) => true,
-        Err(e) => {
-            plx_base::eventlog::log(&format!("torrentengine: prebuffer refused for {ih}: {e}"));
-            false
-        }
+fn start_prebuffer(ih: &str, idx: u32) {
+    let Some(handle) = handle_for(ih) else { return };
+    let Some(real) = real_file_index(&handle, idx) else { return };
+    if let Err(e) = handle.prebuffer(FileIdx(real), 0, seedpipe_engine::DEFAULT_PREBUFFER_SECS) {
+        plx_base::eventlog::log(&format!("torrentengine: prebuffer refused for {ih}: {e}"));
     }
 }
 
@@ -935,29 +931,14 @@ pub fn pick_file(
 /// season/episode filename match when the caller supplies one
 /// ([`resolve_stream_with_season`]); else the largest file.
 pub fn resolve_stream(magnet: &str, ih: &str, preferred_idx: Option<u32>, timeout_ms: u64) -> Result<String, String> {
-    resolve_stream_with_hint(magnet, ih, preferred_idx, timeout_ms, false)
+    resolve_stream_with_season(magnet, ih, preferred_idx, None, None, timeout_ms)
 }
 
-/// `resolve_stream`, with an explicit `skip_prebuffer` hint. Retained for the
-/// caller's durable probe-cache verdict, but the hint itself does not skip the
-/// prebuffer wait (buffer 1 MiB, then serve); only a same-hash retry skips it
-/// (see [`resolve_open`]). This does not skip metadata, stream readiness,
-/// probing, or refusal.
-pub fn resolve_stream_with_hint(
-    magnet: &str,
-    ih: &str,
-    preferred_idx: Option<u32>,
-    timeout_ms: u64,
-    skip_prebuffer: bool,
-) -> Result<String, String> {
-    resolve_stream_with_season(magnet, ih, preferred_idx, None, None, timeout_ms, skip_prebuffer)
-}
-
-/// `resolve_stream_with_hint`, threading the wanted episode into the file
-/// pick: `season`/`episode` name the episode in a season pack (the caller's
-/// `i64` pair; negative values name nothing), so [`pick_file`] can choose
-/// that episode's file instead of the largest. `(None, None)` — what the
-/// older entries pass — is exactly the previous largest-file behaviour.
+/// `resolve_stream`, threading the wanted episode into the file pick:
+/// `season`/`episode` name the episode in a season pack (the caller's `i64`
+/// pair; negative values name nothing), so [`pick_file`] can choose that
+/// episode's file instead of the largest. `(None, None)` — what the older
+/// entries pass — is exactly the previous largest-file behaviour.
 pub fn resolve_stream_with_season(
     magnet: &str,
     ih: &str,
@@ -965,7 +946,6 @@ pub fn resolve_stream_with_season(
     season: Option<i64>,
     episode: Option<i64>,
     timeout_ms: u64,
-    skip_prebuffer: bool,
 ) -> Result<String, String> {
     reset_session_download();
     resume_foreground();
@@ -977,7 +957,7 @@ pub fn resolve_stream_with_season(
     if !open(magnet, ih) {
         return Err(error(ih));
     }
-    resolve_open(ih, preferred_idx, season, episode, timeout_ms, skip_prebuffer)
+    resolve_open(ih, preferred_idx, season, episode, timeout_ms)
 }
 
 /// The file stream the shim last resolved. Seedpipe keeps every added
@@ -1123,7 +1103,8 @@ fn switch_from(active: Option<&ActiveStream>, ih: &str, idx: u32) -> Switch {
 }
 
 /// Remember the resolved file and release whatever it replaced. Returns `true` when this is a
-/// retry of the SAME hash and file (caller skips the prebuffer gate; the stream is already open).
+/// retry of the SAME hash and file (the caller skips starting a new prebuffer; the stream is
+/// already open).
 ///
 /// A season-pack file switch needs no explicit cleanup here: the URL names
 /// the file index, so the next episode's reads open their own reader, the
@@ -1157,26 +1138,19 @@ fn remember(ih: &str, idx: u32) -> bool {
 }
 
 /// [`resolve_stream`] once the magnet is already open: wait for metadata (30 s bound by the
-/// caller), pick the file, warm it, then take its URL.
+/// caller), pick the file, start its prebuffer session, then take its URL.
 ///
-/// The URL is returned after a short prebuffer wait (see
-/// [`wait_for_prebuffer`]) except for a same-hash retry: a URL with zero
-/// bytes behind it made the probe fail before data could arrive, and
-/// seedpipe only schedules against a reader or a prebuffer session, so
-/// the session opened here is what pulls the header pieces in. For the
-/// retry case that exposure is accepted and the wait moves downstream
-/// instead of disappearing: the engine's reads block per piece until
-/// pieces verify and a probe failure is not cached under its content
-/// key, so it retries rather than being pinned. The wait is only enough
-/// for the header — the player's own buffering can start while the rest
-/// of the lookahead is still in flight.
+/// The URL is returned as soon as metadata is in: seedpipe's reads block per piece until pieces
+/// verify, so waiting for a byte threshold before serving the URL only delays the probe and the
+/// player, and a threshold below the torrent's piece size can never fire before a full piece
+/// lands anyway. The prebuffer session opened here starts the scheduler pulling straight away
+/// and keeps warming in the background while the probe and player open their readers.
 fn resolve_open(
     ih: &str,
     preferred_idx: Option<u32>,
     season: Option<i64>,
     episode: Option<i64>,
     timeout_ms: u64,
-    _skip_prebuffer_hint: bool,
 ) -> Result<String, String> {
     let started = std::time::Instant::now();
     let deadline = started + std::time::Duration::from_millis(timeout_ms);
@@ -1201,12 +1175,9 @@ fn resolve_open(
     // keeping the previous first-file fallback spelling.
     let idx = pick_file(&files, preferred_idx, season, episode).map(|i| i as u32).unwrap_or(0);
     // Evict/release BEFORE warming, so the old torrent stops competing for
-    // peers and pool while the new file's prebuffer session pulls. (The gate
-    // itself reads the session's own ready bytes, never an engine-wide
-    // counter, so stale bytes from a still-live previous torrent cannot
-    // satisfy it — the failure mode the old delta baseline existed to
-    // avoid.) A true retry of the SAME hash and file must not tear its own
-    // stream down or wait for the gate again.
+    // peers and pool while the new file's prebuffer session pulls. A true
+    // retry of the SAME hash and file must not tear its own stream down or
+    // start a second prebuffer session.
     let retry_same = remember(ih, idx);
     if !retry_same {
         start_prebuffer(ih, idx);
@@ -1217,28 +1188,15 @@ fn resolve_open(
             Some(1) => {
                 let url = url_trim(&buf);
                 let url_wait = started.elapsed();
-                // The prebuffer session warms 1 MiB before the URL is
-                // served, except a same-hash retry (its stream is already
-                // open). The player's reads block on the engine until
-                // pieces verify either way, and the player's prime gate
-                // still holds Play. (A torrent restored from its stored
-                // record still pays this wait: its pieces are not durable,
-                // only its metadata and peers are.)
-                let prebuffer = if retry_same {
-                    PrebufferOutcome::SkippedSameTorrent
-                } else {
-                    wait_for_prebuffer(ih, idx, deadline)
-                };
-                // One line per opened stream: without the split, a slow start on the TV cannot be
-                // attributed to peer discovery, our prebuffer gate, or the caller's deadline.
+                // One line per opened stream: the metadata/url split keeps a slow start on the
+                // TV attributable to peer discovery or the caller's deadline.
                 plx_base::eventlog::log(&format!(
-                    "torrentengine: {} metadata {}ms ({} files, index {}) -> url {}ms -> prebuffer {} -> resolve {}ms",
+                    "torrentengine: {} metadata {}ms ({} files, index {}) -> url {}ms -> resolve {}ms",
                     &ih[..ih.len().min(12)],
                     metadata_wait.as_millis(),
                     files.len(),
                     idx,
                     url_wait.as_millis(),
-                    prebuffer.describe(),
                     started.elapsed().as_millis(),
                 ));
                 return Ok(url);
@@ -1270,105 +1228,6 @@ pub fn error(ih: &str) -> String {
         }
     }
     String::new()
-}
-
-/// How much the engine must have downloaded before a stream URL is handed to
-/// the player: enough for the container header plus the first units the probe
-/// reads, and no more. The URL must get to the player promptly — the player then
-/// holds Play until the sink is holding the profile's depth of media (3 s for a
-/// fresh Play, 0.7 s for a resume), which is the one startup gate. Making this wait
-/// larger only adds latency before that gate can even begin, and made both the wait
-/// and the stutter worse on the set.
-///
-/// 1 MiB covers the header and a keyframe; the prebuffer session opened in
-/// [`resolve_open`] keeps fetching ahead of the playhead while the player
-/// reads. A same-hash retry skips the wait entirely (its stream is already
-/// open). A probe-cache hit alone does not skip it — the cache covers the
-/// decision, not playback staging. (The restored-swarm skip of the C++
-/// engine is gone with its resume files: records restore through the
-/// MetaStore, but a restored swarm's peers still need dialling, so the
-/// gate's skip would buy little.)
-///
-/// The count is the session's own `ready_bytes` — contiguous verified bytes
-/// from the file start, read back through seedpipe's `prebuffer_status` — so
-/// it is per-torrent and per-file by construction. That replaces the old
-/// engine-wide downloaded-counter delta (and its post-eviction baseline),
-/// whose failure mode was a stale absolute value satisfying the gate with
-/// zero fresh bytes for the new torrent (the `fb0cdf43dcf8` first-try
-/// failure).
-const PREBUFFER_BYTES: u64 = 1024 * 1024;
-/// How long the prebuffer wait may hold the URL before serving anyway. A slow
-/// swarm must still play — the wait is advisory, never a gate on playback: if
-/// no bytes have arrived inside this window the URL is returned anyway (the
-/// player's own buffering and the `playback retry` path take over, exactly as
-/// before this change). 10 s, inside the caller's 30 s resolve deadline.
-const PREBUFFER_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// What [`wait_for_prebuffer`] observed, so the one startup line can say where
-/// a slow resolve spent its time.
-enum PrebufferOutcome {
-    Reached { bytes: u64, elapsed: std::time::Duration },
-    Capped { bytes: u64, elapsed: std::time::Duration },
-    SkippedSameTorrent,
-    Unavailable,
-}
-
-impl PrebufferOutcome {
-    fn describe(&self) -> String {
-        match self {
-            Self::Reached { bytes, elapsed } => {
-                format!("{}KiB in {}ms", bytes / 1024, elapsed.as_millis())
-            }
-            Self::Capped { bytes, elapsed } => {
-                format!("cap after {}ms, only {}KiB", elapsed.as_millis(), bytes / 1024)
-            }
-            Self::SkippedSameTorrent => "skipped (same torrent)".to_string(),
-            Self::Unavailable => "no prebuffer status".to_string(),
-        }
-    }
-}
-
-/// Whether a prebuffer session's progress satisfies the gate: its whole
-/// target ready, or [`PREBUFFER_BYTES`] contiguous verified bytes from the
-/// file start. Pure, so the threshold is pinned without an engine.
-fn prebuffer_met(ready_bytes: u64, ready: bool) -> bool {
-    ready || ready_bytes >= PREBUFFER_BYTES
-}
-
-/// Wait until the prebuffer session for `idx` reports [`PREBUFFER_BYTES`]
-/// ready (see [`prebuffer_met`]), or the bounded wait runs out. Runs on the
-/// shim's resolve thread, never the UI thread (assert_may_block at the call
-/// site), and polls the session's own `prebuffer_status` every 100 ms — the
-/// same cadence as the metadata/stream loops above; each poll also refreshes
-/// the session's lease, as seedpipe intends for its owner. Returns
-/// immediately when no session status is available.
-fn wait_for_prebuffer(ih: &str, idx: u32, deadline: std::time::Instant) -> PrebufferOutcome {
-    let started = std::time::Instant::now();
-    let cap = deadline.min(started + PREBUFFER_MAX_WAIT);
-    let Some(handle) = handle_for(ih) else {
-        return PrebufferOutcome::Unavailable;
-    };
-    let Some(real) = real_file_index(&handle, idx) else {
-        return PrebufferOutcome::Unavailable;
-    };
-    loop {
-        let Some(st) = handle.prebuffer_status(FileIdx(real)) else {
-            return PrebufferOutcome::Unavailable;
-        };
-        if prebuffer_met(st.ready_bytes, st.ready) {
-            return PrebufferOutcome::Reached {
-                bytes: st.ready_bytes,
-                elapsed: started.elapsed(),
-            };
-        }
-        if std::time::Instant::now() >= cap {
-            return PrebufferOutcome::Capped {
-                bytes: st.ready_bytes,
-                elapsed: started.elapsed(),
-            };
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
 }
 
 /// Last rate sample for `stats()`: cumulative counters, their instant, and
@@ -1570,14 +1429,7 @@ pub fn resume_foreground() {
 
 #[cfg(test)]
 mod budget_tests {
-    use super::{pick_file, remember, switch_from, ActiveStream, EngineFile, PrebufferOutcome, Switch, ACTIVE};
-
-    /// The resolve log must name WHY the gate was skipped.
-    #[test]
-    fn the_prebuffer_skip_names_its_reason() {
-        assert_eq!(PrebufferOutcome::SkippedSameTorrent.describe(), "skipped (same torrent)");
-        assert_eq!(PrebufferOutcome::Unavailable.describe(), "no prebuffer status");
-    }
+    use super::{pick_file, remember, switch_from, ActiveStream, EngineFile, Switch, ACTIVE};
 
     fn engine_file(path: &str, size: u64) -> EngineFile {
         let mut f = EngineFile { size, ..EngineFile::default() };
@@ -2085,28 +1937,4 @@ mod budget_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The gate reads the session's own ready bytes: below 1 MiB and not
-    /// ready keeps waiting; the threshold or a completed target releases it.
-    #[test]
-    fn the_prebuffer_gate_reads_the_sessions_ready_bytes() {
-        assert!(!super::prebuffer_met(0, false));
-        assert!(!super::prebuffer_met(super::PREBUFFER_BYTES - 1, false));
-        assert!(super::prebuffer_met(super::PREBUFFER_BYTES, false));
-        assert!(super::prebuffer_met(123, true), "a completed target releases the gate early");
-    }
-
-    /// Hand the URL to the player promptly. The hold-until-3-s gate lives in the player, so a
-    /// bigger torrent prebuffer only delays when that gate can start.
-    #[test]
-    fn the_prebuffer_only_covers_the_header_and_first_units() {
-        assert_eq!(
-            super::PREBUFFER_BYTES,
-            1024 * 1024,
-            "the URL must reach the player before the sink's 3 s gate begins"
-        );
-        assert!(
-            super::PREBUFFER_MAX_WAIT.as_secs() <= 10,
-            "the prebuffer wait must stay advisory inside the resolve deadline"
-        );
-    }
 }

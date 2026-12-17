@@ -136,7 +136,7 @@ seedpipe's budgets are `EngineConfig` fields fixed at start.
 | `warm(ih)` | `open` with a synthesized bare magnet. No prebuffer session, no reader: the swarm dials and metadata resolves, the scheduler has nothing to pull. Dial-only, as the resume contract requires. |
 | `files_into(ih, buf)` | the handle's file list, padding files filtered out, paths `/`-joined. `Ok(0)` while metadata is in flight, `Err` once the add failed or the actor did. |
 | `stream(ih, idx, url)` | `http://127.0.0.1:<port>/stream/{hash}/{real_idx}` the moment metadata exists (`real_idx` maps the filtered list back over padding). There is no prepared-stream state: reads block per piece in the engine. |
-| `resolve_open` prebuffer | opens a seedpipe prebuffer session on the picked file, then waits on the session's own `prebuffer_status` for 1 MiB ready (§5). The session is what makes the scheduler fetch; a bare URL fetches nothing. |
+| `resolve_open` prebuffer | opens a seedpipe prebuffer session on the picked file and hands the loopback URL to the player immediately; the session keeps warming in the background. The session is what makes the scheduler fetch; a bare URL fetches nothing. |
 | `remove(ih)` / `remove_all()` | `Engine::remove`, run to completion (bounded 5 s) from non-runtime threads so the next resolve's baseline cannot count the removed torrent's last bytes. |
 | `stats()` | per-torrent counters summed; pool stats converted from 64 KiB slabs to bytes (`window`/`mem_cache_used` both read the one charged-payload figure — seedpipe keeps a single copy); `scheduled` counts pieces left in the active stream's range; rates are sampled from counter deltas. |
 | `error(ih)` | the recorded add failure, else the handle's actor failure, else empty. |
@@ -170,18 +170,16 @@ time:
    - pick the file (explicit index, else season/episode name match, else
      largest), `remember()` it (removing the previously active torrent
      on a hash switch), open its prebuffer session;
-   - take the loopback URL, then the prebuffer gate: poll the session's
-     `prebuffer_status` until **1 MiB contiguous-ready** (or its whole
-     target), capped at 10 s and the resolve deadline — except a
-     same-hash retry, which
-     skips it. Advisory, never a gate on playback: a slow swarm still
-     gets its URL as soon as the immutable info arrives, and the player's
+   - take the loopback URL immediately: there is no prebuffer wait. Seedpipe
+     reads block per piece until pieces verify, so holding the URL back for a
+     byte threshold only delays the probe and the player, and a threshold
+     below the torrent's piece size can never fire before a full piece lands.
+     The prebuffer session keeps the scheduler pulling ahead in the
+     background while the probe and player open their readers; the player's
      own startup prime (upstream's accepted-depth gate) is what holds the
-     first frame. The gate is deliberately small because seedpipe reads
-     block per piece, so the player's own buffering can start while the
-     lookahead is still in flight;
+     first frame;
    - one `torrentengine: <hash12> metadata …ms (n files, index …) -> url …ms
-     -> prebuffer … -> resolve …ms` line per stream, plus
+     -> resolve …ms` line per stream, plus
      `torrentengine: serving … via engine (file …)` from the shim.
 
 **Cached URLs are torrent-scoped**, as they were under the C++ engine:
@@ -239,7 +237,7 @@ failed pieces, delivered from reader-served bytes.
 
 - Host: `plx_stremio` unit tests cover the TV-profile configuration
   (32 MiB cache, burst 0, update check off), the file pick, the
-  switch/sweep rules and the prebuffer gate sizing; `plx_pmsshim`
+  switch/sweep rules and the prebuffer session start; `plx_pmsshim`
   compiles and its marker/rank tests pass against the facade. An ignored
   facade smoke test (`the_engine_starts_stops_and_times_out_a_peerless_magnet`)
   starts the real engine on a host, checks the 32 MiB pool cap through

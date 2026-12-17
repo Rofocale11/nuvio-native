@@ -27,13 +27,11 @@ reverted. Facts that supersede the snapshot:
   `make FLAVOR=stable RELEASE=1 deploy` (`verify-deploy: 50 files match`). Playback startup is one
   gate on what Starfish holds — see `PLAYBACK.md`; the owner confirmed it behaves well. Dated
   device confirmations, gate counts and the remaining replay-fixture gap are in `VALIDATION.md`.
-- The torrent engine's 1 MiB prebuffer only keeps a cold probe from seeing a zero-byte URL; it does
-  nothing for playback now that the player holds Play until Starfish has three seconds. The ~3.8 s
-  reclaim is implemented as a hint: when `ProbeCache::cached_for` has a successful durable
-  content-keyed entry for this torrent+file (`probe-cache.json` in `shim_probe.rs`), `shim_pms`
-  passes `skip_prebuffer` into `torrentengine::resolve_stream_with_hint`, skipping only the engine
-  prebuffer wait. Metadata, stream readiness, probing and refusal still gate play. Device timing
-  evidence is still required before claiming a measured speedup on the TV.
+- The torrent engine no longer waits on a 1 MiB prebuffer before returning the stream URL: that
+  threshold cannot fire before a full piece verifies on 4 MiB-piece torrents and only added up to
+  10 s of Preparing. `resolve_open` opens the prebuffer session and serves the loopback URL as soon
+  as metadata is in; seedpipe's blocked reads wait for the first piece, and the player's startup
+  prime still holds Play. Metadata, stream readiness, probing and refusal still gate play.
 - Live TV is served from the installed addon `tv` catalogs (`pmsshim/src/shim_livetv.rs`): each
   catalog item is a channel, its on-now hour is the airing, and a tune opens a session whose HLS
   playlist the shim rewrites onto its own origin and proxies. The proxy decrypts AES-128-CBC
