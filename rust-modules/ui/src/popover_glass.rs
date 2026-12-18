@@ -63,6 +63,17 @@ pub const FACE: GlassFace = GlassFace {
     rim_w: theme::CARD_SHEEN_W,
 };
 
+// Fork Nuvio: the player's video-face glass — the field face's .78/.86 density and rim over the
+// darker charcoal stops ([`theme::MENU_GLASS_VIDEO_TOP`]/[`theme::MENU_GLASS_VIDEO_BOT`]), so the
+// card reads black-tinted instead of grey over the dimmed hardware video plane.
+pub const VIDEO_FACE: GlassFace = GlassFace {
+    scrim_top: theme::MENU_GLASS_VIDEO_TOP,
+    scrim_bot: theme::MENU_GLASS_VIDEO_BOT,
+    rim: theme::GLASS_RIM,
+    rim_lit: theme::GLASS_RIM_LIGHT,
+    rim_w: theme::CARD_SHEEN_W,
+};
+
 /// The same, over a real FROST (owner decision, 2026-11-17: "blur + thin face .36/.44"):
 /// [`theme::MENU_GLASS_TOP`] / [`theme::MENU_GLASS_BOT`].
 pub const FROST_FACE: GlassFace = GlassFace {
@@ -167,18 +178,18 @@ pub fn draw(p: Painter, r: Rect, radius: f32, field: Option<&crate::underlay::Un
 /// playback failure screen's pickers (`menu::Host::Video`, whose `Surface` is [`Surface::Flat`]).
 /// A true frost cannot stand there — the decoded picture is on the TV's hardware overlay plane,
 /// which GL cannot read back (`docs/liquid-glass.md` §1), so [`draw_shadowed`] refuses on a
-/// video-plane frame. What the glass family can still give it is the field's face ([`FACE`]:
-/// `theme::MENU_GLASS_FIELD_TOP/BOT`, .78/.86), the 1 px rim [`theme::GLASS_RIM`], the lit top edge
-/// [`theme::GLASS_RIM_LIGHT`] and the menu drop shadow — the video dimmed behind it shows faintly
-/// through instead of the old near-opaque flat card. One rimmed fill plus its outside shadow; both
-/// ride whatever alpha and translation the painter carries, so a panel's appear and rise move them
-/// with its rows.
+/// video-plane frame. What the glass family can still give it is the video face ([`VIDEO_FACE`]:
+/// `theme::MENU_GLASS_VIDEO_TOP/BOT`, .78/.86 over darker charcoal), the 1 px rim
+/// [`theme::GLASS_RIM`], the lit top edge [`theme::GLASS_RIM_LIGHT`] and the menu drop shadow — the
+/// video dimmed behind it shows faintly through instead of the old near-opaque flat card. One
+/// rimmed fill plus its outside shadow; both ride whatever alpha and translation the painter
+/// carries, so a panel's appear and rise move them with its rows.
 ///
 /// [`Surface::Flat`]: crate::menu::Surface::Flat
 // Fork Nuvio: the player's menus wear the glass face over video instead of the flat near-opaque card.
 pub fn draw_over_video(p: Painter, r: Rect, radius: f32) {
-    let boost = FACE.rim_lit[3] - FACE.rim[3];
-    p.rect_rimmed_w(r, radius, FACE.scrim_top, FACE.scrim_bot, FACE.rim, boost, FACE.rim_w);
+    let boost = VIDEO_FACE.rim_lit[3] - VIDEO_FACE.rim[3];
+    p.rect_rimmed_w(r, radius, VIDEO_FACE.scrim_top, VIDEO_FACE.scrim_bot, VIDEO_FACE.rim, boost, VIDEO_FACE.rim_w);
     p.shadow_outside(r, radius, theme::MENU_SHADOW_BLUR, theme::MENU_SHADOW_DY, theme::MENU_SHADOW);
 }
 
@@ -352,8 +363,10 @@ pub(crate) mod tests {
         assert!(tags.contains(&9), "the face is one rimmed gradient fill (rect_rimmed_w): {tags:?}");
         assert!(tags.contains(&5), "the menu shadow is drawn outside the outline: {tags:?}");
         assert!(!tags.contains(&1), "no plain flat fill ground: {tags:?}");
-        assert_eq!(FACE.scrim_top, theme::MENU_GLASS_FIELD_TOP);
-        assert_eq!(FACE.scrim_bot, theme::MENU_GLASS_FIELD_BOT);
+        assert_eq!(VIDEO_FACE.scrim_top, theme::MENU_GLASS_VIDEO_TOP);
+        assert_eq!(VIDEO_FACE.scrim_bot, theme::MENU_GLASS_VIDEO_BOT);
+        assert_eq!(VIDEO_FACE.scrim_top[3], 0.78);
+        assert_eq!(VIDEO_FACE.scrim_bot[3], 0.86);
         let faded = crate::draw_census::capture_inks(|| draw_over_video(Painter::recording().alpha(0.5), r, 20.0));
         assert_eq!(faded.len(), 1, "the outside shadow is the one noted ink");
         assert!((faded[0].2 - theme::MENU_SHADOW[3] * 0.5).abs() < 1e-6, "the shadow fades with the panel");

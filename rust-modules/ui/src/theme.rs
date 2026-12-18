@@ -609,6 +609,13 @@ pub const MENU_GLASS_FIELD_TOP: [f32; 4] = with_a(rgb8(58, 58, 64), 0.78);
 // Fork Nuvio: these two stops are also the player's menu material over the hardware video plane
 // (`popover_glass::draw_over_video`), where no frost can exist and the flat near-opaque sheet was replaced.
 pub const MENU_GLASS_FIELD_BOT: [f32; 4] = with_a(rgb8(40, 40, 46), 0.86);
+/// Fork Nuvio: the player's video-face glass, top stop — the field face's .78 density over a
+/// darker charcoal (`rgb(27,27,31)`) so the card reads black-tinted over the dimmed video instead
+/// of grey, while the picture still shows through at 22%.
+pub const MENU_GLASS_VIDEO_TOP: [f32; 4] = with_a(rgb8(27, 27, 31), 0.78);
+/// Fork Nuvio: the player's video-face glass, bottom stop — `rgb(14,14,17)` at .86; see
+/// [`MENU_GLASS_VIDEO_TOP`].
+pub const MENU_GLASS_VIDEO_BOT: [f32; 4] = with_a(rgb8(14, 14, 17), 0.86);
 /// **The brightest a menu's frosted body may be, per channel**, in display codes. The frost is a blur
 /// of the page, so under the thin face a white poster would put white ink on a near-white ground.
 /// The ceiling is DERIVED, not chosen: the largest grey body `g` for which the shipped inks keep

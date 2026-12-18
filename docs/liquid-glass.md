@@ -55,10 +55,11 @@ back from Starfish/ACB either.
 So nothing over video can blur what is behind it. The player's HUD sections — chapters, info card,
 stats — keep their near-opaque sheet (`theme::PANEL_TOP`/`PANEL_BOT`) permanently. The player's
 **menus** (Tracks, the `…` overflow, the playback failure screen's pickers) wear the glass FACE
-without the frost, through `popover_glass::draw_over_video`: the field face
-(`theme::MENU_GLASS_FIELD_TOP/BOT`, .78/.86), the 1 px rim, the lit top edge and the menu shadow over
-the neutral video dim, so the dimmed picture shows faintly through the tint instead of being hidden
-by a flat card. The face is a tint, not a blur: design still cannot put frosted glass over playback.
+without the frost, through `popover_glass::draw_over_video`: the video face
+(`theme::MENU_GLASS_VIDEO_TOP/BOT`, .78/.86 over darker charcoal), the 1 px rim, the lit top edge
+and the menu shadow over the neutral video dim, so the dimmed picture shows faintly through the
+tint instead of being hidden by a flat card. The face is a tint, not a blur: design still cannot put
+frosted glass over playback.
 
 <!-- Fork Nuvio: the player's menus wear the face-only glass material (`draw_over_video`) instead
      of the near-opaque sheet; the HUD sections stay opaque. -->
