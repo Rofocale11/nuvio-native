@@ -2140,6 +2140,12 @@ pub struct MetaCache {
     /// [`META_REFRESH_MIN_INTERVAL_SECS`] however many callers ask inside the
     /// window. Stamped synchronously at spawn time, before the worker runs.
     revalidate_attempted: Mutex<HashMap<(String, String), i64>>,
+    /// When the last episode revalidation for a series succeeded, in unix
+    /// seconds. Kept apart from the row's `at` so an unchanged revalidation
+    /// can satisfy [`Self::series_refresh_due`] without rewriting a large
+    /// redb row; in-memory only, with the row clock as the post-restart
+    /// fallback (the first open revalidates in the background anyway).
+    revalidated: Mutex<HashMap<(String, String), i64>>,
     /// Bumped by `retain_providers`/`clear` whenever rows are purged en
     /// masse. A `get()` that captured the generation before its durable read
     /// must not republish (or delete) against the new generation: its
@@ -2438,7 +2444,7 @@ impl MetaCache {
             }
         }
         remove_keys(store.as_deref(), plx_nuvio_store::Table::MetaCache, &expired_stamp_keys);
-        Arc::new(MetaCache { store, rows: Mutex::new(rows), facts_tried: Mutex::new(facts_tried), revalidate_failed: Mutex::new(HashMap::new()), revalidate_attempted: Mutex::new(HashMap::new()), generation: AtomicU64::new(0) })
+        Arc::new(MetaCache { store, rows: Mutex::new(rows), facts_tried: Mutex::new(facts_tried), revalidate_failed: Mutex::new(HashMap::new()), revalidate_attempted: Mutex::new(HashMap::new()), revalidated: Mutex::new(HashMap::new()), generation: AtomicU64::new(0) })
     }
 
     /// The cached meta for a title: RAM first, then the durable row. A
@@ -2573,6 +2579,20 @@ impl MetaCache {
         attempted.insert((type_.to_string(), id.to_string()), now);
     }
 
+    /// Record a successful episode revalidation for a title without rewriting
+    /// its meta row, and clear any failed-revalidation stamp. Entries older
+    /// than [`META_SERIES_REFRESH_AFTER`] are pruned on write.
+    pub(crate) fn note_revalidated(&self, type_: &str, id: &str) {
+        let key = (type_.to_string(), id.to_string());
+        self.revalidate_failed
+            .lock().unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        let now = now_secs();
+        let mut stamps = self.revalidated.lock().unwrap_or_else(|e| e.into_inner());
+        stamps.retain(|_, at| now.saturating_sub(*at) < META_SERIES_REFRESH_AFTER.as_secs() as i64);
+        stamps.insert(key, now);
+    }
+
     /// Whether a series row's episode list is at least
     /// [`META_SERIES_REFRESH_AFTER`] old (and no failed revalidation is
     /// suppressing): the facts fill's cue to base its merge on a fresh
@@ -2584,10 +2604,14 @@ impl MetaCache {
         if self.revalidate_suppressed(type_, id) {
             return false;
         }
-        match self.row_at(type_, id) {
-            Some(at) => now_secs().saturating_sub(at) >= META_SERIES_REFRESH_AFTER.as_secs() as i64,
-            None => false,
-        }
+        let Some(at) = self.row_at(type_, id) else { return false };
+        let key = (type_.to_string(), id.to_string());
+        let last = self.revalidated
+            .lock().unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+            .map_or(at, |revalidated| at.max(revalidated));
+        now_secs().saturating_sub(last) >= META_SERIES_REFRESH_AFTER.as_secs() as i64
     }
 
     pub fn insert(self: &Arc<Self>, type_: &str, id: &str, meta: Arc<plx_stremio::model::Meta>) {
@@ -2727,6 +2751,7 @@ impl MetaCache {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.rows.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.facts_tried.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.revalidated.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(store) = self.store.as_deref() {
             let _ = plx_nuvio_store::clear_table_in(store, plx_nuvio_store::Table::MetaCache);
         }
@@ -2796,6 +2821,12 @@ impl MetaCache {
             let mut tried = self.facts_tried.lock().unwrap_or_else(|e| e.into_inner());
             for key in &dropped {
                 tried.remove(key);
+            }
+        }
+        {
+            let mut revalidated = self.revalidated.lock().unwrap_or_else(|e| e.into_inner());
+            for key in &dropped {
+                revalidated.remove(key);
             }
         }
         if let Some(store) = self.store.as_deref() {

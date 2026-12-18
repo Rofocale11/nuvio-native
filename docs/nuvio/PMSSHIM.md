@@ -313,8 +313,10 @@ mirroring and addon id translation (`shim_pms.rs:721-723`, `:2929-2948`, `:3704-
 
 A detail read is built from addon metadata plus an optional TMDB enrichment: `MetaCache` holds one
 row per `(type,id)` (both kept 30 d, 1500 in-memory rows; every series open spawns a background
-episode-list revalidation — serve cached now, land fresh in place via the refresh generation —
-with the cached row as fallback while a failed fetch's stamp is inside its window) and `EnrichCache` holds cast,
+episode-list revalidation — serve cached now, land fresh in place via the refresh generation;
+an unchanged payload is not rewritten, only renewed once past half its 30-day clock, and its
+in-memory success stamp keeps `series_refresh_due` satisfied — with the
+cached row as fallback while a failed fetch's stamp is inside its window) and `EnrichCache` holds cast,
 extras, videos, related and collection rows for 30 d with 1500 in-memory rows
 (`shim_store.rs` `META_ROWS`/`ENRICH_ROWS`). Both are read-through: the RAM cap bounds the
 hot tier only, rows past it stay in redb under the store's 50 MiB budget and `get()` reads
@@ -628,10 +630,15 @@ A synthetic boot only clears its private store; it never unlinks a real install'
 `Store::open` runs maintenance when the file exists: purge expired TTL-envelope rows (the
 `MetaCache` table is exempt — its boot pass owns expiry by the row's own clock and re-envelopes
 legacy short envelopes to `at + hard TTL`, so purge-on-envelope alone cannot delete a live
-30-day series row at boot), shed oldest
-live cache rows, then compact, under a 50 MiB soft budget; durable rows are never shed and an
-over-budget durable-only file is logged and left intact (`nuvio-store/src/lib.rs:22-30`, `:147-164`,
-`:259-328`, `:339-360`). Unreadable canonical DB8-shaped records are quarantined as
+30-day series row at boot), compact first when the raw file is over the 50 MiB soft budget so
+redb's copy-on-write free pages are not mistaken for live data, then — only if the compacted
+file is still over budget — shed expired-envelope rows first (including `MetaCache` rows exempt
+from `purge_expired`), then live cache rows by far-cheapest-first priority (trailer, subtitles,
+series metas, movie metas, then enrichment and catalogs) and compact again; durable rows are
+never shed and an over-budget durable-only file is logged and left intact. Mid-session
+`enforce_budget` budgets all live stored bytes (durable plus cache) rather than the COW file
+length, so page churn cannot evict live rows while durable data still counts toward the same
+50 MiB budget (`nuvio-store/src/lib.rs:30-35`, `:260-287`, `:405-420`, `:465-520`, `:552-628`). Unreadable canonical DB8-shaped records are quarantined as
 `<id>.rejected-<millis>` and read as missing (`os/src/storage/redb_backend.rs:86-120`, `:186-199`).
 Legacy `keys.tsv`, `watch.json`, `meta-cache.jsonl`, `enrich-cache.jsonl` and `nuvio-session.json`
 are one-time migration inputs only (`shim_store.rs:69-77`, `:192-199`, `:425-436`, `:577-587`;
@@ -645,10 +652,12 @@ Two precise caveats the older prose glosses over:
   `open()` still accepts the pre-envelope raw-JSON rows written by earlier builds (`decode_cached`),
   deletes ones past the hard TTL by the row's own `at`, and rewrites live ones under an envelope
   running to `at + hard TTL` — including enveloped rows whose legacy envelope expires sooner;
-  no stored-data migration was needed. The row's own `at` remains authoritative for freshness:
-  series rows revalidate their episode list in the background on every open, with a
-  failed revalidation stamped (`META_SERIES_REFRESH_AFTER` window) so opens serve stale inside
-  the window instead of refetching.
+  no stored-data migration was needed. The row's own `at` remains authoritative for expiry and
+  boot ranking: series rows revalidate their episode list in the background on every open, with
+  a failed revalidation stamped (`META_SERIES_REFRESH_AFTER` window) so opens serve stale
+  inside the window instead of refetching; an identical revalidation skips the large row
+  rewrite until the clock is past half its 30-day TTL (an in-memory success stamp still clears
+  `series_refresh_due`), so opening a show no longer churns a ~1 MiB redb write per refresh.
 - `SubtitleCache`'s durable `durable_get`/`durable_put` are compiled to no-ops under `#[cfg(test)]`
   (`shim_subtitle_cache.rs:75-101`). `CatalogCache` still no-ops them by default, but a thread-local
   test store (`shim_catalog_cache.rs:20-30`, `:74-103`) lets the one real restart test close and reopen

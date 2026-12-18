@@ -7275,13 +7275,34 @@ impl Shim {
                         // episode), not full serialization: volatile fields
                         // (thumbnails, overviews) may differ between two
                         // answers for the same episodes and must not bump.
-                        // An identical landing still inserts (fresh clock),
-                        // it just owes no re-read.
+                        // An identical landing skips the row rewrite until
+                        // renewal is due, and owes no re-read.
                         let changed = Self::episode_projection(&fresh) != Self::episode_projection(&served);
                         if metas.generation() != generation {
                             return;
                         }
-                        metas.insert(&type_owned, &id_owned, Arc::new(fresh));
+                        // Do not rewrite a multi-megabyte series row (and churn redb COW
+                        // pages) when the addon answered byte-for-byte the same payload.
+                        // The row still renews its 30-day clock once it is halfway there.
+                        let fresh_bytes = serde_json::to_vec(&fresh).ok();
+                        let served_bytes = serde_json::to_vec(served.as_ref()).ok();
+                        let unchanged = fresh_bytes.is_some() && fresh_bytes == served_bytes;
+                        let renew = metas.row_at(&type_owned, &id_owned).is_none_or(|at| {
+                            now_secs().saturating_sub(at)
+                                >= crate::shim_store::META_TTL_SERIES.as_secs() as i64 / 2
+                        });
+                        if changed || renew || !unchanged {
+                            if metas.generation() != generation {
+                                return;
+                            }
+                            metas.insert(&type_owned, &id_owned, Arc::new(fresh));
+                        }
+                        if metas.generation() != generation {
+                            return;
+                        }
+                        // A successful revalidation clears a failure stamp and satisfies
+                        // `series_refresh_due` even when the bulk row was left untouched.
+                        metas.note_revalidated(&type_owned, &id_owned);
                         if changed {
                             refresh_gen.fetch_add(1, Ordering::SeqCst);
                         }
@@ -15194,6 +15215,65 @@ mod meta_flight_tests {
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(backend.calls.load(Ordering::SeqCst), 1, "the attempt stamp suppresses a second spawn");
         assert_eq!(shim.meta_refresh_generation(), 0, "still no bump: the loop cannot sustain itself");
+    }
+
+    /// An unchanged series revalidation must not rewrite the large cached row
+    /// (or churn redb COW pages): the old clock stays until renewal is due,
+    /// yet the row no longer reads as due for a facts refetch.
+    #[test]
+    fn an_unchanged_series_revalidation_does_not_rewrite_the_cached_row() {
+        let backend = Arc::new(SlowMetaBackend {
+            calls: AtomicUsize::new(0),
+            fail_empty: false,
+        });
+        let age = crate::shim_store::META_SERIES_REFRESH_AFTER.as_secs() as i64 + 3600;
+        let shim = shim_with_series_age(backend.clone(), age, "Slow Meta", true);
+        let before = shim.metas.row_at("series", "tt-stale-show").expect("the seeded row has a clock");
+        assert!(shim.metas.series_refresh_due("series", "tt-stale-show"), "the row starts past its refresh window");
+        let durable_before = shim.store().expect("the helper installs a store")
+            .get(plx_nuvio_store::Table::MetaCache, "series\ttt-stale-show")
+            .expect("the seeded row is durable");
+        let opened = shim.meta("series", "tt-stale-show").expect("the series answered");
+        assert_eq!(opened.name, "Slow Meta");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while backend.calls.load(Ordering::SeqCst) == 0 || shim.metas.series_refresh_due("series", "tt-stale-show") {
+            assert!(Instant::now() < deadline, "the background revalidate never landed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            shim.metas.row_at("series", "tt-stale-show"),
+            Some(before),
+            "an unchanged revalidation must not rewrite the multi-megabyte row"
+        );
+        assert_eq!(
+            shim.store().expect("the helper installs a store")
+                .get(plx_nuvio_store::Table::MetaCache, "series\ttt-stale-show"),
+            Some(durable_before),
+            "neither the durable row nor its envelope may be rewritten"
+        );
+        assert_eq!(shim.meta_refresh_generation(), 0, "identical episodes owe no re-read");
+    }
+
+    /// Once an unchanged series row is past half its 30-day TTL, the
+    /// successful revalidation renews the row so it cannot expire at 30 days.
+    #[test]
+    fn an_unchanged_series_revalidation_renews_a_half_lived_row() {
+        let backend = Arc::new(SlowMetaBackend {
+            calls: AtomicUsize::new(0),
+            fail_empty: false,
+        });
+        let age = crate::shim_store::META_TTL_SERIES.as_secs() as i64 / 2 + 3600;
+        let shim = shim_with_series_age(backend.clone(), age, "Slow Meta", true);
+        let before = shim.metas.row_at("series", "tt-stale-show").expect("the seeded row has a clock");
+        let opened = shim.meta("series", "tt-stale-show").expect("the series answered");
+        assert_eq!(opened.name, "Slow Meta");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shim.metas.row_at("series", "tt-stale-show") == Some(before) {
+            assert!(Instant::now() < deadline, "the renewal insert never landed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(shim.metas.row_at("series", "tt-stale-show").is_some_and(|at| at > before));
+        assert_eq!(shim.meta_refresh_generation(), 0, "an unchanged episode list still owes no re-read");
     }
 
     /// When the background revalidation fetch answers nothing, opens keep

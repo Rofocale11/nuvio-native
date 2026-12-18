@@ -230,9 +230,14 @@ and addon id translation, **not** for hub posters) is deliberately **not** a red
 poster is `poster_url(type, id, original)` with the item's own id: a literal `tt…` id is rewritten to
 PostersPlus by `AddonBackend::poster`, and a `tmdb:<n>` id is rewritten to the TMDB form by
 `poster_url` itself (`shim_backend.rs`; `PMSSHIM.md` §7). See
-`ID-MANAGEMENT.md` and `TMDB.md`. The 50 MiB soft budget sheds expired and oldest cache rows only;
-`IMDB_TMDB` and the durable tables are never discarded to meet it. Meta/enrich rows carry the same
-TTL envelope as catalog/subtitle rows, so all four cache tables participate correctly in the
+`ID-MANAGEMENT.md` and `TMDB.md`. The 50 MiB soft budget purges expired TTL rows, compacts an
+over-budget file first so redb's copy-on-write free pages are not sized as live data, and only if
+the compacted file is still over
+budget sheds cache rows by priority (expired envelopes first, then trailer/subtitle/series-meta/
+movie-meta/enrichment/catalog). `IMDB_TMDB` and the durable tables are never discarded to meet
+it; in-session enforcement budgets live stored bytes (durable plus cache), not the COW file
+length. Meta/enrich rows carry TTL envelopes too, so all five cache tables (`MetaCache`,
+`EnrichCache`, `SubtitleCache`, `CatalogCache`, `TrailerCache`) participate correctly in the
 boot-time purge and shed (2026-11-26; `PMSSHIM.md` §11).
 
 ## App identity

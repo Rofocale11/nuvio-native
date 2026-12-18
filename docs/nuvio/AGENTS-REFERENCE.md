@@ -9,8 +9,11 @@ it covers; the binding rules stay in `AGENTS.md`.
 Every record lives in one `nuvio.redb` under `<data>/shim/`: session and Settings preferences,
 addon config, watch state, key table, account session, local settings, caches and the durable
 IMDb→TMDB id map. Add new persisted state as a table in `plx_nuvio_store`, not a new file or DB8
-kind. The file has a 50 MiB soft budget: expired and oldest TTL rows are shed and the file is
-compacted at boot, never truncated; durable records survive an over-budget file. An unreadable
+kind. The file has a 50 MiB soft budget: expired rows are purged, an over-budget file is compacted
+first (redb copy-on-write pages are not live data), and cache rows are shed expired-envelopes-first
+then cheapest-first only if the compacted file is still over budget; in-session enforcement budgets
+all live stored bytes (durable plus cache), never the COW file length. Never truncated; durable
+records survive an over-budget file. An unreadable
 canonical record is quarantined as `<id>.rejected-<millis>` and read as missing so sign-in
 recovers without SSH. A synthetic boot installs a private ephemeral redb; host tests use temp
 stores. The shim's `data_dir` field is a legacy-migration directory, not a store location
