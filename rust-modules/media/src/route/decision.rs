@@ -554,6 +554,10 @@ pub struct PlaybackSession {
     /// plan (or the retry that led to it), by every ordinary subtitle commit from the stream it
     /// picked, and back to Forced only by the commits derived from it.
     sub_mode: SubMode,
+    // Fork Nuvio: a subtitle choice stands on this playback (pre-play pick, remembered Off/Forced
+    // only, retry selection, or a viewer commit), as distinct from the Off the ladder falls into
+    // when the item had no subtitle stream yet. The late-addon poll reads this before auto-picking.
+    sub_choice_standing: bool,
     /// What the audio follow and the first-frame names re-match need of the playing item (neither
     /// can read the metadata store); NOT published ([`Self::publication`]). `None` without an item.
     track_ctx: Option<TrackContext>,
@@ -2169,6 +2173,7 @@ impl PlaybackSession {
         cur_memory_note: false,
         write_back: None,
         sub_mode: SubMode::Track,
+        sub_choice_standing: false,
         track_ctx: None,
         cur_part_id: 0,
         sess: String::new(),
@@ -2299,6 +2304,8 @@ impl PlaybackSession {
             // The parked write is the loop's to send, not a screen's to see.
             write_back: _,
             sub_mode,
+            // Fork Nuvio: the standing-choice fact rides the publication for the late-addon poll.
+            sub_choice_standing,
             track_ctx: _,
             cur_part_id,
             sess,
@@ -2406,6 +2413,8 @@ impl PlaybackSession {
             cur_memory_note: *cur_memory_note,
             write_back: None,
             sub_mode: *sub_mode,
+            // Fork Nuvio: the publication carries the standing-choice fact too.
+            sub_choice_standing: *sub_choice_standing,
             track_ctx: None,
             cur_part_id: *cur_part_id,
             sess: sess.clone(),
@@ -13437,6 +13446,8 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
         let carried_selection = if selection_known { None } else { s.carried_selection };
         // …and the subtitle mode with it: a refused landing keeps the retry's.
         let sub_mode = if selection_known { plan.sub_mode } else { s.sub_mode };
+        // Fork Nuvio: a refused landing keeps the standing-choice fact too.
+        let sub_choice_standing = if selection_known { plan.sub_choice_standing } else { s.sub_choice_standing };
         let now_ms = s.now_ms;
         let carried_link = s.carried_link;
         let requested_rate_permille = s.requested_rate_permille;
@@ -13545,6 +13556,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             cur_memory_note: plan.memory_note,
             write_back,
             sub_mode,
+            sub_choice_standing,
             track_ctx: plan.track_ctx,
             cur_part_id: plan.part_id,
             sess: plan.sess,
@@ -16015,10 +16027,22 @@ pub fn cur_sub_mode(ps: &PlaybackSession) -> SubMode {
     ps.sub_mode
 }
 
+/// Fork Nuvio: whether a subtitle choice stands on this playback (see the field's doc).
+pub fn cur_sub_choice_standing(ps: &PlaybackSession) -> bool {
+    ps.sub_choice_standing
+}
+
 /// Put `ps` in `mode` as a Forced only pick would, for a menu test that cannot reach the field.
 #[cfg(any(test, feature = "test-support"))]
 pub fn set_sub_mode_for_test(ps: &mut PlaybackSession, mode: SubMode) {
     ps.sub_mode = mode;
+}
+
+/// Fork Nuvio: set the standing subtitle choice flag as a landing or viewer pick would, for a test
+/// that cannot reach the field.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_sub_choice_standing_for_test(ps: &mut PlaybackSession, standing: bool) {
+    ps.sub_choice_standing = standing;
 }
 
 /// **The language Forced only falls back to** when the audio that plays names none: the one the

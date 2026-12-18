@@ -457,6 +457,9 @@ pub fn confirm_uri_subtitle_pick(ps: &mut PlaybackSession, ordinal: i32, stream_
     memo: Option<SubtitleMemo>, app_draws: bool) {
     let changed = subtitle_pick_changed(ps.cur_sub_sid, stream_id,
         ps.sub_mode == SubMode::ForcedOnly);
+    // Fork Nuvio: a viewer's pick (Off, or a changed track) is a standing choice; an automatic
+    // late sidecar pick (memo None, positive id) leaves the flag as it was.
+    if stream_id == 0 || memo.is_some() { ps.sub_choice_standing = true; }
     ps.sub_mode = SubMode::of_stream(stream_id);
     ps.cur_sub_sid = stream_id;
     if let Some(source) = ps.source_selection.as_mut() {
@@ -499,6 +502,8 @@ pub fn commit_subtitle_pick(
     // only is a change even onto the stream it drew (the forced track's own row) or onto nothing
     // (Off while no forced track matched): same stream id, different state.
     let changed = subtitle_pick_changed(ps.cur_sub_sid, stream_id, ps.sub_mode == SubMode::ForcedOnly);
+    // Fork Nuvio: the viewer's Off or changed track stands against the late-addon auto-pick.
+    if stream_id == 0 || memo.is_some() { ps.sub_choice_standing = true; }
     let rebuilds = commit_subtitle_selection_routed(ps, sub_idx, stream_id, client_renderable);
     if let Some(memo) = memo.filter(|_| changed) {
         remember_subtitle_pick(ps, memo, rebuilds);
@@ -531,6 +536,8 @@ pub fn commit_forced_only_pick(
     lang: &str,
     changed: bool,
 ) {
+    // Fork Nuvio: Forced only is a viewer choice the late-addon auto-pick must not replace.
+    ps.sub_choice_standing = true;
     let rebuilds = commit_subtitle_selection_routed(ps, sub_idx, stream_id, client_renderable);
     ps.sub_mode = SubMode::ForcedOnly;
     if changed {

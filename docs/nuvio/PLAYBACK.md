@@ -86,7 +86,9 @@ read is cache-only for markers (and for the subtitle grace: it returns as soon a
 stream exists): anything still warming does not hold the open — the player's background
 `/nuvio/streams` poll appends late sidecars and markers to the playing item (auto-selecting
 the shim's picked sidecar once, while no subtitle choice stands — as a forced-only commit in
-a ForcedOnly session, never as a Track pick, and never over an Off), and a play with no prior
+a ForcedOnly session, never as a Track pick, and never over a standing Off (a pre-play pick,
+remembered Off/Forced only, retry selection or viewer pick; the Off the ladder falls into
+because no sidecar existed yet is not a choice and is replaced when the addon answers)), and a play with no prior
 warm (Continue Watching on a cold process) kicks the same background warm instead of
 fetching inline. The Cast role fill on the play read is likewise cache-only.
 Listing and shelf reads warm nothing and series rows never warm; an episode other than the

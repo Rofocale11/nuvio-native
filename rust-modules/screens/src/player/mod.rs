@@ -2531,7 +2531,9 @@ impl PlayerScreen {
     // late sidecars and crowd markers to the playing item, auto-select the shim's
     // picked sidecar only while the session still has no subtitle choice standing
     // (an un-memorized commit; ForcedOnly commits as forced-only, never as a Track
-    // pick, and Off never auto-selects), and stop when every leg reports settled.
+    // pick; a STANDING Off never auto-selects, while the Off the ladder fell into
+    // because no sidecar existed yet is replaced), and stop when every leg reports
+    // settled.
     // A refused read only clears the in-flight flag: the next Tick re-arms (bounded
     // by the attempt cap), so a transient refusal cannot latch the poll off.
     fn nuvio_poll_land<H: PlayerLike + crate::registry::MetadataLike>(
@@ -2640,9 +2642,13 @@ impl PlayerScreen {
             }
         }
         if let Some(commit) = auto_commit {
+            // Fork Nuvio: an Off the ladder fell into because no sidecar existed yet is not a
+            // choice; only a standing choice (pre-play Off, remembered Off/Forced only, retry
+            // selection, or a viewer pick) keeps the late addon's auto-pick from landing.
             if !self.nuvio_poll_auto_sub_done
                 && plx_media::route::cur_sub_sid(ps) == 0
-                && sub_mode != plx_media::route::SubMode::Off
+                && (sub_mode != plx_media::route::SubMode::Off
+                    || !plx_media::route::cur_sub_choice_standing(ps))
             {
                 self.nuvio_poll_auto_sub_done = true;
                 fx.push(Fx::App(AppFx::Player(PlayerReq::CommitTrack(commit))));
@@ -6722,6 +6728,10 @@ mod repair_confirmation_tests {
             dovi: Default::default(), markers: Vec::new(), chapters: Vec::new(),
             cast: Vec::new(), hdr: false, sub_choice: Default::default(), versions: Vec::new(),
         }))));
+        // Fork Nuvio: playback landed before any sidecar existed, so the ladder fell into Off
+        // (not a standing choice) — the late addon's pick must still auto-select.
+        plx_media::route::set_sub_mode_for_test(&mut ps, plx_media::route::SubMode::Off);
+        assert!(!plx_media::route::cur_sub_choice_standing(&ps));
         let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
         let step_all = |page: &mut PlayerScreen, ev: ScreenEvent<TestHost>| {
             super::overlay_tests::publish_presentation_fixture(
@@ -6845,6 +6855,84 @@ mod repair_confirmation_tests {
             ),
         );
         assert!(page.nuvio_poll_done, "every leg settled: the poll stops");
+        let _ = test_store().run(MetadataCmd::InstallPlaying(None));
+    }
+
+    /// Fork Nuvio: a STANDING subtitle Off (pre-play pick, remembered Off or a viewer pick) is not
+    /// replaced by a late sidecar's auto-pick; the sidecar still appends to the playing item.
+    #[test]
+    fn background_poll_keeps_a_standing_subtitle_off() {
+        use crate::registry::{AppFx, NuvioResult};
+        use plx_data::stores::metadata::MetadataCmd;
+        use plx_data::stores::{StoreCmd, StoreId};
+        let _guard = plx_base::testlock::serial();
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        let sid = plx_media::route::cur_sid(&ps);
+        plx_media::route::seed_queue_for_test(
+            &mut ps,
+            "42",
+            vec![plx_plex::plex::QueueRow { item_id: 42, sid, rk: "42".into(), kind: "movie".into(), ..Default::default() }],
+            None,
+        );
+        assert!(test_store().run(MetadataCmd::InstallPlaying(Some(plx_data::metadata::PlayingItem {
+            sid, rk: "42".into(), show_rk: String::new(), kind: "movie".into(),
+            duration_ms: Some(9_000_000), audio: Vec::new(), subs: Vec::new(),
+            video_fps: 0.0, width: 0, height: 0, bitrate: 0, video_kbps: 0,
+            dovi: Default::default(), markers: Vec::new(), chapters: Vec::new(),
+            cast: Vec::new(), hdr: false, sub_choice: Default::default(), versions: Vec::new(),
+        }))));
+        plx_media::route::set_sub_mode_for_test(&mut ps, plx_media::route::SubMode::Off);
+        plx_media::route::set_sub_choice_standing_for_test(&mut ps, true);
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        let step_all = |page: &mut PlayerScreen, ev: ScreenEvent<TestHost>| {
+            super::overlay_tests::publish_presentation_fixture(
+                super::overlay_tests::presentation_fixture(&ps),
+            );
+            let mut out = Vec::new();
+            let mut present = plx_machine::present::Present::new();
+            page.step(
+                &ev,
+                &context(&ps, None),
+                &mut Effects::new(&mut out, MachineId::Instance(InstanceId(1)), &mut present),
+            );
+            out.into_iter().map(|e| e.fx).collect::<Vec<_>>()
+        };
+        let _ = step_all(&mut page, ScreenEvent::Tick(Tick { ms: 1_000, dt_us: 16_000 }));
+        assert!(page.nuvio_poll_pending, "the Tick armed the poll");
+        let list = plx_plex::plex::nuvio::StreamList {
+            complete: true,
+            subtitles_complete: true,
+            markers_complete: true,
+            subtitles: vec![plx_plex::plex::nuvio::StreamSubtitle {
+                id: 9001,
+                lang: "en".into(),
+                title: Some("English".into()),
+                selected: true,
+                key: Some("/library/streams/9001.srt".into()),
+                codec: Some("srt".into()),
+            }],
+            ..Default::default()
+        };
+        let req = page.nuvio_poll_req;
+        let fx = step_all(
+            &mut page,
+            ScreenEvent::Async(RequestId(req), AppMsg::Nuvio(NuvioResult::Streams(Some(list)))),
+        );
+        assert!(
+            fx.iter().any(|f| matches!(
+                f,
+                Fx::App(AppFx::Store(
+                    StoreId::Metadata,
+                    StoreCmd::Metadata(MetadataCmd::AppendPlayingSub { stream, .. })
+                )) if stream.id == 9001
+            )),
+            "the late sidecar still appends"
+        );
+        assert!(
+            !fx.iter().any(|f| matches!(f, Fx::App(AppFx::Player(PlayerReq::CommitTrack(_))))),
+            "a standing Off is never auto-overridden"
+        );
+        assert!(page.nuvio_poll_done);
         let _ = test_store().run(MetadataCmd::InstallPlaying(None));
     }
 

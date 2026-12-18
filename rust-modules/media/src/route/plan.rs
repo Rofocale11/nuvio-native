@@ -23,7 +23,7 @@ use super::track_memory::{blank_lang, match_audio, memory_subtitle, Miss, SubMod
 #[path = "plan_memory.rs"]
 mod memory;
 pub(super) use memory::external_on_part;
-use memory::{consulted_memory, landed_sub_mode, memory_log, memory_subtitle_id, show_memory, write_back_of};
+use memory::{consulted_memory, landed_sub_mode, memory_log, memory_subtitle_id, show_memory, subtitle_choice_standing, write_back_of};
 use plx_plex::plex::ServerId;
 use std::sync::atomic::Ordering;
 
@@ -1847,6 +1847,10 @@ pub struct Plan {
     /// Which of the three subtitle states this landing is in ([`SubMode`]): Forced only when the
     /// profile remembered it for the show (or a retry carried it), so an audio switch re-points it.
     pub sub_mode: SubMode,
+    // Fork Nuvio: a subtitle choice (pre-play pick, retry selection, remembered Off/Forced only)
+    // stands on this landing — distinct from the Off the ladder falls into when no subtitle is
+    // available yet, which the late-addon poll may replace.
+    pub sub_choice_standing: bool,
     /// What the audio follow and the first-frame names re-match need of the playing item (they
     /// cannot read the store), with the re-match owed on a direct play. `None` without an item.
     pub track_ctx: Option<TrackContext>,
@@ -2662,6 +2666,8 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                 consulted_memory(p, env.subtitle_override, memory_sub)
             });
             plan.sub_mode = landed_sub_mode(sub_decision.as_ref(), consulted_memo, env);
+            // Fork Nuvio: tell the late-addon poll whether the landing's Off is a real choice.
+            plan.sub_choice_standing = subtitle_choice_standing(plan.playing.as_ref(), sub_decision.as_ref(), consulted_memo, env);
             plan.track_ctx = plan.playing.as_ref().map(|p| {
                 let mut ctx = TrackContext::of_landing(p, &audio_lang, consulted_memo);
                 if env.subtitle_override.is_some() && env.sub_mode == SubMode::ForcedOnly {

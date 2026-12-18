@@ -83,6 +83,8 @@ mod through_build_stream {
         pub sub_sid: i64,
         /// The subtitle mode that retry held (`env.sub_mode`); meaningful only beside `sub_sid`.
         pub sub_mode: SubMode,
+        /// Fork Nuvio: the viewer's pre-play subtitle pick carried on the item.
+        pub sub_choice: plx_data::metadata::SubPick,
     }
 
     impl Case {
@@ -105,6 +107,7 @@ mod through_build_stream {
                 bitrate: 48_000,
                 sub_sid: 0,
                 sub_mode: SubMode::Track,
+                sub_choice: plx_data::metadata::SubPick::Server,
             }
         }
     }
@@ -188,6 +191,7 @@ mod through_build_stream {
             kind: case.kind.into(),
             show_rk: case.show_rk.into(),
             bitrate: case.bitrate,
+            sub_choice: case.sub_choice,
             ..fourk_item_with_subs(sid, case.audio, case.subs)
         });
         let plan = build_stream(&plx_base::task::OffFrame::for_test(), "rk-4k", case.part, "hevc", "eac3", &env);
@@ -1737,6 +1741,60 @@ fn a_forced_only_landing_holds_the_mode_and_a_retry_carries_it() {
     assert_eq!(resolve_in(&mut ps, control, |_, plan| plan).0.sub_mode, SubMode::Track, "control: a known pick is a track");
     let (plan, _, _) = resolve_in(&mut ps, retried, |_, plan| plan);
     assert_eq!((plan.sub_sid, plan.sub_mode), (55003, SubMode::ForcedOnly));
+    tidy_write(&mut ps);
+}
+
+/// Fork Nuvio: the Off a fresh play lands on because no subtitle stream exists yet is NOT a
+/// standing choice — the late-addon poll may fill it. A pre-play Off and a remembered Off ARE
+/// standing choices. All three land in `SubMode::Off`; the plan and the session say which.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn a_fall_through_off_is_not_a_standing_subtitle_choice() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let land = |ps: &mut PlaybackSession, case: Case| {
+        resolve_in(ps, case, |ps, plan| {
+            let standing = plan.sub_choice_standing;
+            apply_plan(ps, plan, "rk-4k");
+            (cur_sub_mode(ps), standing, cur_sub_choice_standing(ps))
+        })
+        .0
+    };
+
+    let landed = land(&mut ps, Case::episode(Vec::new(), Vec::new()));
+    assert_eq!(landed, (SubMode::Off, false, false), "no subtitle available yet: Off is fall-through");
+
+    let landed = land(&mut ps, Case::episode(Vec::new(), memory(None, Some(SubtitleMemo::Off))));
+    assert_eq!(landed, (SubMode::Off, true, true), "a remembered Off stands");
+
+    let mut picked = Case::episode(Vec::new(), Vec::new());
+    picked.sub_choice = plx_data::metadata::SubPick::Off;
+    let landed = land(&mut ps, picked);
+    assert_eq!(landed, (SubMode::Off, true, true), "a pre-play Off stands");
+    tidy_write(&mut ps);
+}
+
+/// Fork Nuvio: the viewer's Off (a menu commit) sets the standing flag; an automatic sidecar
+/// commit (memo None, positive id) does not.
+#[test]
+fn a_viewer_off_stands_and_an_auto_sidecar_pick_does_not() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let session = session::TempSession::new("track-standing");
+    sign_in_and_seat(&session, "");
+    land_playing(&mut ps, "episode", SHOW);
+    assert!(!cur_sub_choice_standing(&ps), "setup: a landing with no choice yet");
+
+    commit_subtitle_pick(&mut ps, -1, 0, false, Some(SubtitleMemo::Off));
+    assert!(cur_sub_choice_standing(&ps), "a viewer's Off stands");
+    commit_subtitle_pick(&mut ps, 0, 9001, true, None);
+    assert!(cur_sub_choice_standing(&ps), "the automatic sidecar commit does not clear a standing Off");
+
+    let mut fresh = PlaybackSession::IDLE;
+    apply_plan(&mut fresh, Plan { url: "http://fixture.invalid/ep.mkv".into(), ..Default::default() }, "rk-ep");
+    assert!(!cur_sub_choice_standing(&fresh));
+    commit_subtitle_pick(&mut fresh, 0, 9001, true, None);
+    assert!(!cur_sub_choice_standing(&fresh), "an automatic sidecar pick alone does not stand");
     tidy_write(&mut ps);
 }
 

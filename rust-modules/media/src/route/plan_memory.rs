@@ -48,6 +48,26 @@ pub(super) fn landed_sub_mode(decision: Option<&SubDecision>, consulted: Option<
     }
 }
 
+/// Fork Nuvio: whether a subtitle CHOICE stands on this landing — the viewer's pre-play pick, a
+/// retry's carried selection, or a remembered Off / Forced only — as distinct from the Off the
+/// ladder falls into because the item had no subtitle stream available yet. The player's
+/// late-addon poll auto-selects a sidecar only while no choice stands.
+pub(super) fn subtitle_choice_standing(
+    item: Option<&plx_data::metadata::PlayingItem>,
+    decision: Option<&SubDecision>,
+    consulted: Option<&SubtitleMemo>,
+    env: &ResolveEnv,
+) -> bool {
+    if env.subtitle_override.is_some() {
+        return true;
+    }
+    if item.is_some_and(|p| p.sub_choice != plx_data::metadata::SubPick::Server) {
+        return true;
+    }
+    matches!(consulted, Some(SubtitleMemo::Off | SubtitleMemo::ForcedOnly { .. }))
+        && decision.is_some_and(|d| d.source == SubPickSource::Memory)
+}
+
 /// The stream id of a remembered subtitle the ladder chose to draw.
 pub(super) fn memory_subtitle_id(decision: Option<&SubDecision>) -> Option<i64> {
     decision.filter(|d| d.source == SubPickSource::Memory).and_then(|d| d.pick).map(|(id, _)| id)
