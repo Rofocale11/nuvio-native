@@ -115,8 +115,12 @@ Two further properties, learned on the set:
   the first searched copy with a publishable pair (any height) ends the scan. Only a
   *published* row ends it: if a copy refuses at the publish gate (all opens 403, or no
   decodable pair and no muxed floor — measured on the set 2026-12-15), the walk continues
-  to the next searched id. With the title ranking above, every substitution measured on
-  the set has been a genuine 1080p trailer rather than a re-upload or a music video.
+  to the next searched id. A copy whose opens all refuse is first reminted same-id once
+  (§4); after `TRAILER_SEARCH_URL_REFUSALS = 2` such refused searched copies the scan
+  treats it as an edge wave, fails the press fast, and keeps any remembered substitute
+  pinned rather than forgetting it. With the title ranking above, every substitution
+  measured on the set has been a genuine 1080p trailer rather than a re-upload or a
+  music video.
 
 Two consequences worth stating plainly:
 
@@ -232,7 +236,7 @@ needs it.
 | Item | Value |
 |---|---|
 | Cache entries | 256 max; at the cap, expired rows go first, then the oldest surviving id |
-| Positive answer | 30 min (signed URLs live for hours); evicted early when a publish walk fails entirely on open errors (dead signed URLs — the next attempt remints instead of re-walking them) |
+| Positive answer | 30 min (signed URLs live for hours); evicted early when a publish walk fails entirely on open errors (dead signed URLs). The same press remints that id once (`trailer: reminting … after refused opens`); if it still refuses the answer stays evicted and the next press retries fresh instead of re-walking the dead set |
 | Negative answer | 60 s, protocol refusals only (a blip must not freeze a tile for half an hour); transport failures are transient and uncached, so the next caller retries |
 | Single-flight | `Flight` on youtube id, like the addon meta loop |
 | `LOGIN_REQUIRED` id | Blocked for `BLOCK_TTL = 6 h`; the shelf walks to the next candidate. Persisted in the store's trailer cache table and reloaded age-honest at boot, so a restart does not re-walk gated ids |
@@ -281,6 +285,14 @@ autoplay fetch at 0.3 s of hero stillness. `trailer_row` is the autoplay resolve
   and internal budget, search budget, probe/reach abandonment), but a leg already running
   when the deadline passes finishes its clamped span. Decipher stays sequential behind
   the process-wide gate (concurrent requests throttle the TV IP into `formats=0`).
+  An all-open-refused mint is a **URL-refusal wave**, not a run of unpublishable
+  candidates: the publish walk remints that id once (§4), and a metadata scan that still
+  sees `TRAILER_URL_REFUSALS = 1` such candidate fails the press fast
+  (`trailer: url-refusal wave …`) without walking further metadata ids or the title
+  search; the search fallback allows `TRAILER_SEARCH_URL_REFUSALS = 2` searched copies.
+  The next press retries on fresh signed URLs. The stable 0.1.6 event log showed 29 of
+  41 fresh resolves all-403 on every rendition across three titles, with the same ids
+  serving on a later fresh mint; the log cannot pin the edge-side cause of the wave.
 - **When nothing resolved, the title is searched.** The fallback (§1) costs one
   `youtubei/v1/search` POST (its own 3 s cap, inside the same press deadline) plus the ids
   it contributes — up to `TRAILER_SEARCH_TRIES` resolves, publishing the first searched copy
@@ -295,9 +307,17 @@ autoplay fetch at 0.3 s of hero stillness. `trailer_row` is the autoplay resolve
   Rungs: 2160 / 1080 / 720 / 576 / 480. (Ranking inside one candidate's pairs still uses
   the rung; the scan no longer compares candidates by height.)
 
-`publish_trailer` evaluates the candidate's ranked pairs **in parallel** under the press
-deadline — the serial walk measured 65 s+ on the set (2026-12-15 Irishman log: pairs
-probed one after another, one burning 38.8 s). Each pair gets two checks, run together:
+`publish_trailer` evaluates the candidate's ranked pairs **in waves in parallel** under
+the press deadline — the serial walk measured 65 s+ on the set (2026-12-15 Irishman log:
+pairs probed one after another, one burning 38.8 s). The first wave is only the top
+`TRAILER_FIRST_WAVE_PAIRS = 2` pairs (the top pair plus one alternate), and the first
+publishable tier-0/1 verdict that lands in a wave publishes at once: the sibling worker is
+cancelled (`probe_head_timed_cancellable` / the reach wait) rather than joined, so a slow
+pair in the wave cannot hold the gate open, and a healthy trailer never opens the
+remaining alternates. That fixes the stable 0.1.6 log's 52 healthy head probes (median
+2.13 s, 13 at ≥ 3 s), where the walk opened every ranked pair (four or five, ~20–25 fresh
+TLS dials) before publishing. Remaining alternates are probed only when the first wave yields
+nothing publishable. Each pair gets two checks, run together:
 
 1. The **bounded HEAD probe** (`ProbeCache::probe_head_timed`, abandoned at the walk's
    remaining budget): `find_stream_info` capped at 16 KiB / 250 ms of media
@@ -321,7 +341,11 @@ probed one after another, one burning 38.8 s). Each pair gets two checks, run to
    request do not repeat four googlevideo round trips.
 
 Selection is by tier, best first: **fast + tail-served, slow + tail-served, verified muxed
-row, fast/slow + tail-timeout**. A pair whose tail *hard-refused* (403/prefix-only grant)
+row, fast/slow + tail-timeout**. Within a wave the first publishable verdict to arrive
+publishes; among verdicts already queued when that happens, the lower tier then the
+resolver's earlier rank wins (a fast top pair does not wait for a slower sibling). Across
+waves the next wave is probed only if the previous one had nothing publishable. A pair
+whose tail *hard-refused* (403/prefix-only grant)
 never publishes at any tier — it demotes to the next candidate — while a tail *timeout*
 (crawling edge, no answer in budget) publishes below the muxed floor: starting beats an
 error surface (owner rule), and the chunked transport re-rolls crawling edges at play
@@ -335,10 +359,16 @@ first; no branch waits on a side answer).
 
 If a candidate's whole publish fails on **open errors** — probe opens refused (403s), tail
 reaches refused, or the muxed open refused — its cached decipher answer is evicted
-(`trailer: evicted cached decipher for …`), so the next attempt remints fresh signed URLs
-instead of re-walking dead ones for the 30-minute positive TTL. A total refusal on
-*identified* grounds (tracks open but are undecodable) keeps the cache: fresh URLs would
-identify the same. Slow-only pairs publish at a lower tier instead of refusing (§4).
+(`trailer: evicted cached decipher for …`), and the same press leader immediately remints
+that same id once inside the publish flight (`trailer: reminting … after refused opens`,
+`trailer: remint published …`), so dead signed URLs are not re-walked for the 30-minute
+positive TTL. A fresh mint of the same id is what served seconds after a refusal on the
+set; the refusal belongs to the mint, not the video. If the remint also refuses opens, the
+walk reports `UrlsRefused` and the scan counts it toward the URL-refusal wave bound above
+(metadata one candidate, search two) before failing fast; a remembered substitute is not
+forgotten on a wave bail. A total refusal on *identified* grounds (tracks open but are
+undecodable) keeps the cache: fresh URLs would identify the same. Slow-only pairs publish
+at a lower tier instead of refusing (§4).
 
 Index 0 is therefore *"the title's first verified trailer"*. `trailer_row_at`
 resolves **exactly** the clicked index for every other tile: a tile that plays plays its own copy,
@@ -492,6 +522,8 @@ the observed `playing item: rk=<trailer>` followed by a 404 and fps 0 in the own
 | tail-reach probe | last 64 KiB, 3 s | both tracks in parallel |
 | `DASH_RANGE_CHUNK_BYTES` | 8 MiB | finite range size per trailer track fetch (googlevideo paces large open-ended responses to ~realtime; §5) |
 | `TRAILER_PROBE_SLOW_MS` | 3000 ms | head-probe elapsed over which a DASH pair tiers below fast pairs in the publish walk (§4) |
+| `TRAILER_FIRST_WAVE_PAIRS` | 2 | ranked DASH pairs opened in the publish walk's first wave; the first publishable verdict publishes and cancels the sibling (§4) |
+| `TRAILER_URL_REFUSALS` / `TRAILER_SEARCH_URL_REFUSALS` | 1 / 2 | all-open-refused candidates (each after one same-id remint) before a metadata / search scan fails fast as a URL-refusal wave (§4) |
 | `COMMIT_S` | 0.3 s | hero stillness that commits the fetch (landing held, no cycle spent) |
 | `REVEAL_S` | 0.8 s | cold stillness that reveals (admits the held landing's Load) |
 | `REVEAL_RETURN_S` | 0.5 s | reveal once the trailer is warm (pictured this visit, admitted ever this process, or extra present ≥ `PUBLISH_AGE_S`) |
@@ -502,8 +534,10 @@ Useful event-log lines: `trailer: youtube ids from tmdb videos`, `trailer: inner
 `trailer: youtube id is not anonymously playable`,
 `trailer: search fallback found a playable trailer` (with the upload's title),
 `trailer: pressed tile … playing the searched copy …`, `trailer: dash pair served to its end`,
-`trailer: dash probe ok=…`, `trailer: muxed probe refusal`, `sbengine:`/player lines for the
-preview's engine. The trailers themselves never appear in the log as URLs.
+`trailer: dash probe ok=…`, `trailer: muxed probe refusal`, `trailer: reminting … after
+refused opens`, `trailer: remint published …`, `trailer: url-refusal wave on … candidate(s)
+… — failing fast`, `sbengine:`/player lines for the preview's engine. The trailers
+themselves never appear in the log as URLs.
 
 ## 8. Verification status
 
@@ -519,6 +553,18 @@ preview's engine. The trailers themselves never appear in the log as URLs.
   `#[ignore]`d: run it by hand against the real endpoint after a payload or ranking change
   (`cargo test -p plx_pmsshim --lib live_innertube_smoke -- --ignored --nocapture`); run
   2026-12-15 against the IOS_PRODUCER branch change — resolved 1080p.
+- Also pinned from the stable 0.1.6 event log: the first-wave early publish
+  and sibling cancellation (`fast_top_pair_publishes_without_probing_beyond_the_first_wave`,
+  and `a_slow_av1_pair_walks_to_the_vp9_alternate`'s sub-2 s publish against a 3.1 s slow
+  sibling), the same-id remint recovering a refused first mint
+  (`refused_first_mint_recovers_on_the_single_remint`), the metadata URL-wave fail-fast
+  (`url_refusal_wave_fails_fast_without_walking_metadata_or_search`), and the remembered
+  substitute kept across a refused wave (`a_refused_wave_keeps_the_remembered_substitute`).
+  The log itself: 52 healthy head probes median 2.13 s (13 ≥ 3 s), 29 of 41 fresh resolves
+  all-403 on every rendition across `rk=10213`, `rk=10295`, `rk=10258`, the same ids
+  serving on later fresh mints; the log cannot pin the edge-side cause of the wave
+  (co-occurring `net: curl rc=28 … timed out`), which is why the fix bounds and recovers
+  rather than asserting one.
 - Also pinned (2026-12-15): the gated bail (`gated_bail_skips_the_remaining_metadata_candidates`),
   the fallback's 1080p stop (`search_fallback_stops_at_the_first_1080p_copy`) and its
   publish-failure demotion to the next searched copy

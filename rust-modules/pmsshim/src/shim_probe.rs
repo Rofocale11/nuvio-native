@@ -663,6 +663,26 @@ impl ProbeCache {
         url: &str,
         budget: Duration,
     ) -> Option<(Result<ProbeInfo, String>, u64)> {
+        self.probe_head_timed_cancellable(url, budget, None)
+    }
+
+    /// [`probe_head_timed`](Self::probe_head_timed) with a cancellation flag:
+    /// the publish walk sets it as soon as another pair of the same wave
+    /// published, so this pair's waiting worker returns promptly instead of
+    /// holding the scope join until its own slow head or budget runs out. The
+    /// abandoned probe thread is already detached and drops its late answer.
+    pub fn probe_head_timed_cancellable(
+        &self,
+        url: &str,
+        budget: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<(Result<ProbeInfo, String>, u64)> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Some((
+                Err("probe abandoned at deadline".to_string()),
+                budget.as_millis() as u64,
+            ));
+        }
         let key = cache_key(url);
         let hkey = format!("head:{key}");
         {
@@ -698,8 +718,23 @@ impl ProbeCache {
             ));
         }
         let grace = Duration::from_millis(250);
-        match rx.recv_timeout(budget + grace) {
-            Ok((r, ms)) => {
+        let until = Instant::now() + budget + grace;
+        let outcome = loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                break None;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break None;
+            }
+            match rx.recv_timeout(left.min(Duration::from_millis(20))) {
+                Ok(v) => break Some(v),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+            }
+        };
+        match outcome {
+            Some((r, ms)) => {
                 // A prober honouring its deadline returns its OWN error at
                 // ~budget, beating this wrapper's timeout — that is still an
                 // abandonment (unknown pair), not a hard failure: normalise it
@@ -721,7 +756,7 @@ impl ProbeCache {
                 }
                 Some((r, ms))
             }
-            Err(_) => Some((
+            None => Some((
                 Err("probe abandoned at deadline".to_string()),
                 budget.as_millis() as u64,
             )),

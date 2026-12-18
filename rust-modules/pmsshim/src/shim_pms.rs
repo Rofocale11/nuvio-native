@@ -9350,7 +9350,7 @@ impl Shim {
         resolved: crate::shim_trailer::TrailerResolved,
         candidate: &TrailerCandidate,
         deadline: std::time::Instant,
-    ) -> Option<Value> {
+    ) -> crate::shim_trailer::PublishOutcome {
         self.trailers.publish_trailer(
             &self.trailer_deps(),
             parent,
@@ -24123,7 +24123,13 @@ mod trailer_tests {
             }
         }));
         let shim = Arc::new(shim);
+        let started = Instant::now();
         let row = shim.trailer_row(parent).expect("the vp9 alternate row");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the fast VP9 pair publishes without waiting out the slow AV1 sibling: {:?}",
+            started.elapsed()
+        );
         let media = row["Media"].as_array().unwrap();
         assert_eq!(media.len(), 2, "the fast VP9 pair publishes, muxed stays fallback");
         assert_eq!(media[0]["videoCodec"], "vp9");
@@ -24133,6 +24139,57 @@ mod trailer_tests {
         let mpd = String::from_utf8(mpd_resp.body).unwrap();
         assert!(mpd.contains("cdn.example/video4k?sig"), "{mpd}");
         assert!(!mpd.contains("video4k-av1"), "{mpd}");
+    }
+
+    /// A healthy top-rank pair publishes in the first wave: only the top
+    /// `TRAILER_FIRST_WAVE_PAIRS` pairs are ever opened, and the third ranked
+    /// rendition is never probed. That is the stable-log latency fix — a
+    /// normal resolve no longer opens all four or five pairs (and their tails)
+    /// before it can start.
+    #[test]
+    fn fast_top_pair_publishes_without_probing_beyond_the_first_wave() {
+        let (shim, parent) = parent_with_trailer();
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        shim.trailers.resolver = Box::new(FixedResolver {
+            resolved: Some(dash_4k_av1_then_vp9_resolved()),
+        });
+        let probed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let probed_clone = probed.clone();
+        shim.probes.set_head_prober(Arc::new(move |url: &str, _deadline| {
+            probed_clone
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(url.to_string());
+            if url.contains("video4k-av1") {
+                Ok(ok_probe("mp4", "av1"))
+            } else if url.contains("video4k") {
+                // The alternate is slower than the top pair: the top pair must
+                // publish without waiting it out (and cancel it).
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                Ok(ok_probe("mkv", "vp9"))
+            } else {
+                Ok(ok_probe("mp4", "h264"))
+            }
+        }));
+        let shim = Arc::new(shim);
+        let started = Instant::now();
+        let row = shim.trailer_row(parent).expect("the top pair publishes");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "the top pair must not wait for the slower sibling: {:?}",
+            started.elapsed()
+        );
+        let media = row["Media"].as_array().unwrap();
+        assert_eq!(media[0]["videoCodec"], "av1");
+        let urls = probed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            urls.len() <= crate::shim_trailer::TRAILER_FIRST_WAVE_PAIRS,
+            "only the first wave may be probed, saw {urls:?}"
+        );
+        assert!(
+            !urls.iter().any(|u| u.contains("cdn.example/video?sig")),
+            "the third-ranked h264 pair was never opened: {urls:?}"
+        );
     }
 
     /// The full chain: AV1 refused, VP9 refused, so the h264 alternate
@@ -24200,11 +24257,12 @@ mod trailer_tests {
 
     /// Regression (stable-build log, 2026-12-13): a decipher answer whose
     /// signed URLs all fail to OPEN (403s) must not sit in the positive
-    /// cache for 30 min re-refusing every retry. The failed publish evicts
-    /// it, so the next attempt remints — the app-restart recovery, scoped
-    /// to the one title.
+    /// cache for 30 min re-refusing every retry. The failed publish evicts it
+    /// and remints the same id once INSIDE the press; when that fresh mint is
+    /// refused as well the walk fails fast (no second candidate, no search)
+    /// and the next press starts from a clean cache.
     #[test]
-    fn open_failed_publish_evicts_cached_decipher_and_retry_remints() {
+    fn open_failed_publish_remints_inside_the_press_then_evicts() {
         let (shim, parent) = parent_with_trailer();
         let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
         let calls = Arc::new(AtomicUsize::new(0));
@@ -24223,15 +24281,88 @@ mod trailer_tests {
         }));
         let shim = Arc::new(shim);
         assert!(shim.trailer_row(parent).is_none(), "every URL refuses to open");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the press reminted the same id once before failing fast"
+        );
         assert_eq!(
             shim.trailers.cache.get("dQw4w9WgXcQ"),
             None,
             "the dead decipher answer must be evicted, not cached for 30 min"
         );
         fail_open.store(false, Ordering::SeqCst);
-        assert!(shim.trailer_row(parent).is_some(), "the reminted answer publishes");
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "the retry re-minted");
+        assert!(shim.trailer_row(parent).is_some(), "the retried mint publishes");
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "the retry re-minted");
+    }
+
+    /// The 403 wave recovery path: the first mint of an id is refused by
+    /// every rendition, the single same-id remint inside the press serves,
+    /// and the row publishes without a second press or a title search.
+    #[test]
+    fn refused_first_mint_recovers_on_the_single_remint() {
+        let (shim, parent) = parent_with_trailer();
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let calls = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(CountingResolver {
+            resolved: Some(dash_resolved()),
+            calls: calls.clone(),
+        });
+        let probe_calls = calls.clone();
+        shim.probes.set_prober(Arc::new(move |_url: &str, _deadline| {
+            if probe_calls.load(Ordering::SeqCst) == 1 {
+                Err("Status(403)".to_string())
+            } else {
+                Ok(ok_probe("mp4", "h264"))
+            }
+        }));
+        let shim = Arc::new(shim);
+        let row = shim
+            .trailer_row(parent)
+            .expect("the same-id remint publishes inside the press");
+        assert!(row["thumb"].as_str().unwrap().contains("dQw4w9WgXcQ"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one remint, no second candidate");
+        assert!(
+            shim.trailers.cache.get("dQw4w9WgXcQ").is_some(),
+            "the working remint stays cached"
+        );
+    }
+
+    /// A whole-mint 403 wave fails the press fast instead of walking the
+    /// remaining metadata ids and title search on the same refused edge; the
+    /// first candidate gets its one remint, then the walk stops.
+    #[test]
+    fn url_refusal_wave_fails_fast_without_walking_metadata_or_search() {
+        let (shim, parent) =
+            parent_with_trailers(&["GGGGGGGGGGG", "HHHHHHHHHHH"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let searches = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        shim.trailers.resolver = Box::new(GatedTieredSearch {
+            gated: Vec::new(),
+            tiers: vec![
+                ("GGGGGGGGGGG".into(), 1080),
+                ("HHHHHHHHHHH".into(), 1080),
+            ],
+            searched: vec!["SSSSSSSSSSS".into()],
+            searches: searches.clone(),
+            seen: seen.clone(),
+        });
+        shim.probes.set_head_prober(Arc::new(|_url: &str, _deadline| {
+            Err("Status(403)".to_string())
+        }));
+        let shim = Arc::new(shim);
+        assert!(shim.trailer_row(parent).is_none(), "the refused wave publishes nothing");
+        assert_eq!(
+            seen.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            vec!["GGGGGGGGGGG".to_string(), "GGGGGGGGGGG".to_string()],
+            "only the first id and its single remint were resolved"
+        );
+        assert_eq!(
+            searches.load(Ordering::SeqCst),
+            0,
+            "the title search is skipped on a URL-refusal wave"
+        );
     }
 
     /// The other half of the split: a publish refused because the tracks
@@ -24281,7 +24412,7 @@ mod trailer_tests {
             None,
             "dash open failures alone must evict"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one remint tried inside the press");
     }
 
     /// The empty-muxed_url exit: every pair failed to open and the answer
@@ -24304,12 +24435,12 @@ mod trailer_tests {
         let shim = Arc::new(shim);
         assert!(shim.trailer_row(parent).is_none());
         assert_eq!(shim.trailers.cache.get("dQw4w9WgXcQ"), None);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one remint tried inside the press");
     }
 
     /// The muxed-only candidate (no DASH pair at all) whose single URL
-    /// fails to open: evict on the muxed gate's OpenFailed, and the retry
-    /// remints and publishes.
+    /// fails to open: evict on the muxed gate's OpenFailed, remint once inside
+    /// the press, and publish on the next press once opens succeed.
     #[test]
     fn muxed_only_open_failed_evicts_and_retry_publishes() {
         let (shim, parent) = parent_with_trailer();
@@ -24335,9 +24466,10 @@ mod trailer_tests {
             None,
             "the muxed-only OpenFailed must evict"
         );
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one remint tried inside the press");
         fail_open.store(false, Ordering::SeqCst);
-        assert!(shim.trailer_row(parent).is_some(), "the reminted muxed answer publishes");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(shim.trailer_row(parent).is_some(), "the retried muxed answer publishes");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     /// Tier order under the press budget: every pair passes its head probe, the
@@ -24419,8 +24551,9 @@ mod trailer_tests {
             None,
             "hard tail refusal evicts so the retry remints"
         );
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one remint tried inside the press");
         assert!(shim.trailer_row(parent).is_none());
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "the retry reminted fresh URLs");
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "the retry reminted fresh URLs too");
     }
 
     /// Eviction this side of the tiers: every open fails (403) — no pair probes
@@ -24449,8 +24582,9 @@ mod trailer_tests {
             None,
             "a total identified refusal evicts (dead URLs remint next press)"
         );
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one remint tried inside the press");
         assert!(shim.trailer_row(parent).is_none());
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "the retry reminted fresh URLs");
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "the retry reminted fresh URLs too");
     }
 
     #[test]
@@ -24806,6 +24940,49 @@ mod trailer_tests {
         }
     }
 
+    /// Like `GatedThenSearch`, but every resolve mints a fresh googlevideo-like
+    /// host/path so the probe cache's URL-keyed head verdict does not leak
+    /// across presses: a press can then be given a genuinely new refused mint.
+    struct FreshHostSearch {
+        gated: Vec<String>,
+        searched: Vec<String>,
+        searches: Arc<AtomicUsize>,
+        resolves: Arc<AtomicUsize>,
+    }
+
+    impl crate::shim_trailer::TrailerResolver for FreshHostSearch {
+        fn resolve(&self, youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
+            if self.gated.iter().any(|id| id == youtube_id) {
+                return crate::shim_trailer::ResolveOutcome::Refused;
+            }
+            let mint = self.resolves.fetch_add(1, Ordering::SeqCst);
+            let mut resolved = dash_resolved();
+            let url = format!("https://cdn{mint}.example/video?sig=a&exp=1");
+            let audio = format!("https://cdn{mint}.example/audio?sig=c&exp=1");
+            resolved.url = url.clone();
+            if let Some(dash) = resolved.dash.as_mut() {
+                dash.video_url = url;
+                dash.audio_url = audio;
+            }
+            crate::shim_trailer::ResolveOutcome::Resolved(resolved)
+        }
+        fn blocked(&self, youtube_id: &str) -> bool {
+            self.gated.iter().any(|id| id == youtube_id)
+        }
+        fn search(&self, _query: &str) -> Option<Vec<crate::shim_trailer::SearchHit>> {
+            self.searches.fetch_add(1, Ordering::SeqCst);
+            Some(
+                self.searched
+                    .iter()
+                    .map(|id| crate::shim_trailer::SearchHit {
+                        youtube_id: id.clone(),
+                        title: String::new(),
+                    })
+                    .collect(),
+            )
+        }
+    }
+
     impl crate::shim_trailer::TrailerResolver for FirstBlocked {
         fn resolve(&self, youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -25144,8 +25321,10 @@ mod trailer_tests {
             vec![
                 "GGGGGGGGGGG".to_string(),
                 "SSSSSSSSSS1".to_string(),
+                "SSSSSSSSSS1".to_string(),
                 "SSSSSSSSSS2".to_string()
             ],
+            "the refused searched copy is reminted once before the walk demotes"
         );
     }
 
@@ -25170,7 +25349,7 @@ mod trailer_tests {
             youtube_id: "dQw4w9WgXcQ".into(),
             title: "Trailer Host".into(),
         };
-        let row = shim.trailers.publish_trailer(
+        let outcome = shim.trailers.publish_trailer(
             &shim.trailer_deps(),
             parent,
             0,
@@ -25179,7 +25358,7 @@ mod trailer_tests {
             Instant::now(),
         );
         assert!(
-            row.is_some(),
+            outcome.published().is_some(),
             "the publish floor gives the gate its own window on the first press"
         );
     }
@@ -25331,6 +25510,55 @@ mod trailer_tests {
         assert!(
             second["thumb"].as_str().unwrap().contains("SSSSSSSSSS2"),
             "the dead remembered copy must be forgotten, not replayed as 404"
+        );
+    }
+
+    /// A remembered substitute refused by a whole-mint 403 wave keeps its
+    /// pin: a refused mint is not the copy's own verdict, so the next press
+    /// retries the remember copy instead of re-searching onto another id.
+    #[test]
+    fn a_refused_wave_keeps_the_remembered_substitute() {
+        let (shim, parent) = parent_with_trailers(&["AAAAAAAAAAA"]);
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let searches = Arc::new(AtomicUsize::new(0));
+        shim.trailers.resolver = Box::new(FreshHostSearch {
+            gated: vec!["AAAAAAAAAAA".into()],
+            searched: vec!["SSSSSSSSSS1".into(), "SSSSSSSSSS2".into()],
+            searches: searches.clone(),
+            resolves: Arc::new(AtomicUsize::new(0)),
+        });
+        let fail_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_clone = fail_open.clone();
+        shim.probes.set_head_prober(Arc::new(move |_url: &str, _deadline| {
+            if fail_clone.load(Ordering::SeqCst) {
+                Err("Status(403)".to_string())
+            } else {
+                Ok(ok_probe("mp4", "h264"))
+            }
+        }));
+        let shim = Arc::new(shim);
+        let first = shim.trailer_row_at(parent, 1).expect("the searched copy");
+        assert!(first["thumb"].as_str().unwrap().contains("SSSSSSSSSS1"));
+        // The next press gets a fresh mint (the positive answers expired or
+        // were evicted after a failure), and that mint is refused wholesale.
+        shim.trailers.cache.invalidate("SSSSSSSSSS1");
+        fail_open.store(true, Ordering::SeqCst);
+        assert!(
+            shim.trailer_row_at(parent, 1).is_none(),
+            "the refused mint fails this press"
+        );
+        fail_open.store(false, Ordering::SeqCst);
+        let again = shim
+            .trailer_row_at(parent, 1)
+            .expect("the remembered copy retries on the next press");
+        assert!(
+            again["thumb"].as_str().unwrap().contains("SSSSSSSSSS1"),
+            "the refused wave did not forget the remembered substitute"
+        );
+        assert_eq!(
+            searches.load(Ordering::SeqCst),
+            1,
+            "no fresh search ran on the wave nor on recovery"
         );
     }
 

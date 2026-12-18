@@ -243,6 +243,29 @@ pub(crate) struct TrailerDeps<'a> {
 /// press budget, starting beats not starting (owner rule, 2026-12-15).
 const TRAILER_PROBE_SLOW_MS: u64 = 3_000;
 
+/// Ranked DASH pairs probed in the publish walk's first wave: the top pair and one
+/// alternate beside it. A healthy resolve therefore opens two pairs (the head probe
+/// plus the two-track tail reach — a handful of fresh googlevideo dials) instead of
+/// all four or five, which on the set was ~20-25 concurrent TLS opens from one press
+/// and a 1-3.5 s gate even when the top pair was fine. A slow top pair still demotes
+/// to a fast sibling in the same wave; the remaining alternates are probed only when
+/// the first wave yields nothing publishable.
+pub(crate) const TRAILER_FIRST_WAVE_PAIRS: usize = 2;
+
+/// How many candidates a metadata scan may spend on a whole-mint URL refusal before
+/// it treats the refusal as a wave and fails the walk fast. The stable log showed a
+/// refused mint rejecting every rendition (403 on every open) while a fresh resolve
+/// of the same id seconds later served — reminting the first candidate once inside
+/// the press recovers most of those; walking six metadata ids and the title search
+/// after that only burned the 10 s press budget on the same refusal.
+const TRAILER_URL_REFUSALS: usize = 1;
+
+/// The same bound for a search-fallback scan: one refused searched copy may be
+/// followed by the next searched id, because a searched copy is usually not the same
+/// mint (the title search is where the working copy sat when the metadata mint was
+/// bad, seen on the set).
+const TRAILER_SEARCH_URL_REFUSALS: usize = 2;
+
 /// Total wall budget for ONE trailer walk — resolve scan, search fallback and
 /// publish gate together, from the press (or the warm thread's start) to a
 /// published row. The owner's rule (2026-12-15, revised same day): playback
@@ -425,6 +448,41 @@ pub(crate) enum ReachVerdict {
     Refused,
 }
 
+/// What one publish walk decided for a resolved candidate.
+#[derive(Debug)]
+pub(crate) enum PublishOutcome {
+    /// A row verified and was registered on the tile.
+    Published(Value),
+    /// The opened tracks were judged (undecodable, refused tail, abandoned):
+    /// fresh URLs would identify the same or the budget ran out, so the cached
+    /// decipher answer stays and the caller may try another candidate.
+    Unpublishable,
+    /// At least one open failed (e.g. 403 from googlevideo) and nothing
+    /// published. The cached decipher answer was evicted there; the caller may
+    /// remint the same id once before giving up on it.
+    UrlsRefused,
+}
+
+impl PublishOutcome {
+    /// The published row, if this walk published one.
+    pub(crate) fn published(self) -> Option<Value> {
+        match self {
+            PublishOutcome::Published(row) => Some(row),
+            _ => None,
+        }
+    }
+}
+
+/// One scan's verdict: a published row, an ordinary refusal worth walking
+/// further (other candidates, then the title search), or a URL-refusal wave
+/// that calls for failing the whole walk fast instead of spending the press
+/// budget on candidates whose mints will be refused the same way.
+enum ScanOutcome {
+    Published(Value, usize),
+    Refused,
+    UrlWave,
+}
+
 /// The publish gate's verdict on one track's head probe (see
 /// `probe_dash_logged`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -573,7 +631,7 @@ impl TrailerState {
         audio: &str,
         deadline: Duration,
     ) -> bool {
-        self.tracks_reach_verdict(d, video, audio, deadline) == ReachVerdict::Served
+        self.tracks_reach_verdict(d, video, audio, deadline, None) == ReachVerdict::Served
     }
 
     /// [`tracks_reachable_with`](Self::tracks_reachable_with) as a three-way
@@ -581,14 +639,21 @@ impl TrailerState {
     /// the pair; anything unanswered at the deadline is a timeout; both tracks
     /// served is `Served`. Served/Refused verdicts cache for 60 s (asks under
     /// 1 s are not cached at all); timeouts never cache — they are a property
-    /// of the moment's budget, not of the pair.
+    /// of the moment's budget, not of the pair. `cancel` lets the publish walk
+    /// drop its wait as soon as another pair of the same wave published; the
+    /// detached track asks are already abandoned at their deadline and a
+    /// cancelled wait is not cached.
     pub(crate) fn tracks_reach_verdict(
         &self,
         d: &TrailerDeps,
         video: &str,
         audio: &str,
         deadline: Duration,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> ReachVerdict {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return ReachVerdict::Timeout;
+        }
         let key = (video.to_string(), audio.to_string());
         let ttl = Duration::from_secs(60);
         {
@@ -638,7 +703,15 @@ impl TrailerState {
         };
         let mut answered = 0usize;
         let until = Instant::now() + deadline;
+        let mut cancelled = false;
         while answered < expected {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                cancelled = true;
+                if verdict == ReachVerdict::Served {
+                    verdict = ReachVerdict::Timeout;
+                }
+                break;
+            }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 plx_base::eventlog::log("trailer: dash reach timed out — abandoning stalled track");
@@ -647,7 +720,7 @@ impl TrailerState {
                 }
                 break;
             }
-            match rx.recv_timeout(left) {
+            match rx.recv_timeout(left.min(Duration::from_millis(20))) {
                 Ok((_, track)) => {
                     answered += 1;
                     match (verdict, track) {
@@ -658,7 +731,8 @@ impl TrailerState {
                         _ => {}
                     }
                 }
-                Err(_) => {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     plx_base::eventlog::log("trailer: dash reach timed out — abandoning stalled track");
                     if verdict == ReachVerdict::Served {
                         verdict = ReachVerdict::Timeout;
@@ -672,7 +746,7 @@ impl TrailerState {
         }
         // Cache only stable facts from asks that had a real chance (see the
         // bool wrapper's history): timeouts are budget-shaped, not pair-shaped.
-        if deadline >= Duration::from_secs(1) && verdict != ReachVerdict::Timeout {
+        if !cancelled && deadline >= Duration::from_secs(1) && verdict != ReachVerdict::Timeout {
             let mut g = self
                 .reach_verdicts
                 .lock()
@@ -770,9 +844,10 @@ impl TrailerState {
         d: &TrailerDeps,
         url: &str,
         budget: Option<Duration>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Option<(ProbeGate, bool)> {
         let probed = match budget {
-            Some(b) => d.probes.probe_head_timed(url, b)?,
+            Some(b) => d.probes.probe_head_timed_cancellable(url, b, cancel)?,
             None => d.probes.probe_head(url)?,
         };
         let (res, probe_ms) = probed;
@@ -1088,7 +1163,7 @@ impl TrailerState {
         // One press budget spans the metadata scan AND any search fallback: the
         // walk either publishes inside it or fails fast (see TRAILER_PRESS_BUDGET).
         let deadline = Instant::now() + TRAILER_PRESS_BUDGET;
-        if let Some((row, _)) = self.scan(
+        match self.scan(
             d,
             parent,
             0,
@@ -1099,7 +1174,12 @@ impl TrailerState {
             GATED_BAIL,
             deadline,
         ) {
-            return Some(row);
+            ScanOutcome::Published(row, _) => return Some(row),
+            // A refused mint would refuse the searched copies too; failing here
+            // leaves the tile retryable instead of burning the budget on the
+            // title search inside the same wave.
+            ScanOutcome::UrlWave => return None,
+            ScanOutcome::Refused => {}
         }
         // The fallback exists for ids that were REFUSED; a title that named no
         // trailer at all has nothing to search for.
@@ -1157,11 +1237,17 @@ impl TrailerState {
         skip_played_by_others: bool,
         gated_bail: usize,
         deadline: Instant,
-    ) -> Option<(Value, usize)> {
+    ) -> ScanOutcome {
         let mut muxed_only: Option<(usize, TrailerResolved)> = None;
         let mut tried = 0usize;
         let mut resolved_count = 0usize;
         let mut gated = 0usize;
+        let url_refusal_limit = if gated_bail > 0 {
+            TRAILER_URL_REFUSALS
+        } else {
+            TRAILER_SEARCH_URL_REFUSALS
+        };
+        let mut url_refusals = 0usize;
         for (index, candidate) in candidates.iter().enumerate() {
             // The press budget is the outer bound: past it the walk fails fast
             // (the next press re-walks on cached verdicts) instead of spinning.
@@ -1219,7 +1305,7 @@ impl TrailerState {
                     {
                         continue;
                     }
-                    if let Some(row) = self.publish_trailer(
+                    match self.publish_trailer(
                         d,
                         parent,
                         out_index,
@@ -1227,9 +1313,21 @@ impl TrailerState {
                         candidate,
                         deadline,
                     ) {
-                        return Some((row, index));
+                        PublishOutcome::Published(row) => {
+                            return ScanOutcome::Published(row, index);
+                        }
+                        PublishOutcome::Unpublishable => continue,
+                        PublishOutcome::UrlsRefused => {
+                            url_refusals += 1;
+                            if url_refusals >= url_refusal_limit {
+                                plx_base::eventlog::log(&format!(
+                                    "trailer: url-refusal wave on {url_refusals} candidate(s) rk={parent} — failing fast"
+                                ));
+                                return ScanOutcome::UrlWave;
+                            }
+                            continue;
+                        }
                     }
-                    continue;
                 }
                 None => {
                     if muxed_only.is_none() {
@@ -1238,21 +1336,35 @@ impl TrailerState {
                 }
             }
         }
-        let (index, resolved) = muxed_only?;
+        let Some((index, resolved)) = muxed_only else {
+            return if url_refusals > 0 {
+                ScanOutcome::UrlWave
+            } else {
+                ScanOutcome::Refused
+            };
+        };
         if skip_played_by_others
             && self.played_elsewhere(parent, out_index, &candidates[index].youtube_id)
         {
-            return None;
+            return if url_refusals > 0 {
+                ScanOutcome::UrlWave
+            } else {
+                ScanOutcome::Refused
+            };
         }
-        self.publish_trailer(
+        match self.publish_trailer(
             d,
             parent,
             out_index,
             resolved,
             &candidates[index],
             deadline,
-        )
-        .map(|row| (row, index))
+        ) {
+            PublishOutcome::Published(row) => ScanOutcome::Published(row, index),
+            PublishOutcome::Unpublishable if url_refusals > 0 => ScanOutcome::UrlWave,
+            PublishOutcome::Unpublishable => ScanOutcome::Refused,
+            PublishOutcome::UrlsRefused => ScanOutcome::UrlWave,
+        }
     }
 
     /// The candidates a refused tile may substitute, in the order the walk
@@ -1346,10 +1458,10 @@ impl TrailerState {
         // An empty list is not a failure yet: every searched id may already be
         // playing on another tile, and the last-resort pass below may still hand
         // this tile one of them.
-        let mut picked = if fallback.is_empty() {
-            None
-        } else {
-            self.scan(
+        let mut url_wave = false;
+        let mut picked: Option<(Value, usize)> = None;
+        if !fallback.is_empty() {
+            match self.scan(
                 d,
                 parent,
                 out_index,
@@ -1359,9 +1471,13 @@ impl TrailerState {
                 true,
                 0,
                 deadline,
-            )
-        };
-        if picked.is_none() && remembered && Instant::now() < deadline {
+            ) {
+                ScanOutcome::Published(row, at) => picked = Some((row, at)),
+                ScanOutcome::Refused => {}
+                ScanOutcome::UrlWave => url_wave = true,
+            }
+        }
+        if !url_wave && picked.is_none() && remembered && Instant::now() < deadline {
             // The copy this tile was pinned to stopped playing (deleted, walled,
             // gate-refused) — and this press actually TRIED it inside the budget.
             // A scan that broke instantly on an expired deadline proves nothing
@@ -1370,7 +1486,7 @@ impl TrailerState {
             self.forget_substitute(parent, out_index);
             fallback = self.search_candidates(parent, query, known);
             if !fallback.is_empty() {
-                picked = self.scan(
+                match self.scan(
                     d,
                     parent,
                     out_index,
@@ -1380,16 +1496,20 @@ impl TrailerState {
                     true,
                     0,
                     deadline,
-                );
+                ) {
+                    ScanOutcome::Published(row, at) => picked = Some((row, at)),
+                    ScanOutcome::Refused => {}
+                    ScanOutcome::UrlWave => url_wave = true,
+                }
             }
         }
-        if picked.is_none() {
+        if !url_wave && picked.is_none() {
             // Nothing unclaimed is playable. A copy another chip shows beats a
             // press that does nothing, so the walk is repeated WITHOUT the
             // distinctness filter as a last resort.
             let all = self.all_searched_candidates(query, known, TRAILER_SEARCH_CANDIDATES);
             if !all.is_empty() {
-                picked = self.scan(
+                match self.scan(
                     d,
                     parent,
                     out_index,
@@ -1399,11 +1519,20 @@ impl TrailerState {
                     false,
                     0,
                     deadline,
-                );
-                if picked.is_some() {
-                    fallback = all;
+                ) {
+                    ScanOutcome::Published(row, at) => {
+                        picked = Some((row, at));
+                        fallback = all;
+                    }
+                    ScanOutcome::Refused => {}
+                    ScanOutcome::UrlWave => url_wave = true,
                 }
             }
+        }
+        // A refused mint is not this copy's verdict: a remembered substitute must
+        // keep its pin, and the walk fails fast for the next press to retry.
+        if url_wave {
+            return None;
         }
         let (row, at) = picked?;
         let id = fallback[at].youtube_id.clone();
@@ -1639,16 +1768,20 @@ impl TrailerState {
                     &candidate.youtube_id,
                     deadline,
                 ) {
-                    if let Some(row) =
-                        self.publish_trailer(d, parent, index, resolved, candidate, deadline)
-                    {
-                        return Some(row);
+                    match self.publish_trailer(d, parent, index, resolved, candidate, deadline) {
+                        PublishOutcome::Published(row) => return Some(row),
+                        PublishOutcome::Unpublishable => {
+                            // It resolved, but no rendition passed the publish
+                            // gate — the crawling signed URLs this whole walk
+                            // exists for. The substitution below is exactly what
+                            // such a tile needs, so this must not be the end of
+                            // the press.
+                            own_unpublishable = true;
+                        }
+                        // A refused mint would refuse the searched copies too;
+                        // fail fast so the next press can retry on fresh URLs.
+                        PublishOutcome::UrlsRefused => return None,
                     }
-                    // It resolved, but no rendition passed the publish gate — the
-                    // dead/crawling signed URLs this whole walk exists for. The
-                    // substitution below is exactly what such a tile needs, so
-                    // this must not be the end of the press.
-                    own_unpublishable = true;
                 }
             }
             // A real shelf never holds more than MAX_TRAILERS, so an index below
@@ -1699,14 +1832,9 @@ impl TrailerState {
                     &candidate.youtube_id,
                     deadline,
                 ) {
-                    return self.publish_trailer(
-                        d,
-                        parent,
-                        index,
-                        resolved,
-                        candidate,
-                        deadline,
-                    );
+                    return self
+                        .publish_trailer(d, parent, index, resolved, candidate, deadline)
+                        .published();
                 }
             }
         }
@@ -1724,13 +1852,27 @@ impl TrailerState {
         ));
     }
 
-    /// Probe/tail-gate one resolved candidate and build its clip row, or
-    /// `None` when it must not be served. The candidate's DASH pairs are
-    /// evaluated in parallel under `deadline` (the press budget) and the best
-    /// tier publishes — fast+tail-served first, then slow+tail-served, then
-    /// fast/slow with a refused tail; only when no pair is decodable does the
-    /// verified muxed row publish. `index` names the shelf tile this candidate
-    /// belongs to, so its clip key and Part ids are that tile's.
+    /// Probe/tail-gate one resolved candidate and build its clip row, or report
+    /// why it did not publish. The candidate's ranked DASH pairs are evaluated
+    /// in waves under `deadline` (the press budget): the first wave is the top
+    /// pair plus one alternate, and a fast/slow tail-served verdict there
+    /// publishes without probing the rest; only a wave with nothing playable
+    /// opens the remaining alternates. Tiers order fast+tail-served first, then
+    /// slow+tail-served, then the deferred tail-timeout pairs; only when no pair
+    /// is decodable does the verified muxed row publish. `index` names the shelf
+    /// tile this candidate belongs to, so its clip key and Part ids are that
+    /// tile's.
+    ///
+    /// When the walk fails because its signed URLs refused to open (the 403
+    /// wave the stable log shows), the leader remints the SAME YouTube id once
+    /// inside the same single-flight turn: the walk evicted the refused answer
+    /// already, so the second `resolve_cached` is a fresh player POST, and a
+    /// fresh mint of the same id is what served seconds after a refusal on the
+    /// set (the refusal belongs to the mint, not the video). The remint only
+    /// happens while the press budget has time left; a fresh mint that opens
+    /// and is then judged undecodable is `Unpublishable` (the caller may try
+    /// another candidate, no second remint). Waiters stay behind the leader's
+    /// turn and read the published row when the remint succeeds.
     pub(crate) fn publish_trailer(
         &self,
         d: &TrailerDeps,
@@ -1739,7 +1881,7 @@ impl TrailerState {
         resolved: TrailerResolved,
         candidate: &TrailerCandidate,
         deadline: Instant,
-    ) -> Option<Value> {
+    ) -> PublishOutcome {
         // One walk per tile: the first caller leads, the rest block until its turn ends
         // and then read the row it published. A walk that published nothing releases its
         // waiters, who share that failure — the next click is the retry, exactly as the
@@ -1762,14 +1904,55 @@ impl TrailerState {
                 // before this walk may have spent the press budget, but the
                 // probes must get a fair chance on the first press.
                 let deadline = deadline.max(Instant::now() + MIN_PUBLISH_BUDGET);
-                self.publish_walk(d, parent, index, resolved, candidate, deadline)
+                let first =
+                    self.publish_walk(d, parent, index, resolved, candidate, deadline);
+                let PublishOutcome::UrlsRefused = first else {
+                    return first;
+                };
+                if Instant::now() >= deadline {
+                    return PublishOutcome::UrlsRefused;
+                }
+                plx_base::eventlog::log(&format!(
+                    "trailer: reminting {} rk={parent} after refused opens",
+                    candidate.youtube_id
+                ));
+                let Some(fresh) = resolve_cached(
+                    self.resolver.as_ref(),
+                    &self.cache,
+                    &self.flight,
+                    &candidate.youtube_id,
+                    deadline,
+                ) else {
+                    return PublishOutcome::UrlsRefused;
+                };
+                let outcome =
+                    self.publish_walk(d, parent, index, fresh, candidate, deadline);
+                if matches!(outcome, PublishOutcome::Published(_)) {
+                    plx_base::eventlog::log(&format!(
+                        "trailer: remint published {} rk={parent}",
+                        candidate.youtube_id
+                    ));
+                }
+                outcome
             }
-            None => self
+            None => match self
                 .rows
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&clip_rk)
-                .cloned(),
+                .cloned()
+            {
+                Some(row) => PublishOutcome::Published(row),
+                // A failed leader releases the cache entry only when the walk
+                // failed on open errors (the URL-refusal wave): an identified
+                // refusal keeps its positive answer, so the waiter can share
+                // the leader's wave verdict instead of starting a search on
+                // the same refused edge.
+                None if self.cache.get(&candidate.youtube_id).is_none() => {
+                    PublishOutcome::UrlsRefused
+                }
+                None => PublishOutcome::Unpublishable,
+            },
         }
     }
 
@@ -1781,7 +1964,7 @@ impl TrailerState {
         resolved: TrailerResolved,
         candidate: &TrailerCandidate,
         deadline: Instant,
-    ) -> Option<Value> {
+    ) -> PublishOutcome {
         let youtube_id = candidate.youtube_id.as_str();
         // Ranked DASH pairs, best first: the top pair, then the resolver's
         // alternates. A pair with no prober (`None`) is unverified, exactly as
@@ -1799,77 +1982,58 @@ impl TrailerState {
         // nothing, the cached decipher answer is evicted so the next attempt
         // mints fresh URLs instead of re-walking dead ones for 30 min.
         let mut saw_open_failure = false;
-        // A tier-2/3 pair (tail timed out) held back until the verified muxed row
-        // has had its chance: a reliable 360p beats a DASH pair whose tail
-        // already failed to answer once. Hard-refused tails never tier at all.
-        let mut deferred_dash: Option<usize> = None;
+        // Best tier-2/3 pair seen (tail timed out) across the waves, held back
+        // until the verified muxed row has had its chance: a reliable 360p beats
+        // a DASH pair whose tail already failed to answer once. Hard-refused tails
+        // never tier at all. Kept as (tier, ranked index).
+        let mut deferred_dash: Option<(u8, usize)> = None;
         if !ranked.is_empty() {
-            // Parallel evaluation under the one press deadline. Each pair's
-            // probe (abandoned at the deadline via `probe_head_timed`) and tail
-            // reach (abandoned at its own deadline inside
-            // `tracks_reachable_with`) run together, and every pair runs beside
-            // the others: the walk's wall time is the slowest single evaluation,
-            // not the sum over pairs. The serial walk measured 65 s+ on the set
-            // (2026-12-15), one pair burning 38 s in a probe whose open ignored
-            // its deadline; this bounds the walk by `deadline` plus the probe
-            // abandon grace.
             struct PairVerdict {
                 gate: Option<ProbeGate>,
                 reachable: ReachVerdict,
                 abandoned: bool,
             }
-            let verdicts: Vec<PairVerdict> = std::thread::scope(|scope| {
-                let handles: Vec<_> = ranked
-                    .iter()
-                    .map(|dash| {
-                        let workers = d.workers.clone();
-                        scope.spawn(move || {
-                            let _guard = crate::shim_store::WorkerGuard::new(&workers);
-                            let left = deadline.saturating_duration_since(Instant::now());
-                            if left.is_zero() {
-                                return PairVerdict {
-                                    gate: None,
-                                    reachable: ReachVerdict::Timeout,
-                                    abandoned: true,
-                                };
-                            }
-                            let (reachable, probed) = std::thread::scope(|inner| {
-                                let reach = inner.spawn(|| {
-                                    self.tracks_reach_verdict(
-                                        d,
-                                        &dash.video_url,
-                                        &dash.audio_url,
-                                        left,
-                                    )
-                                });
-                                let probe =
-                                    self.probe_dash_verdict(d, &dash.video_url, Some(left));
-                                (reach.join().unwrap_or(ReachVerdict::Timeout), probe)
-                            });
-                            let (gate, abandoned) = match probed {
-                                Some((gate, abandoned)) => (Some(gate), abandoned),
-                                None => (None, false),
-                            };
-                            PairVerdict {
-                                gate,
-                                reachable,
-                                abandoned,
-                            }
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or(PairVerdict {
-                            gate: None,
-                            reachable: ReachVerdict::Timeout,
-                            abandoned: true,
-                        })
-                    })
-                    .collect()
-            });
-            for (dash, verdict) in ranked.iter().zip(&verdicts) {
+            // Tiers, best first: fast+served, slow+served, fast+tail-timeout,
+            // slow+tail-timeout. Abandoned verdicts never publish (unknown is
+            // not playable), and neither do hard tail refusals. Among verdicts
+            // already queued, lower tier then earlier rank wins; the first
+            // publishable verdict to arrive publishes (owner rule, starting
+            // beats waiting). `gate: None` here means only the
+            // legacy no-prober case (host/tests): timed calls always produce a
+            // gate (abandoned/spawn-failed probes report OpenFailed+abandoned).
+            let tier = |v: &PairVerdict| -> u8 {
+                if v.abandoned {
+                    return 4;
+                }
+                match (v.gate, v.reachable) {
+                    (Some(ProbeGate::Ok) | None, ReachVerdict::Served) => 0,
+                    (Some(ProbeGate::Slow), ReachVerdict::Served) => 1,
+                    (Some(ProbeGate::Ok) | None, ReachVerdict::Timeout) => 2,
+                    (Some(ProbeGate::Slow), ReachVerdict::Timeout) => 3,
+                    _ => 4,
+                }
+            };
+            // Evaluate one wave of pairs in parallel under the one press deadline:
+            // each pair's probe (abandoned at the deadline via `probe_head_timed`)
+            // and tail reach (abandoned at its own deadline inside
+            // `tracks_reachable_with`) run together. The first wave is small (see
+            // `TRAILER_FIRST_WAVE_PAIRS`), and the first publishable verdict that
+            // lands there publishes at once: the wave's remaining workers are
+            // cancelled so a slow sibling does not hold the gate open, and a
+            // healthy trailer never opens the remaining alternates at all. The
+            // rest are probed only when the wave yields nothing publishable,
+            // which is where the original serial-vs-parallel latency argument
+            // still holds.
+            //
+            // Results arrive over a channel: the first tier-0/1 verdict wins by
+            // arrival order (starting within the budget beats waiting for a
+            // perhaps-better tier, owner rule), except that any verdict already
+            // queued beside it is drained first so a tier-0 that landed in the
+            // same instant beats a tier-1.
+            let mut record = |best_fast: &mut Option<(u8, usize)>,
+                          i: usize,
+                          verdict: PairVerdict| {
+                let dash = &ranked[i];
                 match (verdict.gate, verdict.reachable) {
                     (Some(ProbeGate::Ok) | Some(ProbeGate::Slow), ReachVerdict::Refused) => {
                         // Decodable head, hard-refused tail (403/prefix-only):
@@ -1903,62 +2067,136 @@ impl TrailerState {
                     }
                     _ => {}
                 }
-            }
-            // Tiers, best first: fast+served, slow+served, fast+tail-timeout,
-            // slow+tail-timeout. Abandoned verdicts never publish (unknown is
-            // not playable), and neither do hard tail refusals. Within a tier
-            // the resolver's rank order wins. `gate: None` here means only the
-            // legacy no-prober case (host/tests): timed calls always produce a
-            // gate (abandoned/spawn-failed probes report OpenFailed+abandoned).
-            let tier = |v: &PairVerdict| -> u8 {
-                if v.abandoned {
-                    return 4;
-                }
-                match (v.gate, v.reachable) {
-                    (Some(ProbeGate::Ok) | None, ReachVerdict::Served) => 0,
-                    (Some(ProbeGate::Slow), ReachVerdict::Served) => 1,
-                    (Some(ProbeGate::Ok) | None, ReachVerdict::Timeout) => 2,
-                    (Some(ProbeGate::Slow), ReachVerdict::Timeout) => 3,
-                    _ => 4,
+                let t = tier(&verdict);
+                if t <= 1 {
+                    match best_fast {
+                        None => *best_fast = Some((t, i)),
+                        Some((bt, bi)) if (t, i) < (*bt, *bi) => *best_fast = Some((t, i)),
+                        _ => {}
+                    }
+                } else if t < 4 {
+                    match deferred_dash {
+                        None => deferred_dash = Some((t, i)),
+                        Some((bt, bi)) if (t, i) < (bt, bi) => deferred_dash = Some((t, i)),
+                        _ => {}
+                    }
                 }
             };
-            let mut best: Option<(u8, usize)> = None;
-            for (i, verdict) in verdicts.iter().enumerate() {
-                let t = tier(verdict);
-                if t >= 4 {
-                    continue;
-                }
-                match best {
-                    None => best = Some((t, i)),
-                    Some((best_tier, _)) if t < best_tier => best = Some((t, i)),
-                    _ => {}
-                }
+            let mut next = 0usize;
+            let mut first_wave = true;
+            let mut publish_at: Option<(u8, usize)> = None;
+            while next < ranked.len() && publish_at.is_none() {
+                let wave_len = if first_wave {
+                    TRAILER_FIRST_WAVE_PAIRS.min(ranked.len() - next)
+                } else {
+                    ranked.len() - next
+                };
+                let indices: Vec<usize> = (next..next + wave_len).collect();
+                next += wave_len;
+                first_wave = false;
+                let (tx, rx) = std::sync::mpsc::channel::<(usize, PairVerdict)>();
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                std::thread::scope(|scope| {
+                    for &i in &indices {
+                        let dash = &ranked[i];
+                        let workers = d.workers.clone();
+                        let tx = tx.clone();
+                        let cancel = cancel.clone();
+                        scope.spawn(move || {
+                            let _guard = crate::shim_store::WorkerGuard::new(&workers);
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                let _ = tx.send((
+                                    i,
+                                    PairVerdict {
+                                        gate: None,
+                                        reachable: ReachVerdict::Timeout,
+                                        abandoned: true,
+                                    },
+                                ));
+                                return;
+                            }
+                            let (reachable, probed) = std::thread::scope(|inner| {
+                                let reach = inner.spawn(|| {
+                                    self.tracks_reach_verdict(
+                                        d,
+                                        &dash.video_url,
+                                        &dash.audio_url,
+                                        left,
+                                        Some(cancel.as_ref()),
+                                    )
+                                });
+                                let probe = self.probe_dash_verdict(
+                                    d,
+                                    &dash.video_url,
+                                    Some(left),
+                                    Some(cancel.as_ref()),
+                                );
+                                (reach.join().unwrap_or(ReachVerdict::Timeout), probe)
+                            });
+                            let (gate, abandoned) = match probed {
+                                Some((gate, abandoned)) => (Some(gate), abandoned),
+                                None => (None, false),
+                            };
+                            let _ = tx.send((
+                                i,
+                                PairVerdict {
+                                    gate,
+                                    reachable,
+                                    abandoned,
+                                },
+                            ));
+                        });
+                    }
+                    drop(tx);
+                    let mut received = 0usize;
+                    let mut best_fast: Option<(u8, usize)> = None;
+                    while received < wave_len && publish_at.is_none() {
+                        let Ok((i, verdict)) = rx.recv() else {
+                            break;
+                        };
+                        received += 1;
+                        record(&mut best_fast, i, verdict);
+                        if best_fast.is_some() {
+                            while let Ok((j, verdict)) = rx.try_recv() {
+                                record(&mut best_fast, j, verdict);
+                            }
+                            publish_at = best_fast;
+                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                });
             }
-            if let Some((best_tier, bi)) = best {
-                if best_tier <= 1 {
-                    let dash = &ranked[bi];
-                    if best_tier > 0 {
-                        plx_base::eventlog::log(&format!(
-                            "trailer: dash pair published below fast tier itag={} height={} tier={best_tier} rk={parent} — first playable in budget",
-                            dash.video_itag, dash.height
-                        ));
-                    }
-                    let mut publishable = resolved.clone();
-                    publishable.dash = Some(dash.clone());
-                    publishable.dash_alternates.clear();
-                    let row = self.build_trailer_row(
-                        parent,
-                        index,
-                        &publishable,
-                        youtube_id,
-                        &candidate.title,
-                    );
-                    if row.is_none() && saw_open_failure {
-                        self.evict_dead_urls(parent, youtube_id);
-                    }
-                    return row;
+            if let Some((best_tier, bi)) = publish_at {
+                let dash = &ranked[bi];
+                if best_tier > 0 {
+                    plx_base::eventlog::log(&format!(
+                        "trailer: dash pair published below fast tier itag={} height={} tier={best_tier} rk={parent} — first playable in budget",
+                        dash.video_itag, dash.height
+                    ));
                 }
-                deferred_dash = Some(bi);
+                let mut publishable = resolved.clone();
+                publishable.dash = Some(dash.clone());
+                publishable.dash_alternates.clear();
+                let row = self.build_trailer_row(
+                    parent,
+                    index,
+                    &publishable,
+                    youtube_id,
+                    &candidate.title,
+                );
+                return match row {
+                    Some(row) => PublishOutcome::Published(row),
+                    None => {
+                        if saw_open_failure {
+                            self.evict_dead_urls(parent, youtube_id);
+                            PublishOutcome::UrlsRefused
+                        } else {
+                            PublishOutcome::Unpublishable
+                        }
+                    }
+                };
             }
             // No tier-0/1 pair: the verified muxed floor gets its chance next,
             // then a deferred tier-2/3 pair, then failure.
@@ -2011,11 +2249,11 @@ impl TrailerState {
                 }
             };
             if let Some(row) = muxed_row {
-                return Some(row);
+                return PublishOutcome::Published(row);
             }
             // No verified muxed row: a deferred tier-2/3 pair still publishes —
             // first playable in budget beats an error surface.
-            if let Some(bi) = deferred_dash {
+            if let Some((_, bi)) = deferred_dash {
                 let dash = &ranked[bi];
                 plx_base::eventlog::log(&format!(
                     "trailer: dash pair published below fast tier itag={} height={} rk={parent} — first playable in budget",
@@ -2031,21 +2269,29 @@ impl TrailerState {
                     youtube_id,
                     &candidate.title,
                 );
-                if row.is_none() && saw_open_failure {
-                    self.evict_dead_urls(parent, youtube_id);
-                }
-                return row;
+                return match row {
+                    Some(row) => PublishOutcome::Published(row),
+                    None => {
+                        if saw_open_failure {
+                            self.evict_dead_urls(parent, youtube_id);
+                            PublishOutcome::UrlsRefused
+                        } else {
+                            PublishOutcome::Unpublishable
+                        }
+                    }
+                };
             }
             if muxed_eviction {
                 self.evict_dead_urls(parent, youtube_id);
+                return PublishOutcome::UrlsRefused;
             }
-            return None;
+            return PublishOutcome::Unpublishable;
         }
         let Some(muxed_url) = resolved.muxed_url.clone() else {
             plx_base::eventlog::log(&format!(
                 "trailer: no muxed row rk={parent} — the decoder has no 360p floor"
             ));
-            return None;
+            return PublishOutcome::Unpublishable;
         };
         let left = deadline.saturating_duration_since(Instant::now());
         let (muxed_gate, muxed_abandoned) = if left.is_zero() {
@@ -2057,8 +2303,9 @@ impl TrailerState {
             plx_base::eventlog::log(&format!("trailer: muxed probe refusal rk={parent}"));
             if muxed_gate == ProbeGate::OpenFailed && !muxed_abandoned {
                 self.evict_dead_urls(parent, youtube_id);
+                return PublishOutcome::UrlsRefused;
             }
-            return None;
+            return PublishOutcome::Unpublishable;
         }
         let row = self.build_trailer_row(
             parent,
@@ -2067,10 +2314,17 @@ impl TrailerState {
             youtube_id,
             &candidate.title,
         );
-        if row.is_none() && saw_open_failure {
-            self.evict_dead_urls(parent, youtube_id);
+        match row {
+            Some(row) => PublishOutcome::Published(row),
+            None => {
+                if saw_open_failure {
+                    self.evict_dead_urls(parent, youtube_id);
+                    PublishOutcome::UrlsRefused
+                } else {
+                    PublishOutcome::Unpublishable
+                }
+            }
         }
-        row
     }
 
     pub(crate) fn shelf_row_at(
