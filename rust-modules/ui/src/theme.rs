@@ -606,6 +606,8 @@ pub const MENU_GLASS_CLEAR_BOT: [f32; 4] = with_a(rgb8(40, 40, 46), 0.30);
 /// [`MENU_GLASS_TOP`].
 pub const MENU_GLASS_FIELD_TOP: [f32; 4] = with_a(rgb8(58, 58, 64), 0.78);
 /// The field-ground face's bottom stop: the board's `rgba(40,40,46,.86)`; see [`MENU_GLASS_FIELD_TOP`].
+// Fork Nuvio: these two stops are also the player's menu material over the hardware video plane
+// (`popover_glass::draw_over_video`), where no frost can exist and the flat near-opaque sheet was replaced.
 pub const MENU_GLASS_FIELD_BOT: [f32; 4] = with_a(rgb8(40, 40, 46), 0.86);
 /// **The brightest a menu's frosted body may be, per channel**, in display codes. The frost is a blur
 /// of the page, so under the thin face a white poster would put white ink on a near-white ground.

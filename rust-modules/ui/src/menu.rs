@@ -71,7 +71,9 @@
 //! * a morph without its glass: [`Host::Grows`] is the only host that owns a `Popover`, built with it;
 //! * a per-page size class: the class is a constructor argument of the menu, a [`Page`] has none, and
 //!   a page pushed into an action menu takes the menu's;
-//! * glass on video: [`Host::Video`] is the one host over the video plane and its surface is flat, in the
+// Fork Nuvio: the video host wears the glass face over the video plane (no frost — the plane cannot be
+// read); `Surface::Flat` names that face instead of the old near-opaque flat card.
+//! * glass on video: [`Host::Video`] is the one host over the video plane and its surface has no frost, in the
 //!   match that derives it (`docs/liquid-glass.md` §7). It carries its placement ([`Placement`]) and the weight
 //!   of the dim it casts ([`Shade`]), so the player's Tracks and More menus ([`Placement::PLAYER_MENU`]) and the
 //!   failure screen's Audio & Subtitles picker ([`Placement::UNDER_OR_ABOVE_FIT`]) are one host, one width floor
@@ -153,9 +155,11 @@ pub enum Host {
     /// never glass.
     Sheet { anchor: [u32; 4] },
     /// **A card over the video plane** (the player's Tracks and More menus, the playback failure screen's Audio &
-    /// Subtitles picker): flat, rising in from the side of its opener it took, placed by `placement`. The player stays
-    /// flat over video (`docs/liquid-glass.md` §7), with the player's width floor and the neutral dim that casts no
-    /// artwork, at the weight `shade` names. `need_h` is the height the host's TALLEST page needs, which alone decides
+    /// Subtitles picker): the glass face over video (no frost: the plane cannot be read, `docs/liquid-glass.md` §7),
+    /// rising in from the side of its opener it took, placed by `placement`. It wears the player's width floor and the
+    /// neutral dim that casts no artwork, at the weight `shade` names.
+    // Fork Nuvio: the card wears `popover_glass::draw_over_video` (the field's glass face, rim, lit top edge and
+    // shadow) instead of the old near-opaque flat sheet. `need_h` is the height the host's TALLEST page needs, which alone decides
     /// the SIDE of the anchor the card takes ([`popover::anchor_panel`]): a menu whose pages differ in height keeps one
     /// side for all of them, so the card never flips under a viewer who pushes a page (a list longer than the room
     /// scrolls inside the card). `None`: each page decides by its own height.
@@ -220,7 +224,9 @@ pub enum Surface {
     Glass,
     /// The latched field under the frost ([`Ground::Sheet`]), never glass.
     Sheet,
-    /// A flat card, no glass and no field: over the video plane.
+    /// The video-plane face: the glass face over the dim, no frost and no field
+    /// ([`crate::popover_glass::draw_over_video`]).
+    // Fork Nuvio: was the flat near-opaque card; still no frozen ground and no `panel_ground`.
     Flat,
 }
 

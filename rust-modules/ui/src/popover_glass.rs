@@ -8,7 +8,9 @@
 //! restates any of this. It reports `false` — and the caller draws the latched-underlay ground it
 //! always did — when there is nothing frozen to stand on: the field is not latched yet (a unit test
 //! with no frame, the first frame of a modal), a surface over the hardware video plane, or a menu
-//! stacked over another surface's dim.
+//! stacked over another surface's dim. (Fork Nuvio: a player menu over the video plane still wears
+//! the glass FACE — its rim, lit top edge and shadow — through [`draw_over_video`], which draws no
+//! frost because the plane cannot be read.)
 //!
 //! **The glass stands on FROZEN ground and reads no framebuffer** (owner decision, 2026-10-17). A
 //! menu stands on a page that is not moving (`popover.rs`'s module doc), so its glass is fed pictures
@@ -159,6 +161,25 @@ fn dims_under_surface() -> (usize, Option<Dim>) {
 #[must_use]
 pub fn draw(p: Painter, r: Rect, radius: f32, field: Option<&crate::underlay::UnderlayField>) -> bool {
     draw_shadowed(p, r, r, radius, field, 1.0, plx_gfx::gfx::GlassMorph::NONE)
+}
+
+/// **The menu face over the hardware video plane**: the player's Tracks and More cards and the
+/// playback failure screen's pickers (`menu::Host::Video`, whose `Surface` is [`Surface::Flat`]).
+/// A true frost cannot stand there — the decoded picture is on the TV's hardware overlay plane,
+/// which GL cannot read back (`docs/liquid-glass.md` §1), so [`draw_shadowed`] refuses on a
+/// video-plane frame. What the glass family can still give it is the field's face ([`FACE`]:
+/// `theme::MENU_GLASS_FIELD_TOP/BOT`, .78/.86), the 1 px rim [`theme::GLASS_RIM`], the lit top edge
+/// [`theme::GLASS_RIM_LIGHT`] and the menu drop shadow — the video dimmed behind it shows faintly
+/// through instead of the old near-opaque flat card. One rimmed fill plus its outside shadow; both
+/// ride whatever alpha and translation the painter carries, so a panel's appear and rise move them
+/// with its rows.
+///
+/// [`Surface::Flat`]: crate::menu::Surface::Flat
+// Fork Nuvio: the player's menus wear the glass face over video instead of the flat near-opaque card.
+pub fn draw_over_video(p: Painter, r: Rect, radius: f32) {
+    let boost = FACE.rim_lit[3] - FACE.rim[3];
+    p.rect_rimmed_w(r, radius, FACE.scrim_top, FACE.scrim_bot, FACE.rim, boost, FACE.rim_w);
+    p.shadow_outside(r, radius, theme::MENU_SHADOW_BLUR, theme::MENU_SHADOW_DY, theme::MENU_SHADOW);
 }
 
 /// The menu's [`plx_gfx::gfx::GlassFrost`]: the host's retained blur `tex` over `rect`, its body held
@@ -315,6 +336,27 @@ pub(crate) mod tests {
         assert_eq!(FACE.rim, theme::GLASS_RIM);
         assert_eq!(FACE.rim_lit, theme::GLASS_RIM_LIGHT);
         assert_eq!(FACE.rim_w, 1.0, "the board's 1 px");
+    }
+
+    /// **The card over video wears the glass field face, the rim, the lit top edge and the menu
+    /// shadow, in place of the old flat near-opaque rect.** No frost can stand over the video plane,
+    /// so `draw_shadowed` refuses there; `draw_over_video` is the one material a video card draws.
+    // Fork Nuvio: pins the player's video-face menu material.
+    #[test]
+    fn the_video_face_is_the_glass_face_with_rim_and_shadow_not_a_flat_rect() {
+        let r = Rect::new(100.0, 100.0, 400.0, 300.0);
+        let tags: Vec<u64> = crate::draw_census::capture(|| draw_over_video(Painter::recording(), r, 20.0))
+            .into_iter()
+            .map(|(tag, _)| tag)
+            .collect();
+        assert!(tags.contains(&9), "the face is one rimmed gradient fill (rect_rimmed_w): {tags:?}");
+        assert!(tags.contains(&5), "the menu shadow is drawn outside the outline: {tags:?}");
+        assert!(!tags.contains(&1), "no plain flat fill ground: {tags:?}");
+        assert_eq!(FACE.scrim_top, theme::MENU_GLASS_FIELD_TOP);
+        assert_eq!(FACE.scrim_bot, theme::MENU_GLASS_FIELD_BOT);
+        let faded = crate::draw_census::capture_inks(|| draw_over_video(Painter::recording().alpha(0.5), r, 20.0));
+        assert_eq!(faded.len(), 1, "the outside shadow is the one noted ink");
+        assert!((faded[0].2 - theme::MENU_SHADOW[3] * 0.5).abs() < 1e-6, "the shadow fades with the panel");
     }
 
     /// Every paint `f` declares inside a backdrop DISCOVERY pass, in order.

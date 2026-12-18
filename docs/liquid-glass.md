@@ -52,11 +52,16 @@ through as punch-through alpha, i.e. *nothing*. A glass panel over playback woul
 and come out as a smear of whatever the UI plane happened to hold. There is no API to get the frame
 back from Starfish/ACB either.
 
-So the player's panels — track menu, chapters, info card, the `…` overflow, stats — keep their
-near-opaque sheet (`theme::PANEL_TOP`/`PANEL_BOT`) **permanently**. Design has to accept one
-material split in the product: menus over the UI stand on the page's latched light, menus over video
-are solid. It cannot be
-designed away, only designed *with*.
+So nothing over video can blur what is behind it. The player's HUD sections — chapters, info card,
+stats — keep their near-opaque sheet (`theme::PANEL_TOP`/`PANEL_BOT`) permanently. The player's
+**menus** (Tracks, the `…` overflow, the playback failure screen's pickers) wear the glass FACE
+without the frost, through `popover_glass::draw_over_video`: the field face
+(`theme::MENU_GLASS_FIELD_TOP/BOT`, .78/.86), the 1 px rim, the lit top edge and the menu shadow over
+the neutral video dim, so the dimmed picture shows faintly through the tint instead of being hidden
+by a flat card. The face is a tint, not a blur: design still cannot put frosted glass over playback.
+
+<!-- Fork Nuvio: the player's menus wear the face-only glass material (`draw_over_video`) instead
+     of the near-opaque sheet; the HUD sections stay opaque. -->
 
 *(Measured indirectly: `system.rs` documents the plane as slaved to our wayland surface, and the
 in-app capture stream — same `glReadPixels` path — has never been able to see video. `docs/` and
@@ -364,7 +369,9 @@ eliding its name to the room the bar leaves (`widgets::chip_name_budget`).
 It ships, and `/tmp/plxnative-flattabs` is the way back to the flat capsule for a comparison.
 Its density is not a constant — see §6.
 
-**No:** anything on the player route (§1). (The Live TV art ground is no exception: it asks for no glass at all. Its blur is a small copy of the programme art made once per image, drawn as a plain textured quad, so it is as soft over a bound video plane as anywhere; `ui/src/art_ground.rs`.) And a second far-away glass cluster that the frame walk merges
+**No:** any blur-backed glass on the player route (§1) — the player's menus wear the face-only
+`popover_glass::draw_over_video` (Fork Nuvio), which reads no framebuffer; the video plane cannot
+be blurred. (The Live TV art ground is no exception: it asks for no glass at all. Its blur is a small copy of the programme art made once per image, drawn as a plain textured quad, so it is as soft over a bound video plane as anywhere; `ui/src/art_ground.rs`.) And a second far-away glass cluster that the frame walk merges
 into the top band's grab, whose union would grow the snapshot toward the whole frame (§2). Neighbouring
 elements may share one cluster. A far-away second cluster is affordable only when the walk gives it its OWN
 source entry — the hold hint (~180k px²) is drawn in the page layer, which is not a shared band, so

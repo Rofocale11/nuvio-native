@@ -256,7 +256,9 @@ impl TimingCapsule {
         let p = Painter::root().alpha(appear);
         let cx = plx_ui::consts::SCR_W * 0.5 + self.shake.pos;
         let (r, [left_x, text_x, right_x]) = Self::geometry(cx, bottom_y);
-        p.rect(r, CAPSULE_H * 0.5, theme::PANEL_TOP, theme::PANEL_BOT, 0.0);
+        // Fork Nuvio: the video-face glass material (no frost is possible over the video plane), like
+        // the Tracks and More cards, instead of the flat near-opaque sheet.
+        plx_ui::popover_glass::draw_over_video(p, r, CAPSULE_H * 0.5);
         let left_ink = if self.at_lo() { theme::INK_DISABLED } else { theme::TEXT_PRIMARY };
         let right_ink = if self.at_hi() { theme::INK_DISABLED } else { theme::TEXT_PRIMARY };
         let chevron_at = |x: f32| Rect::new(x, r.y + (CAPSULE_H - CHEVRON_SZ) * 0.5, CHEVRON_SZ, CHEVRON_SZ);

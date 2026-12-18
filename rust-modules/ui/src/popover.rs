@@ -870,7 +870,9 @@ impl Popover {
     /// popover's moving foreground, which is what [`ground_done`](Self::ground_done) marks.
     ///
     /// **Not for the player's panels.** Behind those is punch-through alpha to the hardware video
-    /// plane, which GL cannot read; they keep `p.rect(…, PANEL_TOP, PANEL_BOT, …)` on purpose.
+    /// plane, which GL cannot read; they draw `popover_glass::draw_over_video` on purpose (the glass
+    /// face, rim, lit top edge and shadow with no frost — `menu::Host::Video`).
+    // Fork Nuvio: the player's menus wear the video glass face instead of the flat near-opaque sheet.
     ///
     /// `ground` is the caller's explicit choice of material ([`widgets::Ground`](crate::widgets::Ground)):
     /// glass for a MENU, the pre-DS6 field ground for a sheet or an alert.

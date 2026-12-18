@@ -483,7 +483,8 @@ impl SubSig {
 
 /// The menu's whole state, owned by the container that mounts this panel — the modal PHASE and the
 /// appear spring belong to `ui::containers::modal::ModalStack` now, not to this struct. The form, the stack of pages, the
-/// card and its motion are the one menu component's ([`plx_ui::menu::Menu`], `Host::Video`: flat over the picture); what
+// Fork Nuvio: the player's menu card is the video-face glass card over the video plane, not the old flat sheet.
+/// card and its motion are the one menu component's ([`plx_ui::menu::Menu`], `Host::Video`: the video-face card over the picture); what
 /// stays here is what only this menu knows, the playback read-outs its pages are built from ([`TrackCore`], reached by
 /// `Deref`).
 pub struct TrackMenuState {

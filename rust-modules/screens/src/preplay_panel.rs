@@ -9,8 +9,9 @@
 //! rule, and the start spends it), and the server gets the selection PUT plus the show's track memory
 //! ([`ContentReq::CommitPreplayPick`], run by the loop). The panel stays up with the check moved; BACK
 //! pops a page before it dismisses. On the failure screen the store is not written: the loop holds the
-//! pair on the session for Try again and closes the panel only when that retry started. That panel is a flat card
-//! over the player's video ([`host_of`]: `menu::Host::Video`), never glass or the sheet ground.
+//! pair on the session for Try again and closes the panel only when that retry started. That panel is the
+//! video-face card over the player's video ([`host_of`]: `menu::Host::Video`; the glass face with no
+//! frost — Fork Nuvio), never frozen-ground glass or the sheet ground.
 //!
 //! **The glue is the menu's.** OK, BACK, LEFT, RIGHT, the hover and the pointer hold all go through
 //! `plx_ui::menu::Menu::on_screen` and `menu_screen_methods!`; this screen only performs what comes back
@@ -110,8 +111,9 @@ impl LogicalState for PreplayArg {
     }
 }
 
+// Fork Nuvio: the failure-screen picker wears the video-face glass material (`popover_glass::draw_over_video`).
 /// **The host the panel stands on, chosen from where its tracks come from** and never from whether an opener was
-/// named: the playback failure screen's panel stands over the VIDEO PLANE (the player stays flat over video,
+/// named: the playback failure screen's panel stands over the VIDEO PLANE (the video-face card, no frost —
 /// `docs/liquid-glass.md` §7), a card hung under or above the button that opened it ([`Placement::UNDER_OR_ABOVE_FIT`]),
 /// whatever its argument says about an opener. A Detail page's panel grows out of the hero control that opened it
 /// (glass, over the control), else hangs under or above its opener on the sheet ground.
@@ -630,8 +632,9 @@ pub(crate) mod tests {
         assert_eq!(failed.picker().panel_rect(m), beside);
     }
 
+    // Fork Nuvio: wording follows the video-face surface (still `Surface::Flat`, not frozen-ground glass).
     /// **The host is chosen from the SOURCE, never from whether an opener was named.** The failure screen's panel stands
-    /// over the video plane: flat (never the sheet ground, never glass: the player stays flat over video), the neutral
+    /// over the video plane: the video-face surface (never the sheet ground, never frozen-ground glass), the neutral
     /// dim, no opener to lift, under or above its button by the fit rule. An argument that names an opener on the failure
     /// screen is the same card, not a glass growing out of a control that is not there.
     #[test]

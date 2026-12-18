@@ -32,7 +32,7 @@ use std::cell::Cell;
 use plx_machine::machine::Measure;
 use crate::screen::ClipScope;
 use crate::table::TableView;
-use crate::{theme, Painter, Rect, Spring};
+use crate::{Painter, Rect, Spring};
 
 /// How far a page travels as it leaves and arrives, as a fraction of the card's width. Short on
 /// purpose: the card's own resize carries the large motion, and a page crossing the whole card
@@ -399,7 +399,9 @@ impl PanelMotion {
     /// laid out at, each on its own alpha and offset; a page too faint to see is not drawn.
     pub fn draw(&self, p: Painter, natural: Rect, radius: f32, live: &TableView, measure: &dyn Measure) {
         let shown = self.shown(natural);
-        p.rect(shown, radius, theme::PANEL_TOP, theme::PANEL_BOT, 0.0);
+        // Fork Nuvio: the video-plane card wears the glass face (no frost is possible there) instead
+        // of the flat near-opaque PANEL_TOP/PANEL_BOT sheet.
+        crate::popover_glass::draw_over_video(p, shown, radius);
         self.draw_rows(p, natural, live, measure);
     }
 

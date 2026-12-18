@@ -711,7 +711,9 @@ tried first. None of it is reconstructable from the code without repeating the m
 
 - **A MENU is glass on the frozen ground (DS6); nothing else is glass.** The scope is
   MENUS ONLY (owner decision, wave 2 review): Sort & Filter, the account menu, the item hold menu,
-  the Library menu (the player's "…" menu stands over the video plane and keeps its own ground), and
+  the Library menu (the player's "…" menu stands over the video plane and keeps its own ground —
+  <!-- Fork Nuvio: the player's menus wear the face-only glass material over video
+       (`popover_glass::draw_over_video`), no frost and no `Ground::Menu`. -->), and
   Live TV's number entry (owner, 2026-11-27: glass while on the GUI). A `Ground::Menu` is glass only where a
   frozen page is under it: the number entry declares `Scrim::over_host(DIM_COMPACT)`, the container owes that
   dim to a style that holds its host (`Style::Compact`, the What's on page) and none to `Style::PlayerPanel`
@@ -722,7 +724,8 @@ tried first. None of it is reconstructable from the code without repeating the m
   Every other `panel_ground` user — the alerts, About, Track information, the person bio, the
   decision alert — keeps the pre-DS6 ground, the latched underlay field under the frost (the
   Also-available sheet is a `menu::Host::Sheet`, which stands on it; the failure screen's picker is a
-  `menu::Host::Video`: flat over the player, never on this ground).
+  `menu::Host::Video`: the face-only glass card over the player's video (`popover_glass::draw_over_video`,
+  no frost — Fork Nuvio), never on this ground).
   The choice is explicit at each call, `widgets::Ground::Menu` or `Ground::Sheet` (`panel_ground`'s
   last argument, `Popover::panel`'s too), and for a Detail host it is `ui::menu`'s, derived from the
   host (`Menu::surface`, one `match` over the `Host`); there is no global switch. A `Menu` ground's first act is `popover_glass::draw`: `fs_glass.frag`'s composite through

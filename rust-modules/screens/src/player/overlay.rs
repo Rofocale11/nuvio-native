@@ -28,7 +28,8 @@
 //! only BACK at the root dismisses; its replay canon carries the page path like Tracks'.
 //!
 //! **The `Focusable` half is real now (restructure phase 12, D2).** Each panel is the one menu component
-//! ([`plx_ui::menu::Menu`], `Host::Video`: a flat card over the picture, no glass and no morph), which answers the
+//! ([`plx_ui::menu::Menu`], `Host::Video`: the video-face card over the picture — the glass face
+//! with no frost, no morph; Fork Nuvio), which answers the
 //! Engine's query protocol (§7.1) over its real row geometry, and the card, its stack of pages, its sizing and its
 //! radius are the component's, never this screen's; what stays here is the HUD's timing, the key ladder and the
 //! transport keys. And [`PlayerOverlayScreen::step`] no
