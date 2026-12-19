@@ -28,8 +28,10 @@
 //!   mint carries this television's TLS fingerprint (the grants key on it) and
 //!   there is no child process to spawn, prime or respawn. The visitor token is
 //!   minted at boot ([`TrailerResolver::prime`]) on a background thread, so no
-//!   click pays the probe; a resolve under the process-wide decipher gate is one
-//!   POST, and the gate's pacing keeps browsing bursts from throttling the IP.
+//!   click pays the probe; it is kept until a resolve refuses it or the publish
+//!   gate sees refused URLs, then refreshed before the same-id remint. A resolve
+//!   under the process-wide decipher gate is one POST, and the gate's pacing
+//!   keeps browsing bursts from throttling the IP.
 //!   A transport failure is `Transient`, never a negative cache entry: only a
 //!   parsed protocol refusal is cached, so the retry click after a blip resolves
 //!   instead of reading it back for 60 s (issue #5).
@@ -637,9 +639,10 @@ impl TrailerState {
     /// [`tracks_reachable_with`](Self::tracks_reachable_with) as a three-way
     /// verdict (see [`ReachVerdict`]): a hard refusal on either track refuses
     /// the pair; anything unanswered at the deadline is a timeout; both tracks
-    /// served is `Served`. Served/Refused verdicts cache for 60 s (asks under
-    /// 1 s are not cached at all); timeouts never cache — they are a property
-    /// of the moment's budget, not of the pair. `cancel` lets the publish walk
+    /// served is `Served`. Only served verdicts cache, for 60 s (asks under
+    /// 1 s are not cached at all); refusals and timeouts never cache — a failed
+    /// URL must be re-opened or reminted, not read back as a cached failure.
+    /// `cancel` lets the publish walk
     /// drop its wait as soon as another pair of the same wave published; the
     /// detached track asks are already abandoned at their deadline and a
     /// cancelled wait is not cached.
@@ -744,9 +747,10 @@ impl TrailerState {
         if verdict == ReachVerdict::Served {
             plx_base::eventlog::log("trailer: dash pair served to its end");
         }
-        // Cache only stable facts from asks that had a real chance (see the
-        // bool wrapper's history): timeouts are budget-shaped, not pair-shaped.
-        if !cancelled && deadline >= Duration::from_secs(1) && verdict != ReachVerdict::Timeout {
+        // Cache only a served success from an ask that had a real chance; a
+        // refusal belongs to this signed URL and must not freeze it, and a
+        // timeout is budget-shaped, not pair-shaped.
+        if !cancelled && deadline >= Duration::from_secs(1) && verdict == ReachVerdict::Served {
             let mut g = self
                 .reach_verdicts
                 .lock()
@@ -1912,6 +1916,7 @@ impl TrailerState {
                 if Instant::now() >= deadline {
                     return PublishOutcome::UrlsRefused;
                 }
+                self.resolver.invalidate_visitor();
                 plx_base::eventlog::log(&format!(
                     "trailer: reminting {} rk={parent} after refused opens",
                     candidate.youtube_id
@@ -2414,6 +2419,13 @@ pub trait TrailerResolver: Send + Sync {
     /// refreshes exactly as before prime existed. Called once at startup on its
     /// own thread; the process decipher gate serializes it against resolves.
     fn prime(&self) {}
+
+    /// Drop a cached visitor identity so the next resolve mints a fresh one.
+    /// The publish gate calls this before reminting the same id after every
+    /// rendition's signed URLs refused to open: a mint from a stale visitor
+    /// token is a measurable all-403 wave, so the same-press recovery must not
+    /// reuse that token. Default no-op (test fakes, `NullTrailerResolver`).
+    fn invalidate_visitor(&self) {}
 
     /// True when this id was refused in a way no retry can fix (YouTube's
     /// anonymous `LOGIN_REQUIRED` age gate). The shim uses it to decide whether

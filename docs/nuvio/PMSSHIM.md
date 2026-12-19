@@ -591,7 +591,7 @@ only `https://` URLs from the player answer
 errors — dead signed URLs remint on the next attempt) / 60 s negative (protocol refusals only —
 transport failures are transient and uncached) with single-flight
 (`:545-625`). `publish_trailer` probes the DASH video in parallel with a ranged reachability check
-on both tracks (each verdict cached 60 s); a bad DASH pair falls back to a verified muxed row
+on both tracks (served verdicts cached 60 s, refusals never cached); a bad DASH pair falls back to a verified muxed row
 (`shim_pms.rs:4526-4655`, `:4921-4990`). `dash_manifest()` emits a static SegmentBase MPD whose
 BaseURLs are the signed googlevideo URLs (`:1141-1238`), which `plx_nuvio_dash` parses and
 `play-feed/src/dash.rs` demuxes as two seekable fMP4 sources (`nuvio-dash/src/lib.rs:1-20`;

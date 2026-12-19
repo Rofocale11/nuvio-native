@@ -13,11 +13,12 @@
 //! - **VISIONOS is the only client served the whole adaptive track.** A POST with no
 //!   visitor identity answers `LOGIN_REQUIRED` in a few hundred bytes but its
 //!   `responseContext` carries a fresh `visitorData`; retrying with that token (header +
-//!   client field) returns the full adaptive list. The token is cached for
-//!   [`VISITOR_TTL`] and refreshed on age or when a POST answers `LOGIN_REQUIRED` again —
-//!   a long-lived token degrades to prefix-only grants (tails 403) without ever saying
-//!   so. The homepage fetch survives only as the fallback for a response that stops
-//!   carrying a token.
+//!   client field) returns the full adaptive list. The token is cached until it fails and
+//!   refreshed when a POST answers `LOGIN_REQUIRED` again or when the publish gate drops
+//!   it before reminting after a URL-refusal wave — no timed refresh: the token has no
+//!   measured 30 s expiry, and both observed degradation shapes (all-403 or prefix-only
+//!   grants) surface at the publish gate. The homepage fetch survives only as the
+//!   fallback for a response that stops carrying a token.
 //! - **Ranking is by the TELEVISION's codec table**, passed in as a preference order
 //!   (av1, then vp9, then h264), with the highest listed decoder row (clamped to
 //!   1080–2160) as the rendition ceiling. A set with no VP9/AV1 row never receives a
@@ -79,11 +80,6 @@ const PRIME_BUDGET: Duration = Duration::from_secs(5);
 /// up to 1.5 s for the 360p floor was pure latency on every VISIONOS success. The
 /// attach is opportunistic (`try_recv`) when a DASH answer is already in hand, and
 /// only waited out when no branch produced a DASH pair at all.
-/// The decoded visitor token's life. An eighth of the old session-long token: that one
-/// silently degraded to prefix-only grants (every tail 403) without ever answering
-/// `LOGIN_REQUIRED`.
-const VISITOR_TTL: Duration = Duration::from_secs(30);
-
 /// Store key prefix for persisted blocked ids (`blocked:<youtubeId>`); the value is
 /// the block moment as 8-byte BE Unix seconds inside the cache envelope, so a load
 /// can backdate the in-memory `Instant` by the true age.
@@ -145,7 +141,6 @@ pub struct InnertubeResolver {
     codecs: Vec<String>,
     max_height: i64,
     visitor: Mutex<Option<(String, Instant)>>,
-    visitor_ttl: Duration,
     /// Ids YouTube will not serve to any anonymous client. Re-asking costs a POST and
     /// answers the same `LOGIN_REQUIRED`, so remember and walk to the next trailer.
     blocked: Mutex<HashMap<String, Instant>>,
@@ -157,16 +152,10 @@ pub struct InnertubeResolver {
 
 impl InnertubeResolver {
     pub fn new() -> InnertubeResolver {
-        let visitor_ttl = std::env::var("PLX_TRAILER_VISITOR_TTL_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map(Duration::from_millis)
-            .unwrap_or(VISITOR_TTL);
         InnertubeResolver {
             codecs: vec!["h264".to_string()],
             max_height: 1080,
             visitor: Mutex::new(None),
-            visitor_ttl,
             blocked: Mutex::new(HashMap::new()),
             store: None,
         }
@@ -248,18 +237,14 @@ impl InnertubeResolver {
         self
     }
 
-    fn visitor_fresh(&self) -> Option<String> {
-        self.visitor_fresh_age().map(|(token, _)| token)
+    fn cached_visitor(&self) -> Option<String> {
+        self.cached_visitor_age().map(|(token, _)| token)
     }
 
-    fn visitor_fresh_age(&self) -> Option<(String, Duration)> {
+    fn cached_visitor_age(&self) -> Option<(String, Duration)> {
         let g = self.visitor.lock().unwrap_or_else(|e| e.into_inner());
-        match &*g {
-            Some((token, at)) if at.elapsed() < self.visitor_ttl => {
-                Some((token.clone(), at.elapsed()))
-            }
-            _ => None,
-        }
+        g.as_ref()
+            .map(|(token, at)| (token.clone(), at.elapsed()))
     }
 
     fn store_visitor(&self, token: &str) {
@@ -398,7 +383,7 @@ impl InnertubeResolver {
     /// changed; an age-gated id stays `LOGIN_REQUIRED` through the retry and is reported
     /// to the caller so the id is remembered as blocked.
     fn visionos(&self, video_id: &str, deadline: Instant, login: &AtomicBool) -> Branch<DashPair> {
-        let (token, token_age) = match self.visitor_fresh_age() {
+        let (token, token_age) = match self.cached_visitor_age() {
             Some(pair) => pair,
             None => match self.refresh_visitor(video_id, deadline) {
                 Some(token) => (token, Duration::ZERO),
@@ -545,6 +530,11 @@ impl Default for InnertubeResolver {
 }
 
 impl TrailerResolver for InnertubeResolver {
+    fn invalidate_visitor(&self) {
+        let mut g = self.visitor.lock().unwrap_or_else(|e| e.into_inner());
+        *g = None;
+    }
+
     fn resolve(&self, youtube_id: &str, press_deadline: Instant) -> ResolveOutcome {
         if !valid_id(youtube_id) || self.is_blocked(youtube_id) {
             return ResolveOutcome::Refused;
@@ -645,7 +635,7 @@ impl TrailerResolver for InnertubeResolver {
     /// failure — the first real resolve refreshes exactly as before prime existed.
     fn prime(&self) {
         let _gate = Self::gate_turn();
-        if self.visitor_fresh().is_some() {
+        if self.cached_visitor().is_some() {
             return;
         }
         match self.refresh_visitor(PRIME_VIDEO_ID, Instant::now() + PRIME_BUDGET) {
@@ -1894,6 +1884,15 @@ mod tests {
         );
         assert_eq!(outcome, ResolveOutcome::Transient, "a blip is never cached");
         assert!(!resolver.blocked("AAAAAAAAAAA"));
+    }
+
+    #[test]
+    fn invalidate_visitor_drops_the_cached_token_for_the_remint() {
+        let resolver = InnertubeResolver::new();
+        resolver.store_visitor("stale-token");
+        assert_eq!(resolver.cached_visitor().as_deref(), Some("stale-token"));
+        resolver.invalidate_visitor();
+        assert_eq!(resolver.cached_visitor(), None);
     }
 
     #[test]

@@ -166,9 +166,9 @@ Part ids are bounded well below `i64::MAX` (there is a debug assertion for it).
 
 - **One in-process resolve.** There is no child process to spawn, prime, kill or respawn. The
   boot prime (`TrailerResolver::prime`) mints the visitor token on a background thread while the
-  viewer is still on Home; a resolve under the process-wide decipher gate is one player POST
-  (plus a probe POST when the token is older than its 30 s TTL), bounded by one 4 s deadline
-  per call clamped to the press deadline (the gate wait itself is deadline-bounded too),
+  viewer is still on Home; a resolve under the process-wide decipher gate is one player POST,
+  bounded by one 4 s deadline per call clamped to the press deadline (the gate wait itself is
+  deadline-bounded too),
   so a resolve cannot stack a fresh budget behind its queue wait. A transport failure, a timeout or an unparseable
   answer is a transient outcome — never cached, never an error string containing a URL; only an
   answer that parsed and refused the id is cached.
@@ -195,17 +195,19 @@ Part ids are bounded well below `i64::MAX` (there is a debug assertion for it).
 The resolver POSTs `youtubei/v1/player` with the **VISIONOS** client and that visitor identity
 (`X-Goog-Visitor-Id`). The token comes from the player API itself: a no-identity POST answers
 `LOGIN_REQUIRED` in a few hundred bytes but its `responseContext` carries a fresh `visitorData`,
-which the resolver caches for `VISITOR_TTL` (30 s, env `PLX_TRAILER_VISITOR_TTL_MS`) and
-refreshes on age or when a POST with it answers `LOGIN_REQUIRED` again — unless the refusal
-is already proven to be the id's, not the token's: a parallel branch parsed the same
-`LOGIN_REQUIRED` for this id, or the token was minted under `FRESH_TOKEN_AGE` (5 s) ago.
-Refreshing then only re-asks the age gate twice, so the gated verdict is reported at once. The age refresh exists
-because on the device (2026-12-13) a long-lived token's mints degraded to prefix-only grants
-without ever answering `LOGIN_REQUIRED` — every trailer failed its publish gate while teasers
-still played, and only a fresh child (app reboot, or a fresh one-shot process from a shell)
-served full tracks again. Token age is the best-supported cause, but the old evidence was
-confounded with a curl candidate latch that is now gone; what proves the cure is a single long
-session, well past the previous failure onset, still publishing trailers. That VISIONOS client
+which the resolver caches until it fails. It is not refreshed on a timer: `visitorData` has a
+creation timestamp, no expiry field, and host measurement held one token through 70 s of fresh
+mints with head, middle and tail ranges all served (206); the earlier 30 s cache life was a
+conservative workaround whose device evidence was confounded with a curl candidate latch.
+Instead the token is refreshed reactively: when a POST with it answers `LOGIN_REQUIRED` again
+(unless the refusal is already proven to be the id's, not the token's: a parallel branch parsed
+the same `LOGIN_REQUIRED` for this id, or the token was minted under `FRESH_TOKEN_AGE` (5 s) ago,
+so refreshing then would only re-ask the age gate twice), or when the publish gate sees a
+URL-refusal wave — it calls `invalidate_visitor` before its same-id remint after all-open-refused
+URLs, so that recovery mints a fresh token instead of repeating the stale token's 403 wave inside
+the press. Both degradation shapes previously seen on the device — all-403 and prefix-only grants
+without `LOGIN_REQUIRED` — surface at the publish gate, so a successful long session needs no
+timed token traffic. That VISIONOS client
 is measured to serve adaptive tracks to their **end** (IOS_PRODUCER likewise, host-verified
 2026-12-15); other anonymous clients historically grant only the first 60 s, which the
 publish gate's tail-reach check exists to catch. The resolver ranks DASH pairs by height, then HDR
@@ -286,7 +288,8 @@ autoplay fetch at 0.3 s of hero stillness. `trailer_row` is the autoplay resolve
   when the deadline passes finishes its clamped span. Decipher stays sequential behind
   the process-wide gate (concurrent requests throttle the TV IP into `formats=0`).
   An all-open-refused mint is a **URL-refusal wave**, not a run of unpublishable
-  candidates: the publish walk remints that id once (§4), and a metadata scan that still
+  candidates: the publish walk drops the cached visitor token and remints that id once (§4),
+  and a metadata scan that still
   sees `TRAILER_URL_REFUSALS = 1` such candidate fails the press fast
   (`trailer: url-refusal wave …`) without walking further metadata ids or the title
   search; the search fallback allows `TRAILER_SEARCH_URL_REFUSALS = 2` searched copies.
@@ -336,9 +339,10 @@ nothing publishable. Each pair gets two checks, run together:
 2. `trailer_tracks_reachable(video, audio)` — with a boot-installed reacher, asks each track
    for its **last 64 KiB** within the remaining press budget (3 s standalone); anonymous
    clients that only serve the first 60 s pass the probe and then die mid-play. No reacher
-   (host/tests) means the probe alone decides. The verdict is kept for **60 s** keyed by
-   the pair (asks under 1 s are not cached), so a detail publish and the player's Part
-   request do not repeat four googlevideo round trips.
+   (host/tests) means the probe alone decides. A **served** verdict is kept for **60 s** keyed
+   by the pair (asks under 1 s are not cached); refusals and timeouts are never cached — a
+   failed URL must be re-opened or reminted, not read back as a cached failure. This lets a
+   detail publish and the player's Part request share one pass without freezing a 403.
 
 Selection is by tier, best first: **fast + tail-served, slow + tail-served, verified muxed
 row, fast/slow + tail-timeout**. Within a wave the first publishable verdict to arrive
@@ -359,16 +363,17 @@ first; no branch waits on a side answer).
 
 If a candidate's whole publish fails on **open errors** — probe opens refused (403s), tail
 reaches refused, or the muxed open refused — its cached decipher answer is evicted
-(`trailer: evicted cached decipher for …`), and the same press leader immediately remints
-that same id once inside the publish flight (`trailer: reminting … after refused opens`,
-`trailer: remint published …`), so dead signed URLs are not re-walked for the 30-minute
-positive TTL. A fresh mint of the same id is what served seconds after a refusal on the
-set; the refusal belongs to the mint, not the video. If the remint also refuses opens, the
-walk reports `UrlsRefused` and the scan counts it toward the URL-refusal wave bound above
-(metadata one candidate, search two) before failing fast; a remembered substitute is not
-forgotten on a wave bail. A total refusal on *identified* grounds (tracks open but are
-undecodable) keeps the cache: fresh URLs would identify the same. Slow-only pairs publish
-at a lower tier instead of refusing (§4).
+(`trailer: evicted cached decipher for …`), drops the cached visitor token, and the same
+press leader immediately remints that same id once inside the publish flight
+(`trailer: reminting … after refused opens`, `trailer: remint published …`), so dead signed
+URLs are not re-walked for the 30-minute positive TTL. A fresh mint of the same id is what
+served seconds after a refusal on the set; the refusal belongs to the mint, not the video,
+so the remint must not reuse the token that minted the refused URLs. If the remint also
+refuses opens, the walk reports `UrlsRefused` and the scan counts it toward the URL-refusal
+wave bound above (metadata one candidate, search two) before failing fast; a remembered
+substitute is not forgotten on a wave bail. A total refusal on *identified* grounds
+(tracks open but are undecodable) keeps the cache: fresh URLs would identify the same.
+Slow-only pairs publish at a lower tier instead of refusing (§4).
 
 Index 0 is therefore *"the title's first verified trailer"*. `trailer_row_at`
 resolves **exactly** the clicked index for every other tile: a tile that plays plays its own copy,
@@ -518,7 +523,7 @@ the observed `playing item: rk=<trailer>` followed by a 404 and fps 0 in the own
 | Resolve / search deadline / start gap | 4 s / 3 s / ≥300 ms | one POST (plus a probe on a stale token) inside the press budget, one resolve at a time; side branches never wait out a ready VISIONOS pair |
 | `GATED_BAIL` | 2 | age-gated metadata refusals after which the autoplay scan stops and searches (§4) |
 | Persisted substitutes | 30 days in the store | per-tile pinned copy + its search answer survive restarts (§3) |
-| `VISITOR_TTL` | 30 s (env `PLX_TRAILER_VISITOR_TTL_MS`) | visitor-token cache life in the resolver; refreshed on age or `LOGIN_REQUIRED` (see §3) |
+| visitor token | cached until it fails | refreshed on `LOGIN_REQUIRED` or before the URL-refusal remint; no timed TTL (see §3) |
 | tail-reach probe | last 64 KiB, 3 s | both tracks in parallel |
 | `DASH_RANGE_CHUNK_BYTES` | 8 MiB | finite range size per trailer track fetch (googlevideo paces large open-ended responses to ~realtime; §5) |
 | `TRAILER_PROBE_SLOW_MS` | 3000 ms | head-probe elapsed over which a DASH pair tiers below fast pairs in the publish walk (§4) |

@@ -24408,6 +24408,48 @@ mod trailer_tests {
         );
     }
 
+    /// The 403-wave remint must mint a fresh visitor token, not reuse the token
+    /// whose URLs all refused: the resolver is invalidated exactly once before the
+    /// same-id remint, and the fresh mint publishes inside the press.
+    #[test]
+    fn refused_first_mint_remint_invalidates_the_visitor_token() {
+        let (shim, parent) = parent_with_trailer();
+        let mut shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        shim.trailers.resolver = Box::new(VisitorAwareResolver {
+            resolved: dash_resolved(),
+            calls: calls.clone(),
+            invalidations: invalidations.clone(),
+            events: events.clone(),
+        });
+        let probe_calls = calls.clone();
+        shim.probes.set_prober(Arc::new(move |_url: &str, _deadline| {
+            if probe_calls.load(Ordering::SeqCst) == 1 {
+                Err("Status(403)".to_string())
+            } else {
+                Ok(ok_probe("mp4", "h264"))
+            }
+        }));
+        let shim = Arc::new(shim);
+        assert!(
+            shim.trailer_row(parent).is_some(),
+            "the remint with a fresh visitor token publishes inside the press"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "one remint");
+        assert_eq!(
+            invalidations.load(Ordering::SeqCst),
+            1,
+            "the stale visitor token was dropped exactly once before the remint"
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["resolve", "invalidate", "resolve"],
+            "the same click resolves, drops the stale token, then remints"
+        );
+    }
+
     /// A whole-mint 403 wave fails the press fast instead of walking the
     /// remaining metadata ids and title search on the same refused edge; the
     /// first candidate gets its one remint, then the walk stops.
@@ -24636,6 +24678,47 @@ mod trailer_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 4, "the retry reminted fresh URLs too");
     }
 
+    /// A refused tail is a failed signed URL, not a property worth caching:
+    /// the next ask must re-open the pair so a recovered edge (or a fresh
+    /// remint with a different URL) is not read back as the same failure.
+    #[test]
+    fn a_refused_reach_verdict_is_not_cached() {
+        let (shim, _parent) = parent_with_trailer();
+        let shim = Arc::try_unwrap(shim).ok().expect("single owner");
+        let tail_calls = Arc::new(AtomicUsize::new(0));
+        let counted = tail_calls.clone();
+        shim.trailers.set_reacher(Arc::new(move |_url: &str, at: i64, _deadline| {
+            if at == 0 {
+                Ok(2_000_000)
+            } else {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Err("Status(403)".to_string())
+            }
+        }));
+        let shim = Arc::new(shim);
+        let first = shim.trailers.tracks_reach_verdict(
+            &shim.trailer_deps(),
+            "https://cdn.example/video?sig=1",
+            "https://cdn.example/audio?sig=1",
+            std::time::Duration::from_secs(3),
+            None,
+        );
+        let second = shim.trailers.tracks_reach_verdict(
+            &shim.trailer_deps(),
+            "https://cdn.example/video?sig=1",
+            "https://cdn.example/audio?sig=1",
+            std::time::Duration::from_secs(3),
+            None,
+        );
+        assert_eq!(first, crate::shim_trailer::ReachVerdict::Refused);
+        assert_eq!(second, crate::shim_trailer::ReachVerdict::Refused);
+        assert_eq!(
+            tail_calls.load(Ordering::SeqCst),
+            4,
+            "each ask must re-open both refused tails instead of caching the failure"
+        );
+    }
+
     /// Eviction this side of the tiers: every open fails (403) — no pair probes
     /// decodable and the muxed open fails too. Nothing publishes, the cached
     /// decipher answer is evicted (dead signed URLs), and the retry remints
@@ -24832,6 +24915,28 @@ mod trailer_tests {
                 Some(r) => crate::shim_trailer::ResolveOutcome::Resolved(r.clone()),
                 None => crate::shim_trailer::ResolveOutcome::Refused,
             }
+        }
+    }
+
+    /// Counts visitor-token invalidations beside resolves, so the 403-wave remint
+    /// test can prove the same-press recovery drops a stale visitor token first.
+    struct VisitorAwareResolver {
+        resolved: crate::shim_trailer::TrailerResolved,
+        calls: Arc<AtomicUsize>,
+        invalidations: Arc<AtomicUsize>,
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    impl crate::shim_trailer::TrailerResolver for VisitorAwareResolver {
+        fn resolve(&self, _youtube_id: &str, _deadline: Instant) -> crate::shim_trailer::ResolveOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.events.lock().unwrap().push("resolve");
+            crate::shim_trailer::ResolveOutcome::Resolved(self.resolved.clone())
+        }
+
+        fn invalidate_visitor(&self) {
+            self.invalidations.fetch_add(1, Ordering::SeqCst);
+            self.events.lock().unwrap().push("invalidate");
         }
     }
 
