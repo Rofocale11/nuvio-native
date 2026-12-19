@@ -2512,6 +2512,8 @@ impl Bridge<'_> {
     /// The catalog page mounted (or read again) for `hex`: the store's `open` handed
     /// `watchlist_input()`, then its read started in this call.
     pub(crate) fn catalog_open(&mut self, hex: [u8; 12]) {
+        // Fork Nuvio: My List identities map a synthetic Detail key to the slot key its row uses.
+        let hex = super::watchlist_io::canonical_hex(hex);
         let input = Self::watchlist_input();
         { let _step = plx_base::step::StepScope::enter(); self.stores.catalog.open(hex, &input); }
         self.start_store_jobs_of(StoreId::Catalog);

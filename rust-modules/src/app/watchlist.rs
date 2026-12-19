@@ -276,6 +276,8 @@ impl Bridge<'_> {
 
     /// A bookmark press (or the hold menu's Remove) on the catalog id `hex`.
     pub(crate) fn watchlist_press(&mut self, hex: [u8; 12], intent: Intent) {
+        // Fork Nuvio: the ledger and shim My List rows must share the same ratingKey identity.
+        let hex = crate::app::watchlist_io::canonical_hex(hex);
         self.stores.watchlist.run(WatchlistCmd::Press { hex, intent });
         // The feed owns the resulting visual delta, after any menu veil is lifted.
     }
@@ -430,7 +432,8 @@ impl Bridge<'_> {
     pub(crate) fn watchlist_face(
         &self, hex: Option<[u8; 12]>, kind: plx_data::watchlist::model::Kind, from_episode: bool,
     ) -> Option<plx_screens::item_menu::watchlist::Face> {
-        let hex = hex?;
+        // Fork Nuvio: a synthetic Detail key maps to the key its My List row uses.
+        let hex = crate::app::watchlist_io::canonical_hex(hex?);
         let view = self.stores.watchlist.view();
         if matches!(view.status(), Status::NoAccount | Status::Failed(_)) {
             return None;
@@ -493,6 +496,8 @@ impl Bridge<'_> {
                 .and_then(|i| i.screen.as_any_mut())
                 .and_then(|a| a.downcast_mut::<plx_screens::detail::DetailScreen>()) else { continue };
             let Some(hex) = screen.watchlist_hex() else { continue };
+            // Fork Nuvio: the disc asks membership by the same canonical key the Watchlist row carries.
+            let hex = crate::app::watchlist_io::canonical_hex(hex);
             let changed = screen.set_watchlist(membership_in(&self.stores.watchlist.view(), &hex));
             if changed { note_feed_landing(d, StoreId::Watchlist); }
             self.watchlist_open_if_idle();
@@ -504,6 +509,8 @@ impl Bridge<'_> {
                 .and_then(|i| i.screen.as_any_mut())
                 .and_then(|a| a.downcast_mut::<plx_screens::home::HomeScreen>()) else { continue };
             let Some(hex) = screen.watchlist_hex() else { continue };
+            // Fork Nuvio: the Home hero disc asks membership by the canonical My List key too.
+            let hex = crate::app::watchlist_io::canonical_hex(hex);
             screen.set_watchlist(hex, membership_in(&self.stores.watchlist.view(), &hex));
             self.watchlist_open_if_idle();
         }
@@ -553,6 +560,8 @@ impl Bridge<'_> {
     /// Open the catalog page of `hex` (a title no server holds). Shared by the Watchlist tile's OK
     /// and the hold menu's Go to row.
     pub(crate) fn open_catalog_arg(hex: [u8; 12]) -> AppArg {
+        // Fork Nuvio: the catalog page reads and flips membership by the canonical My List key.
+        let hex = crate::app::watchlist_io::canonical_hex(hex);
         AppArg::Content(plx_screens::registry::ContentArg::Catalog { hex })
     }
 

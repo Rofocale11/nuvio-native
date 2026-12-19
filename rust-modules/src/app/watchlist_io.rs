@@ -40,6 +40,16 @@ fn shim() -> Option<Arc<plx_pmsshim::shim_pms::Shim>> {
     nuvio::handle().map(|h| h.shim.clone())
 }
 
+/// Canonical 12-byte catalog id for a Watchlist subject: a shim ratingKey that names
+/// a title opened in both its catalog and synthetic forms maps to the one key the
+/// Watchlist row and every Detail disc agree on. Discover ids and host tests with no
+/// shim pass through unchanged.
+pub(crate) fn canonical_hex(hex: [u8; 12]) -> [u8; 12] {
+    let Some(key) = plx_plex::plex::rating_key_of_hex(&hex) else { return hex };
+    let Some(shim) = shim() else { return hex };
+    plx_plex::plex::hex_of_rating_key(shim.watchlist_rating_key(key))
+}
+
 fn shim_server() -> Option<ServerId> {
     plx_plex::plex::id_of_machine(plx_pmsshim::MACHINE_ID)
 }

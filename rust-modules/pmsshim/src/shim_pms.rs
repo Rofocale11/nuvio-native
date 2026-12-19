@@ -1080,6 +1080,99 @@ impl Shim {
         }
     }
 
+    /// An already-interned slot key for the title `(kind, tmdb_id)`, under its IMDb
+    /// or `tmdb:` id form, when one exists. Cache-only: never interns a key.
+    fn existing_title_slot(&self, kind: &str, tmdb_id: u64) -> Option<RatingKey> {
+        let mut ids = Vec::new();
+        if let Some(imdb) = self.cached_imdb_for_tmdb(kind, tmdb_id) {
+            ids.push(imdb);
+        }
+        if let Some((key_id, _)) = self.enrich.find_by_tmdb_id(kind, tmdb_id) {
+            if !ids.contains(&key_id) {
+                ids.push(key_id);
+            }
+        }
+        let tmdb_key_id = format!("tmdb:{tmdb_id}");
+        if !ids.contains(&tmdb_key_id) {
+            ids.push(tmdb_key_id);
+        }
+        ids.into_iter().find_map(|id| {
+            self.keys.existing_key_of(&Ident::Title {
+                type_: kind.to_string(),
+                id,
+            })
+        })
+    }
+
+    /// The Watchlist identity of a handed-out ratingKey. A real catalog slot key is
+    /// kept as-is (that is the key its Detail row opens with). A synthetic title key
+    /// resolves to an existing slot key for the same title when one is interned (a
+    /// title opened both from a catalog and a Related/filmography shelf), else stays
+    /// synthetic. Membership asked by either Detail surface and the Watchlist row
+    /// therefore agree on one key.
+    fn canonical_watchlist_key(&self, rk: RatingKey) -> RatingKey {
+        if self.keys.ident(rk).is_some() {
+            return rk;
+        }
+        let (kind, tmdb_id) = if let Some(n) = rk.synthetic_show_tmdb_id() {
+            ("series", n)
+        } else if let Some(n) = rk.synthetic_tmdb_id() {
+            ("movie", n)
+        } else {
+            return rk;
+        };
+        self.existing_title_slot(kind, tmdb_id).unwrap_or(rk)
+    }
+
+    /// [`Self::canonical_watchlist_key`] over the wire's plain `i64` ratingKey (the
+    /// application's NVIO catalog-id canonicalizer calls this).
+    pub fn watchlist_rating_key(&self, rating_key: i64) -> i64 {
+        self.canonical_watchlist_key(RatingKey(rating_key)).0
+    }
+
+    /// The TMDB id behind a My List account row, cache-only: the id itself when it
+    /// is `tmdb:<n>`, else the canonical record / permanent pair / cached meta's
+    /// `moviedb_id` for an IMDb id.
+    fn tmdb_id_for_my_list(&self, type_: &str, content_id: &str) -> Option<u64> {
+        tmdb_content_number(content_id)
+            .or_else(|| {
+                if !is_imdb_id(content_id) {
+                    return None;
+                }
+                self.enrich.get(type_, content_id).and_then(|e| (e.tmdb_id > 0).then_some(e.tmdb_id))
+                    .or_else(|| crate::shim_tmdb_ids::tmdb_for_imdb(self.store_arc().as_deref(), imdb_map_prefix(type_), content_id))
+                    .or_else(|| self.metas.get(type_, content_id).and_then(|m| m.moviedb_id))
+            })
+            .filter(|n| *n > 0)
+    }
+
+    /// The shim ratingKey a My List account row `(type_, content_id)` stands for.
+    /// An existing local catalog slot key is reused in either id form; otherwise a
+    /// title with a known TMDB id gets its synthetic key (what a Related/filmography
+    /// Detail row hands out), so saving from that page and reading the list back
+    /// name the same title. Only an unresolvable title interns a fresh slot key.
+    fn my_list_key(&self, type_: &str, content_id: &str) -> RatingKey {
+        if let Some(k) = self.keys.existing_key_of(&Ident::Title {
+            type_: type_.into(),
+            id: content_id.into(),
+        }) {
+            return k;
+        }
+        if let Some(tmdb_id) = self.tmdb_id_for_my_list(type_, content_id) {
+            if let Some(k) = self.existing_title_slot(type_, tmdb_id) {
+                return k;
+            }
+            let base = if is_series(type_) { TMDB_SHOW_KEY_BASE } else { TMDB_FALLBACK_KEY_BASE };
+            if tmdb_id <= (i64::MAX - base.0) as u64 {
+                return RatingKey(base.0 + tmdb_id as i64);
+            }
+        }
+        self.keys.key_of(&Ident::Title {
+            type_: type_.into(),
+            id: content_id.into(),
+        })
+    }
+
     /// The slot key a title is also known by, when one is already interned: the
     /// catalog-flavoured twin of a synthetic key (or vice versa). Resolution is
     /// best-effort by design — it needs a known IMDb pair (reverse map or seeded
@@ -8169,13 +8262,9 @@ impl Shim {
         self.watch_sync.watch_fields(row, &w);
     }
 
-    /// Re-stamp a synthetic row's watch fields under its synthetic key.
-    /// `preview_row_card` stamps them under the slot key it allocates for the
-    /// preview's `tmdb:<id>` ident, and the synthetic row builders then
-    /// overwrite `ratingKey` with the synthetic key — so without this the row
-    /// a related title's detail is built from carries another key's progress
-    /// (or none), and a resume point recorded under the synthetic key never
-    /// shows on its own detail page.
+    /// Re-stamp a synthetic row's watch fields under its synthetic key: a row
+    /// built from a preview keyed differently must still carry the progress
+    /// recorded under the synthetic key, not another key's (or none).
     fn restamp_synthetic_watch(&self, row: &mut Value, rk: RatingKey) {
         if let Some(o) = row.as_object_mut() {
             o.remove("viewOffset");
@@ -8199,6 +8288,13 @@ impl Shim {
             type_: p.type_.clone(),
             id: p.id.clone(),
         });
+        self.preview_row_card_at(p, rk, remember)
+    }
+
+    /// [`Self::preview_row_card`] with the row's ratingKey already chosen. Synthetic
+    /// builders pass their synthetic key so building a related/collection/detail row
+    /// never interns a slot key for the `tmdb:<id>` preview id.
+    fn preview_row_card_at(&self, p: &MetaPreview, rk: RatingKey, remember: bool) -> Value {
         let series = is_series(&p.type_);
         let section = if series {
             SECTION_SHOWS
@@ -9918,10 +10014,10 @@ impl Shim {
             release_info: movie.release_date.clone(),
             ..MetaPreview::default()
         };
-        // `thumb` is final from `preview_row_card`: `poster_url` rewrites the
+        // `thumb` is final from `preview_row_card_at`: `poster_url` rewrites the
         // `tmdb:` preview id to its PostersPlus TMDB form and registers the
         // TMDB poster above as the fetch fallback.
-        let mut row = self.preview_row_card(&preview, false);
+        let mut row = self.preview_row_card_at(&preview, fallback_key, false);
         row["ratingKey"] = json!(fallback_key.to_string());
         row["key"] = json!(format!("/library/metadata/{fallback_key}"));
         self.restamp_synthetic_watch(&mut row, fallback_key);
@@ -10181,8 +10277,8 @@ impl Shim {
             release_info: show.first_air_date.clone(),
             ..MetaPreview::default()
         };
-        // `thumb` is final from `preview_row_card` (see `poster_url`).
-        let mut row = self.preview_row_card(&preview, false);
+        // `thumb` is final from `preview_row_card_at` (see `poster_url`).
+        let mut row = self.preview_row_card_at(&preview, fallback_key, false);
         row["ratingKey"] = json!(fallback_key.to_string());
         row["key"] = json!(format!("/library/metadata/{fallback_key}"));
         row
@@ -10201,7 +10297,7 @@ impl Shim {
             genres: show.genres.iter().map(|genre| genre.name.clone()).collect(),
             ..MetaPreview::default()
         };
-        let mut row = self.preview_row_card(&preview, false);
+        let mut row = self.preview_row_card_at(&preview, rk, false);
         row["ratingKey"] = json!(rk.to_string());
         row["key"] = json!(format!("/library/metadata/{rk}"));
         set_roles(&mut row, &details.credits.cast);
@@ -10250,7 +10346,7 @@ impl Shim {
             certification: header.certification.clone(),
             ..MetaPreview::default()
         };
-        let mut row = self.preview_row_card(&preview, false);
+        let mut row = self.preview_row_card_at(&preview, rk, false);
         row["ratingKey"] = json!(rk.to_string());
         row["key"] = json!(format!("/library/metadata/{rk}"));
         if let Some(roles) = &rec.roles {
@@ -10286,7 +10382,7 @@ impl Shim {
             certification: header.certification.clone(),
             ..MetaPreview::default()
         };
-        let mut row = self.preview_row_card(&preview, false);
+        let mut row = self.preview_row_card_at(&preview, rk, false);
         row["ratingKey"] = json!(rk.to_string());
         row["key"] = json!(format!("/library/metadata/{rk}"));
         if let Some(roles) = &rec.roles {
@@ -10357,7 +10453,7 @@ impl Shim {
                 .collect(),
             ..MetaPreview::default()
         };
-        let mut row = self.preview_row_card(&preview, false);
+        let mut row = self.preview_row_card_at(&preview, rk, false);
         row["ratingKey"] = json!(rk.to_string());
         row["key"] = json!(format!("/library/metadata/{rk}"));
         // The same twenty-billed cap `set_roles` applies (see there).
@@ -12131,13 +12227,7 @@ impl Shim {
     /// profile's durable mirror, so a switch hold paints exactly the rows the normal read would.
     fn my_list_entry(&self, p: &MetaPreview) -> MyListEntry {
         MyListEntry {
-            rating_key: self
-                .keys
-                .key_of(&Ident::Title {
-                    type_: p.type_.clone(),
-                    id: p.id.clone(),
-                })
-                .0,
+            rating_key: self.my_list_key(&p.type_, &p.id).0,
             type_: p.type_.to_string(),
             id: p.id.clone(),
             title: p.name.clone(),
@@ -12217,6 +12307,10 @@ impl Shim {
                 }
             })
         });
+        if let (Some(tmdb_id), Some(imdb)) = (tmdb_id, imdb_id.as_deref()) {
+            self.persist_imdb_tmdb_pair(&saved_type, tmdb_id, imdb);
+            self.seed_imdb_cache(&saved_type, tmdb_id, imdb);
+        }
         let save_id = imdb_id.as_deref().unwrap_or(&saved_id);
         // A removal needs only the account's own `(type, id)`. It must NOT wait on the add-on
         // metadata cache: that cache is in memory with a six-hour TTL, and the Add that warmed it
@@ -15973,10 +16067,9 @@ mod enrich_cache_tests {
         assert!(row.get("Extras").is_none(), "a play row keeps roles only");
     }
 
-    /// A resume point recorded under a synthetic key shows on that title's own rows:
-    /// `preview_row_card` stamps watch fields under the slot key it allocates for the
-    /// `tmdb:<id>` ident, so the synthetic builders must re-stamp under the synthetic
-    /// key they hand out — and another key's progress must not leak onto the row.
+    /// A resume point recorded under a synthetic key shows on that title's own rows,
+    /// and progress recorded under another key (here a catalog slot key) must not
+    /// leak onto the synthetic row.
     #[test]
     fn a_synthetic_row_carries_its_own_watch_progress() {
         let shim = Arc::new(Shim::new(Arc::new(NoBackend), Config::default()));
@@ -15992,8 +16085,8 @@ mod enrich_cache_tests {
         );
         assert_eq!(row["ratingKey"], rk.to_string());
         assert_eq!(row["viewOffset"], 120_000, "the synthetic key's resume point");
-        // Progress under the slot key the preview allocated is a different title-key's
-        // record: it must not appear on the synthetic row.
+        // Progress under a slot key is a different title-key's record: it must not
+        // appear on the synthetic row.
         let other = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 604);
         let slot = shim.keys.key_of(&Ident::Title {
             type_: "movie".into(),
@@ -21980,6 +22073,71 @@ mod switch_durable_rows_tests {
         );
         let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &key2);
         let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &key1);
+    }
+}
+
+#[cfg(test)]
+mod my_list_identity_tests {
+    use super::*;
+
+    /// A title reached only through a synthetic key (Related / filmography) gets its
+    /// My List row back under that same synthetic key, so the Detail disc's membership
+    /// query agrees after the write and the list re-read.
+    #[test]
+    fn a_synthetic_titles_my_list_row_keeps_its_synthetic_rating_key() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config { store: Some(temp_test_store()), ..Default::default() },
+        ));
+        shim.persist_imdb_tmdb_pair("movie", 603, "tt0133093");
+        let synthetic = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        let row = shim.tmdb_fallback_row(
+            &TmdbMovie { id: 603, title: "The Matrix".into(), ..Default::default() },
+            synthetic,
+        );
+        assert_eq!(row["ratingKey"], synthetic.to_string());
+        assert_eq!(
+            shim.keys.existing_key_of(&Ident::Title { type_: "movie".into(), id: "tmdb:603".into() }),
+            None,
+            "building a synthetic row must not intern a slot key for its tmdb: preview id"
+        );
+        assert_eq!(shim.my_list_key("movie", "tt0133093"), synthetic, "IMDb-form account row maps to the synthetic key");
+        assert_eq!(shim.my_list_key("movie", "tmdb:603"), synthetic, "TMDB-form account row maps to the synthetic key");
+        assert_eq!(shim.watchlist_rating_key(synthetic.0), synthetic.0);
+    }
+
+    /// A title that also has a real catalog slot key keeps that key on the Watchlist
+    /// row, and a synthetic Detail row of the same title asks membership by the same
+    /// key — the alias the app canonicalizes through.
+    #[test]
+    fn a_catalog_titles_my_list_row_and_synthetic_detail_share_its_slot_key() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config { store: Some(temp_test_store()), ..Default::default() },
+        ));
+        shim.persist_imdb_tmdb_pair("movie", 603, "tt0133093");
+        let slot = shim.keys.key_of(&Ident::Title {
+            type_: "movie".into(),
+            id: "tt0133093".into(),
+        });
+        let synthetic = RatingKey(TMDB_FALLBACK_KEY_BASE.0 + 603);
+        assert_eq!(shim.my_list_key("movie", "tt0133093"), slot);
+        assert_eq!(shim.my_list_key("movie", "tmdb:603"), slot, "the other id form reuses the catalog key");
+        assert_eq!(shim.watchlist_rating_key(slot.0), slot.0, "the catalog key is kept");
+        assert_eq!(shim.watchlist_rating_key(synthetic.0), slot.0, "the synthetic alias resolves to it");
+    }
+
+    /// The same identity rule for shows uses the show synthetic base.
+    #[test]
+    fn a_synthetic_show_my_list_row_keeps_the_show_synthetic_key() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config { store: Some(temp_test_store()), ..Default::default() },
+        ));
+        shim.persist_imdb_tmdb_pair("series", 1399, "tt8501");
+        let synthetic = RatingKey(TMDB_SHOW_KEY_BASE.0 + 1399);
+        assert_eq!(shim.my_list_key("series", "tt8501"), synthetic);
+        assert_eq!(shim.my_list_key("series", "tmdb:1399"), synthetic);
     }
 }
 
