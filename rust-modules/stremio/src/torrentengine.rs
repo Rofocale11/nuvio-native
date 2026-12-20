@@ -610,6 +610,13 @@ pub fn version() -> String {
 /// seedpipe's RAM slab pool; durable records go through the MetaStore
 /// (see the module doc). Idempotent: a second call while running answers true.
 pub fn start_engine() -> bool {
+    start_engine_with_config(tv_config())
+}
+
+/// Start with an explicit engine configuration: production always passes
+/// [`tv_config`], while the loopback proof in the tests turns off discovery
+/// and the listener so the test talks to one local seeder and nothing else.
+fn start_engine_with_config(config: EngineConfig) -> bool {
     // Serialize builders: two concurrent starts must not build two engines
     // and leak the first runtime under a later STATE write.
     static START_GUARD: Mutex<()> = Mutex::new(());
@@ -647,7 +654,7 @@ pub fn start_engine() -> bool {
         }
     };
     let started = runtime.block_on(async {
-        let engine = Engine::start_with_store(tv_config(), meta_store).await;
+        let engine = Engine::start_with_store(config, meta_store).await;
         match engine.restore().await {
             Ok(0) => {}
             Ok(n) => plx_base::eventlog::log(&format!(
@@ -1431,6 +1438,15 @@ pub fn resume_foreground() {
 mod budget_tests {
     use super::{pick_file, remember, switch_from, ActiveStream, EngineFile, Switch, ACTIVE};
 
+    /// The facade owns one process-wide engine slot; tests that start it take this lock.
+    static ENGINE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct StopEngineOnDrop;
+    impl Drop for StopEngineOnDrop {
+        fn drop(&mut self) {
+            super::stop_engine();
+        }
+    }
+
     fn engine_file(path: &str, size: u64) -> EngineFile {
         let mut f = EngineFile { size, ..EngineFile::default() };
         for (slot, b) in f.path.iter_mut().zip(path.bytes()) {
@@ -1626,6 +1642,7 @@ mod budget_tests {
     #[test]
     #[ignore = "starts a real seedpipe engine (listen/DHT sockets)"]
     fn the_engine_starts_stops_and_times_out_a_peerless_magnet() {
+        let _serial = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(super::start_engine(), "the engine refused to start");
         assert!(super::available());
         let s = super::stats().expect("stats while running");
@@ -1643,6 +1660,288 @@ mod budget_tests {
 
         super::stop_engine();
         assert!(!super::available(), "a stopped host engine stays unavailable");
+    }
+
+    fn write_peer_frame(stream: &mut std::net::TcpStream, body: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        let len = u32::try_from(body.len()).unwrap_or(u32::MAX);
+        stream.write_all(&len.to_be_bytes())?;
+        stream.write_all(body)?;
+        stream.flush()
+    }
+
+    fn read_peer_frame(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+        use std::io::Read;
+        let mut len = [0u8; 4];
+        stream.read_exact(&mut len).ok()?;
+        let len = u32::from_be_bytes(len) as usize;
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        if len > 2 * 1024 * 1024 {
+            return None;
+        }
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).ok()?;
+        Some(body)
+    }
+
+    fn bencode_int_after(buf: &[u8], key: &[u8]) -> Option<u32> {
+        let at = buf.windows(key.len()).position(|w| w == key)?;
+        let rest = &buf[at + key.len()..];
+        let end = rest.iter().position(|&b| b == b'e')?;
+        std::str::from_utf8(&rest[..end]).ok()?.parse().ok()
+    }
+
+    /// A minimal plaintext BitTorrent peer that serves one private-fixture info dictionary
+    /// over ut_metadata and then answers piece requests from memory. It advertises only the
+    /// extended capability; the facade's `Prefer` dials MSE first, sees this server hang up,
+    /// and redials in plaintext as it does for a real plaintext-only peer.
+    fn serve_loopback_peer(
+        mut stream: std::net::TcpStream,
+        info: std::sync::Arc<Vec<u8>>,
+        payload: std::sync::Arc<Vec<u8>>,
+        piece_len: u32,
+        info_hash: [u8; 20],
+    ) {
+        use std::io::{Read, Write};
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        let mut header = [0u8; 20];
+        if stream.read_exact(&mut header).is_err() || header != *b"\x13BitTorrent protocol" {
+            return;
+        }
+        let mut rest = [0u8; 48];
+        if stream.read_exact(&mut rest).is_err() {
+            return;
+        }
+        let mut response = Vec::with_capacity(68);
+        response.push(19);
+        response.extend_from_slice(b"BitTorrent protocol");
+        response.extend_from_slice(&[0, 0, 0, 0, 0, 0x10, 0, 0]);
+        response.extend_from_slice(&info_hash);
+        response.extend_from_slice(b"-PL1000-loopseed0001");
+        if stream.write_all(&response).is_err() {
+            return;
+        }
+        // `PeerExtendedMessageIds` has no serde default on its fields, so both
+        // `ut_metadata` and `ut_pex` must be present in the `m` dictionary.
+        let hello = format!(
+            "d1:md11:ut_metadatai1e6:ut_pexi2ee13:metadata_sizei{}e4:reqqi64ee",
+            info.len()
+        );
+        let mut frame = vec![20, 0];
+        frame.extend_from_slice(hello.as_bytes());
+        if write_peer_frame(&mut stream, &frame).is_err() {
+            return;
+        }
+        let pieces = payload.len().div_ceil(piece_len as usize);
+        let mut bits = vec![0u8; pieces.div_ceil(8)];
+        for i in 0..pieces {
+            bits[i / 8] |= 0x80 >> (i % 8);
+        }
+        let mut bitfield = vec![5];
+        bitfield.extend_from_slice(&bits);
+        if write_peer_frame(&mut stream, &bitfield).is_err()
+            || write_peer_frame(&mut stream, &[1]).is_err()
+        {
+            return;
+        }
+        // The engine's own ut_metadata extension id, learned from its handshake; 3 is
+        // librqbit's `MY_EXTENDED_UT_METADATA` fallback.
+        let mut peer_ut_metadata = 3u8;
+        while let Some(body) = read_peer_frame(&mut stream) {
+            let Some(&id) = body.first() else { continue };
+            match id {
+                20 if body.len() >= 2 => {
+                    let ext = body[1];
+                    let payload_bytes = &body[2..];
+                    if ext == 0 {
+                        if let Some(value) = bencode_int_after(payload_bytes, b"11:ut_metadatai") {
+                            if let Ok(value) = u8::try_from(value) {
+                                peer_ut_metadata = value;
+                            }
+                        }
+                    } else if ext == 1
+                        && bencode_int_after(payload_bytes, b"8:msg_typei") == Some(0)
+                    {
+                        let Some(piece) = bencode_int_after(payload_bytes, b"5:piecei") else {
+                            continue;
+                        };
+                        let start = piece as usize * 16384;
+                        let end = (start + 16384).min(info.len());
+                        if start > end {
+                            continue;
+                        }
+                        let header = format!(
+                            "d8:msg_typei1e5:piecei{piece}e10:total_sizei{}ee",
+                            info.len()
+                        );
+                        let mut out = vec![20, peer_ut_metadata];
+                        out.extend_from_slice(header.as_bytes());
+                        out.extend_from_slice(&info[start..end]);
+                        if write_peer_frame(&mut stream, &out).is_err() {
+                            return;
+                        }
+                    }
+                }
+                6 if body.len() >= 13 => {
+                    let index = u32::from_be_bytes(body[1..5].try_into().unwrap()) as usize;
+                    let begin = u32::from_be_bytes(body[5..9].try_into().unwrap()) as usize;
+                    let length = u32::from_be_bytes(body[9..13].try_into().unwrap()) as usize;
+                    let start = index.saturating_mul(piece_len as usize).saturating_add(begin);
+                    let Some(end) = start.checked_add(length) else { continue };
+                    if end > payload.len() {
+                        continue;
+                    }
+                    let mut out = Vec::with_capacity(9 + length);
+                    out.push(7);
+                    out.extend_from_slice(&body[1..9]);
+                    out.extend_from_slice(&payload[start..end]);
+                    if write_peer_frame(&mut stream, &out).is_err() {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// **The payload-through-facade loopback proof.** A local HTTP tracker answers the
+    /// magnet and names a local raw peer; the peer serves the private fixture's metadata
+    /// and piece bytes; `start_engine` / `resolve_stream` are the production facade calls;
+    /// the returned loopback HTTP URL is fetched and compared byte-for-byte with the
+    /// fixture payload. Discovery and the peer listener are off, and the torrent is private,
+    /// so no public network is touched.
+    #[test]
+    fn a_loopback_peer_serves_payload_through_the_facade() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let _serial = ENGINE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let payload: Vec<u8> = (0usize..96 * 1024)
+            .map(|i| (i.wrapping_mul(31).wrapping_add(i >> 8) & 0xff) as u8)
+            .collect();
+        let piece_len = 32 * 1024u32;
+        let mut hashes = Vec::new();
+        for chunk in payload.chunks(piece_len as usize) {
+            hashes.extend_from_slice(&plx_base::sha1::sha1(chunk));
+        }
+        let mut info = Vec::new();
+        let mut head = format!(
+            "d6:lengthi{}e4:name11:fixture.bin12:piece lengthi{}e6:pieces{}:",
+            payload.len(),
+            piece_len,
+            hashes.len()
+        )
+        .into_bytes();
+        info.append(&mut head);
+        info.extend_from_slice(&hashes);
+        info.extend_from_slice(b"7:privatei1ee");
+        let digest = plx_base::sha1::sha1(&info);
+        let info_hash = digest;
+        let ih: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let info = Arc::new(info);
+        let payload = Arc::new(payload);
+
+        let seeder_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("seeder bind");
+        let seeder_port = seeder_listener.local_addr().unwrap().port();
+        let tracker_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("tracker bind");
+        let tracker_port = tracker_listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let seeder_stop = Arc::clone(&stop);
+        let seeder_info = Arc::clone(&info);
+        let seeder_payload = Arc::clone(&payload);
+        let seeder_thread = std::thread::spawn(move || {
+            let _ = seeder_listener.set_nonblocking(true);
+            while !seeder_stop.load(Ordering::Relaxed) {
+                match seeder_listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let info = Arc::clone(&seeder_info);
+                        let payload = Arc::clone(&seeder_payload);
+                        std::thread::spawn(move || {
+                            serve_loopback_peer(stream, info, payload, piece_len, info_hash)
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let tracker_stop = Arc::clone(&stop);
+        let tracker_thread = std::thread::spawn(move || {
+            let _ = tracker_listener.set_nonblocking(true);
+            let mut body = b"d8:intervali1800e5:peers6:".to_vec();
+            body.extend_from_slice(&[127, 0, 0, 1]);
+            body.extend_from_slice(&seeder_port.to_be_bytes());
+            body.push(b'e');
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            while !tracker_stop.load(Ordering::Relaxed) {
+                match tracker_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut req = [0u8; 2048];
+                        let _ = stream.read(&mut req);
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let _stop_engine = StopEngineOnDrop;
+        let mut cfg = super::tv_config();
+        cfg.dht = false;
+        cfg.public_trackers = false;
+        cfg.listen = None;
+        cfg.upnp = false;
+        cfg.natpmp = false;
+        cfg.lsd = false;
+        assert!(super::start_engine_with_config(cfg), "the loopback engine refused to start");
+
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{ih}&dn=fixture&tr=http%3A%2F%2F127.0.0.1%3A{tracker_port}%2Fannounce"
+        );
+        let url = super::resolve_stream(&magnet, &ih, None, 20_000)
+            .expect("the facade must resolve the loopback torrent");
+        let rest = url.strip_prefix("http://").expect("loopback URL");
+        let (authority, path) = rest.split_once('/').expect("URL path");
+        let mut stream = std::net::TcpStream::connect(authority).expect("connect stream route");
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(20)));
+        let request = format!(
+            "GET /{path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).expect("write stream request");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).expect("read stream response");
+        let split = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response header terminator");
+        let head = String::from_utf8_lossy(&response[..split]);
+        assert!(head.starts_with("HTTP/1.1 200"), "stream status: {head}");
+        let body = &response[split + 4..];
+        assert_eq!(body.len(), payload.len(), "payload length through the HTTP facade");
+        assert_eq!(body, &payload[..], "payload bytes through the HTTP facade");
+
+        let stats = super::stats().expect("stats while the engine is running");
+        assert!(stats.downloaded >= payload.len() as u64, "the engine downloaded the payload: {stats:?}");
+
+        super::remove_all();
+        stop.store(true, Ordering::Relaxed);
+        let _ = tracker_thread.join();
+        let _ = seeder_thread.join();
     }
 
     /// The MetaStore round-trips a record + info dict through the one

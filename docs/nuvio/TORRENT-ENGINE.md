@@ -242,7 +242,12 @@ failed pieces, delivered from reader-served bytes.
   facade smoke test (`the_engine_starts_stops_and_times_out_a_peerless_magnet`)
   starts the real engine on a host, checks the 32 MiB pool cap through
   `stats()`, times out a peerless magnet inside the caller's deadline,
-  and stops cleanly.
+  and stops cleanly. The parked loopback proof is now
+  `a_loopback_peer_serves_payload_through_the_facade`: it starts the real
+  engine with discovery and listeners disabled, serves a local HTTP tracker
+  and a BitTorrent peer (BEP 9 metadata plus piece requests) on loopback,
+  resolves a magnet through the facade, fetches the returned loopback URL,
+  and checks the exact 96 KiB payload and `stats().downloaded` against it.
 - ARM: plain `make` (tvdev) and `make ARM_PROFILE=release` both link
   the armv7 binary with seedpipe compiled in (no `libsbengine` in its
   `NEEDED`). Budgets were raised in this change from the measured
@@ -251,15 +256,8 @@ failed pieces, delivered from reader-served bytes.
   packages 263 (limit 266), duplicate-version names 10 (limit 13);
   the growth is the vendored engine, its HTTP surface and their
   transitive crates, and removing the retired `.so` from packaging
-  does not offset it. One local-only wart: `make ipk` on a developer
-  machine fails `check-package.py`'s build-path scan on aws-lc's
-  `__FILE__` strings (`/home/<user>/…`); CI's `/home/runner/…` paths
-  are explicitly allowed by that checker, so the CI package job is
-  unaffected.
-- **Not yet proven:** payload through the facade against a loopback
-  seeder (needs a tracker fixture so a magnet can reach a local seeder —
-  the old host-seeder harness was C++-/libtorrent-shaped and retired
-  with the engine), the binary running on the television, and
+  does not offset it.
+- **Not yet proven:** the binary running on the television, and
   `MemAvailable` mid-film on the set. Until the device run happens, no
   TV claim is made for this engine: seedpipe's own published TV evidence
   is an Android TV box, not webOS.
