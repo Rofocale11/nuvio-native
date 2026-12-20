@@ -1556,6 +1556,9 @@ fn a_retry_keeps_the_subtitle_offset_a_new_item_does_not() {
         candidate_purpose: CandidatePurpose::ReopenCurrent,
         selection: Some(HeldSelection { part_id: 0, audio_sid: 17, sub_sid: 23 }),
         sub_offset_ms: crate::player::subtitle_offset_ms(),
+        // Fork Nuvio: retry context carries the full subtitle timing snapshot.
+        sub_rate_ppm: crate::player::subtitle_drift_ppm(),
+        sub_anchor_ms: crate::player::subtitle_drift_anchor_ms(),
         suppress_enhancement: false,
         sub_mode: SubMode::Track,
     };
@@ -1623,6 +1626,9 @@ fn a_refused_retry_keeps_its_position_and_full_request_for_the_next_quality() {
             candidate_purpose: CandidatePurpose::ReopenCurrent,
             selection: Some(HeldSelection { part_id: 0, audio_sid: 17, sub_sid: 23 }),
             sub_offset_ms: 0,
+            // Fork Nuvio: retry context carries the full subtitle timing snapshot.
+            sub_rate_ppm: 0,
+            sub_anchor_ms: 0,
             suppress_enhancement: false,
             sub_mode: SubMode::Track,
         },

@@ -2444,15 +2444,29 @@ impl LibraryViews {
 pub type SubtitleOffsets = prefs::ProfileList<SubtitleOffsetEntry>;
 
 /// One item's remembered subtitle sync-timing correction, in milliseconds
-/// (`player::SUBTITLE_OFFSET_LATEST_MS`'s own unit and clamp).
+/// (`player::SUBTITLE_OFFSET_LATEST_MS`'s own unit and clamp). `offset_ms` is the constant delay
+/// (or the local delay at `anchor_ms` when a linear drift correction is present); `rate_ppm` is
+/// `1_000_000 * (playback_time / sidecar_time - 1)`, zero for a constant shift. Both new fields
+/// default to zero and serialize only when nonzero, so an offset written by an older build stays
+/// byte-identical and an older build still reads the extra keys as opaque extensions.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct SubtitleOffsetEntry {
     pub machine_id: String,
     pub rating_key: String,
     pub offset_ms: i64,
+    // Fork Nuvio: optional linear drift correction, omitted when zero so old records stay identical.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub rate_ppm: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub anchor_ms: i64,
     #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
     pub extensions: OpaqueExtensions,
+}
+
+// Fork Nuvio: zero-skip predicate for the optional drift fields.
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
 }
 
 /// One profile's remembered version choices: the file Resume and Play start for an item. See
@@ -3126,6 +3140,9 @@ impl Session {
             machine_id: machine_id.to_string(),
             rating_key: rating_key.to_string(),
             offset_ms,
+            // Fork Nuvio: optional drift fields default to zero on a remembered offset.
+            rate_ppm: 0,
+            anchor_ms: 0,
             extensions: Default::default(),
         });
         let key = (machine_id.to_string(), rating_key.to_string());

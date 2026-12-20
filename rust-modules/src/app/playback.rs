@@ -974,6 +974,10 @@ pub(crate) fn commit_track(
         TrackCommit::SubtitleSize(size) => plx_media::route::select_subtitle_size(size, None),
         TrackCommit::SubtitlePosition(position) => plx_media::route::select_subtitle_position(position, None),
         TrackCommit::SubtitleOffset(offset) => {
+            // Fork Nuvio: choosing Original clears any linear drift along with the offset.
+            if offset == 0 {
+                plx_media::player::clear_subtitle_drift();
+            }
             plx_media::player::set_subtitle_offset(offset);
             plx_media::route::persist_subtitle_offset(ps, offset);
         }

@@ -323,7 +323,8 @@ fn the_subtitle_offsets_row_names_its_own_field() {
     assert!(default_json.get("subtitle_offsets").is_none(), "an empty list writes no key: {default_json}");
     let mut p = Preferences::default();
     assert!(p.subtitle_offsets.upsert_with("u1", "", &("m".to_string(), "42".to_string()), |_| {
-        Some(SubtitleOffsetEntry { machine_id: "m".into(), rating_key: "42".into(), offset_ms: 1_500, extensions: Default::default() })
+        // Fork Nuvio: optional subtitle drift fields on SubtitleOffsetEntry.
+        Some(SubtitleOffsetEntry { machine_id: "m".into(), rating_key: "42".into(), offset_ms: 1_500, rate_ppm: 0, anchor_ms: 0, extensions: Default::default() })
     }));
     let body = serde_json::to_value(&p).unwrap();
     assert!(body["subtitle_offsets"].is_array(), "{body}");

@@ -1480,7 +1480,10 @@ impl MemoryEntry for SubtitleOffsetEntry {
     /// Original (0) needs no record, and an item with no machine id or ratingKey is never recorded
     /// (`LastLibrary::set`'s reason).
     fn forgets(&self) -> bool {
-        self.machine_id.is_empty() || self.rating_key.is_empty() || self.offset_ms == 0
+        // Fork Nuvio: a record with a drift correction but zero offset is still meaningful.
+        self.machine_id.is_empty()
+            || self.rating_key.is_empty()
+            || (self.offset_ms == 0 && self.rate_ppm == 0)
     }
     fn slot(session: &Session) -> &Vec<ProfileList<Self>> {
         &session.prefs.subtitle_offsets
@@ -1523,6 +1526,9 @@ impl ProfileList<SubtitleOffsetEntry> {
             machine_id: machine_id.to_string(),
             rating_key: rating_key.to_string(),
             offset_ms,
+            // Fork Nuvio: optional drift fields default to zero on a remembered offset.
+            rate_ppm: 0,
+            anchor_ms: 0,
             extensions: Default::default(),
         });
         self.place(&(machine_id.to_string(), rating_key.to_string()), entry);

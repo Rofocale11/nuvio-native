@@ -34,9 +34,11 @@ use super::track_memory::{SubMode, TrackContext};
 mod memory;
 pub use memory::{remember_version_that_played, version_on_trial_pending};
 pub use memory::{attempt_media, attempt_version, begin_recovery, commit_preplay_pick, failed_pick, hold_pick_for_retry, PreplayItem};
+// Fork Nuvio: expose the full subtitle timing persistence for the app's per-frame drain.
 pub use memory::{
     commit_audio_pick,commit_forced_only_and_sidecar, commit_forced_only_pick, commit_subtitle_and_sidecar, commit_subtitle_pick,
-    on_decoded_frame, persist_subtitle_offset, rematch_subtitle_with_names, repoint_parked_subtitle, send_parked_write_back,
+    on_decoded_frame, persist_subtitle_offset, persist_subtitle_timing, rematch_subtitle_with_names,
+    repoint_parked_subtitle, send_parked_write_back,
 };
 pub use memory::{confirm_uri_audio_pick, confirm_uri_subtitle_pick,
     remember_accepted_source_audio, remember_accepted_source_subtitle};
@@ -45,7 +47,7 @@ use memory::settle_version;
 #[cfg(any(test, feature = "test-support"))]
 pub use memory::{park_write_back_for_test, write_back_parked};
 pub(super) use memory::ParkedWriteBack;
-use memory::{follow_audio_with_forced_only, parked_write_back, recalled_track_memory, remembered_subtitle_offset, settle_landing_selection};
+use memory::{follow_audio_with_forced_only, parked_write_back, recalled_track_memory, remembered_subtitle_timing, settle_landing_selection};
 
 // ---- ONE playback session, as ONE value -----------------------------------------------------
 
@@ -115,6 +117,9 @@ struct RetryContext {
     /// subtitle Off. Applied by [`apply_retry`].
     selection: Option<HeldSelection>,
     sub_offset_ms: i64,
+    // Fork Nuvio: retry carries the complete subtitle timing (offset + optional drift).
+    sub_rate_ppm: i32,
+    sub_anchor_ms: i64,
     direct_play_mode: DirectPlayMode,
     // Fork Nuvio: the audio-conversion pick this playback began on, carried into the retry's
     // environment like the direct-play mode (a retry repeats the attempt, pick included).
@@ -12657,10 +12662,15 @@ fn reset_track_selection(ps: &mut PlaybackSession, sid: ServerId, rk: &str, retr
     crate::player::route_fx::reset_audio_track(ps);
     crate::player::reset_subtitle();
     match retry {
-        Some(retry) => crate::player::restore_subtitle_offset(retry.sub_offset_ms),
+        // Fork Nuvio: restore the full remembered/retried subtitle timing (offset + drift).
+        Some(retry) => crate::player::restore_subtitle_timing(crate::player::SubtitleTiming {
+            offset_ms: retry.sub_offset_ms,
+            rate_ppm: retry.sub_rate_ppm,
+            anchor_ms: retry.sub_anchor_ms,
+        }),
         None => {
-            if let Some(offset_ms) = remembered_subtitle_offset(sid, rk) {
-                crate::player::restore_subtitle_offset(offset_ms);
+            if let Some(timing) = remembered_subtitle_timing(sid, rk) {
+                crate::player::restore_subtitle_timing(timing);
             }
         }
     }
@@ -12725,11 +12735,15 @@ fn held_pick(ps: &PlaybackSession) -> Option<HeldSelection> {
 }
 
 fn current_retry_context(ps: &PlaybackSession, resume_ns: i64) -> RetryContext {
+    let timing = crate::player::subtitle_timing();
     RetryContext {
         resume_ns: resume_ns.max(0),
         candidate_purpose: CandidatePurpose::ReopenCurrent,
         selection: held_pick(ps).or_else(|| standing_selection(ps)),
-        sub_offset_ms: crate::player::subtitle_offset_ms(),
+        sub_offset_ms: timing.offset_ms,
+        // Fork Nuvio: retry carries the complete subtitle timing (offset + optional drift).
+        sub_rate_ppm: timing.rate_ppm,
+        sub_anchor_ms: timing.anchor_ms,
         direct_play_mode: ps.direct_play_mode,
         audio_conversion: ps.audio_conversion, // Fork Nuvio: a retry repeats the attempt's pick
         suppress_enhancement: false,
@@ -15970,6 +15984,8 @@ fn commit_subtitle_selection_inner(
     // always republishes — keeps what the viewer found.
     if stream_id != ps.cur_sub_sid {
         crate::player::set_subtitle_offset(0);
+        // Fork Nuvio: a different subtitle starts with no auto alignment, drift included.
+        crate::player::clear_subtitle_drift();
         // What the track-memory note explained (the remembered subtitle is not what is shown) ends
         // with the first commit that changes what is shown. A landing sets the flag afresh from its
         // plan, but a pick the app draws in place (a sidecar, a track the side reader draws) runs

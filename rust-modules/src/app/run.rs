@@ -3927,6 +3927,13 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
         if app.runtime.bridge(&mut app.bridge).metadata_pump_season() {
             app.note_presentation_damage(plx_machine::present::Provenance::Lifecycle); // a season landing rewrites the episode row under us
         }
+        // Fork Nuvio: sidecar auto-sync applied a timing correction on its worker; persist the
+        // same snapshot (offset + optional linear drift) while its session is still current.
+        if matches!(app.route(), AppArg::Player) {
+            if let Some(timing) = plx_media::player::take_pending_subtitle_timing() {
+                plx_media::route::persist_subtitle_timing(&app.player.session, timing);
+            }
+        }
         // D7: the continuation half of `activate_card`'s show/season Play — see
         // `App::menu_play_await`/`input::menu_play_tick`'s own doc. Right beside the pump above
         // for the same route-unconditional reason: the press that armed the wait may have come

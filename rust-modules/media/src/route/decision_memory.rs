@@ -52,9 +52,16 @@ pub(super) fn recalled_track_memory(sid: ServerId) -> Vec<TrackMemoryEntry> {
 /// door's mirror ([`recall`]), so a correction made a moment ago is found whether or not its file
 /// write has landed yet. `None` when the server is not (yet) registered, which a resolve about to
 /// fail for the same reason would find out anyway.
-pub(super) fn remembered_subtitle_offset(sid: ServerId, rk: &str) -> Option<i64> {
+// Fork Nuvio: remembered subtitle timing now carries optional linear drift fields.
+pub(super) fn remembered_subtitle_timing(sid: ServerId, rk: &str) -> Option<crate::player::SubtitleTiming> {
     let (profile, machine_id) = memory_scope(sid)?;
-    recall::<SubtitleOffsetEntry>(&profile, &(machine_id, rk.to_string())).map(|e| e.offset_ms)
+    recall::<SubtitleOffsetEntry>(&profile, &(machine_id, rk.to_string())).map(|e| {
+        crate::player::SubtitleTiming {
+            offset_ms: e.offset_ms,
+            rate_ppm: e.rate_ppm.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            anchor_ms: e.anchor_ms,
+        }
+    })
 }
 
 /// **The version this profile selected, or last played, for `rk` on `sid`'s server** (the
@@ -113,25 +120,37 @@ pub(super) fn settle_version(
 }
 
 /// Remember the viewer's subtitle sync-timing correction for the CURRENTLY PLAYING item, so the
-/// next resume of this exact file starts from where they left it (`remembered_subtitle_offset`'s
+/// next resume of this exact file starts from where they left it (`remembered_subtitle_timing`'s
 /// own doc). It goes through the memory door ([`remember`]): the mirror takes it now, on this
 /// thread, and the file write is queued on the storage worker like every other in-player
 /// preference edit (`player::set_subtitle_tone`) — the live atomic
 /// ([`crate::player::set_subtitle_offset`]) is already applied by the time this queues, so a slow
-/// or lost write costs only a restart's worth of memory, never this resume.
+/// or lost write costs only a restart's worth of memory, never this resume. A manual adjustment
+/// keeps any active linear drift correction alongside the new offset.
 pub fn persist_subtitle_offset(ps: &PlaybackSession, offset_ms: i64) {
+    let mut timing = crate::player::subtitle_timing();
+    timing.offset_ms = offset_ms;
+    persist_subtitle_timing(ps, timing);
+}
+
+/// [`persist_subtitle_offset`] with the complete timing snapshot; the app drains the worker's
+/// automatic alignment through this so the persisted rate/anchor cannot race a later manual edit.
+pub fn persist_subtitle_timing(ps: &PlaybackSession, timing: crate::player::SubtitleTiming) {
     let Some((user, machine_id)) = memory_scope(cur_sid(ps)) else {
         return;
     };
     let rk = cur_rk(ps);
     let key = (machine_id.clone(), rk.clone());
-    // Only the offset is the viewer's pick: whatever else the entry carries (a key a newer build
-    // wrote) is the list's, so it is taken from the entry that is there when this runs.
+    // Fork Nuvio: persist the offset plus any active linear drift correction.
+    // Whatever else the entry carries (a key a newer build wrote) is the list's, so it is taken
+    // from the entry that is there when this runs.
     remember::<SubtitleOffsetEntry>(&user, key, move |current| {
-        (offset_ms != 0).then(|| SubtitleOffsetEntry {
+        (!timing.is_original()).then(|| SubtitleOffsetEntry {
             machine_id: machine_id.clone(),
             rating_key: rk.clone(),
-            offset_ms,
+            offset_ms: timing.offset_ms,
+            rate_ppm: i64::from(timing.rate_ppm),
+            anchor_ms: if timing.rate_ppm == 0 { 0 } else { timing.anchor_ms },
             extensions: current.map(|e| e.extensions.clone()).unwrap_or_default(),
         })
     });

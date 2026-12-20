@@ -26,6 +26,9 @@ fn offset(machine_id: &str, rating_key: &str, offset_ms: i64) -> SubtitleOffsetE
         machine_id: machine_id.into(),
         rating_key: rating_key.into(),
         offset_ms,
+        // Fork Nuvio: optional subtitle drift fields on SubtitleOffsetEntry.
+        rate_ppm: 0,
+        anchor_ms: 0,
         extensions: Default::default(),
     }
 }

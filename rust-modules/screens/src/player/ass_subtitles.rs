@@ -61,7 +61,8 @@ impl AssSubtitles {
             now,
             plx_media::player::is_playing(ps),
         );
-        let clock = clock.saturating_sub(plx_media::player::subtitle_offset_ms());
+        // Fork Nuvio: map the playback clock through the sidecar's offset and linear drift.
+        let clock = plx_media::player::subtitle_text_clock_ms(clock);
         let (viewport, (coded_w, coded_h)) = frame_geometry(
             source.origin,
             plx_media::player::video_viewport(ps, SCR_W as i32, SCR_H as i32)

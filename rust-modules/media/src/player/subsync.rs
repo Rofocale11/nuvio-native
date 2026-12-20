@@ -8,22 +8,26 @@
 //! file has no embedded text track (or none has produced enough cues yet), nothing happens and the
 //! sidecar is drawn exactly as before.
 //!
-//! `alass-core` is language-agnostic and matches timespans only. We use its cheapest mode, the
-//! single constant shift (`align_nosplit`), on a bounded recent window of reference cues against
-//! the sidecar cues around that window. A candidate is applied once and only when it is confident:
-//! at least eight cues match at the proposed shift, the matched cues span at least 20 s of film
-//! time, and at least 80% of the reference track's cues in the sample match. With only a handful
-//! of cues alass can find a coincidental offset, so a weak sample is refused rather than applied.
-//! The applied alignment is written to the player's subtitle timing offset (`SUBTITLE_OFFSET_MS`),
-//! so the Timing menu displays the automatic value and a viewer adjustment composes on top of it.
-//! The automatic value is not persisted; a nonzero manual offset suppresses auto-sync.
+//! `alass-core` is language-agnostic and matches timespans only. We first try its cheapest mode,
+//! the single constant shift (`align_nosplit`), on a bounded recent window of reference cues
+//! against the sidecar cues around that window. If that fails, a sidecar that drifts (the usual
+//! wrong-frame-rate file) is fitted with a bounded linear playback-rate correction: rate candidates
+//! vote by matching reference starts, the winning pair is refined by least squares, and the same
+//! confidence gate applies. A candidate is applied once and only when it is confident: at least
+//! eight cues match, the matched cues span at least 20 s of film time, and at least 80% of the
+//! reference track's cues in the sample match. With only a handful of cues a coincidental offset
+//! is possible, so a weak sample is refused rather than applied.
+//! The applied alignment is written to the player's subtitle timing (`SUBTITLE_OFFSET_MS` plus the
+//! drift pair), so the Timing menu displays the automatic value and a viewer adjustment composes on
+//! top of it. An automatic alignment is queued for persistence with the item; a nonzero offset or
+//! rate (manual or remembered) suppresses auto-sync for this playback.
 //!
 //! The worker runs off the demux thread; a new item (`sidecar::reset`) drops the collected cues
 //! and shift, and changing the selected sidecar resets the shift while keeping this playback's
 //! embedded reference cues.
 
 use alass_core::{TimePoint, TimeSpan};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -46,6 +50,15 @@ const MATCH_OVERLAP: f64 = 0.6;
 /// Minimum fraction of the reference sample that must match: `matched / refs >= 4 / 5`.
 const MATCH_RATIO_NUM: usize = 4;
 const MATCH_RATIO_DEN: usize = 5;
+/// Largest linear rate correction searched or accepted (10%, above the 4.27% PAL/23.976 mismatch).
+const DRIFT_MAX_PPM: i64 = 100_000;
+/// Coarse and fine slope grids for the drift search, in parts per million.
+const DRIFT_COARSE_STEP_PPM: i64 = 5_000;
+const DRIFT_FINE_STEP_PPM: i64 = 500;
+/// Reference cues used for the slope vote (evenly sampled from the observed window).
+const DRIFT_POINTS: usize = 32;
+/// Offset bucket width used to vote on each slope.
+const DRIFT_BUCKET_MS: i64 = 2_000;
 
 struct State {
     generation: u64,
@@ -74,7 +87,9 @@ pub(crate) fn reset() {
     let mut st = state();
     if st.applied {
         super::set_subtitle_offset(0);
+        super::clear_subtitle_drift();
     }
+    super::clear_pending_subtitle_timing();
     st.generation = st.generation.wrapping_add(1);
     st.sidecar_id = None;
     st.sidecar = None;
@@ -89,10 +104,12 @@ pub(crate) fn select_sidecar(stream_id: i64) {
     if st.sidecar_id == Some(stream_id) {
         return;
     }
-    // Only clear a value this module wrote; a remembered manual offset belongs to the landing.
+    // Only clear a value this module wrote; a remembered manual offset/drift belongs to the landing.
     if st.applied {
         super::set_subtitle_offset(0);
+        super::clear_subtitle_drift();
     }
+    super::clear_pending_subtitle_timing();
     st.generation = st.generation.wrapping_add(1);
     st.sidecar_id = Some(stream_id);
     st.sidecar = None;
@@ -105,7 +122,9 @@ pub(crate) fn deselect_sidecar() {
     let mut st = state();
     if st.applied {
         super::set_subtitle_offset(0);
+        super::clear_subtitle_drift();
     }
+    super::clear_pending_subtitle_timing();
     st.generation = st.generation.wrapping_add(1);
     st.sidecar_id = None;
     st.sidecar = None;
@@ -121,7 +140,7 @@ pub(crate) fn sidecar_loaded(stream_id: i64, spans: Arc<[(i64, i64)]>) {
         }
         st.sidecar = Some(spans);
         !st.applied
-            && super::subtitle_offset_ms() == 0
+            && super::subtitle_timing().is_original()
             && st.refs.values().any(|set| set.len() >= MIN_REF_SPANS)
     };
     if need_kick {
@@ -157,7 +176,7 @@ pub(crate) fn note_embedded_cue(track: i32, start_ns: i64, end_ns: i64) {
                 false
             }
         };
-        ready && !st.applied && st.sidecar.is_some() && super::subtitle_offset_ms() == 0
+        ready && !st.applied && st.sidecar.is_some() && super::subtitle_timing().is_original()
     };
     if kick_needed {
         kick();
@@ -242,8 +261,12 @@ struct Job {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Decision {
     track: i32,
-    /// `reference - sidecar` in milliseconds: add to each sidecar cue to align it.
+    /// The constant `reference - sidecar` delay, or the local delay at `anchor_ms` when one is set.
     delta_ms: i64,
+    /// Linear rate correction (`playback/sidecar - 1` in ppm); zero for a constant shift.
+    rate_ppm: i32,
+    /// Sidecar-time anchor of `delta_ms` when `rate_ppm` is nonzero.
+    anchor_ms: i64,
     matched: usize,
     refs: usize,
     candidates: usize,
@@ -253,7 +276,7 @@ struct Decision {
 fn snapshot() -> Option<Job> {
     // A manual timing offset is the viewer's own answer for this track; do not stack auto-sync
     // underneath a remembered or current one.
-    if super::subtitle_offset_ms() != 0 {
+    if !super::subtitle_timing().is_original() {
         return None;
     }
     let st = state();
@@ -301,19 +324,19 @@ fn publish(generation: u64, decision: Option<Decision>) {
     let Some(decision) = decision else { return };
     let mut st = state();
     if st.generation != generation || st.applied || st.sidecar.is_none()
-        || super::subtitle_offset_ms() != 0
+        || !super::subtitle_timing().is_original()
     {
         return;
     }
     st.applied = true;
     // The Timing menu's value is the same offset the renderer subtracts, so writing delta here
-    // makes the auto alignment visible to the viewer and manually adjustable from that value.
-    super::set_subtitle_offset(decision.delta_ms);
-    let offset_ms = super::subtitle_offset_ms();
+    // makes the auto alignment visible to the viewer and manually adjustable from that value. The
+    // applied snapshot is queued for the route's per-item persistence on the next main-thread tick.
+    let applied = super::apply_auto_subtitle_timing(decision.delta_ms, decision.rate_ppm, decision.anchor_ms);
     plx_base::eventlog::log(&format!(
-        "subsync: aligned track={} refs={} candidates={} matched={} coverage_ms={} delta_ms={} offset_ms={}",
+        "subsync: aligned track={} refs={} candidates={} matched={} coverage_ms={} delta_ms={} offset_ms={} rate_ppm={} anchor_ms={}",
         decision.track, decision.refs, decision.candidates, decision.matched, decision.coverage_ms,
-        decision.delta_ms, offset_ms,
+        decision.delta_ms, applied.offset_ms, applied.rate_ppm, applied.anchor_ms,
     ));
 }
 
@@ -346,24 +369,202 @@ fn align_track(track: i32, refs: &[(i64, i64)], sidecar: &[(i64, i64)]) -> Optio
         .copied()
         .filter(|&(s, e)| e > lo && s < hi && e > s)
         .collect();
+    if candidates.len() >= MIN_REF_SPANS {
+        let ref_spans: Vec<TimeSpan> =
+            refs.iter().map(|&(s, e)| TimeSpan::new(TimePoint::from(s), TimePoint::from(e))).collect();
+        let side_spans: Vec<TimeSpan> =
+            candidates.iter().map(|&(s, e)| TimeSpan::new(TimePoint::from(s), TimePoint::from(e))).collect();
+        let (delta, _score) = alass_core::align_nosplit(
+            &ref_spans,
+            &side_spans,
+            alass_core::standard_scoring,
+            alass_core::NoProgressHandler,
+        );
+        let delta_ms = delta.as_i64();
+        if delta_ms.abs() <= SHIFT_RANGE_MS {
+            if let Some((matched, coverage_ms)) = validate(refs, &candidates, delta_ms) {
+                if matched >= MIN_MATCHED
+                    && matched * MATCH_RATIO_DEN >= refs.len() * MATCH_RATIO_NUM
+                    && coverage_ms >= MIN_COVERAGE_MS
+                {
+                    return Some(Decision {
+                        track,
+                        delta_ms,
+                        rate_ppm: 0,
+                        anchor_ms: 0,
+                        matched,
+                        refs: refs.len(),
+                        candidates: candidates.len(),
+                        coverage_ms,
+                    });
+                }
+            }
+        }
+    }
+    align_drift(track, refs, sidecar)
+}
+
+/// Scale a sidecar time by `1 + rate_ppm/1_000_000`, rounded to the nearest millisecond.
+fn scale_ms(t: i64, rate_ppm: i64) -> i64 {
+    let num = 1_000_000i128 + i128::from(rate_ppm);
+    let scaled = (i128::from(t) * num) as f64 / 1_000_000.0;
+    scaled.round() as i64
+}
+
+fn sample_refs(refs: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    if refs.len() <= DRIFT_POINTS {
+        return refs.to_vec();
+    }
+    (0..DRIFT_POINTS)
+        .map(|i| refs[i * (refs.len() - 1) / (DRIFT_POINTS - 1)])
+        .collect()
+}
+
+/// Best intercept (`ref - scaled_side`) for one slope: bucket the pair deltas and count distinct
+/// reference cues in each bucket.
+fn slope_vote(refs: &[(i64, i64)], candidates: &[(i64, i64)], rate_ppm: i64) -> (usize, i64) {
+    let scaled: Vec<i64> = candidates.iter().map(|&(s, _)| scale_ms(s, rate_ppm)).collect();
+    let mut hist: HashMap<i64, u64> = HashMap::new();
+    let mut best = (0usize, 0i64);
+    for (i, &(rs, _)) in refs.iter().enumerate() {
+        let bit = 1u64 << i;
+        for &ss in &scaled {
+            let key = (rs - ss).div_euclid(DRIFT_BUCKET_MS);
+            let entry = hist.entry(key).or_insert(0);
+            if *entry & bit == 0 {
+                *entry |= bit;
+                let count = entry.count_ones() as usize;
+                if count > best.0 {
+                    best = (count, key * DRIFT_BUCKET_MS + DRIFT_BUCKET_MS / 2);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Nearest one-to-one-by-reference cue pairs for a candidate linear model (`playback = intercept +
+/// scaled_side`), within `slack_ms` of the reference start.
+fn linear_pairs(
+    refs: &[(i64, i64)],
+    candidates: &[(i64, i64)],
+    rate_ppm: i64,
+    intercept: i64,
+    slack_ms: i64,
+) -> Vec<(i64, i64)> {
+    let mut pairs = Vec::with_capacity(refs.len());
+    for &(rs, _) in refs {
+        let mut best: Option<(i64, i64)> = None;
+        for &(ss, _) in candidates {
+            let expected = scale_ms(ss, rate_ppm).saturating_add(intercept);
+            let distance = expected.saturating_sub(rs).abs();
+            if distance <= slack_ms && best.is_none_or(|(d, _)| distance < d) {
+                best = Some((distance, ss));
+            }
+        }
+        if let Some((_, ss)) = best {
+            pairs.push((rs, ss));
+        }
+    }
+    pairs
+}
+
+/// Least-squares `reference = a + b * sidecar` over matched starts.
+fn fit_line(pairs: &[(i64, i64)]) -> Option<(f64, f64)> {
+    if pairs.len() < MIN_MATCHED {
+        return None;
+    }
+    let n = pairs.len() as f64;
+    let (mut sx, mut sy, mut sxx, mut sxy) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for &(rs, ss) in pairs {
+        let x = ss as f64;
+        let y = rs as f64;
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+    }
+    let denom = n * sxx - sx * sx;
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let b = (n * sxy - sx * sy) / denom;
+    let a = (sy - b * sx) / n;
+    (a.is_finite() && b.is_finite()).then_some((a, b))
+}
+
+fn align_drift(track: i32, refs: &[(i64, i64)], sidecar: &[(i64, i64)]) -> Option<Decision> {
+    if refs.len() < MIN_REF_SPANS || sidecar.len() < MIN_REF_SPANS {
+        return None;
+    }
+    let min_start = refs.iter().map(|s| s.0).min()?;
+    let max_end = refs.iter().map(|s| s.1).max()?;
+    let side_max = sidecar.iter().map(|s| s.1).max()?;
+    let spread = (DRIFT_MAX_PPM.saturating_mul(side_max)) / 1_000_000;
+    let lo = min_start.saturating_sub(SHIFT_RANGE_MS + spread);
+    let hi = max_end.saturating_add(SHIFT_RANGE_MS + spread);
+    let candidates: Vec<(i64, i64)> = sidecar
+        .iter()
+        .copied()
+        .filter(|&(s, e)| e > lo && s < hi && e > s)
+        .collect();
     if candidates.len() < MIN_REF_SPANS {
         return None;
     }
-    let ref_spans: Vec<TimeSpan> =
-        refs.iter().map(|&(s, e)| TimeSpan::new(TimePoint::from(s), TimePoint::from(e))).collect();
-    let side_spans: Vec<TimeSpan> =
-        candidates.iter().map(|&(s, e)| TimeSpan::new(TimePoint::from(s), TimePoint::from(e))).collect();
-    let (delta, _score) = alass_core::align_nosplit(
-        &ref_spans,
-        &side_spans,
-        alass_core::standard_scoring,
-        alass_core::NoProgressHandler,
-    );
-    let delta_ms = delta.as_i64();
-    if delta_ms.abs() > SHIFT_RANGE_MS {
+    let sample = sample_refs(refs);
+    // Coarse slope search over the whole plausible frame-rate range.
+    let mut best: Option<(usize, i64, i64)> = None; // (votes, rate_ppm, intercept)
+    let mut rate = -DRIFT_MAX_PPM;
+    while rate <= DRIFT_MAX_PPM {
+        let (votes, intercept) = slope_vote(&sample, &candidates, rate);
+        if votes >= MIN_MATCHED
+            && best.as_ref().is_none_or(|&(bv, _, _)| votes > bv)
+        {
+            best = Some((votes, rate, intercept));
+        }
+        rate += DRIFT_COARSE_STEP_PPM;
+    }
+    let (_, coarse_rate, coarse_intercept) = best?;
+    // Refine the slope around the winning coarse cell.
+    let mut fine_best: Option<(usize, i64, i64)> = None;
+    let start = (coarse_rate - DRIFT_COARSE_STEP_PPM).max(-DRIFT_MAX_PPM);
+    let end = (coarse_rate + DRIFT_COARSE_STEP_PPM).min(DRIFT_MAX_PPM);
+    let mut rate = start;
+    while rate <= end {
+        let (votes, intercept) = slope_vote(&sample, &candidates, rate);
+        if votes >= MIN_MATCHED && fine_best.as_ref().is_none_or(|&(bv, _, _)| votes > bv) {
+            fine_best = Some((votes, rate, intercept));
+        }
+        rate += DRIFT_FINE_STEP_PPM;
+    }
+    let (_, fine_rate, fine_intercept) = fine_best.unwrap_or((0, coarse_rate, coarse_intercept));
+    // Two least-squares refinements from the voting winner.
+    let pairs = linear_pairs(&sample, &candidates, fine_rate, fine_intercept, 2_500);
+    let (a0, b0) = fit_line(&pairs)?;
+    let rate0 = ((b0 - 1.0) * 1_000_000.0).round() as i64;
+    if rate0.abs() > DRIFT_MAX_PPM {
         return None;
     }
-    let (matched, coverage_ms) = validate(refs, &candidates, delta_ms)?;
+    let intercept0 = a0.round() as i64;
+    let pairs = linear_pairs(&sample, &candidates, rate0, intercept0, 1_000);
+    let (a, b) = fit_line(&pairs)?;
+    let rate_ppm = ((b - 1.0) * 1_000_000.0).round() as i64;
+    if rate_ppm.abs() > DRIFT_MAX_PPM {
+        return None;
+    }
+    // Anchor at the mean matched sidecar time so the stored delay is a local correction the menu
+    // can clamp like any constant offset.
+    let anchor_ms = if pairs.is_empty() {
+        0
+    } else {
+        pairs.iter().map(|&(_, ss)| ss).sum::<i64>() / pairs.len() as i64
+    };
+    let offset_ms = (a + b * anchor_ms as f64 - anchor_ms as f64).round() as i64;
+    if offset_ms.abs() > SHIFT_RANGE_MS {
+        return None;
+    }
+    let (matched, coverage_ms) =
+        validate_linear(refs, &candidates, offset_ms, rate_ppm as i32, anchor_ms)?;
     if matched < MIN_MATCHED
         || matched * MATCH_RATIO_DEN < refs.len() * MATCH_RATIO_NUM
         || coverage_ms < MIN_COVERAGE_MS
@@ -372,12 +573,62 @@ fn align_track(track: i32, refs: &[(i64, i64)], sidecar: &[(i64, i64)]) -> Optio
     }
     Some(Decision {
         track,
-        delta_ms,
+        delta_ms: offset_ms,
+        rate_ppm: rate_ppm as i32,
+        anchor_ms,
         matched,
         refs: refs.len(),
         candidates: candidates.len(),
         coverage_ms,
     })
+}
+
+/// Count reference cues a linear model matches, and the film time their starts span.
+fn validate_linear(
+    refs: &[(i64, i64)],
+    candidates: &[(i64, i64)],
+    offset_ms: i64,
+    rate_ppm: i32,
+    anchor_ms: i64,
+) -> Option<(usize, i64)> {
+    let rate = i64::from(rate_ppm);
+    let mut matched = 0usize;
+    let mut first = None;
+    let mut last = None;
+    for &(rs, re) in refs {
+        let mut hit = false;
+        for &(ss, se) in candidates {
+            let scaled_start = scale_ms(ss, rate);
+            let scaled_end = scale_ms(se, rate);
+            // playback = anchor + offset + b * (side - anchor)
+            let shifted_start = anchor_ms
+                .saturating_add(offset_ms)
+                .saturating_add(scale_ms(ss - anchor_ms, rate));
+            let shifted_end = shifted_start.saturating_add(scaled_end - scaled_start);
+            if shifted_start.saturating_sub(rs).abs() > START_SLACK_MS {
+                continue;
+            }
+            let overlap = shifted_end.min(re) - shifted_start.max(rs);
+            if overlap <= 0 {
+                continue;
+            }
+            let min_len = (re - rs).min(shifted_end - shifted_start);
+            if min_len <= 0 {
+                continue;
+            }
+            if overlap as f64 / min_len as f64 >= MATCH_OVERLAP {
+                hit = true;
+                break;
+            }
+        }
+        if hit {
+            matched += 1;
+            first.get_or_insert(rs);
+            last = Some(rs);
+        }
+    }
+    let (first, last) = (first?, last?);
+    Some((matched, last.saturating_sub(first)))
 }
 
 /// Count reference cues a candidate shift matches, and the film time their starts span.
@@ -452,6 +703,47 @@ mod tests {
         assert_eq!(decision.delta_ms, -2300);
         assert_eq!(decision.matched, 8);
         assert_eq!(-decision.delta_ms, 2300, "the sidecar is drawn 2.3 s later");
+    }
+
+    #[test]
+    fn a_drifting_sidecar_aligns_with_a_linear_rate_correction() {
+        let rate_ppm = 40_000i64;
+        let b = 1.0 + rate_ppm as f64 / 1_000_000.0;
+        let anchor_ms = 300_000i64;
+        let offset_at_anchor = -2_300i64;
+        let starts: Vec<i64> = (0..14).map(|i| 60_000 + i * 37_000).collect();
+        let durs = [2_100, 1_800, 3_200, 2_400, 1_900, 2_700, 2_200, 2_600];
+        let reference: Vec<(i64, i64)> = starts
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, s + durs[i % durs.len()]))
+            .collect();
+        let sidecar: Vec<(i64, i64)> = reference
+            .iter()
+            .map(|&(rs, re)| {
+                let ss = (anchor_ms as f64
+                    + (rs - anchor_ms - offset_at_anchor) as f64 / b)
+                    .round() as i64;
+                let duration = ((re - rs) as f64 / b).round() as i64;
+                (ss, ss + duration)
+            })
+            .collect();
+        let decision = choose_alignment(&[(0, reference)], &sidecar)
+            .expect("a linear drift is detected when no constant shift fits");
+        assert!(
+            (decision.rate_ppm - rate_ppm as i32).abs() <= 1_000,
+            "rate {} vs {rate_ppm}",
+            decision.rate_ppm
+        );
+        let expected_local = offset_at_anchor as f64
+            + (b - 1.0) * (decision.anchor_ms - anchor_ms) as f64;
+        assert!(
+            (decision.delta_ms as f64 - expected_local).abs() <= 25.0,
+            "offset {} vs {expected_local} at anchor {}",
+            decision.delta_ms,
+            decision.anchor_ms
+        );
+        assert!(decision.matched >= MIN_MATCHED);
     }
 
     #[test]

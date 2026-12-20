@@ -2400,6 +2400,9 @@ pub fn reset_subtitle() {
     SHARED.desired_sub_idx.store(-1, Relaxed);
     sidecar::reset(); // …and the previous item's external subtitle file with it
     SUBTITLE_OFFSET_MS.store(0, Relaxed); // …and the timing offset tuned against that file
+    // Fork Nuvio: drop any linear drift and queued auto-alignment with the previous item.
+    clear_subtitle_drift();
+    clear_pending_subtitle_timing();
 }
 /// select the audio stream index the demuxer feeds at the FIRST Load (before start_bufferfeed) —
 /// used by the decision to direct-play a non-default direct-playable track (e.g. an AC3 track on
@@ -2538,15 +2541,63 @@ pub fn subtitle_tone() -> plx_plex::plex::session::SubtitleTone {
 /// play; [`reset_subtitle`]
 /// (a new item) and `route::commit_subtitle_selection` (a different track) put it back to 0. A
 /// retry of the same item with the same subtitle carries it ([`restore_subtitle_offset`]).
-/// Fork Nuvio: sidecar auto-sync (`player::subsync`) writes its one-shot alignment into this same
-/// value so the Timing menu shows it; that automatic value is not persisted.
+/// Fork Nuvio: sidecar auto-sync (`player::subsync`) writes its alignment into this same value (and
+/// into the drift fields below) so the Timing menu shows it; the automatic value is now persisted
+/// with the viewer's manual correction so a drifted sidecar resumes aligned.
 /// `AtomicI32` rather than `I64`: the range fits trivially, and the 32-bit target gets a plain
 /// word load on the per-frame lookups.
 static SUBTITLE_OFFSET_MS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+// Fork Nuvio: linear sidecar drift correction (`rate_ppm`, anchored at `anchor_ms`).
+/// Linear drift correction for a sidecar: `(playback_ms / sidecar_ms - 1)` in parts per million,
+/// relative to the sidecar time `SUBTITLE_DRIFT_ANCHOR_MS`. Zero means the constant-offset path.
+static SUBTITLE_DRIFT_PPM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static SUBTITLE_DRIFT_ANCHOR_MS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// Bound for an auto-detected rate correction (10% covers every broadcast/frame-rate mismatch).
+pub const SUBTITLE_RATE_MAX_PPM: i32 = 100_000;
+
+/// The timing correction currently applied to client-rendered subtitles. `offset_ms` is the
+/// constant delay, or the local delay at `anchor_ms` when `rate_ppm` is nonzero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubtitleTiming {
+    pub offset_ms: i64,
+    pub rate_ppm: i32,
+    pub anchor_ms: i64,
+}
+
+impl SubtitleTiming {
+    pub fn is_original(self) -> bool {
+        self.offset_ms == 0 && self.rate_ppm == 0
+    }
+}
 
 /// The offset in milliseconds (the unit the menu speaks).
 pub fn subtitle_offset_ms() -> i64 {
     i64::from(SUBTITLE_OFFSET_MS.load(Relaxed))
+}
+
+/// The full timing correction (offset plus any linear drift).
+pub fn subtitle_timing() -> SubtitleTiming {
+    SubtitleTiming {
+        offset_ms: subtitle_offset_ms(),
+        rate_ppm: SUBTITLE_DRIFT_PPM.load(Relaxed),
+        anchor_ms: i64::from(SUBTITLE_DRIFT_ANCHOR_MS.load(Relaxed)),
+    }
+}
+
+/// The rate correction currently applied (zero for a constant shift).
+pub fn subtitle_drift_ppm() -> i32 {
+    SUBTITLE_DRIFT_PPM.load(Relaxed)
+}
+
+/// The sidecar-time anchor of the current rate correction.
+pub fn subtitle_drift_anchor_ms() -> i64 {
+    i64::from(SUBTITLE_DRIFT_ANCHOR_MS.load(Relaxed))
+}
+
+/// Clear only the linear drift correction (a new track/sidecar, or Original).
+pub fn clear_subtitle_drift() {
+    SUBTITLE_DRIFT_PPM.store(0, Relaxed);
+    SUBTITLE_DRIFT_ANCHOR_MS.store(0, Relaxed);
 }
 
 /// The offset in nanoseconds (the unit every cue store speaks).
@@ -2571,6 +2622,24 @@ pub(crate) fn subtitle_offset_ns() -> i64 {
 /// track empty until enough history has been read again.
 pub fn subtitle_clock_ns(now_ns: i64) -> i64 {
     now_ns.saturating_sub(subtitle_offset_ns())
+}
+
+/// Fork Nuvio: the sidecar lookup clock (milliseconds) for a rendered position: subtract the
+/// offset and, when a linear drift correction is active for a selected sidecar, map the remaining
+/// playback clock back into the sidecar's authored timeline around its anchor. Zero drift is
+/// exactly the old subtraction, so embedded tracks and constant-shift sidecars are unchanged.
+pub fn subtitle_text_clock_ms(clock_ms: i64) -> i64 {
+    let mut clock = clock_ms.saturating_sub(subtitle_offset_ms());
+    let rate = i64::from(SUBTITLE_DRIFT_PPM.load(Relaxed));
+    if rate != 0 && sidecar::selected() {
+        let anchor = i64::from(SUBTITLE_DRIFT_ANCHOR_MS.load(Relaxed));
+        let denom = 1_000_000i64 + rate;
+        if denom > 0 {
+            let scaled = ((clock as i128 - anchor as i128) * 1_000_000) / denom as i128;
+            clock = anchor.saturating_add(scaled as i64);
+        }
+    }
+    clock
 }
 
 /// **What the client draws for the selected subtitle, and the playhead to draw it at**: the source
@@ -2760,6 +2829,44 @@ pub fn set_subtitle_offset(offset_ms: i64) {
     // The input owner repaints the subtitle controls; no ambient damage side effect.
 }
 
+/// Fork Nuvio: apply an automatic alignment (offset + optional linear rate correction) and queue
+/// the same snapshot for the route's per-item memory. The queue is drained on the main thread
+/// because the worker cannot reach the playing session; the caller owns the snapshot so a later
+/// manual edit cannot change what gets persisted.
+pub fn apply_auto_subtitle_timing(offset_ms: i64, rate_ppm: i32, anchor_ms: i64) -> SubtitleTiming {
+    let timing = clamp_subtitle_timing(SubtitleTiming {
+        offset_ms,
+        rate_ppm,
+        anchor_ms: if rate_ppm == 0 { 0 } else { anchor_ms },
+    });
+    SUBTITLE_OFFSET_MS.store(timing.offset_ms as i32, Relaxed);
+    SUBTITLE_DRIFT_PPM.store(timing.rate_ppm, Relaxed);
+    SUBTITLE_DRIFT_ANCHOR_MS.store(timing.anchor_ms as i32, Relaxed);
+    *PENDING_SUBTITLE_TIMING.lock().unwrap_or_else(|e| e.into_inner()) = Some(timing);
+    timing
+}
+
+static PENDING_SUBTITLE_TIMING: std::sync::Mutex<Option<SubtitleTiming>> =
+    std::sync::Mutex::new(None);
+
+/// The automatic timing the worker just applied, taken once by the main thread to persist it.
+pub fn take_pending_subtitle_timing() -> Option<SubtitleTiming> {
+    PENDING_SUBTITLE_TIMING.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Drop a queued automatic timing (item reset / teardown).
+pub(crate) fn clear_pending_subtitle_timing() {
+    *PENDING_SUBTITLE_TIMING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn clamp_subtitle_timing(timing: SubtitleTiming) -> SubtitleTiming {
+    SubtitleTiming {
+        offset_ms: i64::from(clamp_subtitle_offset_ms(timing.offset_ms)),
+        rate_ppm: timing.rate_ppm.clamp(-SUBTITLE_RATE_MAX_PPM, SUBTITLE_RATE_MAX_PPM),
+        anchor_ms: timing.anchor_ms.clamp(i64::from(i32::MIN), i64::from(i32::MAX)),
+    }
+}
+
 /// Carry a retry's offset through [`reset_subtitle`] (`route::reset_track_selection`). The
 /// subtitle it was tuned against is re-selected only when the retry lands — a sidecar, whose range
 /// allows an advance, among them — so this holds it to the WIDEST range, and the landing narrows it
@@ -2767,6 +2874,26 @@ pub fn set_subtitle_offset(offset_ms: i64) {
 pub fn restore_subtitle_offset(offset_ms: i64) {
     let clamped = offset_ms.clamp(SUBTITLE_OFFSET_EARLIEST_SIDECAR_MS, SUBTITLE_OFFSET_LATEST_MS);
     SUBTITLE_OFFSET_MS.store(clamped as i32, Relaxed);
+    clear_subtitle_drift();
+}
+
+/// Fork Nuvio: restore a remembered or retried full timing correction (offset and optional drift)
+/// before the landing re-selects the track; the landing still re-clamps the offset to that
+/// track's range.
+pub fn restore_subtitle_timing(timing: SubtitleTiming) {
+    // Keep the offset to the WIDE sidecar range until the landing re-selects the subtitle and calls
+    // reclamp_subtitle_offset; clamping through the current (reset/Off) track here would drop a
+    // retried sidecar advance before it can land.
+    let offset_ms = timing.offset_ms.clamp(SUBTITLE_OFFSET_EARLIEST_SIDECAR_MS, SUBTITLE_OFFSET_LATEST_MS);
+    let rate_ppm = timing.rate_ppm.clamp(-SUBTITLE_RATE_MAX_PPM, SUBTITLE_RATE_MAX_PPM);
+    let anchor_ms = if rate_ppm == 0 {
+        0
+    } else {
+        timing.anchor_ms.clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+    };
+    SUBTITLE_OFFSET_MS.store(offset_ms as i32, Relaxed);
+    SUBTITLE_DRIFT_PPM.store(rate_ppm, Relaxed);
+    SUBTITLE_DRIFT_ANCHOR_MS.store(anchor_ms as i32, Relaxed);
 }
 
 /// Hold the offset to the range of the subtitle now selected ([`subtitle_offset_range_ms`]) —

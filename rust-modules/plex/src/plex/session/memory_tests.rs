@@ -188,7 +188,8 @@ fn an_account_stamp_round_trips_and_an_unreadable_one_costs_only_the_stamp() {
 fn with_memory_returns_none_when_unchanged_and_the_edited_session_otherwise() {
     let session = Session { client_id: "cid".into(), ..Default::default() };
     let key = ("m".to_string(), "rk".to_string());
-    let entry = |ms| SubtitleOffsetEntry { machine_id: "m".into(), rating_key: "rk".into(), offset_ms: ms, extensions: Default::default() };
+    // Fork Nuvio: optional subtitle drift fields on SubtitleOffsetEntry.
+    let entry = |ms| SubtitleOffsetEntry { machine_id: "m".into(), rating_key: "rk".into(), offset_ms: ms, rate_ppm: 0, anchor_ms: 0, extensions: Default::default() };
 
     assert!(session.with_memory::<SubtitleOffsetEntry>(|m| m.upsert_with("u", "", &key, |_| None)).is_none());
     let next = session
@@ -220,7 +221,9 @@ fn a_queued_memory_edit_merges_against_the_file_it_finds() {
         cur.with_memory::<SubtitleOffsetEntry>(|m| {
             m.upsert_with("u", &stamp, &key, |_| {
                 Some(SubtitleOffsetEntry {
-                    machine_id: "m".into(), rating_key: "rk-second".into(), offset_ms: 200, extensions: Default::default(),
+                    machine_id: "m".into(), rating_key: "rk-second".into(), offset_ms: 200,
+                    // Fork Nuvio: optional subtitle drift fields on SubtitleOffsetEntry.
+                    rate_ppm: 0, anchor_ms: 0, extensions: Default::default(),
                 })
             })
         })
@@ -246,7 +249,11 @@ fn the_tenure_moves_when_the_session_is_revoked() {
 // ---- SO: offsets are account-bound, with legacy unstamped records adopted -----------------------
 
 fn offset(rating_key: &str, offset_ms: i64) -> SubtitleOffsetEntry {
-    SubtitleOffsetEntry { machine_id: "m".into(), rating_key: rating_key.into(), offset_ms, extensions: Default::default() }
+    SubtitleOffsetEntry {
+        machine_id: "m".into(), rating_key: rating_key.into(), offset_ms,
+        // Fork Nuvio: optional subtitle drift fields on SubtitleOffsetEntry.
+        rate_ppm: 0, anchor_ms: 0, extensions: Default::default(),
+    }
 }
 
 fn offset_key(rating_key: &str) -> (String, String) {
@@ -482,7 +489,9 @@ fn put_four(session: &mut Session, account: &str) {
         user: String::new(),
         account: account.into(),
         items: vec![SubtitleOffsetEntry {
-            machine_id: "m".into(), rating_key: "rk".into(), offset_ms: 450, extensions: Default::default(),
+            machine_id: "m".into(), rating_key: "rk".into(), offset_ms: 450,
+            // Fork Nuvio: optional subtitle drift fields on SubtitleOffsetEntry.
+            rate_ppm: 0, anchor_ms: 0, extensions: Default::default(),
         }],
         ..Default::default()
     });

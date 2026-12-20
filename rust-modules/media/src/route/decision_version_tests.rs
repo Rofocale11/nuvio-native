@@ -242,6 +242,9 @@ fn retry_holding(part_id: i64, audio_sid: i64, sub_sid: i64) -> RetryContext {
         candidate_purpose: CandidatePurpose::ReopenCurrent,
         selection: Some(HeldSelection { part_id, audio_sid, sub_sid }),
         sub_offset_ms: 0,
+        // Fork Nuvio: retry context carries the full subtitle timing snapshot.
+        sub_rate_ppm: 0,
+        sub_anchor_ms: 0,
         suppress_enhancement: false,
         sub_mode: SubMode::Track,
     }
