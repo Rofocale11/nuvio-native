@@ -580,7 +580,9 @@ themselves never appear in the log as URLs.
   A host client matrix the same day verified: VISIONOS unchanged and tails served to the end;
   IOS_PRODUCER plain URLs with tails served; newest IOS/Android versions SABR-only (no URL);
   ANDROID `formats` empty at both our version and the newest; IOS_PRODUCER `LOGIN_REQUIRED`
-  on three gated ids. Fallback latency on the set remains unmeasured.
+  on three gated ids. Fallback latency on the set remains unmeasured: the shim now logs
+  `search_ms`, `press_ms`, `fallback_ms` and `walk_ms`, so the next device run can measure
+  each stage (host has only the unit/live legs).
 - **Device log (2026-12-15, The Irishman rk=1000398978, tiles 0–2).** Tile 0 played after a
   long demotion walk (399 slow 4450 ms → 248 tail timeout → audio throttled → 137 slow
   4164 ms → next candidate AV1 1541 ms served). Tile 1 played a searched copy (aaQ6, 654 ms)
@@ -605,7 +607,7 @@ themselves never appear in the log as URLs.
   copy …`, and the shim served that tile's Part as an MPD (`/library/parts/…998/file.mpd`).
   A title whose only metadata trailer was refused got a searched copy through the autoplay path
   (`search fallback found a playable trailer`). **The fallback's latency on the set was not
-  measured.**
+  measured then**; the timing fields now in the log are what a follow-up device run needs.
 - A synthetic (`tmdb:`-keyed) title used to get no query at all — its meta row is absent locally —
   so a title whose every trailer is gated failed silently (Saw 2 on the set: two refusals, no
   search). The query is now built lazily, so the one meta fetch a synthetic key needs is paid only

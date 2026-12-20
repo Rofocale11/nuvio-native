@@ -1166,7 +1166,8 @@ impl TrailerState {
     ) -> Option<Value> {
         // One press budget spans the metadata scan AND any search fallback: the
         // walk either publishes inside it or fails fast (see TRAILER_PRESS_BUDGET).
-        let deadline = Instant::now() + TRAILER_PRESS_BUDGET;
+        let press_started = Instant::now();
+        let deadline = press_started + TRAILER_PRESS_BUDGET;
         match self.scan(
             d,
             parent,
@@ -1198,6 +1199,7 @@ impl TrailerState {
         }
         // Only now is the query worth building: for a synthetic key it costs a
         // meta fetch, which the detail open must not pay for every trailer Part.
+        let fallback_started = Instant::now();
         let query = fallback_query();
         match self.publish_fallback(d, parent, 0, &query, candidates, deadline) {
             Some((row, id, _title)) => {
@@ -1205,14 +1207,19 @@ impl TrailerState {
                 // and the parent key names the item we were asked about.
                 plx_base::eventlog::log(&format!(
                     "trailer: search fallback found a playable trailer rk={parent} \
-                     ({} metadata candidate(s) refused) — {id}",
-                    candidates.len()
+                     ({} metadata candidate(s) refused) — {id} press_ms={} fallback_ms={}",
+                    candidates.len(),
+                    press_started.elapsed().as_millis(),
+                    fallback_started.elapsed().as_millis(),
                 ));
                 Some(row)
             }
             None => {
                 plx_base::eventlog::log(&format!(
-                    "trailer: search fallback found nothing playable rk={parent}"
+                    "trailer: search fallback found nothing playable rk={parent} \
+                     press_ms={} fallback_ms={}",
+                    press_started.elapsed().as_millis(),
+                    fallback_started.elapsed().as_millis(),
                 ));
                 None
             }
@@ -1705,13 +1712,26 @@ impl TrailerState {
         // A transport failure is NOT cached: the next press must be able to ask
         // again (the 60 s empty TTL is for a search that answered and had
         // nothing, not for a cold spawn or a timeout).
-        let Some(hits) = self.resolver.search(query) else {
+        let started = Instant::now();
+        let answer = self.resolver.search(query);
+        let elapsed_ms = started.elapsed().as_millis();
+        let Some(hits) = answer else {
+            plx_base::eventlog::log(&format!(
+                "trailer: title search failed in {elapsed_ms}ms"
+            ));
             return Vec::new();
         };
         let hits: Vec<SearchHit> = hits
             .into_iter()
             .filter(|hit| !hit.youtube_id.is_empty())
             .collect();
+        // The query and the uploads are viewing content; only the count and
+        // latency are safe to log, and this line is how the age-gate fallback's
+        // network leg is timed on the television.
+        plx_base::eventlog::log(&format!(
+            "trailer: title search answered {} hit(s) in {elapsed_ms}ms",
+            hits.len()
+        ));
         if let Some(store) = self.store.as_deref() {
             let ttl = if hits.is_empty() { SEARCH_EMPTY_TTL } else { SEARCH_TTL };
             let _ = store.cache_put(
@@ -1750,7 +1770,8 @@ impl TrailerState {
             return self.best_row(d, parent, candidates, fallback_query);
         }
         // One press budget across the own-copy walk and any substitution search.
-        let deadline = Instant::now() + TRAILER_PRESS_BUDGET;
+        let press_started = Instant::now();
+        let deadline = press_started + TRAILER_PRESS_BUDGET;
         let mut duplicate = false;
         let mut own_unpublishable = false;
         match candidates.get(index) {
@@ -1799,11 +1820,13 @@ impl TrailerState {
         // another chip is already showing it. A playable trailer on this tile
         // beats a 404: the viewer asked to watch this title's trailer, not for
         // that particular upload.
+        let fallback_started = Instant::now();
         let query = fallback_query();
         let (fallback, _) = self.fallback_candidates(parent, index, &query, candidates);
+        let search_ms = fallback_started.elapsed().as_millis();
         plx_base::eventlog::log(&format!(
             "trailer: pressed tile {index} rk={parent} — {} — searching for a \
-             playable copy ({} unclaimed id(s))",
+             playable copy ({} unclaimed id(s)) search_ms={search_ms}",
             if duplicate {
                 "that copy already plays on another tile"
             } else if own_unpublishable {
@@ -1815,12 +1838,16 @@ impl TrailerState {
         ));
         // The same first-verified walk the autoplay tile uses, inside the same
         // press deadline: this tile plays the first searched copy that verifies.
+        let walk_started = Instant::now();
         if let Some((row, id, _title)) =
             self.publish_fallback(d, parent, index, &query, candidates, deadline)
         {
             plx_base::eventlog::log(&format!(
                 "trailer: pressed tile {index} rk={parent} — playing the searched \
-                 copy {id}"
+                 copy {id} press_ms={} fallback_ms={} walk_ms={}",
+                press_started.elapsed().as_millis(),
+                fallback_started.elapsed().as_millis(),
+                walk_started.elapsed().as_millis(),
             ));
             return Some(row);
         }
