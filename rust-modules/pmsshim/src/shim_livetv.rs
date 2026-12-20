@@ -21,6 +21,9 @@ use aes::Aes128;
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 use cbc::Decryptor as CbcDecryptor;
 
+#[path = "shim_livetv_sample_aes.rs"]
+mod sample_aes;
+
 use plx_stremio::model::Stream;
 use serde_json::{json, Value};
 
@@ -104,11 +107,19 @@ struct LiveSession {
     /// Key URI -> the 16 bytes it answered, fetched once for this session. A CDN's key is
     /// request-scoped but stable for the life of the tuned stream.
     keys: HashMap<String, Vec<u8>>,
-    /// Per-segment AES-128 key URI and IV for a playlist whose `#EXT-X-KEY` is AES-128. The
+    /// Per-segment key URI, IV and method for a playlist whose `#EXT-X-KEY` encrypts it. The
     /// player never sees the key tag: [`segment`] decrypts the bytes it proxies.
     segment_keys: BTreeMap<u64, SegmentKey>,
     /// HLS media sequence -> absolute segment URL, from the last playlist read.
     segments: BTreeMap<u64, String>,
+    /// `#EXT-X-MAP` id -> absolute init-segment URL, for CMAF/fMP4 channels.
+    maps: BTreeMap<String, String>,
+    /// Whether the last rewritten playlist carries an `#EXT-X-MAP` (CMAF/fMP4).
+    fmp4: bool,
+    /// Media sequence -> the map id in force for that segment.
+    segment_maps: BTreeMap<u64, String>,
+    /// Init-segment bytes by map id, bounded with the window that references them.
+    map_bytes: BTreeMap<String, Arc<Vec<u8>>>,
     /// Segment bytes (decrypted when the segment is encrypted) by media sequence, for the
     /// range reads the demuxer repeats against one segment and for segments prefetched
     /// ahead of need: the origin is fetched once per segment per session, and later reads
@@ -136,7 +147,16 @@ struct LiveSession {
     refreshing: bool,
 }
 
-/// One segment's AES-128 material, as the media playlist declared it.
+/// How one segment's bytes are encrypted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyMethod {
+    /// Whole-segment AES-128-CBC with PKCS#7 padding.
+    Aes128,
+    /// Apple SAMPLE-AES (MPEG-2 TS per-sample NAL/audio-frame encryption).
+    SampleAes,
+}
+
+/// One segment's key material, as the media playlist declared it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SegmentKey {
     /// Absolute key URL, resolved against the playlist that named it.
@@ -144,6 +164,7 @@ struct SegmentKey {
     /// The tag's explicit IV, or the segment's media sequence as a 128-bit big-endian number
     /// (RFC 8216 §5.2), which is what [`rewrite_session`] fills in.
     iv: [u8; 16],
+    method: KeyMethod,
 }
 
 /// How long a failed playlist fetch is remembered before the candidates are walked again.
@@ -670,7 +691,7 @@ fn ensure_playlist_walk(shim: &Arc<Shim>, session: &str) -> WalkOutcome {
             break;
         }
     }
-    let Some((base, text, headers, (rewritten, segments, segment_keys))) = fetched else {
+    let Some((base, text, headers, rewritten)) = fetched else {
         return if tried && !refused { WalkOutcome::Transient } else { WalkOutcome::Refused };
     };
     let live = !text.contains("#EXT-X-ENDLIST");
@@ -679,14 +700,21 @@ fn ensure_playlist_walk(shim: &Arc<Shim>, session: &str) -> WalkOutcome {
     state.headers = headers;
     state.base = Some(base);
     state.live = live;
-    state.playlist = rewritten;
-    state.segments.extend(segments);
-    state.segment_keys.extend(segment_keys);
+    state.fmp4 = rewritten.fmp4;
+    state.playlist = rewritten.playlist;
+    state.segments.extend(rewritten.segments);
+    state.segment_keys.extend(rewritten.segment_keys);
+    state.maps.extend(rewritten.maps);
+    state.segment_maps.extend(rewritten.segment_maps);
     if let Some(first) = state.segments.keys().next().copied() {
         state.segments.retain(|seq, _| seq.saturating_add(MAX_SEGMENTS as u64) > first);
         state.segment_keys.retain(|seq, _| seq.saturating_add(MAX_SEGMENTS as u64) > first);
+        state.segment_maps.retain(|seq, _| seq.saturating_add(MAX_SEGMENTS as u64) > first);
         state.plain.retain(|seq, _| seq.saturating_add(MAX_SEGMENTS as u64) > first);
         state.prefetching.retain(|seq| seq.saturating_add(MAX_SEGMENTS as u64) > first);
+        let used: BTreeSet<String> = state.segment_maps.values().cloned().collect();
+        state.maps.retain(|id, _| used.contains(id));
+        state.map_bytes.retain(|id, _| used.contains(id));
     }
     state.at = Some(Instant::now());
     state.failed = None;
@@ -704,12 +732,22 @@ fn ensure_playlist_walk(shim: &Arc<Shim>, session: &str) -> WalkOutcome {
 /// playlist that named it: an addon CDN may use absolute, root-relative or bare names. Tag
 /// lines are translated at this boundary too: only the tags the demuxer parses are
 /// forwarded (see [`forwarded_tag`]).
+#[derive(Debug)]
+struct RewrittenSession {
+    playlist: String,
+    segments: BTreeMap<u64, String>,
+    segment_keys: BTreeMap<u64, SegmentKey>,
+    maps: BTreeMap<String, String>,
+    segment_maps: BTreeMap<u64, String>,
+    fmp4: bool,
+}
+
 fn rewrite_session(
     session: &str,
     base: &str,
     text: &str,
     origin: &str,
-) -> Result<(String, BTreeMap<u64, String>, BTreeMap<u64, SegmentKey>), String> {
+) -> Result<RewrittenSession, String> {
     let media_seq: u64 = text
         .lines()
         .find_map(|l| l.trim().strip_prefix("#EXT-X-MEDIA-SEQUENCE:"))
@@ -718,22 +756,48 @@ fn rewrite_session(
     let mut rewritten = String::with_capacity(text.len());
     let mut segments = BTreeMap::new();
     let mut segment_keys = BTreeMap::new();
-    // The key in force for the segments that follow, until the playlist names another.
-    let mut key: Option<(String, Option<[u8; 16]>)> = None;
+    let mut maps = BTreeMap::new();
+    let mut segment_maps = BTreeMap::new();
+    // The key and CMAF init map in force for the segments that follow, until the playlist
+    // names another.
+    let mut key: Option<(String, Option<[u8; 16]>, KeyMethod)> = None;
+    let mut map_id: Option<String> = None;
+    let mut fmp4 = false;
     let mut index = 0u64;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             rewritten.push('\n');
         } else if let Some(attrs) = trimmed.strip_prefix("#EXT-X-KEY:") {
-            // Never forwarded: the player is served clear TS, so a `#EXT-X-KEY` it saw would only
-            // make its parser refuse an otherwise playable channel.
+            // Never forwarded: the player is served clear media (or media decrypted per sample),
+            // so a `#EXT-X-KEY` it saw would only make its parser refuse an otherwise playable
+            // channel.
             key = parse_key(attrs, base)?;
-        } else if trimmed.starts_with("#EXT-X-MAP") || trimmed.starts_with("#EXT-X-BYTERANGE") {
-            // fMP4 init segments and byte-range addressing cannot be proxied as TS: refuse
-            // by name (as the direct-HLS probe/demuxer do) instead of rewriting the segment
-            // to `.ts` and failing downstream unnamed.
-            return Err("fMP4/byte-range segments are not playable here".to_owned());
+        } else if let Some(attrs) = trimmed.strip_prefix("#EXT-X-MAP:") {
+            // CMAF/fMP4: the init segment is proxied through its own shim route and the map tag
+            // is rewritten to point there. Byte-range maps are refused by name.
+            let mut raw = None;
+            for (name, value) in attributes(attrs) {
+                match name.to_ascii_uppercase().as_str() {
+                    "URI" => raw = Some(value.to_owned()),
+                    "BYTERANGE" => {
+                        return Err("byte-range HLS segments are not playable here".to_owned())
+                    }
+                    _ => {}
+                }
+            }
+            let raw = raw.ok_or_else(|| "EXT-X-MAP has no URI".to_owned())?;
+            let url = resolve_url(base, &raw)
+                .ok_or_else(|| "unresolvable HLS map URI".to_owned())?;
+            let id = format!("{:016x}", fnv1a(url.as_bytes()));
+            maps.insert(id.clone(), url);
+            map_id = Some(id.clone());
+            fmp4 = true;
+            rewritten.push_str(&format!(
+                "#EXT-X-MAP:URI=\"{origin}/livetv/map/{session}/{id}.mp4\"\n"
+            ));
+        } else if trimmed.starts_with("#EXT-X-BYTERANGE") {
+            return Err("byte-range HLS segments are not playable here".to_owned());
         } else if trimmed.starts_with('#') {
             // Only the tags the player's demuxer parses cross into the rewritten playlist:
             // a hint or ad-marker tag a CDN splices into the window (`#EXT-OATCLS-SCTE35`,
@@ -754,19 +818,40 @@ fn rewrite_session(
                 // this text reaches the event log.
                 .ok_or_else(|| "unresolvable segment URI".to_owned())?;
             segments.insert(seq, url);
-            if let Some((uri, iv)) = &key {
+            if let Some((uri, iv, method)) = &key {
                 segment_keys.insert(
                     seq,
                     SegmentKey {
                         uri: uri.clone(),
                         iv: iv.unwrap_or_else(|| iv_from_sequence(seq)),
+                        method: *method,
                     },
                 );
             }
-            rewritten.push_str(&format!("{origin}/livetv/seg/{session}/{seq}.ts\n"));
+            if let Some(id) = &map_id {
+                segment_maps.insert(seq, id.clone());
+            }
+            let extension = if map_id.is_some() { "m4s" } else { "ts" };
+            rewritten.push_str(&format!(
+                "{origin}/livetv/seg/{session}/{seq}.{extension}\n"
+            ));
         }
     }
-    Ok((rewritten, segments, segment_keys))
+    if fmp4
+        && segment_keys
+            .values()
+            .any(|key| key.method == KeyMethod::SampleAes)
+    {
+        return Err("SAMPLE-AES for fMP4 HLS is not supported".to_owned());
+    }
+    Ok(RewrittenSession {
+        playlist: rewritten,
+        segments,
+        segment_keys,
+        maps,
+        segment_maps,
+        fmp4,
+    })
 }
 
 /// Whether a playlist tag is forwarded into the rewritten playlist: only the tags the
@@ -795,9 +880,13 @@ fn forwarded_tag(line: &str) -> bool {
 }
 
 /// Read one `#EXT-X-KEY` attribute list. `None` means the following segments are clear (METHOD
-/// NONE); AES-128 is the only encryption this shim proxies and decrypts. Any other method, a
-/// non-identity key format, or a missing key URL is refused rather than played as garbage.
-fn parse_key(attrs: &str, base: &str) -> Result<Option<(String, Option<[u8; 16]>)>, String> {
+/// NONE); AES-128 (whole-segment TS) and clear-key SAMPLE-AES (identity key, per-sample TS) are
+/// the encryptions this shim proxies and decrypts. Any other method, a non-identity key format
+/// (DRM), or a missing key URL is refused rather than played as garbage.
+fn parse_key(
+    attrs: &str,
+    base: &str,
+) -> Result<Option<(String, Option<[u8; 16]>, KeyMethod)>, String> {
     let mut method = None;
     let mut uri = None;
     let mut iv = None;
@@ -815,15 +904,19 @@ fn parse_key(attrs: &str, base: &str) -> Result<Option<(String, Option<[u8; 16]>
     if method.eq_ignore_ascii_case("NONE") {
         return Ok(None);
     }
-    if !method.eq_ignore_ascii_case("AES-128") {
+    let kind = if method.eq_ignore_ascii_case("AES-128") {
+        KeyMethod::Aes128
+    } else if method.eq_ignore_ascii_case("SAMPLE-AES") {
+        KeyMethod::SampleAes
+    } else {
         return Err(format!("HLS encryption METHOD={method}"));
-    }
+    };
     if key_format.as_deref().is_some_and(|f| !f.eq_ignore_ascii_case("identity")) {
         return Err("HLS encryption is not identity key format (DRM)".to_owned());
     }
-    let raw = uri.ok_or_else(|| "AES-128 key has no URI".to_owned())?;
+    let raw = uri.ok_or_else(|| format!("{method} key has no URI"))?;
     let url = resolve_url(base, &raw).ok_or_else(|| "unresolvable HLS key URI".to_owned())?;
-    Ok(Some((url, iv)))
+    Ok(Some((url, iv, kind)))
 }
 
 /// Split an attribute list on commas that are not inside a quoted string (`URI` values are
@@ -920,21 +1013,27 @@ fn refresh_live(shim: &Arc<Shim>, session: &str) {
         return;
     }
     let origin = shim.origin();
-    let Ok((rewritten, segments, segment_keys)) = rewrite_session(session, &base, &text, &origin)
-    else {
+    let Ok(rewritten) = rewrite_session(session, &base, &text, &origin) else {
         return;
     };
     let mut guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.entry(session);
-    let changed = state.playlist != rewritten;
-    state.playlist = rewritten;
-    state.segments.extend(segments);
-    state.segment_keys.extend(segment_keys);
+    let changed = state.playlist != rewritten.playlist;
+    state.fmp4 = rewritten.fmp4;
+    state.playlist = rewritten.playlist;
+    state.segments.extend(rewritten.segments);
+    state.segment_keys.extend(rewritten.segment_keys);
+    state.maps.extend(rewritten.maps);
+    state.segment_maps.extend(rewritten.segment_maps);
     if let Some(first) = state.segments.keys().next().copied() {
         state.segments.retain(|seq, _| seq.saturating_add(MAX_SEGMENTS as u64) > first);
         state.segment_keys.retain(|seq, _| seq.saturating_add(MAX_SEGMENTS as u64) > first);
+        state.segment_maps.retain(|seq, _| seq.saturating_add(MAX_SEGMENTS as u64) > first);
         state.plain.retain(|seq, _| seq.saturating_add(MAX_SEGMENTS as u64) > first);
         state.prefetching.retain(|seq| seq.saturating_add(MAX_SEGMENTS as u64) > first);
+        let used: BTreeSet<String> = state.segment_maps.values().cloned().collect();
+        state.maps.retain(|id, _| used.contains(id));
+        state.map_bytes.retain(|id, _| used.contains(id));
     }
     state.at = Some(Instant::now());
     state.failed = None;
@@ -1136,8 +1235,7 @@ fn warm(shim: Arc<Shim>, session: String, probe: bool) {
         guard
             .map
             .get(&session)
-            .and_then(|s| s.segments.keys().next_back())
-            .map(|seq| format!("{}/livetv/seg/{session}/{seq}.ts", shim.origin()))
+            .and_then(|s| state_probe_url(s, &shim.origin(), &session))
     };
     if fresh && probe {
         if let Some(url) = &probe_url {
@@ -1235,14 +1333,18 @@ pub(crate) fn playlist(shim: &Arc<Shim>, session: &str) -> Response {
     Response::bytes(200, "application/vnd.apple.mpegurl", state.playlist.clone().into_bytes())
 }
 
-/// `GET /livetv/seg/{sid}/{seq}.ts`: one segment of the live stream, proxied with the headers
-/// its host asked for through the same `CurlSource` transport the shim's `proxyHeaders` parts
-/// use. Range requests from the demuxer are forwarded.
+/// `GET /livetv/seg/{sid}/{seq}.ts` (or `.m4s` for CMAF): one segment of the live stream,
+/// proxied with the headers its host asked for through the same `CurlSource` transport the
+/// shim's `proxyHeaders` parts use. Range requests from the demuxer are forwarded.
 pub(crate) fn segment(shim: &Arc<Shim>, req: &Request, session: &str, file: &str) -> Response {
-    let Some(seq) = file.strip_suffix(".ts").and_then(|s| s.parse::<u64>().ok()) else {
+    let (seq, mime, fmp4) = if let Some(seq) = file.strip_suffix(".ts").and_then(|s| s.parse::<u64>().ok()) {
+        (seq, "video/mp2t", false)
+    } else if let Some(seq) = file.strip_suffix(".m4s").and_then(|s| s.parse::<u64>().ok()) {
+        (seq, "video/mp4", true)
+    } else {
         return Response::not_found();
     };
-    let (url, headers, key) = {
+    let (url, headers, key, fmp4_state) = {
         let guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = guard.map.get(session) else { return Response::not_found() };
         let Some(url) = state.segments.get(&seq).cloned() else { return Response::not_found() };
@@ -1250,14 +1352,13 @@ pub(crate) fn segment(shim: &Arc<Shim>, req: &Request, session: &str, file: &str
             url.clone(),
             state.base.as_deref().map_or_else(Vec::new, |base| pinned_headers(&url, base, &state.headers)),
             state.segment_keys.get(&seq).cloned(),
+            state.segment_maps.contains_key(&seq),
         )
     };
     let range = req.headers.get("range");
     let range_from = range.and_then(|r| crate::shim_pms::range_start(r)).unwrap_or(0);
     let range_end = range.and_then(|r| crate::shim_pms::range_end(r));
-    if let Some(key) = key {
-        return encrypted_segment(shim, session, seq, &url, &headers, &key, range_from, range_end);
-    }
+    let is_fmp4 = fmp4 || fmp4_state;
     // Plaintext answers from the same session cache as encrypted segments (prefetched on
     // refresh, filled here on a miss): the demuxer-facing open then costs memory, not an
     // origin handshake + transfer per segment. At 2s segments and ~1s origin latency the
@@ -1265,68 +1366,143 @@ pub(crate) fn segment(shim: &Arc<Shim>, req: &Request, session: &str, file: &str
     // (device log). A miss fetches the whole segment once — a few MB, bounded by the cache
     // cap below — instead of streaming it uncached on every read.
     if let Some(plain) = cached_plain(shim, session, seq) {
-        return ranged_ts((*plain).clone(), range_from, range_end);
+        return ranged_media((*plain).clone(), mime, range_from, range_end);
     }
-    let Some(bytes) = fetch_bytes(&url, &headers, 20_000) else {
+    let Some(plain) = load_segment_plain(shim, session, seq, &url, &headers, key.as_ref(), is_fmp4) else {
+        let keyed = key.is_some();
         plx_base::eventlog::log(&format!(
-            "livetv: segment session={session} seq={seq} host={} fetch failed",
+            "livetv: segment session={session} seq={seq} host={} fetch/decrypt failed keyed={keyed}",
             host_of(&url)
         ));
         return Response::bytes(502, "text/plain", b"segment fetch failed".to_vec());
     };
-    let plain = Arc::new(bytes);
-    insert_plain(shim, session, seq, Arc::clone(&plain));
-    ranged_ts((*plain).clone(), range_from, range_end)
+    ranged_media((*plain).clone(), mime, range_from, range_end)
 }
 
-/// Proxy an AES-128 segment as clear TS. CBC cannot be seeked, so the whole ciphertext is
-/// fetched and decrypted once per segment (the plaintext is cached on the session) and the
-/// requested byte range is answered from it; the player is handed a normal 200/206 like any
-/// other segment.
-fn encrypted_segment(
+/// Fetch one segment once and return its plaintext (decrypting whole-segment AES-128 or
+/// SAMPLE-AES when the playlist named a key), cached on the session.
+fn load_segment_plain(
     shim: &Arc<Shim>,
     session: &str,
     seq: u64,
     url: &str,
     headers: &[String],
-    key: &SegmentKey,
-    range_from: i64,
-    range_end: Option<i64>,
-) -> Response {
-    // A repeat read of a segment this session already decrypted answers from memory. The
-    // demuxer chunks one segment into several range requests, and reaching the origin and
-    // re-decrypting the whole ciphertext per chunk was pure added stall after the first read.
+    key: Option<&SegmentKey>,
+    fmp4: bool,
+) -> Option<Arc<Vec<u8>>> {
     if let Some(plain) = cached_plain(shim, session, seq) {
-        return ranged_ts((*plain).clone(), range_from, range_end);
+        return Some(plain);
     }
-    let Some(cipher) = fetch_bytes(url, headers, 20_000) else {
-        plx_base::eventlog::log(&format!(
-            "livetv: segment session={session} seq={seq} host={} fetch failed",
-            host_of(url)
-        ));
-        return Response::bytes(502, "text/plain", b"segment fetch failed".to_vec());
-    };
-    let Some(key_bytes) = key_bytes(shim, session, &key.uri, headers) else {
-        plx_base::eventlog::log(&format!(
-            "livetv: segment session={session} seq={seq} key unavailable"
-        ));
-        return Response::bytes(502, "text/plain", b"key unavailable".to_vec());
-    };
-    let Some(plain) = decrypt_aes128(&key_bytes, &key.iv, &cipher) else {
-        plx_base::eventlog::log(&format!(
-            "livetv: segment session={session} seq={seq} AES-128 decrypt failed"
-        ));
-        return Response::bytes(502, "text/plain", b"decrypt failed".to_vec());
+    let cipher = fetch_bytes(url, headers, 20_000)?;
+    let plain = match key {
+        Some(key) => {
+            let key_bytes = key_bytes(shim, session, &key.uri, headers)?;
+            match key.method {
+                KeyMethod::Aes128 => decrypt_aes128(&key_bytes, &key.iv, &cipher)?,
+                KeyMethod::SampleAes if fmp4 => {
+                    plx_base::eventlog::log(&format!(
+                        "livetv: segment session={session} seq={seq} SAMPLE-AES fMP4 refused"
+                    ));
+                    return None;
+                }
+                KeyMethod::SampleAes => sample_aes::decrypt_ts(&key_bytes, &key.iv, &cipher)?,
+            }
+        }
+        None => cipher,
     };
     let plain = Arc::new(plain);
     insert_plain(shim, session, seq, Arc::clone(&plain));
-    ranged_ts((*plain).clone(), range_from, range_end)
+    Some(plain)
+}
+
+/// `GET /livetv/map/{sid}/{id}.mp4`: one CMAF/fMP4 initialization segment, cached per session.
+pub(crate) fn map_segment(shim: &Arc<Shim>, req: &Request, session: &str, file: &str) -> Response {
+    let Some(id) = file.strip_suffix(".mp4") else { return Response::not_found() };
+    let (url, headers) = {
+        let guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.map.get(session) else { return Response::not_found() };
+        let Some(url) = state.maps.get(id).cloned() else { return Response::not_found() };
+        (
+            url.clone(),
+            state.base.as_deref().map_or_else(Vec::new, |base| pinned_headers(&url, base, &state.headers)),
+        )
+    };
+    let range = req.headers.get("range");
+    let range_from = range.and_then(|r| crate::shim_pms::range_start(r)).unwrap_or(0);
+    let range_end = range.and_then(|r| crate::shim_pms::range_end(r));
+    if let Some(map) = cached_map(shim, session, id) {
+        return ranged_media((*map).clone(), "video/mp4", range_from, range_end);
+    }
+    let Some(bytes) = fetch_bytes(&url, &headers, 20_000) else {
+        plx_base::eventlog::log(&format!(
+            "livetv: map session={session} host={} fetch failed",
+            host_of(&url)
+        ));
+        return Response::bytes(502, "text/plain", b"map fetch failed".to_vec());
+    };
+    let map = Arc::new(bytes);
+    insert_map(shim, session, id, Arc::clone(&map));
+    ranged_media((*map).clone(), "video/mp4", range_from, range_end)
+}
+
+/// `GET /livetv/probe/{sid}/{seq}.mp4`: a CMAF init segment followed by its media segment, as
+/// one probe-only file. The real playlist keeps them separate (the demuxer prepends the map);
+/// this route lets the decision's MP4 probe open a single URL.
+pub(crate) fn probe_segment(shim: &Arc<Shim>, req: &Request, session: &str, file: &str) -> Response {
+    let Some(seq) = file.strip_suffix(".mp4").and_then(|s| s.parse::<u64>().ok()) else {
+        return Response::not_found();
+    };
+    let (map_id, map_url, seg_url, headers, key) = {
+        let guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = guard.map.get(session) else { return Response::not_found() };
+        let Some(seg_url) = state.segments.get(&seq).cloned() else { return Response::not_found() };
+        let Some(map_id) = state.segment_maps.get(&seq).cloned() else { return Response::not_found() };
+        let Some(map_url) = state.maps.get(&map_id).cloned() else { return Response::not_found() };
+        (
+            map_id,
+            map_url.clone(),
+            seg_url.clone(),
+            state.base.as_deref().map_or_else(Vec::new, |base| pinned_headers(&seg_url, base, &state.headers)),
+            state.segment_keys.get(&seq).cloned(),
+        )
+    };
+    let Some(init) = cached_map(shim, session, &map_id).or_else(|| {
+        let bytes = fetch_bytes(&map_url, &headers, 20_000)?;
+        let map = Arc::new(bytes);
+        insert_map(shim, session, &map_id, Arc::clone(&map));
+        Some(map)
+    }) else {
+        return Response::bytes(502, "text/plain", b"map fetch failed".to_vec());
+    };
+    let Some(plain) = load_segment_plain(shim, session, seq, &seg_url, &headers, key.as_ref(), true)
+    else {
+        return Response::bytes(502, "text/plain", b"segment fetch failed".to_vec());
+    };
+    let mut joined = Vec::with_capacity(init.len() + plain.len());
+    joined.extend_from_slice(&init);
+    joined.extend_from_slice(&plain);
+    let range = req.headers.get("range");
+    let range_from = range.and_then(|r| crate::shim_pms::range_start(r)).unwrap_or(0);
+    let range_end = range.and_then(|r| crate::shim_pms::range_end(r));
+    ranged_media(joined, "video/mp4", range_from, range_end)
 }
 
 /// A segment's cached bytes, when this session already fetched (or prefetched) it.
 fn cached_plain(shim: &Arc<Shim>, session: &str, seq: u64) -> Option<Arc<Vec<u8>>> {
     let guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
     guard.map.get(session).and_then(|s| s.plain.get(&seq).cloned())
+}
+
+fn cached_map(shim: &Arc<Shim>, session: &str, id: &str) -> Option<Arc<Vec<u8>>> {
+    let guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
+    guard.map.get(session).and_then(|s| s.map_bytes.get(id).cloned())
+}
+
+fn insert_map(shim: &Arc<Shim>, session: &str, id: &str, map: Arc<Vec<u8>>) {
+    let mut guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = guard.map.get_mut(session) {
+        state.map_bytes.insert(id.to_owned(), map);
+    }
 }
 
 /// Cache one segment's bytes on its session, keeping only the newest
@@ -1399,7 +1575,7 @@ fn spawn_prefetch(shim: &Arc<Shim>, session: &str) {
 /// Failures stay silent and keep the prefetch mark: the demuxer's own read is the fallback,
 /// and a dead segment URL must not be re-fetched on every refresh.
 fn prefetch_segment(shim: &Arc<Shim>, session: &str, seq: u64) {
-    let (url, headers, key) = {
+    let (url, headers, key, fmp4) = {
         let guard = shim.live_sessions().lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = guard.map.get(session) else { return };
         let Some(url) = state.segments.get(&seq).cloned() else { return };
@@ -1407,22 +1583,10 @@ fn prefetch_segment(shim: &Arc<Shim>, session: &str, seq: u64) {
             url.clone(),
             state.base.as_deref().map_or_else(Vec::new, |base| pinned_headers(&url, base, &state.headers)),
             state.segment_keys.get(&seq).cloned(),
+            state.segment_maps.contains_key(&seq),
         )
     };
-    let Some(bytes) = fetch_bytes(&url, &headers, 20_000) else { return };
-    let plain = match &key {
-        Some(key) => {
-            let Some(key_bytes) = key_bytes(shim, session, &key.uri, &headers) else {
-                return;
-            };
-            let Some(plain) = decrypt_aes128(&key_bytes, &key.iv, &bytes) else {
-                return;
-            };
-            plain
-        }
-        None => bytes,
-    };
-    insert_plain(shim, session, seq, Arc::new(plain));
+    let _ = load_segment_plain(shim, session, seq, &url, &headers, key.as_ref(), fmp4);
 }
 
 /// One key URL's bytes, fetched once per session. A key is 16 bytes; anything else is refused
@@ -1478,11 +1642,11 @@ fn decrypt_aes128(key: &[u8], iv: &[u8; 16], cipher: &[u8]) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// A decrypted segment with the request's byte range applied. Whole-segment reads (the common
-/// case) are a plain 200.
-fn ranged_ts(plain: Vec<u8>, range_from: i64, range_end: Option<i64>) -> Response {
+/// A proxied media object with the request's byte range applied. Whole reads (the common case)
+/// are a plain 200.
+fn ranged_media(plain: Vec<u8>, mime: &'static str, range_from: i64, range_end: Option<i64>) -> Response {
     if range_from <= 0 && range_end.is_none() {
-        return Response::bytes(200, "video/mp2t", plain);
+        return Response::bytes(200, mime, plain);
     }
     let total = plain.len();
     let start = usize::try_from(range_from.max(0)).unwrap_or(0).min(total);
@@ -1494,13 +1658,29 @@ fn ranged_ts(plain: Vec<u8>, range_from: i64, range_end: Option<i64>) -> Respons
         return Response::bytes(416, "text/plain", Vec::new());
     }
     let body = plain[start..=last].to_vec();
-    let mut response = Response::bytes(206, "video/mp2t", body);
+    let mut response = Response::bytes(206, mime, body);
     response.headers.push((
         "Content-Range".into(),
         format!("bytes {start}-{last}/{total}"),
     ));
     response.headers.push(("Accept-Ranges".into(), "bytes".into()));
     response
+}
+
+#[cfg(test)]
+fn ranged_ts(plain: Vec<u8>, range_from: i64, range_end: Option<i64>) -> Response {
+    ranged_media(plain, "video/mp2t", range_from, range_end)
+}
+
+/// The segment URL the warm/decision probe should open: for CMAF/fMP4 it is the combined
+/// init+segment probe route, otherwise the normal proxied TS segment.
+fn state_probe_url(state: &LiveSession, origin: &str, session: &str) -> Option<String> {
+    let seq = *state.segments.keys().next_back()?;
+    if state.segment_maps.contains_key(&seq) {
+        Some(format!("{origin}/livetv/probe/{session}/{seq}.mp4"))
+    } else {
+        Some(format!("{origin}/livetv/seg/{session}/{seq}.ts"))
+    }
 }
 
 /// The universal decision for a live session, in its two shapes:
@@ -1571,8 +1751,7 @@ pub(crate) fn live_decision(shim: &Arc<Shim>, req: &Request) -> Option<Response>
             // the window a few minutes ago is often expired at the host, so probing it answers
             // "not a recognised container" about a segment nobody would serve and makes a
             // playable channel's decision look codec-less.
-            .and_then(|s| s.segments.keys().next_back())
-            .map(|seq| format!("{}/livetv/seg/{session}/{seq}.ts", shim.origin()))
+            .and_then(|s| state_probe_url(s, &shim.origin(), session))
     };
     let mut probed = probe_url.as_deref().and_then(|url| shim.probes().cached(url));
     if probed.is_none() && shim.probes().has_prober() {
@@ -1646,6 +1825,8 @@ impl Shim {
             }
             (_, ["livetv", "sessions", session, _, "index.m3u8"]) => Some(playlist(self, session)),
             (_, ["livetv", "seg", session, file]) => Some(segment(self, req, session, file)),
+            (_, ["livetv", "map", session, file]) => Some(map_segment(self, req, session, file)),
+            (_, ["livetv", "probe", session, file]) => Some(probe_segment(self, req, session, file)),
             (_, [epg, "lineups", "dvr", "channels"]) if *epg == PROVIDER => Some(channels(self)),
             (_, [epg, "grid"]) if *epg == PROVIDER => Some(grid(self, req)),
             _ => None,
@@ -1805,6 +1986,7 @@ mod tests {
                     SegmentKey {
                         uri: origin.url("key.bin"),
                         iv,
+                        method: KeyMethod::Aes128,
                     },
                 );
             }
@@ -2430,7 +2612,7 @@ mod tests {
     #[test]
     fn a_key_tag_is_read_and_never_forwarded() {
         let base = "https://cdn.example/live/index.m3u8";
-        let (text, segments, keys) = rewrite_session(
+        let rewritten = rewrite_session(
             "s",
             base,
             "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:7\n\
@@ -2440,15 +2622,16 @@ mod tests {
             "http://127.0.0.1:1",
         )
         .unwrap();
-        assert!(!text.contains("EXT-X-KEY"), "the player never sees the key tag");
-        assert_eq!(segments.len(), 2);
-        let key = keys.get(&7).expect("one key per segment");
+        assert!(!rewritten.playlist.contains("EXT-X-KEY"), "the player never sees the key tag");
+        assert_eq!(rewritten.segments.len(), 2);
+        let key = rewritten.segment_keys.get(&7).expect("one key per segment");
         assert_eq!(key.uri, "https://cdn.example/live/key.bin");
         assert_eq!(
             key.iv,
             [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
-        assert_eq!(keys.get(&8).unwrap().iv, key.iv, "the tag covers both segments");
+        assert_eq!(rewritten.segment_keys.get(&8).unwrap().iv, key.iv, "the tag covers both segments");
+        assert_eq!(key.method, KeyMethod::Aes128);
     }
 
     /// Ad markers and other hint tags a CDN splices into the live window stay at the shim
@@ -2457,7 +2640,7 @@ mod tests {
     #[test]
     fn hint_and_ad_marker_tags_are_not_forwarded() {
         let base = "https://cdn.example/live/index.m3u8";
-        let (text, segments, _) = rewrite_session(
+        let rewritten = rewrite_session(
             "s",
             base,
             "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:41\n\
@@ -2467,6 +2650,7 @@ mod tests {
             "http://127.0.0.1:1",
         )
         .unwrap();
+        let text = &rewritten.playlist;
         assert!(!text.contains("OATCLS"), "ad markers stay out: {text}");
         assert!(!text.contains("CUE-OUT"), "cue hints stay out: {text}");
         assert!(!text.contains("DISCONTINUITY"), "unparsed tags stay out: {text}");
@@ -2474,14 +2658,14 @@ mod tests {
             text.contains("#EXT-X-TARGETDURATION:6"),
             "structural tags still forward: {text}"
         );
-        assert_eq!(segments.len(), 2);
-        assert_eq!(segments[&42], "https://cdn.example/live/seg42.ts");
+        assert_eq!(rewritten.segments.len(), 2);
+        assert_eq!(rewritten.segments[&42], "https://cdn.example/live/seg42.ts");
     }
 
     #[test]
     fn an_ivless_aes128_key_takes_its_iv_from_the_media_sequence() {
         let base = "https://cdn.example/live/index.m3u8";
-        let (_text, _segments, keys) = rewrite_session(
+        let rewritten = rewrite_session(
             "s",
             base,
             "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:258\n\
@@ -2492,13 +2676,13 @@ mod tests {
         .unwrap();
         let mut expected = [0u8; 16];
         expected[14..].copy_from_slice(&258u16.to_be_bytes());
-        assert_eq!(keys.get(&258).unwrap().iv, expected);
+        assert_eq!(rewritten.segment_keys.get(&258).unwrap().iv, expected);
     }
 
     #[test]
     fn method_none_clears_the_key_and_other_encryption_is_refused() {
         let base = "https://cdn.example/live/index.m3u8";
-        let (text, _segments, keys) = rewrite_session(
+        let rewritten = rewrite_session(
             "s",
             base,
             "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:1\n\
@@ -2508,12 +2692,23 @@ mod tests {
             "http://127.0.0.1:1",
         )
         .unwrap();
+        let text = &rewritten.playlist;
+        let keys = &rewritten.segment_keys;
         assert!(!text.contains("EXT-X-KEY"));
         assert!(keys.contains_key(&1));
         assert!(!keys.contains_key(&2), "METHOD=NONE serves the segment clear");
 
+        let sample = rewrite_session(
+            "s",
+            base,
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:1\n\
+             #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n#EXTINF:4.0,\nseg1.ts\n",
+            "http://127.0.0.1:1",
+        )
+        .unwrap();
+        assert_eq!(sample.segment_keys[&1].method, KeyMethod::SampleAes);
         for (tag, why) in [
-            ("#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"", "SAMPLE-AES"),
+            ("#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"k\"", "SAMPLE-AES-CTR"),
             (
                 "#EXT-X-KEY:METHOD=AES-128,URI=\"k\",KEYFORMAT=\"com.apple.streamingkeydelivery\"",
                 "DRM",
@@ -2527,6 +2722,40 @@ mod tests {
             let err = rewrite_session("s", base, &text, "http://127.0.0.1:1").unwrap_err();
             assert!(err.contains(why), "{tag}: {err}");
         }
+    }
+
+    #[test]
+    fn a_cmaf_playlist_rewrites_its_map_and_media_segments() {
+        let base = "https://cdn.example/live/index.m3u8";
+        let rewritten = rewrite_session(
+            "s",
+            base,
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:9\n\
+             #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg9.m4s\n#EXTINF:4.0,\nseg10.m4s\n",
+            "http://127.0.0.1:1",
+        )
+        .unwrap();
+        assert!(rewritten.fmp4);
+        assert_eq!(rewritten.maps.len(), 1);
+        let (id, url) = rewritten.maps.iter().next().unwrap();
+        assert_eq!(url, "https://cdn.example/live/init.mp4");
+        assert!(rewritten.playlist.contains(&format!(
+            "#EXT-X-MAP:URI=\"http://127.0.0.1:1/livetv/map/s/{id}.mp4\""
+        )));
+        assert!(rewritten.playlist.contains("/livetv/seg/s/9.m4s"));
+        assert_eq!(rewritten.segment_maps.get(&9).map(String::as_str), Some(id.as_str()));
+        assert_eq!(rewritten.segment_maps.get(&10).map(String::as_str), Some(id.as_str()));
+        let byte_map = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+            #EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"720@0\"\n#EXTINF:4.0,\nseg.m4s\n";
+        assert!(rewrite_session("s", base, byte_map, "http://127.0.0.1:1")
+            .unwrap_err()
+            .contains("byte-range"));
+        let sample_fmp4 = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+            #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+            #EXTINF:4.0,\nseg.m4s\n";
+        assert!(rewrite_session("s", base, sample_fmp4, "http://127.0.0.1:1")
+            .unwrap_err()
+            .contains("SAMPLE-AES"));
     }
 
     #[test]

@@ -542,6 +542,9 @@ pub struct HlsNet {
     /// playlist): the stream state one segment leaves for the next. Rides here because this is the
     /// one value every segment fetch of the session is lent.
     pub carry: Option<SegmentCarry>,
+    /// Fork Nuvio: CMAF/fMP4 initialization-segment bytes, keyed by origin+path, fetched once per
+    /// session.
+    pub maps: std::collections::HashMap<String, Arc<Vec<u8>>>,
 }
 
 /// What a Live TV segment hands the next one of the SAME playlist. A recording is the tuner's
@@ -4132,6 +4135,65 @@ fn hls_fetch_text(
         .map_err(|_| HlsExit::Failed("playlist is not UTF-8"))
 }
 
+/// Fork Nuvio: fetch a CMAF/fMP4 initialization segment once per HLS session (bounded), reusing
+/// the same transport slot as playlists and media segments. It returns before any media segment
+/// open, so the plaintext socket is free; the bytes are then prepended to every media segment
+/// from that map.
+fn hls_fetch_init(
+    resource: &crate::hls::Resource,
+    auth: &crate::hls::InheritedAuth,
+    aq: *mut AuQueue,
+    net: &mut HlsNet,
+    cap: usize,
+) -> Result<Arc<Vec<u8>>, HlsExit> {
+    let key = format!("{}{}", resource.origin.base(), resource.path);
+    if let Some(bytes) = net.maps.get(&key) {
+        return Ok(Arc::clone(bytes));
+    }
+    let request_path = auth
+        .request_path(resource)
+        .map_err(|_| HlsExit::Failed("HLS init segment credential rejected"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let (mut src, size, _landed) = hls_open_source(
+        resource,
+        &request_path,
+        aq,
+        net,
+        Some(deadline),
+        &mut plx_base::checkpoint::NoCheckpoint,
+    )
+    .map_err(|error| match error {
+        HlsExit::Aborted => HlsExit::Aborted,
+        _ => HlsExit::Failed("HLS init segment open failed"),
+    })?;
+    if size > cap as i64 {
+        return Err(HlsExit::Failed("HLS init segment exceeds size cap"));
+    }
+    let mut body = Vec::with_capacity(if size > 0 { size as usize } else { 4096 });
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = hls_source_read(&mut src, aq, &mut chunk, Some(deadline), net.observer.as_ref())
+            .map_err(|error| match error {
+                HlsExit::Aborted => HlsExit::Aborted,
+                _ => HlsExit::Failed("HLS init segment fetch failed"),
+            })?;
+        if n == 0 {
+            break;
+        }
+        if body.len().saturating_add(n) > cap {
+            return Err(HlsExit::Failed("HLS init segment exceeds size cap"));
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    if !hls_body_complete(size, body.len() as i64) {
+        return Err(HlsExit::Failed("HLS init segment body ended before Content-Length"));
+    }
+    hls_recycle_src(src, net);
+    let bytes = Arc::new(body);
+    net.maps.insert(key, Arc::clone(&bytes));
+    Ok(bytes)
+}
+
 /// Sleep `duration` (never past `absolute_deadline`) in 50 ms slices, consulting `checkpoint` as
 /// its `next_check` falls due. A recheck never moves the wait's end; a stop returns
 /// [`UNLATCHED_STOP`], which a caller with a runtime replaces with the reason it latched.
@@ -4258,9 +4320,23 @@ unsafe fn hls_input(
     transport_watchdog: TransportWatchdog,
     mut acquisition: AcquisitionRuntime,
     net: &HlsNet,
+    prefix: Option<&[u8]>,
 ) -> Result<HlsInput, HlsExit> {
     let request_started = acquisition.request_started();
     acquisition.enter(Phase::Body);
+    // Fork Nuvio: prepend the CMAF/fMP4 init segment through the AVIO's prefix buffer.
+    let prefix_len = prefix.map_or(0usize, |bytes| bytes.len());
+    // The fMP4 init segment is served through the AVIO's prefix buffer in front of the media
+    // segment body; the declared size includes it so short-body detection stays exact.
+    let size = if prefix_len > 0 && size >= 0 {
+        size.saturating_add(prefix_len as i64)
+    } else {
+        size
+    };
+    let mut bounce = Vec::with_capacity(prefix_len);
+    if let Some(bytes) = prefix {
+        bounce.extend_from_slice(bytes);
+    }
     let mut input = HlsInput {
         state: Box::new(AvioState {
             src,
@@ -4277,7 +4353,8 @@ unsafe fn hls_input(
             reserve_deadline,
             transport_watchdog: Some(transport_watchdog),
             acquisition: Some(acquisition),
-            bounce: Vec::new(),
+            // Fork Nuvio: `bounce` now starts with any CMAF/fMP4 init segment prefix.
+            bounce,
             bounce_pos: 0,
             parked_at_end: false,
             body_silence: BODY_SILENCE,
@@ -4516,6 +4593,13 @@ pub unsafe fn hls_demux_segment(
     let path = auth
         .request_path(&segment.resource)
         .map_err(|_| HlsExit::Failed("segment credential rejected"))?;
+    // Fork Nuvio: fetch the init segment (if this is CMAF/fMP4) before the media segment takes
+    // the transport slot. Its bytes are cached on the HlsNet for the whole session.
+    let init_prefix = match &segment.init {
+        Some(map) => Some(hls_fetch_init(&map.resource, auth, aq, net, 8 * 1024 * 1024)?),
+        None => None,
+    };
+    let init_len = init_prefix.as_ref().map_or(0usize, |bytes| bytes.len());
     let scope = carry_scope(segment).to_owned();
     let live = net.carry.is_some();
     let carried = net
@@ -4651,7 +4735,18 @@ pub unsafe fn hls_demux_segment(
         }
     };
     let body_started = std::time::Instant::now();
-    let mut input = hls_input(src, net.observer.clone(), size, aq, reserve_deadline, transport_watchdog, runtime, net)?;
+    // Fork Nuvio: hand the fMP4 init prefix to the AVIO input alongside the media segment.
+    let mut input = hls_input(
+        src,
+        net.observer.clone(),
+        size,
+        aq,
+        reserve_deadline,
+        transport_watchdog,
+        runtime,
+        net,
+        init_prefix.as_ref().map(|bytes| bytes.as_slice()),
+    )?;
     let probe_done = std::time::Instant::now();
     let streams = (*input.fmt).streams;
     let vi = av_find_best_stream(
@@ -4690,6 +4785,21 @@ pub unsafe fn hls_demux_segment(
     if !plx_playback_contract::demux::hls_accepts_codecs(&vcodec, None) {
         return Err(HlsExit::Failed("HLS segment video codec is not supported"));
     }
+    // Fork Nuvio: CMAF/fMP4 media packets are length-prefixed with avcC/hvcC extradata in the
+    // init segment; MPEG-TS packets carry Annex-B start codes. Decide once, never per packet.
+    let v_extradata: &[u8] = if (*vcp).extradata.is_null() || (*vcp).extradata_size <= 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts((*vcp).extradata, (*vcp).extradata_size as usize)
+    };
+    let fmp4_framing = segment.init.is_some()
+        || NalInput::of_extradata(v_extradata) == NalInput::LengthPrefixed;
+    let (fmp4_params, fmp4_nal_len) = if fmp4_framing {
+        parse_extradata((*vcp).extradata, (*vcp).extradata_size.max(0) as usize, is_hevc)
+    } else {
+        (Vec::new(), 4)
+    };
+    let mut dv_area = DvActiveArea::new((*vcp).width, (*vcp).height);
     // Fork Nuvio: HEVC and AC-3/E-AC-3 are as playable through this reader as they are on the
     // progressive path; only AAC needs ADTS reframing, the other two arrive as whole frames.
     let (aac_adts, audio_codec, audio_rate) = if ai >= 0 {
@@ -4780,7 +4890,21 @@ pub unsafe fn hls_demux_segment(
             };
             let raw_pkt =
                 std::slice::from_raw_parts((*input.pkt).data, (*input.pkt).size.max(0) as usize);
-            let is_key = if is_hevc {
+            // Fork Nuvio: fMP4 NALs are length-prefixed; convert them to Annex-B before framing.
+            let is_key = if fmp4_framing {
+                packet_to_annexb(
+                    (*input.pkt).data,
+                    (*input.pkt).size.max(0) as usize,
+                    fmp4_nal_len,
+                    is_hevc,
+                    false,
+                    &mut dv_area,
+                    (*input.pkt).flags & AV_PKT_FLAG_KEY != 0,
+                    &fmp4_params,
+                    &mut aubuf,
+                )
+                .is_key()
+            } else if is_hevc {
                 annexb_hevc_access_unit(raw_pkt, &mut params.hevc, &mut aubuf)
                     .map_err(HlsExit::Failed)?
             } else {
@@ -4926,7 +5050,8 @@ pub unsafe fn hls_demux_segment(
         .map(|at| at.duration_since(request_started).as_millis())
         .unwrap_or_default();
     let transfer = SegmentTransfer {
-        bytes: input.state.body_bytes,
+        // Fork Nuvio: the init prefix is not media-body bytes; report the segment body transferred.
+        bytes: input.state.body_bytes.saturating_sub(init_len as u64),
         active_us: input.state.body_active_us,
         total_us: request_started.elapsed().as_micros().max(1) as u64,
         audio_expected: ai >= 0 && FEED_AUDIO.load(Ordering::Relaxed),
@@ -6665,7 +6790,8 @@ fn hls_demux(
             kbps: i64::from(start.initial_kbps()),
         });
     }
-    let mut net = HlsNet { hs, curl: None, range: transport.range, credential_gate: transport.credential_gate, observer: session.observer(), carry: None };
+    // Fork Nuvio: per-session CMAF/fMP4 init-map cache.
+    let mut net = HlsNet { hs, curl: None, range: transport.range, credential_gate: transport.credential_gate, observer: session.observer(), carry: None, maps: Default::default() };
     let mut cursor = hls_cursor_open(origin, path, aq, &mut net, true, None)?;
     if abr.is_some() {
         session.media().publish(DemuxEffect::AbrHlsDeclared {

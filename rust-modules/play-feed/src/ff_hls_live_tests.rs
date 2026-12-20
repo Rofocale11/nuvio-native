@@ -90,6 +90,8 @@ fn net(replies: Vec<(&'static str, String)>, observer: Arc<Observer>) -> HlsNet 
         credential_gate: |_, _, _| true,
         observer,
         carry: None,
+        // Fork Nuvio: fMP4 init-map cache field on HlsNet.
+        maps: Default::default(),
     }
 }
 

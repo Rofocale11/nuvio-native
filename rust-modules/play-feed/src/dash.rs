@@ -44,6 +44,7 @@ fn dash_fetch_manifest(
         observer: Arc::clone(&observer),
         // Upstream's Live TV segment carry is never armed by a trailer DASH playlist.
         carry: None,
+        maps: Default::default(),
     };
     let (mut src, size, _landed) = if let Ok(auth) = crate::hls::InheritedAuth::capture(&resource) {
         let request_path = auth

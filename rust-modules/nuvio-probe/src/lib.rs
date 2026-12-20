@@ -244,20 +244,47 @@ impl MediaProbe {
     }
 }
 
-/// The probe's AVIO state: one curl source, the logical offset and the deadline.
+/// The probe's AVIO state: one curl source, an optional in-memory prefix (the CMAF init
+/// segment served ahead of the first media segment), the logical offset and the deadline.
 struct ProbeIo {
     src: Box<ProbeSource>,
+    prefix: Vec<u8>,
+    /// Position in `src` (logical offset minus the prefix already consumed).
+    src_at: i64,
     off: i64,
     deadline: std::time::Instant,
+}
+
+impl ProbeIo {
+    fn total_size(&self) -> i64 {
+        let source = self.src.size();
+        if source < 0 {
+            -1
+        } else {
+            source.saturating_add(self.prefix.len() as i64)
+        }
+    }
 }
 
 extern "C" fn probe_read(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
     unsafe {
         let s = &mut *(op as *mut ProbeIo);
-        if std::time::Instant::now() >= s.deadline {
+        if std::time::Instant::now() >= s.deadline || n <= 0 {
+            return if n < 0 { AVERROR_EOF } else { 0 };
+        }
+        let buf = std::slice::from_raw_parts_mut(dst, n as usize);
+        let prefix_len = s.prefix.len() as i64;
+        if s.off < prefix_len {
+            let start = s.off as usize;
+            let take = (s.prefix.len() - start).min(buf.len());
+            buf[..take].copy_from_slice(&s.prefix[start..start + take]);
+            s.off += take as i64;
+            return take as c_int;
+        }
+        let source_target = s.off - prefix_len;
+        if s.src_at != source_target && !s.src.seek(source_target) {
             return AVERROR_EOF;
         }
-        let buf = std::slice::from_raw_parts_mut(dst, n.max(0) as usize);
         let r = s.src.read_until(
             buf,
             Some(s.deadline),
@@ -265,6 +292,7 @@ extern "C" fn probe_read(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
         );
         if r > 0 {
             s.off += r as i64;
+            s.src_at += r as i64;
             r
         } else {
             AVERROR_EOF
@@ -275,7 +303,7 @@ extern "C" fn probe_read(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
 extern "C" fn probe_seek(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
     unsafe {
         let s = &mut *(op as *mut ProbeIo);
-        let size = s.src.size();
+        let size = s.total_size();
         if whence == AVSEEK_SIZE {
             return size;
         }
@@ -292,8 +320,16 @@ extern "C" fn probe_seek(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
         if target == s.off {
             return target;
         }
-        if s.src.seek(target) {
+        let prefix_len = s.prefix.len() as i64;
+        if target <= prefix_len {
+            // The source is left where it was; a later cross into the body seeks lazily.
             s.off = target;
+            return target;
+        }
+        let source_target = target - prefix_len;
+        if s.src.seek(source_target) {
+            s.off = target;
+            s.src_at = source_target;
             target
         } else {
             -1
@@ -434,17 +470,52 @@ fn read_playlist(url: &str, until: Instant) -> Result<String, String> {
 }
 
 /// Resolve the manifest to one media segment, following at most two master/child hops. The probe
-/// describes the feed by its segment; it never downloads the whole live stream.
-fn hls_segment(url: &str, until: Instant) -> Result<(String, i64), String> {
+/// describes the feed by its segment; it never downloads the whole live stream. For CMAF/fMP4
+/// HLS it also returns the `#EXT-X-MAP` initialization segment to prepend to that segment.
+fn hls_segment(url: &str, until: Instant) -> Result<(String, Option<String>, i64), String> {
     let mut cursor = url.to_string();
     for _ in 0..3 {
         let text = read_playlist(&cursor, until)?;
         match hls::parse(&text, &cursor)? {
-            hls::PlaylistNext::Segment { url, duration_ms } => return Ok((url, duration_ms)),
+            hls::PlaylistNext::Segment { url, init_url, duration_ms } => {
+                return Ok((url, init_url, duration_ms))
+            }
             hls::PlaylistNext::Playlist(next) => cursor = next,
         }
     }
     Err("HLS playlists nested too deep".into())
+}
+
+/// Read one small auxiliary HLS resource (a CMAF init segment) over the private probe transfer,
+/// bounded so a mislabelled URL cannot turn a probe into an unbounded download.
+fn read_init_segment(url: &str, until: Instant) -> Result<Vec<u8>, String> {
+    const MAX_INIT_BYTES: usize = 8 * 1024 * 1024;
+    let mut src =
+        open_probe_source(url, 0, until).map_err(|e| format!("init segment open failed: {e}"))?;
+    let declared = src.size();
+    if declared > MAX_INIT_BYTES as i64 {
+        return Err("init segment exceeds bound".into());
+    }
+    let mut chunk = vec![0u8; 16 * 1024];
+    let mut out = Vec::with_capacity(declared.max(0) as usize);
+    loop {
+        if Instant::now() >= until {
+            return Err("init segment deadline".into());
+        }
+        let n = src.read_until(
+            &mut chunk,
+            Some(until),
+            &mut plx_base::checkpoint::NoCheckpoint,
+        );
+        if n <= 0 {
+            break;
+        }
+        if out.len().saturating_add(n as usize) > MAX_INIT_BYTES {
+            return Err("init segment exceeds bound".into());
+        }
+        out.extend_from_slice(&chunk[..n as usize]);
+    }
+    Ok(out)
 }
 
 /// Open `url` and report what it holds. `Err` carries a short reason for the log (never the URL,
@@ -514,20 +585,31 @@ fn probe_url_inner(
     // Read the manifest ourselves and probe one of its MPEG-TS segments instead. The player still
     // gets the original `.m3u8` to play — this is only what the decision is decided from.
     let is_hls = hls::is_hls(url);
-    let (source_url, hls_duration_ms) = if is_hls {
-        let (segment, duration) = hls_segment(url, until)?;
+    let (source_url, hls_init, hls_duration_ms) = if is_hls {
+        let (segment, init_url, duration) = hls_segment(url, until)?;
         plx_base::eventlog::log("nuvio: probe HLS manifest — segment handed to libavformat");
-        (segment, duration)
+        (segment, init_url, duration)
     } else {
-        (url.to_string(), 0i64)
+        (url.to_string(), None, 0i64)
+    };
+    let prefix = match &hls_init {
+        Some(init_url) => read_init_segment(init_url, until)?,
+        None => Vec::new(),
     };
     // A private transfer: never the player's ACTIVE one, so a probe beside a playing stream cannot
     // be woken by (or wake) the movie's teardown. The open itself is deadline-bound too
     // (`open_probe_source`'s watchdog), not just the reads after it.
     let src = open_probe_source(&source_url, 0, until).map_err(|e| format!("open failed: {e}"))?;
-    let size = src.size();
+    let source_size = src.size();
+    let size = if source_size >= 0 {
+        source_size.saturating_add(prefix.len() as i64)
+    } else {
+        source_size
+    };
     let mut io = Box::new(ProbeIo {
         src,
+        prefix,
+        src_at: 0,
         off: 0,
         deadline: until,
     });

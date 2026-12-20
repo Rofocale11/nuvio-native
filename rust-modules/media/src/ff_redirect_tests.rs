@@ -128,6 +128,8 @@ fn hls_open_plain(
         credential_gate: crate::curlio::CREDENTIAL_GATE,
         observer: super::test_support::demux_observer(),
         carry: None,
+        // Fork Nuvio: fMP4 init-map cache field on HlsNet.
+        maps: Default::default(),
     };
     let opened = hls_open_source(
         &hls_resource(port),
@@ -213,6 +215,8 @@ fn https_hls_keeps_redirects_on_the_source_origin() {
         credential_gate: crate::curlio::CREDENTIAL_GATE,
         observer: super::test_support::demux_observer(),
         carry: None,
+        // Fork Nuvio: fMP4 init-map cache field on HlsNet.
+        maps: Default::default(),
     };
 
     let mut open = |path, net: &mut HlsNet| {
@@ -461,6 +465,8 @@ fn a_redirected_master_playlist_resolves_its_children_against_the_redirect_targe
         credential_gate: crate::curlio::CREDENTIAL_GATE,
         observer: super::test_support::demux_observer(),
         carry: None,
+        // Fork Nuvio: fMP4 init-map cache field on HlsNet.
+        maps: Default::default(),
     };
     let origin = plx_plex::plex::Origin::http("127.0.0.1", pms.port as i32);
     let cursor = hls_cursor_open(

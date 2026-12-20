@@ -469,11 +469,21 @@ impl MediaPlaylist {
     }
 }
 
+/// Fork Nuvio: a CMAF/fMP4 initialization segment named by `#EXT-X-MAP` (URI only; a byte-range
+/// map is rejected by name until byte-range addressing is supported).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitMap {
+    pub resource: Resource,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
     pub sequence: u64,
     pub duration: Duration,
     pub resource: Resource,
+    /// Fork Nuvio: the initialization segment in force when this segment was listed, if the
+    /// playlist carried an `#EXT-X-MAP`. The demuxer prepends its bytes to every media segment.
+    pub init: Option<InitMap>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -824,6 +834,8 @@ fn parse_media_with(source: &Resource, text: &str, foreign: bool) -> Result<Medi
     let mut independent_segments = false;
     let mut pending_duration = None;
     let mut pending_program_time = false;
+    // Fork Nuvio: active `#EXT-X-MAP` init segment for the following media segments.
+    let mut current_map: Option<InitMap> = None;
     let mut segments = Vec::new();
     let mut end_list = false;
 
@@ -878,6 +890,29 @@ fn parse_media_with(source: &Resource, text: &str, foreign: bool) -> Result<Medi
                     line_no,
                     "duplicate media sequence",
                 )?;
+            } else if let Some(value) = line.strip_prefix("#EXT-X-MAP:") {
+                // Fork Nuvio: CMAF/fMP4 HLS. One URI per map; byte-range maps and a map without a
+                // URI are refused by name rather than misread as MPEG-TS.
+                let mut uri: Option<String> = None;
+                for (name, value) in parse_attribute_list(value, line_no)? {
+                    match name.as_str() {
+                        "URI" => uri = Some(value),
+                        "BYTERANGE" => {
+                            return Err(Error::UnsupportedFeature("byte-range initialization map"))
+                        }
+                        _ => {}
+                    }
+                }
+                let uri = uri.ok_or(Error::Malformed {
+                    line: line_no,
+                    reason: "EXT-X-MAP has no URI",
+                })?;
+                let resource = if foreign {
+                    source.resolve_foreign(&uri)?
+                } else {
+                    source.resolve(&uri)?
+                };
+                current_map = Some(InitMap { resource });
             } else if let Some(value) = line.strip_prefix("#EXT-X-PLAYLIST-TYPE:") {
                 let value = match value {
                     "EVENT" => PlaylistType::Event,
@@ -958,23 +993,27 @@ fn parse_media_with(source: &Resource, text: &str, foreign: bool) -> Result<Medi
             source.resolve(line)?
         };
         let name = path_without_query(&resource.path).to_ascii_lowercase();
-        // Fork Nuvio: a live CDN's segments usually end `.ts`, but plenty carry no extension;
-        // what the HLS demuxer cannot read is fragmented MP4, which the `#EXT-X-MAP` rule refuses
-        // by name. The PMS's own output keeps the strict `.ts` name it always had.
-        let is_mpeg_ts = if foreign {
-            ![".m4s", ".mp4", ".m4v", ".m4a", ".webm"]
-                .iter()
-                .any(|ext| name.ends_with(ext))
-        } else {
-            name.ends_with(".ts")
-        };
-        if !is_mpeg_ts {
-            return Err(Error::SegmentIsNotMpegTs);
+        // Fork Nuvio: a live CDN's segments usually end `.ts`, but plenty carry no extension.
+        // With an `#EXT-X-MAP` the segment is fragmented MP4 (`.m4s`/`.mp4`/no extension) and the
+        // demuxer is handed the init segment in front of it. Without a map, `.m4s`/`.mp4` is still
+        // refused by name. The PMS's own output keeps the strict `.ts` name it always had.
+        if current_map.is_none() {
+            let is_mpeg_ts = if foreign {
+                ![".m4s", ".mp4", ".m4v", ".m4a", ".webm"]
+                    .iter()
+                    .any(|ext| name.ends_with(ext))
+            } else {
+                name.ends_with(".ts")
+            };
+            if !is_mpeg_ts {
+                return Err(Error::SegmentIsNotMpegTs);
+            }
         }
         segments.push(Segment {
             sequence,
             duration,
             resource,
+            init: current_map.clone(),
         });
         pending_program_time = false;
     }
@@ -1227,9 +1266,64 @@ fn forbidden_feature(line: &str) -> Option<&'static str> {
     match tag_name(line) {
         "#EXT-X-KEY" | "#EXT-X-SESSION-KEY" => Some("encrypted segments"),
         "#EXT-X-BYTERANGE" => Some("byte-range segments"),
-        "#EXT-X-MAP" => Some("fMP4 initialization map"),
+        // Fork Nuvio: `#EXT-X-MAP` is now parsed and attached to each Segment.
         _ => None,
     }
+}
+
+/// Fork Nuvio: parse a comma-separated HLS attribute list into `(NAME, value)` pairs with quoted values
+/// unescaped. Rejects duplicate names and malformed quoting.
+fn parse_attribute_list(value: &str, line: usize) -> Result<Vec<(String, String)>, Error> {
+    let mut out = Vec::new();
+    let bytes = value.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b',' || bytes[i] == b' ') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return malformed(line, "attribute has no '='");
+        }
+        let name = value[name_start..i].trim();
+        if name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_uppercase() || b == b'-' || b.is_ascii_digit())
+            || out.iter().any(|(existing, _)| existing == name)
+        {
+            return malformed(line, "invalid or duplicate attribute");
+        }
+        i += 1; // '='
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return malformed(line, "unterminated quoted attribute");
+            }
+            let val = value[start..i].to_owned();
+            i += 1;
+            if i < bytes.len() && bytes[i] != b',' {
+                return malformed(line, "content after quoted attribute");
+            }
+            val
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            value[start..i].trim().to_owned()
+        };
+        out.push((name.to_owned(), val));
+    }
+    Ok(out)
 }
 
 fn tag_name(line: &str) -> &str {
@@ -1813,7 +1907,7 @@ mod tests {
                 "encrypted segments",
             ),
             ("#EXT-X-BYTERANGE:1000@0", "byte-range segments"),
-            ("#EXT-X-MAP:URI=\"init.mp4\"", "fMP4 initialization map"),
+            // Fork Nuvio: `#EXT-X-MAP` moved to the accepted CMAF/fMP4 parser path.
         ];
         for (tag, feature) in cases {
             let text = format!(
@@ -1843,6 +1937,31 @@ mod tests {
         assert_eq!(media.media_sequence, 7);
         assert_eq!(media.segments.len(), 2);
         assert_eq!(media.segments[1].sequence, 8);
+    }
+
+    // Fork Nuvio: CMAF/fMP4 playlist regression pin.
+    #[test]
+    fn a_cmaf_playlist_attaches_its_map_and_accepts_m4s_segments() {
+        let media = parse_media_foreign(
+            &source("/cdn/index.m3u8"),
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-VERSION:7\n\
+             #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2.0,\nseg0.m4s\n\
+             #EXTINF:2.0,\nseg1.m4s\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+        assert_eq!(media.segments.len(), 2);
+        let init = media.segments[0].init.as_ref().expect("map attached");
+        assert_eq!(init.resource.path, "/cdn/init.mp4");
+        assert_eq!(media.segments[1].init.as_ref().unwrap().resource, init.resource);
+        let byte_map = parse_media_foreign(
+            &source("/cdn/index.m3u8"),
+            "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+             #EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"720@0\"\n#EXTINF:2.0,\nseg0.m4s\n",
+        );
+        assert_eq!(
+            byte_map,
+            Err(Error::UnsupportedFeature("byte-range initialization map"))
+        );
     }
 
     #[test]
