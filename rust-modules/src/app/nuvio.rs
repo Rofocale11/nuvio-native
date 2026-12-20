@@ -398,6 +398,17 @@ pub(crate) fn boot() {
             from_file
         })
         .unwrap_or_default();
+    // A host simulator normally keeps the torrent engine dormant (the seedpipe facade's
+    // host posture). The `nuvioengine` trigger opts one boot into starting it, so the P2P Settings
+    // gate and the addon stream picker can be exercised against torrent rows on the host.
+    #[cfg(all(feature = "sim", feature = "devtriggers"))]
+    if plx_base::devtrig::flag("nuvioengine") {
+        if plx_stremio::torrentengine::available() || plx_stremio::torrentengine::start_engine() {
+            log("torrentengine: host sim engine started (opt-in)");
+        } else {
+            log("torrentengine: host sim start_engine failed (opt-in)");
+        }
+    }
     let cfg = plx_pmsshim::Config {
         store: store.clone(),
         data_dir: Some(data.join("shim")),

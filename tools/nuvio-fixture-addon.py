@@ -234,13 +234,21 @@ class Fixture:
             peers = 3 + (i * 11) % 97
             label = f"{self.args.addon_name}\n{qualities[i % len(qualities)]}"
             detail = f"{size:.1f} GB • {peers} seeds • fixture-{item_id}.mkv"
-            rows.append({
+            row = {
                 "name": label, "title": detail, "description": detail,
-                "url": f"{self.base(port)}/media/{self.args.media_name}" if self.args.media_name else
-                       f"{self.base(port)}/missing/{item_id}.mp4",
                 "subtitles": self.subtitle_rows(item_id),
                 "behaviorHints": {"videoSize": int(size * 1024 * 1024 * 1024)},
-            })
+            }
+            if self.args.torrent_sources:
+                # A deterministic 40-hex info hash and file index, no direct URL: the picker's
+                # PlayableUrl decides from the P2P setting whether this row exists at all.
+                row["infoHash"] = digest(self.seed, item_id, "torrent", i)[:40]
+                row["fileIdx"] = 0
+            else:
+                row["url"] = (
+                    f"{self.base(port)}/media/{self.args.media_name}" if self.args.media_name else
+                    f"{self.base(port)}/missing/{item_id}.mp4")
+            rows.append(row)
         return rows
 
 
@@ -414,7 +422,8 @@ def legacy_args(argv: list[str]):
                             languages="eng", episodes_per_season=0, seasons=0,
                             cw_art_fixture=False, lead_series=False, live_channels=0,
                             live_seed=None, link="none", art_w=250,
-                            art_h=375, token_len=220, addon_name="Local Fixture")
+                            art_h=375, token_len=220, addon_name="Local Fixture",
+                            torrent_sources=False)
     ns.legacy = True
     return ns
 
@@ -433,6 +442,8 @@ def parse_args(argv: list[str]):
     p.add_argument("--featured", default="tt33764258")
     p.add_argument("--media", help="local MP4 served with Range support")
     p.add_argument("--sources", type=int, default=8, help="source rows in the detail picker")
+    p.add_argument("--torrent-sources", action="store_true",
+                   help="serve infoHash/fileIdx torrent rows instead of direct HTTP URLs")
     p.add_argument("--trailer", action="append", default=[], metavar="YTID",
                    help="a YouTube trailer id every item's meta names (repeatable); "
                         "refused ids are what the age-gate search fallback exists for")

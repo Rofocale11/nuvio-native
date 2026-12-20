@@ -770,6 +770,11 @@ pub(crate) fn stop_p2p_service() {
         stop_torrentengine();
         P2P_SHUTDOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    // Fork Nuvio: a host sim boot that opted into the engine must stop it on teardown too.
+    #[cfg(all(feature = "sim", feature = "devtriggers"))]
+    if plx_base::devtrig::flag("nuvioengine") {
+        plx_stremio::torrentengine::stop_engine();
+    }
 }
 
 pub(super) fn apply_deferred_capture(rec: &mut super::recorder::Recplay,

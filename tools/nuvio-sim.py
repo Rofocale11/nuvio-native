@@ -236,11 +236,10 @@ def run(args: argparse.Namespace) -> None:
     env["PLXNATIVE_RUNTIME_DIR"] = str(runtime)
     app_dir = REPO / "pkg"
     if args.host_engine:
-        # Retired with the seedpipe swap: the engine is compiled in (no .so to stage), but
-        # host/sim builds deliberately do not start it (torrentengine's host posture), so the
-        # Streams picker still drops torrent sources here. Fail fast instead of staging a
-        # library nothing loads; an opt-in sim engine start is a follow-up.
-        fail("--host-engine is retired: seedpipe is compiled in and host sims do not start it yet")
+        # The seedpipe engine is compiled in; a host build keeps it dormant unless this trigger
+        # opts the boot in. The app starts it before the shim reads `p2p_enabled`, so the Streams
+        # picker can list torrent markers in a host scene.
+        arm(runtime, "nuvioengine")
     env["PLXNATIVE_APP_DIR"] = str(app_dir)
     if args.shot:
         env["PLXNATIVE_SHOT"] = str(runtime / f"{args.shot}.png")
@@ -367,7 +366,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--vcodec", default="h264", help="playurl video declaration (default h264)")
     p.add_argument("--acodec", default="aac", help="playurl audio declaration (default aac)")
     p.add_argument("--host-engine", action="store_true",
-                   help="retired: seedpipe is compiled in and host sims do not start it yet")
+                   help="opt this host boot into starting the compiled-in seedpipe engine")
     p.add_argument("--keep", action="store_true",
                    help="leave the simulator running (prints its pid) for tools/a11y.py inspection")
     return p

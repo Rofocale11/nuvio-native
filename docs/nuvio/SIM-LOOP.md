@@ -150,9 +150,10 @@ build does not start the (compiled-in, seedpipe) engine — the facade's host po
 Streams pill correctly says "No playable streams found" for torrent-only addons. That is the
 engine gate, not a missing addon.
 
-The old `--host-engine` staging flag is retired with the C++ `.so` it staged: it now fails
-fast. Exercising the picker against live torrent sources on a host sim needs an opt-in sim
-engine start that does not exist yet (follow-up; the TV loop is the device proof path).
+`--host-engine` no longer stages a `.so` (seedpipe is compiled in); it arms the `nuvioengine`
+trigger so that host boot starts the engine before the shim reads its P2P setting. That lets a
+host scene exercise the P2P gate and list torrent-marker rows without downloading payload. The
+TV loop remains the device proof path.
 
 ## What this does NOT prove
 
