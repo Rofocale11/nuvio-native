@@ -38,8 +38,9 @@ Fork-owned surfaces: `vendor/seedpipe/` (new vendored tree — seedpipe's librar
 its three patched librqbit forks, Apache-2.0; provenance in its `README.vendored.md`),
 `rust-modules/stremio/src/torrentengine.rs` (facade rewrite onto seedpipe + tokio),
 `rust-modules/stremio/Cargo.toml` (the two seedpipe path deps and tokio), the pmsshim
-comment/host-test updates, `tools/nuvio-sim.py` (`--host-engine` retired, it staged the old
-`.so`), and the docs named in TORRENT-ENGINE.md §8. The facade module was then renamed
+comment/host-test updates, `tools/nuvio-sim.py` (`--host-engine` arms `nuvioengine` instead
+of staging an old `.so`; plain host boots still keep the engine off), and the docs named in
+TORRENT-ENGINE.md §8. The facade module was then renamed
 `sbengine` → `torrentengine` throughout (module, file, log prefix, boot/run/diagnostics
 callers, layer and list-caps keys, scene expectations); `tools/update-seedpipe.sh` now
 refreshes the vendored tree from an upstream checkout in one command (TORRENT-ENGINE.md
@@ -283,29 +284,35 @@ demuxer, and `--disable-network`):
 
 - **A normal item whose addon stream is a `.m3u8`.** `nuvio-probe/src/hls.rs` (fork-owned) reads
   the manifest with the private curl transport, takes the highest-bandwidth variant and probes
-  its first MPEG-TS segment; `shim_probe.rs` publishes the Part with the probed extension, and
-  `media/src/route/plan.rs`'s `part_is_streamable` accepts it so the route takes the Feed's
-  segmented-HLS demux instead of asking the shim for a `start.mkv`. The Feed's relaxations —
-  `Resource::resolve_foreign`, `parse_master_foreign`/`parse_media_foreign`, the unknown-tag
-  tolerance and the off-origin TLS landing in `net/src/stream_redirect.rs` — let the player fetch
-  the CDN's own variant and segment URLs; `plex/nuvio_stream_url.rs` keeps a portless https URL on
-  443 rather than the PMS 32400. MPEG-TS HLS reads with H.264 or HEVC video and AAC, AC-3 or
-  E-AC-3 audio (`hls_accepts_codecs`, fork relaxation; the HEVC framer caches VPS/SPS/PPS like the
-  H.264 one caches SPS/PPS). Limits: CMAF/fMP4 HLS is refused by name, an AES-128 movie playlist is
-  refused on this direct path (the player reads the CDN's playlist itself), and a plaintext hop to
-  another origin is still refused.
+  its first media segment; for CMAF/fMP4 it resolves `#EXT-X-MAP`, fetches the bounded init
+  segment and probes init+media bytes together. `shim_probe.rs` publishes the Part with the probed
+  extension, and `media/src/route/plan.rs`'s `part_is_streamable` accepts it so the route takes
+  the Feed's segmented-HLS demux instead of asking the shim for a `start.mkv`. The Feed's
+  relaxations — `Resource::resolve_foreign`, `parse_master_foreign`/`parse_media_foreign`, the
+  unknown-tag tolerance and the off-origin TLS landing in `net/src/stream_redirect.rs` — let the
+  player fetch the CDN's own variant and segment URLs; `plex/nuvio_stream_url.rs` keeps a portless
+  https URL on 443 rather than the PMS 32400. MPEG-TS HLS reads with H.264 or HEVC video and AAC,
+  AC-3 or E-AC-3 audio (`hls_accepts_codecs`, fork relaxation; the HEVC framer caches VPS/SPS/PPS
+  like the H.264 one caches SPS/PPS). CMAF/fMP4 HLS likewise: `#EXT-X-MAP` init bytes are cached
+  per origin+path and prepended to each media segment's AVIO, and length-prefixed NALs are framed
+  from the init segment's extradata. Limits: byte-range maps/segments are refused by name, an
+  encrypted playlist carrying `#EXT-X-KEY` is refused on this direct path (the player reads the
+  CDN's playlist itself), and a plaintext hop to another origin is still refused.
 - **Live TV.** `pmsshim/src/shim_livetv.rs` (fork-owned) serves the Plex Live TV routes
   (`/media/providers`, the DVR, lineup and guide) from the installed addon `tv` catalogs: one
   catalog item is one channel, the item on now is its airing. A tune opens a session whose
   playlist the shim rewrites onto its own origin and whose segments it proxies, so the app's
   existing PMS live-TV HLS path plays it with no upstream edit. Because the shim already proxies
-  every segment, it also reads `#EXT-X-KEY` and decrypts AES-128-CBC segments (PKCS#7, the tag's
-  IV or the media sequence) before serving clear TS, and it never forwards the key tag; SAMPLE-AES
-  and a non-identity key format are refused. A live playlist is re-read from its resolved URL once
-  its copy is a second old, because a source slides one segment per target duration and a stale
-  copy no longer holds the sequence the demuxer expects next. Channels carry no EPG beyond the
-  synthesized on-now hour, and a conversion request is refused because no encoder backs an addon
-  stream.
+  every segment, it reads `#EXT-X-KEY`, decrypts AES-128-CBC segments (PKCS#7, the tag's IV or the
+  media sequence) and clear-key SAMPLE-AES MPEG-TS (per-sample H.264 NAL units and AAC/AC-3/
+  E-AC-3 frames via `shim_livetv_sample_aes.rs`), and never forwards the key tag. For CMAF/fMP4 it
+  rewrites `#EXT-X-MAP` onto a shim map route, caches init and media segments separately, and
+  serves a combined init+media probe URL; SAMPLE-AES over fMP4 and SAMPLE-AES with HEVC are
+  refused by name, as are non-identity key formats and DRM. A live playlist is re-read from its
+  resolved URL once its copy is a second old, because a source slides one segment per target
+  duration and a stale copy no longer holds the sequence the demuxer expects next. Channels carry
+  no EPG beyond the synthesized on-now hour, and a conversion request is refused because no
+  encoder backs an addon stream.
 - **Recorded fd4 upstream surface (audit fix, 2026-12-11):** `play-feed/src/feed_pump.rs`
   (`NATIVE_CLOCK_BUFFERED_MAX_MS` and the buffered-depth clause in `native_clock_stopped`)
   shipped in the restore with no `Fork Nuvio:` marker and no record here; the audit fix
@@ -813,8 +820,12 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
 - `ci/fork_proofs/{serde-json-immutable,platform-generated-enums}.json` and `pins.py` — regenerated
   for the merged workspace; the pins are the producers' printed values, not hand-edited ones.
 - `docs/nuvio/VALIDATION.md` — reads the toolchain pin instead of spelling it.
+- `docs/install-and-verify.md` — the rebuild note now records FFmpeg's configure-string
+  normalization to `/plx-ndk` and the remaining two-machine `.ipk` verification caveat.
 - `tests/nuvio-fork-scenes.json` — S15's machine check tightened so an origin-confined track open
-  can no longer pass (see the DASH resolution above); it does not cover a later failure.
+  can no longer pass (see the DASH resolution above); it does not cover a later failure. S3/S11's
+  docs now describe the opt-in host engine and the torrent-only P2P gate control; S14 is split
+  into the Home-hero and player-HUD scenes.
 - `docs/nuvio/MERGE-AUDIT.md` / `docs/nuvio/MERGE-AUDIT-HISTORY.md` — the previous audit rotated
   under its exact range heading, with the landing commit it never recorded; this file is the
   current one.
@@ -851,7 +862,11 @@ port. Every edit to an upstream-owned file carries a `Fork Nuvio:` why-comment;
   consolidated pre-redb migration readers and the typed ratingKey with its synthetic ranges).
 - `ci/list-caps.ini` — the `MAX_TRAILERS` section is re-keyed from `shim_pms.rs` to
   `rating_key.rs`, keeping its `reach`/`open` classification and reason unchanged, because the
-  RatingKey slice moved the constant with the trailer arithmetic it bounds.
+  RatingKey slice moved the constant with the trailer arithmetic it bounds. Later slices add
+  sections for the subtitle drift bounds (`DRIFT_MAX_PPM`, `SUBTITLE_RATE_MAX_PPM`, both
+  `not-a-list`), the CMAF init-segment fetch cap (`read_init_segment`, `work`), and the SAMPLE-AES
+  TS parser cuts (`decrypt_ts`/`pes_header` prefix slices are `format`, `flush` truncation is
+  `not-a-list`).
 - `play-feed/src/ff.rs` and `play-feed/src/ff_subs.rs` — upstream-owned: every
   `CStr::from_ptr(avcodec_get_name(...))` site now null-checks the name pointer first, because
   this FFmpeg build returns NULL for an id it does not name and `CStr::from_ptr(NULL)` is UB.
@@ -1420,10 +1435,13 @@ timespans are collected and the sidecar's ASS cue spans are matched with `alass-
 constant-shift mode (`align_nosplit`). No embedded text track (or too few cues yet) is a no-op, so
 the sidecar draws exactly as before. The applied shift is written into the player's subtitle
 timing offset (`player::subtitle_offset_ms`), so the in-player Timing menu displays the automatic
-value and the viewer's adjustment composes on top of it; the automatic value is not persisted and
-is cleared on sidecar change, deselect, or new item. A nonzero manual offset suppresses auto-sync.
-Changing to another sidecar re-arms alignment from the retained reference cues. Full contract and
-thresholds: `PLAYBACK.md` (Subtitles).
+value and the viewer's adjustment composes on top of it. The follow-up drift slice adds a bounded
+linear playback-rate correction (`rate_ppm`/`anchor_ms`, ±10%) tried when the constant shift fails
+its confidence gate; the complete snapshot is queued by the worker, drained on the app frame loop
+and persisted on the item's `SubtitleOffsetEntry` (optional zero-skipped fields), so resume and
+retry restore it. A nonzero manual offset or rate suppresses auto-sync; changing to another
+sidecar re-arms alignment from the retained reference cues. Full contract and thresholds:
+`PLAYBACK.md` (Subtitles).
 
 - Fork-only file (no marker): `rust-modules/media/src/player/subsync.rs` (reference collection,
   bounded recent window, worker, confidence validation, timing-offset publish, tests).
@@ -1454,3 +1472,17 @@ hidden; they are plain why-comments now. `docs/nuvio/AGENTS.md` drops its
 repeated `make check` loop bullet, its restated root TV-lock sentence and the duplicated
 `check-scenes` detail (pointing at the Makefile target and scene file instead); `PMSSHIM.md`
 cites `docs/nuvio/AGENTS.md` by section name instead of line numbers that the prune moves.
+
+## Post-merge fork work: foreground cloud refresh and trailer timing
+
+Fork work layered on the merge (2026-12-21):
+
+- **Foreground account refresh.** `DidForeground` calls `nuvio::refresh_account_cloud()` ->
+  `Shim::refresh_account_cloud`, which forces `pull_account_watch` past its 15-minute TTL and starts
+  `Account::revalidate_saved_library` (background My List pull preserving painted rows; a changed
+  serialized row set bumps `content_generation`, and the app re-reads an open Watchlist page).
+  Files: `pmsshim/src/shim_pms.rs`, `pmsshim/src/shim_account.rs`, fork-only
+  `src/app/nuvio.rs`, and upstream-owned `src/app/run.rs` (marked).
+- **Trailer latency fields.** `pmsshim/src/shim_trailer.rs` logs `search_ms`/`press_ms`/`fallback_ms`/
+  `walk_ms` on the title-search and pressed-tile paths so a later TV run can measure the age-gate
+  fallback; the set's latency remains unmeasured (`TRAILERS.md` §8).

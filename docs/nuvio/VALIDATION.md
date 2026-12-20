@@ -9,10 +9,37 @@ The earlier 146-step gates — all ok (app 1491, `plx_media` 2501, `plx_screens`
 1667 and `plx_plex` 839; Python harness 753 tests) — and the `ci/test_disk_budget.py` flake an
 earlier run hit and a later pass removed are summarised here; the dated sections below record
 those runs without repeating every per-crate figure. The current
-stable release is v0.1.2 and the shipping engine is v0.1.5 after the reverted v0.1.7 migration. A count in a dated
+stable release is v0.1.7 and the shipping engine is vendored seedpipe 1.2.1. A count in a dated
 section is evidence for that tree, not for today's — rerun `make check` before claiming a pass.
 The stable-install high-bitrate playback and RAM measurements, and the buffer-sizing comparison
 that came out of them, are recorded in a dated section below.
+
+### Post-v0.1.7 improvement slices (2026-12-21)
+
+Focused host evidence for these slices (no `make check` run for the whole slice set):
+
+- HLS CMAF/fMP4: `plx_play_feed` `a_cmaf_playlist_attaches_its_map_and_accepts_m4s_segments` 1/0;
+  `plx_nuvio_probe` hls 6/0; `plx_pmsshim` `shim_livetv` 29/0 (including the CMAF rewrite and
+  clear-key SAMPLE-AES TS tests: SCEP removal, video+AAC segment, HEVC refusal).
+- Sidecar subtitle drift/persistence: `plx_plex` subtitle 17/0; `plx_media` subsync 11/0
+  (including `a_drifting_sidecar_aligns_with_a_linear_rate_correction`).
+- Foreground cloud refresh: `plx_pmsshim` `watch_pull_window_tests` 2/0 and
+  `a_foreground_pull_compares_the_rows_it_replaces` 1/0; app `account_content_tests` 2/0.
+- Torrent loopback proof: `plx_stremio`
+  `a_loopback_peer_serves_payload_through_the_facade` 1/0 (real tracker+BEP peer on loopback,
+  exact payload and downloaded counter). Device/memory evidence is still owed on the TV.
+- Trailer timings: `plx_pmsshim` trailer 110/0 (1 ignored); the `search_ms`/`press_ms`/
+  `fallback_ms`/`walk_ms` fields make the TV fallback latency measurable; the set's latency is
+  still unmeasured.
+- Cross-machine reproducibility: `ci/build-ffmpeg.sh` normalizes FFmpeg's recorded configure string
+  to `/plx-ndk`; rebuilding against a symlinked NDK at a second path produced byte-identical
+  shipped shared libraries (sha256 match) and the post-install guard rejects a leaking build.
+- Gates: `ci/check-list-caps.py`, `ci/check-module-layers.py`, `ci/check-deps.sh`, `make check-nodef`,
+  `python3 -m unittest ci.test_ci_workflows` (107 tests), and `python3 tools/fork-file-owner.py --audit`
+  all pass. The owner smoke-tested the deployed stable release build on the TV on 2026-12-21
+  (HLS/Live TV playback, subtitle sync, foreground cloud refresh, general use) and reported
+  all good. Quantitative TV-only metrics (trailer fallback latency, mid-film `MemAvailable`)
+  remain unmeasured.
 
 ### Agent host loop (2026-11-26, uncommitted)
 
@@ -29,10 +56,11 @@ host libraries. A local H.264/AAC file served through `tests/serve_fixtures.py` 
 and HUD position advancing 1 s → 17 s under `clocksink`, with the player HUD captured. No TV,
 Nuvio sign-in, Plex account or household redb was touched. Torrentio's own stream endpoint was read
 directly: the bare endpoint returned 433 streams for `tt33764258`, the tracked configured
-`qualityfilter=…|limit=2` endpoint 9; with `--host-engine` staging the host `libsbengine.so`,
-the live Streams pill showed **Torrentio · 8** for a 2026 movie, and an episode still opened the
-same picker carrying that episode's ratingKey (the plain host build correctly drops every torrent
-source when p2p is off). The recipe is
+`qualityfilter=…|limit=2` endpoint 9; with the then-current host engine enabled (at that date
+`--host-engine` staged the host `libsbengine.so`; today the same flag arms `nuvioengine` and
+starts the compiled-in seedpipe), the live Streams pill showed **Torrentio · 8** for a 2026
+movie, and an episode still opened the same picker carrying that episode's ratingKey (the plain
+host build correctly drops torrent-only sources when p2p is off). The recipe is
 `docs/nuvio/SIM-LOOP.md`. This is host evidence only — no decoder, no video plane, no device claim.
 The counts are a **dated live snapshot** of public addons, not a gate: re-running them today can
 return different numbers, so treat them as an illustration of the picker, not a release check.
@@ -68,9 +96,10 @@ The resolver's own payload parsing and ranking are pinned by unit fixtures plus 
 Device evidence, owner-run: Irreversible's two gated chips play two different videos (confirmed on
 the set), and Goodfellas' second and third chips are both refused metadata ids that each substituted
 and served their Part as an MPD. The fallback's **latency on the television has never been
-measured** — the TV event log is untimed, so the extra resolve time
-on a gated title is a host observation only. Autoplay and full-trailer modes are still TV-only
-behaviours for the reasons in `tests/nuvio-fork-scenes.json`.
+measured** — the trailer lines carry `search_ms`, `press_ms`, `fallback_ms` and `walk_ms`, so
+a device run can measure it, but the extra resolve time on a gated title is still a host
+observation only. Autoplay and full-trailer modes are
+still TV-only behaviours for the reasons in `tests/nuvio-fork-scenes.json`.
 
 ### Pre-release TV gate (2026-11-27, uncommitted)
 
