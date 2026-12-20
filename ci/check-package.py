@@ -1297,9 +1297,9 @@ else:
 #
 # So: extract each path WITH its boundary character, drop the boundary, and allow per PATH.
 HOSTPATH = re.compile(rb"(?:^|[^A-Za-z0-9/_.-])(/(?:Users|home)/[A-Za-z0-9_./+-]+)")
-# The NDK's own location cannot be removed — `--cross-prefix` must be absolute (the wrapper gcc
-# dies when invoked through PATH), so it rides in FFmpeg's recorded configure string. It is
-# identical on every CI runner, which is the reason releases must be BUILT by CI.
+# Fork Nuvio: FFmpeg's recorded configure string is normalized to `/plx-ndk` before building, so
+# new packages should not need these exceptions. `webos-ndk` and `/home/runner/` remain allowed
+# for packages built before that normalization (and historical audit reruns).
 ALLOWED_PATH = re.compile(rb"webos-ndk|^/home/runner/")
 
 # A missing payload directory is a HARD failure, not an empty loop. `check` only ever prints for

@@ -172,7 +172,7 @@ If you point Homebrew Channel at a bare `.ipk` yourself instead of installing th
 
 #### Rebuilding it to compare
 
-Two builds of one commit on one machine produce a byte-identical `.ipk`. It is **not** reproducible across machines yet — the bundled FFmpeg records the toolchain paths it was built against — so a hash from your own rebuild will differ, and that is not evidence of tampering. Each audit's **Reproducibility evidence** section shows exactly which paths a given package carries.
+Two builds of one commit on one machine produce a byte-identical `.ipk`. A rebuild with the same pinned toolchain is intended to match on another machine too: the bundled FFmpeg's recorded configure string normalises the NDK path to the nonexistent `/plx-ndk` placeholder (verified by rebuilding against a second NDK location and comparing the shared libraries byte for byte), and the app's C and Rust builds prefix-map the checkout and home paths; `ci/mkipk.py` normalises the archive's tar identity. A full two-machine `.ipk` comparison is not yet recorded, so a differing hash from a rebuild is not by itself evidence of tampering — each audit's **Reproducibility evidence** section shows exactly which paths a given package carries.
 
 Every release is built and uploaded by GitHub Actions from the tag. If a release's assets were uploaded by a person rather than by `github-actions[bot]`, the build and verification gates did not run — the audit records the uploader for exactly this reason.
 

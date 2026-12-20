@@ -29,9 +29,8 @@ head_() { printf '\n\033[1m== %s ==\033[0m\n' "$1"; }
 # A build-machine path in a shipped file. Anchored on a non-path character so ordinary URLs do not
 # trip it — the app talks to plex.tv's /api/v2/home/users, which is not a build path.
 HOSTPATH='(^|[^A-Za-z0-9/_.-])/(Users|home)/[a-z]'
-# The NDK's own location is unavoidable: --cross-prefix must be absolute (the wrapper gcc dies when
-# invoked through PATH), so it rides in FFmpeg's recorded configure string. It is identical on every
-# CI runner, which is precisely why releases must be built by CI.
+# Fork Nuvio: FFmpeg's recorded configure string is normalized to /plx-ndk, so new packages should
+# carry no NDK path; these prefixes remain allowed for packages built before that normalization.
 ALLOWED='webos-ndk|/home/runner/'
 
 # Extract each PATH individually rather than filtering whole lines. FFmpeg records its entire

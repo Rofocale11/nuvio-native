@@ -129,12 +129,15 @@ fi
 # silently made "builds are reproducible" false in the v0.2.0 and v0.2.1 release notes, on the one
 # number a user has to check an unsigned download. `/plx` is a stand-in that exists nowhere.
 #
-# It does NOT make a local build reproducible, and nothing here can: `--cross-prefix` must be
-# absolute (see below — the NDK gcc is a wrapper that dies when invoked through PATH), so the
-# configure string still carries wherever the NDK lives. Reproducibility is therefore a property
-# of the CI BUILD, whose path is fixed for every GitHub runner — which is the real reason releases
-# must be published by the workflow and never by hand. Do not restore a "rebuild and compare"
-# claim to the notes without checking `strings` on all three libraries first.
+# Fork Nuvio: CROSS-MACHINE REPRODUCIBILITY. The NDK path rides on that same configure line via
+# `--cross-prefix` (absolute, see below) and `--sysroot`, so two machines with the NDK in
+# different places produced different `.so` bytes even though the objects matched. After configure
+# we rewrite ONLY the recorded `FFMPEG_CONFIGURATION` string in the generated `config.h` and
+# `ffbuild/config.mak`, replacing the NDK prefix with the nonexistent stand-in `/plx-ndk` (the
+# sysroot, under the same NDK, becomes `/plx-ndk/arm-webos-linux-gnueabi/sysroot`). The actual
+# compiler/ar/sysroot variables in `ffbuild/config.mak` are left untouched, so the build still
+# uses the real toolchain while the shipped libraries carry no machine-specific path. The source
+# tarball stays pristine; only generated configuration text is normalized.
 #
 # Do NOT "fix" this with -ffile-prefix-map: that flag is itself part of the configure line, so
 # passing absolute paths to it ADDS two more leaks than it removes. Tried, measured, reverted.
@@ -498,6 +501,34 @@ if [ ! -f "$FLAGS_FILE" ] || [ "$(cat "$FLAGS_FILE")" != "$NEW_FLAGS" ]; then
     echo "ffmpeg: CONFIGURE FAILED — $WORK/configure.log" >&2; tail -20 "$WORK/configure.log" >&2; exit 1; }
   printf '%s' "$NEW_FLAGS" > "$FLAGS_FILE"
 fi
+if [ -z "$HOST" ]; then
+  # Fork Nuvio: normalize the recorded configure string without touching the build flags. Run
+  # every time, even on an existing cached tree, so a tree configured by an older script is
+  # healed too.
+  python3 - "$SRC" "$NDK" <<'PY'
+import pathlib
+import sys
+
+src = pathlib.Path(sys.argv[1])
+ndk = sys.argv[2]
+placeholder = "/plx-ndk"
+if not ndk or not ndk.startswith("/"):
+    raise SystemExit("ffmpeg: NDK path is not absolute; refusing to normalize")
+for rel in ("config.h", "ffbuild/config.mak"):
+    path = src / rel
+    if not path.is_file():
+        continue
+    lines = path.read_text().splitlines(keepends=True)
+    changed = False
+    for i, line in enumerate(lines):
+        if line.startswith('#define FFMPEG_CONFIGURATION "') or line.startswith("FFMPEG_CONFIGURATION="):
+            if ndk in line:
+                lines[i] = line.replace(ndk, placeholder)
+                changed = True
+    if changed:
+        path.write_text("".join(lines))
+PY
+fi
 
 echo "ffmpeg: building"
 make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)" > "$WORK/build.log" 2>&1 || {
@@ -525,6 +556,27 @@ if [ -z "$HOST" ]; then
     "${CROSS}strip" --strip-unneeded "$target"
     python3 "$ROOT/ci/stage-link-evidence.py" "$elf" "$target" --stripped
   done
+  # Fork Nuvio: fail the build if the recorded configure normalization ever leaves the NDK/sysroot
+  # location inside a shipped library. A symlinked WEBOS_SDK must still catch its real target too.
+  python3 - "$PREFIX/lib" "$NDK" <<'PY'
+import os
+import pathlib
+import sys
+
+lib = pathlib.Path(sys.argv[1])
+ndk = sys.argv[2]
+paths = {ndk, os.path.realpath(ndk)}
+for lib_path in sorted(lib.glob("lib*-plx.so.*")):
+    if ".link." in lib_path.name or lib_path.is_symlink():
+        continue
+    data = lib_path.read_bytes()
+    for leaked in paths:
+        if leaked and leaked.encode() in data:
+            raise SystemExit(
+                f"ffmpeg: {lib_path.name} still carries the NDK path {leaked!r}; "
+                "configure-string normalization failed"
+            )
+PY
 fi
 
 # LAST USED, not last built. `--cache` prunes trees nobody has needed for a month, and a
