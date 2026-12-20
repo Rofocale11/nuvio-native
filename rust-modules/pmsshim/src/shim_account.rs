@@ -19,7 +19,7 @@ use crate::shim_http::{Request, Response};
 use crate::shim_profiles;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -688,6 +688,51 @@ impl Account {
         store_durable_library(self.store.as_deref(), &pid, &rows);
         publish_saved_library(&self.library, &pid, generation, Some(revision), rows.clone(), false);
         Ok(rows)
+    }
+
+    /// Force one background My List revalidation for the current profile, preserving the painted
+    /// rows until it lands. Used when the app returns to the foreground so another device's list
+    /// changes show up without waiting out the cache window. A changed list bumps `notify` so
+    /// Home and an open Watchlist re-read the rows the pull landed.
+    pub fn revalidate_saved_library(&self, notify: Arc<AtomicU64>) {
+        let Some(session) = self.fresh_session() else { return };
+        let (pid, generation, revision, previous) = {
+            let mut context = self.library.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pid) = context.profile.clone() else { return };
+            if context.refreshing {
+                return;
+            }
+            let previous = context
+                .cached
+                .as_ref()
+                .map(|(_, rows)| rows.clone())
+                .unwrap_or_else(|| load_durable_library(self.store.as_deref(), &pid));
+            context.refreshing = true;
+            (pid, context.generation, context.revision, previous)
+        };
+        let library = Arc::clone(&self.library);
+        let store = self.store.clone();
+        let worker_guard = crate::shim_store::WorkerGuard::new(&self.workers);
+        let worker_pid = pid.clone();
+        let spawned = plx_base::task::spawn("nuvio-library-foreground", move || {
+            let _guard = worker_guard;
+            refresh_library_from_account_changed(
+                store,
+                session,
+                worker_pid,
+                library,
+                generation,
+                revision,
+                "nuvio: My List revalidated on foreground",
+                Some((previous, notify)),
+            );
+        });
+        if spawned.is_none() {
+            let mut context = self.library.lock().unwrap_or_else(|e| e.into_inner());
+            if context.generation == generation && context.profile.as_deref() == Some(pid.as_str()) {
+                context.refreshing = false;
+            }
+        }
     }
 
     /// Revalidate a durable My List seed off the caller's thread. A profile load can supersede this
@@ -1453,19 +1498,64 @@ fn refresh_library_from_account(
     revision: u64,
     label: &'static str,
 ) {
+    refresh_library_from_account_changed(
+        store,
+        session,
+        pid,
+        library,
+        generation,
+        revision,
+        label,
+        None,
+    );
+}
+
+/// Compare two My List pulls by their serialized rows: order, ids and metadata all count, and a
+/// serialization fault conservatively reports a change so the reader re-reads.
+fn saved_library_rows_differ(before: &[plx_stremio::model::MetaPreview], after: &[plx_stremio::model::MetaPreview]) -> bool {
+    match (serde_json::to_vec(before), serde_json::to_vec(after)) {
+        (Ok(before), Ok(after)) => before != after,
+        _ => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_library_from_account_changed(
+    store: Option<Arc<plx_nuvio_store::Store>>,
+    session: plx_stremio::nuvio::Session,
+    pid: String,
+    library: Arc<Mutex<LibraryContext>>,
+    generation: u64,
+    revision: u64,
+    label: &'static str,
+    baselines: Option<(Vec<plx_stremio::model::MetaPreview>, Arc<AtomicU64>)>,
+) {
     match plx_stremio::nuvio::saved_library(&session, &pid) {
         Ok(rows) => {
             // Persist first: this is the mirror a later boot or switch paints from.
             store_durable_library(store.as_deref(), &pid, &rows);
+            let mut changed = false;
             let mut c = library.lock().unwrap_or_else(|e| e.into_inner());
             if c.generation != generation || c.revision != revision
                 || c.profile.as_deref() != Some(pid.as_str())
             {
                 return;
             }
+            if let Some((before, _)) = &baselines {
+                changed = saved_library_rows_differ(before, &rows);
+            }
             c.cached = Some((Instant::now(), rows));
             c.refreshing = false;
             plx_stremio::nuvio::log_account_event(label);
+            drop(c);
+            if let Some((_, notify)) = baselines {
+                if changed {
+                    notify.fetch_add(1, Ordering::Relaxed);
+                    plx_stremio::nuvio::log_account_event(
+                        "nuvio account: My List changed — Home and Watchlist re-read queued",
+                    );
+                }
+            }
         }
         Err(e) => {
             let mut c = library.lock().unwrap_or_else(|e| e.into_inner());
@@ -2340,6 +2430,20 @@ mod tests {
 
         let _ = store.remove(plx_nuvio_store::Table::InstallPrefs, &key);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_foreground_pull_compares_the_rows_it_replaces() {
+        let one = plx_stremio::model::MetaPreview {
+            id: "tt1".into(), type_: "movie".into(), name: "One".into(), ..Default::default()
+        };
+        let two = plx_stremio::model::MetaPreview {
+            id: "tt2".into(), type_: "movie".into(), name: "Two".into(), ..Default::default()
+        };
+        assert!(!saved_library_rows_differ(std::slice::from_ref(&one), std::slice::from_ref(&one)));
+        assert!(saved_library_rows_differ(std::slice::from_ref(&one), std::slice::from_ref(&two)));
+        assert!(saved_library_rows_differ(&[one.clone(), two.clone()], &[two, one]),
+            "a reordered My List is a change");
     }
 
     #[test]

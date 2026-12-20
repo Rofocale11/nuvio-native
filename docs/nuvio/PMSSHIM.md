@@ -81,7 +81,10 @@ Construction opens the key table, watch state and caches and builds the account
 `shim_core.rs:82-84`). Unless this is a synthetic boot, Continue Watching is merged from the Nuvio
 account at boot and again on profile switch (`shim_core.rs:85-98`; `shim_account.rs:675-703`). The pull is bounded to one per 15 minutes per
 profile: a relaunch inside that window reuses the durable watch rows instead of asking the account
-again (`WATCH_PULL_TTL` in `shim_pms.rs`).
+again (`WATCH_PULL_TTL` in `shim_pms.rs`). Returning the app to the foreground forces a pull past
+that window and starts a background My List revalidation
+(`nuvio::refresh_account_cloud()` -> `Shim::refresh_account_cloud`), so edits made on another
+device land without waiting out either cache window.
 
 **`Handle::shutdown`** stops accepting connections, drains in-flight HTTP requests, and joins
 the listener thread; then it drains the shim's detached workers (pulls, fills, hub builds, warms,
@@ -179,7 +182,10 @@ missing row stays empty rather than showing another profile's data or a stale co
 uses the same row: `saved_library(false)` seeds the in-memory cache from the durable mirror with a
 stale stamp and revalidates on a worker, so neither `warm()` nor the Watchlist's `/hubs/nuvio/list`
 read blocks Home on the account RPC. A confirmed add/remove bumps a revision that keeps an older
-in-flight revalidation from overwriting the new list.
+in-flight revalidation from overwriting the new list. On app foreground,
+`Account::revalidate_saved_library` forces one background My List pull while preserving the painted
+rows until it lands; if the serialized rows differ it bumps `content_generation`, so Home and an
+open Watchlist re-read.
 
 `/api/v2/user` always answers a local `Nuvio Native` user carrying the seated profile's `id` and
 `uuid` and the shim token, which is what makes upstream's preference-identity check resolve

@@ -141,9 +141,14 @@ it superseded. This is best-effort convergence, not a new correctness leg: the
 
 ## Pull
 
-`pull_account_watch` runs on its own `pmsshim-watch` thread from two places: at boot, right after the
-sink is installed (`shim_core::start_on`), and whenever a profile is selected (a profile's history
-is its own). The RPC has no "changed since" parameter, so a successful pull stamps
+`pull_account_watch` runs on its own `pmsshim-watch` thread from three places: at boot, right after the
+sink is installed (`shim_core::start_on`), whenever a profile is selected (a profile's history
+is its own), and when the app returns to the foreground (`DidForeground` ->
+`nuvio::refresh_account_cloud()` -> `Shim::refresh_account_cloud`), which forces the pull past the
+15-minute window. That same foreground call starts `Account::revalidate_saved_library`: it pulls
+My List in the background while preserving the painted rows, and if the rows changed it bumps
+`content_generation` so Home and an open Watchlist re-read (the app re-reads a mounted Watchlist
+page when that generation moves). The RPC has no "changed since" parameter, so a successful pull stamps
 `account_watch_pulled_at:<profile>` in `InstallPrefs` — only after its merge has landed (stamping
 before the row snapshots were collected meant a kill in that window left the stamp claiming a pull
 whose rows never landed, and Continue Watching stayed missing until the window expired); a relaunch

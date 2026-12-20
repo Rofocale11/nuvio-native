@@ -5783,9 +5783,31 @@ impl Shim {
         format!("account_watch_pulled_at:{profile}")
     }
 
+    /// Whether a profile's account pull is wanted now: forced foreground revalidation bypasses the
+    /// TTL window, otherwise the ordinary due check applies.
+    fn watch_pull_wanted(now: i64, last: Option<i64>, ttl_secs: i64, force: bool) -> bool {
+        force || Self::watch_pull_due(now, last, ttl_secs)
+    }
+
+    /// Revalidate the account-backed shelves when the app comes back to the foreground: pull
+    /// Continue Watching past the relaunch window and re-read My List in the background, so edits
+    /// made on another device show up without waiting out either cache window. Both land
+    /// asynchronously; a real change moves the content generation Home already watches.
+    pub fn refresh_account_cloud(&self) {
+        if self.cfg.synthetic || !self.account.signed_in() {
+            return;
+        }
+        self.pull_account_watch_inner(true);
+        self.account.revalidate_saved_library(Arc::clone(&self.content_gen));
+    }
+
     /// Pull the account's resume points and merge them into the local watch state, so Continue
     /// Watching draws what another device played. Runs off the caller's thread.
     pub fn pull_account_watch(&self) {
+        self.pull_account_watch_inner(false);
+    }
+
+    fn pull_account_watch_inner(&self, force: bool) {
         // The generation whose deferred hold release this pull owes (armed before the
         // addon sink installed): every exit below finishes it, so the hold cannot
         // outlive the pull. `u64::MAX` when nothing armed it (the boot pull), and
@@ -5810,7 +5832,7 @@ impl Shim {
             .and_then(|s| s.get(plx_nuvio_store::Table::InstallPrefs, &stamp_key))
             .and_then(|b| String::from_utf8(b).ok())
             .and_then(|s| s.parse::<i64>().ok());
-        if !Self::watch_pull_due(now_secs(), last, WATCH_PULL_TTL.as_secs() as i64) {
+        if !Self::watch_pull_wanted(now_secs(), last, WATCH_PULL_TTL.as_secs() as i64, force) {
             self.finish_hold_pull(hold_gen);
             return;
         }
@@ -27860,6 +27882,8 @@ mod watch_pull_window_tests {
         // the only way the window ever re-stamps to a sane value.
         assert!(Shim::watch_pull_due(1000, Some(1000 + ttl), ttl), "a future stamp is due");
         assert!(Shim::watch_pull_due(1000, Some(i64::MAX / 2), ttl), "an absurd future stamp is due");
+        assert!(Shim::watch_pull_wanted(1000 + ttl - 1, Some(1000), ttl, true), "foreground force bypasses the window");
+        assert!(!Shim::watch_pull_wanted(1000 + ttl - 1, Some(1000), ttl, false));
         assert_eq!(Shim::watch_pull_stamp_key(3), "account_watch_pulled_at:3");
     }
 

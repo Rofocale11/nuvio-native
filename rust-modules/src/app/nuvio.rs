@@ -71,6 +71,15 @@ pub(crate) fn content_generation() -> Option<u64> {
     handle().map(|h| h.shim.content_generation())
 }
 
+/// Revalidate the account's cloud shelves (Continue Watching, My List) when the app returns to
+/// the foreground. No-op without a signed-in shim; both pulls land on shim workers and bump
+/// `content_generation` only when they actually changed something.
+pub(crate) fn refresh_account_cloud() {
+    if let Some(handle) = handle() {
+        handle.shim.refresh_account_cloud();
+    }
+}
+
 /// the shim bumps this only when a background series-episode revalidation
 /// lands fresh meta. The app polls it once a frame; a move while that
 /// series' detail page is open owes the page one re-read (its landing

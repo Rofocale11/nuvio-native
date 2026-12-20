@@ -1502,6 +1502,8 @@ unsafe fn host_foreground(app: &mut App, edge: Lifecycle, playing: bool,
         app.runtime.bridge(&mut app.bridge).notify_network_changed();
         app.runtime.bridge(&mut app.bridge).notify_resume();
         // The television may have been away long enough for every page to be stale.
+        // Fork Nuvio: force an account-cloud refresh (Continue Watching + My List) on foreground.
+        super::nuvio::refresh_account_cloud();
         app.reread.resume();
         // Reacquire only on DID foreground, before playback restoration and rendering.
         restore_window(app.surface.window());
@@ -2666,6 +2668,10 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
                 app.runtime.bridge(&mut app.bridge).hubs_run(plx_data::stores::hubs::HubsCmd::RefetchHubs).endpoints,
             );
             app.runtime.bridge(&mut app.bridge).browse_run(plx_data::stores::browse::BrowseCmd::HubsInvalidateAll);
+            // Fork Nuvio: an open Watchlist page re-reads when a foreground My List pull changed.
+            if app.pages.nav.tabs.stack.entries.iter().any(|entry| entry.arg == plx_screens::registry::AppArg::Watchlist) {
+                app.runtime.bridge(&mut app.bridge).watchlist_reread();
+            }
             log("home: hubs refresh queued after account pull");
         }
         // Fork Nuvio: a background series-episode revalidation landed fresh
