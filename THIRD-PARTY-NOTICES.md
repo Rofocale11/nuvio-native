@@ -439,8 +439,8 @@ stated; election does not alter your rights under the other arms.
 | zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | 2023 The Fuchsia Authors |
 | zeroize | 1.9.0 | Apache-2.0 OR MIT | 2018-2026 The RustCrypto Project Developers |
 | zip | 9.2.2 | MIT | 2014 Mathijs van de Nes |
-| zune-core | 0.5.1 | MIT OR Apache-2.0 OR Zlib | The zune-image developers |
-| zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib | The zune-image developers |
+| zune-core | 0.5.5 | MIT OR Apache-2.0 OR Zlib | The zune-image developers |
+| zune-jpeg | 0.5.17 | MIT OR Apache-2.0 OR Zlib | The zune-image developers |
 
 <!-- END GENERATED notices:elected-mit -->
 
