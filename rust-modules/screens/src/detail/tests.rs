@@ -6852,6 +6852,64 @@ fn a_nuvio_item_keeps_its_sources_out_of_play_version() {
     assert!(!set.version, "addon sources are in Streams, not Play Version");
 }
 
+/// Fork Nuvio: a Nuvio show offers the Streams pill too (for the episode its hero plays); a plain
+/// Plex show keeps upstream's film-only rule, and a Nuvio movie keeps its pill.
+#[test]
+fn a_nuvio_show_offers_the_streams_pill() {
+    let sid = ServerId::UNSET;
+    {
+        let mut d = detail(sid, "show");
+        d.guid = "nuvio://series/abc".into();
+        let _guard = install(d);
+        let screen = bare(&_guard, sid, "show");
+        let set = screen.hero_set(test_store().view());
+        assert!(set.alt, "a Nuvio show offers Streams");
+        assert!(hero::index_of(set, hero::HeroCtl::Alt).is_some(), "the pill is in the hero row");
+        clear();
+    }
+    {
+        let _guard = install(detail(sid, "show"));
+        let screen = bare(&_guard, sid, "show");
+        assert!(!screen.hero_set(test_store().view()).alt, "a plain Plex show keeps the film-only rule");
+        clear();
+    }
+    {
+        let mut d = movie_with_guid("nuvio://movie/tt0133093");
+        d.rk = "10069".into();
+        let _guard = install(d);
+        let screen = bare(&_guard, sid, "10069");
+        assert!(screen.hero_set(test_store().view()).alt, "a Nuvio movie keeps its Streams pill");
+        clear();
+    }
+}
+
+/// Fork Nuvio: pressing a Nuvio show's Streams pill opens the picker for the episode its hero
+/// plays — the resume/on-deck episode, not the show's ratingKey (the shim has no stream list for
+/// one) — and latches it so the pick starts that episode.
+#[test]
+fn a_nuvio_show_streams_pill_opens_the_picker_for_the_episode_the_hero_plays() {
+    let sid = ServerId::UNSET;
+    let mut d = detail(sid, "show");
+    d.guid = "nuvio://series/abc".into();
+    d.on_deck = Some(plx_data::metadata::Episode {
+        rk: "e2".into(),
+        season: 1,
+        index: 2,
+        resume_ms: 30_000,
+        ..Default::default()
+    });
+    let _guard = install(d);
+    let mut screen = bare(&_guard, sid, "show");
+    let (_, effects) = step(&mut screen, &ScreenEvent::Activate(hero::ELEM_ALT), Some(hero::ELEM_ALT));
+    assert!(effects.iter().any(|effect| matches!(
+        &effect.fx,
+        Fx::App(AppFx::Content(ContentReq::Panel(ContentPanel::AltSources { item: Some(rk), opener: Some((en, op)), grows: true, consume: true, .. })))
+            if rk == "e2" && *op == hero::ELEM_ALT && *en == screen.entry
+    )), "the picker opens for the episode the hero plays");
+    assert_eq!(screen.streams_episode.as_deref(), Some("e2"), "the pick will start that episode");
+    clear();
+}
+
 #[test]
 fn a_normal_item_keeps_its_play_version_disc() {
     let d = versioned("movie", 2);

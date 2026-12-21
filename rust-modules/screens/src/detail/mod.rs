@@ -5247,11 +5247,13 @@ impl DetailScreen {
     pub fn alt_available(&self, meta: plx_data::metadata::MetadataView<'_>) -> bool {
         // Fork Nuvio: the old capability read was `client_for(self.sid).is_nuvio()` here. A
         // `nuvio://` guid is only ever served by that server's Nuvio shim client (it is how the item
-        // was loaded), so the guid is the same fact captured as data — a pure read, no registry. The
-        // rest of the predicate (a movie, or a real cross-source copy) is unchanged.
-        self.detail(meta).is_some_and(|d| !d.is_show
-            && (d.guid.starts_with("nuvio://movie/") || d.guid.starts_with("nuvio://series/")))
-            || meta.alt_available(self.sid, &self.rk)
+        // was loaded), so the guid is the same fact captured as data — a pure read, no registry.
+        // A Nuvio show offers the pill too, for the episode its hero plays (there must be one for
+        // the shim to have a stream list at all); a plain Plex show keeps the film-only rule.
+        self.detail(meta).is_some_and(|d| {
+            d.guid.starts_with("nuvio://movie/")
+                || (d.guid.starts_with("nuvio://series/") && d.play_episode().is_some())
+        }) || meta.alt_available(self.sid, &self.rk)
     }
 
     /// **Is there a file for the *Track information* sheet to describe?** — the Languages column's
@@ -5493,13 +5495,24 @@ impl DetailScreen {
                         // exactly as Versions and PreplayTracks above already do.
                         // Fork Nuvio: consumed (the hero pill's own rule — its panel covers it
                         // whole); the episode still below grows unconsumed instead.
-                        _ => ContentPanel::AltSources {
-                            anchor,
-                            item: None,
-                            opener: Some(opener),
-                            grows: true,
-                            consume: true,
-                        },
+                        // Fork Nuvio: a show's Streams pill names the episode its hero plays
+                        // (`Detail::play_rk`: the resume/on-deck episode, else the displayed
+                        // season's first): the shim has no stream list for a show key itself, and
+                        // the latch makes the pick start that episode.
+                        _ => {
+                            let episode = self
+                                .detail(meta)
+                                .filter(|d| d.is_show)
+                                .map(|d| d.play_rk().to_string());
+                            self.streams_episode = episode.clone();
+                            ContentPanel::AltSources {
+                                anchor,
+                                item: episode,
+                                opener: Some(opener),
+                                grows: true,
+                                consume: true,
+                            }
+                        }
                     };
                     self.content(fx, ContentReq::Panel(panel));
                 }
