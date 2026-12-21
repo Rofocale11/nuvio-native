@@ -12889,6 +12889,9 @@ impl Shim {
                         // mirror and the local watch rows would otherwise be inherited by
                         // the next occupant of the slot.
                         crate::shim_account::remove_durable_library(self.store(), &index.to_string());
+                        if let Some(store) = self.store() {
+                            let _ = crate::shim_collections::delete_collections(store, index);
+                        }
                         self.watch_sync.watch.purge_slot(index);
                         Response::json(&json!({"deleted": index}))
                     },

@@ -98,6 +98,10 @@ pub const WATCH_OUTBOX: TableDefinition<&str, &[u8]> = TableDefinition::new("wat
 /// crate only holds the opaque bytes like every other table. Durable, not a cache:
 /// rows survive until the facade removes the torrent.
 pub const TORRENT_ENGINE: TableDefinition<&str, &[u8]> = TableDefinition::new("torrent_engine");
+/// Per-profile Nuvio collections documents (deflated envelopes owned by `shim_collections`).
+/// Durable user content, never a cache: profile deletion removes its row and budget shedding
+/// never touches it.
+pub const NUVIO_COLLECTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("nuvio_collections");
 
 /// The tables of the single file. A new feature that needs durable state adds one here rather
 /// than a second file or a new DB8 kind.
@@ -130,6 +134,8 @@ pub enum Table {
     TrailerCache,
     /// Seedpipe `MetaStore` rows (records, info dicts, values) for torrent restore.
     TorrentEngine,
+    /// Per-profile Nuvio collections documents, keyed by profile slot.
+    NuvioCollections,
 }
 
 /// the TTL-aware metadata caches. `cache_get` returns `None` on a miss or an
@@ -167,6 +173,7 @@ impl Table {
             Self::CatalogCache => CATALOG_CACHE,
             Self::TrailerCache => TRAILER_CACHE,
             Self::TorrentEngine => TORRENT_ENGINE,
+            Self::NuvioCollections => NUVIO_COLLECTIONS,
         }
     }
 }

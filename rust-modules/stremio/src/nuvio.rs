@@ -36,6 +36,7 @@ use serde_json::{json, Value};
 
 use crate::addons::{self, AddonSet};
 use crate::addon_http as http;
+use crate::collections::{self, Collection};
 use crate::model::{Addon, Error, Manifest, Result};
 
 /// A pending TV sign-in: show `qr_url` as a QR code and `user_code` as text.
@@ -163,7 +164,9 @@ fn is_full_replace_push(path: &str) -> bool {
     let endpoint = path.split('?').next().unwrap_or(path);
     matches!(
         endpoint,
-        "/rest/v1/rpc/sync_push_profiles" | "/rest/v1/rpc/sync_push_profile_settings_blob"
+        "/rest/v1/rpc/sync_push_profiles"
+            | "/rest/v1/rpc/sync_push_profile_settings_blob"
+            | "/rest/v1/rpc/sync_push_collections"
     )
 }
 
@@ -641,6 +644,118 @@ pub fn put_profile_settings(session: &Session, index: u32, settings: &serde_json
     Ok(())
 }
 
+// --- Nuvio collections --------------------------------------------------------------------------
+
+fn collection_profile(profile: &str) -> Result<u32> {
+    let pid = library_profile(profile)?;
+    if !(1..=MAX_PROFILES).contains(&pid) {
+        return Err(Error::Parse("invalid collections profile".into()));
+    }
+    Ok(pid)
+}
+
+fn collections_pull_body(index: u32) -> Result<Value> {
+    if !(1..=MAX_PROFILES).contains(&index) {
+        return Err(Error::Parse("invalid collections profile".into()));
+    }
+    Ok(json!({"p_profile_id": index}))
+}
+
+fn collections_push_body(index: u32, collections: &[Collection]) -> Result<Value> {
+    if !(1..=MAX_PROFILES).contains(&index) {
+        return Err(Error::Parse("invalid collections profile".into()));
+    }
+    Ok(json!({
+        "p_profile_id": index,
+        "p_collections_json": collections::export_value(collections),
+    }))
+}
+
+fn parse_remote_collections_payload(blob: &Value) -> Result<Option<Vec<Collection>>> {
+    let raw = match blob {
+        Value::Null => return Ok(None),
+        Value::Object(object) => match object.get("collections_json").or_else(|| object.get("collectionsJson")) {
+            Some(Value::Null) | None => return Ok(None),
+            Some(raw) => raw,
+        },
+        other => other,
+    };
+    match raw {
+        Value::String(text) => {
+            if text.trim().is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            let parsed: Value = serde_json::from_str(text)
+                .map_err(|_| Error::Parse("invalid remote collections JSON".into()))?;
+            Ok(Some(collections::parse_value(&parsed)))
+        }
+        Value::Array(_) => Ok(Some(collections::parse_value(raw))),
+        Value::Object(_) => Ok(Some(collections::parse_value(raw))),
+        _ => Err(Error::Parse("invalid remote collections payload".into())),
+    }
+}
+
+/// Parse one `sync_pull_collections` response. `None` means there was no remote row to apply
+/// (keep local state); `Some(empty)` is an explicit empty document. Accepts either an RPC row
+/// array, a row object, the `collections_json` array/string, or a direct array of collections.
+fn parse_pull_collections_response(value: &Value) -> Result<Option<Vec<Collection>>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Array(rows) => {
+            let Some(first) = rows.first() else { return Ok(None) };
+            // A direct array of collections is distinguishable from Supabase's row array only by
+            // shape: a row carries `collections_json`/`collectionsJson`.
+            let is_row = first
+                .as_object()
+                .is_some_and(|o| o.contains_key("collections_json") || o.contains_key("collectionsJson"));
+            if is_row {
+                parse_remote_collections_payload(first)
+            } else if first.as_object().is_some_and(|o| o.contains_key("id") || o.contains_key("title")) {
+                Ok(Some(collections::parse_value(value)))
+            } else {
+                Ok(None)
+            }
+        }
+        Value::Object(_) => parse_remote_collections_payload(value),
+        Value::String(text) => parse_remote_collections_payload(&Value::String(text.clone())),
+        _ => Err(Error::Parse("invalid remote collections payload".into())),
+    }
+}
+
+/// Pull one profile's collections document. `Ok(None)` means the account had no row; an error is a
+/// transport/format failure and must leave the durable local set untouched.
+pub fn pull_collections(session: &Session, profile: &str) -> Result<Option<Vec<Collection>>> {
+    let pid = collection_profile(profile)?;
+    let c = require_config()?;
+    let body = collections_pull_body(pid)?;
+    let value = ok(call(
+        &c,
+        "POST",
+        "/rest/v1/rpc/sync_pull_collections",
+        Some(&session.access_token),
+        Some(&body),
+        false,
+    )?)?;
+    parse_pull_collections_response(&value)
+}
+
+/// Fully replace one profile's account collections document. The payload keeps `sources` and adds
+/// the legacy `catalogSources` projection. Only call after a confirmed local save.
+pub fn push_collections(session: &Session, profile: &str, collections: &[Collection]) -> Result<()> {
+    let pid = collection_profile(profile)?;
+    let c = require_config()?;
+    let body = collections_push_body(pid, collections)?;
+    ok(call(
+        &c,
+        "POST",
+        "/rest/v1/rpc/sync_push_collections",
+        Some(&session.access_token),
+        Some(&body),
+        true,
+    )?)?;
+    Ok(())
+}
+
 /// One addon row as Nuvio stores it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AddonRow {
@@ -896,6 +1011,7 @@ mod tests {
         assert!(retry_safe_classification("get", "/rest/v1/profiles?user_id=eq.x"));
         assert!(retry_safe_classification("POST", "/rest/v1/rpc/sync_push_profiles"));
         assert!(retry_safe_classification("POST", "/rest/v1/rpc/sync_push_profile_settings_blob"));
+        assert!(retry_safe_classification("POST", "/rest/v1/rpc/sync_push_collections"));
         // Never replayed on the fallback host: the one-time exchange, every
         // delete, single-item library writes, incremental pushes/pulls, and
         // token minting/refresh.
@@ -997,6 +1113,67 @@ mod tests {
         assert_eq!(body["p_platform"], "webos-native");
         assert_eq!(body["p_settings_json"]["defaultSubtitleLanguage"], "fr");
         assert!(settings_body(0, &map).is_err());
+    }
+
+    #[test]
+    fn collections_rpc_bodies_are_profile_scoped_and_keep_legacy_sources() {
+        assert_eq!(collections_pull_body(2).unwrap(), json!({"p_profile_id": 2}));
+        assert!(collections_pull_body(0).is_err());
+        assert!(collections_pull_body(7).is_err());
+        let docs = collections::parse_value(&json!([{
+            "id": "c1", "title": "C1", "viewMode": "FOLLOW_LAYOUT",
+            "folders": [{
+                "id": "f1", "title": "F1",
+                "catalogSources": [
+                    {"addonId": "aio-metadata", "type": "movie", "catalogId": "top", "genre": "None"}
+                ]
+            }]
+        }]));
+        let body = collections_push_body(3, &docs).unwrap();
+        assert_eq!(body["p_profile_id"], 3);
+        assert_eq!(body["p_collections_json"][0]["id"], "c1");
+        assert_eq!(body["p_collections_json"][0]["folders"][0]["sources"][0]["provider"], "addon");
+        assert_eq!(
+            body["p_collections_json"][0]["folders"][0]["catalogSources"][0]["catalogId"],
+            "top"
+        );
+        assert!(collections_push_body(0, &docs).is_err());
+        assert!(collections_pull_body(7).is_err());
+    }
+
+    #[test]
+    fn collections_pull_response_accepts_rows_strings_and_direct_arrays() {
+        let row = json!([{
+            "collections_json": [{
+                "id": "c1", "title": "C1", "folders": []
+            }]
+        }]);
+        let parsed = parse_pull_collections_response(&row).unwrap().unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "c1");
+
+        let string_row = json!([{
+            "collectionsJson": "[{\"id\":\"c2\",\"title\":\"C2\",\"folders\":[]}]"
+        }]);
+        assert_eq!(parse_pull_collections_response(&string_row).unwrap().unwrap()[0].id, "c2");
+
+        let direct = json!([{"id": "c3", "title": "C3", "folders": []}]);
+        assert_eq!(parse_pull_collections_response(&direct).unwrap().unwrap()[0].id, "c3");
+
+        // An explicit empty array in a row is a value; no row at all means keep local.
+        assert_eq!(
+            parse_pull_collections_response(&json!([{"collections_json": []}])).unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(parse_pull_collections_response(&json!([])).unwrap(), None);
+        assert_eq!(parse_pull_collections_response(&json!([{}])).unwrap(), None);
+        assert_eq!(parse_pull_collections_response(&Value::Null).unwrap(), None);
+
+        assert!(matches!(
+            parse_pull_collections_response(&json!([{"collections_json": "{bad"}])),
+            Err(Error::Parse(_))
+        ));
+        assert!(matches!(parse_pull_collections_response(&json!(42)), Err(Error::Parse(_))));
     }
 
     #[test]
