@@ -33,6 +33,7 @@ diverged. At that merge, check each row below and replace the note with what act
 | `7a1e463dc` | `f310fbaa0` | Skip PCM-wrapped DTS 5.1 core over eARC when High-bitrate eARC is active (#1785) | clean 3-way apply over the fork's receiver work; only conflict was the two receiver tests in `pump.rs` (kept upstream's test additions) and README (kept the fork's). |
 | `87d4be774` | `c6d403f9f` | Receiver passthrough: optical with LG Sound Sync counts as a receiver output (#1788) | clean pick; `sound.rs` only. |
 | `43e466f97` | `this commit` | Side reader: read back only as far as the longest image cue seen (#1694) | clean pick; changed files match upstream's blobs except `play-feed/src/control.rs`, where the fork's surrounding preview/receiver hooks were kept, plus the fork-only `SideReaderJobPort` test stubs in `preview_teardown.rs` and `native_executor.rs` updated for the new `on_cue_span` callback parameter. The local sha cannot name its own commit; `git log --grep=43e466f97` resolves it. |
+| `44f4f7772` | `this commit` | gfx: substitute covering fallback chain link and negative-cache failed font opens (#1794) | conflicts in `gfx/src/text.rs` resolved against the fork's pre-#1765 text path: kept the fork's regular-weight CJK fallback and omitted `run_weight`/`embolden_row` integration, applying the negative-cache sentinel, `resolve_run_face` substitution, and adapted resolver tests. The local sha cannot name its own commit; `git log --grep=44f4f7772` resolves it. |
 
 ## Seedpipe torrent engine (current tree, uncommitted)
 
