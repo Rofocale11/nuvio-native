@@ -52,6 +52,7 @@ pub struct AuQueue {
     releasing: c_int, // headroom released but not yet drained: `aq_pop` walks `max_bytes` down
     pops: u64, // AUs the consumer has popped, ever: a producer's evidence that the lane is draining
     eof: c_int,
+    stopped: c_int,
     abort: c_int,
     m: libc::pthread_mutex_t,
     not_full: libc::pthread_cond_t,
@@ -432,21 +433,37 @@ pub fn aq_set_eof(q: *mut AuQueue) {
     }
 }
 
+/// Signal that the producer has stopped pushing AUs WITHOUT reaching true media EOF (e.g. a
+/// route handoff, an abort, or a transport failure). [`aq_producer_done`] becomes `true`, while
+/// [`aq_pop`] keeps `*eof_out = 0` so the feed pump does not push a spurious Starfish EOS that
+/// would end playback mid-transition.
+pub fn aq_set_stopped(q: *mut AuQueue) {
+    if q.is_null() {
+        return;
+    }
+    unsafe {
+        libc::pthread_mutex_lock(ptr::addr_of_mut!((*q).m));
+        (*q).stopped = 1;
+        libc::pthread_cond_signal(ptr::addr_of_mut!((*q).not_empty));
+        libc::pthread_mutex_unlock(ptr::addr_of_mut!((*q).m));
+    }
+}
+
 /// The queue pointer an Engine's queue slot holds: null when the lane never opened (every `aq_*`
 /// reader answers a null queue as empty).
 pub fn queue_ptr(q: &mut Option<Box<AuQueue>>) -> *mut AuQueue {
     q.as_mut().map_or(ptr::null_mut(), |q| &mut **q as *mut AuQueue)
 }
 
-/// Has the producer finished (`aq_set_eof`)? AUs may still be queued: this says nothing more will
-/// be pushed, not that the queue is drained.
+/// Has the producer finished ([`aq_set_eof`] or [`aq_set_stopped`])? AUs may still be queued:
+/// this says nothing more will be pushed, not that the queue is drained or that media reached EOF.
 pub fn aq_producer_done(q: *mut AuQueue) -> bool {
     if q.is_null() {
         return false;
     }
     unsafe {
         libc::pthread_mutex_lock(ptr::addr_of_mut!((*q).m));
-        let done = (*q).eof != 0;
+        let done = (*q).eof != 0 || (*q).stopped != 0;
         libc::pthread_mutex_unlock(ptr::addr_of_mut!((*q).m));
         done
     }
