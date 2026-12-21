@@ -7,9 +7,16 @@
 //! second. [`normalize_collection`] keeps every field this fork does not know yet in `extra`, so a
 //! read → edit → write round trip never drops a newer client's data.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
+
+use crate::addons_tmdb::{
+    tmdb_image_base, TmdbCollection, TmdbCombinedCredits, TmdbCredit, TmdbDiscoverResponse,
+    TmdbListDetails, TmdbListItem, TmdbMovie,
+};
+use crate::model::MetaPreview;
 
 /// A collection's folder page layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1046,6 +1053,555 @@ pub fn canonical_value(collections: &[Collection]) -> Value {
 
 /// Account/export value: canonical shape plus the legacy `catalogSources` projection in each
 /// folder. This is what `sync_push_collections` sends.
+// ---- TMDB collection source resolution (pure) ----------------------------------------------
+
+/// The TMDB language a profile's settings blob names, falling back to `"en"`. The Nuvio
+/// profile-settings blob nests feature payloads under `features.tmdb_settings`; earlier local
+/// documents may carry the bare key, and both forms are accepted without requiring this build to
+/// own the TMDB settings sync.
+pub fn tmdb_language_from_settings(extra: &Map<String, Value>) -> String {
+    fn nested<'a>(root: &'a Map<String, Value>, path: &[&str]) -> Option<&'a str> {
+        let mut current: &'a Value = root.get(*path.first()?)?;
+        for key in &path[1..] {
+            current = current.get(*key)?;
+        }
+        current.as_str()
+    }
+    let found = nested(extra, &["features", "tmdb_settings", "tmdb_language"])
+        .or_else(|| nested(extra, &["tmdb_settings", "tmdb_language"]))
+        .or_else(|| nested(extra, &["tmdb_language"]))
+        .or_else(|| nested(extra, &["features", "tmdb_settings", "language"]))
+        .or_else(|| nested(extra, &["tmdbSettings", "language"]));
+    normalize_tmdb_language(found.unwrap_or(""))
+}
+
+/// Trim and normalize a TMDB language code (`en_us` → `en-US`); blank means the default `"en"`.
+pub fn normalize_tmdb_language(value: &str) -> String {
+    let normalized = value.trim().replace('_', "-");
+    if normalized.is_empty() {
+        return "en".to_string();
+    }
+    let mut parts = normalized.splitn(2, '-');
+    let language = parts.next().unwrap_or("").to_ascii_lowercase();
+    let language = if language.is_empty() { "en".to_string() } else { language };
+    let region = parts.next().unwrap_or("");
+    if region.is_empty() {
+        return language;
+    }
+    let region = if region.len() == 2 && region.chars().all(|c| c.is_ascii_alphabetic()) {
+        region.to_ascii_uppercase()
+    } else {
+        region.to_string()
+    };
+    format!("{language}-{region}")
+}
+
+/// Append a non-blank query parameter. Empty strings and absent values are never sent.
+pub fn push_tmdb_text(params: &mut Vec<(&'static str, String)>, key: &'static str, value: &str) {
+    let value = value.trim();
+    if !value.is_empty() {
+        params.push((key, value.to_string()));
+    }
+}
+
+fn push_tmdb_value(params: &mut Vec<(&'static str, String)>, key: &'static str, value: Option<&str>) {
+    if let Some(value) = value {
+        push_tmdb_text(params, key, value);
+    }
+}
+
+/// Percent-encoded query string from the ordered parameter list.
+pub fn tmdb_query_string(params: &[(&str, String)]) -> String {
+    params
+        .iter()
+        .map(|(key, value)| {
+            format!(
+                "{}={}",
+                crate::addon_http::encode_component(key),
+                crate::addon_http::encode_component(value)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// A TMDB path with its already-built query parameters attached (no API key: the client adds it).
+pub fn tmdb_path_with_query(path: &str, params: &[(&str, String)]) -> String {
+    let query = tmdb_query_string(params);
+    if query.is_empty() { path.to_string() } else { format!("{path}?{query}") }
+}
+
+/// `GET /list/{id}` parameters.
+pub fn tmdb_list_params(language: &str, page: u32) -> Vec<(&'static str, String)> {
+    let mut params = Vec::new();
+    push_tmdb_text(&mut params, "language", &normalize_tmdb_language(language));
+    push_tmdb_text(&mut params, "page", &page.max(1).to_string());
+    params
+}
+
+/// `GET /collection/{id}` parameters.
+pub fn tmdb_collection_params(language: &str) -> Vec<(&'static str, String)> {
+    let mut params = Vec::new();
+    push_tmdb_text(&mut params, "language", &normalize_tmdb_language(language));
+    params
+}
+
+/// `GET /person/{id}/combined_credits` parameters.
+pub fn tmdb_person_credits_params(language: &str) -> Vec<(&'static str, String)> {
+    let mut params = Vec::new();
+    push_tmdb_text(&mut params, "language", &normalize_tmdb_language(language));
+    params
+}
+
+/// Network sources always discover TV; every other TMDB source uses its stored media type.
+pub fn tmdb_discover_media_type(source: &TmdbSource) -> MediaType {
+    if source.source_type == TmdbSourceType::Network { MediaType::Tv } else { source.media_type }
+}
+
+/// Map the source's sort value onto the discover endpoint's movie/tv vocabulary.
+pub fn tmdb_discover_sort(source: &TmdbSource, media_type: MediaType) -> String {
+    let sort = source.sort_by.trim();
+    match media_type {
+        MediaType::Movie => match sort {
+            "first_air_date.desc" => "primary_release_date.desc".to_string(),
+            "" => "popularity.desc".to_string(),
+            other => {
+                if other.eq_ignore_ascii_case("none") || other.eq_ignore_ascii_case("null") {
+                    "popularity.desc".to_string()
+                } else {
+                    other.to_string()
+                }
+            }
+        },
+        MediaType::Tv => match sort {
+            "primary_release_date.desc" => "first_air_date.desc".to_string(),
+            "" => "popularity.desc".to_string(),
+            other => {
+                if other.eq_ignore_ascii_case("none") || other.eq_ignore_ascii_case("null") {
+                    "popularity.desc".to_string()
+                } else {
+                    other.to_string()
+                }
+            }
+        },
+    }
+}
+
+/// `GET /discover/movie|tv` parameters for a COMPANY, NETWORK or DISCOVER source. `today` is the
+/// network upper bound (`YYYY-MM-DD`). Unset filters are omitted, never serialized as zero.
+pub fn tmdb_discover_params(
+    source: &TmdbSource,
+    language: &str,
+    page: u32,
+    today: &str,
+) -> Vec<(&'static str, String)> {
+    let media_type = tmdb_discover_media_type(source);
+    let filters = &source.filters;
+    let mut params = Vec::new();
+    push_tmdb_text(&mut params, "language", &normalize_tmdb_language(language));
+    push_tmdb_text(&mut params, "page", &page.max(1).to_string());
+    push_tmdb_text(&mut params, "sort_by", &tmdb_discover_sort(source, media_type));
+
+    let company = if source.source_type == TmdbSourceType::Company {
+        source.tmdb_id.map(|id| id.to_string())
+    } else {
+        filters.with_companies.clone()
+    };
+    push_tmdb_value(&mut params, "with_companies", company.as_deref());
+
+    if media_type == MediaType::Tv {
+        let network = if source.source_type == TmdbSourceType::Network {
+            source.tmdb_id.map(|id| id.to_string())
+        } else {
+            filters.with_networks.clone()
+        };
+        push_tmdb_value(&mut params, "with_networks", network.as_deref());
+    }
+
+    let date_lte = filters.release_date_lte.as_deref().map(str::trim).filter(|v| !v.is_empty()).or_else(|| {
+        (source.source_type == TmdbSourceType::Network)
+            .then(|| today.trim())
+            .filter(|v| !v.is_empty())
+    });
+    match media_type {
+        MediaType::Movie => push_tmdb_value(&mut params, "primary_release_date.lte", date_lte),
+        MediaType::Tv => push_tmdb_value(&mut params, "first_air_date.lte", date_lte),
+    }
+    if media_type == MediaType::Tv && source.source_type == TmdbSourceType::Network {
+        push_tmdb_text(&mut params, "with_status", "0|3|4");
+    }
+
+    if let Some(v) = filters.vote_count_gte {
+        params.push(("vote_count.gte", v.to_string()));
+    }
+    push_tmdb_value(&mut params, "with_genres", filters.with_genres.as_deref());
+    match media_type {
+        MediaType::Movie => {
+            push_tmdb_value(&mut params, "primary_release_date.gte", filters.release_date_gte.as_deref());
+        }
+        MediaType::Tv => {
+            push_tmdb_value(&mut params, "first_air_date.gte", filters.release_date_gte.as_deref());
+        }
+    }
+    if let Some(v) = filters.vote_average_gte {
+        params.push(("vote_average.gte", v.to_string()));
+    }
+    if let Some(v) = filters.vote_average_lte {
+        params.push(("vote_average.lte", v.to_string()));
+    }
+    push_tmdb_value(&mut params, "with_original_language", filters.with_original_language.as_deref());
+    push_tmdb_value(&mut params, "with_origin_country", filters.with_origin_country.as_deref());
+    push_tmdb_value(&mut params, "with_keywords", filters.with_keywords.as_deref());
+    if let Some(year) = filters.year {
+        match media_type {
+            MediaType::Movie => params.push(("year", year.to_string())),
+            MediaType::Tv => params.push(("first_air_date_year", year.to_string())),
+        }
+    }
+    let has_watch_providers = filters.with_watch_providers.as_deref().is_some_and(|v| !v.trim().is_empty())
+        || filters.without_watch_providers.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if has_watch_providers {
+        let region = filters
+            .watch_region
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("US");
+        push_tmdb_text(&mut params, "watch_region", region);
+    }
+    push_tmdb_value(&mut params, "with_watch_providers", filters.with_watch_providers.as_deref());
+    if filters.with_watch_providers.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        push_tmdb_text(&mut params, "with_watch_monetization_types", "flatrate|free|ads|rent|buy");
+    }
+    push_tmdb_value(&mut params, "without_companies", filters.without_companies.as_deref());
+    push_tmdb_value(&mut params, "without_genres", filters.without_genres.as_deref());
+    push_tmdb_value(&mut params, "without_keywords", filters.without_keywords.as_deref());
+    push_tmdb_value(&mut params, "without_watch_providers", filters.without_watch_providers.as_deref());
+    params
+}
+
+/// Parse a TMDB id from a bare number, a TMDB URL path (`/list/123`, `/person/638`, …) or an
+/// `?id=123` link. Matching mirrors the official resolver's `parseTmdbId`.
+pub fn parse_tmdb_id(input: &str) -> Option<i64> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(id) = raw.parse::<i64>() {
+        return Some(id);
+    }
+    let lower = raw.to_ascii_lowercase();
+    let path = ["list/", "collection/", "company/", "network/", "person/"]
+        .iter()
+        .filter_map(|kind| lower.find(kind).map(|index| (index + kind.len(), *kind)))
+        .min_by_key(|(start, _)| *start);
+    if let Some((start, _)) = path {
+        let digits: String = lower[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            if let Ok(id) = digits.parse::<i64>() {
+                return Some(id);
+            }
+        }
+    }
+    for marker in ["?id=", "&id="] {
+        if let Some(index) = lower.find(marker) {
+            let start = index + marker.len();
+            let digits: String = lower[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                if let Ok(id) = digits.parse::<i64>() {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+struct TmdbCandidate {
+    id: u64,
+    series: bool,
+    name: String,
+    poster: Option<String>,
+    background: Option<String>,
+    overview: Option<String>,
+    release_info: Option<String>,
+    vote_average: Option<f64>,
+    vote_count: Option<i64>,
+}
+
+impl TmdbCandidate {
+    fn into_preview(self) -> MetaPreview {
+        MetaPreview {
+            id: format!("tmdb:{}", self.id),
+            type_: if self.series { "series" } else { "movie" }.to_string(),
+            name: self.name,
+            poster: self.poster,
+            background: self.background,
+            description: self.overview,
+            release_info: self.release_info,
+            imdb_rating: self
+                .vote_average
+                .filter(|value| value.is_finite())
+                .map(|value| value.to_string()),
+            ..MetaPreview::default()
+        }
+    }
+}
+
+fn pick_text<'a>(values: &[Option<&'a str>]) -> Option<&'a str> {
+    values
+        .iter()
+        .flatten()
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty())
+}
+
+fn tmdb_image(path: Option<&str>, size: &str) -> Option<String> {
+    let path = path?.trim();
+    if !path.starts_with('/') {
+        return None;
+    }
+    Some(format!("{}/{size}{path}", tmdb_image_base().trim_end_matches('/')))
+}
+
+fn tmdb_poster(poster_path: Option<&str>, backdrop_path: Option<&str>) -> Option<String> {
+    tmdb_image(poster_path, "w500").or_else(|| tmdb_image(backdrop_path, "w780"))
+}
+
+fn tmdb_release_year(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some(value.chars().take(4).collect())
+}
+
+fn first_non_blank<'a>(values: &[Option<&'a str>]) -> Option<&'a str> {
+    pick_text(values)
+}
+
+fn candidate_from_list_item(item: &TmdbListItem, series: bool) -> Option<TmdbCandidate> {
+    if item.id == 0 {
+        return None;
+    }
+    let name = first_non_blank(&[
+        item.title.as_deref(),
+        item.name.as_deref(),
+        item.original_title.as_deref(),
+        item.original_name.as_deref(),
+    ])?;
+    // The official preview mapping uses `releaseDate ?: firstAirDate` (not a blank-aware
+    // fallback): a present blank movie date stays absent.
+    let date = item.release_date.as_deref().or(item.first_air_date.as_deref());
+    Some(TmdbCandidate {
+        id: item.id,
+        series,
+        name: name.to_string(),
+        poster: tmdb_poster(item.poster_path.as_deref(), item.backdrop_path.as_deref()),
+        background: tmdb_image(item.backdrop_path.as_deref(), "w1280"),
+        overview: item.overview.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string),
+        release_info: tmdb_release_year(date),
+        vote_average: item.vote_average,
+        vote_count: item.vote_count,
+    })
+}
+
+fn candidate_from_list_source_item(item: &TmdbListItem) -> Option<TmdbCandidate> {
+    let series = item
+        .media_type
+        .as_deref()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("tv"));
+    candidate_from_list_item(item, series)
+}
+
+fn candidate_from_discover_item(item: &TmdbListItem, media_type: MediaType) -> Option<TmdbCandidate> {
+    let series = media_type == MediaType::Tv;
+    let date = match media_type {
+        MediaType::Movie => item.release_date.as_deref(),
+        MediaType::Tv => item.first_air_date.as_deref(),
+    };
+    if item.id == 0 {
+        return None;
+    }
+    let name = first_non_blank(&[
+        item.title.as_deref(),
+        item.name.as_deref(),
+        item.original_title.as_deref(),
+        item.original_name.as_deref(),
+    ])?;
+    Some(TmdbCandidate {
+        id: item.id,
+        series,
+        name: name.to_string(),
+        poster: tmdb_poster(item.poster_path.as_deref(), item.backdrop_path.as_deref()),
+        background: tmdb_image(item.backdrop_path.as_deref(), "w1280"),
+        overview: item.overview.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string),
+        release_info: tmdb_release_year(date),
+        vote_average: item.vote_average,
+        vote_count: item.vote_count,
+    })
+}
+
+fn candidate_from_collection_movie(movie: &TmdbMovie) -> Option<TmdbCandidate> {
+    if movie.id == 0 {
+        return None;
+    }
+    // Collection parts name their title only, mirroring `TmdbCollectionSourceResolver`; a blank
+    // title drops the part rather than falling back to `original_title`.
+    let name = pick_text(&[Some(movie.title.as_str())])?;
+    Some(TmdbCandidate {
+        id: movie.id,
+        series: false,
+        name: name.to_string(),
+        poster: tmdb_poster(movie.poster_path.as_deref(), movie.backdrop_path.as_deref()),
+        background: tmdb_image(movie.backdrop_path.as_deref(), "w1280"),
+        overview: movie.overview.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string),
+        release_info: tmdb_release_year(movie.release_date.as_deref()),
+        vote_average: movie.vote_average,
+        vote_count: movie.vote_count,
+    })
+}
+
+fn credit_matches_media(credit: &TmdbCredit, media_type: MediaType) -> bool {
+    let actual = credit.media_type.trim().to_ascii_lowercase();
+    match media_type {
+        MediaType::Movie => actual == "movie",
+        MediaType::Tv => actual == "tv",
+    }
+}
+
+fn candidate_from_credit(credit: &TmdbCredit, media_type: MediaType) -> Option<TmdbCandidate> {
+    if credit.id == 0 || !credit_matches_media(credit, media_type) {
+        return None;
+    }
+    // Person credits fall back from a film's `title` to a show's `name` only (the official
+    // resolver uses no `original_*` fallback here).
+    let name = first_non_blank(&[
+        Some(credit.title.as_str()),
+        Some(credit.name.as_str()),
+    ])?;
+    let date = match media_type {
+        MediaType::Movie => credit.release_date.as_deref(),
+        MediaType::Tv => credit.first_air_date.as_deref(),
+    };
+    Some(TmdbCandidate {
+        id: credit.id,
+        series: media_type == MediaType::Tv,
+        name: name.to_string(),
+        poster: tmdb_poster(credit.poster_path.as_deref(), credit.backdrop_path.as_deref()),
+        background: tmdb_image(credit.backdrop_path.as_deref(), "w1280"),
+        overview: credit.overview.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string),
+        release_info: tmdb_release_year(date),
+        vote_average: credit.vote_average,
+        vote_count: credit.vote_count,
+    })
+}
+
+fn sort_candidates(items: &mut [TmdbCandidate], sort_by: &str) {
+    match sort_by.trim() {
+        "vote_average.desc" => items.sort_by(|a, b| {
+            let rating = b
+                .vote_average
+                .unwrap_or(-1.0)
+                .partial_cmp(&a.vote_average.unwrap_or(-1.0))
+                .unwrap_or(Ordering::Equal);
+            rating.then_with(|| {
+                b.release_info
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(a.release_info.as_deref().unwrap_or(""))
+            })
+        }),
+        "vote_count.desc" => items.sort_by(|a, b| {
+            let votes = b.vote_count.unwrap_or(-1).cmp(&a.vote_count.unwrap_or(-1));
+            votes.then_with(|| {
+                b.vote_average
+                    .unwrap_or(-1.0)
+                    .partial_cmp(&a.vote_average.unwrap_or(-1.0))
+                    .unwrap_or(Ordering::Equal)
+            })
+        }),
+        "release_date.desc" | "primary_release_date.desc" | "first_air_date.desc" => {
+            items.sort_by(|a, b| {
+                b.release_info
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(a.release_info.as_deref().unwrap_or(""))
+            })
+        }
+        _ => {}
+    }
+}
+
+fn dedup_candidates(items: Vec<TmdbCandidate>, by_id_only: bool) -> Vec<TmdbCandidate> {
+    let mut seen: HashSet<(bool, u64)> = HashSet::new();
+    items
+        .into_iter()
+        .filter(|item| {
+            let key = if by_id_only { (false, item.id) } else { (item.series, item.id) };
+            seen.insert(key)
+        })
+        .collect()
+}
+
+fn candidates_to_previews(items: Vec<TmdbCandidate>) -> Vec<MetaPreview> {
+    items.into_iter().map(TmdbCandidate::into_preview).collect()
+}
+
+/// Map one `/list/{id}` page through the source's sort and de-duplication rules.
+pub fn tmdb_list_previews(response: &TmdbListDetails, source: &TmdbSource) -> Vec<MetaPreview> {
+    let mut items: Vec<TmdbCandidate> = response
+        .items
+        .iter()
+        .filter_map(candidate_from_list_source_item)
+        .collect();
+    sort_candidates(&mut items, &source.sort_by);
+    candidates_to_previews(dedup_candidates(items, false))
+}
+
+/// Map one `/collection/{id}` response: its parts are movies, sorted by the source's sort.
+pub fn tmdb_collection_previews(collection: &TmdbCollection, source: &TmdbSource) -> Vec<MetaPreview> {
+    let mut items: Vec<TmdbCandidate> =
+        collection.parts.iter().filter_map(candidate_from_collection_movie).collect();
+    sort_candidates(&mut items, &source.sort_by);
+    candidates_to_previews(items)
+}
+
+/// Map a person's combined credits through the `PERSON` cast / `DIRECTOR` director-crew rule.
+pub fn tmdb_person_previews(credits: &TmdbCombinedCredits, source: &TmdbSource) -> Vec<MetaPreview> {
+    let mut items: Vec<TmdbCandidate> = match source.source_type {
+        TmdbSourceType::Director => credits
+            .crew
+            .iter()
+            .filter(|credit| credit.job.trim().eq_ignore_ascii_case("Director"))
+            .filter_map(|credit| candidate_from_credit(credit, source.media_type))
+            .collect(),
+        _ => credits
+            .cast
+            .iter()
+            .filter_map(|credit| candidate_from_credit(credit, source.media_type))
+            .collect(),
+    };
+    items = dedup_candidates(items, false);
+    sort_candidates(&mut items, &source.sort_by);
+    candidates_to_previews(items)
+}
+
+/// Map one discover page: all rows share the requested media kind and de-duplicate by id.
+pub fn tmdb_discover_previews(
+    response: &TmdbDiscoverResponse,
+    source: &TmdbSource,
+) -> Vec<MetaPreview> {
+    let media_type = tmdb_discover_media_type(source);
+    let items: Vec<TmdbCandidate> = response
+        .results
+        .iter()
+        .filter_map(|item| candidate_from_discover_item(item, media_type))
+        .collect();
+    candidates_to_previews(dedup_candidates(items, true))
+}
+
 pub fn export_value(collections: &[Collection]) -> Value {
     Value::Array(collections.iter().map(Collection::to_export_value).collect())
 }
@@ -1359,6 +1915,356 @@ mod tests {
         let huge = format!("[{}]", " ".repeat(MAX_COLLECTIONS_JSON_BYTES));
         assert!(try_parse_json(&huge).is_err(), "an over-limit document is refused before parsing");
         assert!(try_parse_json("").is_err());
+    }
+
+    fn tmdb_source(value: Value) -> TmdbSource {
+        match normalize_source(&value).expect("TMDB source") {
+            CollectionSource::Tmdb(source) => source,
+            other => panic!("expected TMDB source, got {other:?}"),
+        }
+    }
+
+    fn param<'a>(params: &'a [(&str, String)], key: &str) -> Option<&'a str> {
+        params.iter().find(|(name, _)| *name == key).map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn recorded_tmdb_list_page_maps_sorts_and_dedupes_like_the_official_resolver() {
+        let response: TmdbListDetails =
+            serde_json::from_str(include_str!("../tests/fixtures/tmdb_list_details.json")).unwrap();
+        let original = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "LIST", "tmdbId": 1234, "mediaType": "MOVIE"
+        }));
+        assert_eq!(original.sort_by, "original");
+        let items = tmdb_list_previews(&response, &original);
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Low Rated", "Show A", "High Rated", "Original Fallback", "Same Id Show"],
+            "original order, type:id de-dup (same TMDB id as another kind survives), title fallback"
+        );
+        assert_eq!(items[0].id, "tmdb:101");
+        assert_eq!(items[0].type_, "movie");
+        assert_eq!(items[0].description.as_deref(), Some("First movie."), "overview is trimmed");
+        assert_eq!(items[0].imdb_rating.as_deref(), Some("6"));
+        assert!(items[0].poster.as_deref().unwrap().ends_with("/w500/p101.jpg"));
+        assert!(items[0].background.as_deref().unwrap().ends_with("/w1280/b101.jpg"));
+        assert_eq!(items[1].type_, "series", "media_type tv maps to series");
+        assert_eq!(items[1].name, "Show A");
+        assert_eq!(items[1].release_info.as_deref(), Some("2019"));
+        assert!(items[1].poster.as_deref().unwrap().ends_with("/w780/b201.jpg"), "poster falls back to w780 backdrop");
+        assert_eq!(items[3].name, "Original Fallback", "blank title falls back to original_title");
+        assert!(items[4].poster.is_none());
+
+        let by_rating = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "LIST", "tmdbId": 1234,
+            "sortBy": "vote_average.desc"
+        }));
+        let names: Vec<String> = tmdb_list_previews(&response, &by_rating)
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["High Rated", "Show A", "Original Fallback", "Low Rated", "Same Id Show"]
+        );
+
+        let by_votes = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "LIST", "tmdbId": 1234,
+            "sortBy": "vote_count.desc"
+        }));
+        let names: Vec<String> = tmdb_list_previews(&response, &by_votes)
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["Low Rated", "High Rated", "Show A", "Same Id Show", "Original Fallback"],
+            "vote_count desc, then rating desc"
+        );
+
+        let by_date = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "LIST", "tmdbId": 1234,
+            "sortBy": "first_air_date.desc"
+        }));
+        let names: Vec<String> = tmdb_list_previews(&response, &by_date)
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["High Rated", "Low Rated", "Show A", "Original Fallback", "Same Id Show"]
+        );
+    }
+
+    #[test]
+    fn recorded_tmdb_collection_parts_are_movies_with_source_sorting() {
+        let collection: TmdbCollection =
+            serde_json::from_str(include_str!("../tests/fixtures/tmdb_collection_10.json")).unwrap();
+        let original = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "COLLECTION", "tmdbId": 10
+        }));
+        let items = tmdb_collection_previews(&collection, &original);
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Part Two", "Part One"],
+            "a blank part title is dropped instead of falling back to original_title"
+        );
+        assert!(items.iter().all(|item| item.type_ == "movie"));
+        assert_eq!(items[1].imdb_rating.as_deref(), Some("9"));
+        assert!(items[1].poster.as_deref().unwrap().ends_with("/w780/b1.jpg"));
+
+        let by_votes = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "COLLECTION", "tmdbId": 10,
+            "sortBy": "vote_count.desc"
+        }));
+        let names: Vec<String> = tmdb_collection_previews(&collection, &by_votes)
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(names, vec!["Part One", "Part Two"]);
+
+        let by_primary_date = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "COLLECTION", "tmdbId": 10,
+            "sortBy": "primary_release_date.desc"
+        }));
+        let names: Vec<String> = tmdb_collection_previews(&collection, &by_primary_date)
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(names, vec!["Part Two", "Part One"], "release-date sort applies to the parts page");
+    }
+
+    #[test]
+    fn recorded_tmdb_person_credits_filter_cast_director_and_media_type() {
+        let credits: TmdbCombinedCredits = serde_json::from_str(include_str!(
+            "../tests/fixtures/tmdb_person_combined_credits.json"
+        ))
+        .unwrap();
+        let person_movie = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "PERSON", "tmdbId": 638, "mediaType": "MOVIE"
+        }));
+        let names: Vec<String> = tmdb_person_previews(&credits, &person_movie)
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(names, vec!["Film A", "Film C"], "cast only, movie only, de-duplicated");
+
+        let person_movie_rating = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "PERSON", "tmdbId": 638,
+            "mediaType": "MOVIE", "sortBy": "vote_average.desc"
+        }));
+        let names: Vec<String> = tmdb_person_previews(&credits, &person_movie_rating)
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(names, vec!["Film C", "Film A"]);
+
+        let person_tv = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "PERSON", "tmdbId": 638, "mediaType": "TV"
+        }));
+        let tv = tmdb_person_previews(&credits, &person_tv);
+        assert_eq!(tv.len(), 1);
+        assert_eq!(tv[0].name, "Show B");
+        assert_eq!(tv[0].type_, "series");
+        assert_eq!(tv[0].release_info.as_deref(), Some("2015"));
+        assert!(tv[0].poster.as_deref().unwrap().ends_with("/w780/b102.jpg"));
+
+        let director = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "DIRECTOR", "tmdbId": 525,
+            "mediaType": "MOVIE", "sortBy": "vote_average.desc"
+        }));
+        let names: Vec<String> = tmdb_person_previews(&credits, &director)
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        assert_eq!(names, vec!["Directed Two", "Directed One"], "crew job Director, case-insensitive");
+
+        let director_tv = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "DIRECTOR", "tmdbId": 525, "mediaType": "TV"
+        }));
+        let tv = tmdb_person_previews(&credits, &director_tv);
+        assert_eq!(tv.len(), 1);
+        assert_eq!(tv[0].name, "Show B");
+    }
+
+    #[test]
+    fn recorded_tmdb_discover_pages_map_media_type_and_dedupe_by_id() {
+        let movie_response: TmdbDiscoverResponse = serde_json::from_str(include_str!(
+            "../tests/fixtures/tmdb_discover_movie.json"
+        ))
+        .unwrap();
+        let movie_source = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "DISCOVER", "mediaType": "MOVIE"
+        }));
+        let movies = tmdb_discover_previews(&movie_response, &movie_source);
+        let names: Vec<&str> = movies.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Discover Film", "Title Wins Over Name", "Original Title Fallback"]
+        );
+        assert!(movies.iter().all(|item| item.type_ == "movie"));
+        assert_eq!(movies[0].id, "tmdb:501");
+        assert_eq!(movies[0].description.as_deref(), Some("A discovered movie."));
+        assert_eq!(movies[0].release_info.as_deref(), Some("2021"));
+        assert_eq!(movies[0].imdb_rating.as_deref(), Some("7.8"));
+        assert!(movies[1].poster.as_deref().unwrap().ends_with("/w780/b502.jpg"));
+        assert_eq!(movies[1].release_info, None, "blank movie date stays absent");
+        assert_eq!(movies[2].name, "Original Title Fallback");
+
+        let tv_response: TmdbDiscoverResponse = serde_json::from_str(include_str!(
+            "../tests/fixtures/tmdb_discover_tv.json"
+        ))
+        .unwrap();
+        let tv_source = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "DISCOVER", "mediaType": "TV"
+        }));
+        let shows = tmdb_discover_previews(&tv_response, &tv_source);
+        let names: Vec<&str> = shows.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, vec!["Discover Show", "Original Show Fallback"]);
+        assert!(shows.iter().all(|item| item.type_ == "series"));
+        assert_eq!(shows[0].release_info.as_deref(), Some("2018"));
+        assert_eq!(shows[1].release_info.as_deref(), Some("2014"));
+        assert!(shows[1].poster.as_deref().unwrap().ends_with("/w780/b602.jpg"));
+
+        let network_source = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "NETWORK", "tmdbId": 213, "mediaType": "MOVIE"
+        }));
+        assert_eq!(tmdb_discover_media_type(&network_source), MediaType::Tv);
+        let forced = tmdb_discover_previews(&tv_response, &network_source);
+        assert!(forced.iter().all(|item| item.type_ == "series"), "NETWORK always maps TV");
+    }
+
+    #[test]
+    fn tmdb_discover_params_map_filters_sorts_company_network_and_watch_region() {
+        let discover = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "DISCOVER", "mediaType": "MOVIE",
+            "sortBy": "first_air_date.desc",
+            "filters": {
+                "withGenres": "18|35", "withoutGenres": "99",
+                "releaseDateGte": "2000-01-01", "releaseDateLte": "2024-12-31",
+                "voteAverageGte": 0.0, "voteAverageLte": 8.5, "voteCountGte": 0,
+                "withOriginalLanguage": "en", "withOriginCountry": "US",
+                "withKeywords": "10|20", "withoutKeywords": "30",
+                "withCompanies": "420", "withoutCompanies": "1",
+                "withNetworks": "213", "year": 2020, "watchRegion": "GB",
+                "withWatchProviders": "8|1796", "withoutWatchProviders": "9"
+            }
+        }));
+        let params = tmdb_discover_params(&discover, "en_us", 2, "2026-12-22");
+        assert_eq!(param(&params, "language"), Some("en-US"));
+        assert_eq!(param(&params, "page"), Some("2"));
+        assert_eq!(param(&params, "sort_by"), Some("primary_release_date.desc"));
+        assert_eq!(param(&params, "with_companies"), Some("420"));
+        assert_eq!(param(&params, "with_networks"), None, "movie discover has no network key");
+        assert_eq!(param(&params, "primary_release_date.lte"), Some("2024-12-31"));
+        assert_eq!(param(&params, "primary_release_date.gte"), Some("2000-01-01"));
+        assert_eq!(param(&params, "first_air_date.lte"), None);
+        assert_eq!(param(&params, "with_status"), None);
+        assert_eq!(param(&params, "vote_count.gte"), Some("0"));
+        assert_eq!(param(&params, "vote_average.gte"), Some("0"));
+        assert_eq!(param(&params, "vote_average.lte"), Some("8.5"));
+        assert_eq!(param(&params, "with_genres"), Some("18|35"));
+        assert_eq!(param(&params, "without_genres"), Some("99"));
+        assert_eq!(param(&params, "with_original_language"), Some("en"));
+        assert_eq!(param(&params, "with_origin_country"), Some("US"));
+        assert_eq!(param(&params, "with_keywords"), Some("10|20"));
+        assert_eq!(param(&params, "without_keywords"), Some("30"));
+        assert_eq!(param(&params, "year"), Some("2020"));
+        assert_eq!(param(&params, "watch_region"), Some("GB"));
+        assert_eq!(param(&params, "with_watch_providers"), Some("8|1796"));
+        assert_eq!(param(&params, "with_watch_monetization_types"), Some("flatrate|free|ads|rent|buy"));
+        assert_eq!(param(&params, "without_companies"), Some("1"));
+        assert_eq!(param(&params, "without_watch_providers"), Some("9"));
+        let query = tmdb_path_with_query("/discover/movie", &params);
+        assert!(query.starts_with("/discover/movie?"), "{query}");
+        assert!(query.contains("with_genres=18%7C35"), "{query}");
+        assert!(!query.contains("api_key"), "the client adds the key");
+
+        let bare = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "DISCOVER", "mediaType": "TV",
+            "filters": {"watchRegion": "GB"}
+        }));
+        let params = tmdb_discover_params(&bare, "en", 1, "2026-12-22");
+        assert_eq!(param(&params, "sort_by"), Some("popularity.desc"));
+        for absent in [
+            "vote_count.gte", "vote_average.gte", "vote_average.lte", "with_genres",
+            "first_air_date.lte", "first_air_date.gte", "watch_region",
+            "with_watch_providers", "with_watch_monetization_types", "with_status",
+            "first_air_date_year", "year",
+        ] {
+            assert_eq!(param(&params, absent), None, "{absent} must not be sent when unset");
+        }
+
+        let network = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "NETWORK", "tmdbId": 213,
+            "mediaType": "MOVIE", "sortBy": "primary_release_date.desc",
+            "filters": {"releaseDateGte": "2012-01-01", "withoutGenres": "10763|10767|10766"}
+        }));
+        assert_eq!(tmdb_discover_sort(&network, MediaType::Tv), "first_air_date.desc");
+        let params = tmdb_discover_params(&network, "en", 1, "2026-12-22");
+        assert_eq!(param(&params, "with_networks"), Some("213"));
+        assert_eq!(param(&params, "first_air_date.lte"), Some("2026-12-22"));
+        assert_eq!(param(&params, "first_air_date.gte"), Some("2012-01-01"));
+        assert_eq!(param(&params, "with_status"), Some("0|3|4"));
+        assert_eq!(param(&params, "without_genres"), Some("10763|10767|10766"));
+        assert_eq!(param(&params, "primary_release_date.gte"), None);
+
+        let network_explicit = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "NETWORK", "tmdbId": 213,
+            "filters": {"releaseDateLte": "2020-01-01"}
+        }));
+        let params = tmdb_discover_params(&network_explicit, "en", 1, "2026-12-22");
+        assert_eq!(param(&params, "first_air_date.lte"), Some("2020-01-01"));
+
+        let company = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "COMPANY", "tmdbId": 420,
+            "mediaType": "MOVIE", "filters": {"withCompanies": "999", "voteCountGte": 30}
+        }));
+        let params = tmdb_discover_params(&company, "en", 1, "2026-12-22");
+        assert_eq!(param(&params, "with_companies"), Some("420"), "COMPANY id wins over filter");
+        assert_eq!(param(&params, "vote_count.gte"), Some("30"));
+
+        let tv_discover = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "DISCOVER", "mediaType": "TV",
+            "sortBy": "primary_release_date.desc",
+            "filters": {"year": 2021, "releaseDateLte": "2023-05-06", "withNetworks": "49"}
+        }));
+        let params = tmdb_discover_params(&tv_discover, "en", 1, "2026-12-22");
+        assert_eq!(param(&params, "sort_by"), Some("first_air_date.desc"));
+        assert_eq!(param(&params, "first_air_date_year"), Some("2021"));
+        assert_eq!(param(&params, "first_air_date.lte"), Some("2023-05-06"));
+        assert_eq!(param(&params, "with_networks"), Some("49"));
+        assert_eq!(param(&params, "with_status"), None, "status is NETWORK-only");
+        assert_eq!(param(&params, "year"), None);
+    }
+
+    #[test]
+    fn tmdb_id_parsing_and_language_settings_match_the_reference_rules() {
+        assert_eq!(parse_tmdb_id(" 603 "), Some(603));
+        assert_eq!(parse_tmdb_id("https://www.themoviedb.org/list/1234?language=en"), Some(1234));
+        assert_eq!(parse_tmdb_id("https://www.themoviedb.org/COLLECTION/10-saga"), Some(10));
+        assert_eq!(parse_tmdb_id("https://www.themoviedb.org/company/420?x=1"), Some(420));
+        assert_eq!(parse_tmdb_id("https://www.themoviedb.org/network/213"), Some(213));
+        assert_eq!(parse_tmdb_id("https://www.themoviedb.org/person/638"), Some(638));
+        assert_eq!(parse_tmdb_id("https://www.themoviedb.org/search?query=x&id=42"), Some(42));
+        assert_eq!(parse_tmdb_id("https://example.test/?ID=44"), Some(44));
+        assert_eq!(parse_tmdb_id("not-an-id"), None);
+        assert_eq!(parse_tmdb_id(""), None);
+
+        assert_eq!(normalize_tmdb_language("  en_us "), "en-US");
+        assert_eq!(normalize_tmdb_language(""), "en");
+        let empty = Map::new();
+        assert_eq!(tmdb_language_from_settings(&empty), "en");
+        let nested = json!({"features": {"tmdb_settings": {"tmdb_language": "it_it"}}});
+        assert_eq!(tmdb_language_from_settings(nested.as_object().unwrap()), "it-IT");
+        let bare = json!({"tmdb_language": "fr"});
+        assert_eq!(tmdb_language_from_settings(bare.as_object().unwrap()), "fr");
+        let legacy = json!({"tmdbSettings": {"language": "de-DE"}});
+        assert_eq!(tmdb_language_from_settings(legacy.as_object().unwrap()), "de-DE");
+        let blank = json!({"tmdb_language": "   "});
+        assert_eq!(tmdb_language_from_settings(blank.as_object().unwrap()), "en");
     }
 
 }

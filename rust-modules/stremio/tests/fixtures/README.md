@@ -18,3 +18,13 @@ Public community collection packs copied verbatim for normaliser and resolver re
 
 They contain public catalogue metadata and artwork URLs only; no account session or private
 library data. Re-download them only when testing a normaliser change against the real packs.
+
+Recorded TMDB responses for the collection source resolver regression tests in
+`stremio/src/collections.rs` (synthetic fixture payloads, not live captures):
+
+- `tmdb_list_details.json` — a `/list/{id}` page mixing movies and shows, blank-title fallback,
+  duplicate and cross-type same-id rows.
+- `tmdb_collection_10.json` — a `/collection/{id}` movie-part list with a blank-title part.
+- `tmdb_person_combined_credits.json` — cast and crew careers with director/non-director jobs.
+- `tmdb_discover_movie.json` / `tmdb_discover_tv.json` — `/discover/{movie|tv}` pages with
+  title fallbacks, missing artwork/date fields and duplicate ids.

@@ -1,0 +1,62 @@
+[
+  {
+    "id": "d616bfce-acdf-5dfc-9d1e-3700b9a91365",
+    "title": "Streaming Services",
+    "backdropImageUrl": null,
+    "pinToTop": true,
+    "focusGlowEnabled": true,
+    "viewMode": "ROWS",
+    "showAllTab": true,
+    "folders": [
+      {
+        "id": "ee27cd70-4882-53ea-aab0-6d92536118b0",
+        "title": "Netflix",
+        "coverImageUrl": null,
+        "focusGifUrl": null,
+        "focusGifEnabled": false,
+        "coverEmoji": null,
+        "tileShape": "LANDSCAPE",
+        "hideTitle": true,
+        "heroBackdropUrl": null,
+        "heroVideoUrl": null,
+        "titleLogoUrl": null,
+        "sources": [
+          {
+            "provider": "tmdb",
+            "tmdbSourceType": "NETWORK",
+            "title": "Netflix Originals",
+            "tmdbId": 213,
+            "mediaType": "tv",
+            "filters": {
+              "withoutGenres": "10763|10767|10766",
+              "releaseDateGte": "2012-01-01"
+            }
+          },
+          {
+            "provider": "tmdb",
+            "tmdbSourceType": "DISCOVER",
+            "title": "Popular Movies",
+            "mediaType": "movie",
+            "filters": {
+              "voteCountGte": 100,
+              "withWatchProviders": "8|1796",
+              "watchRegion": "US"
+            }
+          },
+          {
+            "provider": "tmdb",
+            "tmdbSourceType": "DISCOVER",
+            "title": "Popular Series",
+            "mediaType": "tv",
+            "filters": {
+              "voteCountGte": 50,
+              "withWatchProviders": "8|1796",
+              "watchRegion": "US",
+              "withoutGenres": "10763|10767|10766"
+            }
+          }
+        ]
+      }
+    ]
+  }
+]

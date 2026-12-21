@@ -1,0 +1,68 @@
+{
+  "id": 1234,
+  "name": "Fixture List",
+  "description": "Public test list",
+  "item_count": 6,
+  "page": 1,
+  "total_pages": 2,
+  "items": [
+    {
+      "id": 101,
+      "media_type": "movie",
+      "title": "Low Rated",
+      "release_date": "2020-05-01",
+      "vote_average": 6.0,
+      "vote_count": 900,
+      "poster_path": "/p101.jpg",
+      "backdrop_path": "/b101.jpg",
+      "overview": "  First movie.  "
+    },
+    {
+      "id": 201,
+      "media_type": "tv",
+      "name": "Show A",
+      "first_air_date": "2019-09-10",
+      "vote_average": 8.4,
+      "vote_count": 400,
+      "poster_path": null,
+      "backdrop_path": "/b201.jpg",
+      "overview": "A show."
+    },
+    {
+      "id": 102,
+      "media_type": "movie",
+      "title": "High Rated",
+      "release_date": "2022-01-02",
+      "vote_average": 9.1,
+      "vote_count": 400,
+      "poster_path": "/p102.jpg",
+      "backdrop_path": "/b102.jpg",
+      "overview": "Second movie."
+    },
+    {
+      "id": 102,
+      "media_type": "movie",
+      "title": "High Rated Duplicate",
+      "release_date": "2022-01-02",
+      "vote_average": 9.1,
+      "vote_count": 400
+    },
+    {
+      "id": 301,
+      "media_type": "movie",
+      "title": "",
+      "original_title": "Original Fallback",
+      "release_date": "2018-03-04",
+      "vote_average": 7.2,
+      "vote_count": 20
+    },
+    {
+      "id": 101,
+      "media_type": "tv",
+      "name": "Same Id Show",
+      "first_air_date": "2017-06-07",
+      "vote_average": 5.5,
+      "vote_count": 30
+    }
+  ]
+}

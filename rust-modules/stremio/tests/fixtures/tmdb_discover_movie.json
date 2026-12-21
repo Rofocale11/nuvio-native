@@ -1,0 +1,42 @@
+{
+  "page": 2,
+  "total_pages": 3,
+  "total_results": 25,
+  "results": [
+    {
+      "id": 501,
+      "title": "Discover Film",
+      "original_title": "Discover Film Original",
+      "release_date": "2021-07-04",
+      "vote_average": 7.8,
+      "vote_count": 321,
+      "poster_path": "/p501.jpg",
+      "backdrop_path": "/b501.jpg",
+      "overview": "  A discovered movie.  "
+    },
+    {
+      "id": 502,
+      "title": "Title Wins Over Name",
+      "name": "Ignored Name",
+      "release_date": "",
+      "first_air_date": "2020-02-02",
+      "vote_average": 6.5,
+      "vote_count": 12,
+      "poster_path": null,
+      "backdrop_path": "/b502.jpg"
+    },
+    {
+      "id": 501,
+      "title": "Duplicate Discover Film",
+      "release_date": "2021-07-04"
+    },
+    {
+      "id": 503,
+      "title": " ",
+      "original_title": "Original Title Fallback",
+      "release_date": "2016-11-11",
+      "vote_average": 5.0,
+      "vote_count": 4
+    }
+  ]
+}

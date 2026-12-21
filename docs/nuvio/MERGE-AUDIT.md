@@ -1540,3 +1540,27 @@ bounded focus-GIF decoder/cache on the poster worker, and strict collections imp
   `gif` feature's `color_quant`, `gif`, `weezl` dependencies used by `image` for focus GIFs.
 - Fork-only fixtures/scenes: `tests/fixtures/nuvio-collections-sim.json` gains data-URL art/GIF
   cases and `tests/nuvio-fork-scenes.json` adds the `fork-collections-focus-art` host scene.
+
+## Post-merge fork work: Nuvio collection TMDB provider (slice 5)
+
+Fork work layered on the merge (design `docs/nuvio/COLLECTIONS.md`): real TMDB source resolution
+for collection folders and the editor's TMDB metadata/search endpoints. The TMDB client gains
+`/list/{id}`, `/collection/{id}?language`, `/person/{id}/combined_credits?language`,
+`/discover/{movie|tv}`, `/company/{id}`, `/network/{id}`, `/search/{company|collection|keyword}`,
+`/genre/{movie|tv}/list` and `/person/{id}?language` calls plus the wire types and a fixed-endpoint
+constructor for hermetic tests. Pure helpers in `plx_stremio::collections` own the official
+sort/filter/preview mapping, ID parsing and TMDB language normalisation (per-profile setting from
+the preserved profile-settings keys). The shim resolves each TMDB source with per-source error
+isolation and language-keyed page cache; `tmdb:<id>` collection items map to the shim's existing
+synthetic TMDB ratingKeys so Detail/Play/watch state use the ordinary flow. The local TMDB fixture
+gains the new endpoints and two fork host scenes drive a TMDB-only trimmed mali-king folder.
+
+- Fork-only files (no `Fork Nuvio:` marker): `rust-modules/stremio/src/addons_tmdb.rs`,
+  `rust-modules/stremio/src/collections.rs`, `rust-modules/pmsshim/src/shim_collections.rs`,
+  `rust-modules/pmsshim/src/shim_pms.rs`, `rust-modules/pmsshim/src/shim_account.rs`,
+  `tools/nuvio-tmdb-fixture.py`, `tests/fixtures/nuvio-collections-tmdb-sim.json`,
+  `rust-modules/stremio/tests/fixtures/tmdb_*.json`, `docs/nuvio/TMDB.md`,
+  `rust-modules/stremio/tests/fixtures/README.md`, `docs/nuvio/SIM-LOOP.md`.
+- Fork-only scenes updated/added: `tests/nuvio-fork-scenes.json` adds `fork-collections-tmdb` and
+  `fork-collections-tmdb-detail` (local TMDB fixture, `local_tmdb: true`).
+- No upstream-owned source surfaces were edited by this slice.

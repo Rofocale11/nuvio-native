@@ -21,6 +21,7 @@ import os
 import re
 import struct
 import sys
+import urllib.parse
 import zlib
 
 
@@ -63,23 +64,31 @@ class Fixture:
                f"{tail[num(self.seed, kind, tmdb_id, 'b', mod=len(tail)) - 1]}"
 
     def base_movie(self, tmdb_id: int) -> dict:
+        title = self.title(tmdb_id, "movie")
         return {
-            "id": tmdb_id, "title": self.title(tmdb_id, "movie"),
+            "id": tmdb_id, "title": title, "original_title": title,
             "overview": f"Deterministic local TMDB synopsis for movie {tmdb_id}.",
             "release_date": "2024-01-01", "runtime": 108,
             "poster_path": f"/p{tmdb_id}.png", "backdrop_path": f"/b{tmdb_id}.png",
             "genres": [{"id": 18, "name": "Drama"}],
+            "vote_average": 6.0 + (num(self.seed, "vote", tmdb_id, mod=35) / 10.0),
+            "vote_count": 100 + num(self.seed, "votes", tmdb_id, mod=9000),
+            "popularity": 10.0 + num(self.seed, "popularity", tmdb_id, mod=900) / 10.0,
             "belongs_to_collection": {"id": num(self.seed, "collection", tmdb_id),
-                                      "name": f"{self.title(tmdb_id, 'movie')} Collection"},
+                                      "name": f"{title} Collection"},
         }
 
     def base_show(self, tmdb_id: int) -> dict:
+        name = self.title(tmdb_id, "show")
         return {
-            "id": tmdb_id, "name": self.title(tmdb_id, "show"),
+            "id": tmdb_id, "name": name, "original_name": name,
             "overview": f"Deterministic local TMDB synopsis for show {tmdb_id}.",
             "first_air_date": "2024-02-01",
             "poster_path": f"/p{tmdb_id}.png", "backdrop_path": f"/b{tmdb_id}.png",
             "genres": [{"id": 18, "name": "Drama"}],
+            "vote_average": 6.0 + (num(self.seed, "showvote", tmdb_id, mod=35) / 10.0),
+            "vote_count": 50 + num(self.seed, "showvotes", tmdb_id, mod=5000),
+            "popularity": 10.0 + num(self.seed, "showpop", tmdb_id, mod=900) / 10.0,
         }
 
     def credits(self, tmdb_id: int) -> dict:
@@ -114,7 +123,69 @@ class Fixture:
             mid = num(self.seed, "filmography", person_id, i)
             movie = self.base_movie(mid)
             rows.append({**movie, "character": f"Role {i + 1}", "media_type": "movie"})
-        return {"cast": rows, "crew": []}
+        crew = []
+        for i in range(3):
+            mid = num(self.seed, "directed", person_id, i)
+            movie = self.base_movie(mid)
+            crew.append({**movie, "job": "Director" if i != 1 else "Producer",
+                         "department": "Directing", "media_type": "movie"})
+        return {"cast": rows, "crew": crew}
+
+    def list_details(self, list_id: int, page: int) -> dict:
+        items = []
+        for i in range(3):
+            kind = "tv" if i == 1 else "movie"
+            mid = num(self.seed, "list", list_id, page, i)
+            base = self.base_show(mid) if kind == "tv" else self.base_movie(mid)
+            items.append({**base, "media_type": kind})
+        return {
+            "id": list_id, "name": f"Fixture List {list_id}",
+            "description": "Deterministic local TMDB list.",
+            "item_count": 6, "items": items, "page": page, "total_pages": 2,
+        }
+
+    def discover(self, media: str, query: dict) -> dict:
+        page = max(1, int(query.get("page", ["1"])[0]))
+        key = "|".join(f"{k}={query[k][0]}" for k in sorted(query) if k not in ("api_key", "page"))
+        rows = []
+        for i in range(3):
+            mid = num(self.seed, "discover", media, key, page, i)
+            base = self.base_show(mid) if media == "tv" else self.base_movie(mid)
+            rows.append({**base, "media_type": media})
+        return {
+            "page": page, "results": rows, "total_pages": 2, "total_results": 6,
+        }
+
+    def company(self, company_id: int) -> dict:
+        return {
+            "id": company_id, "name": f"Fixture Company {company_id}",
+            "description": "Local company fixture.", "headquarters": "Fixture City",
+            "homepage": "", "logo_path": f"/logo{company_id}.png", "origin_country": "US",
+        }
+
+    def network(self, network_id: int) -> dict:
+        return {
+            "id": network_id, "name": f"Fixture Network {network_id}",
+            "headquarters": "Fixture City", "homepage": "",
+            "logo_path": f"/net{network_id}.png", "origin_country": "US",
+        }
+
+    def search(self, kind: str, query: dict) -> dict:
+        text = (query.get("query", [""])[0] or "x").strip()
+        seed = num(self.seed, "search", kind, text.lower(), mod=100000)
+        results = []
+        for i in range(3):
+            rid = seed + i + 1
+            name = f"{text.title() if hasattr(text, 'title') else text} {kind.title()} {i + 1}"
+            if kind == "company":
+                results.append({"id": rid, "name": name, "logo_path": f"/logo{rid}.png",
+                                "origin_country": "US"})
+            elif kind == "collection":
+                results.append({"id": rid, "name": name, "overview": "Local collection.",
+                                "poster_path": f"/p{rid}.png", "backdrop_path": f"/b{rid}.png"})
+            else:
+                results.append({"id": rid, "name": f"{text.lower()} {i + 1}"})
+        return {"page": 1, "results": results, "total_pages": 1}
 
     def videos(self, tmdb_id: int) -> dict:
         return {"results": [{"id": f"trailer{tmdb_id}", "key": "dQw4w9WgXcQ",
@@ -153,7 +224,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler spelling
-        path = self.path.split("?", 1)[0]
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
         fx = self.server.fixture
         match = re.match(r"^/3/find/(tt\d+)$", path)
         if match:
@@ -180,6 +253,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply({"id": cid, "name": f"Fixture Collection {cid}",
                                "overview": "Local collection fixture.",
                                "parts": [fx.base_movie(num(fx.seed, "part", cid, i)) for i in range(3)]})
+        match = re.match(r"^/3/list/(\d+)$", path)
+        if match:
+            page = max(1, int(query.get("page", ["1"])[0]))
+            return self.reply(fx.list_details(int(match.group(1)), page))
+        match = re.match(r"^/3/discover/(movie|tv)$", path)
+        if match:
+            return self.reply(fx.discover(match.group(1), query))
+        match = re.match(r"^/3/search/(company|collection|keyword)$", path)
+        if match:
+            return self.reply(fx.search(match.group(1), query))
+        match = re.match(r"^/3/genre/(movie|tv)/list$", path)
+        if match:
+            return self.reply({"genres": [{"id": 18, "name": "Drama"}, {"id": 35, "name": "Comedy"}]})
+        match = re.match(r"^/3/company/(\d+)$", path)
+        if match:
+            return self.reply(fx.company(int(match.group(1))))
+        match = re.match(r"^/3/network/(\d+)$", path)
+        if match:
+            return self.reply(fx.network(int(match.group(1))))
         match = re.match(r"^/t/p/(w\d+)/([A-Za-z0-9._-]+)$", path)
         if match:
             return self.reply(art_png(fx.seed, match.group(2)), "image/png")

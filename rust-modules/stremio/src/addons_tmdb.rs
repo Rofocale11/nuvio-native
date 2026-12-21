@@ -208,6 +208,8 @@ pub struct TmdbCredit {
     pub id: u64,
     pub name: String,
     pub title: String,
+    pub original_title: Option<String>,
+    pub original_name: Option<String>,
     pub overview: Option<String>,
     pub poster_path: Option<String>,
     pub backdrop_path: Option<String>,
@@ -218,6 +220,9 @@ pub struct TmdbCredit {
     pub department: String,
     pub profile_path: Option<String>,
     pub media_type: String,
+    pub vote_average: Option<f64>,
+    pub vote_count: Option<i64>,
+    pub popularity: Option<f64>,
 }
 
 impl TmdbCredit {
@@ -226,10 +231,14 @@ impl TmdbCredit {
         TmdbMovie {
             id: self.id,
             title: if self.title.is_empty() { self.name.clone() } else { self.title.clone() },
+            original_title: self.original_title.clone(),
             overview: self.overview.clone(),
             poster_path: self.poster_path.clone(),
             backdrop_path: self.backdrop_path.clone(),
             release_date: self.release_date.clone(),
+            vote_average: self.vote_average,
+            vote_count: self.vote_count,
+            popularity: self.popularity,
             ..TmdbMovie::default()
         }
     }
@@ -239,10 +248,14 @@ impl TmdbCredit {
         TmdbShow {
             id: self.id,
             name: if self.name.is_empty() { self.title.clone() } else { self.name.clone() },
+            original_name: self.original_name.clone(),
             overview: self.overview.clone(),
             poster_path: self.poster_path.clone(),
             backdrop_path: self.backdrop_path.clone(),
             first_air_date: self.first_air_date.clone(),
+            vote_average: self.vote_average,
+            vote_count: self.vote_count,
+            popularity: self.popularity,
             ..TmdbShow::default()
         }
     }
@@ -270,6 +283,7 @@ pub struct TmdbCollectionRef {
 pub struct TmdbMovie {
     pub id: u64,
     pub title: String,
+    pub original_title: Option<String>,
     /// a recommendation/filmography row's synopsis; the merge dropped it.
     pub overview: Option<String>,
     pub release_date: Option<String>,
@@ -282,6 +296,8 @@ pub struct TmdbMovie {
     /// shim publishes it on a detail row as the `themoviedb://image.rating` audience score, which
     /// the shared renderer prints as a percentage. Missing/null stays `None`: no vote, no entry.
     pub vote_average: Option<f64>,
+    pub vote_count: Option<i64>,
+    pub popularity: Option<f64>,
     pub belongs_to_collection: Option<TmdbCollectionRef>,
 }
 
@@ -302,6 +318,7 @@ pub struct TmdbCollection {
 pub struct TmdbShow {
     pub id: u64,
     pub name: String,
+    pub original_name: Option<String>,
     /// restoration of the old fork's show shape.
     pub overview: Option<String>,
     pub first_air_date: Option<String>,
@@ -310,6 +327,8 @@ pub struct TmdbShow {
     pub genres: Vec<TmdbGenre>,
     /// TMDB's audience `vote_average` on the 0–10 scale; see `TmdbMovie::vote_average`.
     pub vote_average: Option<f64>,
+    pub vote_count: Option<i64>,
+    pub popularity: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -410,6 +429,110 @@ pub struct TmdbCombinedCredits {
     pub crew: Vec<TmdbCredit>,
 }
 
+/// One row of a public TMDB list (`/list/{id}`), a discover answer or a search result. TMDB
+/// spells a film's title `title` and a show's `name`; both carry `media_type` on a list.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TmdbListItem {
+    pub id: u64,
+    pub title: Option<String>,
+    pub name: Option<String>,
+    pub original_title: Option<String>,
+    pub original_name: Option<String>,
+    pub media_type: Option<String>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub overview: Option<String>,
+    pub release_date: Option<String>,
+    pub first_air_date: Option<String>,
+    pub vote_average: Option<f64>,
+    pub vote_count: Option<i64>,
+    pub popularity: Option<f64>,
+}
+
+/// `GET /list/{id}?language&page` — a public list page. `items` may mix movies and shows.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TmdbListDetails {
+    pub id: u64,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub item_count: Option<u64>,
+    pub items: Vec<TmdbListItem>,
+    pub page: Option<u32>,
+    pub total_pages: Option<u32>,
+}
+
+/// `GET /discover/movie|tv` — one page of TMDB's discover result set.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TmdbDiscoverResponse {
+    pub page: Option<u32>,
+    pub results: Vec<TmdbListItem>,
+    pub total_pages: Option<u32>,
+    pub total_results: Option<u64>,
+}
+
+/// `GET /company/{id}` — the editor's import-metadata lookup.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TmdbCompanyDetails {
+    pub id: u64,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub headquarters: Option<String>,
+    pub homepage: Option<String>,
+    pub logo_path: Option<String>,
+    pub origin_country: Option<String>,
+}
+
+/// `GET /network/{id}` — the editor's import-metadata lookup.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TmdbNetworkDetails {
+    pub id: u64,
+    pub name: Option<String>,
+    pub headquarters: Option<String>,
+    pub homepage: Option<String>,
+    pub logo_path: Option<String>,
+    pub origin_country: Option<String>,
+}
+
+/// One company search result (`GET /search/company`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TmdbCompanyResult {
+    pub id: u64,
+    pub name: Option<String>,
+    pub logo_path: Option<String>,
+    pub origin_country: Option<String>,
+}
+
+/// One collection search result (`GET /search/collection`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TmdbCollectionResult {
+    pub id: u64,
+    pub name: Option<String>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+    pub overview: Option<String>,
+}
+
+/// One keyword search result (`GET /search/keyword`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TmdbKeywordResult {
+    pub id: u64,
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct TmdbSearchPage<T> {
+    results: Vec<T>,
+}
+
 // ---- wire helpers ---------------------------------------------------------------------------
 
 #[derive(Default, Deserialize)]
@@ -499,6 +622,17 @@ impl TmdbClient {
         Self {
             api_key,
             api_base,
+            cache: shared_cache(),
+            flights: shared_flights(),
+        }
+    }
+
+    /// A client pinned to an explicit key and HTTP origin. The production constructor reads the
+    /// environment once; this entry point exists for hermetic loopback harnesses and tests.
+    pub fn with_endpoint(api_key: &str, api_base: &str) -> Self {
+        Self {
+            api_key: api_key.trim().to_string(),
+            api_base: api_base.trim().trim_end_matches('/').to_string(),
             cache: shared_cache(),
             flights: shared_flights(),
         }
@@ -653,6 +787,123 @@ impl TmdbClient {
     /// `/collection/{id}` — the franchise a movie's `belongs_to_collection` names.
     pub fn collection_details(&self, id: u64) -> Result<TmdbCollection> {
         self.get(&format!("/collection/{id}"))
+    }
+
+    /// `/collection/{id}` with an explicit language, for a collections source.
+    pub fn collection_details_language(&self, id: u64, language: &str) -> Result<TmdbCollection> {
+        let query = crate::collections::tmdb_collection_params(language);
+        self.get(&crate::collections::tmdb_path_with_query(&format!("/collection/{id}"), &query))
+    }
+
+    /// `/list/{id}?language&page` — one page of a public list (items may mix movie and show).
+    pub fn list_details(&self, id: u64, language: &str, page: u32) -> Result<TmdbListDetails> {
+        let query = crate::collections::tmdb_list_params(language, page);
+        self.get(&crate::collections::tmdb_path_with_query(&format!("/list/{id}"), &query))
+    }
+
+    /// `/person/{id}/combined_credits?language` — a person's cast and crew filmography.
+    pub fn person_career_language(&self, id: u64, language: &str) -> Result<TmdbCombinedCredits> {
+        let query = crate::collections::tmdb_person_credits_params(language);
+        self.get(&crate::collections::tmdb_path_with_query(
+            &format!("/person/{id}/combined_credits"),
+            &query,
+        ))
+    }
+
+    /// `/discover/movie|tv` with the collection filter parameter set, already filtered to
+    /// non-null values by `plx_stremio::collections::tmdb_discover_params`.
+    pub fn discover(
+        &self,
+        media_type: crate::collections::MediaType,
+        params: &[(&str, String)],
+    ) -> Result<TmdbDiscoverResponse> {
+        self.get(&crate::collections::tmdb_path_with_query(
+            &format!("/discover/{}", media_type.api_name()),
+            params,
+        ))
+    }
+
+    /// `/person/{id}` with an explicit language, for the editor's person import metadata.
+    pub fn person_details_language(&self, id: u64, language: &str) -> Result<TmdbPerson> {
+        let mut params = Vec::new();
+        crate::collections::push_tmdb_text(
+            &mut params,
+            "language",
+            &crate::collections::normalize_tmdb_language(language),
+        );
+        self.get(&crate::collections::tmdb_path_with_query(&format!("/person/{id}"), &params))
+    }
+
+    /// `/company/{id}` — company title/logo for the editor.
+    pub fn company_details(&self, id: u64) -> Result<TmdbCompanyDetails> {
+        self.get(&format!("/company/{id}"))
+    }
+
+    /// `/network/{id}` — network title/logo for the editor.
+    pub fn network_details(&self, id: u64) -> Result<TmdbNetworkDetails> {
+        self.get(&format!("/network/{id}"))
+    }
+
+    /// `/search/company?query&page=1` — editor company picker.
+    pub fn search_companies(&self, query: &str) -> Result<Vec<TmdbCompanyResult>> {
+        let mut params = Vec::new();
+        crate::collections::push_tmdb_text(&mut params, "query", query);
+        crate::collections::push_tmdb_text(&mut params, "page", "1");
+        let page: TmdbSearchPage<TmdbCompanyResult> =
+            self.get(&crate::collections::tmdb_path_with_query("/search/company", &params))?;
+        Ok(page.results)
+    }
+
+    /// `/search/collection?query&language&page=1&include_adult=false` — editor collection picker.
+    pub fn search_collections(
+        &self,
+        query: &str,
+        language: &str,
+    ) -> Result<Vec<TmdbCollectionResult>> {
+        let mut params = Vec::new();
+        crate::collections::push_tmdb_text(&mut params, "query", query);
+        crate::collections::push_tmdb_text(
+            &mut params,
+            "language",
+            &crate::collections::normalize_tmdb_language(language),
+        );
+        crate::collections::push_tmdb_text(&mut params, "page", "1");
+        crate::collections::push_tmdb_text(&mut params, "include_adult", "false");
+        let page: TmdbSearchPage<TmdbCollectionResult> =
+            self.get(&crate::collections::tmdb_path_with_query("/search/collection", &params))?;
+        Ok(page.results)
+    }
+
+    /// `/search/keyword?query&page=1` — editor keyword picker.
+    pub fn search_keywords(&self, query: &str) -> Result<Vec<TmdbKeywordResult>> {
+        let mut params = Vec::new();
+        crate::collections::push_tmdb_text(&mut params, "query", query);
+        crate::collections::push_tmdb_text(&mut params, "page", "1");
+        let page: TmdbSearchPage<TmdbKeywordResult> =
+            self.get(&crate::collections::tmdb_path_with_query("/search/keyword", &params))?;
+        Ok(page.results)
+    }
+
+    /// `/genre/movie/list` or `/genre/tv/list` — editor genre picker.
+    pub fn genres(
+        &self,
+        media_type: crate::collections::MediaType,
+        language: &str,
+    ) -> Result<Vec<TmdbGenre>> {
+        let mut params = Vec::new();
+        crate::collections::push_tmdb_text(
+            &mut params,
+            "language",
+            &crate::collections::normalize_tmdb_language(language),
+        );
+        let path = format!("/genre/{}/list", media_type.api_name());
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct GenresPage {
+            genres: Vec<TmdbGenre>,
+        }
+        let page: GenresPage = self.get(&crate::collections::tmdb_path_with_query(&path, &params))?;
+        Ok(page.genres)
     }
 }
 
@@ -820,6 +1071,175 @@ mod tests {
         assert!(matches!(c.person_career(638), Err(Error::NoAddon)));
         assert!(c.cache.lock().unwrap().is_empty());
         assert!(c.flights.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unconfigured_collection_and_editor_calls_make_no_request() {
+        let c = client("");
+        assert!(matches!(c.list_details(1234, "en", 1), Err(Error::NoAddon)));
+        assert!(matches!(c.collection_details_language(10, "en"), Err(Error::NoAddon)));
+        assert!(matches!(c.person_career_language(638, "en"), Err(Error::NoAddon)));
+        assert!(matches!(
+            c.discover(crate::collections::MediaType::Movie, &[]),
+            Err(Error::NoAddon)
+        ));
+        assert!(matches!(c.search_companies("disney"), Err(Error::NoAddon)));
+        assert!(matches!(c.search_collections("star", "en"), Err(Error::NoAddon)));
+        assert!(matches!(c.search_keywords("space"), Err(Error::NoAddon)));
+        assert!(matches!(c.genres(crate::collections::MediaType::Tv, "en"), Err(Error::NoAddon)));
+        assert!(matches!(c.company_details(420), Err(Error::NoAddon)));
+        assert!(matches!(c.network_details(213), Err(Error::NoAddon)));
+        assert!(c.cache.lock().unwrap().is_empty());
+        assert!(c.flights.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn collection_and_editor_wire_types_decode_their_recorded_shapes() {
+        let list: TmdbListDetails = serde_json::from_value(serde_json::json!({
+            "id": 1234, "name": "Fixture List", "page": 1, "total_pages": 2,
+            "items": [{"id": 901, "media_type": "movie", "title": "Film", "vote_average": 8.4, "vote_count": 12}]
+        }))
+        .unwrap();
+        assert_eq!(list.name.as_deref(), Some("Fixture List"));
+        assert_eq!(list.total_pages, Some(2));
+        assert_eq!(list.items[0].title.as_deref(), Some("Film"));
+        assert_eq!(list.items[0].media_type.as_deref(), Some("movie"));
+        assert_eq!(list.items[0].vote_count, Some(12));
+
+        let discover: TmdbDiscoverResponse = serde_json::from_value(serde_json::json!({
+            "page": 2, "total_pages": 4, "total_results": 61,
+            "results": [{"id": 602, "name": "Show", "first_air_date": "2020-01-01"}]
+        }))
+        .unwrap();
+        assert_eq!(discover.page, Some(2));
+        assert_eq!(discover.total_pages, Some(4));
+        assert_eq!(discover.results[0].name.as_deref(), Some("Show"));
+
+        let company: TmdbCompanyDetails = serde_json::from_value(serde_json::json!({
+            "id": 420, "name": "Company", "logo_path": "/logo.png", "origin_country": "US"
+        }))
+        .unwrap();
+        assert_eq!(company.name.as_deref(), Some("Company"));
+        assert_eq!(company.logo_path.as_deref(), Some("/logo.png"));
+        let network: TmdbNetworkDetails = serde_json::from_value(serde_json::json!({
+            "id": 213, "name": "Network", "logo_path": "/net.png"
+        }))
+        .unwrap();
+        assert_eq!(network.name.as_deref(), Some("Network"));
+
+        let companies: TmdbCompanyResult = serde_json::from_value(serde_json::json!({
+            "id": 420, "name": "Company", "logo_path": "/logo.png"
+        }))
+        .unwrap();
+        assert_eq!(companies.id, 420);
+        let collection: TmdbCollectionResult = serde_json::from_value(serde_json::json!({
+            "id": 10, "name": "Collection", "poster_path": "/poster.png", "backdrop_path": "/backdrop.png"
+        }))
+        .unwrap();
+        assert_eq!(collection.name.as_deref(), Some("Collection"));
+        let keyword: TmdbKeywordResult = serde_json::from_value(serde_json::json!({
+            "id": 99, "name": "keyword"
+        }))
+        .unwrap();
+        assert_eq!(keyword.id, 99);
+    }
+
+    #[test]
+    fn editor_lookups_issue_their_documented_paths_and_decode_results() {
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind TMDB fixture");
+        let port = listener.local_addr().expect("fixture address").port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_thread = Arc::clone(&seen);
+        let _ = plx_net::net::global_init();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut chunk) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let target = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                seen_thread.lock().unwrap_or_else(|e| e.into_inner()).push(target.clone());
+                let body = if target.starts_with("/3/search/company") {
+                    serde_json::json!({"results": [{"id": 420, "name": "Company", "logo_path": "/logo.png", "origin_country": "US"}]})
+                } else if target.starts_with("/3/search/collection") {
+                    serde_json::json!({"results": [{"id": 10, "name": "Collection", "poster_path": "/poster.png", "backdrop_path": "/backdrop.png"}]})
+                } else if target.starts_with("/3/search/keyword") {
+                    serde_json::json!({"results": [{"id": 99, "name": "space"}]})
+                } else if target.starts_with("/3/genre/") {
+                    serde_json::json!({"genres": [{"id": 18, "name": "Drama"}]})
+                } else if target.starts_with("/3/company/") {
+                    serde_json::json!({"id": 420, "name": "Company", "logo_path": "/logo.png", "origin_country": "US"})
+                } else if target.starts_with("/3/network/") {
+                    serde_json::json!({"id": 213, "name": "Network", "logo_path": "/net.png"})
+                } else if target.starts_with("/3/person/") {
+                    serde_json::json!({"id": 638, "name": "Person"})
+                } else {
+                    serde_json::json!({"results": []})
+                };
+                let bytes = serde_json::to_vec(&body).unwrap_or_default();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&bytes);
+                let _ = stream.flush();
+            }
+        });
+        let c = TmdbClient::with_endpoint("key", &format!("http://127.0.0.1:{port}/3"));
+        let companies = c.search_companies(" disney ").unwrap();
+        assert_eq!(companies.len(), 1);
+        assert_eq!(companies[0].id, 420);
+        let collections = c.search_collections("star", "it_it").unwrap();
+        assert_eq!(collections[0].id, 10);
+        let keywords = c.search_keywords("space").unwrap();
+        assert_eq!(keywords[0].id, 99);
+        let genres = c.genres(crate::collections::MediaType::Tv, "it_it").unwrap();
+        assert_eq!(genres[0].name, "Drama");
+        assert_eq!(c.company_details(420).unwrap().name.as_deref(), Some("Company"));
+        assert_eq!(c.network_details(213).unwrap().name.as_deref(), Some("Network"));
+        assert_eq!(c.person_details_language(638, "it_it").unwrap().name, "Person");
+
+        let paths = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let request = |prefix: &str| {
+            paths
+                .iter()
+                .find(|path| path.starts_with(prefix))
+                .unwrap_or_else(|| panic!("missing request {prefix}: {paths:?}"))
+                .clone()
+        };
+        let company_req = request("/3/search/company?");
+        assert!(company_req.contains("query=disney"), "{company_req}");
+        assert!(company_req.contains("page=1"), "{company_req}");
+        assert!(company_req.contains("api_key=key"), "{company_req}");
+        let collection_req = request("/3/search/collection?");
+        assert!(collection_req.contains("query=star"), "{collection_req}");
+        assert!(collection_req.contains("language=it-IT"), "{collection_req}");
+        assert!(collection_req.contains("include_adult=false"), "{collection_req}");
+        let keyword_req = request("/3/search/keyword?");
+        assert!(keyword_req.contains("query=space"), "{keyword_req}");
+        assert!(keyword_req.contains("page=1"), "{keyword_req}");
+        let genre_req = request("/3/genre/tv/list?");
+        assert!(genre_req.contains("language=it-IT"), "{genre_req}");
+        assert!(request("/3/company/420?").contains("api_key=key"));
+        assert!(request("/3/network/213?").contains("api_key=key"));
+        let person_req = request("/3/person/638?");
+        assert!(person_req.contains("language=it-IT"), "{person_req}");
     }
 
     #[test]

@@ -14,7 +14,10 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use plx_nuvio_store::{Store, Table};
-use plx_stremio::collections::{self, Collection, CollectionFolder, CollectionSource};
+use plx_stremio::addons_tmdb::TmdbClient;
+use plx_stremio::collections::{
+    self, Collection, CollectionFolder, CollectionSource, TmdbSource, TmdbSourceType,
+};
 use plx_stremio::model::MetaPreview;
 use serde_json::{json, Value};
 
@@ -767,13 +770,149 @@ fn fetch_source_uncached(
                 Err(error) => Err((source_label(source, None), error)),
             }
         }
-        CollectionSource::Tmdb(_) => {
-            Err((source_label(source, None), "TMDB source is not available".into()))
+        CollectionSource::Tmdb(tmdb) => {
+            fetch_tmdb_source_page(shim, tmdb, page).map_err(|error| (source_label(source, None), error))
         }
         CollectionSource::Trakt(_) => {
             Err((source_label(source, None), "Trakt source is not available".into()))
         }
     }
+}
+
+/// Calendar date (`YYYY-MM-DD`) for a number of days since the Unix epoch. Pure, so the network
+/// source's upper date bound is testable without a clock.
+fn utc_date_from_days(days: i64) -> String {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn current_utc_date() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    utc_date_from_days(secs.div_euclid(86_400))
+}
+
+fn tmdb_source_label(source: &TmdbSource) -> String {
+    source_label(&CollectionSource::Tmdb(source.clone()), None)
+}
+
+fn tmdb_missing_id_message(source_type: TmdbSourceType) -> String {
+    match source_type {
+        TmdbSourceType::List => "TMDB list id is missing",
+        TmdbSourceType::Collection => "TMDB collection id is missing",
+        TmdbSourceType::Person | TmdbSourceType::Director => "TMDB person id is missing",
+        TmdbSourceType::Company => "TMDB company id is missing",
+        TmdbSourceType::Network => "TMDB network id is missing",
+        TmdbSourceType::Discover => "TMDB discover source has no id",
+    }
+    .to_string()
+}
+
+fn tmdb_fetch_error(error: impl std::fmt::Display) -> String {
+    format!("Could not load TMDB source: {error}")
+}
+
+fn tmdb_source_page(
+    source: &TmdbSource,
+    page_number: u32,
+    has_more: bool,
+    items: Vec<MetaPreview>,
+) -> SourcePage {
+    let page = page_number.max(1);
+    let skip_step = 20u32;
+    let skip = page.saturating_sub(1).saturating_mul(skip_step);
+    let next_skip = if has_more { skip.saturating_add(skip_step) } else { skip };
+    SourcePage {
+        items,
+        has_more,
+        next_skip,
+        skip_step,
+        supports_skip: has_more,
+        at: crate::shim_store::now_secs(),
+        label: tmdb_source_label(source),
+    }
+}
+
+/// Resolve one TMDB collection source page against an explicit client/language/today, so the
+/// resolver can be graded with a local fixture and a fixed date.
+fn fetch_tmdb_page_with(
+    client: &TmdbClient,
+    source: &TmdbSource,
+    page: u32,
+    language: &str,
+    today: &str,
+) -> Result<SourcePage, String> {
+    let page = page.max(1);
+    match source.source_type {
+        TmdbSourceType::List => {
+            let id = source.tmdb_id.filter(|id| *id > 0).ok_or_else(|| {
+                tmdb_missing_id_message(TmdbSourceType::List)
+            })?;
+            let response = client
+                .list_details(id as u64, language, page)
+                .map_err(tmdb_fetch_error)?;
+            let current = response.page.unwrap_or(page);
+            let total = response.total_pages.unwrap_or(current);
+            let has_more = current < total;
+            let items = collections::tmdb_list_previews(&response, source);
+            Ok(tmdb_source_page(source, current, has_more, items))
+        }
+        TmdbSourceType::Collection => {
+            let id = source.tmdb_id.filter(|id| *id > 0).ok_or_else(|| {
+                tmdb_missing_id_message(TmdbSourceType::Collection)
+            })?;
+            let collection = client
+                .collection_details_language(id as u64, language)
+                .map_err(tmdb_fetch_error)?;
+            let items = collections::tmdb_collection_previews(&collection, source);
+            Ok(tmdb_source_page(source, 1, false, items))
+        }
+        TmdbSourceType::Person | TmdbSourceType::Director => {
+            let id = source.tmdb_id.filter(|id| *id > 0).ok_or_else(|| {
+                tmdb_missing_id_message(source.source_type)
+            })?;
+            let credits = client
+                .person_career_language(id as u64, language)
+                .map_err(tmdb_fetch_error)?;
+            let items = collections::tmdb_person_previews(&credits, source);
+            Ok(tmdb_source_page(source, 1, false, items))
+        }
+        TmdbSourceType::Company | TmdbSourceType::Network | TmdbSourceType::Discover => {
+            if matches!(source.source_type, TmdbSourceType::Company | TmdbSourceType::Network)
+                && source.tmdb_id.is_none_or(|id| id <= 0)
+            {
+                return Err(tmdb_missing_id_message(source.source_type));
+            }
+            let media_type = collections::tmdb_discover_media_type(source);
+            let params = collections::tmdb_discover_params(source, language, page, today);
+            let response = client.discover(media_type, &params).map_err(tmdb_fetch_error)?;
+            let current = response.page.unwrap_or(page);
+            let total = response.total_pages.unwrap_or(current);
+            let items = collections::tmdb_discover_previews(&response, source);
+            let has_more = current < total && !items.is_empty();
+            Ok(tmdb_source_page(source, current, has_more, items))
+        }
+    }
+}
+
+fn fetch_tmdb_source_page(shim: &Shim, source: &TmdbSource, page: u32) -> Result<SourcePage, String> {
+    let Some(client) = TmdbClient::from_env() else {
+        return Err("TMDB source is not available".into());
+    };
+    let language = shim.account.tmdb_language();
+    let today = current_utc_date();
+    fetch_tmdb_page_with(&client, source, page, &language, &today)
 }
 
 fn spawn_source_revalidate(
@@ -812,12 +951,13 @@ fn load_source_page(
     source: &CollectionSource,
     page: u32,
 ) -> SourceAnswer {
-    let key = collections::source_page_cache_key(
-        profile,
-        &addon_fingerprint_key(shim),
-        source,
-        page,
-    );
+    let fingerprint = match source {
+        CollectionSource::Tmdb(_) => {
+            format!("{}:tmdb_language={}", addon_fingerprint_key(shim), shim.account.tmdb_language())
+        }
+        _ => addon_fingerprint_key(shim),
+    };
+    let key = collections::source_page_cache_key(profile, &fingerprint, source, page);
     if let Some(cached) = shim.collections.cache_get(&key) {
         let stale = crate::shim_store::now_secs().saturating_sub(cached.at)
             >= SOURCE_TTL.as_secs() as i64;
@@ -2387,6 +2527,243 @@ mod tests {
             Err(response) => assert_eq!(response.status, 413),
             Ok(_) => panic!("over-limit data URL must be refused"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tmdb_test_server(
+        handler: impl Fn(&str) -> Value + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind TMDB fixture");
+        let port = listener.local_addr().expect("fixture address").port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_thread = Arc::clone(&seen);
+        let handler = Arc::new(handler);
+        let _ = plx_net::net::global_init();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let handler = Arc::clone(&handler);
+                let seen = Arc::clone(&seen_thread);
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = stream.read(&mut chunk) else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&buf);
+                    let target = head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).push(target.clone());
+                    let body = serde_json::to_vec(&handler(&target)).unwrap_or_default();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}/3"), seen)
+    }
+
+    fn tmdb_source(value: Value) -> TmdbSource {
+        match collections::normalize_source(&value).expect("TMDB source") {
+            CollectionSource::Tmdb(source) => source,
+            other => panic!("expected TMDB source, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tmdb_sources_resolve_endpoints_filters_and_paging_through_the_client() {
+        let (base, seen) = tmdb_test_server(|target| {
+            let path = target.split('?').next().unwrap_or("");
+            match path {
+                "/3/list/1234" => json!({
+                    "id": 1234, "name": "Fixture List", "page": 1, "total_pages": 2,
+                    "items": [
+                        {"id": 101, "media_type": "movie", "title": "List Movie", "release_date": "2020-01-01", "vote_average": 7.5, "vote_count": 90},
+                        {"id": 201, "media_type": "tv", "name": "List Show", "first_air_date": "2021-02-02", "vote_average": 8.5, "vote_count": 10},
+                        {"id": 101, "media_type": "movie", "title": "List Movie Duplicate"}
+                    ]
+                }),
+                "/3/collection/10" => json!({
+                    "id": 10, "name": "Fixture Saga",
+                    "parts": [
+                        {"id": 2, "title": "Second", "release_date": "2019-01-01", "vote_count": 20},
+                        {"id": 1, "title": "First", "release_date": "2018-01-01", "vote_count": 30}
+                    ]
+                }),
+                "/3/person/525/combined_credits" => json!({
+                    "cast": [{"id": 301, "media_type": "movie", "title": "Cast Film", "release_date": "2010-01-01"}],
+                    "crew": [
+                        {"id": 401, "media_type": "movie", "title": "Directed Film", "job": "Director", "release_date": "2014-01-01"},
+                        {"id": 402, "media_type": "movie", "title": "Produced Film", "job": "Producer"}
+                    ]
+                }),
+                "/3/discover/movie" => json!({
+                    "page": 1, "total_pages": 2, "total_results": 4,
+                    "results": [
+                        {"id": 501, "title": "Company Film", "release_date": "2022-03-04", "vote_average": 8.0, "vote_count": 500},
+                        {"id": 502, "title": "Second Film", "release_date": "2021-01-01"}
+                    ]
+                }),
+                "/3/discover/tv" => json!({
+                    "page": 1, "total_pages": 2, "total_results": 4,
+                    "results": [
+                        {"id": 601, "name": "Network Show", "first_air_date": "2020-04-05", "vote_average": 7.0, "vote_count": 300}
+                    ]
+                }),
+                _ => json!({"error": "not found", "path": path}),
+            }
+        });
+        let client = TmdbClient::with_endpoint("test-key", &base);
+
+        let list = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "LIST", "title": "My List",
+            "tmdbId": 1234, "mediaType": "MOVIE", "sortBy": "vote_average.desc"
+        }));
+        let page = fetch_tmdb_page_with(&client, &list, 1, "en_us", "2026-12-22").unwrap();
+        assert_eq!(page.label, "My List");
+        assert_eq!(page.items.len(), 2, "duplicate removed");
+        assert_eq!(page.items[0].id, "tmdb:201", "rating sort puts 8.5 first");
+        assert_eq!(page.items[0].type_, "series");
+        assert_eq!(page.has_more, true);
+        assert_eq!(page.supports_skip, true);
+        assert_eq!(page.skip_step, 20);
+        assert_eq!(page.next_skip, 20);
+
+        let collection_source = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "COLLECTION", "title": "Saga",
+            "tmdbId": 10, "mediaType": "MOVIE", "sortBy": "vote_count.desc"
+        }));
+        let page = fetch_tmdb_page_with(&client, &collection_source, 1, "en", "2026-12-22").unwrap();
+        assert_eq!(page.items[0].name, "First");
+        assert_eq!(page.has_more, false);
+        assert_eq!(page.supports_skip, false);
+        assert_eq!(page.next_skip, 0);
+
+        let director = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "DIRECTOR", "title": "Director",
+            "tmdbId": 525, "mediaType": "MOVIE"
+        }));
+        let page = fetch_tmdb_page_with(&client, &director, 1, "en", "2026-12-22").unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].name, "Directed Film");
+
+        let company = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "COMPANY", "title": "Company Movies",
+            "tmdbId": 420, "mediaType": "MOVIE", "sortBy": "first_air_date.desc",
+            "filters": {"releaseDateLte": "2024-12-31", "withWatchProviders": "8|1796"}
+        }));
+        let page = fetch_tmdb_page_with(&client, &company, 1, "en", "2026-12-22").unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].id, "tmdb:501");
+        assert_eq!(page.has_more, true);
+        assert_eq!(page.next_skip, 20);
+
+        let network = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "NETWORK", "title": "Netflix Originals",
+            "tmdbId": 213, "mediaType": "MOVIE", "sortBy": "primary_release_date.desc",
+            "filters": {"withoutGenres": "10763|10767|10766", "releaseDateGte": "2012-01-01"}
+        }));
+        let page = fetch_tmdb_page_with(&client, &network, 1, "en", "2026-12-22").unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].type_, "series", "NETWORK discovers TV");
+        assert_eq!(page.has_more, true);
+
+        let paths = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let path_for = |prefix: &str| {
+            paths
+                .iter()
+                .find(|path| path.starts_with(prefix))
+                .unwrap_or_else(|| panic!("missing request {prefix}: {paths:?}"))
+                .clone()
+        };
+        let list_req = path_for("/3/list/1234?");
+        assert!(list_req.contains("language=en-US"), "{list_req}");
+        assert!(list_req.contains("page=1"), "{list_req}");
+        assert!(list_req.contains("api_key=test-key"), "{list_req}");
+        let collection_req = path_for("/3/collection/10?");
+        assert!(collection_req.contains("language=en"), "{collection_req}");
+        let director_req = path_for("/3/person/525/combined_credits?");
+        assert!(director_req.contains("language=en"), "{director_req}");
+        let movie_req = path_for("/3/discover/movie?");
+        assert!(movie_req.contains("sort_by=primary_release_date.desc"), "{movie_req}");
+        assert!(movie_req.contains("with_companies=420"), "{movie_req}");
+        assert!(movie_req.contains("primary_release_date.lte=2024-12-31"), "{movie_req}");
+        assert!(movie_req.contains("watch_region=US"), "{movie_req}");
+        assert!(movie_req.contains("with_watch_providers=8%7C1796"), "{movie_req}");
+        assert!(movie_req.contains("with_watch_monetization_types=flatrate%7Cfree%7Cads%7Crent%7Cbuy"), "{movie_req}");
+        let tv_req = path_for("/3/discover/tv?");
+        assert!(tv_req.contains("sort_by=first_air_date.desc"), "{tv_req}");
+        assert!(tv_req.contains("with_networks=213"), "{tv_req}");
+        assert!(tv_req.contains("first_air_date.gte=2012-01-01"), "{tv_req}");
+        assert!(tv_req.contains("first_air_date.lte=2026-12-22"), "{tv_req}");
+        assert!(tv_req.contains("with_status=0%7C3%7C4"), "{tv_req}");
+
+        let missing = tmdb_source(json!({
+            "provider": "tmdb", "tmdbSourceType": "LIST", "mediaType": "MOVIE"
+        }));
+        let before = seen.lock().unwrap().len();
+        let error = fetch_tmdb_page_with(&client, &missing, 1, "en", "2026-12-22").unwrap_err();
+        assert_eq!(error, "TMDB list id is missing");
+        assert_eq!(seen.lock().unwrap().len(), before, "a missing id never reaches HTTP");
+        assert_eq!(utc_date_from_days(0), "1970-01-01");
+        assert_eq!(utc_date_from_days(1), "1970-01-02");
+    }
+
+    #[test]
+    fn folder_items_with_tmdb_ids_get_synthetic_detail_keys() {
+        let backend = Arc::new(TestBackend::new(Vec::new()));
+        let (shim, dir, _store) = test_shim(backend, "tmdb-rows");
+        let items = vec![
+            MetaPreview {
+                id: "tmdb:603".into(),
+                type_: "movie".into(),
+                name: "The Matrix".into(),
+                poster: Some("https://image.test/p603.jpg".into()),
+                release_info: Some("1999".into()),
+                imdb_rating: Some("8.2".into()),
+                ..Default::default()
+            },
+            MetaPreview {
+                id: "tmdb:1396".into(),
+                type_: "series".into(),
+                name: "Breaking Bad".into(),
+                ..Default::default()
+            },
+            MetaPreview {
+                id: "tt0133093".into(),
+                type_: "movie".into(),
+                name: "Addon Movie".into(),
+                ..Default::default()
+            },
+        ];
+        let rows = shim.collection_item_rows(&items);
+        assert_eq!(rows[0]["ratingKey"], "1000000603");
+        assert_eq!(rows[0]["key"], "/library/metadata/1000000603");
+        assert_eq!(rows[0]["type"], "movie");
+        assert_eq!(rows[0]["title"], "The Matrix");
+        assert_eq!(rows[0]["year"], 1999);
+        assert!(rows[0]["audienceRating"].is_number());
+        assert_eq!(rows[1]["ratingKey"], "2000001396");
+        assert_eq!(rows[1]["key"], "/library/metadata/2000001396");
+        assert_eq!(rows[1]["type"], "show");
+        assert_eq!(rows[1]["title"], "Breaking Bad");
+        let addon_key: i64 = rows[2]["ratingKey"].as_str().unwrap().parse().unwrap();
+        assert!(addon_key < 1_000_000_000, "non-TMDB previews keep ordinary slot keys");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

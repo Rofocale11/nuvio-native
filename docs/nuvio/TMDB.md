@@ -28,6 +28,18 @@ impl TmdbClient {
     pub fn person_credits(&self, id: u64) -> Result<Vec<TmdbCredit>>;  // cast-only filmography
     pub fn person_career(&self, id: u64) -> Result<TmdbCombinedCredits>;
     pub fn collection_details(&self, id: u64) -> Result<TmdbCollection>;
+    pub fn with_endpoint(api_key: &str, api_base: &str) -> Self;
+    pub fn collection_details_language(&self, id: u64, language: &str) -> Result<TmdbCollection>;
+    pub fn list_details(&self, id: u64, language: &str, page: u32) -> Result<TmdbListDetails>;
+    pub fn person_career_language(&self, id: u64, language: &str) -> Result<TmdbCombinedCredits>;
+    pub fn discover(&self, media_type: MediaType, params: &[(&str, String)]) -> Result<TmdbDiscoverResponse>;
+    pub fn person_details_language(&self, id: u64, language: &str) -> Result<TmdbPerson>;
+    pub fn company_details(&self, id: u64) -> Result<TmdbCompanyDetails>;
+    pub fn network_details(&self, id: u64) -> Result<TmdbNetworkDetails>;
+    pub fn search_companies(&self, query: &str) -> Result<Vec<TmdbCompanyResult>>;
+    pub fn search_collections(&self, query: &str, language: &str) -> Result<Vec<TmdbCollectionResult>>;
+    pub fn search_keywords(&self, query: &str) -> Result<Vec<TmdbKeywordResult>>;
+    pub fn genres(&self, media_type: MediaType, language: &str) -> Result<Vec<TmdbGenre>>;
 }
 ```
 
@@ -46,9 +58,10 @@ fails a whole response. The fields are exactly:
 - `TmdbCast { id, name, character, profile_path }` — TMDB's cast row (the shim builds Plex
   `Role[]` rows from it); `id` is TMDB's person id — the synthetic person key
   (`TMDB_PERSON_KEY_BASE + id`) is made downstream in the shim.
-- `TmdbCredit { id, name, title, overview, poster_path, backdrop_path, release_date, first_air_date, character, job, department, profile_path, media_type }` — one combined-credit row. `TmdbCredit::movie()` / `::show()` turn it into the WORK the person appeared in, so a filmography row shows that title's poster, synopsis and year rather than the person's face.
-- `TmdbGenre { id, name }`, `TmdbCollectionRef { id, name }`, `TmdbMovie { id, title, overview, release_date, runtime, backdrop_path, poster_path, genres, vote_average, belongs_to_collection }`, `TmdbCollection { id, name, overview, poster_path, backdrop_path, parts }`.
-- `TmdbShow { id, name, overview, first_air_date, backdrop_path, poster_path, genres, vote_average }` — a show spells a movie's `title`/`release_date` as `name`/`first_air_date`. `vote_average` is TMDB's audience score on the 0–10 scale (`None` when TMDB publishes no vote); the shim merges it into a detail row's `Rating[]` as the `themoviedb://image.rating` audience entry, which the shared renderer prints as a percentage beside the IMDb/RT entries — detail rows only, never a hub row.
+- `TmdbCredit { id, name, title, original_title, original_name, overview, poster_path, backdrop_path, release_date, first_air_date, character, job, department, profile_path, media_type, vote_average, vote_count, popularity }` — one combined-credit row. `TmdbCredit::movie()` / `::show()` turn it into the WORK the person appeared in, so a filmography row shows that title's poster, synopsis and year rather than the person's face.
+- `TmdbGenre { id, name }`, `TmdbCollectionRef { id, name }`, `TmdbMovie { id, title, original_title, overview, release_date, runtime, backdrop_path, poster_path, genres, vote_average, vote_count, popularity, belongs_to_collection }`, `TmdbCollection { id, name, overview, poster_path, backdrop_path, parts }`.
+- `TmdbShow { id, name, original_name, overview, first_air_date, backdrop_path, poster_path, genres, vote_average, vote_count, popularity }` — a show spells a movie's `title`/`release_date` as `name`/`first_air_date`. `vote_average` is TMDB's audience score on the 0–10 scale (`None` when TMDB publishes no vote); the shim merges it into a detail row's `Rating[]` as the `themoviedb://image.rating` audience entry, which the shared renderer prints as a percentage beside the IMDb/RT entries — detail rows only, never an ordinary hub row.
+- Collection/search wire types: `TmdbListItem`, `TmdbListDetails` (`/list/{id}` page with mixed `media_type` items), `TmdbDiscoverResponse` (`/discover/movie|tv` page), `TmdbCompanyDetails`, `TmdbNetworkDetails`, and the picker result rows `TmdbCompanyResult`, `TmdbCollectionResult`, `TmdbKeywordResult`. `MediaType` is `plx_stremio::collections::MediaType` (`Movie`/`Tv`).
 - `TmdbPerson { id, name, biography, birthday, deathday, place_of_birth, known_for_department, profile_path }`.
 - `TmdbVideo { id, key, site, name, type_ }` (`type_` is the wire `type`), `TmdbVideos { results }`.
 - `TmdbCredits { cast: Vec<TmdbCast>, crew: Vec<TmdbCredit> }` — cast rows carry the character,
@@ -59,6 +72,38 @@ fails a whole response. The fields are exactly:
   (`images`/`videos` optional). In Rust the extra fields are held through `#[serde(flatten)] movie:
   TmdbMovie` / `show: TmdbShow`, so the JSON stays flat while the structs stay factored.
 - `TmdbCombinedCredits { cast: Vec<TmdbCredit>, crew: Vec<TmdbCredit> }`.
+
+## Collection sources and editor lookups
+
+`plx_stremio::collections` owns the pure parameter/filter/sort/preview mapping for Nuvio collection
+TMDB sources; the shim calls it and never builds query strings itself. The per-source rules mirror
+`TmdbCollectionSourceResolver`:
+
+- `LIST` → `/list/{id}?language&page`; mixed movie/TV rows, default `original` order, page-item
+  sorts for vote average/vote count/release date, de-duplicated by `(type, id)`. A blank
+  `release_date` does not fall back to `first_air_date` for the preview year.
+- `COLLECTION` → `/collection/{id}?language`; movie parts only, a blank part title is dropped,
+  single page, default `original` order.
+- `PERSON` / `DIRECTOR` → `/person/{id}/combined_credits?language`; cast only or crew whose job is
+  `Director` (case-insensitive), filtered to the source media type, de-duplicated and sorted.
+- `COMPANY`, `NETWORK`, `DISCOVER` → `/discover/{movie|tv}`. `NETWORK` always queries TV with
+  `with_networks`, `first_air_date.lte` (explicit filter or today) and `with_status=0|3|4`.
+  `COMPANY` forces `with_companies`. Movie/TV date keys and sort values cross-map
+  (`primary_release_date.desc` ↔ `first_air_date.desc`), unset/null/blank filters are omitted
+  (numeric zero is kept), watch region defaults to `US` only when a watch provider filter is set,
+  and `with_watch_monetization_types=flatrate|free|ads|rent|buy` accompanies
+  `withWatchProviders`. `hasMore` is `page < total_pages` (and non-empty results for discover).
+- Previews are `tmdb:<id>` movie/series rows with `w500` posters falling back to `w780` backdrops,
+  `w1280` backgrounds, and `releaseInfo` truncated to four characters. The shim maps them to its
+  synthetic TMDB ratingKeys (`TMDB_FALLBACK_KEY_BASE + id` / `TMDB_SHOW_KEY_BASE + id`), so opening
+  one is the ordinary Detail page and Play resolves streams through installed addons.
+- The language is the profile's TMDB setting (`AccountPrefs.extra` through
+  `collections::tmdb_language_from_settings`; blank defaults to `en`), and TMDB source page cache
+  keys include it. Editor metadata helpers cover `/company/{id}`, `/network/{id}`,
+  `/person/{id}`, `/search/{company|collection|keyword}`, `/genre/{movie|tv}/list`, and
+  `parse_tmdb_id` accepts a bare number, a `/list|collection|company|network|person/N` URL or
+  `?id=N`. An unconfigured client makes no request (`Error::NoAddon`); the shim reports only the
+  affected source as `TMDB source is not available` and the rest of the folder still loads.
 
 ## One request per title
 
@@ -123,14 +168,19 @@ and keep it only when it starts with `tt`.
 
 ## Where TMDB is allowed (owner's rule)
 
-TMDB is **only** for the detail page and its children: cast, title logo (`clearLogo`), landscape
-`art`, trailers, More Like This, franchise collections, and the audience-score entry (`vote_average`
-as `themoviedb://image.rating`, merged into the detail row's `Rating[]` beside any IMDb/RT entries
-the addon sent; a missing or zero vote emits no entry). It is never used while building a hub.
+For ordinary catalog browsing, TMDB is **only** for the detail page and its children: cast, title
+logo (`clearLogo`), landscape `art`, trailers, More Like This, franchise collections, and the
+audience-score entry (`vote_average` as `themoviedb://image.rating`, merged into the detail row's
+`Rating[]` beside any IMDb/RT entries the addon sent; a missing or zero vote emits no entry). It is
+never used while building an ordinary addon hub. The deliberate exception is a Nuvio collection
+folder whose source is explicitly `provider: "tmdb"`: resolving that folder page fetches the TMDB
+endpoint above (on the folder route, never while painting Home), and its preview rows carry the
+synthetic TMDB keys described in that section.
 
-No TMDB image is published as a `thumb` on any title row. The synthetic
+No TMDB image is published as a `thumb` on an ordinary title row. The synthetic
 related/collection fallback row (`tmdb_fallback_row`) may publish a TMDB `art` for a
-detail-page child shelf; it is not an addon catalog row. The poster is chosen by the
+detail-page child shelf; it is not an addon catalog row. Collection folder cards and collection
+item rows use the documented shim art routes / synthetic TMDB rows. The poster is chosen by the
 item's **own** id, not by a
 resolved IMDb id, in `poster_url(type, id, original)`: a literal `tt…` id of at least seven digits
 is rewritten by `AddonBackend::poster` to the PostersPlus IMDb-form portrait URL, and a
@@ -190,5 +240,14 @@ redacted and `addon_http` logs no URLs.
 
 `cargo test -p plx_stremio --lib addons_tmdb` (no network): `moviedb_id` number/string decoding,
 `movie_results` vs `tv_results` extraction from fake JSON, direct ids and unconfigured clients
-making no request, trimmed `external_ids`, cache reuse without a second fetch, and single-flight
-sharing.
+making no request, trimmed `external_ids`, cache reuse without a second fetch, single-flight
+sharing, the new collection/editor wire shapes, and the editor lookup endpoint paths/queries
+against a loopback fixture.
+
+`cargo test -p plx_stremio --lib collections` grades the pure collection-source mapping against
+recorded TMDB responses under `rust-modules/stremio/tests/fixtures/` (`tmdb_list_details.json`,
+`tmdb_collection_10.json`, `tmdb_person_combined_credits.json`,
+`tmdb_discover_movie.json`, `tmdb_discover_tv.json`): mapping, sorting, de-duplication, filter
+serialization, sort cross-mapping, ID parsing and language settings. `plx_pmsshim`'s
+`shim_collections` tests exercise the resolver through the cached TMDB client against a loopback
+fixture and verify synthetic keys for `tmdb:` collection rows.

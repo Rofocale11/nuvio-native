@@ -5458,9 +5458,44 @@ impl Shim {
         crate::shim_collections::forget_profile(self, profile);
     }
 
-    /// The ordinary PMS preview rows for resolved folder items, in input order.
+    /// The ordinary PMS preview rows for resolved folder items, in input order. A TMDB
+    /// `tmdb:<id>` item gets its synthetic TMDB movie/show ratingKey so opening it is the ordinary
+    /// synthetic Detail page and Play resolves through the installed addons; everything else is
+    /// the usual addon-preview row.
     pub(crate) fn collection_item_rows(&self, items: &[MetaPreview]) -> Vec<Value> {
-        items.iter().map(|p| self.preview_row(p)).collect()
+        items.iter().map(|p| self.collection_item_row(p)).collect()
+    }
+
+    fn collection_item_row(&self, p: &MetaPreview) -> Value {
+        let Some(tmdb_id) = tmdb_content_number(&p.id) else {
+            return self.preview_row(p);
+        };
+        let series = is_series(&p.type_);
+        let base = if series { TMDB_SHOW_KEY_BASE } else { TMDB_FALLBACK_KEY_BASE };
+        if tmdb_id > (i64::MAX - base.0) as u64 {
+            return self.preview_row(p);
+        }
+        let rk = RatingKey(base.0 + tmdb_id as i64);
+        if !series {
+            self.insert_tmdb_fallback(
+                rk,
+                TmdbMovie {
+                    id: tmdb_id,
+                    title: p.name.clone(),
+                    overview: p.description.clone(),
+                    release_date: p.release_info.clone(),
+                    vote_average: p.imdb_rating.as_deref().and_then(|value| value.parse().ok()),
+                    ..TmdbMovie::default()
+                },
+            );
+        }
+        let mut row = self.preview_row_card_at(p, rk, false);
+        row["ratingKey"] = json!(rk.to_string());
+        row["key"] = json!(format!("/library/metadata/{rk}"));
+        if !series {
+            self.restamp_synthetic_watch(&mut row, rk);
+        }
+        row
     }
 
     fn profile_pref_get(&self, key: &str) -> Option<Vec<u8>> {

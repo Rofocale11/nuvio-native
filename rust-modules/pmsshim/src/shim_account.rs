@@ -145,6 +145,11 @@ impl AccountPrefs {
             && self.extra.is_empty()
     }
 
+    /// The profile's TMDB language, from the preserved profile-settings keys.
+    fn tmdb_language(&self) -> String {
+        plx_stremio::collections::tmdb_language_from_settings(&self.extra)
+    }
+
     /// The addon enable overrides as the install helper consumes them.
     fn addon_overrides_map(&self) -> serde_json::Map<String, Value> {
         self.addon_enabled
@@ -470,6 +475,14 @@ impl Account {
         let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
         let lang = prefs.default_subtitle_language.trim();
         (!lang.is_empty()).then(|| lang.to_string())
+    }
+
+    /// The active profile's TMDB language setting, read from preserved profile-settings keys
+    /// (`features.tmdb_settings.tmdb_language`, or the bare key older docs used). Blank/unset
+    /// falls back to `"en"`, matching the official clients' default.
+    pub fn tmdb_language(&self) -> String {
+        let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
+        prefs.tmdb_language()
     }
 
     /// The viewer's Audio > Language choice, in the shape the probe needs. "Original" arrives as
@@ -2027,6 +2040,20 @@ mod tests {
         assert!(round.contains_key("futurePreference"), "unknown keys round-trip");
         assert!(AccountPrefs::default().is_empty());
         assert!(!prefs.is_empty());
+
+        assert_eq!(AccountPrefs::default().tmdb_language(), "en");
+        let with_tmdb = AccountPrefs::from_map(
+            &serde_json::from_value(json!({
+                "features": {"tmdb_settings": {"tmdb_language": "it_it"}}
+            }))
+            .unwrap(),
+        );
+        assert_eq!(with_tmdb.tmdb_language(), "it-IT");
+        assert_eq!(
+            with_tmdb.to_map()["features"]["tmdb_settings"]["tmdb_language"],
+            json!("it_it"),
+            "unowned profile settings survive a round trip untouched"
+        );
     }
 
     #[test]

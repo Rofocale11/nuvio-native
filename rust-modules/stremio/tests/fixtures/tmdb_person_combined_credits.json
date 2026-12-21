@@ -1,0 +1,76 @@
+{
+  "cast": [
+    {
+      "id": 101,
+      "media_type": "movie",
+      "title": "Film A",
+      "release_date": "2010-01-01",
+      "vote_average": 7.0,
+      "vote_count": 100,
+      "poster_path": "/p101.jpg",
+      "overview": "Cast film A."
+    },
+    {
+      "id": 102,
+      "media_type": "tv",
+      "name": "Show B",
+      "first_air_date": "2015-05-05",
+      "vote_average": 8.1,
+      "vote_count": 50,
+      "backdrop_path": "/b102.jpg"
+    },
+    {
+      "id": 103,
+      "media_type": "movie",
+      "title": "Film C",
+      "release_date": "2020-01-01",
+      "vote_average": 8.1,
+      "vote_count": 50,
+      "poster_path": "/p103.jpg"
+    },
+    {
+      "id": 101,
+      "media_type": "movie",
+      "title": "Film A Duplicate",
+      "release_date": "2010-01-01",
+      "vote_average": 7.0,
+      "vote_count": 100
+    }
+  ],
+  "crew": [
+    {
+      "id": 104,
+      "media_type": "movie",
+      "title": "Directed One",
+      "job": "Director",
+      "release_date": "2018-01-01",
+      "vote_average": 6.0,
+      "vote_count": 200
+    },
+    {
+      "id": 105,
+      "media_type": "movie",
+      "title": "Directed Two",
+      "job": "director",
+      "release_date": "2021-01-01",
+      "vote_average": 9.0,
+      "vote_count": 10
+    },
+    {
+      "id": 106,
+      "media_type": "movie",
+      "title": "Produced",
+      "job": "Producer",
+      "release_date": "2019-01-01"
+    },
+    {
+      "id": 102,
+      "media_type": "tv",
+      "name": "Show B",
+      "job": "Director",
+      "first_air_date": "2015-05-05",
+      "vote_average": 8.1,
+      "vote_count": 50
+    }
+  ]
+}
