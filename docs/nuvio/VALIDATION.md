@@ -41,6 +41,27 @@ Focused host evidence for these slices (no `make check` run for the whole slice 
   all good. Quantitative TV-only metrics (trailer fallback latency, mid-film `MemAvailable`)
   remain unmeasured.
 
+### Nuvio collections viewer slices (2026-12-22)
+
+Design record: `docs/nuvio/COLLECTIONS.md`. Slices 1–5 are committed on the working branch; slice
+7 (hero video) is deferred by the owner and slice 6 awaits the owner's Trakt client id. `make check`
+has not been run for the slice series.
+
+- Host scenes pass on the sealed `nuviolive` simulator (1/1 PASS each): `fork-collections-folder`,
+  `fork-collections-rows`, `fork-collections-item-detail`, `fork-collections-focus-art`,
+  `fork-collections-tmdb`, `fork-collections-tmdb-detail`.
+- Slice 5 focused unit filters: `plx_stremio collections` 16/16, `plx_stremio addons_tmdb` 15/15,
+  `plx_pmsshim shim_collections` 13/13, account-prefs test 1/1; `make check-nodef` passed after
+  the slice 5 Rust edits.
+- Slice 4 device evidence (debug install, release-profile
+  `make FLAVOR=debug ARM_PROFILE=release deploy`; `arm_profile_guard.py --flavor debug` reports
+  `release`): six 1920x1080 panel captures with `home.shelf.1.card.0` focused show the four-frame
+  focus GIF animating while the unfocused card holds its static cover; focusing
+  `home.shelf.1.card.1` shows the lifted, lit focus rim; `bench collections-focus` PASS (`loop
+  samples=56, median=58, robust_min=53`, `fps median=54` reported, walk legs worst 26.4/32.5 ms;
+  report-only, no ceiling declared). Exact commands and regression signature: `TV-LOOP.md` and
+  `COLLECTIONS.md` §8.
+
 ### Agent host loop (2026-11-26, uncommitted)
 
 `plxnative-nuviolive` was exercised on the Linux host with `sim-nuvio-linux`: three public addon

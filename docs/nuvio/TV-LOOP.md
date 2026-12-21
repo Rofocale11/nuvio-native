@@ -269,6 +269,62 @@ PASS from a release-profile binary with enough heartbeat samples. `expect` and `
 when you add a TV-only check, record its exact command, pass evidence and regression signature in
 this file or in that file's `doc` block instead of leaving it to memory.
 
+### Recorded TV check — collection folder cards (2026-12-22)
+
+Owner-approved release-profile debug run on the set (`com.nuvionative.app.debug`, webOS 10.3.1),
+covering slice 4 of `COLLECTIONS.md` (§8 has the full pixel evidence). Stage the fixture on the set
+and deploy the owner-approved release-profile debug build:
+
+```sh
+tools/tv-ssh ssh tv 'mkdir -p /tmp/com.nuvionative.app.debug'
+tools/tv-ssh scp tests/fixtures/nuvio-collections-sim.json \
+  tv:/tmp/com.nuvionative.app.debug/nuvio-collections-sim.json
+make FLAVOR=debug ARM_PROFILE=release
+make FLAVOR=debug ARM_PROFILE=release deploy    # owner-approved
+python3 tools/arm_profile_guard.py --flavor debug   # binary profile: release
+```
+
+Focus capture (one interactive session, under the TV lock):
+
+```sh
+python3 tools/nuvio-tv.py start \
+  --trigger nuviocollections=/tmp/com.nuvionative.app.debug/nuvio-collections-sim.json
+tools/tv-session.sh focus --flavor debug home.shelf.1.card.0
+tools/tv-ssh ssh -tt tv 'mkdir -p /tmp/capture; for i in 1 2 3 4 5 6; do \
+  luna-send -n 1 luna://com.webos.service.capture/executeOneShot \
+  "{\"path\":\"/tmp/capture/gif-$i.png\",\"method\":\"DISPLAY\",\"width\":1920,\"height\":1080,\"format\":\"PNG\"}" >/dev/null; \
+  sleep 0.12; done'
+for i in 1 2 3 4 5 6; do tools/tv-ssh scp tv:/tmp/capture/gif-$i.png ./gif-$i.png; done
+tools/tv-ssh ssh tv 'rm -f /tmp/capture/gif-*.png'
+tools/tv-session.sh focus --flavor debug home.shelf.1.card.1   # capture again for the focus rim
+python3 tools/nuvio-tv.py stop
+```
+
+FPS walk (report-only scene in `tests/nuvio-tv-collections-scenes.json`; no floor declared):
+
+```sh
+python3 tools/nuvio-tv.py --scenes tests/nuvio-tv-collections-scenes.json \
+  --runtime /tmp/opencode/tv-slice4-bench bench --scene collections-focus \
+  --shot collections-focus --timeout 180
+```
+
+**Pass evidence (recorded run):** `nuvio: dev collections seeded 2 collection(s) for profile 1`;
+`state` reachable with `home.shelf.1.card.0` focused; six panel frames sampled the card centre
+through four distinct colours and back while the unfocused card kept its static cover; the focused
+fallback card's rim brightened; and the bench printed `bench collections-focus PASS — route=home
+loop samples=56, median=58, robust_min=53, drift=+2.8 | fps median=54 (reported, not gated) |
+worstframe n=61, max=118.2ms | FRAMEDROP lines=40, worst=118.2ms | down: worst=26.4ms, drops=2,
+peak=26.4ms, up: worst=32.5ms, drops=8, peak=32.5ms`, with the 118.2 ms sample at boot before the
+walk. `collections-focus` declares no ceiling, so this is a report-only pass, not a smoothness
+verdict.
+
+**Regression signature:** the focused folder card stays frozen on its static cover (GIF decode or
+shim art route broken), has no brightened/lifted rim compared with `home.shelf.1.card.1` focused,
+or `home.shelf.1.card.*`/`home.shelf.2.card.0` disappears from `state`; `nuvio: dev collections
+seeded 2 collection(s)` missing from the log; or the bench exits nonzero on its live proofs/route
+samples. A deployed profile of `tvdev` refuses the `arm_profile_guard` check and is not timing
+evidence.
+
 ## Limits and troubleshooting
 
 - `--media`, `--host-engine`, `--keep` and `--bin` are host-only and are not accepted.

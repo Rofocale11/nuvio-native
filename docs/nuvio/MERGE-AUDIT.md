@@ -1540,6 +1540,15 @@ bounded focus-GIF decoder/cache on the poster worker, and strict collections imp
   `gif` feature's `color_quant`, `gif`, `weezl` dependencies used by `image` for focus GIFs.
 - Fork-only fixtures/scenes: `tests/fixtures/nuvio-collections-sim.json` gains data-URL art/GIF
   cases and `tests/nuvio-fork-scenes.json` adds the `fork-collections-focus-art` host scene.
+- TV verification (2026-12-22, owner-approved `make FLAVOR=debug ARM_PROFILE=release deploy` on
+  `com.nuvionative.app.debug`): six panel captures show the four-frame focus GIF cycling on a
+  focused Home folder card while the unfocused card keeps its static cover; the focused square
+  card is lifted with a lit rim; the D-pad reaches the collection shelves; and
+  `bench collections-focus` PASS is report-only on route `home` (`loop robust_min=53`, `fps
+  median=54`, walk legs worst 26.4/32.5 ms). Runbook and evidence: `docs/nuvio/TV-LOOP.md` and
+  `docs/nuvio/COLLECTIONS.md` §8; scene in `tests/nuvio-tv-collections-scenes.json`.
+- Owner deferral (2026-12-22): slice 7 (hero video) is not being implemented now; `heroVideoUrl`
+  stays stored only and the hero keeps static art (`docs/nuvio/COLLECTIONS.md` §§6, 8, 9).
 
 ## Post-merge fork work: Nuvio collection TMDB provider (slice 5)
 

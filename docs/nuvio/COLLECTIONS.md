@@ -389,6 +389,9 @@ Home or folder-page critical path.
   hero art underneath and on any failure. If the TV cannot composite a hero surface without
   disturbing the UI plane or its frame budget, that spike's result decides the alternative (e.g. a
   bounded preview session); it is not silently dropped.
+  **Deferred (owner, 2026-12-22):** slice 7 is not being implemented now. `heroVideoUrl` is still
+  stored and round-tripped as a collection field, but there is no hero-video preview surface and no
+  slice-7 spike; the hero keeps its static art until the owner reopens the slice (§8, §9).
 - **Emoji.** The bundled monochrome Noto Emoji face (`pkg/appfont-emoji.ttf`, astral mirroring in
   `base/src/fontcov.rs`) draws the cover emoji set; monochrome is the settled choice (§9). NuvioSmart
   draws colour emoji in its DOM; a colour glyph atlas is explicitly out of scope.
@@ -424,6 +427,11 @@ Owner-set ship order (§9): **Milestone A — viewer** (slices 1–7), then **Mi
 evidence; `make check` runs once when the owner asks to push, and the ARM cross-build plus
 `make check-nodef` follow the repo rules.
 
+Evidence status (2026-12-22): slices 1–5 are landed (`7c53006fa`, `ab810c043`, `afa213270`,
+`9fb386ae8`, `2a74121f6`); slice 7 is deferred by the owner (below); slices 6, 8 and 9 remain
+open. `make check` has not run for the slice series yet; focused unit tests and host/TV evidence
+are recorded per slice.
+
 1. **Model, sync, storage (pure + store).** `plx_stremio::collections` normaliser with fixture tests
    over the three real packs; RPC request/response tests in `nuvio`; redb row round-trip, deflate
    migration, missing-profile, delete cleanup. Exit: host unit tests green.
@@ -437,21 +445,61 @@ evidence; `make check` runs once when the owner asks to push, and the ARM cross-
 4. **Folder card parity and motion.** Shapes, art precedence, emoji/logo/hide title, glow, animated
    focus GIF; hero candidate inclusion; image cache busting/revalidation. Exit: host tests plus TV
    capture of focus GIF/glow and an FPS walk on the real set (GIF decode cannot be proven on the
-   host alone).
+   host alone). **Landed (`9fb386ae8`); TV evidence recorded below.**
 5. **TMDB provider.** Endpoints, sort/filter mapping, search/import metadata, mapping to synthetic
    keys and Detail/Play. Exit: resolver unit tests with recorded TMDB responses and a TMDB-only
-   pack scene (mali-king subset) in the host loop.
+   pack scene (mali-king subset) in the host loop. **Landed (`2a74121f6`); evidence in
+   `TMDB.md`.**
 6. **Trakt provider.** Public-list client and mapping, error states; needs the owner-supplied
    Trakt client id (kept outside tracked files). Exit: unit tests over recorded list payloads and
    a Trakt-source scene.
 7. **Hero video feasibility spike and implementation.** Run the TV spike once slice 4's hero card
    exists; record frame/memory evidence and choose the surface; then implement muted looping hero
-   video with static fallback. Gates Milestone A sign-off.
+   video with static fallback. Gates Milestone A sign-off. **Deferred by the owner on 2026-12-22;
+   not implemented.**
 8. **Manager, editor, import/export, push outbox (Milestone B).** Manager and editor screens with
    all fields and pickers, validation, save/rollback/outbox, JSON import/export. Exit: screen/form
    tests, mock account push/pull tests, sim scenes. No real-account writes in tests.
 9. **Final parity audit.** Close the matrix in §2 entry by entry with host/sim/TV evidence; update
    `FEATURE.md`, `VALIDATION.md` and this document.
+
+### Recorded device evidence — slice 4 (2026-12-22)
+
+Owner-approved debug-install run on the physical set (`com.nuvionative.app.debug`, webOS 10.3.1):
+`make FLAVOR=debug ARM_PROFILE=release` then
+`make FLAVOR=debug ARM_PROFILE=release deploy`; `python3 tools/arm_profile_guard.py --flavor debug`
+reports `binary profile: release`. The fixture was staged at
+`/tmp/com.nuvionative.app.debug/nuvio-collections-sim.json` and the interactive session booted
+with `--trigger nuviocollections=<that path>` (`start` claimed the TV lock and released it on
+`stop`). Exact commands and the scene definition are in `TV-LOOP.md` and
+`tests/nuvio-tv-collections-scenes.json`.
+
+- **Boot and a11y:** `route=home`, `nuvio: dev collections seeded 2 collection(s) for profile 1`;
+  `state` listed `home.shelf.1.card.0` `Movies — Local Collection` and `home.shelf.1.card.1`
+  `Fallback Tile — Local Collection`, with the `ROWS` folder shelf on `home.shelf.2.card.0`.
+  D-pad travel from the hero through Continue Watching to `home.shelf.1.card.0`, then down to
+  `home.shelf.2.card.0` and down again to a normal shelf card, worked on the same boot.
+- **Focus GIF:** focusing `home.shelf.1.card.0` and taking six 1920x1080 panel captures
+  (`com.webos.service.capture/executeOneShot`) about 120 ms apart, the card centre pixel walked
+  srgb(90,50,90) → (110,40,75) → (50,70,120) → (70,60,105) → (90,50,90) → (50,70,120), the four
+  frames of the fixture GIF looping on the TV. With focus moved to the next card, the same
+  unfocused card showed its static cover at srgb(101,105,174).
+- **Focus glow/rise:** comparing the same shelf with card 0 focused vs card 1 focused, the focused
+  `SQUARE` card 1 is lifted/enlarged and its rim is lit — left-edge pixel srgb(67,127,127) focused
+  vs srgb(36,36,38) in the unfocused capture. Both fixture collections set `focusGlowEnabled: true`.
+- **FPS walk:** `bench collections-focus PASS` — route `home`, `loop samples=56, median=58,
+  robust_min=53, drift=+2.8`, `fps median=54` (reported, not gated), `worstframe n=61, max=118.2ms`
+  and `FRAMEDROP lines=40, worst=118.2ms`; the 118.2 ms sample is the boot/first-mount transient
+  before the walk. The two walk legs reported `worst=26.4ms, drops=2, peak=26.4ms` and
+  `worst=32.5ms, drops=8, peak=32.5ms`. The scene declares no floor yet (report-only until a
+  release baseline); the log is `/tmp/opencode/tv-slice4-bench/bench-collections-focus.log`.
+- **Not claimed:** the debug install only, one set/firmware, one walk; no stable-install, hero
+  video or other-firmware claim. Panel captures and the scene log are local evidence, not tracked
+  binaries.
+
+**Hero video deferred (2026-12-22).** The owner deferred slice 7 for now; `heroVideoUrl` remains
+stored only, and the static hero art path stands. Milestone A sign-off is therefore incomplete
+until slice 7 is reopened or the owner closes it in the final audit.
 
 Verification notes: host scenes run through `tools/nuvio-sim.py` (`SIM-LOOP.md`); device evidence
 for GIF/video/glow/frame pacing goes through the TV loop and `profile-tv` under the TV lock;
@@ -468,13 +516,17 @@ The owner chose these before implementation; they are not reopened without a new
   DOM home is out of scope and would be a separate project.
 - **Ship order**: viewer first, then editor. Milestone A is slices 1–7 (Home rows, folder pages,
   sources, hero video); Milestone B is slice 8 (manager + editor); the full editor remains required
-  for parity and is delivered before the feature is called complete (slice 9 audit).
+  for parity and is delivered before the feature is called complete (slice 9 audit). Update
+  (2026-12-22): slice 7 (hero video) is deferred for now; the rest of the sequence continues.
 - **Editor requirement**: full manager + editor — browse, create, edit, reorder, delete,
   folders, sources, all pickers and presentation fields, validation, JSON import/export, push
   outbox — not a read-only viewer-only feature.
-- **Hero video**: included. A TV feasibility spike runs before its implementation is committed
-  (slice 7) and produces the frame/memory evidence; the fallback is static hero art if no viable
-  surface exists. It is not dropped silently.
+- **Hero video**: included in the original scope. A TV feasibility spike runs before its
+  implementation is committed (slice 7) and produces the frame/memory evidence; the fallback is
+  static hero art if no viable surface exists. It is not dropped silently. **Update (2026-12-22):**
+  the owner deferred slice 7 for now ("not important for now, defer it"); no hero-video spike or
+  implementation runs in this series. `heroVideoUrl` remains stored and statically ignored; slice
+  9 lists it as an open gap unless the owner reopens it.
 - **Emoji style**: monochrome bundled Noto Emoji (`pkg/appfont-emoji.ttf`); a colour emoji atlas is
   out of scope.
 - **Trakt sources**: public lists only, with a Trakt client id the owner provides privately when

@@ -1,0 +1,35 @@
+{
+  "scenes": [
+    {
+      "name": "collections-focus",
+      "screen": "home",
+      "route": "home",
+      "settle_s": 10,
+      "run_s": 8,
+      "warmup_s": 5,
+      "framedrop": 22,
+      "key_gap": 0.5,
+      "pause_after": 2,
+      "pause_s": 3,
+      "keys": [
+        "down",
+        "down",
+        "right",
+        "left",
+        "down",
+        "down",
+        "up",
+        "up",
+        "down",
+        "up"
+      ],
+      "triggers": [
+        "nuviocollections=/tmp/com.nuvionative.app.debug/nuvio-collections-sim.json"
+      ],
+      "expect": [
+        "nuvio: dev collections seeded 2 collection(s)"
+      ],
+      "note": "TV-only fork check: Home folder cards (focused focus GIF/glow, fallback tile, ROWS shelf) are walked with a 3 s dwell on the animated folder card; numbers are reported on the release-profile debug build. Stage tests/fixtures/nuvio-collections-sim.json at the runtime path named in triggers before booting. No floor is declared: this scene reports numbers until an owner-approved release baseline exists."
+    }
+  ]
+}
