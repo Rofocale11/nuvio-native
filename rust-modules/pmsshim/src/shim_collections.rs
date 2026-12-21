@@ -1,17 +1,25 @@
-//! Nuvio collections storage: one deflated row per profile slot in the one redb file.
+//! Nuvio collections: durable per-profile documents, account pull/push workers, the addon source
+//! resolver cache and the `/nuvio/collections` HTTP routes.
 //!
 //! The document is user content, not a cache: rows survive budget shedding and are removed when
 //! the profile is deleted or local data is erased. A legacy plain-JSON row (from before the
-//! deflate envelope) is still readable and is repacked on first read. The HTTP routes, sync
-//! workers and source resolvers live beside this module as later slices grow it.
+//! deflate envelope) is still readable and is repacked on first read.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use plx_nuvio_store::{Store, Table};
-use plx_stremio::collections::{self, Collection};
+use plx_stremio::collections::{self, Collection, CollectionFolder, CollectionSource};
+use plx_stremio::model::MetaPreview;
+use serde_json::{json, Value};
+
+use crate::shim_http::{pct_encode, Request, Response};
+use crate::shim_pms::Shim;
 
 /// Envelope format byte. `0x01` is a zlib-compressed canonical collections JSON document.
 /// Anything else is either legacy plain JSON (leading whitespace, `[` or `{`) or unreadable.
@@ -126,11 +134,1106 @@ pub fn delete_collections(store: &Store, profile: u32) -> Result<(), String> {
     store.remove(Table::NuvioCollections, &collections_key(profile))
 }
 
+
+/// How long a source page counts as fresh. Past this age the cached answer is still served while
+/// a background worker revalidates it (stale-while-revalidate), matching `CatalogCache`.
+pub const SOURCE_TTL: Duration = Duration::from_secs(15 * 60);
+const SOURCE_DURABLE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// How long a successful account collections pull stays useful for passive relaunches.
+const PULL_TTL_SECS: i64 = 15 * 60;
+/// Official push debounce for local collection edits.
+const PUSH_DEBOUNCE: Duration = Duration::from_millis(500);
+const OUTBOX_BACKOFF_BASE_MS: i64 = 60_000;
+const OUTBOX_BACKOFF_CEILING_MS: i64 = 30 * 60 * 1000;
+/// In-memory source-page window; past it the oldest entry is dropped, durable rows remain.
+const CACHED_SOURCE_ENTRIES: usize = 256;
+
+/// One cached source page. `at` travels with the durable row so a restart keeps the age honest.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SourcePage {
+    pub items: Vec<MetaPreview>,
+    pub has_more: bool,
+    pub next_skip: u32,
+    pub skip_step: u32,
+    pub supports_skip: bool,
+    pub at: i64,
+    pub label: String,
+}
+
+/// Durable marker for one profile's pending collections push.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CollectionsOutbox {
+    pub pending: bool,
+    pub attempts: u32,
+    pub next_attempt_ms: i64,
+    pub revision: u64,
+}
+
+#[derive(Default)]
+struct ProfileCollections {
+    collections: Vec<Collection>,
+    loaded: bool,
+    revision: u64,
+    generation: u64,
+    pulling: bool,
+}
+
+#[derive(Default)]
+struct Inner {
+    profiles: HashMap<u32, ProfileCollections>,
+    pages: HashMap<String, (u64, SourcePage)>,
+    next_seq: u64,
+    push_seq: HashMap<u32, u64>,
+    refreshing: HashSet<String>,
+}
+
+/// Per-shim collections service state (in-memory documents, source-page cache, push sequences).
+/// The durable documents and cache rows live in the injected redb store.
+pub struct CollectionsState {
+    store: Option<Arc<Store>>,
+    inner: Mutex<Inner>,
+    /// Serialises durable mutation sequences (local save vs pull apply) so memory and redb can
+    /// never disagree about which document won.
+    io_lock: Mutex<()>,
+}
+
+impl CollectionsState {
+    pub fn open(store: Option<Arc<Store>>) -> CollectionsState {
+        CollectionsState { store, inner: Mutex::new(Inner::default()), io_lock: Mutex::new(()) }
+    }
+
+    fn cache_get(&self, key: &str) -> Option<SourcePage> {
+        {
+            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, page)) = g.pages.get(key) {
+                return Some(page.clone());
+            }
+        }
+        let store = self.store.as_deref()?;
+        let bytes = store.cache_get(plx_nuvio_store::NuvioCache::CollectionPages, key)?;
+        let page: SourcePage = serde_json::from_slice(&bytes).ok()?;
+        self.cache_insert(key.to_string(), page.clone());
+        Some(page)
+    }
+
+    fn cache_put(&self, key: &str, page: SourcePage) {
+        if let Ok(bytes) = serde_json::to_vec(&page) {
+            if let Some(store) = self.store.as_deref() {
+                let _ = store.cache_put(
+                    plx_nuvio_store::NuvioCache::CollectionPages,
+                    key,
+                    SOURCE_DURABLE_TTL,
+                    &bytes,
+                );
+            }
+        }
+        self.cache_insert(key.to_string(), page);
+    }
+
+    fn cache_insert(&self, key: String, page: SourcePage) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.pages.contains_key(&key) && g.pages.len() >= CACHED_SOURCE_ENTRIES {
+            if let Some(oldest) =
+                g.pages.iter().min_by_key(|(_, (seq, _))| *seq).map(|(k, _)| k.clone())
+            {
+                g.pages.remove(&oldest);
+            }
+        }
+        let seq = g.next_seq;
+        g.next_seq += 1;
+        g.pages.insert(key, (seq, page));
+    }
+
+    fn remove_cached_prefix(&self, prefix: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.pages.retain(|key, _| !key.starts_with(prefix));
+        g.refreshing.retain(|key| !key.starts_with(prefix));
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn outbox_key(profile: u32) -> String {
+    format!("profile_collections_outbox:{profile}")
+}
+
+fn pull_stamp_key(profile: u32) -> String {
+    format!("account_collections_pulled_at:{profile}")
+}
+
+/// Exponential push retry delay: one minute, doubling, capped at thirty minutes.
+pub fn push_backoff_ms(attempts: u32) -> i64 {
+    let shift = attempts.saturating_sub(1).min(10);
+    OUTBOX_BACKOFF_BASE_MS
+        .saturating_mul(1i64 << shift)
+        .min(OUTBOX_BACKOFF_CEILING_MS)
+}
+
+fn read_outbox(store: &Store, profile: u32) -> Option<CollectionsOutbox> {
+    store
+        .get(Table::InstallPrefs, &outbox_key(profile))
+        .and_then(|bytes| serde_json::from_slice::<CollectionsOutbox>(&bytes).ok())
+}
+
+fn write_outbox(store: &Store, profile: u32, record: &CollectionsOutbox) -> Result<(), String> {
+    let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+    store.put(Table::InstallPrefs, &outbox_key(profile), &bytes)
+}
+
+fn write_pull_stamp(store: Option<&Store>, profile: u32, at: i64) {
+    if let Some(store) = store {
+        let _ = store.put(Table::InstallPrefs, &pull_stamp_key(profile), at.to_string().as_bytes());
+    }
+}
+
+fn read_pull_stamp(store: Option<&Store>, profile: u32) -> Option<i64> {
+    store?
+        .get(Table::InstallPrefs, &pull_stamp_key(profile))
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| s.parse::<i64>().ok())
+}
+
+fn safe_account_error(error: &plx_stremio::model::Error) -> String {
+    match error {
+        plx_stremio::model::Error::Network => "network error".into(),
+        plx_stremio::model::Error::Status(code) => format!("status {code}"),
+        plx_stremio::model::Error::Parse(_) => "invalid response".into(),
+        plx_stremio::model::Error::NoAddon => "not available".into(),
+    }
+}
+
+/// One profile's in-memory collections, loading the durable row on first access.
+pub fn collections_for_profile(shim: &Shim, profile: u32) -> Vec<Collection> {
+    if profile == 0 {
+        return Vec::new();
+    }
+    {
+        let inner = shim.collections.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = inner.profiles.get(&profile).filter(|entry| entry.loaded) {
+            return entry.collections.clone();
+        }
+    }
+    let loaded = match shim.store() {
+        Some(store) => match load_collections(store, profile) {
+            Ok(Some(docs)) => docs,
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                plx_base::eventlog::log(&format!(
+                    "nuvio collections: durable row for profile {profile} could not be read: {error}"
+                ));
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    let mut inner = shim.collections.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = inner.profiles.entry(profile).or_default();
+    if !entry.loaded {
+        entry.loaded = true;
+        entry.collections = loaded;
+    }
+    entry.collections.clone()
+}
+
+fn profile_snapshot(shim: &Shim, profile: u32) -> (Vec<Collection>, u64, u64) {
+    collections_for_profile(shim, profile);
+    let inner = shim.collections.inner.lock().unwrap_or_else(|e| e.into_inner());
+    match inner.profiles.get(&profile) {
+        Some(entry) => (entry.collections.clone(), entry.revision, entry.generation),
+        None => (Vec::new(), 0, 0),
+    }
+}
+
+/// The stable Home prefs key for a collection row.
+pub fn collection_home_key(collection_id: &str) -> String {
+    format!("collection_{collection_id}")
+}
+
+/// Active-profile collection rows that Settings > Home catalogues lists alongside addon
+/// catalogues: `(key, title, addon label)` for non-empty collections.
+pub fn home_collection_rows(shim: &Shim, profile: u32) -> Vec<(String, String, String)> {
+    collections_for_profile(shim, profile)
+        .into_iter()
+        .filter(|collection| !collection.folders.is_empty())
+        .map(|collection| {
+            (collection_home_key(&collection.id), collection.title, "Collections".to_string())
+        })
+        .collect()
+}
+
+// ---- account sync workers ---------------------------------------------------------------------
+
+/// Install a profile's collections on load/switch and run the background outbox drain + pull.
+pub fn profile_loaded(shim: &Arc<Shim>, profile: u32) {
+    let _ = collections_for_profile(shim, profile);
+    if shim.is_synthetic() || !shim.account.signed_in() {
+        return;
+    }
+    let me = shim.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pmsshim-collections".into())
+        .spawn(move || {
+            let _guard = me.worker_guard();
+            drain_outbox(&me, profile);
+            pull_profile(&me, profile, false);
+        });
+    if spawned.is_err() {
+        plx_base::eventlog::log("nuvio collections: profile worker spawn refused");
+    }
+}
+
+/// Foreground revalidation: replay a due outbox op, then force a pull so edits made on another
+/// device land without waiting out the passive pull window.
+pub fn foreground(shim: &Arc<Shim>) {
+    if shim.is_synthetic() || !shim.account.signed_in() {
+        return;
+    }
+    let profile = shim.account.active_index();
+    let _ = collections_for_profile(shim, profile);
+    let me = shim.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pmsshim-collections-fg".into())
+        .spawn(move || {
+            let _guard = me.worker_guard();
+            drain_outbox(&me, profile);
+            pull_profile(&me, profile, true);
+        });
+    if spawned.is_err() {
+        plx_base::eventlog::log("nuvio collections: foreground worker spawn refused");
+    }
+}
+
+/// Persist a local edit with write + read-back verification, update the profile's in-memory
+/// revision, record the durable push outbox and schedule the debounced push.
+pub fn save_local(
+    shim: &Arc<Shim>,
+    profile: u32,
+    docs: Vec<Collection>,
+) -> Result<(), String> {
+    if profile == 0 {
+        return Err("invalid collections profile".into());
+    }
+    let _io = shim.collections.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(store) = shim.store() {
+        save_collections(store, profile, &docs)?;
+    }
+    let revision = {
+        let mut inner = shim.collections.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = inner.profiles.entry(profile).or_default();
+        entry.loaded = true;
+        entry.collections = docs;
+        entry.revision += 1;
+        entry.generation += 1;
+        entry.revision
+    };
+    if let Some(store) = shim.store() {
+        let record = CollectionsOutbox {
+            pending: true,
+            attempts: 0,
+            next_attempt_ms: 0,
+            revision,
+        };
+        if let Err(error) = write_outbox(store, profile, &record) {
+            plx_base::eventlog::log(&format!(
+                "nuvio collections: outbox write failed for profile {profile}: {error}"
+            ));
+        }
+    }
+    drop(_io);
+    shim.bump_content();
+    shim.notify_collections_changed();
+    if !shim.is_synthetic() && shim.account.signed_in() {
+        schedule_debounced_push(shim, profile);
+    }
+    Ok(())
+}
+
+fn schedule_debounced_push(shim: &Arc<Shim>, profile: u32) {
+    let token = {
+        let mut inner = shim.collections.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = inner.push_seq.entry(profile).or_insert(0);
+        *seq += 1;
+        *seq
+    };
+    let me = shim.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pmsshim-collections-push".into())
+        .spawn(move || {
+            let _guard = me.worker_guard();
+            std::thread::sleep(PUSH_DEBOUNCE);
+            let current = {
+                let inner = me.collections.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.push_seq.get(&profile).copied() == Some(token)
+            };
+            if current {
+                let _ = do_push(&me, profile);
+            }
+        });
+    if spawned.is_err() {
+        plx_base::eventlog::log("nuvio collections: push worker spawn refused");
+    }
+}
+
+fn drain_outbox(shim: &Arc<Shim>, profile: u32) -> bool {
+    if shim.is_synthetic() || !shim.account.signed_in() {
+        return false;
+    }
+    let Some(store) = shim.store() else { return false };
+    let Some(record) = read_outbox(store, profile) else { return false };
+    if !record.pending || now_ms() < record.next_attempt_ms {
+        return false;
+    }
+    do_push(shim, profile)
+}
+
+fn clear_outbox_after_success(store: &Store, profile: u32, pushed_revision: u64) {
+    let newer = read_outbox(store, profile).is_some_and(|record| record.revision > pushed_revision);
+    if !newer {
+        if let Err(error) = store.remove(Table::InstallPrefs, &outbox_key(profile)) {
+            plx_base::eventlog::log(&format!(
+                "nuvio collections: outbox clear failed for profile {profile}: {error}"
+            ));
+        }
+    }
+}
+
+fn record_push_failure(store: &Store, profile: u32, revision: u64, now_ms: i64) {
+    let mut record = read_outbox(store, profile).unwrap_or(CollectionsOutbox {
+        pending: true,
+        attempts: 0,
+        next_attempt_ms: 0,
+        revision,
+    });
+    record.pending = true;
+    record.attempts = record.attempts.saturating_add(1);
+    record.next_attempt_ms = now_ms.saturating_add(push_backoff_ms(record.attempts));
+    record.revision = record.revision.max(revision);
+    if let Err(write_error) = write_outbox(store, profile, &record) {
+        plx_base::eventlog::log(&format!(
+            "nuvio collections: outbox update failed for profile {profile}: {write_error}"
+        ));
+    }
+}
+
+fn do_push(shim: &Arc<Shim>, profile: u32) -> bool {
+    if shim.is_synthetic() || !shim.account.signed_in() {
+        return false;
+    }
+    let Some(session) = shim.account.session() else { return false };
+    let store = shim.store();
+    if let Some(store) = store {
+        if !read_outbox(store, profile).is_some_and(|record| record.pending) {
+            return false;
+        }
+    }
+    let (docs, revision, _) = profile_snapshot(shim, profile);
+    match plx_stremio::nuvio::push_collections(&session, &profile.to_string(), &docs) {
+        Ok(()) => {
+            if let Some(store) = store {
+                clear_outbox_after_success(store, profile, revision);
+            }
+            plx_base::eventlog::log(&format!("nuvio collections: push landed for profile {profile}"));
+            true
+        }
+        Err(error) => {
+            if let Some(store) = store {
+                record_push_failure(store, profile, revision, now_ms());
+            }
+            plx_base::eventlog::log(&format!(
+                "nuvio collections: push failed for profile {profile}: {}",
+                safe_account_error(&error)
+            ));
+            false
+        }
+    }
+}
+
+fn pull_profile(shim: &Arc<Shim>, profile: u32, force: bool) -> bool {
+    if shim.is_synthetic() || !shim.account.signed_in() {
+        return false;
+    }
+    let Some(session) = shim.account.session() else { return false };
+    let _ = collections_for_profile(shim, profile);
+    {
+        let mut inner = shim.collections.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = inner.profiles.entry(profile).or_default();
+        if entry.pulling {
+            return false;
+        }
+        entry.pulling = true;
+    }
+    let result = pull_profile_inner(shim, profile, force, &session);
+    {
+        let mut inner = shim.collections.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = inner.profiles.get_mut(&profile) {
+            entry.pulling = false;
+        }
+    }
+    result
+}
+
+fn pull_profile_inner(
+    shim: &Arc<Shim>,
+    profile: u32,
+    force: bool,
+    session: &plx_stremio::nuvio::Session,
+) -> bool {
+    let store = shim.store();
+    let now = crate::shim_store::now_secs();
+    let last = read_pull_stamp(store, profile);
+    if !force && last.is_some_and(|at| now.saturating_sub(at) < PULL_TTL_SECS) {
+        return false;
+    }
+    if store.is_some_and(|store| read_outbox(store, profile).is_some_and(|record| record.pending)) {
+        // Local edits are still in flight: never apply a remote document over them.
+        return false;
+    }
+    let (_, _, generation) = profile_snapshot(shim, profile);
+    let remote = match plx_stremio::nuvio::pull_collections(session, &profile.to_string()) {
+        Ok(Some(remote)) => remote,
+        Ok(None) => {
+            write_pull_stamp(store, profile, now);
+            return false;
+        }
+        Err(error) => {
+            plx_base::eventlog::log(&format!(
+                "nuvio collections: pull failed for profile {profile}: {}",
+                safe_account_error(&error)
+            ));
+            return false;
+        }
+    };
+    let local = collections_for_profile(shim, profile);
+    if remote.is_empty() && !local.is_empty() {
+        // Empty remote never wipes a non-empty local set.
+        write_pull_stamp(store, profile, now);
+        return false;
+    }
+    if remote == local {
+        write_pull_stamp(store, profile, now);
+        return false;
+    }
+    let _io = shim.collections.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let still_current = {
+        let inner = shim.collections.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.profiles.get(&profile).is_none_or(|entry| entry.generation == generation)
+    };
+    let pending = store
+        .and_then(|store| read_outbox(store, profile))
+        .is_some_and(|record| record.pending);
+    if !still_current || pending {
+        return false;
+    }
+    if let Some(store) = store {
+        if let Err(error) = save_collections(store, profile, &remote) {
+            plx_base::eventlog::log(&format!(
+                "nuvio collections: pulled document could not be saved for profile {profile}: {error}"
+            ));
+            return false;
+        }
+    }
+    {
+        let mut inner = shim.collections.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = inner.profiles.entry(profile).or_default();
+        entry.loaded = true;
+        entry.collections = remote.clone();
+        entry.revision += 1;
+        entry.generation += 1;
+    }
+    write_pull_stamp(store, profile, now);
+    drop(_io);
+    shim.bump_content();
+    shim.notify_collections_changed();
+    plx_base::eventlog::log(&format!(
+        "nuvio collections: pulled {} collection(s) for profile {profile}",
+        remote.len()
+    ));
+    true
+}
+
+/// Drop one deleted profile's in-memory state, durable document, outbox, stamp and cached pages.
+pub fn forget_profile(shim: &Shim, profile: u32) {
+    {
+        let mut inner = shim.collections.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.profiles.remove(&profile);
+        inner.push_seq.remove(&profile);
+    }
+    let prefix = format!("{profile}\u{0}");
+    shim.collections.remove_cached_prefix(&prefix);
+    if let Some(store) = shim.store() {
+        let _ = delete_collections(store, profile);
+        let _ = store.remove(Table::InstallPrefs, &outbox_key(profile));
+        let _ = store.remove(Table::InstallPrefs, &pull_stamp_key(profile));
+        for (key, _) in store.list(Table::CollectionCache) {
+            if key.starts_with(&prefix) {
+                let _ = store.remove(Table::CollectionCache, &key);
+            }
+        }
+    }
+}
+
+// ---- source resolution, cache and folder paging ----------------------------------------------
+
+fn addon_fingerprint_key(shim: &Shim) -> String {
+    let fp = shim.addon_backend().addons_fingerprint();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for (url, enabled) in fp {
+        for byte in url.as_bytes().iter().chain(std::iter::once(&u8::from(enabled))) {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+/// Official tab label: addon catalog name (or source title/name/id fallbacks) plus ` · genre`.
+pub fn source_label(source: &CollectionSource, catalog_name: Option<&str>) -> String {
+    match source {
+        CollectionSource::Addon(addon) => {
+            let base = catalog_name
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .or_else(|| addon.catalog_name.as_deref().map(str::trim).filter(|name| !name.is_empty()))
+                .or_else(|| Some(addon.title.trim()).filter(|title| !title.is_empty()))
+                .or_else(|| Some(addon.catalog_id.trim()).filter(|id| !id.is_empty()))
+                .unwrap_or("Catalog");
+            match addon.genre.as_deref().map(str::trim).filter(|genre| !genre.is_empty()) {
+                Some(genre) => format!("{base} · {genre}"),
+                None => base.to_string(),
+            }
+        }
+        CollectionSource::Tmdb(tmdb) => {
+            if tmdb.title.trim().is_empty() {
+                tmdb.source_type.default_title().to_string()
+            } else {
+                tmdb.title.trim().to_string()
+            }
+        }
+        CollectionSource::Trakt(trakt) => {
+            if trakt.title.trim().is_empty() {
+                format!("List {}", trakt.trakt_list_id)
+            } else {
+                trakt.title.trim().to_string()
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SourceAnswer {
+    label: String,
+    page: Option<SourcePage>,
+    error: Option<String>,
+}
+
+fn fetch_source_uncached(
+    shim: &Shim,
+    source: &CollectionSource,
+    page: u32,
+) -> Result<SourcePage, (String, String)> {
+    match source {
+        CollectionSource::Addon(addon) => {
+            match shim.addon_backend().collection_addon_page(
+                &addon.addon_id,
+                addon.addon_base_url.as_deref(),
+                &addon.type_,
+                &addon.catalog_id,
+                addon.genre.as_deref(),
+                page,
+            ) {
+                Ok(resolved) => {
+                    let label = source_label(source, resolved.catalog_name.as_deref());
+                    let skip_step = if resolved.skip_step > 0 { resolved.skip_step } else { 100 };
+                    let skip = page.max(1).saturating_sub(1).saturating_mul(skip_step);
+                    let has_more = resolved.supports_skip && !resolved.items.is_empty();
+                    let next_skip = if has_more {
+                        skip.saturating_add(resolved.items.len() as u32)
+                    } else {
+                        skip
+                    };
+                    Ok(SourcePage {
+                        items: resolved.items,
+                        has_more,
+                        next_skip,
+                        skip_step,
+                        supports_skip: resolved.supports_skip,
+                        at: crate::shim_store::now_secs(),
+                        label,
+                    })
+                }
+                Err(error) => Err((source_label(source, None), error)),
+            }
+        }
+        CollectionSource::Tmdb(_) => {
+            Err((source_label(source, None), "TMDB source is not available".into()))
+        }
+        CollectionSource::Trakt(_) => {
+            Err((source_label(source, None), "Trakt source is not available".into()))
+        }
+    }
+}
+
+fn spawn_source_revalidate(
+    shim: &Arc<Shim>,
+    source: CollectionSource,
+    page: u32,
+    key: String,
+) {
+    {
+        let mut inner = shim.collections.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.refreshing.insert(key.clone()) {
+            return;
+        }
+    }
+    let me = shim.clone();
+    let worker_key = key.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pmsshim-collection-src".into())
+        .spawn(move || {
+            let _guard = me.worker_guard();
+            if let Ok(fresh) = fetch_source_uncached(&me, &source, page) {
+                me.collections.cache_put(&key, fresh);
+            }
+            let mut inner = me.collections.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.refreshing.remove(&key);
+        });
+    if spawned.is_err() {
+        let mut inner = shim.collections.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.refreshing.remove(&worker_key);
+    }
+}
+
+fn load_source_page(
+    shim: &Arc<Shim>,
+    profile: u32,
+    source: &CollectionSource,
+    page: u32,
+) -> SourceAnswer {
+    let key = collections::source_page_cache_key(
+        profile,
+        &addon_fingerprint_key(shim),
+        source,
+        page,
+    );
+    if let Some(cached) = shim.collections.cache_get(&key) {
+        let stale = crate::shim_store::now_secs().saturating_sub(cached.at)
+            >= SOURCE_TTL.as_secs() as i64;
+        if stale {
+            spawn_source_revalidate(shim, source.clone(), page, key);
+        }
+        return SourceAnswer { label: cached.label.clone(), page: Some(cached), error: None };
+    }
+    match fetch_source_uncached(shim, source, page) {
+        Ok(fresh) => {
+            let label = fresh.label.clone();
+            shim.collections.cache_put(&key, fresh.clone());
+            SourceAnswer { label, page: Some(fresh), error: None }
+        }
+        Err((label, error)) => SourceAnswer { label, page: None, error: Some(error) },
+    }
+}
+
+fn base_source_meta(index: usize, source: &CollectionSource) -> Value {
+    json!({
+        "index": index,
+        "provider": source.provider(),
+        "label": source_label(source, None),
+        "state": "idle",
+        "error": Value::Null,
+        "hasMore": false,
+        "supportsSkip": false,
+        "skipStep": 100,
+        "nextSkip": 0,
+        "itemCount": 0,
+        "page": 1,
+    })
+}
+
+fn apply_source_meta(
+    meta: &mut Value,
+    label: &str,
+    answer: &SourceAnswer,
+    page_number: u32,
+    item_count: usize,
+) {
+    let Some(object) = meta.as_object_mut() else { return };
+    object.insert("label".into(), json!(label));
+    object.insert("page".into(), json!(page_number));
+    object.insert("itemCount".into(), json!(item_count));
+    match &answer.page {
+        Some(page) => {
+            object.insert("state".into(), json!("ok"));
+            object.insert("error".into(), Value::Null);
+            object.insert("hasMore".into(), json!(page.has_more));
+            object.insert("supportsSkip".into(), json!(page.supports_skip));
+            object.insert("skipStep".into(), json!(page.skip_step));
+            object.insert("nextSkip".into(), json!(page.next_skip));
+        }
+        None => {
+            object.insert("state".into(), json!("error"));
+            object.insert(
+                "error".into(),
+                json!(answer.error.clone().unwrap_or_else(|| "Could not load source".into())),
+            );
+            object.insert("hasMore".into(), json!(false));
+            object.insert("supportsSkip".into(), json!(false));
+            object.insert("skipStep".into(), json!(100));
+            object.insert("nextSkip".into(), json!(0));
+        }
+    }
+}
+
+fn all_tab_enabled(collection: &Collection, folder: &CollectionFolder) -> bool {
+    collection.show_all_tab && folder.sources.len() >= 2
+}
+
+/// `GET /nuvio/collections` and `/nuvio/collections/{collection}[/{folder}]`.
+pub fn route(shim: &Arc<Shim>, req: &Request, rest: &[&str]) -> Response {
+    if req.method != "GET" {
+        return Response::json_status(405, &json!({"error": "method not allowed"}));
+    }
+    match rest {
+        [] => collections_list_response(shim),
+        [collection_id] => collection_response(shim, collection_id),
+        [collection_id, folder_id] => folder_response(shim, req, collection_id, folder_id),
+        _ => Response::json_status(404, &json!({"error": "not found"})),
+    }
+}
+
+fn collections_list_response(shim: &Arc<Shim>) -> Response {
+    let profile = shim.account.active_index();
+    let (docs, revision, _) = profile_snapshot(shim, profile);
+    let pending_push = shim
+        .store()
+        .and_then(|store| read_outbox(store, profile))
+        .is_some_and(|record| record.pending);
+    let pulled_at = read_pull_stamp(shim.store(), profile);
+    Response::json(&json!({
+        "profile": profile,
+        "revision": revision,
+        "pendingPush": pending_push,
+        "pulledAt": pulled_at,
+        "collections": collections::canonical_value(&docs),
+    }))
+}
+
+fn collection_response(shim: &Arc<Shim>, collection_id: &str) -> Response {
+    let profile = shim.account.active_index();
+    let (docs, revision, _) = profile_snapshot(shim, profile);
+    let Some(collection) = docs.into_iter().find(|c| c.id == collection_id) else {
+        return Response::json_status(404, &json!({"error": "Collection not found"}));
+    };
+    Response::json(&json!({
+        "revision": revision,
+        "collection": collection.to_value(),
+    }))
+}
+
+fn folder_response(
+    shim: &Arc<Shim>,
+    req: &Request,
+    collection_id: &str,
+    folder_id: &str,
+) -> Response {
+    let profile = shim.account.active_index();
+    let (docs, revision, _) = profile_snapshot(shim, profile);
+    let Some(collection) = docs.into_iter().find(|c| c.id == collection_id) else {
+        return Response::json_status(404, &json!({"error": "Collection not found"}));
+    };
+    let Some(folder) =
+        collection.folders.iter().find(|folder| folder.id == folder_id).cloned()
+    else {
+        return Response::json_status(404, &json!({"error": "Folder not found"}));
+    };
+    let page = req
+        .q("page")
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let all_tab = all_tab_enabled(&collection, &folder);
+    let source_param = req.q("source").unwrap_or("0");
+    if source_param.eq_ignore_ascii_case("all") {
+        if !all_tab {
+            return Response::json_status(400, &json!({"error": "All tab is unavailable"}));
+        }
+        return all_tab_response(shim, profile, &collection, &folder, page, revision);
+    }
+    let Ok(index) = source_param.parse::<usize>() else {
+        return Response::json_status(400, &json!({"error": "invalid source"}));
+    };
+    let Some(source) = folder.sources.get(index).cloned() else {
+        return Response::json_status(400, &json!({"error": "invalid source"}));
+    };
+    let answer = load_source_page(shim, profile, &source, page);
+    let mut sources: Vec<Value> = folder
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(i, source)| base_source_meta(i, source))
+        .collect();
+    let items = answer.page.as_ref().map(|p| p.items.clone()).unwrap_or_default();
+    apply_source_meta(&mut sources[index], &answer.label, &answer, page, items.len());
+    let rows = shim.collection_item_rows(&items);
+    if let Some(error) = answer.error.as_deref() {
+        plx_base::eventlog::log(&format!(
+            "nuvio collections: source {index} of {collection_id}/{folder_id} did not resolve: {error}"
+        ));
+    }
+    let (has_more, supports_skip, skip_step, next_skip, error) = match &answer.page {
+        Some(p) => (
+            p.has_more,
+            p.supports_skip,
+            p.skip_step,
+            p.next_skip,
+            Value::Null,
+        ),
+        None => (
+            false,
+            false,
+            100,
+            0,
+            json!(answer.error.clone().unwrap_or_else(|| "Could not load source".into())),
+        ),
+    };
+    Response::json(&json!({
+        "revision": revision,
+        "collection": collection.to_value(),
+        "folder": folder.to_value(),
+        "viewMode": collection.view_mode.as_str(),
+        "showAllTab": all_tab,
+        "source": index,
+        "page": page,
+        "hasMore": has_more,
+        "supportsSkip": supports_skip,
+        "skipStep": skip_step,
+        "nextSkip": next_skip,
+        "totalSize": rows.len(),
+        "offset": 0,
+        "error": error,
+        "Metadata": rows,
+        "sources": sources,
+    }))
+}
+
+fn all_tab_response(
+    shim: &Arc<Shim>,
+    profile: u32,
+    collection: &Collection,
+    folder: &CollectionFolder,
+    page: u32,
+    revision: u64,
+) -> Response {
+    let source_count = folder.sources.len();
+    let mut per_source: Vec<Vec<MetaPreview>> = vec![Vec::new(); source_count];
+    let mut seen_per_source: Vec<HashSet<String>> = vec![HashSet::new(); source_count];
+    let mut answers: Vec<Option<SourceAnswer>> = (0..source_count).map(|_| None).collect();
+    let mut resolved_labels: Vec<Option<String>> = vec![None; source_count];
+    let mut last_pages: Vec<u32> = vec![0; source_count];
+    let mut still_has_more: Vec<bool> = vec![false; source_count];
+    let mut exhausted: Vec<bool> = vec![false; source_count];
+    let mut failed: Vec<bool> = vec![false; source_count];
+    for depth in 1..=page {
+        for (index, source) in folder.sources.iter().enumerate() {
+            if failed[index] {
+                continue;
+            }
+            if depth > 1 && (exhausted[index] || !still_has_more[index]) {
+                continue;
+            }
+            let answer = load_source_page(shim, profile, source, depth);
+            match &answer.page {
+                Some(page_data) => {
+                    let page_items = page_data.items.clone();
+                    for item in page_items {
+                        if item.id.trim().is_empty() {
+                            continue;
+                        }
+                        let key = format!("{}:{}", item.type_, item.id);
+                        if seen_per_source[index].insert(key) {
+                            per_source[index].push(item);
+                        }
+                    }
+                    last_pages[index] = depth;
+                    still_has_more[index] = page_data.has_more && !page_data.items.is_empty();
+                    if !page_data.has_more {
+                        exhausted[index] = true;
+                    }
+                    resolved_labels[index] = Some(answer.label.clone());
+                    answers[index] = Some(answer);
+                }
+                None => {
+                    failed[index] = true;
+                    still_has_more[index] = false;
+                    let label = resolved_labels[index]
+                        .clone()
+                        .unwrap_or_else(|| answer.label.clone());
+                    answers[index] = Some(SourceAnswer { label, ..answer });
+                }
+            }
+        }
+    }
+    let lists: Vec<Vec<MetaPreview>> = per_source.clone();
+    let merged = collections::round_robin_merge(&lists);
+    let rows = shim.collection_item_rows(&merged);
+    let mut sources: Vec<Value> = folder
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(i, source)| base_source_meta(i, source))
+        .collect();
+    for (index, source) in folder.sources.iter().enumerate() {
+        let item_count = per_source[index].len();
+        let answered = last_pages[index].max(1);
+        let answer = answers[index].clone().unwrap_or_else(|| SourceAnswer {
+            label: source_label(source, None),
+            page: None,
+            error: None,
+        });
+        if answers[index].is_none() {
+            // Never asked (exhausted on page 1? no, depth 1 asks every source) — preserve idle.
+            continue;
+        }
+        apply_source_meta(&mut sources[index], &answer.label, &answer, answered, item_count);
+        if let Some(object) = sources[index].as_object_mut() {
+            object.insert("hasMore".into(), json!(still_has_more[index]));
+        }
+    }
+    let has_more = still_has_more.iter().any(|more| *more);
+    Response::json(&json!({
+        "revision": revision,
+        "collection": collection.to_value(),
+        "folder": folder.to_value(),
+        "viewMode": collection.view_mode.as_str(),
+        "showAllTab": true,
+        "source": "all",
+        "page": page,
+        "nextPage": page + 1,
+        "merged": true,
+        "hasMore": has_more,
+        "supportsSkip": false,
+        "skipStep": 100,
+        "nextSkip": 0,
+        "totalSize": rows.len(),
+        "offset": 0,
+        "error": Value::Null,
+        "Metadata": rows,
+        "sources": sources,
+    }))
+}
+
+/// Home hub JSON for one collection: a `collection` hub whose `Metadata` are folder cards.
+pub fn collection_hub_json(collection: &Collection) -> Value {
+    let rows: Vec<Value> =
+        collection.folders.iter().map(|folder| collection_folder_row(collection, folder)).collect();
+    let size = rows.len();
+    json!({
+        "title": collection.title,
+        "type": "collection",
+        "hubIdentifier": format!("nuvio.collection.{}", collection.id),
+        "key": format!("/nuvio/collections/{}", pct_encode(&collection.id)),
+        "more": false,
+        "size": size,
+        "totalSize": size,
+        "rowKind": "collection",
+        "collectionId": collection.id,
+        "collectionTitle": collection.title,
+        "homeCatalogKey": collection_home_key(&collection.id),
+        "homeCatalogDisableKey": collection_home_key(&collection.id),
+        "pinToTop": collection.pin_to_top,
+        "focusGlowEnabled": collection.focus_glow_enabled,
+        "viewMode": collection.view_mode.as_str(),
+        "showAllTab": collection.show_all_tab,
+        "backdropImageUrl": collection.backdrop_image_url,
+        "Metadata": rows,
+    })
+}
+
+fn nonempty(value: Option<&str>) -> Option<String> {
+    value.map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
+}
+
+/// One folder card row for Home's collection hub. Art precedence and title rules follow
+/// `normalizeCollectionFolderItem`: card image cover → collection backdrop; hero heroBackdrop →
+/// cover → collection backdrop; `hideTitle` hides only the visible title while `rawTitle` keeps
+/// the accessible name.
+pub fn collection_folder_row(collection: &Collection, folder: &CollectionFolder) -> Value {
+    let cover = nonempty(folder.cover_image_url.as_deref());
+    let collection_backdrop = nonempty(collection.backdrop_image_url.as_deref());
+    let card_image = cover.clone().or_else(|| collection_backdrop.clone());
+    let hero = nonempty(folder.hero_backdrop_url.as_deref())
+        .or_else(|| cover.clone())
+        .or_else(|| collection_backdrop.clone());
+    let visible_title = if folder.hide_title { "" } else { folder.title.as_str() };
+    let emoji_title = match nonempty(folder.cover_emoji.as_deref()) {
+        Some(emoji) => format!("{emoji}  {}", folder.title),
+        None => folder.title.clone(),
+    };
+    let hero_title = if folder.hide_title { "" } else { emoji_title.as_str() };
+    let logo = nonempty(folder.title_logo_url.as_deref());
+    let card_id = format!("collection:{}:{}", collection.id, folder.id);
+    let key = format!(
+        "/nuvio/collections/{}/{}",
+        pct_encode(&collection.id),
+        pct_encode(&folder.id)
+    );
+    json!({
+        "id": card_id,
+        "ratingKey": card_id,
+        "key": key,
+        "type": "collection_folder",
+        "apiType": "collection_folder",
+        "heroSource": "collection",
+        "collectionId": collection.id,
+        "collectionTitle": collection.title,
+        "folderId": folder.id,
+        "folderTitle": folder.title,
+        "rawTitle": folder.title,
+        "title": visible_title,
+        "titleSort": folder.title,
+        "name": visible_title,
+        "heroTitle": hero_title,
+        "subtitle": if folder.hide_title { "" } else { collection.title.as_str() },
+        "summary": "",
+        "description": "",
+        "genres": [],
+        "tileShape": folder.tile_shape.as_str(),
+        "hideTitle": folder.hide_title,
+        "coverEmoji": folder.cover_emoji,
+        "coverImageUrl": cover,
+        "heroBackdropUrl": folder.hero_backdrop_url,
+        "titleLogoUrl": folder.title_logo_url,
+        "focusGifUrl": folder.focus_gif_url,
+        "focusGifEnabled": folder.focus_gif_enabled,
+        "heroVideoUrl": folder.hero_video_url,
+        "collectionBackdropUrl": collection.backdrop_image_url,
+        "poster": card_image,
+        "thumb": card_image.clone().unwrap_or_default(),
+        "background": hero,
+        "backdrop": hero,
+        "landscapePoster": hero,
+        "art": hero.clone().unwrap_or_default(),
+        "logo": logo,
+        "clearLogo": logo,
+        "focusGlowEnabled": collection.focus_glow_enabled,
+        "viewMode": collection.view_mode.as_str(),
+        "showAllTab": collection.show_all_tab,
+        "pinToTop": collection.pin_to_top,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shim_backend::{Backend, CatalogInfo, CollectionAddonPage, Fetch};
+    use crate::shim_core::Config;
+    use crate::shim_http::Request;
     use plx_stremio::collections::{Collection, CollectionFolder, CollectionSource, AddonSource, TileShape, ViewMode};
+    use plx_stremio::model::{Meta, Stream, Subtitle};
     use serde_json::{json, Map, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     fn scratch(label: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("shim-collections-{label}-{}", std::process::id()));
@@ -264,4 +1367,566 @@ mod tests {
         assert!(load_collections(&store, 3).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    // ---- collections service, paging, cache and Home rows -------------------------------
+
+    const PERFECT_FIXTURE: &str =
+        include_str!("../../stremio/tests/fixtures/collections_perfect.json");
+
+    #[derive(Default)]
+    struct TestBackend {
+        catalogs: Vec<CatalogInfo>,
+        pages: Mutex<HashMap<(String, u32), Result<Vec<MetaPreview>, String>>>,
+        labels: Mutex<HashMap<String, String>>,
+        calls: AtomicUsize,
+    }
+
+    impl TestBackend {
+        fn new(catalogs: Vec<CatalogInfo>) -> TestBackend {
+            TestBackend { catalogs, ..Default::default() }
+        }
+        fn page(&self, key: &str, page: u32, result: Result<Vec<MetaPreview>, String>) {
+            self.pages.lock().unwrap().insert((key.to_string(), page), result);
+        }
+        fn label(&self, key: &str, name: &str) {
+            self.labels.lock().unwrap().insert(key.to_string(), name.to_string());
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(AtomicOrdering::SeqCst)
+        }
+    }
+
+    impl Backend for TestBackend {
+        fn catalogs(&self) -> Vec<CatalogInfo> {
+            self.catalogs.clone()
+        }
+        fn catalog_page(&self, key: &str, skip: u32, _genre: Option<&str>) -> Fetch<MetaPreview> {
+            if skip > 0 {
+                return Fetch::ok(Vec::new(), 1, 1);
+            }
+            Fetch::ok(
+                vec![MetaPreview {
+                    id: format!("catalog:{key}"),
+                    type_: "movie".into(),
+                    name: format!("Catalog item {key}"),
+                    ..Default::default()
+                }],
+                1,
+                1,
+            )
+        }
+        fn collection_addon_page(
+            &self,
+            addon_id: &str,
+            _addon_base_url: Option<&str>,
+            type_: &str,
+            catalog_id: &str,
+            _genre: Option<&str>,
+            page: u32,
+        ) -> Result<CollectionAddonPage, String> {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            let key = format!("{addon_id}:{type_}:{catalog_id}");
+            let result = self
+                .pages
+                .lock()
+                .unwrap()
+                .get(&(key.clone(), page))
+                .cloned()
+                .unwrap_or_else(|| Err("Could not load catalog".into()));
+            result.map(|items| CollectionAddonPage {
+                items,
+                skip_step: 2,
+                supports_skip: true,
+                addon_name: "Test Addon".into(),
+                catalog_name: self.labels.lock().unwrap().get(&key).cloned(),
+            })
+        }
+        fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
+            Vec::new()
+        }
+        fn meta(&self, _type_: &str, _id_: &str) -> Fetch<Meta> {
+            Fetch::ok(Vec::new(), 0, 1)
+        }
+        fn streams(
+            &self,
+            _type_: &str,
+            _id_: &str,
+            _deadline: Duration,
+            _on_batch: &mut dyn FnMut(&[Stream]),
+        ) -> Vec<Stream> {
+            Vec::new()
+        }
+        fn subtitles(&self, _type_: &str, _id_: &str) -> Vec<Subtitle> {
+            Vec::new()
+        }
+    }
+
+    fn preview(id: &str) -> MetaPreview {
+        MetaPreview { id: id.into(), type_: "movie".into(), name: id.into(), ..Default::default() }
+    }
+
+    fn get(path: &str, query: &[(&str, &str)]) -> Request {
+        Request {
+            method: "GET".into(),
+            path: path.into(),
+            query: query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn body(response: &Response) -> Value {
+        serde_json::from_slice(&response.body).expect("json body")
+    }
+
+    fn test_shim(backend: Arc<TestBackend>, label: &str) -> (Arc<Shim>, std::path::PathBuf, Arc<Store>) {
+        let dir = scratch(label);
+        let store = Store::open_at(&dir.join("shim/nuvio.redb")).expect("store");
+        let shim = Arc::new(Shim::new(
+            backend as Arc<dyn Backend>,
+            Config { store: Some(store.clone()), ..Default::default() },
+        ));
+        (shim, dir, store)
+    }
+
+    fn paging_docs() -> Vec<Collection> {
+        collections::parse_value(&json!([{
+            "id": "c1",
+            "title": "Folder Collection",
+            "viewMode": "TABBED_GRID",
+            "showAllTab": true,
+            "folders": [{
+                "id": "f1",
+                "title": "Folder One",
+                "tileShape": "LANDSCAPE",
+                "hideTitle": false,
+                "sources": [
+                    {"provider": "addon", "addonId": "a", "type": "movie", "catalogId": "top", "genre": "Action"},
+                    {"provider": "addon", "addonId": "b", "type": "series", "catalogId": "shows", "genre": "None"},
+                    {"provider": "tmdb", "tmdbSourceType": "DISCOVER", "title": "Discover TV", "mediaType": "TV"}
+                ]
+            }]
+        }]))
+    }
+
+    fn test_paging_backend() -> Arc<TestBackend> {
+        let backend = Arc::new(TestBackend::new(Vec::new()));
+        backend.label("a:movie:top", "CatA");
+        backend.label("b:series:shows", "CatB");
+        backend.page("a:movie:top", 1, Ok(vec![preview("p1"), preview("p2")]));
+        backend.page("a:movie:top", 2, Ok(vec![preview("p3")]));
+        backend.page("a:movie:top", 3, Err("Could not load catalog".into()));
+        backend.page("b:series:shows", 1, Ok(vec![preview("p2"), preview("p4")]));
+        backend.page("b:series:shows", 2, Ok(Vec::new()));
+        backend
+    }
+
+    #[test]
+    fn a_174_source_profile_boot_makes_zero_source_fetches() {
+        let docs = collections::parse_json(PERFECT_FIXTURE);
+        assert_eq!(docs.len(), 8);
+        let folder_count: usize = docs.iter().map(|c| c.folders.len()).sum();
+        let source_count: usize =
+            docs.iter().flat_map(|c| &c.folders).map(|f| f.sources.len()).sum();
+        assert_eq!(folder_count, 83);
+        assert_eq!(source_count, 174);
+
+        let backend = Arc::new(TestBackend::new(Vec::new()));
+        let (shim, dir, store) = test_shim(backend.clone(), "perfect-boot");
+        save_collections(&store, 1, &docs).expect("seed fixture");
+
+        let hubs_response = shim.handle(&get("/hubs", &[]));
+        assert_eq!(hubs_response.status, 200);
+        let hubs_body = body(&hubs_response);
+        let hubs = hubs_body["MediaContainer"]["Hub"].as_array().expect("hubs");
+        let collection_hubs: Vec<&Value> =
+            hubs.iter().filter(|hub| hub["rowKind"] == "collection").collect();
+        assert_eq!(collection_hubs.len(), 8, "one hub per non-empty collection");
+        let listed_folders: usize = collection_hubs
+            .iter()
+            .map(|hub| hub["Metadata"].as_array().expect("folder cards").len())
+            .sum();
+        assert_eq!(listed_folders, 83);
+        assert_eq!(collection_hubs[0]["collectionId"], "collections.discover");
+        assert_eq!(collection_hubs[0]["homeCatalogKey"], "collection_collections.discover");
+        assert_eq!(collection_hubs[0]["Metadata"][0]["type"], "collection_folder");
+        assert_eq!(collection_hubs[0]["Metadata"][0]["folderId"], "collections.discover.recommended");
+        assert_eq!(backend.calls(), 0, "Home paints folder metadata without resolving sources");
+
+        let list_response = shim.handle(&get("/nuvio/collections", &[]));
+        assert_eq!(list_response.status, 200);
+        let list = body(&list_response);
+        assert_eq!(list["collections"].as_array().expect("collections").len(), 8);
+        assert_eq!(list["profile"], 1);
+        assert_eq!(backend.calls(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn home_rows_order_pinned_collections_first_and_respect_prefs_hidden() {
+        let backend = Arc::new(TestBackend::new(vec![
+            CatalogInfo {
+                key: "b/movie/one".into(),
+                title: "One".into(),
+                type_: "movie".into(),
+                genres: Vec::new(),
+            },
+            CatalogInfo {
+                key: "b/movie/two".into(),
+                title: "Two".into(),
+                type_: "movie".into(),
+                genres: Vec::new(),
+            },
+        ]));
+        let (shim, dir, store) = test_shim(backend.clone(), "home-order");
+        let docs = collections::parse_value(&json!([
+            {
+                "id": "c.pin", "title": "Pinned", "pinToTop": true,
+                "folders": [{
+                    "id": "f1", "title": "F1",
+                    "sources": [{"provider": "addon", "addonId": "a", "type": "movie", "catalogId": "x"}]
+                }]
+            },
+            {
+                "id": "c.norm", "title": "Normal", "pinToTop": false,
+                "folders": [{
+                    "id": "f2", "title": "F2",
+                    "sources": [{"provider": "addon", "addonId": "a", "type": "movie", "catalogId": "x"}]
+                }]
+            }
+        ]));
+        save_collections(&store, 1, &docs).expect("seed");
+        assert_eq!(
+            shim.home_collection_rows(),
+            vec![
+                ("collection_c.pin".to_string(), "Pinned".to_string(), "Collections".to_string()),
+                ("collection_c.norm".to_string(), "Normal".to_string(), "Collections".to_string()),
+            ]
+        );
+
+        assert!(shim.set_home_catalog_prefs(
+            vec![
+                "collection_c.norm".into(),
+                "b/movie/two".into(),
+                "b/movie/one".into(),
+            ],
+            vec![],
+        ));
+        let home = body(&shim.handle(&get("/hubs", &[])));
+        let rows: Vec<(String, String)> = home["MediaContainer"]["Hub"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|hub| {
+                let key = hub["homeCatalogKey"].as_str().map(str::to_string).or_else(|| {
+                    let id = hub["hubIdentifier"].as_str()?;
+                    let idx = id
+                        .strip_prefix("movie.recentlyadded.nuvio-")
+                        .or_else(|| id.strip_prefix("show.recentlyadded.nuvio-"))?
+                        .parse::<usize>()
+                        .ok()?;
+                    let browse: Vec<CatalogInfo> = vec![
+                        CatalogInfo {
+                            key: "b/movie/one".into(),
+                            title: "One".into(),
+                            type_: "movie".into(),
+                            genres: Vec::new(),
+                        },
+                        CatalogInfo {
+                            key: "b/movie/two".into(),
+                            title: "Two".into(),
+                            type_: "movie".into(),
+                            genres: Vec::new(),
+                        },
+                    ];
+                    browse.get(idx).map(|c| c.key.clone())
+                })?;
+                Some((key, hub["title"].as_str().unwrap_or("").to_string()))
+            })
+            .collect();
+        let keys: Vec<&str> = rows.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "collection_c.pin",
+                "collection_c.norm",
+                "b/movie/two",
+                "b/movie/one"
+            ],
+            "pinned collection first, then prefs order over catalogues and unpinned collections"
+        );
+        assert_eq!(rows[0].1, "Pinned");
+
+        // Hide the unpinned collection: it leaves Home while staying in the Settings rows.
+        assert!(shim.set_home_catalog_prefs(
+            vec![
+                "collection_c.norm".into(),
+                "b/movie/two".into(),
+                "b/movie/one".into(),
+            ],
+            vec!["collection_c.norm".into()],
+        ));
+        let home = body(&shim.handle(&get("/hubs", &[])));
+        let hub_ids: Vec<&str> = home["MediaContainer"]["Hub"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|hub| hub["collectionId"].as_str())
+            .collect();
+        assert_eq!(hub_ids, vec!["c.pin"], "the hidden collection row is off Home");
+        assert_eq!(shim.home_collection_rows().len(), 2, "hidden rows remain in Settings");
+        assert_eq!(backend.calls(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_paging_caches_hits_does_not_cache_faults_and_merges_all_tab() {
+        let backend = test_paging_backend();
+        let (shim, dir, store) = test_shim(backend.clone(), "folder-paging");
+        save_collections(&store, 1, &paging_docs()).expect("seed");
+
+        // One source's first page: paging metadata, label and cache hit.
+        let first = shim.handle(&get("/nuvio/collections/c1/f1", &[("source", "0"), ("page", "1")]));
+        assert_eq!(first.status, 200);
+        let page = body(&first);
+        assert_eq!(page["source"], 0);
+        assert_eq!(page["hasMore"], true);
+        assert_eq!(page["supportsSkip"], true);
+        assert_eq!(page["skipStep"], 2);
+        assert_eq!(page["nextSkip"], 2);
+        assert_eq!(page["Metadata"].as_array().unwrap().len(), 2);
+        assert_eq!(page["Metadata"][0]["title"], "p1");
+        assert!(page["Metadata"][0]["ratingKey"].is_string(), "items are ordinary preview rows");
+        assert_eq!(page["sources"][0]["label"], "CatA · Action");
+        assert_eq!(page["sources"][0]["state"], "ok");
+        assert_eq!(page["sources"][1]["state"], "idle");
+        assert_eq!(backend.calls(), 1);
+
+        let again = body(&shim.handle(&get(
+            "/nuvio/collections/c1/f1",
+            &[("source", "0"), ("page", "1")],
+        )));
+        assert_eq!(again["Metadata"].as_array().unwrap().len(), 2);
+        assert_eq!(backend.calls(), 1, "the cached page answers without another fetch");
+
+        // The durable cache row answers a fresh shim over the same store too.
+        let shim2 = Arc::new(Shim::new(
+            backend.clone() as Arc<dyn Backend>,
+            Config { store: Some(store.clone()), ..Default::default() },
+        ));
+        let durable_hit = body(&shim2.handle(&get(
+            "/nuvio/collections/c1/f1",
+            &[("source", "0"), ("page", "1")],
+        )));
+        assert_eq!(durable_hit["Metadata"].as_array().unwrap().len(), 2);
+        assert_eq!(backend.calls(), 1, "durable source page survives a shim restart");
+
+        // Provider faults are per-source errors and are never cached.
+        let failed1 = shim.handle(&get("/nuvio/collections/c1/f1", &[("source", "0"), ("page", "3")]));
+        assert_eq!(failed1.status, 200);
+        let failed_body = body(&failed1);
+        assert_eq!(failed_body["Metadata"], json!([]));
+        assert_eq!(failed_body["sources"][0]["state"], "error");
+        assert_eq!(failed_body["sources"][0]["error"], "Could not load catalog");
+        assert_eq!(failed_body["error"], "Could not load catalog");
+        assert_eq!(backend.calls(), 2);
+        let _ = body(&shim.handle(&get(
+            "/nuvio/collections/c1/f1",
+            &[("source", "0"), ("page", "3")],
+        )));
+        assert_eq!(backend.calls(), 3, "a fault is not cached");
+
+        // All tab: round-robin merge, duplicate skipped, TMDB error isolated, pages continue.
+        let all1 = body(&shim.handle(&get(
+            "/nuvio/collections/c1/f1",
+            &[("source", "all"), ("page", "1")],
+        )));
+        assert_eq!(all1["source"], "all");
+        assert_eq!(all1["merged"], true);
+        assert_eq!(all1["hasMore"], true);
+        let ids1: Vec<&str> = all1["Metadata"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids1, vec!["p1", "p2", "p4"], "round-robin and type:id de-duplicated");
+        assert_eq!(all1["sources"][1]["label"], "CatB");
+        assert_eq!(all1["sources"][1]["state"], "ok");
+        assert_eq!(all1["sources"][2]["state"], "error");
+        assert_eq!(all1["sources"][2]["error"], "TMDB source is not available");
+
+        let before_all2 = backend.calls();
+        let all2 = body(&shim.handle(&get(
+            "/nuvio/collections/c1/f1",
+            &[("source", "all"), ("page", "2")],
+        )));
+        let ids2: Vec<&str> = all2["Metadata"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids2, vec!["p1", "p2", "p4", "p3"]);
+        assert!(backend.calls() > before_all2, "page 2 loads the next source pages");
+        assert_eq!(all2["sources"][0]["itemCount"], 3);
+        assert_eq!(all2["sources"][1]["itemCount"], 2);
+        assert_eq!(all2["sources"][1]["hasMore"], false);
+
+        // Unknown collection/folder and an unavailable All tab answer explicit errors.
+        let missing = shim.handle(&get("/nuvio/collections/nope/f1", &[("source", "0")]));
+        assert_eq!(missing.status, 404);
+        let bad_source = shim.handle(&get("/nuvio/collections/c1/f1", &[("source", "9")]));
+        assert_eq!(bad_source.status, 400);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let no_all = collections::parse_value(&json!([{
+            "id": "c2", "title": "No All", "showAllTab": false,
+            "folders": [{
+                "id": "f1", "title": "F",
+                "sources": [
+                    {"provider": "addon", "addonId": "a", "type": "movie", "catalogId": "top"},
+                    {"provider": "addon", "addonId": "a", "type": "movie", "catalogId": "top"}
+                ]
+            }]
+        }]));
+        let (shim3, dir3, store3) = test_shim(Arc::new(TestBackend::new(Vec::new())), "no-all");
+        save_collections(&store3, 1, &no_all).expect("seed");
+        let response = shim3.handle(&get("/nuvio/collections/c2/f1", &[("source", "all")]));
+        assert_eq!(response.status, 400);
+        let _ = std::fs::remove_dir_all(&dir3);
+    }
+
+    #[test]
+    fn folder_metadata_uses_art_precedence_emoji_hide_title_and_focus_fields() {
+        let docs = collections::parse_value(&json!([{
+            "id": "c1",
+            "title": "Collection",
+            "backdropImageUrl": "https://cdn.test/collection.webp",
+            "pinToTop": false,
+            "focusGlowEnabled": false,
+            "viewMode": "ROWS",
+            "showAllTab": false,
+            "folders": [{
+                "id": "f1",
+                "title": "Folder",
+                "tileShape": "WIDE",
+                "hideTitle": true,
+                "coverEmoji": "🔥",
+                "coverImageUrl": "https://cdn.test/cover.webp",
+                "titleLogoUrl": "https://cdn.test/logo.png",
+                "focusGifUrl": "https://cdn.test/focus.webp",
+                "focusGifEnabled": false,
+                "heroVideoUrl": "https://cdn.test/hero.mp4",
+                "sources": [{"provider": "addon", "addonId": "a", "type": "movie", "catalogId": "x"}]
+            }, {
+                "id": "f2",
+                "title": "Fallback",
+                "tileShape": "POSTER",
+                "coverEmoji": "🎯",
+                "sources": []
+            }]
+        }]));
+        let hub = collection_hub_json(&docs[0]);
+        assert_eq!(hub["rowKind"], "collection");
+        assert_eq!(hub["homeCatalogKey"], "collection_c1");
+        assert_eq!(hub["viewMode"], "ROWS");
+        assert_eq!(hub["showAllTab"], false);
+        assert_eq!(hub["focusGlowEnabled"], false);
+        let first = &hub["Metadata"][0];
+        assert_eq!(first["type"], "collection_folder");
+        assert_eq!(first["tileShape"], "LANDSCAPE");
+        assert_eq!(first["hideTitle"], true);
+        assert_eq!(first["rawTitle"], "Folder");
+        assert_eq!(first["title"], "");
+        assert_eq!(first["name"], "");
+        assert_eq!(first["heroTitle"], "");
+        assert_eq!(first["subtitle"], "");
+        assert_eq!(first["poster"], "https://cdn.test/cover.webp");
+        assert_eq!(first["background"], "https://cdn.test/cover.webp");
+        assert_eq!(first["art"], "https://cdn.test/cover.webp");
+        assert_eq!(first["logo"], "https://cdn.test/logo.png");
+        assert_eq!(first["clearLogo"], "https://cdn.test/logo.png");
+        assert_eq!(first["focusGifEnabled"], false);
+        assert_eq!(first["heroVideoUrl"], "https://cdn.test/hero.mp4");
+        assert_eq!(first["focusGlowEnabled"], false);
+
+        let second = &hub["Metadata"][1];
+        assert_eq!(second["tileShape"], "POSTER");
+        assert_eq!(second["title"], "Fallback");
+        assert_eq!(second["heroTitle"], "🎯  Fallback");
+        assert_eq!(second["subtitle"], "Collection");
+        assert_eq!(second["poster"], "https://cdn.test/collection.webp");
+        assert_eq!(second["background"], "https://cdn.test/collection.webp");
+        assert_eq!(second["hideTitle"], false);
+    }
+
+    #[test]
+    fn local_save_verifies_durable_row_queues_outbox_and_forget_cleans_profile() {
+        let backend = Arc::new(TestBackend::new(Vec::new()));
+        let (shim, dir, store) = test_shim(backend, "save-outbox");
+        let docs = sample();
+        shim.save_local_collections(1, docs.clone()).expect("save local");
+        assert_eq!(load_collections(&store, 1).unwrap(), Some(docs.clone()));
+        let outbox = read_outbox(&store, 1).expect("outbox marker");
+        assert!(outbox.pending);
+        assert_eq!(outbox.attempts, 0);
+        assert_eq!(outbox.revision, 1);
+        let listed = body(&shim.handle(&get("/nuvio/collections", &[])));
+        assert_eq!(listed["revision"], 1);
+        assert_eq!(listed["pendingPush"], true);
+        assert_eq!(listed["collections"].as_array().unwrap().len(), 1);
+
+        // Failure records attempts and exponential backoff; success only clears the pushed revision.
+        record_push_failure(&store, 1, 1, 1_000_000);
+        let failed = read_outbox(&store, 1).unwrap();
+        assert_eq!(failed.attempts, 1);
+        assert_eq!(failed.next_attempt_ms, 1_000_000 + 60_000);
+        record_push_failure(&store, 1, 1, 2_000_000);
+        let failed = read_outbox(&store, 1).unwrap();
+        assert_eq!(failed.attempts, 2);
+        assert_eq!(failed.next_attempt_ms, 2_000_000 + 120_000);
+        assert_eq!(push_backoff_ms(1), 60_000);
+        assert_eq!(push_backoff_ms(2), 120_000);
+        assert_eq!(push_backoff_ms(50), OUTBOX_BACKOFF_CEILING_MS);
+        clear_outbox_after_success(&store, 1, 1);
+        assert!(read_outbox(&store, 1).is_none(), "a landed push clears the outbox");
+
+        write_outbox(
+            &store,
+            1,
+            &CollectionsOutbox { pending: true, attempts: 0, next_attempt_ms: 0, revision: 3 },
+        )
+        .unwrap();
+        clear_outbox_after_success(&store, 1, 2);
+        assert!(read_outbox(&store, 1).is_some(), "a stale success cannot clear a newer edit");
+        clear_outbox_after_success(&store, 1, 3);
+        assert!(read_outbox(&store, 1).is_none());
+
+        // A second save bumps the revision; forget removes row, outbox, stamp and cached pages.
+        shim.save_local_collections(1, docs).expect("save local again");
+        assert_eq!(read_outbox(&store, 1).unwrap().revision, 2);
+        write_pull_stamp(Some(&store), 1, 12345);
+        let page_key = format!("1\u{0}fp\u{0}sig\u{0}1");
+        shim.collections.cache_put(
+            &page_key,
+            SourcePage {
+                items: vec![preview("cached")],
+                has_more: false,
+                next_skip: 0,
+                skip_step: 100,
+                supports_skip: false,
+                at: 1,
+                label: "Cached".into(),
+            },
+        );
+        assert!(read_pull_stamp(Some(&store), 1).is_some());
+        shim.collections_forget_profile(1);
+        assert_eq!(load_collections(&store, 1).unwrap(), None);
+        assert!(read_outbox(&store, 1).is_none());
+        assert!(read_pull_stamp(Some(&store), 1).is_none());
+        assert!(shim.collections.cache_get(&page_key).is_none());
+        assert!(shim.collections_for_active().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

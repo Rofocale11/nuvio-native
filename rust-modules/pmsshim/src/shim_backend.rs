@@ -132,6 +132,16 @@ fn postersplus_stremio_id(id: &str) -> String {
     out
 }
 
+/// One page of a collections addon source resolved against the installed set.
+#[derive(Clone, Debug, Default)]
+pub struct CollectionAddonPage {
+    pub items: Vec<MetaPreview>,
+    pub skip_step: u32,
+    pub supports_skip: bool,
+    pub addon_name: String,
+    pub catalog_name: Option<String>,
+}
+
 pub trait Backend: Send + Sync {
     /// A fingerprint of the addon set, used only to decide whether a cache-clearing addon change
     /// actually happened. The concrete `AddonBackend` overrides this with the transport urls and
@@ -182,6 +192,20 @@ pub trait Backend: Send + Sync {
     }
     /// One page of a catalog. `Err` is a failure (shown as an empty page, not cached).
     fn catalog_page(&self, key: &str, skip: u32, genre: Option<&str>) -> Fetch<MetaPreview>;
+    /// Resolve and fetch one page of a collections addon source through the shared addon lookup
+    /// chain. `page` is 1-based. `Err` carries the per-source error text; test/pseudo backends
+    /// without addons answer "Addon not found".
+    fn collection_addon_page(
+        &self,
+        _addon_id: &str,
+        _addon_base_url: Option<&str>,
+        _type_: &str,
+        _catalog_id: &str,
+        _genre: Option<&str>,
+        _page: u32,
+    ) -> std::result::Result<CollectionAddonPage, String> {
+        Err("Addon not found".into())
+    }
     /// Search across every search-capable catalog.
     fn search(&self, query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)>;
     fn meta(&self, type_: &str, id: &str) -> Fetch<Meta>;
@@ -549,6 +573,36 @@ impl Backend for AddonBackend {
             Ok(rows) => Fetch::ok(rows, 1, 1),
             Err(_) => Fetch::with_fault(Vec::new(), 0, 1),
         }
+    }
+    fn collection_addon_page(
+        &self,
+        addon_id: &str,
+        addon_base_url: Option<&str>,
+        type_: &str,
+        catalog_id: &str,
+        genre: Option<&str>,
+        page: u32,
+    ) -> std::result::Result<CollectionAddonPage, String> {
+        let set = self.snapshot();
+        let resolved = set
+            .resolve_collection_catalog(addon_id, addon_base_url, type_, catalog_id)
+            .map_err(|error| error.to_string())?;
+        let catalog_name = resolved
+            .catalog
+            .decl
+            .name
+            .clone()
+            .filter(|name| !name.trim().is_empty());
+        let items = set
+            .collection_catalog_page(&resolved, page, genre)
+            .map_err(|_| "Could not load catalog".to_string())?;
+        Ok(CollectionAddonPage {
+            items,
+            skip_step: resolved.skip_step,
+            supports_skip: resolved.supports_skip,
+            addon_name: resolved.addon_name,
+            catalog_name,
+        })
     }
     fn search(&self, query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
         let set = self.snapshot();

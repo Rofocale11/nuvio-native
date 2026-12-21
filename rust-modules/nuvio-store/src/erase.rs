@@ -14,7 +14,7 @@ use std::path::Path;
 
 /// every table in the one file. A new durable record must be added here as well
 /// as to `Table`, or a privacy erase would silently leave it behind.
-pub const ALL_TABLES: [Table; 18] = [
+pub const ALL_TABLES: [Table; 19] = [
     Table::HelperObjects,
     Table::HelperKeys,
     Table::LocalSettings,
@@ -30,6 +30,7 @@ pub const ALL_TABLES: [Table; 18] = [
     Table::SubtitleCache,
     Table::CatalogCache,
     Table::TrailerCache,
+    Table::CollectionCache,
     Table::AddedAt,
     Table::TorrentEngine,
     Table::NuvioCollections,

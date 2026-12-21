@@ -511,6 +511,11 @@ pub(crate) fn boot() {
         // from a small cached view and the durable writes run on a worker — the former inline
         // implementation put five redb clear+commit cycles on the frame thread on every toggle.
         crate::app::nuvio_addons::register(addons, handle.shim.clone());
+        // Keep the cached Settings > Home catalogues view in step when a background pull or edit
+        // changes the collection rows (the shim owns no plx_plex control).
+        handle.shim.set_collections_changed_hook(std::sync::Arc::new(|| {
+            crate::app::nuvio_addons::refresh_collections();
+        }));
     }
     // Settings > Profiles reaches the shim through this seam, the same way
     // Settings > Addons reaches it. No screen may name `pmsshim` itself. A synthetic boot has no

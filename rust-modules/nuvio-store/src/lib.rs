@@ -55,7 +55,14 @@ const ENFORCE_PUT_INTERVAL: u64 = 128;
 
 /// The TTL-enveloped tables. `ImdbTmdb` is deliberately absent: its rows never expire and are
 /// expensive to rebuild, so they are durable data, not cache.
-const CACHE_TABLES: [Table; 5] = [Table::MetaCache, Table::EnrichCache, Table::SubtitleCache, Table::CatalogCache, Table::TrailerCache];
+const CACHE_TABLES: [Table; 6] = [
+    Table::MetaCache,
+    Table::EnrichCache,
+    Table::SubtitleCache,
+    Table::CatalogCache,
+    Table::TrailerCache,
+    Table::CollectionCache,
+];
 
 /// The one file name. Kept here so boot, the shim and the in-process backend cannot disagree.
 pub const FILE_NAME: &str = "nuvio.redb";
@@ -102,6 +109,9 @@ pub const TORRENT_ENGINE: TableDefinition<&str, &[u8]> = TableDefinition::new("t
 /// Durable user content, never a cache: profile deletion removes its row and budget shedding
 /// never touches it.
 pub const NUVIO_COLLECTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("nuvio_collections");
+/// Nuvio collections folder-page answers, stale-while-revalidate like catalog pages and never a
+/// provider fault. Owned by `shim_collections`.
+pub const COLLECTION_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("collection_cache");
 
 /// The tables of the single file. A new feature that needs durable state adds one here rather
 /// than a second file or a new DB8 kind.
@@ -136,6 +146,8 @@ pub enum Table {
     TorrentEngine,
     /// Per-profile Nuvio collections documents, keyed by profile slot.
     NuvioCollections,
+    /// TTL-enveloped Nuvio collections folder pages; a provider fault is never stored.
+    CollectionCache,
 }
 
 /// the TTL-aware metadata caches. `cache_get` returns `None` on a miss or an
@@ -151,6 +163,8 @@ pub enum NuvioCache {
     /// trailer resolution memory; each row carries its own TTL (blocked 6 h,
     /// search 30 min, substitutes 30 days), shed under budget like the others.
     Trailers,
+    /// collections folder source pages; one 15-minute window, never a provider fault.
+    CollectionPages,
 }
 
 impl Table {
@@ -174,6 +188,7 @@ impl Table {
             Self::TrailerCache => TRAILER_CACHE,
             Self::TorrentEngine => TORRENT_ENGINE,
             Self::NuvioCollections => NUVIO_COLLECTIONS,
+            Self::CollectionCache => COLLECTION_CACHE,
         }
     }
 }
@@ -308,6 +323,7 @@ impl Store {
             NuvioCache::Subtitles => Table::SubtitleCache,
             NuvioCache::Catalogs => Table::CatalogCache,
             NuvioCache::Trailers => Table::TrailerCache,
+            NuvioCache::CollectionPages => Table::CollectionCache,
         };
         let bytes = self.get(table, key)?;
         let (expiry, value) = bytes.split_at_checked(8)?;
@@ -324,6 +340,7 @@ impl Store {
             NuvioCache::Subtitles => Table::SubtitleCache,
             NuvioCache::Catalogs => Table::CatalogCache,
             NuvioCache::Trailers => Table::TrailerCache,
+            NuvioCache::CollectionPages => Table::CollectionCache,
         };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_millis() as u64;
         let expiry = now.saturating_add(ttl.as_millis() as u64).to_be_bytes();
@@ -477,6 +494,7 @@ fn shed_priority(table: Table, key: &str) -> u8 {
         Table::MetaCache => 3,
         Table::EnrichCache => 4,
         Table::CatalogCache => 5,
+        Table::CollectionCache => 5,
         _ => 6,
     }
 }

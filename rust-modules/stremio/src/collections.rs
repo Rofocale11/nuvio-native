@@ -369,6 +369,45 @@ impl CollectionSource {
             Self::Trakt(s) => s.to_value(),
         }
     }
+
+    /// Stable source identity for cache keys: the normalised provider fields plus any preserved
+    /// extras, independent of the folder or collection that names the source.
+    pub fn cache_signature(&self) -> String {
+        serde_json::to_string(&self.to_value()).unwrap_or_default()
+    }
+}
+
+/// The cache key for one resolved source page. Includes the profile, the source signature, the
+/// addon role/set fingerprint, and the page number; a configuration or source change misses.
+pub fn source_page_cache_key(
+    profile: u32,
+    backend_fingerprint: &str,
+    source: &CollectionSource,
+    page: u32,
+) -> String {
+    format!("{profile}\u{0}{backend_fingerprint}\u{0}{}\u{0}{page}", source.cache_signature())
+}
+
+/// Official `roundRobinMerge` over source lists, deduplicating on `type:id` and skipping items
+/// without an id. Used by the folder All tab.
+pub fn round_robin_merge(lists: &[Vec<crate::model::MetaPreview>]) -> Vec<crate::model::MetaPreview> {
+    use std::collections::HashSet;
+    let max_len = lists.iter().map(Vec::len).max().unwrap_or(0);
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for index in 0..max_len {
+        for list in lists {
+            let Some(item) = list.get(index) else { continue };
+            if item.id.trim().is_empty() {
+                continue;
+            }
+            let key = format!("{}:{}", item.type_, item.id);
+            if seen.insert(key) {
+                out.push(item.clone());
+            }
+        }
+    }
+    out
 }
 
 /// One folder of a collection.

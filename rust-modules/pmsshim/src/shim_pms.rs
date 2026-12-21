@@ -1709,6 +1709,11 @@ pub struct Shim {
     /// Catalog windows, durable pages, namespace and browse/shelf lists
     /// (see `CatalogState`).
     catalog_state: CatalogState,
+    /// Nuvio collections documents, sync workers and source-page cache (see `shim_collections`).
+    pub(crate) collections: crate::shim_collections::CollectionsState,
+    /// Optional off-frame hook fired after collections change, so the app's cached Settings >
+    /// Home catalogues view can pick up collection rows without the shim naming `plx_plex`.
+    collections_changed_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Cards, play queues, filmography rows and poster fallbacks handed out
     /// by one request for the next to re-read (see `HandoffState`).
     handoff_state: HandoffState,
@@ -5340,6 +5345,8 @@ impl Shim {
             addons_fp: Mutex::new(Some(initial_fp)),
             meta_flight: Arc::new(crate::shim_flight::Flight::default()),
             catalog_state: CatalogState::new(store.clone(), initial_ns),
+            collections: crate::shim_collections::CollectionsState::open(store.clone()),
+            collections_changed_hook: Mutex::new(None),
             handoff_state: HandoffState::new(),
             stream_state: StreamState::new(),
             tmdb_state: TmdbState::new(),
@@ -5387,6 +5394,73 @@ impl Shim {
 
     fn store_arc(&self) -> Option<Arc<plx_nuvio_store::Store>> {
         self.cfg.store.clone()
+    }
+
+    /// Synthetic debug boots never touch the account or push collections.
+    pub(crate) fn is_synthetic(&self) -> bool {
+        self.cfg.synthetic
+    }
+
+    /// Install the off-frame callback that refreshes the app's cached Settings view when the
+    /// collections set changes.
+    pub fn set_collections_changed_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.collections_changed_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    pub(crate) fn notify_collections_changed(&self) {
+        let hook = self
+            .collections_changed_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// The active profile's collections as the manager/list route reads them.
+    pub fn collections_for_active(&self) -> Vec<plx_stremio::collections::Collection> {
+        crate::shim_collections::collections_for_profile(self, self.account.active_index())
+    }
+
+    /// Collection rows for Settings > Home catalogues: `(key, title, addon label)` in stored
+    /// collection order, only collections with at least one folder.
+    pub fn home_collection_rows(&self) -> Vec<(String, String, String)> {
+        crate::shim_collections::home_collection_rows(self, self.account.active_index())
+    }
+
+    /// One profile's collection rows (the hold path reads the incoming profile's slot).
+    pub(crate) fn home_collection_rows_for(&self, profile: u32) -> Vec<(String, String, String)> {
+        crate::shim_collections::home_collection_rows(self, profile)
+    }
+
+    /// Collections hooks: boot/profile switch loads the durable document and pulls in the
+    /// background (off the first-paint path when a durable row exists).
+    pub fn collections_profile_loaded(self: &Arc<Self>, profile: u32) {
+        crate::shim_collections::profile_loaded(self, profile);
+    }
+
+    pub fn collections_foreground(self: &Arc<Self>) {
+        crate::shim_collections::foreground(self);
+    }
+
+    /// Save one profile's collections locally (write + verify before reporting success) and queue
+    /// the debounced push. The manager/editor control calls this from a worker.
+    pub fn save_local_collections(
+        self: &Arc<Self>,
+        profile: u32,
+        docs: Vec<plx_stremio::collections::Collection>,
+    ) -> Result<(), String> {
+        crate::shim_collections::save_local(self, profile, docs)
+    }
+
+    pub(crate) fn collections_forget_profile(&self, profile: u32) {
+        crate::shim_collections::forget_profile(self, profile);
+    }
+
+    /// The ordinary PMS preview rows for resolved folder items, in input order.
+    pub(crate) fn collection_item_rows(&self, items: &[MetaPreview]) -> Vec<Value> {
+        items.iter().map(|p| self.preview_row(p)).collect()
     }
 
     fn profile_pref_get(&self, key: &str) -> Option<Vec<u8>> {
@@ -5799,6 +5873,9 @@ impl Shim {
         }
         self.pull_account_watch_inner(true);
         self.account.revalidate_saved_library(Arc::clone(&self.content_gen));
+        if let Some(me) = self.me.get().and_then(|weak| weak.upgrade()) {
+            me.collections_foreground();
+        }
     }
 
     /// Pull the account's resume points and merge them into the local watch state, so Continue
@@ -6402,7 +6479,7 @@ impl Shim {
     }
 
     /// Record that the content behind Home changed. Cheap enough for a worker thread.
-    fn bump_content(&self) {
+    pub(crate) fn bump_content(&self) {
         self.content_gen.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -6849,7 +6926,12 @@ impl Shim {
         // the put all name this profile, even if a switch seats another mid-write
         // (the worker that called us is off-frame; a switch can land between lines).
         let profile = self.account.active_index();
-        let present: Vec<String> = self.backend.catalogs().iter().map(|c| c.key.clone()).collect();
+        let mut present: Vec<String> = self.backend.catalogs().iter().map(|c| c.key.clone()).collect();
+        present.extend(
+            self.home_collection_rows_for(profile)
+                .into_iter()
+                .map(|(key, _, _)| key),
+        );
         // An empty write is Reset and only Reset (the screen always sends its full
         // shown list otherwise): it stores the default record outright, orphans
         // included — the one write that drops them.
@@ -12586,6 +12668,136 @@ impl Shim {
         cv.notify_one();
     }
 
+    /// Home's combined hub list: Home-eligible catalogues plus one row per non-empty collection,
+    /// with pinned collections hoisted first in collection order, then the remaining rows in the
+    /// profile's `HomeCatalogPrefs` order/hidden state (`collection_<id>` keys). Collection rows
+    /// are pure metadata (folder cards); no source page is resolved here.
+    fn home_hub_rows(
+        self: &Arc<Self>,
+        count: usize,
+        window: Option<(usize, usize)>,
+    ) -> (Vec<Value>, usize) {
+        #[derive(Clone)]
+        enum HomeEntry {
+            Catalog { browse_index: usize, info: CatalogInfo },
+            Collection(plx_stremio::collections::Collection),
+        }
+        let hold = self.hold_snapshot();
+        if hold.in_flight && hold.override_catalogs.is_none() {
+            return (Vec::new(), 0);
+        }
+        let profile = if hold.in_flight { hold.profile } else { self.account.active_index() };
+        let (home, browse) = if hold.in_flight {
+            (
+                hold.override_catalogs.as_ref().map(|s| s.home.clone()).unwrap_or_default(),
+                hold.override_catalogs.as_ref().map(|s| s.browse.clone()).unwrap_or_default(),
+            )
+        } else {
+            (self.backend.catalogs(), self.all_catalogs())
+        };
+        let collections = crate::shim_collections::collections_for_profile(self, profile);
+        let mut entries: Vec<HomeEntry> = Vec::new();
+        let mut raw_keys: Vec<String> = Vec::new();
+        for info in home {
+            if let Some(browse_index) = browse.iter().position(|c| c.key == info.key) {
+                raw_keys.push(info.key.clone());
+                entries.push(HomeEntry::Catalog { browse_index, info });
+            }
+        }
+        for collection in collections.into_iter().filter(|c| !c.folders.is_empty()) {
+            raw_keys.push(crate::shim_collections::collection_home_key(&collection.id));
+            entries.push(HomeEntry::Collection(collection));
+        }
+        let prefs = self.home_catalog_prefs_for(profile);
+        let mut pinned_keys: Vec<String> = Vec::new();
+        for entry in &entries {
+            if let HomeEntry::Collection(collection) = entry {
+                let key = crate::shim_collections::collection_home_key(&collection.id);
+                if collection.pin_to_top && !prefs.hides(&key) {
+                    pinned_keys.push(key);
+                }
+            }
+        }
+        let ordered = crate::shim_catalog_prefs::effective_order(&raw_keys, &prefs);
+        let mut final_keys: Vec<String> = pinned_keys.clone();
+        for key in ordered {
+            if pinned_keys.contains(&key) || prefs.hides(&key) {
+                continue;
+            }
+            final_keys.push(key);
+        }
+        let by_key: HashMap<String, HomeEntry> = entries
+            .into_iter()
+            .map(|entry| {
+                let key = match &entry {
+                    HomeEntry::Catalog { info, .. } => info.key.clone(),
+                    HomeEntry::Collection(collection) => {
+                        crate::shim_collections::collection_home_key(&collection.id)
+                    }
+                };
+                (key, entry)
+            })
+            .collect();
+        let total = final_keys.len();
+        let selected: Vec<HomeEntry> = match window {
+            Some((start, size)) => final_keys
+                .into_iter()
+                .skip(start)
+                .take(size)
+                .filter_map(|key| by_key.get(&key).cloned())
+                .collect(),
+            None => final_keys.into_iter().filter_map(|key| by_key.get(&key).cloned()).collect(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Value)>();
+        let mut got: Vec<Option<Value>> = vec![None; selected.len()];
+        let mut spawned = 0usize;
+        for (pos, entry) in selected.into_iter().enumerate() {
+            match entry {
+                HomeEntry::Collection(collection) => {
+                    got[pos] = Some(crate::shim_collections::collection_hub_json(&collection));
+                }
+                HomeEntry::Catalog { browse_index, info } => {
+                    if self.catalog_hub_cached_complete(&info, count) {
+                        let wait = HUBS_BUDGET.saturating_sub(Duration::from_millis(100));
+                        got[pos] = Some(self.catalog_hub(browse_index, &info, count, true, wait));
+                        continue;
+                    }
+                    spawned += 1;
+                    self.catalog_spawns.fetch_add(1, Ordering::Relaxed);
+                    let (me, tx, info) = (self.clone(), tx.clone(), info.clone());
+                    let _ = std::thread::Builder::new()
+                        .name("pmsshim-catalog".into())
+                        .spawn(move || {
+                            let _guard = me.worker_guard();
+                            let wait = HUBS_BUDGET.saturating_sub(Duration::from_millis(100));
+                            let hub = me.catalog_hub(browse_index, &info, count, true, wait);
+                            let _ = tx.send((pos, hub));
+                        });
+                }
+            }
+        }
+        drop(tx);
+        let deadline = Instant::now() + HUBS_BUDGET;
+        let mut n = 0;
+        while n < spawned {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok((pos, hub)) => {
+                    got[pos] = Some(hub);
+                    n += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        (
+            got.into_iter()
+                .flatten()
+                .filter(|h| h["size"].as_u64().unwrap_or(0) > 0)
+                .collect(),
+            total,
+        )
+    }
+
     /// Catalog hubs in catalog order, fetched with bounded parallelism. Whatever has not answered
     /// within `budget` is left out of THIS answer and keeps fetching into the cache; a hub that
     /// answered with zero rows is dropped, so a shelf that failed to load shows no heading rather
@@ -12889,9 +13101,7 @@ impl Shim {
                         // mirror and the local watch rows would otherwise be inherited by
                         // the next occupant of the slot.
                         crate::shim_account::remove_durable_library(self.store(), &index.to_string());
-                        if let Some(store) = self.store() {
-                            let _ = crate::shim_collections::delete_collections(store, index);
-                        }
+                        self.collections_forget_profile(index);
                         self.watch_sync.watch.purge_slot(index);
                         Response::json(&json!({"deleted": index}))
                     },
@@ -13341,22 +13551,13 @@ impl Shim {
                 if start == 0 && !skip_cw {
                     hubs.push(self.continue_hub(count, None));
                 }
-                // Home rows come from the same numbered list `/hubs/nuvio/{i}` pages, filtered to
-                // the Home-eligible catalogs: a row's index must name the catalog it previewed.
-                let home = self.catalog_list();
-                let browse = self.all_catalogs();
+                // Home rows: catalogues plus one row per non-empty Nuvio collection, pinned
+                // collections first, then the profile's saved Home order/hidden preferences.
+                // Collection rows carry folder metadata only — no source resolution at boot.
                 let lead = usize::from(!skip_cw);
-                // Presentation order is the Home list's (the profile's catalogue
-                // preferences applied); the hub indices stay browse indices.
-                let order: Vec<String> = home.iter().map(|c| c.key.clone()).collect();
-                let (rows, total) = self.catalog_hubs(
-                    &browse,
-                    |c| home.iter().any(|h| h.key == c.key),
+                let (rows, total) = self.home_hub_rows(
                     count,
-                    true,
-                    HUBS_BUDGET,
                     Some((start.saturating_sub(lead), size.saturating_sub(hubs.len()))),
-                    Some(&order),
                 );
                 hubs.extend(rows);
                 let mut body = json!({
@@ -13476,6 +13677,9 @@ impl Shim {
                         &container(json!({"error":"My List is unavailable"})),
                     ),
                 }
+            }
+            (_, ["nuvio", "collections", rest @ ..]) => {
+                crate::shim_collections::route(self, req, rest)
             }
             ("GET" | "POST", ["nuvio", "library"]) => self.saved_item(req),
             // Expose checked sign-out; session sign-out in plx_session remains separate.

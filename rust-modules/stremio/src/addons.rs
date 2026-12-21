@@ -32,6 +32,32 @@ pub struct CatalogRef {
     pub decl: CatalogDecl,
 }
 
+/// Why a collections addon source could not be matched to an enabled installed catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollectionCatalogError {
+    AddonNotFound,
+    CatalogNotFound,
+}
+
+impl std::fmt::Display for CollectionCatalogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AddonNotFound => f.write_str("Addon not found"),
+            Self::CatalogNotFound => f.write_str("Catalog not found"),
+        }
+    }
+}
+
+/// An addon collections source matched against the enabled installed addon set.
+#[derive(Clone, Debug)]
+pub struct CollectionCatalog {
+    pub catalog: CatalogRef,
+    pub addon_base_url: String,
+    pub addon_name: String,
+    pub skip_step: u32,
+    pub supports_skip: bool,
+}
+
 impl CatalogRef {
     /// Stable key, e.g. `"com.linvo.cinemeta/movie/top"`.
     pub fn key(&self, set: &AddonSet) -> String {
@@ -817,6 +843,103 @@ impl AddonSet {
         catalog_from_url(&url, http::ADDON, &cat.decl.type_)
     }
 
+    /// Resolve a collections addon source against the enabled installed addons using the
+    /// official lookup chain: addon by manifest id, else canonical base URL; then the catalog by
+    /// exact `catalogId` + `type` on that addon, else the id before the first comma, else an exact
+    /// match on any enabled addon. Shared by the shim so there is no second implementation.
+    pub fn resolve_collection_catalog(
+        &self,
+        addon_id: &str,
+        addon_base_url: Option<&str>,
+        type_: &str,
+        catalog_id: &str,
+    ) -> std::result::Result<CollectionCatalog, CollectionCatalogError> {
+        let addon_id = addon_id.trim();
+        let base_key = addon_base_url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(url_key);
+        let addon_index = self
+            .addons
+            .iter()
+            .enumerate()
+            .find(|(_, a)| !a.disabled && !addon_id.is_empty() && a.manifest.id == addon_id)
+            .or_else(|| {
+                base_key.as_deref().and_then(|key| {
+                    self.addons
+                        .iter()
+                        .enumerate()
+                        .find(|(_, a)| !a.disabled && url_key(&a.transport_url) == key)
+                })
+            })
+            .map(|(i, _)| i)
+            .ok_or(CollectionCatalogError::AddonNotFound)?;
+        let source_id = catalog_id.trim();
+        let base_id = source_id.split(',').next().unwrap_or(source_id).trim();
+        let matches = |i: usize, want: &str| -> Option<CatalogRef> {
+            let addon = self.addons.get(i)?;
+            addon
+                .manifest
+                .catalogs
+                .iter()
+                .find(|decl| decl.id == want && decl.type_.eq_ignore_ascii_case(type_))
+                .cloned()
+                .map(|decl| CatalogRef { addon: i, decl })
+        };
+        let mut resolved = matches(addon_index, source_id)
+            .or_else(|| {
+                (base_id != source_id && !base_id.is_empty())
+                    .then(|| matches(addon_index, base_id))
+                    .flatten()
+            });
+        if resolved.is_none() {
+            for (i, addon) in self.addons.iter().enumerate() {
+                if addon.disabled {
+                    continue;
+                }
+                if let Some(found) = matches(i, source_id) {
+                    resolved = Some(found);
+                    break;
+                }
+            }
+        }
+        let catalog = resolved.ok_or(CollectionCatalogError::CatalogNotFound)?;
+        let addon = &self.addons[catalog.addon];
+        let addon_name = addon
+            .display_name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| addon.manifest.name.clone());
+        Ok(CollectionCatalog {
+            addon_base_url: addon.transport_url.clone(),
+            addon_name,
+            skip_step: catalog.decl.skip_step(),
+            supports_skip: catalog.decl.supports_extra("skip"),
+            catalog,
+        })
+    }
+
+    /// Fetch one page of a resolved collections addon catalog. `page` is 1-based; the skip is
+    /// `(page - 1) * skipStep`, per the official folder-page paging contract.
+    pub fn collection_catalog_page(
+        &self,
+        resolved: &CollectionCatalog,
+        page: u32,
+        genre: Option<&str>,
+    ) -> Result<Vec<MetaPreview>> {
+        let page = page.max(1);
+        let skip = page.saturating_sub(1).saturating_mul(resolved.skip_step);
+        let mut extras: Vec<(&str, String)> = Vec::new();
+        if let Some(genre) = genre.map(str::trim).filter(|g| {
+            !g.is_empty()
+                && !g.eq_ignore_ascii_case("none")
+                && !g.eq_ignore_ascii_case("null")
+        }) {
+            extras.push(("genre", genre.to_string()));
+        }
+        self.catalog_with(&resolved.catalog, &extras, skip)
+    }
+
     /// Search every search-capable catalog in parallel; results in catalog order.
     pub fn search(&self, query: &str) -> Vec<(CatalogRef, Vec<MetaPreview>)> {
         self.search_within(query, Duration::from_secs(15))
@@ -1386,4 +1509,72 @@ mod tests {
         assert_eq!(set.put(again), i);
         assert_eq!(set.addons.len(), 3);
     }
+    #[test]
+    fn collection_addon_lookup_follows_the_official_chain() {
+        let a = addon(
+            serde_json::json!({
+                "id": "addon-a", "name": "Addon A", "resources": ["catalog"], "types": ["movie", "series"],
+                "catalogs": [
+                    {"type": "movie", "id": "cat,extra", "name": "Exact", "extra": [{"name": "skip"}, {"name": "genre"}]},
+                    {"type": "movie", "id": "base", "name": "Base"},
+                    {"type": "series", "id": "base", "name": "Base Series"}
+                ]
+            }),
+            "https://a.example/manifest.json",
+        );
+        let b = addon(
+            serde_json::json!({
+                "id": "addon-b", "name": "Addon B", "resources": ["catalog"], "types": ["series"],
+                "catalogs": [{"type": "series", "id": "rolled", "name": "Rolled", "pageSize": 25}]
+            }),
+            "https://b.example",
+        );
+        let mut disabled = addon(
+            serde_json::json!({
+                "id": "addon-c", "name": "Disabled", "resources": ["catalog"], "types": ["movie"],
+                "catalogs": [{"type": "movie", "id": "hidden", "name": "Hidden"}]
+            }),
+            "https://c.example",
+        );
+        disabled.disabled = true;
+        let set = AddonSet { addons: vec![a, b, disabled] };
+
+        // Manifest id first; canonical base URL second (trailing slash / manifest.json / case).
+        let exact = set.resolve_collection_catalog("addon-a", None, "movie", "cat,extra").unwrap();
+        assert_eq!(exact.catalog.addon, 0);
+        assert_eq!(exact.catalog.decl.id, "cat,extra");
+        assert_eq!(exact.skip_step, 100);
+        assert!(exact.supports_skip);
+        let by_url = set
+            .resolve_collection_catalog("missing", Some("https://A.EXAMPLE/manifest.json/"), "movie", "cat,extra")
+            .unwrap();
+        assert_eq!(by_url.catalog.addon, 0, "canonical addon base URL matches");
+
+        // The id before the first comma matches when the exact id is absent.
+        let base = set.resolve_collection_catalog("addon-a", None, "movie", "base,variant").unwrap();
+        assert_eq!(base.catalog.decl.id, "base");
+        assert_eq!(base.catalog.decl.type_, "movie");
+        // Cross-addon scan finds an exact catalog on another enabled addon, with its pageSize.
+        let rolled = set.resolve_collection_catalog("addon-a", None, "series", "rolled").unwrap();
+        assert_eq!(rolled.catalog.addon, 1);
+        assert_eq!(rolled.skip_step, 25);
+        assert!(!rolled.supports_skip);
+
+        // Missing addons/catalogs and disabled addons produce the per-source errors.
+        assert_eq!(
+            set.resolve_collection_catalog("nope", None, "movie", "cat,extra").unwrap_err(),
+            CollectionCatalogError::AddonNotFound
+        );
+        assert_eq!(
+            set.resolve_collection_catalog("addon-a", None, "movie", "missing").unwrap_err(),
+            CollectionCatalogError::CatalogNotFound
+        );
+        assert_eq!(
+            set.resolve_collection_catalog("addon-c", None, "movie", "hidden").unwrap_err(),
+            CollectionCatalogError::AddonNotFound
+        );
+        assert_eq!(CollectionCatalogError::AddonNotFound.to_string(), "Addon not found");
+        assert_eq!(CollectionCatalogError::CatalogNotFound.to_string(), "Catalog not found");
+    }
+
 }

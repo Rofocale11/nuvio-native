@@ -51,13 +51,15 @@ struct CatalogShared {
 fn catalog_view_of(
     set: &plx_stremio::AddonSet,
     prefs: &plx_pmsshim::shim_catalog_prefs::HomeCatalogPrefs,
+    collection_rows: &[(String, String, String)],
 ) -> CatalogView {
     // (key, bare title, addon name) in addon order — the shim's own rows over the
     // GIVEN set (never a backend snapshot): a view rebuilt for an incoming set,
     // before it replaces the live one, must row the incoming catalogues, not the
-    // outgoing set's. The title words exactly as the shim words it and the addon
-    // line is the manifest's display name, never re-derived here.
-    let infos = plx_pmsshim::shim_backend::home_view_rows_of(set);
+    // outgoing set's. Collection rows follow in stored order (the same order Home's
+    // combined row list uses), so the prefs lens orders both kinds together.
+    let mut infos = plx_pmsshim::shim_backend::home_view_rows_of(set);
+    infos.extend(collection_rows.iter().cloned());
     let raw_order: Vec<String> = infos.iter().map(|(key, _, _)| key.clone()).collect();
     let order = plx_pmsshim::shim_catalog_prefs::effective_order(&raw_order, prefs);
     let by_key: std::collections::HashMap<&str, &(String, String, String)> =
@@ -81,7 +83,8 @@ fn catalog_view_of(
 /// Lay `shared`'s view out again over `set` and the shim's current prefs record.
 /// Off-frame only (account sink, toggle/boot workers): the prefs read is IO.
 fn store_catalog_view(shared: &CatalogShared, set: &plx_stremio::AddonSet) {
-    let view = catalog_view_of(set, &shared.shim.home_catalog_prefs());
+    let collections = shared.shim.home_collection_rows();
+    let view = catalog_view_of(set, &shared.shim.home_catalog_prefs(), &collections);
     if let Ok(mut held) = shared.view.lock() {
         *held = view;
     }
@@ -91,7 +94,8 @@ fn catalog_shared(
     backend: Arc<plx_pmsshim::AddonBackend>,
     shim: Arc<plx_pmsshim::shim_pms::Shim>,
 ) -> Arc<CatalogShared> {
-    let view = catalog_view_of(&backend.snapshot(), &shim.home_catalog_prefs());
+    let collections = shim.home_collection_rows();
+    let view = catalog_view_of(&backend.snapshot(), &shim.home_catalog_prefs(), &collections);
     Arc::new(CatalogShared {
         view: Mutex::new(view),
         shim,
@@ -137,6 +141,15 @@ pub(crate) fn refresh(set: &plx_stremio::AddonSet) {
     let shared = CATALOG_SHARED.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(shared) = shared {
         store_catalog_view(&shared, set);
+    }
+}
+
+/// Refresh the cached Home catalogues view after a collections pull/edit changed the collection
+/// rows (called through the shim's collections-changed hook from a worker thread).
+pub(crate) fn refresh_collections() {
+    let shared = CATALOG_SHARED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(shared) = shared {
+        store_catalog_view(&shared, &shared.backend.snapshot());
     }
 }
 

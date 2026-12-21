@@ -162,6 +162,9 @@ pub fn start_on(backend: Arc<dyn Backend>, mut cfg: Config, host: &str, port: u1
             // the same profile, or a pick merges one viewer's progress into another's state.
             s3.watch_sync.watch.set_profile(index);
             s3.pull_account_watch();
+            // Collections belong to the same profile slot: install its durable document and pull
+            // in the background, never blocking Home's first paint on a stored row.
+            s3.collections_profile_loaded(index);
         }));
         // a QR approval must hold Home until the account's addons, deck and list
         // have landed. Reuse the profile-switch hold instead of blocking the PIN response, which
@@ -182,6 +185,7 @@ pub fn start_on(backend: Arc<dyn Backend>, mut cfg: Config, host: &str, port: u1
             }
         }));
         shim.pull_account_watch();
+        shim.collections_profile_loaded(shim.account.active_index());
     }
     // The sealed `nuviolive` profile boots with a fake account's Continue Watching so an
     // agent session starts with a testable resume shelf. Off the listener path like the
