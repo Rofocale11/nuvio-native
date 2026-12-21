@@ -206,6 +206,8 @@ pub(crate) struct AppViews<'a> {
     pub(crate) search: plx_data::search::view::SearchView<'a>,
     pub(crate) person: plx_data::person::PersonView<'a>,
     pub(crate) collection: plx_data::collection::CollectionView<'a>,
+    // Fork Nuvio: collection folder page view.
+    pub(crate) collection_folders: plx_data::collection_folders::CollectionFolderView<'a>,
     pub(crate) livetv: plx_data::livetv::LiveTvView<'a>,
     /// Stage A of the store-ownership migration (`docs/stores-as-machines.md`): the owner's
     /// borrowed read handle, shaped like [`plx_data::person::PersonView`]. It still reads the
@@ -254,7 +256,9 @@ impl Bridge<'_> {
         AppViews { inputs: &self.retained.screen_inputs, native_preview_available: self.retained.live_screen_inputs, clock: &self.retained.clock_facts, marker_prefs: self.retained.marker_prefs, auth: self.session.read(), hubs: self.retained.hubs.view(), listing: self.retained.listing.view(),
             directory: self.retained.directory.view(), section_hubs: self.retained.section_hubs.view(),
             search: self.retained.search.view(), metadata: self.stores.metadata_view(),
-            person: self.stores.person_view(), collection: self.stores.collection_view(), livetv: self.stores.livetv_view(), subtitle_search: self.stores.subtitle_search_view(), session,
+            person: self.stores.person_view(), collection: self.stores.collection_view(),
+            // Fork Nuvio: publish the folder store view beside Collection.
+            collection_folders: self.stores.collection_folders_view(), livetv: self.stores.livetv_view(), subtitle_search: self.stores.subtitle_search_view(), session,
             transport_paused: self.retained.transport_paused,
             today: self.retained.today, wall: self.retained.wall(), instant: self.retained.instant(), beneath: None }
     }
@@ -338,6 +342,17 @@ impl plx_screens::registry::CollectionLike for AppHost {
     }
 
     fn back_to<'a>(cx: &Cx<'a, Self>) -> Option<std::borrow::Cow<'a, str>> {
+        super::page_title::of(cx.views.beneath?, &cx.views)
+    }
+}
+
+// Fork Nuvio: the app host supplies the folder view and the page beneath it as the back title.
+impl plx_screens::registry::CollectionFoldersLike for AppHost {
+    fn collection_folders<'a>(cx: &Cx<'a, Self>) -> plx_data::collection_folders::CollectionFolderView<'a> {
+        cx.views.collection_folders
+    }
+
+    fn folder_back_to<'a>(cx: &Cx<'a, Self>) -> Option<std::borrow::Cow<'a, str>> {
         super::page_title::of(cx.views.beneath?, &cx.views)
     }
 }
@@ -932,6 +947,8 @@ impl BridgeRetained {
             hubs: self.hubs.view(), listing: self.listing.view(), directory: self.directory.view(),
             section_hubs: self.section_hubs.view(), search: self.search.view(),
             metadata: stores.metadata_view(), person: stores.person_view(), collection: stores.collection_view(),
+            // Fork Nuvio: folder store view.
+            collection_folders: stores.collection_folders_view(),
             subtitle_search: stores.subtitle_search_view(), livetv: stores.livetv_view(), session: &self.playback,
             transport_paused: self.transport_paused, today: self.today, wall: self.wall(), instant: self.instant(), beneath: None }
     }
@@ -2306,6 +2323,27 @@ impl Bridge<'_> {
         changed
     }
 
+    // Fork Nuvio: folder store drain and pump, matching Collection.
+    /// Run one Nuvio collection-folder command with the registry's answer as of now, and start
+    /// the request the pump will emit when the page asks for it.
+    pub(crate) fn collection_folders_run(
+        &mut self,
+        cmd: plx_data::stores::collection_folders::CollectionFoldersCmd,
+    ) -> bool {
+        super::adapters::stores::refill_client_keys(&mut self.retained.client_keys);
+        let changed = self.stores.collection_folders_run(cmd, &self.retained.client_keys);
+        self.start_store_jobs_of(StoreId::CollectionFolders);
+        changed
+    }
+
+    /// One frame's Nuvio collection-folder pump: refill keys, step, and start the emitted request.
+    pub(crate) fn collection_folders_pump(&mut self) -> bool {
+        super::adapters::stores::refill_client_keys(&mut self.retained.client_keys);
+        let changed = self.stores.collection_folders_pump(&self.retained.client_keys);
+        self.start_store_jobs_of(StoreId::CollectionFolders);
+        changed
+    }
+
     /// Read the complete tunable lineup from this Bridge's store, including off-page refreshes.
     pub(crate) fn livetv_view(&self) -> plx_data::livetv::LiveTvView<'_> {
         self.stores.livetv_view()
@@ -2904,6 +2942,8 @@ fn start_jobs(&mut self, jobs: Vec<plx_data::stores::StoreJob>) -> usize {
             AppArg::Content(content @ (ContentArg::Person { .. } | ContentArg::Filmography { .. })) =>
                 self.stores.person.held_keys(content),
             AppArg::Content(content @ ContentArg::Collection(_)) => self.stores.collection.held_keys(content),
+            // Fork Nuvio: report the folder page's held item identities.
+            AppArg::NuvioFolder { collection, folder } => self.stores.collection_folders.held_keys(collection, folder),
             _ => Default::default(),
         }
     }
@@ -3366,7 +3406,9 @@ impl Bridge<'_> {
             let publication = self.session.publication();
             let cx = parts.cx::<AppHost>(AppViews { inputs: &self.retained.screen_inputs, native_preview_available: self.retained.live_screen_inputs, clock: &self.retained.clock_facts, marker_prefs: self.retained.marker_prefs, auth: publication.read(),
                 hubs: self.retained.hubs.view(), listing: self.retained.listing.view(), directory: self.retained.directory.view(),
-                section_hubs: self.retained.section_hubs.view(), search: self.retained.search.view(), metadata: self.stores.metadata_view(), person: self.stores.person_view(), collection: self.stores.collection_view(), livetv: self.stores.livetv_view(), subtitle_search: self.stores.subtitle_search_view(), session: &self.retained.playback,
+                section_hubs: self.retained.section_hubs.view(), search: self.retained.search.view(), metadata: self.stores.metadata_view(), person: self.stores.person_view(), collection: self.stores.collection_view(),
+                // Fork Nuvio: folder store view in the host frame context.
+                collection_folders: self.stores.collection_folders_view(), livetv: self.stores.livetv_view(), subtitle_search: self.stores.subtitle_search_view(), session: &self.retained.playback,
                 transport_paused: self.retained.transport_paused,
                 today: self.retained.today, wall: self.retained.wall(), instant: self.retained.instant(), beneath: None,
             }, &self.retained.measure);
@@ -3452,6 +3494,11 @@ impl Bridge<'_> {
             }
             AppMsg::Store(StoreCmd::Collection(command)) => {
                 if self.collection_run(command.clone()) { fx.invalidate(plx_machine::present::Provenance::Landing(to)); }
+                return Handled::Yes;
+            }
+            // Fork Nuvio: run folder page commands on the Bridge-owned store.
+            AppMsg::Store(StoreCmd::CollectionFolders(command)) => {
+                if self.collection_folders_run(command.clone()) { fx.invalidate(plx_machine::present::Provenance::Landing(to)); }
                 return Handled::Yes;
             }
             AppMsg::Store(StoreCmd::SubtitleSearch(command)) => {
@@ -3775,7 +3822,9 @@ impl Rig<AppHost> for Bridge<'_> {
                 hubs: self.retained.hubs.view(),
                 listing: self.retained.listing.view(),
                 directory: self.retained.directory.view(),
-                section_hubs: self.retained.section_hubs.view(), search: self.retained.search.view(), metadata: self.stores.metadata_view(), person: self.stores.person_view(), collection: self.stores.collection_view(), livetv: self.stores.livetv_view(), subtitle_search: self.stores.subtitle_search_view(), session: &self.retained.playback,
+                section_hubs: self.retained.section_hubs.view(), search: self.retained.search.view(), metadata: self.stores.metadata_view(), person: self.stores.person_view(), collection: self.stores.collection_view(),
+                // Fork Nuvio: folder store view in the test Rig context.
+                collection_folders: self.stores.collection_folders_view(), livetv: self.stores.livetv_view(), subtitle_search: self.stores.subtitle_search_view(), session: &self.retained.playback,
                 transport_paused: self.retained.transport_paused,
                 today: self.retained.today, wall: self.retained.wall(), instant: self.retained.instant(), beneath: None,
             },
@@ -4261,6 +4310,8 @@ fn step_store(cmd: &StoreCmd, _cx: &Cx<'_, AppHost>, _fx: &mut Effects<'_, AppHo
         StoreCmd::Person(_) => unreachable!("Person is stepped by Bridge's owned store"),
         StoreCmd::LiveTv(_) => unreachable!("Live TV is stepped by Bridge with time and client keys"),
         StoreCmd::Collection(_) => unreachable!("Collection is stepped by Bridge's owned store"),
+        // Fork Nuvio: the folder store is Bridge-owned too.
+        StoreCmd::CollectionFolders(_) => unreachable!("CollectionFolders is stepped by Bridge's owned store"),
         StoreCmd::ViewState(_) => unreachable!("ViewState is stepped by Bridge with its Browse owner"),
         StoreCmd::SubtitleSearch(_) => unreachable!("SubtitleSearch is stepped by Bridge's owned store"),
     }

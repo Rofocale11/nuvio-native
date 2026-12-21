@@ -109,6 +109,49 @@ fn live_addon_urls() -> Vec<String> {
     DEFAULT_LIVE_ADDONS.iter().map(|s| (*s).to_string()).collect()
 }
 
+/// `/tmp/plxnative-nuviocollections=<path-or-json>` — seed the active profile's local collections
+/// on a sealed boot so a host scene can open a folder page without an account or a household
+/// store. The trigger value is either a path to a JSON collection array (or `{collections:[…]}`)
+/// or the JSON itself; the save goes through the ordinary `save_local_collections` path with
+/// write verification. Nothing is persisted beyond the synthetic store, and no push leaves the
+/// process because synthetic boots are never signed in.
+#[cfg(feature = "devtriggers")]
+pub(super) fn seed_collections(shim: &Arc<plx_pmsshim::shim_pms::Shim>) {
+    /// Bare devtrig naming a JSON file (or inline JSON) with synthetic collections to seed.
+    const COLLECTIONS_TRIGGER: &str = "nuviocollections";
+    let Some(value) = plx_base::devtrig::read(COLLECTIONS_TRIGGER) else { return };
+    if value.is_empty() {
+        super::log("nuvio: dev collections trigger is empty — expected a JSON path or JSON");
+        return;
+    }
+    let raw = if std::path::Path::new(&value).is_file() {
+        match std::fs::read_to_string(&value) {
+            Ok(text) => text,
+            Err(error) => {
+                super::log(&format!("nuvio: dev collections fixture unreadable: {error}"));
+                return;
+            }
+        }
+    } else {
+        value.clone()
+    };
+    let docs = match plx_stremio::collections::try_parse_json(&raw) {
+        Ok(docs) => docs,
+        Err(error) => {
+            super::log(&format!("nuvio: dev collections JSON invalid: {error}"));
+            return;
+        }
+    };
+    let profile = shim.account.active_index();
+    match shim.save_local_collections(profile, docs) {
+        Ok(()) => {
+            let count = shim.collections_for_active().len();
+            super::log(&format!("nuvio: dev collections seeded {count} collection(s) for profile {profile}"));
+        }
+        Err(error) => super::log(&format!("nuvio: dev collections seed failed: {error}")),
+    }
+}
+
 /// Parse `{"addons": ["https://…", …]}`; only non-empty strings count.
 #[cfg(any(feature = "devtriggers", test))]
 fn parse_addon_urls(text: &str) -> Option<Vec<String>> {

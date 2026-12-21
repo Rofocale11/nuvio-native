@@ -1231,10 +1231,13 @@ impl CardPageMemory {
     fn write(&self, tag: u32, c: &mut plx_machine::machine::Canon) {
         c.u32(tag).u32(self.cards.next).bool(self.header_marked).seq(self.cards.len());
         self.cards.write_keys(c);
-        if tag == 7 {
-            c.u64(self.total as u64).seq(self.counts.len());
-            for &kept in &self.counts { c.u32(u32::from(kept)); }
-            c.u32(self.generation);
+        // Fork Nuvio: folder memory reuses CardPageMemory with tag 8 and no collection counts.
+        if tag == 7 || tag == 8 {
+            if tag == 7 {
+                c.u64(self.total as u64).seq(self.counts.len());
+                for &kept in &self.counts { c.u32(u32::from(kept)); }
+                c.u32(self.generation);
+            }
             c.bool(self.focus_index.is_some()).u64(self.focus_index.unwrap_or(0) as u64)
                 .bool(self.focus_elem.is_some()).u32(self.focus_elem.unwrap_or(0));
         }
@@ -1341,6 +1344,8 @@ pub enum PageMemory {
     Home(HomeMemory),
     Library(LibraryMemory),
     Search(crate::search::Memory),
+    /// Fork Nuvio: a stored collection folder page's card keys and restore focus.
+    NuvioFolder(CardPageMemory),
 }
 
 impl PageMemory {
@@ -1385,6 +1390,8 @@ impl plx_machine::machine::LogicalState for PageMemory {
             }
             Self::Person(memory) => memory.write(2, c),
             Self::Collection(memory) => memory.write(7, c),
+            // Fork Nuvio: folder page memory.
+            Self::NuvioFolder(memory) => memory.write(8, c),
             Self::Filmography(memory) => {
                 c.u32(3).u32(memory.next_elem).str(&memory.department).seq(memory.keys.len());
                 for key in &memory.keys {
@@ -1483,7 +1490,8 @@ fn write_home_hub(hub: &HomeHubIdentity, c: &mut plx_machine::machine::Canon) {
     }
 }
 
-pub const PAGE_MEMORY_SHAPE: &str = "PageMemory{None,Detail:{spot:Spot{section:i32,col:i32,ep_text:bool,saved_col:[i32;8],season:Option<i64>},next_elem:u32,keys:[{identity:DetailIdentity{Season(sid:u32,show:str,rk:str),Episode(sid:u32,rk:str,text:bool),Related(sid:u32,rk:str),Cast(sid:u32,key:str,guid:str,name:str,role:str),Extra(sid:u32,rk:str),CollectionMember(sid:u32,rk:str),Slot(u32)},elem:u32}]},Person:{next_card_elem:u32,header_marked:bool,card_keys:[{sid:ServerId,rk:String,elem:u32}]},Collection:{next_elem:u32,header_marked:bool,card_keys:[{sid:ServerId,rk:String,elem:u32}]},Filmography:{next_elem:u32,department:String,keys:[{department:String,catalog_id:Option<String>,elem:u32}],preview:Option<(String,String)>},Home:{next_group:u32,next_elem:u32,groups:[{identity:HomeHubIdentity{ContinueWatching,Identifier{sid:ServerId,id:String,key:String},Key{sid:ServerId,key:String},Ephemeral{generation:u32,ordinal:u32}},group:u32}],items:[{identity:HomeItemIdentity{Item{hub:HomeHubIdentity,sid:ServerId,rk:String},Slot{hub:HomeHubIdentity,generation:u32,ordinal:u32}},elem:u32,last_row:u32,last_col:u32}],carousel:Option<(ServerId,String)>,strip_chosen:bool,scroll_y:f32,row_scroll:[(group:u32,scroll:f32)]},Library:{next_elem:u32,section:Option<{sid:ServerId,key:i64}>,scroll:f32,keys:[{identity:LibraryIdentity,elem:u32,last_group:u32,last_index:u32}],shelf_scroll:[(hub:String,scroll:f32)],epoch:Option<u32>,query:Option<u32>,grid_reset_pending:bool,viewports:[LibraryViewport{epoch:u32,section:{sid:u32,key:u64},scroll:f32,shelves:[(id:str,x:f32)]}]}}";
+// Fork Nuvio: NuvioFolder joins the page-memory shape after Filmography.
+pub const PAGE_MEMORY_SHAPE: &str = "PageMemory{None,Detail:{spot:Spot{section:i32,col:i32,ep_text:bool,saved_col:[i32;8],season:Option<i64>},next_elem:u32,keys:[{identity:DetailIdentity{Season(sid:u32,show:str,rk:str),Episode(sid:u32,rk:str,text:bool),Related(sid:u32,rk:str),Cast(sid:u32,key:str,guid:str,name:str,role:str),Extra(sid:u32,rk:str),CollectionMember(sid:u32,rk:str),Slot(u32)},elem:u32}]},Person:{next_card_elem:u32,header_marked:bool,card_keys:[{sid:ServerId,rk:String,elem:u32}]},Collection:{next_elem:u32,header_marked:bool,card_keys:[{sid:ServerId,rk:String,elem:u32}]},Filmography:{next_elem:u32,department:String,keys:[{department:String,catalog_id:Option<String>,elem:u32}],preview:Option<(String,String)>},NuvioFolder:{next_card_elem:u32,header_marked:bool,card_keys:[{sid:ServerId,rk:String,elem:u32}],focus_index:Option<u64>,focus_elem:Option<u32>},Home:{next_group:u32,next_elem:u32,groups:[{identity:HomeHubIdentity{ContinueWatching,Identifier{sid:ServerId,id:String,key:String},Key{sid:ServerId,key:String},Ephemeral{generation:u32,ordinal:u32}},group:u32}],items:[{identity:HomeItemIdentity{Item{hub:HomeHubIdentity,sid:ServerId,rk:String},Slot{hub:HomeHubIdentity,generation:u32,ordinal:u32}},elem:u32,last_row:u32,last_col:u32}],carousel:Option<(ServerId,String)>,strip_chosen:bool,scroll_y:f32,row_scroll:[(group:u32,scroll:f32)]},Library:{next_elem:u32,section:Option<{sid:ServerId,key:i64}>,scroll:f32,keys:[{identity:LibraryIdentity,elem:u32,last_group:u32,last_index:u32}],shelf_scroll:[(hub:String,scroll:f32)],epoch:Option<u32>,query:Option<u32>,grid_reset_pending:bool,viewports:[LibraryViewport{epoch:u32,section:{sid:u32,key:u64},scroll:f32,shelves:[(id:str,x:f32)]}]}}";
 
 /// Effects cross the screen/loop boundary; screens do not poll one another's pending latches.
 pub enum ContentReq {
@@ -1774,6 +1782,14 @@ impl<H: AppLike<Memory = PageMemory> + ScreenInputsLike> ContentLike for H {}
 /// A host publishing the Person model borrowed from its concrete store owner for this frame.
 pub trait PersonLike: AppLike + ScreenInputsLike + Sized {
     fn person<'a>(cx: &Cx<'a, Self>) -> plx_data::person::PersonView<'a>;
+}
+
+/// Fork Nuvio: the folder page's host seam (store view and back title).
+pub trait CollectionFoldersLike: AppLike + ScreenInputsLike + Sized {
+    fn collection_folders<'a>(cx: &Cx<'a, Self>) -> plx_data::collection_folders::CollectionFolderView<'a>;
+    /// The title of the page BACK returns to, as [`CollectionLike::back_to`] reports it for
+    /// Collection.
+    fn folder_back_to<'a>(_cx: &Cx<'a, Self>) -> Option<std::borrow::Cow<'a, str>> { None }
 }
 
 pub trait CollectionLike: AppLike + ScreenInputsLike + Sized {
@@ -2133,6 +2149,8 @@ pub mod word {
     pub const ITEM_MENU: &str = "itemmenu";
     pub const PERSON: &str = "person";
     pub const COLLECTION: &str = "collection";
+    // Fork Nuvio: the stored collection folder page's route/heartbeat word.
+    pub const NUVIO_FOLDER: &str = "nuvio-folder";
     pub const SETTINGS: &str = "settings";
     pub const PRIVACY: &str = "privacy";
     pub const LEGAL: &str = "legal";
@@ -2659,6 +2677,9 @@ pub enum AppArg {
     /// from the bookmark mark. It carries nothing — the list is the store's, the order is the
     /// store's sort and filter.
     Watchlist,
+    /// Fork Nuvio: one Nuvio collection folder page (`screens::nuvio_collections`). The pair is the
+    /// folder's identity, so opening another folder stacks a new page and returning reuses this one.
+    NuvioFolder { collection: String, folder: String },
     /// The Live TV page (`screens::livetv`): a PEER of Home on the strip. It carries nothing — the
     /// channels are the Live TV store's (`plx_data::livetv`).
     LiveTv,
@@ -2701,6 +2722,8 @@ impl AppArg {
             Self::Library | Self::LibraryCollections { .. } | Self::LibraryRecommended { .. } => ("library", Content),
             Self::Search => ("search", Content),
             Self::Watchlist => ("watchlist", Content),
+            // Fork Nuvio: the stored collection folder page route word.
+            Self::NuvioFolder { .. } => ("nuvio-folder", Generic),
             Self::LiveTv => ("livetv", Content),
             Self::Player => ("player", Player),
             Self::Content(ContentArg::Detail { .. }) => ("detail", Content),
@@ -2735,6 +2758,7 @@ impl AppArg {
     }
 }
 
+// Fork Nuvio: NuvioFolder joins the page-arg shape after WatchlistMenu.
 pub const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,LibraryCollections{section:u32},LibraryRecommended{section:u32},Search,Watchlist,LiveTv,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Filmography{sid:u32,key:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str},Catalog{hex:str}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,LibraryFavourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
      PlayerOverlay{Tracks(tab:i32),Info,Chapters,More(page:u8)},\
      AltSources{host:u32,sid:u32,rk:str,anchor:[u32;4],opener:Option<{entry:u32,elem:u32}>,grows:bool,consume:bool},\
@@ -2745,7 +2769,8 @@ pub const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,LibraryC
      TracksPanel{page:i32},AboutPanel{episode:opt<str>},PersonBio,CollectionAbout,AccountMenu,\
      ItemMenu{sid:u32,rk:str,kind:{Card{from_deck:bool,type:u32},Episode{mark:u32},Season{mark:u32},Catalog{state:u32},WatchlistAdd{hex:str},HeroOverflow{rows:len,delete:Option<{kind:u32,rk:str,title:str,show_rk:str}>}},\
      host:u32,focus:Option<{entry:u32,elem:u32}>,anchor:[u32;4],loaded_episode:bool,from_home:bool,catalog:Option<{guid:str}>},\
-     WatchlistMenu{host:u32,options:{type:u32,sort:u32,descending:bool,show:u32},anchor:[u32;4]}}";
+     WatchlistMenu{host:u32,options:{type:u32,sort:u32,descending:bool,show:u32},anchor:[u32;4]},\
+     NuvioFolder{collection:str,folder:str}}";
 
 /// Append-only page samples for heartbeat/scenario validation. Adding an ordinary screen
 /// extends this registration census here, never a central application test table.
@@ -2762,6 +2787,8 @@ pub fn every_page_arg() -> Vec<AppArg> {
         AppArg::Content(ContentArg::Collection(plx_plex::plex::collections::CollectionRef::by_tag(sid, 0, 1, ""))),
         AppArg::Content(ContentArg::Catalog { hex: [0; 12] }),
         AppArg::Search, AppArg::Watchlist, AppArg::Player, AppArg::LiveTv,
+        // Fork Nuvio: sample the folder page arg.
+        AppArg::NuvioFolder { collection: String::new(), folder: String::new() },
     ]
 }
 
@@ -2813,6 +2840,8 @@ impl LogicalState for AppArg {
             Self::LibraryRecommended { section } => { c.u32(0).u32(13).u32(*section); }
             // 14, forward of Recommended's 13.
             Self::LiveTv => { c.u32(0).u32(14); }
+            // Fork Nuvio: 15, forward of Live TV's 14.
+            Self::NuvioFolder { collection, folder } => { c.u32(0).u32(15).str(collection).str(folder); }
             Self::Content(arg) => { c.u32(1); arg.write(c); }
             Self::Settings(page) => { c.u32(2); page.write(c); }
             Self::FirstRunConsent(stage) => { c.u32(3).u8(*stage); }
@@ -2836,6 +2865,8 @@ impl plx_ui::screen::ScreenArg for AppArg {
             | AppArg::Profiles
             | AppArg::Onboard
             | AppArg::Player
+            // Fork Nuvio: the folder page opts into the same stable id spelling.
+            | AppArg::NuvioFolder { .. }
             | AppArg::Content(_)
             | AppArg::Settings(_)
             | AppArg::FirstRunConsent(_)
@@ -2914,6 +2945,8 @@ impl plx_ui::screen::ScreenArg for AppArg {
             AppArg::ChannelEntry(_) => 33,
             // 34, forward of number entry's 33.
             AppArg::LiveTvFilter(_) => 34,
+            // Fork Nuvio: 35, forward of the Live TV filter menu's 34: the collection folder page.
+            AppArg::NuvioFolder { .. } => 35,
         })
     }
     fn title(&self) -> Option<&str> {
@@ -2924,6 +2957,13 @@ impl plx_ui::screen::ScreenArg for AppArg {
             return a.same_item(b);
         }
         if matches!(self, Self::Content(_)) || matches!(other, Self::Content(_)) {
+            return false;
+        }
+        // Fork Nuvio: folder identity is the collection/folder pair.
+        if let (Self::NuvioFolder { collection: a, folder: b }, Self::NuvioFolder { collection: c, folder: d }) = (self, other) {
+            return a == c && b == d;
+        }
+        if matches!(self, Self::NuvioFolder { .. }) || matches!(other, Self::NuvioFolder { .. }) {
             return false;
         }
         // **A player overlay's identity is its KIND, never the playback under it** (§16.9): the
@@ -3007,9 +3047,10 @@ pub struct AppMounter {
 /// views they need arrive through the `*Like` accessors above, and nothing in this match wants a
 /// concrete application type. So the mounter names no `app::` module and the bridge instantiates
 /// it for its own host exactly as the dispatcher instantiates everything else.
+// Fork Nuvio: AppMounter mounts the folder page, so it needs the folder host seam.
 impl<H> Mounter<H> for AppMounter
 where
-    H: plx_machine::machine::Host<Arg = AppArg> + HomeLike + LiveTvLike + LibraryLike + SearchLike + PlayerLike + AuthLike + PersonLike + CollectionLike + MetadataLike,
+    H: plx_machine::machine::Host<Arg = AppArg> + HomeLike + LiveTvLike + LibraryLike + SearchLike + PlayerLike + AuthLike + PersonLike + CollectionLike + CollectionFoldersLike + MetadataLike,
 {
     fn mount(
         &mut self,
@@ -3154,6 +3195,12 @@ where
             // The list is the store's: the page mounts on "loading" and the application feeds it
             // the rows, the options and the matched facts (`WatchlistIn`) on its first frames.
             AppArg::Watchlist => Box::new(crate::watchlist::page::WatchlistScreen::loading(entry)),
+            // Fork Nuvio: the folder page is the folder store's; Home's card press pushes it.
+            AppArg::NuvioFolder { collection, folder } => {
+                let mut page = crate::nuvio_collections::CollectionFolderScreen::new(entry, collection.clone(), folder.clone());
+                if let PageMemory::NuvioFolder(memory) = &ret.memory { page.restore(memory); }
+                Box::new(page)
+            }
             // The page reads the Live TV store independently of Home's catalog.
             AppArg::LiveTv => Box::new(crate::livetv::LiveTvScreen::new(entry)),
             // Phase 9: the player is an OWNED screen — the instance that holds the HUD, the scrub
@@ -3317,6 +3364,8 @@ pub fn every_surface_arg() -> Vec<AppArg> {
             | AppArg::LibraryRecommended { .. }
             | AppArg::Search
             | AppArg::Watchlist
+            // Fork Nuvio: folder page has a surface arg.
+            | AppArg::NuvioFolder { .. }
             | AppArg::LiveTv
             | AppArg::Player
             | AppArg::Content(_) => {
@@ -3389,6 +3438,8 @@ pub const SCREEN_SHAPES: &[&str] = &[
     crate::preplay_panel::SHAPE,
     crate::channel_entry_panel::SHAPE,
     crate::livetv::filter_menu::SHAPE,
+    // Fork Nuvio: the stored collection folder page shape.
+    crate::nuvio_collections::CollectionFolderScreen::SHAPE,
 ];
 
 /// The pin over [`SCREEN_SHAPES`] — bump it in the same edit that adds an entry, and say why.
@@ -3625,7 +3676,8 @@ pub const SCREEN_SHAPES: &[&str] = &[
 // subject (`AboutPanel{episode:opt<str>}`) moved this pin (previous pin
 // 0x428a_1620_ac5d_1b05); replay anchors need re-recording with
 // `tools/plxnative-rec rerecord` before a scenario replay is trusted.
-const SCREEN_SHAPES_PIN: u64 = 0xad1f_18c4_6b7b_1344;
+// Fork Nuvio: the folder screen shape joins the pinned inventory (0x340e_e7c1_02e8_3838).
+const SCREEN_SHAPES_PIN: u64 = 0x340e_e7c1_02e8_3838;
 
 
 #[cfg(test)]
@@ -4021,6 +4073,8 @@ mod a11y_coverage_tests {
             AppArg::Search => Covered("Search", crate::search::cards_harness::search_conforms),
             AppArg::Watchlist => Covered("Watchlist", crate::watchlist::page_tests::watchlist_conforms),
             AppArg::LiveTv => Covered("LiveTv", crate::livetv::cards_harness::livetv_conforms),
+            // Fork Nuvio: the folder page runs the shared a11y conformance harness.
+            AppArg::NuvioFolder { .. } => Covered("NuvioFolder", crate::nuvio_collections::tests::folder_conforms),
             AppArg::Player => Covered("Player", crate::player::step_ladder_tests::player_conforms),
             AppArg::Content(content) => match content {
                 ContentArg::Detail { .. } => Covered("Content::Detail", crate::detail::tests::detail_conforms),
@@ -4074,7 +4128,8 @@ mod a11y_coverage_tests {
     /// + NuvioAvatarPicker, + HomeCatalogues)
     /// and `FirstRunConsent`. A new arm fails [`coverage`] to compile, and then this to pass until
     /// the census below holds it too.
-    const ARMS: usize = 58;
+    // Fork Nuvio: NuvioFolder is a covered arm.
+    const ARMS: usize = 59;
 
     /// **A value of every leaf arm** the table names: the registry's own page and surface censuses, plus
     /// the arms those leave out (Filmography and every Settings page).

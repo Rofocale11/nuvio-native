@@ -531,6 +531,18 @@ pub(crate) unsafe fn activate_card(
         }
         return;
     }
+    // Fork Nuvio: a folder card pushes its stored folder page rather than Detail/Play.
+    if mm.kind == plx_data::pms::KIND_COLLECTION_FOLDER {
+        let arg = plx_screens::registry::AppArg::NuvioFolder {
+            collection: mm.collection_id.clone(),
+            folder: mm.folder_id.clone(),
+        };
+        match ret.take() {
+            Some(ret) => super::bridge::nav_push_with_return(pages, arg, ret),
+            None => super::bridge::nav_push(pages, arg),
+        }
+        return;
+    }
     let rk = mm.rk.clone();
     if want_play {
         match mm.kind {

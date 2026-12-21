@@ -267,7 +267,10 @@ pub const SHAPE: &str =
 /// Is `m` an item the menu has anything to offer? A leaf or a show/season — i.e. everything the
 /// home shelves carry. Kept as a predicate so the caller can decline to present an empty panel.
 pub fn has_actions(m: &PmsMovie) -> bool {
-    m.kind != plx_data::pms::KIND_COLLECTION && !m.rk.is_empty()
+    // Fork Nuvio: a collection folder card opens its folder page on OK and has no item menu.
+    m.kind != plx_data::pms::KIND_COLLECTION
+        && m.kind != plx_data::pms::KIND_COLLECTION_FOLDER
+        && !m.rk.is_empty()
 }
 
 /// A menu row's identity: which of the seven rows it is. Hand-assigned keys, never a position —

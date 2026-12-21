@@ -71,6 +71,7 @@ pub mod notify_job;
 pub mod notify_map;
 pub mod person;
 pub mod collection;
+pub mod collection_folders; // Fork Nuvio: stored collection folder pages.
 pub mod livetv;
 pub(crate) mod deck;
 pub(crate) mod deck_group;
@@ -95,6 +96,8 @@ pub struct Stores {
     pub metadata: metadata::MetadataStore,
     pub person: person::PersonStore,
     pub collection: collection::CollectionStore,
+    // Fork Nuvio: Nuvio collection folder page store.
+    pub collection_folders: collection_folders::CollectionFolderStore,
     pub livetv: livetv::LiveTvStore,
     pub search: search::SearchStore,
     /// The player's subtitle search & download (`crate::subsearch`). Appended last.
@@ -132,6 +135,8 @@ impl Default for Stores {
             metadata: metadata::MetadataStore::default(),
             person: person::PersonStore::default(),
             collection: collection::CollectionStore::default(),
+            // Fork Nuvio: Nuvio collection folder page store.
+            collection_folders: collection_folders::CollectionFolderStore::default(),
             livetv: livetv::LiveTvStore::default(),
             search: search::SearchStore::default(),
             subtitle_search: subsearch::SubSearchStore::default(),
@@ -159,6 +164,8 @@ impl Stores {
         self.metadata.share_ledger(ledger);
         self.person.share_ledger(ledger);
         self.collection.share_ledger(ledger);
+        // Fork Nuvio: folder rows share the view-state publish order.
+        self.collection_folders.share_ledger(ledger);
         self.search.share_ledger(ledger);
         self.viewstate.borrow_mut().share_ledger(ledger);
         self.reconcile.share_ledger(ledger);
@@ -249,6 +256,29 @@ pub fn person_run(&mut self, cmd: person::PersonCmd, input: &crate::person::Pers
         self.collection.view()
     }
 
+    // Fork Nuvio: collection folder commands and pump, matching Collection.
+    /// Run one Nuvio collection folder command; emits no job (the pump does). `keys` is the
+    /// registry's answer as of this call.
+    pub fn collection_folders_run(
+        &mut self,
+        cmd: collection_folders::CollectionFoldersCmd,
+        keys: &plx_plex::plex::ClientKeys,
+    ) -> bool {
+        let _step = plx_base::step::StepScope::enter();
+        self.collection_folders.run(cmd, keys)
+    }
+
+    /// Pump the Nuvio collection folder store. The caller drains the emitted job with
+    /// [`Stores::take_jobs_of`] and hands it to a runner.
+    pub fn collection_folders_pump(&mut self, keys: &plx_plex::plex::ClientKeys) -> bool {
+        let _step = plx_base::step::StepScope::enter();
+        self.collection_folders.pump(&self.landgate, keys)
+    }
+
+    pub fn collection_folders_view(&self) -> crate::collection_folders::CollectionFolderView<'_> {
+        self.collection_folders.view()
+    }
+
     pub fn livetv_run(&mut self, cmd: livetv::LiveTvCmd, input: &livetv::LiveTvInput<'_>) -> bool {
         self.livetv.run(cmd, &self.landgate, input)
     }
@@ -326,6 +356,8 @@ pub fn person_pump(&mut self, input: &crate::person::PersonInput<'_>) -> bool {
             StoreId::Watchlist => self.watchlist.take_jobs(),
             StoreId::Metadata => self.metadata.take_jobs(),
             StoreId::Collection => self.collection.take_jobs(),
+            // Fork Nuvio: folder store outbox.
+            StoreId::CollectionFolders => self.collection_folders.take_jobs(),
             StoreId::Person => self.person.take_jobs(),
             StoreId::Catalog => self.catalog.take_jobs(),
             StoreId::SubtitleSearch => self.subtitle_search.take_jobs(),
@@ -352,6 +384,8 @@ pub fn person_pump(&mut self, input: &crate::person::PersonInput<'_>) -> bool {
             StoreId::Watchlist => self.watchlist.has_jobs(),
             StoreId::Metadata => self.metadata.has_jobs(),
             StoreId::Collection => self.collection.has_jobs(),
+            // Fork Nuvio: folder store outbox.
+            StoreId::CollectionFolders => self.collection_folders.has_jobs(),
             StoreId::Person => self.person.has_jobs(),
             StoreId::Catalog => self.catalog.has_jobs(),
             StoreId::SubtitleSearch => self.subtitle_search.has_jobs(),
@@ -461,6 +495,8 @@ pub fn person_pump(&mut self, input: &crate::person::PersonInput<'_>) -> bool {
         let hubs = &mut self.hubs;
         let person = &mut self.person;
         let collection = &mut self.collection;
+        // Fork Nuvio: route optimistic view edits to the folder store too.
+        let folders = &mut self.collection_folders;
         let search = &mut self.search;
         let metadata = &mut self.metadata;
         let watchlist = &mut self.watchlist;
@@ -471,7 +507,8 @@ pub fn person_pump(&mut self, input: &crate::person::PersonInput<'_>) -> bool {
             &mut |cmd| watchlist_tee(watchlist, cmd, |cmd| browse.borrow_mut().run(cmd, clients)),
             &mut |hubcmd| hubs.run_with_directory(hubcmd, directory, clients),
             &mut |cmd| person.run(cmd),
-            &mut |cmd| view_edit_collection(collection, cmd),
+            // Fork Nuvio: the folder page receives the same view-state edit.
+            &mut |cmd| view_edit_collection_and_folders(collection, folders, cmd),
             &mut |cmd| search.run_local(cmd),
             &mut |cmd| metadata.run(cmd),
         )
@@ -491,6 +528,8 @@ pub fn person_pump(&mut self, input: &crate::person::PersonInput<'_>) -> bool {
         let hubs = &mut self.hubs;
         let person = &mut self.person;
         let collection = &mut self.collection;
+        // Fork Nuvio: route optimistic view edits to the folder store too.
+        let folders = &mut self.collection_folders;
         let search = &mut self.search;
         let metadata = &mut self.metadata;
         let watchlist = &mut self.watchlist;
@@ -501,7 +540,8 @@ pub fn person_pump(&mut self, input: &crate::person::PersonInput<'_>) -> bool {
             &mut |cmd| watchlist_tee(watchlist, cmd, |cmd| browse.borrow_mut().run(cmd, clients)),
             &mut |hubcmd| hubs.run_with_directory(hubcmd, directory, clients),
             &mut |cmd| person.run(cmd),
-            &mut |cmd| view_edit_collection(collection, cmd),
+            // Fork Nuvio: the folder page receives the same view-state edit.
+            &mut |cmd| view_edit_collection_and_folders(collection, folders, cmd),
             &mut |cmd| search.run_local(cmd),
             &mut |cmd| metadata.run(cmd),
         )
@@ -611,6 +651,8 @@ pub fn person_pump(&mut self, input: &crate::person::PersonInput<'_>) -> bool {
         let hubs = &mut self.hubs;
         let person = &mut self.person;
         let collection = &mut self.collection;
+        // Fork Nuvio: route optimistic view edits to the folder store too.
+        let folders = &mut self.collection_folders;
         let search = &mut self.search;
         let metadata = &mut self.metadata;
         crate::viewstate::publish_view(
@@ -618,7 +660,8 @@ pub fn person_pump(&mut self, input: &crate::person::PersonInput<'_>) -> bool {
             &mut |cmd| browse.borrow_mut().run(cmd, clients),
             &mut |hubcmd| hubs.run_with_directory(hubcmd, directory, clients),
             &mut |cmd| person.run(cmd),
-            &mut |cmd| view_edit_collection(collection, cmd),
+            // Fork Nuvio: the folder page receives the same view-state edit.
+            &mut |cmd| view_edit_collection_and_folders(collection, folders, cmd),
             &mut |cmd| search.run_local(cmd),
             &mut |cmd| metadata.run(cmd),
         )
@@ -648,6 +691,8 @@ pub fn person_pump(&mut self, input: &crate::person::PersonInput<'_>) -> bool {
         let hubs = &mut self.hubs;
         let person = &mut self.person;
         let collection = &mut self.collection;
+        // Fork Nuvio: route optimistic view edits to the folder store too.
+        let folders = &mut self.collection_folders;
         let search = &mut self.search;
         let metadata = &mut self.metadata;
         let watchlist = &mut self.watchlist;
@@ -657,7 +702,8 @@ pub fn person_pump(&mut self, input: &crate::person::PersonInput<'_>) -> bool {
             &mut |cmd| browse.borrow_mut().run(cmd, clients),
             &mut |hubcmd| hubs.run_with_directory(hubcmd, directory, clients),
             &mut |cmd| person.run(cmd),
-            &mut |cmd| view_edit_collection(collection, cmd),
+            // Fork Nuvio: the folder page receives the same view-state edit.
+            &mut |cmd| view_edit_collection_and_folders(collection, folders, cmd),
             &mut |cmd| search.run_local(cmd),
             &mut |cmd| metadata.run(cmd),
         )));
@@ -707,6 +753,8 @@ pub fn person_pump(&mut self, input: &crate::person::PersonInput<'_>) -> bool {
         match id {
             StoreId::Browse => self.browse.borrow().gen(),
             StoreId::Collection => self.collection.gen(),
+            // Fork Nuvio: folder store notice generation.
+            StoreId::CollectionFolders => self.collection_folders.gen(),
             StoreId::LiveTv => self.livetv.gen(),
             StoreId::Hubs => self.hubs.gen(),
             StoreId::Metadata => self.metadata.gen(),
@@ -738,6 +786,10 @@ pub fn person_pump(&mut self, input: &crate::person::PersonInput<'_>) -> bool {
         }
         if let Some(generation) = self.collection.take_notice() {
             notices.push((StoreId::Collection, generation));
+        }
+        // Fork Nuvio: folder store notices reach the screen.
+        if let Some(generation) = self.collection_folders.take_notice() {
+            notices.push((StoreId::CollectionFolders, generation));
         }
         if let Some(generation) = self.search.take_notice() {
             notices.push((StoreId::Search, generation));
@@ -791,6 +843,8 @@ pub enum StoreId {
     Notify,
     /// Independent DVR lineup and guide; appended without moving recorded ordinals.
     LiveTv,
+    /// Fork Nuvio: Nuvio collection folder pages; appended without moving recorded ordinals.
+    CollectionFolders,
 }
 
 /// Route-scoped background work, distinct from a user command. Polling an idle store must not
@@ -910,6 +964,10 @@ pub enum StoreJob {
     MetaRelated(plx_machine::job::Job<crate::metadata::MetaRelatedReq>, crate::metadata::MetaRelatedPort),
     /// Ordered multi-server GUID read fenced by the whole captured key snapshot. Never taped.
     MetaAltSources(plx_machine::job::Job<crate::metadata::MetaAltSourcesReq>, crate::metadata::MetaAltSourcesPort),
+    /// Fork Nuvio: one Nuvio collection folder page read (one source or the merged All tab),
+    /// emitted by the collection-folder pump. Not on the tape.
+    CollectionFolders(plx_machine::job::Job<crate::collection_folders::CollectionFolderReq>,
+        crate::collection_folders::CollectionFolderPort),
 }
 
 /// How the runner admits a job before it starts it: the policy a job kind belongs to, stated on
@@ -963,7 +1021,9 @@ impl StoreJob {
             | Self::BrowsePreferences(..)
             | Self::ViewWrite(..)
             | Self::MetaSeason(..)
-            | Self::MetaEpisodes(..) => Admission::Direct,
+            | Self::MetaEpisodes(..)
+            // Fork Nuvio: folder reads are never on the tape.
+            | Self::CollectionFolders(..) => Admission::Direct,
             // A Related window is asked for by `MetadataCmd::WantRelated` / `SeekRelated`, which
             // `bootstrap/effects.rs` has no arm for (it rejects them as "unsupported controlled
             // metadata command"), so no controlled run or replay emits one and the launch is the
@@ -976,6 +1036,8 @@ impl StoreJob {
         match self {
             Self::Detail(..) | Self::MetaSeason(..) | Self::MetaEpisodes(..) | Self::MetaRelated(..) | Self::MetaAltSources(..) => StoreId::Metadata,
             Self::Collection(..) => StoreId::Collection,
+            // Fork Nuvio: folder reads belong to the folder store.
+            Self::CollectionFolders(..) => StoreId::CollectionFolders,
             Self::LiveTv(..) => StoreId::LiveTv,
             Self::Person(..) => StoreId::Person,
             Self::NotifyStream(..) => StoreId::Notify,
@@ -993,7 +1055,8 @@ impl StoreJob {
 }
 
 impl StoreId {
-    pub const ALL: [StoreId; 14] = [
+    // Fork Nuvio: CollectionFolders appended as ordinal 14.
+    pub const ALL: [StoreId; 15] = [
         StoreId::Browse,
         StoreId::Hubs,
         StoreId::Metadata,
@@ -1008,6 +1071,8 @@ impl StoreId {
         StoreId::Catalog,
         StoreId::Notify,
         StoreId::LiveTv,
+        // Fork Nuvio: folder pages.
+        StoreId::CollectionFolders,
     ];
 
     /// The library's ordinal for this store (spec §5.1: the library never names `StoreId`).
@@ -1035,6 +1100,8 @@ impl StoreId {
             StoreId::Catalog => "catalog",
             StoreId::Notify => "notify",
             StoreId::LiveTv => "livetv",
+            // Fork Nuvio: folder pages.
+            StoreId::CollectionFolders => "collection_folders",
         }
     }
 }
@@ -1049,6 +1116,8 @@ pub enum StoreCmd {
     Search(search::SearchCmd),
     Person(person::PersonCmd),
     Collection(collection::CollectionCmd),
+    // Fork Nuvio: folder page commands.
+    CollectionFolders(collection_folders::CollectionFoldersCmd),
     ViewState(viewstate::ViewStateCmd),
     SubtitleSearch(subsearch::SubSearchCmd),
     LiveTv(livetv::LiveTvCmd),
@@ -1063,6 +1132,8 @@ impl StoreCmd {
             StoreCmd::Search(_) => StoreId::Search,
             StoreCmd::Person(_) => StoreId::Person,
             StoreCmd::Collection(_) => StoreId::Collection,
+            // Fork Nuvio: folder page commands.
+            StoreCmd::CollectionFolders(_) => StoreId::CollectionFolders,
             StoreCmd::ViewState(_) => StoreId::ViewState,
             StoreCmd::SubtitleSearch(_) => StoreId::SubtitleSearch,
             StoreCmd::LiveTv(_) => StoreId::LiveTv,
@@ -1532,7 +1603,9 @@ mod tests {
         assert_eq!(StoreId::Notify.name(), "notify");
         assert_eq!(StoreId::LiveTv.ord(), StoreOrd(13));
         assert_eq!(StoreId::LiveTv.name(), "livetv");
-        assert_eq!(StoreId::from_ord(StoreOrd(14)), None);
+        // Fork Nuvio: the appended folder store takes ordinal 14.
+        assert_eq!(StoreId::from_ord(StoreOrd(15)), None);
+        assert_eq!(StoreId::CollectionFolders.ord(), StoreOrd(14));
         let original = ["browse", "hubs", "metadata", "search", "person", "viewstate",
             "collection", "subsearch", "viewreconcile", "viewstop", "watchlist", "catalog"];
         for (ord, name) in original.into_iter().enumerate() {
@@ -1590,4 +1663,22 @@ fn view_edit_collection(collection: &mut collection::CollectionStore, cmd: colle
     debug_assert!(matches!(cmd, collection::CollectionCmd::ApplyView { .. }),
         "ViewState sends the Collection store only ApplyView; anything else needs the host's client keys");
     collection.run(cmd, &plx_plex::plex::ClientKeys::default())
+}
+
+/// Fork Nuvio: ViewState's route into the Nuvio collection-folder store, beside Collection's: an optimistic
+/// watched/offset edit reaches both the Collection page and any open folder page in the press frame.
+fn view_edit_collection_and_folders(
+    collection: &mut collection::CollectionStore,
+    folders: &mut collection_folders::CollectionFolderStore,
+    cmd: collection::CollectionCmd,
+) -> bool {
+    let folder_cmd = match &cmd {
+        collection::CollectionCmd::ApplyView { at, edit } => Some(collection_folders::CollectionFoldersCmd::ApplyView {
+            at: at.clone(), edit: *edit,
+        }),
+        _ => None,
+    };
+    let hit = view_edit_collection(collection, cmd);
+    let folder_hit = folder_cmd.is_some_and(|cmd| folders.run(cmd, &plx_plex::plex::ClientKeys::default()));
+    hit || folder_hit
 }

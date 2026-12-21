@@ -116,6 +116,101 @@ impl Client {
 }
 
 
+// One Nuvio collection folder page answer (GET /nuvio/collections/{collection}/{folder}).
+// The shim's folder routes are JSON documents rather than PMS MediaContainer envelopes; `Metadata`
+// inside still deserializes into the ordinary preview DTO so the data layer maps every item through
+// `pms::parse_item` and Detail/Play/watch marks work unchanged.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CollectionFolderSourceMeta {
+    pub index: usize,
+    pub provider: String,
+    pub label: String,
+    pub state: String,
+    pub error: Option<String>,
+    pub has_more: bool,
+    pub item_count: usize,
+    pub page: u32,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CollectionFolderInfo {
+    pub id: String,
+    pub title: String,
+    pub cover_image_url: Option<String>,
+    pub focus_gif_url: Option<String>,
+    pub focus_gif_enabled: bool,
+    pub cover_emoji: Option<String>,
+    pub tile_shape: String,
+    pub hide_title: bool,
+    pub hero_backdrop_url: Option<String>,
+    pub hero_video_url: Option<String>,
+    pub title_logo_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CollectionFolderCollection {
+    pub id: String,
+    pub title: String,
+    pub backdrop_image_url: Option<String>,
+    pub focus_glow_enabled: bool,
+    pub view_mode: String,
+    pub show_all_tab: bool,
+    pub pin_to_top: bool,
+}
+
+// `Metadata` is neither Clone nor Debug (the Plex DTO), so this page DTO is Deserialize-only.
+#[derive(serde::Deserialize)]
+pub struct CollectionFolderPage {
+    #[serde(rename = "viewMode", default)]
+    pub view_mode: String,
+    #[serde(rename = "showAllTab", default)]
+    pub show_all_tab: bool,
+    #[serde(default)]
+    pub page: u32,
+    #[serde(rename = "hasMore", default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub merged: bool,
+    #[serde(rename = "Metadata", default)]
+    pub metadata: Vec<super::Metadata>,
+    #[serde(default)]
+    pub folder: CollectionFolderInfo,
+    #[serde(default)]
+    pub collection: CollectionFolderCollection,
+    #[serde(default)]
+    pub sources: Vec<CollectionFolderSourceMeta>,
+}
+
+impl Client {
+    /// One page of a Nuvio collection folder, through its source index or `"all"`.
+    pub fn nuvio_collection_folder(
+        &self,
+        collection: &str,
+        folder: &str,
+        source: &str,
+        page: u32,
+    ) -> Option<CollectionFolderPage> {
+        if !self.is_nuvio() {
+            return None;
+        }
+        let base = format!(
+            "/nuvio/collections/{}/{}",
+            super::urlenc_str(collection),
+            super::urlenc_str(folder)
+        );
+        let path = QueryBuilder::new(base)
+            .str("source", source)
+            .int("page", i64::from(page.max(1)))
+            .build();
+        serde_json::from_slice(&self.get_bytes(&path)?).ok()
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryState { pub signed_in: bool, pub saved: bool }

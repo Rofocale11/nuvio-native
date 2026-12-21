@@ -459,6 +459,52 @@ pub struct Metadata {
     /// other row, and on a collection whose server did not send it.
     #[serde(rename = "collectionSort", default, deserialize_with = "de_opt_i64")]
     pub collection_sort: Option<i64>,
+    // Fork Nuvio: Nuvio collections folder metadata carried on Home hub rows and collection folder
+    // item rows. Every field is absent on a real PMS row and defaults to empty/false.
+    #[serde(rename = "collectionId", default)]
+    pub collection_id: String,
+    #[serde(rename = "collectionTitle", default)]
+    pub collection_title: String,
+    #[serde(rename = "folderId", default)]
+    pub folder_id: String,
+    #[serde(rename = "folderTitle", default)]
+    pub folder_title: String,
+    #[serde(rename = "rawTitle", default)]
+    pub raw_title: String,
+    #[serde(rename = "heroTitle", default)]
+    pub hero_title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(rename = "tileShape", default)]
+    pub tile_shape: String,
+    #[serde(rename = "hideTitle", default, deserialize_with = "de_bool")]
+    pub hide_title: bool,
+    #[serde(rename = "coverEmoji", default)]
+    pub cover_emoji: String,
+    #[serde(rename = "coverImageUrl", default)]
+    pub cover_image_url: String,
+    #[serde(rename = "heroBackdropUrl", default)]
+    pub hero_backdrop_url: String,
+    #[serde(rename = "titleLogoUrl", default)]
+    pub title_logo_url: String,
+    #[serde(rename = "focusGifUrl", default)]
+    pub focus_gif_url: String,
+    #[serde(rename = "focusGifEnabled", default, deserialize_with = "de_bool")]
+    pub focus_gif_enabled: bool,
+    #[serde(rename = "heroVideoUrl", default)]
+    pub hero_video_url: String,
+    #[serde(rename = "collectionBackdropUrl", default)]
+    pub collection_backdrop_url: String,
+    #[serde(rename = "focusGlowEnabled", default, deserialize_with = "de_bool")]
+    pub focus_glow_enabled: bool,
+    #[serde(rename = "viewMode", default)]
+    pub view_mode: String,
+    #[serde(rename = "showAllTab", default, deserialize_with = "de_bool")]
+    pub show_all_tab: bool,
+    #[serde(rename = "pinToTop", default, deserialize_with = "de_bool")]
+    pub pin_to_top: bool,
+    #[serde(rename = "heroSource", default)]
+    pub hero_source: String,
     #[serde(default)]
     pub tagline: String,
     #[serde(default)]

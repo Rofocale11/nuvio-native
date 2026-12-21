@@ -21,7 +21,8 @@
 
 use std::os::raw::c_int;
 
-use plx_data::pms::{PmsMovie, KIND_COLLECTION};
+// Fork Nuvio: folder cards use the generic tile facts, not a collection tile.
+use plx_data::pms::{PmsMovie, KIND_COLLECTION, KIND_COLLECTION_FOLDER};
 use plx_ui::caption_policy::CaptionFacts;
 use plx_plex::plex::artwork;
 use plx_ui::tile::{DeckArt, Resume, TileFacts, TileKind};
@@ -206,6 +207,8 @@ fn kind_of(kind: c_int) -> TileKind {
         2 => TileKind::Season,
         3 => TileKind::Episode,
         KIND_COLLECTION => TileKind::Collection,
+        // Fork Nuvio: a collection folder card is not a Plex collection.
+        KIND_COLLECTION_FOLDER => TileKind::Other,
         _ => TileKind::Other,
     }
 }

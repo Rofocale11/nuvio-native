@@ -1146,7 +1146,7 @@ pub fn collection_hub_json(collection: &Collection) -> Value {
         "focusGlowEnabled": collection.focus_glow_enabled,
         "viewMode": collection.view_mode.as_str(),
         "showAllTab": collection.show_all_tab,
-        "backdropImageUrl": collection.backdrop_image_url,
+        "backdropImageUrl": nonempty(collection.backdrop_image_url.as_deref()).unwrap_or_default(),
         "Metadata": rows,
     })
 }
@@ -1173,6 +1173,13 @@ pub fn collection_folder_row(collection: &Collection, folder: &CollectionFolder)
     };
     let hero_title = if folder.hide_title { "" } else { emoji_title.as_str() };
     let logo = nonempty(folder.title_logo_url.as_deref());
+    // The PMS DTO types keep these as plain strings, not nulls: every absent optional value
+    // serialises as "" so `/hubs` stays parseable for a folder with no art.
+    let text = |value: &Option<String>| nonempty(value.as_deref()).unwrap_or_default();
+    let cover_text = cover.clone().unwrap_or_default();
+    let card_text = card_image.clone().unwrap_or_default();
+    let hero_text = hero.clone().unwrap_or_default();
+    let logo_text = logo.clone().unwrap_or_default();
     let card_id = format!("collection:{}:{}", collection.id, folder.id);
     let key = format!(
         "/nuvio/collections/{}/{}",
@@ -1201,22 +1208,22 @@ pub fn collection_folder_row(collection: &Collection, folder: &CollectionFolder)
         "genres": [],
         "tileShape": folder.tile_shape.as_str(),
         "hideTitle": folder.hide_title,
-        "coverEmoji": folder.cover_emoji,
-        "coverImageUrl": cover,
-        "heroBackdropUrl": folder.hero_backdrop_url,
-        "titleLogoUrl": folder.title_logo_url,
-        "focusGifUrl": folder.focus_gif_url,
+        "coverEmoji": text(&folder.cover_emoji),
+        "coverImageUrl": cover_text,
+        "heroBackdropUrl": text(&folder.hero_backdrop_url),
+        "titleLogoUrl": text(&folder.title_logo_url),
+        "focusGifUrl": text(&folder.focus_gif_url),
         "focusGifEnabled": folder.focus_gif_enabled,
-        "heroVideoUrl": folder.hero_video_url,
-        "collectionBackdropUrl": collection.backdrop_image_url,
-        "poster": card_image,
-        "thumb": card_image.clone().unwrap_or_default(),
-        "background": hero,
-        "backdrop": hero,
-        "landscapePoster": hero,
-        "art": hero.clone().unwrap_or_default(),
-        "logo": logo,
-        "clearLogo": logo,
+        "heroVideoUrl": text(&folder.hero_video_url),
+        "collectionBackdropUrl": nonempty(collection.backdrop_image_url.as_deref()).unwrap_or_default(),
+        "poster": card_text.clone(),
+        "thumb": card_text,
+        "background": hero_text.clone(),
+        "backdrop": hero_text.clone(),
+        "landscapePoster": hero_text.clone(),
+        "art": hero_text,
+        "logo": logo_text.clone(),
+        "clearLogo": logo_text,
         "focusGlowEnabled": collection.focus_glow_enabled,
         "viewMode": collection.view_mode.as_str(),
         "showAllTab": collection.show_all_tab,

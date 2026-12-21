@@ -58,9 +58,13 @@ pub const KIND_SHOW: c_int = 1;
 pub const KIND_SEASON: c_int = 2;
 pub const KIND_EPISODE: c_int = 3;
 pub const KIND_COLLECTION: c_int = 4;
+/// Fork Nuvio: a Nuvio collection folder card (`type: "collection_folder"`). Opens the folder page,
+/// never a detail/play page and has no watch state of its own.
+pub const KIND_COLLECTION_FOLDER: c_int = 5;
 
 pub fn listable(type_str: &str) -> bool {
-    matches!(type_str, "movie" | "show" | "season" | "episode")
+    // Fork Nuvio: collection folder cards are listable preview rows.
+    matches!(type_str, "movie" | "show" | "season" | "episode" | "collection_folder")
 }
 
 /// Items asked of each hub endpoint, per source. `/hubs?count=` is items-per-hub, so this bounds
@@ -192,6 +196,47 @@ pub struct PmsMovie {
     /// item menu's Play Version row; empty for a single-version item.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub versions: Vec<MediaVersion>,
+    // Fork Nuvio: Nuvio collection folder metadata (empty/default on every ordinary item).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub collection_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub collection_title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder_title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hero_title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subtitle: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tile_shape: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hide_title: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hero_backdrop_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_logo_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_gif_url: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focus_gif_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hero_video_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_backdrop_url: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focus_glow_enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub view_mode: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub show_all_tab: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pin_to_top: bool,
     /// Listing-only sort facts of a movie, show, season or episode row. No detail fetch is needed
     /// to caption a library grid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -630,6 +675,8 @@ pub fn parse_item(it: &plx_plex::plex::Metadata, sid: ServerId) -> PmsMovie {
         "season" => 2,
         "episode" => 3,
         "collection" => KIND_COLLECTION,
+        // Fork Nuvio: a stored collection folder card maps to its own item kind.
+        "collection_folder" => KIND_COLLECTION_FOLDER,
         _ => 0,
     };
     match m.kind {
@@ -654,22 +701,47 @@ pub fn parse_item(it: &plx_plex::plex::Metadata, sid: ServerId) -> PmsMovie {
     //
     // shows/seasons count leaves (a show with any watched episode is no longer "unwatched");
     // movies/episodes key on viewCount absence (docs/pms-api.md §2)
+    // Fork Nuvio: folder cards join collections in carrying no watch state.
     m.unwatched = match m.kind {
         1 | 2 => it.viewed_leaf_count == 0 && it.leaf_count > 0,
-        KIND_COLLECTION => false,
+        KIND_COLLECTION | KIND_COLLECTION_FOLDER => false,
         _ => it.view_count == 0,
     };
     // …and DONE is its own question, not the negation of that one: for a container it takes ALL the
     // leaves, so a show three episodes in is neither (see the `watched` field's doc).
     m.watched = match m.kind {
         1 | 2 => it.leaf_count > 0 && it.viewed_leaf_count >= it.leaf_count,
-        KIND_COLLECTION => false,
+        KIND_COLLECTION | KIND_COLLECTION_FOLDER => false,
         _ => it.view_count > 0,
     };
     // `childCount` is a collection's member count and a show's season count; on a movie, episode
     // or season it is not sent, so the other kinds stay 0.
     if matches!(m.kind, 1 | KIND_COLLECTION) {
         m.child_count = it.child_count.max(0);
+    }
+    // Fork Nuvio: folder cards carry their presentation metadata from the shim row.
+    if m.kind == KIND_COLLECTION_FOLDER {
+        let some = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_owned());
+        m.collection_id = clean(&it.collection_id);
+        m.collection_title = clean(&it.collection_title);
+        m.folder_id = clean(&it.folder_id);
+        m.folder_title = clean(if !it.folder_title.is_empty() { &it.folder_title } else { &it.raw_title });
+        m.hero_title = clean(&it.hero_title);
+        m.subtitle = clean(&it.subtitle);
+        m.tile_shape = clean(&it.tile_shape);
+        m.hide_title = it.hide_title;
+        m.cover_emoji = some(&it.cover_emoji);
+        m.cover_image_url = some(&it.cover_image_url);
+        m.hero_backdrop_url = some(&it.hero_backdrop_url);
+        m.title_logo_url = some(&it.title_logo_url);
+        m.focus_gif_url = some(&it.focus_gif_url);
+        m.focus_gif_enabled = it.focus_gif_enabled;
+        m.hero_video_url = some(&it.hero_video_url);
+        m.collection_backdrop_url = some(&it.collection_backdrop_url);
+        m.focus_glow_enabled = it.focus_glow_enabled;
+        m.view_mode = clean(&it.view_mode);
+        m.show_all_tab = it.show_all_tab;
+        m.pin_to_top = it.pin_to_top;
     }
     fill_caption_facts(&mut m, it);
     // A show's, a season's and an episode's listing row carries the same sort facts a movie's does
@@ -684,7 +756,8 @@ pub fn parse_item(it: &plx_plex::plex::Metadata, sid: ServerId) -> PmsMovie {
     } else {
         0
     };
-    m.resume_ms = if m.kind == KIND_COLLECTION { 0 } else { it.view_offset };
+    // Fork Nuvio: a folder card has no watch state of its own.
+    m.resume_ms = if matches!(m.kind, KIND_COLLECTION | KIND_COLLECTION_FOLDER) { 0 } else { it.view_offset };
     // poster: prefer the show poster for episodes (grandparentThumb) so a landscape
     // episode still doesn't fill a portrait card
     let thumb = if it.grandparent_thumb.is_empty() {
@@ -713,7 +786,12 @@ pub fn parse_item(it: &plx_plex::plex::Metadata, sid: ServerId) -> PmsMovie {
         String::new()
     };
     m.art = clean(&it.art);
-    m.logo = it.clear_logo().map(str::to_owned);
+    // Fork Nuvio: a collection folder uses its title logo as the card/hero logo.
+    m.logo = if m.kind == KIND_COLLECTION_FOLDER && !it.title_logo_url.trim().is_empty() {
+        Some(clean(&it.title_logo_url))
+    } else {
+        it.clear_logo().map(str::to_owned)
+    };
     m.summary = clean(&it.summary);
     m.rk = clean(&it.rating_key);
     // the default version: codecs + Part[0].key (movies/episodes; a show container has none)
@@ -2359,7 +2437,9 @@ fn project(
 pub(crate) fn shelf_card(it: &plx_plex::plex::Metadata, sid: ServerId) -> Option<PmsMovie> {
     if !listable(&it.kind) { return None; }
     let m = parse_item(it, sid);
-    (!m.thumb.is_empty()).then_some(m)
+    // Fork Nuvio: a collection folder card is metadata-only and may have no cover, emoji-only: it is
+    // still a card (the shared folder tile draws its emoji/title fallback).
+    (m.kind == KIND_COLLECTION_FOLDER || !m.thumb.is_empty()).then_some(m)
 }
 
 /// The Continue Watching deck of `out`, from the dedicated hub.
@@ -2456,7 +2536,11 @@ impl<'a> Projection<'a> {
         for hub in hubs { *self.counts.entry(hub.hub_identifier.clone()).or_insert(0) += 1; }
         let mut window = Vec::new();
         for hub in hubs {
-            if hub.kind != "mixed" && !listable(&hub.kind) {
+            // Fork Nuvio: a stored Nuvio collection is a `collection` hub whose rows are
+            // `collection_folder` cards, not Plex collection rows.
+            let nuvio_collection = hub.kind == "collection"
+                && hub.metadata.iter().any(|m| m.kind == "collection_folder");
+            if hub.kind != "mixed" && !listable(&hub.kind) && !nuvio_collection {
                 continue;
             }
             if hub.hub_identifier == "home.continue" || hub.hub_identifier == "home.ondeck" {

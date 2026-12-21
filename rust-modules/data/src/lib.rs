@@ -15,6 +15,7 @@
 pub mod browse; // Library browse: per-section paged catalog (sparse store + off-thread page fetches)
 pub mod catalog; // the catalog page's discover record, Membership and Load (plan W6)
 pub mod collection; // collection page model: tag resolution, header metadata and paged members
+pub mod collection_folders; // Fork Nuvio: collection folder page model (per-source tabs/rows and All-tab merge)
 pub mod livetv; // DVR lineup and on-now guide, independent of Home
 pub mod hudpacks; // the player-HUD package store: installed packs, the selection and the install rules, a pure machine
 pub mod metadata; // item detail data layer (detail page): full metadata + seasons/episodes + cast + related

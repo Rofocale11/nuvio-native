@@ -206,7 +206,12 @@ fn movie(m: &PmsMovie, w: &mut impl Sink) {
         // a listing's versions only feed the item menu's row, which the menu captures at open
         versions: _, edition: _, sort_info: _,
         // The logo version is paint state. Keep the canonical hash of existing recordings.
-        logo: _ } = m;
+        logo: _,
+        // Fork Nuvio: folder presentation fields are paint state, never in the recorded hash.
+        collection_id: _, collection_title: _, folder_id: _, folder_title: _, hero_title: _, subtitle: _,
+        tile_shape: _, hide_title: _, cover_emoji: _, cover_image_url: _, hero_backdrop_url: _,
+        title_logo_url: _, focus_gif_url: _, focus_gif_enabled: _, hero_video_url: _,
+        collection_backdrop_url: _, focus_glow_enabled: _, view_mode: _, show_all_tab: _, pin_to_top: _ } = m;
     w.u32(sid.raw().into()); w.u64(*sec as u64); w.text(title); w.u32(*year as u32);
     w.text(rating); w.u64(*dur_ns as u64);
     for text in [part, thumb, still, art, summary, rk, vcodec, acodec] { w.text(text); }

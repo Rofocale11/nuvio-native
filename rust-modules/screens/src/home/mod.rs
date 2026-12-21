@@ -5015,8 +5015,21 @@ impl<H: HomeLike> CardSource<H> for HomeCards<'_, '_, '_> {
     }
 
     /// The item's own title: the Continue Watching deck draws no label block under its stills.
+    /// Fork Nuvio: a collection folder card keeps its accessible name under `hideTitle` and names
+    /// the collection it belongs to.
     fn a11y_title(&self, i: usize) -> Option<Cow<'_, str>> {
-        self.item(i).map(|m| Cow::Borrowed(m.title.as_str()))
+        self.item(i).map(|m| {
+            if m.kind == plx_data::pms::KIND_COLLECTION_FOLDER {
+                let title = if !m.folder_title.is_empty() { m.folder_title.as_str() } else { m.title.as_str() };
+                if !m.collection_title.is_empty() && m.collection_title != title {
+                    Cow::Owned(format!("{title} — {}", m.collection_title))
+                } else {
+                    Cow::Borrowed(title)
+                }
+            } else {
+                Cow::Borrowed(m.title.as_str())
+            }
+        })
     }
 
     /// The card the PICTURE shows focused: none until the dive has made the shelves the picture,

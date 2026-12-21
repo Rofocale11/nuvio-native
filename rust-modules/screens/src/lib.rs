@@ -23,6 +23,7 @@ pub mod channel_entry_panel; // Live TV number entry: the surface over the page 
 pub mod consent;
 pub mod catalog; // the catalog page's view-model (plan W6)
 pub mod collection;
+pub mod nuvio_collections; // Fork Nuvio: stored collection folder page (tabs, rows, All-tab merge)
 #[cfg(test)]
 mod cards_conformance_tests; // shared-card-sections Tier 2: every card screen through one black-box suite
 pub mod detail;

@@ -65,6 +65,10 @@ use plx_data::browse::listing_jobs::{
 };
 use plx_data::browse::section_hubs::{finish_browse_hubs_job, BrowseHubsPort, BrowseHubsReq};
 use plx_data::collection::{finish_collection_job, CollectionPort, CollectionReq};
+// Fork Nuvio: the collection-folder page job runner.
+use plx_data::collection_folders::{
+    finish_collection_folder_job, CollectionFolderPort, CollectionFolderReq,
+};
 use plx_data::livetv::{finish_livetv_job, LiveTvPort, LiveTvReq};
 use plx_data::metadata::{
     fetch_full, finish_alt_sources_job, finish_detail_fetch, finish_episodes_job, finish_related_job, finish_season_job, MetaAltSourcesPort, MetaAltSourcesReq, DetailPort,
@@ -383,6 +387,8 @@ impl StoreRunner {
             StoreJob::WatchlistWrite(job, port) => self.start_watchlist_write(job, port),
             StoreJob::Detail(job, port) => self.start_detail(job, port),
             StoreJob::Collection(job, port) => self.start_collection(job, port),
+            // Fork Nuvio: start one collection-folder read.
+            StoreJob::CollectionFolders(job, port) => self.start_collection_folders(job, port),
             StoreJob::LiveTv(job, port) => self.start_livetv(job, port),
             StoreJob::Person(job, port) => self.start_person(job, port),
             StoreJob::Hubs(job, port) => self.start_hubs(job, port),
@@ -443,6 +449,8 @@ impl StoreRunner {
                 | StoreJob::WatchlistWrite(..) | StoreJob::WatchlistResolve(..)
                 | StoreJob::Detail(..)
                 | StoreJob::Collection(..)
+                // Fork Nuvio: folder reads are held with the other collection jobs in tests.
+                | StoreJob::CollectionFolders(..)
                 | StoreJob::LiveTv(..)
                 | StoreJob::Person(..)
                 | StoreJob::Catalog(..)
@@ -545,6 +553,8 @@ impl StoreRunner {
                     | StoreJob::WatchlistWrite(..)
                     | StoreJob::WatchlistResolve(..)
                     | StoreJob::Collection(..)
+                    // Fork Nuvio: folder reads run when held jobs run.
+                    | StoreJob::CollectionFolders(..)
                     | StoreJob::LiveTv(..)
                     | StoreJob::Person(..)
                     | StoreJob::Hubs(..)
@@ -618,6 +628,35 @@ impl StoreRunner {
             #[cfg(test)]
             Self::Held { parked: held, .. } => {
                 held.push(StoreJob::Collection(job, port));
+                true
+            }
+        }
+    }
+
+    /// Fork Nuvio: start a collection-folder read, refusing the job when its client is gone.
+    fn start_collection_folders(&mut self, job: Job<CollectionFolderReq>, port: CollectionFolderPort) {
+        let addr = job.addr;
+        let refusal = port.clone();
+        if !self.launch_collection_folders(job, port) {
+            refusal.refused(addr);
+        }
+    }
+
+    /// Start a collection-folder read on a worker, if the registry still holds its client. Not on
+    /// the tape: the launch is the whole decision.
+    fn launch_collection_folders(&mut self, job: Job<CollectionFolderReq>, port: CollectionFolderPort) -> bool {
+        let (sid, key) = job.req.server();
+        let Some(client) = resolve(sid, key) else { return false };
+        match self {
+            Self::Live => {
+                let Job { addr, req } = job;
+                plx_base::task::spawn_small("collection-folders", move || {
+                    finish_collection_folder_job(&port, addr, client, req);
+                })
+            }
+            #[cfg(test)]
+            Self::Held { parked, .. } => {
+                parked.push(StoreJob::CollectionFolders(job, port));
                 true
             }
         }
@@ -1350,6 +1389,14 @@ fn start_watchlist_stream(&mut self, job: StoreJob) {
                     let (sid, key) = job.req.server();
                     match resolve(sid, key) {
                         Some(client) => finish_collection_job(&port, job.addr, client, job.req),
+                        None => port.refused(job.addr),
+                    }
+                }
+                // Fork Nuvio: run a held collection-folder read against its resolved client.
+                StoreJob::CollectionFolders(job, port) => {
+                    let (sid, key) = job.req.server();
+                    match resolve(sid, key) {
+                        Some(client) => finish_collection_folder_job(&port, job.addr, client, job.req),
                         None => port.refused(job.addr),
                     }
                 }

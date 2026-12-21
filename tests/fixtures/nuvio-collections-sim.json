@@ -1,0 +1,64 @@
+[
+  {
+    "id": "sim.tabbed",
+    "title": "Local Collection",
+    "pinToTop": true,
+    "focusGlowEnabled": false,
+    "viewMode": "TABBED_GRID",
+    "showAllTab": true,
+    "folders": [
+      {
+        "id": "sim.movies",
+        "title": "Movies",
+        "tileShape": "POSTER",
+        "hideTitle": false,
+        "coverEmoji": "🎬",
+        "sources": [
+          {
+            "provider": "addon",
+            "addonId": "org.local.fixture",
+            "type": "movie",
+            "catalogId": "nuvio.movies.0"
+          },
+          {
+            "provider": "addon",
+            "addonId": "org.local.fixture",
+            "type": "movie",
+            "catalogId": "nuvio.movies.1"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "id": "sim.rows",
+    "title": "Rows Collection",
+    "pinToTop": true,
+    "focusGlowEnabled": false,
+    "viewMode": "ROWS",
+    "showAllTab": false,
+    "folders": [
+      {
+        "id": "sim.shelves",
+        "title": "Shelves",
+        "tileShape": "LANDSCAPE",
+        "hideTitle": true,
+        "coverEmoji": "🎯",
+        "sources": [
+          {
+            "provider": "addon",
+            "addonId": "org.local.fixture",
+            "type": "movie",
+            "catalogId": "nuvio.movies.0"
+          },
+          {
+            "provider": "addon",
+            "addonId": "org.local.fixture",
+            "type": "series",
+            "catalogId": "nuvio.shows.0"
+          }
+        ]
+      }
+    ]
+  }
+]

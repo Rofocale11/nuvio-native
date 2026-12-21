@@ -124,6 +124,14 @@ mod tests {
                 id: plx_plex::plex::MediaId(3082), kbps: 25_200, resolution: "4k".into(),
                 vcodec: "hevc".into(), size: i64::MAX, hdr: true, ..Default::default()
             }],
+            // Fork Nuvio: the complete-row fixture initialises the new folder presentation fields.
+            collection_id: String::new(), collection_title: String::new(), folder_id: String::new(),
+            folder_title: String::new(), hero_title: String::new(), subtitle: String::new(),
+            tile_shape: String::new(), hide_title: false, cover_emoji: None, cover_image_url: None,
+            hero_backdrop_url: None, title_logo_url: None, focus_gif_url: None,
+            focus_gif_enabled: false, hero_video_url: None, collection_backdrop_url: None,
+            focus_glow_enabled: false, view_mode: String::new(), show_all_tab: false,
+            pin_to_top: false,
         };
         Landing { gen: 7, seq: 19, sid: m.sid, client: None, token_gen: 5,
             build: Some(SourceBuild {

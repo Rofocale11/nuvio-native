@@ -317,3 +317,101 @@ fn an_untitled_season_is_still_a_card_on_every_hub_path() {
     let row = &mc.hub[0].metadata[0];
     assert!(crate::stores::paging::card(sid(0), row, &[]).is_some(), "so does the sliding window's per-row read");
 }
+
+// Fork Nuvio: collection folder rows and their Home projection.
+#[test]
+fn a_collection_folder_row_parses_its_metadata_and_an_empty_cover_is_still_a_card() {
+    let row: plx_plex::plex::Metadata = serde_json::from_value(serde_json::json!({
+        "type": "collection_folder",
+        "ratingKey": "collection:c1:f1",
+        "key": "/nuvio/collections/c1/f1",
+        "collectionId": "c1",
+        "collectionTitle": "Discover",
+        "folderId": "f1",
+        "folderTitle": "Recommended",
+        "rawTitle": "Recommended",
+        "title": "",
+        "name": "",
+        "heroTitle": "",
+        "subtitle": "",
+        "tileShape": "LANDSCAPE",
+        "hideTitle": true,
+        "coverEmoji": "🔥",
+        "coverImageUrl": "https://cdn.test/cover.webp",
+        "heroBackdropUrl": "https://cdn.test/hero.webp",
+        "titleLogoUrl": "https://cdn.test/logo.png",
+        "focusGifUrl": "https://cdn.test/focus.webp",
+        "focusGifEnabled": false,
+        "heroVideoUrl": "https://cdn.test/hero.mp4",
+        "collectionBackdropUrl": "https://cdn.test/backdrop.webp",
+        "focusGlowEnabled": true,
+        "viewMode": "ROWS",
+        "showAllTab": true,
+        "pinToTop": true
+    })).expect("folder row parses");
+    let m = parse_item(&row, sid(0));
+    assert_eq!(m.kind, KIND_COLLECTION_FOLDER);
+    assert_eq!(m.collection_id, "c1");
+    assert_eq!(m.folder_id, "f1");
+    assert_eq!(m.folder_title, "Recommended", "the accessible name survives hideTitle");
+    assert_eq!(m.title, "");
+    assert!(m.hide_title);
+    assert_eq!(m.cover_emoji.as_deref(), Some("🔥"));
+    assert_eq!(m.cover_image_url.as_deref(), Some("https://cdn.test/cover.webp"));
+    assert_eq!(m.title_logo_url.as_deref(), Some("https://cdn.test/logo.png"));
+    assert_eq!(m.hero_video_url.as_deref(), Some("https://cdn.test/hero.mp4"));
+    assert_eq!(m.logo.as_deref(), Some("https://cdn.test/logo.png"), "the logo URL is the title logo");
+    assert_eq!(m.view_mode, "ROWS");
+    assert_eq!(m.tile_shape, "LANDSCAPE");
+    assert!(m.show_all_tab && m.pin_to_top && m.focus_glow_enabled);
+    assert!(!m.focus_gif_enabled);
+    assert!(!m.watched && !m.unwatched && m.resume_ms == 0, "folder cards have no watch state");
+
+    let bare: plx_plex::plex::Metadata = serde_json::from_value(serde_json::json!({
+        "type": "collection_folder", "ratingKey": "collection:c1:f2", "folderTitle": "Emoji only",
+        "collectionId": "c1", "folderId": "f2", "coverEmoji": "🎯"
+    })).expect("folder row parses");
+    let mut bare = bare;
+    bare.kind = "collection_folder".into();
+    assert!(shelf_card(&bare, sid(0)).is_some(), "no cover is still a card");
+}
+
+#[test]
+fn a_nuvio_collection_hub_with_folder_rows_survives_home_projection() {
+    let hub: plx_plex::plex::Hub = serde_json::from_value(serde_json::json!({
+        "type": "collection",
+        "hubIdentifier": "nuvio.collection.c1",
+        "title": "Discover",
+        "key": "/nuvio/collections/c1",
+        "rowKind": "collection",
+        "Metadata": [{
+            "type": "collection_folder",
+            "ratingKey": "collection:c1:f1",
+            "key": "/nuvio/collections/c1/f1",
+            "collectionId": "c1",
+            "collectionTitle": "Discover",
+            "folderId": "f1",
+            "folderTitle": "Recommended",
+            "title": "Recommended",
+            "poster": "https://cdn.test/cover.webp"
+        }]
+    })).expect("collection hub parses");
+    let mut p = Projection::new(sid(0), None);
+    p.take(&[hub]);
+    let build = p.finish();
+    assert_eq!(build.shelves.len(), 1);
+    let shelf = &build.shelves[0];
+    assert_eq!(shelf.title, "Discover");
+    assert_eq!(shelf.items.len(), 1);
+    assert_eq!(shelf.items[0].kind, KIND_COLLECTION_FOLDER);
+    assert_eq!(shelf.items[0].folder_id, "f1");
+
+    // An ordinary Plex collection hub (rows of `collection`) is still not a Home shelf.
+    let plex_hub: plx_plex::plex::Hub = serde_json::from_value(serde_json::json!({
+        "type": "collection", "hubIdentifier": "collection", "title": "Collections",
+        "Metadata": [{"type": "collection", "ratingKey": "1", "title": "A Plex collection"}]
+    })).unwrap();
+    let mut p = Projection::new(sid(0), None);
+    p.take(&[plex_hub]);
+    assert!(p.finish().shelves.is_empty());
+}

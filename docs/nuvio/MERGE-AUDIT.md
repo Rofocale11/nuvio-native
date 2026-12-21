@@ -1473,6 +1473,36 @@ repeated `make check` loop bullet, its restated root TV-lock sentence and the du
 `check-scenes` detail (pointing at the Makefile target and scene file instead); `PMSSHIM.md`
 cites `docs/nuvio/AGENTS.md` by section name instead of line numbers that the prune moves.
 
+## Post-merge fork work: Nuvio collection pages (viewer slice 3)
+
+Fork work layered on the merge (design `docs/nuvio/COLLECTIONS.md`): slices 1–2 landed the
+canonical model, sync RPCs, durable redb row and shim addon/folder service (all fork-owned); this
+slice adds the folder page. The data layer has a Sans-IO `collection_folders` model and store,
+`PmsMovie`/`Metadata` carry folder presentation fields, and the shim's collection hub rows survive
+Home projection. The app wires a `CollectionFolders` store ordinal, a typed job runner, a
+Bridge-owned pump and a folder screen (`screens::nuvio_collections`) with `TABBED_GRID`, `ROWS`,
+`FOLLOW_LAYOUT`, All-tab merge, paging/error isolation, shared `Stack` cards and a11y ids. Upstream
+host fixtures include `tests/fixtures/nuvio-collections-sim.json` and three host scenes in
+`tests/nuvio-fork-scenes.json` (S28).
+
+- Fork-only files (no `Fork Nuvio:` marker): `rust-modules/data/src/collection_folders.rs`,
+  `rust-modules/data/src/stores/collection_folders.rs`,
+  `rust-modules/screens/src/nuvio_collections.rs`, `rust-modules/plex/src/plex/nuvio.rs`,
+  `rust-modules/pmsshim/src/shim_collections.rs`, `rust-modules/src/app/nuvio.rs`,
+  `rust-modules/src/app/nuvio/nuvio_debug.rs` (the `nuviocollections` dev trigger).
+- Upstream-owned surfaces edited, each beside a `Fork Nuvio:` why-comment:
+  `rust-modules/data/src/lib.rs`, `rust-modules/data/src/pms.rs`,
+  `rust-modules/data/src/pms/initial.rs`, `rust-modules/data/src/pms/record.rs`,
+  `rust-modules/data/src/pms_catalog_commit_tests.rs`, `rust-modules/data/src/stores/mod.rs`,
+  `rust-modules/plex/src/plex/models.rs`, `rust-modules/screens/src/home/mod.rs`,
+  `rust-modules/screens/src/item_menu.rs`, `rust-modules/screens/src/lib.rs`,
+  `rust-modules/screens/src/registry.rs`, `rust-modules/screens/src/registry/tile_facts.rs`,
+  `rust-modules/src/app/adapters/stores.rs`, `rust-modules/src/app/bridge.rs`,
+  `rust-modules/src/app/input.rs`, `rust-modules/src/app/recorder.rs`,
+  `rust-modules/src/app/run.rs`.
+- Non-commentable fork edit recorded here: `tests/fixtures/replay/ALPHABET.json` adds the
+  `nuvio-folder` namespace to the a11y id grammar (the folder screen's route word and ids).
+
 ## Post-merge fork work: foreground cloud refresh and trailer timing
 
 Fork work layered on the merge (2026-12-21):
