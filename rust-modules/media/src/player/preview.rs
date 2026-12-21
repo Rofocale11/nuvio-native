@@ -733,24 +733,21 @@ pub fn note_picture(now_ms: u32) {
     }
 }
 
+/// True while the machine is still waiting for its preview resolve to land (`Phase::Fetching`).
+/// Pure query — logs nothing. Call [`accept_landing`] when a preview resolve actually lands.
+pub fn expects_landing() -> bool {
+    with_mut(|m| m.expects_landing())
+}
+
 /// A preview landing is about to start an engine. Refused — and logged — when the machine is no
 /// longer waiting for it: the page that asked has since stopped it (a halt while the resolve
 /// was in flight), and an engine started now would play with nothing tracking it.
-pub fn expects_landing() -> bool {
-    let (expects, phase) = with_mut(|m| (m.expects_landing(), m.phase));
+pub fn accept_landing() -> bool {
+    let (expects, phase) = with_mut(|m| (m.expects_landing(), m.phase()));
     if !expects {
         crate::player::log(&format!("preview: landing discarded phase={phase:?}"));
     }
     expects
-}
-
-/// Fork Nuvio: the silent face of [`expects_landing`] for a per-frame poll (the theme-music
-/// sync asks every frame, AtHome included, where the answer is simply "no preview"). The
-/// logging face above is for the one call site where a landing really was discarded; asking
-/// it every frame wrote `preview: landing discarded phase=Idle` into the event log once per
-/// frame for the whole time no preview ran.
-pub fn expecting_landing() -> bool {
-    with_mut(|m| m.expects_landing())
 }
 
 /// Test-only: force the process-wide singleton straight into `phase`, skipping the normal
@@ -1043,7 +1040,7 @@ pub fn seek(
 /// Stop a live preview. A Load that has not returned is abandoned rather than joined.
 ///
 /// **Only a preview session's engine is ever stopped here.** With no preview installed, a
-/// machine still `Fetching` is released so its landing is discarded ([`expects_landing`]), and
+/// machine still `Fetching` is released so its landing is discarded ([`accept_landing`]), and
 /// any other non-Idle phase is stale; neither is a reason to tear down whatever engine the
 /// session does hold — that one belongs to a film.
 pub fn halt(ps: &mut crate::route::PlaybackSession, pa: &mut super::adapter::PlayerAdapter) {
@@ -1533,6 +1530,47 @@ mod tests {
         m.abandon();
         m.stopped();
         assert!(!m.expects_landing(), "halted before the landing");
+    }
+
+    #[test]
+    fn expects_landing_query_is_silent_when_idle() {
+        let _serial = plx_base::testlock::serial();
+        plx_base::eventlog::with_private_log(|| {
+            reset_for_test();
+            assert!(!expects_landing());
+            let log = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
+            assert!(
+                !log.contains("preview: landing discarded"),
+                "pure expects_landing() query must not log a discarded landing: {log:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn accept_landing_logs_discard_only_when_not_fetching() {
+        let _serial = plx_base::testlock::serial();
+        plx_base::eventlog::with_private_log(|| {
+            reset_for_test();
+            assert!(!accept_landing());
+            let after_idle =
+                std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
+            assert!(
+                after_idle.contains("preview: landing discarded phase=Idle"),
+                "unexpected landing must still record the discard diagnostic"
+            );
+
+            set_phase_for_test(Phase::Fetching);
+            let before_fetching = after_idle.len();
+            assert!(accept_landing());
+            let after_fetching =
+                std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
+            assert!(
+                !after_fetching[before_fetching.min(after_fetching.len())..]
+                    .contains("preview: landing discarded"),
+                "accepted Fetching landing must not log a discard"
+            );
+            reset_for_test();
+        });
     }
 
     #[test]
