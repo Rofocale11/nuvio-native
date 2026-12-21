@@ -687,10 +687,15 @@ fn parse_remote_collections_payload(blob: &Value) -> Result<Option<Vec<Collectio
             }
             let parsed: Value = serde_json::from_str(text)
                 .map_err(|_| Error::Parse("invalid remote collections JSON".into()))?;
-            Ok(Some(collections::parse_value(&parsed)))
+            Ok(Some(
+                collections::try_parse_value(&parsed)
+                    .map_err(|_| Error::Parse("invalid remote collections JSON".into()))?,
+            ))
         }
-        Value::Array(_) => Ok(Some(collections::parse_value(raw))),
-        Value::Object(_) => Ok(Some(collections::parse_value(raw))),
+        Value::Array(_) | Value::Object(_) => Ok(Some(
+            collections::try_parse_value(raw)
+                .map_err(|_| Error::Parse("invalid remote collections JSON".into()))?,
+        )),
         _ => Err(Error::Parse("invalid remote collections payload".into())),
     }
 }
@@ -711,7 +716,10 @@ fn parse_pull_collections_response(value: &Value) -> Result<Option<Vec<Collectio
             if is_row {
                 parse_remote_collections_payload(first)
             } else if first.as_object().is_some_and(|o| o.contains_key("id") || o.contains_key("title")) {
-                Ok(Some(collections::parse_value(value)))
+                Ok(Some(
+                    collections::try_parse_value(value)
+                        .map_err(|_| Error::Parse("invalid remote collections JSON".into()))?,
+                ))
             } else {
                 Ok(None)
             }

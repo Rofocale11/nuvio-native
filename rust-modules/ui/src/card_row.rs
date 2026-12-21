@@ -1134,7 +1134,9 @@ pub fn draw_tile_led(
     let f = pop_factor(s, sty.focus_scale);
     // `card` takes the RESTING rect and the scale, not the popped rect: whatever it sets from the
     // tile's size (a fan's live name) must not re-layout on every frame of a pop.
-    crate::widgets::card_fitted(p, rect.scaled(1.0 / s), art, None, rad, true, s, f, led, sty.fit);
+    // Fork Nuvio: resting tiles still scale through `focused = true` for the shared leaf's
+    // geometry, but pass the shelf's real focus state so folder cards stay still until focused.
+    crate::widgets::card_fitted_with_focus(p, rect.scaled(1.0 / s), art, None, rad, true, false, s, f, led, sty.fit);
     if let Some(frac) = resume {
         resume_bar(p, rect, frac, rad);
     }
@@ -1414,7 +1416,8 @@ pub fn draw_focused_tile_led(
     let f = pop_factor(s, sty.focus_scale);
     // `card` takes the RESTING rect and the scale, not the popped rect: whatever it sets from the
     // tile's size (a fan's live name) must not re-layout on every frame of a pop.
-    crate::widgets::card_fitted(p, rect.scaled(1.0 / s), art, None, rad, true, s, f, led, sty.fit);
+    // Fork Nuvio: this tile IS the shelf's focused card, so folder cards may glow and animate.
+    crate::widgets::card_fitted_with_focus(p, rect.scaled(1.0 / s), art, None, rad, true, true, s, f, led, sty.fit);
     if let Some(frac) = resume {
         resume_bar(p, rect, frac, rad);
     }

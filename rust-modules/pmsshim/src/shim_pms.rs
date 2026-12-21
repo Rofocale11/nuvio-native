@@ -15047,6 +15047,14 @@ impl Shim {
         let Some(source) = req.q("url") else {
             return Response::not_found();
         };
+        // Nuvio collection artwork has its own stable shim routes; resolve those against the
+        // active profile's collections instead of treating the path as a PMS metadata row.
+        if source.starts_with("/nuvio/collections/art/") {
+            if let Some(response) = crate::shim_collections::art_photo_response(self, source) {
+                return response;
+            }
+            return Response::not_found();
+        }
         // PMS artwork callers may send an absolute CDN URL or the item's local art path,
         // stamped (`…/art/{stamp}`) or bare — `metadata_art` reads both.
         let local = source.split('?').next().unwrap_or(source);

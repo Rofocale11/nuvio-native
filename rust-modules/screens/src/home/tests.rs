@@ -1112,6 +1112,33 @@ fn the_hero_logo_key_is_the_shows_for_an_episode() {
     );
 }
 
+// Fork Nuvio: a collection folder hero reads its own title/logo fields rather than a PMS row's.
+#[test]
+fn a_collection_folder_hero_uses_its_own_logo_and_emoji_title() {
+    use plx_data::pms::KIND_COLLECTION_FOLDER;
+    let folder = PmsMovie {
+        kind: KIND_COLLECTION_FOLDER,
+        title: String::new(),
+        folder_title: "Recommended".into(),
+        hero_title: "🔥  Recommended".into(),
+        title_logo_url: Some("/nuvio/collections/art/c1/f1/logo?v=1".into()),
+        logo: Some("/nuvio/collections/art/c1/f1/logo?v=1".into()),
+        ..Default::default()
+    };
+    assert_eq!(hero_title(&folder), "🔥  Recommended");
+    assert_eq!(hero_logo_source(&folder), "/nuvio/collections/art/c1/f1/logo?v=1");
+    let hidden = PmsMovie { hero_title: String::new(), ..folder.clone() };
+    assert_eq!(hero_title(&hidden), "", "hideTitle keeps the hero headline empty");
+    let logo_only = PmsMovie { title_logo_url: None, ..folder.clone() };
+    assert_eq!(
+        hero_logo_source(&logo_only),
+        "/nuvio/collections/art/c1/f1/logo?v=1",
+        "the row's logo field is the fallback for titleLogoUrl"
+    );
+    let bare = PmsMovie { kind: KIND_COLLECTION_FOLDER, ..Default::default() };
+    assert_eq!(hero_logo_source(&bare), "", "a folder with no logo has no hero logotype");
+}
+
 #[test]
 fn the_continue_watching_caption_promises_time_left_only_when_the_bar_is_drawn() {
     let ep = |resume_ms: i64| PmsMovie {

@@ -48,6 +48,8 @@ mod baked;
 mod card;
 mod cover;
 mod fan;
+// Fork Nuvio: bounded focus-GIF decode/cache behind folder cards.
+mod focus_gif;
 mod miss;
 mod refresh;
 mod trace;
@@ -1591,6 +1593,101 @@ impl tex::Source for PosterSource {
     fn idle(&self) -> bool {
         store_idle()
     }
+    fn focus_gif(&self, srv: u16, path: &str) -> tex::FocusGifState {
+        // Fork Nuvio: metadata is decoded once on a poster worker; while it is pending the UI keeps
+        // the request slot alive and the worker's completion wakes the present gate.
+        let state = focus_gif::state(srv, path);
+        if !matches!(state, tex::FocusGifState::Failed) {
+            if matches!(state, tex::FocusGifState::Pending) {
+                ensure_gif_meta(ServerId::from_raw(srv), path);
+            }
+            return state;
+        }
+        let (created, evicted) = focus_gif::begin(srv, path);
+        for (old_srv, old_path) in evicted {
+            release_gif_frames(ServerId::from_raw(old_srv), &old_path);
+        }
+        if created {
+            ensure_gif_meta(ServerId::from_raw(srv), path);
+            tex::FocusGifState::Pending
+        } else if focus_gif::is_pending(srv, path) {
+            ensure_gif_meta(ServerId::from_raw(srv), path);
+            tex::FocusGifState::Pending
+        } else {
+            focus_gif::state(srv, path)
+        }
+    }
+    fn focus_gif_frame(
+        &self,
+        srv: u16,
+        path: &str,
+        frame: u32,
+        w: i32,
+        h: i32,
+    ) -> Option<plx_machine::machine::PosterKey> {
+        let sid = ServerId::from_raw(srv);
+        for old in focus_gif::frame_window_step(srv, path, frame) {
+            release_gif_slots(sid, path, Some(old));
+        }
+        let marked = focus_gif::marked_path(path, focus_gif::GifKey::Frame(frame));
+        let key = built_key(sid, &marked, w, h, false)?;
+        lookup_art(sid, &key, Touch::Draw, None, false).0
+    }
+    fn focus_gif_release(&self, srv: u16, path: &str) {
+        if focus_gif::remove(srv, path) {
+            release_gif_frames(ServerId::from_raw(srv), path);
+        }
+    }
+}
+
+/// Queue a focus-GIF metadata fetch, keeping its carrier slot freshly drawn while pending.
+fn ensure_gif_meta(sid: ServerId, path: &str) {
+    let marked = focus_gif::marked_path(path, focus_gif::GifKey::Meta);
+    if let Some(key) = built_key(sid, &marked, 1, 1, false) {
+        lookup_art(sid, &key, Touch::Draw, None, false);
+    }
+}
+
+/// Drop the frame slots/textures belonging to one focus GIF (main/GL thread). `only` narrows to
+/// one frame index when the two-frame window advances; `None` releases every frame on blur/evict.
+fn release_gif_slots(sid: ServerId, path: &str, only: Option<u32>) {
+    let mut ready = Vec::new();
+    {
+        let mut g = store();
+        for i in 0..PT_CAP {
+            let same = {
+                let s = &g.slots[i];
+                s.srv == sid
+                    && !s.key.is_empty()
+                    && matches!(
+                        focus_gif::parse_key(&s.key),
+                        Some((base, marker))
+                            if base == path
+                                && match (only, marker) {
+                                    (None, _) => true,
+                                    (Some(want), focus_gif::GifKey::Frame(n)) => want == n,
+                                    (Some(_), focus_gif::GifKey::Meta) => false,
+                                }
+                    )
+            };
+            if !same { continue; }
+            let s = &mut g.slots[i];
+            if matches!(s.state, P_READY | P_DECODED) { ready.push(i); }
+            s.gen = s.gen.wrapping_add(1);
+            s.state = P_EMPTY;
+            s.key.clear();
+            s.art = 0;
+            s.decoded = None;
+        }
+    }
+    for i in ready {
+        tex::free(PosterKey(i as u32), &mut GfxUploader);
+    }
+}
+
+/// Drop every frame slot/texture of one focus GIF (blur or eviction).
+fn release_gif_frames(sid: ServerId, path: &str) {
+    release_gif_slots(sid, path, None);
 }
 
 /// Pure half of [`store_idle`] — split so the gate is host-testable without mutating the store
@@ -2306,6 +2403,8 @@ fn poster_worker() {
         let mut stale = None;
         let mut transient = false;
         let mut baked_final = false;
+        let mut gif_meta_done = false;
+        let gif_marker = focus_gif::parse_key(&key_s);
         // Revoked servers cannot use disk as a route around sign-out. Keep this client snapshot
         // for both identity and transport; a later registry repoint must not mix the two.
         if let Some(sha) = (srv == ServerId::UNSET).then(|| content_png(&key_s)).flatten() {
@@ -2317,7 +2416,32 @@ fn poster_worker() {
         {
             let hex = plx_plex::plex::artwork::cover_parts(&key_s);
             let card = plx_plex::plex::artwork::card_parts(&key_s);
-            if hex.is_some() || card.is_some() {
+            if let Some((base, marker)) = gif_marker.clone() {
+                // Fork Nuvio: focus-GIF metadata and frames. Metadata decodes the whole GIF under
+                // caps once; frames are served from that bounded decoded copy with no re-fetch.
+                match marker {
+                    focus_gif::GifKey::Meta => {
+                        let loaded = load_art(client, srv, &key_s, cache_gen, |b| focus_gif::decode(b).ok());
+                        match loaded.art {
+                            Some(data) => focus_gif::finish_ready(srv.raw(), &base, data),
+                            None => {
+                                focus_gif::finish_failed(srv.raw(), &base);
+                                transient = loaded.transient;
+                            }
+                        }
+                        gif_meta_done = true;
+                        plx_machine::present::wake_from_worker();
+                    }
+                    focus_gif::GifKey::Frame(n) => {
+                        let (bw, bh) = request_box(&key_s).unwrap_or((0, 0));
+                        if let Some(frame) = focus_gif::frame_for_box(srv.raw(), &base, n, bw, bh) {
+                            raw = Some(frame);
+                        } else {
+                            transient = true;
+                        }
+                    }
+                }
+            } else if hex.is_some() || card.is_some() {
                 let (bake, disk) = match (hex, card) {
                     (Some(hex), _) => workers::bake_cover(client, hex, cache_gen, token_gen),
                     (None, Some((logo, art))) => workers::bake_card(client, logo, art, cache_gen, token_gen),
@@ -2375,7 +2499,12 @@ fn poster_worker() {
             let s = &mut g.slots[idx];
             if s.gen == gen && s.state == P_LOADING {
                 let current = cache_gen == plx_os::imgcache::generation();
-                if current && decoded.is_some() {
+                if gif_meta_done {
+                    // The carrier slot only existed to run the metadata decode; its result lives
+                    // in the focus-GIF cache, so settle the slot without a texture.
+                    s.state = P_FAILED;
+                    false
+                } else if current && decoded.is_some() {
                     let d = decoded.take().expect("checked is_some");
                     s.pw = d.w as c_int;
                     s.ph = d.h as c_int;
@@ -2393,6 +2522,9 @@ fn poster_worker() {
                 }
             } else { false }
         };
+        if accepted && matches!(gif_marker, Some((_, focus_gif::GifKey::Frame(_)))) {
+            plx_machine::present::wake_from_worker();
+        }
         queue_refresh(accepted, baked_final, stale, key_s, cache_gen, token_gen);
     }
 }

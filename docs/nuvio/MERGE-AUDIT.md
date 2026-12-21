@@ -1516,3 +1516,27 @@ Fork work layered on the merge (2026-12-21):
 - **Trailer latency fields.** `pmsshim/src/shim_trailer.rs` logs `search_ms`/`press_ms`/`fallback_ms`/
   `walk_ms` on the title-search and pressed-tile paths so a later TV run can measure the age-gate
   fallback; the set's latency remains unmeasured (`TRAILERS.md` §8).
+
+
+## Post-merge fork work: Nuvio collection folder cards and motion (viewer slice 4)
+
+Fork work layered on the merge (design `docs/nuvio/COLLECTIONS.md`): shim artwork routes and caps,
+folder-card shapes/precedence/fallback/logo/glow, Home folder cards and hero-pool inclusion, the
+bounded focus-GIF decoder/cache on the poster worker, and strict collections import caps.
+
+- Fork-only files (no `Fork Nuvio:` marker): `rust-modules/ui/src/folder_card.rs`,
+  `rust-modules/src/app/adapters/poster/focus_gif.rs`, and the existing fork-owned
+  `pmsshim/src/shim_collections.rs`, `pmsshim/src/shim_pms.rs`, `stremio/src/collections.rs`,
+  `stremio/src/nuvio.rs`, `screens/src/nuvio_collections.rs`, plus `docs/nuvio/COLLECTIONS.md`.
+- Upstream-owned surfaces edited, each beside a `Fork Nuvio:` why-comment:
+  `ci/list-caps.ini`, `rust-modules/Cargo.toml`, `rust-modules/data/src/pms.rs`,
+  `rust-modules/data/src/pms_hero_pool_tests.rs`, `rust-modules/plex/src/plex/artwork.rs`,
+  `rust-modules/screens/src/home/mod.rs`, `rust-modules/screens/src/home/tests.rs`,
+  `rust-modules/screens/src/registry/captions.rs`, `rust-modules/screens/src/registry/tile_facts.rs`,
+  `rust-modules/src/app/adapters/poster.rs`, `rust-modules/ui/src/card_motion.rs`,
+  `rust-modules/ui/src/card_row.rs`, `rust-modules/ui/src/cards/sample_row.rs`,
+  `rust-modules/ui/src/lib.rs`, `rust-modules/ui/src/tex.rs`, `rust-modules/ui/src/widgets.rs`.
+- Non-commentable fork edit recorded here: `rust-modules/Cargo.lock` (generated lockfile) adds the
+  `gif` feature's `color_quant`, `gif`, `weezl` dependencies used by `image` for focus GIFs.
+- Fork-only fixtures/scenes: `tests/fixtures/nuvio-collections-sim.json` gains data-URL art/GIF
+  cases and `tests/nuvio-fork-scenes.json` adds the `fork-collections-focus-art` host scene.

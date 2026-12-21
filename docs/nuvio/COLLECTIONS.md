@@ -364,8 +364,10 @@ Home or folder-page critical path.
 - **Art routes.** Folder art (cover, hero backdrop, title logo, focus GIF, hero video) and
   collection backdrops load through stable shim paths such as
   `/nuvio/collections/art/{collection}/{folder}/{role}?v={url-hash}`, not by inlining long or
-  `data:` URLs into hub JSON. The shim 302s to the remote HTTPS URL (the poster pipeline already
-  follows redirects) or decodes `data:` URLs itself. The `v` hash changes when the URL changes;
+  `data:` URLs into hub JSON. The shim 302s to the remote HTTPS URL or decodes `data:` URLs itself;
+  the poster pipeline resolves the same path through `/photo/:/transcode`, where the shim's photo
+  proxy returns remote bytes (the PMS fetch does not follow redirects) with a bounded fetch cap.
+  The `v` hash changes when the URL changes;
   same-URL refreshed content (Dynamic Backdrops are regenerated monthly at a fixed URL) relies on
   the existing `imgcache` stale-after-24h refresh lane — do not pin collection art forever.
 - **Shapes.** Extend the shared tile geometry for `POSTER`, `LANDSCAPE`, `SQUARE`; the folder-card

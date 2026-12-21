@@ -1721,6 +1721,47 @@
       ],
       "note": "Fork-only: pressing a folder-page item opens the ordinary Detail page, so folder items use the existing Detail/Play and watch-state flow unchanged.",
       "local_tmdb": true
+    },
+    {
+      "name": "fork-collections-focus-art",
+      "behavior": true,
+      "screen": "home",
+      "route": "home",
+      "settle_s": 10,
+      "run_s": 3,
+      "key_gap": 4.0,
+      "keys": [
+        "focus:home.shelf.2.card.0"
+      ],
+      "triggers": [
+        "nuviocollections=tests/fixtures/nuvio-collections-sim.json"
+      ],
+      "mock_addon_args": [
+        "--movies",
+        "30",
+        "--shows",
+        "2",
+        "--home-hubs",
+        "2",
+        "--section-hubs",
+        "1"
+      ],
+      "shot": "fork-collections-focus-art",
+      "expect_lines": [
+        "nuvio: dev collections seeded 2 collection(s)"
+      ],
+      "a11y_checks": [
+        {
+          "route": "home",
+          "focused": "home.shelf.2.card.0",
+          "has_ids": [
+            "home.shelf.1.card.0",
+            "home.shelf.2.card.0"
+          ]
+        }
+      ],
+      "note": "Fork-only: focused folder cards on Home draw their shim-path data cover, focus glow and animated focus GIF; the fallback folder stays an emoji/title tile.",
+      "local_tmdb": true
     }
   ],
   "doc": {

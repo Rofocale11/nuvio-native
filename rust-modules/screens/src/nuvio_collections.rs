@@ -29,6 +29,7 @@ use plx_ui::screen::{
     AxisMask, By, Dir, DrawFrame, EdgeRule, ElemKind, FocusSource, Focusable, GroupKind, GroupSpec, HitSource,
     Link, RenderStrategy, Screen, ScreenEvent, Seat,
 };
+use plx_ui::folder_card::{FolderCardFacts, FolderShape};
 use plx_ui::theme;
 use plx_ui::widgets::{Art, PageGround, StatusKind, StatusOverlay};
 use plx_ui::{Env, Painter, Rect};
@@ -146,12 +147,23 @@ fn tab_rects(page: &FolderPage, measure: &dyn Measure, top: f32) -> Vec<Rect> {
     out
 }
 
-fn folder_art(page: &FolderPage) -> Option<&str> {
-    page.cover_image_url.as_deref()
-        .or(page.hero_backdrop_url.as_deref())
-        .or(page.collection_backdrop_url.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+fn folder_facts<'a>(page: &'a FolderPage, hide_title: bool, hero_precedence: bool) -> FolderCardFacts<'a> {
+    FolderCardFacts {
+        owner: page as *const FolderPage as usize,
+        src: page.sid.raw(),
+        shape: FolderShape::Poster,
+        title: if !page.folder_title.is_empty() { page.folder_title.as_str() } else { page.visible_title.as_str() },
+        cover: page.cover_image_url.as_deref().unwrap_or(""),
+        hero: page.hero_backdrop_url.as_deref().unwrap_or(""),
+        collection_backdrop: page.collection_backdrop_url.as_deref().unwrap_or(""),
+        logo: "",
+        emoji: "",
+        hide_title,
+        gif: "",
+        gif_enabled: false,
+        glow: page.focus_glow_enabled,
+        hero_precedence,
+    }
 }
 
 fn visible_title(page: &FolderPage) -> String {
@@ -568,13 +580,17 @@ impl CollectionFolderScreen {
         let top = HEAD_TOP - scroll;
         let art = Rect::new(MARGIN_X, top, ART_W, ART_H);
         let title = visible_title(page);
-        if let Some(url) = folder_art(page) {
-            plx_ui::widgets::card_named(p, art, Art::content_png(url), None, theme::CARD_RING_RAD, false, 1.0, 0.0);
-        } else {
-            let name = if title.is_empty() { page.folder_title.as_str() } else { title.as_str() };
-            plx_ui::collection_tile::draw(p, art, art, theme::CARD_RING_RAD, name);
-        }
-        if !title.is_empty() {
+        // The header art is the shared folder-card surface with hero precedence
+        // (heroBackdropUrl → cover → collection backdrop); the text column carries the visible
+        // title/logo and collection subtitle. A hidden title still names the page for a11y.
+        let facts = folder_facts(page, true, true);
+        plx_ui::widgets::card_named(p, art, Art::Folder(Some(facts)), None, theme::CARD_RING_RAD, false, 1.0, 0.0);
+        let logo = page.title_logo_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+        if !logo.is_empty() {
+            let band = Rect::new(COL_X, top, TEXT_W, plx_ui::hero_logo::band_h(plx_ui::hero_logo::LogoRung::Compact));
+            plx_ui::hero_logo::HeroLogo::new(page.sid.raw(), logo, &title, plx_ui::hero_logo::LogoRung::Compact)
+                .draw(p, band, measure);
+        } else if !title.is_empty() {
             let fitted = measure.fit_line(&title, TEXT_W, theme::size::DISPLAY, true);
             Label::new(fitted.as_ptr(), theme::size::DISPLAY, theme::TEXT_PRIMARY).bold()
                 .v(VAlign::CapTop).draw(p, Rect::new(COL_X, top, TEXT_W, 0.0));
@@ -1294,6 +1310,28 @@ pub(crate) mod tests {
         assert_eq!(restored.page.restore_elem, Some(elem));
         assert!(restored.page.return_pending);
         assert_eq!(restored.page.cards.elem_for(plx_plex::plex::ServerId::UNSET, "b0"), Some(elem));
+    }
+
+    #[test]
+    fn folder_header_facts_use_hero_precedence_and_keep_the_visible_name_rules() {
+        let _guard = plx_base::testlock::serial();
+        let _policy = crate::registry::captions::PolicyPin::default_setting();
+        let mut store = plx_data::stores::collection_folders::CollectionFolderStore::default();
+        store.install_for_test("col", "folder", |page| {
+            seed_page(page, false);
+            page.folder_title = "Folder".into();
+            page.collection_title = "Collection".into();
+            page.hide_title = false;
+            page.cover_emoji = Some("🎯".into());
+            page.cover_image_url = Some("/nuvio/collections/art/c/f/cover?v=1".into());
+            page.hero_backdrop_url = Some("/nuvio/collections/art/c/f/hero?v=2".into());
+            page.collection_backdrop_url = Some("/nuvio/collections/art/c/-/backdrop?v=3".into());
+        });
+        let page = store.view().current().expect("page");
+        assert_eq!(visible_title(page), "🎯  Folder");
+        assert_eq!(folder_facts(page, true, true).art(), "/nuvio/collections/art/c/f/hero?v=2");
+        assert_eq!(folder_facts(page, true, false).art(), "/nuvio/collections/art/c/f/cover?v=1",
+            "a home card still uses cover-first precedence");
     }
 
     #[test]

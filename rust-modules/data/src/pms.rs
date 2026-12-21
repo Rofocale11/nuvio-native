@@ -2858,7 +2858,11 @@ fn merge_with_scope(srcs: &[Src], scope: &BrowseScope) -> HubBuild {
         // Match on the locale-independent hubIdentifier, not the localized display title:
         // "home.continue" plus every Recently Added variant (home.movies.recent,
         // home.television.recent, promoted <type>.recentlyadded.<id>) all carry "recent".
-        let eligible = hub.hub_id == "home.continue" || hub.hub_id.contains("recent");
+        // Fork Nuvio: Nuvio collection rows contribute their folder cards to the hero pool too
+        // (pinned collections can own the billboard, with the same backdrop/logo/title rules).
+        let eligible = hub.hub_id == "home.continue"
+            || hub.hub_id.contains("recent")
+            || hub.hub_id.starts_with("nuvio.collection.");
         if !eligible {
             continue;
         }

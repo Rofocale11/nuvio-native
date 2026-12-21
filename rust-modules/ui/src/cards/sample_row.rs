@@ -221,6 +221,9 @@ impl SampleRow {
                 .hash(h),
             Art::Thumb { sid, key, res } | Art::Person { sid, key, res } => (*sid, *key, res.0, res.1).hash(h),
             Art::Channel { sid, logo, number, name } => (*sid, *logo, *number, *name).hash(h),
+            // Fork Nuvio: folder cards are distinct by owner/art/shape/GIF like any other card.
+            Art::Folder(Some(f)) => (f.owner, f.src, f.art(), f.shape, f.gif).hash(h),
+            Art::Folder(None) => 0u8.hash(h),
         }
     }
 }

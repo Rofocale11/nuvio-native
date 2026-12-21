@@ -127,6 +127,24 @@ pub trait Source {
     fn unresident(&self, key: PosterKey, refused: bool);
     /// Nothing wanted, fetching or decoded-but-unaccepted — the prefetch gate.
     fn idle(&self) -> bool;
+    // Fork Nuvio: focus-GIF metadata/frames live behind the poster source (off the frame thread);
+    // the UI only asks whether the focused card's animation is pending, playable or refused.
+    fn focus_gif(&self, _srv: u16, _path: &str) -> FocusGifState { FocusGifState::Failed }
+    /// Fork Nuvio: resolve one animation frame of a focused folder card's support GIF. The source
+    /// owns the decode caps, frame cache and worker upload; the UI only asks for the frame visible
+    /// now (plus the next one to warm it) while the card holds focus.
+    fn focus_gif_frame(
+        &self,
+        _srv: u16,
+        _path: &str,
+        _frame: u32,
+        _w: i32,
+        _h: i32,
+    ) -> Option<PosterKey> {
+        None
+    }
+    /// Fork Nuvio: focus left this GIF — stop animating and release its decoded frames/textures.
+    fn focus_gif_release(&self, _srv: u16, _path: &str) {}
 }
 
 thread_local! {
@@ -456,6 +474,73 @@ fn with_source<T>(f: impl FnOnce(&dyn Source) -> T, absent: T) -> T {
     match SOURCE.with(|s| s.get()) {
         Some(src) => f(src),
         None => absent,
+    }
+}
+
+/// Fork Nuvio: the metadata of a decoded focus GIF: frame count, per-frame delays and total
+/// duration, all bounded by the poster adapter's decode caps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FocusGifInfo {
+    pub frames: u32,
+    pub total_ms: u32,
+    pub delays_ms: Vec<u16>,
+}
+
+impl FocusGifInfo {
+    /// The frame playing at `elapsed_ms` since focus began.
+    pub fn frame_at(&self, elapsed_ms: u32) -> u32 {
+        if self.frames == 0 || self.total_ms == 0 || self.delays_ms.is_empty() {
+            return 0;
+        }
+        let mut at = elapsed_ms % self.total_ms;
+        for (i, delay) in self.delays_ms.iter().enumerate() {
+            let d = u32::from(*delay);
+            if at < d {
+                return i as u32;
+            }
+            at -= d;
+        }
+        self.frames.saturating_sub(1)
+    }
+}
+
+/// Fork Nuvio: whether a focused folder card's support GIF is decodable and ready to animate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FocusGifState {
+    Pending,
+    Playing(FocusGifInfo),
+    Failed,
+}
+
+/// Fork Nuvio: the focus-GIF state for one art path on `srv`.
+pub fn focus_gif(srv: u16, path: &str) -> FocusGifState {
+    with_source(|s| s.focus_gif(srv, path), FocusGifState::Failed)
+}
+
+/// Fork Nuvio: resolve the requested frame of a focused folder card's support GIF.
+pub fn focus_gif_frame(srv: u16, path: &str, frame: u32, w: i32, h: i32) -> ArtTex {
+    if path.is_empty() || w <= 0 || h <= 0 {
+        return ArtTex::default();
+    }
+    let Some(key) = with_source(|s| s.focus_gif_frame(srv, path, frame, w, h), None) else {
+        return ArtTex::default();
+    };
+    CACHE.with(|c| match c.borrow_mut().resolve_art(key) {
+        Some(r) => ArtTex {
+            id: r.tex.id,
+            w: r.tex.w as f32,
+            h: r.tex.h as f32,
+            backdrop: r.backdrop.map_or(0, |b| b.id),
+            ink: r.ink,
+        },
+        None => ArtTex::default(),
+    })
+}
+
+/// Fork Nuvio: a folder card lost focus — release its focus GIF.
+pub fn focus_gif_release(srv: u16, path: &str) {
+    if !path.is_empty() {
+        with_source(|s| s.focus_gif_release(srv, path), ());
     }
 }
 

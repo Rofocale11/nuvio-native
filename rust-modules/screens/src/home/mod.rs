@@ -4660,6 +4660,15 @@ fn show_of(item: &PmsMovie) -> Option<&str> {
     (item.kind == 3 && !item.show_rk.is_empty()).then_some(item.show_rk.as_str())
 }
 fn hero_logo_source(item: &PmsMovie) -> &str {
+    // Fork Nuvio: a collection folder's hero logo is its own `titleLogoUrl` shim art route.
+    if item.kind == plx_data::pms::KIND_COLLECTION_FOLDER {
+        return item
+            .title_logo_url
+            .as_deref()
+            .or(item.logo.as_deref())
+            .unwrap_or("")
+            .trim();
+    }
     // Fork Nuvio: the title is the logo's identity, never the row's `Image[]` clearLogo — Continue
     // Watching rows carry a stamped one and a shelf row does not, so keying off the row made the
     // same logotype a different texture on Home and on Detail (see `hero_layout::logo_rk`).
@@ -4827,6 +4836,9 @@ fn hero_content(hero: &PmsMovie, p: Painter, dx: f32, measure: &dyn Measure) {
 
 /// The title Home's hero shows: an episode's SHOW (the clearLogo is the show's), else the item's own.
 fn hero_title(hero: &PmsMovie) -> &str {
+    if hero.kind == plx_data::pms::KIND_COLLECTION_FOLDER {
+        return &hero.hero_title;
+    }
     if hero.kind == 3 && !hero.show_title.is_empty() { &hero.show_title } else { &hero.title }
 }
 
@@ -5052,6 +5064,9 @@ impl<H: HomeLike> CardSource<H> for HomeCards<'_, '_, '_> {
             }
             return Art::Poster(None);
         }
+        if let Some(item) = self.item(i).filter(|m| m.kind == plx_data::pms::KIND_COLLECTION_FOLDER) {
+            return Art::Folder(Some(tile_facts::folder(item)));
+        }
         let facts = self.facts(i);
         if self.deck() { Art::Still(facts) } else { Art::Poster(facts) }
     }
@@ -5070,6 +5085,9 @@ impl<H: HomeLike> CardSource<H> for HomeCards<'_, '_, '_> {
             } else {
                 crate::registry::captions::live_label(item.summary.clone(), None)
             };
+        }
+        if item.kind == plx_data::pms::KIND_COLLECTION_FOLDER {
+            return crate::registry::captions::folder_label(item);
         }
         crate::registry::captions::shelf_label(&self.home.caption_policy, item, false)
     }

@@ -207,6 +207,24 @@ fn build(policy: &CaptionPolicy, facts: &CaptionFacts, state: Option<String>, st
 /// episode's default details line is its address ("S1 · E8"), as it was on a shelf. On the deck that
 /// line is shown under Nothing too ([`deck_policy`]); a deck tile with no state to show draws no
 /// fallback line under Nothing (the shelf's band stays open, per shelf).
+/// Fork Nuvio: a collection folder card's visible name (emoji prefix, hidden by `hideTitle`).
+/// The accessible name is handled separately by the card source and always keeps the title.
+pub fn folder_label(item: &plx_data::pms::PmsMovie) -> TileLabel {
+    if item.hide_title || item.kind != plx_data::pms::KIND_COLLECTION_FOLDER {
+        return TileLabel::default();
+    }
+    let title = if item.folder_title.is_empty() { item.title.as_str() } else { item.folder_title.as_str() };
+    let title = title.trim();
+    let emoji = item.cover_emoji.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let name = match (emoji, title.is_empty()) {
+        (Some(emoji), false) => format!("{emoji}  {title}"),
+        (Some(emoji), true) => emoji.to_string(),
+        (None, false) => title.to_string(),
+        (None, true) => return TileLabel::default(),
+    };
+    TileLabel::from_lines([Some(name), None])
+}
+
 pub fn shelf_label(policy: &CaptionPolicy, item: &plx_data::pms::PmsMovie, is_continue: bool) -> TileLabel {
     let facts = crate::registry::tile_facts::caption_facts(item);
     let policy = &if plx_data::livetv::live_channel_of(item).is_some() { live_tv_policy() } else { *policy };
@@ -379,6 +397,24 @@ mod tests {
         let facts = CaptionFacts { title: Some("Heat".into()), ..Default::default() };
         let p = CaptionPolicy::same(false, DetailParts::NONE);
         assert_eq!(lines(&label(&p, &facts, Some("Server offline".into()))), [None, None]);
+    }
+
+    #[test]
+    fn a_folder_labels_with_its_emoji_and_title_unless_hide_title() {
+        let mut folder = plx_data::pms::PmsMovie {
+            kind: plx_data::pms::KIND_COLLECTION_FOLDER,
+            folder_title: "Recommended".into(),
+            cover_emoji: Some("🎯".into()),
+            ..Default::default()
+        };
+        assert_eq!(lines(&folder_label(&folder)), [Some("🎯  Recommended".into()), None]);
+        folder.cover_emoji = Some(" ".into());
+        assert_eq!(lines(&folder_label(&folder)), [Some("Recommended".into()), None]);
+        folder.hide_title = true;
+        assert_eq!(lines(&folder_label(&folder)), [None, None], "hideTitle hides the visible name");
+        folder.kind = 0;
+        folder.hide_title = false;
+        assert_eq!(lines(&folder_label(&folder)), [None, None], "ordinary rows keep their caption policy");
     }
 
     /// A SEASON on a shelf (Recently Added TV) is named by its show and, with no fact the picked

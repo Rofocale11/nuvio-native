@@ -919,18 +919,88 @@ pub fn normalize_collection(value: &Value) -> Option<Collection> {
     })
 }
 
-/// Normalise the account/local storage payload: either an array of collections or an object with
-/// a `collections` array. Duplicate collection ids keep the first position and the last value,
-/// matching Android's `associateBy { it.id }`.
-pub fn parse_value(value: &Value) -> Vec<Collection> {
-    let array = match value {
+/// Largest collections JSON document accepted on import. `data:` artwork lives inside this
+/// document; an over-limit import is refused whole so one profile cannot force an unbounded parse.
+pub const MAX_COLLECTIONS_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Largest number of collections in one profile document.
+pub const MAX_COLLECTIONS: usize = 64;
+/// Largest number of folders in one collection.
+pub const MAX_COLLECTION_FOLDERS: usize = 512;
+/// Largest number of sources in one folder.
+pub const MAX_FOLDER_SOURCES: usize = 128;
+/// Largest single artwork URL (an 8 MiB image base64-encoded plus its data-URL prefix).
+pub const MAX_COLLECTION_ART_URL_CHARS: usize = 12 * 1024 * 1024;
+
+fn count_cap(label: &str, count: usize, cap: usize) -> Result<(), String> {
+    if count > cap {
+        return Err(format!("{label} count {count} exceeds the limit of {cap}"));
+    }
+    Ok(())
+}
+
+fn validate_art_url(field: &str, url: Option<&str>) -> Result<(), String> {
+    let Some(url) = url else { return Ok(()) };
+    if url.len() > MAX_COLLECTION_ART_URL_CHARS {
+        return Err(format!("{field} exceeds the artwork URL size limit"));
+    }
+    if url.starts_with("https://") || url.starts_with("data:image/") {
+        return Ok(());
+    }
+    Err(format!("{field} must be an HTTPS or data:image URL"))
+}
+
+fn collection_value_array(value: &Value) -> &[Value] {
+    match value {
         Value::Array(rows) => rows.as_slice(),
         Value::Object(object) => object.get("collections").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]),
         _ => &[],
-    };
+    }
+}
+
+fn validate_raw_collection_caps(array: &[Value]) -> Result<(), String> {
+    count_cap("collection", array.len(), MAX_COLLECTIONS)?;
+    for collection in array {
+        let Some(object) = collection.as_object() else { continue };
+        let Some(folders) = object.get("folders").and_then(Value::as_array) else { continue };
+        count_cap("collection folder", folders.len(), MAX_COLLECTION_FOLDERS)?;
+        for folder in folders {
+            let Some(folder) = folder.as_object() else { continue };
+            if let Some(sources) = folder.get("sources").and_then(Value::as_array) {
+                count_cap("folder source", sources.len(), MAX_FOLDER_SOURCES)?;
+            }
+            if let Some(sources) = folder.get("catalogSources").and_then(Value::as_array) {
+                count_cap("folder source", sources.len(), MAX_FOLDER_SOURCES)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Strict normalisation of a payload: either an array of collections or an object with a
+/// `collections` array. Duplicate collection ids keep the first position and the last value,
+/// matching Android's `associateBy {it.id}`. Unlike [`parse_value`], size/count caps and
+/// unsupported artwork URL schemes are errors, never a partial or truncated import.
+pub fn try_parse_value(value: &Value) -> Result<Vec<Collection>, String> {
+    let encoded = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    if encoded.len() > MAX_COLLECTIONS_JSON_BYTES {
+        return Err(format!(
+            "collections JSON is {} bytes, exceeding the limit of {MAX_COLLECTIONS_JSON_BYTES}",
+            encoded.len()
+        ));
+    }
+    let array = collection_value_array(value);
+    validate_raw_collection_caps(array)?;
     let mut out: Vec<Collection> = Vec::new();
     let mut positions: HashMap<String, usize> = HashMap::new();
     for collection in array.iter().filter_map(normalize_collection) {
+        validate_art_url("backdropImageUrl", collection.backdrop_image_url.as_deref())?;
+        for folder in &collection.folders {
+            validate_art_url("coverImageUrl", folder.cover_image_url.as_deref())?;
+            validate_art_url("focusGifUrl", folder.focus_gif_url.as_deref())?;
+            validate_art_url("heroBackdropUrl", folder.hero_backdrop_url.as_deref())?;
+            validate_art_url("heroVideoUrl", folder.hero_video_url.as_deref())?;
+            validate_art_url("titleLogoUrl", folder.title_logo_url.as_deref())?;
+        }
         if let Some(index) = positions.get(&collection.id).copied() {
             out[index] = collection;
         } else {
@@ -938,27 +1008,35 @@ pub fn parse_value(value: &Value) -> Vec<Collection> {
             out.push(collection);
         }
     }
-    out
+    Ok(out)
+}
+
+/// Lenient normalisation for callers that already hold a parsed value and cannot fail; cap and
+/// URL violations read as an empty document. Import/RPC paths use [`try_parse_value`].
+pub fn parse_value(value: &Value) -> Vec<Collection> {
+    try_parse_value(value).unwrap_or_default()
 }
 
 /// Lenient JSON import, matching `CollectionsStore.importFromJson`: malformed or empty input reads
 /// as no collections. Storage and RPC callers that must distinguish corruption use [`try_parse_json`].
 pub fn parse_json(json: &str) -> Vec<Collection> {
-    let trimmed = json.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(value) => parse_value(&value),
-        Err(_) => Vec::new(),
-    }
+    try_parse_json(json).unwrap_or_default()
 }
 
-/// Strict JSON parse of a payload the caller already trusts as JSON; malformed JSON is an error,
-/// not an empty document.
-pub fn try_parse_json(json: &str) -> Result<Vec<Collection>, serde_json::Error> {
-    let value = serde_json::from_str::<Value>(json)?;
-    Ok(parse_value(&value))
+/// Strict JSON parse of a payload the caller already trusts as JSON; malformed JSON, over-limit
+/// documents and unsupported artwork URLs are errors, not an empty document.
+pub fn try_parse_json(json: &str) -> Result<Vec<Collection>, String> {
+    if json.trim().is_empty() {
+        return Err("collections JSON is empty".into());
+    }
+    if json.len() > MAX_COLLECTIONS_JSON_BYTES {
+        return Err(format!(
+            "collections JSON is {} bytes, exceeding the limit of {MAX_COLLECTIONS_JSON_BYTES}",
+            json.len()
+        ));
+    }
+    let value: Value = serde_json::from_str(json).map_err(|e| format!("collections JSON is malformed: {e}"))?;
+    try_parse_value(&value)
 }
 
 /// Canonical on-device value: no derived `catalogSources` duplication.
@@ -1238,4 +1316,49 @@ mod tests {
         // And another normalise pass is a fixed point.
         assert_eq!(parse_value(&value), normalized);
     }
+
+    #[test]
+    fn import_caps_and_artwork_schemes_refuse_the_whole_document() {
+        let ok = json!([{
+            "id": "c1", "title": "C",
+            "backdropImageUrl": "data:image/png;base64,AAAA",
+            "folders": [{
+                "id": "f1", "title": "F",
+                "coverImageUrl": "https://cdn.test/cover.webp",
+                "sources": []
+            }]
+        }]);
+        assert!(try_parse_value(&ok).is_ok());
+
+        for bad in ["http://cdn.test/cover.webp", "javascript:alert(1)", "data:text/html,oops"] {
+            let doc = json!([{
+                "id": "c1", "title": "C",
+                "folders": [{"id": "f1", "title": "F", "coverImageUrl": bad, "sources": []}]
+            }]);
+            assert!(try_parse_value(&doc).is_err(), "{bad} must be refused");
+        }
+        let too_many_collections: Vec<Value> = (0..=MAX_COLLECTIONS)
+            .map(|i| json!({"id": format!("c{i}"), "title": "C", "folders": []}))
+            .collect();
+        assert!(try_parse_value(&Value::Array(too_many_collections)).is_err());
+        let too_many_folders: Vec<Value> = (0..=MAX_COLLECTION_FOLDERS)
+            .map(|i| json!({"id": format!("f{i}"), "title": "F", "sources": []}))
+            .collect();
+        let doc = json!([{"id": "c1", "title": "C", "folders": too_many_folders}]);
+        assert!(try_parse_value(&doc).is_err());
+        let too_many_sources: Vec<Value> = (0..=MAX_FOLDER_SOURCES)
+            .map(|i| json!({"provider": "addon", "addonId": "a", "type": "movie", "catalogId": format!("x{i}")}))
+            .collect();
+        let doc = json!([{"id": "c1", "title": "C", "folders": [{"id": "f1", "title": "F", "sources": too_many_sources}]}]);
+        assert!(try_parse_value(&doc).is_err());
+        let doc = json!([{"id": "c1", "title": "C", "folders": [{
+            "id": "f1", "title": "F", "sources": [],
+            "coverImageUrl": format!("data:image/png;base64,{}", "A".repeat(MAX_COLLECTION_ART_URL_CHARS))
+        }]}]);
+        assert!(try_parse_value(&doc).is_err(), "one over-limit artwork URL refuses the document");
+        let huge = format!("[{}]", " ".repeat(MAX_COLLECTIONS_JSON_BYTES));
+        assert!(try_parse_json(&huge).is_err(), "an over-limit document is refused before parsing");
+        assert!(try_parse_json("").is_err());
+    }
+
 }

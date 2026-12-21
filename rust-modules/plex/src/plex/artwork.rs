@@ -47,9 +47,24 @@ pub fn logo_path(source: &str) -> Option<Cow<'_, str>> {
         Some(Cow::Borrowed(source))
     } else if is_rating_key(source) {
         Some(Cow::Owned(format!("/library/metadata/{source}/clearLogo")))
+    } else if is_nuvio_collection_art(source) {
+        // Fork Nuvio: collection title logos are stable shim art routes whose `v` cache-busting
+        // query is part of the key, so they are accepted here as server-relative logo paths.
+        Some(Cow::Borrowed(source))
     } else {
         None
     }
+}
+
+/// Fork Nuvio: a shim-relative Nuvio collection artwork path, query allowed (the `v` hash).
+fn is_nuvio_collection_art(s: &str) -> bool {
+    const PREFIX: &str = "/nuvio/collections/art/";
+    s.len() > PREFIX.len()
+        && s.starts_with(PREFIX)
+        && !s.contains('#')
+        && !s.contains('\\')
+        && !s.bytes().any(|b| b <= b' ' || b == 0x7f)
+        && !s.to_ascii_lowercase().contains("x-plex-")
 }
 
 /// A server-relative art path the composite key can carry whole: absolute (one leading `/`, never a
@@ -110,6 +125,17 @@ mod tests {
         assert_eq!(key, format!("/plx/cover/{HEX}"));
         assert_eq!(cover_parts(&key), Some(HEX));
         assert!(key.len() < 64, "short enough to sit far under the slot key bound");
+    }
+
+    #[test]
+    fn a_nuvio_collection_logo_path_is_a_server_relative_logo_source() {
+        let path = "/nuvio/collections/art/c1/f1/logo?v=0123456789abcdef";
+        assert_eq!(logo_path(path).as_deref(), Some(path));
+        assert_eq!(logo_path("/nuvio/collections/art/"), None, "no path tail");
+        assert_eq!(logo_path("/nuvio/collections/art/c#frag"), None, "fragments are refused");
+        assert_eq!(logo_path("/nuvio/collections/art/x-plex-token"), None, "plex headers are refused");
+        assert_eq!(logo_path("/nuvio/collections/art/line\nbreak"), None, "control chars are refused");
+        assert_eq!(logo_path("/not/nuvio/collections/art/c1/f1/logo"), None, "other paths stay refused");
     }
 
     #[test]

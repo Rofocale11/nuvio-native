@@ -26,6 +26,8 @@ use plx_data::pms::{PmsMovie, KIND_COLLECTION, KIND_COLLECTION_FOLDER};
 use plx_ui::caption_policy::CaptionFacts;
 use plx_plex::plex::artwork;
 use plx_ui::tile::{DeckArt, Resume, TileFacts, TileKind};
+// Fork Nuvio: folder-card presentation facts for the shared `Art::Folder` variant.
+use plx_ui::folder_card::{FolderCardFacts, FolderShape};
 
 /// The facts of a catalog row a caption policy words its lines from: every poster shelf's captions
 /// (Home, Recommended, the Library grid, the Watchlist) and the Under posters preview's tiles read
@@ -83,6 +85,27 @@ pub fn resume_of(m: &PmsMovie) -> Option<Resume> {
         frac,
         left_ms: m.dur_ns / 1_000_000 - m.resume_ms,
     })
+}
+
+/// Fork Nuvio: the shared folder-card facts of a collection folder row.
+pub fn folder(m: &PmsMovie) -> FolderCardFacts<'_> {
+    let title = if m.folder_title.is_empty() { m.title.as_str() } else { m.folder_title.as_str() };
+    FolderCardFacts {
+        owner: m as *const PmsMovie as usize,
+        src: m.sid.raw(),
+        shape: FolderShape::from_wire(&m.tile_shape),
+        title,
+        cover: m.cover_image_url.as_deref().unwrap_or(""),
+        hero: m.hero_backdrop_url.as_deref().unwrap_or(""),
+        collection_backdrop: m.collection_backdrop_url.as_deref().unwrap_or(""),
+        logo: m.title_logo_url.as_deref().or(m.logo.as_deref()).unwrap_or(""),
+        emoji: m.cover_emoji.as_deref().unwrap_or(""),
+        hide_title: m.hide_title,
+        gif: m.focus_gif_url.as_deref().unwrap_or(""),
+        gif_enabled: m.focus_gif_enabled,
+        glow: m.focus_glow_enabled,
+        hero_precedence: false,
+    }
 }
 
 /// What `ui` reads of `m`. The result borrows from the row for `'a`, and carries the row's address

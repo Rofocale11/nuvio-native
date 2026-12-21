@@ -58,6 +58,31 @@ fn the_ordering_holds_at_the_empty_and_single_page_ends() {
     }
 }
 
+/// Fork Nuvio: a collection hub's folder cards join the billboard rotation (they carry hero art,
+/// title logos and their own tap target), while ordinary Plex collection rows still do not.
+#[test]
+fn nuvio_collection_folder_rows_join_the_hero_pool_and_other_hubs_do_not() {
+    let _g = plx_base::testlock::serial();
+    let mut o = Owner::default();
+    reset(&mut o.state, &o.adapter);
+    let mut folder = (*row(0, "collection:c1:f1")).clone();
+    folder.kind = KIND_COLLECTION_FOLDER;
+    folder.art = "/nuvio/collections/art/c1/f1/hero?v=1".into();
+    let mut nuvio = shelf(0, "Discover", "nuvio.collection.c1", &[]);
+    nuvio.items = vec![Arc::new(folder)];
+    nuvio.positions = vec![0];
+    let ordinary = shelf(0, "Collections", "home.collections", &["99"]);
+    seed(
+        &mut o.state,
+        vec![src(0, "", HubState::Ready, Some(built(0, &[], vec![ordinary, nuvio])))],
+    );
+    assert_eq!(hero_pool_len(&o.state), 1, "only the collection folder is hero art");
+    let item = hero_pool_item(&o.state, 0).expect("hero");
+    assert_eq!(item.kind, KIND_COLLECTION_FOLDER);
+    assert_eq!(item.rk, "collection:c1:f1");
+    reset(&mut o.state, &o.adapter);
+}
+
 /// The hero pool, on a MERGED deck. Two things it can only get right by knowing which source
 /// each ROW came from: our own item opens the rotation, and two servers' identical ratingKeys
 /// are two different films. The deck's own `source` is empty by design, so a slot that read its

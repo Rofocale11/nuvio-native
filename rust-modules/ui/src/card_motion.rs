@@ -231,6 +231,19 @@ thread_local! {
     static HISTORY: RefCell<History> = RefCell::new(History::default());
     static FRAME_MS: Cell<u32> = const { Cell::new(0) };
     static ADMISSION: Cell<Option<Verdict>> = const { Cell::new(None) };
+    // Fork Nuvio: focused folder cards' animation clock. Keyed by the card's render identity so
+    // the GIF starts at frame 0 on each focus and frees its state on blur; render history only.
+    static FOCUS_SINCE: RefCell<HashMap<Identity, FocusClock>> = RefCell::new(HashMap::new());
+    static FOCUS_FRAME: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Fork Nuvio: a focused folder card's animation start and the last draw frame that saw focus, so
+/// a card that disappeared without a blur frame (navigation, a row rebuild) restarts at frame 0
+/// instead of resuming an old clock.
+#[derive(Clone, Copy)]
+struct FocusClock {
+    since: u32,
+    seen_frame: u32,
 }
 #[cfg(any(test, feature = "test-support"))]
 thread_local! { static ENFORCE_FOR_TEST: Cell<Option<bool>> = const { Cell::new(None) }; }
@@ -239,9 +252,46 @@ thread_local! { static ENFORCE_FOR_TEST: Cell<Option<bool>> = const { Cell::new(
 /// clamps its dt. Pixel speed must not inherit the spring's 50ms stall clamp.
 pub fn begin_frame(ms: u32) {
     FRAME_MS.with(|clock| clock.set(ms));
+    FOCUS_FRAME.with(|f| f.set(f.get().wrapping_add(1)));
     HISTORY.with(|h| h.borrow_mut().begin());
 }
 pub(super) fn frame_ms() -> u32 { FRAME_MS.with(Cell::get) }
+
+/// Fork Nuvio: milliseconds `id` has been continuously focused, starting at 0 on the focus frame.
+/// A frame that did not draw the card counts as a break, so returning to a page restarts the
+/// animation rather than resuming an old loop.
+pub fn focus_age(id: Identity, focused: bool) -> u32 {
+    if !focused {
+        focus_blur(id);
+        return 0;
+    }
+    FOCUS_SINCE.with(|m| {
+        let now = FRAME_MS.with(Cell::get);
+        let frame = FOCUS_FRAME.with(Cell::get);
+        let mut m = m.borrow_mut();
+        let entry = m.entry(id).or_insert(FocusClock { since: now, seen_frame: frame });
+        if entry.seen_frame.wrapping_add(1) < frame {
+            entry.since = now;
+        }
+        entry.seen_frame = frame;
+        now.wrapping_sub(entry.since)
+    })
+}
+
+/// Fork Nuvio: forget `id`'s focus clock; `true` when it was being tracked (a real blur, so the
+/// caller releases its focus GIF once instead of checking the source every frame).
+pub fn focus_blur(id: Identity) -> bool {
+    FOCUS_SINCE.with(|m| {
+        let mut m = m.borrow_mut();
+        !m.is_empty() && m.remove(&id).is_some()
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn reset_focus_ages_for_test() {
+    FOCUS_SINCE.with(|m| m.borrow_mut().clear());
+    FOCUS_FRAME.with(|f| f.set(0));
+}
 
 /// A card owns every art probe until its draw returns, including early returns.
 /// Calls outside this scope (hero art, logos, warm requests) have no card-motion gate.
@@ -611,6 +661,28 @@ mod tests {
         assert!(declines_request());
         drop(enforce);
         assert!(!declines_request(), "the guard restores the default");
+    }
+
+    #[test]
+    fn focus_age_starts_at_zero_resets_on_blur_and_after_a_missed_frame() {
+        let id = Identity { owner: 77, asset: 9 };
+        reset_focus_ages_for_test();
+        begin_frame(1000);
+        assert_eq!(focus_age(id, true), 0);
+        begin_frame(1016);
+        assert_eq!(focus_age(id, true), 16);
+        begin_frame(1200);
+        assert_eq!(focus_age(id, true), 200);
+        assert!(focus_blur(id), "blur reports the tracked focus once");
+        assert!(!focus_blur(id), "a second blur is cheap");
+        begin_frame(2000);
+        assert_eq!(focus_age(id, true), 0, "refocus restarts at frame 0");
+        // A page that leaves without drawing a blur frame must not resume its old loop.
+        begin_frame(3000);
+        assert_eq!(focus_age(id, true), 1000);
+        begin_frame(4000); // a frame that did not draw this card
+        begin_frame(4016);
+        assert_eq!(focus_age(id, true), 0);
     }
 
     #[test]

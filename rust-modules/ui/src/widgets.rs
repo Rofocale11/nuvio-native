@@ -408,6 +408,9 @@ pub enum Art<'a> {
         number: &'a str,
         name: &'a str,
     },
+    /// Fork Nuvio: a Nuvio collection folder card — shape geometry, art precedence, emoji/title
+    /// fallback, title-logo overlay, focus glow and focus GIF through the shared card composite.
+    Folder(Option<crate::folder_card::FolderCardFacts<'a>>),
 }
 
 impl Art<'_> {
@@ -428,6 +431,8 @@ impl Art<'_> {
             Self::Thumb { sid, key, .. } => (key.as_ptr() as usize, *sid, *key, 2),
             Self::Person { sid, key, .. } => (key.as_ptr() as usize, *sid, *key, 3),
             Self::Channel { sid, logo, .. } => (logo.as_ptr() as usize, *sid, *logo, 4),
+            Self::Folder(Some(f)) => (f.owner, f.src, f.art(), 5),
+            Self::Folder(None) => return None,
             Self::Poster(None) | Self::Still(None) => return None,
         };
         let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -946,7 +951,7 @@ pub fn art_uv(art: &Art, tw: f32, th: f32, r: Rect) -> [f32; 4] {
 pub fn art_crop(art: &Art) -> crate::Crop {
     match art {
         Art::Person { .. } => crate::Crop::Headshot,
-        Art::Poster(_) | Art::Still(_) | Art::Thumb { .. } | Art::Channel { .. } => crate::Crop::Centre,
+        Art::Poster(_) | Art::Still(_) | Art::Thumb { .. } | Art::Channel { .. } | Art::Folder(_) => crate::Crop::Centre,
     }
 }
 
@@ -1042,6 +1047,12 @@ pub fn card_art_request_fitted<'a>(art: &Art<'a>, fit: ArtFit) -> Option<ArtRequ
         Art::Still(m) => { let m = (*m)?; (m.src, still_key(&m), STILL_RES, false) }
         Art::Thumb { sid, key, res } | Art::Person { sid, key, res } => (*sid, *key, *res, false),
         Art::Channel { sid, logo, .. } => (*sid, *logo, channel_tile::LOGO_RES, true),
+        Art::Folder(m) => {
+            let m = (*m)?;
+            let path = m.art();
+            if path.is_empty() { return None; }
+            (m.src, path, m.shape.art_res(), false)
+        }
     };
     let derive = match art {
         Art::Poster(_) => fit.derive_request(),
@@ -1069,6 +1080,11 @@ pub fn card(p: Painter, frame: Rect, art: Art, rad: f32, focused: bool, scale: f
 /// is the tile's ONLY resolve this frame, so it must name the key (picture and copy) the tile draws
 /// with, or a contained tile would be led a picture without its copy and take a second slot.
 pub fn lead_card_art(p: Painter, frame: Rect, art: &Art<'_>, focused: bool, scale: f32, fit: ArtFit) -> ArtImage {
+    // Fork Nuvio: a folder card's shape geometry is its resting rect inside the shared slot.
+    let frame = match art {
+        Art::Folder(Some(f)) => f.shape.fit(frame),
+        _ => frame,
+    };
     resolve_card_art_fitted(p, if focused { frame.scaled(scale) } else { frame }, art, fit)
 }
 
@@ -1138,11 +1154,26 @@ fn paint_poster_art(p: Painter, pa: Painter, placement: Placement, t: u32, backd
 #[allow(clippy::too_many_arguments)]
 pub fn card_fitted(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>, rad: f32, focused: bool,
     scale: f32, f: f32, led: Option<ArtImage>, fit: ArtFit) {
+    // Direct callers (`card`/`card_named`) pass their real focus flag; the shared row passes both
+    // its always-scaled draw and the shelf's actual focus separately through the twin below.
+    card_fitted_with_focus(p, frame, art, fan_name, rad, focused, focused, scale, f, led, fit);
+}
+
+/// Fork Nuvio: [`card_fitted`] with the shelf's focus state separate from whether the frame is
+/// scaled. `card_row` scales every tile through this leaf (`draw_tile_led` passes `true`) so the
+/// resting pass must still tell a focused folder card from an unfocused one (focus GIF/glow).
+pub(crate) fn card_fitted_with_focus(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>, rad: f32,
+    focused: bool, focus_active: bool, scale: f32, f: f32, led: Option<ArtImage>, fit: ArtFit) {
     #[cfg(any(test, feature = "test-support"))]
     crate::draw_census::note_fit(fit);
     // Text prewarming visits an offscreen page. This leaf has no text: starting
     // image work here would bypass on-screen admission, and pollute its history.
     if p.is_recording() { return; }
+    // Fork Nuvio: a folder card's shape geometry sits bottom-aligned inside the shared slot.
+    let frame = match art {
+        Art::Folder(Some(f)) => f.shape.fit(frame),
+        _ => frame,
+    };
     let r = if focused { frame.scaled(scale) } else { frame };
     // All card variants resolve inside their final placement scope. Neither the
     // screen nor its springs can forget to report a new positional expression.
@@ -1293,6 +1324,74 @@ pub fn card_fitted(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>, ra
                         theme::TEXT_TERTIARY,
                     );
                 }
+            }
+        }
+        Art::Folder(m) => {
+            let Some(facts) = m else {
+                crate::placeholder::ground(p, crate::placeholder::Reason::CardGround, "", r, rad);
+                return;
+            };
+            // Fork Nuvio: focus glow is collection-gated; the pop and art stay shared.
+            let f_eff = if facts.glow { f } else { 0.0 };
+            let gif_id = art.motion_identity_for(Some((facts.src, facts.art())))
+                .unwrap_or(crate::card_motion::Identity { owner: facts.owner, asset: 0 });
+            let focus_gif = focus_active && facts.gif_enabled && !facts.gif.trim().is_empty();
+            let gif_frame = if focus_gif {
+                let age = crate::card_motion::focus_age(gif_id, true);
+                match crate::tex::focus_gif(facts.src, facts.gif) {
+                    crate::tex::FocusGifState::Pending => {
+                        // The worker wakes the present gate; keep sampling this card's state.
+                        plx_machine::motion::report::note_wait();
+                        None
+                    }
+                    crate::tex::FocusGifState::Playing(info) => {
+                        // Decorative animation: the page presents it, no layout moves.
+                        plx_machine::motion::report::decorative(|| {
+                            plx_machine::motion::report::note_motion();
+                        });
+                        let frame_i = info.frame_at(age);
+                        let (bw, bh) = facts.shape.art_res();
+                        let cur = crate::tex::focus_gif_frame(facts.src, facts.gif, frame_i, bw, bh);
+                        if info.frames > 1 {
+                            let next = (frame_i + 1) % info.frames;
+                            let _ = crate::tex::focus_gif_frame(facts.src, facts.gif, next, bw, bh);
+                        }
+                        (cur.id != 0).then_some(cur)
+                    }
+                    crate::tex::FocusGifState::Failed => None,
+                }
+            } else {
+                if crate::card_motion::focus_blur(gif_id) {
+                    crate::tex::focus_gif_release(facts.src, facts.gif);
+                }
+                None
+            };
+            let mut drew_art = false;
+            if let Some(frame_tex) = gif_frame {
+                // The GIF frame is its own picture: it does not wait for the static cover's
+                // arrival fade (a cover may be absent, slow or refused while the GIF plays).
+                let uv = r.cover_uv(frame_tex.w, frame_tex.h, crate::Crop::Centre);
+                p.tex_carded(frame_tex.id, uv, r, rad, theme::TINT_WHITE, f_eff);
+                drew_art = true;
+            } else {
+                let ArtImage { tex: t, w: tw, h: th, .. } = image;
+                if t != 0 {
+                    if shown < 1.0 { crate::placeholder::skeleton_under(p, r, rad); }
+                    let uv = r.cover_uv(tw, th, crate::Crop::Centre);
+                    pa.tex_carded(t, uv, r, rad, theme::TINT_WHITE, f_eff);
+                    drew_art = true;
+                } else if facts.art().is_empty()
+                    || crate::tex::failed_on(facts.src, facts.art(), facts.shape.art_res().0, facts.shape.art_res().1, false)
+                {
+                    // No art, or the art that was configured settled as a miss (over-limit data
+                    // URL, 404, undecodable): show the emoji/title tile rather than a skeleton.
+                    crate::folder_card::draw_fallback(p, frame, r, rad, &facts);
+                } else {
+                    crate::placeholder::skeleton(p, crate::placeholder::Reason::CardSkeleton, facts.art(), r, rad);
+                }
+            }
+            if drew_art {
+                crate::folder_card::draw_logo(p, r, &facts);
             }
         }
     }

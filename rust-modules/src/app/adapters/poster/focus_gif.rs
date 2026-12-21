@@ -1,0 +1,406 @@
+//! The bounded animated-GIF decoder and per-focus cache behind folder cards.
+//!
+//! The poster workers own all decoding (never the frame thread). A focused folder card asks the
+//! poster source for its GIF metadata once; a worker fetches and decodes the GIF under explicit
+//! caps into [`GifData`], and the card then requests only the frame visible now (plus the next one
+//! to warm it). Losing focus releases the entry and the source frees its frame textures.
+//!
+//! Caps are deliberately conservative for the 32-bit TV: dimensions, frame count, total RGBA
+//! bytes and total duration are all bounded, and any over-limit GIF is refused whole (the card
+//! keeps its static cover). The caps are classified in `ci/list-caps.ini`.
+
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::os::raw::c_int;
+use std::sync::{Arc, Mutex};
+
+use plx_ui::tex::{FocusGifInfo, FocusGifState};
+
+/// Largest GIF canvas edge the decoder accepts, in pixels. A larger GIF is refused before any
+/// frame buffer is allocated.
+pub const MAX_GIF_DIM: u32 = 1024;
+/// Most frames one focus GIF may contain.
+pub const MAX_GIF_FRAMES: usize = 48;
+/// Most decoded RGBA bytes one focus GIF may hold across all its frames.
+pub const MAX_GIF_RGBA_BYTES: usize = 16 * 1024 * 1024;
+/// Longest total loop duration one focus GIF may have, in milliseconds.
+pub const MAX_GIF_DURATION_MS: u32 = 30_000;
+
+/// The marker appended to a GIF source path's query inside a built request. The shim photo route
+/// strips the query when resolving the art target, so it is invisible on the wire.
+const MARKER: &str = "&plxgif=";
+
+#[derive(Debug)]
+pub struct GifData {
+    pub width: u32,
+    pub height: u32,
+    pub frames: Vec<Box<[u8]>>,
+    pub delays_ms: Vec<u16>,
+    pub total_ms: u32,
+}
+
+impl GifData {
+    pub fn info(&self) -> FocusGifInfo {
+        FocusGifInfo {
+            frames: self.frames.len() as u32,
+            total_ms: self.total_ms,
+            delays_ms: self.delays_ms.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GifKey {
+    Meta,
+    Frame(u32),
+}
+
+#[derive(Clone)]
+enum Entry {
+    Pending,
+    Ready(Arc<GifData>),
+    Failed,
+}
+
+static CACHE: Mutex<Option<HashMap<(u16, String), Entry>>> = Mutex::new(None);
+/// The frame indices whose slots are kept alive for each active focus GIF. Two is the whole
+/// window: the frame on screen and the one being prepared. Older frames are released as the
+/// animation advances so a long GIF never holds one poster slot (and texture) per frame.
+static WINDOWS: Mutex<Option<HashMap<(u16, String), Vec<u32>>>> = Mutex::new(None);
+const GIF_FRAME_WINDOW: usize = 2;
+
+fn with_cache<T>(f: impl FnOnce(&mut HashMap<(u16, String), Entry>) -> T) -> T {
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(HashMap::new))
+}
+
+fn with_windows<T>(f: impl FnOnce(&mut HashMap<(u16, String), Vec<u32>>) -> T) -> T {
+    let mut guard = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(HashMap::new))
+}
+
+/// Percent-decode the `url` query value of a built poster request.
+fn pct_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |c: u8| match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Split a built request key into its GIF source path and the worker marker, when it is one of
+/// our focus-GIF requests. The marker lives inside the encoded `url=` value.
+pub fn parse_key(key: &str) -> Option<(String, GifKey)> {
+    let (_path, query) = key.split_once('?')?;
+    let encoded_url = query.split('&').find_map(|kv| kv.strip_prefix("url="))?;
+    let decoded = pct_decode(encoded_url);
+    let (base, marker) = decoded.split_once(MARKER)?;
+    let key = match marker {
+        "meta" => GifKey::Meta,
+        digits => GifKey::Frame(digits.parse::<u32>().ok()?),
+    };
+    Some((base.to_string(), key))
+}
+
+/// Append the worker marker to a GIF source path.
+pub fn marked_path(path: &str, key: GifKey) -> String {
+    match key {
+        GifKey::Meta => format!("{path}{MARKER}meta"),
+        GifKey::Frame(n) => format!("{path}{MARKER}{n}"),
+    }
+}
+
+/// Decode a GIF under the caps, off the frame thread.
+pub fn decode(bytes: &[u8]) -> Result<GifData, &'static str> {
+    if bytes.len() < 13 || (!bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a")) {
+        return Err("not a GIF");
+    }
+    let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    if width == 0 || height == 0 {
+        return Err("empty GIF dimensions");
+    }
+    if width > MAX_GIF_DIM || height > MAX_GIF_DIM {
+        return Err("GIF dimensions over cap");
+    }
+    use image::AnimationDecoder;
+    use image::codecs::gif::GifDecoder;
+    let decoder = GifDecoder::new(Cursor::new(bytes)).map_err(|_| "GIF header rejected")?;
+    // Attach the same dimension/alloc guard the static decoder uses.
+    let mut decoder = decoder;
+    {
+        use image::ImageDecoder;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_GIF_DIM);
+        limits.max_image_height = Some(MAX_GIF_DIM);
+        limits.max_alloc = Some(MAX_GIF_RGBA_BYTES as u64);
+        decoder.set_limits(limits).map_err(|_| "GIF limits rejected")?;
+    }
+    let mut frames: Vec<Box<[u8]>> = Vec::new();
+    let mut delays_ms: Vec<u16> = Vec::new();
+    let mut total_ms: u32 = 0;
+    let mut total_bytes: usize = 0;
+    for frame in decoder.into_frames() {
+        let frame = frame.map_err(|_| "GIF frame decode failed")?;
+        if frames.len() >= MAX_GIF_FRAMES {
+            return Err("GIF frame count over cap");
+        }
+        let (num, den) = frame.delay().numer_denom_ms();
+        let ms = if den == 0 { 100 } else { (u64::from(num) / u64::from(den)) as u32 };
+        let delay = if ms == 0 { 100 } else { ms.min(60_000) } as u16;
+        total_ms = total_ms.saturating_add(u32::from(delay));
+        if total_ms > MAX_GIF_DURATION_MS {
+            return Err("GIF duration over cap");
+        }
+        let image = frame.into_buffer();
+        if image.width() != width || image.height() != height {
+            return Err("GIF frame dimensions changed");
+        }
+        let rgba = image.into_raw().into_boxed_slice();
+        total_bytes = total_bytes.saturating_add(rgba.len());
+        if total_bytes > MAX_GIF_RGBA_BYTES {
+            return Err("GIF decoded bytes over cap");
+        }
+        frames.push(rgba);
+        delays_ms.push(delay);
+    }
+    if frames.is_empty() {
+        return Err("GIF has no frames");
+    }
+    Ok(GifData { width, height, frames, delays_ms, total_ms })
+}
+
+/// The UI-facing state of one GIF source.
+pub fn state(srv: u16, path: &str) -> FocusGifState {
+    let entry = with_cache(|c| c.get(&(srv, path.to_string())).cloned());
+    match entry {
+        None => FocusGifState::Failed,
+        Some(Entry::Pending) => FocusGifState::Pending,
+        Some(Entry::Ready(data)) => FocusGifState::Playing(data.info()),
+        Some(Entry::Failed) => FocusGifState::Failed,
+    }
+}
+
+/// Ensure a pending entry exists. Returns `true` when this call created it (so the caller should
+/// queue the metadata fetch); returns any other GIF entries evicted to keep one focus active.
+pub fn begin(srv: u16, path: &str) -> (bool, Vec<(u16, String)>) {
+    let key = (srv, path.to_string());
+    let result = with_cache(|c| {
+        if c.contains_key(&key) {
+            return (false, Vec::new());
+        }
+        let evicted: Vec<(u16, String)> = std::mem::take(c).into_keys().collect();
+        c.insert(key.clone(), Entry::Pending);
+        (true, evicted)
+    });
+    if result.0 {
+        with_windows(|w| w.clear());
+    }
+    result
+}
+
+pub fn finish_ready(srv: u16, path: &str, data: GifData) {
+    with_cache(|c| {
+        c.insert((srv, path.to_string()), Entry::Ready(Arc::new(data)));
+    });
+}
+
+pub fn finish_failed(srv: u16, path: &str) {
+    with_cache(|c| {
+        c.insert((srv, path.to_string()), Entry::Failed);
+    });
+}
+
+pub fn is_pending(srv: u16, path: &str) -> bool {
+    with_cache(|c| matches!(c.get(&(srv, path.to_string())), Some(Entry::Pending)))
+}
+
+pub fn remove(srv: u16, path: &str) -> bool {
+    let key = (srv, path.to_string());
+    with_windows(|w| w.remove(&key));
+    with_cache(|c| c.remove(&key).is_some())
+}
+
+/// Advance one GIF's frame window to include `frame`, returning the frame indices that just fell
+/// out of the two-frame window and whose slots/textures the caller must release.
+pub fn frame_window_step(srv: u16, path: &str, frame: u32) -> Vec<u32> {
+    with_windows(|w| {
+        let window = w.entry((srv, path.to_string())).or_default();
+        if window.contains(&frame) {
+            return Vec::new();
+        }
+        let mut dropped = Vec::new();
+        while window.len() >= GIF_FRAME_WINDOW {
+            dropped.push(window.remove(0));
+        }
+        window.push(frame);
+        dropped
+    })
+}
+
+/// One frame of a ready GIF, downscaled to cover the requested card box without allocating a
+/// second copy of the full-resolution frame beyond the resize.
+pub fn frame_for_box(
+    srv: u16,
+    path: &str,
+    index: u32,
+    box_w: c_int,
+    box_h: c_int,
+) -> Option<(c_int, c_int, Box<[u8]>)> {
+    let data = with_cache(|c| match c.get(&(srv, path.to_string())) {
+        Some(Entry::Ready(data)) => Some(Arc::clone(data)),
+        _ => None,
+    })?;
+    let src = data.frames.get(index as usize)?;
+    let (w, h) = (data.width as c_int, data.height as c_int);
+    if w <= 0 || h <= 0 || box_w <= 0 || box_h <= 0 {
+        return None;
+    }
+    let scale = (box_w as f32 / w as f32)
+        .max(box_h as f32 / h as f32)
+        .min(1.0);
+    if scale >= 0.999 {
+        return Some((w, h, src.clone()));
+    }
+    let dw = ((w as f32 * scale).round() as c_int).max(1);
+    let dh = ((h as f32 * scale).round() as c_int).max(1);
+    if let Some(img) = image::RgbaImage::from_raw(data.width, data.height, src.to_vec()) {
+        let resized = image::imageops::resize(&img, dw as u32, dh as u32, image::imageops::FilterType::Triangle);
+        return Some((dw, dh, resized.into_raw().into_boxed_slice()));
+    }
+    Some((w, h, src.clone()))
+}
+
+/// Forget every entry (unit tests).
+#[cfg(test)]
+pub fn reset_for_test() {
+    with_cache(|c| c.clear());
+    with_windows(|w| w.clear());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_gif(frames: usize, delay_cs: u8) -> Vec<u8> {
+        // A 1x1 GIF89a built by hand: global color table, NETSCAPE loop, N frames.
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GIF89a");
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.push(0x80); // global color table follows
+        out.push(0);
+        out.push(0);
+        out.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+        out.extend_from_slice(&[0x21, 0xFF, 0x0B]);
+        out.extend_from_slice(b"NETSCAPE2.0");
+        out.extend_from_slice(&[0x03, 0x01, 0x00, 0x00, 0x00]);
+        for i in 0..frames {
+            out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00]);
+            out.extend_from_slice(&u16::from(delay_cs).to_le_bytes());
+            out.push(0x00);
+            out.push(0x00);
+            out.push(0x2C);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.push(0x00);
+            out.push(0x02);
+            out.push(0x02);
+            out.push(0x44);
+            out.push(0x01);
+            out.push(0x00);
+            let _ = i;
+        }
+        out.push(0x3B);
+        out
+    }
+
+    #[test]
+    fn parses_markers_out_of_built_request_keys() {
+        let path = "/nuvio/collections/art/c1/f1/gif?v=0123456789abcdef";
+        let encoded = pct_decode(&path.replace('/', "%2F").replace('?', "%3F").replace('=', "%3D"));
+        assert_eq!(encoded, path);
+        // The marker is part of the encoded source path in real keys.
+        let marked = marked_path(path, GifKey::Frame(7));
+        let encoded_marked = marked.replace('/', "%2F").replace('?', "%3F").replace('=', "%3D").replace('&', "%26");
+        let key = format!("/photo/:/transcode?width=250&height=375&url={encoded_marked}&X-Plex-Token=t");
+        let (base, marker) = parse_key(&key).unwrap();
+        assert_eq!(base, path);
+        assert_eq!(marker, GifKey::Frame(7));
+        assert_eq!(parse_key(&key.replace("plxgif%3D7", "plxgif%3Dx")), None);
+    }
+
+    #[test]
+    fn decodes_frames_and_delays_under_caps() {
+        let gif = tiny_gif(3, 5);
+        let data = decode(&gif).unwrap();
+        assert_eq!((data.width, data.height, data.frames.len()), (1, 1, 3));
+        assert_eq!(data.delays_ms, vec![50, 50, 50]);
+        assert_eq!(data.total_ms, 150);
+        let info = data.info();
+        assert_eq!(info.frame_at(75), 1);
+        assert_eq!(info.frame_at(160), 0);
+    }
+
+    #[test]
+    fn refuses_over_cap_gifs_whole() {
+        assert!(decode(b"not a gif").is_err());
+        let too_many = tiny_gif(MAX_GIF_FRAMES + 1, 1);
+        assert_eq!(decode(&too_many).unwrap_err(), "GIF frame count over cap");
+        let too_long = tiny_gif(1, 255);
+        // A single frame clamps to 60s? no: 255cs = 2.55s; build enough frames to pass duration.
+        let long = tiny_gif(13, 255);
+        assert_eq!(decode(&long).unwrap_err(), "GIF duration over cap");
+        let _ = too_long;
+        let mut huge = tiny_gif(1, 5);
+        huge[6..8].copy_from_slice(&(MAX_GIF_DIM as u16 + 1).to_le_bytes());
+        assert_eq!(decode(&huge).unwrap_err(), "GIF dimensions over cap");
+    }
+
+    #[test]
+    fn cache_tracks_pending_ready_and_release() {
+        reset_for_test();
+        assert_eq!(state(1, "/p"), FocusGifState::Failed);
+        let (created, evicted) = begin(1, "/p");
+        assert!(created && evicted.is_empty());
+        assert_eq!(state(1, "/p"), FocusGifState::Pending);
+        let (again, evicted) = begin(1, "/p");
+        assert!(!again && evicted.is_empty());
+        finish_ready(1, "/p", decode(&tiny_gif(2, 4)).unwrap());
+        match state(1, "/p") {
+            FocusGifState::Playing(info) => assert_eq!((info.frames, info.total_ms), (2, 80)),
+            other => panic!("{other:?}"),
+        }
+        assert!(remove(1, "/p"));
+        assert_eq!(state(1, "/p"), FocusGifState::Failed);
+        let (_, evicted) = begin(2, "/q");
+        assert!(evicted.is_empty());
+        let (_, evicted) = begin(3, "/r");
+        assert_eq!(evicted, vec![(2, "/q".to_string())]);
+        assert!(frame_window_step(3, "/r", 0).is_empty());
+        assert!(frame_window_step(3, "/r", 1).is_empty());
+        assert!(frame_window_step(3, "/r", 0).is_empty(), "both on-screen frames stay");
+        assert_eq!(frame_window_step(3, "/r", 2), vec![0], "a third frame evicts the oldest");
+        assert_eq!(frame_window_step(3, "/r", 3), vec![1]);
+        assert_eq!(frame_window_step(3, "/r", 3), Vec::<u32>::new(), "repeat requests are free");
+    }
+
+}

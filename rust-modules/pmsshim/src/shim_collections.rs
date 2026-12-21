@@ -18,7 +18,7 @@ use plx_stremio::collections::{self, Collection, CollectionFolder, CollectionSou
 use plx_stremio::model::MetaPreview;
 use serde_json::{json, Value};
 
-use crate::shim_http::{pct_encode, Request, Response};
+use crate::shim_http::{pct_decode, pct_encode, Request, Response};
 use crate::shim_pms::Shim;
 
 /// Envelope format byte. `0x01` is a zlib-compressed canonical collections JSON document.
@@ -890,6 +890,295 @@ fn all_tab_enabled(collection: &Collection, folder: &CollectionFolder) -> bool {
     collection.show_all_tab && folder.sources.len() >= 2
 }
 
+/// The folder path segment used for a collection-level artwork role.
+pub const ART_BACKDROP_FOLDER: &str = "-";
+/// Largest decoded `data:` artwork payload the shim will serve. Bounds one image's decode and
+/// memory; a larger image is refused whole (the card falls back to its emoji/title tile).
+pub const MAX_ART_DATA_BYTES: usize = 8 * 1024 * 1024;
+/// Largest remote artwork body the shim's photo proxy will buffer in one response.
+const MAX_ART_FETCH_BYTES: usize = 12 * 1024 * 1024;
+
+/// The canonical artwork roles a folder or collection can expose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArtRole {
+    Cover,
+    Hero,
+    Logo,
+    Gif,
+    Video,
+    Backdrop,
+}
+
+impl ArtRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cover => "cover",
+            Self::Hero => "hero",
+            Self::Logo => "logo",
+            Self::Gif => "gif",
+            Self::Video => "video",
+            Self::Backdrop => "backdrop",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "cover" => Some(Self::Cover),
+            "hero" => Some(Self::Hero),
+            "logo" => Some(Self::Logo),
+            "gif" => Some(Self::Gif),
+            "video" => Some(Self::Video),
+            "backdrop" => Some(Self::Backdrop),
+            _ => None,
+        }
+    }
+}
+
+/// Stable 64-bit FNV-1a digest of a source URL, rendered as 16 lowercase hex digits. The hash's
+/// only job is changing when the URL changes so the render/disk image caches miss; same-URL
+/// refreshed content rides the image cache's 24-hour stale revalidation lane.
+fn art_hash(url: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in url.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// The stable shim path for one piece of collection artwork, or `None` when there is no source.
+pub fn art_url(
+    collection_id: &str,
+    folder_id: &str,
+    role: ArtRole,
+    source: Option<&str>,
+) -> Option<String> {
+    let raw = source.map(str::trim).filter(|value| !value.is_empty())?;
+    Some(format!(
+        "/nuvio/collections/art/{}/{}/{}?v={:016x}",
+        pct_encode(collection_id),
+        pct_encode(folder_id),
+        role.as_str(),
+        art_hash(raw)
+    ))
+}
+
+#[derive(Clone, Debug)]
+struct ArtTarget {
+    role: ArtRole,
+    source: String,
+}
+
+fn art_target_in(collection: &Collection, folder_id: &str, role: ArtRole) -> Option<ArtTarget> {
+    let source = match role {
+        ArtRole::Backdrop => collection.backdrop_image_url.as_deref(),
+        ArtRole::Cover | ArtRole::Hero | ArtRole::Logo | ArtRole::Gif | ArtRole::Video => {
+            let folder = collection.folders.iter().find(|folder| folder.id == folder_id)?;
+            match role {
+                ArtRole::Cover => folder.cover_image_url.as_deref(),
+                ArtRole::Hero => folder.hero_backdrop_url.as_deref(),
+                ArtRole::Logo => folder.title_logo_url.as_deref(),
+                ArtRole::Gif => folder.focus_gif_url.as_deref(),
+                ArtRole::Video => folder.hero_video_url.as_deref(),
+                ArtRole::Backdrop => unreachable!(),
+            }
+        }
+    };
+    let source = source.map(str::trim).filter(|value| !value.is_empty())?;
+    Some(ArtTarget { role, source: source.to_string() })
+}
+
+fn art_lookup(shim: &Shim, collection_id: &str, folder_id: &str, role: ArtRole) -> Option<ArtTarget> {
+    let profile = shim.account.active_index();
+    let (docs, _, _) = profile_snapshot(shim, profile);
+    let collection = docs.iter().find(|collection| collection.id == collection_id)?;
+    art_target_in(collection, folder_id, role)
+}
+
+/// Resolve one `/nuvio/collections/art/...` source path against the active profile's collections.
+fn art_target_from_path(shim: &Shim, path: &str) -> Result<ArtTarget, Response> {
+    let path = path.split('?').next().unwrap_or(path);
+    let Some(rest) = path.strip_prefix("/nuvio/collections/art/") else {
+        return Err(Response::not_found());
+    };
+    let mut parts = rest.split('/');
+    let (Some(collection), Some(folder), Some(role), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(Response::not_found());
+    };
+    let Some(role) = ArtRole::parse(role) else {
+        return Err(Response::not_found());
+    };
+    art_lookup(shim, &pct_decode(collection), &pct_decode(folder), role)
+        .ok_or_else(Response::not_found)
+}
+
+/// Is `url` a drawable source for `role`? SVG never decodes in the app's poster pipeline, so it is
+/// hidden rather than served as a broken logo/cover; a focus GIF is the one role that wants GIF.
+fn art_source_drawable(role: ArtRole, url: &str) -> bool {
+    let url = url.trim();
+    if url.is_empty() {
+        return false;
+    }
+    if url.starts_with("data:") {
+        let meta = url[5..].split(',').next().unwrap_or("");
+        let media = meta.split(';').next().unwrap_or("").trim();
+        if media.eq_ignore_ascii_case("image/svg+xml") {
+            return false;
+        }
+        let lower = url[..url.len().min(160)].to_ascii_lowercase();
+        if lower.contains("data:image/svg+xml") {
+            return false;
+        }
+        if media.eq_ignore_ascii_case("image/gif") && role != ArtRole::Gif {
+            return false;
+        }
+        return true;
+    }
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return false;
+    }
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit('/').next().unwrap_or(path).trim_end_matches('/');
+    let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+    if ext == "svg" {
+        return false;
+    }
+    // Focus art is the one animated GIF role; PNG/JPEG/WebP are the static artwork codecs.
+    if ext == "gif" && role != ArtRole::Gif {
+        return false;
+    }
+    true
+}
+
+fn art_content_type(media: &str, bytes: &[u8]) -> &'static str {
+    match media.trim().to_ascii_lowercase().as_str() {
+        "image/png" => return "image/png",
+        "image/jpeg" | "image/jpg" => return "image/jpeg",
+        "image/webp" => return "image/webp",
+        "image/gif" => return "image/gif",
+        "video/mp4" => return "video/mp4",
+        _ => {}
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() > 12 && &bytes[4..8] == b"ftyp" {
+        "video/mp4"
+    } else {
+        "image/jpeg"
+    }
+}
+
+fn decode_data_art(role: ArtRole, source: &str) -> Result<(Vec<u8>, &'static str), Response> {
+    let Some(rest) = source.strip_prefix("data:") else {
+        return Err(Response::bytes(400, "text/plain", b"unsupported artwork URL".to_vec()));
+    };
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return Err(Response::bytes(400, "text/plain", b"malformed data URL".to_vec()));
+    };
+    let is_base64 = meta.split(';').any(|part| part.eq_ignore_ascii_case("base64"));
+    let media = meta.split(';').next().unwrap_or("");
+    if !art_source_drawable(role, source) {
+        return Err(Response::not_found());
+    }
+    let bytes = if is_base64 {
+        let max_encoded = MAX_ART_DATA_BYTES / 3 * 4 + 4;
+        if payload.len() > max_encoded {
+            return Err(Response::bytes(413, "text/plain", b"artwork too large".to_vec()));
+        }
+        let trimmed = payload.trim();
+        plx_base::b64::decode(trimmed)
+            .ok_or_else(|| Response::bytes(400, "text/plain", b"invalid base64 artwork".to_vec()))?
+    } else {
+        let decoded = pct_decode(payload);
+        if decoded.len() > MAX_ART_DATA_BYTES {
+            return Err(Response::bytes(413, "text/plain", b"artwork too large".to_vec()));
+        }
+        decoded.into_bytes()
+    };
+    if bytes.len() > MAX_ART_DATA_BYTES {
+        return Err(Response::bytes(413, "text/plain", b"artwork too large".to_vec()));
+    }
+    if bytes.is_empty() {
+        return Err(Response::bytes(400, "text/plain", b"empty artwork".to_vec()));
+    }
+    let content_type = art_content_type(media, &bytes);
+    Ok((bytes, content_type))
+}
+
+fn art_bytes_response(target: &ArtTarget) -> Response {
+    if !art_source_drawable(target.role, &target.source) {
+        return Response::not_found();
+    }
+    if target.source.starts_with("data:") {
+        return match decode_data_art(target.role, &target.source) {
+            Ok((bytes, content_type)) => Response::bytes(200, content_type, bytes),
+            Err(response) => response,
+        };
+    }
+    let Some(url) = target.source.strip_prefix("https://").map(|rest| format!("https://{rest}")) else {
+        return Response::bytes(400, "text/plain", b"only HTTPS or data artwork is accepted".to_vec());
+    };
+    if target.role == ArtRole::Video {
+        return Response::redirect(&url);
+    }
+    match plx_net::net::request(
+        &url,
+        &[],
+        "GET",
+        None,
+        plx_net::net::API,
+        true,
+        Some(MAX_ART_FETCH_BYTES),
+        None,
+    ) {
+        Some(reply) if reply.ok() && !reply.body.is_empty() => {
+            let content_type = art_content_type("", &reply.body);
+            Response::bytes(200, content_type, reply.body)
+        }
+        Some(reply) => Response::bytes(reply.status.max(400), "text/plain", Vec::new()),
+        None => Response::bytes(502, "text/plain", Vec::new()),
+    }
+}
+
+/// Resolve a `/photo` proxy request whose source is a stable collection artwork path.
+pub(crate) fn art_photo_response(shim: &Shim, source: &str) -> Option<Response> {
+    let target = art_target_from_path(shim, source).ok()?;
+    Some(art_bytes_response(&target))
+}
+
+fn art_route(shim: &Arc<Shim>, req: &Request, collection_id: &str, folder_id: &str, role: &str) -> Response {
+    let Some(role) = ArtRole::parse(role) else {
+        return Response::not_found();
+    };
+    let Some(target) = art_lookup(shim.as_ref(), collection_id, folder_id, role) else {
+        return Response::not_found();
+    };
+    if let Some(version) = req.q("v") {
+        if version != format!("{:016x}", art_hash(&target.source)) {
+            return Response::not_found();
+        }
+    }
+    if !art_source_drawable(target.role, &target.source) {
+        return Response::not_found();
+    }
+    if target.source.starts_with("data:") {
+        return match decode_data_art(target.role, &target.source) {
+            Ok((bytes, content_type)) => Response::bytes(200, content_type, bytes),
+            Err(response) => response,
+        };
+    }
+    if !target.source.starts_with("https://") {
+        return Response::bytes(400, "text/plain", b"only HTTPS or data artwork is accepted".to_vec());
+    }
+    Response::redirect(&target.source)
+}
+
 /// `GET /nuvio/collections` and `/nuvio/collections/{collection}[/{folder}]`.
 pub fn route(shim: &Arc<Shim>, req: &Request, rest: &[&str]) -> Response {
     if req.method != "GET" {
@@ -897,6 +1186,9 @@ pub fn route(shim: &Arc<Shim>, req: &Request, rest: &[&str]) -> Response {
     }
     match rest {
         [] => collections_list_response(shim),
+        ["art", collection_id, folder_id, role] => {
+            art_route(shim, req, collection_id, folder_id, role)
+        }
         [collection_id] => collection_response(shim, collection_id),
         [collection_id, folder_id] => folder_response(shim, req, collection_id, folder_id),
         _ => Response::json_status(404, &json!({"error": "not found"})),
@@ -1000,8 +1292,8 @@ fn folder_response(
     };
     Response::json(&json!({
         "revision": revision,
-        "collection": collection.to_value(),
-        "folder": folder.to_value(),
+        "collection": collection_presentation(&collection),
+        "folder": folder_presentation(&collection, &folder),
         "viewMode": collection.view_mode.as_str(),
         "showAllTab": all_tab,
         "source": index,
@@ -1104,8 +1396,8 @@ fn all_tab_response(
     let has_more = still_has_more.iter().any(|more| *more);
     Response::json(&json!({
         "revision": revision,
-        "collection": collection.to_value(),
-        "folder": folder.to_value(),
+        "collection": collection_presentation(&collection),
+        "folder": folder_presentation(&collection, &folder),
         "viewMode": collection.view_mode.as_str(),
         "showAllTab": true,
         "source": "all",
@@ -1122,6 +1414,51 @@ fn all_tab_response(
         "Metadata": rows,
         "sources": sources,
     }))
+}
+
+/// One collection projected for a viewer payload: every artwork URL is a stable shim art path,
+/// never a long inline or `data:` URL.
+pub fn collection_presentation(collection: &Collection) -> Value {
+    let mut value = collection.to_value();
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "backdropImageUrl".into(),
+            match art_url(
+                &collection.id,
+                ART_BACKDROP_FOLDER,
+                ArtRole::Backdrop,
+                collection.backdrop_image_url.as_deref(),
+            ) {
+                Some(path) => json!(path),
+                None => Value::Null,
+            },
+        );
+        if let Some(folders) = object.get_mut("folders").and_then(Value::as_array_mut) {
+            for (slot, folder) in folders.iter_mut().zip(collection.folders.iter()) {
+                *slot = folder_presentation(collection, folder);
+            }
+        }
+    }
+    value
+}
+
+/// One folder projected for a viewer payload: all presentation artwork fields are stable shim
+/// paths; the source fields stay the canonical model.
+pub fn folder_presentation(collection: &Collection, folder: &CollectionFolder) -> Value {
+    let mut value = folder.to_value();
+    let Some(object) = value.as_object_mut() else { return value };
+    let rep = |role: ArtRole, source: Option<&str>| -> Value {
+        match art_url(&collection.id, &folder.id, role, source) {
+            Some(path) => json!(path),
+            None => Value::Null,
+        }
+    };
+    object.insert("coverImageUrl".into(), rep(ArtRole::Cover, folder.cover_image_url.as_deref()));
+    object.insert("heroBackdropUrl".into(), rep(ArtRole::Hero, folder.hero_backdrop_url.as_deref()));
+    object.insert("titleLogoUrl".into(), rep(ArtRole::Logo, folder.title_logo_url.as_deref()));
+    object.insert("focusGifUrl".into(), rep(ArtRole::Gif, folder.focus_gif_url.as_deref()));
+    object.insert("heroVideoUrl".into(), rep(ArtRole::Video, folder.hero_video_url.as_deref()));
+    value
 }
 
 /// Home hub JSON for one collection: a `collection` hub whose `Metadata` are folder cards.
@@ -1146,7 +1483,12 @@ pub fn collection_hub_json(collection: &Collection) -> Value {
         "focusGlowEnabled": collection.focus_glow_enabled,
         "viewMode": collection.view_mode.as_str(),
         "showAllTab": collection.show_all_tab,
-        "backdropImageUrl": nonempty(collection.backdrop_image_url.as_deref()).unwrap_or_default(),
+        "backdropImageUrl": art_url(
+            &collection.id,
+            ART_BACKDROP_FOLDER,
+            ArtRole::Backdrop,
+            collection.backdrop_image_url.as_deref(),
+        ).unwrap_or_default(),
         "Metadata": rows,
     })
 }
@@ -1160,26 +1502,26 @@ fn nonempty(value: Option<&str>) -> Option<String> {
 /// cover → collection backdrop; `hideTitle` hides only the visible title while `rawTitle` keeps
 /// the accessible name.
 pub fn collection_folder_row(collection: &Collection, folder: &CollectionFolder) -> Value {
-    let cover = nonempty(folder.cover_image_url.as_deref());
-    let collection_backdrop = nonempty(collection.backdrop_image_url.as_deref());
-    let card_image = cover.clone().or_else(|| collection_backdrop.clone());
-    let hero = nonempty(folder.hero_backdrop_url.as_deref())
-        .or_else(|| cover.clone())
-        .or_else(|| collection_backdrop.clone());
+    let cover = art_url(&collection.id, &folder.id, ArtRole::Cover, folder.cover_image_url.as_deref());
+    let backdrop = art_url(
+        &collection.id,
+        ART_BACKDROP_FOLDER,
+        ArtRole::Backdrop,
+        collection.backdrop_image_url.as_deref(),
+    );
+    let hero = art_url(&collection.id, &folder.id, ArtRole::Hero, folder.hero_backdrop_url.as_deref());
+    let logo = art_url(&collection.id, &folder.id, ArtRole::Logo, folder.title_logo_url.as_deref());
+    let gif = art_url(&collection.id, &folder.id, ArtRole::Gif, folder.focus_gif_url.as_deref());
+    let video = art_url(&collection.id, &folder.id, ArtRole::Video, folder.hero_video_url.as_deref());
+    let card_image = cover.clone().or_else(|| backdrop.clone());
+    let hero_art = hero.clone().or_else(|| cover.clone()).or_else(|| backdrop.clone());
+    let text = |value: &Option<String>| value.clone().unwrap_or_default();
     let visible_title = if folder.hide_title { "" } else { folder.title.as_str() };
     let emoji_title = match nonempty(folder.cover_emoji.as_deref()) {
         Some(emoji) => format!("{emoji}  {}", folder.title),
         None => folder.title.clone(),
     };
     let hero_title = if folder.hide_title { "" } else { emoji_title.as_str() };
-    let logo = nonempty(folder.title_logo_url.as_deref());
-    // The PMS DTO types keep these as plain strings, not nulls: every absent optional value
-    // serialises as "" so `/hubs` stays parseable for a folder with no art.
-    let text = |value: &Option<String>| nonempty(value.as_deref()).unwrap_or_default();
-    let cover_text = cover.clone().unwrap_or_default();
-    let card_text = card_image.clone().unwrap_or_default();
-    let hero_text = hero.clone().unwrap_or_default();
-    let logo_text = logo.clone().unwrap_or_default();
     let card_id = format!("collection:{}:{}", collection.id, folder.id);
     let key = format!(
         "/nuvio/collections/{}/{}",
@@ -1208,22 +1550,22 @@ pub fn collection_folder_row(collection: &Collection, folder: &CollectionFolder)
         "genres": [],
         "tileShape": folder.tile_shape.as_str(),
         "hideTitle": folder.hide_title,
-        "coverEmoji": text(&folder.cover_emoji),
-        "coverImageUrl": cover_text,
-        "heroBackdropUrl": text(&folder.hero_backdrop_url),
-        "titleLogoUrl": text(&folder.title_logo_url),
-        "focusGifUrl": text(&folder.focus_gif_url),
+        "coverEmoji": text(&folder.cover_emoji).trim().to_string(),
+        "coverImageUrl": text(&cover),
+        "heroBackdropUrl": text(&hero),
+        "titleLogoUrl": text(&logo),
+        "focusGifUrl": text(&gif),
         "focusGifEnabled": folder.focus_gif_enabled,
-        "heroVideoUrl": text(&folder.hero_video_url),
-        "collectionBackdropUrl": nonempty(collection.backdrop_image_url.as_deref()).unwrap_or_default(),
-        "poster": card_text.clone(),
-        "thumb": card_text,
-        "background": hero_text.clone(),
-        "backdrop": hero_text.clone(),
-        "landscapePoster": hero_text.clone(),
-        "art": hero_text,
-        "logo": logo_text.clone(),
-        "clearLogo": logo_text,
+        "heroVideoUrl": text(&video),
+        "collectionBackdropUrl": text(&backdrop),
+        "poster": text(&card_image),
+        "thumb": text(&card_image),
+        "background": text(&hero_art),
+        "backdrop": text(&hero_art),
+        "landscapePoster": text(&hero_art),
+        "art": text(&hero_art),
+        "logo": text(&logo),
+        "clearLogo": text(&logo),
         "focusGlowEnabled": collection.focus_glow_enabled,
         "viewMode": collection.view_mode.as_str(),
         "showAllTab": collection.show_all_tab,
@@ -1821,7 +2163,7 @@ mod tests {
                 "coverEmoji": "🔥",
                 "coverImageUrl": "https://cdn.test/cover.webp",
                 "titleLogoUrl": "https://cdn.test/logo.png",
-                "focusGifUrl": "https://cdn.test/focus.webp",
+                "focusGifUrl": "https://cdn.test/focus.gif",
                 "focusGifEnabled": false,
                 "heroVideoUrl": "https://cdn.test/hero.mp4",
                 "sources": [{"provider": "addon", "addonId": "a", "type": "movie", "catalogId": "x"}]
@@ -1848,13 +2190,14 @@ mod tests {
         assert_eq!(first["name"], "");
         assert_eq!(first["heroTitle"], "");
         assert_eq!(first["subtitle"], "");
-        assert_eq!(first["poster"], "https://cdn.test/cover.webp");
-        assert_eq!(first["background"], "https://cdn.test/cover.webp");
-        assert_eq!(first["art"], "https://cdn.test/cover.webp");
-        assert_eq!(first["logo"], "https://cdn.test/logo.png");
-        assert_eq!(first["clearLogo"], "https://cdn.test/logo.png");
+        assert!(first["poster"].as_str().unwrap().starts_with("/nuvio/collections/art/c1/f1/cover?v="), "{first}");
+        assert_eq!(first["poster"], first["background"]);
+        assert_eq!(first["poster"], first["art"]);
+        assert!(first["logo"].as_str().unwrap().starts_with("/nuvio/collections/art/c1/f1/logo?v="));
+        assert_eq!(first["logo"], first["clearLogo"]);
+        assert!(first["focusGifUrl"].as_str().unwrap().starts_with("/nuvio/collections/art/c1/f1/gif?v="));
+        assert!(first["heroVideoUrl"].as_str().unwrap().starts_with("/nuvio/collections/art/c1/f1/video?v="));
         assert_eq!(first["focusGifEnabled"], false);
-        assert_eq!(first["heroVideoUrl"], "https://cdn.test/hero.mp4");
         assert_eq!(first["focusGlowEnabled"], false);
 
         let second = &hub["Metadata"][1];
@@ -1862,9 +2205,16 @@ mod tests {
         assert_eq!(second["title"], "Fallback");
         assert_eq!(second["heroTitle"], "🎯  Fallback");
         assert_eq!(second["subtitle"], "Collection");
-        assert_eq!(second["poster"], "https://cdn.test/collection.webp");
-        assert_eq!(second["background"], "https://cdn.test/collection.webp");
+        assert!(second["poster"].as_str().unwrap().starts_with("/nuvio/collections/art/c1/-/backdrop?v="), "{}", second["poster"]);
+        assert_eq!(second["poster"], second["background"]);
         assert_eq!(second["hideTitle"], false);
+
+        // The card's art path hash changes with the source URL; the URL itself never appears.
+        assert!(!hub.to_string().contains("https://cdn.test/"), "no raw artwork URLs in hub JSON");
+        let mut changed = docs.clone();
+        changed[0].folders[0].cover_image_url = Some("https://cdn.test/cover-v2.webp".into());
+        let changed_row = collection_folder_row(&changed[0], &changed[0].folders[0]);
+        assert_ne!(first["poster"], changed_row["poster"]);
     }
 
     #[test]
@@ -1933,6 +2283,110 @@ mod tests {
         assert!(read_pull_stamp(Some(&store), 1).is_none());
         assert!(shim.collections.cache_get(&page_key).is_none());
         assert!(shim.collections_for_active().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn art_routes_project_shim_paths_serve_data_and_bound_payloads() {
+        let backend = Arc::new(TestBackend::new(Vec::new()));
+        let (shim, dir, store) = test_shim(backend, "art-routes");
+        let png = b"\x89PNG\r\n\x1a\nfake-png-body";
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+        let cover = format!("data:image/png;base64,{}", plx_base::b64::encode(png));
+        let focus_gif = format!("data:image/gif;base64,{}", plx_base::b64::encode(gif));
+        let docs = collections::parse_value(&json!([{
+            "id": "c1",
+            "title": "Collection",
+            "backdropImageUrl": "https://cdn.test/collection.webp",
+            "folders": [{
+                "id": "f1",
+                "title": "Folder",
+                "coverImageUrl": cover,
+                "heroBackdropUrl": "https://cdn.test/hero.webp",
+                "titleLogoUrl": "data:image/svg+xml;base64,PHN2Zy8+",
+                "focusGifUrl": focus_gif,
+                "focusGifEnabled": true,
+                "sources": []
+            }, {
+                "id": "f2",
+                "title": "Gif as cover",
+                "coverImageUrl": format!("data:image/gif;base64,{}", plx_base::b64::encode(gif)),
+                "sources": []
+            }]
+        }]));
+        save_collections(&store, 1, &docs).expect("seed");
+
+        // Presentation JSON never carries the raw data/remote URL; every art field is a shim path.
+        let hub = collection_hub_json(&docs[0]);
+        let text = hub.to_string();
+        assert!(!text.contains("data:"), "no inline data URL in hub JSON");
+        assert!(!text.contains("https://cdn.test/"), "no remote URL in hub JSON");
+        let row = &hub["Metadata"][0];
+        let cover_path = row["poster"].as_str().unwrap().to_string();
+        assert!(cover_path.starts_with("/nuvio/collections/art/c1/f1/cover?v="), "{cover_path}");
+        assert!(row["focusGifUrl"].as_str().unwrap().starts_with("/nuvio/collections/art/c1/f1/gif?v="));
+        assert!(row["titleLogoUrl"].as_str().unwrap().starts_with("/nuvio/collections/art/c1/f1/logo?v="));
+        let get_url = |url: &str| {
+            match url.split_once('?') {
+                Some((path, query)) => {
+                    let (k, v) = query.split_once('=').unwrap_or((query, ""));
+                    get(path, &[(k, v)])
+                }
+                None => get(url, &[]),
+            }
+        };
+
+        // Direct route: data URLs decode in-process with their role's media type.
+        let response = shim.handle(&get_url(&cover_path));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "image/png");
+        assert_eq!(response.body, png);
+        let gif_path = row["focusGifUrl"].as_str().unwrap();
+        let response = shim.handle(&get_url(gif_path));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "image/gif");
+        assert_eq!(response.body, gif);
+
+        // The v hash is part of the key: a mismatched version is not served.
+        let wrong_hash = format!(
+            "/nuvio/collections/art/c1/f1/cover?v={:016x}",
+            art_hash("something else")
+        );
+        assert_eq!(shim.handle(&get_url(&wrong_hash)).status, 404);
+
+        // Role gate: GIF is focus-art only, and SVG logos are hidden rather than broken.
+        let row2 = &hub["Metadata"][1];
+        let gif_as_cover = row2["poster"].as_str().unwrap();
+        assert_eq!(shim.handle(&get_url(gif_as_cover)).status, 404);
+        let svg_logo = row["titleLogoUrl"].as_str().unwrap();
+        assert_eq!(shim.handle(&get_url(svg_logo)).status, 404);
+
+        // A remote HTTPS source is a redirect with the remote URL, never an inline body.
+        let hero_path = format!(
+            "/nuvio/collections/art/c1/f1/hero?v={:016x}",
+            art_hash("https://cdn.test/hero.webp")
+        );
+        let response = shim.handle(&get_url(&hero_path));
+        assert_eq!(response.status, 302);
+        assert_eq!(
+            response.headers.iter().find(|(k, _)| k == "Location").map(|(_, v)| v.as_str()),
+            Some("https://cdn.test/hero.webp")
+        );
+
+        // The /photo proxy the poster pipeline uses resolves the same stable path, including data:.
+        let response = shim.handle(&get("/photo/:/transcode", &[("url", &cover_path)]));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, png);
+        let response = shim.handle(&get("/photo/:/transcode", &[("url", gif_path)]));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, gif);
+
+        // Over-limit data URLs are refused whole (413), never truncated or decoded.
+        let too_big = format!("data:image/png;base64,{}", "A".repeat(MAX_ART_DATA_BYTES / 3 * 4 + 8));
+        match decode_data_art(ArtRole::Cover, &too_big) {
+            Err(response) => assert_eq!(response.status, 413),
+            Ok(_) => panic!("over-limit data URL must be refused"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
