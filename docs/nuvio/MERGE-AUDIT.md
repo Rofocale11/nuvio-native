@@ -42,6 +42,7 @@ diverged. At that merge, check each row below and replace the note with what act
 | `c50f968b9` | `this commit` | Player HUD: keep estimated end time visible on pause and update once per minute (#1751) | clean 3-way apply over the fork's surrounding `HudModel` fields; no conflicts. The local sha cannot name its own commit; `git log --grep='(#1751)'` resolves it. |
 | `f755f95d0` | `this commit` | Detail: keep Audio & Subtitles after failed playback start (#1767) | clean 3-way apply over the fork's existing `spend_confirmed_picks`/`PickSpend` flow; no pick-specific adaptation. The local sha cannot name its own commit; `git log --grep='(#1767)'` resolves it. |
 | `a31a71bc4` | `this commit` | Player HUD: hold a landed resume or seek until the backend reports a position (#1779) | clean 3-way apply over the fork's surrounding HUD model and player-screen fields; no conflicts. The local sha cannot name its own commit; `git log --grep='(#1779)'` resolves it. |
+| `29413db93` | `this commit` | fmt: print season and episode numbers without digit grouping (#1806) | clean 3-way apply over the fork's catalog/locale files (only `locales/en` schema args change); no pick-specific adaptation. The local sha cannot name its own commit; `git log --grep='(#1806)'` resolves it. |
 
 ## Seedpipe torrent engine (current tree, uncommitted)
 
