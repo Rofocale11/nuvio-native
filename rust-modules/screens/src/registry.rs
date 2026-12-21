@@ -513,7 +513,10 @@ pub enum SearchReq {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HomeReq {
     Play { sid: plx_plex::plex::ServerId, rk: String, resume_ns: i64 },
-    Detail { sid: plx_plex::plex::ServerId, rk: String },
+    /// Fork Nuvio: Open the item's page. `from_deck` is the SHELF's answer (Home's Continue
+    /// Watching row, including a hero billboard drawn from one of its cards): a deck episode opens
+    /// its show, any other card its own page.
+    Detail { sid: plx_plex::plex::ServerId, rk: String, from_deck: bool },
     ItemMenu { sid: plx_plex::plex::ServerId, rk: String },
     /// BACK from the shelves: fold to the hero and seat the engine in its remembered hero group.
     FoldToHero,

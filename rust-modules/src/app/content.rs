@@ -948,9 +948,9 @@ fn home_command(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, request: 
             }
         }
         HomeReq::Play { sid, rk, resume_ns } =>
-            return activate_home_item(app, source, entry, sid, &rk, Some(resume_ns), ret, now),
-        HomeReq::Detail { sid, rk } =>
-            return activate_home_item(app, source, entry, sid, &rk, None, ret, now),
+            return activate_home_item(app, source, entry, sid, &rk, Some(resume_ns), ret, now, None),
+        HomeReq::Detail { sid, rk, from_deck } =>
+            return activate_home_item(app, source, entry, sid, &rk, None, ret, now, Some(from_deck)),
         HomeReq::ItemMenu { sid, rk } => {
             let snapshot = app.bridge.hubs_snapshot();
             let Some(item) = home_item(snapshot.view(), sid, &rk)
@@ -2877,6 +2877,7 @@ fn hero_resume_uses_loaded_detail(_from_deck: bool, resume_ns: Option<i64>) -> b
 #[allow(clippy::too_many_arguments)]
 fn activate_home_item(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, entry: EntryId,
     sid: plx_plex::plex::ServerId, rk: &str, resume_ns: Option<i64>, ret: ReturnState<u32, PageMemory>, now: u32,
+    detail_from_deck: Option<bool>,
 ) -> plx_machine::machine::AppCommandOutcome {
     let snapshot = app.bridge.hubs_snapshot();
     let Some(mut item) = home_item(snapshot.view(), sid, rk).cloned() else {
@@ -2887,7 +2888,9 @@ fn activate_home_item(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, ent
     // above it to spend — `Trail::reset()` stood here and was a no-op in the only case that could
     // reach it (see `apply_item_action`'s note on `from_home`).
     let _ = (source, entry);
-    let from_deck = home_menu_from_deck(&ret);
+    // Fork Nuvio: a Detail press carries the screen's own shelf answer (`from_deck`), so the Home
+    // hero billboard drawn from a Continue Watching card reaches the same show page as that card.
+    let from_deck = detail_from_deck.unwrap_or_else(|| home_menu_from_deck(&ret));
     // Fork Nuvio: a Home Resume — a hero's OR a Continue Watching card's — must take the same
     // path as Detail's Resume: play the LOADED item, not the catalog row. The shim's hub rows carry
     // no `Media`/`Part`, so the row play below refuses on an empty part and the press does nothing;

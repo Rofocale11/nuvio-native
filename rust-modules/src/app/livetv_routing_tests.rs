@@ -602,7 +602,7 @@ fn home_only_requests_from_live_tv_are_discarded() {
     let source = mounted(&app);
     for request in [HomeReq::FoldToHero,
         HomeReq::Play { sid: item.sid, rk: item.rk.clone(), resume_ns: 0 },
-        HomeReq::Detail { sid: item.sid, rk: item.rk.clone() },
+        HomeReq::Detail { sid: item.sid, rk: item.rk.clone(), from_deck: false }, // Fork Nuvio: Detail carries from_deck.
         HomeReq::ItemMenu { sid: item.sid, rk: item.rk.clone() }] {
         app.pages.emit(source, Fx::App(AppFx::Home(request)));
         step(&mut app, &mut now, Vec::new());

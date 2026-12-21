@@ -2494,6 +2494,37 @@ fn continue_watching_commit_follows_the_setting_while_an_ordinary_shelf_opens_de
     assert!(has_home(&detail, |r| matches!(r, HomeReq::Detail { rk, .. } if rk == "1")));
 }
 
+/// Fork Nuvio: the Home hero billboard is drawn from Continue Watching first, so its Info disc on
+/// an in-progress episode must carry the same `from_deck` answer as that row's card (the app then
+/// opens the SHOW's page on the episode's season). A card on any other shelf keeps its own page.
+#[test]
+fn home_detail_carries_the_deck_route_for_the_continue_watching_hero_and_row() {
+    use plx_machine::machine::PressId;
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_deck_home_for_test(&mut state, &adapter, 2);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    assert_eq!(view.hub(0).and_then(|h| h.identity.map(|i| matches!(i, plx_data::pms::HubIdentity::ContinueWatching))), Some(true),
+        "premise: the deck is the head row");
+    let mut s = screen(view);
+    let detail_of = |out: &[Stamped<TestHost>]| out.iter().find_map(|stamped| match &stamped.fx {
+        Fx::App(AppFx::Home(HomeReq::Detail { rk, from_deck, .. })) => Some((rk.clone(), *from_deck)),
+        _ => None,
+    });
+    let press = |s: &mut HomeScreen, elem: u32| {
+        let focus = Some(FocusKey { entry: s.entry, elem });
+        let (_, out, _) = step(s, view, focus, &ScreenEvent::PressCommit(PressId(1)));
+        detail_of(&out)
+    };
+    assert_eq!(press(&mut s, HERO_INFO_ELEM), Some(("1".into(), true)), "hero Info on the deck episode takes the deck route");
+    let deck_card = s.rows[0].elems[1];
+    assert_eq!(press(&mut s, deck_card), Some(("2".into(), true)), "the deck card takes it too");
+    let recent_card = s.rows[1].elems[0];
+    assert_eq!(press(&mut s, recent_card), Some(("r1".into(), false)), "a Recently Added card opens its own page");
+}
+
 #[test]
 fn ok_on_a_live_tv_channel_tunes_it_and_holding_it_opens_no_item_menu() {
     let _guard = plx_base::testlock::serial();

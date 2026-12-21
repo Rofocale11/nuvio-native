@@ -1638,6 +1638,22 @@ impl HomeScreen {
             .or_else(|| Self::first_hero(view))
     }
 
+    /// Fork Nuvio: Is the selected hero item also a card of Continue Watching? The hero pool draws from
+    /// Continue Watching first, so the billboard is often an in-progress episode: the Info disc
+    /// must take the same route as that row's card (its show's page at the episode's season),
+    /// not the episode's own page.
+    fn hero_is_deck_card(&self, view: HubsView<'_>) -> bool {
+        let Some(hero) = self.selected_hero(view) else { return false };
+        (0..view.hub_count()).any(|i| {
+            view.hub(i).is_some_and(|hub| {
+                matches!(hub.identity, Some(HubIdentity::ContinueWatching))
+                    && hub.items.iter().any(|m| {
+                        plx_plex::plex::same_item((m.sid, &m.rk), (hero.item.sid, &hero.item.rk))
+                    })
+            })
+        })
+    }
+
     fn outgoing_hero<'a>(&self, view: HubsView<'a>) -> Option<HeroRef<'a>> {
         self.outgoing
             .as_ref()
@@ -2489,6 +2505,7 @@ impl HomeScreen {
                     HomeReq::Detail {
                         sid: item.sid,
                         rk: item.rk.clone(),
+                        from_deck: self.hero_is_deck_card(view),
                     },
                 )
             }
@@ -2533,10 +2550,11 @@ impl HomeScreen {
                     })));
                     return;
                 }
-                if self
+                let from_deck = self
                     .rows
                     .get(row)
-                    .is_some_and(|h| h.identity == HomeHubIdentity::ContinueWatching)
+                    .is_some_and(|h| h.identity == HomeHubIdentity::ContinueWatching);
+                if from_deck
                     && H::screen_inputs(cx).preference::<plx_plex::plex::session::DeckPressPref>().press_plays()
                 {
                     let resume_ns =
@@ -2555,6 +2573,7 @@ impl HomeScreen {
                         HomeReq::Detail {
                             sid: item.sid,
                             rk: item.rk.clone(),
+                            from_deck,
                         },
                     )
                 }
