@@ -94,6 +94,8 @@ danger and target-dir traps. Fork-specific residue:
 - `TRAILERS.md` — trailer ids, innertube resolve, MPD/Feed demux, autoplay, held-play supersede.
 - `TORRENT-ENGINE.md` — seedpipe engine: TV profile, budgets, stream resolve, warm, settings.
 - `DETAIL-LATENCY.md` — detail-page timings, measured and still over target.
+- `COLLECTIONS.md` — Nuvio collections design record: schema, source resolution (addon/TMDB/Trakt),
+  Home/folder screens, manager/editor, artwork/motion and the full NuvioTVSmart parity matrix.
 - `WATCH-PROGRESS.md` — account mirror: IMDb identity, push/pull RPCs, Home refresh.
 - `VALIDATION.md` — what is and is not verified; early sections are dated snapshots, current
   status at the top.

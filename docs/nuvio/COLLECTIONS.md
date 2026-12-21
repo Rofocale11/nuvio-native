@@ -1,0 +1,493 @@
+# Nuvio collections in Nuvio Native
+
+Design record for Nuvio collections with no functional parity gap from NuvioTVSmart (the official
+webOS/Tizen Nuvio app). **Not implemented yet; owner decisions are settled in §9.** Companion
+documents: `ARCHITECTURE.md` (components
+and the one redb store), `PMSSHIM.md` (HTTP and account seams), `TMDB.md`, `WATCH-PROGRESS.md`
+(account sync and pull/push conventions), `docs/sans-io-guide.md` and
+`rust-modules/data/src/AGENTS.md` (the store/job recipe), `rust-modules/ui/src/CLAUDE.md` and
+`rust-modules/screens/src/CLAUDE.md` (the UI system and screen rules).
+
+"Nuvio collections" here is the app's home-layout feature: a collection is a list of folders, each
+folder is a list of sources (addon catalogs, TMDB sources, Trakt lists), and the folders draw as
+cards on Home. It is **not** the Plex collections page or the TMDB franchise shelves described in
+`FEATURE.md`; those keep their own code and vocabulary.
+
+## Parity definition
+
+Parity means the NuvioTVSmart Collections **capability and behaviour**: every stored field, every
+source provider and resolution rule, both layouts' folder-page modes, the Home row and hero
+behaviour, the editor and sync semantics, and the focus extras (focus art/GIF, glow, hero video,
+title logo, emoji, shapes). It does **not** mean porting the official React/DOM screens or matching
+their pixel geometry: our pages are composed from `plx_ui`/`plx_screens` (the `cards::Shelf` /
+`cards::Grid` system, forms and pickers). That visual-system difference is the one accepted
+non-parity; everything in the matrix below is closed or recorded as an explicit decision.
+
+The reference implementations, read as the specification:
+
+- NuvioTVSmart (webOS/Tizen): `js/data/local/collectionsStore.js`,
+  `js/core/profile/collectionSyncService.js`, `js/core/collections/collectionSourceResolver.js`,
+  `js/core/collections/collectionEditorModel.js`, `js/ui/screens/collection/*`,
+  `js/ui/screens/home/homeScreenHelpers-05-normalize-collection-folder-item.js`,
+  `js/ui/screens/home/homeScreenMethods-12-sync-collection-hero-media.js`,
+  `js/ui/screens/home/homeScreenMethods-22-pick-initial-hero.js` (`sortAndFilterRows`),
+  `js/ui/screens/home/collectionFolderExpansion.test.mjs`.
+- NuvioTV (Android TV): `domain/model/Collection.kt`,
+  `data/local/CollectionsDataStore.kt` (+ `CollectionsDataStoreSourceMigrationTest.kt`),
+  `core/tmdb/TmdbCollectionSourceResolver.kt`,
+  `core/trakt/TraktPublicListSourceResolver.kt`, `ui/screens/collection/FolderDetailViewModel.kt`.
+- Real packs used as fixtures: Nuvio Perfect Collections (8 collections, 83 folders, 174 addon
+  sources, all `aio-metadata`), Kaptain's Mega v0.61 (mixed TMDB, Trakt and addon), and
+  `mali-king/nuvio-collections` (native TMDB rails including watch-provider and director sources).
+
+Those repositories are not vendored. When the upstream model changes, re-read them before changing
+the types here.
+
+## 1. The data model
+
+```
+Collection
+  id, title, backdropImageUrl, pinToTop, focusGlowEnabled, viewMode, showAllTab
+  folders[]
+    id, title, tileShape, hideTitle, coverImageUrl, heroBackdropUrl, coverEmoji,
+    titleLogoUrl, focusGifUrl, focusGifEnabled, heroVideoUrl
+    sources[]  (new)   | catalogSources[] (legacy addon-only projection)
+      provider = "addon"  : addonId, addonBaseUrl?, type, catalogId, genre?
+      provider = "tmdb"   : tmdbSourceType, tmdbId?, title, mediaType, sortBy, filters
+      provider = "trakt"  : traktListId, title, mediaType, sortBy, sortHow
+```
+
+Defaults and normalisation (follow `collectionsStore.js` first, `CollectionsDataStore.kt` second;
+they differ only on the empty-`sources` edge, where the web client falls back to `catalogSources`):
+
+| field | default / rule |
+|---|---|
+| `viewMode` | `TABBED_GRID`; `ROWS` and `FOLLOW_LAYOUT` preserved; anything else → `TABBED_GRID` |
+| `tileShape` | `SQUARE`; `POSTER`, `LANDSCAPE`; `WIDE` is accepted as `LANDSCAPE` |
+| `pinToTop`, `hideTitle`, `focusGlowEnabled`, `focusGifEnabled`, `showAllTab` | booleans; the three `*Enabled`/`showAllTab` default **true** when absent, `pinToTop`/`hideTitle` default false |
+| `focusGifUrl` | null/empty when absent |
+| folders without `id` or `title`, collections without `id` or `title` | dropped by the normaliser |
+| duplicate collection ids | de-duplicated by id (Android `associateBy { it.id }`) |
+| `sources` | primary when non-empty; otherwise legacy `catalogSources` with `provider: "addon"` |
+| source `provider` | absent → `"addon"`; compared lower-case; unknown providers are dropped from the typed list, never crash the collection |
+| addon source required fields | `addonId`, `type`, `catalogId`; `genre` equal to `"None"` / `"null"` / `""` is treated as absent (old packs contain the literal string `"None"`) |
+| addon source aliases | `addonBaseUrl` / `addon_base_url` / `baseUrl` / `addonUrl` / `url`, `addonId` / `addon_id`, `catalogId` / `catalog_id`, `type` / `api_type`, optional `addonName`, `catalogName`, `title`, `name` |
+| TMDB source | `tmdbSourceType` required, upper-cased (`LIST`, `COLLECTION`, `COMPANY`, `NETWORK`, `DISCOVER`, `PERSON`, `DIRECTOR`); `mediaType` is `MOVIE` or `TV` (any case, default `MOVIE`); `sortBy` default `popularity.desc` — except LIST/COLLECTION, where an unset/popularity sort normalises to `original`; `tmdbId` is absent for `DISCOVER`; `filters` has 18 nullable fields (`withGenres`, `withoutGenres`, `releaseDateGte/Lte`, `voteAverageGte/Lte`, `voteCountGte`, `withOriginalLanguage`, `withOriginCountry`, `withKeywords/withoutKeywords`, `withCompanies/withoutCompanies`, `withNetworks`, `year`, `watchRegion`, `withWatchProviders/withoutWatchProviders`); null is not zero |
+| Trakt source | `traktListId` required positive; `mediaType` movie/tv; `sortBy` default `rank`; `sortHow` default `asc` |
+| export | keeps `sources` and writes the `catalogSources` projection of the addon sources alongside it, because older clients still read it |
+
+Unknown fields are preserved when a collection is round-tripped (read → edit one field → write),
+even though the typed model does not use them. That is how a newer Nuvio client's field survives a
+TV edit.
+
+## 2. Parity matrix
+
+| capability | NuvioTVSmart behaviour | requirement here |
+|---|---|---|
+| account sync | `sync_pull_collections` / `sync_push_collections`, per `p_profile_id`; push debounced 500 ms, full-replace JSON array; backoff on failure; pull at boot, profile switch and foreground | same RPCs, same debounce and full-replace payload, durable push outbox, recent pull on foreground moves Home's content generation |
+| local storage | per-profile envelope, deflate-packed (Smart TV 1.3.8); missing profile reads empty, never inherits profile 1; failed durable write does not report success; profile removal drops its row | one redb row per profile, deflated; read-back after write; profile delete cleans the row; durable rows never shed by the cache budget |
+| Home rows | one row per non-empty collection of folder cards; `pinToTop` rows first in collection order; remaining rows follow the saved home row order; rows can be disabled | collection rows join the existing hub list (`/hubs`), pinned first, then `HomeCatalogPrefs` order/hidden using keys `collection_<id>`; Settings > Home catalogues lists them |
+| folder card | art precedence: card image `coverImageUrl ?? collection.backdropImageUrl`; hero `heroBackdropUrl ?? coverImageUrl ?? collection.backdropImageUrl`; `tileShape`; `titleLogoUrl` over art; `coverEmoji` prefix; `hideTitle` hides the visible name but keeps the accessible name | shared folder-card component in `plx_ui` used by Home and the folder page; all fields above; card press opens the folder page |
+| focus extras | focus GIF plays on hover/focus when enabled (classic); modern expands the poster; `focusGlowEnabled` ring; `heroVideoUrl` muted loop in the hero panel | animated focus art, glow ring and hero video with static fallback (see §6); per-card gating so only the focused card animates |
+| hero | folder items can become Home hero candidates with their backdrop, logo and video | include folder items in Home's existing hero candidate pool with the same precedence |
+| folder page | `TABBED_GRID` (one tab per source), `ROWS` (one row per source), `FOLLOW_LAYOUT` (follows the app's home presentation); All tab round-robin merge only when `showAllTab` and ≥2 sources; per-source loading/error; load-more appends de-duplicated | new folder screen over the shared grid/shelf; exact mode and All-tab rules; per-source failure isolated; paging de-duplicates on `${type}:${id}` |
+| items | items are ordinary previews; detail and play use the existing app flow; watched badges follow watch state | every source item resolves to an existing `ratingKey` (addon meta or TMDB synthetic key), so Detail, Play, watch marks and scrobble work unchanged |
+| sources — addon | match addon by manifest id, else by canonical `addonBaseUrl`; catalog by exact `catalogId` + `type`, else the base id before a comma, else the first installed addon with that id + type; `genre` is the `genre` extra (label " · genre") | same lookup chain against enabled installed addons; same base-id fallback and cross-addon scan; `all`/`anime` types passed through |
+| sources — TMDB | seven source types over the bundled key; exact sort mapping; discover filters; network forces TV, status 0\|3\|4 and first-air-date ≤ today; list/collection default to original order; person = cast, director = director crew | new TMDB client methods and mapping to TMDB synthetic previews; exact rules in §4 |
+| sources — Trakt | public lists only (client id, no user OAuth); 50/page; `sort_by`/`sort_how`; 401/403/404 shown as "not found or private" | new Trakt public-list client; uses the owner-provided Trakt client id, kept outside tracked files (§9); private lists unsupported |
+| manager | list collections; new, edit, reorder, delete | fork-owned Settings > Collections page; same actions |
+| editor | collection fields; folder add/edit/reorder/delete; source add/edit/reorder/remove; addon catalog picker, TMDB picker/search, Trakt picker/search; shape, hide title, cover, backdrop, logo, emoji, GIF, glow, pin, show-all and view mode | same model edits with our form/picker components; validation matching Android's `validateCollectionsJson`; JSON import/export |
+| storage of edits | local write rolls back if the durable write fails; edits trigger a debounced push; remote pull never applies while local edits are in flight | redb write + verify before the screen reports saved; edit session cancels stale pull; outbox retries pushes |
+| accessibility and text | folder cards and tabs are focusable and named | every folder card and tab has an a11y id; a folder card names the folder/collection; records follow the existing registry/a11y tables, localization, and text-fit rules |
+
+## 3. Architecture in this fork
+
+```
+                 Nuvio account (Supabase)
+      sync_pull_collections / sync_push_collections
+                    ▲                    │
+        plx_stremio::nuvio (REST/RPC)    ▼
+  ┌──────────────────────────────────────────────────────────────┐
+  │ plx_pmsshim::shim_collections                                │
+  │   typed model · normaliser · per-profile cache (redb)        │
+  │   source resolvers: addon | tmdb | trakt                     │
+  │   folder-page cache (TTL + stale-while-revalidate)           │
+  │   art routes · collection HTTP routes                        │
+  └───────┬───────────────────────────────┬──────────────────────┘
+          │ /hubs rows (folder metadata)   │ /nuvio/collections/...
+          ▼                                ▼
+  plx_plex client  ◄── HTTP (loopback) ──►  plx_data Sans-IO stores
+          │                                  hubs · collection_folders · collections_admin
+          ▼
+  plx_screens (Home folder cards · folder page · Collections manager/editor)
+          │
+          ▼
+  plx_ui shared components (folder tile, shapes, focus art/glow, cards::Shelf/Grid)
+```
+
+### Where the code goes
+
+- **`plx_stremio`**
+  - New fork-owned `src/collections.rs`: collection/folder/source types, lenient deserialisation and
+    normalisation, the `sources`/`catalogSources` rule, source signatures and cache keys, TMDB/Trakt
+    request parameter construction, and the stable JSON projection for export. Pure functions only;
+    no IO.
+  - `src/nuvio.rs`: `pull_collections(session, profile) -> Result<Vec<Collection>>` (or raw JSON
+    plus parse) and `push_collections(session, profile, collections)`; RPC names and body shapes
+    from `CollectionSyncService.kt` / `collectionSyncService.js`.
+  - `src/addons_tmdb.rs`: the TMDB endpoints and typed rows for LIST, COLLECTION, PERSON/DIRECTOR,
+    COMPANY, NETWORK and DISCOVER, plus the search/import-metadata calls the editor needs. Do not
+    make the existing detail-enrichment methods depend on collections.
+  - New `src/trakt.rs`: public-list client (list details, items, search, trending, popular) over
+    the shared HTTPS transport.
+  - `src/addons.rs`: expose the addon/catalog lookup used by resolution (manifest id and canonical
+    base URL, type/catalog/base-id rules) as one shared helper so the shim does not re-invent it.
+- **`plx_nuvio_store`**: one `Table::NuvioCollections` row per profile, or `InstallPrefs` keys
+  `profile_collections:<profile>` beside `profile_catalog_prefs:<profile>` (the existing pattern).
+  `pmsshim` already depends on `flate2`: store a deflated envelope with a format byte (plain JSON
+  and packed envelopes read on migration), one profile per row. Profile deletion removes the row.
+  The store's 50 MiB budget must count these durable rows and never shed them as caches.
+- **`plx_pmsshim::shim_collections`** (new fork-owned module): owns the in-memory per-profile
+  collections, pulls and pushes on worker threads, the resolver cache, error/backoff state, and the
+  HTTP routes. Hooks:
+  - profile load (`Account::load_profile` / `shim_account.rs`): install the profile's collections
+    and pull in the background, like addons then watch pull; never block Home's first paint on the
+    network if a durable row exists.
+  - boot and foreground (`Shim::refresh_account_cloud`, `shim_core.rs`): refresh on the same
+    foreground path as My List / watch, with a per-profile TTL for passive relaunches; a pull that
+    changed the set bumps `content_generation`, so Home and an open folder page re-read.
+  - profile delete: drop the profile's row and cache.
+  - Home: `Shim::hubs` (the same place `catalog_hubs` and Continue Watching are assembled) appends
+    collection hub rows; `HomeCatalogPrefs` gains `collection_<collectionId>` row keys so the
+    existing order/hidden screen and apply step cover collections. Pinned rows are hoisted before
+    the ordered rows exactly as `sortAndFilterRows` does.
+  - Routes (fork-owned, beside `/nuvio/streams` and `/nuvio/library`):
+    - `GET /nuvio/collections` — the active profile's ordered collection summaries + folder
+      metadata for the manager screen.
+    - `GET /nuvio/collections/{collection}/{folder}?source=<index>&page=<n>` — paged items for one
+      source, plus merged metadata for the All tab and per-source error states.
+    - `PUT/POST /nuvio/collections/...` or a control-seam method for manager mutations (see app).
+    - art routes for folder art (see §6), so the UI keeps relative server paths.
+  - Resolution runs off the frame thread on `pmsshim` workers with bounded concurrency; a folder's
+    page is resolved on open (first page only), never for all folders at boot. Cache keys include
+    the profile, the source signature and the addon role/set fingerprint; use stale-while-revalidate
+    like `CATALOG_CACHE`, and never cache a provider fault as an answer.
+- **`plx_plex` / `plx_data`**
+  - Extend the hub JSON parsing/models (`plex/src/plex/models.rs`, fork-marked) for a folder hub
+    item's collection/folder identity and metadata, and `screens::registry::tile_facts` to convert
+    it into the folder tile facts. Home's `HubsStore` then handles landing, ordering and the
+    hub-window hold unchanged.
+  - New Sans-IO store for folder pages (e.g. `data/src/stores/collection_folders.rs`) following the
+    store recipe: `CollectionFoldersCmd { Open, SelectSource, LoadMore, Retry, Close, Reset }`,
+    a request with the folder/source/page and client key, a port, and a `StoreJob` body executed by
+    the app runner; the step emits jobs and never opens the network. Register it in `Stores`,
+    `take_jobs_of`/`has_jobs_of`, the fanning fill lists and the Bridge pump; results land through
+    the existing gate. Manager/editor reads and writes go through the same seam (a control trait or
+    a store), never from a screen.
+- **`plx_screens`**
+  - A fork-owned `screens/nuvio_collections/` family: folder page (tabs/rows/follow modes) and the
+    Collections manager + editor pages. New `AppArg` variants in `registry.rs` (e.g.
+    `NuvioFolder { collection, folder }`, `NuvioCollections`, with editor state carried on the
+    screen or a published view model), matching `SCREEN_SHAPES`, the a11y coverage table, dev
+    triggers/scenes and `tests/manifest.json`.
+  - Home: draw folder items through the shared folder-card path; include them in the hero pool;
+    keep focus routing in `FocusEngine` (do not hand-route tabs/cards).
+  - Settings entry: Settings > Collections (mirrors the official Smart TV entry) reaching the
+    manager; the manager is also reachable without leaving Home's collection rows.
+  - A11y: folder cards name their folder (and collection) and open the folder, so they need an id
+    and a stable subject identity; tabs are focusable stops with labels. User strings go through
+    `locales/` with text-fit tests, as every new screen does.
+- **`plx_ui`**
+  - Extend the shared card system in place (no per-screen draw code): a folder card/tile variant
+    with shape geometry (`POSTER`, `LANDSCAPE`, `SQUARE`), art precedence (cover, collection
+    backdrop, emoji/title fallback), `titleLogoUrl` overlay, `hideTitle`, and the shared focus
+    glow / animated focus art hooks. Use theme tokens and existing springs/motion; no raw colours,
+    sizes or hand-placed text.
+- **`plx_screens` input / app**
+  - Editor mutations follow the existing fork control pattern (`nuvio::AddonControl`,
+    `ProfileControl`): the screen emits an `AppFx`/message, the application calls a boot-registered
+    `CollectionsControl` implemented by the shim control seam (write local + bump + queue push) and
+    publishes the result; a screen never names `pmsshim`.
+  - Profile load/foreground hooks live in `app/boot.rs` / `app/nuvio.rs` next to the existing
+    `refresh_account_cloud` and profile-load work; the runner (`app/adapters/stores.rs`) starts the
+    new store's jobs like `launch_collection`.
+- **Ledger and layering obligations**: `pmsshim` is fork-owned and may hold IO; `screens`/`ui`/
+  `data` are scanned machine code, so no new workers, globals, `cfg(test)` forks or wall-clock
+  reads in steps; new machines join `ci/machines.ini`; every new `MAX_*` constant gets a
+  `ci/list-caps.ini` classification; module references point down per `ci/module-layers.ini`;
+  upstream-owned edits carry `Fork Nuvio:` with the reason, and uncommentable edits go in
+  `MERGE-AUDIT.md`.
+
+## 4. Source resolution, exactly
+
+### Addon catalog source
+
+1. Candidate addons: enabled installed addons. Match first by manifest id equal to `addonId`, then
+   by canonical base URL equal to `addonBaseUrl` (both canonicalised with the addon URL rules).
+2. Catalog: exact `catalogId` + `type` on the matched addon; then the catalog id's part before the
+   first comma (`catalogId.split(",")[0]`) with the same type on that addon; then scan every
+   installed addon for the exact `catalogId` + `type`. The match uses the addon's own catalog
+   metadata (its `apiType`/`type`, which can be `movie`, `series`, `all`, `anime`, …).
+3. Fetch through the existing addon catalog call, with `skip`/`skipStep` as the catalog's extras
+   declare and `genre` as the extra when present and not `"None"`/`"null"`. Tab label is the
+   catalog's display name (or source `title`/`catalogName`/`catalogId`) plus ` · <genre>` when one
+   is set.
+4. Missing addon or catalog is a per-source error ("Addon not found" / catalog not found); the rest
+   of the folder still loads. The pack's "install AIOMetadata first" rule falls out of this.
+
+### TMDB source
+
+All requests use the existing TMDB client (the fork's configured key; collections use it
+regardless of any detail-enrichment toggle) and the language setting used for other TMDB reads.
+
+| source type | request | rules |
+|---|---|---|
+| `LIST` | `GET 3/list/{tmdbId}?language&page` | items may be movie or tv; page from `page`/`total_pages`; sort default `original`; non-original sorts are applied to the page items like the official resolver (vote average, vote count, release date descending) |
+| `COLLECTION` | `GET 3/collection/{tmdbId}?language` | movie parts; single page; default `original` |
+| `PERSON` / `DIRECTOR` | `GET 3/person/{tmdbId}/combined_credits?language` | filter by `mediaType`; `DIRECTOR` keeps crew with job `Director`, `PERSON` keeps cast; de-duplicate, sort by the source's `sortBy` |
+| `COMPANY` | discover movie or tv with `with_companies={tmdbId}` | `mediaType` selects movie/tv |
+| `NETWORK` | discover tv (always TV, whatever `mediaType` says) with `with_networks={tmdbId}`, `first_air_date.lte = today`, `with_status = 0\|3\|4` | `sortBy` mapped to tv values |
+| `DISCOVER` | discover movie or tv with the filter set | page 20 results; `hasMore` from page < total_pages and non-empty items; `watchRegion` defaults to `US` only when a watch-provider filter is used; `withWatchMonetizationTypes = flatrate\|free\|ads\|rent\|buy` when `withWatchProviders` is set |
+
+Sort values: `original`, `popularity.desc`, `vote_average.desc`, `vote_count.desc`,
+`primary_release_date.desc`, `first_air_date.desc`. Movie/tv cross-mapping mirrors the official
+resolver (`first_air_date.desc` ↔ `primary_release_date.desc`). Filters are passed only when
+non-null — an unset filter is never sent as zero (the Smart TV 1.3.8 fix). Results map to
+`tmdb:<id>` previews and allocate/reuse the synthetic TMDB ratingKeys the shim already uses, so
+opening one is an ordinary Detail page and Play resolves streams through installed addons.
+
+### Trakt source
+
+Public lists only, with a Trakt client id header (`trakt-api-key`, `trakt-api-version: 2`):
+
+- items: `GET https://api.trakt.tv/lists/{traktListId}/items/{movie|show}?page&limit=50&sort_by={sortBy}&sort_how={sortHow}`;
+  page count from `X-Pagination-Page-Count`; hasMore while page < count and items non-empty.
+- sortBy values `rank`, `added`, `title`, `released`, `runtime`, `popularity`, `percentage`,
+  `votes`; sortHow `asc`/`desc`; defaults `rank`/`asc`.
+- Preview ids prefer IMDb/TMDB ids from the item's ids block, then `trakt:<id>` / slug; posters,
+  backdrops and logos from the Trakt images block with the standard size fallbacks.
+- 401/403/404 render "list not found or private"; 429 renders rate-limited. No user OAuth: private
+  lists are out of scope in the official clients too.
+
+Editor-only metadata/search endpoints (source titles and covers, TMDB person/company/collection/
+keyword/genre search, Trakt list search/trending/popular) use the same clients; they are not on the
+Home or folder-page critical path.
+
+### Folder composition
+
+- Source order is the order in `sources`.
+- `TABBED_GRID`: one source per tab; `ROWS`: one horizontal row per source; `FOLLOW_LAYOUT`:
+  rendered with the app's current home presentation rules (our equivalent of following the layout
+  setting).
+- All tab: only when `showAllTab` is true and there are at least two sources. It interleaves the
+  sources round-robin (source 1 item 1, source 2 item 1, …), skipping duplicate `type:id`, and
+  continues to interleave as further pages arrive. This matches `roundRobinMerge`; it is not a
+  concatenation.
+- Every source keeps its own page cursor, `hasMore`, loading and error state. One source failing
+  never blanks the folder or the other tabs.
+- Unknown/uninstalled addons, malformed sources and unsupported providers are skipped with a
+  recorded reason (visible in logs; optionally shown in an empty tab), never a crash.
+
+## 5. Screens and behaviour
+
+### Home
+
+- A collection becomes a row only when it has at least one normalised folder; its cards are the
+  folders in stored order.
+- Ordering matches `sortAndFilterRows`: pinned collection rows first in collection order, then all
+  rows (catalogs and unpinned collections) in the saved `HomeCatalogPrefs` order; disabled/hidden
+  rows stay hidden. Collection order/pin come from the account JSON; row order/hide are local
+  per-profile preferences in the existing redb record, editable from Settings > Home catalogues.
+- Card art: card image = `coverImageUrl`, else the collection's `backdropImageUrl`; hero media =
+  `heroBackdropUrl`, else cover, else collection backdrop; `titleLogoUrl` is drawn over the art if
+  present; `coverEmoji` prefixes the title (hidden with the title when `hideTitle` is set, which
+  hides only the visible title — the accessible name always keeps it). `tileShape` selects the
+  poster, landscape or square folder card.
+- Focus: `focusGlowEnabled` draws the shared focus ring; a focused folder card with
+  `focusGifEnabled` and `focusGifUrl` plays the animated focus art (static cover first, then the
+  animation); in the hero, a focused/pinned folder with `heroVideoUrl` plays a muted loop when the
+  corresponding capability is available, otherwise its static hero art stands.
+- Home includes folder items in the existing hero candidate pool with their own backdrop/logo/
+  title semantics (`heroSource: collection`), so a pinned collection can own the billboard the way
+  NuvioSmart's hero does.
+- Painting Home needs only the collections JSON and folder metadata: no source resolution runs
+  until a folder is opened.
+
+### Folder page
+
+- Header/hero uses the folder's own `heroBackdropUrl`/cover/logo/emoji/hide-title rules (hidden
+  title still names the page for accessibility).
+- Renders `TABBED_GRID`, `ROWS` or `FOLLOW_LAYOUT` from `collection.viewMode`; the All tab follows
+  the `showAllTab` + ≥2-sources rule. Tab/source labels use the official labels (catalog name with
+  ` · genre`, TMDB/Trakt source `title` or fallback).
+- Paging is per source (and per All tab), with load-more, de-duplication on `type:id`, and
+  per-source retry. Loading skeletons and a source error stay inside their tab/row; a folder with
+  no resolvable sources shows an empty state.
+- Items are ordinary previews: OK/Play uses the existing Detail/Play path, watched marks come from
+  the existing watch state, and the folder page participates in the existing focus restore and
+  scroll-remember rules. Returning from a folder keeps Home's focus and scroll.
+- Refresh: the open folder re-reads when collections change or a source's cached page goes stale; it
+  does not rebuild the page on every foreground.
+
+### Collections manager and editor (Smart TV parity)
+
+- Settings > Collections opens the manager: the active profile's collections in order, each row
+  offering reorder, edit and delete, plus "New". Push payloads are per profile; switching profile
+  switches the visible set.
+- The editor mirrors `collectionEditorModel` / `collectionEditorScreen` capabilities:
+  - collection: title, view mode (three values), show-all tab, pin to top, focus glow, backdrop URL;
+  - folder: title, tile shape, hide title, cover, hero backdrop, logo URL, emoji, focus GIF URL and
+    enable, hero video URL; add/edit/reorder/delete folders;
+  - sources per folder: add/edit/reorder/remove. Addon picker lists enabled installed addons and
+    their catalogs (type, catalog id, optional genre) and writes `addonId`, `type`, `catalogId`,
+    `genre`, plus `addonName`/`catalogName` when known. TMDB picker picks the source type, media
+    type, sort and nullable filters; ID fields parse a bare number, a TMDB URL or `?id=`; search
+    fields use TMDB company/collection/keyword/person/genres endpoints and auto-fill title/cover
+    from the import-metadata calls. Trakt picker searches/trends/popular lists or parses a public
+    list URL/slug, sets media type, sortBy and sortHow.
+  - validation follows Android's `validateCollectionsJson`: non-empty array, collection id/title/
+    folders required, folder id/title/sources required, valid tile shapes, addon source required
+    fields, TMDB `tmdbSourceType`, Trakt positive numeric `traktListId`; error text names the
+    collection/folder/source index. JSON import/export uses the same validation.
+- Saving: the typed edit is applied onto the preserved raw JSON (unknown fields survive), written
+  to redb and verified; a failed durable write leaves the previous value and reports failure (no
+  false "saved"). A successful write bumps the collections revision and queues a debounced push
+  (500 ms), with backoff and a durable outbox entry retried on boot/foreground. The push payload is
+  the full profile array with `catalogSources` projected alongside `sources`.
+- Pull/edit interaction: opening the editor takes a fresh pull if the last one is stale, and a pull
+  arriving while the editor is open never replaces the draft being edited; on close/back the saved
+  state wins. Cross-device edits remain last-writer-wins at the server (official full-replace
+  behaviour); the TV never pushes from a stale read without an explicit save.
+
+## 6. Artwork and motion
+
+- **Art routes.** Folder art (cover, hero backdrop, title logo, focus GIF, hero video) and
+  collection backdrops load through stable shim paths such as
+  `/nuvio/collections/art/{collection}/{folder}/{role}?v={url-hash}`, not by inlining long or
+  `data:` URLs into hub JSON. The shim 302s to the remote HTTPS URL (the poster pipeline already
+  follows redirects) or decodes `data:` URLs itself. The `v` hash changes when the URL changes;
+  same-URL refreshed content (Dynamic Backdrops are regenerated monthly at a fixed URL) relies on
+  the existing `imgcache` stale-after-24h refresh lane — do not pin collection art forever.
+- **Shapes.** Extend the shared tile geometry for `POSTER`, `LANDSCAPE`, `SQUARE`; the folder-card
+  component is shared by Home and the folder page. A card with no art draws the emoji/title
+  fallback, never a blank rectangle.
+- **Animated focus art (GIF).** `image` currently enables only jpeg/png/webp, so animated GIF needs
+  a decoder: add the `gif` codec (either the `image` feature or the `gif` crate) behind the poster
+  worker, not the frame thread. Decode with caps (dimensions, frame count, total RGBA bytes,
+  duration) and upload frames as they are shown; hold only a bounded frame window, stop and release
+  on blur/navigation, and show the static cover until frame 0 is ready. It runs only while a card
+  is focused (and enabled); this is a TV-memory feature that needs device evidence, not a sim-only
+  pass.
+- **Focus glow.** One shared card focus effect (existing focus-ring/glow machinery plus a theme
+  token), gated by `focusGlowEnabled`; no per-screen shader or bespoke draw.
+- **Hero video.** `heroVideoUrl` is in scope, gated by a TV feasibility spike before its
+  implementation is committed (owner decision, §9). The preferred path is a muted, looping preview
+  surface in the hero using the existing Feed/media preview path (hardware decode where available),
+  gated to a visible focused/hero card, one at a time, cancelled on blur/navigation, with static
+  hero art underneath and on any failure. If the TV cannot composite a hero surface without
+  disturbing the UI plane or its frame budget, that spike's result decides the alternative (e.g. a
+  bounded preview session); it is not silently dropped.
+- **Emoji.** The bundled monochrome Noto Emoji face (`pkg/appfont-emoji.ttf`, astral mirroring in
+  `base/src/fontcov.rs`) draws the cover emoji set; monochrome is the settled choice (§9). NuvioSmart
+  draws colour emoji in its DOM; a colour glyph atlas is explicitly out of scope.
+- **SVG logos.** A `titleLogoUrl` may be an SVG or a PNG/WebP/JPEG; rasterise SVG through the
+  existing vector path (`src/svg.c` / the shim's logo conversion) or hide the logo if it cannot
+  decode — never draw an empty box.
+
+## 7. Storage, account sync and failure handling
+
+- **Pull**: `POST /rest/v1/rpc/sync_pull_collections {"p_profile_id": n}`; the reply row's
+  `collections_json` (or `collectionsJson`) holds the array (accept an array directly too). Empty
+  remote does not wipe a non-empty local set; no row means keep local. Merge nothing: collections
+  are a per-profile document, replaced whole as the official clients do.
+- **Push**: `POST /rest/v1/rpc/sync_push_collections {"p_profile_id": n, "p_collections_json": [...]}`
+  (full array, `catalogSources` projected). Never push without a local edit; never push while
+  signed out or for a synthetic/signed-out profile; a failed push logs only the status and queues
+  in the durable outbox, with backoff, retried at boot and foreground; no response body is logged.
+- **Storage**: one compressed row per profile in redb; read-back verified; missing profile reads
+  empty; legacy plain JSON is accepted and repacked; profile deletion cleans the row; the durable
+  row is exempt from cache shedding. Cover/backdrop/logo URLs may be HTTPS or `data:` URLs (owner
+  decision, §9); `data:` values can be large, so the normaliser enforces per-collection/folder/
+  source counts and JSON size caps (classified in `ci/list-caps.ini`), refusing an import whole
+  rather than truncating.
+- **Failure isolation**: a failed addon/TMDB/Trakt source degrades to an error in that source's
+  tab/row (cache keeps stale pages while revalidating); a pull failure keeps the durable
+  collections and retries; a push failure keeps the local edit and retries via outbox; a missing
+  TMDB key or Trakt client id disables only that provider's sources, and the reason is logged.
+
+## 8. Implementation slices and evidence
+
+Owner-set ship order (§9): **Milestone A — viewer** (slices 1–7), then **Milestone B — editor**
+(slice 8), then the final parity audit (slice 9). Each slice lands behind working code and its own
+evidence; `make check` runs once when the owner asks to push, and the ARM cross-build plus
+`make check-nodef` follow the repo rules.
+
+1. **Model, sync, storage (pure + store).** `plx_stremio::collections` normaliser with fixture tests
+   over the three real packs; RPC request/response tests in `nuvio`; redb row round-trip, deflate
+   migration, missing-profile, delete cleanup. Exit: host unit tests green.
+2. **Shim service + addon resolution.** Pull/push workers and hooks; addon lookup chain; folder
+   paging API; source cache and error states; `/hubs` collection rows with folder metadata;
+   Home catalog prefs keys. Exit: shim tests with a fake backend and the Perfect Collections
+   fixture; a 174-source profile boot makes zero source fetches.
+3. **Data layer + Home row + folder page.** Hub folder items through `HubsStore`; folder-page store
+   with jobs/landings; folder screen modes and All-tab merge; item navigation to Detail/Play,
+   watched marks, a11y ids. Exit: sim scenes with screenshots (host loop) and store/replay tests.
+4. **Folder card parity and motion.** Shapes, art precedence, emoji/logo/hide title, glow, animated
+   focus GIF; hero candidate inclusion; image cache busting/revalidation. Exit: host tests plus TV
+   capture of focus GIF/glow and an FPS walk on the real set (GIF decode cannot be proven on the
+   host alone).
+5. **TMDB provider.** Endpoints, sort/filter mapping, search/import metadata, mapping to synthetic
+   keys and Detail/Play. Exit: resolver unit tests with recorded TMDB responses and a TMDB-only
+   pack scene (mali-king subset) in the host loop.
+6. **Trakt provider.** Public-list client and mapping, error states; needs the owner-supplied
+   Trakt client id (kept outside tracked files). Exit: unit tests over recorded list payloads and
+   a Trakt-source scene.
+7. **Hero video feasibility spike and implementation.** Run the TV spike once slice 4's hero card
+   exists; record frame/memory evidence and choose the surface; then implement muted looping hero
+   video with static fallback. Gates Milestone A sign-off.
+8. **Manager, editor, import/export, push outbox (Milestone B).** Manager and editor screens with
+   all fields and pickers, validation, save/rollback/outbox, JSON import/export. Exit: screen/form
+   tests, mock account push/pull tests, sim scenes. No real-account writes in tests.
+9. **Final parity audit.** Close the matrix in §2 entry by entry with host/sim/TV evidence; update
+   `FEATURE.md`, `VALIDATION.md` and this document.
+
+Verification notes: host scenes run through `tools/nuvio-sim.py` (`SIM-LOOP.md`); device evidence
+for GIF/video/glow/frame pacing goes through the TV loop and `profile-tv` under the TV lock;
+fixtures must never contain a household's real account data (use the public packs or trimmed
+excerpts with URLs replaceable). The scene list and manifest updates accompany the slices that
+create the screens.
+
+## 9. Owner decisions (settled)
+
+The owner chose these before implementation; they are not reopened without a new decision:
+
+- **Visual parity**: design-system parity (§2). Collection behaviour and fields match
+  NuvioSmart; the pages use `plx_ui`/`plx_screens`. Pixel parity with NuvioSmart's modern/classic
+  DOM home is out of scope and would be a separate project.
+- **Ship order**: viewer first, then editor. Milestone A is slices 1–7 (Home rows, folder pages,
+  sources, hero video); Milestone B is slice 8 (manager + editor); the full editor remains required
+  for parity and is delivered before the feature is called complete (slice 9 audit).
+- **Editor requirement**: full manager + editor — browse, create, edit, reorder, delete,
+  folders, sources, all pickers and presentation fields, validation, JSON import/export, push
+  outbox — not a read-only viewer-only feature.
+- **Hero video**: included. A TV feasibility spike runs before its implementation is committed
+  (slice 7) and produces the frame/memory evidence; the fallback is static hero art if no viable
+  surface exists. It is not dropped silently.
+- **Emoji style**: monochrome bundled Noto Emoji (`pkg/appfont-emoji.ttf`); a colour emoji atlas is
+  out of scope.
+- **Trakt sources**: public lists only, with a Trakt client id the owner provides privately when
+  slice 6 starts. The id is kept outside tracked files (same handling as the TMDB key). Private
+  lists stay unsupported.
+- **TMDB language**: use the app's existing TMDB language/profile setting. Syncing Nuvio's TMDB
+  settings blob is a separate change, not part of collections.
+- **Cover art input**: HTTPS and `data:` URLs are both accepted, with size/count caps classified
+  in `ci/list-caps.ini`; an over-limit import is refused whole, never truncated.
+- **Home row extras**: collection rows get order/hide in the existing `HomeCatalogPrefs` only.
+  Custom row titles and server-synced home layout are out of scope for this feature.
+- **Cross-device conflicts**: match Nuvio's last-writer-wins full-replace semantics, with fresh pull
+  on editor open, draft isolation while editing, and no push from a stale read. A client-side merge
+  is not attempted; the API offers no merge primitive.
+
+Still owned by implementation (no owner decision needed): exact count/size caps, cache TTLs and
+stale-while-revalidate windows, image/GIF decode limits, storage compression details, and the
+specific TV implementation chosen for hero video after its spike.
