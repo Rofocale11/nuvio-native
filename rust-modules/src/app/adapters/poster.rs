@@ -67,7 +67,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Duration;
+// Fork Nuvio: `Instant` times the streaming focus-frame wait.
+use std::time::{Duration, Instant};
 
 // Per-frame GL-upload counters for the frame-drop detector (app/run.rs): each upload the cache
 // performs through `GfxUploader` is a synchronous glTexImage2D on the main thread — the prime
@@ -2421,9 +2422,19 @@ fn poster_worker() {
                 // caps once; frames are served from that bounded decoded copy with no re-fetch.
                 match marker {
                     focus_gif::GifKey::Meta => {
-                        let loaded = load_art(client, srv, &key_s, cache_gen, |b| focus_gif::decode(b).ok());
+                        // Fork Nuvio: fetch the raw asset here and let decode_for_worker stream an
+                        // animated WebP frame-by-frame into the focus cache, so the card starts
+                        // playing on the first decoded frame instead of after the whole loop.
+                        let loaded = load_art(client, srv, &key_s, cache_gen, |b| Some(b.to_vec()));
                         match loaded.art {
-                            Some(data) => focus_gif::finish_ready(srv.raw(), &base, data),
+                            Some(bytes) => match focus_gif::decode_for_worker(srv.raw(), &base, &bytes) {
+                                Ok(focus_gif::DecodeOutcome::Complete(data)) => {
+                                    focus_gif::finish_ready(srv.raw(), &base, data)
+                                }
+                                Ok(focus_gif::DecodeOutcome::Streaming)
+                                | Ok(focus_gif::DecodeOutcome::Cancelled) => {}
+                                Err(_) => focus_gif::finish_failed(srv.raw(), &base),
+                            },
                             None => {
                                 focus_gif::finish_failed(srv.raw(), &base);
                                 transient = loaded.transient;
@@ -2434,10 +2445,28 @@ fn poster_worker() {
                     }
                     focus_gif::GifKey::Frame(n) => {
                         let (bw, bh) = request_box(&key_s).unwrap_or((0, 0));
-                        if let Some(frame) = focus_gif::frame_for_box(srv.raw(), &base, n, bw, bh) {
-                            raw = Some(frame);
-                        } else {
-                            transient = true;
+                        // Fork Nuvio: a streaming WebP may not have published this frame yet; wait
+                        // briefly for the decoder instead of failing the card back to its cover.
+                        let started = Instant::now();
+                        loop {
+                            match focus_gif::frame_for_box(srv.raw(), &base, n, bw, bh) {
+                                focus_gif::FrameOutcome::Ready(frame) => {
+                                    raw = Some(frame);
+                                    break;
+                                }
+                                focus_gif::FrameOutcome::Pending
+                                    if started.elapsed() < Duration::from_secs(15) =>
+                                {
+                                    // The streaming decoder is still producing this frame; hold
+                                    // the slot briefly instead of treating it as a failed fetch.
+                                    std::thread::sleep(Duration::from_millis(8));
+                                }
+                                focus_gif::FrameOutcome::Pending => {
+                                    transient = true;
+                                    break;
+                                }
+                                focus_gif::FrameOutcome::Missing => break,
+                            }
                         }
                     }
                 }

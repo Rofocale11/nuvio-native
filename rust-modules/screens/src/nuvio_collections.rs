@@ -462,6 +462,7 @@ fn status_for<'a>(
         return Some(StatusView { overlay, action: true });
     }
     if !page.header_ready {
+        // placeholder-exempt: builds the value only; counted where drawn (StatusOverlay::draw_geometry, Working)
         return Some(StatusView {
             overlay: StatusOverlay::new(STATUS_FRAME, plx_os::i18n::msg::browse_collection_loading_c(), StatusKind::Working).phase(tick),
             action: false,
@@ -477,6 +478,7 @@ fn status_for<'a>(
         return None;
     }
     let Some(state) = page.active_state() else {
+        // placeholder-exempt: builds the value only; counted where drawn (StatusOverlay::draw_geometry, Working)
         return Some(StatusView {
             overlay: StatusOverlay::new(STATUS_FRAME, plx_os::i18n::msg::browse_collection_loading_c(), StatusKind::Working).phase(tick),
             action: false,
@@ -484,6 +486,7 @@ fn status_for<'a>(
     };
     match state.status {
         FolderSourceStatus::Idle | FolderSourceStatus::Loading => Some(StatusView {
+            // placeholder-exempt: builds the value only; counted where drawn (StatusOverlay::draw_geometry, Working)
             overlay: StatusOverlay::new(STATUS_FRAME, plx_os::i18n::msg::browse_collection_loading_c(), StatusKind::Working).phase(tick),
             action: false,
         }),
@@ -651,6 +654,7 @@ impl CollectionFolderScreen {
         let fitted = measure.fit_line(&label, TEXT_W, theme::size::HEADLINE, true);
         Label::new(fitted.as_ptr(), theme::size::HEADLINE, theme::TEXT_PRIMARY).bold()
             .v(VAlign::CapTop).draw(p, Rect::new(MARGIN_X, rect.y, TEXT_W, 0.0));
+        // placeholder-exempt: this builds the caption only; draw() counts the visible row wait below.
         let text = match state.status {
             FolderSourceStatus::Idle | FolderSourceStatus::Loading => plx_os::i18n::msg::browse_collection_loading().to_string(),
             FolderSourceStatus::Error => plx_os::i18n::msg::browse_home_failed().to_string(),

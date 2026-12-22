@@ -542,6 +542,7 @@ impl Page {
         }
         let snapshot = control::snapshot();
         if !control::loaded() {
+            // placeholder-exempt: the loading read-out is a form note row, not a painted placeholder.
             let mut section = build.section(msg::nuvio_collections_title())
                 .note(msg::nuvio_collections_loading());
             section = build.item(

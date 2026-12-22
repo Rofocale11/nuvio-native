@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::os::raw::c_int;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use plx_ui::tex::{FocusGifInfo, FocusGifState};
@@ -46,6 +47,7 @@ impl GifData {
     pub fn info(&self) -> FocusGifInfo {
         FocusGifInfo {
             frames: self.frames.len() as u32,
+            decoded: self.frames.len() as u32,
             total_ms: self.total_ms,
             delays_ms: self.delays_ms.clone(),
         }
@@ -62,7 +64,53 @@ pub enum GifKey {
 enum Entry {
     Pending,
     Ready(Arc<GifData>),
+    /// An animated WebP whose frames are still being decoded on the poster worker. The UI can
+    /// start playing as soon as the first frame lands instead of waiting for the whole loop.
+    Streaming(Arc<StreamingGif>),
     Failed,
+}
+
+/// One animated focus WebP being decoded frame by frame. Delays and total duration come from the
+/// RIFF `ANMF` headers up front, so the UI knows the real cadence before the frames exist; the
+/// frames vector grows sequentially as the decoder yields them.
+#[derive(Debug)]
+pub struct StreamingGif {
+    width: u32,
+    height: u32,
+    delays_ms: Vec<u16>,
+    total_ms: u32,
+    frames: Mutex<Vec<Box<[u8]>>>,
+    done: AtomicBool,
+}
+
+impl StreamingGif {
+    fn info(&self) -> FocusGifInfo {
+        FocusGifInfo {
+            frames: self.delays_ms.len() as u32,
+            decoded: self.frames.lock().unwrap_or_else(|e| e.into_inner()).len() as u32,
+            total_ms: self.total_ms,
+            delays_ms: self.delays_ms.clone(),
+        }
+    }
+}
+
+/// Result of asking for one frame of a focus animation.
+pub enum FrameOutcome {
+    Ready((c_int, c_int, Box<[u8]>)),
+    /// The animation is streaming and has not decoded this frame yet.
+    Pending,
+    /// No frame exists for this key/frame (failed, released, or out of range).
+    Missing,
+}
+
+/// What the worker's metadata decode produced.
+pub enum DecodeOutcome {
+    /// A complete animation ready to cache (GIF or static WebP).
+    Complete(GifData),
+    /// An animated WebP streamed into the cache frame by frame; its entry already owns the state.
+    Streaming,
+    /// The card lost focus before decoding started or while streaming; nothing was published.
+    Cancelled,
 }
 
 static CACHE: Mutex<Option<HashMap<(u16, String), Entry>>> = Mutex::new(None);
@@ -200,19 +248,18 @@ fn decode_gif(bytes: &[u8]) -> Result<GifData, &'static str> {
     Ok(GifData { width, height, frames, delays_ms, total_ms })
 }
 
-/// Count a WebP file's animation frames and sum their millisecond delays directly from the RIFF
-/// `ANMF` headers, before decoding any frame. This lets a long loop choose its stored resolution
-/// up front instead of refusing the pack's 90–156-frame focus assets. Returns `None` for a
-/// malformed container; the decoder validates the actual frame data.
-fn webp_animation_info(bytes: &[u8]) -> Option<(usize, u64)> {
+/// Read a WebP file's per-frame millisecond delays directly from the RIFF `ANMF` headers, before
+/// decoding any frame. This lets a long loop choose its stored resolution up front and tells the
+/// UI the real cadence before the first frame has finished decoding. Returns `None` for a malformed
+/// container; the decoder validates the actual frame data.
+fn webp_animation_delays(bytes: &[u8]) -> Option<Vec<u16>> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return None;
     }
     let riff_size = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
     let end = 8usize.checked_add(riff_size)?.min(bytes.len());
     let mut pos = 12usize;
-    let mut frames = 0usize;
-    let mut total_ms = 0u64;
+    let mut delays = Vec::new();
     while pos.checked_add(8)? <= end {
         let chunk = &bytes[pos..pos + 4];
         let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
@@ -231,12 +278,12 @@ fn webp_animation_info(bytes: &[u8]) -> Option<(usize, u64)> {
                 bytes[data + 14],
                 0,
             ]);
-            total_ms = total_ms.saturating_add(u64::from(duration));
-            frames += 1;
+            let delay = if duration == 0 { 100 } else { duration.min(60_000) as u16 };
+            delays.push(delay);
         }
         pos = data_end + (size & 1);
     }
-    Some((frames, total_ms))
+    Some(delays)
 }
 
 /// Stored frame size for one focus animation: never larger than the biggest folder-card art box
@@ -325,31 +372,26 @@ fn decode_webp(bytes: &[u8]) -> Result<GifData, &'static str> {
             total_ms: 100,
         });
     }
-    let (frame_count, declared_ms) =
-        webp_animation_info(bytes).ok_or("WebP header rejected")?;
+    let delays_ms = webp_animation_delays(bytes).ok_or("WebP header rejected")?;
+    let frame_count = delays_ms.len();
+    if frame_count == 0 {
+        return Err("WebP has no frames");
+    }
     if frame_count > MAX_GIF_FRAMES {
         return Err("WebP frame count over cap");
     }
-    if declared_ms > u64::from(MAX_GIF_DURATION_MS) {
+    let total_ms = delays_ms.iter().fold(0u32, |sum, d| sum.saturating_add(u32::from(*d)));
+    if total_ms > MAX_GIF_DURATION_MS {
         return Err("WebP duration over cap");
     }
     let (store_w, store_h) = focus_frame_dims(width, height, frame_count);
 
     let mut frames: Vec<Box<[u8]>> = Vec::new();
-    let mut delays_ms: Vec<u16> = Vec::new();
-    let mut total_ms: u32 = 0;
     let mut total_bytes: usize = 0;
     for frame in decoder.into_frames() {
         let frame = frame.map_err(|_| "WebP frame decode failed")?;
         if frames.len() >= MAX_GIF_FRAMES {
             return Err("WebP frame count over cap");
-        }
-        let (num, den) = frame.delay().numer_denom_ms();
-        let ms = if den == 0 { 100 } else { (u64::from(num) / u64::from(den)) as u32 };
-        let delay = if ms == 0 { 100 } else { ms.min(60_000) } as u16;
-        total_ms = total_ms.saturating_add(u32::from(delay));
-        if total_ms > MAX_GIF_DURATION_MS {
-            return Err("WebP duration over cap");
         }
         let image = frame.into_buffer();
         if image.width() != width || image.height() != height {
@@ -371,12 +413,102 @@ fn decode_webp(bytes: &[u8]) -> Result<GifData, &'static str> {
             return Err("WebP decoded bytes over cap");
         }
         frames.push(rgba);
-        delays_ms.push(delay);
     }
-    if frames.is_empty() {
-        return Err("WebP has no frames");
+    if frames.len() != frame_count {
+        return Err("WebP frame count changed");
     }
     Ok(GifData { width: store_w, height: store_h, frames, delays_ms, total_ms })
+}
+
+/// Decode a focus asset for the poster worker. GIF and static WebP decode whole and return
+/// [`DecodeOutcome::Complete`]; an animated WebP registers a [`StreamingGif`] immediately and then
+/// fills its frames one by one, waking the UI after each, so the animation starts on the first
+/// decoded frame instead of after the whole loop. While streaming it also checks after each frame
+/// whether the card still owns this key, so moving focus cancels a long decode promptly.
+pub fn decode_for_worker(srv: u16, path: &str, bytes: &[u8]) -> Result<DecodeOutcome, &'static str> {
+    let is_webp_anim = bytes.len() >= 12
+        && &bytes[0..4] == b"RIFF"
+        && &bytes[8..12] == b"WEBP"
+        && image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
+            .map(|d| d.has_animation())
+            .unwrap_or(false);
+    if !is_webp_anim {
+        return decode(bytes).map(DecodeOutcome::Complete);
+    }
+    use image::AnimationDecoder;
+    use image::codecs::webp::WebPDecoder;
+    use image::ImageDecoder;
+
+    let decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(|_| "WebP header rejected")?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return Err("empty WebP dimensions");
+    }
+    if width > MAX_GIF_DIM || height > MAX_GIF_DIM {
+        return Err("WebP dimensions over cap");
+    }
+    let delays_ms = webp_animation_delays(bytes).ok_or("WebP header rejected")?;
+    let frame_count = delays_ms.len();
+    if frame_count == 0 {
+        return Err("WebP has no frames");
+    }
+    if frame_count > MAX_GIF_FRAMES {
+        return Err("WebP frame count over cap");
+    }
+    let total_ms = delays_ms.iter().fold(0u32, |sum, d| sum.saturating_add(u32::from(*d)));
+    if total_ms > MAX_GIF_DURATION_MS {
+        return Err("WebP duration over cap");
+    }
+    let (store_w, store_h) = focus_frame_dims(width, height, frame_count);
+    let Some(stream) = begin_streaming(srv, path, store_w, store_h, delays_ms, total_ms) else {
+        return Ok(DecodeOutcome::Cancelled);
+    };
+    let mut iter = decoder.into_frames();
+    let mut count = 0usize;
+    loop {
+        if !stream_is_current(srv, path, &stream) {
+            return Ok(DecodeOutcome::Cancelled);
+        }
+        let Some(frame) = iter.next() else { break };
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(_) => {
+                fail_streaming(srv, path, &stream);
+                return Ok(DecodeOutcome::Streaming);
+            }
+        };
+        if count >= MAX_GIF_FRAMES {
+            fail_streaming(srv, path, &stream);
+            return Ok(DecodeOutcome::Streaming);
+        }
+        let image = frame.into_buffer();
+        if image.width() != width || image.height() != height {
+            fail_streaming(srv, path, &stream);
+            return Ok(DecodeOutcome::Streaming);
+        }
+        let image = if store_w != width || store_h != height {
+            image::imageops::resize(
+                &image,
+                store_w,
+                store_h,
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            image
+        };
+        let rgba = image.into_raw().into_boxed_slice();
+        if !push_streamed_frame(srv, path, &stream, rgba) {
+            return Ok(DecodeOutcome::Cancelled);
+        }
+        count += 1;
+        plx_machine::present::wake_from_worker();
+    }
+    if count != frame_count {
+        fail_streaming(srv, path, &stream);
+        return Ok(DecodeOutcome::Streaming);
+    }
+    finish_streaming(srv, path, &stream);
+    Ok(DecodeOutcome::Streaming)
 }
 
 /// The UI-facing state of one GIF source.
@@ -386,6 +518,7 @@ pub fn state(srv: u16, path: &str) -> FocusGifState {
         None => FocusGifState::Failed,
         Some(Entry::Pending) => FocusGifState::Pending,
         Some(Entry::Ready(data)) => FocusGifState::Playing(data.info()),
+        Some(Entry::Streaming(stream)) => FocusGifState::Playing(stream.info()),
         Some(Entry::Failed) => FocusGifState::Failed,
     }
 }
@@ -430,6 +563,62 @@ pub fn finish_failed(srv: u16, path: &str) {
     });
 }
 
+/// Turn an active Pending entry into a streaming animation with its frame timings already known.
+fn begin_streaming(
+    srv: u16,
+    path: &str,
+    width: u32,
+    height: u32,
+    delays_ms: Vec<u16>,
+    total_ms: u32,
+) -> Option<Arc<StreamingGif>> {
+    let key = (srv, path.to_string());
+    with_cache(|c| {
+        if !matches!(c.get(&key), Some(Entry::Pending)) {
+            return None;
+        }
+        let stream = Arc::new(StreamingGif {
+            width,
+            height,
+            delays_ms,
+            total_ms,
+            frames: Mutex::new(Vec::new()),
+            done: AtomicBool::new(false),
+        });
+        c.insert(key, Entry::Streaming(Arc::clone(&stream)));
+        Some(stream)
+    })
+}
+
+fn stream_is_current(srv: u16, path: &str, stream: &Arc<StreamingGif>) -> bool {
+    with_cache(|c| {
+        matches!(c.get(&(srv, path.to_string())), Some(Entry::Streaming(current)) if Arc::ptr_eq(current, stream))
+    })
+}
+
+fn push_streamed_frame(srv: u16, path: &str, stream: &Arc<StreamingGif>, frame: Box<[u8]>) -> bool {
+    if !stream_is_current(srv, path, stream) {
+        return false;
+    }
+    stream.frames.lock().unwrap_or_else(|e| e.into_inner()).push(frame);
+    true
+}
+
+fn finish_streaming(srv: u16, path: &str, stream: &Arc<StreamingGif>) {
+    stream.done.store(true, Ordering::Release);
+    let _ = stream_is_current(srv, path, stream);
+}
+
+fn fail_streaming(srv: u16, path: &str, stream: &Arc<StreamingGif>) {
+    stream.done.store(true, Ordering::Release);
+    let key = (srv, path.to_string());
+    with_cache(|c| {
+        if matches!(c.get(&key), Some(Entry::Streaming(current)) if Arc::ptr_eq(current, stream)) {
+            c.insert(key, Entry::Failed);
+        }
+    });
+}
+
 pub fn is_pending(srv: u16, path: &str) -> bool {
     with_cache(|c| matches!(c.get(&(srv, path.to_string())), Some(Entry::Pending)))
 }
@@ -465,29 +654,53 @@ pub fn frame_for_box(
     index: u32,
     box_w: c_int,
     box_h: c_int,
-) -> Option<(c_int, c_int, Box<[u8]>)> {
-    let data = with_cache(|c| match c.get(&(srv, path.to_string())) {
-        Some(Entry::Ready(data)) => Some(Arc::clone(data)),
-        _ => None,
-    })?;
-    let src = data.frames.get(index as usize)?;
-    let (w, h) = (data.width as c_int, data.height as c_int);
+) -> FrameOutcome {
+    enum Source {
+        Ready(Arc<GifData>),
+        Streaming(Arc<StreamingGif>),
+        Missing,
+    }
+    let source = with_cache(|c| match c.get(&(srv, path.to_string())) {
+        Some(Entry::Ready(data)) => Source::Ready(Arc::clone(data)),
+        Some(Entry::Streaming(stream)) => Source::Streaming(Arc::clone(stream)),
+        _ => Source::Missing,
+    });
+    let (width, height, frame) = match source {
+        Source::Ready(data) => {
+            let Some(src) = data.frames.get(index as usize) else { return FrameOutcome::Missing };
+            (data.width, data.height, src.clone())
+        }
+        Source::Streaming(stream) => {
+            let frames = stream.frames.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(src) = frames.get(index as usize) else {
+                drop(frames);
+                return if stream.done.load(Ordering::Acquire) {
+                    FrameOutcome::Missing
+                } else {
+                    FrameOutcome::Pending
+                };
+            };
+            (stream.width, stream.height, src.clone())
+        }
+        Source::Missing => return FrameOutcome::Missing,
+    };
+    let (w, h) = (width as c_int, height as c_int);
     if w <= 0 || h <= 0 || box_w <= 0 || box_h <= 0 {
-        return None;
+        return FrameOutcome::Missing;
     }
     let scale = (box_w as f32 / w as f32)
         .max(box_h as f32 / h as f32)
         .min(1.0);
     if scale >= 0.999 {
-        return Some((w, h, src.clone()));
+        return FrameOutcome::Ready((w, h, frame));
     }
     let dw = ((w as f32 * scale).round() as c_int).max(1);
     let dh = ((h as f32 * scale).round() as c_int).max(1);
-    if let Some(img) = image::RgbaImage::from_raw(data.width, data.height, src.to_vec()) {
+    if let Some(img) = image::RgbaImage::from_raw(width, height, frame.to_vec()) {
         let resized = image::imageops::resize(&img, dw as u32, dh as u32, image::imageops::FilterType::Triangle);
-        return Some((dw, dh, resized.into_raw().into_boxed_slice()));
+        return FrameOutcome::Ready((dw, dh, resized.into_raw().into_boxed_slice()));
     }
-    Some((w, h, src.clone()))
+    FrameOutcome::Ready((w, h, frame))
 }
 
 /// Forget every entry (unit tests).
@@ -654,6 +867,68 @@ mod tests {
             .unwrap();
         let static_wide = decode(&static_wide).unwrap();
         assert_eq!((static_wide.width, static_wide.height, static_wide.frames.len()), (420, 252, 1));
+    }
+
+    #[test]
+    fn animated_webp_streams_frames_and_cancels_when_focus_moves() {
+        let _guard = plx_base::testlock::serial();
+        reset_for_test();
+        assert!(begin(1, "/stream.webp").0);
+        let outcome = decode_for_worker(1, "/stream.webp", TINY_ANIMATED_WEBP).unwrap();
+        assert!(matches!(outcome, DecodeOutcome::Streaming));
+        match state(1, "/stream.webp") {
+            FocusGifState::Playing(info) => {
+                assert_eq!((info.frames, info.total_ms), (2, 240));
+                assert_eq!(info.delays_ms, vec![120, 120]);
+                assert_eq!(info.frame_at(125), 1);
+            }
+            other => panic!("{other:?}"),
+        }
+        match frame_for_box(1, "/stream.webp", 1, 4, 4) {
+            FrameOutcome::Ready((w, h, px)) => {
+                assert_eq!((w, h), (4, 4));
+                assert!(px[2] >= 250 && px[0] <= 5 && px[3] == 255);
+            }
+            other => panic!("unexpected frame outcome {}", matches!(other, FrameOutcome::Pending)),
+        }
+        assert!(remove(1, "/stream.webp"));
+        assert_eq!(state(1, "/stream.webp"), FocusGifState::Failed);
+
+        // A decode that starts after focus already moved on publishes nothing.
+        assert!(begin(1, "/gone.webp").0);
+        assert!(remove(1, "/gone.webp"));
+        let cancelled = decode_for_worker(1, "/gone.webp", TINY_ANIMATED_WEBP).unwrap();
+        assert!(matches!(cancelled, DecodeOutcome::Cancelled));
+        assert_eq!(state(1, "/gone.webp"), FocusGifState::Failed);
+    }
+
+    #[test]
+    fn streaming_info_reports_only_decoded_frames() {
+        let _guard = plx_base::testlock::serial();
+        reset_for_test();
+        assert!(begin(1, "/partial.webp").0);
+        let stream = begin_streaming(1, "/partial.webp", 4, 4, vec![120, 120], 240).unwrap();
+        match state(1, "/partial.webp") {
+            FocusGifState::Playing(info) => {
+                assert_eq!((info.frames, info.decoded), (2, 0), "cadence known before frames");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(push_streamed_frame(
+            1,
+            "/partial.webp",
+            &stream,
+            vec![255u8; 4 * 4 * 4].into_boxed_slice()
+        ));
+        match state(1, "/partial.webp") {
+            FocusGifState::Playing(info) => {
+                assert_eq!((info.frames, info.decoded), (2, 1));
+                assert_eq!(info.playable_frame_at(125), Some(0));
+            }
+            other => panic!("{other:?}"),
+        }
+        finish_streaming(1, "/partial.webp", &stream);
+        assert!(remove(1, "/partial.webp"));
     }
 
     #[test]

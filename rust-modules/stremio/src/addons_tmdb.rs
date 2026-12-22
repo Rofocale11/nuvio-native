@@ -810,6 +810,28 @@ impl TmdbClient {
         ))
     }
 
+    /// `/trending/{movie|tv}/week?language&page` — one page of TMDB's weekly trending list,
+    /// decoded into the same response shape as `/discover`. Used by the collections native TMDB
+    /// fallback for AIO Metadata's `tmdb.trending` / `trakt.recommendations.*` catalogs.
+    pub fn trending(
+        &self,
+        media_type: crate::collections::MediaType,
+        language: &str,
+        page: u32,
+    ) -> Result<TmdbDiscoverResponse> {
+        let mut params = Vec::new();
+        crate::collections::push_tmdb_text(
+            &mut params,
+            "language",
+            &crate::collections::normalize_tmdb_language(language),
+        );
+        crate::collections::push_tmdb_text(&mut params, "page", &page.max(1).to_string());
+        self.get(&crate::collections::tmdb_path_with_query(
+            &format!("/trending/{}/week", media_type.api_name()),
+            &params,
+        ))
+    }
+
     /// `/discover/movie|tv` with the collection filter parameter set, already filtered to
     /// non-null values by `plx_stremio::collections::tmdb_discover_params`.
     pub fn discover(

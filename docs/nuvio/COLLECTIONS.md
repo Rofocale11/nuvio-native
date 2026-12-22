@@ -235,6 +235,14 @@ TV edit.
    is set.
 4. Missing addon or catalog is a per-source error ("Addon not found" / catalog not found); the rest
    of the folder still loads. The pack's "install AIOMetadata first" rule falls out of this.
+5. **Native TMDB fallback.** When that error is `Addon not found` or `Catalog not found` and the
+   source carries an AIO Metadata-shaped catalog id (`tmdb.*`, `trakt.recommendations.*`, `mal.*`),
+   the shim resolves the page through the existing TMDB client instead of surfacing the addon
+   error: the id's exact AIO discover parameters (provider ids/region/vote floors, release/status
+   filters, genre/company/keyword ids, decade/runtime/language/origin-country rules) map onto
+   `/discover/{movie|tv}` and `/trending/{movie|tv}/week` with 20-item pages. `trakt.recommendations.*`
+   falls back to trending and `mal.*` to anime-filtered TMDB discover; any other catalog still
+   reports the addon error.
 
 ### TMDB source
 
@@ -307,14 +315,18 @@ Home or folder-page critical path. Client contract and mapping: `TRAKT.md`.
   rows stay hidden. Collection order/pin come from the account JSON; row order/hide are local
   per-profile preferences in the existing redb record, editable from Settings > Home catalogues.
 - Card art: card image = `coverImageUrl`, else the collection's `backdropImageUrl`; hero media =
-  `heroBackdropUrl`, else cover, else collection backdrop; `titleLogoUrl` is drawn over the art if
-  present; `coverEmoji` prefixes the title (hidden with the title when `hideTitle` is set, which
-  hides only the visible title — the accessible name always keeps it). `tileShape` selects the
-  poster, landscape or square folder card.
+  `heroBackdropUrl`, else cover, else collection backdrop; `titleLogoUrl` is drawn only over the
+  folder-page header/hero art, not over Home folder cards (their cover/focus art already carries
+  the branding); `coverEmoji` prefixes the title (hidden with the title when `hideTitle` is set,
+  which hides only the visible title — the accessible name always keeps it). `tileShape` selects
+  the poster, landscape or square folder card. Transparent pack art draws over the shared dark
+  card ground, never straight on the page.
 - Focus: `focusGlowEnabled` draws the shared focus ring; a focused folder card with
   `focusGifEnabled` and `focusGifUrl` plays the animated focus art (static cover first, then the
-  animation); in the hero, a focused/pinned folder with `heroVideoUrl` plays a muted loop when the
-  corresponding capability is available, otherwise its static hero art stands.
+  animation, streamed frame by frame so it starts on the first decoded frame and never drops back
+  to the static cover for a frame that has not decoded yet); in the hero, a focused/pinned folder
+  with `heroVideoUrl` plays a muted loop when the corresponding capability is available, otherwise
+  its static hero art stands.
 - Home includes folder items in the existing hero candidate pool with their own backdrop/logo/
   title semantics (`heroSource: collection`), so a pinned collection can own the billboard the way
   NuvioSmart's hero does.
@@ -387,10 +399,16 @@ Home or folder-page critical path. Client contract and mapping: `TRAKT.md`.
   caps (1024 px animated canvas, 180 frames, 16 MiB stored RGBA, 30 s; a longer or malformed
   animation is refused whole). A long animated WebP whose full-resolution frames would exceed the
   budget is stored downscaled to the biggest folder-card box (420×375) and/or smaller so every
-  stored frame fits 16 MiB; the card then crops/upscales from that bounded canvas. Upload frames as
-  they are shown; hold only a two-frame window, stop and release on blur/navigation, and show the
-  static cover until frame 0 is ready. It runs only while a card is focused (and enabled); the GIF
-  path still needs TV evidence, not a sim-only pass.
+  stored frame fits 16 MiB; the card then crops/upscales from that bounded canvas. Animated WebP
+  streams frame by frame: the `ANMF` delays/duration and full frame count publish up front while
+  `FocusGifInfo::decoded` grows with the decoder, and the card maps elapsed time only onto
+  decoded frames (`playable_frame_at`), holding the newest decoded frame and prefetching only the
+  next decoded frame — a frame that has not decoded yet never causes a fallback to the static
+  cover. Upload frames as they are shown; hold only a two-frame window, stop and release on
+  blur/navigation, and show the static cover until frame 0 is ready. Folder covers and animated
+  frames sit on the shared sheened `CARD_PLACEHOLDER` card ground because the pack's art is often
+  a transparent logo. It runs only while a card is focused (and enabled); the GIF/WebP motion path
+  still needs TV evidence, not a sim-only pass.
 - **Focus glow.** One shared card focus effect (existing focus-ring/glow machinery plus a theme
   token), gated by `focusGlowEnabled`; no per-screen shader or bespoke draw.
 - **Hero video.** `heroVideoUrl` is in scope, gated by a TV feasibility spike before its
@@ -688,6 +706,33 @@ The fixes below are host-only evidence until a fresh device run; no TV claim is 
   frame callbacks are dispatched before SDL queues the keyboard registry. Host:
   `plx_platform_webos` source-order test 1/1; `wl_display_roundtrip` is present in all 14 firmware
   inventories. **Not yet verified on the TV**; requires a fresh device run.
+
+### Post-audit follow-up — focus streaming, card ground and native TMDB fallback (2026-12-22)
+
+Host-only follow-up after the next debug run; no TV claim yet (not deployed).
+
+- **Transparent unfocused cards and focus flicker.** The pack's cover assets are transparent logos
+  on 1280×720, so unfocused folder cards exposed the page behind them; `Art::Folder` now paints the
+  shared dark card ground under cover and focus frames, and Home folder cards no longer draw the
+  `titleLogoUrl` overlay (the folder-page header keeps it). Animated WebP focus loops stream
+  frames from the poster worker; previously the card asked for frames before they decoded, blocked
+  a worker slot on them and fell back to the transparent static cover on every tick. The UI now
+  maps elapsed time only to decoded frames (`FocusGifInfo::decoded` / `playable_frame_at`), holds
+  the newest decoded frame, and prefetches only the next decoded frame.
+- **Native TMDB fallback for AIO Metadata catalogs.** When an addon source answers `Addon not
+  found` / `Catalog not found`, `shim_collections` maps its AIO catalog id (`tmdb.*`,
+  `trakt.recommendations.*`, `mal.*`) onto the existing TMDB client, matching the
+  `AIOMetadata-All.json` discover parameters (providers/regions/vote floors, genres, companies,
+  keywords, decades, runtime, language/origin country, release/status filters) and paging 20 per
+  page. `trakt.recommendations.*` uses TMDB trending and `mal.*` anime-filtered discover. Every
+  one of the Perfect Collections fixture's 174 addon sources (171 unique catalog ids) has a plan,
+  so folders resolve without AIO Metadata installed.
+- Host evidence (no new TV claim): `plxnative-modules focus_gif` 10/10, `plx_ui
+  focus_gif_playable_frame` 1/1, `plx_ui folder_card` 3/3, `plx_screens nuvio_collections` 17/17,
+  `plx_pmsshim shim_collections` 20/20, `make check-nodef`, `cargo check -p plxnative-modules
+  --features devtriggers`, and the localization/language-list/module-layer/list-caps/plex-requests/
+  statics/fork-file-owner/placeholder/deps gates pass on the edited tree. Device verification of
+  the visual and animation fixes is still pending.
 
 **Hero video deferred (2026-12-22).** The owner deferred slice 7 for now; `heroVideoUrl` remains
 stored only, and the static hero art path stands. Milestone A sign-off is therefore incomplete

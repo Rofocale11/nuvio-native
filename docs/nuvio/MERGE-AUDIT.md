@@ -1728,3 +1728,27 @@ keeping the loop awake, and a Wayland round trip before LG's first keyboard rais
   `plx_platform_webos` keyboard source-order test 1/1; full host gates recorded in
   `docs/nuvio/VALIDATION.md`. Keyboard crash fix and layout/animation behavior await device
   re-verification.
+
+## Post-audit follow-up: focus streaming, card ground and native TMDB fallback (2026-12-22)
+
+Host-only follow-up to the `f40e7a056` debug build: animated WebP focus art streams frame by frame
+and the card maps elapsed time only onto decoded frames (holding the newest decoded frame instead
+of flickering back to the transparent static cover), folder cover/focus art draws over the dark
+card ground and Home folder cards drop the duplicate `titleLogoUrl` overlay, and collection-source
+resolution gains a native TMDB fallback for AIO Metadata catalogue ids (`tmdb.*`,
+`trakt.recommendations.*`, `mal.*`) mapped from the supplied `AIOMetadata-All.json` params.
+
+- Fork-only files (no `Fork Nuvio:` marker): `rust-modules/stremio/src/addons_tmdb.rs`,
+  `rust-modules/pmsshim/src/shim_collections.rs`,
+  `rust-modules/src/app/adapters/poster/focus_gif.rs`, `rust-modules/ui/src/folder_card.rs`,
+  `rust-modules/screens/src/nuvio_collections.rs`, `rust-modules/screens/src/settings_nuvio_collections.rs`,
+  `docs/nuvio/COLLECTIONS.md`, `docs/nuvio/VALIDATION.md`.
+- Upstream-owned surfaces edited, each beside a `Fork Nuvio:` why-comment:
+  `rust-modules/src/app/adapters/poster.rs`, `rust-modules/ui/src/tex.rs`,
+  `rust-modules/ui/src/widgets.rs`.
+- Non-commentable tracked-file edits: none (no Cargo/locale/JSON change).
+- Host evidence (no new TV claim): `plxnative-modules focus_gif` 10/10, `plx_ui
+  focus_gif_playable_frame` 1/1, `plx_ui folder_card` 3/3, `plx_screens nuvio_collections` 17/17,
+  `plx_pmsshim shim_collections` 20/20, `make check-nodef`, `cargo check -p plxnative-modules
+  --features devtriggers`, and the localization/language-list/module-layer/list-caps/plex-requests/
+  statics/fork-file-owner/placeholder/deps gates pass; details in `docs/nuvio/VALIDATION.md`.

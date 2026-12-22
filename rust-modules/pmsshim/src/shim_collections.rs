@@ -16,7 +16,8 @@ use flate2::Compression;
 use plx_nuvio_store::{Store, Table};
 use plx_stremio::addons_tmdb::TmdbClient;
 use plx_stremio::collections::{
-    self, Collection, CollectionFolder, CollectionSource, TmdbSource, TmdbSourceType, TraktSource,
+    self, AddonSource, Collection, CollectionFolder, CollectionSource, MediaType, TmdbFilters,
+    TmdbSource, TmdbSourceType, TraktSource,
 };
 use plx_stremio::model::MetaPreview;
 use plx_stremio::trakt::TraktClient;
@@ -1126,7 +1127,17 @@ fn fetch_source_uncached(
                         label,
                     })
                 }
-                Err(error) => Err((source_label(source, None), error)),
+                Err(error) => {
+                    if matches!(error.as_str(), "Addon not found" | "Catalog not found") {
+                        if let Some(plan) = native_tmdb_plan(addon) {
+                            return match fetch_native_tmdb_source_page(shim, &plan, page) {
+                                Ok(page) => Ok(page),
+                                Err(fallback_error) => Err((source_label(source, None), fallback_error)),
+                            };
+                        }
+                    }
+                    Err((source_label(source, None), error))
+                }
             }
         }
         CollectionSource::Tmdb(tmdb) => {
@@ -1273,6 +1284,494 @@ fn fetch_tmdb_source_page(shim: &Shim, source: &TmdbSource, page: u32) -> Result
     let language = shim.account.tmdb_language();
     let today = current_utc_date();
     fetch_tmdb_page_with(&client, source, page, &language, &today)
+}
+
+/// Native TMDB fallback for AIO Metadata catalog sources (`tmdb.*`, the pack's `trakt.*`
+/// recommendations and `mal.*` anime rails) when the addon is not installed or does not expose
+/// the catalog. These catalogue ids encode their discover filter in the id itself; mapping them
+/// to the existing TMDB client lets collection folders keep working without AIO Metadata.
+#[derive(Clone)]
+enum NativeTmdbEndpoint {
+    Discover,
+    Trending,
+}
+
+#[derive(Clone)]
+struct NativeTmdbPlan {
+    media_type: MediaType,
+    source: TmdbSource,
+    endpoint: NativeTmdbEndpoint,
+    /// Extra discover parameters not represented by `TmdbFilters` (runtime bounds).
+    extra_params: Vec<(&'static str, String)>,
+}
+
+fn title_from_slug(slug: &str) -> String {
+    let special = |s: &str| -> Option<String> {
+        Some(match s {
+            "netflix" => "Netflix",
+            "disney-plus" => "Disney Plus",
+            "prime-video" => "Prime Video",
+            "apple-tv" => "Apple TV",
+            "hbo-max" => "HBO Max",
+            "jiohotstar" => "JioHotstar",
+            "k-drama" => "K-Drama",
+            "tv-movie" => "TV Movie",
+            "sci-fi-fantasy" => "Sci-Fi & Fantasy",
+            "action-adventure" => "Action & Adventure",
+            "war-politics" => "War & Politics",
+            "coming-of-age" => "Coming of Age",
+            "romantic-comedy" => "Romantic Comedy",
+            "time-travel" => "Time Travel",
+            "martial-arts" => "Martial Arts",
+            "treasure-hunt" => "Treasure Hunt",
+            _ => return None,
+        }
+        .to_string())
+    };
+    if let Some(text) = special(slug) {
+        return text;
+    }
+    slug.split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+struct NativeProviderRule {
+    movie_id: &'static str,
+    series_id: &'static str,
+    region: &'static str,
+    movie_votes: i64,
+    series_votes: i64,
+}
+
+fn native_provider(slug: &str) -> Option<NativeProviderRule> {
+    Some(match slug {
+        "netflix" => NativeProviderRule { movie_id: "8|1796|175", series_id: "8|1796|175", region: "US", movie_votes: 50, series_votes: 25 },
+        "disney-plus" => NativeProviderRule { movie_id: "337", series_id: "337", region: "US", movie_votes: 50, series_votes: 25 },
+        "prime-video" => NativeProviderRule { movie_id: "9|613|2100", series_id: "9|613|2100", region: "US", movie_votes: 50, series_votes: 25 },
+        "apple-tv" => NativeProviderRule { movie_id: "350|2243", series_id: "350|2243", region: "US", movie_votes: 25, series_votes: 10 },
+        "hbo-max" => NativeProviderRule { movie_id: "1899|1825", series_id: "1899|1825", region: "US", movie_votes: 50, series_votes: 25 },
+        "hulu" => NativeProviderRule { movie_id: "15", series_id: "15", region: "US", movie_votes: 50, series_votes: 25 },
+        "paramount-plus" => NativeProviderRule { movie_id: "2303|2616|582|633", series_id: "2303|2616|582|633|1853", region: "US", movie_votes: 50, series_votes: 25 },
+        "peacock" => NativeProviderRule { movie_id: "386|387", series_id: "386|387", region: "US", movie_votes: 25, series_votes: 10 },
+        "crunchyroll" => NativeProviderRule { movie_id: "283|1968", series_id: "283|1968", region: "US", movie_votes: 25, series_votes: 10 },
+        "discovery-plus" => NativeProviderRule { movie_id: "520|584", series_id: "520|584", region: "US", movie_votes: 0, series_votes: 0 },
+        "curiosity-stream" => NativeProviderRule { movie_id: "190|603|2060", series_id: "190|603|2060", region: "US", movie_votes: 0, series_votes: 0 },
+        "jiohotstar" => NativeProviderRule { movie_id: "2336", series_id: "2336", region: "IN", movie_votes: 25, series_votes: 10 },
+        "starz" => NativeProviderRule { movie_id: "43|1794|1855|634", series_id: "43|1794|1855|634", region: "US", movie_votes: 25, series_votes: 10 },
+        "shudder" => NativeProviderRule { movie_id: "99|204|2049", series_id: "99|204|2049", region: "US", movie_votes: 10, series_votes: 0 },
+        _ => return None,
+    })
+}
+
+fn native_genre(media_type: MediaType, slug: &str) -> Option<(&'static str, i64, Option<f64>)> {
+    Some(match (media_type, slug) {
+        (MediaType::Movie, "action") => ("28", 50, None),
+        (MediaType::Movie, "adventure") => ("12", 50, None),
+        (MediaType::Movie, "animation") => ("16", 50, None),
+        (MediaType::Movie, "comedy") => ("35", 50, None),
+        (MediaType::Movie, "crime") => ("80", 50, None),
+        (MediaType::Movie, "documentary") => ("99", 25, None),
+        (MediaType::Movie, "drama") => ("18", 50, None),
+        (MediaType::Movie, "family") => ("10751", 50, None),
+        (MediaType::Movie, "fantasy") => ("14", 50, None),
+        (MediaType::Movie, "history") => ("36", 25, None),
+        (MediaType::Movie, "horror") => ("27", 50, None),
+        (MediaType::Movie, "music") => ("10402", 25, None),
+        (MediaType::Movie, "mystery") => ("9648", 50, None),
+        (MediaType::Movie, "romance") => ("10749", 50, None),
+        (MediaType::Movie, "science-fiction") => ("878", 50, None),
+        (MediaType::Movie, "thriller") => ("53", 50, None),
+        (MediaType::Movie, "tv-movie") => ("10770", 0, Some(5.0)),
+        (MediaType::Movie, "war") => ("10752", 25, None),
+        (MediaType::Movie, "western") => ("37", 25, None),
+        (MediaType::Tv, "action-adventure") => ("10759", 25, None),
+        (MediaType::Tv, "animation") => ("16", 25, None),
+        (MediaType::Tv, "comedy") => ("35", 25, None),
+        (MediaType::Tv, "crime") => ("80", 25, None),
+        (MediaType::Tv, "documentary") => ("99", 10, None),
+        (MediaType::Tv, "drama") => ("18", 25, None),
+        (MediaType::Tv, "family") => ("10751", 25, None),
+        (MediaType::Tv, "kids") => ("10762", 10, None),
+        (MediaType::Tv, "mystery") => ("9648", 25, None),
+        (MediaType::Tv, "news") => ("10763", 10, Some(5.0)),
+        (MediaType::Tv, "reality") => ("10764", 10, None),
+        (MediaType::Tv, "sci-fi-fantasy") => ("10765", 25, None),
+        (MediaType::Tv, "soap") => ("10766", 10, Some(5.0)),
+        (MediaType::Tv, "talk") => ("10767", 10, Some(5.0)),
+        (MediaType::Tv, "war-politics") => ("10768", 10, None),
+        (MediaType::Tv, "western") => ("37", 10, None),
+        _ => return None,
+    })
+}
+
+fn native_company(media_type: MediaType, slug: &str) -> Option<(&'static str, i64)> {
+    Some(match (media_type, slug) {
+        (MediaType::Movie, "cartoon-network") => ("176067|7899|274991", 10),
+        (MediaType::Tv, "cartoon-network") => ("176067|7899|67225", 5),
+        (MediaType::Movie, "dc") => ("184898|9993|429", 10),
+        (MediaType::Tv, "dc") => ("184898|9993|429", 5),
+        (MediaType::Movie, "dreamworks") => ("521", 10),
+        (MediaType::Tv, "dreamworks") => ("42141", 5),
+        (MediaType::Movie, "ghibli") => ("10342", 10),
+        (MediaType::Tv, "ghibli") => ("10342", 1),
+        (MediaType::Movie, "lucasfilm") => ("1|108270", 1),
+        (MediaType::Tv, "lucasfilm") => ("1|108270", 1),
+        (MediaType::Movie, "marvel") => ("420|13252|7505", 10),
+        (MediaType::Tv, "marvel") => ("420|38679|13252|7505", 5),
+        (MediaType::Movie, "nickelodeon") => ("2348|4859|5371", 5),
+        (MediaType::Tv, "nickelodeon") => ("4859|5371|287101", 5),
+        (MediaType::Movie, "pixar") => ("3", 10),
+        (MediaType::Tv, "pixar") => ("3", 5),
+        _ => return None,
+    })
+}
+
+/// Theme rule from the AIO Metadata catalogue definition: `(keywords, movie genres, tv genres,
+/// movie vote floor, tv vote floor, minimum rating)`.
+fn native_theme(
+    media_type: MediaType,
+    slug: &str,
+) -> Option<(&'static str, &'static str, &'static str, i64, i64, f64)> {
+    Some(match slug {
+        "time-travel" => ("4379|10854|186760", "878", "10765", 25, 10, 6.0),
+        "revenge" => ("9748|232766|155244", "28|53", "18|80", 25, 10, 6.0),
+        "spy" => ("470|5265|4289|4654|3637", "28|53", "10759|80", 25, 10, 6.0),
+        "magic" => ("2343|177912|5147|40931|10821", "14", "10765", 25, 10, 6.0),
+        "k-drama" => ("", "18", "18", 50, 25, 0.0),
+        "treasure-hunt" => ("6956|208278|11088|215470|41586", "12|28", "10759", 25, 10, 6.0),
+        "romantic-comedy" => ("371534|9799|169993|165301", "35|10749", "35", 25, 10, 6.0),
+        "coming-of-age" => ("10683|2796|704|10049", "18", "18", 25, 10, 6.0),
+        "superhero" => ("9715|155030|33637|158456", "28|878", "10759|10765", 25, 10, 6.0),
+        "space" => ("9882|3801|252937|14626|161176", "878|12", "10765|10759", 25, 10, 6.0),
+        "martial-arts" => ("779|780|3436|156159|156162|14731", "28", "10759", 25, 10, 6.0),
+        "vampire" => ("3133|9259|342966|4978|185629", "27|14", "10765|18", 25, 10, 6.0),
+        "satire" => (
+            match media_type {
+                MediaType::Movie => "8201|169086|11514|252201|362329",
+                MediaType::Tv => "8201|252201|330180|233492|316143|350981|338198|322219|169086|350455|11514|233623|336694|332908|314618|356196|365613|361592|351302|362329",
+            },
+            "35",
+            "35",
+            25,
+            10,
+            6.0,
+        ),
+        _ => return None,
+    })
+}
+
+fn native_decade(media_type: MediaType, slug: &str) -> Option<(String, String, i64, Option<f64>)> {
+    let digits = slug.strip_suffix('s')?;
+    if digits.len() != 4 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let start: u32 = digits.parse().ok()?;
+    let movie_votes = match start {
+        2020 => 50,
+        2010 => 50,
+        2000 => 35,
+        1990 => 25,
+        1980 => 15,
+        1970 => 10,
+        1960 => 5,
+        _ => 0,
+    };
+    let series_votes = match start {
+        2020 => 25,
+        2010 => 25,
+        2000 => 15,
+        1990 => 10,
+        1980 => 5,
+        _ => 0,
+    };
+    let (votes, avg) = match media_type {
+        MediaType::Movie => (movie_votes, (start <= 1990).then_some(5.0)),
+        MediaType::Tv => (series_votes, (start <= 1990).then_some(5.0)),
+    };
+    Some((format!("{start:04}-01-01"), format!("{:04}-12-31", start + 9), votes, avg))
+}
+
+fn native_world(media_type: MediaType, slug: &str) -> Option<(&'static str, &'static str)> {
+    let _ = media_type;
+    Some(match slug {
+        "brazilian" => ("BR", "BR"),
+        "chinese" => ("zh|cn", "CN"),
+        "french" => ("fr", "FR"),
+        "german" => ("de", "DE"),
+        "indian" => ("IN", "IN"),
+        "italian" => ("it", "IT"),
+        "japanese" => ("ja", "JP"),
+        "korean" => ("ko", "KR"),
+        "latin-american" => ("AR|MX|CO|CL|PE|UY|PY|EC|VE|BO|CR|DO|GT|HN|NI|PA|SV|CU|PR", "MX"),
+        "nordic" => ("SE|NO|DK|FI|IS", "SE"),
+        "russian" => ("ru", "RU"),
+        "spanish" => ("ES", "ES"),
+        "turkish" => ("tr", "TR"),
+        _ => return None,
+    })
+}
+
+/// Map an AIO Metadata catalog source onto a native TMDB discover/list plan, when the id has a
+/// known shape. Returns `None` for arbitrary addon catalogs so those still need their addon.
+fn native_tmdb_plan(addon: &AddonSource) -> Option<NativeTmdbPlan> {
+    let cid = addon.catalog_id.trim();
+    let type_media = MediaType::from_api_str(&addon.type_);
+    let mut filters = TmdbFilters::default();
+    let mut extra_params: Vec<(&'static str, String)> = Vec::new();
+    let mut sort_by = "popularity.desc".to_string();
+    let mut endpoint = NativeTmdbEndpoint::Discover;
+    let explicit_title = addon.title.trim().to_string().into_non_empty();
+
+    let (media_type, label) = if cid == "tmdb.top" {
+        sort_by = "primary_release_date.desc".into();
+        filters.vote_count_gte = Some(50);
+        (
+            type_media.unwrap_or(MediaType::Movie),
+            explicit_title.unwrap_or_else(|| "Popular".into()),
+        )
+    } else if cid == "tmdb.top_rated" {
+        sort_by = "vote_average.desc".into();
+        filters.vote_count_gte = Some(500);
+        filters.without_genres = Some("99,10755".into());
+        (
+            type_media.unwrap_or(MediaType::Movie),
+            explicit_title.unwrap_or_else(|| "Top Rated".into()),
+        )
+    } else if cid == "tmdb.trending" {
+        endpoint = NativeTmdbEndpoint::Trending;
+        (
+            type_media.unwrap_or(MediaType::Movie),
+            explicit_title.unwrap_or_else(|| "Trending".into()),
+        )
+    } else if cid.starts_with("trakt.recommendations.") {
+        let media = if cid.ends_with(".shows") || cid.ends_with(".series") {
+            MediaType::Tv
+        } else {
+            MediaType::Movie
+        };
+        let label = explicit_title.unwrap_or_else(|| "Recommended".into());
+        let source = TmdbSource {
+            source_type: TmdbSourceType::Discover,
+            title: label.clone(),
+            tmdb_id: None,
+            media_type: media,
+            sort_by,
+            filters,
+            extra: Default::default(),
+        };
+        return Some(NativeTmdbPlan {
+            media_type: media,
+            source,
+            endpoint: NativeTmdbEndpoint::Trending,
+            extra_params,
+        });
+    } else if cid.starts_with("tmdb.discover.") {
+        let rest = cid.strip_prefix("tmdb.discover.")?;
+        let mut parts = rest.splitn(3, '.');
+        let media = match parts.next()? {
+            "movie" => MediaType::Movie,
+            "series" | "tv" => MediaType::Tv,
+            _ => return None,
+        };
+        let category = parts.next()?;
+        let slug = parts.next()?;
+        let _ = type_media;
+        match category {
+            "streaming" => {
+                let rule = native_provider(slug)?;
+                let provider_id = match media {
+                    MediaType::Movie => rule.movie_id,
+                    MediaType::Tv => rule.series_id,
+                };
+                filters.with_watch_providers = Some(provider_id.into());
+                filters.watch_region = Some(rule.region.into());
+                filters.vote_count_gte = Some(match media {
+                    MediaType::Movie => rule.movie_votes,
+                    MediaType::Tv => rule.series_votes,
+                });
+                // The builder's streaming rails do not constrain monetization types.
+                extra_params.push(("with_watch_monetization_types", String::new()));
+            }
+            "genres" => {
+                let (id, votes, min_rating) = native_genre(media, slug)?;
+                filters.with_genres = Some(id.into());
+                filters.vote_count_gte = Some(votes);
+                filters.vote_average_gte = min_rating;
+            }
+            "studios" => {
+                let (companies, votes) = native_company(media, slug)?;
+                filters.with_companies = Some(companies.into());
+                filters.vote_count_gte = Some(votes);
+            }
+            "decades" => {
+                let (gte, lte, votes, avg) = native_decade(media, slug)?;
+                filters.release_date_gte = Some(gte);
+                filters.release_date_lte = Some(lte);
+                filters.vote_count_gte = Some(votes);
+                filters.vote_average_gte = avg;
+            }
+            "theme" => {
+                let (keywords, movie_genres, tv_genres, movie_votes, tv_votes, min_rating) =
+                    native_theme(media, slug)?;
+                let genres = match media {
+                    MediaType::Movie => movie_genres,
+                    MediaType::Tv => tv_genres,
+                };
+                if !keywords.is_empty() {
+                    filters.with_keywords = Some(keywords.into());
+                }
+                filters.with_genres = Some(genres.into());
+                filters.vote_count_gte = Some(match media {
+                    MediaType::Movie => movie_votes,
+                    MediaType::Tv => tv_votes,
+                });
+                if min_rating > 0.0 {
+                    filters.vote_average_gte = Some(min_rating);
+                }
+                if slug == "k-drama" {
+                    filters.with_original_language = Some("ko".into());
+                    filters.with_origin_country = Some("KR".into());
+                }
+            }
+            "runtime" => {
+                let (gte, lte, votes) = match slug {
+                    "short" => (None, Some(89), 25),
+                    "standard" => (Some(90), Some(150), 25),
+                    "long" => (Some(151), Some(180), 25),
+                    "epic" => (Some(181), None, 10),
+                    _ => return None,
+                };
+                if let Some(gte) = gte {
+                    extra_params.push(("with_runtime.gte", gte.to_string()));
+                }
+                if let Some(lte) = lte {
+                    extra_params.push(("with_runtime.lte", lte.to_string()));
+                }
+                filters.vote_count_gte = Some(votes);
+                filters.vote_average_gte = Some(6.5);
+            }
+            "world" => {
+                let (language_or_country, country) = native_world(media, slug)?;
+                let is_lang = matches!(slug, "chinese" | "french" | "german" | "italian" | "japanese" | "korean" | "russian" | "turkish");
+                if is_lang {
+                    filters.with_original_language = Some(language_or_country.into());
+                } else {
+                    filters.with_origin_country = Some(language_or_country.into());
+                }
+                if slug == "chinese" && country != "" {
+                    let _ = country;
+                }
+                sort_by = "primary_release_date.desc".into();
+                filters.vote_count_gte = Some(10);
+                filters.vote_average_gte = Some(5.5);
+            }
+            _ => return None,
+        }
+        if media == MediaType::Movie {
+            extra_params.push(("with_release_type", "4|5|6".into()));
+        } else {
+            extra_params.push(("with_status", "0|3|4|5".into()));
+        }
+        (media, explicit_title.unwrap_or_else(|| title_from_slug(slug)))
+    } else if cid.starts_with("mal.") {
+        let media = if cid == "mal.top_movies" { MediaType::Movie } else { MediaType::Tv };
+        filters.with_genres = Some("16".into());
+        filters.with_original_language = Some("ja".into());
+        match cid {
+            "mal.80sDecade" | "mal.90sDecade" | "mal.00sDecade" | "mal.10sDecade" | "mal.20sDecade" => {
+                let decade = match cid {
+                    "mal.80sDecade" => "1980s",
+                    "mal.90sDecade" => "1990s",
+                    "mal.00sDecade" => "2000s",
+                    "mal.10sDecade" => "2010s",
+                    _ => "2020s",
+                };
+                let (gte, lte, votes, _) = native_decade(media, decade)?;
+                filters.release_date_gte = Some(gte);
+                filters.release_date_lte = Some(lte);
+                filters.vote_count_gte = Some(votes.max(10));
+            }
+            "mal.top_anime" | "mal.top_movies" | "mal.top_series" | "mal.most_favorites" => {
+                sort_by = "vote_average.desc".into();
+                filters.vote_count_gte = Some(50);
+            }
+            _ => {}
+        }
+        let label = explicit_title.unwrap_or_else(|| "Anime".into());
+        (media, label)
+    } else {
+        return None;
+    };
+
+    let source = TmdbSource {
+        source_type: TmdbSourceType::Discover,
+        title: label,
+        tmdb_id: None,
+        media_type,
+        sort_by,
+        filters,
+        extra: Default::default(),
+    };
+    Some(NativeTmdbPlan { media_type, source, endpoint, extra_params })
+}
+
+trait IntoNonEmpty {
+    fn into_non_empty(self) -> Option<String>;
+}
+impl IntoNonEmpty for String {
+    fn into_non_empty(self) -> Option<String> {
+        (!self.is_empty()).then_some(self)
+    }
+}
+
+/// Fetch one page of a native TMDB fallback plan with an explicit client, language and date so
+/// the mapping can be tested against a loopback TMDB fixture.
+fn fetch_native_tmdb_page_with(
+    client: &TmdbClient,
+    plan: &NativeTmdbPlan,
+    page: u32,
+    language: &str,
+    today: &str,
+) -> Result<SourcePage, String> {
+    let page = page.max(1);
+    let response = match plan.endpoint {
+        NativeTmdbEndpoint::Trending => client
+            .trending(plan.media_type, language, page)
+            .map_err(tmdb_fetch_error)?,
+        NativeTmdbEndpoint::Discover => {
+            let mut params = collections::tmdb_discover_params(&plan.source, language, page, today);
+            for (key, value) in &plan.extra_params {
+                params.retain(|(k, _)| k != key);
+                if !value.is_empty() {
+                    params.push((key, value.clone()));
+                }
+            }
+            client.discover(plan.media_type, &params).map_err(tmdb_fetch_error)?
+        }
+    };
+    let current = response.page.unwrap_or(page);
+    let total = response.total_pages.unwrap_or(current);
+    let items = collections::tmdb_discover_previews(&response, &plan.source);
+    let has_more = current < total && !items.is_empty();
+    Ok(tmdb_source_page(&plan.source, current, has_more, items))
+}
+
+fn fetch_native_tmdb_source_page(shim: &Shim, plan: &NativeTmdbPlan, page: u32) -> Result<SourcePage, String> {
+    let Some(client) = TmdbClient::from_env() else {
+        return Err("TMDB source is not available".into());
+    };
+    let language = shim.account.tmdb_language();
+    let today = current_utc_date();
+    fetch_native_tmdb_page_with(&client, plan, page, &language, &today)
 }
 
 /// Map a Trakt client failure to the user-facing source error string. 401/403/404 mean the list
@@ -3217,6 +3716,116 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), before, "a missing id never reaches HTTP");
         assert_eq!(utc_date_from_days(0), "1970-01-01");
         assert_eq!(utc_date_from_days(1), "1970-01-02");
+    }
+
+    #[test]
+    fn every_perfect_collections_addon_source_has_a_native_tmdb_plan() {
+        let docs = collections::parse_json(PERFECT_FIXTURE);
+        let mut addon_sources = 0usize;
+        let mut missing = Vec::new();
+        for doc in &docs {
+            for folder in &doc.folders {
+                for source in &folder.sources {
+                    if let CollectionSource::Addon(addon) = source {
+                        addon_sources += 1;
+                        if native_tmdb_plan(addon).is_none() {
+                            missing.push(addon.catalog_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(addon_sources, 174);
+        assert!(missing.is_empty(), "unmapped AIO catalogs: {missing:?}");
+    }
+
+    #[test]
+    fn native_tmdb_fallback_maps_aio_catalog_ids_without_the_addon() {
+        let (base, seen) = tmdb_test_server(|target| {
+            let path = target.split('?').next().unwrap_or("");
+            let (id, title, name) = if path.contains("/tv") {
+                (701, "Fallback Show", "Fallback Show")
+            } else {
+                (702, "Fallback Film", "Fallback Film")
+            };
+            let item = if path.contains("/tv") {
+                json!({"id": id, "name": name, "first_air_date": "2020-01-01", "vote_average": 8.0, "vote_count": 100})
+            } else {
+                json!({"id": id, "title": title, "release_date": "2020-01-01", "vote_average": 8.0, "vote_count": 100})
+            };
+            json!({"page": 1, "total_pages": 2, "total_results": 40, "results": [item]})
+        });
+        let client = TmdbClient::with_endpoint("test-key", &base);
+        let source = |catalog_id: &str, type_: &str| AddonSource {
+            addon_id: "aio-metadata".into(),
+            type_: type_.into(),
+            catalog_id: catalog_id.into(),
+            ..Default::default()
+        };
+
+        let netflix = native_tmdb_plan(&source("tmdb.discover.movie.streaming.netflix", "movie")).unwrap();
+        assert_eq!(netflix.media_type, MediaType::Movie);
+        let page = fetch_native_tmdb_page_with(&client, &netflix, 1, "en-US", "2026-12-22").unwrap();
+        assert_eq!(page.label, "Netflix");
+        assert_eq!(page.items[0].id, "tmdb:702");
+        assert!(page.has_more);
+        assert_eq!(page.next_skip, 20);
+
+        let genre = native_tmdb_plan(&source("tmdb.discover.series.genres.sci-fi-fantasy", "series")).unwrap();
+        assert_eq!(genre.media_type, MediaType::Tv);
+        let theme = native_tmdb_plan(&source("tmdb.discover.movie.theme.time-travel", "movie")).unwrap();
+        let studio = native_tmdb_plan(&source("tmdb.discover.movie.studios.ghibli", "movie")).unwrap();
+        let decade = native_tmdb_plan(&source("tmdb.discover.series.decades.1990s", "series")).unwrap();
+        let runtime = native_tmdb_plan(&source("tmdb.discover.movie.runtime.epic", "movie")).unwrap();
+        let world = native_tmdb_plan(&source("tmdb.discover.movie.world.japanese", "movie")).unwrap();
+        let trending = native_tmdb_plan(&source("tmdb.trending", "series")).unwrap();
+        let top_rated = native_tmdb_plan(&source("tmdb.top_rated", "movie")).unwrap();
+        let mal = native_tmdb_plan(&source("mal.top_anime", "anime")).unwrap();
+        let recommended = native_tmdb_plan(&source("trakt.recommendations.movies", "movie")).unwrap();
+        assert!(matches!(recommended.endpoint, NativeTmdbEndpoint::Trending));
+        assert!(native_tmdb_plan(&source("some.custom.catalog", "movie")).is_none());
+
+        let movies = [
+            (&genre, "tmdb.discover.series.genres"), // only checks fetch mapping below
+        ];
+        let _ = movies;
+        fetch_native_tmdb_page_with(&client, &genre, 1, "en-US", "2026-12-22").unwrap();
+        fetch_native_tmdb_page_with(&client, &theme, 1, "en-US", "2026-12-22").unwrap();
+        fetch_native_tmdb_page_with(&client, &studio, 1, "en-US", "2026-12-22").unwrap();
+        fetch_native_tmdb_page_with(&client, &decade, 1, "en-US", "2026-12-22").unwrap();
+        fetch_native_tmdb_page_with(&client, &runtime, 1, "en-US", "2026-12-22").unwrap();
+        fetch_native_tmdb_page_with(&client, &world, 1, "en-US", "2026-12-22").unwrap();
+        fetch_native_tmdb_page_with(&client, &trending, 1, "en-US", "2026-12-22").unwrap();
+        fetch_native_tmdb_page_with(&client, &top_rated, 1, "en-US", "2026-12-22").unwrap();
+        fetch_native_tmdb_page_with(&client, &mal, 1, "en-US", "2026-12-22").unwrap();
+
+        let paths = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let find = |needle: &str| {
+            paths
+                .iter()
+                .find(|p| p.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}: {paths:?}"))
+                .clone()
+        };
+        let n = find("with_watch_providers=8%7C1796%7C175");
+        assert!(n.contains("watch_region=US"), "{n}");
+        assert!(n.contains("vote_count.gte=50"), "{n}");
+        assert!(!n.contains("with_watch_monetization_types"), "{n}");
+        assert!(n.contains("with_release_type=4%7C5%7C6"), "{n}");
+        assert!(find("with_genres=10765").contains("/3/discover/tv?"), "{paths:?}");
+        assert!(find("with_keywords=4379%7C10854%7C186760").contains("/3/discover/movie?"));
+        assert!(find("with_companies=10342").contains("/3/discover/movie?"));
+        let d = find("first_air_date.gte=1990-01-01");
+        assert!(d.contains("first_air_date.lte=1999-12-31"), "{d}");
+        assert!(d.contains("vote_count.gte=10"), "{d}");
+        assert!(d.contains("vote_average.gte=5"), "{d}");
+        assert!(d.contains("with_status=0%7C3%7C4%7C5"), "{d}");
+        assert!(find("with_runtime.gte=181").contains("/3/discover/movie?"));
+        assert!(find("with_original_language=ja").contains("/3/discover/movie?"));
+        assert!(!find("with_original_language=ja").contains("with_origin_country"));
+        assert!(find("/3/trending/tv/week").contains("page=1"));
+        assert!(find("vote_count.gte=500").contains("vote_average.desc"));
+        assert!(paths.iter().any(|p| p.contains("/3/discover/tv?") && p.contains("with_genres=16") && p.contains("with_original_language=ja") && p.contains("vote_average.desc")), "{paths:?}");
     }
 
     #[test]

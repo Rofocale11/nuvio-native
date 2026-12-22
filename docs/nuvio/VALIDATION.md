@@ -109,6 +109,24 @@ has not been run for the slice series.
   plxnative-modules --features devtriggers`, and the localization, language-list, module-layer,
   list-caps, plex-requests, statics, fork-file-owner audit and `git diff --check` gates passed on
   the edited tree (host only; `make check` not run for this follow-up).
+- Post-audit focus streaming, card ground and native TMDB fallback (host only, no new TV claim):
+  animated WebP focus frames stream frame by frame with `FocusGifInfo::decoded` tracking what is
+  available; the card clamps elapsed time to decoded frames (`playable_frame_at`), holds the
+  newest decoded frame and prefetches only a decoded next frame so undecoded frames no longer drop
+  back to the static cover and flicker; folder cover/focus art draws on the shared dark
+  `CARD_PLACEHOLDER` ground and Home folder cards no longer overlay `titleLogoUrl` (the folder
+  header keeps it). `shim_collections` falls back to native TMDB when an AIO-shaped catalog source
+  reports `Addon not found`/`Catalog not found`, matching the supplied `AIOMetadata-All.json`
+  discover params for all 174 addon sources / 171 unique catalog ids in the Perfect Collections
+  fixture (providers/regions/votes, genres, companies, keywords, decades, runtime, language/origin
+  country, release/status; `trakt.recommendations.*` → trending, `mal.*` → anime discover).
+  Focused tests: `plxnative-modules focus_gif` 10/10, `plx_ui focus_gif_playable_frame` 1/1,
+  `plx_ui folder_card` 3/3, `plx_screens nuvio_collections` 17/17, `plx_pmsshim shim_collections`
+  20/20; `make check-nodef`, `cargo check -p plxnative-modules --features devtriggers`, and the
+  localization/language-list/module-layer/list-caps/plex-requests/statics/fork-file-owner/
+  placeholder/deps gates pass on the edited tree. The visual/animation fixes await a fresh device
+  run; `check-placeholders` needed five existing collections status-form references marked
+  placeholder-exempt (same convention as `collection.rs`/`home`/`settings_nuvio_profiles.rs`).
 - Slice 4 device evidence (debug install, release-profile
   `make FLAVOR=debug ARM_PROFILE=release deploy`; `arm_profile_guard.py --flavor debug` reports
   `release`): six 1920x1080 panel captures with `home.shelf.1.card.0` focused show the four-frame

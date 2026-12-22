@@ -1345,23 +1345,34 @@ pub(crate) fn card_fitted_with_focus(p: Painter, frame: Rect, art: Art, fan_name
                         None
                     }
                     crate::tex::FocusGifState::Playing(info) => {
-                        // Fork Nuvio: a one-frame focus WebP is a still, not continuous motion.
-                        let animated = info.frames > 1;
-                        if animated {
-                            // Decorative animation: the page presents it, no layout moves. A
-                            // one-frame (static WebP) focus asset must not keep the loop awake.
-                            plx_machine::motion::report::decorative(|| {
-                                plx_machine::motion::report::note_motion();
-                            });
+                        // Fork Nuvio: a streaming WebP publishes its full cadence up front but
+                        // owns fewer decoded frames at first. Only map to and prefetch frames that
+                        // exist: asking for an undecoded frame makes a worker wait while the card
+                        // drops back to its static cover on every tick (the flicker/stop).
+                        let decoded = info.decoded.min(info.frames);
+                        match info.playable_frame_at(age) {
+                            None => {
+                                plx_machine::motion::report::note_wait();
+                                None
+                            }
+                            Some(frame_i) => {
+                                // One-frame focus WebP is a still, not continuous motion.
+                                let animated = info.frames > 1 && decoded > 1;
+                                if animated {
+                                    // Decorative animation: the page presents it, no layout moves.
+                                    plx_machine::motion::report::decorative(|| {
+                                        plx_machine::motion::report::note_motion();
+                                    });
+                                }
+                                let (bw, bh) = facts.shape.art_res();
+                                let cur = crate::tex::focus_gif_frame(facts.src, facts.gif, frame_i, bw, bh);
+                                let next = (frame_i + 1) % info.frames;
+                                if animated && next < decoded {
+                                    let _ = crate::tex::focus_gif_frame(facts.src, facts.gif, next, bw, bh);
+                                }
+                                (cur.id != 0).then_some(cur)
+                            }
                         }
-                        let frame_i = info.frame_at(age);
-                        let (bw, bh) = facts.shape.art_res();
-                        let cur = crate::tex::focus_gif_frame(facts.src, facts.gif, frame_i, bw, bh);
-                        if animated {
-                            let next = (frame_i + 1) % info.frames;
-                            let _ = crate::tex::focus_gif_frame(facts.src, facts.gif, next, bw, bh);
-                        }
-                        (cur.id != 0).then_some(cur)
                     }
                     crate::tex::FocusGifState::Failed => None,
                 }
@@ -1375,13 +1386,21 @@ pub(crate) fn card_fitted_with_focus(p: Painter, frame: Rect, art: Art, fan_name
             if let Some(frame_tex) = gif_frame {
                 // The GIF frame is its own picture: it does not wait for the static cover's
                 // arrival fade (a cover may be absent, slow or refused while the GIF plays).
+                // Fork Nuvio: folder pack art is often a transparent logo, so every frame sits on
+                // the card ground instead of exposing the page behind it.
+                crate::placeholder::ground_under(p, r, rad);
                 let uv = r.cover_uv(frame_tex.w, frame_tex.h, crate::Crop::Centre);
                 p.tex_carded(frame_tex.id, uv, r, rad, theme::TINT_WHITE, f_eff);
                 drew_art = true;
             } else {
                 let ArtImage { tex: t, w: tw, h: th, .. } = image;
                 if t != 0 {
-                    if shown < 1.0 { crate::placeholder::skeleton_under(p, r, rad); }
+                    if shown < 1.0 {
+                        crate::placeholder::skeleton_under(p, r, rad);
+                    } else {
+                        // Fork Nuvio: the pack's cover art is a transparent logo on the folder card.
+                        crate::placeholder::ground_under(p, r, rad);
+                    }
                     let uv = r.cover_uv(tw, th, crate::Crop::Centre);
                     pa.tex_carded(t, uv, r, rad, theme::TINT_WHITE, f_eff);
                     drew_art = true;
@@ -1395,7 +1414,10 @@ pub(crate) fn card_fitted_with_focus(p: Painter, frame: Rect, art: Art, fan_name
                     crate::placeholder::skeleton(p, crate::placeholder::Reason::CardSkeleton, facts.art(), r, rad);
                 }
             }
-            if drew_art {
+            // Fork Nuvio: the title-logo overlay belongs to the folder-page header/hero; Home's
+            // folder cards show cover → focus art only (matching the reference markup), so an
+            // animated focus WebP that already carries the logo never gets a second one.
+            if drew_art && facts.hero_precedence {
                 crate::folder_card::draw_logo(p, r, &facts);
             }
         }

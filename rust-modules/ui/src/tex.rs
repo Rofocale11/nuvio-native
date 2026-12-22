@@ -481,12 +481,28 @@ fn with_source<T>(f: impl FnOnce(&dyn Source) -> T, absent: T) -> T {
 /// duration, all bounded by the poster adapter's decode caps.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FocusGifInfo {
+    /// Frames in the complete animation (the loop length the delays describe).
     pub frames: u32,
+    /// Fork Nuvio: frames already decoded and available to request; below `frames` while a streaming WebP
+    /// is still filling, so the card can stay on the newest decoded frame instead of asking for
+    /// one that does not exist yet and dropping back to the static cover.
+    pub decoded: u32,
     pub total_ms: u32,
     pub delays_ms: Vec<u16>,
 }
 
 impl FocusGifInfo {
+    /// Fork Nuvio: the decoded frame the card can actually draw at `elapsed_ms` since focus began. While a
+    /// streaming WebP fills, frames past `decoded` hold on the newest available frame instead of
+    /// asking for a frame that does not exist yet; `None` means nothing has decoded yet.
+    pub fn playable_frame_at(&self, elapsed_ms: u32) -> Option<u32> {
+        let decoded = self.decoded.min(self.frames);
+        if decoded == 0 {
+            return None;
+        }
+        Some(self.frame_at(elapsed_ms).min(decoded - 1))
+    }
+
     /// The frame playing at `elapsed_ms` since focus began.
     pub fn frame_at(&self, elapsed_ms: u32) -> u32 {
         if self.frames == 0 || self.total_ms == 0 || self.delays_ms.is_empty() {
@@ -2165,5 +2181,27 @@ mod tests {
         assert_eq!(up.freed, vec![1]);
         assert!(c.resolve(1).is_none());
         assert!(c.resolve(2).is_some());
+    }
+
+    // Fork Nuvio: a streaming focus WebP holds its newest decoded frame instead of asking for one
+    // that has not decoded yet.
+    #[test]
+    fn focus_gif_playable_frame_clamps_to_decoded_frames() {
+        let streaming = FocusGifInfo {
+            frames: 4,
+            decoded: 0,
+            total_ms: 400,
+            delays_ms: vec![100, 100, 100, 100],
+        };
+        assert_eq!(streaming.playable_frame_at(150), None);
+        let one = FocusGifInfo { decoded: 1, ..streaming.clone() };
+        assert_eq!(one.playable_frame_at(150), Some(0), "only frame 0 exists yet");
+        assert_eq!(one.playable_frame_at(350), Some(0));
+        let two = FocusGifInfo { decoded: 2, ..streaming.clone() };
+        assert_eq!(two.playable_frame_at(150), Some(1));
+        assert_eq!(two.playable_frame_at(350), Some(1), "never asks for undecoded frame 3");
+        let complete = FocusGifInfo { decoded: 4, ..streaming };
+        assert_eq!(complete.playable_frame_at(350), Some(3));
+        assert_eq!(complete.playable_frame_at(450), Some(0));
     }
 }

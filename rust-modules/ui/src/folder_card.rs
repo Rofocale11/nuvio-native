@@ -3,7 +3,7 @@
 //! A folder card is one of the app's ordinary `Art` variants (`Art::Folder`), so the shared card
 //! composite, motion scope, focus pop, focus glow and accessibility naming all stay in one place.
 //! This module owns only what a folder card adds: its shape geometry, art precedence, the emoji /
-//! title fallback and the title-logo overlay.
+//! title fallback and the folder-page header title-logo overlay.
 
 use std::os::raw::c_int;
 
@@ -157,11 +157,13 @@ pub fn draw_fallback(p: Painter, rest: Rect, r: Rect, rad: f32, facts: &FolderCa
     });
 }
 
-/// Draw the folder's title logo over its art. An unresolved or absent logo draws nothing; the
-/// caption/fallback already carries the name.
+/// Draw the folder's title logo over its hero/header art. An unresolved or absent logo draws
+/// nothing; the caption/fallback already carries the name. Home folder cards do not call this:
+/// their cover/focus art already carries the branding, and overlaying `titleLogoUrl` there both
+/// duplicates the logo on animated focus art and requests logo files some packs do not ship.
 pub fn draw_logo(p: Painter, card: Rect, facts: &FolderCardFacts<'_>) {
     let logo = nonempty(facts.logo).unwrap_or("");
-    if logo.is_empty() {
+    if logo.is_empty() || !facts.hero_precedence {
         return;
     }
     let band_h = hero_logo::band_h(LogoRung::Card);
