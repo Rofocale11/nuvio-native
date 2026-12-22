@@ -130,6 +130,7 @@ pub enum PickerKind {
     RemoteControl,
     /// Opt-in receiver audio passthrough (Off / DTS 5.1 core).
     ReceiverAudio,
+    AutomaticForcedSubtitles,
 }
 
 impl SettingsPage {
@@ -205,7 +206,7 @@ impl PickerKind {
     pub fn parent(self) -> SettingsPage {
         match self {
             PickerKind::Quality | PickerKind::DirectPlay | PickerKind::HdrOverlay | PickerKind::NextEpisode | PickerKind::DeckPress | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::RemoteControl | PickerKind::UriEngine | PickerKind::DolbyVision | PickerKind::AudioConversion | PickerKind::ReceiverAudio | PickerKind::IntroSkip | PickerKind::CreditsSkip => SettingsPage::Playback, // Fork Nuvio: AudioConversion listed below Dolby Vision
-            PickerKind::AudioLanguage | PickerKind::SubtitleMode | PickerKind::SubtitleLanguage | PickerKind::ForcedSubtitles | PickerKind::SubtitleSize | PickerKind::SubtitlePosition | PickerKind::SubtitleColor => SettingsPage::AudioSubtitles,
+            PickerKind::AudioLanguage | PickerKind::SubtitleMode | PickerKind::SubtitleLanguage | PickerKind::ForcedSubtitles | PickerKind::SubtitleSize | PickerKind::SubtitlePosition | PickerKind::SubtitleColor | PickerKind::AutomaticForcedSubtitles => SettingsPage::AudioSubtitles,
             PickerKind::UiResolution | PickerKind::DetailAutoplay => SettingsPage::Root,
         }
     }

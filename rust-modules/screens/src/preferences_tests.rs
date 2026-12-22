@@ -202,7 +202,7 @@ fn every_field_row_pushes_its_picker_and_nothing_else() {
         // transcoder) and RemoteControl is hidden with them (the companion surface is not
         // offered on Nuvio content); all of their picker code is retained and tested below.
         (&mut playback, vec![PickerKind::HdrOverlay, PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::DolbyVision]),
-        (&mut audio, vec![PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor]),
+        (&mut audio, vec![PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles, PickerKind::AutomaticForcedSubtitles, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor]),
     ] {
         for field in fields {
             let key = RowId::Field(field).key().0;
@@ -299,7 +299,7 @@ fn the_audio_page_has_a_subtitle_color_row_that_follows_the_live_pick() {
 }
 
 /// Every field belongs to exactly the page whose list shows it: the Audio & subtitles page lists
-/// its four account fields and the two Look rows (this app's own) and nothing else, the Video &
+/// its four account fields, the local forced mode and the three Look rows (this app's own) and nothing else, the Video &
 /// playback page the rest of the local ones, so a picker's
 /// `kind()` (its crumb, its copy, whether it loads the Plex account) can never disagree with the
 /// list that opened it.
@@ -315,7 +315,7 @@ fn every_field_reports_the_page_whose_list_shows_it() {
     }
     let audio = FieldListInputs { local: crate::registry::empty_fixture(), kind: Kind::AudioSubtitles, quality: Quality::Original, direct_play: DirectPlayMode::Auto,
         prefs: Some(&prefs), busy: false, show_retry: false, marker_prefs: Default::default(), read_only: false };
-    assert_eq!(fields_of(&audio), &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor]);
+    assert_eq!(fields_of(&audio), &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles, PickerKind::AutomaticForcedSubtitles, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor]);
 }
 
 /// The Continue Watching row: shipped default is Open details, the picker lists the two options
@@ -753,7 +753,7 @@ fn intro_and_credits_skip_rows_follow_their_grants_in_the_player_group() {
         "the skips stand in the Player group, ahead of Up next: {order:?}");
 }
 
-/// **Audio & subtitles is Audio, Subtitles and Look**: the account groups wait for the account, the Look
+/// **Audio & subtitles is Audio, Subtitles, This profile and Look**: the account groups wait for the account, the local
 /// rows (this app's own) join them once the page has settled, and a loading page lists nothing.
 #[test]
 fn audio_and_subtitles_lists_audio_subtitles_and_look_once_the_page_has_settled() {
@@ -763,17 +763,18 @@ fn audio_and_subtitles_lists_audio_subtitles_and_look_once_the_page_has_settled(
     let loaded = inputs_of(Kind::AudioSubtitles, Some(&prefs));
     let groups = groups_listed(&loaded);
     let headers: Vec<&str> = groups.iter().filter(|(_, f)| !f.is_empty()).map(|(h, _)| h.as_str()).collect();
-    assert_eq!(headers, [msg::settings_audio_group_audio(), msg::settings_audio_group_subtitles(), msg::settings_audio_group_look()]);
+    assert_eq!(headers, [msg::settings_audio_group_audio(), msg::settings_audio_group_subtitles(), msg::settings_audio_group_profile(), msg::settings_audio_group_look()]);
     let by_header = |h: &str| groups.iter().find(|(x, _)| x == h).map(|(_, f)| f.clone()).unwrap();
     assert_eq!(by_header(msg::settings_audio_group_audio()), vec![PickerKind::AudioLanguage]);
     assert_eq!(by_header(msg::settings_audio_group_subtitles()), vec![PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles]);
+    assert_eq!(by_header(msg::settings_audio_group_profile()), vec![PickerKind::AutomaticForcedSubtitles]);
     assert_eq!(by_header(msg::settings_audio_group_look()), vec![PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor]);
     // loading: nothing listed, so the first landing seats the page's top row
     assert!(fields_of(&FieldListInputs { busy: true, show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }).is_empty());
     assert!(fields_of(&inputs_of(Kind::AudioSubtitles, None)).is_empty());
-    // a failed load: Retry and the Look rows (they never needed the account)
+    // a failed load: Retry and the local rows (they never needed the account)
     assert_eq!(fields_of(&FieldListInputs { show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }),
-        vec![PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor]);
+        vec![PickerKind::AutomaticForcedSubtitles, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor]);
 }
 
 /// The Retry button stands after the account groups and ahead of Look, and only for the account page.
@@ -783,8 +784,9 @@ fn the_retry_button_stands_between_the_account_groups_and_look() {
     let mut form: FormTable<RowId, Action, SettingsPage> = FormTable::new(BAND);
     form.set(field_form(&FieldListInputs { show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }), None);
     let retry = form.index_of(&RowId::Retry).expect("Retry is listed after a failed load");
+    let local_mode = form.index_of(&RowId::Field(PickerKind::AutomaticForcedSubtitles)).unwrap();
     let size = form.index_of(&RowId::Field(PickerKind::SubtitleSize)).unwrap();
-    assert!(retry < size);
+    assert!(retry < local_mode && local_mode < size);
     let mut playback: FormTable<RowId, Action, SettingsPage> = FormTable::new(BAND);
     playback.set(field_form(&FieldListInputs { show_retry: true, ..inputs_of(Kind::Playback, None) }), None);
     assert!(playback.index_of(&RowId::Retry).is_none(), "Video & playback has no account to retry");
@@ -803,7 +805,25 @@ fn default_quality_reads_overridden_while_direct_play_is_forced() {
     assert_ne!(field_readout(PickerKind::Quality, Quality::Original, DirectPlayMode::Auto, None, crate::registry::empty_fixture()), "Overridden");
 }
 
-/// **The sentence each field-list row states**: a Playback row and a Look row their own explanation,
+#[test]
+fn the_local_forced_mode_marks_only_the_plex_subtitle_rows_overridden() {
+    use plx_os::i18n::msg;
+    let _serial = plx_base::testlock::serial();
+    let seated = Whose::Profile("Maya".into());
+    for (field, overridden) in [
+        (PickerKind::AudioLanguage, false),
+        (PickerKind::SubtitleMode, true),
+        (PickerKind::SubtitleLanguage, true),
+        (PickerKind::ForcedSubtitles, true),
+    ] {
+        let row = RowId::Field(field);
+        assert_eq!(row_sentence(Kind::AudioSubtitles, Some(&row), "account", false,
+            DirectPlayMode::Auto, &seated, true),
+            if overridden { msg::settings_audio_local_override_focus() } else { "account" });
+    }
+}
+
+/// **The sentence each field-list row states**: a Playback row and the local rows their own explanation,
 /// an account row, the Retry button and the Player HUD the page's, a status the page's whatever has
 /// focus, Default quality under Force the overridden sentence ahead of its own, and nobody seated the
 /// page's (Playback) or the unseated sentence (Look).
@@ -814,7 +834,7 @@ fn every_field_list_row_states_its_own_sentence() {
     let page = "the page";
     let seated = Whose::Profile("Maya".into());
     let sentence = |kind, id: Option<&RowId>, status, force, whose: &Whose|
-        row_sentence(kind, id, page, status, if force { DirectPlayMode::Forced } else { DirectPlayMode::Auto }, whose).into_owned();
+        row_sentence(kind, id, page, status, if force { DirectPlayMode::Forced } else { DirectPlayMode::Auto }, whose, false).into_owned();
     // Fork Nuvio: this pins the retained PICKER copy, not the field list, so the three hidden
     // fields stay here even though no Playback row opens them.
     for field in [PickerKind::Quality, PickerKind::DirectPlay, PickerKind::DolbyVision, PickerKind::UriEngine, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking,
@@ -871,7 +891,7 @@ fn the_field_rows_name_themselves_with_distinct_ids() {
     let fields = [
         K::Quality, K::DirectPlay, K::SubtitleSize, K::SubtitlePosition, K::SubtitleColor, K::HdrOverlay,
         K::NextEpisode, K::SkipInterval, K::DeckPress, K::AudioLanguage, K::SubtitleMode, K::SubtitleLanguage,
-        K::ForcedSubtitles, K::UiResolution, K::InstantDpadSeeking, K::RemoteControl, K::UriEngine, K::DolbyVision, K::DetailAutoplay, K::IntroSkip,
+        K::ForcedSubtitles, K::AutomaticForcedSubtitles, K::UiResolution, K::InstantDpadSeeking, K::RemoteControl, K::UriEngine, K::DolbyVision, K::DetailAutoplay, K::IntroSkip,
         K::CreditsSkip,
     ];
     let mut names: Vec<&str> = fields.iter().map(|k| RowId::Field(*k).a11y().expect("a field names itself")).collect();
