@@ -38,6 +38,8 @@ pub mod nuvio;
 /// Fork Nuvio: Nuvio profile management over the in-process shim, reached from Settings.
 /// A new file keeps upstream `nuvio.rs` free of conflict apart from this declaration.
 pub mod nuvio_profiles;
+// Fork Nuvio: Nuvio collections manager/editor control seam, reached from Settings.
+pub mod nuvio_collections;
 pub mod collections;
 /// Live TV reads: DVRs, their guide lineups and what is airing now. `docs/pms-api.md` §10.
 pub mod livetv;

@@ -81,6 +81,8 @@ pub enum SettingsPage {
     // Fork Nuvio: Settings > Profiles > Avatar — the catalog avatar choice list for one slot,
     // with a live picture of the focused avatar. Carries the slot being edited.
     NuvioAvatarPicker(u32),
+    // Fork Nuvio: Settings > Collections — manager, editor, pickers and JSON import/export.
+    NuvioCollections,
     /// The Player HUD page: the installed packages, the drop folder and the chosen HUD (`hud_settings`).
     PlayerHud,
     HudGallery,
@@ -171,6 +173,8 @@ impl SettingsPage {
             | SettingsPage::HomeCatalogues
             | SettingsPage::NuvioProfiles
             | SettingsPage::NuvioAvatarPicker(_)
+            // Fork Nuvio: collections manager/editor is a Settings family page.
+            | SettingsPage::NuvioCollections
             | SettingsPage::PlayerHud
             | SettingsPage::HudGallery
             | SettingsPage::HudDetail(_)
@@ -246,6 +250,8 @@ impl ScreenArg for SettingsPage {
             SettingsPage::NuvioAvatarPicker(..) => 126,
             // Fork Nuvio: Home catalogues' own forward id.
             SettingsPage::HomeCatalogues => 127,
+            // Fork Nuvio: collections manager/editor's own forward id.
+            SettingsPage::NuvioCollections => 128,
         })
     }
     fn title(&self) -> Option<&str> {
@@ -296,6 +302,8 @@ impl LogicalState for SettingsPage {
             // Fork Nuvio: Home catalogues carries no payload either.
             | SettingsPage::HomeCatalogues
             | SettingsPage::NuvioProfiles
+            // Fork Nuvio: collections carries no payload either.
+            | SettingsPage::NuvioCollections
             | SettingsPage::About => 0,
             SettingsPage::Document(i) | SettingsPage::Preview(i) | SettingsPage::ConsentStage(i) => *i,
             // Fork Nuvio: the avatar picker's slot is its payload.
@@ -334,6 +342,8 @@ impl LogicalState for SettingsPage {
             SettingsPage::HomeCatalogues => "home-catalogues",
             SettingsPage::NuvioProfiles => "nuvio-profiles",
             SettingsPage::NuvioAvatarPicker(_) => "nuvio-avatar-picker",
+            // Fork Nuvio: collections manager/editor's state class name.
+            SettingsPage::NuvioCollections => "nuvio-collections",
         });
         if let SettingsPage::Document(i) | SettingsPage::Preview(i) | SettingsPage::ConsentStage(i) = self {
             out.push_str(&format!("[{i}]"));
@@ -532,6 +542,8 @@ mod tests {
             SettingsPage::HomeCatalogues,
             SettingsPage::NuvioProfiles,
             SettingsPage::NuvioAvatarPicker(1),
+            // Fork Nuvio: the collections manager/editor page.
+            SettingsPage::NuvioCollections,
             SettingsPage::HudGallery,
             SettingsPage::HudDetail(plx_data::hudpacks::Sha::of(b"test")),
             SettingsPage::HudAbout(plx_data::hudpacks::Sha::of(b"test")),

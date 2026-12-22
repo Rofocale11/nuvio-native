@@ -522,11 +522,12 @@ fn a_real_push_seats_the_new_page_fresh_and_a_pop_restores_the_row_that_opened_i
     // Mounting the surface already seats row 0 (its own `Enter::Fresh`); four real DOWNs
     // move focus — and the engine's remembered cursor for `(id, GroupId(0))` — to row 4,
     // Legal notices (Settings v2: Diagnostics is the root's own row, between Privacy & data and it).
-    for i in 1..=4u32 {
+    // Fork Nuvio: the Collections row pushes Legal notices to the fifth DOWN.
+    for i in 1..=5u32 {
         frame(&mut d, &mut rig, 16 * i, vec![key(Key::Down, tick(16 * i))]);
     }
     let legal_row = d.focus().expect("a row is focused after a real DOWN");
-    assert_eq!(legal_row.elem, root_key(RootId::Legal), "the fourth DOWN is Legal notices in the signed-out fixture");
+    assert_eq!(legal_row.elem, root_key(RootId::Legal), "the fifth DOWN is Legal notices in the signed-out fixture");
 
     frame(&mut d, &mut rig, 96, vec![key(Key::Ok, tick(96))]);
     assert!(
@@ -865,9 +866,10 @@ fn a_pop_after_the_list_changed_reseats_on_the_row_the_page_landed_on() {
     frame(&mut d, &mut rig, ms + 16, vec![key(Key::Back, tick(ms + 16))]);
     settle_frames(&mut d, &mut rig, ms + 16);
     assert!(path(&d, id).starts_with("settings/root:"), "{}", path(&d, id));
-    assert_eq!(d.focus().map(|k| k.elem), Some(root_key(RootId::Language)),
+    // Fork Nuvio: the vanished Collections row's neighbour is now the next survivor.
+    assert_eq!(d.focus().map(|k| k.elem), Some(root_key(RootId::NuvioCollections)),
         "the stale remembered key reseats on the page's landing (next survivor), not row 0");
-    assert_eq!(sel_of(&d, id), root_key(RootId::Language));
+    assert_eq!(sel_of(&d, id), root_key(RootId::NuvioCollections));
 }
 
 /// **Detail page autoplay is the seated profile's, through the one write door.** The row shows the

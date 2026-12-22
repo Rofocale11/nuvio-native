@@ -72,6 +72,8 @@ pub(crate) mod nuvio;
 // Fork Nuvio: the addon control moved off the frame thread; the new file owns the cached
 // Settings view and queues the durable writes on a worker.
 mod nuvio_addons;
+// Fork Nuvio: collections manager/editor control registration.
+mod nuvio_collections;
 mod nuvio_more;
 // Fork Nuvio: the Watchlist page reads the Nuvio account's My List through the shim, not
 // plex.tv; this is the fork-owned I/O seam that makes that translation.

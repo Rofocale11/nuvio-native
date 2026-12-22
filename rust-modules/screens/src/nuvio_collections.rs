@@ -628,7 +628,11 @@ impl CollectionFolderScreen {
     }
 
     fn draw_row_state(p: Painter, i: usize, state: &FolderSourceState, focused: bool, rect: Rect, measure: &dyn Measure) {
-        let label = if state.label.trim().is_empty() { format!("Source {}", i + 1) } else { state.label.clone() };
+        let label = if state.label.trim().is_empty() {
+            format!("{} {}", plx_os::i18n::msg::nuvio_collections_source(), i + 1)
+        } else {
+            state.label.clone()
+        };
         let fitted = measure.fit_line(&label, TEXT_W, theme::size::HEADLINE, true);
         Label::new(fitted.as_ptr(), theme::size::HEADLINE, theme::TEXT_PRIMARY).bold()
             .v(VAlign::CapTop).draw(p, Rect::new(MARGIN_X, rect.y, TEXT_W, 0.0));

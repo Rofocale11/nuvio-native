@@ -467,7 +467,8 @@ and host/TV evidence are recorded per slice.
    not implemented.**
 8. **Manager, editor, import/export, push outbox (Milestone B).** Manager and editor screens with
    all fields and pickers, validation, save/rollback/outbox, JSON import/export. Exit: screen/form
-   tests, mock account push/pull tests, sim scenes. No real-account writes in tests.
+   tests, mock account push/pull tests, sim scenes. No real-account writes in tests. **Landed
+   (2026-12-22); host evidence below.**
 9. **Final parity audit.** Close the matrix in §2 entry by entry with host/sim/TV evidence; update
    `FEATURE.md`, `VALIDATION.md` and this document.
 
@@ -522,6 +523,29 @@ Focused host evidence on the sealed `nuviolive` simulator (host only, no TV clai
 - No TV device run is claimed for slice 6: the client is plain HTTPS JSON and image URLs, with the
   Trakt fixture driving the host check; the owner's private client id stayed in the gitignored
   local env and no live Trakt request is part of the host loop.
+
+### Recorded host evidence — slice 8 (2026-12-22)
+
+Focused host evidence on the sealed `nuviolive` simulator and host unit suites (host only, no TV
+device claim):
+
+- `cargo test -p plx_plex --lib nuvio_collections` — 3 passed: draft isolation across published
+  pulls, export `catalogSources` projection and inert control until the app registers it.
+- `cargo test -p plx_pmsshim --lib shim_collections` — 17 passed: manager CRUD, strict validation
+  errors, unknown-field preservation, addon catalog inventory, TMDB/Trakt loopback picker lookups,
+  and mock-account push/pull/outbox backoff over loopback RPC (no real-account writes).
+- `cargo test -p plx_screens --lib settings::nuvio_collections` — 9 passed: every manager/editor/
+  picker form fits all shipped languages, manager/editor transitions, Back discards the draft,
+  folder/source add/edit/reorder/delete, addon/TMDB/Trakt pickers, and refusal paths keep the
+  draft/JSON and show their reason.
+- `cargo test -p plx_stremio --lib collections` — strict editor validation (non-empty array,
+  required collection/folder/source fields, tile shapes, provider fields, index-named errors) and
+  unknown-field round-trips pass alongside the provider fixture tests.
+- `make check-nodef` passed after the slice 8 Rust edits.
+- Host scenes `fork-collections-manager` (seeded manager rows) and `fork-collections-editor`
+  (manager → collection → folder rows on the same Settings page) pass on the sealed host loop.
+  The scenes boot `settings=collections` and seed through `nuviocollections`; the real push/pull
+  path is covered by the loopback mock-account shim tests, never a household account.
 
 **Hero video deferred (2026-12-22).** The owner deferred slice 7 for now; `heroVideoUrl` remains
 stored only, and the static hero art path stands. Milestone A sign-off is therefore incomplete

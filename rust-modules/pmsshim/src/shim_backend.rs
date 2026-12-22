@@ -142,6 +142,19 @@ pub struct CollectionAddonPage {
     pub catalog_name: Option<String>,
 }
 
+/// One addon catalog offered by the collections editor's addon picker. Fork-owned shape; the app
+/// serialises it into the `plx_plex` control DTO (the lower crates cannot depend on each other).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CollectionCatalogInfo {
+    pub addon_id: String,
+    pub addon_name: String,
+    pub addon_base_url: String,
+    pub type_: String,
+    pub catalog_id: String,
+    pub catalog_name: String,
+    pub genres: Vec<String>,
+}
+
 pub trait Backend: Send + Sync {
     /// A fingerprint of the addon set, used only to decide whether a cache-clearing addon change
     /// actually happened. The concrete `AddonBackend` overrides this with the transport urls and
@@ -205,6 +218,11 @@ pub trait Backend: Send + Sync {
         _page: u32,
     ) -> std::result::Result<CollectionAddonPage, String> {
         Err("Addon not found".into())
+    }
+    /// Enabled installed addons' catalogs for the collections editor's addon picker. A
+    /// test/pseudo backend with no addon set answers none.
+    fn collection_addon_catalogs(&self) -> Vec<CollectionCatalogInfo> {
+        Vec::new()
     }
     /// Search across every search-capable catalog.
     fn search(&self, query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)>;
@@ -448,6 +466,35 @@ impl AddonBackend {
         self.set.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Enabled installed addons' catalogs for the collections editor's addon picker.
+    pub fn collection_addon_catalogs_in(&self) -> Vec<CollectionCatalogInfo> {
+        let set = self.snapshot();
+        let mut out = Vec::new();
+        for addon in set.addons.iter().filter(|addon| !addon.disabled) {
+            let addon_name = addon
+                .display_name
+                .clone()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| addon.manifest.name.clone());
+            for catalog in &addon.manifest.catalogs {
+                out.push(CollectionCatalogInfo {
+                    addon_id: addon.manifest.id.clone(),
+                    addon_name: addon_name.clone(),
+                    addon_base_url: addon.transport_url.clone(),
+                    type_: catalog.type_.clone(),
+                    catalog_id: catalog.id.clone(),
+                    catalog_name: catalog
+                        .name
+                        .clone()
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| catalog.id.clone()),
+                    genres: catalog.genre_options(),
+                });
+            }
+        }
+        out
+    }
+
     /// The Home-eligible catalogues as Settings > Home catalogues rows them:
     /// `(key, bare shelf title, addon display name)` in addon order. The title is
     /// [`info`]'s heading without its multi-addon `· {addon}` suffix — the page
@@ -573,6 +620,9 @@ impl Backend for AddonBackend {
             Ok(rows) => Fetch::ok(rows, 1, 1),
             Err(_) => Fetch::with_fault(Vec::new(), 0, 1),
         }
+    }
+    fn collection_addon_catalogs(&self) -> Vec<CollectionCatalogInfo> {
+        self.collection_addon_catalogs_in()
     }
     fn collection_addon_page(
         &self,

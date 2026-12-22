@@ -1434,6 +1434,9 @@ pub(crate) fn settings_boot_page(target: &str) -> Option<plx_screens::family::Se
         // both root rows stand only on a signed-in root, so a sealed boot cannot walk to them.
         "addons" => SettingsPage::Addons,
         "nuvio-profiles" => SettingsPage::NuvioProfiles,
+        // Fork Nuvio: the collections manager/editor, bootable on the sealed loop (its local
+        // documents work signed out; seeded by the `nuviocollections` trigger).
+        "collections" => SettingsPage::NuvioCollections,
         "under-posters" => SettingsPage::UnderPosters,
         // root → Under posters → the details picker of one kind (`SettingsPage::boot_trail`)
         "under-posters-movie" => SettingsPage::UnderPostersDetails(PosterKind::Movie),

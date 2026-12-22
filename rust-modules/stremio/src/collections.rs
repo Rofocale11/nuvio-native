@@ -1019,6 +1019,168 @@ pub fn try_parse_value(value: &Value) -> Result<Vec<Collection>, String> {
     Ok(out)
 }
 
+fn required_string(object: &Map<String, Value>, key: &str) -> Option<String> {
+    let value = object.get(key)?.as_str()?.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn is_valid_tile_shape(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_uppercase().as_str(),
+        "SQUARE" | "POSTER" | "LANDSCAPE" | "WIDE"
+    )
+}
+
+fn validate_source_shape(
+    source: &Value,
+    collection_title: &str,
+    folder_title: &str,
+    source_index: usize,
+) -> Result<(), String> {
+    let where_ = format!(
+        "Source {source_index} of folder '{folder_title}' in collection '{collection_title}'"
+    );
+    let object = source.as_object().ok_or_else(|| format!("{where_} must be an object"))?;
+    let provider = match object.get("provider") {
+        None | Some(Value::Null) => "addon".to_string(),
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() { "addon".to_string() } else { trimmed.to_ascii_lowercase() }
+        }
+        Some(_) => return Err(format!("{where_} has an invalid provider")),
+    };
+    match provider.as_str() {
+        "addon" => {
+            for field in ["addonId", "type", "catalogId"] {
+                if required_string(object, field).is_none() {
+                    return Err(format!("{where_} is missing {field}"));
+                }
+            }
+        }
+        "tmdb" => {
+            let source_type = required_string(object, "tmdbSourceType")
+                .ok_or_else(|| format!("{where_} is missing tmdbSourceType"))?;
+            if TmdbSourceType::parse(&source_type).is_none() {
+                return Err(format!("{where_} has an invalid tmdbSourceType"));
+            }
+        }
+        "trakt" => {
+            let id = match object.get("traktListId") {
+                Some(Value::Number(number)) => number.as_i64().or_else(|| number.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64)),
+                Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+                _ => None,
+            };
+            if id.is_none_or(|id| id <= 0) {
+                return Err(format!("{where_} is missing a positive numeric traktListId"));
+            }
+        }
+        other => return Err(format!("{where_} has an unsupported provider '{other}'")),
+    }
+    Ok(())
+}
+
+fn validate_folder_shape(
+    folder: &Value,
+    collection_title: &str,
+    folder_index: usize,
+) -> Result<(), String> {
+    let where_ = format!("Folder {folder_index} of collection '{collection_title}'");
+    let object = folder.as_object().ok_or_else(|| format!("{where_} must be an object"))?;
+    if required_string(object, "id").is_none() {
+        return Err(format!("{where_} is missing an id"));
+    }
+    let folder_title = required_string(object, "title")
+        .ok_or_else(|| format!("{where_} is missing a title"))?;
+    if let Some(shape) = object.get("tileShape").filter(|value| !value.is_null()) {
+        let valid = shape.as_str().is_some_and(is_valid_tile_shape);
+        if !valid {
+            return Err(format!(
+                "Folder '{folder_title}' in collection '{collection_title}' has an invalid tileShape"
+            ));
+        }
+    }
+    let sources = match object.get("sources") {
+        Some(Value::Array(sources)) => Some(sources),
+        Some(Value::Null) => None,
+        Some(_) => {
+            return Err(format!(
+                "Folder '{folder_title}' in collection '{collection_title}' has invalid sources"
+            ));
+        }
+        None => None,
+    };
+    let catalog_sources = match object.get("catalogSources") {
+        Some(Value::Array(sources)) => Some(sources),
+        Some(Value::Null) => None,
+        Some(_) => {
+            return Err(format!(
+                "Folder '{folder_title}' in collection '{collection_title}' has invalid catalogSources"
+            ));
+        }
+        None => None,
+    };
+    let Some(sources) = sources.or(catalog_sources) else {
+        return Err(format!(
+            "Folder '{folder_title}' in collection '{collection_title}' is missing sources"
+        ));
+    };
+    for (i, source) in sources.iter().enumerate() {
+        validate_source_shape(source, collection_title, &folder_title, i + 1)?;
+    }
+    Ok(())
+}
+
+/// Strict validation matching NuvioTV's `CollectionsDataStore.validateCollectionsJson`, followed
+/// by the fork's normalisation, count caps and artwork URL checks. The input MUST be a JSON array
+/// of collections; errors name the collection, folder and source by 1-based index or title.
+pub fn validate_collections_value(value: &Value) -> Result<Vec<Collection>, String> {
+    let array = value
+        .as_array()
+        .ok_or_else(|| "Collections JSON must be an array".to_string())?;
+    if array.is_empty() {
+        return Err("Collections JSON must contain at least one collection".into());
+    }
+    for (collection_index, collection) in array.iter().enumerate() {
+        let number = collection_index + 1;
+        let object = collection
+            .as_object()
+            .ok_or_else(|| format!("Collection {number} must be an object"))?;
+        let id = required_string(object, "id")
+            .ok_or_else(|| format!("Collection {number} is missing an id"))?;
+        let title = required_string(object, "title")
+            .ok_or_else(|| format!("Collection '{id}' is missing a title"))?;
+        let folders = match object.get("folders") {
+            Some(Value::Array(folders)) => folders,
+            Some(_) => return Err(format!("Collection '{title}' has invalid folders")),
+            None => return Err(format!("Collection '{title}' is missing folders")),
+        };
+        for (folder_index, folder) in folders.iter().enumerate() {
+            validate_folder_shape(folder, &title, folder_index + 1)?;
+        }
+    }
+    try_parse_value(value)
+}
+
+/// Strict JSON import with the Android editor validation: blank input, malformed JSON, a non-array
+/// root, missing required fields and invalid field types are errors that name the offending
+/// collection, folder or source. Unknown fields are preserved, duplicates are de-duplicated by
+/// collection id (last value wins in first position), and size/count/art caps refuse the document
+/// whole.
+pub fn validate_collections_json(json: &str) -> Result<Vec<Collection>, String> {
+    if json.trim().is_empty() {
+        return Err("Collections JSON is empty".into());
+    }
+    if json.len() > MAX_COLLECTIONS_JSON_BYTES {
+        return Err(format!(
+            "collections JSON is {} bytes, exceeding the limit of {MAX_COLLECTIONS_JSON_BYTES}",
+            json.len()
+        ));
+    }
+    let value: Value = serde_json::from_str(json)
+        .map_err(|e| format!("collections JSON is malformed: {e}"))?;
+    validate_collections_value(&value)
+}
+
 /// Lenient normalisation for callers that already hold a parsed value and cannot fail; cap and
 /// URL violations read as an empty document. Import/RPC paths use [`try_parse_value`].
 pub fn parse_value(value: &Value) -> Vec<Collection> {
@@ -2663,4 +2825,96 @@ mod tests {
         assert_eq!(parse_trakt_list_id("https://trakt.tv/users/nuvio/lists/weekend"), None);
     }
 
+
+    #[test]
+    fn strict_editor_validation_names_collection_folder_and_source_errors() {
+        let valid = json!([{
+            "id": "c1", "title": "Collection", "viewMode": "TABBED_GRID",
+            "unknownCollectionField": {"kept": true},
+            "folders": [{
+                "id": "f1", "title": "Folder", "tileShape": "POSTER",
+                "sources": [
+                    {"provider": "addon", "addonId": "a", "type": "movie", "catalogId": "top"},
+                    {"provider": "tmdb", "tmdbSourceType": "DISCOVER", "mediaType": "TV"},
+                    {"provider": "trakt", "traktListId": 77, "mediaType": "MOVIE"}
+                ]
+            }]
+        }]);
+        let parsed = validate_collections_value(&valid).expect("valid document");
+        assert_eq!(parsed[0].extra["unknownCollectionField"], json!({"kept": true}));
+
+        assert_eq!(
+            validate_collections_value(&json!({"collections": []})).unwrap_err(),
+            "Collections JSON must be an array"
+        );
+        assert_eq!(
+            validate_collections_value(&json!([])).unwrap_err(),
+            "Collections JSON must contain at least one collection"
+        );
+        assert!(validate_collections_json("  ").unwrap_err().contains("empty"));
+        assert!(validate_collections_json("{bad").unwrap_err().contains("malformed"));
+
+        let err = validate_collections_value(&json!([{"title": "X", "folders": []}])).unwrap_err();
+        assert_eq!(err, "Collection 1 is missing an id");
+        let err = validate_collections_value(&json!([{"id": "c1", "folders": []}])).unwrap_err();
+        assert_eq!(err, "Collection 'c1' is missing a title");
+        let err = validate_collections_value(&json!([{"id": "c1", "title": "C"}])).unwrap_err();
+        assert_eq!(err, "Collection 'C' is missing folders");
+        let err = validate_collections_value(&json!([
+            {"id": "c1", "title": "C", "folders": [{"title": "F", "sources": []}]}
+        ])).unwrap_err();
+        assert_eq!(err, "Folder 1 of collection 'C' is missing an id");
+        let err = validate_collections_value(&json!([
+            {"id": "c1", "title": "C", "folders": [{"id": "f1", "sources": []}]}
+        ])).unwrap_err();
+        assert_eq!(err, "Folder 1 of collection 'C' is missing a title");
+        let err = validate_collections_value(&json!([
+            {"id": "c1", "title": "C", "folders": [{"id": "f1", "title": "F"}]}
+        ])).unwrap_err();
+        assert_eq!(err, "Folder 'F' in collection 'C' is missing sources");
+        let err = validate_collections_value(&json!([
+            {"id": "c1", "title": "C", "folders": [{
+                "id": "f1", "title": "F", "tileShape": "TALL", "sources": []
+            }]}
+        ])).unwrap_err();
+        assert_eq!(err, "Folder 'F' in collection 'C' has an invalid tileShape");
+        let err = validate_collections_value(&json!([
+            {"id": "c1", "title": "C", "folders": [{
+                "id": "f1", "title": "F", "sources": [
+                    {"provider": "addon", "type": "movie", "catalogId": "top"}
+                ]
+            }]}
+        ])).unwrap_err();
+        assert!(err.contains("Source 1 of folder 'F' in collection 'C' is missing addonId"), "{err}");
+        let err = validate_collections_value(&json!([
+            {"id": "c1", "title": "C", "folders": [{
+                "id": "f1", "title": "F", "sources": [{"provider": "tmdb", "tmdbSourceType": "NOPE"}]
+            }]}
+        ])).unwrap_err();
+        assert!(err.contains("Source 1 of folder 'F' in collection 'C' has an invalid tmdbSourceType"), "{err}");
+        let err = validate_collections_value(&json!([
+            {"id": "c1", "title": "C", "folders": [{
+                "id": "f1", "title": "F", "sources": [{"provider": "trakt", "traktListId": 0}]
+            }]}
+        ])).unwrap_err();
+        assert!(err.contains("Source 1 of folder 'F' in collection 'C' is missing a positive numeric traktListId"), "{err}");
+        let err = validate_collections_value(&json!([
+            {"id": "c1", "title": "C", "folders": [{
+                "id": "f1", "title": "F", "sources": [{"provider": "mystery"}]
+            }]}
+        ])).unwrap_err();
+        assert!(err.contains("Source 1 of folder 'F' in collection 'C' has an unsupported provider 'mystery'"), "{err}");
+        // Artwork URLs are still checked by the fork's cap/scheme pass after shape validation.
+        let err = validate_collections_value(&json!([
+            {"id": "c1", "title": "C", "backdropImageUrl": "http://insecure.example/x.jpg", "folders": []}
+        ])).unwrap_err();
+        assert!(err.contains("backdropImageUrl must be an HTTPS or data:image URL"), "{err}");
+        // The legacy `catalogSources` projection satisfies the required sources property.
+        validate_collections_value(&json!([
+            {"id": "legacy", "title": "Legacy", "folders": [{
+                "id": "f1", "title": "F",
+                "catalogSources": [{"addonId": "a", "type": "movie", "catalogId": "top"}]
+            }]}
+        ])).expect("legacy catalogSources accepted");
+    }
 }

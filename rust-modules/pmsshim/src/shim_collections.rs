@@ -679,6 +679,364 @@ pub fn forget_profile(shim: &Shim, profile: u32) {
     }
 }
 
+// ---- manager / editor control seam (fork-owned) ----------------------------------------------
+
+/// The manager/editor snapshot for the active profile: canonical collections array, revision,
+/// durable outbox state and the enabled installed addon catalogs for the addon picker.
+pub fn manager_snapshot(shim: &Shim) -> Value {
+    let profile = shim.account.active_index();
+    let (docs, revision, _) = profile_snapshot(shim, profile);
+    let pending_push = shim
+        .store()
+        .and_then(|store| read_outbox(store, profile))
+        .is_some_and(|record| record.pending);
+    let pulled_at = read_pull_stamp(shim.store(), profile);
+    let catalogs: Vec<Value> = shim
+        .addon_backend()
+        .collection_addon_catalogs()
+        .into_iter()
+        .map(|row| {
+            json!({
+                "addonId": row.addon_id,
+                "addonName": row.addon_name,
+                "addonBaseUrl": row.addon_base_url,
+                "type": row.type_,
+                "catalogId": row.catalog_id,
+                "catalogName": row.catalog_name,
+                "genres": row.genres,
+            })
+        })
+        .collect();
+    json!({
+        "profile": profile,
+        "revision": revision,
+        "pendingPush": pending_push,
+        "pulledAt": pulled_at,
+        "collections": collections::canonical_value(&docs),
+        "catalogs": catalogs,
+    })
+}
+
+/// Save one collection from the editor (append when `index` is `None`, replace otherwise). The
+/// document is validated with the Android editor contract before any durable write; existing
+/// unknown fields survive because the draft is the raw JSON object being edited.
+pub fn manager_save(shim: &Arc<Shim>, index: Option<usize>, value: Value) -> Result<(), String> {
+    let profile = shim.account.active_index();
+    profile_ok(profile)?;
+    let parsed = collections::validate_collections_value(&json!([value]))?;
+    let collection = parsed
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Collection is invalid".to_string())?;
+    let mut docs = collections_for_profile(shim, profile);
+    match index {
+        Some(slot) => {
+            if slot >= docs.len() {
+                return Err("Collection not found".into());
+            }
+            if docs
+                .iter()
+                .enumerate()
+                .any(|(i, other)| i != slot && other.id == collection.id)
+            {
+                return Err(format!("Collection id '{}' is already in use", collection.id));
+            }
+            docs[slot] = collection;
+        }
+        None => {
+            if docs.iter().any(|other| other.id == collection.id) {
+                return Err(format!("Collection id '{}' is already in use", collection.id));
+            }
+            docs.push(collection);
+        }
+    }
+    save_local(shim, profile, docs)
+}
+
+/// Delete one collection from the active profile's document.
+pub fn manager_delete(shim: &Arc<Shim>, index: usize) -> Result<(), String> {
+    let profile = shim.account.active_index();
+    let mut docs = collections_for_profile(shim, profile);
+    if index >= docs.len() {
+        return Err("Collection not found".into());
+    }
+    docs.remove(index);
+    save_local(shim, profile, docs)
+}
+
+/// Reorder one collection inside the active profile's document (moving `from` to `to`).
+pub fn manager_reorder(shim: &Arc<Shim>, from: usize, to: usize) -> Result<(), String> {
+    let profile = shim.account.active_index();
+    let mut docs = collections_for_profile(shim, profile);
+    if from >= docs.len() || to >= docs.len() {
+        return Err("Collection not found".into());
+    }
+    if from != to {
+        let item = docs.remove(from);
+        docs.insert(to, item);
+    }
+    save_local(shim, profile, docs)
+}
+
+/// Replace the active profile's document with a JSON import validated by the Android contract.
+pub fn manager_import_json(shim: &Arc<Shim>, json: &str) -> Result<(), String> {
+    let profile = shim.account.active_index();
+    let docs = collections::validate_collections_json(json)?;
+    save_local(shim, profile, docs)
+}
+
+/// Opening the editor takes a fresh pull when the last pull is stale, unless local edits are still
+/// in flight in the outbox. Runs on a control worker, never the frame thread.
+pub fn edit_open(shim: &Arc<Shim>) {
+    if shim.is_synthetic() || !shim.account.signed_in() {
+        return;
+    }
+    let profile = shim.account.active_index();
+    let _ = collections_for_profile(shim, profile);
+    let _ = drain_outbox(shim, profile);
+    let _ = pull_profile(shim, profile, true);
+}
+
+fn tmdb_lookup_error(error: plx_stremio::model::Error) -> String {
+    match error {
+        plx_stremio::model::Error::NoAddon => "TMDB source is not available".into(),
+        other => format!("TMDB lookup failed: {other}"),
+    }
+}
+
+fn trakt_lookup_error(error: plx_stremio::model::Error) -> String {
+    match error {
+        plx_stremio::model::Error::NoAddon => "Trakt source is not available".into(),
+        other => trakt_fetch_error(&other),
+    }
+}
+
+fn lookup_row(id: impl ToString, title: impl Into<String>, subtitle: impl Into<String>, image: Option<String>) -> Value {
+    json!({
+        "id": id.to_string(),
+        "title": title.into(),
+        "subtitle": subtitle.into(),
+        "imageUrl": image.unwrap_or_default(),
+    })
+}
+
+fn tmdb_image_path(path: Option<&str>, size: &str) -> Option<String> {
+    let path = path?.trim();
+    if !path.starts_with('/') {
+        return None;
+    }
+    Some(format!(
+        "{}/{size}{path}",
+        plx_stremio::addons_tmdb::tmdb_image_base().trim_end_matches('/')
+    ))
+}
+
+fn tmdb_import_title(
+    client: &TmdbClient,
+    source_type: &str,
+    query: &str,
+    lang: &str,
+) -> Result<Vec<Value>, String> {
+    use plx_stremio::collections::TmdbSourceType;
+    let kind = TmdbSourceType::parse(source_type)
+        .ok_or_else(|| "Invalid TMDB source type".to_string())?;
+    let parsed_id = collections::parse_tmdb_id(query)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| "Enter a TMDB ID or URL".to_string())?;
+    let row = match kind {
+        TmdbSourceType::List => {
+            let list = client.list_details(parsed_id as u64, lang, 1).map_err(tmdb_lookup_error)?;
+            lookup_row(
+                parsed_id,
+                list.name.unwrap_or_else(|| format!("List {parsed_id}")),
+                "TMDB list",
+                None,
+            )
+        }
+        TmdbSourceType::Collection => {
+            let c = client
+                .collection_details_language(parsed_id as u64, lang)
+                .map_err(tmdb_lookup_error)?;
+            lookup_row(
+                parsed_id,
+                if c.name.trim().is_empty() { format!("Collection {parsed_id}") } else { c.name },
+                "TMDB collection",
+                tmdb_image_path(c.poster_path.as_deref(), "w500"),
+            )
+        }
+        TmdbSourceType::Person | TmdbSourceType::Director => {
+            let p = client
+                .person_details_language(parsed_id as u64, lang)
+                .map_err(tmdb_lookup_error)?;
+            lookup_row(
+                parsed_id,
+                if p.name.trim().is_empty() { format!("Person {parsed_id}") } else { p.name },
+                if kind == TmdbSourceType::Director { "TMDB director" } else { "TMDB person" },
+                tmdb_image_path(p.profile_path.as_deref(), "w185"),
+            )
+        }
+        TmdbSourceType::Company => {
+            let c = client.company_details(parsed_id as u64).map_err(tmdb_lookup_error)?;
+            lookup_row(
+                parsed_id,
+                c.name.unwrap_or_else(|| format!("Company {parsed_id}")),
+                "TMDB company",
+                tmdb_image_path(c.logo_path.as_deref(), "w300"),
+            )
+        }
+        TmdbSourceType::Network => {
+            let n = client.network_details(parsed_id as u64).map_err(tmdb_lookup_error)?;
+            lookup_row(
+                parsed_id,
+                n.name.unwrap_or_else(|| format!("Network {parsed_id}")),
+                "TMDB network",
+                tmdb_image_path(n.logo_path.as_deref(), "w300"),
+            )
+        }
+        TmdbSourceType::Discover => {
+            return Err("Discover sources have no TMDB ID to import".into());
+        }
+    };
+    Ok(vec![row])
+}
+
+fn tmdb_lookup_with(
+    client: &TmdbClient,
+    language: &str,
+    kind: &str,
+    query: &str,
+) -> Result<Vec<Value>, String> {
+    use plx_stremio::collections::MediaType;
+    match kind {
+        "tmdb:search:company" => client
+            .search_companies(query)
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|r| {
+                        lookup_row(
+                            r.id,
+                            r.name.unwrap_or_else(|| format!("Company {}", r.id)),
+                            "TMDB company",
+                            tmdb_image_path(r.logo_path.as_deref(), "w300"),
+                        )
+                    })
+                    .collect()
+            })
+            .map_err(tmdb_lookup_error),
+        "tmdb:search:collection" => client
+            .search_collections(query, language)
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|r| {
+                        lookup_row(
+                            r.id,
+                            r.name.unwrap_or_else(|| format!("Collection {}", r.id)),
+                            "TMDB collection",
+                            tmdb_image_path(r.poster_path.as_deref(), "w500"),
+                        )
+                    })
+                    .collect()
+            })
+            .map_err(tmdb_lookup_error),
+        "tmdb:search:keyword" => client
+            .search_keywords(query)
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|r| {
+                        let title = r.name.unwrap_or_default();
+                        let title = if title.trim().is_empty() {
+                            format!("Keyword {}", r.id)
+                        } else {
+                            title
+                        };
+                        lookup_row(r.id, title, "TMDB keyword", None)
+                    })
+                    .collect()
+            })
+            .map_err(tmdb_lookup_error),
+        "tmdb:search:person" => client
+            .search_people(query, language)
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|r| {
+                        lookup_row(
+                            r.id,
+                            if r.name.trim().is_empty() { format!("Person {}", r.id) } else { r.name },
+                            "TMDB person",
+                            tmdb_image_path(r.profile_path.as_deref(), "w185"),
+                        )
+                    })
+                    .collect()
+            })
+            .map_err(tmdb_lookup_error),
+        "tmdb:genres:movie" | "tmdb:genres:tv" => {
+            let media_type = if kind.ends_with(":tv") { MediaType::Tv } else { MediaType::Movie };
+            client
+                .genres(media_type, language)
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|g| lookup_row(g.id, g.name, "TMDB genre", None))
+                        .collect()
+                })
+                .map_err(tmdb_lookup_error)
+        }
+        other if other.starts_with("tmdb:import:") => {
+            let source_type = other.trim_start_matches("tmdb:import:");
+            tmdb_import_title(client, source_type, query, language)
+        }
+        _ => Err("Unsupported TMDB lookup".into()),
+    }
+}
+
+fn trakt_lookup_with(client: &TraktClient, kind: &str, query: &str) -> Result<Vec<Value>, String> {
+    let rows = match kind {
+        "trakt:search" => client.search_lists(query),
+        "trakt:trending" => client.trending_lists(),
+        "trakt:popular" => client.popular_lists(),
+        "trakt:import" => client.list_import_metadata(query).map(|meta| {
+            vec![plx_stremio::trakt::TraktListSearchResult {
+                trakt_list_id: meta.trakt_list_id,
+                title: meta.title.unwrap_or_else(|| format!("List {}", meta.trakt_list_id)),
+                subtitle: "Trakt public list".into(),
+                cover_image_url: meta.cover_image_url,
+                sort_by: None,
+                sort_how: None,
+            }]
+        }),
+        _ => return Err("Unsupported Trakt lookup".into()),
+    }
+    .map_err(trakt_lookup_error)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let subtitle = if row.subtitle.trim().is_empty() {
+                "Trakt public list".to_string()
+            } else {
+                row.subtitle
+            };
+            lookup_row(row.trakt_list_id, row.title, subtitle, row.cover_image_url)
+        })
+        .collect())
+}
+
+/// Editor metadata/search lookup over TMDB or Trakt. Synchronous: the application runs it on a
+/// worker and publishes the answer into the picker's cached view.
+pub fn editor_lookup(shim: &Shim, kind: &str, query: &str) -> Result<Vec<Value>, String> {
+    if kind.starts_with("tmdb:") {
+        let Some(client) = TmdbClient::from_env() else {
+            return Err("TMDB source is not available".into());
+        };
+        tmdb_lookup_with(&client, &shim.account.tmdb_language(), kind, query)
+    } else if kind.starts_with("trakt:") {
+        let Some(client) = TraktClient::from_env() else {
+            return Err("Trakt source is not available".into());
+        };
+        trakt_lookup_with(&client, kind, query)
+    } else {
+        Err("Unsupported lookup".into())
+    }
+}
+
 // ---- source resolution, cache and folder paging ----------------------------------------------
 
 fn addon_fingerprint_key(shim: &Shim) -> String {
@@ -1799,7 +2157,7 @@ pub fn collection_folder_row(collection: &Collection, folder: &CollectionFolder)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shim_backend::{Backend, CatalogInfo, CollectionAddonPage, Fetch};
+    use crate::shim_backend::{Backend, CatalogInfo, CollectionAddonPage, CollectionCatalogInfo, Fetch};
     use crate::shim_core::Config;
     use crate::shim_http::Request;
     use plx_stremio::collections::{Collection, CollectionFolder, CollectionSource, AddonSource, TileShape, ViewMode};
@@ -1947,6 +2305,7 @@ mod tests {
     #[derive(Default)]
     struct TestBackend {
         catalogs: Vec<CatalogInfo>,
+        editor_catalogs: Vec<CollectionCatalogInfo>,
         pages: Mutex<HashMap<(String, u32), Result<Vec<MetaPreview>, String>>>,
         labels: Mutex<HashMap<String, String>>,
         calls: AtomicUsize,
@@ -2011,6 +2370,9 @@ mod tests {
                 addon_name: "Test Addon".into(),
                 catalog_name: self.labels.lock().unwrap().get(&key).cloned(),
             })
+        }
+        fn collection_addon_catalogs(&self) -> Vec<CollectionCatalogInfo> {
+            self.editor_catalogs.clone()
         }
         fn search(&self, _query: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> {
             Vec::new()
@@ -3036,4 +3398,342 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    fn manager_doc(id: &str, title: &str) -> Value {
+        json!({
+            "id": id,
+            "title": title,
+            "viewMode": "TABBED_GRID",
+            "futureField": {"kept": true},
+            "folders": [{
+                "id": "f1",
+                "title": "Folder",
+                "tileShape": "SQUARE",
+                "sources": [{
+                    "provider": "addon",
+                    "addonId": "aio-metadata",
+                    "type": "movie",
+                    "catalogId": "tmdb.top"
+                }]
+            }]
+        })
+    }
+
+    #[test]
+    fn manager_crud_validates_preserves_unknown_fields_and_lists_catalogs() {
+        let mut backend = TestBackend::new(Vec::new());
+        backend.editor_catalogs.push(CollectionCatalogInfo {
+            addon_id: "aio-metadata".into(),
+            addon_name: "AIOMetadata".into(),
+            addon_base_url: "https://aio.example/manifest.json".into(),
+            type_: "movie".into(),
+            catalog_id: "tmdb.top".into(),
+            catalog_name: "Top".into(),
+            genres: vec!["Action".into()],
+        });
+        let (shim, dir, store) = test_shim(Arc::new(backend), "manager-crud");
+
+        let first = manager_snapshot(&shim);
+        assert_eq!(first["profile"], 1);
+        assert_eq!(first["collections"], json!([]));
+        assert_eq!(first["pendingPush"], false);
+        assert_eq!(first["catalogs"].as_array().unwrap().len(), 1);
+        assert_eq!(first["catalogs"][0]["addonId"], "aio-metadata");
+        assert_eq!(first["catalogs"][0]["catalogId"], "tmdb.top");
+        assert_eq!(first["catalogs"][0]["genres"], json!(["Action"]));
+
+        assert!(manager_save(&shim, None, manager_doc("c1", "")).unwrap_err().contains("missing a title"));
+        assert_eq!(collections_for_profile(&shim, 1).len(), 0, "a rejected save leaves the document alone");
+
+        manager_save(&shim, None, manager_doc("c1", "First")).expect("save first");
+        let snapshot = manager_snapshot(&shim);
+        assert_eq!(snapshot["collections"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["collections"][0]["id"], "c1");
+        assert_eq!(snapshot["collections"][0]["futureField"], json!({"kept": true}));
+        assert_eq!(snapshot["pendingPush"], true);
+        assert!(read_outbox(&store, 1).is_some_and(|record| record.pending));
+
+        assert!(manager_save(&shim, None, manager_doc("c1", "Duplicate"))
+            .unwrap_err()
+            .contains("already in use"));
+        manager_save(&shim, None, manager_doc("c2", "Second")).expect("save second");
+        manager_reorder(&shim, 0, 1).expect("reorder");
+        let ids: Vec<String> = collections_for_profile(&shim, 1)
+            .into_iter()
+            .map(|collection| collection.id)
+            .collect();
+        assert_eq!(ids, vec!["c2".to_string(), "c1".to_string()]);
+
+        let mut edited = manager_doc("c1", "Edited");
+        edited["newerClientField"] = json!(7);
+        manager_save(&shim, Some(1), edited).expect("save edit");
+        let loaded = load_collections(&store, 1).unwrap().unwrap();
+        assert_eq!(loaded[1].title, "Edited");
+        assert_eq!(loaded[1].extra["newerClientField"], json!(7));
+        assert_eq!(loaded[1].extra["futureField"], json!({"kept": true}));
+
+        manager_delete(&shim, 0).expect("delete first");
+        assert_eq!(collections_for_profile(&shim, 1).len(), 1);
+        assert!(manager_delete(&shim, 9).unwrap_err().contains("Collection not found"));
+
+        manager_import_json(&shim, r#"[
+            {"id":"i1","title":"Import One","folders":[]},
+            {"id":"i2","title":"Import Two","folders":[]}
+        ]"#)
+        .expect("import json");
+        assert_eq!(collections_for_profile(&shim, 1).len(), 2);
+        assert!(manager_import_json(&shim, "[]").unwrap_err().contains("at least one"));
+        assert!(manager_import_json(&shim, r#"[{"id":"x","title":"X","folders":[{"id":"f","title":"F","sources":[{"provider":"tmdb"}]}]}]"#)
+            .unwrap_err()
+            .contains("Source 1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editor_lookups_resolve_tmdb_and_trakt_picker_rows() {
+        let (base, seen) = tmdb_test_server(|target| {
+            let path = target.split('?').next().unwrap_or("");
+            match path {
+                "/3/search/company" => json!({"results": [{"id": 420, "name": "Warner", "logo_path": "/l.png"}]}),
+                "/3/search/collection" => json!({"results": [{"id": 10, "name": "Matrix Collection", "poster_path": "/c.png"}]}),
+                "/3/search/keyword" => json!({"results": [{"id": 99, "name": "space"}]}),
+                "/3/search/person" => json!({"results": [{"id": 638, "name": "Nolan", "profile_path": "/p.jpg"}]}),
+                "/3/genre/movie/list" => json!({"genres": [{"id": 28, "name": "Action"}]}),
+                "/3/list/123" => json!({"id": 123, "name": "Fixture List", "page": 1, "total_pages": 1, "items": []}),
+                "/3/collection/10" => json!({"id": 10, "name": "Matrix Collection", "poster_path": "/c.png", "parts": []}),
+                "/3/person/638" => json!({"id": 638, "name": "Nolan", "profile_path": "/p.jpg"}),
+                "/3/company/420" => json!({"id": 420, "name": "Warner", "logo_path": "/l.png"}),
+                "/3/network/213" => json!({"id": 213, "name": "HBO", "logo_path": "/n.png"}),
+                _ => json!({"results": []}),
+            }
+        });
+        let tmdb = TmdbClient::with_endpoint("key", &base);
+        let rows = tmdb_lookup_with(&tmdb, "en", "tmdb:search:person", "nolan").unwrap();
+        assert_eq!(rows[0]["id"], "638");
+        assert_eq!(rows[0]["title"], "Nolan");
+        assert!(rows[0]["imageUrl"].as_str().unwrap().ends_with("/w185/p.jpg"), "{rows:?}");
+        let rows = tmdb_lookup_with(&tmdb, "en", "tmdb:search:collection", "matrix").unwrap();
+        assert_eq!(rows[0]["id"], "10");
+        assert_eq!(rows[0]["subtitle"], "TMDB collection");
+        let rows = tmdb_lookup_with(&tmdb, "en", "tmdb:search:company", "warner").unwrap();
+        assert_eq!(rows[0]["title"], "Warner");
+        let rows = tmdb_lookup_with(&tmdb, "en", "tmdb:search:keyword", "space").unwrap();
+        assert_eq!(rows[0]["id"], "99");
+        let rows = tmdb_lookup_with(&tmdb, "en", "tmdb:genres:movie", "").unwrap();
+        assert_eq!(rows[0]["title"], "Action");
+        let rows = tmdb_lookup_with(&tmdb, "en", "tmdb:import:COLLECTION", "https://www.themoviedb.org/collection/10").unwrap();
+        assert_eq!(rows[0]["title"], "Matrix Collection");
+        assert_eq!(rows[0]["subtitle"], "TMDB collection");
+        let rows = tmdb_lookup_with(&tmdb, "en", "tmdb:import:LIST", "123").unwrap();
+        assert_eq!(rows[0]["title"], "Fixture List");
+        let rows = tmdb_lookup_with(&tmdb, "en", "tmdb:import:PERSON", "638").unwrap();
+        assert_eq!(rows[0]["subtitle"], "TMDB person");
+        let rows = tmdb_lookup_with(&tmdb, "en", "tmdb:import:COMPANY", "420").unwrap();
+        assert_eq!(rows[0]["subtitle"], "TMDB company");
+        let rows = tmdb_lookup_with(&tmdb, "en", "tmdb:import:NETWORK", "213").unwrap();
+        assert_eq!(rows[0]["subtitle"], "TMDB network");
+        assert!(tmdb_lookup_with(&tmdb, "en", "tmdb:import:DISCOVER", "1").unwrap_err().contains("Discover"));
+        assert!(tmdb_lookup_with(&tmdb, "en", "tmdb:import:LIST", "not-an-id").unwrap_err().contains("Enter a TMDB ID"));
+        assert!(seen.lock().unwrap().iter().any(|path| path.starts_with("/3/search/person?") && path.contains("query=nolan")));
+
+        // Trakt picker rows over a loopback public-list server.
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind Trakt fixture");
+        let port = listener.local_addr().expect("fixture address").port();
+        let _ = plx_net::net::global_init();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut chunk) else { break };
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let target = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
+                let path = target.split('?').next().unwrap_or("");
+                let body = match path {
+                    "/lists/trending" => json!([{"like_count": 3, "list": {"name": "Trending List", "ids": {"trakt": 77}, "user": {"username": "nuvio"}, "images": {"posters": ["media.trakt.tv/p.jpg"]}}}]),
+                    "/lists/popular" => json!([{"list": {"name": "Popular List", "ids": {"trakt": 79}}}]),
+                    "/search/list" => json!([{"type": "list", "list": {"name": "Search List", "ids": {"trakt": 88}}}]),
+                    "/lists/77" => json!({"name": "Imported List", "ids": {"trakt": 77}, "images": {"posters": ["media.trakt.tv/p2.jpg"]}}),
+                    _ => json!({"error": "not found"}),
+                };
+                let bytes = serde_json::to_vec(&body).unwrap();
+                let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&bytes);
+                let _ = stream.flush();
+            }
+        });
+        let trakt = TraktClient::with_endpoint("test-key", &format!("http://127.0.0.1:{port}"));
+        let rows = trakt_lookup_with(&trakt, "trakt:trending", "").unwrap();
+        assert_eq!(rows[0]["id"], "77");
+        assert_eq!(rows[0]["title"], "Trending List");
+        assert_eq!(rows[0]["imageUrl"], "https://media.trakt.tv/p.jpg");
+        let rows = trakt_lookup_with(&trakt, "trakt:popular", "").unwrap();
+        assert_eq!(rows[0]["title"], "Popular List");
+        let rows = trakt_lookup_with(&trakt, "trakt:search", "sci-fi").unwrap();
+        assert_eq!(rows[0]["id"], "88");
+        let rows = trakt_lookup_with(&trakt, "trakt:import", "https://trakt.tv/lists/77").unwrap();
+        assert_eq!(rows[0]["id"], "77");
+        assert_eq!(rows[0]["title"], "Imported List");
+        assert_eq!(rows.len(), 1);
+        assert!(trakt_lookup_with(&trakt, "trakt:bogus", "").is_err());
+    }
+
+    fn rpc_test_server() -> (String, Arc<Mutex<Value>>, Arc<Mutex<Vec<(String, Value)>>>, Arc<std::sync::atomic::AtomicBool>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind RPC fixture");
+        let port = listener.local_addr().expect("fixture address").port();
+        let remote = Arc::new(Mutex::new(Value::Array(Vec::new())));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let fail_push = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (remote_t, seen_t, fail_t) = (Arc::clone(&remote), Arc::clone(&seen), Arc::clone(&fail_push));
+        let _ = plx_net::net::global_init();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    if let Some(index) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break index + 4;
+                    }
+                    let Ok(n) = stream.read(&mut chunk) else { break 0 };
+                    if n == 0 { break 0; }
+                    buf.extend_from_slice(&chunk[..n]);
+                };
+                if header_end == 0 { continue; }
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let content_length = head.lines()
+                    .find_map(|line| line.strip_prefix("content-length: ").or_else(|| line.strip_prefix("Content-Length: ")))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_length {
+                    let Ok(n) = stream.read(&mut chunk) else { break };
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body = serde_json::from_slice::<Value>(&buf[header_end..header_end + content_length.min(buf.len().saturating_sub(header_end))]).unwrap_or(Value::Null);
+                let path = head.lines().next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or("").to_string();
+                seen_t.lock().unwrap_or_else(|e| e.into_inner()).push((path.clone(), body.clone()));
+                let (status, payload) = if path == "/rest/v1/rpc/sync_pull_collections" {
+                    let remote_value = remote_t.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    (200, json!([{"collections_json": remote_value}]))
+                } else if path == "/rest/v1/rpc/sync_push_collections" {
+                    if fail_t.load(std::sync::atomic::Ordering::SeqCst) {
+                        (503, json!({"error": "fixture"}))
+                    } else {
+                        let collections = body.get("p_collections_json").cloned().unwrap_or(json!([]));
+                        *remote_t.lock().unwrap_or_else(|e| e.into_inner()) = collections;
+                        (200, json!([]))
+                    }
+                } else {
+                    (404, json!({"error": "not found"}))
+                };
+                let bytes = serde_json::to_vec(&payload).unwrap();
+                let reason = if status == 200 { "OK" } else { "Service Unavailable" };
+                let header = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&bytes);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), remote, seen, fail_push)
+    }
+
+    #[test]
+    fn mock_account_push_and_pull_respect_outbox_and_durable_state() {
+        let (base, remote, seen, fail_push) = rpc_test_server();
+        plx_stremio::nuvio::configure(plx_stremio::nuvio::Config {
+            backend_url: base,
+            fallback_url: String::new(),
+            publishable_key: "test-key".into(),
+            ..Default::default()
+        });
+        let backend = Arc::new(TestBackend::new(Vec::new()));
+        let dir = scratch("mock-sync");
+        let store = Store::open_at(&dir.join("shim/nuvio.redb")).expect("store");
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() + 3600;
+        store
+            .put(
+                Table::AccountSession,
+                "session",
+                &serde_json::to_vec(&json!({
+                    "access_token": "test-access",
+                    "refresh_token": "test-refresh",
+                    "user_id": "test-user",
+                    "expires_at_unix": expires,
+                    "profile_id": "1",
+                    "preferences": {}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let shim = Arc::new(Shim::new(
+            backend as Arc<dyn Backend>,
+            Config { store: Some(store.clone()), ..Default::default() },
+        ));
+
+        // A local edit queues the durable outbox; a pull while it is pending is refused and
+        // leaves the pending local document untouched.
+        let local = manager_doc("local", "Local");
+        manager_save(&shim, None, local.clone()).expect("local save");
+        let remote_doc = manager_doc("remote", "Remote");
+        *remote.lock().unwrap() = json!([remote_doc.clone()]);
+        assert!(!pull_profile(&shim, 1, true), "a pending outbox blocks a remote pull");
+        assert_eq!(collections_for_profile(&shim, 1)[0].id, "local");
+        assert!(!seen.lock().unwrap().iter().any(|(path, _)| path == "/rest/v1/rpc/sync_pull_collections"));
+
+        // A failed push records backoff and keeps the dirty document; the next drain pushes the
+        // full array with the legacy catalogSources projection and clears the outbox.
+        fail_push.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!do_push(&shim, 1));
+        let failed = read_outbox(&store, 1).expect("outbox after failure");
+        assert!(failed.pending);
+        assert_eq!(failed.attempts, 1);
+        assert!(failed.next_attempt_ms > 0);
+        let saved_local = manager_snapshot(&shim)["collections"][0].clone();
+        assert_eq!(saved_local["id"], "local");
+        fail_push.store(false, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut record = read_outbox(&store, 1).unwrap();
+            record.next_attempt_ms = 0;
+            write_outbox(&store, 1, &record).unwrap();
+        }
+        assert!(drain_outbox(&shim, 1), "the retry lands");
+        assert!(read_outbox(&store, 1).is_none(), "a successful push clears the outbox");
+        let pushed = seen.lock().unwrap().iter().find_map(|(path, body)| {
+            (path == "/rest/v1/rpc/sync_push_collections").then_some(body.clone())
+        }).expect("push request");
+        assert_eq!(pushed["p_profile_id"], 1);
+        assert_eq!(pushed["p_collections_json"][0]["id"], "local");
+        assert_eq!(
+            pushed["p_collections_json"][0]["folders"][0]["catalogSources"][0]["catalogId"],
+            "tmdb.top"
+        );
+
+        // A remote change lands on the next pull and is persisted to the durable row.
+        *remote.lock().unwrap() = json!([remote_doc.clone()]);
+        write_pull_stamp(Some(&store), 1, 0);
+        assert!(pull_profile(&shim, 1, true), "pull applies when the outbox is clean");
+        assert_eq!(collections_for_profile(&shim, 1)[0].id, "remote");
+        assert_eq!(load_collections(&store, 1).unwrap().unwrap()[0].id, "remote");
+        // Empty remote never wipes a non-empty local document.
+        *remote.lock().unwrap() = json!([]);
+        write_pull_stamp(Some(&store), 1, 0);
+        assert!(!pull_profile(&shim, 1, true));
+        assert_eq!(collections_for_profile(&shim, 1)[0].id, "remote");
+
+        plx_stremio::nuvio::configure(plx_stremio::nuvio::Config::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

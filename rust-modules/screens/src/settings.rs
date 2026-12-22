@@ -517,6 +517,8 @@ fn mount_page(
         SettingsPage::NuvioProfiles => Box::new(nuvio_profiles::ProfilesPage::new(entry, &cx.views.inputs)),
         // Fork Nuvio: the avatar choice list pushed from the profiles page.
         SettingsPage::NuvioAvatarPicker(slot) => Box::new(nuvio_profiles::AvatarPickerPage::new(entry, slot, &cx.views.inputs)),
+        // Fork Nuvio: collections manager/editor.
+        SettingsPage::NuvioCollections => Box::new(nuvio_collections::Page::new(entry)),
         page @ (SettingsPage::HudGallery | SettingsPage::HudDetail(..) | SettingsPage::HudAbout(..) | SettingsPage::HudPreview(..)) =>
             Box::new(super::hud_settings::HudPage::at(entry, page)),
     }
@@ -1114,6 +1116,8 @@ enum RootId {
     HomeCatalogues,
     // Fork Nuvio: the Profiles root row opens the Nuvio profile manager.
     NuvioProfiles,
+    // Fork Nuvio: the Collections root row opens the Nuvio collections manager.
+    NuvioCollections,
     Legal,
     About,
 }
@@ -1143,6 +1147,8 @@ impl FormId for RootId {
             RootId::NuvioProfiles => 21,
             // Fork Nuvio: another forward key, past the Profiles row.
             RootId::HomeCatalogues => 22,
+            // Fork Nuvio: collections manager/editor root row.
+            RootId::NuvioCollections => 23,
             // the base; `root_form` adds the position (`item_keyed`)
             RootId::Plaintext(_) => PLAINTEXT_KEY_BASE,
         })
@@ -1165,6 +1171,8 @@ impl FormId for RootId {
             RootId::Addons => "addons",
             RootId::HomeCatalogues => "home_catalogues",
             RootId::NuvioProfiles => "nuvio_profiles",
+            // Fork Nuvio: collections manager/editor root row's accessibility id.
+            RootId::NuvioCollections => "nuvio_collections",
             RootId::Legal => "legal",
             RootId::About => "about",
         })
@@ -1349,6 +1357,8 @@ fn sentence_for(id: Option<&RootId>) -> Cow<'static, str> {
         // Fork Nuvio: "Change profile" alone did not say what the page offers. The fork-owned
         // sentence names add, rename, lock and switch without naming a Plex account.
         Some(RootId::NuvioProfiles) => Cow::Borrowed(msg::nuvio_profiles_detail()),
+        // Fork Nuvio: the Collections row's followed sentence.
+        Some(RootId::NuvioCollections) => Cow::Borrowed(msg::nuvio_collections_detail()),
         Some(RootId::Legal) => Cow::Borrowed(msg::settings_legal_detail()),
         Some(RootId::About) => Cow::Borrowed(msg::settings_about_detail()),
         Some(RootId::Plaintext(_)) | None => Cow::Borrowed(msg::settings_root_copy()),
@@ -1450,6 +1460,15 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
             Action::Door,
             Row::new(plx_os::i18n::msg::settings_addons_title()).chevron(true),
         );
+    // Fork Nuvio: Nuvio collections manager/editor is always reachable (local per-profile
+    // documents work even while signed out, so the row is not gated on the account).
+    let collections = FormSection::new("")
+        .item(
+            RootId::NuvioCollections,
+            RowKind::Nav(SettingsPage::NuvioCollections),
+            Action::Door,
+            Row::new(plx_os::i18n::msg::nuvio_collections_title()).chevron(true),
+        );
     let system = FormSection::new(plx_os::i18n::msg::settings_system_section())
         .item(
             RootId::Language,
@@ -1541,6 +1560,8 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
         .section(libraries)
         .section(playback)
         .section(addons)
+        // Fork Nuvio: the Collections manager/editor row.
+        .section(collections)
         .section(system)
         .section(plaintext)
         .section(support)
@@ -2014,6 +2035,9 @@ mod home_catalogues;
 // fork-owned page keeps every account call behind the registered control, like Addons does.
 #[path = "settings_nuvio_profiles.rs"]
 mod nuvio_profiles;
+// Fork Nuvio: settings > collections manager/editor.
+#[path = "settings_nuvio_collections.rs"]
+mod nuvio_collections;
 #[cfg(test)]
 #[path = "settings_v2_tests.rs"]
 mod v2_tests;

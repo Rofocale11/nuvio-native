@@ -252,16 +252,19 @@ plane or device frame rate.
 - `Makefile` — `sim-nuvio` / `sim-nuvio-linux` targets (fork-marked). `make check-scenes` is
   fork-owned and drives the `--gate` subset of `tests/nuvio-fork-scenes.json`.
 - `/tmp/plxnative-nuviocollections[=<path-or-json>]` — devtriggers-only seed for the stored
-  collection-folder scenes (`fork-collections-folder`, `fork-collections-rows`,
+  collection scenes (`fork-collections-folder`, `fork-collections-rows`,
   `fork-collections-item-detail`, `fork-collections-focus-art`, `fork-collections-tmdb`,
-  `fork-collections-tmdb-detail`, `fork-collections-trakt`, `fork-collections-trakt-detail`):
+  `fork-collections-tmdb-detail`, `fork-collections-trakt`, `fork-collections-trakt-detail`,
+  `fork-collections-manager`, `fork-collections-editor`):
   the value is a JSON collection array or `{"collections":[…]}`,
   either inline or a file path. It saves through the ordinary profile-local path and logs
   `nuvio: dev collections seeded N collection(s)`; the tracked fixtures are
   `tests/fixtures/nuvio-collections-sim.json`, the TMDB-only
   `tests/fixtures/nuvio-collections-tmdb-sim.json` (driven by the local TMDB fixture, including
   NETWORK/DISCOVER sources) and `tests/fixtures/nuvio-collections-trakt-sim.json` (driven by the
-  local Trakt fixture). Synthetic boots have no account, so nothing pushes.
+  local Trakt fixture). Synthetic boots have no account, so nothing pushes. The manager/editor
+  scenes pair the seed with `--trigger settings=collections`, the `settings_boot_page` target
+  for Settings > Collections.
 - `/tmp/plxnative-nuvioaccount[=<name>]` — the seed that makes a per-profile Settings scene
   possible: a sealed boot has no account, and Playback's rows are the seated profile's own picks,
   so without a seat the page is read-only and the Audio Conversion picker cannot open. The seed is

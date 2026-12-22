@@ -874,6 +874,22 @@ impl TmdbClient {
         Ok(page.results)
     }
 
+    /// `/search/person?query&language&page=1&include_adult=false` — editor person picker.
+    pub fn search_people(&self, query: &str, language: &str) -> Result<Vec<TmdbPerson>> {
+        let mut params = Vec::new();
+        crate::collections::push_tmdb_text(&mut params, "query", query);
+        crate::collections::push_tmdb_text(
+            &mut params,
+            "language",
+            &crate::collections::normalize_tmdb_language(language),
+        );
+        crate::collections::push_tmdb_text(&mut params, "page", "1");
+        crate::collections::push_tmdb_text(&mut params, "include_adult", "false");
+        let page: TmdbSearchPage<TmdbPerson> =
+            self.get(&crate::collections::tmdb_path_with_query("/search/person", &params))?;
+        Ok(page.results)
+    }
+
     /// `/search/keyword?query&page=1` — editor keyword picker.
     pub fn search_keywords(&self, query: &str) -> Result<Vec<TmdbKeywordResult>> {
         let mut params = Vec::new();
@@ -1180,6 +1196,8 @@ mod tests {
                     serde_json::json!({"results": [{"id": 10, "name": "Collection", "poster_path": "/poster.png", "backdrop_path": "/backdrop.png"}]})
                 } else if target.starts_with("/3/search/keyword") {
                     serde_json::json!({"results": [{"id": 99, "name": "space"}]})
+                } else if target.starts_with("/3/search/person") {
+                    serde_json::json!({"results": [{"id": 638, "name": "Person", "profile_path": "/p.jpg"}]})
                 } else if target.starts_with("/3/genre/") {
                     serde_json::json!({"genres": [{"id": 18, "name": "Drama"}]})
                 } else if target.starts_with("/3/company/") {
@@ -1209,6 +1227,9 @@ mod tests {
         assert_eq!(collections[0].id, 10);
         let keywords = c.search_keywords("space").unwrap();
         assert_eq!(keywords[0].id, 99);
+        let people = c.search_people(" nolan ", "it_it").unwrap();
+        assert_eq!(people[0].id, 638);
+        assert_eq!(people[0].name, "Person");
         let genres = c.genres(crate::collections::MediaType::Tv, "it_it").unwrap();
         assert_eq!(genres[0].name, "Drama");
         assert_eq!(c.company_details(420).unwrap().name.as_deref(), Some("Company"));
@@ -1234,6 +1255,10 @@ mod tests {
         let keyword_req = request("/3/search/keyword?");
         assert!(keyword_req.contains("query=space"), "{keyword_req}");
         assert!(keyword_req.contains("page=1"), "{keyword_req}");
+        let person_search_req = request("/3/search/person?");
+        assert!(person_search_req.contains("query=nolan"), "{person_search_req}");
+        assert!(person_search_req.contains("language=it-IT"), "{person_search_req}");
+        assert!(person_search_req.contains("include_adult=false"), "{person_search_req}");
         let genre_req = request("/3/genre/tv/list?");
         assert!(genre_req.contains("language=it-IT"), "{genre_req}");
         assert!(request("/3/company/420?").contains("api_key=key"));

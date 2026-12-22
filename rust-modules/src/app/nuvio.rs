@@ -515,6 +515,9 @@ pub(crate) fn boot() {
         // changes the collection rows (the shim owns no plx_plex control).
         handle.shim.set_collections_changed_hook(std::sync::Arc::new(|| {
             crate::app::nuvio_addons::refresh_collections();
+            // The Settings > Collections manager/editor keeps its own cached snapshot (draft-safe):
+            // a local edit or remote pull republishes it so an open editor sees the error/refresh.
+            plx_plex::plex::nuvio_collections::refresh();
         }));
     }
     // Settings > Profiles reaches the shim through this seam, the same way
@@ -546,6 +549,9 @@ pub(crate) fn boot() {
         // Fill the settings snapshot on a worker; a screen must never do this HTTP itself.
         plx_plex::plex::nuvio_profiles::refresh();
     }
+    // Settings > Collections (manager/editor) reaches the shim through the registered control.
+    // It works on synthetic boots too (local-only edits, never pushed; save_local checks it).
+    crate::app::nuvio_collections::register(handle.shim.clone());
     // The `plxnative-nuviocollections` trigger seeds synthetic collections for host-loop
     // folder-page scenes on a sealed boot; absent in shipping builds.
     #[cfg(feature = "devtriggers")]

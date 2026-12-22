@@ -43,8 +43,9 @@ fn the_root_is_four_groups_of_rows_without_sub_lines() {
         RootId::HomeCatalogues,
         RootId::UnderPosters,
         RootId::Playback, RootId::AudioSubtitles,
-        // Fork Nuvio: the Addons row sits between Playback and System.
+        // Fork Nuvio: the Addons row sits between Playback and System; Collections follows it.
         RootId::Addons,
+        RootId::NuvioCollections,
         RootId::Language, RootId::AutoSignIn, RootId::DetailAutoplay,
         RootId::Privacy, RootId::Diagnostics, RootId::Legal, RootId::About,
     ]);
@@ -63,7 +64,8 @@ fn the_root_is_four_groups_of_rows_without_sub_lines() {
 #[test]
 fn the_signed_out_root_drops_every_signed_in_row() {
     assert_eq!(ids(&inputs(false)), vec![
-        RootId::Playback, RootId::Language,
+        // Fork Nuvio: Collections is local-only and stays on the signed-out root.
+        RootId::Playback, RootId::NuvioCollections, RootId::Language,
         RootId::Privacy, RootId::Diagnostics, RootId::Legal, RootId::About,
     ]);
     assert!(!ids(&inputs(true)).contains(&RootId::AutoSignIn), "one profile skips the picker already");
@@ -74,10 +76,11 @@ fn the_signed_out_root_drops_every_signed_in_row() {
 /// metrics, in the Settings layout's own table frame), and how far it may drift before this test
 /// says the row heights or the section break moved. It is a pin of our geometry, not a number
 /// read off the board.
-// Fork Nuvio: the Addons, Home catalogues and Nuvio Profiles rows each added one 60px pitch to
-// the longest root; hiding Favorite libraries and Library order removes two pitches and the new
-// Account section header adds its own height (550 -> 496, measured with the real table builder).
-const ALL_ROWS_SCROLL: f32 = 496.0;
+// Fork Nuvio: the Addons, Home catalogues, Nuvio Profiles and Collections rows each added one
+// 60px pitch to the longest root; hiding Favorite libraries and Library order removes two pitches
+// and the new Account/Collections section headers add their own height (550 -> 582, measured
+// with the real table builder).
+const ALL_ROWS_SCROLL: f32 = 582.0;
 const ALL_ROWS_SCROLL_TOLERANCE: f32 = 6.0;
 
 /// Sv2s-R2: every conditional row at once is the board's longest root, and it scrolls.
@@ -174,8 +177,9 @@ fn every_followed_sentence_fits_five_lines_in_every_language() {
         let frame = layout.narrative_copy_frame(false, msg::settings_title(), layout.action.y, &ShippedMeasure);
         // `Header::paint` hangs the sentence its CSS box's cap drop (~7px) below the frame's top
         let drop = layout.copy_cap_drop(&ShippedMeasure);
+        // Fork Nuvio: Collections' followed sentence joins the fit check.
         let mut all: Vec<RootId> = vec![RootId::Favourites, RootId::LibraryOrder, RootId::UnderPosters, RootId::Playback, RootId::AudioSubtitles,
-            RootId::Addons, RootId::Language, RootId::AutoSignIn, RootId::DetailAutoplay, RootId::Resolution, RootId::Privacy,
+            RootId::Addons, RootId::NuvioCollections, RootId::Language, RootId::AutoSignIn, RootId::DetailAutoplay, RootId::Resolution, RootId::Privacy,
             RootId::Diagnostics, RootId::Legal, RootId::About];
         all.push(RootId::Plaintext(ServerMachineId("m".into())));
         for id in all {
@@ -319,7 +323,8 @@ fn the_root_asks_for_posters_while_under_posters_has_focus_until_each_kind_is_an
 #[test]
 fn the_root_and_diagnostics_rows_name_themselves_with_distinct_ids() {
     let root = [
-        RootId::Favourites, RootId::LibraryOrder, RootId::UnderPosters, RootId::Playback, RootId::AudioSubtitles, RootId::Addons, RootId::Language,
+        // Fork Nuvio: Collections joins the distinct-id census.
+        RootId::Favourites, RootId::LibraryOrder, RootId::UnderPosters, RootId::Playback, RootId::AudioSubtitles, RootId::Addons, RootId::NuvioCollections, RootId::Language,
         RootId::AutoSignIn, RootId::DetailAutoplay, RootId::Resolution, RootId::Privacy, RootId::Diagnostics,
         RootId::Legal, RootId::About,
     ];

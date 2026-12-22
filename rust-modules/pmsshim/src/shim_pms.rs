@@ -5458,6 +5458,54 @@ impl Shim {
         crate::shim_collections::forget_profile(self, profile);
     }
 
+    /// Manager/editor snapshot: canonical active-profile collections, sync state and addon catalog
+    /// inventory, as one JSON object for the app control seam.
+    pub fn collections_manager_snapshot(&self) -> serde_json::Value {
+        crate::shim_collections::manager_snapshot(self)
+    }
+
+    /// Save one edited/new collection (raw JSON) with validation and durable write verification.
+    pub fn collections_manager_save(
+        self: &Arc<Self>,
+        index: Option<usize>,
+        value: serde_json::Value,
+    ) -> Result<(), String> {
+        crate::shim_collections::manager_save(self, index, value)
+    }
+
+    pub fn collections_manager_delete(self: &Arc<Self>, index: usize) -> Result<(), String> {
+        crate::shim_collections::manager_delete(self, index)
+    }
+
+    pub fn collections_manager_reorder(
+        self: &Arc<Self>,
+        from: usize,
+        to: usize,
+    ) -> Result<(), String> {
+        crate::shim_collections::manager_reorder(self, from, to)
+    }
+
+    pub fn collections_manager_import_json(
+        self: &Arc<Self>,
+        json: &str,
+    ) -> Result<(), String> {
+        crate::shim_collections::manager_import_json(self, json)
+    }
+
+    /// Opening the editor: replay a due outbox op and force a fresh pull on the caller's worker.
+    pub fn collections_manager_edit_open(self: &Arc<Self>) {
+        crate::shim_collections::edit_open(self);
+    }
+
+    /// TMDB/Trakt editor search/import lookup (runs on the control worker).
+    pub fn collections_manager_lookup(
+        &self,
+        kind: &str,
+        query: &str,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        crate::shim_collections::editor_lookup(self, kind, query)
+    }
+
     /// The ordinary PMS preview rows for resolved folder items, in input order. A TMDB
     /// `tmdb:<id>` item gets its synthetic TMDB movie/show ratingKey so opening it is the ordinary
     /// synthetic Detail page and Play resolves through the installed addons; everything else is

@@ -1616,3 +1616,42 @@ drive the resolver on loopback; recorded anonymous Trakt responses back the unit
   `fork-collections-trakt-detail` (`local_trakt: true`, `local_tmdb: true` for the detail key).
 - No non-commentable tracked-file edits (the client id stays in the gitignored local env; no value
   appears in tracked files or fixtures).
+
+## Post-merge fork work: Nuvio collection manager/editor (slice 8)
+
+Fork work layered on the merge (design `docs/nuvio/COLLECTIONS.md`): the Settings > Collections
+manager/editor and its control seam. A fork-owned control module (`plx_plex::plex::nuvio_collections`)
+owns the cached snapshot, isolated editor draft, picker lookup cache, write sequence outcomes and
+export projection; the app registers a control over the shim's new manager/editor methods; the
+settings screen (`screens/src/settings_nuvio_collections.rs`) covers manager CRUD, collection/
+folder/source fields, addon/TMDB/Trakt pickers, strict JSON import/export and stale-lookup reset.
+The shim adds manager snapshot/save/delete/reorder/import, edit-open fresh pull and TMDB/Trakt
+metadata lookups (including TMDB person search), with strict import validation (non-empty array,
+required fields, shapes, index-named errors, unknown-field preservation) in `plx_stremio::collections`.
+No real-account writes are in tests; push/pull/outbox/backoff run against a loopback mock account.
+
+- Fork-only files (no `Fork Nuvio:` marker): `rust-modules/plex/src/plex/nuvio_collections.rs`,
+  `rust-modules/screens/src/settings_nuvio_collections.rs`,
+  `rust-modules/src/app/nuvio_collections.rs`, `rust-modules/src/app/nuvio.rs`,
+  `rust-modules/stremio/src/collections.rs`, `rust-modules/stremio/src/addons_tmdb.rs`,
+  `rust-modules/pmsshim/src/shim_backend.rs`, `rust-modules/pmsshim/src/shim_collections.rs`,
+  `rust-modules/pmsshim/src/shim_pms.rs`, `nuvio-locales/brand.json` (132 `nuvio.collections.*`
+  add keys in every shipped language), `tests/nuvio-fork-scenes.json` (the manager/editor scenes),
+  `docs/nuvio/COLLECTIONS.md`, `docs/nuvio/VALIDATION.md`, `docs/nuvio/SIM-LOOP.md`.
+- Upstream-owned surfaces edited, each beside a `Fork Nuvio:` why-comment:
+  `rust-modules/plex/src/plex/mod.rs` (module declaration),
+  `rust-modules/screens/src/family.rs` (SettingsPage variant, ScreenId 128, state word/class and
+  page list), `rust-modules/screens/src/settings.rs` (mount, RootId/row/accessibility id,
+  sentence, module declaration), `rust-modules/screens/src/registry.rs` (route word, a11y arm and
+  ARMS/arm list), `rust-modules/screens/src/settings_v2_tests.rs`,
+  `rust-modules/screens/src/settings_composed_tests.rs`,
+  `rust-modules/screens/src/settings_draw_and_lifecycle_tests.rs`,
+  `rust-modules/screens/src/settings_root_navigation_tests.rs` (root row counts/navigation
+  expectations), `rust-modules/src/app/mod.rs` (control module declaration),
+  `rust-modules/src/dev/scenarios.rs` (the `collections` settings boot target),
+  `ci/plex-requests.ini` (registers the slice 4 `nuvio.rs::nuvio_collection_folder` bounded page
+  request the gate caught, classed by its `page` parameter).
+- Non-commentable upstream-owned JSON recorded here: `tests/fixtures/replay/ALPHABET.json` adds
+  the `nuvio-collections` accessibility namespace to the id grammar.
+- Host scenes added: `tests/nuvio-fork-scenes.json` adds `fork-collections-manager` and
+  `fork-collections-editor` (`settings=collections` + `nuviocollections` fixture).

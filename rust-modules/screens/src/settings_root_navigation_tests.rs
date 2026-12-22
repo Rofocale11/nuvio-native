@@ -883,7 +883,8 @@ fn a_rebuild_keeps_the_row_by_id_and_a_vanished_row_falls_to_its_neighbour() {
     assert_eq!(page.state.sel, RootId::Language.key());
 
     for (from, lands) in [
-        (RootId::AudioSubtitles, RootId::Language),
+        // Fork Nuvio: Collections now stands between Audio & subtitles and Language.
+        (RootId::AudioSubtitles, RootId::NuvioCollections),
         (RootId::DetailAutoplay, RootId::Privacy),
         (RootId::UnderPosters, RootId::Playback),
         (RootId::About, RootId::About),

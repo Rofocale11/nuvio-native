@@ -43,17 +43,19 @@ Focused host evidence for these slices (no `make check` run for the whole slice 
 
 ### Nuvio collections viewer slices (2026-12-22)
 
-Design record: `docs/nuvio/COLLECTIONS.md`. Slices 1–6 are committed on the working branch
-(slice 6 Trakt provider landed 2026-12-22 after the owner supplied the client id); slice 7 (hero
-video) is deferred by the owner and slice 8 (manager/editor) remains open. `make check` has not
-been run for the slice series.
+Design record: `docs/nuvio/COLLECTIONS.md`. Slices 1–6 and slice 8 (manager/editor) are landed
+on the working branch (slice 6 Trakt provider landed 2026-12-22 after the owner supplied the
+client id); slice 7 (hero video) is deferred by the owner and slice 9 (final parity audit) remains
+open. `make check` has not been run for the slice series.
 
 - Host scenes pass on the sealed `nuviolive` simulator (1/1 PASS each): `fork-collections-folder`,
   `fork-collections-rows`, `fork-collections-item-detail`, `fork-collections-focus-art`,
   `fork-collections-tmdb`, `fork-collections-tmdb-detail`, `fork-collections-trakt` (ROWS folder
-  movie + show Trakt sources through the local Trakt fixture) and `fork-collections-trakt-detail`
-  (Trakt `tmdb:<id>` item opens the ordinary Detail page). The Trakt scenes need `DISPLAY=:0
-  SDL_VIDEODRIVER=x11` on this host's shell (the desktop session's Xwayland display).
+  movie + show Trakt sources through the local Trakt fixture), `fork-collections-trakt-detail`
+  (Trakt `tmdb:<id>` item opens the ordinary Detail page), `fork-collections-manager` (seeded
+  manager rows) and `fork-collections-editor` (collection → folder navigation on the same page).
+  The Trakt scenes need `DISPLAY=:0 SDL_VIDEODRIVER=x11` on this host's shell (the desktop
+  session's Xwayland display).
 - Slice 5 focused unit filters: `plx_stremio collections` 16/16, `plx_stremio addons_tmdb` 15/15,
   `plx_pmsshim shim_collections` 13/13, account-prefs test 1/1; `make check-nodef` passed after
   the slice 5 Rust edits.
@@ -64,6 +66,12 @@ been run for the slice series.
   `make check-nodef` passed after the slice 6 Rust edits. No TV device claim is made for slice 6
   (the client is HTTPS JSON + image URLs, graded host-side against the recorded/locally served
   payloads).
+- Slice 8 focused tests on the final tree: `plx_plex nuvio_collections` 3/3,
+  `plx_pmsshim shim_collections` 17/17 (manager CRUD/validation, catalog inventory, TMDB/Trakt
+  loopback lookups, mock-account push/pull/outbox backoff), `plx_screens
+  settings::nuvio_collections` 9/9 (all shipped-language form fit, mode/draft/picker/refusal
+  flows) and `plx_stremio collections` strict-validator tests; `make check-nodef` passed after
+  the slice 8 Rust edits. No TV device claim is made for slice 8 (host loop + mock account only).
 - Slice 4 device evidence (debug install, release-profile
   `make FLAVOR=debug ARM_PROFILE=release deploy`; `arm_profile_guard.py --flavor debug` reports
   `release`): six 1920x1080 panel captures with `home.shelf.1.card.0` focused show the four-frame

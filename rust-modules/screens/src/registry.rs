@@ -2178,6 +2178,8 @@ pub mod word {
     pub const HOME_CATALOGUES: &str = "home-catalogues";
     // Fork Nuvio: Settings > Profiles' route/heartbeat word.
     pub const NUVIO_PROFILES: &str = "nuvio-profiles";
+    // Fork Nuvio: Settings > Collections manager/editor route/heartbeat word.
+    pub const NUVIO_COLLECTIONS: &str = "nuvio-collections";
     // Fork Nuvio: Settings > Profiles > Avatar's route/heartbeat word.
     pub const NUVIO_AVATAR_PICKER: &str = "nuvio-avatar-picker";
     pub const LIBRARY_ORDER: &str = "library-order";
@@ -4116,6 +4118,8 @@ mod a11y_coverage_tests {
                 SettingsPage::NuvioProfiles => Covered("Settings::NuvioProfiles", || surface(SettingsPage::NuvioProfiles)),
                 // Fork Nuvio: the avatar picker is mounted like any other Settings page.
                 SettingsPage::NuvioAvatarPicker(_) => Covered("Settings::NuvioAvatarPicker", || surface(SettingsPage::NuvioAvatarPicker(1))),
+                // Fork Nuvio: collections manager/editor.
+                SettingsPage::NuvioCollections => Covered("Settings::NuvioCollections", || surface(SettingsPage::NuvioCollections)),
                 SettingsPage::PlayerHud => Covered("Settings::PlayerHud", || surface(SettingsPage::PlayerHud)),
                 SettingsPage::HudGallery => Covered("Settings::HudGallery", || surface(SettingsPage::HudGallery)),
                 SettingsPage::HudDetail(_) => Covered("Settings::HudDetail", crate::hud_settings::tests::hud_detail_conforms),
@@ -4127,12 +4131,12 @@ mod a11y_coverage_tests {
     }
 
     /// How many leaf arms the combined table has: 22 flat `AppArg` arms (upstream's Live TV arm
-    /// included), 5 `ContentArg`, 26 `SettingsPage` (Fork Nuvio: + Addons, + NuvioProfiles,
-    /// + NuvioAvatarPicker, + HomeCatalogues)
+    /// included), 5 `ContentArg`, 27 `SettingsPage` (Fork Nuvio: + Addons, + NuvioProfiles,
+    /// + NuvioAvatarPicker, + HomeCatalogues, + NuvioCollections)
     /// and `FirstRunConsent`. A new arm fails [`coverage`] to compile, and then this to pass until
     /// the census below holds it too.
     // Fork Nuvio: NuvioFolder is a covered arm.
-    const ARMS: usize = 59;
+    const ARMS: usize = 60;
 
     /// **A value of every leaf arm** the table names: the registry's own page and surface censuses, plus
     /// the arms those leave out (Filmography and every Settings page).
@@ -4168,6 +4172,8 @@ mod a11y_coverage_tests {
                 SettingsPage::HomeCatalogues,
                 SettingsPage::NuvioProfiles,
                 SettingsPage::NuvioAvatarPicker(1),
+                // Fork Nuvio: collections manager/editor.
+                SettingsPage::NuvioCollections,
                 SettingsPage::PlayerHud,
                 SettingsPage::HudGallery,
                 SettingsPage::HudDetail(sha),
