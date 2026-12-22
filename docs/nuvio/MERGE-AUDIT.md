@@ -1684,3 +1684,22 @@ reissuing the request.
   plex-requests/statics/fork-file-owner lint gates, and host scenes `fork-collections-manager`,
   `fork-collections-editor`, `fork-collections-folder` and `fork-collections-rows` (1/1 PASS each);
   full audit table and evidence in `docs/nuvio/COLLECTIONS.md` §8.
+
+## Post-merge fork work: animated WebP focus art (post-audit fix)
+
+Fork work layered on the merge (design `docs/nuvio/COLLECTIONS.md` §6): the Perfect Collections
+community pack's `focusGifUrl` assets are `.webp` (39 animated loops, up to 156 frames, plus static
+stills), while slice 4 decoded only GIF. The poster worker's focus-art decoder now handles animated
+and static WebP, counts `ANMF` frames up front, raises the frame cap to 180, and stores long loops
+downscaled to fit the existing 16 MiB RGBA budget while preserving all timings.
+
+- Fork-only files (no `Fork Nuvio:` marker): `rust-modules/src/app/adapters/poster/focus_gif.rs`,
+  `rust-modules/pmsshim/src/shim_collections.rs` (comment-only wording), `docs/nuvio/COLLECTIONS.md`,
+  `docs/nuvio/FEATURE.md`, `docs/nuvio/VALIDATION.md`.
+- Upstream-owned surfaces edited, beside a `Fork Nuvio:` why-comment:
+  `ci/list-caps.ini` (`MAX_GIF_FRAMES` description 48 → 180 and the four focus-art cap reasons
+  updated for GIF/WebP and adaptive stored resolution; no cap key added or removed).
+- No Cargo.toml/Cargo.lock change: WebP animation uses the existing `image` `webp` feature.
+- Host evidence (no new TV claim): `plxnative-modules` `focus_gif` 7/7, `make check-nodef`,
+  `cargo check -p plxnative-modules --features devtriggers`, localization/list-caps/module-layer/
+  statics/deps/fork-file-owner gates; details in `docs/nuvio/COLLECTIONS.md` §8.

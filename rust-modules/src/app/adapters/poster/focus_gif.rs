@@ -1,13 +1,14 @@
-//! The bounded animated-GIF decoder and per-focus cache behind folder cards.
+//! The bounded animated focus-art decoder (GIF and WebP) and per-focus cache behind folder cards.
 //!
 //! The poster workers own all decoding (never the frame thread). A focused folder card asks the
-//! poster source for its GIF metadata once; a worker fetches and decodes the GIF under explicit
-//! caps into [`GifData`], and the card then requests only the frame visible now (plus the next one
-//! to warm it). Losing focus releases the entry and the source frees its frame textures.
+//! poster source for its focus-art metadata once; a worker fetches and decodes the GIF or WebP
+//! under explicit caps into [`GifData`], and the card then requests only the frame visible now
+//! (plus the next one to warm it). Losing focus releases the entry and the source frees its frame
+//! textures.
 //!
 //! Caps are deliberately conservative for the 32-bit TV: dimensions, frame count, total RGBA
-//! bytes and total duration are all bounded, and any over-limit GIF is refused whole (the card
-//! keeps its static cover). The caps are classified in `ci/list-caps.ini`.
+//! bytes and total duration are all bounded, and any over-limit animation is refused whole (the
+//! card keeps its static cover). The caps are classified in `ci/list-caps.ini`.
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -16,14 +17,16 @@ use std::sync::{Arc, Mutex};
 
 use plx_ui::tex::{FocusGifInfo, FocusGifState};
 
-/// Largest GIF canvas edge the decoder accepts, in pixels. A larger GIF is refused before any
-/// frame buffer is allocated.
+/// Largest focus-art canvas edge the decoder accepts, in pixels. A larger image is refused
+/// before any frame buffer is allocated.
 pub const MAX_GIF_DIM: u32 = 1024;
-/// Most frames one focus GIF may contain.
-pub const MAX_GIF_FRAMES: usize = 48;
-/// Most decoded RGBA bytes one focus GIF may hold across all its frames.
+/// Most frames one focus animation may contain. The community packs ship animated WebP loops up
+/// to ~156 frames; longer loops are refused whole.
+pub const MAX_GIF_FRAMES: usize = 180;
+/// Most decoded RGBA bytes one focus animation may hold across all its frames. A long animated
+/// WebP is stored downscaled to fit this budget rather than refused when its canvas fits the cap.
 pub const MAX_GIF_RGBA_BYTES: usize = 16 * 1024 * 1024;
-/// Longest total loop duration one focus GIF may have, in milliseconds.
+/// Longest total loop duration one focus animation may have, in milliseconds.
 pub const MAX_GIF_DURATION_MS: u32 = 30_000;
 
 /// The marker appended to a GIF source path's query inside a built request. The shim photo route
@@ -126,9 +129,20 @@ pub fn marked_path(path: &str, key: GifKey) -> String {
     }
 }
 
-/// Decode a GIF under the caps, off the frame thread.
+/// Decode an animated focus image (GIF or WebP) under the caps, off the frame thread.
 pub fn decode(bytes: &[u8]) -> Result<GifData, &'static str> {
-    if bytes.len() < 13 || (!bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a")) {
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        decode_gif(bytes)
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        decode_webp(bytes)
+    } else {
+        Err("not a GIF or WebP")
+    }
+}
+
+/// Decode a GIF under the caps.
+fn decode_gif(bytes: &[u8]) -> Result<GifData, &'static str> {
+    if bytes.len() < 13 {
         return Err("not a GIF");
     }
     let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
@@ -184,6 +198,185 @@ pub fn decode(bytes: &[u8]) -> Result<GifData, &'static str> {
         return Err("GIF has no frames");
     }
     Ok(GifData { width, height, frames, delays_ms, total_ms })
+}
+
+/// Count a WebP file's animation frames and sum their millisecond delays directly from the RIFF
+/// `ANMF` headers, before decoding any frame. This lets a long loop choose its stored resolution
+/// up front instead of refusing the pack's 90–156-frame focus assets. Returns `None` for a
+/// malformed container; the decoder validates the actual frame data.
+fn webp_animation_info(bytes: &[u8]) -> Option<(usize, u64)> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    let end = 8usize.checked_add(riff_size)?.min(bytes.len());
+    let mut pos = 12usize;
+    let mut frames = 0usize;
+    let mut total_ms = 0u64;
+    while pos.checked_add(8)? <= end {
+        let chunk = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let data = pos + 8;
+        let data_end = data.checked_add(size)?;
+        if data_end > end {
+            return None;
+        }
+        if chunk == b"ANMF" {
+            if size < 16 {
+                return None;
+            }
+            let duration = u32::from_le_bytes([
+                bytes[data + 12],
+                bytes[data + 13],
+                bytes[data + 14],
+                0,
+            ]);
+            total_ms = total_ms.saturating_add(u64::from(duration));
+            frames += 1;
+        }
+        pos = data_end + (size & 1);
+    }
+    Some((frames, total_ms))
+}
+
+/// Stored frame size for one focus animation: never larger than the biggest folder-card art box
+/// (420x236 landscape, 250x375 poster, 300x300 square), and for long loops small enough that every
+/// frame together fits [`MAX_GIF_RGBA_BYTES`]. The card then upscales/crops from this bounded
+/// canvas on the GPU, so a 90- or 156-frame community WebP stays inside the same memory budget.
+fn focus_frame_dims(width: u32, height: u32, frame_count: usize) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (0, 0);
+    }
+    let max_w = plx_ui::widgets::STILL_RES.0 as u32;
+    let max_h = plx_ui::widgets::POSTER_RES.1 as u32;
+    let mut scale = (max_w as f64 / width as f64)
+        .min(max_h as f64 / height as f64)
+        .min(1.0);
+    if frame_count > 0 {
+        let budget_px = (MAX_GIF_RGBA_BYTES / 4 / frame_count.max(1)) as f64;
+        let area = f64::from(width) * f64::from(height);
+        if area * scale * scale > budget_px {
+            scale = (budget_px / area).sqrt();
+        }
+    }
+    let store_w = ((width as f64 * scale).floor() as u32).clamp(1, width);
+    let store_h = ((height as f64 * scale).floor() as u32).clamp(1, height);
+    (store_w, store_h)
+}
+
+/// Decode a WebP focus image under the same caps as GIF. Animated WebP yields every frame (stored
+/// downscaled when needed to fit the RGBA budget); static WebP is accepted as a one-frame
+/// animation so a static focus asset still shows its focused artwork.
+fn decode_webp(bytes: &[u8]) -> Result<GifData, &'static str> {
+    use image::AnimationDecoder;
+    use image::codecs::webp::WebPDecoder;
+    use image::ImageDecoder;
+
+    let decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(|_| "WebP header rejected")?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return Err("empty WebP dimensions");
+    }
+    if !decoder.has_animation() {
+        let color = decoder.color_type();
+        let total = decoder.total_bytes();
+        if total > MAX_GIF_RGBA_BYTES as u64 {
+            return Err("WebP decoded bytes over cap");
+        }
+        let mut buf = vec![0u8; usize::try_from(total).map_err(|_| "WebP decoded bytes over cap")?];
+        decoder.read_image(&mut buf).map_err(|_| "WebP frame decode failed")?;
+        let image = match color {
+            image::ColorType::Rgba8 => image::RgbaImage::from_raw(width, height, buf)
+                .ok_or("WebP frame decode failed")?,
+            image::ColorType::Rgb8 => {
+                let mut rgba = Vec::with_capacity(buf.len() / 3 * 4);
+                for pixel in buf.chunks_exact(3) {
+                    rgba.extend_from_slice(pixel);
+                    rgba.push(255);
+                }
+                image::RgbaImage::from_raw(width, height, rgba)
+                    .ok_or("WebP frame decode failed")?
+            }
+            _ => return Err("WebP color type unsupported"),
+        };
+        let (store_w, store_h) = focus_frame_dims(width, height, 1);
+        let image = if store_w != width || store_h != height {
+            image::imageops::resize(
+                &image,
+                store_w,
+                store_h,
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            image
+        };
+        let rgba = image.into_raw().into_boxed_slice();
+        if rgba.len() > MAX_GIF_RGBA_BYTES {
+            return Err("WebP decoded bytes over cap");
+        }
+        return Ok(GifData {
+            width: store_w,
+            height: store_h,
+            frames: vec![rgba],
+            delays_ms: vec![100],
+            total_ms: 100,
+        });
+    }
+    if width > MAX_GIF_DIM || height > MAX_GIF_DIM {
+        return Err("WebP dimensions over cap");
+    }
+    let (frame_count, declared_ms) =
+        webp_animation_info(bytes).ok_or("WebP header rejected")?;
+    if frame_count > MAX_GIF_FRAMES {
+        return Err("WebP frame count over cap");
+    }
+    if declared_ms > u64::from(MAX_GIF_DURATION_MS) {
+        return Err("WebP duration over cap");
+    }
+    let (store_w, store_h) = focus_frame_dims(width, height, frame_count);
+
+    let mut frames: Vec<Box<[u8]>> = Vec::new();
+    let mut delays_ms: Vec<u16> = Vec::new();
+    let mut total_ms: u32 = 0;
+    let mut total_bytes: usize = 0;
+    for frame in decoder.into_frames() {
+        let frame = frame.map_err(|_| "WebP frame decode failed")?;
+        if frames.len() >= MAX_GIF_FRAMES {
+            return Err("WebP frame count over cap");
+        }
+        let (num, den) = frame.delay().numer_denom_ms();
+        let ms = if den == 0 { 100 } else { (u64::from(num) / u64::from(den)) as u32 };
+        let delay = if ms == 0 { 100 } else { ms.min(60_000) } as u16;
+        total_ms = total_ms.saturating_add(u32::from(delay));
+        if total_ms > MAX_GIF_DURATION_MS {
+            return Err("WebP duration over cap");
+        }
+        let image = frame.into_buffer();
+        if image.width() != width || image.height() != height {
+            return Err("WebP frame dimensions changed");
+        }
+        let image = if store_w != width || store_h != height {
+            image::imageops::resize(
+                &image,
+                store_w,
+                store_h,
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            image
+        };
+        let rgba = image.into_raw().into_boxed_slice();
+        total_bytes = total_bytes.saturating_add(rgba.len());
+        if total_bytes > MAX_GIF_RGBA_BYTES {
+            return Err("WebP decoded bytes over cap");
+        }
+        frames.push(rgba);
+        delays_ms.push(delay);
+    }
+    if frames.is_empty() {
+        return Err("WebP has no frames");
+    }
+    Ok(GifData { width: store_w, height: store_h, frames, delays_ms, total_ms })
 }
 
 /// The UI-facing state of one GIF source.
@@ -333,6 +526,58 @@ mod tests {
         out
     }
 
+    // A 4x4, two-frame lossless animated WebP (red then blue, 120 ms each), generated with
+    // libwebp through ffmpeg's libwebp_anim encoder for this decoder test.
+    const TINY_ANIMATED_WEBP: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x84, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+        0x38, 0x58, 0x0a, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+        0x00, 0x00, 0x41, 0x4e, 0x49, 0x4d, 0x06, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+        0x00, 0x00, 0x41, 0x4e, 0x4d, 0x46, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x78, 0x00, 0x00, 0x02, 0x56, 0x50,
+        0x38, 0x4c, 0x0f, 0x00, 0x00, 0x00, 0x2f, 0x03, 0xc0, 0x00, 0x00, 0x07, 0x10, 0xfd,
+        0x8f, 0xfe, 0x07, 0x22, 0xa2, 0xff, 0x01, 0x00, 0x41, 0x4e, 0x4d, 0x46, 0x28, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x78, 0x00, 0x00, 0x00, 0x56, 0x50, 0x38, 0x4c, 0x0f, 0x00, 0x00, 0x00, 0x2f, 0x03,
+        0xc0, 0x00, 0x00, 0x07, 0x10, 0xd1, 0xff, 0xfe, 0x07, 0x22, 0xa2, 0xff, 0x01, 0x00,
+    ];
+
+    // A 500x300, two-frame lossless animated WebP (red then blue, 120 ms each), for the adaptive
+    // stored-resolution path. Solid colour frames keep this fixture tiny while its canvas is wider
+    // than any folder-card box.
+    const LARGE_ANIMATED_WEBP: &[u8] = &[
+        0x52, 0x49, 0x46, 0x46, 0x9c, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50,
+        0x38, 0x58, 0x0a, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0xf3, 0x01, 0x00, 0x2b,
+        0x01, 0x00, 0x41, 0x4e, 0x49, 0x4d, 0x06, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+        0x00, 0x00, 0x41, 0x4e, 0x4d, 0x46, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xf3, 0x01, 0x00, 0x2b, 0x01, 0x00, 0x78, 0x00, 0x00, 0x02, 0x56, 0x50,
+        0x38, 0x4c, 0x1c, 0x00, 0x00, 0x00, 0x2f, 0xf3, 0xc1, 0x4a, 0x00, 0x07, 0x10, 0xfd,
+        0x8f, 0xfe, 0x07, 0x04, 0x24, 0x49, 0xff, 0xff, 0x93, 0x11, 0xfd, 0xcf, 0xf8, 0xcf,
+        0x7f, 0xfe, 0xf3, 0x7f, 0xeb, 0x00, 0x41, 0x4e, 0x4d, 0x46, 0x34, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf3, 0x01, 0x00, 0x2b, 0x01, 0x00, 0x78, 0x00,
+        0x00, 0x00, 0x56, 0x50, 0x38, 0x4c, 0x1c, 0x00, 0x00, 0x00, 0x2f, 0xf3, 0xc1, 0x4a,
+        0x00, 0x07, 0x10, 0xd1, 0xff, 0xfe, 0x07, 0x04, 0x24, 0x49, 0xff, 0xff, 0x93, 0x11,
+        0xfd, 0xcf, 0xf8, 0xcf, 0x7f, 0xfe, 0xf3, 0x7f, 0xeb, 0x00,
+    ];
+
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|window| window == needle)
+    }
+
+    fn webp_with_frames(count: usize) -> Vec<u8> {
+        let anmf = find_bytes(TINY_ANIMATED_WEBP, b"ANMF").expect("fixture ANMF");
+        let size = u32::from_le_bytes(
+            TINY_ANIMATED_WEBP[anmf + 4..anmf + 8].try_into().expect("ANMF size"),
+        ) as usize;
+        let frame = &TINY_ANIMATED_WEBP[anmf..anmf + 8 + size];
+        let mut out = TINY_ANIMATED_WEBP[..anmf].to_vec();
+        for _ in 0..count {
+            out.extend_from_slice(frame);
+        }
+        let riff = (out.len() - 8) as u32;
+        out[4..8].copy_from_slice(&riff.to_le_bytes());
+        out
+    }
+
     #[test]
     fn parses_markers_out_of_built_request_keys() {
         let path = "/nuvio/collections/art/c1/f1/gif?v=0123456789abcdef";
@@ -358,6 +603,80 @@ mod tests {
         let info = data.info();
         assert_eq!(info.frame_at(75), 1);
         assert_eq!(info.frame_at(160), 0);
+    }
+
+    #[test]
+    fn decodes_animated_and_static_webp_under_the_same_caps() {
+        let data = decode(TINY_ANIMATED_WEBP).unwrap();
+        assert_eq!((data.width, data.height, data.frames.len()), (4, 4, 2));
+        assert_eq!(data.delays_ms, vec![120, 120]);
+        assert_eq!(data.total_ms, 240);
+        // The libwebp fixture is lossless but YUV-converted, so channel values may be off by one.
+        assert!(data.frames[0][0] >= 250 && data.frames[0][2] <= 5 && data.frames[0][3] == 255);
+        assert!(data.frames[1][2] >= 250 && data.frames[1][0] <= 5 && data.frames[1][3] == 255);
+        let info = data.info();
+        assert_eq!(info.frame_at(0), 0);
+        assert_eq!(info.frame_at(125), 1);
+        assert_eq!(info.frame_at(240), 0);
+
+        // A canvas wider than the largest folder-card art box is stored downscaled, keeping both
+        // frames and the animation timing. 500x300 fits the 420x375 bounding box at 420x252.
+        let large = decode(LARGE_ANIMATED_WEBP).unwrap();
+        assert_eq!((large.width, large.height, large.frames.len()), (420, 252, 2));
+        assert_eq!(large.delays_ms, vec![120, 120]);
+        assert_eq!(large.total_ms, 240);
+
+        let mut static_webp = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut static_webp)
+            .encode(&[255, 0, 0], 1, 1, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let static_data = decode(&static_webp).unwrap();
+        assert_eq!((static_data.width, static_data.height, static_data.frames.len()), (1, 1, 1));
+        assert_eq!(static_data.total_ms, 100);
+        assert_eq!(&static_data.frames[0][..], &[255, 0, 0, 255]);
+
+        // Static focus art is accepted up to the RGBA budget and stored inside the card box.
+        let mut wide = vec![255u8; 500 * 300 * 3];
+        wide[0] = 255;
+        let mut static_wide = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut static_wide)
+            .encode(&wide, 500, 300, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let static_wide = decode(&static_wide).unwrap();
+        assert_eq!((static_wide.width, static_wide.height, static_wide.frames.len()), (420, 252, 1));
+    }
+
+    #[test]
+    fn long_animations_downscale_to_fit_the_frame_budget() {
+        for (width, height, frames) in [(1000, 568, 90), (405, 228, 156), (619, 348, 38)] {
+            let (w, h) = focus_frame_dims(width, height, frames);
+            assert!(w <= 420 && h <= 375, "{width}x{height}*{frames} -> {w}x{h}");
+            assert!(
+                w as usize * h as usize * 4 * frames <= MAX_GIF_RGBA_BYTES,
+                "{w}x{h}*{frames} over budget"
+            );
+        }
+        assert_eq!(focus_frame_dims(4, 4, 2), (4, 4));
+        assert_eq!(focus_frame_dims(2730, 1536, 1), (420, 236));
+    }
+
+    #[test]
+    fn refuses_over_cap_webp_whole() {
+        let mut huge = TINY_ANIMATED_WEBP.to_vec();
+        let vp8x = find_bytes(&huge, b"VP8X").expect("fixture VP8X");
+        huge[vp8x + 12..vp8x + 15].copy_from_slice(&MAX_GIF_DIM.to_le_bytes()[..3]);
+        assert_eq!(decode(&huge).unwrap_err(), "WebP dimensions over cap");
+
+        let mut long = TINY_ANIMATED_WEBP.to_vec();
+        let anmf = find_bytes(&long, b"ANMF").expect("fixture ANMF");
+        let duration = (MAX_GIF_DURATION_MS + 1).to_le_bytes();
+        long[anmf + 20..anmf + 23].copy_from_slice(&duration[..3]);
+        assert_eq!(decode(&long).unwrap_err(), "WebP duration over cap");
+
+        let many = webp_with_frames(MAX_GIF_FRAMES + 1);
+        assert_eq!(decode(&many).unwrap_err(), "WebP frame count over cap");
+        assert!(decode(b"RIFF\0\0\0\0WEBP").is_err());
+        assert_eq!(decode(b"not a gif").unwrap_err(), "not a GIF or WebP");
     }
 
     #[test]

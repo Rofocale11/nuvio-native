@@ -85,6 +85,13 @@ has not been run for the slice series.
   `fork-collections-manager`, `fork-collections-editor`, `fork-collections-folder` and
   `fork-collections-rows` pass 1/1 each on the final tree. Hero video remains the only open §2 gap;
   no new TV device claim is made for slice 9.
+- Post-audit focus-art fix (host only): focus decoding now accepts animated WebP as well as GIF,
+  because the Perfect Collections pack's 39 animated `focusGifUrl` loops are `.webp` (20–156
+  frames); long loops are stored downscaled to fit the existing 16 MiB frame budget while keeping
+  all timings, and static `.webp` focus art is accepted as one frame. `plxnative-modules`
+  `focus_gif` tests 7/7 pass (real 4×4 and 500×300 two-frame animated WebP fixtures, static WebP,
+  adaptive downscale/budget, and WebP over-cap/malformed refusal); no new TV device claim was made
+  and the slice 4 TV evidence remains the fixture GIF walk.
 - Slice 4 device evidence (debug install, release-profile
   `make FLAVOR=debug ARM_PROFILE=release deploy`; `arm_profile_guard.py --flavor debug` reports
   `release`): six 1920x1080 panel captures with `home.shelf.1.card.0` focused show the four-frame

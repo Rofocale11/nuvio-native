@@ -1596,7 +1596,8 @@ fn art_target_from_path(shim: &Shim, path: &str) -> Result<ArtTarget, Response> 
 }
 
 /// Is `url` a drawable source for `role`? SVG never decodes in the app's poster pipeline, so it is
-/// hidden rather than served as a broken logo/cover; a focus GIF is the one role that wants GIF.
+/// hidden rather than served as a broken logo/cover; a focus GIF is the one role that wants an
+/// animated GIF (WebP focus art is accepted on every role and decoded by the focus worker).
 fn art_source_drawable(role: ArtRole, url: &str) -> bool {
     let url = url.trim();
     if url.is_empty() {
@@ -1626,7 +1627,8 @@ fn art_source_drawable(role: ArtRole, url: &str) -> bool {
     if ext == "svg" {
         return false;
     }
-    // Focus art is the one animated GIF role; PNG/JPEG/WebP are the static artwork codecs.
+    // Focus art is the one animated GIF role; PNG/JPEG/WebP (static or animated focus art) are
+    // accepted everywhere.
     if ext == "gif" && role != ArtRole::Gif {
         return false;
     }

@@ -89,7 +89,7 @@ TV edit.
 | local storage | per-profile envelope, deflate-packed (Smart TV 1.3.8); missing profile reads empty, never inherits profile 1; failed durable write does not report success; profile removal drops its row | one redb row per profile, deflated; read-back after write; profile delete cleans the row; durable rows never shed by the cache budget |
 | Home rows | one row per non-empty collection of folder cards; `pinToTop` rows first in collection order; remaining rows follow the saved home row order; rows can be disabled | collection rows join the existing hub list (`/hubs`), pinned first, then `HomeCatalogPrefs` order/hidden using keys `collection_<id>`; Settings > Home catalogues lists them |
 | folder card | art precedence: card image `coverImageUrl ?? collection.backdropImageUrl`; hero `heroBackdropUrl ?? coverImageUrl ?? collection.backdropImageUrl`; `tileShape`; `titleLogoUrl` over art; `coverEmoji` prefix; `hideTitle` hides the visible name but keeps the accessible name | shared folder-card component in `plx_ui` used by Home and the folder page; all fields above; card press opens the folder page |
-| focus extras | focus GIF plays on hover/focus when enabled (classic); modern expands the poster; `focusGlowEnabled` ring; `heroVideoUrl` muted loop in the hero panel | animated focus art, glow ring and hero video with static fallback (see §6); per-card gating so only the focused card animates |
+| focus extras | focus GIF plays on hover/focus when enabled (classic); modern expands the poster; `focusGlowEnabled` ring; `heroVideoUrl` muted loop in the hero panel | animated focus art (GIF or WebP), glow ring and hero video with static fallback (see §6); per-card gating so only the focused card animates |
 | hero | folder items can become Home hero candidates with their backdrop, logo and video | include folder items in Home's existing hero candidate pool with the same precedence |
 | folder page | `TABBED_GRID` (one tab per source), `ROWS` (one row per source), `FOLLOW_LAYOUT` (follows the app's home presentation); All tab round-robin merge only when `showAllTab` and ≥2 sources; per-source loading/error; load-more appends de-duplicated | new folder screen over the shared grid/shelf; exact mode and All-tab rules; per-source failure isolated; paging de-duplicates on `${type}:${id}` |
 | items | items are ordinary previews; detail and play use the existing app flow; watched badges follow watch state | every source item resolves to an existing `ratingKey` (addon meta or TMDB synthetic key), so Detail, Play, watch marks and scrobble work unchanged |
@@ -381,13 +381,16 @@ Home or folder-page critical path. Client contract and mapping: `TRAKT.md`.
 - **Shapes.** Extend the shared tile geometry for `POSTER`, `LANDSCAPE`, `SQUARE`; the folder-card
   component is shared by Home and the folder page. A card with no art draws the emoji/title
   fallback, never a blank rectangle.
-- **Animated focus art (GIF).** `image` currently enables only jpeg/png/webp, so animated GIF needs
-  a decoder: add the `gif` codec (either the `image` feature or the `gif` crate) behind the poster
-  worker, not the frame thread. Decode with caps (dimensions, frame count, total RGBA bytes,
-  duration) and upload frames as they are shown; hold only a bounded frame window, stop and release
-  on blur/navigation, and show the static cover until frame 0 is ready. It runs only while a card
-  is focused (and enabled); this is a TV-memory feature that needs device evidence, not a sim-only
-  pass.
+- **Animated focus art (GIF and WebP).** The poster worker decodes GIF (`gif` codec) and animated
+  WebP (`image`'s WebP `AnimationDecoder`, backed by `image-webp`) off the frame thread; static
+  WebP focus art is accepted as a one-frame image within the RGBA budget. Decode under the shared
+  caps (1024 px animated canvas, 180 frames, 16 MiB stored RGBA, 30 s; a longer or malformed
+  animation is refused whole). A long animated WebP whose full-resolution frames would exceed the
+  budget is stored downscaled to the biggest folder-card box (420×375) and/or smaller so every
+  stored frame fits 16 MiB; the card then crops/upscales from that bounded canvas. Upload frames as
+  they are shown; hold only a two-frame window, stop and release on blur/navigation, and show the
+  static cover until frame 0 is ready. It runs only while a card is focused (and enabled); the GIF
+  path still needs TV evidence, not a sim-only pass.
 - **Focus glow.** One shared card focus effect (existing focus-ring/glow machinery plus a theme
   token), gated by `focusGlowEnabled`; no per-screen shader or bespoke draw.
 - **Hero video.** `heroVideoUrl` is in scope, gated by a TV feasibility spike before its
@@ -454,9 +457,10 @@ per slice.
    with jobs/landings; folder screen modes and All-tab merge; item navigation to Detail/Play,
    watched marks, a11y ids. Exit: sim scenes with screenshots (host loop) and store/replay tests.
 4. **Folder card parity and motion.** Shapes, art precedence, emoji/logo/hide title, glow, animated
-   focus GIF; hero candidate inclusion; image cache busting/revalidation. Exit: host tests plus TV
-   capture of focus GIF/glow and an FPS walk on the real set (GIF decode cannot be proven on the
-   host alone). **Landed (`9fb386ae8`); TV evidence recorded below.**
+   focus art (GIF and WebP); hero candidate inclusion; image cache busting/revalidation. Exit: host
+   tests plus TV capture of focus GIF/glow and an FPS walk on the real set (animated focus decode
+   cannot be proven on the host alone). **Landed (`9fb386ae8`); TV evidence recorded below;
+   animated WebP added in the post-audit fix below (host tests only).**
 5. **TMDB provider.** Endpoints, sort/filter mapping, search/import metadata, mapping to synthetic
    keys and Detail/Play. Exit: resolver unit tests with recorded TMDB responses and a TMDB-only
    pack scene (mali-king subset) in the host loop. **Landed (`2a74121f6`); evidence in
@@ -490,7 +494,7 @@ accepted non-parity.
 | local storage | closed | one deflated `Table::NuvioCollections` row per profile with format byte; write/read-back verify with rollback; legacy plain repack; missing profile empty; corrupt rows error; profile delete/erase cleans row; durable rows exempt from cache shedding | shim round-trip/missing-profile/delete/legacy/corrupt tests; `nuvio-store` budget/durable-row test; host only |
 | Home rows | closed | `/hubs` collection rows for non-empty collections; pinned rows first then `HomeCatalogPrefs` order/hidden on `collection_<id>`; Settings > Home catalogues lists collection rows (localized group label fixed in slice 9) | shim `home_rows_order_pinned_collections_first_and_respect_prefs_hidden`, `a_174_source_profile_boot_makes_zero_source_fetches`; scenes `fork-collections-folder`, `fork-collections-rows`; host only |
 | folder card | closed | shared `plx_ui::folder_card` used by Home and the folder-page header; `POSTER`/`LANDSCAPE`/`SQUARE`; cover→collection backdrop and hero→cover→backdrop precedence; logo over art; emoji prefix/hidden-title accessible name; card press opens the folder page | `plx_ui` folder shape/art tests; `home` collection-folder hero/a11y tests; shim `folder_metadata_uses_art_precedence_emoji_hide_title_and_focus_fields`; scene `fork-collections-focus-art`; slice 4 TV panel captures (card shapes/rim) |
-| focus extras | closed except hero video | focus GIF decodes on the bounded poster worker (1024 px, 48 frames, 16 MiB, 30 s, two-frame window), plays only while focused, releases on blur; shared focus glow gated by `focusGlowEnabled`; `heroVideoUrl` stored/round-tripped only — no hero video surface (slice 7 owner-deferred) | GIF cap/worker tests; slice 4 TV six-frame GIF walk, unfocused static cover, focus rim capture and `bench collections-focus` (report-only FPS); **hero video open gap** |
+| focus extras | closed except hero video | focus art (GIF or animated WebP; static WebP as one frame) decodes on the bounded poster worker (1024 px animated canvas, 180 frames, 16 MiB stored RGBA, 30 s, two-frame window; long WebP loops stored downscaled to fit), plays only while focused, releases on blur; shared focus glow gated by `focusGlowEnabled`; `heroVideoUrl` stored/round-tripped only — no hero video surface (slice 7 owner-deferred) | GIF and WebP cap/worker tests (animated WebP fixtures, static WebP, adaptive downscale, over-cap refusal); slice 4 TV six-frame GIF walk, unfocused static cover, focus rim capture and `bench collections-focus` (report-only FPS); **hero video open gap** |
 | hero | closed for static hero; hero video deferred | folder cards join the Home hero candidate pool (`nuvio.collection.*` hubs) with hero title/logo/backdrop precedence | `home` collection-folder hero tests; shim metadata precedence test; no hero-video claim (slice 7 deferred) |
 | folder page | closed | `TABBED_GRID`, `ROWS`, `FOLLOW_LAYOUT`; All tab only for `showAllTab` + ≥2 sources with round-robin `type:id` de-duplication; per-source loading/error/retry and paging; slice 9 `Reload` re-reads an open folder when collections change while keeping the chosen tab and dropping superseded landings; stale source cache revalidated on request | `plx_screens nuvio_collections` 17/17; `plx_data collection_folders` 4/4 (incl. reload); shim `folder_paging_caches_hits_does_not_cache_faults_and_merges_all_tab`; scenes `fork-collections-folder`, `fork-collections-rows`, `fork-collections-item-detail`; host only |
 | items | closed | items are ordinary previews mapped to real/synthetic `ratingKey`s; Detail/Play/watch/scrobble use the existing flow; watch-mark edits reach folder copies in place | shim `folder_items_with_tmdb_ids_get_synthetic_detail_keys`; `plx_data` edit-in-place test; scenes `fork-collections-item-detail`, `fork-collections-tmdb-detail`, `fork-collections-trakt-detail`; host only |
@@ -608,6 +612,30 @@ device claim):
   `fork-collections-editor`, `fork-collections-folder` and `fork-collections-rows` pass 1/1 PASS
   each (no new host scene was added). The one open capability is hero video (`heroVideoUrl` stored
   only, no preview surface or TV spike), recorded as the owner-deferred slice 7 gap.
+
+### Post-audit fix — animated WebP focus art (2026-12-22)
+
+The Perfect Collections community pack's `focusGifUrl` assets are `.webp`: 39 animated loops
+(367–1000 px edges, 20–156 frames, 2.0–7.7 s loops) and 44 static focus stills, while the slice 4
+focus decoder accepted only GIF (`GIF87a`/`GIF89a`) and failed every WebP metadata decode. The
+poster worker's decoder now dispatches GIF or WebP by container:
+
+- Animated WebP decodes every frame through `image`'s `WebPDecoder`/`AnimationDecoder`. Its RIFF
+  `ANMF` headers are counted first so over-limit loops are refused before decoding. The frame cap
+  is 180 (the pack's longest loop is 156); the existing 16 MiB RGBA budget is kept by storing long
+  loops downscaled to the biggest folder-card art box (420×375) and, if needed, smaller — all
+  frame timings are preserved, and the card crops/upscales from the bounded stored canvas.
+- Static WebP focus art is decoded as a one-frame image under the RGBA budget and stored inside
+  the card box, so the pack's static focus stills display instead of falling back to the cover.
+- Malformed or over-cap WebP falls back to the static cover. No wire paths changed; the existing
+  `focusGifUrl` field and shim art route already serve `.webp`.
+
+Host evidence: `cargo test -p plxnative-modules --lib focus_gif` — 7 passed, including 4×4 and
+500×300 two-frame lossless animated WebP fixtures (delays, frame pixels, `FocusGifInfo::frame_at`
+wraparound, adaptive downscale to 420×252), static WebP (small and 500×300 downscaled), adaptive
+dimension-budget checks for the pack's 90/156/38-frame shapes, and refusal cases (over-cap
+dimensions, duration, frame count, malformed input). This is a host decoder result; no new TV
+device capture was taken, and the slice 4 TV evidence above remains the fixture GIF walk.
 
 **Hero video deferred (2026-12-22).** The owner deferred slice 7 for now; `heroVideoUrl` remains
 stored only, and the static hero art path stands. Milestone A sign-off is therefore incomplete

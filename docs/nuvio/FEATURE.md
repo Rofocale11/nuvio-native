@@ -160,14 +160,14 @@ decode — are named in the last section and are not counted as fork additions.
 - **Settings > Collections** is a manager and editor for the account's Nuvio collections: list,
   create, edit, reorder and delete collections; add/edit/reorder/delete folders and sources; edit
   every presentation field (view mode, show-all tab, pin, focus glow, tiles/shapes, hide title,
-  cover/backdrop/logo/emoji, focus GIF and enable, hero video URL) with validation matching the
+  cover/backdrop/logo/emoji, focus GIF/WebP and enable, hero video URL) with validation matching the
   Android editor, unknown fields preserved, and JSON import/export. Addon catalogs, TMDB sources
   and public Trakt lists have their own pickers/search and metadata fill. A refused write or
   invalid import keeps the draft or JSON and reports why.
 - **Home rows.** Each non-empty collection becomes a row of folder cards on Home; pinned
   collections come first and the rest follow Settings > Home catalogues order/hidden prefs.
   Folder cards support poster/landscape/square shapes, cover/backdrop/logo/emoji/hide-title rules
-  and focus GIF/glow, and also join Home's hero candidate pool.
+  and focus GIF/animated WebP plus glow, and also join Home's hero candidate pool.
 - **Folder pages.** Opening a folder card shows `TABBED_GRID`, `ROWS` or `FOLLOW_LAYOUT` with an
   All tab (round-robin merge when enabled and at least two sources), per-source paging, retry and
   error isolation, and ordinary Detail/Play/watch-state items.
