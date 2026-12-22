@@ -1655,3 +1655,32 @@ No real-account writes are in tests; push/pull/outbox/backoff run against a loop
   the `nuvio-collections` accessibility namespace to the id grammar.
 - Host scenes added: `tests/nuvio-fork-scenes.json` adds `fork-collections-manager` and
   `fork-collections-editor` (`settings=collections` + `nuviocollections` fixture).
+
+## Post-merge fork work: Nuvio collection final parity audit (slice 9)
+
+Fork work layered on the merge (design `docs/nuvio/COLLECTIONS.md`): the final parity audit closes
+the §2 matrix entry by entry, records hero video as the one owner-deferred open capability, and
+updates `FEATURE.md`, `VALIDATION.md` and `COLLECTIONS.md`. The audit fixed two remaining
+folder-page labels (`All`, `Source N`) and the Settings > Home catalogues collection group label
+to use existing catalog keys, and added `CollectionFoldersCmd::Reload` so an open folder page
+re-reads when collections change while keeping its chosen tab, dropping superseded landings and
+reissuing the request.
+
+- Fork-only files (no `Fork Nuvio:` marker): `rust-modules/data/src/collection_folders.rs`,
+  `rust-modules/data/src/stores/collection_folders.rs`,
+  `rust-modules/plex/src/plex/nuvio.rs` (`HomeCatalogRow::is_collection` so the screen localizes
+  collection rows after the locale is initialized), `rust-modules/screens/src/nuvio_collections.rs`,
+  `rust-modules/screens/src/settings_home_catalogues.rs`,
+  `docs/nuvio/COLLECTIONS.md`, `docs/nuvio/FEATURE.md`, `docs/nuvio/VALIDATION.md`.
+- Upstream-owned surfaces edited, each beside a `Fork Nuvio:` why-comment:
+  `rust-modules/src/app/run.rs` (the existing content-generation block now sends
+  `CollectionFoldersCmd::Reload` so an open collection folder re-reads when collections change;
+  no new imports or symbols).
+- No non-commentable tracked-file edits and no new localization keys (existing
+  `browse_library_all`, `nuvio_collections_source` and `nuvio_collections_title` keys are reused).
+- Host evidence (no new TV claim): `plx_data collection_folders` 4/4, `plx_screens
+  nuvio_collections` 17/17, `plx_screens home_catalogues` 5/5, `make check-nodef`, `cargo check
+  -p plxnative-modules --features devtriggers`, the localization/language-list/module-layer/caps/
+  plex-requests/statics/fork-file-owner lint gates, and host scenes `fork-collections-manager`,
+  `fork-collections-editor`, `fork-collections-folder` and `fork-collections-rows` (1/1 PASS each);
+  full audit table and evidence in `docs/nuvio/COLLECTIONS.md` §8.

@@ -18,6 +18,8 @@ use super::StoreEv;
 #[derive(Clone, Debug)]
 pub enum CollectionFoldersCmd {
     Open { collection: String, folder: String },
+    /// Re-read the open page (collections changed): resets the fetch and keeps the chosen tab.
+    Reload,
     SelectSource(FolderSelection),
     LoadMore { source: Option<usize> },
     Retry,

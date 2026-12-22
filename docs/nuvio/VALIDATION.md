@@ -43,10 +43,11 @@ Focused host evidence for these slices (no `make check` run for the whole slice 
 
 ### Nuvio collections viewer slices (2026-12-22)
 
-Design record: `docs/nuvio/COLLECTIONS.md`. Slices 1–6 and slice 8 (manager/editor) are landed
-on the working branch (slice 6 Trakt provider landed 2026-12-22 after the owner supplied the
-client id); slice 7 (hero video) is deferred by the owner and slice 9 (final parity audit) remains
-open. `make check` has not been run for the slice series.
+Design record: `docs/nuvio/COLLECTIONS.md`. Slices 1–6, slice 8 (manager/editor) and slice 9
+(final parity audit) are landed on the working branch (slice 6 Trakt provider landed 2026-12-22
+after the owner supplied the client id; slice 9 closed the §2 matrix on 2026-12-22); slice 7
+(hero video) remains deferred by the owner and is the one recorded open capability. `make check`
+has not been run for the slice series.
 
 - Host scenes pass on the sealed `nuviolive` simulator (1/1 PASS each): `fork-collections-folder`,
   `fork-collections-rows`, `fork-collections-item-detail`, `fork-collections-focus-art`,
@@ -72,6 +73,18 @@ open. `make check` has not been run for the slice series.
   settings::nuvio_collections` 9/9 (all shipped-language form fit, mode/draft/picker/refusal
   flows) and `plx_stremio collections` strict-validator tests; `make check-nodef` passed after
   the slice 8 Rust edits. No TV device claim is made for slice 8 (host loop + mock account only).
+- Slice 9 final parity audit (host only): the §2 matrix is closed in `COLLECTIONS.md` §8 with the
+  evidence above plus three audit fixes — folder-page `All`/`Source N` labels and Settings > Home
+  catalogues' collection group label now use the catalog (existing keys, no brand additions), and
+  `CollectionFoldersCmd::Reload` re-reads an open folder when collections change while keeping the
+  chosen tab and dropping stale landings. `plx_data collection_folders` 4/4 (incl. reload),
+  `plx_screens nuvio_collections` 17/17 (9 Settings + 8 folder tests), `plx_screens home_catalogues`
+  5/5, `make check-nodef` and `cargo check -p plxnative-modules --features devtriggers` pass;
+  localization, language-list,
+  module-layer, list-caps, plex-requests, statics and fork-file-owner gates pass; host scenes
+  `fork-collections-manager`, `fork-collections-editor`, `fork-collections-folder` and
+  `fork-collections-rows` pass 1/1 each on the final tree. Hero video remains the only open §2 gap;
+  no new TV device claim is made for slice 9.
 - Slice 4 device evidence (debug install, release-profile
   `make FLAVOR=debug ARM_PROFILE=release deploy`; `arm_profile_guard.py --flavor debug` reports
   `release`): six 1920x1080 panel captures with `home.shelf.1.card.0` focused show the four-frame

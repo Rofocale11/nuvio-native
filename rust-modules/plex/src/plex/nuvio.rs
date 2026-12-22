@@ -249,6 +249,15 @@ pub struct HomeCatalogRow {
     pub shown: bool,
 }
 
+impl HomeCatalogRow {
+    /// A Nuvio collection row rides the same catalogue list with the `collection_<id>` key; the
+    /// row's `addon` label is the shim's non-localized marker, so the page localizes it at render
+    /// time (never at boot, before the locale is initialized).
+    pub fn is_collection(&self) -> bool {
+        self.key.starts_with("collection_")
+    }
+}
+
 pub trait AddonControl: Send + Sync {
     fn installed(&self) -> Vec<(String, String, bool)>;
     fn set_enabled(&self, key: String, enabled: bool) -> bool;

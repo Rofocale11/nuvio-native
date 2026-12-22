@@ -399,7 +399,8 @@ Home or folder-page critical path. Client contract and mapping: `TRAKT.md`.
   bounded preview session); it is not silently dropped.
   **Deferred (owner, 2026-12-22):** slice 7 is not being implemented now. `heroVideoUrl` is still
   stored and round-tripped as a collection field, but there is no hero-video preview surface and no
-  slice-7 spike; the hero keeps its static art until the owner reopens the slice (§8, §9).
+  slice-7 spike; the hero keeps its static art until the owner reopens the slice (§8, §9). The
+  slice 9 audit confirms this is the only open §2 capability.
 - **Emoji.** The bundled monochrome Noto Emoji face (`pkg/appfont-emoji.ttf`, astral mirroring in
   `base/src/fontcov.rs`) draws the cover emoji set; monochrome is the settled choice (§9). NuvioSmart
   draws colour emoji in its DOM; a colour glyph atlas is explicitly out of scope.
@@ -435,10 +436,12 @@ Owner-set ship order (§9): **Milestone A — viewer** (slices 1–7), then **Mi
 evidence; `make check` runs once when the owner asks to push, and the ARM cross-build plus
 `make check-nodef` follow the repo rules.
 
-Evidence status (2026-12-22): slices 1–6 are landed (`7c53006fa`, `ab810c043`, `afa213270`,
-`9fb386ae8`, `2a74121f6`, slice 6 Trakt provider commit); slice 7 is deferred by the owner (below);
-slices 8 and 9 remain open. `make check` has not run for the slice series yet; focused unit tests
-and host/TV evidence are recorded per slice.
+Evidence status (2026-12-22): slices 1–6 and slice 8 are landed (`7c53006fa`, `ab810c043`,
+`afa213270`, `9fb386ae8`, `2a74121f6`, slice 6 Trakt provider commit `30d416e66`, slice 8
+`099cd07ef`); slice 7 is deferred by the owner (below); slice 9 (final parity audit) is landed in
+this tree with the matrix closed below and hero video recorded as the one open capability. `make
+check` has not run for the slice series yet; focused unit tests and host/TV evidence are recorded
+per slice.
 
 1. **Model, sync, storage (pure + store).** `plx_stremio::collections` normaliser with fixture tests
    over the three real packs; RPC request/response tests in `nuvio`; redb row round-trip, deflate
@@ -470,7 +473,43 @@ and host/TV evidence are recorded per slice.
    tests, mock account push/pull tests, sim scenes. No real-account writes in tests. **Landed
    (2026-12-22); host evidence below.**
 9. **Final parity audit.** Close the matrix in §2 entry by entry with host/sim/TV evidence; update
-   `FEATURE.md`, `VALIDATION.md` and this document.
+   `FEATURE.md`, `VALIDATION.md` and this document. **Landed (2026-12-22); matrix closed below;
+   hero video remains the one open gap.**
+
+### Parity audit — slice 9 (2026-12-22)
+
+The §2 matrix is closed entry by entry against the tree after slices 1–6, 8 and 9. **Closed**
+means the capability and its failure rules are implemented with host unit/mock evidence and, where
+listed, host-sim scenes; TV device evidence exists only where slice 4 recorded it, and no TV claim
+is made for slices 6, 8 or 9. The visual-system difference in the parity definition stands as the
+accepted non-parity.
+
+| §2 capability | status | implementation | evidence |
+|---|---|---|---|
+| account sync | closed | `plx_stremio::nuvio` pull/push RPCs; shim profile-load, foreground, 500 ms debounced push, durable outbox with 1–30 min backoff, full-replace payload with `catalogSources`; pending outbox blocks pull; a changed set bumps `content_generation` | shim `mock_account_push_and_pull_respect_outbox_and_durable_state`, `local_save_verifies_durable_row_queues_outbox_and_forget_cleans_profile`; `plx_plex nuvio_collections` draft/control tests; host only (loopback mock account) |
+| local storage | closed | one deflated `Table::NuvioCollections` row per profile with format byte; write/read-back verify with rollback; legacy plain repack; missing profile empty; corrupt rows error; profile delete/erase cleans row; durable rows exempt from cache shedding | shim round-trip/missing-profile/delete/legacy/corrupt tests; `nuvio-store` budget/durable-row test; host only |
+| Home rows | closed | `/hubs` collection rows for non-empty collections; pinned rows first then `HomeCatalogPrefs` order/hidden on `collection_<id>`; Settings > Home catalogues lists collection rows (localized group label fixed in slice 9) | shim `home_rows_order_pinned_collections_first_and_respect_prefs_hidden`, `a_174_source_profile_boot_makes_zero_source_fetches`; scenes `fork-collections-folder`, `fork-collections-rows`; host only |
+| folder card | closed | shared `plx_ui::folder_card` used by Home and the folder-page header; `POSTER`/`LANDSCAPE`/`SQUARE`; cover→collection backdrop and hero→cover→backdrop precedence; logo over art; emoji prefix/hidden-title accessible name; card press opens the folder page | `plx_ui` folder shape/art tests; `home` collection-folder hero/a11y tests; shim `folder_metadata_uses_art_precedence_emoji_hide_title_and_focus_fields`; scene `fork-collections-focus-art`; slice 4 TV panel captures (card shapes/rim) |
+| focus extras | closed except hero video | focus GIF decodes on the bounded poster worker (1024 px, 48 frames, 16 MiB, 30 s, two-frame window), plays only while focused, releases on blur; shared focus glow gated by `focusGlowEnabled`; `heroVideoUrl` stored/round-tripped only — no hero video surface (slice 7 owner-deferred) | GIF cap/worker tests; slice 4 TV six-frame GIF walk, unfocused static cover, focus rim capture and `bench collections-focus` (report-only FPS); **hero video open gap** |
+| hero | closed for static hero; hero video deferred | folder cards join the Home hero candidate pool (`nuvio.collection.*` hubs) with hero title/logo/backdrop precedence | `home` collection-folder hero tests; shim metadata precedence test; no hero-video claim (slice 7 deferred) |
+| folder page | closed | `TABBED_GRID`, `ROWS`, `FOLLOW_LAYOUT`; All tab only for `showAllTab` + ≥2 sources with round-robin `type:id` de-duplication; per-source loading/error/retry and paging; slice 9 `Reload` re-reads an open folder when collections change while keeping the chosen tab and dropping superseded landings; stale source cache revalidated on request | `plx_screens nuvio_collections` 17/17; `plx_data collection_folders` 4/4 (incl. reload); shim `folder_paging_caches_hits_does_not_cache_faults_and_merges_all_tab`; scenes `fork-collections-folder`, `fork-collections-rows`, `fork-collections-item-detail`; host only |
+| items | closed | items are ordinary previews mapped to real/synthetic `ratingKey`s; Detail/Play/watch/scrobble use the existing flow; watch-mark edits reach folder copies in place | shim `folder_items_with_tmdb_ids_get_synthetic_detail_keys`; `plx_data` edit-in-place test; scenes `fork-collections-item-detail`, `fork-collections-tmdb-detail`, `fork-collections-trakt-detail`; host only |
+| sources — addon | closed | shared `AddonSet::resolve_collection_catalog` chain (enabled addon id → canonical base URL; exact catalog+type → id before comma → all enabled addons); `skip`/`skipStep` and genre extra (skips `None`/`null`/empty); `all`/`anime` types pass through; per-source not-found errors | `plx_stremio` addon lookup-chain tests; shim paging/fixture tests (8 collections/83 folders/174 sources, zero fetches at boot); scenes `fork-collections-folder`, `fork-collections-rows`; host only |
+| sources — TMDB | closed | seven source types over the existing TMDB client/language setting; list/collection/person/director/company/network/discover endpoints; exact sort mapping; network forces TV with status `0\|3\|4` and first-air-date ≤ today; watch-provider defaults and monetization; nullable filters omitted when unset; synthetic TMDB previews | `plx_stremio` TMDB mapping tests; shim `tmdb_sources_resolve_endpoints_filters_and_paging_through_the_client`; scenes `fork-collections-tmdb`, `fork-collections-tmdb-detail`; host only |
+| sources — Trakt | closed | public-list-only client with `trakt-api-key`/`trakt-api-version: 2`, 50/page, sort pair, page count from header, exact id/image/fallback/dedup mapping, official 401/403/404/429/error strings, missing-id logged once; no OAuth/private lists | `plx_stremio` `trakt` 7 + collections fixture tests; shim `trakt_sources_resolve_paging_and_error_states_through_the_client`; scenes `fork-collections-trakt`, `fork-collections-trakt-detail`; host only (client id in gitignored local env) |
+| manager | closed | Settings > Collections always reachable; active-profile list, new/edit, reorder, delete (with confirmation), JSON import/export; profile switch shows that profile's set | `plx_screens settings::nuvio_collections` 9/9; shim manager CRUD tests; scenes `fork-collections-manager`, `fork-collections-editor`; host only |
+| editor | closed | all collection/folder/source fields incl. shapes, hide title, cover/backdrop/logo/emoji/GIF/glow/pin/show-all/view mode; folder/source add/edit/reorder/delete; addon catalog picker; TMDB picker/search/filter/nullable filters/import metadata; Trakt search/trending/popular/URL/slug metadata; strict Android-style validation with index-named errors; unknown fields preserved | screen form-fit/transition/picker/refusal tests; shim manager CRUD + TMDB/Trakt lookup tests; `plx_stremio collections` strict-validator tests; scene `fork-collections-editor`; host only |
+| storage of edits | closed | durable write + verify before saved; rollback on failed write; debounced push/outbox; isolated draft; editor-open fresh pull; remote pull refused while outbox/edits in flight; request-sequenced write outcomes keep draft/JSON on error | `plx_plex nuvio_collections` 3/3; shim save/outbox/mock-account tests; screen refusal tests; host only |
+| accessibility and text | closed | registry/a11y table covers `NuvioFolder` and `SettingsPage::NuvioCollections`; folder cards name folder + collection; tabs have labels/subject; strings in the catalog (slice 9 fixed folder-page `All`/`Source N` and Home-catalogues `Collections` labels); all shipped-language form-fit test | `the_page_answers_accessibility_ids`, `tabs_are_named_and_copying_the_card_crosses_nothing`, folder a11y conformance; `settings::nuvio_collections::manager_and_editor_forms_fit_every_shipped_language`; `ci/check-localization.py`; host only |
+
+The audit found and fixed three issues before closing the matrix: two remaining folder-page labels
+(`All` and the `Source N` fallback, including ROWS headings) bypassed the catalog, and Settings >
+Home catalogues showed the shim's bare `Collections` label; all now use existing catalog keys
+(`browse_library_all`, `nuvio_collections_source`, `nuvio_collections_title`). The open folder
+page also did not re-read when a pull or local edit changed the collections document;
+`CollectionFoldersCmd::Reload` now preserves the chosen tab, drops superseded landings and issues a
+fresh request (the shim serves a fresh cache hit or revalidates a stale page). Foreground still
+leaves an open folder untouched unless account content actually changed.
 
 ### Recorded device evidence — slice 4 (2026-12-22)
 
@@ -547,9 +586,33 @@ device claim):
   The scenes boot `settings=collections` and seed through `nuviocollections`; the real push/pull
   path is covered by the loopback mock-account shim tests, never a household account.
 
+### Recorded host evidence — slice 9 (2026-12-22)
+
+Final parity audit on the sealed host loop and focused host unit suites (host only; no new TV
+device claim):
+
+- `cargo test -p plx_data --lib collection_folders` — 4 passed, including
+  `reload_rebuilds_the_open_page_and_keeps_the_chosen_tab` (reload keeps the selected tab, drops a
+  stale-generation landing, reissues the header probe, and is a no-op with no open page).
+- `cargo test -p plx_screens --lib nuvio_collections` — 17 passed (9 Settings manager/editor tests
+  plus 8 folder-screen tests), including all shipped-language form fit, a11y ids/naming, modes,
+  paging and refusal paths after the localization fixes.
+- `cargo test -p plx_screens --lib home_catalogues` — 5 passed, including the all-shipped-language
+  form fit with a collection row rendering the localized group label.
+- `make check-nodef` and `cargo check -p plxnative-modules --features devtriggers` passed after the
+  slice 9 edits; `ci/check-localization.py`, `ci/check-language-lists.py`,
+  `ci/check-module-layers.py`, `ci/check-list-caps.py`, `ci/check-plex-requests.py`,
+  `ci/check-statics.sh`, `tools/fork-file-owner.py --audit` and `git diff --check` passed.
+- The §2 audit above closes every matrix row with the host/sim/TV evidence recorded in slices 1–8
+  plus the slice 9 fixes. On the final tree the existing host scenes `fork-collections-manager`,
+  `fork-collections-editor`, `fork-collections-folder` and `fork-collections-rows` pass 1/1 PASS
+  each (no new host scene was added). The one open capability is hero video (`heroVideoUrl` stored
+  only, no preview surface or TV spike), recorded as the owner-deferred slice 7 gap.
+
 **Hero video deferred (2026-12-22).** The owner deferred slice 7 for now; `heroVideoUrl` remains
 stored only, and the static hero art path stands. Milestone A sign-off is therefore incomplete
-until slice 7 is reopened or the owner closes it in the final audit.
+until slice 7 is reopened or the owner closes it in the final audit; the slice 9 audit records it
+as the only open §2 capability rather than silently dropping it.
 
 Verification notes: host scenes run through `tools/nuvio-sim.py` (`SIM-LOOP.md`); device evidence
 for GIF/video/glow/frame pacing goes through the TV loop and `profile-tv` under the TV lock;
@@ -567,7 +630,8 @@ The owner chose these before implementation; they are not reopened without a new
 - **Ship order**: viewer first, then editor. Milestone A is slices 1–7 (Home rows, folder pages,
   sources, hero video); Milestone B is slice 8 (manager + editor); the full editor remains required
   for parity and is delivered before the feature is called complete (slice 9 audit). Update
-  (2026-12-22): slice 7 (hero video) is deferred for now; the rest of the sequence continues.
+  (2026-12-22): slice 7 (hero video) is deferred for now; slices 8 and 9 are landed and the final
+  audit closed the rest of the matrix, leaving hero video as the one recorded open gap.
 - **Editor requirement**: full manager + editor — browse, create, edit, reorder, delete,
   folders, sources, all pickers and presentation fields, validation, JSON import/export, push
   outbox — not a read-only viewer-only feature.
@@ -575,8 +639,9 @@ The owner chose these before implementation; they are not reopened without a new
   implementation is committed (slice 7) and produces the frame/memory evidence; the fallback is
   static hero art if no viable surface exists. It is not dropped silently. **Update (2026-12-22):**
   the owner deferred slice 7 for now ("not important for now, defer it"); no hero-video spike or
-  implementation runs in this series. `heroVideoUrl` remains stored and statically ignored; slice
-  9 lists it as an open gap unless the owner reopens it.
+  implementation runs in this series. `heroVideoUrl` remains stored and statically ignored; the
+  slice 9 final audit closed the rest of the matrix on 2026-12-22 and lists hero video as the one
+  open gap unless the owner reopens it.
 - **Emoji style**: monochrome bundled Noto Emoji (`pkg/appfont-emoji.ttf`); a colour emoji atlas is
   out of scope.
 - **Trakt sources**: public lists only, with a Trakt client id the owner provides privately (the

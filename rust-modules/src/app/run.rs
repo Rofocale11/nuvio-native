@@ -2672,6 +2672,12 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
             if app.pages.nav.tabs.stack.entries.iter().any(|entry| entry.arg == plx_screens::registry::AppArg::Watchlist) {
                 app.runtime.bridge(&mut app.bridge).watchlist_reread();
             }
+            // Fork Nuvio: an open collection folder re-reads when collections change. No page
+            // open is a no-op; the store's fresh request makes the shim serve a fresh cache hit
+            // or revalidate a stale page, and foreground rebuilds nothing unless content moved.
+            app.runtime.bridge(&mut app.bridge).collection_folders_run(
+                plx_data::stores::collection_folders::CollectionFoldersCmd::Reload,
+            );
             log("home: hubs refresh queued after account pull");
         }
         // Fork Nuvio: a background series-episode revalidation landed fresh

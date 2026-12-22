@@ -336,6 +336,23 @@ impl CollectionFolderState {
                 self.current = Some(FolderPage::loading(sid, collection, folder, keys.key(sid)));
                 true
             }
+            CollectionFoldersCmd::Reload => {
+                let Some(page) = self.current.as_ref() else { return false };
+                let (sid, collection, folder, selection, chosen, client_key) = (
+                    page.sid,
+                    page.collection_id.clone(),
+                    page.folder_id.clone(),
+                    page.selection,
+                    page.selection_chosen,
+                    page.client_key.clone(),
+                );
+                self.supersede(adapter);
+                let mut fresh = FolderPage::loading(sid, collection, folder, client_key);
+                fresh.selection = selection;
+                fresh.selection_chosen = chosen;
+                self.current = Some(fresh);
+                true
+            }
             CollectionFoldersCmd::SelectSource(selection) => {
                 let Some(page) = self.current.as_mut() else { return false };
                 if page.selection == selection || page.open_error.is_some() { return false; }
@@ -932,6 +949,47 @@ mod tests {
         let page = state.view().current().unwrap();
         assert_eq!(page.selection, FolderSelection::Source(1));
         assert_eq!(page.sources[1].items.iter().map(|m| m.rk.as_str()).collect::<Vec<_>>(), ["b0", "b1"]);
+    }
+
+    #[test]
+    fn reload_rebuilds_the_open_page_and_keeps_the_chosen_tab() {
+        let adapter = Arc::new(CollectionFolderAdapter::default());
+        let keys = keyed("c1", "f1");
+        let mut state = CollectionFolderState::default();
+        state.run(&adapter, CollectionFoldersCmd::Open { collection: "c1".into(), folder: "f1".into() }, &keys);
+        pump(&mut state, &adapter, &keys);
+        let (first, first_page) = next_job(&mut state);
+        let generation = state.generation;
+        adapter.land(generation, RequestInfo { selection: first, page: first_page }, Ok(answer(
+            "c1", "f1", FolderViewMode::TabbedGrid, &[("a0", "A0")],
+            vec![meta(0, "A"), meta(1, "B")], false, None)));
+        assert!(pump(&mut state, &adapter, &keys));
+        let _ = next_job(&mut state); // the header's follow-up job the runner would have drained
+        assert!(state.run(&adapter, CollectionFoldersCmd::SelectSource(FolderSelection::Source(1)), &keys));
+        assert!(state.view().current().unwrap().selection_chosen);
+
+        let revision = state.view().revision();
+        assert!(state.run(&adapter, CollectionFoldersCmd::Reload, &keys));
+        let page = state.view().current().unwrap();
+        assert!(!page.header_ready, "reload clears the old page for a fresh read");
+        assert!(page.sources.is_empty());
+        assert_eq!(page.selection, FolderSelection::Source(1), "the chosen tab survives the reload");
+        assert!(state.generation > generation);
+        assert!(state.view().revision() > revision);
+
+        // A stale landing from the superseded generation is dropped, and the fresh header probe
+        // runs again before the chosen source is fetched.
+        let stale_generation = generation;
+        adapter.land(stale_generation, RequestInfo { selection: first, page: first_page }, Ok(answer(
+            "c1", "f1", FolderViewMode::TabbedGrid, &[("old", "Old")],
+            vec![meta(0, "A")], false, None)));
+        assert!(!pump(&mut state, &adapter, &keys));
+        let (fresh_selection, fresh_page) = next_job(&mut state);
+        assert_eq!((fresh_selection, fresh_page), (FolderSelection::Source(0), 1));
+
+        // Reload with no open page is a no-op.
+        let mut empty = CollectionFolderState::default();
+        assert!(!empty.run(&adapter, CollectionFoldersCmd::Reload, &keys));
     }
 
     #[test]

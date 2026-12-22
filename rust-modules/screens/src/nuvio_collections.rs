@@ -96,18 +96,24 @@ fn cstring(text: &str) -> CString {
     CString::new(text.replace('\0', "")).unwrap_or_default()
 }
 
+/// One source's visible label: its own label, or the shared localized fallback when a provider
+/// gave none. Kept in one helper so the tab strip, the row heading and the failed-row state all
+/// say the same thing.
+fn source_label(label: &str, index: usize) -> String {
+    if label.trim().is_empty() {
+        format!("{} {}", plx_os::i18n::msg::nuvio_collections_source(), index + 1)
+    } else {
+        label.to_string()
+    }
+}
+
 fn tab_labels(page: &FolderPage) -> Vec<String> {
     let mut labels = Vec::new();
     if page.all_available {
-        labels.push("All".to_string());
+        labels.push(plx_os::i18n::msg::browse_library_all().to_string());
     }
     for (i, source) in page.sources.iter().enumerate() {
-        let label = if source.label.trim().is_empty() {
-            format!("Source {}", i + 1)
-        } else {
-            source.label.clone()
-        };
-        labels.push(label);
+        labels.push(source_label(&source.label, i));
     }
     labels
 }
@@ -628,11 +634,7 @@ impl CollectionFolderScreen {
     }
 
     fn draw_row_state(p: Painter, i: usize, state: &FolderSourceState, focused: bool, rect: Rect, measure: &dyn Measure) {
-        let label = if state.label.trim().is_empty() {
-            format!("{} {}", plx_os::i18n::msg::nuvio_collections_source(), i + 1)
-        } else {
-            state.label.clone()
-        };
+        let label = source_label(&state.label, i);
         let fitted = measure.fit_line(&label, TEXT_W, theme::size::HEADLINE, true);
         Label::new(fitted.as_ptr(), theme::size::HEADLINE, theme::TEXT_PRIMARY).bold()
             .v(VAlign::CapTop).draw(p, Rect::new(MARGIN_X, rect.y, TEXT_W, 0.0));
@@ -953,8 +955,7 @@ impl<H: ContentLike + CollectionFoldersLike> StackPage<H> for Page {
         let Sec::Row(i) = k else { return };
         let Some(page) = self.page(f.cx) else { return };
         let Some(state) = page.sources.get(i) else { return };
-        let label = if state.label.trim().is_empty() { format!("Source {}", i + 1) } else { state.label.clone() };
-        let label = cstring(&label);
+        let label = cstring(&source_label(&state.label, i));
         plx_ui::cards::draw_heading_c(f.painter.alpha(f.page_alpha).translate(0.0, r.y), &label, c"", c"", MARGIN_X, -lift, 1.0, f.measure);
     }
 }

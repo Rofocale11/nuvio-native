@@ -145,16 +145,22 @@ fn catalog_form(
         let key = keys.key_of(&id);
         // The addon the catalogue came from rides under its title — several addons
         // ship catalogues with the same name, and the shelf heading alone does not
-        // always say which is which. Server text, like the title.
+        // always say which is which. Server text, like the title. Collection rows
+        // use the catalog's localized group label (the shim label has no locale).
         let label = Row::new(&row.title)
             .server_label()
             .toggle(row.shown)
             .dim(!row.shown)
             .moving(lift_of(mode, &row.key, rank, named));
-        let label = if row.addon.is_empty() {
+        let detail = if row.is_collection() {
+            msg::nuvio_collections_title().to_string()
+        } else {
+            row.addon.clone()
+        };
+        let label = if detail.is_empty() {
             label
         } else {
-            label.detail(row.addon.clone()).server_detail()
+            label.detail(detail).server_detail()
         };
         catalogues = catalogues.item_keyed(id, key, RowKind::Button, (), label);
     }
@@ -630,6 +636,7 @@ mod tests {
             row("com.example.movie/top", true),
             row("com.example.series/top", true),
             row("com.other.movie/discover", false),
+            row("collection_weekend", true),
         ];
         let mut keys = Keys::default();
         keys.note(&rows);

@@ -155,6 +155,36 @@ decode — are named in the last section and are not counted as fork additions.
   identity check resolves. Rating source and audio defaults are per profile, and Settings > Audio &
   subtitles reads the seated profile's own values.
 
+## Nuvio collections
+
+- **Settings > Collections** is a manager and editor for the account's Nuvio collections: list,
+  create, edit, reorder and delete collections; add/edit/reorder/delete folders and sources; edit
+  every presentation field (view mode, show-all tab, pin, focus glow, tiles/shapes, hide title,
+  cover/backdrop/logo/emoji, focus GIF and enable, hero video URL) with validation matching the
+  Android editor, unknown fields preserved, and JSON import/export. Addon catalogs, TMDB sources
+  and public Trakt lists have their own pickers/search and metadata fill. A refused write or
+  invalid import keeps the draft or JSON and reports why.
+- **Home rows.** Each non-empty collection becomes a row of folder cards on Home; pinned
+  collections come first and the rest follow Settings > Home catalogues order/hidden prefs.
+  Folder cards support poster/landscape/square shapes, cover/backdrop/logo/emoji/hide-title rules
+  and focus GIF/glow, and also join Home's hero candidate pool.
+- **Folder pages.** Opening a folder card shows `TABBED_GRID`, `ROWS` or `FOLLOW_LAYOUT` with an
+  All tab (round-robin merge when enabled and at least two sources), per-source paging, retry and
+  error isolation, and ordinary Detail/Play/watch-state items.
+- **Sources.** Addon catalog sources resolve against enabled installed addons (manifest id or
+  canonical base URL, exact/base-id/cross-addon catalog lookup, genre and paging extras); TMDB
+  sources cover list, collection, person, director, company, network and discover with official
+  sort/filter rules; Trakt sources read public lists only over the shared HTTPS client.
+- **Durable per-profile sync.** Collections are stored deflated per profile in `nuvio.redb`,
+  pulled at boot/profile switch/foreground and pushed full-replace after a debounced edit through
+  a durable outbox with backoff; drafts stay isolated from background pulls, and signed-out or
+  synthetic boots never push. `data:` artwork is accepted within size/count caps, with over-limit
+  imports refused whole.
+- **Open gap (2026-12-22):** hero-video preview (`heroVideoUrl`) is deferred by owner decision:
+  the field is stored and round-tripped, but the billboard keeps static art until the slice-7
+  feasibility work is reopened. The rest of the NuvioTVSmart collections parity matrix is closed
+  in `docs/nuvio/COLLECTIONS.md` §8.
+
 ## Settings and UI polish
 
 - Settings > Addons and Settings > Playback are fork-owned pages; inert upstream playback rows are
