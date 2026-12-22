@@ -168,6 +168,24 @@ impl RowStyle {
     /// column of plates stands over a column of posters and Down lands straight below. Motion, pop, glow and
     /// radius are HOME's; only the height differs.
     pub const CHANNEL: RowStyle = RowStyle { h: 140.0, ..RowStyle::HOME };
+    // Fork Nuvio: collection folder rows use shape-matched slots instead of a poster-height slot.
+    /// **A Nuvio collection shelf of landscape folder cards.** The card itself is 16:9 (matching
+    /// Nuvio's modern landscape poster size, 420x236 rather than a poster slot with the 16:9 card
+    /// bottom-aligned inside it, which left ~235px of dead air above every landscape folder).
+    pub const COLLECTION_LANDSCAPE: RowStyle = RowStyle {
+        w: 420.0,
+        h: 236.0,
+        gap: GAP,
+        ..RowStyle::HOME
+    };
+    /// **A Nuvio collection shelf of square folder cards.** Nuvio sizes a square collection card
+    /// to the poster's height (375x375), not inside a 250px-wide poster slot.
+    pub const COLLECTION_SQUARE: RowStyle = RowStyle {
+        w: CARD_H,
+        h: CARD_H,
+        gap: GAP,
+        ..RowStyle::HOME
+    };
     /// **A shelf of Live TV programme posters** (On now): [`RowStyle::HOME`]'s tile and motion,
     /// with art that is not poster-shaped contained whole over its own blurred copy (art with
     /// transparency, a programme image, over the Recent plates' flat ground instead)

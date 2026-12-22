@@ -637,6 +637,58 @@ dimension-budget checks for the pack's 90/156/38-frame shapes, and refusal cases
 dimensions, duration, frame count, malformed input). This is a host decoder result; no new TV
 device capture was taken, and the slice 4 TV evidence above remains the fixture GIF walk.
 
+### Post-audit regression fixes — reliability, layout, focus motion (2026-12-22)
+
+After the debug install of `b6a67e1e1` the owner reported a crashed/frozen Home, Home emptying,
+a TMDB/source error when opening a folder, landscape card gaps and broken focus GIF/WebP motion.
+The fixes below are host-only evidence until a fresh device run; no TV claim is made for them.
+
+- **Addon source resolution (`Addon not found`).** The Perfect Collections pack's sources name
+  `addonId: "aio-metadata"` while the installed AIO Metadata manifest id is `com.aio.metadata`;
+  `AddonSet::resolve_collection_catalog` returned `AddonNotFound` before trying the cross-addon
+  exact catalog scan. The addon lookup is now optional: match the addon by id/base URL and scan its
+  catalogs (exact id, then comma-prefix), then scan every enabled addon for the exact
+  `catalogId` + `type`. `AddonNotFound` now means the source named an addon the set does not have;
+  a matched addon with an unknown catalog reports `CatalogNotFound`. Host: `plx_stremio`
+  `collection` 23/23. The owner's "TMDB error" wording was not reproduced from TMDB query
+  construction: all 1308 unique fixture discover-parameter combinations returned HTTP 200 against
+  the live TMDB API with the configured key, and the device log showed `Addon not found` lines for
+  folder sources; the catalog fix is what resolves those failures.
+- **Home emptying / 404 retry loop.** Kept collection rows paged their folder cards back through
+  `/library/metadata/collection:<collection>:<folder>`; the shim parsed only integer rating keys
+  and returned 404, which made the hub source retry and repaint continuously (device log repeated
+  `status=404` and `hubs: source 0 FAILED`). `/library/metadata/{rk}` now resolves collection-folder
+  tokens (single and CSV, mixed with integer keys) against the active profile's collections.
+  Host: shim `kept_collection_folder_cards_resolve_on_the_metadata_route`; `shim_collections` 18/18.
+- **Landscape/square sizing and gaps.** Home rows now derive their slot from the uniform
+  `tileShape` of their collection-folder cards: `LANDSCAPE` uses a 420×236 slot and `SQUARE` a
+  375×375 slot instead of a poster slot with the shape bottom-aligned under dead air; mixed and
+  non-folder rows keep `RowStyle::HOME`. The folder-page header uses the folder's actual shape
+  (landscape 360×202.5 centered in the header band, square 300×300) and shrinks the text column to
+  the remaining width. Host: Home `collection_shelves_choose_their_slot_by_folder_tile_shape`
+  (Home 263/263), `nuvio_collections` 17/17, `plx_ui` folder-card 3/3.
+- **Focus animation lifecycle and wasted redraws.** Stale metadata-worker completions may only
+  update an entry that is still `Pending`: a late `Ready`/`Failed` cannot resurrect a released
+  animation or latch a failed card. A metadata worker that is skipped before reaching its own
+  result path (client gone/revoked or image-cache generation changed) now resolves the pending
+  entry as failed so a focused card falls back to its cover instead of holding the present gate
+  awake with `note_wait()` forever. Static one-frame WebP focus art no longer reports decorative
+  motion every frame, so it stops keeping the TV awake; animated loops still report decorative
+  motion. Static WebP dimensions are checked against the canvas cap before allocation. Host:
+  `plxnative-modules` `focus_gif` 8/8, including the stale-worker and failure-resolution tests.
+  The pack's 83 focus WebPs (39 animated, 44 static) were decoded in a throwaway probe: every file
+  decoded, and declared ANMF count/duration matched decoded frames/delays where declared; the
+  probe test was removed after measuring.
+- **Keyboard first-raise crash (owner crash log).** The crash immediately after
+  `keyboard: start support=1 focus=1` matched the documented LG SDL/Wayland first-raise signature
+  (`docs/search.md` trap 4: SIGSEGV in `libwayland-client`, `r0 = "art "`). The existing two
+  `SDL_PumpEvents` calls are non-blocking and did not cover a frame callback arriving from the
+  animated grid; the webOS shell now also performs a blocking `wl_display_roundtrip` on the captured
+  `wl_display` immediately before `SDL_StartTextInput`, ordered behind all prior requests so pending
+  frame callbacks are dispatched before SDL queues the keyboard registry. Host:
+  `plx_platform_webos` source-order test 1/1; `wl_display_roundtrip` is present in all 14 firmware
+  inventories. **Not yet verified on the TV**; requires a fresh device run.
+
 **Hero video deferred (2026-12-22).** The owner deferred slice 7 for now; `heroVideoUrl` remains
 stored only, and the static hero art path stands. Milestone A sign-off is therefore incomplete
 until slice 7 is reopened or the owner closes it in the final audit; the slice 9 audit records it

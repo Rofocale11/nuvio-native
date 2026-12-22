@@ -51,8 +51,8 @@
 //!    reproduced on webOS 7.4). The community fix is in webosbrew's bundled SDL fork; we call the
 //!    TV's own, so we get the bug with no patch. `SDL_SetTextInputRect` is a no-op here too —
 //!    open and close, no positioning.
-//! 4. **The first raise can crash inside LG's SDL** unless the Wayland connection is drained: the
-//!    webOS shell's `show_keyboard` pumps first (`docs/search.md`, trap 4).
+//! 4. **Fork Nuvio:** the first raise can crash inside LG's SDL unless the Wayland connection is drained: the
+//!    webOS shell's `show_keyboard` pumps and then round-trips first (`docs/search.md`, trap 4).
 //!
 //! Everything above was re-verified before it was written, against artefacts rather than memory:
 //! `tools/fwcompat.py --lib libSDL2-2.0.so.0 --grep TextInput` (the family, on all 14 images),

@@ -92,6 +92,23 @@ has not been run for the slice series.
   `focus_gif` tests 7/7 pass (real 4×4 and 500×300 two-frame animated WebP fixtures, static WebP,
   adaptive downscale/budget, and WebP over-cap/malformed refusal); no new TV device claim was made
   and the slice 4 TV evidence remains the fixture GIF walk.
+- Post-audit regression fixes (host only, no new TV claim): addon source resolution no longer
+  requires the pack's legacy `addonId` to equal the installed manifest id before the cross-addon
+  exact catalog scan (`plx_stremio collection` 23/23); kept collection-folder cards resolve on
+  `/library/metadata/collection:<id>:<folder>` (single/CSV) instead of 404-looping Home
+  (`plx_pmsshim shim_collections` 18/18); Home collection shelves take their slot from uniform
+  `tileShape` (landscape 420×236, square 375×375) and folder headers center shape-matched art
+  (`plx_screens home::tests` 263/263, `nuvio_collections` 17/17, `plx_ui folder_card` 3/3); focus
+  workers ignore stale completions, resolve skipped metadata workers as failed, and a one-frame
+  static WebP focus asset no longer reports decorative motion (`plxnative-modules focus_gif` 8/8;
+  all 83 pack WebPs decoded in a throwaway probe: 39 animated, 44 static). The LG SDL first-raise
+  keyboard crash is addressed with a blocking Wayland round trip before `SDL_StartTextInput`
+  (`plx_platform_webos` source-order test 1/1; `wl_display_roundtrip` present on all 14 firmware
+  inventories) — **pending TV verification**. TMDB query construction was checked live across all
+  1308 unique fixture discover combinations (all HTTP 200). `make check-nodef`, `cargo check -p
+  plxnative-modules --features devtriggers`, and the localization, language-list, module-layer,
+  list-caps, plex-requests, statics, fork-file-owner audit and `git diff --check` gates passed on
+  the edited tree (host only; `make check` not run for this follow-up).
 - Slice 4 device evidence (debug install, release-profile
   `make FLAVOR=debug ARM_PROFILE=release deploy`; `arm_profile_guard.py --flavor debug` reports
   `release`): six 1920x1080 panel captures with `home.shelf.1.card.0` focused show the four-frame

@@ -1703,3 +1703,28 @@ downscaled to fit the existing 16 MiB RGBA budget while preserving all timings.
 - Host evidence (no new TV claim): `plxnative-modules` `focus_gif` 7/7, `make check-nodef`,
   `cargo check -p plxnative-modules --features devtriggers`, localization/list-caps/module-layer/
   statics/deps/fork-file-owner gates; details in `docs/nuvio/COLLECTIONS.md` §8.
+
+## Post-audit regression fixes (2026-12-22)
+
+Reliability and layout follow-up after the `b6a67e1e1` debug run: cross-addon collection catalog
+resolution, collection-folder card keys on `/library/metadata`, shape-matched Home shelves and
+folder headers, stale/skipped focus-worker completion handling, static WebP focus stills no longer
+keeping the loop awake, and a Wayland round trip before LG's first keyboard raise.
+
+- Fork-only files (no `Fork Nuvio:` marker): `rust-modules/stremio/src/addons.rs`,
+  `rust-modules/pmsshim/src/shim_collections.rs`, `rust-modules/pmsshim/src/shim_pms.rs`,
+  `rust-modules/screens/src/nuvio_collections.rs`, `rust-modules/src/app/adapters/poster/focus_gif.rs`,
+  `docs/nuvio/COLLECTIONS.md`, `docs/nuvio/VALIDATION.md`, `docs/nuvio/FEATURE.md`,
+  `docs/search.md`.
+- Upstream-owned surfaces edited, each beside a `Fork Nuvio:` why-comment:
+  `rust-modules/screens/src/home/mod.rs`, `rust-modules/screens/src/home/tests.rs`,
+  `rust-modules/ui/src/card_row.rs`, `rust-modules/ui/src/widgets.rs`,
+  `rust-modules/platform-webos/src/port.rs`, `rust-modules/platform-webos/src/system.rs`,
+  `rust-modules/src/app/adapters/poster.rs`, `rust-modules/src/textinput.rs`.
+- Non-commentable tracked-file edits: none (no JSON/locale/Cargo change).
+- Host evidence (no new TV claim): `plx_stremio collection` 23/23, `plx_pmsshim shim_collections`
+  18/18, `plx_screens home::tests` 263/263, `plx_screens nuvio_collections` 17/17, `plx_ui
+  folder_card` 3/3, `plx_ui card_row::tests` 74/74, `plxnative-modules focus_gif` 8/8,
+  `plx_platform_webos` keyboard source-order test 1/1; full host gates recorded in
+  `docs/nuvio/VALIDATION.md`. Keyboard crash fix and layout/animation behavior await device
+  re-verification.

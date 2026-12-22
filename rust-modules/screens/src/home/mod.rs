@@ -14,7 +14,8 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use plx_data::pms::{HeroRef, HubIdentity, HubRef, HubsView, HubsViewKey, PmsMovie};
+use plx_data::pms::{HeroRef, HubIdentity, HubRef, HubsView, HubsViewKey, PmsMovie, KIND_COLLECTION_FOLDER};
+use plx_ui::folder_card::FolderShape; // Fork Nuvio: collection rows size their shelf by folder tileShape.
 use plx_ui::a11y::{A11y, A11yPath, Role as A11yRole, Seg};
 use plx_data::stores::hubs::HubsCmd;
 use plx_data::stores::{StoreCmd, StoreId, StoreWork};
@@ -1268,7 +1269,7 @@ impl HomeScreen {
             for (row, projection) in rows.iter().enumerate() {
                 // a shelf stays with its identity, wherever the row went
                 let kept = matched[row].and_then(|old| old_shelves.get_mut(old)?.take());
-                let shelf = kept.unwrap_or_else(|| Shelf::new(self.entry, *style_of(&projection.identity)).cull_margin(GLOW_PAD)
+                let shelf = kept.unwrap_or_else(|| Shelf::new(self.entry, *style_of(&projection.identity, &projection.cards)).cull_margin(GLOW_PAD)
                     .animate_landings(projection.identity == HomeHubIdentity::ContinueWatching));
                 self.grid.shelves.push(shelf);
             }
@@ -1814,7 +1815,7 @@ impl HomeScreen {
 
     /// The row style row `row`'s shelf is drawn in ([`style_of`]).
     fn row_style(&self, row: usize) -> &'static RowStyle {
-        self.rows.get(row).map_or(&RowStyle::HOME, |r| style_of(&r.identity))
+        self.rows.get(row).map_or(&RowStyle::HOME, |r| style_of(&r.identity, &r.cards))
     }
 
     /// **Is `row` the Continue Watching row standing at the head of the page?** Its stills are in
@@ -1852,7 +1853,7 @@ impl HomeScreen {
         ShelfColumn {
             rows: self.rows.len(),
             policy: self.caption_policy,
-            kind_of: move |i| self.rows.get(i).map_or(HomeRowKind::Poster, |r| row_kind(&r.identity)),
+            kind_of: move |i| self.rows.get(i).map_or(HomeRowKind::Poster, |r| row_kind(&r.identity, &r.cards)),
         }
     }
 
@@ -1878,7 +1879,7 @@ impl HomeScreen {
     /// the Continue Watching deck's is its own ([`shelf_policy`]).
     fn band_open_at(&self, row: Option<usize>) -> f32 {
         row.and_then(|row| self.rows.get(row)).map_or_else(|| band_open_of(false, self.caption_policy),
-            |hub| ui_cards::band_open_for(plx_ui::caption_policy::band_h(&hub_policy(&hub.identity, self.caption_policy))))
+            |hub| ui_cards::band_open_for(plx_ui::caption_policy::band_h(&hub_policy(&hub.identity, &hub.cards, self.caption_policy))))
     }
 
     fn band_row(&self, focus: Option<FocusKey<u32>>, fallback: usize) -> Option<usize> {
@@ -1957,13 +1958,13 @@ impl HomeScreen {
     /// them out before it adopts them as `self.rows`).
     fn layout_grid_of(&mut self, rows: &[HubProjection]) {
         for (shelf, hub) in self.grid.shelves.iter_mut().zip(rows) {
-            shelf.set_caption_policy(Some(hub_policy(&hub.identity, self.caption_policy)));
+            shelf.set_caption_policy(Some(hub_policy(&hub.identity, &hub.cards, self.caption_policy)));
         }
         let top = PEEK_Y + (GRID_TOP_Y - PEEK_Y) * self.snap.pos;
         let mut flow = 0.0;
         for (shelf, hub) in self.grid.shelves.iter_mut().zip(rows) {
             shelf.set_base_y(top + flow - self.grid.scroll_y.pos * self.snap.pos);
-            flow += style_of(&hub.identity).pitch_fixed() + shelf.under_band();
+            flow += style_of(&hub.identity, &hub.cards).pitch_fixed() + shelf.under_band();
         }
     }
 
@@ -3254,7 +3255,7 @@ impl<H: HomeLike> Focusable<H> for HomeScreen {
                     MARGIN_X,
                     top + CARD_DY,
                     SCR_W - 2.0 * MARGIN_X,
-                    style_of(&projection.identity).h + plx_ui::caption_policy::band_h(&hub_policy(&projection.identity, self.caption_policy)),
+                    style_of(&projection.identity, &projection.cards).h + plx_ui::caption_policy::band_h(&hub_policy(&projection.identity, &projection.cards, self.caption_policy)),
                 ),
                 len: projection.elems.len(),
                 elem: ElemKind::Card,
@@ -3987,8 +3988,9 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
                             (self.grid.shelves.get_mut(row), self.rows.get(row))
                         {
                             let count = hub.elems.len();
+                            let style = style_of(&hub.identity, &hub.cards);
                             let scroll = ui_cards::scroll_into_view(shelf.scroll(), col, count,
-                                style_of(&hub.identity).w, style_of(&hub.identity).gap, SCR_W - 2.0 * MARGIN_X);
+                                style.w, style.gap, SCR_W - 2.0 * MARGIN_X);
                             shelf.restore_scroll(scroll, count);
                         }
                         self.grid.scroll_target = self.rest_scroll_of(row);
@@ -4468,15 +4470,39 @@ enum HomeRowKind {
     Deck,
     Live,
     Poster,
+    // Fork Nuvio: collection shelves choose a landscape or square slot from their folder cards.
+    CollectionLandscape,
+    CollectionSquare,
 }
 
-fn row_kind(identity: &HomeHubIdentity) -> HomeRowKind {
+/// Fork Nuvio: the uniform shape of a collection shelf's folder cards, when every card on the row
+/// is a collection folder of the same shape. A mixed or non-collection row keeps the poster shelf.
+fn folder_row_shape(cards: &[Arc<PmsMovie>]) -> Option<FolderShape> {
+    let mut shape = None;
+    for card in cards {
+        if card.kind != KIND_COLLECTION_FOLDER {
+            return None;
+        }
+        let current = FolderShape::from_wire(&card.tile_shape);
+        if shape.is_some_and(|shape| shape != current) {
+            return None;
+        }
+        shape = Some(current);
+    }
+    shape
+}
+
+fn row_kind(identity: &HomeHubIdentity, cards: &[Arc<PmsMovie>]) -> HomeRowKind {
     if *identity == HomeHubIdentity::ContinueWatching {
         HomeRowKind::Deck
     } else if is_live_hub(identity) {
         HomeRowKind::Live
     } else {
-        HomeRowKind::Poster
+        match folder_row_shape(cards) {
+            Some(FolderShape::Landscape) => HomeRowKind::CollectionLandscape,
+            Some(FolderShape::Square) => HomeRowKind::CollectionSquare,
+            _ => HomeRowKind::Poster,
+        }
     }
 }
 
@@ -4485,14 +4511,17 @@ fn kind_style(kind: HomeRowKind) -> &'static RowStyle {
         HomeRowKind::Deck => &RowStyle::STILL,
         HomeRowKind::Live => &RowStyle::CHANNEL,
         HomeRowKind::Poster => &RowStyle::HOME,
+        HomeRowKind::CollectionLandscape => &RowStyle::COLLECTION_LANDSCAPE,
+        HomeRowKind::CollectionSquare => &RowStyle::COLLECTION_SQUARE,
     }
 }
 
 /// **The row style a hub's shelf is drawn in**: the Continue Watching row is a row of landscape
 /// stills ([`RowStyle::STILL`]), Live TV's Recent channels row uses 250×140 channel plates
-/// ([`RowStyle::CHANNEL`]), and every other hub a poster shelf ([`RowStyle::HOME`]).
-fn style_of(identity: &HomeHubIdentity) -> &'static RowStyle {
-    kind_style(row_kind(identity))
+/// ([`RowStyle::CHANNEL`]), collection rows of landscape/square folder cards use their own shape
+/// slots, and every other hub a poster shelf ([`RowStyle::HOME`]).
+fn style_of(identity: &HomeHubIdentity, cards: &[Arc<PmsMovie>]) -> &'static RowStyle {
+    kind_style(row_kind(identity, cards))
 }
 fn heading_y(row_y: f32, lift: f32) -> f32 {
     row_y - TITLE_DY - lift
@@ -4510,11 +4539,11 @@ fn kind_policy(kind: HomeRowKind, policy: plx_ui::caption_policy::CaptionPolicy)
     match kind {
         HomeRowKind::Live => crate::registry::captions::live_tv_policy(),
         HomeRowKind::Deck => crate::registry::captions::NOTHING_UNDER_STILLS,
-        HomeRowKind::Poster => policy,
+        HomeRowKind::Poster | HomeRowKind::CollectionLandscape | HomeRowKind::CollectionSquare => policy,
     }
 }
-fn hub_policy(identity: &HomeHubIdentity, policy: plx_ui::caption_policy::CaptionPolicy) -> plx_ui::caption_policy::CaptionPolicy {
-    kind_policy(row_kind(identity), policy)
+fn hub_policy(identity: &HomeHubIdentity, cards: &[Arc<PmsMovie>], policy: plx_ui::caption_policy::CaptionPolicy) -> plx_ui::caption_policy::CaptionPolicy {
+    kind_policy(row_kind(identity, cards), policy)
 }
 fn live_clock_stamp(view: Option<plx_data::livetv::LiveTvView<'_>>, wall: Option<plx_ui::fmt::Wall>) -> u64 {
     let (Some(view), Some(wall)) = (view, wall) else { return 0 };

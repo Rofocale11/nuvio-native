@@ -1345,14 +1345,19 @@ pub(crate) fn card_fitted_with_focus(p: Painter, frame: Rect, art: Art, fan_name
                         None
                     }
                     crate::tex::FocusGifState::Playing(info) => {
-                        // Decorative animation: the page presents it, no layout moves.
-                        plx_machine::motion::report::decorative(|| {
-                            plx_machine::motion::report::note_motion();
-                        });
+                        // Fork Nuvio: a one-frame focus WebP is a still, not continuous motion.
+                        let animated = info.frames > 1;
+                        if animated {
+                            // Decorative animation: the page presents it, no layout moves. A
+                            // one-frame (static WebP) focus asset must not keep the loop awake.
+                            plx_machine::motion::report::decorative(|| {
+                                plx_machine::motion::report::note_motion();
+                            });
+                        }
                         let frame_i = info.frame_at(age);
                         let (bw, bh) = facts.shape.art_res();
                         let cur = crate::tex::focus_gif_frame(facts.src, facts.gif, frame_i, bw, bh);
-                        if info.frames > 1 {
+                        if animated {
                             let next = (frame_i + 1) % info.frames;
                             let _ = crate::tex::focus_gif_frame(facts.src, facts.gif, next, bw, bh);
                         }

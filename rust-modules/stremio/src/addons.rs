@@ -872,8 +872,7 @@ impl AddonSet {
                         .find(|(_, a)| !a.disabled && url_key(&a.transport_url) == key)
                 })
             })
-            .map(|(i, _)| i)
-            .ok_or(CollectionCatalogError::AddonNotFound)?;
+            .map(|(i, _)| i);
         let source_id = catalog_id.trim();
         let base_id = source_id.split(',').next().unwrap_or(source_id).trim();
         let matches = |i: usize, want: &str| -> Option<CatalogRef> {
@@ -886,12 +885,13 @@ impl AddonSet {
                 .cloned()
                 .map(|decl| CatalogRef { addon: i, decl })
         };
-        let mut resolved = matches(addon_index, source_id)
-            .or_else(|| {
+        let mut resolved = addon_index.and_then(|index| {
+            matches(index, source_id).or_else(|| {
                 (base_id != source_id && !base_id.is_empty())
-                    .then(|| matches(addon_index, base_id))
+                    .then(|| matches(index, base_id))
                     .flatten()
-            });
+            })
+        });
         if resolved.is_none() {
             for (i, addon) in self.addons.iter().enumerate() {
                 if addon.disabled {
@@ -903,7 +903,11 @@ impl AddonSet {
                 }
             }
         }
-        let catalog = resolved.ok_or(CollectionCatalogError::CatalogNotFound)?;
+        let catalog = resolved.ok_or(if addon_index.is_some() {
+            CollectionCatalogError::CatalogNotFound
+        } else {
+            CollectionCatalogError::AddonNotFound
+        })?;
         let addon = &self.addons[catalog.addon];
         let addon_name = addon
             .display_name
@@ -1560,9 +1564,14 @@ mod tests {
         assert_eq!(rolled.skip_step, 25);
         assert!(!rolled.supports_skip);
 
+        // A legacy source can name an addon id the manifest no longer uses (for example
+        // `aio-metadata` versus `com.aio.metadata`) while still naming a catalog an enabled addon
+        // carries; the exact catalog scan runs even when the addon id/URL itself did not match.
+        let legacy = set.resolve_collection_catalog("nope", None, "movie", "cat,extra").unwrap();
+        assert_eq!(legacy.catalog.addon, 0);
         // Missing addons/catalogs and disabled addons produce the per-source errors.
         assert_eq!(
-            set.resolve_collection_catalog("nope", None, "movie", "cat,extra").unwrap_err(),
+            set.resolve_collection_catalog("nope", None, "movie", "nowhere").unwrap_err(),
             CollectionCatalogError::AddonNotFound
         );
         assert_eq!(

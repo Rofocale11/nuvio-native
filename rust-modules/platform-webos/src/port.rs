@@ -204,11 +204,15 @@ impl Shell for WebosShell {
         crate::system::clear_opaque_region();
     }
     fn show_keyboard(&self) {
+        // Fork Nuvio: drain the Wayland connection with a round trip before LG's first keyboard raise.
         // LG's first raise fills its keyboard record from one Wayland dispatch and reads it unzeroed if
-        // that dispatch missed the compositor's reply (`docs/search.md`, trap 4). Two pumps leave the
-        // queue and the socket empty first: the first dispatches what is queued, the second what waits.
+        // that dispatch missed the compositor's reply (`docs/search.md`, trap 4). Two pumps drain what
+        // is already queued, but an animating screen can still have a frame callback in flight; the
+        // blocking round trip then guarantees every prior request's events were dispatched and the
+        // default queue is empty right up to `SDL_StartTextInput`.
         plx_shell_sdl::event::pump();
         plx_shell_sdl::event::pump();
+        crate::system::drain_wayland_for_keyboard();
         plx_shell_sdl::text::start_input();
     }
     fn pump_bus(&self) {
@@ -436,6 +440,7 @@ mod tests {
             [
                 "plx_shell_sdl::event::pump();",
                 "plx_shell_sdl::event::pump();",
+                "crate::system::drain_wayland_for_keyboard();",
                 "plx_shell_sdl::text::start_input();"
             ]
         );

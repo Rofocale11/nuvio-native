@@ -277,6 +277,9 @@ fn decode_webp(bytes: &[u8]) -> Result<GifData, &'static str> {
     if width == 0 || height == 0 {
         return Err("empty WebP dimensions");
     }
+    if width > MAX_GIF_DIM || height > MAX_GIF_DIM {
+        return Err("WebP dimensions over cap");
+    }
     if !decoder.has_animation() {
         let color = decoder.color_type();
         let total = decoder.total_bytes();
@@ -321,9 +324,6 @@ fn decode_webp(bytes: &[u8]) -> Result<GifData, &'static str> {
             delays_ms: vec![100],
             total_ms: 100,
         });
-    }
-    if width > MAX_GIF_DIM || height > MAX_GIF_DIM {
-        return Err("WebP dimensions over cap");
     }
     let (frame_count, declared_ms) =
         webp_animation_info(bytes).ok_or("WebP header rejected")?;
@@ -408,15 +408,25 @@ pub fn begin(srv: u16, path: &str) -> (bool, Vec<(u16, String)>) {
     result
 }
 
+/// Complete the metadata fetch only if this key is still the active pending entry. A worker that
+/// finishes after focus moved (or after blur released the entry) must never resurrect a stale
+/// decoded animation: a stale `Ready` would hold up to [`MAX_GIF_RGBA_BYTES`] until the next
+/// eviction, and a stale `Failed` would block that card's next focus from ever beginning a decode.
 pub fn finish_ready(srv: u16, path: &str, data: GifData) {
+    let key = (srv, path.to_string());
     with_cache(|c| {
-        c.insert((srv, path.to_string()), Entry::Ready(Arc::new(data)));
+        if matches!(c.get(&key), Some(Entry::Pending)) {
+            c.insert(key, Entry::Ready(Arc::new(data)));
+        }
     });
 }
 
 pub fn finish_failed(srv: u16, path: &str) {
+    let key = (srv, path.to_string());
     with_cache(|c| {
-        c.insert((srv, path.to_string()), Entry::Failed);
+        if matches!(c.get(&key), Some(Entry::Pending)) {
+            c.insert(key, Entry::Failed);
+        }
     });
 }
 
@@ -696,6 +706,7 @@ mod tests {
 
     #[test]
     fn cache_tracks_pending_ready_and_release() {
+        let _guard = plx_base::testlock::serial();
         reset_for_test();
         assert_eq!(state(1, "/p"), FocusGifState::Failed);
         let (created, evicted) = begin(1, "/p");
@@ -703,6 +714,14 @@ mod tests {
         assert_eq!(state(1, "/p"), FocusGifState::Pending);
         let (again, evicted) = begin(1, "/p");
         assert!(!again && evicted.is_empty());
+        // A failed metadata worker resolves the pending entry rather than leaving the card waiting
+        // forever; a kept Failed entry is not restarted until blur removes it.
+        finish_failed(1, "/p");
+        assert_eq!(state(1, "/p"), FocusGifState::Failed);
+        let (again, _) = begin(1, "/p");
+        assert!(!again);
+        assert!(remove(1, "/p"));
+        assert!(begin(1, "/p").0);
         finish_ready(1, "/p", decode(&tiny_gif(2, 4)).unwrap());
         match state(1, "/p") {
             FocusGifState::Playing(info) => assert_eq!((info.frames, info.total_ms), (2, 80)),
@@ -722,4 +741,35 @@ mod tests {
         assert_eq!(frame_window_step(3, "/r", 3), Vec::<u32>::new(), "repeat requests are free");
     }
 
+    #[test]
+    fn stale_worker_completions_cannot_resurrect_or_block_a_released_entry() {
+        let _guard = plx_base::testlock::serial();
+        reset_for_test();
+        let data = || decode(&tiny_gif(2, 4)).unwrap();
+        // A decode that finished after another focus evicted it must not be inserted beside the
+        // active entry (that would retain another whole RGBA animation until the next eviction).
+        assert!(begin(1, "/a").0);
+        assert!(begin(2, "/b").0);
+        assert_eq!(state(1, "/a"), FocusGifState::Failed);
+        finish_ready(1, "/a", data());
+        assert_eq!(state(1, "/a"), FocusGifState::Failed, "stale Ready ignored");
+        finish_failed(1, "/a");
+        assert_eq!(state(1, "/a"), FocusGifState::Failed, "stale Failed ignored");
+        assert!(matches!(state(2, "/b"), FocusGifState::Pending));
+        finish_ready(2, "/b", data());
+        assert!(matches!(state(2, "/b"), FocusGifState::Playing(_)));
+
+        // A completion that lands after blur removed the key is ignored too; re-focusing the same
+        // card must be able to begin a fresh pending entry and decode again.
+        assert!(remove(2, "/b"));
+        finish_ready(2, "/b", data());
+        assert_eq!(state(2, "/b"), FocusGifState::Failed);
+        let (created, _) = begin(2, "/b");
+        assert!(created, "a removed key begins cleanly after a late worker result");
+        assert_eq!(state(2, "/b"), FocusGifState::Pending);
+        // And a stale failure cannot leave a Failed entry that blocks the next begin.
+        assert!(remove(2, "/b"));
+        finish_failed(2, "/b");
+        assert!(begin(2, "/b").0);
+    }
 }

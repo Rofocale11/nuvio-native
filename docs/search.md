@@ -354,6 +354,16 @@ offsets:
 - `SDL_PumpEvents` (`Wayland_PumpEvents`, `0x71d78`) polls the fd with a zero timeout, then
   `wl_display_dispatch` when it is readable, else `wl_display_flush` + `wl_display_dispatch_pending`.
   One pump can stop at the same early return, hence two.
+- **Two pumps were not enough in practice.** A debug-set crash on 2026-12-22 hit the same signature
+  (`SIGSEGV` in `libwayland-client` `0x3878` from LG SDL `0x723d8`, `r0=0x20747261` = `"art "` in
+  the keyboard record) immediately after `keyboard: start support=1 focus=1`, even though the two
+  pumps ran. Pumps are non-blocking and only drain what has already arrived; while the animated
+  Home grid keeps committing frames, a frame-callback event can still be in flight or arrive
+  between the last pump and `SDL_StartTextInput`. The webOS shell now also calls a blocking
+  `wl_display_roundtrip` on the captured `wl_display` immediately before `SDL_StartTextInput`
+  (`platform-webos/src/system.rs::drain_wayland_for_keyboard`); the sync reply is ordered behind
+  all earlier requests, so every prior frame callback is dispatched before LG's keyboard code
+  queues its registry. This is a host-pinned ordering fix awaiting a fresh device run.
 - The one crash seen had `r0 = "art "`, bytes 12..16 of the `keyboard: start …` event-log line freed
   just before the call. A zero at +12 would fault one call later, on `text_model_activate(NULL)`.
 

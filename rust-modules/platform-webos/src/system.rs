@@ -31,6 +31,9 @@ extern "C" {
 // They are declared apart rather than in the block above, which every host build links against.
 extern "C" {
     fn wl_proxy_marshal(proxy: *mut c_void, opcode: c_uint, ...);
+    // Fork Nuvio: drain SDL's Wayland default queue before LG's first keyboard raise.
+    #[cfg(not(test))]
+    fn wl_display_roundtrip(display: *mut c_void) -> c_int;
     fn g_main_context_pending(ctx: *mut c_void) -> c_int;
     fn g_main_context_iteration(ctx: *mut c_void, may_block: c_int) -> c_int;
 }
@@ -90,6 +93,25 @@ pub(crate) fn sys_release_wayland() -> bool {
 }
 
 /// Service the glib main context that luna-service2 replies arrive on.
+/// Fork Nuvio: drain SDL's Wayland connection with a blocking round trip before LG's first keyboard raise.
+///
+/// `SDL_PumpEvents` only does a zero-timeout poll; an actively animating screen keeps a frame
+/// callback arriving every few milliseconds, and one that lands after the pumps (or that the
+/// compositor has not generated until the next commit) leaves the default queue non-empty when
+/// `WebOSShowScreenKeyboard` calls `wl_display_dispatch`, so it returns before the registry reply and
+/// the uninitialised text-model factory crashes (`docs/search.md`, trap 4). A round trip sends a
+/// sync request behind every earlier request and waits for its done reply, guaranteeing all prior
+/// frame callbacks were received and dispatched before SDL queues the keyboard's registry.
+pub(crate) fn drain_wayland_for_keyboard() {
+    #[cfg(not(test))]
+    unsafe {
+        let display = G_WL_DISPLAY;
+        if !display.is_null() {
+            wl_display_roundtrip(display);
+        }
+    }
+}
+
 pub(crate) fn ls2_pump() {
     unsafe {
         let mut guard = 8;

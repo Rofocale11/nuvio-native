@@ -60,7 +60,6 @@ const HEAD_TOP: f32 = MARGIN_X;
 const ART_W: f32 = 200.0;
 const ART_H: f32 = 300.0;
 const HEADER_GAP: f32 = theme::space::XL;
-const COL_X: f32 = MARGIN_X + ART_W + HEADER_GAP;
 const TEXT_W: f32 = 1344.0;
 const SUBTITLE_DY: f32 = 88.0;
 const HEAD_H: f32 = HEAD_TOP + ART_H + 64.0;
@@ -157,7 +156,7 @@ fn folder_facts<'a>(page: &'a FolderPage, hide_title: bool, hero_precedence: boo
     FolderCardFacts {
         owner: page as *const FolderPage as usize,
         src: page.sid.raw(),
-        shape: FolderShape::Poster,
+        shape: FolderShape::from_wire(&page.tile_shape),
         title: if !page.folder_title.is_empty() { page.folder_title.as_str() } else { page.visible_title.as_str() },
         cover: page.cover_image_url.as_deref().unwrap_or(""),
         hero: page.hero_backdrop_url.as_deref().unwrap_or(""),
@@ -170,6 +169,17 @@ fn folder_facts<'a>(page: &'a FolderPage, hide_title: bool, hero_precedence: boo
         glow: page.focus_glow_enabled,
         hero_precedence,
     }
+}
+
+/// The folder header art box for its tile shape, centred vertically in the poster header band so
+/// a landscape or square folder does not draw a small shape bottom-aligned in a portrait slot.
+fn header_art_rect(shape: FolderShape, top: f32) -> Rect {
+    let (w, h) = match shape {
+        FolderShape::Poster => (ART_W, ART_H),
+        FolderShape::Landscape => (360.0, 360.0 * 9.0 / 16.0),
+        FolderShape::Square => (ART_H, ART_H),
+    };
+    Rect::new(MARGIN_X, top + (ART_H - h) * 0.5, w, h)
 }
 
 fn visible_title(page: &FolderPage) -> String {
@@ -584,7 +594,10 @@ impl CollectionFolderScreen {
 
     fn draw_header(p: Painter, page: &FolderPage, measure: &dyn Measure, scroll: f32) {
         let top = HEAD_TOP - scroll;
-        let art = Rect::new(MARGIN_X, top, ART_W, ART_H);
+        let shape = FolderShape::from_wire(&page.tile_shape);
+        let art = header_art_rect(shape, top);
+        let col_x = art.x + art.w + HEADER_GAP;
+        let text_w = TEXT_W.min(SCR_W - MARGIN_X - col_x).max(0.0);
         let title = visible_title(page);
         // The header art is the shared folder-card surface with hero precedence
         // (heroBackdropUrl → cover → collection backdrop); the text column carries the visible
@@ -593,21 +606,21 @@ impl CollectionFolderScreen {
         plx_ui::widgets::card_named(p, art, Art::Folder(Some(facts)), None, theme::CARD_RING_RAD, false, 1.0, 0.0);
         let logo = page.title_logo_url.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
         if !logo.is_empty() {
-            let band = Rect::new(COL_X, top, TEXT_W, plx_ui::hero_logo::band_h(plx_ui::hero_logo::LogoRung::Compact));
+            let band = Rect::new(col_x, top, text_w, plx_ui::hero_logo::band_h(plx_ui::hero_logo::LogoRung::Compact));
             plx_ui::hero_logo::HeroLogo::new(page.sid.raw(), logo, &title, plx_ui::hero_logo::LogoRung::Compact)
                 .draw(p, band, measure);
         } else if !title.is_empty() {
-            let fitted = measure.fit_line(&title, TEXT_W, theme::size::DISPLAY, true);
+            let fitted = measure.fit_line(&title, text_w, theme::size::DISPLAY, true);
             Label::new(fitted.as_ptr(), theme::size::DISPLAY, theme::TEXT_PRIMARY).bold()
-                .v(VAlign::CapTop).draw(p, Rect::new(COL_X, top, TEXT_W, 0.0));
+                .v(VAlign::CapTop).draw(p, Rect::new(col_x, top, text_w, 0.0));
         }
         let subtitle = if page.hide_title { "" } else if !page.collection_title.is_empty() {
             page.collection_title.as_str()
         } else { page.subtitle.as_str() };
         if !subtitle.is_empty() {
-            let fitted = measure.fit_line(subtitle, TEXT_W, theme::size::LABEL, false);
+            let fitted = measure.fit_line(subtitle, text_w, theme::size::LABEL, false);
             Label::new(fitted.as_ptr(), theme::size::LABEL, theme::TEXT_SECONDARY)
-                .v(VAlign::CapTop).draw(p, Rect::new(COL_X, top + SUBTITLE_DY, TEXT_W, 0.0));
+                .v(VAlign::CapTop).draw(p, Rect::new(col_x, top + SUBTITLE_DY, text_w, 0.0));
         }
     }
 
@@ -1331,12 +1344,17 @@ pub(crate) mod tests {
             page.cover_image_url = Some("/nuvio/collections/art/c/f/cover?v=1".into());
             page.hero_backdrop_url = Some("/nuvio/collections/art/c/f/hero?v=2".into());
             page.collection_backdrop_url = Some("/nuvio/collections/art/c/-/backdrop?v=3".into());
+            page.tile_shape = "LANDSCAPE".into();
         });
         let page = store.view().current().expect("page");
         assert_eq!(visible_title(page), "🎯  Folder");
+        assert_eq!(folder_facts(page, true, true).shape, FolderShape::Landscape);
         assert_eq!(folder_facts(page, true, true).art(), "/nuvio/collections/art/c/f/hero?v=2");
         assert_eq!(folder_facts(page, true, false).art(), "/nuvio/collections/art/c/f/cover?v=1",
             "a home card still uses cover-first precedence");
+        let landscape = header_art_rect(FolderShape::Landscape, 0.0);
+        assert!((landscape.w / landscape.h - 16.0 / 9.0).abs() < 0.01);
+        assert!(landscape.y >= 0.0 && landscape.y + landscape.h <= ART_H);
     }
 
     #[test]

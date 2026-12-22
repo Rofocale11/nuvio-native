@@ -1139,6 +1139,35 @@ fn a_collection_folder_hero_uses_its_own_logo_and_emoji_title() {
     assert_eq!(hero_logo_source(&bare), "", "a folder with no logo has no hero logotype");
 }
 
+// Fork Nuvio: a collection shelf's slot follows its folder cards' tileShape instead of keeping a
+// poster slot with a 16:9 card bottom-aligned inside it (dead air above every landscape card).
+#[test]
+fn collection_shelves_choose_their_slot_by_folder_tile_shape() {
+    use plx_data::pms::KIND_COLLECTION_FOLDER;
+    let folder = |shape: &str| Arc::new(PmsMovie {
+        kind: KIND_COLLECTION_FOLDER,
+        tile_shape: shape.into(),
+        ..Default::default()
+    });
+    let identity = HomeHubIdentity::Ephemeral { generation: 1, ordinal: 0 };
+    let landscape = vec![folder("LANDSCAPE"), folder("LANDSCAPE")];
+    assert_eq!(folder_row_shape(&landscape), Some(FolderShape::Landscape));
+    let style = style_of(&identity, &landscape);
+    assert_eq!((style.w, style.h), (420.0, 236.0));
+    assert_eq!((RowStyle::COLLECTION_LANDSCAPE.w, RowStyle::COLLECTION_LANDSCAPE.h), (420.0, 236.0));
+
+    let square = vec![folder("SQUARE")];
+    assert_eq!(folder_row_shape(&square), Some(FolderShape::Square));
+    assert_eq!((style_of(&identity, &square).w, style_of(&identity, &square).h), (375.0, 375.0));
+
+    let poster = vec![folder("POSTER")];
+    assert!(style_of(&identity, &poster) == &RowStyle::HOME);
+    // Mixed shapes cannot share one slot; they keep the poster shelf rather than guessing.
+    let mixed = vec![folder("LANDSCAPE"), folder("POSTER")];
+    assert_eq!(folder_row_shape(&mixed), None);
+    assert!(style_of(&identity, &mixed) == &RowStyle::HOME);
+}
+
 #[test]
 fn the_continue_watching_caption_promises_time_left_only_when_the_bar_is_drawn() {
     let ep = |resume_ms: i64| PmsMovie {
@@ -4425,7 +4454,7 @@ fn assert_shelves_laid_out(s: &HomeScreen) {
     for (row, shelf) in s.grid.shelves.iter().enumerate() {
         let want = top + flow - s.grid.scroll_y.pos * s.snap.pos;
         assert_eq!(shelf.base_y(), want, "row {row} is not where the layout puts it");
-        flow += style_of(&s.rows[row].identity).pitch_fixed() + shelf.under_band();
+        flow += style_of(&s.rows[row].identity, &s.rows[row].cards).pitch_fixed() + shelf.under_band();
     }
 }
 

@@ -13447,10 +13447,14 @@ impl Shim {
                 // A CSV caption batch indexes the credit rows once instead of scanning
                 // them per key; a single-key read keeps `person_row`'s direct path.
                 let person_index = if listing { self.person_rows_index() } else { std::collections::HashMap::new() };
-                let mut rows: Vec<Value> = rk
-                    .split(',')
-                    .filter_map(|x| x.parse::<RatingKey>().ok())
-                    .filter_map(|k| {
+                let mut rows: Vec<Value> = Vec::new();
+                for token in rk.split(',') {
+                    if let Some(row) = crate::shim_collections::folder_row_for_card_key(self, token) {
+                        rows.push(row);
+                        continue;
+                    }
+                    let Some(k) = token.parse::<RatingKey>().ok() else { continue };
+                    let row = {
                         if listing {
                             if let Some(card) = self.handoff_state
                                 .cards
@@ -13459,21 +13463,30 @@ impl Shim {
                                 .get(&k)
                                 .cloned()
                             {
-                                return Some(card);
+                                Some(card)
+                            } else {
+                                match person_index.get(&k).cloned().or_else(|| self.person_row(k)) {
+                                    Some(row) => Some(row),
+                                    None => self.item_probed_warm(k, None, !listing).map(|(row, _, wait)| {
+                                        streams_wait += wait;
+                                        row
+                                    }),
+                                }
+                            }
+                        } else {
+                            match person_index.get(&k).cloned().or_else(|| self.person_row(k)) {
+                                Some(row) => Some(row),
+                                None => self.item_probed_warm(k, None, true).map(|(row, _, wait)| {
+                                    streams_wait += wait;
+                                    row
+                                }),
                             }
                         }
-                        match person_index.get(&k).cloned().or_else(|| self.person_row(k)) {
-                            Some(row) => Some(row),
-                            // A CSV listing batch (`listing`) is captions for a shelf, not
-                            // thirty detail opens: it must not warm streams/subs/IntroDB
-                            // per title. A single-key read is a detail open and warms.
-                            None => self.item_probed_warm(k, None, !listing).map(|(row, _, wait)| {
-                                streams_wait += wait;
-                                row
-                            }),
-                        }
-                    })
-                    .collect();
+                    };
+                    if let Some(row) = row {
+                        rows.push(row);
+                    }
+                }
                 if rows.is_empty() {
                     return Response::json_status(404, &container(json!({"Metadata": []})));
                 }

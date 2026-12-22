@@ -2494,6 +2494,7 @@ fn poster_worker() {
         let mut decoded = raw.and_then(|(dw, dh, buf)| build_decoded(buf, dw, dh, derive));
         // End this scope BEFORE any further disk/network work. The former avatar refresh held
         // Store throughout its network timeout and froze every main-thread artwork lookup.
+        let mut gif_meta_failed = false;
         let accepted = {
             let mut g = store();
             let s = &mut g.slots[idx];
@@ -2513,6 +2514,12 @@ fn poster_worker() {
                     trace::decoded(idx, gen);
                     true
                 } else {
+                    // Fork Nuvio: a metadata worker skipped before reaching finish_failed must still
+                    // resolve its pending entry so a focused card falls back instead of holding the
+                    // present gate awake forever.
+                    if matches!(gif_marker, Some((_, focus_gif::GifKey::Meta))) {
+                        gif_meta_failed = true;
+                    }
                     if plx_gfx::dump::armed() { note_dump_failure(key_bytes(s), transient); }
                     let outcome = if transient && current { park_retry(s) }
                     else { s.state = P_FAILED; ResourceOutcome::LoadFailed };
@@ -2522,6 +2529,12 @@ fn poster_worker() {
                 }
             } else { false }
         };
+        if gif_meta_failed {
+            if let Some((base, _)) = &gif_marker {
+                focus_gif::finish_failed(srv.raw(), base);
+            }
+            plx_machine::present::wake_from_worker();
+        }
         if accepted && matches!(gif_marker, Some((_, focus_gif::GifKey::Frame(_)))) {
             plx_machine::present::wake_from_worker();
         }

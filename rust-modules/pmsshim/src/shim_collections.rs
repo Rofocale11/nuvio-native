@@ -2044,6 +2044,19 @@ pub fn folder_presentation(collection: &Collection, folder: &CollectionFolder) -
     value
 }
 
+/// One folder card row addressed by its `ratingKey` (`collection:<collection>:<folder>`) on the
+/// ordinary PMS metadata route. Home's kept-row paging releases cards and asks for them again by
+/// `ratingKey`, so a folder card key must resolve here instead of being parsed as an integer key.
+pub fn folder_row_for_card_key(shim: &Shim, card_key: &str) -> Option<Value> {
+    let rest = card_key.strip_prefix("collection:")?;
+    let (collection_id, folder_id) = rest.split_once(':')?;
+    let profile = shim.account.active_index();
+    let docs = collections_for_profile(shim, profile);
+    let collection = docs.iter().find(|collection| collection.id == collection_id)?;
+    let folder = collection.folders.iter().find(|folder| folder.id == folder_id)?;
+    Some(collection_folder_row(collection, folder))
+}
+
 /// Home hub JSON for one collection: a `collection` hub whose `Metadata` are folder cards.
 pub fn collection_hub_json(collection: &Collection) -> Value {
     let rows: Vec<Value> =
@@ -2494,6 +2507,41 @@ mod tests {
         assert_eq!(list["collections"].as_array().expect("collections").len(), 8);
         assert_eq!(list["profile"], 1);
         assert_eq!(backend.calls(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kept_collection_folder_cards_resolve_on_the_metadata_route() {
+        let (shim, dir, store) = test_shim(Arc::new(TestBackend::new(Vec::new())), "folder-metadata");
+        let docs = collections::parse_value(&json!([{
+            "id": "c1", "title": "Collection",
+            "folders": [{
+                "id": "f1", "title": "Folder One", "tileShape": "LANDSCAPE"
+            }, {
+                "id": "f2", "title": "Folder Two", "tileShape": "POSTER"
+            }]
+        }]));
+        save_collections(&store, 1, &docs).expect("seed");
+
+        let single = shim.handle(&get("/library/metadata/collection:c1:f1", &[]));
+        assert_eq!(single.status, 200);
+        let rows = body(&single)["MediaContainer"]["Metadata"].as_array().expect("rows").clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["type"], "collection_folder");
+        assert_eq!(rows[0]["ratingKey"], "collection:c1:f1");
+        assert_eq!(rows[0]["tileShape"], "LANDSCAPE");
+
+        let csv = shim.handle(&get(
+            "/library/metadata/collection:c1:f1,collection:c1:f2",
+            &[],
+        ));
+        assert_eq!(csv.status, 200);
+        let rows = body(&csv)["MediaContainer"]["Metadata"].as_array().expect("rows").clone();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[1]["ratingKey"], "collection:c1:f2");
+
+        let missing = shim.handle(&get("/library/metadata/collection:c1:missing", &[]));
+        assert_eq!(missing.status, 404);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
