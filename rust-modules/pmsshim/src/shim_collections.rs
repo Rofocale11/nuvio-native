@@ -16,9 +16,10 @@ use flate2::Compression;
 use plx_nuvio_store::{Store, Table};
 use plx_stremio::addons_tmdb::TmdbClient;
 use plx_stremio::collections::{
-    self, Collection, CollectionFolder, CollectionSource, TmdbSource, TmdbSourceType,
+    self, Collection, CollectionFolder, CollectionSource, TmdbSource, TmdbSourceType, TraktSource,
 };
 use plx_stremio::model::MetaPreview;
+use plx_stremio::trakt::TraktClient;
 use serde_json::{json, Value};
 
 use crate::shim_http::{pct_decode, pct_encode, Request, Response};
@@ -773,8 +774,9 @@ fn fetch_source_uncached(
         CollectionSource::Tmdb(tmdb) => {
             fetch_tmdb_source_page(shim, tmdb, page).map_err(|error| (source_label(source, None), error))
         }
-        CollectionSource::Trakt(_) => {
-            Err((source_label(source, None), "Trakt source is not available".into()))
+        CollectionSource::Trakt(trakt) => {
+            fetch_trakt_source_page(trakt, page)
+                .map_err(|error| (source_label(source, None), error))
         }
     }
 }
@@ -913,6 +915,87 @@ fn fetch_tmdb_source_page(shim: &Shim, source: &TmdbSource, page: u32) -> Result
     let language = shim.account.tmdb_language();
     let today = current_utc_date();
     fetch_tmdb_page_with(&client, source, page, &language, &today)
+}
+
+/// Map a Trakt client failure to the user-facing source error string. 401/403/404 mean the list
+/// is missing or private (Trakt returns 204 for some missing lists, mapped by the client to 404);
+/// 429 is the rate limit. Other statuses retain the official "Could not load Trakt list (code)".
+fn trakt_fetch_error(error: &plx_stremio::model::Error) -> String {
+    match error {
+        plx_stremio::model::Error::Status(401 | 403 | 404) => {
+            "Trakt list not found or not public".into()
+        }
+        plx_stremio::model::Error::Status(429) => "Trakt rate limit reached".into(),
+        plx_stremio::model::Error::Status(code) => {
+            format!("Could not load Trakt list ({code})")
+        }
+        plx_stremio::model::Error::Network | plx_stremio::model::Error::Parse(_) => {
+            "Trakt request failed".into()
+        }
+        plx_stremio::model::Error::NoAddon => "Trakt source is not available".into(),
+    }
+}
+
+static TRAKT_MISSING_LOGGED: std::sync::Once = std::sync::Once::new();
+
+fn trakt_source_page(
+    source: &TraktSource,
+    page_number: u32,
+    has_more: bool,
+    items: Vec<MetaPreview>,
+) -> SourcePage {
+    let page = page_number.max(1);
+    let skip_step = collections::TRAKT_PAGE_LIMIT;
+    let skip = page.saturating_sub(1).saturating_mul(skip_step);
+    let next_skip = if has_more { skip.saturating_add(skip_step) } else { skip };
+    SourcePage {
+        items,
+        has_more,
+        next_skip,
+        skip_step,
+        supports_skip: has_more,
+        at: crate::shim_store::now_secs(),
+        label: source_label(&CollectionSource::Trakt(source.clone()), None),
+    }
+}
+
+/// Resolve one Trakt source page against an explicit client, so the resolver can be graded with
+/// a loopback fixture. Page count comes from `X-Pagination-Page-Count`; `hasMore` is only true
+/// while `page < count` and the mapped page has items.
+fn fetch_trakt_page_with(
+    client: &TraktClient,
+    source: &TraktSource,
+    page: u32,
+) -> Result<SourcePage, String> {
+    let page = page.max(1);
+    if source.trakt_list_id <= 0 {
+        return Err("Trakt list ID is missing".into());
+    }
+    let response = client
+        .list_items(
+            source.trakt_list_id,
+            source.media_type,
+            &source.sort_by,
+            &source.sort_how,
+            page,
+        )
+        .map_err(|error| trakt_fetch_error(&error))?;
+    let items = collections::trakt_list_previews(&response.items, source.media_type);
+    let page_count = response.page_count.unwrap_or(page);
+    let has_more = page < page_count && !items.is_empty();
+    Ok(trakt_source_page(source, page, has_more, items))
+}
+
+fn fetch_trakt_source_page(source: &TraktSource, page: u32) -> Result<SourcePage, String> {
+    let Some(client) = TraktClient::from_env() else {
+        TRAKT_MISSING_LOGGED.call_once(|| {
+            plx_base::eventlog::log(
+                "nuvio collections: TRAKT_CLIENT_ID is not configured; Trakt sources are disabled",
+            );
+        });
+        return Err("Trakt source is not available".into());
+    };
+    fetch_trakt_page_with(&client, source, page)
 }
 
 fn spawn_source_revalidate(
@@ -2722,6 +2805,192 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), before, "a missing id never reaches HTTP");
         assert_eq!(utc_date_from_days(0), "1970-01-01");
         assert_eq!(utc_date_from_days(1), "1970-01-02");
+    }
+
+    #[test]
+    fn trakt_sources_resolve_paging_and_error_states_through_the_client() {
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind Trakt fixture");
+        let port = listener.local_addr().expect("fixture address").port();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_thread = Arc::clone(&seen);
+        let _ = plx_net::net::global_init();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut chunk) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let head = String::from_utf8_lossy(&buf);
+                let target = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                seen_thread.lock().unwrap_or_else(|e| e.into_inner()).push(target.clone());
+                let path = target.split('?').next().unwrap_or("");
+                let (status, page_count, body): (u16, Option<&str>, Value) =
+                    if path == "/lists/77/items/movie" {
+                        (200, Some("2"), json!([
+                            {"type": "movie", "movie": {
+                                "title": "Trakt Film", "year": 2024,
+                                "ids": {"trakt": 9, "tmdb": 90},
+                                "overview": "Overview", "rating": 7.8, "runtime": 120,
+                                "genres": ["drama"],
+                                "images": {
+                                    "poster": ["media.trakt.tv/poster.webp"],
+                                    "fanart": ["media.trakt.tv/fanart.webp"],
+                                    "logo": ["media.trakt.tv/logo.png"]
+                                }
+                            }},
+                            {"type": "movie", "movie": {
+                                "title": "Second Film",
+                                "ids": {"imdb": "tt1234567", "trakt": 10},
+                                "images": {"poster": ["media.trakt.tv/p2.webp"]}
+                            }}
+                        ]))
+                    } else if path == "/lists/78/items/show" {
+                        (200, Some("1"), json!([
+                            {"type": "show", "show": {
+                                "title": "Trakt Show", "year": 2023,
+                                "ids": {"trakt": 8, "tmdb": 70},
+                                "first_aired": "2023-02-01",
+                                "images": {"fanart": ["media.trakt.tv/sfanart.webp"]}
+                            }}
+                        ]))
+                    } else if path == "/lists/401/items/movie" {
+                        (401, None, json!({"error": "unauthorized"}))
+                    } else if path == "/lists/403/items/movie" {
+                        (403, None, json!({"error": "forbidden"}))
+                    } else if path == "/lists/404/items/movie" {
+                        (404, None, json!({"error": "not found"}))
+                    } else if path == "/lists/429/items/movie" {
+                        (429, None, json!({"error": "rate limited"}))
+                    } else if path == "/lists/500/items/movie" {
+                        (500, None, json!({"error": "server"}))
+                    } else {
+                        (404, None, json!([]))
+                    };
+                let bytes = serde_json::to_vec(&body).unwrap_or_default();
+                let page_header = page_count
+                    .map(|value| format!("X-Pagination-Page-Count: {value}\r\n"))
+                    .unwrap_or_default();
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    403 => "Forbidden",
+                    404 => "Not Found",
+                    429 => "Too Many Requests",
+                    _ => "Error",
+                };
+                let header = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{page_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&bytes);
+                let _ = stream.flush();
+            }
+        });
+        let client = TraktClient::with_endpoint("test-key", &format!("http://127.0.0.1:{port}"));
+
+        let movies = trakt_source(json!({
+            "provider": "trakt", "title": "Trakt Movies", "traktListId": 77,
+            "mediaType": "MOVIE", "sortBy": "votes", "sortHow": "desc"
+        }));
+        let page = fetch_trakt_page_with(&client, &movies, 1).unwrap();
+        assert_eq!(page.label, "Trakt Movies");
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].id, "tmdb:90");
+        assert_eq!(page.items[0].poster.as_deref(), Some("https://media.trakt.tv/poster.webp"));
+        assert_eq!(page.items[0].background.as_deref(), Some("https://media.trakt.tv/fanart.webp"));
+        assert_eq!(page.items[1].id, "tt1234567");
+        assert!(page.has_more);
+        assert!(page.supports_skip);
+        assert_eq!(page.skip_step, 50);
+        assert_eq!(page.next_skip, 50);
+        let page2 = fetch_trakt_page_with(&client, &movies, 2).unwrap();
+        assert!(!page2.has_more, "page 2 is the last of two pages");
+        assert!(!page2.supports_skip);
+        assert_eq!(page2.next_skip, 50);
+
+        let shows = trakt_source(json!({
+            "provider": "trakt", "title": "Trakt Shows", "traktListId": 78,
+            "mediaType": "TV", "sortBy": "popularity", "sortHow": "desc"
+        }));
+        let page = fetch_trakt_page_with(&client, &shows, 1).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "tmdb:70");
+        assert_eq!(page.items[0].type_, "series");
+        assert_eq!(page.items[0].background.as_deref(), Some("https://media.trakt.tv/sfanart.webp"));
+        assert!(!page.has_more);
+
+        for id in [401, 403, 404] {
+            let source = trakt_source(json!({
+                "provider": "trakt", "title": "Private", "traktListId": id,
+                "mediaType": "MOVIE"
+            }));
+            assert_eq!(
+                fetch_trakt_page_with(&client, &source, 1).unwrap_err(),
+                "Trakt list not found or not public"
+            );
+        }
+        let limited = trakt_source(json!({
+            "provider": "trakt", "title": "Limited", "traktListId": 429, "mediaType": "MOVIE"
+        }));
+        assert_eq!(
+            fetch_trakt_page_with(&client, &limited, 1).unwrap_err(),
+            "Trakt rate limit reached"
+        );
+        let broken = trakt_source(json!({
+            "provider": "trakt", "title": "Broken", "traktListId": 500, "mediaType": "MOVIE"
+        }));
+        assert_eq!(
+            fetch_trakt_page_with(&client, &broken, 1).unwrap_err(),
+            "Could not load Trakt list (500)"
+        );
+        let no_key = TraktClient::with_endpoint("", "http://127.0.0.1:9");
+        assert_eq!(
+            fetch_trakt_page_with(&no_key, &movies, 1).unwrap_err(),
+            "Trakt source is not available"
+        );
+
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let movie_req = seen
+            .iter()
+            .find(|target| target.starts_with("/lists/77/items/movie?"))
+            .unwrap_or_else(|| panic!("missing movie request: {seen:?}"));
+        assert!(movie_req.contains("sort_by=votes"), "{movie_req}");
+        assert!(movie_req.contains("sort_how=desc"), "{movie_req}");
+        assert!(movie_req.contains("limit=50"), "{movie_req}");
+        assert!(
+            seen.iter().any(|target| {
+                target.starts_with("/lists/77/items/movie?") && target.contains("page=2")
+            }),
+            "second page was not requested: {seen:?}"
+        );
+        let show_req = seen
+            .iter()
+            .find(|target| target.starts_with("/lists/78/items/show?"))
+            .unwrap_or_else(|| panic!("missing show request: {seen:?}"));
+        assert!(show_req.contains("sort_by=popularity"), "{show_req}");
+        assert!(show_req.contains("sort_how=desc"), "{show_req}");
+    }
+
+    fn trakt_source(value: Value) -> TraktSource {
+        match collections::normalize_source(&value) {
+            Some(CollectionSource::Trakt(source)) => source,
+            other => panic!("expected a Trakt source, got {other:?}"),
+        }
     }
 
     #[test]

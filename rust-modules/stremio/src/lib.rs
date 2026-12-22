@@ -23,6 +23,8 @@ pub mod nuvio;
 
 // Nuvio collections: shared schema and normalisation, fork-owned module.
 pub mod collections;
+// Trakt public-list client for Nuvio collections, fork-owned module.
+pub mod trakt;
 
 // TMDB enrichment has no upstream equivalent — upstream feeds the Plex API, not
 // Stremio addons. The in-process shim codes against `plx_stremio::TmdbClient` and the public types

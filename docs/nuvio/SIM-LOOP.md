@@ -32,9 +32,12 @@ The build uses `--no-default-features --features sim,play-uri,play-feed,devtrigg
 arm `nuviolive`.
 
 The dedicated TMDB key is already in the gitignored `rust-modules/stremio/nuvio.local.env` under
-`TMDB_API_KEY`. The production key is a different value in a GitHub secret and is deliberately not
-used here. An exported `TMDB_API_KEY` wins over the file. The driver never prints the value and
-never copies it into the instance root.
+`TMDB_API_KEY`; the Trakt public-list client id lives in the same file under `TRAKT_CLIENT_ID`.
+The production TMDB key is a different value in a GitHub secret and is deliberately not used here.
+An exported value wins over the file for either key. The driver never prints either value and
+never copies them into the instance root. Hermetic Trakt scenes point the client at
+`tools/nuvio-trakt-fixture.py` via `TRAKT_API_BASE`/`TRAKT_IMAGE_BASE` and a fixture-only
+`TRAKT_CLIENT_ID` passed to the child; the real id is not needed for them.
 
 ## The loop
 
@@ -235,6 +238,10 @@ plane or device frame rate.
   `--gate` is what `make check-scenes` runs: the behavior scenes whose evidence is a log line or an
   a11y id, without the host engine, the fixture MP4 or an fps floor, so it is decidable on any
   checkout that can build the simulator.
+- `tools/nuvio-trakt-fixture.py` — loopback Trakt public-list API + image fixture for
+  `local_trakt` scenes (`fork-collections-trakt`, `fork-collections-trakt-detail`); requires the
+  `trakt-api-key` and `trakt-api-version: 2` headers, serves list details/items/pickers with
+  `X-Pagination-Page-Count`, and serves relative `/media/...` artwork through `TRAKT_IMAGE_BASE`.
 - `tools/nuvio-fixture-addon.py` — loopback Stremio addon for checks that need a real ratingKey
   (subtitles drill-down, clear logo, resume, trailers); see `tests/nuvio-fork-scenes.json`. `--link-fault
   '^/stream/@attempts=1,kind=503,min_start=0'` fails the first stream fan-out per item so the
@@ -247,12 +254,14 @@ plane or device frame rate.
 - `/tmp/plxnative-nuviocollections[=<path-or-json>]` — devtriggers-only seed for the stored
   collection-folder scenes (`fork-collections-folder`, `fork-collections-rows`,
   `fork-collections-item-detail`, `fork-collections-focus-art`, `fork-collections-tmdb`,
-  `fork-collections-tmdb-detail`): the value is a JSON collection array or `{"collections":[…]}`,
+  `fork-collections-tmdb-detail`, `fork-collections-trakt`, `fork-collections-trakt-detail`):
+  the value is a JSON collection array or `{"collections":[…]}`,
   either inline or a file path. It saves through the ordinary profile-local path and logs
   `nuvio: dev collections seeded N collection(s)`; the tracked fixtures are
-  `tests/fixtures/nuvio-collections-sim.json` and the TMDB-only
+  `tests/fixtures/nuvio-collections-sim.json`, the TMDB-only
   `tests/fixtures/nuvio-collections-tmdb-sim.json` (driven by the local TMDB fixture, including
-  NETWORK/DISCOVER sources). Synthetic boots have no account, so nothing pushes.
+  NETWORK/DISCOVER sources) and `tests/fixtures/nuvio-collections-trakt-sim.json` (driven by the
+  local Trakt fixture). Synthetic boots have no account, so nothing pushes.
 - `/tmp/plxnative-nuvioaccount[=<name>]` — the seed that makes a per-profile Settings scene
   possible: a sealed boot has no account, and Playback's rows are the seated profile's own picks,
   so without a seat the page is read-only and the Audio Conversion picker cannot open. The seed is

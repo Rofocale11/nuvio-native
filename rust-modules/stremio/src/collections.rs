@@ -17,6 +17,7 @@ use crate::addons_tmdb::{
     TmdbListDetails, TmdbListItem, TmdbMovie,
 };
 use crate::model::MetaPreview;
+use crate::trakt::{first_trakt_image, TraktImages, TraktListItem, TraktMedia};
 
 /// A collection's folder page layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1110,8 +1111,7 @@ fn push_tmdb_value(params: &mut Vec<(&'static str, String)>, key: &'static str, 
     }
 }
 
-/// Percent-encoded query string from the ordered parameter list.
-pub fn tmdb_query_string(params: &[(&str, String)]) -> String {
+fn encoded_query_string(params: &[(&str, String)]) -> String {
     params
         .iter()
         .map(|(key, value)| {
@@ -1123,6 +1123,11 @@ pub fn tmdb_query_string(params: &[(&str, String)]) -> String {
         })
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// Percent-encoded query string from the ordered parameter list.
+pub fn tmdb_query_string(params: &[(&str, String)]) -> String {
+    encoded_query_string(params)
 }
 
 /// A TMDB path with its already-built query parameters attached (no API key: the client adds it).
@@ -1315,6 +1320,256 @@ pub fn parse_tmdb_id(input: &str) -> Option<i64> {
         }
     }
     None
+}
+
+// ---- Trakt collection source resolution (pure) --------------------------------------------
+
+/// Official Trakt public-list page size (also the folder cursor step).
+pub const TRAKT_PAGE_LIMIT: u32 = 50;
+
+/// A Trakt path with its already-built query parameters attached (the client adds auth headers).
+pub fn trakt_path_with_query(path: &str, params: &[(&str, String)]) -> String {
+    let query = encoded_query_string(params);
+    if query.is_empty() { path.to_string() } else { format!("{path}?{query}") }
+}
+
+fn trakt_extended_param() -> (&'static str, String) {
+    ("extended", "full,images".to_string())
+}
+
+/// `GET /lists/{id-or-slug}` parameters.
+pub fn trakt_list_details_params() -> Vec<(&'static str, String)> {
+    vec![trakt_extended_param()]
+}
+
+pub fn trakt_list_details_path(reference: &str) -> String {
+    let path = format!("/lists/{}", crate::addon_http::encode_component(reference.trim()));
+    trakt_path_with_query(&path, &trakt_list_details_params())
+}
+
+/// `GET /lists/{id}/items/{movie|show}` parameters: `extended=full,images`, page, 50-per-page
+/// limit, and the normalized sort pair.
+pub fn trakt_list_items_params(
+    sort_by: &str,
+    sort_how: &str,
+    page: u32,
+) -> Vec<(&'static str, String)> {
+    vec![
+        trakt_extended_param(),
+        ("page", page.max(1).to_string()),
+        ("limit", TRAKT_PAGE_LIMIT.to_string()),
+        ("sort_by", TraktSource::normalize_sort(sort_by)),
+        ("sort_how", TraktSource::normalize_sort_how(sort_how)),
+    ]
+}
+
+/// The path segment Trakt's list-items endpoint uses for a collection media type.
+pub fn trakt_media_type_path(media_type: MediaType) -> &'static str {
+    match media_type {
+        MediaType::Movie => "movie",
+        MediaType::Tv => "show",
+    }
+}
+
+pub fn trakt_list_items_path(
+    list_id: i64,
+    media_type: MediaType,
+    sort_by: &str,
+    sort_how: &str,
+    page: u32,
+) -> String {
+    let path = format!(
+        "/lists/{list_id}/items/{}",
+        trakt_media_type_path(media_type)
+    );
+    trakt_path_with_query(&path, &trakt_list_items_params(sort_by, sort_how, page))
+}
+
+fn trakt_editor_params(page: u32, limit: u32) -> Vec<(&'static str, String)> {
+    vec![
+        trakt_extended_param(),
+        ("page", page.to_string()),
+        ("limit", limit.to_string()),
+    ]
+}
+
+/// `GET /lists/trending` parameters (editor picker).
+pub fn trakt_trending_lists_params() -> Vec<(&'static str, String)> {
+    trakt_editor_params(1, 20)
+}
+
+pub fn trakt_trending_lists_path() -> String {
+    trakt_path_with_query("/lists/trending", &trakt_trending_lists_params())
+}
+
+/// `GET /lists/popular` parameters (editor picker).
+pub fn trakt_popular_lists_params() -> Vec<(&'static str, String)> {
+    trakt_editor_params(1, 20)
+}
+
+pub fn trakt_popular_lists_path() -> String {
+    trakt_path_with_query("/lists/popular", &trakt_popular_lists_params())
+}
+
+/// `GET /search/list` parameters (editor picker).
+pub fn trakt_search_lists_params(query: &str) -> Vec<(&'static str, String)> {
+    let mut params = Vec::new();
+    push_tmdb_text(&mut params, "query", query);
+    params.extend(trakt_editor_params(1, 20));
+    params
+}
+
+pub fn trakt_search_lists_path(query: &str) -> String {
+    trakt_path_with_query("/search/list", &trakt_search_lists_params(query))
+}
+
+/// Parse a Trakt list input to the reference path segment the API accepts: a bare numeric id, an
+/// `?id=`/`&id=` link, `/lists/<id-or-slug>`, `/users/<user>/lists/<slug>`, or a bare slug.
+/// Mirrors the official resolver's `parseTraktListPath`.
+pub fn parse_trakt_list_path(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(id) = trimmed.parse::<i64>() {
+        return (id > 0).then(|| id.to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let query_marker = ["?id=", "&id="]
+        .iter()
+        .filter_map(|marker| lower.find(marker).map(|index| (index, marker.len())))
+        .min_by_key(|(index, _)| *index);
+    if let Some((index, length)) = query_marker {
+        let rest = &trimmed[index + length..];
+        let value: String = rest.chars().take_while(|c| !matches!(c, '&' | '#' | '/')).collect();
+        if !value.trim().is_empty() {
+            return Some(value.trim().to_string());
+        }
+    }
+    let url_list_start = lower
+        .find("trakt.tv/lists/")
+        .map(|index| index + "trakt.tv/lists/".len())
+        .or_else(|| {
+            lower.find("trakt.tv/users/").and_then(|user| {
+                lower[user..]
+                    .find("/lists/")
+                    .map(|offset| user + offset + "/lists/".len())
+            })
+        });
+    if let Some(start) = url_list_start {
+        let rest = &trimmed[start..];
+        let value: String = rest.chars().take_while(|c| !matches!(c, '/' | '?' | '#')).collect();
+        if !value.trim().is_empty() {
+            return Some(value.trim().to_string());
+        }
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+/// Parse a numeric Trakt list id from a numeric string or numeric `/lists/N` URL; slugs return
+/// `None`, matching `parseTraktListId`.
+pub fn parse_trakt_list_id(input: &str) -> Option<i64> {
+    let reference = parse_trakt_list_path(input)?;
+    reference.parse::<i64>().ok().filter(|id| *id > 0)
+}
+
+fn trakt_trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn trakt_best_poster(images: &TraktImages) -> Option<String> {
+    first_trakt_image(images.poster.as_deref())
+        .or_else(|| first_trakt_image(images.fanart.as_deref()))
+}
+
+fn trakt_best_backdrop(images: &TraktImages) -> Option<String> {
+    first_trakt_image(images.fanart.as_deref())
+        .or_else(|| first_trakt_image(images.banner.as_deref()))
+        .or_else(|| first_trakt_image(images.thumb.as_deref()))
+        .or_else(|| first_trakt_image(images.poster.as_deref()))
+}
+
+fn trakt_best_logo(images: &TraktImages) -> Option<String> {
+    first_trakt_image(images.logo.as_deref())
+        .or_else(|| first_trakt_image(images.clearart.as_deref()))
+}
+
+fn trakt_release_info(media: &TraktMedia, series: bool) -> Option<String> {
+    if let Some(year) = media.year {
+        return Some(year.to_string());
+    }
+    let date = if series { media.first_aired.as_deref() } else { media.released.as_deref() };
+    let trimmed = trakt_trimmed(date)?;
+    Some(trimmed.chars().take(4).collect())
+}
+
+fn trakt_content_id(ids: &crate::trakt::TraktIds, series: bool) -> Option<String> {
+    if let Some(imdb) = trakt_trimmed(ids.imdb.as_deref()) {
+        return Some(imdb.to_string());
+    }
+    if let Some(tmdb) = ids.tmdb.filter(|id| *id > 0) {
+        return Some(format!("tmdb:{tmdb}"));
+    }
+    if let Some(trakt) = ids.trakt.filter(|id| *id > 0) {
+        return Some(format!("trakt:{trakt}"));
+    }
+    let slug = trakt_trimmed(ids.slug.as_deref())?;
+    let prefix = if series { "series" } else { "movie" };
+    Some(format!("{prefix}:{slug}"))
+}
+
+fn preview_from_trakt_media(media: &TraktMedia, series: bool) -> Option<MetaPreview> {
+    let name = trakt_trimmed(Some(media.title.as_str()))?.to_string();
+    let id = trakt_content_id(&media.ids, series)?;
+    let rating = media
+        .rating
+        .filter(|value| value.is_finite())
+        .map(|value| value.to_string());
+    Some(MetaPreview {
+        id,
+        type_: if series { "series" } else { "movie" }.to_string(),
+        name,
+        poster: trakt_best_poster(&media.images),
+        background: trakt_best_backdrop(&media.images),
+        logo: trakt_best_logo(&media.images),
+        description: trakt_trimmed(media.overview.as_deref()).map(str::to_string),
+        release_info: trakt_release_info(media, series),
+        imdb_rating: rating,
+        genres: media.genres.clone().unwrap_or_default(),
+        runtime: media
+            .runtime
+            .filter(|runtime| *runtime > 0)
+            .map(|runtime| format!("{runtime} min")),
+        certification: trakt_trimmed(media.certification.as_deref()).map(str::to_string),
+        ..MetaPreview::default()
+    })
+}
+
+/// Map one page of Trakt list items for the source's media type, dropping rows without a title
+/// or usable id and de-duplicating on `type:id` in server order.
+pub fn trakt_list_previews(items: &[TraktListItem], media_type: MediaType) -> Vec<MetaPreview> {
+    let series = media_type == MediaType::Tv;
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let media = match media_type {
+            MediaType::Movie => item.movie.as_ref(),
+            MediaType::Tv => item.show.as_ref(),
+        };
+        let Some(media) = media else { continue };
+        let Some(preview) = preview_from_trakt_media(media, series) else { continue };
+        let key = format!("{}:{}", preview.type_, preview.id);
+        if seen.insert(key) {
+            out.push(preview);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -2265,6 +2520,147 @@ mod tests {
         assert_eq!(tmdb_language_from_settings(legacy.as_object().unwrap()), "de-DE");
         let blank = json!({"tmdb_language": "   "});
         assert_eq!(tmdb_language_from_settings(blank.as_object().unwrap()), "en");
+    }
+
+
+    #[test]
+    fn recorded_trakt_pages_map_to_previews_with_the_official_id_and_image_rules() {
+        let movies: Vec<TraktListItem> = serde_json::from_str(include_str!(
+            "../tests/fixtures/trakt_list_items_movies.json"
+        ))
+        .unwrap();
+        let previews = trakt_list_previews(&movies, MediaType::Movie);
+        assert_eq!(previews.len(), 2);
+        let first = &previews[0];
+        assert_eq!(first.id, "tt0111161");
+        assert_eq!(first.type_, "movie");
+        assert_eq!(first.name, "The Shawshank Redemption");
+        assert_eq!(first.poster.as_deref(), Some("https://media.trakt.tv/movies/234/medium/poster.webp"));
+        assert_eq!(first.background.as_deref(), Some("https://media.trakt.tv/movies/234/medium/fanart.webp"));
+        assert_eq!(first.logo.as_deref(), Some("https://media.trakt.tv/movies/234/medium/logo.webp"));
+        assert_eq!(first.release_info.as_deref(), Some("1994"));
+        assert!(first.imdb_rating.as_deref().unwrap().starts_with("9.16"), "{:?}", first.imdb_rating);
+        assert_eq!(first.runtime.as_deref(), Some("142 min"));
+        assert_eq!(first.certification.as_deref(), Some("R"));
+        assert!(first.genres.contains(&"drama".to_string()));
+        assert!(first.description.as_deref().unwrap().contains("Andy Dufresne"));
+
+        let shows: Vec<TraktListItem> = serde_json::from_str(include_str!(
+            "../tests/fixtures/trakt_list_items_shows.json"
+        ))
+        .unwrap();
+        let previews = trakt_list_previews(&shows, MediaType::Tv);
+        assert_eq!(previews.len(), 2);
+        let first = &previews[0];
+        assert_eq!(first.id, "tt44113382");
+        assert_eq!(first.type_, "series");
+        assert_eq!(first.name, "Death of the Pastor's Wife");
+        assert_eq!(first.poster.as_deref(), Some("https://media.trakt.tv/shows/327172/medium/poster.webp"));
+        assert_eq!(first.background.as_deref(), Some("https://media.trakt.tv/shows/327172/medium/fanart.webp"));
+        assert_eq!(first.release_info.as_deref(), Some("2026"));
+        assert_eq!(first.runtime.as_deref(), Some("40 min"));
+        assert_eq!(first.certification.as_deref(), Some("TV-MA"));
+    }
+
+    #[test]
+    fn trakt_preview_ids_dedup_and_image_fallbacks_match_the_reference_rules() {
+        let item = |value: Value| -> TraktListItem { serde_json::from_value(value).unwrap() };
+        let movies = vec![
+            item(json!({"type": "movie", "movie": {
+                "title": "IMDb", "year": 2020, "ids": {"imdb": "tt1234567", "tmdb": 9, "trakt": 8},
+                "images": {"fanart": ["media.trakt.tv/fanart.webp"], "clearart": ["media.trakt.tv/clearart.png"]}
+            }})),
+            item(json!({"type": "movie", "movie": {
+                "title": "TMDB", "ids": {"tmdb": 70, "trakt": 8},
+                "overview": "  ", "runtime": 0, "certification": " ",
+                "images": {"banner": ["media.trakt.tv/banner.webp"], "poster": []}
+            }})),
+            item(json!({"type": "movie", "movie": {
+                "title": "Trakt", "ids": {"trakt": 8}
+            }})),
+            item(json!({"type": "movie", "movie": {
+                "title": "Slug Movie", "released": "2021-05-01", "ids": {"slug": "slug-movie"}
+            }})),
+            item(json!({"type": "movie", "movie": {
+                "title": "IMDb", "year": 2020, "ids": {"imdb": "tt1234567"}
+            }})),
+            item(json!({"type": "movie", "movie": {"title": "No IDs", "ids": {}}})),
+            item(json!({"type": "movie", "movie": {"title": "   ", "ids": {"trakt": 99}}})),
+        ];
+        let previews = trakt_list_previews(&movies, MediaType::Movie);
+        let ids: Vec<&str> = previews.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["tt1234567", "tmdb:70", "trakt:8", "movie:slug-movie"]);
+        assert_eq!(previews[0].poster.as_deref(), Some("https://media.trakt.tv/fanart.webp"));
+        assert_eq!(previews[0].background.as_deref(), Some("https://media.trakt.tv/fanart.webp"));
+        assert_eq!(previews[0].logo.as_deref(), Some("https://media.trakt.tv/clearart.png"));
+        assert_eq!(previews[1].background.as_deref(), Some("https://media.trakt.tv/banner.webp"));
+        assert_eq!(previews[1].description, None);
+        assert_eq!(previews[1].runtime, None);
+        assert_eq!(previews[1].certification, None);
+        assert_eq!(previews[3].release_info.as_deref(), Some("2021"));
+        assert_eq!(previews[0].release_info.as_deref(), Some("2020"));
+
+        let shows = vec![
+            item(json!({"type": "show", "show": {
+                "title": "Slug Show", "first_aired": "2020-04-05", "ids": {"slug": "slug-show"}
+            }})),
+            item(json!({"type": "show", "show": {
+                "title": "Thumb Show", "ids": {"trakt": 5},
+                "images": {"thumb": ["//media.trakt.tv/thumb.webp"]}
+            }})),
+        ];
+        let previews = trakt_list_previews(&shows, MediaType::Tv);
+        assert_eq!(previews[0].id, "series:slug-show");
+        assert_eq!(previews[0].release_info.as_deref(), Some("2020"));
+        assert_eq!(previews[1].id, "trakt:5");
+        assert_eq!(previews[1].background.as_deref(), Some("https://media.trakt.tv/thumb.webp"));
+    }
+
+    #[test]
+    fn trakt_paths_params_and_input_parsing_match_the_reference_rules() {
+        assert_eq!(
+            trakt_list_items_params("bogus", "DESC", 0),
+            vec![
+                ("extended", "full,images".to_string()),
+                ("page", "1".to_string()),
+                ("limit", "50".to_string()),
+                ("sort_by", "rank".to_string()),
+                ("sort_how", "desc".to_string()),
+            ]
+        );
+        assert_eq!(
+            trakt_list_items_path(77, MediaType::Tv, "votes", "nope", 2),
+            "/lists/77/items/show?extended=full%2Cimages&page=2&limit=50&sort_by=votes&sort_how=asc"
+        );
+        assert_eq!(
+            trakt_list_details_path("weekend"),
+            "/lists/weekend?extended=full%2Cimages"
+        );
+        assert!(trakt_trending_lists_path().contains("page=1"));
+        assert!(trakt_trending_lists_path().contains("limit=20"));
+        assert!(trakt_popular_lists_path().contains("limit=20"));
+        let search = trakt_search_lists_path(" sci-fi & tv ");
+        assert!(search.starts_with("/search/list?"), "{search}");
+        assert!(search.contains("query=sci-fi%20%26%20tv"), "{search}");
+        assert!(search.contains("limit=20"), "{search}");
+
+        assert_eq!(parse_trakt_list_path(" 123 ").as_deref(), Some("123"));
+        assert_eq!(parse_trakt_list_path("-3"), None);
+        assert_eq!(parse_trakt_list_path("https://trakt.tv/lists/456").as_deref(), Some("456"));
+        assert_eq!(
+            parse_trakt_list_path("https://trakt.tv/users/nuvio/lists/weekend/items").as_deref(),
+            Some("weekend")
+        );
+        assert_eq!(
+            parse_trakt_list_path("https://trakt.tv/lists/x?foo=1&id=77&bar=2").as_deref(),
+            Some("77")
+        );
+        assert_eq!(parse_trakt_list_path("my-list_2").as_deref(), Some("my-list_2"));
+        assert_eq!(parse_trakt_list_path("https://example.test/no-list"), None);
+        assert_eq!(parse_trakt_list_path("   "), None);
+        assert_eq!(parse_trakt_list_id("123"), Some(123));
+        assert_eq!(parse_trakt_list_id("https://trakt.tv/lists/456"), Some(456));
+        assert_eq!(parse_trakt_list_id("https://trakt.tv/users/nuvio/lists/weekend"), None);
     }
 
 }

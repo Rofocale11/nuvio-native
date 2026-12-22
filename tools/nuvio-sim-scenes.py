@@ -36,6 +36,7 @@ SIM = REPO / "tools" / "nuvio-sim.py"
 TV = REPO / "tools" / "nuvio-tv.py"
 MOCK_ADDON = REPO / "tools" / "nuvio-fixture-addon.py"
 TMDB_FIXTURE = REPO / "tools" / "nuvio-tmdb-fixture.py"
+TRAKT_FIXTURE = REPO / "tools" / "nuvio-trakt-fixture.py"
 BENCH_ADDONS = REPO / "tests" / "nuvio-tv-benchmark-addons.json"
 DEFAULT_SCENES = REPO / "tests" / "nuvio-upstream-scenes.json"
 MEDIA_PLACEHOLDER = "@FIXTURE_MEDIA@"
@@ -162,6 +163,40 @@ def start_tmdb_fixture(scene: dict, *, timeout: float):
     return proc, {
         "TMDB_API_BASE": f"http://127.0.0.1:{port}/3",
         "TMDB_IMAGE_BASE": f"http://127.0.0.1:{port}/t/p",
+    }, cleanup
+
+
+def start_trakt_fixture(scene: dict, *, timeout: float):
+    """Serve Trakt public-list API + image bytes locally; return (proc, env_overrides, cleanup)."""
+    port = free_port()
+    proc = subprocess.Popen(
+        [sys.executable, str(TRAKT_FIXTURE), "--port", str(port)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                break
+        except OSError:
+            if proc.poll() is not None:
+                raise RuntimeError("the local Trakt fixture exited during boot")
+            time.sleep(0.1)
+    else:
+        proc.terminate()
+        raise RuntimeError("the local Trakt fixture never listened")
+
+    def cleanup():
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    return proc, {
+        "TRAKT_API_BASE": f"http://127.0.0.1:{port}",
+        "TRAKT_IMAGE_BASE": f"http://127.0.0.1:{port}",
+        "TRAKT_CLIENT_ID": "fixture-key",
     }, cleanup
 
 
@@ -312,6 +347,7 @@ def run_scene(tv, scene: dict, scenes_path: Path, addons: Path | None, *,
 
     mock_proc, mock_addons, mock_cleanup = (None, None, None)
     tmdb_proc, tmdb_env, tmdb_cleanup = (None, {}, None)
+    trakt_proc, trakt_env, trakt_cleanup = (None, {}, None)
     snapshot_path = None
     try:
         if scene.get("local_tmdb"):
@@ -319,6 +355,11 @@ def run_scene(tv, scene: dict, scenes_path: Path, addons: Path | None, *,
                 tmdb_proc, tmdb_env, tmdb_cleanup = start_tmdb_fixture(scene, timeout=timeout)
             except RuntimeError as exc:
                 return False, f"local TMDB fixture: {exc}", None
+        if scene.get("local_trakt"):
+            try:
+                trakt_proc, trakt_env, trakt_cleanup = start_trakt_fixture(scene, timeout=timeout)
+            except RuntimeError as exc:
+                return False, f"local Trakt fixture: {exc}", None
         try:
             mock_proc, mock_addons, mock_cleanup = start_mock_addon(scene, timeout=timeout)
         except RuntimeError as exc:
@@ -333,6 +374,7 @@ def run_scene(tv, scene: dict, scenes_path: Path, addons: Path | None, *,
             cmd += ["--a11y-state", str(snapshot_path)]
         child_env = os.environ.copy()
         child_env.update(tmdb_env)
+        child_env.update(trakt_env)
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=child_env)
         log_match = re.search(r"\(log: (\S+)\)", result.stdout + result.stderr)
         if result.returncode or not log_match:
@@ -364,6 +406,8 @@ def run_scene(tv, scene: dict, scenes_path: Path, addons: Path | None, *,
             mock_cleanup()
         if tmdb_cleanup is not None:
             tmdb_cleanup()
+        if trakt_cleanup is not None:
+            trakt_cleanup()
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -88,6 +88,7 @@ danger and target-dir traps. Fork-specific residue:
 - `ID-MANAGEMENT.md` — numeric `ratingKey`s, key table and synthetic ranges; read with `TMDB.md`.
 - `TMDB.md` — client contract and where TMDB is allowed (detail page and children only; never a
   hub-row image). Shipped artwork behavior is in `PMSSHIM.md` §7–8.
+- `TRAKT.md` — Trakt public-list client, collection source mapping, error strings and fixtures.
 - `PLAYBACK.md` — probe, route and shim playback contract.
 - `PMSSHIM.md` — end-to-end shim walkthrough: boot, HTTP, identity, catalog, artwork, playback,
   trailers, store, synthetic mode, tests.

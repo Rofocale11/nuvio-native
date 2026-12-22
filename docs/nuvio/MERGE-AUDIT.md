@@ -1573,3 +1573,46 @@ gains the new endpoints and two fork host scenes drive a TMDB-only trimmed mali-
 - Fork-only scenes updated/added: `tests/nuvio-fork-scenes.json` adds `fork-collections-tmdb` and
   `fork-collections-tmdb-detail` (local TMDB fixture, `local_tmdb: true`).
 - No upstream-owned source surfaces were edited by this slice.
+
+## Post-merge fork work: Nuvio collection Trakt provider (slice 6)
+
+Fork work layered on the merge (design `docs/nuvio/COLLECTIONS.md`, contract `docs/nuvio/TRAKT.md`):
+public-list Trakt source resolution for collection folders plus the editor's list metadata,
+search, trending and popular lookups. `plx_stremio::trakt` adds the anonymous public client
+(`trakt-api-key` + `trakt-api-version: 2`, no OAuth), wire types, image URL normalization, paging
+from `X-Pagination-Page-Count`, fixed-endpoint constructor, redacted `Debug` and runtime-env-first
+`TRAKT_CLIENT_ID`/`TRAKT_API_BASE`/`TRAKT_IMAGE_BASE` config. Pure helpers in
+`plx_stremio::collections` build the 50-per-page `/lists/{id}/items/{movie|show}` request, parse
+list inputs, map previews with the official id/image fallback rules and dedup; the shim resolves
+Trakt pages with per-source isolation and maps 401/403/404/429/unconfigured to the official
+strings. The shared HTTP seam gains a final-response-header capture path
+(`plx_net::net::request_result_with_headers` over the existing single request path and bounded
+header callback; `addon_http::request_status_with_headers`) so pagination headers are available
+without changing `Resp` for existing callers. `tools/nuvio-trakt-fixture.py` and two host scenes
+drive the resolver on loopback; recorded anonymous Trakt responses back the unit tests.
+
+- Fork-only files (no `Fork Nuvio:` marker): `rust-modules/stremio/src/trakt.rs`,
+  `rust-modules/stremio/src/addon_http.rs`, `rust-modules/stremio/src/collections.rs`,
+  `rust-modules/stremio/src/lib.rs`, `rust-modules/pmsshim/src/shim_collections.rs`,
+  `rust-modules/stremio/tests/fixtures/trakt_*.json`,
+  `rust-modules/stremio/tests/fixtures/README.md`, `tools/nuvio-trakt-fixture.py`,
+  `tools/nuvio-sim.py`, `tools/nuvio-sim-scenes.py`,
+  `tests/fixtures/nuvio-collections-trakt-sim.json`, `docs/nuvio/TRAKT.md`,
+  `docs/nuvio/SIM-LOOP.md`, `docs/nuvio/VALIDATION.md`, `docs/nuvio/COLLECTIONS.md`.
+- Upstream-owned surfaces edited, each beside a `Fork Nuvio:` why-comment: `Makefile` (Trakt client
+  id passed to cargo with the TMDB key and folded hashed into the build stamp),
+  `rust-modules/net/src/net.rs` (bounded final-hop response header capture and
+  `request_result_with_headers`; no new libcurl symbol or option),
+  `rust-modules/net/src/net_response_header_tests.rs` (final-hop header capture test),
+  `ci/list-caps.ini` (classifications for the slice 4/5 cap sites the registry had missed plus the
+  slice 6 header/page bounds), `ci/module-layers.ini` (registers the fork collections modules in
+  their existing `data`, `stremio` and `pmsshim` layers: `collection_folders`, `collections`,
+  `trakt`, `shim_collections`), `rust-modules/screens/src/registry.rs` (re-exports the shared
+  `collection::member_label` through the registry so `screens/src/nuvio_collections.rs` obeys the
+  sibling-screen gate; its test host uses the registry's `SettingsPage`/`NoInit` aliases). The
+  fork-only `rust-modules/src/app/nuvio.rs` comment lost its literal `/tmp/plxnative-` path so the
+  tmppath gate is green.
+- Fork-only scenes added: `tests/nuvio-fork-scenes.json` adds `fork-collections-trakt` and
+  `fork-collections-trakt-detail` (`local_trakt: true`, `local_tmdb: true` for the detail key).
+- No non-commentable tracked-file edits (the client id stays in the gitignored local env; no value
+  appears in tracked files or fixtures).

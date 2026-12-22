@@ -546,8 +546,8 @@ pub(crate) fn boot() {
         // Fill the settings snapshot on a worker; a screen must never do this HTTP itself.
         plx_plex::plex::nuvio_profiles::refresh();
     }
-    // `/tmp/plxnative-nuviocollections=<path-or-json>` seeds synthetic collections for
-    // host-loop folder-page scenes on a sealed boot; absent in shipping builds.
+    // The `plxnative-nuviocollections` trigger seeds synthetic collections for host-loop
+    // folder-page scenes on a sealed boot; absent in shipping builds.
     #[cfg(feature = "devtriggers")]
     nuvio_debug::seed_collections(&shim);
     let _ = HANDLE.set(handle);

@@ -686,6 +686,10 @@ struct BodySink {
     overflowed: bool,
     /// The `ETag` of the response being read (see [`header_cb`]); the last hop's, never a redirect's.
     etag: Option<String>,
+    /// Fork Nuvio: the final response's headers for callers that need response metadata beyond
+    /// the status/body (Trakt's `X-Pagination-Page-Count`). Bounded so a chatty server cannot
+    /// grow memory without limit; cleared on each hop's status line like the validator.
+    headers: Vec<(String, String)>,
     /// A public transfer's protocol floor survives response/status resets across redirect hops.
     redirect: Option<RedirectFloor>,
 }
@@ -730,6 +734,7 @@ impl BodySink {
             max,
             overflowed: false,
             etag: None,
+            headers: Vec::new(),
             redirect: None,
         }
     }
@@ -797,23 +802,39 @@ extern "C" fn header_cb(
 }
 
 impl BodySink {
-    /// One raw header line: enforce the redirect floor, then retain the final validator.
+    /// One raw header line: enforce the redirect floor, then retain the final validator and a
+    /// bounded copy of the response headers (Fork Nuvio: response metadata for Trakt pagination).
     fn note_header(&mut self, line: &[u8]) -> bool {
         if self.redirect.as_mut().is_some_and(|floor| !floor.accepts(line)) {
             return false;
         }
         if line.starts_with(b"HTTP/") {
             self.etag = None;
+            self.headers.clear();
             return true;
         }
         let Some(colon) = line.iter().position(|&b| b == b':') else { return true };
-        if !line[..colon].eq_ignore_ascii_case(b"etag") {
-            return true;
-        }
-        if let Ok(value) = std::str::from_utf8(&line[colon + 1..]) {
+        let name_is_etag = line[..colon].eq_ignore_ascii_case(b"etag");
+        if let (Ok(name), Ok(value)) = (
+            std::str::from_utf8(&line[..colon]),
+            std::str::from_utf8(&line[colon + 1..]),
+        ) {
+            let name = name.trim();
             let value = value.trim();
-            if !value.is_empty() {
-                self.etag = Some(value.to_owned());
+            if !name.is_empty() && !value.is_empty() {
+                // Fork Nuvio: Cap the captured response headers (64 lines, 4 KiB each). The
+                // callers that need response metadata are control-plane JSON APIs, never a
+                // streaming body.
+                const CAPTURED_HEADERS_LIMIT: usize = 64;
+                const CAPTURED_HEADER_VALUE_LIMIT: usize = 4096;
+                if self.headers.len() < CAPTURED_HEADERS_LIMIT
+                    && value.len() <= CAPTURED_HEADER_VALUE_LIMIT
+                {
+                    self.headers.push((name.to_owned(), value.to_owned()));
+                }
+                if name_is_etag {
+                    self.etag = Some(value.to_owned());
+                }
             }
         }
         true
@@ -935,10 +956,12 @@ fn response_status(rc: c_int, info_rc: c_int, code: c_long, follow_redirects: bo
     None
 }
 
-fn finish_response(
+// Fork Nuvio: return the captured response headers beside Resp so Trakt pagination can read
+// `X-Pagination-Page-Count` without changing Resp's shape for existing callers.
+fn finish_response_parts(
     rc: c_int, info_rc: c_int, code: c_long, follow_redirects: bool,
     max_body: Option<usize>, sink: BodySink, verify: Option<c_long>,
-) -> Result<Resp, RequestFailure> {
+) -> Result<(Resp, Vec<(String, String)>), RequestFailure> {
     let status = response_status(rc, info_rc, code, follow_redirects);
     if sink.overflowed || rc != 0 || status.is_none() {
         return Err(RequestFailure {
@@ -949,7 +972,10 @@ fn finish_response(
             verify,
         });
     }
-    Ok(Resp { status: status.unwrap(), body: sink.body, peer_pin: None, etag: sink.etag })
+    Ok((
+        Resp { status: status.unwrap(), body: sink.body, peer_pin: None, etag: sink.etag },
+        sink.headers,
+    ))
 }
 
 /// **How long one call may take.** The values are a PER-CALL argument rather than constants
@@ -1089,6 +1115,25 @@ pub fn request_result(
         .map_err(|failure| failure.cause)
 }
 
+/// Fork Nuvio: [`request_result`] plus the final response headers captured by the existing
+/// header callback, surfaced for callers that read response metadata beyond status/body (the
+/// Trakt client's `X-Pagination-Page-Count`). No new libcurl option or symbol is used.
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+pub fn request_result_with_headers(
+    url: &str,
+    headers: &[String],
+    verb: &str,
+    body: Option<&[u8]>,
+    t: Timeouts,
+    follow_redirects: bool,
+    max_body: Option<usize>,
+    resolve: Option<&str>,
+) -> Result<(Resp, Vec<(String, String)>), RequestError> {
+    request_result_parts(url, headers, verb, body, t, follow_redirects, max_body, resolve, false)
+        .map_err(|failure| failure.cause)
+}
+
 /// [`request_result`] keeping the whole [`RequestFailure`] — the `CURLcode` a discovery probe's
 /// evidence names (`plex::probe::RouteOutcome`). The same one entry every such request passes.
 ///
@@ -1108,6 +1153,24 @@ pub fn request_result_evidence(
     resolve: Option<&str>,
     learn_pin: bool,
 ) -> Result<Resp, RequestFailure> {
+    request_result_parts(url, headers, verb, body, t, follow_redirects, max_body, resolve, learn_pin)
+        .map(|(resp, _)| resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+// Fork Nuvio: the existing request path, also returning the final hop's bounded header set.
+fn request_result_parts(
+    url: &str,
+    headers: &[String],
+    verb: &str,
+    body: Option<&[u8]>,
+    t: Timeouts,
+    follow_redirects: bool,
+    max_body: Option<usize>,
+    resolve: Option<&str>,
+    learn_pin: bool,
+) -> Result<(Resp, Vec<(String, String)>), RequestFailure> {
     // A host test that needs to drive the REAL discovery-probe path (`auth::get_identity`, and
     // through it `http::request_probe` or `http::request_probe_learning_key`) against a loopback
     // HTTPS server cannot make libcurl trust
@@ -1119,7 +1182,7 @@ pub fn request_result_evidence(
     // exists for the lab receiver.
     #[cfg(any(test, feature = "test-support"))]
     if let Some(bundle) = test_ca_bundle::get() {
-        return request_tls_evidence(
+        return request_tls_evidence_parts(
             url,
             headers,
             verb,
@@ -1132,7 +1195,7 @@ pub fn request_result_evidence(
             learn_pin,
         );
     }
-    request_tls_evidence(
+    request_tls_evidence_parts(
         url,
         headers,
         verb,
@@ -2201,9 +2264,10 @@ pub fn stream_tls(
     if let Some(end) = sink.ended() {
         return end;
     }
+    // Fork Nuvio: request_tls_sink returns the captured headers with Resp; streams ignore them.
     match result {
-        Ok(resp) if resp.ok() => StreamEnd::Closed,
-        Ok(resp) => StreamEnd::Status(resp.status),
+        Ok((resp, _)) if resp.ok() => StreamEnd::Closed,
+        Ok((resp, _)) => StreamEnd::Status(resp.status),
         Err(failure) => StreamEnd::Transport(failure),
     }
 }
@@ -2246,6 +2310,16 @@ fn request_tls_evidence(
     follow_redirects: bool, max_body: Option<usize>, tls: Tls<'_>, resolve: Option<&str>,
     learn_pin: bool,
 ) -> Result<Resp, RequestFailure> {
+    request_tls_evidence_parts(url, headers, verb, body, t, follow_redirects, max_body, tls, resolve, learn_pin)
+        .map(|(resp, _)| resp)
+}
+
+// Fork Nuvio: parts-returning twin of request_tls_evidence for callers that read response headers.
+fn request_tls_evidence_parts(
+    url: &str, headers: &[String], verb: &str, body: Option<&[u8]>, t: Timeouts,
+    follow_redirects: bool, max_body: Option<usize>, tls: Tls<'_>, resolve: Option<&str>,
+    learn_pin: bool,
+) -> Result<(Resp, Vec<(String, String)>), RequestFailure> {
     request_tls_sink(url, headers, verb, body, t, follow_redirects, max_body, tls, resolve, learn_pin, &SinkMode::Buffer)
 }
 
@@ -2265,7 +2339,7 @@ fn request_tls_sink(
     url: &str, headers: &[String], verb: &str, body: Option<&[u8]>, t: Timeouts,
     follow_redirects: bool, max_body: Option<usize>, tls: Tls<'_>, resolve: Option<&str>,
     learn_pin: bool, sink_mode: &SinkMode<'_, '_>,
-) -> Result<Resp, RequestFailure> {
+) -> Result<(Resp, Vec<(String, String)>), RequestFailure> {
     let stream = match sink_mode {
         SinkMode::Buffer => None,
         SinkMode::Stream(s) => Some(*s),
@@ -2762,8 +2836,8 @@ fn request_tls_sink(
     // `done_verify` is read only for the one code that carries it, from the attempt that DECIDED
     // the request: a roots-mode retry that failed reports its own result, a strict failure no mode
     // answered reports the strict one.
-    finish_response(rc, info_rc, code, follow_redirects, max_body, sink, done_verify)
-        .map(|resp| Resp { peer_pin, ..resp })
+    finish_response_parts(rc, info_rc, code, follow_redirects, max_body, sink, done_verify)
+        .map(|(resp, headers)| (Resp { peer_pin, ..resp }, headers))
 }
 
 /// What is left of `t`'s whole-request deadline after `elapsed`, as a millisecond deadline, for a
@@ -4315,7 +4389,8 @@ pub fn test_response_failure(rc: c_int, info_rc: c_int, code: c_long, redirects:
     -> Result<Resp, RequestFailure> {
     let mut sink = BodySink::new(None);
     sink.push(b"synthetic partial body");
-    finish_response(rc, info_rc, code, redirects, None, sink, None)
+    finish_response_parts(rc, info_rc, code, redirects, None, sink, None)
+        .map(|(resp, _)| resp)
 }
 
 /// The wire fixtures behind [`with_test_response`] and [`with_h2_reset_failure`]. They live outside
@@ -4565,7 +4640,10 @@ mod request_tests {
         }
         let mut sink = BodySink::new(Some(4));
         assert!(!sink.push(b"synthetic-secret"));
-        let failure = finish_response(23, 1, 401, false, Some(4), sink, None).err().unwrap();
+        let failure = finish_response_parts(23, 1, 401, false, Some(4), sink, None)
+            .map(|(resp, _)| resp)
+            .err()
+            .unwrap();
         assert_eq!(failure.status, None);
         assert_eq!(failure.body_limit, Some(4));
         assert!(!format!("{failure:?}").contains("synthetic-secret"));

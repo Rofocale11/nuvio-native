@@ -84,6 +84,20 @@ pub fn request_status(
     body: Option<&[u8]>,
     t: net::Timeouts,
 ) -> Result<(u16, Vec<u8>)> {
+    request_status_with_headers(url, verb, headers, body, t)
+        .map(|(status, body, _)| (status, body))
+}
+
+/// Raw request plus the final response headers, for callers that read pagination metadata
+/// (Trakt's `X-Pagination-Page-Count`). Header names are compared case-insensitively; failures
+/// to transport still map to [`Error::Network`].
+pub fn request_status_with_headers(
+    url: &str,
+    verb: &str,
+    headers: &[String],
+    body: Option<&[u8]>,
+    t: net::Timeouts,
+) -> Result<(u16, Vec<u8>, Vec<(String, String)>)> {
     if !ready() {
         return Err(Error::Network);
     }
@@ -106,10 +120,19 @@ pub fn request_status(
         !lower.starts_with("accept:") && !lower.starts_with("content-type:")
     });
     let (sent, follow) = if credentialed { (hdrs.as_slice(), false) } else { (&[][..], true) };
-    match net::request_result(url, sent, verb, body, t, follow, Some(MAX_BODY), None) {
-        Ok(resp) => Ok((resp.status, resp.body)),
+    match net::request_result_with_headers(url, sent, verb, body, t, follow, Some(MAX_BODY), None) {
+        Ok((resp, response_headers)) => Ok((resp.status, resp.body, response_headers)),
         Err(_) => Err(Error::Network),
     }
+}
+
+/// The last value of response header `name`, case-insensitively.
+pub fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .rev()
+        .find(|(header, _)| header.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
 }
 
 /// `encodeURIComponent` semantics, with `+` never produced (space is `%20`). Matches what Nuvio

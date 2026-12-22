@@ -45,6 +45,29 @@ fn no_etag_header_means_none_and_lookalike_names_do_not_count() {
     assert_eq!(fed(&[]).etag, None);
 }
 
+// Fork Nuvio: response headers beyond ETag are captured for paginated collection providers
+// (Trakt's `X-Pagination-Page-Count`); only the final hop's header set is kept.
+#[test]
+fn response_headers_are_kept_for_the_final_hop_only() {
+    let sink = fed(&[
+        "HTTP/1.1 302 Found\r\n",
+        "X-Pagination-Page-Count: 9\r\n",
+        "\r\n",
+        "HTTP/1.1 200 OK\r\n",
+        "X-Pagination-Page-Count: 2\r\n",
+        "Content-Type: application/json\r\n",
+        "\r\n",
+    ]);
+    let value = sink
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-pagination-page-count"))
+        .map(|(_, value)| value.as_str());
+    assert_eq!(value, Some("2"));
+    assert!(sink.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")));
+    assert!(!sink.headers.iter().any(|(_, value)| value == "9"));
+}
+
 #[test]
 fn a_new_status_line_forgets_the_validator_of_the_hop_before() {
     let sink = fed(&["HTTP/1.1 302 Found\r\n", "ETag: \"hop\"\r\n", "\r\n", "HTTP/1.1 200 OK\r\n", "\r\n"]);

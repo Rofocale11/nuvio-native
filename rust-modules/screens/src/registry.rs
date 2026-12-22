@@ -32,6 +32,9 @@ pub(crate) use crate::inputs::{capture_fixture, caption_fixture, empty_fixture, 
 /// The stored Under posters setting as the ui caption policy: the shared door a screen outside
 /// Settings (the Library's Collections page) reads it through, so none names `crate::settings`.
 pub use crate::settings::caption_policy_of;
+// Fork Nuvio: the collections folder page reuses the Collection screen's persistent member mark
+// through the registry, the permitted door to a sibling screen (screens/src/nuvio_collections.rs).
+pub use crate::collection::member_label;
 use std::collections::HashMap;
 use std::sync::Arc;
 use crate::settings::{Family, RouteSurface};

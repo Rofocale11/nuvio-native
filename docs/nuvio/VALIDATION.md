@@ -43,16 +43,27 @@ Focused host evidence for these slices (no `make check` run for the whole slice 
 
 ### Nuvio collections viewer slices (2026-12-22)
 
-Design record: `docs/nuvio/COLLECTIONS.md`. Slices 1–5 are committed on the working branch; slice
-7 (hero video) is deferred by the owner and slice 6 awaits the owner's Trakt client id. `make check`
-has not been run for the slice series.
+Design record: `docs/nuvio/COLLECTIONS.md`. Slices 1–6 are committed on the working branch
+(slice 6 Trakt provider landed 2026-12-22 after the owner supplied the client id); slice 7 (hero
+video) is deferred by the owner and slice 8 (manager/editor) remains open. `make check` has not
+been run for the slice series.
 
 - Host scenes pass on the sealed `nuviolive` simulator (1/1 PASS each): `fork-collections-folder`,
   `fork-collections-rows`, `fork-collections-item-detail`, `fork-collections-focus-art`,
-  `fork-collections-tmdb`, `fork-collections-tmdb-detail`.
+  `fork-collections-tmdb`, `fork-collections-tmdb-detail`, `fork-collections-trakt` (ROWS folder
+  movie + show Trakt sources through the local Trakt fixture) and `fork-collections-trakt-detail`
+  (Trakt `tmdb:<id>` item opens the ordinary Detail page). The Trakt scenes need `DISPLAY=:0
+  SDL_VIDEODRIVER=x11` on this host's shell (the desktop session's Xwayland display).
 - Slice 5 focused unit filters: `plx_stremio collections` 16/16, `plx_stremio addons_tmdb` 15/15,
   `plx_pmsshim shim_collections` 13/13, account-prefs test 1/1; `make check-nodef` passed after
   the slice 5 Rust edits.
+- Slice 6 focused tests on the final tree: `plx_stremio` 118 passed / 1 ignored (unrelated
+  seedpipe engine test) including 7 `trakt` and the Trakt `collections` fixture tests;
+  `plx_pmsshim shim_collections` 14/14 including the Trakt resolver loopback test; `plx_net`
+  `response_header_tests` 14/14 including final-hop bounded response-header capture;
+  `make check-nodef` passed after the slice 6 Rust edits. No TV device claim is made for slice 6
+  (the client is HTTPS JSON + image URLs, graded host-side against the recorded/locally served
+  payloads).
 - Slice 4 device evidence (debug install, release-profile
   `make FLAVOR=debug ARM_PROFILE=release deploy`; `arm_profile_guard.py --flavor debug` reports
   `release`): six 1920x1080 panel captures with `home.shelf.1.card.0` focused show the four-frame

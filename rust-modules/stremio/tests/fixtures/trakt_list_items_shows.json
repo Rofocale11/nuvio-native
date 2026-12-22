@@ -1,0 +1,221 @@
+[
+  {
+    "type": "show",
+    "show": {
+      "ids": {
+        "imdb": "tt44113382",
+        "plex": {
+          "guid": "6a805e1612c1809d39f787fd",
+          "slug": "death-of-the-pastors-wife"
+        },
+        "slug": "death-of-the-pastor-s-wife",
+        "tmdb": 331616,
+        "tvdb": 481321,
+        "trakt": 327172
+      },
+      "airs": {
+        "day": "Wednesday",
+        "time": "04:00",
+        "timezone": "America/New_York"
+      },
+      "year": 2026,
+      "title": "Death of the Pastor's Wife",
+      "votes": 920,
+      "colors": {
+        "poster": [
+          "#B8BAA8",
+          "#2E3D3B"
+        ]
+      },
+      "ending": null,
+      "genres": [
+        "documentary",
+        "crime"
+      ],
+      "images": {
+        "logo": [
+          "media.trakt.tv/shows/327172/medium/logo.webp"
+        ],
+        "thumb": [],
+        "banner": [],
+        "fanart": [
+          "media.trakt.tv/shows/327172/medium/fanart.webp"
+        ],
+        "poster": [
+          "media.trakt.tv/shows/327172/medium/poster.webp"
+        ],
+        "clearart": []
+      },
+      "rating": 7.816305637359619,
+      "status": "ended",
+      "country": "us",
+      "network": "Netflix",
+      "runtime": 40,
+      "tagline": "",
+      "trailer": "https://youtube.com/watch?v=8wgC1XVGolE",
+      "homepage": "https://www.netflix.com/title/81989322",
+      "language": "en",
+      "overview": "What happened to Mica Miller? This documentary series retraces her promising life, toxic marriage and the mysterious circumstances of her death.",
+      "languages": [
+        "en"
+      ],
+      "subgenres": [
+        "true-crime"
+      ],
+      "last_aired": "2026-08-26T08:00:00.000Z",
+      "social_ids": {
+        "twitter": null,
+        "facebook": null,
+        "instagram": null,
+        "wikipedia": null
+      },
+      "updated_at": "2026-12-02T12:08:55.000Z",
+      "first_aired": "2026-08-26T08:00:00.000Z",
+      "certification": "TV-MA",
+      "comment_count": 21,
+      "total_runtime": 134,
+      "aired_episodes": 3,
+      "original_title": "Death of the Pastor's Wife",
+      "available_translations": [
+        "ar",
+        "cs",
+        "da",
+        "de",
+        "el",
+        "en",
+        "es",
+        "fi",
+        "fr",
+        "he",
+        "hi",
+        "hr",
+        "hu",
+        "it",
+        "ja",
+        "ko",
+        "lt",
+        "ms",
+        "nl",
+        "no",
+        "pl",
+        "pt",
+        "ro",
+        "ru",
+        "sv",
+        "th",
+        "tl",
+        "tr",
+        "uk",
+        "ur",
+        "vi",
+        "zh"
+      ]
+    },
+    "rank": 1,
+    "id": 1540724208,
+    "listed_at": "2026-09-03T13:00:12.000Z",
+    "notes": null,
+    "my_rating": null
+  },
+  {
+    "type": "show",
+    "show": {
+      "ids": {
+        "imdb": "tt39555444",
+        "plex": {
+          "guid": "6a474f5f80cb58322af2aabf",
+          "slug": "the-airport-chaplain-1"
+        },
+        "slug": "the-airport-chaplain",
+        "tmdb": 326879,
+        "tvdb": 475580,
+        "trakt": 327059
+      },
+      "airs": {
+        "day": "Wednesday",
+        "time": "20:30",
+        "timezone": "Australia/Lord_Howe"
+      },
+      "year": 2026,
+      "title": "The Airport Chaplain",
+      "votes": 49,
+      "colors": {
+        "poster": [
+          "#C5A386",
+          "#352F36"
+        ]
+      },
+      "ending": null,
+      "genres": [
+        "drama"
+      ],
+      "images": {
+        "logo": [
+          "media.trakt.tv/shows/327059/medium/logo.webp"
+        ],
+        "thumb": [],
+        "banner": [],
+        "fanart": [
+          "media.trakt.tv/shows/327059/medium/fanart.webp"
+        ],
+        "poster": [
+          "media.trakt.tv/shows/327059/medium/poster.webp"
+        ],
+        "clearart": []
+      },
+      "rating": 6.959167003631592,
+      "status": "returning series",
+      "country": "au",
+      "network": "SBS",
+      "runtime": 26,
+      "tagline": "",
+      "trailer": "https://youtube.com/watch?v=8nSAV8097Vg",
+      "homepage": "https://www.sbs.com.au/ondemand/tv-series/the-airport-chaplain/extras",
+      "language": "en",
+      "overview": "Airport Chaplain Tobias Wallace is convinced the airport couldn’t possibly run without his 24/7 devotion. But new Terminal Manager Mira Ansari-Cole is convinced he’s a walking liability.",
+      "languages": [
+        "en"
+      ],
+      "subgenres": [],
+      "last_aired": "2026-08-26T10:00:00.000Z",
+      "social_ids": {
+        "twitter": null,
+        "facebook": null,
+        "instagram": null,
+        "wikipedia": null
+      },
+      "updated_at": "2026-11-30T10:01:42.000Z",
+      "first_aired": "2026-08-26T10:00:00.000Z",
+      "certification": null,
+      "comment_count": 0,
+      "total_runtime": 208,
+      "aired_episodes": 8,
+      "original_title": "The Airport Chaplain",
+      "available_translations": [
+        "cs",
+        "da",
+        "el",
+        "en",
+        "es",
+        "fa",
+        "fi",
+        "he",
+        "ko",
+        "nl",
+        "pl",
+        "pt",
+        "ro",
+        "ru",
+        "sv",
+        "th",
+        "uk",
+        "zh"
+      ]
+    },
+    "rank": 2,
+    "id": 1540724209,
+    "listed_at": "2026-09-03T13:00:12.000Z",
+    "notes": null,
+    "my_rating": null
+  }
+]

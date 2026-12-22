@@ -28,3 +28,24 @@ Recorded TMDB responses for the collection source resolver regression tests in
 - `tmdb_person_combined_credits.json` — cast and crew careers with director/non-director jobs.
 - `tmdb_discover_movie.json` / `tmdb_discover_tv.json` — `/discover/{movie|tv}` pages with
   title fallbacks, missing artwork/date fields and duplicate ids.
+
+Recorded Trakt public-list API responses (anonymous `trakt-api-key` requests, 2026-12-21) for the
+Trakt client and source-mapping regression tests in `stremio/src/trakt.rs` and
+`stremio/src/collections.rs`; the collection lists are trimmed to two rows where noted. They hold
+public catalogue metadata and artwork paths only, no access token or account data:
+
+- `trakt_list_details.json` — `GET /lists/34808679?extended=full,images`, list summary with ids,
+  images, item count and sort pair; sha256
+  `05631338b26e90b3782b4050d06acfb32a1ea377acc25f3dfcb69bafa007c064`.
+- `trakt_list_items_movies.json` — first two rows of `GET /lists/.../items/movie?extended=full,images`
+  with IMDb/TMDB ids, ratings, runtimes, certifications and image arrays; sha256
+  `80172ee3efad4f0824e8dee62e8d9f495f7c337ba48e23b1d937266c1ab5b1f9`.
+- `trakt_list_items_shows.json` — first two rows of `GET /lists/.../items/show?extended=full,images`
+  (first-aired dates, show ids, images); sha256
+  `b16b7711d35c81eda787302874e4618a75efcb538c0e9e714a5d82cbbcee006b`.
+- `trakt_lists_trending.json` / `trakt_lists_popular.json` — first two entries of
+  `GET /lists/trending` / `GET /lists/popular` with prominent-list counts and nested list summaries;
+  sha256 `3c0f76e5f96752a0db21aa38ec7a1a3f25d8fbfd9533fc439ccd9e07111ef76f` and
+  `d704b1152ff5e1c887652307e3419bd819f215222c7dfb59d26228567f7bc833`.
+- `trakt_search_list.json` — first two entries of `GET /search/list?query=...` with `type: "list"`
+  rows; sha256 `a593d091ea954686932b7d52fe83663c8352992a93cb511c06add7af054fc2dd`.

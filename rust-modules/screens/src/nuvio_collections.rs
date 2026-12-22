@@ -233,7 +233,7 @@ impl<H: Host<Elem = u32>> CardSource<H> for FolderCards<'_> {
 
     fn overlay(&self, p: Painter, i: usize, tile: &plx_ui::cards::Tile, measure: &dyn Measure) {
         let Some(item) = self.items.get(i) else { return };
-        let persistent = crate::collection::member_label(item);
+        let persistent = crate::registry::member_label(item);
         if !persistent.is_empty() {
             plx_ui::widgets::poster_label(p, tile.rect, tile.radius, &persistent, measure);
         }
@@ -1085,12 +1085,12 @@ pub(crate) mod tests {
 
     struct FolderHost;
     impl Host for FolderHost {
-        type Arg = crate::family::SettingsPage;
+        type Arg = crate::registry::SettingsPage;
         type Fx = AppFx;
         type Msg = crate::registry::AppMsg;
         type Elem = u32;
         type Views<'a> = plx_data::collection_folders::CollectionFolderView<'a>;
-        type Init = crate::family::NoInit;
+        type Init = crate::registry::NoInit;
         type Memory = PageMemory;
     }
     impl crate::registry::ScreenInputsLike for FolderHost {

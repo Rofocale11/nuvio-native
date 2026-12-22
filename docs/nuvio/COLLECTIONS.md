@@ -1,9 +1,10 @@
 # Nuvio collections in Nuvio Native
 
 Design record for Nuvio collections with no functional parity gap from NuvioTVSmart (the official
-webOS/Tizen Nuvio app). **Not implemented yet; owner decisions are settled in §9.** Companion
+webOS/Tizen Nuvio app). **Implemented slice by slice; see §8 for landed slices and open gaps —
+owner decisions are settled in §9.** Companion
 documents: `ARCHITECTURE.md` (components
-and the one redb store), `PMSSHIM.md` (HTTP and account seams), `TMDB.md`, `WATCH-PROGRESS.md`
+and the one redb store), `PMSSHIM.md` (HTTP and account seams), `TMDB.md`, `TRAKT.md`, `WATCH-PROGRESS.md`
 (account sync and pull/push conventions), `docs/sans-io-guide.md` and
 `rust-modules/data/src/AGENTS.md` (the store/job recipe), `rust-modules/ui/src/CLAUDE.md` and
 `rust-modules/screens/src/CLAUDE.md` (the UI system and screen rules).
@@ -94,7 +95,7 @@ TV edit.
 | items | items are ordinary previews; detail and play use the existing app flow; watched badges follow watch state | every source item resolves to an existing `ratingKey` (addon meta or TMDB synthetic key), so Detail, Play, watch marks and scrobble work unchanged |
 | sources — addon | match addon by manifest id, else by canonical `addonBaseUrl`; catalog by exact `catalogId` + `type`, else the base id before a comma, else the first installed addon with that id + type; `genre` is the `genre` extra (label " · genre") | same lookup chain against enabled installed addons; same base-id fallback and cross-addon scan; `all`/`anime` types passed through |
 | sources — TMDB | seven source types over the bundled key; exact sort mapping; discover filters; network forces TV, status 0\|3\|4 and first-air-date ≤ today; list/collection default to original order; person = cast, director = director crew | new TMDB client methods and mapping to TMDB synthetic previews; exact rules in §4 |
-| sources — Trakt | public lists only (client id, no user OAuth); 50/page; `sort_by`/`sort_how`; 401/403/404 shown as "not found or private" | new Trakt public-list client; uses the owner-provided Trakt client id, kept outside tracked files (§9); private lists unsupported |
+| sources — Trakt | public lists only (client id header, no user OAuth); 50/page; `sort_by`/`sort_how`; 401/403/404 shown as "Trakt list not found or not public", 429 as "Trakt rate limit reached" | new Trakt public-list client; uses the owner-provided Trakt client id, kept outside tracked files (§9); private lists unsupported |
 | manager | list collections; new, edit, reorder, delete | fork-owned Settings > Collections page; same actions |
 | editor | collection fields; folder add/edit/reorder/delete; source add/edit/reorder/remove; addon catalog picker, TMDB picker/search, Trakt picker/search; shape, hide title, cover, backdrop, logo, emoji, GIF, glow, pin, show-all and view mode | same model edits with our form/picker components; validation matching Android's `validateCollectionsJson`; JSON import/export |
 | storage of edits | local write rolls back if the durable write fails; edits trigger a debounced push; remote pull never applies while local edits are in flight | redb write + verify before the screen reports saved; edit session cancels stale pull; outbox retries pushes |
@@ -258,20 +259,27 @@ opening one is an ordinary Detail page and Play resolves streams through install
 
 ### Trakt source
 
-Public lists only, with a Trakt client id header (`trakt-api-key`, `trakt-api-version: 2`):
+Public lists only, with a Trakt client id header (`trakt-api-key`, `trakt-api-version: 2`) and no
+user OAuth (private lists are out of scope in the official clients too):
 
-- items: `GET https://api.trakt.tv/lists/{traktListId}/items/{movie|show}?page&limit=50&sort_by={sortBy}&sort_how={sortHow}`;
-  page count from `X-Pagination-Page-Count`; hasMore while page < count and items non-empty.
+- items: `GET https://api.trakt.tv/lists/{traktListId}/items/{movie|show}?extended=full,images&page={n}&limit=50&sort_by={sortBy}&sort_how={sortHow}`;
+  page count from `X-Pagination-Page-Count`; hasMore while page < count and items non-empty;
+  `skipStep` 50 / `nextSkip` step only while more pages exist.
 - sortBy values `rank`, `added`, `title`, `released`, `runtime`, `popularity`, `percentage`,
   `votes`; sortHow `asc`/`desc`; defaults `rank`/`asc`.
-- Preview ids prefer IMDb/TMDB ids from the item's ids block, then `trakt:<id>` / slug; posters,
-  backdrops and logos from the Trakt images block with the standard size fallbacks.
-- 401/403/404 render "list not found or private"; 429 renders rate-limited. No user OAuth: private
-  lists are out of scope in the official clients too.
+- Preview ids prefer IMDb id, then `tmdb:<n>`, then `trakt:<n>`, then slug fallback
+  (`movie:<slug>` / `series:<slug>`); poster = poster else fanart, backdrop = fanart else banner
+  else thumb else poster, logo = logo else clearart; Trakt image paths normalize to HTTPS and
+  `releaseInfo` is `year` else the first four characters of `released`/`first_aired` (blank title
+  or no usable id drops the row; duplicates on `type:id` are skipped in server order).
+- 401/403/404 (and a 204 details answer as 404) render `"Trakt list not found or not public"`;
+  429 renders `"Trakt rate limit reached"`; other statuses render
+  `"Could not load Trakt list ({code})"`; an unset client id logs the reason once and reports
+  `"Trakt source is not available"` for only that source.
 
 Editor-only metadata/search endpoints (source titles and covers, TMDB person/company/collection/
 keyword/genre search, Trakt list search/trending/popular) use the same clients; they are not on the
-Home or folder-page critical path.
+Home or folder-page critical path. Client contract and mapping: `TRAKT.md`.
 
 ### Folder composition
 
@@ -427,10 +435,10 @@ Owner-set ship order (§9): **Milestone A — viewer** (slices 1–7), then **Mi
 evidence; `make check` runs once when the owner asks to push, and the ARM cross-build plus
 `make check-nodef` follow the repo rules.
 
-Evidence status (2026-12-22): slices 1–5 are landed (`7c53006fa`, `ab810c043`, `afa213270`,
-`9fb386ae8`, `2a74121f6`); slice 7 is deferred by the owner (below); slices 6, 8 and 9 remain
-open. `make check` has not run for the slice series yet; focused unit tests and host/TV evidence
-are recorded per slice.
+Evidence status (2026-12-22): slices 1–6 are landed (`7c53006fa`, `ab810c043`, `afa213270`,
+`9fb386ae8`, `2a74121f6`, slice 6 Trakt provider commit); slice 7 is deferred by the owner (below);
+slices 8 and 9 remain open. `make check` has not run for the slice series yet; focused unit tests
+and host/TV evidence are recorded per slice.
 
 1. **Model, sync, storage (pure + store).** `plx_stremio::collections` normaliser with fixture tests
    over the three real packs; RPC request/response tests in `nuvio`; redb row round-trip, deflate
@@ -452,7 +460,7 @@ are recorded per slice.
    `TMDB.md`.**
 6. **Trakt provider.** Public-list client and mapping, error states; needs the owner-supplied
    Trakt client id (kept outside tracked files). Exit: unit tests over recorded list payloads and
-   a Trakt-source scene.
+   a Trakt-source scene. **Landed (2026-12-22); evidence in `TRAKT.md` and below.**
 7. **Hero video feasibility spike and implementation.** Run the TV spike once slice 4's hero card
    exists; record frame/memory evidence and choose the surface; then implement muted looping hero
    video with static fallback. Gates Milestone A sign-off. **Deferred by the owner on 2026-12-22;
@@ -497,6 +505,24 @@ with `--trigger nuviocollections=<that path>` (`start` claimed the TV lock and r
   video or other-firmware claim. Panel captures and the scene log are local evidence, not tracked
   binaries.
 
+### Recorded host evidence — slice 6 (2026-12-22)
+
+Focused host evidence on the sealed `nuviolive` simulator (host only, no TV claim):
+
+- `cargo test -p plx_stremio --lib` — 118 passed, 1 ignored (unrelated seedpipe engine test),
+  including `trakt` (7) and the new `collections` Trakt helpers/fixture tests.
+- `cargo test -p plx_pmsshim --lib shim_collections` — 14 passed, including
+  `trakt_sources_resolve_paging_and_error_states_through_the_client` (movie/show pages, paging
+  cursors, 401/403/404/429/500 and unconfigured errors, query params).
+- `cargo test -p plx_net --lib response_header_tests` — 14 passed, including final-hop bounded
+  response-header capture for `X-Pagination-Page-Count`.
+- Host scenes `fork-collections-trakt` (ROWS folder resolves both movie and show Trakt sources) and
+  `fork-collections-trakt-detail` (a `tmdb:<id>` Trakt item opens the ordinary Detail page) pass
+  against `tools/nuvio-trakt-fixture.py`; `make check-nodef` passed after the slice 6 Rust edits.
+- No TV device run is claimed for slice 6: the client is plain HTTPS JSON and image URLs, with the
+  Trakt fixture driving the host check; the owner's private client id stayed in the gitignored
+  local env and no live Trakt request is part of the host loop.
+
 **Hero video deferred (2026-12-22).** The owner deferred slice 7 for now; `heroVideoUrl` remains
 stored only, and the static hero art path stands. Milestone A sign-off is therefore incomplete
 until slice 7 is reopened or the owner closes it in the final audit.
@@ -529,9 +555,10 @@ The owner chose these before implementation; they are not reopened without a new
   9 lists it as an open gap unless the owner reopens it.
 - **Emoji style**: monochrome bundled Noto Emoji (`pkg/appfont-emoji.ttf`); a colour emoji atlas is
   out of scope.
-- **Trakt sources**: public lists only, with a Trakt client id the owner provides privately when
-  slice 6 starts. The id is kept outside tracked files (same handling as the TMDB key). Private
-  lists stay unsupported.
+- **Trakt sources**: public lists only, with a Trakt client id the owner provides privately (the
+  owner created the development app and supplied the id on 2026-12-22; it is kept outside tracked
+  files in the gitignored local env, same handling as the TMDB key). Private lists stay
+  unsupported.
 - **TMDB language**: use the app's existing TMDB language/profile setting. Syncing Nuvio's TMDB
   settings blob is a separate change, not part of collections.
 - **Cover art input**: HTTPS and `data:` URLs are both accepted, with size/count caps classified

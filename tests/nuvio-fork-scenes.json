@@ -1858,6 +1858,99 @@
       ],
       "note": "Fork-only: a TMDB collection item maps to the shim's synthetic TMDB ratingKey, so pressing the Popular Movies card opens the ordinary Detail page through the local TMDB fixture instead of an addon-only preview row.",
       "local_tmdb": true
+    },
+    {
+      "name": "fork-collections-trakt",
+      "behavior": true,
+      "screen": "home",
+      "route": "nuvio-folder",
+      "settle_s": 10,
+      "run_s": 4,
+      "key_gap": 4.0,
+      "keys": [
+        "press:home.shelf.1.card.0"
+      ],
+      "triggers": [
+        "nuviocollections=tests/fixtures/nuvio-collections-trakt-sim.json"
+      ],
+      "mock_addon_args": [
+        "--movies",
+        "30",
+        "--shows",
+        "2",
+        "--home-hubs",
+        "2",
+        "--section-hubs",
+        "1"
+      ],
+      "shot": "fork-collections-trakt",
+      "expect_lines": [
+        "nuvio: dev collections seeded 1 collection(s)",
+        "coldopen screen=nuvio-folder"
+      ],
+      "a11y_checks": [
+        {
+          "route": "nuvio-folder",
+          "has_ids": [
+            "nuvio-folder.source.0.card.0",
+            "nuvio-folder.source.1.card.0"
+          ],
+          "min_count": [
+            {
+              "prefix": "nuvio-folder.source.0.card.",
+              "n": 1
+            },
+            {
+              "prefix": "nuvio-folder.source.1.card.",
+              "n": 1
+            }
+          ]
+        }
+      ],
+      "note": "Fork-only: a Trakt-source folder resolves both movie and show lists through the local Trakt fixture (public-list headers, 50-per-page query, pagination header) and renders one ROWS shelf per source.",
+      "local_tmdb": true,
+      "local_trakt": true
+    },
+    {
+      "name": "fork-collections-trakt-detail",
+      "behavior": true,
+      "screen": "home",
+      "route": "detail",
+      "settle_s": 10,
+      "run_s": 4,
+      "key_gap": 4.0,
+      "keys": [
+        "press:home.shelf.1.card.0",
+        "press:nuvio-folder.source.0.card.0"
+      ],
+      "triggers": [
+        "nuviocollections=tests/fixtures/nuvio-collections-trakt-sim.json"
+      ],
+      "mock_addon_args": [
+        "--movies",
+        "30",
+        "--shows",
+        "2",
+        "--home-hubs",
+        "2",
+        "--section-hubs",
+        "1"
+      ],
+      "expect_lines": [
+        "nuvio: dev collections seeded 1 collection(s)",
+        "coldopen screen=nuvio-folder"
+      ],
+      "a11y_checks": [
+        {
+          "route": "detail",
+          "has_ids": [
+            "detail.hero.play"
+          ]
+        }
+      ],
+      "note": "Fork-only: a Trakt list row carrying a TMDB id maps to the shim's synthetic TMDB ratingKey, so pressing it opens the ordinary Detail page through the local TMDB fixture.",
+      "local_tmdb": true,
+      "local_trakt": true
     }
   ],
   "doc": {

@@ -1,0 +1,44 @@
+[
+  {
+    "id": "trakt.collection",
+    "title": "Trakt Collections",
+    "backdropImageUrl": null,
+    "pinToTop": true,
+    "focusGlowEnabled": true,
+    "viewMode": "ROWS",
+    "showAllTab": false,
+    "folders": [
+      {
+        "id": "trakt.picks",
+        "title": "Trakt Picks",
+        "coverImageUrl": null,
+        "focusGifUrl": null,
+        "focusGifEnabled": false,
+        "coverEmoji": "\ud83c\udfac",
+        "tileShape": "POSTER",
+        "hideTitle": false,
+        "heroBackdropUrl": null,
+        "heroVideoUrl": null,
+        "titleLogoUrl": null,
+        "sources": [
+          {
+            "provider": "trakt",
+            "title": "Fixture Movies",
+            "traktListId": 770001,
+            "mediaType": "movie",
+            "sortBy": "votes",
+            "sortHow": "desc"
+          },
+          {
+            "provider": "trakt",
+            "title": "Fixture Shows",
+            "traktListId": 770002,
+            "mediaType": "tv",
+            "sortBy": "popularity",
+            "sortHow": "desc"
+          }
+        ]
+      }
+    ]
+  }
+]

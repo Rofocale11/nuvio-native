@@ -11,8 +11,9 @@ redb. Agents change code, run this, look at the shot and the event log, and repe
 
 TMDB_API_KEY is the dedicated, non-household key already in the gitignored
 `rust-modules/stremio/nuvio.local.env` (the production key is a different, GitHub-secret value).
-An exported environment variable wins; otherwise this script reads that one file. It never prints
-the value, never writes it into the instance root, and never bakes it into a binary.
+TRAKT_CLIENT_ID is read the same way for Trakt public-list collections. An exported environment
+variable wins; otherwise this script reads that one file. It never prints either value, never writes
+them into the instance root, and never bakes them into a binary.
 
 The public addon list is a tracked, account-free JSON file copied into the instance root; override
 it with `--addons PATH`. The household's addons, sign-in, watch state and redb are never opened.
@@ -57,22 +58,28 @@ def say(message: str) -> None:
     print(message, flush=True)
 
 
-def loop_key() -> str:
-    """The dedicated loop key: env first, then the gitignored local env file. Never logged."""
-    exported = os.environ.get("TMDB_API_KEY", "").strip()
+def local_env_value(name: str) -> str:
+    """One private value from the environment first, then the gitignored local env file."""
+    exported = os.environ.get(name, "").strip()
     if exported:
         return exported
     if not LOCAL_ENV.is_file():
         return ""
+    prefix = f"{name}="
     for line in LOCAL_ENV.read_text(encoding="utf-8", errors="replace").splitlines():
         stripped = line.strip()
         if stripped.startswith("export "):
             stripped = stripped[len("export "):].lstrip()
-        if stripped.startswith("TMDB_API_KEY="):
+        if stripped.startswith(prefix):
             value = stripped.split("=", 1)[1].strip().strip("\"'")
             if value:
                 return value
     return ""
+
+
+def loop_key() -> str:
+    """The dedicated loop key: env first, then the gitignored local env file. Never logged."""
+    return local_env_value("TMDB_API_KEY")
 
 
 def fail(message: str, code: int = 2):
@@ -233,6 +240,9 @@ def run(args: argparse.Namespace) -> None:
     tokens = sanitize(args.keys) if args.keys else []
     env = os.environ.copy()
     env["TMDB_API_KEY"] = env_key  # passed to the child only; never printed or persisted
+    trakt_key = local_env_value("TRAKT_CLIENT_ID")
+    if trakt_key:
+        env["TRAKT_CLIENT_ID"] = trakt_key  # same contract: child env only, never printed
     env["PLXNATIVE_RUNTIME_DIR"] = str(runtime)
     app_dir = REPO / "pkg"
     if args.host_engine:
