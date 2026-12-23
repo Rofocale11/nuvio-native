@@ -155,6 +155,8 @@ fn demux_exit_class(fault: DemuxFault) -> DemuxExitClass {
         DemuxFault::DemuxPanicked => DemuxExitClass::DemuxPanicked,
         DemuxFault::NoAccessUnits => DemuxExitClass::NoAccessUnits,
         DemuxFault::ReceiverPackRefused => DemuxExitClass::ReceiverPackRefused,
+        DemuxFault::ReceiverLeaseRefused => DemuxExitClass::ReceiverLeaseRefused,
+        DemuxFault::ReceiverSeamUnavailable => DemuxExitClass::ReceiverSeamUnavailable,
         DemuxFault::Other => DemuxExitClass::Other,
     }
 }

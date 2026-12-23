@@ -76,7 +76,7 @@ pub(crate) mod framedump;
 // `test` as well as the feature: `any_trigger_present` is the only caller and it is cfg'd out of a
 // release build, but the test below asserts this list's contents and runs with default features.
 #[cfg(any(feature = "devtriggers", test))]
-const DIAG: [&str; 57] = [
+const DIAG: [&str; 58] = [
     "plxnative-diag.log",
     "plxnative-hud-text-metrics",
     "plxnative-hud-text-metrics.json",
@@ -224,6 +224,10 @@ const DIAG: [&str; 57] = [
     "plxnative-a11y.json",
     "plxnative-a11y.json.tmp",
     "plxnative-owprelay",
+    // KADP_AUDIO_FeedRenderer capture trigger (`src/kadp_feed.c`, PLX_DEVTRIGGERS only): DIAG so
+    // arming it never suppresses the profile picker and `ci/check-package.py` verifies it stays
+    // out of shipping builds.
+    "plxnative-kadp-capture",
 ];
 
 /// **Turn on the TELEVISION'S OWN GStreamer logging** — `/tmp/plxnative-gstlog`.

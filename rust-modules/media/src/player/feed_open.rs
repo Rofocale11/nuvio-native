@@ -265,6 +265,7 @@ mod tests {
                 output: "external_arc".into(),
                 pref: plx_plex::plex::session::ReceiverAudio::DtsCore,
                 offer: plx_os::tv::sound::ReceiverOffer::DtsCore,
+                hbr_admitted: false,
                 watch_token: None,
             },
         );
