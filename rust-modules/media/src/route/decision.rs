@@ -8664,6 +8664,7 @@ fn ac3_encode_applies(ps: &PlaybackSession, codec: &str, channels: i64, sample_r
     ps.audio_conversion.encodes_ac3_surround()
         && channels > 2
         && sample_rate == 48_000
+        // Fork Nuvio: receiver passthrough owns the lane when selected; never encode AC-3 over it.
         && !receiver_plan(ps).is_passthrough()
         && ps.attempt_caps().app_decodes_lossy_track(codec, channels, sample_rate, forced_direct_play(ps))
 }

@@ -43,6 +43,7 @@
 use plx_os::tv::device::{Hardware, Info, NyxFile, Platform, WebosDetail};
 
 pub mod jail_repair;
+// Fork Nuvio: this fork has no `hosted-entry` feature; upstream's cfg gate is omitted here.
 pub mod sound_watch;
 pub mod caps;
 pub mod toast;
@@ -757,6 +758,7 @@ pub mod ls2 {
     pub(super) mod uri;
 
     /// Generic worker-owned LS2 subscription (`LSCall`).
+    // Fork Nuvio: always built; this fork has no `hosted-entry` feature.
     pub(super) mod subscription;
 
     /// How long [`call_once`] waits for SAM's reply.

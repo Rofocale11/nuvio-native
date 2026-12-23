@@ -286,6 +286,25 @@
     },
     "browse.auth.insecure": {
       "nl": "Je Nuvio-server is gevonden, maar niet via HTTPS bereikbaar. Controleer de beveiligde verbinding en probeer opnieuw."
+    },
+    "settings.playback.receiver_audio": {
+      "en": "Receiver passthrough"
+    },
+    "settings.playback.receiver_audio.copy": {
+      "en": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
+      "es": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
+      "be": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
+      "ca": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
+      "fr": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
+      "it": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
+      "pt": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
+      "de": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
+      "hu": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
+      "ru": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
+      "pl": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
+      "nl": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
+      "hr": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes.",
+      "sq": "Off by default. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC: DTS-HD MA, DTS:X and TrueHD on rooted webOS 6 with earc_route, falling back to DTS 5.1 core. Stops and reopens if sound output changes."
     }
   },
   "add": {

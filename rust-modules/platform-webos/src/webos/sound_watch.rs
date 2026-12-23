@@ -8,7 +8,7 @@
 //! *configured* output rather than the active output, so subscribing to it is compiled ONLY under
 //! `devtriggers` for the W19H verification rig and never used on webOS 5/6 or release builds.
 //!
-//! Gated out of `hosted-entry` (LG Store / webOS 26), where receiver passthrough is not offered.
+//! Fork Nuvio: always built (this fork has no `hosted-entry` feature).
 
 use plx_os::tv::sound::{receiver_output, reply_refused, WatchStart, WatchStatus};
 use std::collections::VecDeque;

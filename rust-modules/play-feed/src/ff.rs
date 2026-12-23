@@ -24,6 +24,7 @@ pub(crate) mod receiver;
 #[path = "receiver_carrier.rs"]
 pub(crate) mod receiver_carrier;
 
+// Fork Nuvio: both exemptions ride this check — the AC-3 encode lane and upstream's HBR carrier.
 fn audio_declaration_mismatch(declared: u8, actual: u8, ac3_encode: bool, hbr_carrier: bool) -> bool {
     // HBR receiver passthrough intentionally declares `"AC3 PLUS"` (code 2) as the timing carrier
     // for DTS-HD / TrueHD; PCM (code 5) describes decoded output for a compressed input.

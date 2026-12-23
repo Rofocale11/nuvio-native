@@ -76,6 +76,7 @@ pub(crate) mod framedump;
 // `test` as well as the feature: `any_trigger_present` is the only caller and it is cfg'd out of a
 // release build, but the test below asserts this list's contents and runs with default features.
 #[cfg(any(feature = "devtriggers", test))]
+// Fork Nuvio: 58 = this branch's 57 + plxnative-kadp-capture (upstream's updater rows are absent).
 const DIAG: [&str; 58] = [
     "plxnative-diag.log",
     "plxnative-hud-text-metrics",

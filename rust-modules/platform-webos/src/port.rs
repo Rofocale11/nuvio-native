@@ -91,6 +91,7 @@ static SERVICES: plx_os::tv::Services = plx_os::tv::Services {
         sink: SINK,
         display_sink: DISPLAY,
         uri_media: crate::webos::URI_MEDIA,
+        // Fork Nuvio: this fork has no `hosted-entry` feature; upstream's cfg split is omitted.
         start_sound_output_watch: crate::webos::sound_watch::start,
         stop_sound_output_watch: crate::webos::sound_watch::stop,
         poll_sound_output: crate::webos::sound_watch::poll,

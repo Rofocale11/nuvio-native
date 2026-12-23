@@ -28,6 +28,10 @@ diverged. At that merge, check each row below and replace the note with what act
 | `c53d41bf1` | `this commit` | Tune gradient overlay on Home and Details pages (#1633) | conflicts in `ui/src/hero_logo.rs` (kept the fork's ink-box `fit_ink`/`tex_uv` path, with upstream's `theme::hero::INK_PRIMARY` ink) and `screens/src/home/hero_shade_tests.rs` (kept the fork's pager-drift comment on the renamed test); this tune is followed in this tree by `98fb66173` (#1705) and `e83919b6f` (#1709). The local sha cannot name its own commit; `git log --grep=c53d41bf1` resolves it |
 | `98fb66173` | `this commit` | Restore airy hero vignette on Home and Detail and fix backdrop reveal (#1705) | clean 3-way apply over the fork's hero work, no conflicts; supersedes `c53d41bf1`'s tune. The local sha cannot name its own commit; `git log --grep=98fb66173` resolves it |
 | `e83919b6f` | `this commit` | Use pure black ink (theme::scrim_black) for Home and Detail hero vignette (#1709) | clean 3-way apply over the fork's hero work, no conflicts. The local sha cannot name its own commit; `git log --grep=e83919b6f` resolves it |
+| `5a87a85c7` | `dd455565f` | Add opt-in DTS 5.1 core receiver passthrough (#1619) | conflicts resolved against the fork's older base: kept `AudioConversion`/`AC-3 5.1` and `P2pToggle`, dropped unrelated parent features (`ResolveMailbox`, subtitle style, updater rows, `zh` locale, `hosted-entry` cfgs), placed the new row below Audio Conversion, and adapted tests to `PLAY_GEN`. The fork's `AudioConversion` lane never engages over receiver passthrough. |
+| `c0794cecd` | `86b81f7b7` | Add opt-in high-bitrate eARC receiver passthrough (DTS-HD MA / TrueHD) (#1780) | conflicts resolved: kept the fork's AC-3 encode lane alongside upstream's HBR carrier in `play-feed`, `route/decision`, `native_executor`, `route/prefs` and UI; added only the `plxnative-kadp-capture` diagnostic entry (count 58, no updater rows); omitted `hosted-entry` cfg branches; receiver carrier seam and `earc_route` validation kept as upstream. |
+| `7a1e463dc` | `f310fbaa0` | Skip PCM-wrapped DTS 5.1 core over eARC when High-bitrate eARC is active (#1785) | clean 3-way apply over the fork's receiver work; only conflict was the two receiver tests in `pump.rs` (kept upstream's test additions) and README (kept the fork's). |
+| `87d4be774` | `c6d403f9f` | Receiver passthrough: optical with LG Sound Sync counts as a receiver output (#1788) | clean pick; `sound.rs` only. |
 
 ## Seedpipe torrent engine (current tree, uncommitted)
 
@@ -1301,6 +1305,53 @@ have to bump and every committed replay recording would refuse; the field serial
 the default, so old recordings still validate). Consequence, accepted for this slice: no
 recording/replay can capture `Ac3Surround`, so the lane has no replay coverage until someone
 re-records on the simulator with the bumped shape.
+
+## Post-merge fork work: receiver passthrough adapted for Nuvio Native
+
+The four upstream receiver commits (`5a87a85c7`, `c0794cecd`, `7a1e463dc`, `87d4be774`) are
+picked as four local commits (`dd455565f`, `86b81f7b7`, `f310fbaa0`, `c6d403f9f`) on
+`feat/receiver-passthrough`. The feature stays a **separate** Settings > Playback row,
+`Receiver passthrough` (Off | DTS 5.1 core | High-bitrate eARC), placed directly below Audio
+Conversion; Audio Conversion remains the fallback for tracks passthrough cannot carry. The
+row is offer-gated exactly as upstream: `ReceiverOffer` is `None` on platforms outside webOS
+5/6 `liblxa` ARM (so webOS 10 / `lgaudiosink` hides it), DTS 5.1 core is offered on webOS 5/6,
+and High-bitrate eARC is added only on webOS 6 with the external `earc_route` lease; a stored
+HBR pick downgrades to DTS 5.1 core on core-only offers. Off is the default.
+
+Fork-specific adaptations a later merge must re-apply:
+- `rust-modules/plex/src/plex/session/playback_options.rs`, `session.rs`, `session/prefs.rs`,
+  `prefs/profile_prefs.rs` — ReceiverAudio(DtsCore/Hbr), per-profile preference, descriptor,
+  fill; kept alongside the fork's `AudioConversion`.
+- `rust-modules/media/src/route/{prefs,plan,decision}.rs` — receiver live cell/offer/rows and
+  session receiver state alongside `audio_conversion`; the AC-3 encode lane defers to receiver
+  passthrough (`!receiver_plan(ps).is_passthrough()`), and both fixes ride `stream_pcm`; the
+  fork's older base lacks upstream's `ResolveMailbox`, so receiver watch/finalize tests use
+  `PLAY_GEN` and the old `PlayLanding` directly.
+- `rust-modules/media/src/player/{feed_open,pump}.rs`, `playback-contract/src/feed.rs`,
+  `play-feed/src/{open,ff,native_executor,native_load,control,receiver*,seek,shared}.rs` —
+  `ac3_encode` and `receiver` travel together in `OpenStream`/`PhysicalOpen`; `ff` carries both
+  exemptions in `audio_declaration_mismatch`; `preview_teardown` test fixture seeds the two
+  receiver latches; `hosted-entry` cfgs are removed from `platform-webos`/`os` for this fork
+  (no such feature).
+- `rust-modules/screens/src/{family,preferences,preferences/picker}.rs` — `PickerKind::ReceiverAudio`
+  after the fork's AudioConversion, row key 23 (after AudioConversion 22; upstream uses 21),
+  visible only when `receiver_offer.is_offered()`; options HBR only on `DtsCoreAndHbr`.
+- `nuvio-locales/brand.json` — non-commentable fork overrides: row title `Receiver passthrough`
+  and explanation without upstream's "Requires Direct Play Auto and Standard" (this fork hides
+  those rows), all fourteen languages; the upstream locale strings stay in `locales/*` as
+  upstream's translations for the four other keys.
+- `docs/playback-settings.md` — receiver paragraph points at the fork's `docs/nuvio/PLAYBACK.md`
+  and uses the fork's row name/placement.
+- `rust-modules/src/{app/bridge,app/preferences,dev}.rs`, `os/src/{devcaps,tv,tv/sound}.rs`,
+  `platform-webos/src/{port,webos,webos/ls2/subscription,webos/sound_watch}.rs` — Bridge
+  publishes `receiver_offer`; `plxnative-kadp-capture` is DIAG entry 58 (upstream's updater rows
+  are absent here); no `hosted-entry` cfg branches.
+
+Non-commentable fork files: `nuvio-locales/brand.json` (above), `tests/fixtures/receiver-truehd-silence.thd`,
+`rust-modules/play-feed/src/receiver/silent-eac3.bin`, `src/kadp_feed.c` (upstream files, no edit
+beyond the pick). Host verification: `plx_media` tests, `plx_play_feed` tests, `plx_plex` tests,
+`plx_os`, `plx_platform_webos`, `plx_screens` all passed on this branch; device claims remain
+upstream's only.
 
 ## Post-merge fork work: a profile rename/avatar applies without a restart
 

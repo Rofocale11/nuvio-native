@@ -407,6 +407,7 @@ impl FormId for RowId {
             // Fork Nuvio: upstream's RemoteControl row takes 21 because the fork's P2pToggle
             // already holds 20, and the two are the last rows this page grew.
             Self::Field(PickerKind::RemoteControl) => 21,
+            // Fork Nuvio: 23 follows AudioConversion's 22; upstream uses 21 for this row.
             Self::Field(PickerKind::ReceiverAudio) => 23,
             Self::Retry => 6,
             // Fork Nuvio: 20 is past every upstream key on this page bar RemoteControl's 21.

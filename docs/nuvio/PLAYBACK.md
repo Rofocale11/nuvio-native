@@ -188,7 +188,7 @@ natively keeps using its own decoder, because the app arm only fires when there 
 path. A stream that is unprobed, has undecodable video, or has no playable audio at all is still
 refused by the shim as before.
 
-Two refinements on top of that path:
+Three refinements on top of that path:
 
 - **The initial pick prefers a native sibling.** The probe now also records whether the set
   decodes a track itself (`native`, from the same supports-plus-rate-fit test the route
@@ -215,6 +215,22 @@ Two refinements on top of that path:
   `ff: ac3 encoder open (delay 256 samples)`) and played through — the owner reports it works.
   The DTS-HD MA core-shape path and frame-accurate lip-sync are unmeasured; no sync claim is
   made beyond that playback.
+
+- **Settings > Playback > Receiver passthrough (below Audio Conversion): Off | DTS 5.1 core | High-bitrate eARC.**
+  This is the fork's port of upstream commits `5a87a85c7` (#1619), `c0794cecd` (#1780),
+  `7a1e463dc` (#1785) and `87d4be774` (#1788), kept as its own row so `Audio Conversion` still
+  decides what happens when passthrough cannot engage. **Off** is the default, so a user with no
+  receiver keeps the existing path. The row is offer-gated: upstream's `ReceiverOffer` offers
+  DTS 5.1 core on webOS 5/6 `liblxa` ARM (ARC/eARC or optical via `getSoundOutput`), and
+  adds High-bitrate eARC on webOS 6 with the rooted external `earc_route` lease; unsupported
+  platforms hide the row and an HBR selection downgrades to DTS 5.1 core. WebOS 10 /
+  `lgaudiosink` sets have no offer, so the row does not appear there. The fork labels the row
+  "Receiver passthrough" and rewrites the explanation (all fourteen languages in
+  `nuvio-locales/brand.json`) to drop upstream's "Requires Direct Play Auto and Standard"
+  wording, because this fork hides those two rows. Playback always watches the active output
+  during a receiver play; if it leaves a suitable receiver or packing is refused, playback
+  steps down or reopens on the normal audio path. Host-tested across the route, receiver
+  machine, packer, KADP seam and UI; no device run on the fork's webOS 10 set is claimed.
 
 **Verified on the 7500PSC (owner, 2026-11-25):** DTS, TrueHD and Opus tracks each played through
 that in-app stereo PCM path. This set has no native path for those tracks, so this is an

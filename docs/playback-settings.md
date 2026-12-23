@@ -45,10 +45,13 @@ Disabled needs no confirmation.
 For ordinary E-AC-3 and Atmos, passthrough is controlled by the television's Digital Sound Output
 setting. If it sounds slow or deep on a soundbar, see [the troubleshooting note](troubleshooting.md#audio-is-slow-deep-or-drifting-out-of-sync-on-a-soundbar).
 
-[Receiver audio passthrough](../README.md#receiver-passthrough-experimental) separately opts into
+**Receiver passthrough** (below Audio Conversion in the fork) separately opts into
 DTS 5.1 core passthrough on webOS 5 and 6 (`liblxa`, for optical and legacy HDMI ARC; over eARC,
 webOS 6 marks PCM output as linear PCM), or high-bitrate eARC (DTS-HD MA / DTS:X and TrueHD /
-Atmos) on rooted webOS 6 sets with the external `earc_route` module. When HBR is active over eARC,
+Atmos) on rooted webOS 6 sets with the external `earc_route` module; see
+[docs/nuvio/PLAYBACK.md](nuvio/PLAYBACK.md#audio). Upstream exposes this row only when the
+platform offers a receiver output (`ReceiverOffer`) and omits High-bitrate eARC on core-only
+offers. When HBR is active over eARC,
 plain DTS 5.1 stays on the regular audio path (native TV decode where restored, or server
 conversion on stock codecs) instead of PCM-wrapped DTS 5.1 core; optical output and ARC without
 `earc_route` still use DTS 5.1 core. Use Direct Play **Auto** and the **Standard** playback engine.
