@@ -5162,7 +5162,11 @@ mod forced_only_tests {
             english_with_a_forced_track(),
         );
         assert_eq!(checked(&menu), [TrackRow::Sub(1)]);
+        // Fork Nuvio: the active track is the root's one English row; the other variant is behind
+        // Other languages, so pick it there.
+        menu.push(TrackPage::OtherLanguages);
         ok_on(&mut menu, &store, TrackRow::Sub(0));
+        assert!(menu.pop(&ps, store.view()), "back to the root, where the new pick is the row");
         menu.poll_subtitle_state(&ps, store.view());
         assert_eq!(checked(&menu), [TrackRow::Sub(0)], "the session still reports the old track");
         plx_media::route::set_subtitle(&mut ps, 1);
