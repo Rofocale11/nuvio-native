@@ -9543,7 +9543,7 @@ fn finish_progressive_demux(
         session.media().record("ff: demux produced no access units — treating as a failure");
         session.media().publish(DemuxEffect::FailFault(DemuxFault::NoAccessUnits));
     }
-    if matches!(outcome, Ok(true) | Err(_)) {
+    if matches!(outcome, Ok(true)) {
         crate::aq::aq_set_eof(aq_p);
         crate::aq::aq_set_eof(aqa_p); // EOF on the audio lane too
     } else {
