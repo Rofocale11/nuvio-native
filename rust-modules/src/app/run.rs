@@ -911,6 +911,15 @@ fn begin_product_frame(app: &mut App) -> Frame {
 
 /// Current transport/marker facts before the dispatcher's input/Tick, refreshed again for draw.
 fn publish_player_model(app: &mut App) {
+    let model = player_model(app);
+    super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerModel(model));
+    let policy = super::bridge::player_hud_policy(&app.pages);
+    super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerHudPolicy(policy));
+}
+
+// Fork Nuvio: separate the HUD snapshot so the URI boot tests can read the shown playbar
+// position (#1779); this fork's `hud_model` predates upstream's watch-party `RoomAllows` gate.
+fn player_model(app: &mut App) -> plx_appkit::player_hud::model::HudModel {
     let bridge = app.runtime.bridge(&mut app.bridge);
     super::playback::publish_live_banner(&mut app.player.session, bridge.livetv_view().channels);
     let mut model = hud_model(&app.player.session, bridge.metadata_view(),
@@ -921,9 +930,7 @@ fn publish_player_model(app: &mut App) {
         bridge.wall());
     model.marker_prefs = bridge.marker_preferences();
     model.covered = app.pages.surface_up();
-    super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerModel(model));
-    let policy = super::bridge::player_hud_policy(&app.pages);
-    super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerHudPolicy(policy));
+    model
 }
 
 /// **The `Rig`-delegated privileged primitives** (spec §15.2, D4). `Bridge`'s `Rig` impl
@@ -5320,8 +5327,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
         let attempt = plx_media::route::RouteStartAttempt::fixture();
         app.player.session.begin_attempt_view(attempt, plx_media::player::attempt_view::Backend::Feed);
         plx_data::metadata::set_playing_duration_for_test(app.runtime.metadata_mut().state_mut(), Some(1_500_000));
-        let model = |app: &App| hud_model(&app.player.session, app.runtime.metadata_view(), false, false, None,
-            plx_appkit::player_hud::RoomAllows::ALL);
+        let model = |app: &App| hud_model(&app.player.session, app.runtime.metadata_view(), false, false, None);
         assert_eq!(model(&app).bar_duration_ns(), 1_500_000_000_000, "no backend duration yet: the server's");
         assert_eq!(model(&app).duration_ns, 0, "a seek still waits for the backend's own");
         assert!(app.player.session.ingest_attempt_facts(attempt, plx_media::player::attempt_view::Backend::Feed,
@@ -7883,9 +7889,9 @@ pub(in crate::app) mod lifecycle_regression_tests {
             },
         ));
         plx_media::player::swap_state_for_test(&mut app.player.session, plx_media::player::PlaybackState::Playing);
-        let feed_m0 = hud_model(&app.player.session, app.runtime.metadata_view(), true, true, Some(wall_at(BASE_S)), plx_appkit::player_hud::RoomAllows::ALL);
-        let feed_m30 = hud_model(&app.player.session, app.runtime.metadata_view(), true, true, Some(wall_at(BASE_S + 30)), plx_appkit::player_hud::RoomAllows::ALL);
-        let feed_m60 = hud_model(&app.player.session, app.runtime.metadata_view(), true, true, Some(wall_at(BASE_S + 60)), plx_appkit::player_hud::RoomAllows::ALL);
+        let feed_m0 = hud_model(&app.player.session, app.runtime.metadata_view(), true, true, Some(wall_at(BASE_S)));
+        let feed_m30 = hud_model(&app.player.session, app.runtime.metadata_view(), true, true, Some(wall_at(BASE_S + 30)));
+        let feed_m60 = hud_model(&app.player.session, app.runtime.metadata_view(), true, true, Some(wall_at(BASE_S + 60)));
 
         // URI paused: state is Paused, viewer_paused is true.
         let uri_attempt = plx_media::route::RouteStartAttempt::fixture();
@@ -7900,8 +7906,8 @@ pub(in crate::app) mod lifecycle_regression_tests {
                 ..Default::default()
             },
         ));
-        let uri_m0 = hud_model(&app.player.session, app.runtime.metadata_view(), true, true, Some(wall_at(BASE_S)), plx_appkit::player_hud::RoomAllows::ALL);
-        let uri_m60 = hud_model(&app.player.session, app.runtime.metadata_view(), true, true, Some(wall_at(BASE_S + 60)), plx_appkit::player_hud::RoomAllows::ALL);
+        let uri_m0 = hud_model(&app.player.session, app.runtime.metadata_view(), true, true, Some(wall_at(BASE_S)));
+        let uri_m60 = hud_model(&app.player.session, app.runtime.metadata_view(), true, true, Some(wall_at(BASE_S + 60)));
 
         // Buffering still suppresses the estimate even if paused.
         assert!(app.player.session.ingest_attempt_facts(
@@ -7914,7 +7920,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
                 ..Default::default()
             },
         ));
-        let buffering = hud_model(&app.player.session, app.runtime.metadata_view(), true, true, Some(wall_at(BASE_S)), plx_appkit::player_hud::RoomAllows::ALL);
+        let buffering = hud_model(&app.player.session, app.runtime.metadata_view(), true, true, Some(wall_at(BASE_S)));
 
         plx_media::route::restore_hud_end_time(prev_end_time);
 
