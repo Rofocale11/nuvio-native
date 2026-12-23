@@ -2137,8 +2137,20 @@ fn a_video_only_live_channel_direct_plays_or_converts_without_fabricating_audio(
         assert_eq!(requests.len(), 3, "{label} must ask for conversion: {requests:?}");
     }
 
-    // Auto + non-HLS video codec (HEVC / MPEG-2) video-only -> converts to H.264 with empty acodec.
-    for vcodec in ["hevc", "mpeg2video"] {
+    // Fork Nuvio: this fork's HLS reader accepts HEVC too, so an HEVC video-only channel direct
+    // plays when the caps admit HEVC.
+    let (plan, requests) = live_plan_with_decided(
+        DirectPlayMode::Auto, false, live_decided_video_only("hevc"), Some(LIVE_TRANSCODED_VIDEO_ONLY),
+    );
+    assert!(plan.source_decodable, "HEVC video-only is direct-playable through the fork's HLS reader");
+    assert!(plan.url.contains("/cid-live/index.m3u8?"), "{}", plan.url);
+    assert_eq!((plan.vcodec.as_str(), plan.acodec.as_str()), ("hevc", ""));
+    assert!(plan.verdict.is_none());
+    assert_eq!(requests.len(), 2, "tune + directPlay=1 decision only: {requests:?}");
+
+    // Auto + a codec the HLS reader does not carry (MPEG-2) video-only -> converts to H.264 with
+    // empty acodec.
+    for vcodec in ["mpeg2video"] {
         let (plan, requests) = live_plan_with_decided(
             DirectPlayMode::Auto, false, live_decided_video_only(vcodec), Some(LIVE_TRANSCODED_VIDEO_ONLY),
         );
@@ -2153,7 +2165,7 @@ fn a_video_only_live_channel_direct_plays_or_converts_without_fabricating_audio(
     // Malformed transcode decision with a streamType=2 audio stream whose codec is empty must fail
     // closed (not be mistaken for a video-only broadcast).
     let (plan, _) = live_plan_with_decided(
-        DirectPlayMode::Auto, false, live_decided_video_only("hevc"), Some(LIVE_TRANSCODED_EMPTY_AUDIO_CODEC),
+        DirectPlayMode::Auto, false, live_decided_video_only("mpeg2video"), Some(LIVE_TRANSCODED_EMPTY_AUDIO_CODEC),
     );
     assert!(plan.url.is_empty(), "empty codec on an existing audio stream must not resolve");
 

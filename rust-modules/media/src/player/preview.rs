@@ -743,7 +743,7 @@ pub fn expects_landing() -> bool {
 /// longer waiting for it: the page that asked has since stopped it (a halt while the resolve
 /// was in flight), and an engine started now would play with nothing tracking it.
 pub fn accept_landing() -> bool {
-    let (expects, phase) = with_mut(|m| (m.expects_landing(), m.phase()));
+    let (expects, phase) = with_mut(|m| (m.expects_landing(), m.phase));
     if !expects {
         crate::player::log(&format!("preview: landing discarded phase={phase:?}"));
     }
