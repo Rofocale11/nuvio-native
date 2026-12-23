@@ -2536,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "plxnative-modules"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "image",
  "libc",

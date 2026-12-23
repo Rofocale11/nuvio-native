@@ -211,6 +211,16 @@ def grade_behavior(scene: dict, lines: list[str], snapshot: dict | None) -> tupl
                 hit = got == str(subject)
                 ok = ok and hit
                 details.append(f"a11y {id_} subject {got} == {subject}: {'PASS' if hit else 'FAIL'}")
+            for id_, pattern in check.get("subject_matches", []):
+                matches = re.findall(pattern, text, re.MULTILINE)
+                want = matches[-1] if matches else None
+                if isinstance(want, tuple):
+                    want = want[0]
+                row = next((e for e in elements if isinstance(e, dict) and e.get("id") == id_), None)
+                got = str(row.get("subject")) if row else "<no element>"
+                hit = want is not None and got == str(want)
+                ok = ok and hit
+                details.append(f"a11y {id_} subject {got} matches /{pattern}/ -> {want}: {'PASS' if hit else 'FAIL'}")
             for unwanted in check.get("absent_ids", []):
                 hit = unwanted in ids
                 ok = ok and not hit

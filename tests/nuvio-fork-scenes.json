@@ -1311,21 +1311,21 @@
       "a11y_checks": [
         {
           "route": "detail",
-          "subject_of": [
+          "subject_matches": [
             [
               "detail.hero.play",
-              "10025"
+              "playing item: rk=(?!5000)(\\d+)"
             ]
           ]
         }
       ],
       "local_tmdb": true,
-      "note": "S18: played episode (S2E2, rk 10025 in this fixture) stopped mid-way leaves a resume point; the show's hero names that episode (pick() prefers the in-progress row). The next-unwatched branch is unit-pinned in shim_on_deck tests.",
+      "note": "S18: played episode (S2E2) stopped mid-way leaves a resume point; the show's hero names that episode (the check compares its subject to the last played item's ratingKey, since synthetic key allocation order can shift). The next-unwatched branch is unit-pinned in shim_on_deck tests.",
       "doc": {
         "s": [
           "S18"
         ],
-        "markdown": "### S18 — The show's OnDeck names the next episode\n\n**Fork feature:** the show detail row carries `OnDeck.Metadata` (a single object, as `de_on_deck` accepts)\nto the show detail row. `shim_on_deck::pick` prefers a live resume point of one of that show's\nepisodes, else the first unwatched after the last watched. The client uses it to open the right\nseason and to seat the hero, instead of always starting at season 1.\n\n```sh\npython3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --scene fork-show-on-deck\n```\n\n**Pass:** play the fixture's S2E2, stop it mid-way (the log's `timeline stopped t=…`): the player\nreturns to the show detail and re-reads its OnDeck row. `pick()` prefers the show's in-progress\nepisode, so the a11y check grades `detail.hero.play`'s **subject** as the played episode itself\n(rk 10025 in the deterministic fixture) — the resume point wins, as it should. `clocksink: ARMED`\nproves a real playback happened before the stop. The shot is a visual pin for the season tab and\nthe Resume pill. The other branch — no in-progress episode, so the first unwatched after the last\nwatched — is unit-pinned in `shim_on_deck::tests::pick_prefers_resume_then_next_unwatched`; this\nscene cannot reach it without playing an episode to watched-to-end, and does not claim it.\n\n**Regression signature:** the hero points at S1E1 (the pre-OnDeck behaviour), the detail row has no\nOnDeck answer and the page opens on season 1, or the hero names a different show or a different\nepisode than the one with the resume point. A show that was never started correctly has no OnDeck\nrow — that is the control, not a failure.\n\n**Host only:** the queue and detail reads are the shipping shim; LG playback and rasterization\nneed the TV. See `docs/nuvio/PMSSHIM.md` §7.\n"
+        "markdown": "### S18 — The show's OnDeck names the next episode\n\n**Fork feature:** the show detail row carries `OnDeck.Metadata` (a single object, as `de_on_deck` accepts)\nto the show detail row. `shim_on_deck::pick` prefers a live resume point of one of that show's\nepisodes, else the first unwatched after the last watched. The client uses it to open the right\nseason and to seat the hero, instead of always starting at season 1.\n\n```sh\npython3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --scene fork-show-on-deck\n```\n\n**Pass:** play the fixture's S2E2, stop it mid-way (the log's `timeline stopped t=…`): the player\nreturns to the show detail and re-reads its OnDeck row. `pick()` prefers the show's in-progress\nepisode, so the a11y check grades `detail.hero.play`'s **subject** as the played episode itself\n(the scene compares the hero subject with the last played item's ratingKey, since synthetic key allocation order can shift) — the resume point wins, as it should. `clocksink: ARMED`\nproves a real playback happened before the stop. The shot is a visual pin for the season tab and\nthe Resume pill. The other branch — no in-progress episode, so the first unwatched after the last\nwatched — is unit-pinned in `shim_on_deck::tests::pick_prefers_resume_then_next_unwatched`; this\nscene cannot reach it without playing an episode to watched-to-end, and does not claim it.\n\n**Regression signature:** the hero points at S1E1 (the pre-OnDeck behaviour), the detail row has no\nOnDeck answer and the page opens on season 1, or the hero names a different show or a different\nepisode than the one with the resume point. A show that was never started correctly has no OnDeck\nrow — that is the control, not a failure.\n\n**Host only:** the queue and detail reads are the shipping shim; LG playback and rasterization\nneed the TV. See `docs/nuvio/PMSSHIM.md` §7.\n"
       }
     },
     {
@@ -1382,10 +1382,10 @@
           "has_ids": [
             "home.continue.card.0"
           ],
-          "subject_of": [
+          "subject_matches": [
             [
               "home.continue.card.0",
-              "10018"
+              "playing item: rk=(?!5000)(\\d+)"
             ]
           ]
         }
@@ -1396,7 +1396,7 @@
         "s": [
           "S19"
         ],
-        "markdown": "### S19 — One Continue Watching card per show\n\n**Fork feature:** a real PMS hub lists one episode per show. The client's\n`stores::deck_group` only groups ACROSS servers (it returns early with one server), so the\nshim's `continue_rows` now collapses in-progress episodes by series and keeps the most recently\nviewed one. `grandparentGuid` supplies the show's catalog id for the cover.\n\n```sh\npython3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --scene fork-continue-grouped\n```\n\n**Pass:** play S2E2, stop it (back on the show), switch to season 1, play S1E1, stop it, return Home (Detail's BACK first walks to the hero, so the walk home takes the extra BACK). The snapshot has\nexactly one `home.continue.card.0`, **no** `home.continue.card.1`, and the card's subject is the\nnewer episode (10013, S1E1, in the deterministic fixture). The shot is a visual pin: the card\nuses the **show's** artwork and reads `S1 E1 … left`. Before the fix the same sequence produced two cards.\n\n**Regression signature:** a second `home.continue.card.1` for the same show, the older episode\nwinning, or the card showing an episode still instead of the show cover.\n\n**Host only:** this pins the shim's grouping and the show-cover key. It does not measure the\ntelevision's card painting; the owner's Home row is the device check.\n"
+        "markdown": "### S19 — One Continue Watching card per show\n\n**Fork feature:** a real PMS hub lists one episode per show. The client's\n`stores::deck_group` only groups ACROSS servers (it returns early with one server), so the\nshim's `continue_rows` now collapses in-progress episodes by series and keeps the most recently\nviewed one. `grandparentGuid` supplies the show's catalog id for the cover.\n\n```sh\npython3 tools/nuvio-sim-scenes.py --scenes tests/nuvio-fork-scenes.json --scene fork-continue-grouped\n```\n\n**Pass:** play S2E2, stop it (back on the show), switch to season 1, play S1E1, stop it, return Home (Detail's BACK first walks to the hero, so the walk home takes the extra BACK). The snapshot has\nexactly one `home.continue.card.0`, **no** `home.continue.card.1`, and the card's subject is the\nnewer episode (the scene compares the card subject with the last played item's ratingKey, since synthetic key allocation order can shift). The shot is a visual pin: the card\nuses the **show's** artwork and reads `S1 E1 … left`. Before the fix the same sequence produced two cards.\n\n**Regression signature:** a second `home.continue.card.1` for the same show, the older episode\nwinning, or the card showing an episode still instead of the show cover.\n\n**Host only:** this pins the shim's grouping and the show-cover key. It does not measure the\ntelevision's card painting; the owner's Home row is the device check.\n"
       }
     },
     {
