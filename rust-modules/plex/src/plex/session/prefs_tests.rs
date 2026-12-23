@@ -9,12 +9,12 @@
 //! T-live and T-settings sit in media (`route/prefs_tests.rs`), where the lists they hold to these
 //! descriptors are declared.
 use super::prefs::{Descriptor, Fallback, ListRow, Parse, ProfileMemory, Row, Scope, Setting, SettingsWrite, DESCRIPTORS};
-use super::prefs::{DolbyVisionModePref, InstantDpadSeekingPref, RemoteControlPref, UriEnginePref, AudioEnhancementsPref, AutoSignInPref, DeckPressPref, UnderPostersPref, DirectPlayModePref, LastHeroBlurPref, AudioConversionPref, // Fork Nuvio: AudioConversionPref for the fork's audio-conversion row
+use super::prefs::{DolbyVisionModePref, InstantDpadSeekingPref, ReceiverAudioPref, RemoteControlPref, UriEnginePref, AudioEnhancementsPref, AutoSignInPref, DeckPressPref, UnderPostersPref, DirectPlayModePref, LastHeroBlurPref, AudioConversionPref, // Fork Nuvio: AudioConversionPref for the fork's audio-conversion row
     LastLibraryRow, LibraryOrderRow, LibraryViewsRow, NextEpisodeModePref, PlaintextConsentRow, QualityPref, ServerKeyPinsRow,
     HdrOverlayBrightnessPref, SkipIntervalPref, SubtitleOffsetsPref, SubtitlePositionPref, SubtitleSizePref, SubtitleTonePref, VersionChoicesPref,
     HoldHintTaughtPref, HudEndTimePref, TrailerAutoplayPref, DetailAutoplayPref, UiResolutionPref};
 use super::{
-    DetailAutoplay, DolbyVisionMode, InstantDpadSeeking, RemoteControl, UriEngine, CanonicalSessionPreferences, DeckPress, UnderPosters, UnderPostersLadder, DetailPart, DetailParts, DirectPlayMode, LastLibrary, LibraryOrder, LibraryViews, NextEpisodeMode, AudioConversion, // Fork Nuvio: AudioConversion for the fork's audio-conversion row
+    DetailAutoplay, DolbyVisionMode, InstantDpadSeeking, ReceiverAudio, RemoteControl, UriEngine, CanonicalSessionPreferences, DeckPress, UnderPosters, UnderPostersLadder, DetailPart, DetailParts, DirectPlayMode, LastLibrary, LibraryOrder, LibraryViews, NextEpisodeMode, AudioConversion, // Fork Nuvio: AudioConversion for the fork's audio-conversion row
     PlaintextChoice, PlaintextConsent, PlaybackQuality, Preferences, ServerKeyPin, Session, SkipInterval,
     HdrOverlayBrightness, HoldHintTaught, SubtitleOffsetEntry, VersionChoiceEntry, SubtitlePosition, SubtitleSize, SubtitleTone, UiResolution,
 };
@@ -112,6 +112,7 @@ fn every_marker_names_its_own_field() {
     check_row::<SkipIntervalPref>(SkipInterval::Seconds30);
     check_row::<InstantDpadSeekingPref>(InstantDpadSeeking::On);
     check_row::<UriEnginePref>(UriEngine::On);
+    check_row::<ReceiverAudioPref>(ReceiverAudio::DtsCore);
     check_row::<DolbyVisionModePref>(DolbyVisionMode::Off);
     check_row::<AudioConversionPref>(AudioConversion::Ac3Surround); // Fork Nuvio: the fork's audio-conversion row
     check_row::<super::IntroSkipPref>(super::MarkerSkipMode::Automatic);
@@ -137,7 +138,7 @@ fn every_marker_names_its_own_field() {
     // `the_version_choices_row_names_its_own_field`) and the per-profile record list
     // (`ProfilePrefsPref`, `profile_prefs_tests::nothing_picked_serializes_to_no_key`): a row needs
     // its line in one of the four places.
-    assert_eq!(DESCRIPTORS.len(), 25 + 5 + 4 + 1 + 1, "plus `HudSelectionPref`, a `String` row checked by `profile_prefs_tests`"); // Fork Nuvio: +1 for the audio-conversion row
+    assert_eq!(DESCRIPTORS.len(), 26 + 5 + 4 + 1 + 1, "plus `HudSelectionPref`, a `String` row checked by `profile_prefs_tests`"); // Fork Nuvio: +1 for the audio-conversion row
 }
 
 /// The list rows do what `check_row` proves for the `Copy` ones: the marker names its own field
@@ -380,6 +381,7 @@ fn garbage_fixtures() -> Vec<(&'static str, Vec<Value>)> {
         ("skip_interval", generic()),
         ("instant_dpad_seeking", generic()),
         ("uri_engine", generic()),
+        ("receiver_audio", generic()),
         ("dolby_vision_mode", generic()),
         ("audio_conversion", generic()), // Fork Nuvio: the fork's audio-conversion row
         ("intro_skip", generic()),

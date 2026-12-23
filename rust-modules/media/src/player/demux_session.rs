@@ -154,6 +154,7 @@ fn demux_exit_class(fault: DemuxFault) -> DemuxExitClass {
         DemuxFault::HlsNotReady => DemuxExitClass::HlsNotReady,
         DemuxFault::DemuxPanicked => DemuxExitClass::DemuxPanicked,
         DemuxFault::NoAccessUnits => DemuxExitClass::NoAccessUnits,
+        DemuxFault::ReceiverPackRefused => DemuxExitClass::ReceiverPackRefused,
         DemuxFault::Other => DemuxExitClass::Other,
     }
 }

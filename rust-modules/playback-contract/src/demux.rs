@@ -162,7 +162,7 @@ pub enum DemuxFault {
     OpenInputFailed, FindStreamInfoFailed, NoVideoStream,
     NoFraming, LoadMismatch, NoAudioAu, NoUsableVideo,
     DtsCoreMissing, HlsFailed, HlsNotReady, DemuxPanicked,
-    NoAccessUnits, Other,
+    NoAccessUnits, ReceiverPackRefused, Other,
 }
 
 /// The effect alphabet is expanded by physical capability, not by adding one

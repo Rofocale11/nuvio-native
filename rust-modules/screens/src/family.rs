@@ -128,6 +128,8 @@ pub enum PickerKind {
     CreditsSkip,
     /// Whether Plex Companion remote-control listeners and remote commands are enabled.
     RemoteControl,
+    /// Opt-in receiver audio passthrough (Off / DTS 5.1 core).
+    ReceiverAudio,
 }
 
 impl SettingsPage {
@@ -202,7 +204,7 @@ impl PickerKind {
     /// The page that lists this field (its picker is pushed from there and returns there).
     pub fn parent(self) -> SettingsPage {
         match self {
-            PickerKind::Quality | PickerKind::DirectPlay | PickerKind::HdrOverlay | PickerKind::NextEpisode | PickerKind::DeckPress | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::RemoteControl | PickerKind::UriEngine | PickerKind::DolbyVision | PickerKind::AudioConversion | PickerKind::IntroSkip | PickerKind::CreditsSkip => SettingsPage::Playback, // Fork Nuvio: AudioConversion listed below Dolby Vision
+            PickerKind::Quality | PickerKind::DirectPlay | PickerKind::HdrOverlay | PickerKind::NextEpisode | PickerKind::DeckPress | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::RemoteControl | PickerKind::UriEngine | PickerKind::DolbyVision | PickerKind::AudioConversion | PickerKind::ReceiverAudio | PickerKind::IntroSkip | PickerKind::CreditsSkip => SettingsPage::Playback, // Fork Nuvio: AudioConversion listed below Dolby Vision
             PickerKind::AudioLanguage | PickerKind::SubtitleMode | PickerKind::SubtitleLanguage | PickerKind::ForcedSubtitles | PickerKind::SubtitleSize | PickerKind::SubtitlePosition | PickerKind::SubtitleColor => SettingsPage::AudioSubtitles,
             PickerKind::UiResolution | PickerKind::DetailAutoplay => SettingsPage::Root,
         }

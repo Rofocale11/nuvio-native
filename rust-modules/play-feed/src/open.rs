@@ -9,6 +9,7 @@ pub struct PhysicalOpen {
     pub pcm_is_lossy: bool,
     // Fork Nuvio: the AC-3 encode lane (see `OpenStream::ac3_encode` in the contract).
     pub ac3_encode: bool,
+    pub receiver: plx_playback_contract::feed::ReceiverAudioPlan,
     pub audio_channels: i64,
     pub feed_payload: crate::PayloadFacts,
     pub payload_options: crate::PayloadOptions,
@@ -33,6 +34,7 @@ impl From<plx_playback_contract::feed::OpenStream> for PhysicalOpen {
             audio_codec: stream.audio_codec,
             pcm_is_lossy: stream.pcm_is_lossy,
             ac3_encode: stream.ac3_encode, // Fork Nuvio: carry the encode-lane flag through
+            receiver: stream.receiver,
             audio_channels: stream.audio_channels,
             feed_payload: stream.feed_payload,
             payload_options: stream.payload_options,

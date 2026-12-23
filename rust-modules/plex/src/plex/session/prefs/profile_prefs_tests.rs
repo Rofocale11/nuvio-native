@@ -3,7 +3,7 @@
 //! seats. The live half (cells, the door, the restore) is `media::route::prefs_tests`; the seat
 //! trigger is the app's `restore_characterisation_tests`.
 use super::super::{
-    DetailAutoplay, DetailAutoplayPref, DolbyVisionMode, InstantDpadSeeking, RemoteControl, RemoteControlPref, UriEngine, current_seat, AudioEnhancementsPref, CurrentProfile, DeckPress, DeckPressPref, UnderPosters, DetailPart, DetailParts, DirectPlayMode, DirectPlayModePref, AudioConversion, // Fork Nuvio: AudioConversion for the fork's audio-conversion row
+    DetailAutoplay, DetailAutoplayPref, DolbyVisionMode, InstantDpadSeeking, ReceiverAudio, RemoteControl, RemoteControlPref, UriEngine, current_seat, AudioEnhancementsPref, CurrentProfile, DeckPress, DeckPressPref, UnderPosters, DetailPart, DetailParts, DirectPlayMode, DirectPlayModePref, AudioConversion, // Fork Nuvio: AudioConversion for the fork's audio-conversion row
     HdrOverlayBrightness, HdrOverlayBrightnessPref, NextEpisodeMode, NextEpisodeModePref, PlaybackQuality, QualityPref, Seat, Session, SkipInterval, SkipIntervalPref,
     SubtitlePosition, SubtitlePositionPref, SubtitleSize, SubtitleSizePref, SubtitleTone, SubtitleTonePref, TempSession,
     TrailerAutoplayPref, HudEndTimePref, UserRef,
@@ -58,6 +58,7 @@ fn the_record_has_one_field_for_each_setting_with_a_legacy_fallback() {
         skip_interval: Some(SkipInterval::Seconds30),
         instant_dpad_seeking: Some(InstantDpadSeeking::On),
         uri_engine: Some(UriEngine::On),
+        receiver_audio: Some(ReceiverAudio::DtsCore),
         dolby_vision_mode: Some(DolbyVisionMode::Off),
         audio_conversion: Some(AudioConversion::Ac3Surround), // Fork Nuvio: the fork's audio-conversion row
         intro_skip: Some(crate::plex::session::MarkerSkipMode::Automatic),
@@ -81,7 +82,7 @@ fn the_record_has_one_field_for_each_setting_with_a_legacy_fallback() {
         .filter(|d| d.fallback == Fallback::LegacyInstallKey)
         .map(|d| d.key.to_string())
         .collect();
-    assert_eq!(rows.len(), 22, "every per-profile setting has a legacy fallback"); // Fork Nuvio: +1 for the audio-conversion row
+    assert_eq!(rows.len(), 23, "every per-profile setting has a legacy fallback"); // Fork Nuvio: +1 for the audio-conversion row
     assert_eq!(fields, rows, "ProfilePrefs and the rows with a legacy fallback drifted");
     assert!(effective::<HudEndTimePref>(&Preferences::default(), None), "a profile with no pick defaults the end-time label on");
     assert!(!effective::<HudEndTimePref>(&Preferences::default(), Some(&full)), "a profile's explicit OFF overrides the default");
