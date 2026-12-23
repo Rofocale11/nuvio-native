@@ -322,9 +322,9 @@ def generate(args) -> str:
     # the answer is interesting. v0.2.1 was cut from a laptop, and a fixed "built by GitHub
     # Actions" line printed under `asset uploader: GLinnik21` is the audit telling two stories.
     by_ci = args.uploader in (None, "github-actions[bot]")
+    # Fork Nuvio: this fork publishes from build-ipk.yml's build job, not upstream's release.yml.
     rows.append(row("built by",
-                    "GitHub Actions (`.github/workflows/release.yml`'s `build + verify` job, "
-                    "which runs `.github/workflows/build-package.yml`)" if by_ci
+                    "GitHub Actions (`.github/workflows/build-ipk.yml`'s `build` job)" if by_ci
                     else f"**not GitHub Actions** — the assets were uploaded by `{args.uploader}`, "
                          "so the build and verify jobs did not produce them"))
     out += [table(rows, ("field", "value")), ""]
