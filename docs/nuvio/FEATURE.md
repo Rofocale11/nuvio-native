@@ -1,8 +1,8 @@
 # Nuvio Native features (since the fork)
 
-Nuvio Native is a fork of PlxNative (GPL-3.0-or-later) that browses and plays streams from the
+Nuvio Native is a fork of Płyń (formerly PlxNative), licensed under GPL-3.0-or-later, that browses and plays streams from the
 addons in a viewer's Nuvio account and from other Stremio-compatible addons, while keeping
-PlxNative's GPU-rendered UI and native Starfish/ACB video pipeline on LG webOS TVs. It is not a
+Płyń's GPU-rendered UI and native Starfish/ACB video pipeline on LG webOS TVs. It is not a
 Plex client: the PMS REST vocabulary in the app is an internal compatibility boundary, not a
 product surface.
 
@@ -17,7 +17,7 @@ decode — are named in the last section and are not counted as fork additions.
 ## Addon backend (Stremio → Plex dialect, in-process)
 
 - An in-process PMS-dialect loopback shim (`plx_pmsshim`) serves catalogs, metadata, streams,
-  search and images to the unchanged PlxNative UI, stores and player. There is no separate server
+  search and images to the unchanged Płyń UI, stores and player. There is no separate server
   process and no second app.
 - `plx_stremio` is the addon client: manifests, catalogs, metas, stream classification and torrent
   resolution. Catalogs become PMS library sections and Home hubs; metas become movie/show/season/
@@ -190,7 +190,7 @@ plus 8 MiB cache); and a Collections count with an ellipsis menu in the library 
 now has a Catalogs selector, while the Collections page remains openable by command, restored view
 or script).
 
-Upstream PlxNative features — 60 fps GPU UI, QR sign-in, direct play, resume/seek/chapters,
+Upstream Płyń features — 60 fps GPU UI, QR sign-in, direct play, resume/seek/chapters,
 Skip Intro/Credits and Up Next, playback speed at 0.5×–2× with time-stretched PCM, and app-side
 FLAC/ALAC/LPCM decode — are inherited and are not listed as fork additions. The fork adds the
 Nuvio-specific boundaries and source selection described above.

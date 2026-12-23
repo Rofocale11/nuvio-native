@@ -1,5 +1,5 @@
 //! **The PMS shim.** An in-process HTTP server on 127.0.0.1 that answers the subset of the Plex
-//! Media Server REST dialect the PlxNative front end requests (`tests/mock_pms.py` is the field
+//! Media Server REST dialect the Płyń front end requests (`tests/mock_pms.py` is the field
 //! spec; `docs/pms-api.md` the protocol), backed by Stremio addons. The front end registers it as
 //! its one server and never learns it is not Plex — see `docs/nuvio/ARCHITECTURE.md`.
 //!

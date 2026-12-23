@@ -1,5 +1,5 @@
 //! **plex.tv, answered by the Nuvio account.** The app's plex.tv base points at the shim
-//! (`plx_base::local_server`), so PlxNative's own QR sign-in screen and who's-watching picker become
+//! (`plx_base::local_server`), so Płyń's own QR sign-in screen and who's-watching picker become
 //! the Nuvio login with no new UI:
 //!
 //! | plex.tv call the app makes | answered from |

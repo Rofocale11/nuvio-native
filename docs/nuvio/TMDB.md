@@ -3,7 +3,7 @@
 This document describes the TMDB client in `plx_stremio` (`rust-modules/stremio/src/addons_tmdb.rs`).
 The in-process PMS shim uses it to enrich the rows it builds: cast on detail rows, a "More Like
 This" hub, the title logo (`clearLogo`), clickable person pages with biography and filmography,
-trailers, and franchise shelves. This is Nuvio-only — upstream PlxNative talks to Plex, not TMDB.
+trailers, and franchise shelves. This is Nuvio-only — upstream Płyń talks to Plex, not TMDB.
 
 ## Public API (the shim codes against exactly this)
 

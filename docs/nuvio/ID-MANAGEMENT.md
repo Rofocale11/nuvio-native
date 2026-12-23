@@ -1,11 +1,11 @@
 # Nuvio Native ID management: numeric keys, the key table, synthetic keys
 
-The shim is the only place that knows both vocabularies — PlxNative's numeric `ratingKey` and the
+The shim is the only place that knows both vocabularies — Płyń's numeric `ratingKey` and the
 string ids Stremio addons and TMDB speak. Read with `ARCHITECTURE.md` and `TMDB.md`.
 
 ## Why two vocabularies
 
-- **PlxNative requires numbers.** `ratingKey` is parsed as an `i64`; a string such as `tmdb:603`
+- **Płyń requires numbers.** `ratingKey` is parsed as an `i64`; a string such as `tmdb:603`
   blanks the screen or crashes the UI. Every item the shim hands the app carries a numeric id.
 - **Stremio and TMDB require strings.** Addons are asked for `tmdb:603`, `tt0133093`,
   `tt0944947:1:2`; TMDB's own id is a bare integer inside a JSON body.

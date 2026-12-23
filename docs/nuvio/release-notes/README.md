@@ -54,10 +54,10 @@ GitHub appends `**Full Changelog**` after the file. Never type it.
 ## Fork-specific constraints
 
 - The product is **Nuvio Native**. No user-facing line may call it a Plex client, name a Plex
-  server or account the viewer uses, or print `PlxNative` except as upstream attribution. Brand copy
+  server or account the viewer uses, or print the old `PlxNative` name except when recording history or upstream attribution. Brand copy
   lives in `nuvio-locales/brand.json`, not in an upstream locale file.
 - The About page must keep the exact TMDB notice, the TMDB mark and the BetterPosters credit, and
-  state that this is a fork of PlxNative under GPL-3.0-or-later with upstream's © Gleb Linnik
+  state that this is a fork of Płyń (formerly PlxNative) under GPL-3.0-or-later with upstream's © Gleb Linnik
   attribution intact.
 - Wire identifiers (`X-Plex-*`, `ratingKey`, PMS routes, `PRODUCT`) stay upstream's. Rebranding must
   not change a byte on the wire, and a note must not imply otherwise.

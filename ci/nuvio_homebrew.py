@@ -142,7 +142,7 @@ def description_html(*, version: str, tag: str, repo: str) -> str:
         "PINs, resume and Up Next.</p>",
         "<p>Real diagnostics — live peers, delivery rate, buffer and engine statistics in one panel.</p>",
         "<p><strong>Attribution</strong></p>",
-        "<p>Nuvio Native — free software under GPL-3.0-or-later; a fork of PlxNative with upstream "
+        "<p>Nuvio Native — free software under GPL-3.0-or-later; a fork of Płyń (formerly PlxNative) with upstream "
         "© Gleb Linnik and contributors.</p>",
         "<p>This product uses the TMDB API but is not endorsed or certified by TMDB. · "
         "www.themoviedb.org</p>",

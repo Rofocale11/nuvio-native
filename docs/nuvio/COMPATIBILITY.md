@@ -1,7 +1,7 @@
 # Nuvio Native compatibility
 
 Fork-owned compatibility record. Upstream's `docs/compatibility.md` describes Plex sign-in and
-Plex Media Server playback on PlxNative builds; it is not evidence about this fork and must not be
+Plex Media Server playback on Płyń builds; it is not evidence about this fork and must not be
 linked from Nuvio Native's README.
 
 ## Verified

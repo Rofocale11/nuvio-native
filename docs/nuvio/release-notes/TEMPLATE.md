@@ -19,7 +19,7 @@ real build. It is not gone; it is not here.
 The # line becomes the GitHub Release title when you paste this note into the published description.
 Write it anyway; it makes the file read as a complete document on its own.
 
-This fork is Nuvio Native, a fork of PlxNative under GPL-3.0-or-later. Do not describe it as a
+This fork is Nuvio Native, a fork of Płyń (formerly PlxNative) under GPL-3.0-or-later. Do not describe it as a
 Plex client, and do not reuse upstream's release history as if it were this product's.
 -->
 
@@ -86,6 +86,6 @@ Nothing in this distribution chain is signed, so this sha256 is what tells you t
 __IPK_SHA256__  com.nuvionative.app_X.Y.Z_arm.ipk
 ```
 
-This fork is Nuvio Native, a fork of PlxNative under GPL-3.0-or-later; upstream's © Gleb Linnik attribution, the TMDB notice and mark, and the BetterPosters credit are preserved. This package bundles FFmpeg under LGPL-2.1-or-later and its complete corresponding source is attached to this release. Exactly what was built, verified and shipped is in the [technical audit for vX.Y.Z](https://github.com/Rofocale11/nuvio-native/blob/nuvio-native/docs/nuvio/release-audits/vX.Y.Z.md).
+This fork is Nuvio Native, a fork of Płyń (formerly PlxNative) under GPL-3.0-or-later; upstream's © Gleb Linnik attribution, the TMDB notice and mark, and the BetterPosters credit are preserved. This package bundles FFmpeg under LGPL-2.1-or-later and its complete corresponding source is attached to this release. Exactly what was built, verified and shipped is in the [technical audit for vX.Y.Z](https://github.com/Rofocale11/nuvio-native/blob/nuvio-native/docs/nuvio/release-audits/vX.Y.Z.md).
 
 <!-- GitHub appends "**Full Changelog**: vA.B.C...vX.Y.Z" after this file. Never type it yourself. -->

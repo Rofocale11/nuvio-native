@@ -102,7 +102,7 @@ the direction can be agreed before code is written.
 
 ## Attribution
 
-Nuvio Native is a fork of Płyń, formerly PlxNative (GPL-3.0-or-later); upstream © Gleb Linnik and
+Nuvio Native is a fork of Płyń (formerly PlxNative), licensed under GPL-3.0-or-later; upstream © Gleb Linnik and
 contributors.
 
 This product uses the TMDB API but is not endorsed or certified by TMDB. Posters by
@@ -112,4 +112,4 @@ engine vendored under `vendor/seedpipe`; third-party notices ship with each rele
 
 Independent and unofficial; not affiliated with Plex, Inc., LG Electronics Inc., Stremio or Nuvio.
 
-Upstream project: [PlxNative README](https://github.com/plxnative/plx-native/blob/main/README.md).
+Upstream project: [Płyń README](https://github.com/plyn-tv/plyn/blob/main/README.md).

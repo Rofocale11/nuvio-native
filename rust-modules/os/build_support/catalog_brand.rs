@@ -96,7 +96,7 @@ pub fn apply(catalogs: &mut [Catalog]) -> Result<(), Vec<String>> {
     }
 
     // The promise: no string inherited from upstream names Plex in any shipped language. Strings
-    // this module supplied are reviewed fork text — they may legitimately say "fork of PlxNative"
+    // this module supplied are reviewed fork text — they may legitimately say "fork of Płyń (formerly PlxNative)"
     // or "not affiliated with Plex" as attribution.
     for catalog in catalogs.iter() {
         let english = catalog.spec.tag == "en";

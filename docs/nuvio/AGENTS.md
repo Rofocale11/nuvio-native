@@ -15,7 +15,7 @@ item, or upstream's sign-in copy. Nuvio addon sources belong in the **Streams** 
 ## Brand and attribution
 
 The product is **Nuvio Native**. No user-facing string may describe it as a Plex client, name a
-Plex server/account as the viewer's, or print `PlxNative` except as upstream attribution. Brand
+Plex server/account as the viewer's, or print the old `PlxNative` name except when recording history or upstream attribution. Brand
 copy lives in `nuvio-locales/brand.json`, applied by
 `rust-modules/os/build_support/catalog_brand.rs` during the catalog build — do not edit an
 upstream `locales/<tag>/*.json` file for branding. The About page keeps the exact TMDB notice,

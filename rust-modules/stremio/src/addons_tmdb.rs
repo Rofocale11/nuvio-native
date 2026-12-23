@@ -1,6 +1,6 @@
 //! TMDB movie/TV metadata for the in-process PMS shim (cast, recommendations, title logos,
 //! trailers, person pages, franchise shelves). This is a Nuvio-only enrichment source: upstream
-//! PlxNative talks to Plex, not TMDB, so there is no equivalent module to extend.
+//! Płyń talks to Plex, not TMDB, so there is no equivalent module to extend.
 //!
 //! added as a fork-owned metadata client. The shim needs one HTTP request per
 //! detail row (`append_to_response=credits,recommendations,images,videos`) and a 15-minute cache,

@@ -1,7 +1,7 @@
 # Nuvio Native playback: third-party stream URLs through the PMS shim
 
 How a Stremio stream (debrid CDN link, AIOStreams proxy, Torrentio RD link, a LAN Stremio
-streaming server) reaches LG's decoder through PlxNative's unchanged direct-play path, and what
+streaming server) reaches LG's decoder through Płyń's unchanged direct-play path, and what
 the shim (`plx_pmsshim`) must do for that to work. Read with `ARCHITECTURE.md`.
 
 ## The path

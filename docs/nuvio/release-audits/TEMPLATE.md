@@ -12,7 +12,7 @@ Preview the generated half against a previous release at any time:
     gh release download vA.B.C -D /tmp/vA.B.C
     ci/gen-release-audit.py --tag vA.B.C --dist /tmp/vA.B.C
 
-This is a Nuvio Native audit, not an upstream PlxNative one: the television runs the in-process
+This is a Nuvio Native audit, not an upstream Płyń one: the television runs the in-process
 PMS-dialect shim and public Stremio addons, and the host result is never a device claim.
 -->
 

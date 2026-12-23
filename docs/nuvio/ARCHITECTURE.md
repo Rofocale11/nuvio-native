@@ -1,8 +1,8 @@
 # Nuvio Native architecture
 
-Nuvio Native is a fork of PlxNative (GPL-3.0-or-later, upstream GLinnik21/plx-native; the fixed
+Nuvio Native is a fork of Płyń (formerly PlxNative), licensed under GPL-3.0-or-later (upstream GLinnik21/plx-native; the fixed
 import point is recorded in `MERGE-AUDIT-HISTORY.md`) that browses and plays content from Stremio
-addons — the same addons a user configured in Nuvio — with PlxNative's GPU-rendered UI and native
+addons — the same addons a user configured in Nuvio — with Płyń's GPU-rendered UI and native
 Starfish/ACB video pipeline.
 
 Current state: the product branch is `nuvio-native`; the current stable release is v0.1.7 and the
@@ -15,9 +15,9 @@ conflict surface is in `MERGE-AUDIT-HISTORY.md`.
 
 - **Nuvio has no backend that speaks PMS or plex.tv.** Content comes from Stremio addons over
   HTTPS; the Nuvio account supplies the signed-in addon list and watch state. The shim therefore
-  translates PlxNative's PMS REST calls into addon requests and account RPCs — there is no server
+  translates Płyń's PMS REST calls into addon requests and account RPCs — there is no server
   to point the client at (`PMSSHIM.md` §1).
-- **PlxNative's Plex coupling is deep but sits behind one HTTP boundary.** ~52k lines of `plex/`
+- **Płyń's Plex coupling is deep but sits behind one HTTP boundary.** ~52k lines of `plex/`
   (~173k across `plex/`, `session/` and `data/`) speak the PMS REST dialect; the UI, player, media
   pipeline and stores consume the typed results. The endpoints and fields the app actually uses
   are catalogued and live-verified in `docs/pms-api.md` (`docs/plex-openapi.json` is the full spec);
@@ -30,7 +30,7 @@ conflict surface is in `MERGE-AUDIT-HISTORY.md`.
 
 ```
  ┌──────────────── one native process (the .ipk) ────────────────┐
- │  PlxNative UI / stores / player   (unchanged where possible)   │
+ │  Płyń UI / stores / player   (unchanged where possible)   │
  │          │  PMS REST over http://127.0.0.1:<port>               │
  │          ▼                                                      │
  │  plx_pmsshim  — in-process HTTP server, PMS dialect             │
@@ -44,7 +44,7 @@ conflict surface is in `MERGE-AUDIT-HISTORY.md`.
 
 - Catalogs → PMS library sections and Home hubs. Metas → movie/show/season/episode items.
   Search → `/hubs/search`. Streams → the item's `Media[]` list (one Media per stream, with
-  resolution/codec/HDR/size/bitrate from `plx_stremio::classify`), so PlxNative's existing
+  resolution/codec/HDR/size/bitrate from `plx_stremio::classify`), so Płyń's existing
   version/source picker is the stream picker. Part URLs answer **302** to the stream's real URL unless `behaviorHints.proxyHeaders`
   is present; then the shim streams bytes with `CurlSource` (`PMSSHIM.md` §9). The decision endpoint waits for discovery/probing
   and refuses media that cannot direct play; the native route uses its probed fields.
