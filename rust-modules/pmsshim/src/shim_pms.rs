@@ -11940,7 +11940,7 @@ impl Shim {
             }
             kept
         };
-        // Fork Nuvio: a show whose episode just finished keeps a Continue Watching card,
+        // A show whose episode just finished keeps a Continue Watching card,
         // naming its next unwatched episode (the shim's OnDeck pick) instead of vanishing.
         let mut shows_on_card: HashSet<String> = in_progress
             .iter()

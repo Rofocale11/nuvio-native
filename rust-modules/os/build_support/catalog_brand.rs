@@ -16,7 +16,7 @@
 //! upstream project's current name Płyń/Plyn), which is the promise the UI makes: this app has no
 //! Plex account, no Plex server and no plex.tv service, and it is Nuvio Native, not upstream.
 
-use crate::catalog::Catalog;
+use super::catalog::Catalog;
 use serde_json::Value;
 use std::path::Path;
 
@@ -198,5 +198,101 @@ fn user_facing(value: &Value, english: bool) -> Vec<&str> {
         Value::Object(m) if english => m.get("value").map(|v| user_facing(v, false)).unwrap_or_default(),
         Value::Object(m) => m.values().filter_map(Value::as_str).collect(),
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(tag: &str) -> super::super::catalog::LanguageSpec {
+        super::super::catalog::LanguageSpec {
+            tag: tag.into(),
+            variant: String::new(),
+            native_name: tag.into(),
+            region: "en-US".into(),
+            script: "Latn".into(),
+            plurals: vec!["one".into(), "other".into()],
+            excluded_regions: Vec::new(),
+            row: 1,
+        }
+    }
+
+    fn catalog(tag: &str, entries: &[(&str, Value)]) -> Catalog {
+        Catalog {
+            spec: spec(tag),
+            entries: entries.iter().map(|(k, v)| ((*k).into(), v.clone())).collect(),
+            origin: entries.iter().map(|(k, _)| ((*k).into(), format!("{tag}/x.json"))).collect(),
+        }
+    }
+
+    #[test]
+    fn upstream_brand_is_flagged_only_as_a_whole_word() {
+        for flagged in ["Plex", "a Plex server", "plxnative", "Płyń", "Plyn", "PLEX", "plex.tv"] {
+            assert!(names_upstream_brand(flagged), "{flagged:?} should be flagged");
+        }
+        for innocent in ["desmultiplexació", "plexiglass", "duplex", "Nuvio Native", ""] {
+            assert!(!names_upstream_brand(innocent), "{innocent:?} should not be flagged");
+        }
+    }
+
+    #[test]
+    fn english_replacements_touch_only_the_value_and_keep_translator_metadata() {
+        let pairs = vec![("Plex".to_string(), "Nuvio".to_string())];
+        let mut english = serde_json::json!({
+            "value": "Open Plex settings",
+            "description": "Plex server copy",
+            "args": {"host": "str"},
+            "translate": false,
+        });
+        replace_in(&mut english, &pairs, true);
+        assert_eq!(english["value"], "Open Nuvio settings");
+        assert_eq!(english["description"], "Plex server copy");
+        assert_eq!(english["args"], serde_json::json!({"host": "str"}));
+        assert_eq!(english["translate"], false);
+
+        let mut translated = serde_json::json!({
+            "one": "Plex",
+            "other": "Plex servers",
+        });
+        replace_in(&mut translated, &pairs, false);
+        assert_eq!(translated["one"], "Nuvio");
+        assert_eq!(translated["other"], "Nuvio servers");
+    }
+
+    #[test]
+    fn overrides_and_additions_are_selected_per_language() {
+        let override_spec = serde_json::json!({"en": "English", "be": "Беларускі"});
+        assert_eq!(override_for(&override_spec, "en").and_then(Value::as_str), Some("English"));
+        assert_eq!(override_for(&override_spec, "be").and_then(Value::as_str), Some("Беларускі"));
+        assert_eq!(override_for(&override_spec, "fr"), None, "a missing language keeps upstream copy");
+        assert_eq!(override_for(&Value::String("all".into()), "fr").and_then(Value::as_str), Some("all"));
+
+        let added = serde_json::json!({
+            "description": "Fork notice",
+            "en": "Hello",
+            "be": "Прывітанне",
+        });
+        assert_eq!(
+            added_value(&added, "en", true),
+            Some(serde_json::json!({"description": "Fork notice", "value": "Hello"}))
+        );
+        assert_eq!(added_value(&added, "be", false), Some(Value::String("Прывітанне".into())));
+        assert_eq!(added_value(&added, "fr", false), None);
+    }
+
+    #[test]
+    fn apply_rebrands_upstream_text_and_keeps_translator_metadata() {
+        let mut catalogs = vec![
+            catalog("en", &[
+                ("test.brand.hello", serde_json::json!({"value": "Plex says hi", "description": "Do not translate"})),
+            ]),
+            catalog("be", &[("test.brand.hello", Value::String("Plex вітае".into()))]),
+        ];
+        apply(&mut catalogs).expect("the shipped brand config applies");
+        assert_eq!(catalogs[0].entries["test.brand.hello"]["value"], "Nuvio says hi");
+        assert_eq!(catalogs[0].entries["test.brand.hello"]["description"], "Do not translate");
+        assert_eq!(catalogs[1].entries["test.brand.hello"], "Nuvio вітае");
+        assert_eq!(catalogs[0].origin["test.brand.hello"], "en/x.json");
     }
 }
