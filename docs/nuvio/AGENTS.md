@@ -44,6 +44,10 @@ misplaced markers. Only upstream-owned paths can conflict on a merge.
 - Do not delete an upstream feature outright. Keep its code and decline to offer it on fork
   content, as with the player's quality ladder and the Nuvio Streams picker.
 
+## Upstream merges
+
+The acceptance specification for an upstream merge is `docs/nuvio/MERGE-POLICY.md`.
+
 ## One durable store
 
 All persisted Nuvio Native state lives in the single `nuvio.redb` under `<data>/shim/`, as
