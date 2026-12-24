@@ -69,6 +69,7 @@ Fork behavior preserved through the clean merge:
 | `979b12473` | `this commit` | ASS subtitles: an event of zero length is not shown (#1838) | clean 3-way apply, no conflicts |
 | `2ccce4b1c` | `this commit` | Match a forced external text subtitle in Forced only (#1853) | conflicts in `route/{decision,decision_memory,plan,decision_track_memory_tests}.rs` and locales; kept fork's `sub_choice_standing`, combined it with upstream's Forced-only/source-ready logic, kept fork's relocated locale keys and applied the upstream copy text there, and kept the fork's `sub_choice` test field. Includes `sidecar::restore_stream` from `484835ac4` (see next row) |
 | `484835ac4` | `this commit` | Tizen: carry external text sidecars and remote Auto on URI-only (#1824) | partial pick (dependency of #1853): took only the shared `player::sidecar::restore_stream` helper and its unit test; Tizen-specific changes not taken |
+| `96439c4cf` | `this commit` | Deps: bump rust-toolchain and notices in /rust-modules (#1861) | conflicts in `THIRD-PARTY-NOTICES.md` (kept fork-only entries, took upstream libc/rustc rows), `base/src/task.rs` (kept fork's `spawn_off_frame_plan` beside upstream's `spawn_off_frame_sized`), and `route/decision.rs` (used upstream's sized resolve worker); the pinned toolchain was installed locally |
 
 ## Known gate state
 
