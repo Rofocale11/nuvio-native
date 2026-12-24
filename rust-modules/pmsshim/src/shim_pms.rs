@@ -11907,7 +11907,7 @@ impl Shim {
         // cannot consult the outgoing profile's in-memory twins): a strictly newer
         // twin record wins over the kept entry — including an offset-0 twin (a remote
         // watched/cleared state), which drops the card instead of resurrecting it.
-        let in_progress = if hold.in_flight {
+        let mut in_progress = if hold.in_flight {
             in_progress
         } else {
             let mut kept: Vec<(RatingKey, Watch, Value)> = Vec::new();
@@ -11940,6 +11940,33 @@ impl Shim {
             }
             kept
         };
+        // Fork Nuvio: a show whose episode just finished keeps a Continue Watching card,
+        // naming its next unwatched episode (the shim's OnDeck pick) instead of vanishing.
+        let mut shows_on_card: HashSet<String> = in_progress
+            .iter()
+            .filter_map(|(rk, _, _)| match self.keys.ident(*rk) {
+                Some(Ident::Episode { series, .. }) => Some(series),
+                _ => None,
+            })
+            .collect();
+        let finished = if hold.in_flight {
+            self.watch_sync.watch.recently_finished_for(hold.profile)
+        } else {
+            self.watch_sync.watch.recently_finished()
+        };
+        for (rk, w) in finished {
+            let Some(Ident::Episode { series, .. }) = self.keys.ident(rk) else { continue };
+            if !shows_on_card.insert(series.clone()) {
+                continue;
+            }
+            let Some(meta) = self.metas.get("series", &series) else { continue };
+            let show_rk = self.keys.key_of(&Ident::Title { type_: "series".into(), id: series });
+            let Some(row) = self.on_deck_row(show_rk, &meta) else { continue };
+            let Some(next_rk) = row["ratingKey"].as_str().and_then(|s| s.parse::<RatingKey>().ok()) else { continue };
+            let next = Watch { last_viewed_at: w.last_viewed_at, ..Default::default() };
+            in_progress.push((next_rk, next, row));
+        }
+        in_progress.sort_by_key(|(_, w, _)| -w.last_viewed_at);
         // A real PMS hub lists ONE episode per show. The client's cross-server grouping
         // (`stores::deck_group`) is a no-op with the shim's single server, so collapse here instead:
         // `in_progress()` is already sorted newest-first, so the first episode of a show wins and
@@ -27796,6 +27823,41 @@ mod compatibility_surface_tests {
         );
         assert_eq!(mc["Metadata"][0]["OnDeck"]["Metadata"]["parentIndex"], 1);
         assert_eq!(mc["Metadata"][0]["OnDeck"]["Metadata"]["index"], 2);
+    }
+
+    /// Finishing S2E3 drops its resume point, but the show's Continue Watching card should move
+    /// to the next unwatched episode (S2E4) instead of disappearing.
+    #[test]
+    fn continue_watching_promotes_the_next_episode_after_a_finished_one() {
+        let _watch_rows = watch_rows_serial();
+        let shim = shim();
+        shim.metas.insert(
+            "series",
+            "show-next",
+            Arc::new(Meta {
+                id: "show-next".into(),
+                type_: "series".into(),
+                name: "Next Show".into(),
+                videos: vec![
+                    Video { id: "show-next:2:3".into(), title: Some("Third".into()), season: Some(2), episode: Some(3), ..Default::default() },
+                    Video { id: "show-next:2:4".into(), title: Some("Fourth".into()), season: Some(2), episode: Some(4), ..Default::default() },
+                ],
+                ..Default::default()
+            }),
+        );
+        let ep3 = shim.episode_key("show-next", "show-next:2:3");
+        let ep4 = shim.episode_key("show-next", "show-next:2:4");
+        let _clean = Unwatch(Arc::clone(&shim), ep3);
+        shim.watch_sync.watch.progress(ep3, 950_000, 1_000_000, Some(json!({"ratingKey": ep3.to_string()})));
+        let hub = shim.continue_hub(5, None);
+        let rows = hub["Metadata"].as_array().unwrap();
+        let next = rows
+            .iter()
+            .find(|r| r["ratingKey"] == ep4.to_string())
+            .unwrap_or_else(|| panic!("S2E4 should be the show's Continue Watching card: {rows:?}"));
+        assert_eq!(next["parentIndex"], 2);
+        assert_eq!(next["index"], 4);
+        assert!(rows.iter().all(|r| r["ratingKey"] != ep3.to_string()), "the finished episode is gone");
     }
 
     #[test]

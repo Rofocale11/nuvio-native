@@ -1510,6 +1510,35 @@ impl WatchState {
         v.sort_by_key(|(_, w, _)| -w.last_viewed_at);
         v
     }
+
+    /// Recently finished rows (watched, no resume point left), newest first — the Continue
+    /// Watching hub uses these to publish a show's next unwatched episode as its on-deck card.
+    pub fn recently_finished(&self) -> Vec<(RatingKey, Watch)> {
+        let g = self.shared.lock_inner();
+        finished_items(&g.file.items)
+    }
+
+    /// [`recently_finished`](Self::recently_finished) for a profile being painted during a switch.
+    pub fn recently_finished_for(&self, profile: u32) -> Vec<(RatingKey, Watch)> {
+        let file = self.shared.store.as_deref()
+            .and_then(|s| {
+                s.get(plx_nuvio_store::Table::Watch, &watch_key(profile))
+                    .or_else(|| (profile == 1).then(|| s.get(plx_nuvio_store::Table::Watch, "state")).flatten())
+            })
+            .and_then(|b| serde_json::from_slice::<WatchFile>(&b).ok())
+            .unwrap_or_default();
+        finished_items(&file.items)
+    }
+}
+
+fn finished_items(items: &HashMap<String, Watch>) -> Vec<(RatingKey, Watch)> {
+    let mut v: Vec<(RatingKey, Watch)> = items
+        .iter()
+        .filter(|(_, w)| w.offset_ms == 0 && w.view_count > 0 && w.last_viewed_at > 0)
+        .filter_map(|(k, w)| Some((k.parse().ok()?, w.clone())))
+        .collect();
+    v.sort_by_key(|(_, w)| -w.last_viewed_at);
+    v
 }
 
 /// Pending account-watch pushes, kept durably in the one redb file (`Table::WatchOutbox`)
