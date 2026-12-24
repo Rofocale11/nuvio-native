@@ -1961,6 +1961,29 @@ mod tests {
         assert_eq!(rate_suffix(Some(96_000)), " · 96 kHz");
     }
 
+    /// Switching audio mid-playback changes the source track, so the Audio row's chain must name
+    /// the new track as its source too (e.g. `truehd → AC3`, not the old `aac → truehd → AC3`).
+    #[test]
+    fn audio_row_follows_a_mid_playback_audio_track_switch() {
+        let _g = plx_base::testlock::serial();
+        let mut s = EnhTestSession::new(EnhTestFixture::default());
+        plx_media::route::set_stream_codecs(&mut s.ps, "h264", "aac");
+        plx_media::player::stage_native_audio(&mut s.ps, 3, "truehd");
+        assert_eq!(plx_media::route::source_acodec(&s.ps), "truehd");
+        let d = plx_media::player::Diag {
+            backend: Some(plx_media::player::attempt_view::Backend::Feed),
+            load_a: 1,
+            ..Default::default()
+        };
+        let audio = pipeline_rows(&s.ps, &d, (0, 0, 0), 0, None)
+            .into_iter()
+            .find(|f| f.key == plx_os::i18n::msg::browse_diagnostics_field_audio())
+            .expect("an Audio row is always drawn");
+        let value = audio.val.as_deref().unwrap_or("");
+        assert!(value.contains("truehd → AC3"), "the new track is the chain's source: {value}");
+        assert!(!value.contains("aac"), "the previous track's codec must not linger: {value}");
+    }
+
     #[cfg(feature = "play-feed")]
     #[test]
     fn audio_row_flags_a_bounded_native_rate_above_the_ceiling() {

@@ -9601,6 +9601,11 @@ mod pcm_format_tests {
 pub fn set_stream_acodec(ps: &mut PlaybackSession, codec: &str) {
     { let s = &mut *ps; s.stream_acodec = codec.to_owned() }
 }
+/// Fork Nuvio: override the source audio codec the diagnostics chain reads — set by a native
+/// audio-track switch to the chosen track's codec, so the source side follows the track played.
+pub fn set_source_acodec(ps: &mut PlaybackSession, codec: &str) {
+    { let s = &mut *ps; s.src_acodec = codec.to_owned() }
+}
 /// Override the video codec used to build the Load payload — set by the demuxer's probe retry to
 /// the codec the file's own bytes carry, before the one-shot corrective reload.
 pub fn set_stream_vcodec(ps: &mut PlaybackSession, codec: &str) {

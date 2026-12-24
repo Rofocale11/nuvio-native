@@ -2185,6 +2185,7 @@ pub fn request_audio_track(ps: &mut crate::route::PlaybackSession, audio_idx: i3
 /// the reload itself, so no second intent is queued mid-claim.
 pub fn stage_native_audio(ps: &mut crate::route::PlaybackSession, audio_idx: i32, codec: &str) {
     crate::route::set_stream_acodec(ps, codec); // the reload's Load payload uses this audio codec
+    crate::route::set_source_acodec(ps, codec); // Fork Nuvio: diagnostics chain source follows the picked track
     ps.step_readout(readout::ReadoutEvent::AudioSelected { idx: audio_idx });
 }
 /// reset to the default (best) audio stream — called on a new item so a prior track choice
