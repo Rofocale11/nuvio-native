@@ -11,6 +11,11 @@
 //! - `server` (optional): the server's `machineIdentifier`. Without it, the signed-in current server.
 //! - `action` (optional): `open` (the default) lands on the item's detail page; `play` starts it
 //!   where Resume would. Anything else is `open`.
+//! - `media` (optional): the version to use, PMS's `Media.id` (a string or a number, digits only).
+//!   `play` starts that version, which (as any play of a named version does) makes it this
+//!   profile's chosen version for the item; `open` only chooses it, as Select Version does. Either
+//!   way the page's Play and Resume start it from then on. An id the item does not have, an item
+//!   with no choice of versions, or a malformed value is ignored: the item starts as its Play would.
 //! - Companion remote-control launches (`Link::for_companion_play`) additionally carry optional
 //!   `offset_ns` (explicit start/resume override), `play_queue_id` (server PlayQueue adoption),
 //!   `preflight` (`TransientPreflight` for an unknown server reachable over HTTPS `/identity`
@@ -102,6 +107,9 @@ pub(crate) struct Link {
     pub(crate) preflight: Option<TransientPreflight>,
     pub(crate) dismiss_non_consent_modals: bool,
     pub(crate) from_companion: bool,
+    /// The version the caller named (`media`), checked against the item's versions only once its
+    /// metadata has landed (`input::menu_play_tick`).
+    pub(crate) version: Option<plx_plex::plex::MediaId>,
 }
 
 impl Link {
@@ -115,6 +123,7 @@ impl Link {
             preflight: None,
             dismiss_non_consent_modals: false,
             from_companion: false,
+            version: None,
         }
     }
 
@@ -149,6 +158,7 @@ impl Link {
             preflight,
             dismiss_non_consent_modals,
             from_companion: true,
+            version: None,
         })
     }
 
@@ -166,6 +176,7 @@ impl Link {
             preflight: None,
             dismiss_non_consent_modals: true,
             from_companion: true,
+            version: None,
         })
     }
 }
@@ -199,7 +210,26 @@ pub(crate) fn parse(raw: &str) -> Parsed {
         Some("play") => Action::Play,
         _ => Action::Open,
     };
-    Parsed::Link(Link::simple(server, rk, action))
+    let mut link = Link::simple(server, rk, action);
+    link.version = plex.get("media").and_then(media_id);
+    Parsed::Link(link)
+}
+
+/// A link's `media`: a positive whole number, written as a number or as a string of digits.
+/// Anything else names no version: the item starts as its Play would.
+fn media_id(v: &serde_json::Value) -> Option<plx_plex::plex::MediaId> {
+    let id = match v {
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            s.parse::<i64>().ok()?
+        }
+        serde_json::Value::Number(n) => n.as_i64()?,
+        _ => return None,
+    };
+    (id > 0).then_some(plx_plex::plex::MediaId(id))
 }
 
 /// How long a link waits for its server to appear in the roster once Home is up: shared servers
@@ -293,6 +323,7 @@ pub(crate) struct LinkArm {
     pub(crate) offset_ns: Option<i64>,
     pub(crate) play_queue_id: Option<i64>,
     pub(crate) from_companion: bool,
+    pub(crate) version: Option<plx_plex::plex::MediaId>,
 }
 
 /// What a step asks for: existing effect values, plus the app-loop outputs.
@@ -567,6 +598,7 @@ impl DeepLink {
                 offset_ns: link.offset_ns,
                 play_queue_id: link.play_queue_id,
                 from_companion: link.from_companion,
+                version: link.version,
             });
         } else {
             out.arm = Some(LinkArm {
@@ -576,6 +608,7 @@ impl DeepLink {
                 offset_ns: link.offset_ns,
                 play_queue_id: link.play_queue_id,
                 from_companion: link.from_companion,
+                version: link.version,
             });
         }
         out
@@ -833,6 +866,33 @@ pub(crate) fn perform_with_driver(
         }
     }
     if let Some(arm) = out.arm {
+        if !arm.open
+            && !super::run::admit_door_play(pages, false, now, || {
+                let (sid, transient) = match &arm.target {
+                    ArmTarget::Server(sid) => (*sid, None),
+                    ArmTarget::Transient(t) => (
+                        plx_plex::plex::id_of_machine(&t.machine_id)
+                            .unwrap_or(plx_plex::plex::ServerId::UNSET),
+                        Some(t.clone()),
+                    ),
+                };
+                Some(super::PendingExtensionPlay::ShowSeasonHero {
+                    sid,
+                    transient,
+                    expect: arm.rk.clone(),
+                    season_index: None,
+                    hud_ms: plx_screens::player::input::HUD_LINGER_MS,
+                    offset_ns: arm.offset_ns,
+                    play_queue_id: arm.play_queue_id,
+                    is_companion: arm.from_companion,
+                    stay_on_miss: true,
+                    version: arm.version,
+                    version_from_link: arm.version.is_some(),
+                })
+            })
+        {
+            return;
+        }
         super::input::retire_menu_play_await(menu_play_await);
         let sid = match arm.target {
             ArmTarget::Server(sid) => sid,
@@ -874,7 +934,8 @@ pub(crate) fn perform_with_driver(
                 arm.from_companion,
                 now,
             )
-            .with_companion(arm.from_companion),
+            .with_companion(arm.from_companion)
+            .with_link_version(arm.version),
         );
     }
 }
@@ -947,6 +1008,34 @@ mod tests {
         assert_eq!(p(r#"{"ratingKey":"9","action":"rewind"}"#), link(None, "9", Action::Open));
         // The params object itself, outside `parameters`, is not where SAM puts it.
         assert_eq!(parse(r#"{"plex":{"ratingKey":"9"}}"#), Parsed::None);
+    }
+
+    #[test]
+    fn reads_the_version_a_link_names_and_ignores_a_malformed_one() {
+        let p = |plex: &str| parse(&format!(r#"{{"parameters":{{"plex":{plex}}}}}"#));
+        let with = |media: Option<i64>| {
+            let mut l = Link::simple(None, "9".into(), Action::Play);
+            l.version = media.map(plx_plex::plex::MediaId);
+            Parsed::Link(l)
+        };
+        assert_eq!(p(r#"{"ratingKey":"9","action":"play","media":"502"}"#), with(Some(502)));
+        assert_eq!(p(r#"{"ratingKey":"9","action":"play","media":502}"#), with(Some(502)));
+        assert_eq!(p(r#"{"ratingKey":"9","action":"play","media":" 7 "}"#), with(Some(7)));
+        // A malformed version is not a malformed link: the version is ignored.
+        for bad in [r#""""#, r#""5a""#, r#""+5""#, "0", "-3", "1.5", r#""99999999999999999999""#, "null", "[1]"] {
+            assert_eq!(p(&format!(r#"{{"ratingKey":"9","action":"play","media":{bad}}}"#)), with(None), "{bad}");
+        }
+    }
+
+    /// The step carries the version to the landing it arms.
+    #[test]
+    fn the_armed_landing_carries_the_links_version() {
+        let mut dl = DeepLink::default();
+        let mut l = Link::simple(None, "7".into(), Action::Open);
+        l.version = Some(plx_plex::plex::MediaId(502));
+        let out = dl.step(LinkEvent::Arrived(Parsed::Link(l)), &env(&KNOWN));
+        assert!(matches!(out.arm, Some(LinkArm { ref rk, open: true, version: Some(plx_plex::plex::MediaId(502)), .. }) if rk == "7"),
+            "{:?}", out.arm);
     }
 
     #[test]
@@ -1293,11 +1382,11 @@ mod tests {
 
         // Step rejects absent/mismatched server, Action::Open, non-TLS, and non-transient token on arrival.
         for bad in [
-            Link { server: None, rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true, from_companion: true },
-            Link { server: Some("other".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true, from_companion: true },
-            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Open, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true, from_companion: true },
-            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(non_tls), dismiss_non_consent_modals: true, from_companion: true },
-            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(bad_tok), dismiss_non_consent_modals: true, from_companion: true },
+            Link { server: None, rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true, from_companion: true, version: None },
+            Link { server: Some("other".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true, from_companion: true, version: None },
+            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Open, offset_ns: None, play_queue_id: None, preflight: Some(target.clone()), dismiss_non_consent_modals: true, from_companion: true, version: None },
+            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(non_tls), dismiss_non_consent_modals: true, from_companion: true, version: None },
+            Link { server: Some("m-guest".into()), rk: "7".into(), action: Action::Play, offset_ns: None, play_queue_id: None, preflight: Some(bad_tok), dismiss_non_consent_modals: true, from_companion: true, version: None },
         ] {
             let mut dl = DeepLink::default();
             let out = dl.step(LinkEvent::Arrived(Parsed::Link(bad)), &standing(&EMPTY));
@@ -1317,7 +1406,7 @@ mod tests {
         assert!(out.preflight.is_none(), "known machine must bypass caller preflight");
         assert!(matches!(
             out.arm,
-            Some(LinkArm { target: ArmTarget::Server(_), ref rk, open: false, offset_ns: Some(0), play_queue_id: Some(11), from_companion: true }) if rk == "42"
+            Some(LinkArm { target: ArmTarget::Server(_), ref rk, open: false, offset_ns: Some(0), play_queue_id: Some(11), from_companion: true, version: None }) if rk == "42"
         ));
         assert!(dl.is_idle());
     }
@@ -1359,6 +1448,7 @@ mod tests {
                 offset_ns: Some(0),
                 play_queue_id: Some(55),
                 from_companion: true,
+                version: None,
             })
         );
         assert!(dl.is_idle());
@@ -1571,5 +1661,137 @@ mod tests {
         let mut dl_idle = DeepLink::default();
         dl_idle.cancel_companion();
         assert!(dl_idle.is_idle());
+    }
+
+    #[test]
+    fn perform_with_driver_gates_play_links_and_allows_open_links() {
+        let _serial = plx_base::testlock::serial();
+        let _session = plx_plex::plex::session::TempSession::new("deeplink-door");
+        plx_plex::plex::reset_servers_for_test();
+        let sid = plx_plex::plex::register_for_test("dl-perm", "127.0.0.1", 1, "t", "cid-dl");
+
+        #[derive(Default)]
+        struct Probe {
+            outcome: Option<crate::app::ExtensionGateOutcome>,
+            calls: usize,
+        }
+        struct Ext(std::sync::Arc<std::sync::Mutex<Probe>>);
+        impl crate::app::ProductExtension for Ext {
+            fn on_boot(&mut self, _: &plx_os::tv::Services) {}
+            fn tick(&mut self, _: u32, _: &mut Vec<plx_screens::registry::ExtensionAction>) {}
+            fn admit_play(&mut self, _: bool, _: u32) -> crate::app::ExtensionGateOutcome {
+                let mut p = self.0.lock().unwrap();
+                p.calls += 1;
+                p.outcome.unwrap_or(crate::app::ExtensionGateOutcome::Allow)
+            }
+            fn allow_preview(&self) -> bool { true }
+            fn menu_row(&self) -> Option<plx_screens::registry::ExtensionMenuRow> { None }
+            fn mount_screen(&mut self, _: u32, _: plx_machine::machine::EntryId) -> Option<Box<dyn crate::app::ExtensionScreen>> { None }
+            fn before_wipe(&mut self) {}
+        }
+
+        let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut rig = harness.bridge();
+        let mut d = plx_ui::dispatch::Dispatcher::<AppHost>::new();
+        super::super::bridge::nav_root(&mut d, AppArg::Home);
+        super::super::bridge::frame(&mut d, &mut rig, plx_machine::machine::Tick::default(), vec![]);
+
+        let probe = std::sync::Arc::new(std::sync::Mutex::new(Probe {
+            outcome: Some(crate::app::ExtensionGateOutcome::BlockOpenScreen(1)),
+            calls: 0,
+        }));
+        let mut ext = Ext(std::sync::Arc::clone(&probe));
+        let mut pending_play = None;
+        let mut await_slot = None;
+
+        // Play link with Transient server when blocked: does NOT register ephemeral slot or arm MenuPlayAwait.
+        let tls = plx_plex::plex::Origin::parse("https://127.0.0.1:32443").unwrap();
+        let play_out = LinkOut {
+            arm: Some(LinkArm {
+                target: ArmTarget::Transient(TransientPreflight {
+                    machine_id: "dl-transient".into(),
+                    origin: tls,
+                    token: "transient-tok".into(),
+                    pin: None,
+                }),
+                rk: "55".into(),
+                open: false,
+                offset_ns: Some(12_000),
+                play_queue_id: Some(777),
+                from_companion: true,
+                version: None,
+            }),
+            ..Default::default()
+        };
+        {
+            let _gate = crate::app::run::ExtensionGateGuard::enter(&mut ext, &mut pending_play);
+            perform_with_driver(play_out, &mut d, &mut await_slot, None, 10);
+        }
+        assert_eq!(probe.lock().unwrap().calls, 1);
+        assert!(await_slot.is_none(), "blocked deeplink play must not arm MenuPlayAwait");
+        assert!(plx_plex::plex::id_of_machine("dl-transient").is_none(), "must not register ephemeral server on block");
+        assert!(matches!(
+            pending_play,
+            Some(crate::app::PendingExtensionPlay::ShowSeasonHero {
+                ref expect,
+                offset_ns: Some(12_000),
+                play_queue_id: Some(777),
+                is_companion: true,
+                ..
+            }) if expect == "55"
+        ));
+        assert!(d.has_pending_navigation());
+        super::super::bridge::frame(&mut d, &mut rig, plx_machine::machine::Tick { ms: 16, dt_us: 16_000 }, vec![]);
+        assert!(matches!(d.top_arg(), Some(AppArg::Extension(1))));
+
+        // DeferForConsent also blocks play link without arming MenuPlayAwait.
+        probe.lock().unwrap().outcome = Some(crate::app::ExtensionGateOutcome::DeferForConsent);
+        pending_play = None;
+        let defer_out = LinkOut {
+            arm: Some(LinkArm {
+                target: ArmTarget::Server(sid),
+                rk: "56".into(),
+                open: false,
+                offset_ns: None,
+                play_queue_id: None,
+                from_companion: false,
+                version: None,
+            }),
+            ..Default::default()
+        };
+        {
+            let _gate = crate::app::run::ExtensionGateGuard::enter(&mut ext, &mut pending_play);
+            perform_with_driver(defer_out, &mut d, &mut await_slot, None, 11);
+        }
+        assert!(await_slot.is_none());
+        assert!(matches!(
+            pending_play,
+            Some(crate::app::PendingExtensionPlay::ShowSeasonHero { sid: s, ref expect, .. }) if s == sid && expect == "56"
+        ));
+
+        // Open link (open: true) bypasses the playback gate even under BlockOpenScreen.
+        probe.lock().unwrap().outcome = Some(crate::app::ExtensionGateOutcome::BlockOpenScreen(1));
+        pending_play = None;
+        let calls_before = probe.lock().unwrap().calls;
+        let open_out = LinkOut {
+            arm: Some(LinkArm {
+                target: ArmTarget::Server(sid),
+                rk: "57".into(),
+                open: true,
+                offset_ns: None,
+                play_queue_id: None,
+                from_companion: false,
+                version: None,
+            }),
+            ..Default::default()
+        };
+        {
+            let _gate = crate::app::run::ExtensionGateGuard::enter(&mut ext, &mut pending_play);
+            perform_with_driver(open_out, &mut d, &mut await_slot, None, 12);
+        }
+        assert_eq!(probe.lock().unwrap().calls, calls_before);
+        assert!(await_slot.is_some(), "open=true deeplink must still arm MenuPlayAwait");
+        assert!(pending_play.is_none());
+        plx_plex::plex::reset_servers_for_test();
     }
 }

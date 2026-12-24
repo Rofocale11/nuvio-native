@@ -6,7 +6,7 @@ pub(crate) use marker_access::MarkerAccessRunner;
 use plx_media::route::{choose, Choice, How};
 use plx_plex::plex::account::{PreferenceError, PreferenceRequest};
 use plx_plex::plex::session::{IntroSkipPref, CreditsSkipPref, DetailAutoplayPref, DolbyVisionModePref, InstantDpadSeekingPref, ReceiverAudioPref, RemoteControlPref, UriEnginePref, DeckPressPref, DirectPlayModePref, HdrOverlayBrightnessPref, NextEpisodeModePref, QualityPref, AudioConversionPref, AutomaticForcedSubtitlesPref, // Fork Nuvio: AudioConversionPref for the fork's audio-conversion row
-    SkipIntervalPref, SubtitlePositionPref, SubtitleSizePref, SubtitleTonePref, HudEndTimePref, UnderPostersPref};
+    SkipIntervalPref, SubtitleBackgroundPref, SubtitleEdgePref, SubtitleFontPref, SubtitlePositionPref, SubtitleSizePref, SubtitleTonePref, HudEndTimePref, UnderPostersPref};
 use plx_screens::registry::{AccountPreferenceReply, PreferenceCmd};
 use std::sync::mpsc::Sender;
 
@@ -50,6 +50,9 @@ fn choose_setting(choice: Choice, reply: Sender<bool>) {
         Choice::HudEndTime(v) => choose::<HudEndTimePref>(v, How::settings::<HudEndTimePref>(reply)),
         Choice::SubtitleSize(v) => choose::<SubtitleSizePref>(v, How::settings::<SubtitleSizePref>(reply)),
         Choice::SubtitlePosition(v) => choose::<SubtitlePositionPref>(v, How::settings::<SubtitlePositionPref>(reply)),
+        Choice::SubtitleFont(v) => choose::<SubtitleFontPref>(v, How::settings::<SubtitleFontPref>(reply)),
+        Choice::SubtitleEdge(v) => choose::<SubtitleEdgePref>(v, How::settings::<SubtitleEdgePref>(reply)),
+        Choice::SubtitleBackground(v) => choose::<SubtitleBackgroundPref>(v, How::settings::<SubtitleBackgroundPref>(reply)),
         Choice::SubtitleTone(v) => choose::<SubtitleTonePref>(v, How::settings::<SubtitleTonePref>(reply)),
         Choice::HdrOverlayBrightness(v) => choose::<HdrOverlayBrightnessPref>(v, How::settings::<HdrOverlayBrightnessPref>(reply)),
     }

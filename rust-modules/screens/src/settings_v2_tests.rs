@@ -13,6 +13,7 @@ fn inputs(signed_in: bool) -> RootInputs {
         trace: Status::Off,
         signed_in, multi_user: false, library_count: 3, auto_sign_in: false, detail_autoplay: plx_plex::plex::session::DetailAutoplay::Trailers,
         resolution: UiResolution::Auto, resolution_offered: false,
+        update_check_offered: false, update_check: true,
         language: plx_os::i18n::Preference::System,
         under_posters: plx_plex::plex::session::UnderPosters::DEFAULT, plaintext: Vec::new(),
         library_order: plx_os::i18n::msg::library_order_value_server().to_string(),
@@ -66,6 +67,10 @@ fn the_signed_out_root_drops_every_signed_in_row() {
         RootId::Playback, RootId::Language,
         RootId::Privacy, RootId::Diagnostics, RootId::Legal, RootId::About,
     ]);
+    assert_eq!(ids(&RootInputs { update_check_offered: true, ..inputs(false) }), vec![
+        RootId::Playback, RootId::Language, RootId::UpdateCheck,
+        RootId::Privacy, RootId::Diagnostics, RootId::Legal, RootId::About,
+    ], "update checks run before sign-in so the switch appears on the signed-out root when offered");
     assert!(!ids(&inputs(true)).contains(&RootId::AutoSignIn), "one profile skips the picker already");
     assert!(!ids(&inputs(false)).contains(&RootId::Addons), "Fork Nuvio: Addons is signed-in only");
 }
@@ -77,15 +82,15 @@ fn the_signed_out_root_drops_every_signed_in_row() {
 // Fork Nuvio: the Addons, Home catalogues and Nuvio Profiles rows each added one 60px pitch to
 // the longest root; hiding Favorite libraries and Library order removes two pitches and the new
 // Account section header adds its own height (550 -> 496, measured with the real table builder;
-// #1710's tighter table padding brings it to 485).
-const ALL_ROWS_SCROLL: f32 = 485.0;
+// #1710's tighter table padding brings it to 485; upstream UpdateCheck brings it to 545).
+const ALL_ROWS_SCROLL: f32 = 545.0;
 const ALL_ROWS_SCROLL_TOLERANCE: f32 = 6.0;
 
 /// Sv2s-R2: every conditional row at once is the board's longest root, and it scrolls.
 #[test]
 fn the_root_with_every_conditional_row_scrolls_with_focus() {
     let all = RootInputs {
-        multi_user: true, resolution_offered: true,
+        multi_user: true, resolution_offered: true, update_check_offered: true,
         plaintext: vec![PlaintextRowInput { machine: ServerMachineId("m".into()), name: "Server".into(), named: true, on: false, connected: false }],
         ..inputs(true)
     };
@@ -98,10 +103,10 @@ fn the_root_with_every_conditional_row_scrolls_with_focus() {
         form.table.scroll_pos()
     };
     let full = scroll_to_last(&all);
-    let short = scroll_to_last(&inputs(false));
+    let short = scroll_to_last(&RootInputs { update_check_offered: true, ..inputs(false) });
     assert!((full - ALL_ROWS_SCROLL).abs() < ALL_ROWS_SCROLL_TOLERANCE,
         "the longest root scrolls {ALL_ROWS_SCROLL}px (+-{ALL_ROWS_SCROLL_TOLERANCE}) to reach About: {full}");
-    assert_eq!(short, 0.0, "the signed-out root fits without scrolling");
+    assert_eq!(short, 0.0, "the signed-out root fits without scrolling even with UpdateCheck offered");
     assert!(full > scroll_to_last(&RootInputs { multi_user: true, ..inputs(true) }), "more rows, more scroll");
 }
 
@@ -110,6 +115,7 @@ fn the_root_with_every_conditional_row_scrolls_with_focus() {
 fn the_sentence_follows_the_focused_row_and_falls_back_to_the_pages() {
     assert_eq!(sentence_for(Some(&RootId::Language)), msg::settings_language_detail());
     assert_eq!(sentence_for(Some(&RootId::DetailAutoplay)), msg::settings_detail_autoplay_detail());
+    assert_eq!(sentence_for(Some(&RootId::UpdateCheck)), msg::settings_update_check_detail());
     assert_eq!(sentence_for(Some(&RootId::Diagnostics)), msg::settings_diagnostics_detail());
     assert_eq!(sentence_for(None), msg::settings_root_copy(), "no focused row, the page sentence");
     assert_eq!(sentence_for(Some(&RootId::Plaintext(ServerMachineId("m".into())))), msg::settings_root_copy(),

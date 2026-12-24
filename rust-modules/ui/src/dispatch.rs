@@ -65,6 +65,7 @@ const STRIP_NAMES: &[(u32, &str)] = &[
     (super::widgets::TAB_KEY_SEARCH, "search"),
     (super::widgets::TAB_KEY_CHIP, "profile"),
     (super::widgets::TAB_KEY_WATCHLIST, "watchlist"),
+    (super::widgets::TAB_KEY_ROOM, "room"),
 ];
 
 /// The id of strip member `key` (a key at or above [`STRIP_BASE`]): `nav.<name>`, or
@@ -160,6 +161,7 @@ where
             (Some(i), Some((_, members))) if i >= STRIP_BASE =>
                 FocusKey { entry: self.entry,
                     elem: members.iter().find(|m| m.elem == want.elem)
+                        .or_else(|| self.strip_selected.and_then(|key| members.iter().find(|m| m.elem == key)))
                         .or_else(|| self.strip_fallback.and_then(|key| members.iter().find(|m| m.elem == key)))
                         .unwrap_or(&members[0]).elem },
             _ => self.page.reconcile(want, cx),
@@ -236,7 +238,7 @@ mod strip_a11y_tests {
     use crate::fixture::{FixtureHost, FixtureMeasure, FixtureView, FixtureViews};
     use crate::screen::{AxisMask, GroupKind, RenderStrategy, Seat};
     use crate::widgets::{
-        TAB_KEY_CHIP, TAB_KEY_HOME, TAB_KEY_MOVIES, TAB_KEY_SEARCH, TAB_KEY_SHOWS, TAB_KEY_WATCHLIST,
+        TAB_KEY_CHIP, TAB_KEY_HOME, TAB_KEY_MOVIES, TAB_KEY_ROOM, TAB_KEY_SEARCH, TAB_KEY_SHOWS, TAB_KEY_WATCHLIST,
     };
     use plx_machine::machine::{LogicalState, Machine};
 
@@ -320,7 +322,7 @@ mod strip_a11y_tests {
     /// The strip's pills in VISUAL order (Watchlist before Search, as the application lays them),
     /// then one destination with no word of its own.
     fn members() -> Vec<StripMember<u32>> {
-        [TAB_KEY_HOME, TAB_KEY_MOVIES, TAB_KEY_SHOWS, TAB_KEY_WATCHLIST, TAB_KEY_SEARCH, TAB_KEY_CHIP, UNNAMED]
+        [TAB_KEY_HOME, TAB_KEY_MOVIES, TAB_KEY_SHOWS, TAB_KEY_WATCHLIST, TAB_KEY_SEARCH, TAB_KEY_CHIP, TAB_KEY_ROOM, UNNAMED]
             .into_iter()
             .enumerate()
             .map(|(i, key)| StripMember::new(key, Rect::new(i as f32 * 100.0, 0.0, 90.0, 60.0)))
@@ -366,7 +368,7 @@ mod strip_a11y_tests {
 
     /// **The owner view conforms**, the strip group and the page's own, and each pill is named by
     /// its destination: `nav.home`, `nav.movies`, `nav.shows`, `nav.search`, `nav.profile`,
-    /// `nav.watchlist`, and `nav.tab.<stable_id>` for one with no word. The page's cards are
+    /// `nav.watchlist`, `nav.room`, and `nav.tab.<stable_id>` for one with no word. The page's cards are
     /// qualified by the page's namespace.
     #[test]
     fn the_owner_view_names_the_strip_and_qualifies_the_page() {
@@ -381,6 +383,7 @@ mod strip_a11y_tests {
             assert_eq!(path(TAB_KEY_SEARCH), "nav.search");
             assert_eq!(path(TAB_KEY_CHIP), "nav.profile");
             assert_eq!(path(TAB_KEY_WATCHLIST), "nav.watchlist");
+            assert_eq!(path(TAB_KEY_ROOM), "nav.room");
             assert_eq!(path(UNNAMED), "nav.tab.9");
             assert_eq!(path(1), "probe.card.1");
             assert_eq!(v.a11y(&TAB_KEY_HOME, cx).unwrap().role, Role::Tab);
@@ -419,6 +422,7 @@ mod strip_a11y_tests {
             let v = view(&page, Some(&pills));
             assert_eq!(v.a11y_find(&id("nav.watchlist"), cx), Some(TAB_KEY_WATCHLIST));
             assert_eq!(v.a11y_find(&id("nav.profile"), cx), Some(TAB_KEY_CHIP));
+            assert_eq!(v.a11y_find(&id("nav.room"), cx), Some(TAB_KEY_ROOM));
             assert_eq!(v.a11y_find(&id("nav.tab.9"), cx), Some(UNNAMED));
             assert_eq!(v.a11y_find(&id("nav.tab.0"), cx), None, "Home is nav.home, not nav.tab.0");
             assert_eq!(v.a11y_find(&id("nav.tab.8"), cx), None, "no such member");
@@ -871,10 +875,18 @@ struct Presentation<H: Host> {
     message: H::Msg,
 }
 
+struct ParkedNav<H: Host> {
+    item: Stamped<H>,
+    ret: ReturnState<H::Elem, H::Memory>,
+    /// Capture `Navigation::next_style` when a `Present` is parked so two surfaces queued in the
+    /// same frame do not overwrite one another's modal style before `commit()`.
+    present_style: Option<super::containers::modal::Style>,
+}
+
 /// The dispatcher: one FIFO, parked structural ops, timers, presentation, budget and tree.
 pub struct Dispatcher<H: Host> {
     queue: VecDeque<Stamped<H>>,
-    parked: Vec<(Stamped<H>, ReturnState<H::Elem, H::Memory>)>,
+    parked: Vec<ParkedNav<H>>,
     pub app_returns: VecDeque<(MachineId, ReturnState<H::Elem, H::Memory>)>,
     // One blocked FIFO head, never a second command queue.
     pending_app: Option<PendingAppCommand<H>>,
@@ -1149,25 +1161,43 @@ where
     /// surface mounts at the commit, once a frame, so a second request in the same frame cannot see the first in
     /// the tree: whoever presents once-only surfaces asks here too, and folds or refuses the second request.
     pub fn parked_present_mut(&mut self, which: impl Fn(&H::Arg) -> bool) -> Option<&mut H::Arg> {
-        self.parked.iter_mut().find_map(|(item, _)| match &mut item.fx {
+        self.parked.iter_mut().find_map(|p| match &mut p.item.fx {
             Fx::Nav(NavOp::Present(arg)) if which(arg) => Some(arg),
             _ => None,
+        })
+    }
+
+    /// Whether any parked navigation/modal operation satisfies `which`.
+    pub fn has_parked_nav(&self, which: impl Fn(&NavOp<H::Arg>) -> bool) -> bool {
+        self.parked.iter().any(|p| match &p.item.fx {
+            Fx::Nav(op) => which(op),
+            _ => false,
         })
     }
 
     pub fn request_with_return(&mut self, from: MachineId, op: NavOp<H::Arg>, ret: ReturnState<H::Elem, H::Memory>) {
         // A `ret` handed in from outside was captured by an earlier `return_state()`, which stamped the
         // entry that held input then (`ret.captured`); the owner now is not a stand-in for it.
-        self.parked.push((Stamped {
-            from,
-            fx: Fx::Nav(op),
-        }, ret));
+        let present_style = matches!(&op, NavOp::Present(_)).then_some(self.nav.next_style);
+        self.parked.push(ParkedNav {
+            item: Stamped {
+                from,
+                fx: Fx::Nav(op),
+            },
+            ret,
+            present_style,
+        });
     }
 
     fn park(&mut self, item: Stamped<H>) {
         // The capturing owner travels with the op, stamped on the `ret` itself: where the `ret` lands is
         // decided at commit, by `ret.captured`.
-        self.parked.push((item, self.return_state()));
+        let present_style = matches!(&item.fx, Fx::Nav(NavOp::Present(_))).then_some(self.nav.next_style);
+        self.parked.push(ParkedNav {
+            item,
+            ret: self.return_state(),
+            present_style,
+        });
     }
 
     /// `Lifecycle(0x103/0x104)`: `Suspend` down the tree at the next commit.
@@ -1224,7 +1254,7 @@ where
     /// mounted — and would make that frame look like no page at all. Once a page is up this IS
     /// `top_arg`: a push parked behind it changes the chrome at its own commit, not a frame early.
     pub fn top_or_mounting_arg(&self) -> Option<&H::Arg> {
-        self.top_arg().or_else(|| self.parked.iter().rev().find_map(|(s, _)| match &s.fx {
+        self.top_arg().or_else(|| self.parked.iter().rev().find_map(|p| match &p.item.fx {
             Fx::Nav(NavOp::Root(a) | NavOp::Push(a) | NavOp::Replace(a) | NavOp::SelectTab(a)) => Some(a),
             Fx::Nav(NavOp::SelectTabWithChild { child, .. }) => Some(child),
             _ => None,
@@ -1278,7 +1308,7 @@ where
     /// `exit_player`'s `NavOp::Dismiss` of an open player panel suppress the page sync for the
     /// very frame that carried the post-player route.
     pub fn has_pending_navigation(&self) -> bool {
-        self.parked.iter().any(|(s, _)| match &s.fx {
+        self.parked.iter().any(|p| match &p.item.fx {
             Fx::Nav(op) => self.nav.moves_page(op),
             _ => false,
         })
@@ -2990,7 +3020,7 @@ where
     /// the owner.
     pub fn input_owner_after_dismissals(&self) -> Option<InputOwner> {
         self.nav.input_owner_unless(|id| self.parked.iter()
-            .any(|(item, _)| matches!(&item.fx, Fx::Nav(NavOp::Dismiss(target)) if *target == id)))
+            .any(|p| matches!(&p.item.fx, Fx::Nav(NavOp::Dismiss(target)) if *target == id)))
     }
 
     /// Revalidate immediately before IO if a runner invokes lifecycle operations after take.
@@ -3745,10 +3775,13 @@ where
                 rig.back_at_root();
             }
         }
-        for (item, ret) in parked {
-            match item.fx {
+        for p in parked {
+            match p.item.fx {
                 Fx::Nav(op) => {
-                    life.extend(self.nav.request(op, ret));
+                    if let Some(style) = p.present_style {
+                        self.nav.next_style = style;
+                    }
+                    life.extend(self.nav.request(op, p.ret));
                 }
                 Fx::Mount(eid) => life.push(Life::Mount(eid)),
                 Fx::Unmount(eid) => life.push(Life::Unmount(eid)),
@@ -5314,5 +5347,17 @@ mod preserve_drawn_tests {
 
         // Next frame: protection has lapsed, so PosterKey(2) evicts PosterKey(1).
         assert_evicted_on_next_prepare(&mut up, &mut budget, &mut present, 180_000);
+    }
+
+    #[test]
+    fn queued_present_requests_preserve_each_callers_style() {
+        let (mut d, mut rig, _) = booted();
+        d.nav.next_style = Style::Alert;
+        d.request(MachineId::Nav, NavOp::Present(FixtureArg::Modal));
+        d.nav.next_style = Style::Sheet;
+        d.request(MachineId::Nav, NavOp::Present(FixtureArg::Modal));
+        d.frame_with(&mut rig, tick(16), vec![], vec![], &mut NoTap, false);
+        let styles: Vec<Style> = d.nav.modals.surfaces.iter().map(|s| s.style).collect();
+        assert_eq!(styles, vec![Style::Alert, Style::Sheet]);
     }
 }

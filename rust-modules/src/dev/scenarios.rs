@@ -57,6 +57,8 @@ pub(crate) mod poster_gate;
 pub(crate) mod tls_selftest;
 #[cfg(feature = "devtriggers")]
 pub(crate) mod toast_probe;
+#[cfg(feature = "devtriggers")]
+pub(crate) mod updater_probe;
 
 /// The dev triggers read ONCE at boot and consulted by the loop every frame after (each is
 /// documented where it is READ, below). Formerly `App::dev: DevFlags`; unchanged in shape.
@@ -145,6 +147,7 @@ pub(crate) struct Scenarios {
     /// `/tmp/plxnative-play=<rk>` between its ASYNC request and the landing it plays from:
     /// `(server, ratingKey, the frame clock at which the wait gives up)`. See [`play_arm`].
     pub(crate) play_await: Option<(plx_plex::plex::ServerId, String, u32)>,
+    pub(crate) play_resume_ns: Option<i64>,
     pub(crate) menu_tried: bool,
     pub(crate) menupick_tried: bool,
     /// dev: the row `/tmp/plxnative-menupick` still owes the track menu, as its RAW second field
@@ -1439,6 +1442,10 @@ pub(crate) fn settings_boot_page(target: &str) -> Option<plx_screens::family::Se
         // root → Under posters → the details picker of one kind (`SettingsPage::boot_trail`)
         "under-posters-movie" => SettingsPage::UnderPostersDetails(PosterKind::Movie),
         "under-posters-show" => SettingsPage::UnderPostersDetails(PosterKind::Show),
+        // root → Audio & Subtitles → the Subtitle style page (`SettingsPage::boot_trail`).
+        "subtitle-style" => SettingsPage::SubtitleStyle,
+        "watch-party" => SettingsPage::WatchParty,
+        "watch-party-join" => SettingsPage::WatchPartyJoin,
         _ => return None,
     })
 }
@@ -1455,6 +1462,26 @@ fn settings_boot_arm(app: &mut App, fr: &mut Frame) {
                 plx_base::eventlog::log(&format!("BADTRIGGER settings-boot target {target:?} unknown; opened root instead"));
                 plx_screens::family::SettingsPage::Root
             });
+            // `/tmp/plxnative-subfont=<inter|lg_display|arimo>`: the live subtitle font for
+            // this run (no write), so the subtitle style page's face preview can be captured on a dev boot,
+            // whose unseated profile cannot save a pick.
+            if let Some(font) = plx_base::devtrig::read("subfont")
+                .and_then(|v| serde_json::from_value::<plx_plex::plex::session::SubtitleFont>(serde_json::Value::String(v.trim().into())).ok())
+            {
+                plx_media::route::restore_subtitle_font(font);
+            }
+            // `/tmp/plxnative-subedge=<none|outline|thick_outline|drop_shadow|outline_shadow>` and
+            // `/tmp/plxnative-subbg=<off|translucent|solid>`: the live subtitle edge and background, the same way.
+            if let Some(edge) = plx_base::devtrig::read("subedge")
+                .and_then(|v| serde_json::from_value::<plx_plex::plex::session::SubtitleEdge>(serde_json::Value::String(v.trim().into())).ok())
+            {
+                plx_media::route::restore_subtitle_edge(edge);
+            }
+            if let Some(background) = plx_base::devtrig::read("subbg")
+                .and_then(|v| serde_json::from_value::<plx_plex::plex::session::SubtitleBackground>(serde_json::Value::String(v.trim().into())).ok())
+            {
+                plx_media::route::restore_subtitle_background(background);
+            }
             crate::app::bridge::open_settings_at(&mut app.pages, page);
         } else if fr.now.wrapping_sub(app.t0) > 12_000 {
             app.scenarios.settings_tried = true;
@@ -1689,6 +1716,7 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
     let Some((sid, rk, deadline)) = app.scenarios.play_await.clone() else { return };
     if matches!(app.route(), AppArg::Player) {
         app.scenarios.play_await = None;
+        app.scenarios.play_resume_ns = None;
         return;
     }
     let leaf = app.runtime.metadata_view().current()
@@ -1709,6 +1737,7 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
         let expired = fr.now.wrapping_sub(deadline) < u32::MAX / 2;
         if settled || expired {
             app.scenarios.play_await = None;
+            app.scenarios.play_resume_ns = None;
             #[cfg(feature = "devtriggers")]
             plx_base::eventlog::log(&format!(
                 "plxnative-play: rk={rk} server={} — no detail landed ({})",
@@ -1727,7 +1756,7 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
     #[cfg(feature = "devtriggers")]
     plx_base::eventlog::log(&format!("plxnative-play: rk={rk} server={} start", sid.raw()));
     if plx_media::route::request_play(&mut app.player.session, app.runtime.metadata_mut(), crate::app::playback::start_caps(), sid, &rk, &part, &vc, &ac, &title, "", None, "") {
-        let resume = plx_data::metadata::resume_ns(resume_ms, dur_ms);
+        let resume = app.scenarios.play_resume_ns.take().unwrap_or_else(|| plx_data::metadata::resume_ns(resume_ms, dur_ms));
         crate::app::playback::start_playback(&mut app.player.session,
             &mut app.adapters.player,
             resume,

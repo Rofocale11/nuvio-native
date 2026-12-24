@@ -37,8 +37,8 @@ pub struct Controls {
 }
 impl Controls {
     pub const NONE: Self = Self { previous: false, next: false };
-    pub fn now(ps: &plx_media::route::PlaybackSession) -> Self {
-        if plx_media::route::cur_kind(ps) != "episode" { return Self::NONE; }
+    pub fn now(ps: &plx_media::route::PlaybackSession, room: RoomAllows) -> Self {
+        if !room.queue || plx_media::route::cur_kind(ps) != "episode" { return Self::NONE; }
         let (previous, next) = plx_media::route::queue_neighbors(ps);
         Self::for_item(true, previous, next)
     }
@@ -75,6 +75,23 @@ impl Controls {
         use plx_ui::icons::Icon;
         match i { BTN_PREVIOUS => Icon::Previous,
             BTN_NEXT => Icon::Next, BTN_AUDIO => Icon::Audio, BTN_MORE => Icon::More, _ => Icon::Cc }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomAllows {
+    pub queue: bool,
+    pub skip: bool,
+}
+
+impl RoomAllows {
+    pub const ALL: Self = Self { queue: true, skip: true };
+
+    pub fn slot(self, slot: ControlSlot) -> ControlSlot {
+        match slot {
+            ControlSlot::Skip(_) if !self.skip => ControlSlot::Discs(Controls::NONE),
+            ControlSlot::Discs(_) | ControlSlot::Skip(_) | ControlSlot::UpNext(_) | ControlSlot::AutomaticUpNext(_) => slot,
+        }
     }
 }
 
@@ -224,12 +241,12 @@ pub fn slot_for(marker: Option<plx_data::metadata::Marker>, has_next: bool, mode
 /// handlers and the draw, so re-deriving per call site let a keypress dispatch to a control that
 /// the same frame then declined to draw.
 pub fn slot(ps: &plx_media::route::PlaybackSession, meta: plx_data::metadata::MetadataView<'_>) -> ControlSlot {
-    slot_with_preferences(ps, meta, crate::skip_policy::MarkerPrefsView::default())
+    slot_with_preferences(ps, meta, crate::skip_policy::MarkerPrefsView::default(), RoomAllows::ALL)
 }
 
 pub fn slot_with_preferences(ps: &plx_media::route::PlaybackSession, meta: plx_data::metadata::MetadataView<'_>,
-    prefs: crate::skip_policy::MarkerPrefsView) -> ControlSlot {
-    let has_next = plx_media::route::up_next(ps).is_some();
+    prefs: crate::skip_policy::MarkerPrefsView, room: RoomAllows) -> ControlSlot {
+    let has_next = room.queue && plx_media::route::up_next(ps).is_some();
     let mode = plx_media::route::next_episode_mode();
     // The data layer does not read the player: the playhead is sampled here, once, and handed in.
     let head = plx_data::metadata::Playhead {
@@ -246,8 +263,8 @@ pub fn slot_with_preferences(ps: &plx_media::route::PlaybackSession, meta: plx_d
             .then(|| meta.synthesized_tail_marker(head, has_next))
             .flatten()
     });
-    let slot = slot_for_preferences(m, real.is_some(), has_next, mode, prefs);
-    if slot.is_discs() { ControlSlot::Discs(Controls::now(ps)) } else { slot }
+    let slot = room.slot(slot_for_preferences(m, real.is_some(), has_next, mode, prefs));
+    if slot.is_discs() { ControlSlot::Discs(Controls::now(ps, room)) } else { slot }
 }
 
 /// New modes apply only to genuine server markers and a fresh matching viewer grant.
@@ -590,6 +607,11 @@ impl FailureReadout {
             use plx_os::tv::native_video::State;
             match repair_status {
                 State::Idle => {}
+                State::Unavailable => {
+                    // Platform has no repair hook (e.g. Store build or non-webOS): keep the
+                    // factual sandbox readout and omit the Homebrew/root repair note.
+                    e.detail = std::borrow::Cow::Borrowed("");
+                }
                 State::Running => {
                     e.readout = plx_os::i18n::msg::widgets_repair_running();
                     e.detail = plx_os::i18n::msg::widgets_repair_wait().into();

@@ -377,7 +377,10 @@ pub(super) const INVALID: &[super::lint::testing::InvalidCase] = &[
         edits: &[(r#""inset": 13,"#, r#""inset": 143,"#)],
         langs: &[],
         skew: 0.0,
-        also: &[("HUD-E1303", "/layout/block/0/cells/1/segment/items/4")],
+        also: &[
+            ("HUD-E1201", "/layout/block/0/cells/1/segment/items/2"),
+            ("HUD-E1303", "/layout/block/0/cells/1/segment/items/4"),
+        ],
     },
     // the same lift with the row's gap opened to 440: Subtitles' anchor then runs from x 752 to CTRL_RIGHT, so
     // the Start side (628 px of room) and the End side (none) both fail to hold the 650-wide panel, and the
@@ -395,6 +398,7 @@ pub(super) const INVALID: &[super::lint::testing::InvalidCase] = &[
         langs: &[],
         skew: 0.0,
         also: &[
+            ("HUD-E1201", "/layout/block/0/cells/1/segment/items/2"),
             ("HUD-E1303", "/layout/block/0/cells/1/segment/items/3"),
             ("HUD-E1303", "/layout/block/0/cells/1/segment/items/4"),
             ("HUD-E0601", "/layout/block/0/cells/0/vstack/cells/0/text"),
@@ -447,7 +451,7 @@ pub(super) const INVALID: &[super::lint::testing::InvalidCase] = &[
         ],
         langs: &[],
         skew: 0.0,
-        also: &[],
+        also: &[("HUD-E1201", "/layout/block/0/cells/0/playbar")],
     },
 ];
 

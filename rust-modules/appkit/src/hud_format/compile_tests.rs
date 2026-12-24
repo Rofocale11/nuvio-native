@@ -130,8 +130,7 @@ fn frozen_base() -> HudGeometry {
         tab_row: Rect::new(96.0, 949.0, 0.0, 64.0),
         title: Rect::new(96.0, 768.0, 0.0, 0.0),
         tabs: [None; 3],
-        // Fork Nuvio: the corrected classic numbers (lift 285, four rises, full-frame bottom).
-        band: HudBand { ceil_y: 780.0, controls_top_y: 792.0, lift: 285.0, rise: [0.0; 4], viewport_bottom: 1080.0 },
+        band: HudBand { ceil_y: 780.0, controls_top_y: 792.0, lift: 285.0, rise: [0.0; plx_plex::plex::session::SubtitlePosition::SLOTS], viewport_bottom: plx_ui::consts::SCR_H },
         open_height: 0.0,
     }
 }

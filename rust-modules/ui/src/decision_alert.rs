@@ -207,6 +207,7 @@ pub struct DecisionAlert {
     /// [`Tone::Destructive`], so every alert built before this field existed looks exactly as it
     /// did.
     tone: Tone,
+    last_is_note: bool,
     /// The panel's material: the page under the alert, latched ONCE per open from the framebuffer
     /// at the head of [`draw_scrim`](Self::draw_scrim), before the alert's own dim touches it —
     /// the same field `containers::modal::ModalUnderlay` latches for a surface, owned here because
@@ -235,6 +236,7 @@ impl DecisionAlert {
             scroll_target: 0.0,
             answers: Answers::Two,
             tone: Tone::Destructive,
+            last_is_note: false,
             field: crate::underlay::UnderlayField::new(),
         }
     }
@@ -242,6 +244,12 @@ impl DecisionAlert {
     /// what the alert is FOR, not something that changes frame to frame.
     pub fn set_tone(&mut self, tone: Tone) {
         self.tone = tone;
+    }
+    pub fn set_last_is_note(&mut self, note: bool) {
+        self.last_is_note = note;
+    }
+    pub fn last_is_note(&self) -> bool {
+        self.last_is_note
     }
     pub fn is_open(&self) -> bool {
         self.pop.is_open()
@@ -270,6 +278,15 @@ impl DecisionAlert {
         body: &'static str,
     ) {
         self.open_card(question, vec![Cow::Borrowed(body)], Answers::Two);
+    }
+    /// Same as [`open_with_body`](Self::open_with_body) when the static question is already a
+    /// `&'static str` (e.g. a localized catalog entry).
+    pub fn open_with_body_str(&mut self, question: &'static str, body: &'static str) {
+        self.question = question;
+        self.body.clear();
+        self.body.push(Cow::Borrowed(body));
+        self.answers = Answers::Two;
+        self.open_inner();
     }
     /// Open as a CARD: a title, any number of body paragraphs (each wrapped on its own, stacked
     /// [`PARA_GAP`] apart) and one or two answers. Focus starts on the cancel slot like every open;
@@ -362,6 +379,18 @@ impl DecisionAlert {
             .h(theme::alert::TEXT_ALIGN)
             .break_long_words()
     }
+    pub fn note_view(text: &str) -> TextView<'_> {
+        TextView::new(text, theme::size::BODY, theme::TEXT_SECONDARY)
+            .h(theme::alert::TEXT_ALIGN)
+            .break_long_words()
+    }
+    fn paragraph_view<'a>(&self, index: usize, text: &'a str) -> TextView<'a> {
+        if self.last_is_note && index + 1 == self.body.len() {
+            Self::note_view(text)
+        } else {
+            Self::body_view(text)
+        }
+    }
     pub fn question_view(text: &str) -> TextView<'_> {
         TextView::new(text, theme::size::TITLE, theme::TEXT_PRIMARY)
             .bold()
@@ -407,23 +436,36 @@ impl DecisionAlert {
         );
     }
     pub fn draw_scrim<H: plx_machine::machine::Host>(&mut self, f: &mut crate::screen::DrawFrame<'_, '_, H>) {
-        let nav = f.route_navigation();
-        if self.visible() {
-            // Live over the frozen host — and the first `live` of a frame is what takes the
-            // snapshot, before this scrim lands on it. See `popover::host::live`.
-            let _live = crate::popover::host::live();
-            // The panel's field, from the page as it stands before the dim below touches it —
-            // idempotent once latched; until the read lands, and on a refusal (the video plane),
-            // the flat sheet.
-            if f.is_visible_pass() && self.field.latch_from_frame(
+        if self.draw_scrim_with(f.route_navigation(), f.is_visible_pass()) {
+            f.request_frame();
+        }
+    }
+    /// Host-agnostic scrim pass for screens outside `Screen<H>` (e.g. `ExtensionScreen`). Returns
+    /// `true` when the caller should request another frame so the latched underlay can settle.
+    pub fn draw_scrim_with(
+        &mut self,
+        nav: crate::screen::NavPresentation,
+        is_visible_pass: bool,
+    ) -> bool {
+        if !self.visible() {
+            return false;
+        }
+        // Live over the frozen host — and the first `live` of a frame is what takes the
+        // snapshot, before this scrim lands on it. See `popover::host::live`.
+        let _live = crate::popover::host::live();
+        // The panel's field, from the page as it stands before the dim below touches it —
+        // idempotent once latched; until the read lands, and on a refusal (the video plane),
+        // the flat sheet.
+        let need_frame = is_visible_pass
+            && self.field.latch_from_frame(
                 crate::underlay::Grade::Dim,
                 crate::popover::host::page_tex(),
-            ) == crate::underlay::FrameLatch::Pending { f.request_frame(); }
-            // The DECISION role's weight, as the flat ink (`Popover::scrim`): this alert is a
-            // `Popover` drawn from inside its page (consent, and the player's repair alert over the
-            // video plane), not a `ModalStack` surface, so its DIM has no container field to inherit.
-            self.pop.scrim(theme::underlay::DIM_DECISION, nav);
-        }
+            ) == crate::underlay::FrameLatch::Pending;
+        // The DECISION role's weight, as the flat ink (`Popover::scrim`): this alert is a
+        // `Popover` drawn from inside its page (consent, and the player's repair alert over the
+        // video plane), not a `ModalStack` surface, so its DIM has no container field to inherit.
+        self.pop.scrim(theme::underlay::DIM_DECISION, nav);
+        need_frame
     }
     pub fn draw<K: Copy>(
         &mut self,
@@ -447,8 +489,8 @@ impl DecisionAlert {
             let text_painter = p.translate(0.0, -scroll);
             Self::question_view(self.question).with_measure(measure).draw(text_painter, l.question);
             let mut paras = VFlow::new(l.body.y, PARA_GAP);
-            for para in &self.body {
-                let view = Self::body_view(para).with_measure(measure);
+            for (index, para) in self.body.iter().enumerate() {
+                let view = self.paragraph_view(index, para).with_measure(measure);
                 let h = view.measure_h(BODY_W);
                 if let Some(at) = paras.push(HItem::new(h)) {
                     view.draw(text_painter, Rect::new(l.body.x, at.y, l.body.w, at.h));
@@ -862,6 +904,30 @@ mod tests {
     }
 
     /// Paragraphs stack [`PARA_GAP`] apart, and none is the no-body geometry.
+    #[test]
+    fn a_note_is_the_last_paragraph_at_the_body_size_in_the_secondary_ink() {
+        let draw = |note: bool| {
+            let mut alert = DecisionAlert::new();
+            alert.set_last_is_note(note);
+            alert.open_card(c"Question", vec![Cow::Borrowed("First"), Cow::Borrowed("Second"), Cow::Borrowed("Note")], Answers::Two);
+            alert.update(5.0);
+            let runs = crate::record_walk(|| crate::draw_census::capture_runs(|| {
+                alert.draw(c"No", c"Yes", &crate::fixture::FixtureMeasure, crate::screen::NavPresentation::default(),
+                    plx_machine::machine::PressRead::<u32>::default());
+            }));
+            (runs, alert.frames(&crate::fixture::FixtureMeasure))
+        };
+        let (plain, plain_frames) = draw(false);
+        let (noted, noted_frames) = draw(true);
+        let ink = |runs: &[crate::draw_census::Run], text: &str| runs.iter().find(|run| run.text == text).map(|run| (run.size, run.ink));
+        for text in ["First", "Second"] {
+            assert_eq!(ink(&noted, text), Some((theme::size::BODY, theme::TEXT_READING)), "{text}");
+        }
+        assert_eq!(ink(&plain, "Note"), Some((theme::size::BODY, theme::TEXT_READING)));
+        assert_eq!(ink(&noted, "Note"), Some((theme::size::BODY, theme::TEXT_SECONDARY)), "one size, the ink alone sets the note apart");
+        assert_eq!(plain_frames, noted_frames, "a note moves nothing");
+    }
+
     #[test]
     fn paragraphs_stack_one_rung_apart() {
         assert_eq!(body_h(&[]), 0.0);

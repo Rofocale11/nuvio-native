@@ -16,8 +16,11 @@
 //! `session::install_or_drop_after_write`).
 #![allow(dead_code)]
 
+mod catalog_ids;
 mod client;
 mod media_delete;
+pub use catalog_ids::CatalogIds;
+pub use title_copies::{FoundBy, TitleCopies, TitleIdentity, TitleQuery, TITLE_FALLBACK_CHECKS, TITLE_SEARCH_LIMIT};
 pub use media_delete::DeleteResult;
 // WHICH client a slot holds, as a value a step is handed instead of reading the registry itself.
 mod client_keys;
@@ -47,6 +50,8 @@ pub mod subtitles;
 /// The PMS server-sent-event notification feed: the SSE parser, the lenient `playing` models and
 /// the one-connection client. `docs/pms-api.md` §9; the data layer decides when to connect.
 pub mod notify;
+/// Outbound PMS Companion `/player/proxy/poll`, `/player/proxy/response`, and `/player/proxy/timeline` transport.
+pub mod companion_proxy;
 /// The one client-side hub-title override rule (issue #12): shared by Home's whole-catalog merge
 /// (`crate::pms`) and a library's own `/hubs/sections/{id}` shelves (`crate::browse::section_hubs`)
 /// so neither reimplements or drifts from the other's id table.
@@ -56,6 +61,7 @@ pub const SIDECAR_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Theme music MP3 fetches are bounded before transport allocation and decoding.
 pub const THEME_MAX_BYTES: usize = 16 * 1024 * 1024;
 mod timeline;
+mod title_copies;
 mod queue_window;
 mod transcoder;
 
@@ -116,6 +122,8 @@ pub mod retry;
 // The re-exports are the public surface the call sites import.
 pub use hubs::{is_pageable_hub_key, SearchKind};
 pub use paging::PageReq;
+pub use account::companion_pubsub_url;
+pub use session::{companion_device_registration_credentials, companion_pubsub_credentials};
 pub use client::ArtFetch;
 pub use client::JsonDeadlineOutcome;
 // The one percent-encoder (RFC 3986 unreserved passthrough) — see its doc.

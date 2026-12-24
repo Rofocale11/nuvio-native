@@ -28,7 +28,6 @@ fn loaded(rig: &mut Rig) -> bool {
     rig.pa.engine().is_some_and(|eng| eng.stage >= Stage::Playing)
 }
 
-
 fn a_pause_during_the_first_load_primes_one_frame_and_ends_paused(mut rig: Rig, what: &str) {
     assert_eq!(rig.pa.backend_snapshot().phase, Phase::Starting,
         "{what}: PRECONDITION: the common runner is starting the first play");

@@ -176,8 +176,8 @@ fn not_held() -> [(SettingsPage, &'static str); 2] {
     ]
 }
 
-const PICKERS: [PickerKind; 23] = [
-    PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor, PickerKind::HdrOverlay,
+const PICKERS: [PickerKind; 20] = [
+    PickerKind::Quality, PickerKind::DirectPlay, PickerKind::HdrOverlay,
     PickerKind::NextEpisode, PickerKind::SkipInterval, PickerKind::DeckPress, PickerKind::AudioLanguage, PickerKind::SubtitleMode,
     PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles, PickerKind::AutomaticForcedSubtitles, PickerKind::UiResolution, PickerKind::InstantDpadSeeking, PickerKind::UriEngine,
     PickerKind::ReceiverAudio, PickerKind::DolbyVision, PickerKind::DetailAutoplay, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::RemoteControl,

@@ -60,10 +60,10 @@ use super::probe::Location;
 mod playback_options;
 pub use playback_options::{AudioConversion, DetailAutoplay, DolbyVisionMode, InstantDpadSeeking, MarkerSkipMode, ReceiverAudio, RemoteControl, UriEngine}; // Fork Nuvio: AudioConversion added for the fork's audio-conversion setting
 
-pub use prefs::{AudioConversionPref, IntroSkipPref, CreditsSkipPref, DetailAutoplayPref, DolbyVisionModePref, InstantDpadSeekingPref, ReceiverAudioPref, RemoteControlPref, UriEnginePref, HoldHintTaughtPref, effective, effective_hud, normalize_server_catalog, own_prefs, persist_profile_grants, persist_profile_hud, persist_profile_pref, persist_profile_server_catalog, put_own, stored_marker_grants, stored_server_catalog, stored_effective, stored_effective_hud, tenure, CachedSection, CachedServerCatalog, HudSelectionPref, AudioEnhancementsPref, AutomaticForcedSubtitlesPref, // Fork Nuvio: AudioConversionPref added for the fork's audio-conversion setting
+pub use prefs::{AudioConversionPref, IntroSkipPref, CreditsSkipPref, DetailAutoplayPref, DolbyVisionModePref, InstantDpadSeekingPref, ReceiverAudioPref, RemoteControlPref, UriEnginePref, HoldHintTaughtPref, effective, effective_hud, normalize_server_catalog, own_prefs, persist_profile_grants, persist_profile_hud, persist_profile_pref, persist_profile_server_catalog, persist_profile_watch_party_notice, put_own, stored_marker_grants, stored_server_catalog, stored_watch_party_notice, stored_effective, stored_effective_hud, tenure, CachedSection, CachedServerCatalog, HudSelectionPref, AudioEnhancementsPref, AutomaticForcedSubtitlesPref, // Fork Nuvio: AudioConversionPref added for the fork's audio-conversion setting
     DeckPressPref, DirectPlayModePref, HdrOverlayBrightnessPref, NextEpisodeModePref, Preferences, ProfilePrefs, ProfilePrefsPref,
     ProfilePrefsRecord, ProfileSetting, ProfileWrite, QualityPref, Row, Setting, SkipIntervalPref,
-    SubtitlePositionPref, SubtitleSizePref, SubtitleTonePref, TrailerAutoplayPref, HudEndTimePref, UiResolutionPref, UnderPostersPref};
+    SubtitleBackgroundPref, SubtitleEdgePref, SubtitleFontPref, SubtitlePositionPref, SubtitleSizePref, SubtitleTonePref, TrailerAutoplayPref, HudEndTimePref, UiResolutionPref, UnderPostersPref};
 use prefs::ProfileMemory;
 use plx_os::tv::authority::{authority as storage_authority, Authority};
 use serde::de::DeserializeOwned;
@@ -1072,33 +1072,154 @@ impl SubtitleTone {
     }
 }
 
-/// The persisted subtitle text sizes, smallest first — one per PROFILE, like [`SubtitleTone`]: a
-/// legible caption size is as much about the viewer's eyes as the panel and the couch distance, and
-/// two people on one couch differ. A profile that has not picked reads the install's older key.
-/// Absence is `Medium`, which is the caption face every build before this
-/// preference drew (`appkit::player_hud`'s hardcoded `sz = 36`). Spelling on disk is explicit, like
-/// every other persisted ladder here.
+/// The persisted typeface of the client-rendered text subtitles — one per PROFILE, like
+/// [`SubtitleTone`]. The synthesized text-subtitle style names it (`media::player::text_style`'s
+/// `FontFace` holds each face's family, file and metrics); authored ASS/SSA keeps its own fonts and
+/// picture subtitles have none. Absence is `Inter`, the face every build before this preference
+/// drew. `LgDisplay` is the television's own system typeface, read from the set's font directory
+/// rather than shipped; a set without it draws Inter. `Arimo` (Arial's metrics, the classic subtitle
+/// look) is the one face the package ships for this, covering Latin, Greek, Cyrillic and Hebrew. A
+/// letter a face lacks is drawn in Inter or the Noto faces. Spelling on disk is explicit, like every
+/// other persisted ladder here.
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubtitleSize {
-    #[serde(rename = "small")]
-    Small,
+pub enum SubtitleFont {
     #[default]
-    #[serde(rename = "medium")]
-    Medium,
-    #[serde(rename = "large")]
-    Large,
-    #[serde(rename = "extra_large")]
-    ExtraLarge,
+    #[serde(rename = "inter")]
+    Inter,
+    #[serde(rename = "lg_display")]
+    LgDisplay,
+    #[serde(rename = "arimo")]
+    Arimo,
+}
+
+impl SubtitleFont {
+    /// Every face, in the order the subtitle style page's Font row steps through them.
+    pub const LADDER: [SubtitleFont; 3] = [SubtitleFont::Inter, SubtitleFont::LgDisplay, SubtitleFont::Arimo];
+
+    /// An in-memory index back to a face (the live cell packs it): out of range is `Inter`, never a
+    /// neighbouring face, for the reason [`SubtitleTone::from_index`] gives.
+    pub fn from_index(i: u8) -> SubtitleFont {
+        Self::LADDER.get(i as usize).copied().unwrap_or_default()
+    }
+
+    pub fn index(self) -> u8 {
+        Self::LADDER.iter().position(|&f| f == self).unwrap_or(0) as u8
+    }
+}
+
+/// The persisted edge around the letters of the client-rendered text subtitles — one per PROFILE,
+/// like [`SubtitleTone`]. The synthesized text-subtitle style carries it (`media::player::text_style`'s
+/// `CaptionEdges` turns it into the style's `Outline`, `Shadow` and their colours); authored ASS/SSA
+/// keeps its own edges and picture subtitles have none. Absence is `Outline`, the thin dark outline
+/// every build before this preference drew. Under a [`SubtitleBackground`] box the box's padding takes
+/// libass's shadow, so `DropShadow` draws no shadow there and `OutlineShadow` draws the outline alone.
+/// Spelling on disk is explicit, like every other persisted ladder here.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtitleEdge {
+    #[serde(rename = "none")]
+    None,
+    #[default]
+    #[serde(rename = "outline")]
+    Outline,
+    #[serde(rename = "thick_outline")]
+    ThickOutline,
+    #[serde(rename = "drop_shadow")]
+    DropShadow,
+    #[serde(rename = "outline_shadow")]
+    OutlineShadow,
+}
+
+impl SubtitleEdge {
+    /// Every edge, in the order the subtitle style page's Edge row steps through them.
+    pub const LADDER: [SubtitleEdge; 5] =
+        [SubtitleEdge::None, SubtitleEdge::Outline, SubtitleEdge::ThickOutline, SubtitleEdge::DropShadow, SubtitleEdge::OutlineShadow];
+
+    /// An in-memory index back to an edge (the live cell packs it): out of range is `Outline`, never a
+    /// neighbouring edge, for the reason [`SubtitleTone::from_index`] gives.
+    pub fn from_index(i: u8) -> SubtitleEdge {
+        Self::LADDER.get(i as usize).copied().unwrap_or_default()
+    }
+
+    pub fn index(self) -> u8 {
+        Self::LADDER.iter().position(|&e| e == self).unwrap_or(1) as u8
+    }
+}
+
+/// The persisted box behind the client-rendered text subtitles — one per PROFILE, like
+/// [`SubtitleTone`]: one black box behind each whole cue (libass's `BorderStyle=4`, so a two-line cue
+/// has one box, not two), translucent or solid. Authored ASS/SSA keeps its own look and picture
+/// subtitles have none. Absence is `Off`, no box, which is what every build before this preference
+/// drew. Spelling on disk is explicit.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubtitleBackground {
+    #[default]
+    #[serde(rename = "off")]
+    Off,
+    #[serde(rename = "translucent")]
+    Translucent,
+    #[serde(rename = "solid")]
+    Solid,
+}
+
+impl SubtitleBackground {
+    /// Every background, in the order the subtitle style page's Background row steps through them.
+    pub const LADDER: [SubtitleBackground; 3] = [SubtitleBackground::Off, SubtitleBackground::Translucent, SubtitleBackground::Solid];
+
+    /// An in-memory index back to a background (the live cell packs it): out of range is `Off`, never a
+    /// neighbouring box, for the reason [`SubtitleTone::from_index`] gives.
+    pub fn from_index(i: u8) -> SubtitleBackground {
+        Self::LADDER.get(i as usize).copied().unwrap_or_default()
+    }
+
+    pub fn index(self) -> u8 {
+        Self::LADDER.iter().position(|&b| b == self).unwrap_or(0) as u8
+    }
+}
+
+/// The persisted subtitle text size: the caption face's em in px of the 1920x1080 canvas (the size a
+/// font is set at), one per PROFILE, like [`SubtitleTone`]: a legible caption size is as much about
+/// the viewer's eyes as the panel and the couch distance, and two people on one couch differ. A
+/// profile that has not picked reads the install's older key. Absence is [`Self::Medium`], 36 px,
+/// the caption face every build before this preference drew (`appkit::player_hud`'s hardcoded
+/// `sz = 36`). A face other than Inter is set so its capitals stand as tall as Inter's at this size
+/// (`media::player::text_style::font_size_for`), so a size reads the same in every font.
+///
+/// The subtitle style page offers every [`Self::STEP_PX`] from [`Self::MIN_PX`] to [`Self::MAX_PX`];
+/// the player's Style menu offers the five named sizes. The named sizes keep their spelling on disk
+/// (`"small"` ... `"huge"`), so a pick of one of them reads back the same on an older build; any other
+/// size is written as its px, which an older build reads as Medium (the field is parsed softly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SubtitleSize(u16);
+
+impl Default for SubtitleSize {
+    fn default() -> Self {
+        Self::Medium
+    }
+}
+
+#[allow(non_upper_case_globals)]
+impl SubtitleSize {
+    /// The five named sizes earlier builds offered, in px: the scales those builds drew them at
+    /// (0.78, 1, 1.25, 1.5 and 1.8 of the 36 px face) to the nearest px. Stored values keep their names.
+    pub const Small: SubtitleSize = SubtitleSize(28);
+    pub const Medium: SubtitleSize = SubtitleSize(36);
+    pub const Large: SubtitleSize = SubtitleSize(45);
+    pub const ExtraLarge: SubtitleSize = SubtitleSize(54);
     /// Added on top of the ladder rather than by moving the other rungs up, so no saved pick
     /// changes size. A build from before it reads `"huge"` as a value it cannot parse: the
     /// per-profile field falls back to the install's older value and the install key to `Medium`
     /// (both are parsed softly), never a failed load.
-    #[serde(rename = "huge")]
-    Huge,
-}
+    pub const Huge: SubtitleSize = SubtitleSize(65);
 
-impl SubtitleSize {
-    /// Every rung, smallest first — the order the picker lists them in.
+    /// The smallest and largest size the style page offers (half and twice Medium), in px.
+    pub const MIN_PX: u16 = 18;
+    pub const MAX_PX: u16 = 72;
+    /// One Left/Right step of the style page: the even px between the ends (a named size between two,
+    /// 45 or 65, steps to its neighbour in the step's direction).
+    pub const STEP_PX: u16 = 2;
+
+    /// The named sizes, smallest first. Any other px in range is a size set on Settings' subtitle
+    /// style page.
     pub const LADDER: [SubtitleSize; 5] = [
         SubtitleSize::Small,
         SubtitleSize::Medium,
@@ -1107,63 +1228,241 @@ impl SubtitleSize {
         SubtitleSize::Huge,
     ];
 
-    /// An in-memory index back to a rung — out of range is `Medium`, never a neighbouring rung,
-    /// for the reason [`SubtitleTone::from_index`] gives: the ladder can grow or shrink.
+    /// The size `px`, clamped to [`Self::MIN_PX`]..=[`Self::MAX_PX`].
+    pub const fn from_px(px: u16) -> SubtitleSize {
+        let px = if px < Self::MIN_PX { Self::MIN_PX } else if px > Self::MAX_PX { Self::MAX_PX } else { px };
+        SubtitleSize(px)
+    }
+
+    /// The face's em, in px of the 1920x1080 canvas.
+    pub const fn px(self) -> u16 {
+        self.0
+    }
+
+    /// The size `steps` [`Self::STEP_PX`] rungs larger (smaller, for a negative count), clamped. The
+    /// rungs are the even px, so a named size between two lands on the nearer one in the step's
+    /// direction (45 up is 46, down 44).
+    pub fn stepped(self, steps: i32) -> SubtitleSize {
+        let (px, step) = (self.0 as i32, Self::STEP_PX as i32);
+        let rung = match steps.signum() {
+            1 => px.div_euclid(step),
+            -1 => (px + step - 1).div_euclid(step),
+            _ => return self,
+        };
+        Self::from_px(((rung + steps) * step).clamp(0, u16::MAX as i32) as u16)
+    }
+
+    /// Whether this is one of the five named sizes, the ones the player's Style menu lists.
+    pub fn is_named(self) -> bool {
+        Self::LADDER.contains(&self)
+    }
+
+    /// An in-memory index back to a named size — out of range is `Medium`, never a neighbouring
+    /// rung, for the reason [`SubtitleTone::from_index`] gives: the ladder can grow or shrink.
     pub fn from_index(i: u8) -> SubtitleSize {
         Self::LADDER.get(i as usize).copied().unwrap_or(SubtitleSize::Medium)
     }
 
+    /// The named size's index on [`Self::LADDER`]; any other size reads as Medium's.
     pub fn index(self) -> u8 {
         Self::LADDER.iter().position(|&s| s == self).unwrap_or(1) as u8
     }
+
+    /// The on-disk spelling of the named sizes, which older builds parse.
+    fn legacy_name(self) -> Option<&'static str> {
+        match self {
+            Self::Small => Some("small"),
+            Self::Medium => Some("medium"),
+            Self::Large => Some("large"),
+            Self::ExtraLarge => Some("extra_large"),
+            Self::Huge => Some("huge"),
+            _ => None,
+        }
+    }
 }
 
-/// The persisted subtitle vertical placements (Auto first in the picker, then lowest first —
-/// see [`SubtitlePosition::LADDER`]) — one per profile, like [`SubtitleTone`].
-/// Absence is `Low`, which is where every build before this preference drew the caption
-/// (`media::player::text_style`'s fixed `SUB_BASE_Y` baseline, lifted to the HUD's `HudBand` ceiling). Only the plain-text caption draw
-/// moves with this; image (PGS/VobSub) captions and native ASS/SSA keep their own placement
-/// (`docs/ass-subtitles.md`).
-#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubtitlePosition {
-    #[default]
-    #[serde(rename = "low")]
-    Low,
-    #[serde(rename = "middle")]
-    Middle,
-    #[serde(rename = "high")]
-    High,
-    // Fork Nuvio: Auto is appended after High rather than inserted, so every stored
-    // "low"/"middle"/"high" pick keeps its rung and an older build reads "auto" as
-    // unparseable (soft fallback to Low), never as a neighbouring preset.
-    #[serde(rename = "auto")]
-    Auto,
+/// A named size keeps its spelling (`"small"` ... `"huge"`), so a pick of one of them reads back the
+/// same on an older build; any other size is written as its px, which an older build reads as
+/// Medium (the field is parsed softly).
+impl Serialize for SubtitleSize {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.legacy_name() {
+            Some(name) => s.serialize_str(name),
+            None => s.serialize_u16(self.0),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SubtitleSize {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Name(String),
+            Px(u64),
+        }
+        match Wire::deserialize(d)? {
+            Wire::Name(name) => match name.as_str() {
+                "small" => Ok(Self::Small),
+                "medium" => Ok(Self::Medium),
+                "large" => Ok(Self::Large),
+                "extra_large" => Ok(Self::ExtraLarge),
+                "huge" => Ok(Self::Huge),
+                _ => Err(serde::de::Error::unknown_variant(&name, &["small", "medium", "large", "extra_large", "huge"])),
+            },
+            // Outside the range is not a size this build drew: refused, so the soft parse reads the
+            // field's fallback rather than a clamp to an end of the range.
+            Wire::Px(px) if (Self::MIN_PX as u64..=Self::MAX_PX as u64).contains(&px) => Ok(Self(px as u16)),
+            Wire::Px(px) => Err(serde::de::Error::custom(format!("subtitle size {px} px is outside 18-72"))),
+        }
+    }
+}
+
+/// The persisted subtitle vertical placement: the gap, in logical px of the 1920x1080 canvas,
+/// between the bottom of the screen and the bottom of the caption block — one per profile, like
+/// [`SubtitleTone`]. The subtitle style page offers every [`Self::STEP_PX`] from [`Self::MIN_PX`] to
+/// [`Self::MAX_PX`], so a caption can sit below the old Low rung, right at the frame's bottom edge,
+/// as well as anywhere above it. Absence is [`Self::LOW`] (100 px), where every build before this
+/// preference drew the caption (`media::player::text_style`'s fixed `SUB_BASE_Y` baseline,
+/// lifted to the HUD's `HudBand` ceiling). The three rungs older builds offered keep their spelling on disk (`"low"`,
+/// `"middle"`, `"high"`), so a pick of one of them reads back the same on an older build; any other
+/// gap is written as its number of px, which an older build reads as Low (the field is parsed
+/// softly). Only the plain-text caption draw moves with this; image (PGS/VobSub) captions and
+/// native ASS/SSA keep their own placement (`docs/ass-subtitles.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SubtitlePosition(u16);
+
+impl Default for SubtitlePosition {
+    fn default() -> Self {
+        Self::LOW
+    }
 }
 
 impl SubtitlePosition {
-    /// Every rung in picker order: Auto first, then the fixed presets lowest first.
-    pub const LADDER: [SubtitlePosition; 4] = [
-        // Fork Nuvio: Auto heads the picker (owner's order on the TV); the presets follow
-        // lowest-first as ever. Safe to reorder because nothing persists by index — serde
-        // names are per-variant, `index()`/`from_index()` only translate within a run, and
-        // every positional consumer (the band's rise array, the generation) derives its
-        // order from this same LADDER.
-        SubtitlePosition::Auto,
-        SubtitlePosition::Low,
-        SubtitlePosition::Middle,
-        SubtitlePosition::High,
-    ];
+    /// The lowest gap the subtitle style page offers: the caption's last line box ends this far above the
+    /// bottom of the screen.
+    pub const MIN_PX: u16 = 10;
+    /// The highest gap the subtitle style page offers: the old High rung.
+    pub const MAX_PX: u16 = 420;
+    /// The distance between two neighbouring rungs.
+    pub const STEP_PX: u16 = 5;
 
-    /// An in-memory index back to a rung — out of range is `Low`, never a neighbouring rung, for
-    /// the reason [`SubtitleTone::from_index`] gives: the ladder can grow or shrink.
-    pub fn from_index(i: u8) -> SubtitlePosition {
-        Self::LADDER.get(i as usize).copied().unwrap_or(SubtitlePosition::Low)
+    /// The three fixed rungs, at the fork's lowered panel-tested gaps: Low hugs the bottom
+    /// edge at 15 px, Middle 120 px above it, High 240 px above it.
+    pub const LOW: SubtitlePosition = SubtitlePosition(15);
+    pub const MIDDLE: SubtitlePosition = SubtitlePosition(135);
+    pub const HIGH: SubtitlePosition = SubtitlePosition(255);
+    /// Fork Nuvio: Auto sits above the picture's bottom edge regardless of letterbox bars. It is
+    /// kept as a sentinel because the numeric ladder is the fixed px gap.
+    pub const AUTO: SubtitlePosition = SubtitlePosition(u16::MAX);
+    /// Fork Nuvio: Auto first, then the named fixed rungs, as the player's Style > Position picker.
+    pub const PRESETS: [SubtitlePosition; 4] = [Self::AUTO, Self::LOW, Self::MIDDLE, Self::HIGH];
+
+    /// Fork Nuvio: whether this is the letterbox-aware Auto pick.
+    pub const fn is_auto(self) -> bool {
+        self.0 == u16::MAX
     }
 
-    pub fn index(self) -> u8 {
-        // Fork Nuvio: the fallback is Low's rung (1), not 0 — Auto took index 0 in the reorder
-        // above, and an unreachable fallback must still never name Auto by accident.
-        Self::LADDER.iter().position(|&p| p == self).unwrap_or(1) as u8
+    /// The rung `steps` [`Self::STEP_PX`] above this one (below, for a negative count), clamped to
+    /// the ladder. Fork Nuvio: Auto heads the list, before the lowest px rung.
+    pub fn stepped(self, steps: i32) -> SubtitlePosition {
+        if self.is_auto() {
+            return if steps > 0 { Self::LADDER[0] } else { Self::AUTO };
+        }
+        if self == Self::LADDER[0] && steps < 0 {
+            return Self::AUTO;
+        }
+        let px = self.0 as i32 + steps * Self::STEP_PX as i32;
+        Self::from_gap_px(px.max(0) as u32)
+    }
+
+    /// How many rungs the ladder has.
+    pub const RUNGS: usize = ((Self::MAX_PX - Self::MIN_PX) / Self::STEP_PX + 1) as usize;
+    /// Fork Nuvio: one extra slot after the numeric rungs for Auto's rise spring.
+    pub const SLOTS: usize = Self::RUNGS + 1;
+
+    /// Fork Nuvio: the rise-spring slot of this pick, Auto after the numeric ladder.
+    pub const fn slot(self) -> usize {
+        if self.is_auto() { Self::RUNGS } else { ((self.0 - Self::MIN_PX) / Self::STEP_PX) as usize }
+    }
+
+    /// Every rung, lowest first — the order the subtitle style page steps through them.
+    pub const LADDER: [SubtitlePosition; Self::RUNGS] = {
+        let mut ladder = [SubtitlePosition(Self::MIN_PX); Self::RUNGS];
+        let mut i = 0;
+        while i < Self::RUNGS {
+            ladder[i] = SubtitlePosition(Self::MIN_PX + i as u16 * Self::STEP_PX);
+            i += 1;
+        }
+        ladder
+    };
+
+    /// The rung nearest `px`, clamped to the ladder: a stored gap this build does not offer reads
+    /// as its closest neighbour, never as an off-ladder value.
+    pub fn from_gap_px(px: u32) -> SubtitlePosition {
+        let px = px.clamp(Self::MIN_PX as u32, Self::MAX_PX as u32);
+        let step = Self::STEP_PX as u32;
+        let rung = (px - Self::MIN_PX as u32 + step / 2) / step;
+        Self::LADDER[(rung as usize).min(Self::RUNGS - 1)]
+    }
+
+    /// The gap under the caption block, in logical px. Auto has no fixed gap.
+    pub const fn gap_px(self) -> u16 {
+        if self.is_auto() { 0 } else { self.0 }
+    }
+
+    /// An in-memory index back to a rung — out of range is `LOW`, never a neighbouring rung, for
+    /// the reason [`SubtitleTone::from_index`] gives: the ladder can grow or shrink.
+    pub fn from_index(i: u8) -> SubtitlePosition {
+        Self::LADDER.get(i as usize).copied().unwrap_or(SubtitlePosition::LOW)
+    }
+
+    /// The rung's index on [`Self::LADDER`]. Every numeric value is on the ladder (the field is
+    /// private and every constructor snaps), so this is exact; Auto sits after the last rung.
+    pub const fn index(self) -> u8 {
+        self.slot() as u8
+    }
+
+    /// The on-disk spelling of the named rungs (including the fork's Auto), which older builds
+    /// and this one parse.
+    fn legacy_name(self) -> Option<&'static str> {
+        match self {
+            Self::LOW => Some("low"),
+            Self::MIDDLE => Some("middle"),
+            Self::HIGH => Some("high"),
+            Self::AUTO => Some("auto"),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for SubtitlePosition {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.legacy_name() {
+            Some(name) => s.serialize_str(name),
+            None => s.serialize_u16(self.0),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SubtitlePosition {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Name(String),
+            Px(u64),
+        }
+        match Wire::deserialize(d)? {
+            Wire::Name(name) => match name.as_str() {
+                "low" => Ok(Self::LOW),
+                "middle" => Ok(Self::MIDDLE),
+                "high" => Ok(Self::HIGH),
+                "auto" => Ok(Self::AUTO),
+                _ => Err(serde::de::Error::unknown_variant(&name, &["low", "middle", "high", "auto"])),
+            },
+            Wire::Px(px) => Ok(Self::from_gap_px(px.min(u32::MAX as u64) as u32)),
+        }
     }
 }
 
@@ -2564,8 +2863,10 @@ pub struct UserRef {
     pub thumb: String,
     /// Per-(profile, server) PMS credential. Never send this to plex.tv.
     pub token: String,
-    /// The switched profile's plex.tv credential. Old, damaged, or empty values simply disable
-    /// optional account-service reads until the next successful online switch.
+    /// The switched profile's plex.tv credential. Old, damaged, or empty values disable optional
+    /// account-service reads and — for a selected admin seat, which never falls back to
+    /// [`Session::account_token`] — downgrade background server-roster refreshes to reachability
+    /// probes only until the next successful online switch.
     #[serde(default, deserialize_with = "de_soft_nonempty_string", skip_serializing_if = "Option::is_none")]
     pub plex_tv_token: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
@@ -2910,20 +3211,20 @@ impl Session {
         }
     }
 
-    /// **Is the profile currently watching the one [`Session::account_token`] belongs to?**
+    /// **Does the currently watching profile have the Plex Home `admin` role (or was no Home
+    /// profile ever selected)?**
     ///
-    /// That token is the account OWNER's (the Plex Home admin's). It is written once, by the QR
-    /// sign-in, and a profile switch never replaces it. The switched user's plex.tv credential is
-    /// retained separately on [`UserRef::plex_tv_token`]. Anything asked of plex.tv with the
-    /// session account token is answered ABOUT THE OWNER: every `accessToken` that comes back is the owner's
-    /// per-(user, server) grant, and a restricted profile's answer would have been a shorter list.
-    /// A caller that installs those tokens while somebody else is watching has swapped identities
-    /// under them, which is why this exists as a gate rather than as a display fact.
+    /// This checks Home admin status only; it does **not** prove [`Session::account_token`]
+    /// belongs to the seated profile. `account_token` belongs to whichever plex.tv account signed
+    /// in — which may be a non-managed Plex Home member who later switched to the admin tile —
+    /// and a profile switch never replaces it. Callers choosing a plex.tv credential for a
+    /// selected seat therefore read [`UserRef::plex_tv_token`] (`auth::roster_refresh_credential`)
+    /// rather than treating this predicate as proof of account-holder identity.
     ///
-    /// `true` for the owner with or without Plex Home; `false` for a managed profile — **and false
-    /// when the roster cannot say.** "We cannot prove this is the owner" and "this is the owner"
-    /// must not be one value on a question whose wrong answer is another identity's credentials:
-    /// `home_users` is empty for "never fetched" as well as for "no Plex Home"
+    /// `true` for an unselected single-user session or a seated admin; `false` for a non-admin
+    /// profile — **and false when the roster cannot say.** "We cannot prove this is an admin" and
+    /// "this is an admin" must not be one value on a question whose wrong answer opens admin-only
+    /// mutations: `home_users` is empty for "never fetched" as well as for "no Plex Home"
     /// (see [`Session::account`]), so the two are only told apart by a uuid actually being set.
     pub fn active_profile_is_admin(&self) -> bool {
         if self.user.uuid.is_empty() {
@@ -7060,5 +7361,195 @@ mod screen_input_revision_tests {
         drop(cache);
         assert_eq!(result.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), expected);
         reader.join().unwrap();
+    }
+}
+
+/// Extract the Cloud PubSub credentials `(user_id, client_id, plex_tv_token)` purely from a
+/// [`Session`] snapshot (zero global reads).
+pub fn companion_pubsub_credentials(session: &Session) -> Option<(i64, String, String)> {
+    if session.client_id.is_empty() {
+        return None;
+    }
+    let user_token = session
+        .user
+        .plex_tv_token
+        .as_deref()
+        .filter(|t| !t.is_empty());
+    let admin = session.active_profile_is_admin();
+    let (user_id, token) = if !session.user.uuid.is_empty() {
+        if session.user.id <= 0 {
+            return None;
+        }
+        let token = if let Some(tok) = user_token {
+            tok
+        } else if admin && !session.account_token.is_empty() {
+            session.account_token.as_str()
+        } else {
+            return None;
+        };
+        (session.user.id, token)
+    } else {
+        if !admin {
+            return None;
+        }
+        let mut admins = session.home_users.iter().filter(|u| u.admin && u.id > 0);
+        let admin_row = admins.next()?;
+        if admins.next().is_some() {
+            return None;
+        }
+        let token = if let Some(tok) = user_token {
+            tok
+        } else if !session.account_token.is_empty() {
+            session.account_token.as_str()
+        } else {
+            return None;
+        };
+        (admin_row.id, token)
+    };
+    Some((user_id, session.client_id.clone(), token.to_owned()))
+}
+
+/// Extract `(client_id, plex_tv_token)` for `POST https://plex.tv/devices/{clientId}`
+/// registration purely from a [`Session`] snapshot (zero global reads).
+///
+/// Uses the same seated-user / admin-only token selection discipline as
+/// [`companion_pubsub_credentials`], never falling back to `account_token` for non-admin
+/// managed profiles.
+pub fn companion_device_registration_credentials(session: &Session) -> Option<(String, String)> {
+    if session.client_id.is_empty() {
+        return None;
+    }
+    let user_token = session
+        .user
+        .plex_tv_token
+        .as_deref()
+        .filter(|t| !t.is_empty());
+    let admin = session.active_profile_is_admin();
+    let token = if !session.user.uuid.is_empty() {
+        if session.user.id <= 0 {
+            return None;
+        }
+        if let Some(tok) = user_token {
+            tok
+        } else if admin && !session.account_token.is_empty() {
+            session.account_token.as_str()
+        } else {
+            return None;
+        }
+    } else {
+        if !admin {
+            return None;
+        }
+        let mut admins = session.home_users.iter().filter(|u| u.admin && u.id > 0);
+        let _admin_row = admins.next()?;
+        if admins.next().is_some() {
+            return None;
+        }
+        if let Some(tok) = user_token {
+            tok
+        } else if !session.account_token.is_empty() {
+            session.account_token.as_str()
+        } else {
+            return None;
+        }
+    };
+    Some((session.client_id.clone(), token.to_owned()))
+}
+
+#[cfg(test)]
+mod companion_pubsub_credentials_tests {
+    use super::*;
+
+    fn home_user(id: i64, uuid: &str, admin: bool) -> HomeUserRef {
+        HomeUserRef {
+            id,
+            uuid: uuid.to_owned(),
+            title: uuid.to_owned(),
+            thumb: String::new(),
+            protected: false,
+            admin,
+            extensions: OpaqueExtensions::default(),
+        }
+    }
+
+    #[test]
+    fn seated_admin_uses_user_token_or_account_token_and_non_admin_never_falls_back() {
+        let mut s = Session::default();
+        s.client_id = "cid-1".into();
+        s.account_token = "acct-admin".into();
+        s.home_users = vec![
+            home_user(10, "admin-uuid", true),
+            home_user(20, "kid-uuid", false),
+        ];
+
+        // Seated admin without user.plex_tv_token falls back to account_token.
+        s.user.id = 10;
+        s.user.uuid = "admin-uuid".into();
+        assert_eq!(
+            companion_pubsub_credentials(&s),
+            Some((10, "cid-1".into(), "acct-admin".into()))
+        );
+        assert_eq!(
+            companion_device_registration_credentials(&s),
+            Some(("cid-1".into(), "acct-admin".into()))
+        );
+
+        // Seated non-admin with user.plex_tv_token uses its own token.
+        s.user.id = 20;
+        s.user.uuid = "kid-uuid".into();
+        s.user.plex_tv_token = Some("kid-tv-tok".into());
+        assert_eq!(
+            companion_pubsub_credentials(&s),
+            Some((20, "cid-1".into(), "kid-tv-tok".into()))
+        );
+        assert_eq!(
+            companion_device_registration_credentials(&s),
+            Some(("cid-1".into(), "kid-tv-tok".into()))
+        );
+
+        // Seated non-admin without user.plex_tv_token must NEVER fall back to account_token.
+        s.user.plex_tv_token = None;
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
+
+        // Seated user with uuid set and id == 0 must NEVER fall through to Case B admin row!
+        s.user.id = 0;
+        s.user.uuid = "admin-uuid".into();
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
+    }
+
+    #[test]
+    fn unswitched_boot_selects_unique_positive_admin_and_rejects_ambiguous_or_dev_token() {
+        let mut s = Session::default();
+        s.client_id = "cid-2".into();
+        s.account_token = "acct-owner".into();
+        s.home_users = vec![home_user(42, "admin-uuid", true), home_user(43, "guest-uuid", false)];
+        assert_eq!(
+            companion_pubsub_credentials(&s),
+            Some((42, "cid-2".into(), "acct-owner".into()))
+        );
+        assert_eq!(
+            companion_device_registration_credentials(&s),
+            Some(("cid-2".into(), "acct-owner".into()))
+        );
+
+        // Ambiguous multiple admin rows -> None
+        s.home_users.push(home_user(44, "admin-2", true));
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
+
+        // Dev-token boot (no home_users / no account_token) -> None
+        s.home_users.clear();
+        s.account_token.clear();
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
+
+        // Missing client_id -> None
+        s.client_id.clear();
+        s.account_token = "acct".into();
+        s.home_users = vec![home_user(42, "admin-uuid", true)];
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
     }
 }

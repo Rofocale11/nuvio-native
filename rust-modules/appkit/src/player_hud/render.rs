@@ -119,6 +119,7 @@ pub struct Frame<'a> {
     pub transport: bool,
     pub measure: &'a dyn plx_machine::machine::Measure,
     pub meta: plx_data::metadata::MetadataView<'a>,
+    pub room_line: Option<&'a str>,
 }
 
 /// The compiled state this frame draws, or `None` when the package has no state for it
@@ -789,6 +790,7 @@ fn draw_title(f: &Frame<'_>, row: &mut HudMotion, q: Painter, kicker: Option<Tit
         } else {
             (words(plx_media::route::ctxline_cptr(f.ps)), words(plx_media::route::title_cptr(f.ps)))
         };
+        let context = f.room_line.map_or(context, str::to_owned);
         if let Some(line) = kicker { line.draw(q, &context, f.measure); }
         // Fork Nuvio: a resolved clearLogo takes the main line's band; every no-logo case
         // (including plain Plex) keeps the typed title exactly as upstream drew it.
@@ -818,6 +820,7 @@ fn draw_title(f: &Frame<'_>, row: &mut HudMotion, q: Painter, kicker: Option<Tit
     };
     let right = main.rect.x + main.rect.w;
     let paused = f.model.paused;
+    let room_line = f.room_line.and_then(|line| CString::new(line).ok());
     // Fork Nuvio: a resolved clearLogo takes the main line's band and grows UP into the
     // picture, so the episode kicker has to stand above its painted top. No logo leaves both the
     // kicker and the typed title untouched, byte for byte.
@@ -825,6 +828,17 @@ fn draw_title(f: &Frame<'_>, row: &mut HudMotion, q: Painter, kicker: Option<Tit
     if let Some(logo) = logo.as_ref() {
         let logo_top = main.rect.y + main.size as f32 - logo.painted_h(main.rect.w);
         look.kicker_y = look.kicker_y.min(logo_top - 12.0 - look.kicker_size as f32);
+    }
+    if let Some(line) = room_line {
+        if let Some(logo) = logo {
+            draw_player_title_at(q, look, Kicker::Context(line.as_ptr()), std::ptr::null(), right, f.measure, paused, &row.title_clock);
+            logo.paint(q, main.rect, main.size);
+            return;
+        }
+        let episode = f.meta.now_playing().filter(|n| n.is_real_episode).and_then(|n| CString::new(n.title.clone()).ok());
+        let title = episode.as_ref().map_or(plx_media::route::title_cptr(f.ps), |title| title.as_ptr());
+        draw_player_title_at(q, look, Kicker::Context(line.as_ptr()), title, right, f.measure, paused, &row.title_clock);
+        return;
     }
     if let Some(logo) = logo {
         // The kicker is still drawn through upstream's own helper with a null title (which also
@@ -1166,7 +1180,7 @@ mod tests {
             now: 1_000,
             transport: c.transport,
             measure: &FM,
-            meta: store.view(),
+            meta: store.view(), room_line: None,
         };
         let mut drew = false;
         let new = census(|| drew = with_df(|df| draw(compiled, &frame, df, &mut row, Painter::root())));
@@ -1306,7 +1320,7 @@ mod tests {
             now: 0,
             transport: true,
             measure: &FM,
-            meta: store.view(),
+            meta: store.view(), room_line: None,
         };
         let drawn = census(|| { assert!(with_df(|df| draw(&hud.compiled, &frame, df, &mut row, Painter::root())))
         });
@@ -1406,7 +1420,7 @@ mod tests {
             row.set_section_appear_for_test(Section::Chapters, appear);
             let frame = Frame { press: Default::default(),
                 entry: ENTRY, ps: &ps, model: &model, up: &up, slot: ControlSlot::Discs(Controls::NONE), busy: Busy::None,
-                focus: GROUP_SCRUB, btn: 0, tab: 0, open: if closing { 0 } else { OPEN_CHAPTERS }, now: 1_000, transport: false, measure: &FM, meta: store.view(),
+                focus: GROUP_SCRUB, btn: 0, tab: 0, open: if closing { 0 } else { OPEN_CHAPTERS }, now: 1_000, transport: false, measure: &FM, meta: store.view(), room_line: None,
             };
             let key = FocusKey { entry: ENTRY, elem: crate::player_hud::state::ELEM_CHAPTER_BASE + sel };
             let focus = FocusRead { current: Some(key), ..FocusRead::default() };
@@ -1459,7 +1473,7 @@ mod tests {
             row.set_section_appear_for_test(Section::Cast, 1.0);
             let frame = Frame { press: Default::default(),
                 entry: ENTRY, ps: &ps, model: &model, up: &up, slot: ControlSlot::Discs(Controls::NONE), busy: Busy::None,
-                focus: GROUP_SCRUB, btn: 0, tab: 2, open: OPEN_CAST, now: 1_000, transport: false, measure: &FM, meta: store.view(),
+                focus: GROUP_SCRUB, btn: 0, tab: 2, open: OPEN_CAST, now: 1_000, transport: false, measure: &FM, meta: store.view(), room_line: None,
             };
             let state = hud.compiled.lookup_content(OPEN_CAST, Slot::Discs, false, true, false, false, false).expect("classic has a cast state");
             let moves = moves_of(&hud.compiled, state, OPEN_CAST, &frame, false, &row);
@@ -1490,7 +1504,7 @@ mod tests {
             row.set_section_appear_for_test(Section::Cast, 0.5);
             let frame = Frame { press: Default::default(),
                 entry: ENTRY, ps: &ps, model: &model, up: &up, slot: ControlSlot::Discs(Controls::NONE), busy: Busy::None,
-                focus: GROUP_SCRUB, btn: 0, tab: 2, open: OPEN_CAST, now: 1_000, transport: false, measure: &FM, meta: store.view(),
+                focus: GROUP_SCRUB, btn: 0, tab: 2, open: OPEN_CAST, now: 1_000, transport: false, measure: &FM, meta: store.view(), room_line: None,
             };
             let state = hud.compiled.lookup_content(OPEN_CAST, Slot::Discs, false, true, false, false, false).expect("reference has a cast state");
             let layers = Layers::of(&hud.compiled, state, OPEN_CAST, &frame, true, &row);
@@ -1688,7 +1702,7 @@ mod tests {
             let frame = Frame { press: Default::default(),
                 entry: EntryId(0), ps: &ps, model: &model, up: &up, slot: ControlSlot::Discs(Controls::NONE), busy: Busy::None,
                 focus: GROUP_SCRUB, btn: 0, tab: 0, open: if closing { 0 } else { OPEN_INFO },
-                now: 1_000, transport: false, measure: &FM, meta: store.view(),
+                now: 1_000, transport: false, measure: &FM, meta: store.view(), room_line: None,
             };
             if closing {
                 for _ in 0..30 {
@@ -1980,7 +1994,7 @@ mod tests {
             let up = Countdown::default();
             let frame = Frame { press: Default::default(),
                 entry: EntryId(0), ps: &ps, model: &model, up: &up, slot: ControlSlot::Discs(Controls::NONE), busy: Busy::None,
-                focus, btn, tab, open: 0, now: 1_000, transport, measure: &FM, meta: store.view(),
+                focus, btn, tab, open: 0, now: 1_000, transport, measure: &FM, meta: store.view(), room_line: None,
             };
             census(|| { with_df(|df| draw_state(&hud.compiled, state, &frame, df, row, Painter::root()))
             })
@@ -2073,7 +2087,7 @@ mod tests {
             let mut row = HudMotion::new();
             let frame = Frame { press: Default::default(),
                 entry: EntryId(0), ps: &ps, model: &model, up: &up, slot, busy: Busy::None, focus, btn,
-                tab: 0, open: 0, now: 1_000, transport: true, measure: &FM, meta: store.view(),
+                tab: 0, open: 0, now: 1_000, transport: true, measure: &FM, meta: store.view(), room_line: None,
             };
             census(|| { assert!(with_df(|df| draw(compiled, &frame, df, &mut row, Painter::root())), "the reference has a compact state")
             })
@@ -2179,7 +2193,7 @@ mod tests {
                 }
                 let frame = Frame { press: Default::default(),
                     entry: EntryId(0), ps: &ps, model: &model, up: &up, slot: ControlSlot::Discs(Controls::NONE), busy: Busy::None,
-                    focus: GROUP_SCRUB, btn: 0, tab: 0, open, now: 1_000, transport: true, measure: &FM, meta: store.view(),
+                    focus: GROUP_SCRUB, btn: 0, tab: 0, open, now: 1_000, transport: true, measure: &FM, meta: store.view(), room_line: None,
                 };
                 census(|| { assert!(with_df(|df| draw(&compiled, &frame, df, &mut row, Painter::root())))
                 })

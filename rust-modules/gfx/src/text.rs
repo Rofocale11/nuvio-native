@@ -3641,8 +3641,11 @@ mod tests {
         );
         assert_eq!(res, Some((Link::Sys, sys_ptr)));
         assert_eq!(opened, vec![Link::Cjk, Link::Sys], "must not probe non-covering Emoji link");
+        let (eff_link, _) = res.unwrap();
+        assert_eq!(run_weight(eff_link, 1, true), 1, "substituted Sys link gets CJK bold weight");
 
-        // When Sys also fails to open, resolve_run_face returns None so caller falls back to Base.
+        // When Sys also fails to open, resolve_run_face returns None so caller falls back to Base
+        // with resolved=false (no synthetic double-emboldening).
         let res_none = resolve_run_face::<u8>(
             Link::Cjk,
             "기생충",
@@ -3650,6 +3653,7 @@ mod tests {
             |_| std::ptr::null_mut(),
         );
         assert_eq!(res_none, None);
+        assert_eq!(run_weight(Link::Base, 1, false), 0);
     }
 
     #[test]

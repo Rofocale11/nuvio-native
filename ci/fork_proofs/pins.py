@@ -28,8 +28,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 GENERATED_CERT = HERE / 'platform-generated-enums.json'
 DEPS_CERT = HERE / 'serde-json-immutable.json'
-GENERATED_SHA256 = 'a9ccccbb28bfc677da3534a09b743075ef41e292f75b5ffe232b617e30505d18'
-DEPS_SHA256 = '3aea6d41a2a4aaa400366d47f60bd580d4d8bf3cc5d96baf8d6984ca2e694556'
+GENERATED_SHA256 = '46282af93be8e460a2e86ede822367cd082be42ab72e5fabc3491e8e548dbe60'
+DEPS_SHA256 = '4dcc209fad507b195d24cbe4c27ab6687d9dde795fd795a369c127623140e8ed'
 
 
 def apply(dependencies, generated=None):

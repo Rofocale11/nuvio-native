@@ -463,15 +463,15 @@ class ReplayFixtures(unittest.TestCase):
         """Actual CLI and actual guard, without executing any outbound operation."""
         source = os.path.join(self.FIXTURES, 'v13-owned-input-content')
         expected = {
-            'manifest.json': 'd6249831f1ba50249cf2790db69ed3d26bf3fcd291f74a6fb4f99ebd87e901f6',
-            'rec-0000.jsonl': 'a2268521f7451e17e376f42c97f49eea5a8a9628826cde836df6add1eacf2986',
+            'manifest.json': '0da8c0fe38f6df5b29ea7d0f2c2dd922dd7ea39a6b74b6c88c4f035d49dcefc2',
+            'rec-0000.jsonl': '2cc1408d932e129d57dac35f0828cbcf9a4b0e117039a95d07d97d3652a7de39',
         }
         for name, digest in expected.items():
             with open(os.path.join(source, name), 'rb') as f:
                 self.assertEqual(hashlib.sha256(f.read()).hexdigest(), digest)
         with open(os.path.join(source, 'manifest.json'), encoding='utf-8') as f:
             original = json.load(f)
-        self.assertEqual((original['schema'], original['state_fp']), (3, 1138700787614915019))
+        self.assertEqual((original['schema'], original['state_fp']), (3, 3772608885829533727))
         with tempfile.TemporaryDirectory() as root:
             subprocess.run(['git', 'init', '-q', root], check=True)
             fixtures = os.path.join(root, 'tests', 'fixtures', 'replay')
@@ -487,6 +487,7 @@ class ReplayFixtures(unittest.TestCase):
                      ('raw-producer', ('anchor',), 'DELETE', True),
                      ('legal-enum', ('init', 'data', 'ui_preferences', 'subtitle_size'), 'large', True),
                      ('unknown-fp', ('state_fp',), 15567541324829359260, False),
+                     ('pre-update-panel-v13-fp', ('state_fp',), 1498487601443044761, False),
                      ('pre-media-delete-v13-fp', ('state_fp',), 9368468189897822625, False),
                      ('pre-whats-on-v13-fp', ('state_fp',), 8363262880582770195, False),
                      ('pre-channels-shelf-v13-fp', ('state_fp',), 2884821880834123965, False),
@@ -707,8 +708,8 @@ class ReplayFixtures(unittest.TestCase):
             '6-settings-family': 4239819007634745513,
             '12-filmography-detail-return': 4239819007634745513,
             '12-filmography-detail-return-current': 13512213413816145485,
-            'v13-owned-input-content': 1138700787614915019,
-            '13-by-id-filmography': 1138700787614915019,
+            'v13-owned-input-content': 3772608885829533727,
+            '13-by-id-filmography': 3772608885829533727,
         })
 
     def _tool(self, *args):
@@ -812,6 +813,15 @@ class ReplayFixtures(unittest.TestCase):
                     changed = copy.deepcopy(header)
                     changed['init']['data']['ui_preferences'][key] = variant
                     check(changed, 0)
+            # Size and position may also be numbers inside their domains (a profile's own pick).
+            for key, (low, high, step) in tool['UI_NUMBERS'].items():
+                for number, expected in ((low, 0), (low + step, 0), (high, 0), (low - step, 1), (high + step, 1), (str(low), 1)):
+                    changed = copy.deepcopy(header)
+                    changed['init']['data']['ui_preferences'][key] = number
+                    check(changed, expected)
+            changed = copy.deepcopy(header)
+            changed['init']['data']['ui_preferences']['subtitle_position'] = 106
+            check(changed, 1)
             for key in ('install_language', 'running_language'):
                 for language in tool['LANGUAGE_ENUM']:
                     changed = copy.deepcopy(header)
@@ -834,6 +844,9 @@ class ReplayFixtures(unittest.TestCase):
             check(changed, 0)
             for key in prefs:
                 for invalid in ('PrivateCredentialSentinel', 'unknown', 'ORIGINAL', None, True, 42, [], {}):
+                    low, high, step = tool['UI_NUMBERS'].get(key, (1, 0, 1))
+                    if type(invalid) is int and low <= invalid <= high and invalid % step == 0:
+                        continue  # a number in the setting's own domain (42 px is a size) is admitted above
                     changed = copy.deepcopy(header)
                     changed['init']['data']['ui_preferences'][key] = invalid
                     check(changed, 1)
@@ -868,14 +881,22 @@ class ReplayFixtures(unittest.TestCase):
         session = (root / 'rust-modules/plex/src/plex/session.rs').read_text()
         options = (root / 'rust-modules/plex/src/plex/session/playback_options.rs').read_text()
         # Read only the reviewed fieldless enum declarations: no soft-parse aliases or labels.
-        types = dict(playback_quality='PlaybackQuality', subtitle_tone='SubtitleTone', subtitle_size='SubtitleSize',
-                     subtitle_position='SubtitlePosition', hdr_overlay_brightness='HdrOverlayBrightness',
+        types = dict(playback_quality='PlaybackQuality', subtitle_tone='SubtitleTone', hdr_overlay_brightness='HdrOverlayBrightness',
                      next_episode_mode='NextEpisodeMode', skip_interval='SkipInterval', deck_press='DeckPress',
                      instant_dpad_seeking='InstantDpadSeeking', uri_engine='UriEngine', dolby_vision_mode='DolbyVisionMode')
         for key, name in types.items():
             source = options if key in ('instant_dpad_seeking', 'uri_engine', 'dolby_vision_mode') else session
             body = re.search(r'pub enum ' + name + r' \{(.*?)\n\}', source, re.S).group(1)
             self.assertEqual(tuple(re.findall(r'#\[serde\(rename = "([^"]+)"\)\]', body)), tool['UI_ENUMS'][key])
+        # Size and position are numbers with named presets: the names are the deserializer's own list,
+        # the numeric domain its consts.
+        for key, name, low, high, step in (('subtitle_size', 'SubtitleSize', 'MIN_PX', 'MAX_PX', None),
+                                           ('subtitle_position', 'SubtitlePosition', 'MIN_PX', 'MAX_PX', 'STEP_PX')):
+            de = re.search(r"impl<'de> Deserialize<'de> for " + name + r" \{.*?unknown_variant\(&name, &\[(.*?)\]\)", session, re.S).group(1)
+            self.assertEqual(tuple(re.findall(r'"([^"]+)"', de)), tool['UI_ENUMS'][key])
+            impl = re.search(r'impl ' + name + r' \{(.*?)\n\}', session, re.S).group(1)
+            const = lambda c: int(re.search(r'pub const ' + c + r': u16 = (\d+);', impl).group(1))
+            self.assertEqual(tool['UI_NUMBERS'][key], (const(low), const(high), const(step) if step else 1))
         direct = re.search(r'pub enum DirectPlayMode \{(.*?)\n\}', session, re.S).group(1)
         self.assertEqual(tuple(v.lower() for v in re.findall(r'^    (\w+),', direct, re.M)), tool['UI_ENUMS']['direct_play_mode'])
         ladder = re.search(r'pub enum UnderPostersLadder \{(.*?)\n\}', session, re.S).group(1)
@@ -10065,6 +10086,21 @@ impl PersonOwnerGateFixture {
         self.assertIn(base + "direct.rs::read::session::screen_input_revision", out)
         self.assertIn(base + "bare.rs::read::screen_input_revision", out)
         self.assertIn(base + "glob.rs::read::screen_input_revision", out)
+        self.assertIn(base + "alias.rs:1", out)
+
+    @_grades("globals")
+    def test_globals_ledger_sees_the_television_face_reader(self):
+        """The television face's boot reading is a process-global: a machine takes it from `ScreenInputs`."""
+        r = self._plant_many({
+            "_check_deps_tv_face_direct.rs": "fn read() { plx_media::player::text_style::system_face_letters(); }\n",
+            "_check_deps_tv_face_bare.rs": "use plx_media::player::text_style::system_face_letters;\nfn read() { system_face_letters(); }\n",
+            "_check_deps_tv_face_alias.rs": "use plx_media::player::text_style::system_face_letters as hidden;\nfn read() { hidden(); }\n",
+        }, "screens")
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        base = "rust-modules/screens/src/_check_deps_tv_face_"
+        self.assertIn(base + "direct.rs::read::", out)
+        self.assertIn(base + "bare.rs::read::system_face_letters", out)
         self.assertIn(base + "alias.rs:1", out)
 
     @_grades("globals")

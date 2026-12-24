@@ -270,6 +270,84 @@ pub fn reconcile(operation_id: Generation, digest: String) -> Result<Response, C
     })
 }
 
+/// Load the independent opaque sealed Store blob (`_id: "plyn.ent"`).
+pub fn load_device_blob() -> Result<Option<String>, ClientError> {
+    load_device_blob_with(&mut NativeTransport)
+}
+
+pub fn load_device_blob_with(transport: &mut dyn Transport) -> Result<Option<String>, ClientError> {
+    match transport.transact(Request::LoadDeviceBlob {})? {
+        Response::DeviceBlob { payload } => {
+            if let Some(ref text) = payload {
+                if text.len() > wire::DEVICE_BLOB_BYTES {
+                    return Err(ClientError::Corrupt);
+                }
+            }
+            Ok(payload)
+        }
+        Response::Error { code } => Err(error(code)),
+        _ => Err(ClientError::Protocol),
+    }
+}
+
+/// Save the independent opaque sealed Store blob (`_id: "plyn.ent"`, bounded `<= 8192` bytes).
+pub fn save_device_blob(payload: String) -> Result<(), ClientError> {
+    save_device_blob_with(&mut NativeTransport, payload)
+}
+
+pub fn save_device_blob_with(
+    transport: &mut dyn Transport,
+    payload: String,
+) -> Result<(), ClientError> {
+    if payload.len() > wire::DEVICE_BLOB_BYTES {
+        return Err(ClientError::Invalid);
+    }
+    match transport.transact(Request::SaveDeviceBlob { payload })? {
+        Response::DeviceBlobSaved {} => Ok(()),
+        Response::Error { code } => Err(error(code)),
+        _ => Err(ClientError::Protocol),
+    }
+}
+
+/// Delete the independent opaque sealed Store blob (`_id: "plyn.ent"`), leaving Plex state intact.
+pub fn clear_device_blob() -> Result<(), ClientError> {
+    clear_device_blob_with(&mut NativeTransport)
+}
+
+pub fn clear_device_blob_with(transport: &mut dyn Transport) -> Result<(), ClientError> {
+    match transport.transact(Request::ClearDeviceBlob {})? {
+        Response::DeviceBlobCleared {} => Ok(()),
+        Response::Error { code } => Err(error(code)),
+        _ => Err(ClientError::Protocol),
+    }
+}
+
+fn decode_toast_reply(response: Response) -> Result<String, ClientError> {
+    match response {
+        Response::ToastReply { reply } if reply.len() <= wire::TOAST_REPLY_BYTES => Ok(reply),
+        Response::ToastReply { .. } => Err(ClientError::Corrupt),
+        Response::Error { code } => Err(error(code)),
+        _ => Err(ClientError::Protocol),
+    }
+}
+
+/// Ask the packaged `<app_id>.storage` service to deliver a system toast using its named LS2
+/// identity (returning the raw JSON reply from `com.webos.notification/createToast`).
+///
+/// Does not require `capabilities.db8` to be healthy so toast notices still surface if DB8 is
+/// unavailable.
+pub fn create_toast(message: &str) -> Result<String, ClientError> {
+    if message.trim().is_empty() || message.len() > wire::TOAST_MESSAGE_BYTES {
+        return Err(ClientError::Invalid);
+    }
+    decode_toast_reply(transact_inner(
+        Request::CreateToast {
+            message: message.to_owned(),
+        },
+        false,
+    )?)
+}
+
 /// Stage B supplies the application resource adapter's nonblocking LS2 activation hint.
 /// An absent hint never becomes permission to load a legacy file.
 static ACTIVATION_HINT: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
@@ -309,7 +387,12 @@ fn activate(service: &str) -> failure::Detail {
 
 // The transport needs Linux (peer credentials, procfs); any other OS answers `Unsupported`.
 #[cfg(not(target_os = "linux"))]
-fn transact(_command: Request) -> Result<Response, ClientError> {
+fn transact(command: Request) -> Result<Response, ClientError> {
+    transact_inner(command, true)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn transact_inner(_command: Request, _require_db8: bool) -> Result<Response, ClientError> {
     let _block = plx_base::task::assert_may_block(const { &plx_base::task::BlockingLabel::new("storage helper transact") });
     failure::clear();
     let _report = TransactionReport::new();
@@ -380,6 +463,12 @@ static START_GATE: std::sync::Mutex<StartGate> = std::sync::Mutex::new(StartGate
 
 #[cfg(target_os = "linux")]
 fn transact(command: Request) -> Result<Response, ClientError> {
+    transact_inner(command, true)
+}
+
+#[cfg(target_os = "linux")]
+fn transact_inner(command: Request, require_db8: bool) -> Result<Response, ClientError> {
+    let _ = require_db8;
     let _block = plx_base::task::assert_may_block(const { &plx_base::task::BlockingLabel::new("storage helper transact") });
     failure::clear();
     // Fork Nuvio: Nuvio Native keeps NO DB8 record and ships NO helper. The same wire
@@ -441,7 +530,7 @@ fn transact(command: Request) -> Result<Response, ClientError> {
                 _ => None,
             };
             // A matching Hello can report DB8 setup failure; it still proves the generation.
-            if let Err(error) = validate_hello(hello.clone(), &descriptor) {
+            if let Err(error) = validate_hello_for(hello.clone(), &descriptor, require_db8) {
                 read_helper_failure(&runtime_path(), generation, attempt.as_ref().map(|a| a.nonce()));
                 return Err(error);
             }
@@ -521,10 +610,19 @@ fn read_response(stream: &mut impl Read, root: &Path, generation: &str) -> Resul
 }
 
 fn validate_hello(response: Response, descriptor: &Descriptor) -> Result<(), ClientError> {
+    validate_hello_for(response, descriptor, true)
+}
+
+fn validate_hello_for(
+    response: Response,
+    descriptor: &Descriptor,
+    require_db8: bool,
+) -> Result<(), ClientError> {
     match response {
         Response::Hello { protocol, nonce, helper_generation, capabilities }
             if protocol == wire::PROTOCOL && nonce == descriptor.nonce
-                && helper_generation == descriptor.helper_generation && capabilities.db8 => Ok(()),
+                && helper_generation == descriptor.helper_generation
+                && (!require_db8 || capabilities.db8) => Ok(()),
         Response::Error { code } => {
             let error = failed(Stage::HelloRejected, None, classify_error(code));
             failure::update(|f| f.wire = Some(code));
@@ -777,6 +875,57 @@ mod tests {
             assert_eq!(validate_hello(Response::Hello { protocol, nonce, helper_generation: generation,
                 capabilities: wire::Capabilities { db8, keymanager: false } }, &descriptor), Err(ClientError::Protocol));
         }
+
+        // Toast forwarding calls validate_hello_for(..., false) so a DB8 outage does not block toasts,
+        // while protocol/nonce/generation mismatches and Error replies are still rejected.
+        let db8_down = Response::Hello {
+            protocol: wire::PROTOCOL,
+            nonce: descriptor.nonce.clone(),
+            helper_generation: descriptor.helper_generation.clone(),
+            capabilities: wire::Capabilities { db8: false, keymanager: false },
+        };
+        assert_eq!(validate_hello_for(db8_down.clone(), &descriptor, true), Err(ClientError::Protocol));
+        assert_eq!(validate_hello_for(db8_down, &descriptor, false), Ok(()));
+        assert_eq!(
+            validate_hello_for(
+                Response::Hello {
+                    protocol: wire::PROTOCOL,
+                    nonce: "wrong".into(),
+                    helper_generation: descriptor.helper_generation.clone(),
+                    capabilities: wire::Capabilities { db8: false, keymanager: false },
+                },
+                &descriptor,
+                false,
+            ),
+            Err(ClientError::Protocol)
+        );
+        assert_eq!(
+            validate_hello_for(Response::Error { code: ErrorCode::Unavailable }, &descriptor, false),
+            Err(ClientError::Unavailable)
+        );
+
+        assert_eq!(create_toast(""), Err(ClientError::Invalid));
+        assert_eq!(create_toast("   "), Err(ClientError::Invalid));
+        assert_eq!(
+            create_toast(&"a".repeat(wire::TOAST_MESSAGE_BYTES + 1)),
+            Err(ClientError::Invalid)
+        );
+        assert_eq!(
+            decode_toast_reply(Response::ToastReply { reply: r#"{"returnValue":true}"#.into() }),
+            Ok(r#"{"returnValue":true}"#.into())
+        );
+        assert_eq!(
+            decode_toast_reply(Response::ToastReply { reply: "x".repeat(wire::TOAST_REPLY_BYTES + 1) }),
+            Err(ClientError::Corrupt)
+        );
+        assert_eq!(
+            decode_toast_reply(Response::Error { code: ErrorCode::Timeout }),
+            Err(ClientError::Unavailable)
+        );
+        assert_eq!(
+            decode_toast_reply(Response::DeviceBlobCleared {}),
+            Err(ClientError::Protocol)
+        );
     }
 
     #[test]
@@ -1038,6 +1187,54 @@ mod tests {
         assert_eq!(
             error(ErrorCode::Authentication),
             ClientError::Authentication
+        );
+    }
+
+    #[test]
+    fn device_blob_client_enforces_bounds_and_protocol() {
+        let mut called = false;
+        let oversize = "x".repeat(wire::DEVICE_BLOB_BYTES + 1);
+        assert_eq!(
+            save_device_blob_with(
+                &mut |_req| {
+                    called = true;
+                    Ok(Response::DeviceBlobSaved {})
+                },
+                oversize
+            ),
+            Err(ClientError::Invalid)
+        );
+        assert!(!called);
+
+        assert_eq!(
+            save_device_blob_with(&mut |_| Ok(Response::DeviceBlobSaved {}), "sealed".into()),
+            Ok(())
+        );
+        assert_eq!(
+            load_device_blob_with(&mut |_| Ok(Response::DeviceBlob { payload: Some("sealed".into()) })),
+            Ok(Some("sealed".into()))
+        );
+        assert_eq!(
+            load_device_blob_with(&mut |_| Ok(Response::DeviceBlob { payload: None })),
+            Ok(None)
+        );
+        assert_eq!(
+            load_device_blob_with(&mut |_| Ok(Response::DeviceBlob {
+                payload: Some("x".repeat(wire::DEVICE_BLOB_BYTES + 1))
+            })),
+            Err(ClientError::Corrupt)
+        );
+        assert_eq!(
+            load_device_blob_with(&mut |_| Ok(Response::Missing)),
+            Err(ClientError::Protocol)
+        );
+        assert_eq!(
+            clear_device_blob_with(&mut |_| Ok(Response::DeviceBlobCleared {})),
+            Ok(())
+        );
+        assert_eq!(
+            clear_device_blob_with(&mut |_| Ok(Response::Error { code: ErrorCode::Unavailable })),
+            Err(ClientError::Unavailable)
         );
     }
 }

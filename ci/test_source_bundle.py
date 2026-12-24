@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Negative controls exercise finished archives, not only generator branches."""
-import io
 import gzip
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -571,6 +572,172 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn(b'expected candidate', result.stderr)
 
+    def test_gitmodules_and_store_paths_allowlisted(self):
+        self.assertTrue(allowed('.gitmodules'))
+        self.assertTrue(allowed('pkg/plyn-roots.pem'))
+        self.assertTrue(allowed('store/Cargo.toml'))
+        self.assertTrue(allowed('store/plyn_store_core/src/lib.rs'))
+        self.assertFalse(allowed('store/target/debug/lib.rlib'))
+        with self.assertRaisesRegex(ValueError, 'private path'):
+            allowed('store/auth.json')
+
+    def test_oss_tracked_sources_skips_store_gitlink_without_checkout(self):
+        from source_bundle import tracked_sources
+        repo, command = self.producer_fixture()
+        (repo / '.gitmodules').write_text('[submodule "store"]\n\tpath = store\n\turl = git@github.com:plyn-tv/plyn-store.git\n\tupdate = none\n')
+        subprocess.run(['git', '-C', str(repo), 'add', '.gitmodules'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'update-index', '--add', '--cacheinfo',
+                        '160000,' + ('b' * 40) + ',store'], check=True)
+        subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'add store gitlink'], check=True)
+        names = [n for n, _, _, _ in tracked_sources(repo)]
+        self.assertIn('.gitmodules', names)
+        self.assertFalse(any(n.startswith('store/') or n == 'store' for n in names))
+        result = subprocess.run(command, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files = validate(self.path)['files']
+        self.assertIn('.gitmodules', files)
+        self.assertFalse(any(n.startswith('store/') for n in files))
+        with self.assertRaisesRegex(ValueError, 'store submodule is not initialized'):
+            list(tracked_sources(repo, include_store=True))
+        # A non-store gitlink must still be refused even when include_store=False.
+        subprocess.run(['git', '-C', str(repo), 'update-index', '--add', '--cacheinfo',
+                        '160000,' + ('c' * 40) + ',other'], check=True)
+        with self.assertRaisesRegex(ValueError, 'submodule needs explicit source support: other'):
+            list(tracked_sources(repo))
+
+    def test_include_store_bundles_store_submodule_into_tar_gz(self):
+        repo, command = self.producer_fixture()
+        store_repo = repo / 'store'
+        store_repo.mkdir()
+        (store_repo / 'Cargo.toml').write_text('[package]\nname = "plyn_store_core"\nlicense = "GPL-3.0-or-later"\n')
+        (store_repo / 'src').mkdir()
+        (store_repo / 'src/lib.rs').write_text('pub fn marker() {}\n')
+        for cmd in [['init', '-q'], ['add', '.'],
+                    ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                     '-c', 'commit.gpgsign=false', 'commit', '-qm', 'store fixture']]:
+            subprocess.run(['git', '-C', str(store_repo)] + cmd, check=True, capture_output=True)
+        store_head = subprocess.check_output(['git', '-C', str(store_repo), 'rev-parse', 'HEAD'], text=True).strip()
+        (repo / '.gitmodules').write_text('[submodule "store"]\n\tpath = store\n\turl = git@github.com:plyn-tv/plyn-store.git\n\tupdate = none\n')
+        subprocess.run(['git', '-C', str(repo), 'add', '.gitmodules'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'update-index', '--add', '--cacheinfo',
+                        f'160000,{store_head},store'], check=True)
+        subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'wire store'], check=True)
+        store_tar = self.root / 'plyn-store-v0.10.0-source.tar.gz'
+        out_idx = command.index('--output') + 1
+        store_cmd = list(command)
+        store_cmd[out_idx] = str(store_tar)
+        store_cmd.append('--include-store')
+        result = subprocess.run(store_cmd, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files = validate(store_tar)['files']
+        self.assertIn('.gitmodules', files)
+        self.assertIn('store/Cargo.toml', files)
+        self.assertIn('store/src/lib.rs', files)
+        # Untracked source inside store/ must be refused under --include-store.
+        (store_repo / 'src/untracked.rs').write_text('pub fn bad() {}\n')
+        bad = subprocess.run(store_cmd, capture_output=True)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn(b'untracked source must be committed before bundling: store/src/untracked.rs', bad.stderr)
+
+    def test_include_store_workspace_members_must_declare_gpl3(self):
+        repo, command = self.producer_fixture()
+        store_repo = repo / 'store'
+        store_repo.mkdir()
+        (store_repo / 'Cargo.toml').write_text(
+            '[workspace]\nmembers = ["plyn-store-core", "plyn-store-ui"]\nresolver = "2"\n'
+        )
+        for member in ('plyn-store-core', 'plyn-store-ui'):
+            m_dir = store_repo / member
+            (m_dir / 'src').mkdir(parents=True)
+            (m_dir / 'Cargo.toml').write_text(
+                f'[package]\nname = "{member.replace("-", "_")}"\nversion = "0.1.0"\n'
+                'edition = "2021"\nlicense = "GPL-3.0-or-later"\n'
+            )
+            (m_dir / 'src/lib.rs').write_text('pub fn ok() {}\n')
+        for cmd in [['init', '-q'], ['add', '.'],
+                    ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                     '-c', 'commit.gpgsign=false', 'commit', '-qm', 'store workspace']]:
+            subprocess.run(['git', '-C', str(store_repo)] + cmd, check=True, capture_output=True)
+        store_head = subprocess.check_output(['git', '-C', str(store_repo), 'rev-parse', 'HEAD'], text=True).strip()
+        (repo / '.gitmodules').write_text('[submodule "store"]\n\tpath = store\n\turl = git@github.com:plyn-tv/plyn-store.git\n\tupdate = none\n')
+        subprocess.run(['git', '-C', str(repo), 'add', '.gitmodules'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'update-index', '--add', '--cacheinfo',
+                        f'160000,{store_head},store'], check=True)
+        subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'wire workspace store'], check=True)
+        store_tar = self.root / 'plyn-store-ws-source.tar.gz'
+        out_idx = command.index('--output') + 1
+        store_cmd = list(command)
+        store_cmd[out_idx] = str(store_tar)
+        store_cmd.append('--include-store')
+        ok = subprocess.run(store_cmd, capture_output=True)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        files = validate(store_tar)['files']
+        self.assertIn('store/plyn-store-core/Cargo.toml', files)
+        self.assertIn('store/plyn-store-ui/Cargo.toml', files)
+
+        # A workspace member without GPL-3.0-or-later must fail validation.
+        (store_repo / 'plyn-store-ui/Cargo.toml').write_text(
+            '[package]\nname = "plyn_store_ui"\nversion = "0.1.0"\nedition = "2021"\nlicense = "MIT"\n'
+        )
+        for cmd in [['add', 'plyn-store-ui/Cargo.toml'],
+                    ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                     '-c', 'commit.gpgsign=false', 'commit', '-qm', 'bad member license']]:
+            subprocess.run(['git', '-C', str(store_repo)] + cmd, check=True, capture_output=True)
+        bad_head = subprocess.check_output(['git', '-C', str(store_repo), 'rev-parse', 'HEAD'], text=True).strip()
+        subprocess.run(['git', '-C', str(repo), 'update-index', '--add', '--cacheinfo',
+                        f'160000,{bad_head},store'], check=True)
+        subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'bump bad store'], check=True)
+        bad = subprocess.run(store_cmd, capture_output=True)
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn(b'Cargo metadata must be GPL-3.0-or-later', bad.stderr)
+
+    def test_restore_wires_store_cargo_vendor_config(self):
+        self.test_restore_wires_supplied_cargo_and_runtime_sources()
+        # Reset the intentional invalid version left by the end of the shared setup test.
+        pins = json.loads(self.contents['ci/dependencies.json'][0].decode())
+        pins[-1]['version'] = 'pinned-test'
+        self.contents['ci/dependencies.json'] = json.dumps(pins).encode(), 0o644
+        # Add store/Cargo.toml to the bundle and verify restore-source-inputs.py wires
+        # store/.cargo/config.toml to the shared cargo-vendor directory for offline Store rebuilds.
+        self.contents['store/Cargo.toml'] = (
+            b'[package]\nname = "plyn_store"\nversion = "0.1.0"\nedition = "2021"\nlicense = "GPL-3.0-or-later"\n',
+            0o644,
+        )
+        self.refresh()
+        self.write()
+        sysroot = self.root / 'isolated-toolchain'
+        destination = self.root / 'restored-store'
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name('restore-source-inputs.py')),
+             str(self.path), '--expect-snapshot', self.manifest['snapshot_sha256'],
+             '--destination', str(destination), '--rust-sysroot', str(sysroot)],
+            capture_output=True, env=dict(os.environ, PLX_DEPS_CACHE=''),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        store_cfg = (destination / 'store/.cargo/config.toml').read_text()
+        self.assertIn('replace-with = "bundled-sources"', store_cfg)
+        self.assertIn(str((destination / 'rust-modules/cargo-vendor').resolve()), store_cfg)
+
+    def test_collect_source_inputs_include_store_requires_store_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'repo'
+            (root / 'ci').mkdir(parents=True)
+            (root / 'ci/dependencies.json').write_text('[]')
+            (root / 'rust-modules').mkdir(parents=True)
+            (root / 'rust-modules/Cargo.toml').write_text('[package]\nname="x"\nversion="0.1.0"\n')
+            out = Path(tmp) / 'out'
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name('collect-source-inputs.py')),
+                 '--root', str(root), '--archive-root', str(root), '--output', str(out), '--include-store'],
+                capture_output=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(b'store manifest missing for --include-store', res.stderr)
+
 
 class RepositoryTreeScan(unittest.TestCase):
     """Run the bundle's credential scan over the REAL tree, before any ARM build.
@@ -604,6 +771,91 @@ class RepositoryTreeScan(unittest.TestCase):
         vendored = {name.split('/')[1] for name in PUBLIC_SAMPLE_FILES if name.startswith('cargo-vendor/')}
         self.assertIn('ed25519-compact', vendored)
         self.assertEqual(sorted(vendored - pinned), [])
+
+    def test_every_packaged_and_tracked_pkg_input_is_bundled(self):
+        """Every tracked non-generated packaging input reaches the GPL source tarball.
+
+        PR #1650 added files to `pkg/` and `Makefile` (`APP_FILES`) without adding them to
+        `ci/source_bundle.py::PKG_FILES`. Only nightly/RC/release runs rebuild from the source
+        tarball, so the omission broke nightly reconstruction after merge.
+        """
+        from source_bundle import PKG_FILES, allowed, tracked_sources
+        root = Path(__file__).resolve().parents[1]
+        tracked = set(filter(None, subprocess.check_output(['git', '-C', str(root), 'ls-files', '-z']).decode().split('\0')))
+        bundled = {name for name, *_ in tracked_sources(root)}
+
+        def make_print(target, flavor=None):
+            cmd = ['make', '-s', target, 'LAB=']
+            if flavor is not None:
+                cmd.append(f'FLAVOR={flavor}')
+            return subprocess.check_output(cmd, cwd=root, text=True).split()
+
+        flavors = subprocess.check_output(
+            [sys.executable, str(root / 'ci/flavor.py'), '--list'],
+            cwd=root, text=True,
+        ).split()
+        self.assertTrue(flavors)
+
+        sentry_handler = set(make_print('print-sentry-handler'))
+        ffmpeg_staged = set(make_print('print-ffmpeg-staged'))
+
+        missing_tracked = []
+        missing_bundled = []
+
+        def check_paths(origin, paths):
+            for path in paths:
+                if path not in tracked:
+                    missing_tracked.append(f'{origin}: {path}')
+                if path not in bundled:
+                    missing_bundled.append(f'{origin}: {path}')
+
+        for flavor in flavors:
+            generated = {'pkg/plxnative', 'pkg/libass-plx.so.0', *sentry_handler, *ffmpeg_staged}
+            if flavor != 'stable':
+                generated.add(f'pkg/.flavor/{flavor}/appinfo.json')
+            app_files = [p for p in make_print('print-app-files', flavor) if p not in generated]
+            check_paths(f'APP_FILES ({flavor})', app_files)
+
+        check_paths('SUBS_FONT_FILES', make_print('print-subs-font-files'))
+
+        spec = importlib.util.spec_from_file_location('_source_bundle_tizen_pkg', root / 'tizen/package.py')
+        tizen_pkg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tizen_pkg)
+        tizen_inputs = [src for src, _dst in tizen_pkg.PAYLOAD] + [
+            'pkg/nightly/largeIcon.png',
+            tizen_pkg.NOTICES_FILE,
+            *tizen_pkg.LICENSE_DOCS,
+        ]
+        check_paths('tizen/package.py', tizen_inputs)
+
+        self.assertEqual(missing_tracked, [], 'packaged inputs must be git-tracked')
+        self.assertEqual(
+            missing_bundled, [],
+            'packaged inputs omitted from GPL source tarball (update PKG_FILES in ci/source_bundle.py)',
+        )
+
+        for path in sorted(tracked):
+            if path.startswith('pkg/'):
+                self.assertTrue(allowed(path), f'tracked {path} excluded by ci/source_bundle.py::allowed()')
+                self.assertIn(path, bundled, f'tracked {path} missing from tracked_sources()')
+
+        stale_pkg_files = sorted(name for name in PKG_FILES if f'pkg/{name}' not in tracked)
+        self.assertEqual(
+            stale_pkg_files, [],
+            'ci/source_bundle.py PKG_FILES names files that are not git-tracked under pkg/',
+        )
+
+    def test_store_cargo_target_dir_is_gitignored(self):
+        root = Path(__file__).resolve().parents[1]
+        for sample in (
+            'rust-modules/target-release-sym-feed-store/.lib-artifacts.json',
+            'rust-modules/target-feed-store/armv7-unknown-linux-gnueabi/release/libplyn_store_webos.a',
+        ):
+            with self.subTest(sample=sample):
+                result = subprocess.run(
+                    ['git', '-C', str(root), 'check-ignore', '-q', sample],
+                )
+                self.assertEqual(result.returncode, 0, f'{sample} must be ignored by .gitignore')
 
 
 if __name__ == '__main__':

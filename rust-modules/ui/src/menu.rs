@@ -28,7 +28,8 @@
 //! | `Ok(key)` on any other row | `Picked(action)` | `Picked(action)` |
 //! | `Ok(key)` on a disabled row | `Stay` | `Stay` |
 //! | `Ok(key)` on no row | `Dismiss` | `Dismiss` |
-//! | `Ok(TITLE_KEY)` (a click on the header) | `Stay` | pop |
+//! | `Ok(TITLE_KEY)` (a click on the header) | `Stay` (a [`Host::Page`]: `Dismiss`, the page's BACK) | pop |
+//! | `Step { key, by }` (LEFT / RIGHT on a stepper row, pressed or held) | `Stepped(action, by)` | same |
 //! | `Right(key)` | `Edge` unless the row is Nav, then push (a disabled row: `Stay`) | same |
 //! | `Back` | `Dismiss` | pop; `Dismiss` when no page beneath can be built (the root's rows need the host) |
 //! | `Left` | `Edge` | pop |
@@ -59,8 +60,9 @@
 //!
 //! # Derived, never stored
 //!
-//! The header (the top page's title, drawn with the back mark; the root has none; there is no way to
-//! push a page without one), the [`Class`], the radius ([`RADIUS`]), the width floor, the ground
+//! The header (the top page's title, drawn with the back mark; the root has none, except a [`Host::Page`]'s,
+//! which wears the page's own title because BACK from it leaves the page; there is no way to push a page
+//! without one), the [`Class`], the radius ([`RADIUS`]), the width floor, the ground
 //! ([`Menu::surface`]), the pointer hold ([`Menu::pointer_held`]: the motion is not at rest), the dim, and what
 //! a rebuild does when the row under the cursor is gone (an [`Class::Action`] menu opens the page afresh, a
 //! [`Class::Picker`] lands on the nearest survivor).
@@ -71,6 +73,8 @@
 //! * a morph without its glass: [`Host::Grows`] is the only host that owns a `Popover`, built with it;
 //! * a per-page size class: the class is a constructor argument of the menu, a [`Page`] has none, and
 //!   a page pushed into an action menu takes the menu's;
+//! * a menu on a page that dims it: a [`Host::Page`] stands IN its page (the page's own picture is what it is
+//!   about), so its scrim is none and its ground is the page itself, live ([`Surface::Page`]);
 // Fork Nuvio: the video host wears the glass face over the video plane (no frost — the plane cannot be
 // read); `Surface::Flat` names that face instead of the old near-opaque flat card.
 //! * glass on video: [`Host::Video`] is the one host over the video plane and its surface has no frost, in the
@@ -164,6 +168,12 @@ pub enum Host {
     /// side for all of them, so the card never flips under a viewer who pushes a page (a list longer than the room
     /// scrolls inside the card). `None`: each page decides by its own height.
     Video { anchor: [u32; 4], placement: Placement, shade: Shade, need_h: Option<f32> },
+    /// **A panel standing IN a page** (Settings > Subtitle style: its list beside the full-screen sample the page
+    /// draws): no surface of its own, so no dim and no entrance but the page's (its dip), at the top right of the
+    /// safe frame ([`popover::corner_panel`]), on the page's own picture as live glass ([`Surface::Page`]: there is
+    /// no frozen host under it, the picture IS the page). Its root wears the page's title with the back mark
+    /// ([`Page::new`] for the root), because BACK and a click on that header leave the page ([`Out::Dismiss`]).
+    Page,
 }
 
 /// **How dark the video goes behind a [`Host::Video`] card**: a rung of `theme::underlay`, named so a host picks one
@@ -228,6 +238,8 @@ pub enum Surface {
     /// ([`crate::popover_glass::draw_over_video`]).
     // Fork Nuvio: was the flat near-opaque card; still no frozen ground and no `panel_ground`.
     Flat,
+    /// Live glass on the page it stands in ([`Ground::Page`]), never a frozen host: a [`Host::Page`].
+    Page,
 }
 
 impl Host {
@@ -259,7 +271,8 @@ impl Host {
 }
 
 /// **A page ready to be shown**: its rows, its header and where focus opens. Not its size class: that is
-/// the menu's. The root has no header, so a title is read only off a PUSHED page.
+/// the menu's. A root has no header, so its title is read only on a [`Host::Page`] (whose root wears the page's
+/// title) and off a PUSHED page.
 pub struct Page<Id, A, P> {
     pub form: Form<Id, A, P>,
     /// The header band's words (the back mark is drawn with them; there is no way to have none).
@@ -333,6 +346,9 @@ pub enum Event<'a, Id> {
     Right(Option<u32>),
     Back,
     Left,
+    /// LEFT (`by` -1) or RIGHT (+1) on the stepper row `key` ([`crate::form::RowKind::Stepper`]), pressed or
+    /// held: [`Out::Stepped`] with the row's action. A disabled stepper, or a row that is not one, does nothing.
+    Step { key: u32, by: i32 },
     /// Replace the root's rows (the host's session changed what they are, or the player's tab switched):
     /// the stack is cleared and the root rebuilt, sliding in the direction `slide` says (`+1` / `-1`) or
     /// not at all.
@@ -396,6 +412,8 @@ pub enum Out<A> {
     /// the host (the player's menu spends them on the tab switch). A host with no use for it treats it as
     /// [`Out::Stay`].
     Edge,
+    /// LEFT (`-1`) or RIGHT (`+1`) on a stepper row: the host steps the value `A` names, the row stays.
+    Stepped(A, i32),
 }
 
 /// **The compiled-once half of a menu**: where it stands (the host), what it stands on, its glass when
@@ -432,6 +450,7 @@ enum Mount {
     /// ([`popover::anchor_panel`]'s `need_h`): a menu whose pages differ in height keeps one side for all of them, so
     /// the card does not flip under a viewer who pushes a page. `None`: each page decides for itself.
     Video { anchor: [u32; 4], placement: Placement, shade: Shade, tallest: Option<f32>, side: std::cell::Cell<popover::Side> },
+    Page,
 }
 
 impl MenuCore {
@@ -458,6 +477,7 @@ impl MenuCore {
             Host::Video { anchor, placement, shade, need_h } => {
                 Mount::Video { anchor, placement, shade, tallest: need_h, side: std::cell::Cell::new(popover::Side::Above) }
             }
+            Host::Page => Mount::Page,
         };
         Self { mount, class, motion }
     }
@@ -470,6 +490,21 @@ impl MenuCore {
             Mount::Grows { .. } | Mount::BesideGlass { .. } => Surface::Glass,
             Mount::Sheet { .. } => Surface::Sheet,
             Mount::Video { .. } => Surface::Flat,
+            Mount::Page => Surface::Page,
+        }
+    }
+
+    /// **Does the root wear its title?** Only a [`Host::Page`]'s: BACK from it leaves the page, so its header is
+    /// the page's own title with the back mark. Every other host's root has no header.
+    fn root_titled(&self) -> bool {
+        matches!(self.mount, Mount::Page)
+    }
+
+    /// The header the page at `depth` (`0` = the root) wears: its `title`, or none for a root that wears none.
+    fn header(&self, depth: usize, title: String) -> Option<String> {
+        match depth {
+            0 => (self.root_titled() && !title.is_empty()).then_some(title),
+            _ => Some(title),
         }
     }
 
@@ -538,6 +573,10 @@ impl MenuCore {
                 let placed = popover::anchor_panel(rect_of(*anchor), (w, h), tallest.unwrap_or(h), *placement);
                 (placed.rect, Some(placed.side))
             }
+            Mount::Page => {
+                let w = table.menu_panel_width(measure);
+                (popover::corner_panel(w, height(w).max(120.0)).rect, None)
+            }
         }
     }
 
@@ -573,6 +612,8 @@ impl MenuCore {
             Mount::Grows { glass, .. } => glass.dim(weight),
             Mount::BesideGlass { .. } | Mount::Sheet { .. } => Scrim::dim(weight),
             Mount::Video { shade, .. } => Scrim::over_video(shade.weight()),
+            // the page is what the panel is about: nothing dims it
+            Mount::Page => Scrim::NONE,
         }
     }
 
@@ -590,6 +631,7 @@ impl MenuCore {
             Surface::Glass => Some(Ground::Menu),
             Surface::Sheet => Some(Ground::Sheet),
             Surface::Flat => None,
+            Surface::Page => Some(Ground::Page),
         };
         match &self.mount {
             // The glass and the rows ride the MORPH (`Popover::panel` / `morph_rows`), not the container's
@@ -842,7 +884,7 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
     pub fn anchor(&self) -> Option<Rect> {
         match &self.core.mount {
             Mount::BesideGlass { anchor } | Mount::Sheet { anchor } | Mount::Video { anchor, .. } => Some(rect_of(*anchor)),
-            Mount::Grows { .. } => None,
+            Mount::Grows { .. } | Mount::Page => None,
         }
     }
 
@@ -1038,7 +1080,23 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
                 Out::Stay
             }
             Event::Enter(row) => self.enter(&row, build),
+            Event::Step { key, by } => self.step_row(key, by),
         }
+    }
+
+    /// [`Event::Step`]: the cursor on the row `key`, and its action to step by `by` when it is a live stepper.
+    fn step_row(&mut self, key: u32, by: i32) -> Out<A> {
+        let Some(index) = self.form.index_of_key(crate::form::RowKey(key)) else { return Out::Stay };
+        self.focus(key);
+        match (self.is_stepper(index), self.form.activate(index)) {
+            (true, Some(Activation::Action(action))) => Out::Stepped(action, by),
+            _ => Out::Stay,
+        }
+    }
+
+    /// Is the row at `index` a stepper?
+    fn is_stepper(&self, index: usize) -> bool {
+        matches!(self.form.binding_at(index).map(|b| &b.kind), Some(crate::form::RowKind::Stepper))
     }
 
     /// **Move the cursor to the row `key`** of the page showing ([`Event::Focused`], the one way a host seats it: the
@@ -1076,6 +1134,8 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
     fn ok(&mut self, key: u32, enter_only: bool, build: &mut Build<'_, P, Id, A>) -> Out<A> {
         if key == TITLE_KEY {
             return match self.stack.len() {
+                // a page's root header is the page's BACK
+                0 if self.core.root_titled() => Out::Dismiss,
                 0 => Out::Stay,
                 n => moved(self.pop_to(n - 1, build)),
             };
@@ -1118,7 +1178,8 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
         self.stack.push(page, opener, self.form.table.scroll_pos());
         let leaving = leave_page(&mut self.form);
         self.form.open(built.form, built.initial.as_ref());
-        self.form.table.set_title(Some(built.title));
+        let header = self.core.header(self.stack.len(), built.title);
+        self.form.table.set_title(header);
         self.core.motion.begin_slide(leaving, 1.0);
         true
     }
@@ -1143,7 +1204,7 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
         let leaving = leave_page(&mut self.form);
         let opener = built.form.stands_for(&saved.return_id);
         self.form.restore(built.form, Some(&opener), saved.scroll);
-        self.form.table.set_title((depth > 0).then_some(built.title));
+        self.form.table.set_title(self.core.header(depth, built.title));
         self.core.motion.begin_slide(leaving, -1.0);
         true
     }
@@ -1153,7 +1214,7 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
         self.stack.clear();
         let leaving = leave_page(&mut self.form);
         self.form.open(root.form, root.initial.as_ref());
-        self.form.table.set_title(None);
+        self.form.table.set_title(self.core.header(0, root.title));
         match slide {
             Some(dir) => self.core.motion.begin_slide(leaving, dir),
             None => self.core.motion.cancel_slide(),
@@ -1175,7 +1236,7 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
             self.core.motion.cancel_slide();
             let opener = built.form.stands_for(&saved.return_id);
             self.form.restore(built.form, Some(&opener), saved.scroll);
-            self.form.table.set_title((depth > 0).then_some(built.title));
+            self.form.table.set_title(self.core.header(depth, built.title));
             return;
         }
         let Some(built) = build(self.stack.top()) else { return };
@@ -1187,7 +1248,7 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
             // a picker lands on the row the viewer stood on, else the checked one (`initial`), else the nearest survivor
             Class::Picker => self.form.refresh_with(built.form, keep.as_ref(), built.initial.as_ref()),
         }
-        self.form.table.set_title((!self.stack.is_empty()).then_some(built.title));
+        self.form.table.set_title(self.core.header(self.stack.len(), built.title));
     }
 }
 
@@ -1236,7 +1297,7 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
                     None => return Some(Glued { out: Out::Stay, elem: None, handled: Handled::Yes }),
                 }
             }
-            ScreenEvent::Input(input) => match keyed(&input.kind, focus) {
+            ScreenEvent::Input(input) => match self.stepping(&input.kind, focus).map_or_else(|| keyed(&input.kind, focus), Keyed::Event) {
                 Keyed::Event(ev) => (ev, None, Handled::Yes),
                 Keyed::Swallow => return Some(Glued { out: Out::Stay, elem: None, handled: Handled::Yes }),
                 Keyed::Pass => return None,
@@ -1245,6 +1306,20 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
         };
         let out = self.step(menu_ev, build);
         Some(Glued { out, elem, handled })
+    }
+
+    /// **LEFT and RIGHT on a stepper row step it**, pressed and held alike (the auto-repeat walks a value, where
+    /// on any other row a held key is swallowed, [`keyed`]): `None` for every other key and row.
+    pub(crate) fn stepping<K>(&self, kind: &InputKind<K>, focus: Option<u32>) -> Option<Event<'static, Id>> {
+        let InputKind::Key { key, edge, at_edge: true, .. } = kind else { return None };
+        let by = match key {
+            Key::Left => -1,
+            Key::Right => 1,
+            _ => return None,
+        };
+        let key = focus?;
+        let index = self.form.index_of_key(crate::form::RowKey(key))?;
+        (*edge != Edge::Up && self.is_stepper(index)).then_some(Event::Step { key, by })
     }
 }
 

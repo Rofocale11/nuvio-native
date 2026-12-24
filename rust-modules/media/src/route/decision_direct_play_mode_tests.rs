@@ -46,6 +46,11 @@ fn force_registers_original_despite_saved_quality_relay_and_device_raster() {
     let decision = requests.iter().find(|r| r.contains("/decision?")).unwrap();
     assert_eq!(query_param(decision, "directPlay"), Some("1"));
     assert_eq!(query_param(decision, "directStream"), Some("0"));
+    assert!(
+        query_param(decision, "X-Plex-Client-Profile-Extra")
+            .is_some_and(|p| p.contains("%2Badd-settings%28DirectPlayStreamSelection%3Dtrue%29")),
+        "forced /decision must advertise DirectPlayStreamSelection=true: {decision}"
+    );
     assert!(!requests.iter().any(|r| r.contains("start.") || r.starts_with("PUT ")));
     assert_eq!(quality(), Quality::P480, "Force must retain the saved ceiling");
     restore_quality(Quality::Original);
@@ -339,15 +344,75 @@ fn mde_verdict_logs_direct_play_refusal_on_transcode_part() {
     .expect("parse")
     .media_container;
     let (verdict, logged) = plx_base::eventlog::with_private_log(|| {
-        let verdict = mde_verdict(&mc);
+        let verdict = mde_verdict(&mc, false);
         let logged = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
         (verdict, logged)
     });
-    let Some(v) = verdict else { panic!("expected Some(MdeVerdict)") };
+    let MdeOutcome::Verdict(v) = verdict else { panic!("expected MdeOutcome::Verdict, got something else") };
     assert!(!v.original && !v.video_forbids_copy);
     assert!(logged.contains("decision: part=transcode video=copy general=Some(1001) mde=None -> REMUX"), "{logged}");
     assert!(
         logged.contains("decision: direct play refused dp=Some(3001) \"Not enough bandwidth for direct play of this item.\""),
         "{logged}"
     );
+}
+
+#[test]
+#[cfg(feature = "devtriggers")]
+fn force_decision_admits_dp_ok_when_only_conversion_encoders_are_missing() {
+    const DP_OK_NO_ENCODERS: &[u8] = br#"{"MediaContainer":{"generalDecisionCode":2000,"generalDecisionText":"Neither direct play nor conversion is available.","directPlayDecisionCode":1000,"directPlayDecisionText":"Direct play OK.","mdeDecisionCode":3001,"mdeDecisionText":"Not enough bandwidth for direct play of this item.","transcodeDecisionCode":4005,"transcodeDecisionText":"Cannot convert this item. No conversion audio and video encoders could be found in app profile."}}"#;
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    assert!(plx_net::net::global_init());
+    let (port, rx, server) = plan_pms(2, DP_OK_NO_ENCODERS);
+    let sid = plx_plex::plex::register_for_test("forced-dp-ok", "127.0.0.1", port, "token", "forced-client");
+    let mut env = ResolveEnv::snapshot(&ps, plx_data::stores::metadata::MetadataStore::default().view(), sid, "rk-4k");
+    env.direct_play_mode = DirectPlayMode::Forced;
+    env.cached_item = Some(fourk_item(sid, vec![eac3_track()]));
+    let (plan, logged) = plx_base::eventlog::with_private_log(|| {
+        let plan = build_stream(&plx_base::task::OffFrame::for_test(), "rk-4k", "/library/parts/36013/1/file.mkv", "hevc", "eac3", &env);
+        let logged = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
+        (plan, logged)
+    });
+    let _requests = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+    server.join().unwrap();
+    plx_plex::plex::reset_servers_for_test();
+    assert_eq!(plan.verdict, None);
+    assert!(plan.url.contains("/library/parts/36013/"), "{}", plan.url);
+    assert!(plan.tsession.is_empty(), "{}", plan.tsession);
+    assert!(
+        logged.contains("decision: forced direct play admitted despite general=2000 (dp=1000 mde=Some(3001) transcode=4005)"),
+        "{logged}"
+    );
+    let mc = serde_json::from_slice::<plx_plex::plex::Envelope>(DP_OK_NO_ENCODERS)
+        .expect("parse")
+        .media_container;
+    assert!(matches!(mde_verdict(&mc, false), MdeOutcome::Refused { .. }), "Auto mode must still refuse general=2000");
+}
+
+#[test]
+fn force_decision_still_refuses_non_1000_dp_or_other_transcode_codes() {
+    fn mc(json: &[u8]) -> plx_plex::plex::MediaContainer {
+        serde_json::from_slice::<plx_plex::plex::Envelope>(json)
+            .expect("parse")
+            .media_container
+    }
+    let admitted = [
+        br#"{"MediaContainer":{"generalDecisionCode":2000,"directPlayDecisionCode":1000,"mdeDecisionCode":3001,"transcodeDecisionCode":4005}}"#.as_slice(),
+        br#"{"MediaContainer":{"generalDecisionCode":2000,"directPlayDecisionCode":1000,"transcodeDecisionCode":4005}}"#.as_slice(),
+    ];
+    for body in admitted {
+        let MdeOutcome::Verdict(v) = mde_verdict(&mc(body), true) else { panic!("admitted") };
+        assert!(v.original && !v.video_forbids_copy);
+    }
+    let refused = [
+        br#"{"MediaContainer":{"generalDecisionCode":2000,"directPlayDecisionCode":3000,"transcodeDecisionCode":4005}}"#.as_slice(),
+        br#"{"MediaContainer":{"generalDecisionCode":2000,"directPlayDecisionCode":3001,"transcodeDecisionCode":4005}}"#.as_slice(),
+        br#"{"MediaContainer":{"generalDecisionCode":2000,"directPlayDecisionCode":1000,"transcodeDecisionCode":4007}}"#.as_slice(),
+        br#"{"MediaContainer":{"generalDecisionCode":2000,"directPlayDecisionCode":1000}}"#.as_slice(),
+        br#"{"MediaContainer":{"generalDecisionCode":2007,"directPlayDecisionCode":1000,"transcodeDecisionCode":4005}}"#.as_slice(),
+    ];
+    for body in refused {
+        assert!(matches!(mde_verdict(&mc(body), true), MdeOutcome::Refused { .. }));
+    }
 }

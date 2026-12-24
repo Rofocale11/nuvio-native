@@ -188,6 +188,9 @@ endif
 # selftest is what keeps them in step.
 APPID_STABLE = com.nuvionative.app
 APPID        = $(if $(filter stable,$(FLAVOR)),$(APPID_STABLE),$(APPID_STABLE).$(FLAVOR))
+ifeq ($(STORE),1)
+APPID        = tv.plyn.webos
+endif
 APPDIR       = /media/developer/apps/usr/palm/applications/$(APPID)
 
 # The native storage helper's LS2 service directory, installed by `ci/mkipk.py`'s
@@ -208,6 +211,9 @@ SERVICEDIR   = /media/developer/apps/usr/palm/services/$(APPID).storage
 # `plxnative-` and a sibling directory matching that prefix would silently suppress the OTHER
 # install's who's-watching picker.
 RUNDIR       = $(if $(filter stable,$(FLAVOR)),/tmp,/tmp/$(APPID))
+ifeq ($(STORE),1)
+RUNDIR       = /tmp/tv.plyn.webos
+endif
 EVENTLOG     = $(RUNDIR)/plxnative-events.log
 
 # Machine-readable answers, so no tool has to restate any of the above. `make -s print-appdir
@@ -228,6 +234,9 @@ EVENTLOG     = $(RUNDIR)/plxnative-events.log
 # higher" stopped being a rule with three installs, so each flavour now gets its own explicit slot
 # instead of a wildcard — stable 8910, debug 8911, nightly 8912.
 APPPORT      = $(if $(filter stable,$(FLAVOR)),8910,$(if $(filter nightly,$(FLAVOR)),8912,8911))
+ifeq ($(STORE),1)
+APPPORT      = 8913
+endif
 
 # The default goal, stated rather than inherited. Make takes the FIRST target in the file, and the
 # seven query targets below are the first ones now — so a bare `make` printed the flavour and
@@ -600,7 +609,7 @@ CARGO_SEED = $(if $(filter yes,$(PLX_LINKED_WORKTREE)),python3 tools/cargo-seed.
 # The profile is part of the build stamp below (as `+profile:tvdev`, absent for `release` so every
 # shipped stamp is byte-for-byte what it was), because it changes the staticlib path and, like
 # RELEASE, must not let one profile's archive be linked as if it were the other's.
-ARM_PROFILE ?= $(if $(or $(RELEASE),$(SYMBOLS),$(filter-out debug,$(FLAVOR)),$(CI),$(GITHUB_ACTIONS)),release,tvdev)
+ARM_PROFILE ?= $(if $(or $(RELEASE),$(SYMBOLS),$(filter 1,$(STORE)),$(filter-out debug,$(FLAVOR)),$(CI),$(GITHUB_ACTIONS)),release,tvdev)
 $(if $(filter release tvdev,$(ARM_PROFILE)),,$(error unknown ARM_PROFILE "$(ARM_PROFILE)" — one of: release tvdev))
 ARM_PROFILE_FLAG = $(if $(filter release,$(ARM_PROFILE)),--release,--profile $(ARM_PROFILE))
 
@@ -658,6 +667,9 @@ PLAYBACK_COMMA := ,
 RUST_BUILD_FEATURES = $(subst $(PLAYBACK_SPACE),$(PLAYBACK_COMMA),$(strip $(subst $(PLAYBACK_COMMA),$(PLAYBACK_SPACE),$(RUST_BACKEND_FEATURES)) $(if $(RELEASE),,devtools devtriggers threadcheck) $(if $(LAB),lab-diagnostics,)))
 RUST_FEATFLAGS = --no-default-features $(if $(RUST_BUILD_FEATURES),--features $(RUST_BUILD_FEATURES),)
 RUST_TDIR = target$(if $(RELEASE),-release,)$(if $(LAB),-lab,)$(if $(SYMBOLS),-sym,)$(if $(filter both,$(PLAYBACK_BACKENDS)),,-$(PLAYBACK_BACKENDS))
+ifeq ($(STORE),1)
+RUST_TDIR := $(RUST_TDIR)-store
+endif
 
 # OVERRIDING RUST_FEATFLAGS BY HAND? PASS RUST_TDIR TOO. This dir is keyed on RELEASE, not on the
 # flag set, so `make RUST_FEATFLAGS=...` alone lands in the SAME target/ as an ordinary build:
@@ -735,10 +747,11 @@ endif
 # (positive, no leading zero) is `build.rs::is_rc_number`'s to grade; the Makefile does not keep a
 # second copy of that rule.
 ifneq ($(strip $(RC)),)
+$(if $(filter 1,$(STORE)),$(error RC=$(RC) cannot be combined with STORE=1),)
 $(if $(filter stable,$(FLAVOR)),,$(error RC=$(RC) builds a release candidate of $(APPID_STABLE) — it needs FLAVOR=stable, not "$(FLAVOR)"))
 $(if $(RELEASE),,$(error RC=$(RC) needs RELEASE=1 — a release candidate is the release build, not a dev one))
 endif
-override PLX_CHANNEL := $(if $(filter nightly,$(FLAVOR)),nightly,$(if $(strip $(RC)),rc,))
+override PLX_CHANNEL := $(if $(filter 1,$(STORE)),,$(if $(filter nightly,$(FLAVOR)),nightly,$(if $(strip $(RC)),rc,)))
 ifneq ($(PLX_CHANNEL),)
 export PLX_CHANNEL
 else
@@ -866,7 +879,7 @@ TELEMETRY_CFG  = $(shell printf '%s|%s|%s|%s%s' '$(PLX_SENTRY_DSN)' '$(PLX_POSTH
 # byte-for-byte what it always was. `+rc:<n>` is the same argument for a release candidate: the
 # number is what `ci/check-package.py` grades the binary's `X.Y.Z-rc.<n>` against, and an rc.1 and
 # an rc.2 of one tree must not share a link.
-RUST_CFG       = features:$(RUST_FEATFLAGS)$(if $(filter-out release,$(ARM_PROFILE)),+profile:$(ARM_PROFILE),)$(if $(SYMBOLS),+symbols,)$(if $(filter nightly,$(FLAVOR)),+nightly:$(PLX_NIGHTLY_DATE),)$(if $(PLX_RC),+rc:$(PLX_RC),)+tel:$(TELEMETRY_CFG)
+RUST_CFG       = features:$(RUST_FEATFLAGS)$(if $(filter-out release,$(ARM_PROFILE)),+profile:$(ARM_PROFILE),)$(if $(SYMBOLS),+symbols,)$(if $(filter 1,$(STORE)),,$(if $(filter nightly,$(FLAVOR)),+nightly:$(PLX_NIGHTLY_DATE),))$(if $(PLX_RC),+rc:$(PLX_RC),)$(if $(filter 1,$(STORE)),+store,)+tel:$(TELEMETRY_CFG)
 # Handled by $(shell) during PARSING, and by DELETING the output rather than by timestamps.
 # Both choices are load-bearing, and both were arrived at by measuring the failures:
 #   * A rule cannot do it. macOS ships GNU make 3.81, which decides whether a target is up to date
@@ -950,6 +963,16 @@ ifneq ($(if $(MAKECMDGOALS),$(if $(filter-out $(SIDE_EFFECT_FREE) clean,$(MAKECM
 $(error A television package requires a URI or feed playback backend; PLAYBACK_BACKENDS=none is for check-nodef, clean and the side-effect-free goals)
 endif
 endif
+ifeq ($(STORE),1)
+ifneq ($(if $(MAKECMDGOALS),$(if $(filter-out $(SIDE_EFFECT_FREE) clean,$(MAKECMDGOALS)),,yes),),yes)
+ifneq ($(RELEASE),1)
+$(error STORE=1 requires RELEASE=1 — store builds must never ship devtriggers or devtools)
+endif
+ifneq ($(PLAYBACK_BACKENDS),feed)
+$(error STORE=1 requires PLAYBACK_BACKENDS=feed — store builds ship the Feed backend only (got PLAYBACK_BACKENDS=$(PLAYBACK_BACKENDS)))
+endif
+endif
+endif
 ifneq ($(PURE_QUERY),yes)
 ifneq ($(RUST_CFG),$(shell cat $(RUST_STAMP) 2>/dev/null))
   $(shell mkdir -p pkg && printf '%s' '$(RUST_CFG)' > $(RUST_STAMP) && rm -f pkg/plxnative pkg/plxnative-storage \
@@ -975,6 +998,9 @@ endif
 
 RUST_TARGET = armv7-unknown-linux-gnueabi
 RUST_LIB    = rust-modules/$(RUST_TDIR)/$(RUST_TARGET)/$(ARM_PROFILE)/libplx_platform_webos.a
+ifeq ($(STORE),1)
+RUST_LIB    = rust-modules/$(RUST_TDIR)/$(RUST_TARGET)/$(ARM_PROFILE)/libplyn_store_webos.a
+endif
 
 # Every ordinary C translation unit ships except `src/gpdebug.c` (an opt-in allocator guard) and, when
 # no Feed backend is built (`PLAYBACK_HAS_FEED` empty: `PLAYBACK_BACKENDS=uri|none`), `src/starfish.c`
@@ -1136,16 +1162,22 @@ $(RUST_LIB): LICENSE $(RUST_INPUTS) rust-modules/Cargo.toml rust-modules/Cargo.l
 	@# BEFORE the mkdir: the seed is only ever cloned into a target dir that does not exist yet.
 	$(CARGO_SEED) restore $(RUST_TDIR) rust-modules/$(RUST_TDIR)
 	mkdir -p rust-modules/$(RUST_TDIR)
-	cd rust-modules && PATH="$$HOME/.cargo/bin:$$PATH" $(RUST_ENV) \
-	  $(TELEMETRY_ENV) \
-	  cargo +$(RUST_TOOLCHAIN) rustc $(ARM_PROFILE_FLAG) --target $(RUST_TARGET) \
-	    -p plx_platform_webos --lib --crate-type staticlib --target-dir $(RUST_TDIR) $(RUST_FEATFLAGS) \
-	    --message-format=json-render-diagnostics > $(RUST_TDIR)/.lib-artifacts.json
-	@# The crate declares `crate-type = ["rlib"]`, so this `.a` exists only because the line above
-	@# asked for it. Checked AFTER cargo returns (never as a prerequisite, which would make a no-op
-	@# `make` fail): if cargo did not write the archive make links, the next step would relink an
-	@# OLD one with no comment.
-	python3 ci/check-staticlib-artifact.py rust-modules/$(RUST_TDIR)/.lib-artifacts.json $(RUST_LIB)
+	if [ "$(STORE)" != 1 ]; then \
+	  (cd rust-modules && PATH="$$HOME/.cargo/bin:$$PATH" $(RUST_ENV) \
+	    $(TELEMETRY_ENV) \
+	    cargo +$(RUST_TOOLCHAIN) rustc $(ARM_PROFILE_FLAG) --target $(RUST_TARGET) \
+	      -p plx_platform_webos --lib --crate-type staticlib --target-dir $(RUST_TDIR) $(RUST_FEATFLAGS) \
+	      --message-format=json-render-diagnostics > $(RUST_TDIR)/.lib-artifacts.json) && \
+	  python3 ci/check-staticlib-artifact.py rust-modules/$(RUST_TDIR)/.lib-artifacts.json $(RUST_LIB); \
+	else \
+	  (cd rust-modules && PATH="$$HOME/.cargo/bin:$$PATH" $(RUST_ENV) \
+	    $(TELEMETRY_ENV) PLX_EXTRA_INSTALL_IDENTITIES="$(CURDIR)/store/install-identity.json" \
+	    cargo +$(RUST_TOOLCHAIN) rustc $(ARM_PROFILE_FLAG) --target $(RUST_TARGET) \
+	      --manifest-path ../store/Cargo.toml -p plyn_store_webos --lib --crate-type staticlib \
+	      --target-dir $(RUST_TDIR) --features plx_platform_webos/hosted-entry,plx_platform_webos/play-feed \
+	      --message-format=json-render-diagnostics > $(RUST_TDIR)/.lib-artifacts.json) && \
+	  python3 ci/check-staticlib-artifact.py rust-modules/$(RUST_TDIR)/.lib-artifacts.json $(RUST_LIB) plyn_store_webos; \
+	fi
 	$(CARGO_SEED) harvest $(RUST_TDIR) rust-modules/$(RUST_TDIR)
 
 # The helper is an independent executable: it has its own auxv implementation and must never
@@ -1172,8 +1204,9 @@ STORAGE_TDIR = $(RUST_TDIR)-storage
 # "no app library" line.
 STORAGE_INPUTS := $(shell find rust-modules/storage rust-modules/build_support rust-modules/os/src/storage_service -type f 2>/dev/null) rust-modules/os/src/storage/state.rs rust-modules/.cargo/config.toml
 STORAGE_BIN = rust-modules/$(STORAGE_TDIR)/$(RUST_TARGET)/$(ARM_PROFILE)/plxnative-storage
-pkg/plxnative-storage: LICENSE $(STORAGE_INPUTS) rust-modules/Cargo.toml rust-modules/Cargo.lock ci/install-identities.json Makefile ci/arm-cc.py ci/check-link-evidence.py
+pkg/plxnative-storage: LICENSE $(STORAGE_INPUTS) $(if $(filter 1,$(STORE)),$(wildcard store/install-identity.json),) rust-modules/Cargo.toml rust-modules/Cargo.lock ci/install-identities.json Makefile ci/arm-cc.py ci/check-link-evidence.py
 	cd rust-modules && PATH="$$HOME/.cargo/bin:$$PATH" $(RUST_ENV) \
+	  $(if $(filter 1,$(STORE)),PLX_EXTRA_INSTALL_IDENTITIES="$(CURDIR)/store/install-identity.json",) \
 	  CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER='$(CC)' \
 	  cargo +$(RUST_TOOLCHAIN) rustc $(ARM_PROFILE_FLAG) --target $(RUST_TARGET) \
 	    -p plxnative-storage --bin plxnative-storage --target-dir $(STORAGE_TDIR) --no-default-features -- \
@@ -1355,10 +1388,16 @@ TURBOJPEG_SO := $(firstword $(wildcard $(SYSROOT)/usr/lib/libturbojpeg.so.0.*))
 # is read FROM and never in the name it is packaged UNDER. (A `pkg/appinfo.debug.json` would ship
 # under that name and fail an otherwise correct package.)
 APPINFO   = $(if $(filter stable,$(FLAVOR)),pkg/appinfo.json,pkg/.flavor/$(FLAVOR)/appinfo.json)
+ifeq ($(STORE),1)
+APPINFO   = pkg/.flavor/store/appinfo.json
+endif
 # Each non-stable flavour wears its OWN badge — `pkg/dev/` (amber DEV) for debug, `pkg/nightly/`
 # (grey NIGHTLY) for nightly — because all three tiles sit side by side in one launcher.
 ICONDIR   = $(if $(filter nightly,$(FLAVOR)),pkg/nightly,pkg/dev)
 ICONS     = $(if $(filter stable,$(FLAVOR)),pkg/icon.png pkg/largeIcon.png,$(ICONDIR)/icon.png $(ICONDIR)/largeIcon.png)
+ifeq ($(STORE),1)
+ICONS     = pkg/icon.png pkg/largeIcon.png
+endif
 # `pkg/lab.json` is in this list ONLY under LAB=1, and it is the whole handoff between the two
 # halves of the Cloud Lab bridge: `tools/plxnative-lab start` writes it (endpoint, session,
 # secret, certificate pin), and the app reads it out of its own install directory at boot, because
@@ -1369,10 +1408,13 @@ LAB_FILES = $(if $(LAB),pkg/lab.json,)
 # NuvioNative's roots-mode fallback trust store for the public Stremio addon CDNs and the Nuvio
 # account backend, whose issuers a 2020 webOS television firmware predates. Upstream dropped the
 # file, and without it those HTTPS fetches fail on the TV, so it stays in the package payload.
+SUBTITLE_FONTS = pkg/subfont-arimo-bold.ttf pkg/OFL-subtitle-fonts.txt
+SUBTITLE_SCENES = pkg/subscene-day.jpg pkg/subscene-night.jpg pkg/subscene-dusk.jpg
 APP_FILES = pkg/plxnative $(SENTRY_HANDLER) $(APPINFO) $(ICONS) pkg/splash.png \
             pkg/appfont.ttf pkg/appfont-bold.ttf pkg/appfont-cjk.ttf pkg/appfont-emoji.ttf pkg/OFL.txt \
             pkg/appfont-arabic.ttf pkg/appfont-arabic-bold.ttf pkg/appfont-hebrew.ttf pkg/appfont-hebrew-bold.ttf \
             pkg/le-roots.pem pkg/public-roots.pem \
+            $(SUBTITLE_SCENES) $(SUBTITLE_FONTS) \
             THIRD-PARTY-NOTICES.md LICENSING.md \
             $(LAB_FILES) \
             $(FFMPEG_STAGED) $(LIBASS_STAGED)
@@ -1444,6 +1486,9 @@ endif
 pkg/.flavor/$(FLAVOR)/appinfo.json: pkg/appinfo.json ci/flavor.py ci/install-identities.json ci/mkipk.py $(APPINFO_DATE_STAMP)
 	@mkdir -p $(dir $@)
 	python3 ci/mkipk.py --emit-appinfo $(FLAVOR) $@
+pkg/.flavor/store/appinfo.json: pkg/appinfo.json ci/mkipk.py
+	@mkdir -p $(dir $@)
+	STORE=1 python3 ci/mkipk.py --emit-appinfo store $@
 
 # WHICH INSTALL, and WHICH CONFIGURATION — both, every time, because both have been shipped wrong.
 #
@@ -2291,6 +2336,10 @@ lint:
 # fails the build (`flavor._nightly_date`) rather than guessing one. Ignored for stable and debug.
 IPK_VERSION := $(shell PLX_NIGHTLY_DATE='$(PLX_NIGHTLY_DATE)' python3 -c "import sys; sys.path.insert(0, 'ci'); import flavor; print(flavor.appinfo_for('$(FLAVOR)')['version'])")
 IPK         := pkg/$(APPID)_$(IPK_VERSION)_arm.ipk
+ifeq ($(STORE),1)
+IPK_VERSION := $(shell python3 -c "import json; print(json.load(open('pkg/appinfo.json'))['version'])")
+IPK         := pkg/$(APPID)_$(IPK_VERSION)_arm.ipk
+endif
 # Where the payload is assembled. The DIRECTORY NAME is part of the package's identity — it is
 # what `paths::app_id` reads at runtime — so ci/mkipk.py and ci/check-package.py both assert it
 # equals the staged `appinfo.json`'s `id`.
@@ -2407,10 +2456,10 @@ ipk: pkg/plxnative $(APPINFO) release-guard
 	@# stripping in place would break the identity check and lose function names from every
 	@# release crash report. Deploy ships the unstripped one by design; only the ipk is stripped.
 	$(TOOLPREFIX)strip --strip-unneeded $(STAGE)/plxnative
-	rm -rf pkg/link-evidence/$(FLAVOR)
+	rm -rf pkg/link-evidence/$(if $(filter 1,$(STORE)),store,$(FLAVOR))
 	@for source in pkg/plxnative $(SENTRY_HANDLER) $(FFMPEG_STAGED) $(LIBASS_STAGED); do \
 	  python3 ci/stage-link-evidence.py "$$source" "$(STAGE)/$$(basename "$$source")" --stripped \
-	    --evidence-base "pkg/link-evidence/$(FLAVOR)/$$(basename "$$source")" || exit $$?; \
+	    --evidence-base "pkg/link-evidence/$(if $(filter 1,$(STORE)),store,$(FLAVOR))/$$(basename "$$source")" || exit $$?; \
 	done
 	@# Fork Nuvio: libsbengine.so is no longer payload (seedpipe is linked in), so there is
 	@# no unreceipted engine artifact to pin for this package.
@@ -2423,7 +2472,7 @@ ipk: pkg/plxnative $(APPINFO) release-guard
 	@# STABLE ONLY: `ipk.sha256` is a published RELEASE ASSET NAME, quoted verbatim in every
 	@# release note's verification command. A flavoured package writing it would replace the
 	@# checksum that describes the artifact users downloaded with one for a build they cannot get.
-	@if [ "$(FLAVOR)" = stable ]; then cd pkg && $(SHA256SUM) $(notdir $(IPK)) | tee ipk.sha256; \
+	@if [ "$(STORE)" != 1 ] && [ "$(FLAVOR)" = stable ]; then cd pkg && $(SHA256SUM) $(notdir $(IPK)) | tee ipk.sha256; \
 	 else $(SHA256SUM) $(IPK); fi
 	@# ...and the packaging gates run HERE, not only in CI. Every assertion in check-package.py was
 	@# written because something shipped broken, and until this line the machine that built the
@@ -2456,6 +2505,8 @@ ipk: pkg/plxnative $(APPINFO) release-guard
 # key not being delivered at all. Failing here names the command that fixes it.
 release-guard: lab-guard
 lab-guard:
+	@if [ -n "$(LAB)" ] && [ "$(STORE)" = 1 ]; then \
+	  echo "refusing to put a LAB build on $(APPID) — store builds never carry lab-diagnostics."; exit 1; fi
 	@if [ -n "$(LAB)" ] && [ "$(FLAVOR)" = stable ] && [ -z "$(ALLOW_DEV_ON_STABLE)" ]; then \
 	  echo "refusing to put a LAB build on $(APPID_STABLE) — that id is what users install."; \
 	  echo "  developer install:  make LAB=1 $(firstword $(MAKECMDGOALS))          (FLAVOR=$(FLAVOR) is not the default)"; \
@@ -2467,7 +2518,15 @@ lab-guard:
 	  exit 1; fi
 
 release-guard:
-	@if [ "$(FLAVOR)" = stable ] && [ -z "$(RELEASE)" ] && [ -z "$(ALLOW_DEV_ON_STABLE)" ]; then \
+	@if [ "$(STORE)" = 1 ] && [ "$(RELEASE)" != 1 ]; then \
+	  echo "refusing to build $(APPID) without RELEASE=1 — store builds never ship dev triggers."; \
+	  echo "  correct:  make STORE=1 RELEASE=1 PLAYBACK_BACKENDS=feed $(firstword $(MAKECMDGOALS))"; \
+	  exit 1; fi
+	@if [ "$(STORE)" = 1 ] && [ "$(PLAYBACK_BACKENDS)" != feed ]; then \
+	  echo "refusing to build $(APPID) with PLAYBACK_BACKENDS=$(PLAYBACK_BACKENDS) — store builds ship play-feed only."; \
+	  echo "  correct:  make STORE=1 RELEASE=1 PLAYBACK_BACKENDS=feed $(firstword $(MAKECMDGOALS))"; \
+	  exit 1; fi
+	@if [ "$(STORE)" != 1 ] && [ "$(FLAVOR)" = stable ] && [ -z "$(RELEASE)" ] && [ -z "$(ALLOW_DEV_ON_STABLE)" ]; then \
 	  echo "refusing to put a DEV build on $(APPID_STABLE) — that id is what users install."; \
 	  echo "  release build:      make FLAVOR=stable RELEASE=1 $(firstword $(MAKECMDGOALS))"; \
 	  echo "  developer install:  make $(firstword $(MAKECMDGOALS))          (FLAVOR=$(FLAVOR) is not the default)"; \
@@ -2478,13 +2537,13 @@ release-guard:
 	@# whole `/tmp` trigger surface and the remote FIFO on an install nobody is meant to treat as
 	@# disposable-and-instrumented the way `debug` is; "always RELEASE=1" is the product decision
 	@# (see ci/flavor.py's module doc), not a default that a flag should be able to override.
-	@if [ "$(FLAVOR)" = nightly ] && [ -z "$(RELEASE)" ]; then \
+	@if [ "$(STORE)" != 1 ] && [ "$(FLAVOR)" = nightly ] && [ -z "$(RELEASE)" ]; then \
 	  echo "refusing to build $(APPID) without RELEASE=1 — nightly never ships a dev build."; \
 	  echo "  correct:  make FLAVOR=nightly RELEASE=1 $(firstword $(MAKECMDGOALS))"; \
 	  exit 1; fi
 	@# The user-facing ids ship the full product. `PLAYBACK_BACKENDS ?= both` also reads the environment,
 	@# so a leftover `export PLAYBACK_BACKENDS=uri` must not quietly make a stable package with no Feed.
-	@if [ "$(FLAVOR)" = stable ] || [ "$(FLAVOR)" = nightly ]; then \
+	@if [ "$(STORE)" != 1 ] && { [ "$(FLAVOR)" = stable ] || [ "$(FLAVOR)" = nightly ]; }; then \
 	  if [ "$(PLAYBACK_BACKENDS)" != both ]; then \
 	    echo "refusing to build $(APPID) with PLAYBACK_BACKENDS=$(PLAYBACK_BACKENDS) — the stable and nightly ids ship both playback backends."; \
 	    echo "  correct:  make FLAVOR=$(FLAVOR) RELEASE=1 $(firstword $(MAKECMDGOALS))   (unset PLAYBACK_BACKENDS)"; \
@@ -2641,6 +2700,8 @@ FFMPEG_HOST_INC    = $(FFMPEG_HOST_PREFIX)/include
 # Fork Nuvio: the simulator's Opus decoder has the same libswresample dependency as the TV's.
 FFMPEG_HOST_NAMES  = libavutil-plx.61 libavcodec-plx.63 libavformat-plx.63 libswresample-plx.7 libswscale-plx.10
 FFMPEG_HOST_STAGED = $(addprefix pkg/,$(addsuffix .dylib,$(FFMPEG_HOST_NAMES)))
+FFMPEG_HOST_CHECK_PREREQ = $(if $(filter Darwin,$(shell uname -s)),$(FFMPEG_HOST_STAGED),$(FFMPEG_HOST_INC)/libavformat/avformat.h)
+FFMPEG_HOST_CHECK_DIR = $(if $(filter Darwin,$(shell uname -s)),$(CURDIR)/pkg,$(CURDIR)/$(FFMPEG_HOST_PREFIX)/lib)
 LIBASS_HOST_NAME = $(if $(filter Darwin,$(shell uname -s)),libass-plx.0.dylib,libass-plx-host.so.0)
 LIBASS_HOST_STAGED = pkg/$(LIBASS_HOST_NAME)
 
@@ -2658,6 +2719,9 @@ check-ass: $(LIBASS_HOST_STAGED)
 	# The same library's UI text surface (ABI 4): Arabic and Hebrew runs, gfx/src/rtl.rs.
 	cd rust-modules && CARGO_INCREMENTAL=0 PLXNATIVE_APP_DIR="$(CURDIR)/pkg" PATH="$$HOME/.cargo/bin:$$PATH" \
 	  cargo +$(RUST_TOOLCHAIN) test --lib -p plx_gfx rtl:: -- --include-ignored
+	# The subtitle style page's face preview runs, through the same surface (gfx/src/caption_run.rs).
+	cd rust-modules && CARGO_INCREMENTAL=0 PLXNATIVE_APP_DIR="$(CURDIR)/pkg" PATH="$$HOME/.cargo/bin:$$PATH" \
+	  cargo +$(RUST_TOOLCHAIN) test --lib -p plx_gfx caption_run:: -- --include-ignored
 
 $(FFMPEG_HOST_INC)/libavformat/avformat.h: ci/build-ffmpeg.sh ci/deps.py ci/dependencies.json
 	HOST=1 ./ci/build-ffmpeg.sh
@@ -2670,16 +2734,18 @@ $(FFMPEG_HOST_STAGED): pkg/%.dylib: $(FFMPEG_HOST_INC)/libavformat/avformat.h ci
 # FFmpeg to call, so a property of `ci/build-ffmpeg.sh`'s COMPONENT LIST (which demuxer features,
 # which decoders) is invisible to it. These tests load the host build of that same list and are
 # `#[ignore]`d in the plain suite; the first is the zlib-compressed PGS track that no configure
-# flag change may silently drop again (`ff_image_subtitle_tests.rs`). macOS only, like the staging.
+# flag change may silently drop again (`ff_image_subtitle_tests.rs`). On macOS the libraries are
+# staged into `pkg/` with loader-relative install names; on Linux they load straight from
+# `vendor/ffmpeg-prefix-host/lib` so they never collide with ARM's `pkg/lib*-plx.so.*`.
 # The ASS reader tests also need staged libass to compare caption pixels after packet ingestion.
-# `ff::late_audio_tests` demux real MKVs generated by the `ffmpeg`/`ffprobe` command line tools (brew's, in CI)
+# `ff::late_audio_tests` demux real MKVs generated by the `ffmpeg`/`ffprobe` command line tools
 # through the real `aq` lanes: audio starting late (video lane full first) and audio stored ahead of video (#600).
 # `ff::pcm_decode_tests` encode ALAC / FLAC / LPCM from a known signal the same way and hold `ff_pcm::PcmDecoder`'s
 # output to it bit for bit, which is also what proves every decoder `devcaps::APP_DECODED` names is in the build.
 # `ff::laced_opus_tests` is the laced-Opus clock: eight 20 ms frames per Matroska block, timestamp on the
 # first only, which stays a 20 ms series only while the opus parser is in the component list above.
-check-ffmpeg: $(FFMPEG_HOST_STAGED) $(LIBASS_HOST_STAGED)
-	cd rust-modules && CARGO_INCREMENTAL=0 PLX_FFMPEG_DIR=$(CURDIR)/pkg PATH="$$HOME/.cargo/bin:$$PATH" \
+check-ffmpeg: $(FFMPEG_HOST_CHECK_PREREQ) $(LIBASS_HOST_STAGED)
+	cd rust-modules && CARGO_INCREMENTAL=0 PLX_FFMPEG_DIR=$(FFMPEG_HOST_CHECK_DIR) PLXNATIVE_APP_DIR="$(CURDIR)/pkg" PATH="$$HOME/.cargo/bin:$$PATH" \
 	  cargo +$(RUST_TOOLCHAIN) test --lib -p plx_media -- ff::image_subtitle_tests ff::subtitle_charset_tests ff::subside::tests::side_reader_draws_a_shifted_cue_from_a_generated_mkv ff::late_audio_tests ff::pcm_decode_tests ff::laced_opus_tests --ignored
 
 # The same ABI gate the cross build runs, at the other pointer width. ci/ffabi-assert.c `#if`s on

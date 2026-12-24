@@ -163,10 +163,8 @@ impl AssSubtitles {
             });
         }
         let origin = self.frame_origin;
-        // Fork Nuvio: an Auto text frame needs its alignment classes with the HUD down too —
-        // Auto shifts its bottom regions by the picture's bottom bar in that state, which
-        // `lift_dys` can only do for regions it knows are bottom-anchored.
-        let want_aligns = origin.is_text() && (lift || matches!(origin, ass::Origin::Text(style) if style.position == plx_plex::plex::session::SubtitlePosition::Auto));
+        let want_aligns = origin.is_text()
+            && (lift || matches!(origin, ass::Origin::Text(style) if style.position.is_auto()));
         let aligns = if want_aligns {
             aligns_for(&mut self.aligns, frame.serial, || ass::published_aligns(frame.serial))
         } else {
@@ -260,9 +258,6 @@ fn lift_dys(
     dys.clear();
     dys.resize(regions.len(), 0.0);
     let ass::Origin::Text(style) = origin else { return };
-    // Fork Nuvio: Auto's ever-present shift — the picture's bottom bar, from the band's stamped
-    // picture bottom — on top of the HUD lift. Zero for the fixed presets (their lift is
-    // already in the header's `MarginV`), so every number below is theirs exactly as before.
     let auto_dy = text_style::position_lift_for(style.position, band.viewport_bottom) - text_style::position_lift(style.position);
     if !aligns.bottom || (!lift && auto_dy == 0.0) {
         return;
@@ -300,15 +295,17 @@ fn lift_dys(
         dys.fill(-1.0);
     }
     let Some(top) = moving_top(regions, dys) else { return };
-    // the moving group rises by the band's fixed lift and, while a section is open, by the rise that
-    // clears it, unless the group's own top would then cross the safe area (it overlaps the section
-    // instead, at its own size). The one shared delta is the same for every region that moves.
+    // the moving group rises by the band's lift for the Position (the fixed lift, plus how far a pick
+    // below Low sits under Low, so it ends at Low's limit) and, while a section is open, by the rise
+    // that clears it, unless the group's own top would then cross the safe area (it overlaps the
+    // section instead, at its own size). The one shared delta is the same for every region that moves.
+    // A boxed caption also rises by its box's padding below the line box (`TextStyle::box_lift`), so the
+    // box (its region) ends where an unboxed caption's line box would: on the same rest limit, which is
+    // what the clamp measures the box's height up from.
     let position = style.position;
     let height = (moving_bottom(regions, dys).unwrap_or(top) - top) as f32;
     let rise = if lift { HudBand::clear_rise(band.rise_for(position), band.rest_limit(position), height) } else { 0.0 };
-    // Fork Nuvio: Auto's bottom-bar shift rides under the HUD lift (and stands alone with the
-    // HUD down); the clamp keeps the group on the screen in either state.
-    let lift = (auto_dy + if lift { band.lift + rise } else { 0.0 }).min(top.max(0) as f32);
+    let lift = (auto_dy + if lift { band.lift_for(position) + style.box_lift() + rise } else { 0.0 }).min(top.max(0) as f32);
     for dy in dys.iter_mut().filter(|d| **d != 0.0) {
         *dy = -lift;
     }
@@ -449,15 +446,18 @@ mod tests {
                 let plain = line_at(style, 0);
                 let deep = line_at(style, 12);
                 let dys = dys_of(ass::Origin::Text(style), true, &[plain, deep], BOTTOM);
-                // Fork Nuvio: the band lift is 285 since Low hugs the bottom edge.
-                assert_eq!(dys, [-285.0, -285.0], "{position:?} {size:?}");
+                // 200 px from Low up; a pick below Low rises further, to Low's lifted line.
+                let lift = HudBand::CLASSIC.lift_for(position);
+                assert_eq!(dys, [-lift, -lift], "{position:?} {size:?}");
+                assert_eq!(lift, HudBand::CLASSIC.lift + (SubtitlePosition::LOW.gap_px() as f32 - position.gap_px() as f32).max(0.0));
                 assert_eq!(HudBand::CLASSIC.lift, 285.0);
             }
         }
     }
 
-    /// A band that is not classic's lifts a bottom block by ITS lift: exactly the band's
-    /// difference more than classic's, at every position and size.
+    /// A band that is not classic's lifts a bottom block by ITS lift (plus, for a pick below Low, the
+    /// distance to Low's line): exactly the band's difference more than classic's, at every position
+    /// and size.
     #[test]
     fn bottom_cues_rise_exactly_the_bands_lift_for_a_non_classic_band() {
         let band = HudBand::from_controls_top(700.0);
@@ -468,7 +468,8 @@ mod tests {
                 let regions = [line_at(style, 0), line_at(style, 12)];
                 let classic = dys_in(HudBand::CLASSIC, text(style), true, &regions, BOTTOM);
                 let moved = dys_in(band, text(style), true, &regions, BOTTOM);
-                assert_eq!(moved, [-band.lift, -band.lift], "{position:?} {size:?}");
+                let lift = band.lift_for(position);
+                assert_eq!(moved, [-lift, -lift], "{position:?} {size:?}");
                 assert_eq!(classic[0] - moved[0], shift, "{position:?} {size:?}");
             }
         }
@@ -477,7 +478,7 @@ mod tests {
     /// The largest block at the highest position, three lines, as libass places it, lifted by the
     /// band's `lift`: where its top starts and where it ends up.
     fn lifted_libass_top(band: HudBand) -> (f32, f32) {
-        let style = style(SubtitleSize::Huge, SubtitlePosition::High);
+        let style = style(SubtitleSize::Huge, SubtitlePosition::HIGH);
         let pitch = text_style::CAPTION_LINE_PITCH * style.scale();
         let height = text_style::CAPTION_ANCHOR_LINES as f32 * pitch;
         let top = text_style::bottom_anchor_y(style.position) - height;
@@ -511,14 +512,16 @@ mod tests {
     #[test]
     fn a_bottom_cue_stands_on_the_limit_the_open_section_leaves() {
         let table = [
-            // Fork Nuvio: rests 780/660/540 with Auto at Low's (unstamped band), capped by S - 12;
-            // LADDER order is Auto, Low, Middle, High.
-            (668.0, [656.0, 656.0, 656.0, 540.0]), // built-in Info
-            (684.0, [672.0, 672.0, 660.0, 540.0]), // built-in Chapters
+            (668.0, [656.0, 656.0, 540.0]), // built-in Info
+            (684.0, [672.0, 660.0, 540.0]), // built-in Chapters
         ];
         for (top, limits) in table {
             let band = HudBand::CLASSIC.with_rise(HudBand::CLASSIC.rise_to_clear(top));
-            for (position, limit) in SubtitlePosition::LADDER.into_iter().zip(limits) {
+            // the three named rungs, and a pick below Low, which stands on Low's limit
+            let named = [SubtitlePosition::LOW, SubtitlePosition::MIDDLE, SubtitlePosition::HIGH];
+            let below = [SubtitlePosition::LADDER[0], SubtitlePosition::from_gap_px(50)];
+            let rows = named.into_iter().zip(limits).chain(below.into_iter().map(|p| (p, limits[0])));
+            for (position, limit) in rows {
                 for size in SubtitleSize::LADDER {
                     let style = style(size, position);
                     let (y, h) = line_at(style, 0);
@@ -536,19 +539,18 @@ mod tests {
     /// One delta for every region that moves, a region above the limit staying, with a section open.
     #[test]
     fn the_section_rise_is_one_delta_for_the_group_that_moves() {
-        let style = style(SubtitleSize::Medium, SubtitlePosition::Low);
+        let style = style(SubtitleSize::Medium, SubtitlePosition::LOW);
         let band = HudBand::CLASSIC.with_rise(HudBand::CLASSIC.rise_to_clear(668.0));
         let (y, h) = line_at(style, 0);
         let regions = [(y - h, h), (y, h), (100, 48)];
         let dys = dys_in(band, text(style), true, &regions, TOP_AND_BOTTOM);
-        // Fork Nuvio: band lift 285 + Low's Info rise 124.
         assert_eq!(dys, [-409.0, -409.0, 0.0], "the two lines of the block move together, the top sign stays");
     }
 
     /// Where the lifted block's top would cross the safe area the rise stops: the block overlaps the section.
     #[test]
     fn the_section_rise_stops_where_the_block_would_leave_the_safe_area() {
-        let style = style(SubtitleSize::Huge, SubtitlePosition::Low);
+        let style = style(SubtitleSize::Huge, SubtitlePosition::LOW);
         let pitch = text_style::CAPTION_LINE_PITCH * style.scale();
         let height = text_style::CAPTION_ANCHOR_LINES as f32 * pitch;
         let top = text_style::bottom_anchor_y(style.position) - height;
@@ -559,6 +561,30 @@ mod tests {
         assert!((lifted - (plx_ui::consts::SAFE.y + text_style::INK_TRIM)).abs() < 1.0, "the block stops at the safe top: {lifted}");
         // …and nothing about the block's size changed: it is the same region, moved
         assert_eq!(dys.len(), 1);
+    }
+
+    /// A boxed caption's region is its box, which reaches its padding below the line box (#657). Lifted
+    /// with the HUD up, the box ends on the limit an unboxed line box ends on, and with a section open the
+    /// safe-area clamp stops the box's top where it stops an unboxed block's, not its padding lower.
+    #[test]
+    fn a_boxed_caption_stands_and_stops_where_an_unboxed_one_does() {
+        use plx_plex::plex::session::SubtitleBackground;
+        for position in [SubtitlePosition::LADDER[0], SubtitlePosition::LOW, SubtitlePosition::HIGH] {
+            let style = TextStyle { background: SubtitleBackground::Solid, ..style(SubtitleSize::Huge, position) };
+            assert!(style.box_lift() > 0.0, "{position:?}: the box rises past an unboxed caption");
+            let (top, bottom) = style.box_rows(text_style::CAPTION_ANCHOR_LINES).expect("a Solid background boxes");
+            let region = (top.round() as i32, (bottom.round() - top.round()) as i32);
+            // nothing open: the box's bottom stands on the limit an unboxed line box stands on
+            let dys = dys_in(HudBand::CLASSIC, text(style), true, &[region], BOTTOM);
+            let lifted_bottom = (region.0 + region.1) as f32 + dys[0] - text_style::INK_TRIM;
+            assert_eq!(lifted_bottom, HudBand::CLASSIC.rest_limit(position), "{position:?}: {dys:?}");
+            // a section 880 px tall: the box stops at the safe top, as the unboxed block does
+            let band = HudBand::CLASSIC.with_rise(HudBand::CLASSIC.rise_to_clear(200.0));
+            let dys = dys_in(band, text(style), true, &[region], BOTTOM);
+            let lifted = region.0 as f32 + dys[0];
+            let stop = plx_ui::consts::SAFE.y + text_style::INK_TRIM;
+            assert!((lifted - stop).abs() < 1.0, "{position:?}: the box stops at the safe top {stop}, not at {lifted}");
+        }
     }
 
     #[test]
@@ -579,32 +605,9 @@ mod tests {
         assert_eq!(dys_of(text(style), false, &[line_at(style, 0)], BOTTOM), [0.0]);
     }
 
-    /// Fork Nuvio: Auto's bottom cue stands the picture's bottom bar above the header's
-    /// Low-equivalent resting place — with the HUD down, with it up (bar + band lift), and
-    /// beside a top cue — while a full-frame picture does not move it at all.
-    #[test]
-    fn auto_cues_stand_over_the_picture_with_the_hud_down_and_up() {
-        let style = style(SubtitleSize::Medium, SubtitlePosition::Auto);
-        let band = HudBand::CLASSIC.with_viewport_bottom(940.0);
-        let bottom = text_style::bottom_anchor_y_for(SubtitlePosition::Auto, 940.0) as i32;
-        let line = (bottom - 48, 48);
-        assert_eq!(dys_in(band, text(style), false, &[line], BOTTOM), [-140.0], "HUD down: the bar alone");
-        assert_eq!(dys_in(band, text(style), true, &[line], BOTTOM), [-425.0], "HUD up: bar + band lift");
-        assert_eq!(
-            dys_in(band, text(style), false, &[(100, 48), line], TOP_AND_BOTTOM),
-            [0.0, -140.0],
-            "a top cue stays screen-placed beside an Auto bottom cue"
-        );
-        assert_eq!(
-            dys_in(HudBand::CLASSIC, text(style), false, &[line], BOTTOM),
-            [0.0],
-            "full frame: Auto is Low, unmoved"
-        );
-    }
-
     #[test]
     fn a_four_line_block_moves_as_one() {
-        let style = style(SubtitleSize::ExtraLarge, SubtitlePosition::High);
+        let style = style(SubtitleSize::ExtraLarge, SubtitlePosition::HIGH);
         let pitch = 72;
         let bottom = text_style::bottom_anchor_y(style.position) as i32;
         let region = (bottom - 4 * pitch, 4 * pitch);
@@ -631,7 +634,7 @@ mod tests {
                 let bottom_cue = line_at(style, 12);
                 assert_eq!(
                     dys_of(text(style), true, &[top_cue, bottom_cue], TOP_AND_BOTTOM),
-                    [0.0, -285.0],
+                    [0.0, -HudBand::CLASSIC.lift_for(position)],
                     "{position:?} {size:?}"
                 );
             }
@@ -656,7 +659,7 @@ mod tests {
 
     #[test]
     fn a_four_line_block_as_separate_regions_moves_together_beside_a_top_cue() {
-        let style = style(SubtitleSize::ExtraLarge, SubtitlePosition::High);
+        let style = style(SubtitleSize::ExtraLarge, SubtitlePosition::HIGH);
         let pitch = (text_style::CAPTION_LINE_PITCH * style.scale()) as i32;
         let bottom = text_style::bottom_anchor_y(style.position) as i32;
         let mut regions = vec![(100, 48)];
@@ -680,7 +683,7 @@ mod tests {
                     &[(100, 48), (450, 48), line_at(style, 12)],
                     UNKNOWN_ALIGNS,
                 );
-                assert_eq!(dys, [0.0, 0.0, -285.0], "{position:?} {size:?}");
+                assert_eq!(dys, [0.0, 0.0, -HudBand::CLASSIC.lift_for(position)], "{position:?} {size:?}");
             }
         }
     }

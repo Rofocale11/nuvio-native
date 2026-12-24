@@ -487,7 +487,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.local"
   },
   "settings.legal.privacy.local_body": {
-    "value": "Plyn stores your Plex account token and a separate token for each server you use. For every profile you have switched to on this television, it also keeps that profile's own server access token(s) and, for a PIN-protected profile, a one-way check computed from that PIN rather than the PIN itself. It also keeps the addresses and identifiers of those servers, the profile names and pictures on your account (pictures and other downloaded artwork are cached as bounded files for reuse across restarts), your Home library choices, your recent searches, your playback quality, Direct Play and app language preferences, and local technical logs: an event log and an error-output log, each emptied every time the app launches, a crash log that is kept until the television restarts, and a bounded storage status snapshot. It also stores your answers to the two optional-reporting questions, the random Crash report ID if you turned crash reports on, when the app session in progress started and was last active, the random Analytics ID if you turned product analytics on, any report waiting to be sent, and a marker recording how much of the crash log has already been read. It keeps no bookmark of its own for where you stopped watching: playback position is held by your Plex Media Server. Delete all local data in Settings signs out and removes Plyn data from this television.",
+    "value": "Plyn stores your Plex account token and a separate token for each server you use. For every profile you have switched to on this television, it also keeps that profile's own server access token(s) and, for a PIN-protected profile, a one-way check computed from that PIN rather than the PIN itself. It also keeps the addresses and identifiers of those servers, the profile names and pictures on your account (pictures and other downloaded artwork are cached as bounded files for reuse across restarts), your Home library choices, your recent searches, your playback quality, Direct Play and app language preferences, and local technical logs: an event log and an error-output log, each emptied every time the app launches, a crash log that is kept until the television restarts, and a bounded storage status snapshot. It also stores your answers to the two optional-reporting questions, the random Crash report ID if you turned crash reports on, when the app session in progress started and was last active, the random Analytics ID if you turned product analytics on, any report waiting to be sent, and a marker recording how much of the crash log has already been read. It also keeps, for each profile, whether it has accepted the Watch Party notice. It keeps no bookmark of its own for where you stopped watching: playback position is held by your Plex Media Server. Delete all local data in Settings signs out and removes Plyn data from this television. It also saves whether update checks are enabled, the timestamp of the last check, the latest release version and page address seen, and which version notices have already been shown in update-check.json.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.local_body"
   },
   "settings.legal.privacy.crashes": {
@@ -519,7 +519,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.retention"
   },
   "settings.legal.privacy.retention_body": {
-    "value": "Different things here have different lifetimes, so this is stated for each. Your sign-in, the servers registered with it and their tokens, every profile's own cached server access token(s) and PIN check, cached profile pictures and other downloaded artwork, and your answers about unencrypted connections, are removed when you sign out. Your answers to the two optional-reporting questions, and the Crash report ID and Analytics ID if they exist, belong to that sign-in: signing out removes them with it, and whoever signs in next is asked afresh. Switching between the profiles of one Plex account is not a sign-out and keeps all of it, including the server access token(s) and PIN check cached for a profile you are not currently using, so that profile can be switched to again with no internet. A report waiting to be sent is deleted once it is sent, and a queued report of a category you switch off, or that you sign out of, is deleted at that moment; one report that the sender had already picked up at that moment may still be sent, and no further report is picked up after it. The event log and the error-output log are emptied every time the app launches, the crash log is kept until the television restarts (the television clears its temporary storage then), and the storage snapshot is replaced when its bounded status changes. Delete all local data removes all of it. A report that has already been sent is held by the service that received it, under that service’s own retention schedule; write to the contact below to ask what those periods currently are. The app language preference belongs to this television and is kept when you sign out; Delete all local data resets it.",
+    "value": "Different things here have different lifetimes, so this is stated for each. Your sign-in, the servers registered with it and their tokens, every profile's own cached server access token(s) and PIN check, cached profile pictures and other downloaded artwork, and your answers about unencrypted connections, are removed when you sign out. Your answers to the two optional-reporting questions, and the Crash report ID and Analytics ID if they exist, belong to that sign-in: signing out removes them with it, and whoever signs in next is asked afresh. Switching between the profiles of one Plex account is not a sign-out and keeps all of it, including the server access token(s) and PIN check cached for a profile you are not currently using, so that profile can be switched to again with no internet. A report waiting to be sent is deleted once it is sent, and a queued report of a category you switch off, or that you sign out of, is deleted at that moment; one report that the sender had already picked up at that moment may still be sent, and no further report is picked up after it. The event log and the error-output log are emptied every time the app launches, the crash log is kept until the television restarts (the television clears its temporary storage then), and the storage snapshot is replaced when its bounded status changes. Delete all local data removes all of it. A report that has already been sent is held by the service that received it, under that service’s own retention schedule; write to the contact below to ask what those periods currently are. The app language preference belongs to this television and is kept when you sign out; Delete all local data resets it. The update-check state in update-check.json also belongs to this television and stays when you sign out; Delete all local data removes it.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.retention_body"
   },
   "settings.legal.privacy.choices": {
@@ -527,7 +527,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.choices"
   },
   "settings.legal.privacy.choices_body": {
-    "value": "Both optional reports are off until you turn them on, and either can be turned off again at any time in Settings. A one-off sign-in problem report is sent only when you press Send report. Delete all local data removes what Plyn stored on this television; it does not reach anything already sent. To ask what crash reports or product analytics hold for your installation, or to have them deleted, write to the contact below and quote your Crash report ID or Analytics ID from Settings, or the Report ID shown after a one-off report. Each identifier is the only handle its reports carry. Turning a category off deletes its identifier from this television, and so does signing out; reports already sent keep the old one, so copy it down first if you intend to ask for their deletion.",
+    "value": "Both optional reports are off until you turn them on, and either can be turned off again at any time in Settings. A one-off sign-in problem report is sent only when you press Send report. Delete all local data removes what Plyn stored on this television; it does not reach anything already sent. To ask what crash reports or product analytics hold for your installation, or to have them deleted, write to the contact below and quote your Crash report ID or Analytics ID from Settings, or the Report ID shown after a one-off report. Each identifier is the only handle its reports carry. Turning a category off deletes its identifier from this television, and so does signing out; reports already sent keep the old one, so copy it down first if you intend to ask for their deletion. On direct installs, automatic update checks can be turned off at any time in Settings.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.choices_body"
   },
   "settings.legal.privacy.processing": {
@@ -578,7 +578,7 @@
     }
   },
   "settings.about.body": {
-    "value": "Version {version}\nBuild {build}\n\nDeveloped by Gleb Linnik\n© 2026 Gleb Linnik\n\nOpen source under GPL-3.0-or-later\ngithub.com/plyn-tv/plyn\n\nPlyn is an independent, unofficial application. It is not produced by, endorsed by, or affiliated with Plex, Inc. or LG Electronics Inc.",
+    "value": "Version {version}\nBuild {build}\n\nDeveloped by Gleb Linnik\n© 2026 Gleb Linnik\n\nOpen source under GPL-3.0-or-later\ngithub.com/plyn-tv/plyn\n\nPłyń is an independent, unofficial application. It is not produced by, endorsed by, or affiliated with Plex, Inc. or LG Electronics Inc.",
     "description": "Settings, account, onboarding or privacy UI: settings.about.body",
     "args": {
       "build": "str",
@@ -679,10 +679,6 @@
     "value": "Direct Play",
     "description": "Settings, consent or sign-in UI: settings.playback.direct_play"
   },
-  "settings.playback.subtitle_size": {
-    "value": "Subtitle size",
-    "description": "Settings, consent or sign-in UI: the client-rendered subtitle caption's text size."
-  },
   "settings.playback.subtitle_size.small": {
     "value": "Small",
     "description": "Subtitle size picker option: the smallest client-rendered caption size."
@@ -703,10 +699,6 @@
     "value": "Huge",
     "description": "Subtitle size picker option: the largest client-rendered caption size."
   },
-  "settings.playback.subtitle_position": {
-    "value": "Subtitle position",
-    "description": "Settings, consent or sign-in UI: how high above the bottom edge the client-rendered subtitle caption sits."
-  },
   "settings.playback.subtitle_position.low": {
     "value": "Low",
     "description": "Subtitle position picker option: the caption sits near the bottom edge (the default)."
@@ -718,14 +710,6 @@
   "settings.playback.subtitle_position.high": {
     "value": "High",
     "description": "Subtitle position picker option: the caption sits near the top of the safe area."
-  },
-  "settings.playback.subtitle_position.auto": {
-    "value": "Auto",
-    "description": "Subtitle position picker option: the caption sits a small gap above the bottom edge of the video picture itself, following its aspect ratio (above the letterbox bar on a wide film)."
-  },
-  "settings.playback.subtitle_color": {
-    "value": "Subtitle color",
-    "description": "Settings, consent or sign-in UI: the color of the client-rendered subtitle caption's text (white, yellow or a gray)."
   },
   "settings.playback.hdr_overlay": {
     "value": "HDR overlay brightness",
@@ -839,18 +823,6 @@
     "value": "Auto plays the original file when this television can; otherwise your Plex server converts it. Disabled always converts. Force skips every check: for troubleshooting only.",
     "description": "Explanation under the title of the Direct Play picker. Names its three modes in order: Auto, Disabled and Force (the picker's third option, 'Force Direct Play (advanced)'). While Force is on the Force note replaces it."
   },
-  "settings.playback.subtitle_size.copy": {
-    "value": "How large subtitle text is. Picture and styled subtitles keep their own size. Also under Style in the player's Subtitles menu.",
-    "description": "Explanation under the title of the Subtitle size picker. Picture subtitles (PGS, VobSub) and styled (ASS/SSA) subtitles carry their own geometry, so the setting does not reach them; the same control is the Size row under Style on the Subtitles tab of the player's track menu."
-  },
-  "settings.playback.subtitle_position.copy": {
-    "value": "How high subtitles sit on the picture. Picture and styled subtitles keep their own position. Also under Style in the player's Subtitles menu.",
-    "description": "Explanation under the title of the Subtitle position picker. Picture subtitles (PGS, VobSub) and styled (ASS/SSA) subtitles carry their own geometry, so the setting does not reach them; the same control is the Position row under Style on the Subtitles tab of the player's track menu."
-  },
-  "settings.playback.subtitle_color.copy": {
-    "value": "The color of subtitle text. Styled subtitles keep their own colors, and white text in them follows the pick; picture subtitles never do. The grays dim every subtitle. Also under Color in the player's Subtitles menu.",
-    "description": "Explanation under the title of the Subtitle color picker. Styled (ASS/SSA) subtitles keep their own colors, but text they draw in plain white (the default ink) follows the chosen color; picture subtitles (PGS, VobSub) carry their own colors and a color choice such as yellow never reaches them; the gray choices dim every subtitle. The same control is the Color row on the Subtitles tab of the player's track menu."
-  },
   "settings.playback.hdr_overlay.copy": {
     "value": "How bright the player's controls and subtitles are during HDR and Dolby Vision, when the TV draws them much brighter. Lower it if they dazzle. 100% leaves them as they are.",
     "description": "Explanation under the title of the HDR overlay brightness picker. A television raises graphics white in an HDR picture, so the on-screen controls and the subtitles look far brighter than in SDR; this scales their colours down, only while the playing picture is HDR or Dolby Vision. It never changes an SDR picture."
@@ -918,26 +890,6 @@
   "settings.audio.prefer_forced.short": {
     "value": "Prefer forced",
     "description": "Settings, consent or sign-in UI: a SHORT trailing value shown beside the 'Forced Subtitles' row label (not the picker, which still uses the long settings.audio.prefer_forced string). Keep it a few words in the same grammatical form as its sibling Forced Subtitles values."
-  },
-  "settings.audio.group_profile": {
-    "value": "This profile",
-    "description": "Header for the local playback settings of the current profile, separate from the Plex account settings."
-  },
-  "settings.audio.automatic_forced": {
-    "value": "Forced subtitles by audio",
-    "description": "Local per-profile setting; short row label for automatically selecting only a forced subtitle matching the current audio."
-  },
-  "settings.audio.automatic_forced.copy": {
-    "value": "Uses embedded forced subtitles matching the playing audio language, or none if no match exists (never full subtitles). Applies only on this TV without changing your Plex account. Explicit picks in the player, pre-play selections, remembered show choices, and selected external subtitles take priority.",
-    "description": "Settings explanation under the Automatic forced subtitles picker title."
-  },
-  "settings.audio.local_override_detail": {
-    "value": "Not used here",
-    "description": "Short, single-line status under Subtitle mode when the local forced-subtitles-by-audio setting is on. The focused row explains why."
-  },
-  "settings.audio.local_override_focus": {
-    "value": "These values still sync with Plex for other apps. On this TV, Forced subtitles by audio takes priority over Plex’s automatic settings.",
-    "description": "Focus description for the three Plex subtitle settings while the local override is active. The rows remain editable."
   },
   "settings.audio.only_forced": {
     "value": "Only forced subtitles",
@@ -1695,26 +1647,6 @@
     "value": "Disabled hides Skip Credits. Manual keeps the current credit controls. Automatic skips after five seconds unless you choose Watch Credits. Next episode settings still control what plays next; their Up Next countdown is independent.",
     "description": "Playback marker skipping preference or cancellation action."
   },
-  "settings.playback.receiver_audio": {
-    "value": "Receiver audio passthrough",
-    "description": "Playback settings row for sending DTS 5.1 core or high-bitrate eARC audio to a compatible receiver."
-  },
-  "settings.playback.receiver_audio.copy": {
-    "value": "Requires Direct Play Auto and Standard. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC (DTS-HD MA/DTS:X, TrueHD/Atmos): rooted webOS 6 with earc_route. Stops and reopens if sound output changes.",
-    "description": "Explanation shown for the receiver audio passthrough setting."
-  },
-  "settings.playback.receiver_audio.off": {
-    "value": "Off",
-    "description": "Disables receiver audio passthrough."
-  },
-  "settings.playback.receiver_audio.core": {
-    "value": "DTS 5.1 core",
-    "description": "Enables DTS 5.1 core passthrough."
-  },
-  "settings.playback.receiver_audio.hbr": {
-    "value": "High-bitrate eARC",
-    "description": "Enables high-bitrate eARC passthrough (DTS-HD MA/DTS:X and TrueHD/Atmos), and DTS 5.1 core when not on HBR eARC."
-  },
   "settings.support.section": {
     "value": "Support",
     "description": "Settings root group: privacy, diagnostics, legal notices and About."
@@ -1747,16 +1679,184 @@
     "value": "Subtitles",
     "description": "Header of the second group on the Audio & subtitles page: subtitles mode, language and forced subtitles. One word."
   },
-  "settings.audio.group_look": {
-    "value": "Look",
-    "description": "Header of the third group on the Audio & subtitles page: how subtitles look (size and position). One short word."
-  },
   "settings.playback.overridden_value": {
     "value": "Overridden",
     "description": "Trailing value of the Default quality row while Force Direct Play is on: the choice is overridden. One short word."
   },
   "settings.audio.page_copy": {
     "value": "Audio and subtitle language preferences sync with your Plex account. Playback settings belong to each profile.",
-    "description": "Sentence beside the Audio & subtitles page when no row has a sentence of its own: the account preferences sync with Plex, the Look group belongs to each profile. Two sentences."
+    "description": "Sentence beside the Audio & subtitles page when no row has a sentence of its own: the account preferences sync with Plex, the Style group belongs to each profile. Two sentences."
+  },
+  "settings.playback.subtitle_position.auto": {
+    "value": "Auto",
+    "description": "Subtitle position picker option: the caption sits a small gap above the bottom edge of the video picture itself, following its aspect ratio (above the letterbox bar on a wide film)."
+  },
+  "settings.audio.group_profile": {
+    "value": "This profile",
+    "description": "Header for the local playback settings of the current profile, separate from the Plex account settings."
+  },
+  "settings.audio.automatic_forced": {
+    "value": "Forced subtitles by audio",
+    "description": "Local per-profile setting; short row label for automatically selecting only a forced subtitle matching the current audio."
+  },
+  "settings.audio.automatic_forced.copy": {
+    "value": "Uses embedded forced subtitles matching the playing audio language, or none if no match exists (never full subtitles). Applies only on this TV without changing your Plex account. Explicit picks in the player, pre-play selections, remembered show choices, and selected external subtitles take priority.",
+    "description": "Settings explanation under the Automatic forced subtitles picker title."
+  },
+  "settings.audio.local_override_detail": {
+    "value": "Not used here",
+    "description": "Short, single-line status under Subtitle mode when the local forced-subtitles-by-audio setting is on. The focused row explains why."
+  },
+  "settings.audio.local_override_focus": {
+    "value": "These values still sync with Plex for other apps. On this TV, Forced subtitles by audio takes priority over Plex’s automatic settings.",
+    "description": "Focus description for the three Plex subtitle settings while the local override is active. The rows remain editable."
+  },
+  "settings.playback.receiver_audio": {
+    "value": "Receiver audio passthrough",
+    "description": "Playback settings row for sending DTS 5.1 core or high-bitrate eARC audio to a compatible receiver."
+  },
+  "settings.playback.receiver_audio.copy": {
+    "value": "Requires Direct Play Auto and Standard. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC (DTS-HD MA/DTS:X, TrueHD/Atmos): rooted webOS 6 with earc_route. Stops and reopens if sound output changes.",
+    "description": "Explanation shown for the receiver audio passthrough setting."
+  },
+  "settings.playback.receiver_audio.off": {
+    "value": "Off",
+    "description": "Disables receiver audio passthrough."
+  },
+  "settings.playback.receiver_audio.core": {
+    "value": "DTS 5.1 core",
+    "description": "Enables DTS 5.1 core passthrough."
+  },
+  "settings.playback.receiver_audio.hbr": {
+    "value": "High-bitrate eARC",
+    "description": "Enables high-bitrate eARC passthrough (DTS-HD MA/DTS:X and TrueHD/Atmos), and DTS 5.1 core when not on HBR eARC."
+  },
+  "settings.update_check.title": {
+    "value": "Check for updates",
+    "description": "Settings, account, onboarding or privacy UI: settings.update_check.title"
+  },
+  "settings.update_check.detail": {
+    "value": "Check every 12 hours for a newer release of Plyn. Never downloads or installs automatically.",
+    "description": "Settings, account, onboarding or privacy UI: settings.update_check.detail"
+  },
+  "settings.about.heading": {
+    "value": "Płyń",
+    "description": "Heading of the About page. Uses the stylized brand name Płyń in every language; the Settings row uses settings.about.title."
+  },
+  "settings.legal.privacy.watch_party": {
+    "value": "WATCH PARTY",
+    "description": "Heading of the privacy policy's Watch Party section, in capitals like the policy's other headings (settings.legal.privacy.servers). Watch Party is the feature's name."
+  },
+  "settings.legal.privacy.watch_party_body": {
+    "value": "Watch Party lets people in different places watch the same title together, each playing their own copy. It runs on Open Watch Party, an open protocol, and on its public relays, which are operated under the Open Watch Party privacy notice (openwatch.party/privacy). Plyn connects to them only after it has shown its notice on this television and you chose Continue. To create a room, Plyn connects to every public relay at once, so each briefly sees this television's IP address; joining connects only to the relay that holds the room. That relay receives the name the others see you by, which is your Plex profile's name cut to 32 characters, the app's name and version, and your state in the room: whether you host, whether you are connected, your player state, whether your copy matches the room's and by how much its length differs, and your playback offset. When you host, it also receives a description of what you play: its kind, title and year, its catalogue identifiers, for an episode its series, season and number, its length, and the size and file name of your copy. Everyone in the room receives the same, but not your IP address, which the relay keeps in memory only. Anyone with the room code can join until the host locks the room. Plyn's developer receives none of it, and the room code, names and titles are never written to the event log.",
+    "description": "The privacy policy's Watch Party section: what the Open Watch Party relays receive and when Plyn connects to them. Keep Watch Party, Open Watch Party, Plex, Plyn, IP and openwatch.party/privacy unchanged. Continue is the privacy notice's button, the word of settings.login.continue_unsaved."
+  },
+  "settings.legal.privacy.updates": {
+    "value": "UPDATE CHECKS",
+    "description": "Heading of the privacy policy's update-check section, in capitals like the other policy headings."
+  },
+  "settings.legal.privacy.updates_body": {
+    "value": "On direct installs of stable and release-candidate builds, Plyn checks whether a newer release is available by fetching static release metadata over HTTPS from plyn.tv/releases/latest.json at most once every 12 hours at launch (including before sign-in) and when returning from the background. The request carries only the app's standard User-Agent header (Plyn/<version> (LG webOS TV)) and sends no Plex tokens, profile names, account data or device identifiers. That file is hosted on GitHub Pages (GitHub, Inc.), which sees this television's IP address and User-Agent header while serving it. Plyn's developer receives no tracking or personal data from update checks. You can turn update checks off at any time in Settings. Builds installed through the LG Content Store keep update checks off and do not connect for them.",
+    "description": "Privacy policy section describing optional update checks. Keep plyn.tv/releases/latest.json, 12, User-Agent, LG webOS TV, GitHub Pages, IP, Plyn and Settings unchanged."
+  },
+  "settings.subtitle_style.font.inter": {
+    "value": "Inter (default)",
+    "description": "Subtitle font option (the Font row of the Subtitle style page and the player's Font picker): the app's own typeface, the default."
+  },
+  "settings.subtitle_style.font.lg_display": {
+    "value": "LG Display (the TV's own)",
+    "description": "The player's Subtitles > Style > Font picker: the television's own system typeface (LG Display), used from the set itself. The Subtitle style page's Font row shows settings.subtitle_style.font.lg_display.short instead."
+  },
+  "settings.subtitle_style.font.lg_display.short": {
+    "value": "LG Display (TV)",
+    "description": "A SHORT trailing value: the Font row of the Subtitle style page's list panel, between the step arrows, when the television's own typeface is chosen (the player's Font picker still uses the long settings.subtitle_style.font.lg_display). Keep the name LG Display as it is; the brackets say it is the TV's own font, as short as the language allows."
+  },
+  "settings.subtitle_style.font.arimo": {
+    "value": "Arimo (Arial style)",
+    "description": "Subtitle font option (the Font row of the Subtitle style page and the player's Font picker): the Arimo typeface, shaped like Arial (the classic subtitle look)."
+  },
+  "settings.subtitle_style.edge.none": {
+    "value": "None",
+    "description": "Subtitle edge option (the Edge row of the Subtitle style page, between its step arrows, and the player's Edge picker): no outline and no shadow around the letters. Agrees with the word for Edge where the language has gender. Short."
+  },
+  "settings.subtitle_style.edge.outline": {
+    "value": "Outline",
+    "description": "Subtitle edge option (the Edge row of the Subtitle style page, between its step arrows, and the player's Edge picker): a thin dark outline around the letters, the default. Short."
+  },
+  "settings.subtitle_style.edge.thick_outline": {
+    "value": "Thick outline",
+    "description": "Subtitle edge option (the Edge row of the Subtitle style page, between its step arrows, and the player's Edge picker): a thicker dark outline around the letters. Short."
+  },
+  "settings.subtitle_style.edge.drop_shadow": {
+    "value": "Drop shadow",
+    "description": "Subtitle edge option (the Edge row of the Subtitle style page, between its step arrows, and the player's Edge picker): a dark shadow falling down and to the right of the letters, with no outline. Short."
+  },
+  "settings.subtitle_style.edge.outline_shadow": {
+    "value": "Outline + shadow",
+    "description": "Subtitle edge option (the Edge row of the Subtitle style page, between its step arrows, and the player's Edge picker): the thin outline and the drop shadow together. Short."
+  },
+  "settings.subtitle_style.background.off": {
+    "value": "Off",
+    "description": "Subtitle background option (the Background row of the Subtitle style page, between its step arrows, and the player's Background picker): no box behind the subtitle, the default. Agrees with the word for Background where the language has gender. Short."
+  },
+  "settings.subtitle_style.background.translucent": {
+    "value": "Translucent",
+    "description": "Subtitle background option (the Background row of the Subtitle style page, between its step arrows, and the player's Background picker): a see-through black box behind the subtitle (the picture shows dimly through it). Agrees with the word for Background where the language has gender. Short."
+  },
+  "settings.subtitle_style.background.solid": {
+    "value": "Solid",
+    "description": "Subtitle background option (the Background row of the Subtitle style page, between its step arrows, and the player's Background picker): an opaque black box behind the subtitle. Agrees with the word for Background where the language has gender. Short."
+  },
+  "settings.subtitle_style.title": {
+    "value": "Subtitle style",
+    "description": "The Subtitle style page's title and the header of its list panel (drawn in capitals with a back mark): the one page where the position, size, font, color, edge and background of text subtitles are set over sample pictures. Opened by the Style editor row in Settings and in the player's Subtitles > Style page."
+  },
+  "settings.subtitle_style.editor": {
+    "value": "Style editor",
+    "description": "The button that opens the Subtitle style page, where every caption setting is set over sample pictures (fine steps between the named sizes and positions, aspect-ratio previews): the last row of the player's Subtitles > Style page, and the one row of the Style group on Settings > Audio & subtitles. Short."
+  },
+  "settings.subtitle_style.copy": {
+    "value": "Position, size, font, color, edge and background of text subtitles, set on one page over sample pictures of several aspect ratios. Picture and styled subtitles keep their own look, though a gray dims them too. Also under Style in the player's Subtitles menu.",
+    "description": "The sentence beside the Subtitle style row (Settings > Audio & Subtitles). 'Picture subtitles' are image-based ones (PGS, VobSub), 'styled' ones are scripts that set their own look (ASS/SSA). No jargon."
+  },
+  "settings.subtitle_style.aspect": {
+    "value": "Aspect",
+    "description": "Subtitle style page: row name (one word if possible) in the Preview section for the sample picture's shape, its aspect ratio (16:9, 2.39:1, 4:3...). Left and Right show the next one."
+  },
+  "settings.subtitle_style.preview": {
+    "value": "Preview",
+    "description": "Subtitle style page: header of the panel's second section, which holds the controls that only change the sample picture (Scene, Aspect) and are never saved. One short word if possible."
+  },
+  "settings.subtitle_style.scene": {
+    "value": "Scene",
+    "description": "Subtitle style page: row name for the sample picture shown behind the sample subtitle (Auto, Day, Night, Dusk, Neutral). Left and Right show the next one."
+  },
+  "settings.subtitle_style.scene.auto": {
+    "value": "Auto",
+    "description": "Subtitle style page, Scene row, the default: the sample pictures shown in turn, each held a few seconds and then faded into the next (agrees with 'scene' where the language has gender)."
+  },
+  "settings.subtitle_style.scene.day": {
+    "value": "Day",
+    "description": "Subtitle style page, Scene row: a sample picture of a mountain lake on a bright sunny day."
+  },
+  "settings.subtitle_style.scene.night": {
+    "value": "Night",
+    "description": "Subtitle style page, Scene row: a sample picture of the same mountain lake at night, under a full moon."
+  },
+  "settings.subtitle_style.scene.dusk": {
+    "value": "Dusk",
+    "description": "Subtitle style page, Scene row: a sample picture of a sunset over a lake."
+  },
+  "settings.subtitle_style.scene.neutral": {
+    "value": "Neutral",
+    "description": "Subtitle style page, Scene row: a plain neutral background drawn by the app instead of a picture (agrees with 'scene' where the language has gender)."
+  },
+  "settings.subtitle_style.sample": {
+    "value": "This is how your subtitles will look.\nMove them to where they read best.",
+    "description": "The two-line sample subtitle drawn over the sample picture in the chosen position, size, font, color, edge and background. Keep it two short lines (it is drawn at up to twice the normal subtitle size)."
+  },
+  "settings.audio.group_style": {
+    "value": "Style",
+    "description": "Header of the third group on the Audio & subtitles page, over its one row, Style editor: how subtitles look. The same word as Style in the player's Subtitles menu. One short word."
   }
 }

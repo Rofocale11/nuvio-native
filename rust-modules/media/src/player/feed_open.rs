@@ -250,7 +250,6 @@ mod tests {
         assert_eq!(open.stream.video_codec, "h264");
         assert_eq!(open.stream.audio_codec, "aac");
         assert_eq!(open.stream.receiver, plx_playback_contract::feed::ReceiverAudioPlan::Standard);
-        assert_eq!(open.stream.receiver, plx_playback_contract::feed::ReceiverAudioPlan::Standard);
     }
 
     #[test]

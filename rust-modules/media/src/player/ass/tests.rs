@@ -680,7 +680,7 @@ fn native_a_thirty_thousand_event_sidecar_renders_around_the_playhead_and_after_
 
 /// A renderer holding `fonts` and the script `text`, opened the way `Engine::open` opens one.
 fn native_with(fonts: &[Font], text: &str) -> Native {
-    Native::open_data(fonts, text.as_bytes(), 1)
+    Native::open_data(fonts, text.as_bytes(), 1, None)
         .expect("native fixture requires the built host library in pkg")
 }
 
@@ -1695,17 +1695,17 @@ fn text_render(engine: &mut Engine, source: &Arc<Source>, now_ms: i64) -> Arc<Fr
 }
 
 fn no_cues_style() -> TextStyle {
-    style(SubtitleSize::Medium, SubtitlePosition::Low)
+    style(SubtitleSize::Medium, SubtitlePosition::LOW)
 }
 
 #[test]
 fn restyle_applies_to_text_origin_tracks_of_equal_fonts_and_a_different_header_only() {
     let medium = text_source(1, 1, &no_cues_style(), &[]);
-    let large = text_source(1, 2, &style(SubtitleSize::Large, SubtitlePosition::Low), &[]);
+    let large = text_source(1, 2, &style(SubtitleSize::Large, SubtitlePosition::LOW), &[]);
     assert!(restyles(&medium, &large), "a new size is a restyle");
     assert!(!restyles(&medium, &medium), "an equal header is the flush path, not a restyle");
     // Another seek's id does not matter: the renderer is kept by resources, not identity.
-    let seek = text_source(7, 1, &style(SubtitleSize::Large, SubtitlePosition::High), &[]);
+    let seek = text_source(7, 1, &style(SubtitleSize::Large, SubtitlePosition::HIGH), &[]);
     assert!(restyles(&medium, &seek));
 
     let authored = |header: &'static [u8]| Source {
@@ -1796,10 +1796,10 @@ fn aligns_are_read_from_the_style_name_of_each_active_script_line() {
 fn renderer_settings_follow_the_origin_and_the_picks_it_carries() {
     assert_eq!(Origin::Authored.renderer_settings(), None);
     for size in [SubtitleSize::Medium, SubtitleSize::Large] {
-        let picks = style(size, SubtitlePosition::Low);
+        let picks = style(size, SubtitlePosition::LOW);
         assert_eq!(Origin::Text(picks).renderer_settings(), Some((text_style::line_spacing(picks.scale()), true)));
     }
-    let spacing = |size| Origin::Text(style(size, SubtitlePosition::Low)).renderer_settings().unwrap().0;
+    let spacing = |size| Origin::Text(style(size, SubtitlePosition::LOW)).renderer_settings().unwrap().0;
     assert_ne!(spacing(SubtitleSize::Large), spacing(SubtitleSize::Medium));
 }
 
@@ -1824,7 +1824,7 @@ fn native_one_restyle_opens_no_new_renderer_and_renders_the_new_size_and_spacing
         style(size, position)
     };
     let mut engine = Engine::default();
-    let medium = pick(SubtitleSize::Medium, SubtitlePosition::Low);
+    let medium = pick(SubtitleSize::Medium, SubtitlePosition::LOW);
     let a = text_render(&mut engine, &text_source(1, 1, &medium, &one), 500);
     let a_ink = ink(&a.rects);
     assert_eq!(a_ink.bands.len(), 1);
@@ -1832,7 +1832,7 @@ fn native_one_restyle_opens_no_new_renderer_and_renders_the_new_size_and_spacing
     assert_eq!((opened.font_scans, opened.tracks), (1, 1));
 
     // Larger: the same renderer, a replaced track, a bigger letter.
-    let large = pick(SubtitleSize::Large, SubtitlePosition::Low);
+    let large = pick(SubtitleSize::Large, SubtitlePosition::LOW);
     let b = text_render(&mut engine, &text_source(1, 2, &large, &one), 500);
     let b_ink = ink(&b.rects);
     let (a_h, b_h) = (a_ink.bands[0].1 - a_ink.bands[0].0 + 1, b_ink.bands[0].1 - b_ink.bands[0].0 + 1);
@@ -1848,7 +1848,7 @@ fn native_one_restyle_opens_no_new_renderer_and_renders_the_new_size_and_spacing
     );
 
     // Higher: the baseline moves up by the Position's lift (320 px), nothing else changes.
-    let high = pick(SubtitleSize::Large, SubtitlePosition::High);
+    let high = pick(SubtitleSize::Large, SubtitlePosition::HIGH);
     let c = text_render(&mut engine, &text_source(1, 3, &high, &one), 500);
     let c_ink = ink(&c.rects);
     assert!(
@@ -1868,7 +1868,7 @@ fn native_one_restyle_opens_no_new_renderer_and_renders_the_new_size_and_spacing
     assert_eq!((last.font_scans, last.tracks), (1, 4), "four tracks on one renderer");
 
     // Back to Medium: 48 px.
-    let again = pick(SubtitleSize::Medium, SubtitlePosition::Low);
+    let again = pick(SubtitleSize::Medium, SubtitlePosition::LOW);
     let e = text_render(&mut engine, &text_source(1, 5, &again, &two), 500);
     let e_ink = ink(&e.rects);
     assert_eq!(e_ink.bands.len(), 2);
@@ -1892,8 +1892,8 @@ fn native_a_fresh_open_of_a_text_track_has_the_line_spacing_of_its_own_size() {
         assert_eq!(bands.len(), 2, "two lines");
         bands[1].0 - bands[0].0
     };
-    let medium = style(SubtitleSize::Medium, SubtitlePosition::Low);
-    let large = style(SubtitleSize::Large, SubtitlePosition::Low);
+    let medium = style(SubtitleSize::Medium, SubtitlePosition::LOW);
+    let large = style(SubtitleSize::Large, SubtitlePosition::LOW);
     let pitch = pitch_of(&mut Engine::default(), &medium, &medium);
     assert!((pitch - 48).abs() <= 1, "Medium opens at the 48 px pitch, got {pitch}");
     let pitch = pitch_of(&mut Engine::default(), &large, &large);
@@ -1905,6 +1905,76 @@ fn native_a_fresh_open_of_a_text_track_has_the_line_spacing_of_its_own_size() {
     pitch_of(&mut engine, &large, &medium);
     let pitch = pitch_of(&mut engine, &medium, &large);
     assert!((pitch - 60).abs() <= 1, "and so does a restyle to it, got {pitch}");
+}
+
+/// **The Subtitle style page's box is the box libass draws** (#657): a boxed text cue is one solid
+/// rectangle over exactly the rows [`TextStyle::box_rows`] gives the page's sample, centred on the
+/// frame, for one line and for two, under every edge (a drop shadow is not drawn under a box: libass
+/// spends the style's Shadow on the padding), and at the lowest Position it ends on the screen.
+#[test]
+#[ignore = "requires the pinned native host libass artifact and packaged fonts"]
+fn native_a_boxed_caption_covers_the_rows_the_style_page_draws() {
+    use plx_plex::plex::session::{SubtitleBackground, SubtitleEdge};
+    let _guard = plx_base::testlock::serial();
+    let cases = [
+        (SubtitleSize::Medium, SubtitlePosition::LOW, SubtitleEdge::Outline, 1),
+        (SubtitleSize::Medium, SubtitlePosition::LOW, SubtitleEdge::None, 2),
+        (SubtitleSize::Medium, SubtitlePosition::MIDDLE, SubtitleEdge::DropShadow, 1),
+        (SubtitleSize::ExtraLarge, SubtitlePosition::LADDER[0], SubtitleEdge::ThickOutline, 2),
+        (SubtitleSize::Small, SubtitlePosition::HIGH, SubtitleEdge::OutlineShadow, 1),
+    ];
+    for (size, position, edge, lines) in cases {
+        let style = TextStyle { size, position, edge, background: SubtitleBackground::Solid, ..TextStyle::default() };
+        crate::route::restore_subtitle_size(size);
+        crate::route::restore_subtitle_position(position);
+        let body = if lines == 1 { "HELLO" } else { "HELLO\\NHELLO" };
+        let source = text_source(next_source_id(), 1, &style, &[(0, 60_000, "Default", body)]);
+        let ink = ink(&text_render(&mut Engine::default(), &source, 500).rects);
+        let (top, bottom) = style.box_rows(lines).expect("a box");
+        let case = format!("{}px gap {} {edge:?}, {lines} line(s)", size.px(), position.gap_px());
+        assert_eq!(ink.bands.len(), 1, "{case}: one box, its lines inside it: {:?}", ink.bands);
+        let (first, last) = ink.bands[0];
+        assert!(
+            (first - top.round() as i32).abs() <= 1 && (last + 1 - bottom.round() as i32).abs() <= 1,
+            "{case}: libass covers rows {first}..={last}, the page draws {top}..{bottom}"
+        );
+        assert!(last < 1080, "{case}: the box ends on the screen");
+        assert!((ink.left + ink.right - 1920).abs() <= 2, "{case}: centred, {}..{}", ink.left, ink.right);
+    }
+}
+
+/// **Each face's letters stand where the style page's sample stands them** (#657): libass sets a line's
+/// baseline its face's win descent above the line box's bottom, so in the same box (a background box
+/// moves no letter) Arimo's letters stand higher than Inter's by [`text_style::baseline_rise`], the lift
+/// the sample gives them. LG Display is the television's own file, absent here (it falls back to
+/// Inter); its rise is the same formula over the metrics measured on the set.
+#[test]
+#[ignore = "requires the pinned native host libass artifact and packaged fonts"]
+fn native_each_face_stands_on_the_baseline_the_style_page_draws_it_on() {
+    use plx_plex::plex::session::{SubtitleEdge, SubtitleFont};
+    let _guard = plx_base::testlock::serial();
+    for size in [SubtitleSize::Medium, SubtitleSize::Huge] {
+        let bottom_of = |font: SubtitleFont| {
+            let style = TextStyle { size, position: SubtitlePosition::LOW, font, edge: SubtitleEdge::None, ..TextStyle::default() };
+            crate::route::restore_subtitle_size(size);
+            crate::route::restore_subtitle_position(SubtitlePosition::LOW);
+            crate::route::restore_subtitle_font(font);
+            let source = text_source(next_source_id(), 1, &style, &[(0, 60_000, "Default", "HHHH")]);
+            let ink = ink(&text_render(&mut Engine::default(), &source, 500).rects);
+            assert_eq!(ink.bands.len(), 1, "{size:?} {font:?}: one line of capitals: {:?}", ink.bands);
+            (ink.bands[0].1, style.scale())
+        };
+        let (inter, scale) = bottom_of(SubtitleFont::Inter);
+        let (arimo, _) = bottom_of(SubtitleFont::Arimo);
+        crate::route::restore_subtitle_font(SubtitleFont::Inter);
+        let rise = text_style::baseline_rise(scale, SubtitleFont::Arimo);
+        assert!(rise > 2.0, "{size:?}: Arimo's deeper descent stands it higher: {rise}");
+        assert!(
+            ((inter - arimo) as f32 - rise).abs() <= 1.0,
+            "{size:?}: libass stands Arimo's capitals {} px above Inter's, the page {rise}",
+            inter - arimo
+        );
+    }
 }
 
 /// The worker publishes the classes beside the frame, and `published_aligns` reads them back for

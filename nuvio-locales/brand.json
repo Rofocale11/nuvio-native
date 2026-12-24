@@ -17,6 +17,10 @@
       "github.com/Rofocale11/nuvio-native/issues"
     ],
     [
+      "plyn.tv/releases/latest.json",
+      "github.com/Rofocale11/nuvio-native/releases/latest/download/com.nuvionative.app.manifest.json"
+    ],
+    [
       "plyn.tv",
       "github.com/Rofocale11/nuvio-native"
     ],

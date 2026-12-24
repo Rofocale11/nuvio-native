@@ -591,7 +591,7 @@ impl Shelf {
                         key,
                         edge: plx_machine::machine::Edge::Down | plx_machine::machine::Edge::Repeat,
                         ..
-                    } => {
+                    } if matches!(key, plx_machine::machine::Key::Left | plx_machine::machine::Key::Right) => {
                         let focus = self.engine_focus(cx, src);
                         let edge = if *key == plx_machine::machine::Key::Left && focus == Some(0) {
                             Some(PageEdge::Before)

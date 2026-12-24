@@ -74,9 +74,15 @@ static SERVICES: Services = Services {
         device_files: IdentityHooks::NONE.device_files,
         system_locale: IdentityHooks::NONE.system_locale,
         sound_output: IdentityHooks::NONE.sound_output,
+        device_id,
     },
     secure: SecureHooks::NONE,
-    system: SystemHooks { go_home, poll_home: SystemHooks::NONE.poll_home, deliver_toast },
+    system: SystemHooks {
+        go_home,
+        poll_home: SystemHooks::NONE.poll_home,
+        deliver_toast,
+        open_updater: SystemHooks::NONE.open_updater,
+    },
     storage: StorageHooks::NONE,
     layout: Layout::DERIVED,
     // One crate serves the Mac (libcurl in the dyld shared cache: `libcurl.4.dylib`) and Linux/WSLg (`.so.4`),
@@ -96,6 +102,17 @@ static SERVICES: Services = Services {
         kadp_feed_available: LegacyWebosMedia::NONE.kadp_feed_available,
     },
 };
+
+fn device_id_from_env(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+fn device_id() -> Option<String> {
+    device_id_from_env(std::env::var("PLX_SIM_DEVICE_ID").ok().as_deref())
+}
 
 /// The boot capability probe: a host has no configd to ask, so it answers `unknown`, from the host,
 /// unless a dev trigger forces the answer. Synchronous, with no worker: the answer needs no bus,
@@ -285,6 +302,15 @@ pub fn run(pms_host: &CStr, pms_port: u16) -> c_int {
     host::run(&PLATFORM, pms_host, pms_port).code
 }
 
+/// Boot the desktop application with an external [`host::ProductExtension`].
+pub fn run_with_extension(
+    pms_host: &CStr,
+    pms_port: u16,
+    ext: Box<dyn host::ProductExtension>,
+) -> c_int {
+    host::run_with_extension(&PLATFORM, pms_host, pms_port, ext).code
+}
+
 /// Reset the simulator's event log safely through [`plx_base::eventlog::open_log_append`],
 /// preserving existing permission bounds while rejecting symlinks, non-regular files,
 /// hard links, and files owned by another user before truncating and writing `banner`.
@@ -463,6 +489,17 @@ mod tests {
         assert!(!adapter.composed_backends().uri);
         #[cfg(feature = "play-feed")]
         assert!(adapter.composed_backends().feed, "the Feed is the desktop's driver");
+    }
+
+    #[test]
+    fn desktop_device_id_parses_env_and_handles_none() {
+        assert_eq!(device_id_from_env(None), None);
+        assert_eq!(device_id_from_env(Some("")), None);
+        assert_eq!(device_id_from_env(Some("   ")), None);
+        assert_eq!(
+            device_id_from_env(Some("  sim-tv-01  ")),
+            Some("sim-tv-01".to_string())
+        );
     }
 
     #[test]

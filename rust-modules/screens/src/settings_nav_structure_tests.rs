@@ -194,12 +194,13 @@ fn every_audio_and_subtitles_field_pushes_its_picker() {
     }
     let _restore = Restore(previous);
     let user = plx_plex::plex::session::UserRef { id: 7, uuid: "nav-structure-audio".into(), plex_tv_token: Some("synthetic-token".into()), ..Default::default() };
-    // seated: the Look rows (this app's own per-profile picks) are read-only for nobody
+    // seated: the Style rows (this app's own per-profile picks) are read-only for nobody
     plx_plex::plex::session::publish_seat_for_test(Some(user.clone()), 81, "nav-structure-stamp".into());
     let (_, snapshot) = PreferenceRequest::fixture_for_test(user, 81, AudioPreferences::default());
     let request = PreferenceRequest::capture().expect("the host captures the stamped fixture seat");
     let items = super::super::preferences::nav_items_for_test(super::super::preferences::Kind::AudioSubtitles, Some(&AudioPreferences::default()));
-    assert_eq!(items.len(), 8, "the four account fields, the local forced mode and the three Look rows (subtitle size, position and color): {items:?}");
+    assert_eq!(items.len(), 6, "the four account fields, the local forced mode and the Style editor row: {items:?}");
+    assert!(items.iter().any(|(_, dest)| *dest == SettingsPage::SubtitleStyle), "{items:?}");
     assert_every_nav_item_pushes_exactly_its_dest("audio & subtitles", &items, &|| {
         let (mut d, mut rig, id) = consent_opened(SettingsPage::AudioSubtitles);
         frame(&mut d, &mut rig, 32, vec![]);
@@ -330,6 +331,9 @@ struct PlaybackCells {
     direct_play: plx_media::route::DirectPlayMode,
     size: plx_media::route::SubtitleSize,
     position: plx_media::route::SubtitlePosition,
+    font: plx_media::route::SubtitleFont,
+    edge: plx_media::route::SubtitleEdge,
+    background: plx_media::route::SubtitleBackground,
     tone: plx_plex::plex::session::SubtitleTone,
     hdr: plx_media::route::HdrOverlayBrightness,
     next_episode: plx_media::route::NextEpisodeMode,
@@ -345,7 +349,7 @@ impl PlaybackCells {
     fn capture() -> Self {
         use plx_media::route as r;
         PlaybackCells { quality: r::quality(), direct_play: r::direct_play_mode(), size: r::subtitle_size(),
-            position: r::subtitle_position(), tone: plx_media::player::subtitle_tone(), hdr: r::hdr_overlay_brightness(), next_episode: r::next_episode_mode(), instant_dpad_seeking: r::instant_dpad_seeking(), remote_control: r::remote_control(), uri_engine: r::uri_engine(), receiver_audio: r::receiver_audio(),
+            position: r::subtitle_position(), font: r::subtitle_font(), edge: r::subtitle_edge(), background: r::subtitle_background(), tone: plx_media::player::subtitle_tone(), hdr: r::hdr_overlay_brightness(), next_episode: r::next_episode_mode(), instant_dpad_seeking: r::instant_dpad_seeking(), remote_control: r::remote_control(), uri_engine: r::uri_engine(), receiver_audio: r::receiver_audio(),
             dolby_vision: r::dolby_vision_mode(), deck_press: r::deck_press(), skip: r::skip_interval() }
     }
 }
@@ -353,7 +357,8 @@ impl Drop for PlaybackCells {
     fn drop(&mut self) {
         use plx_media::route as r;
         r::restore_quality(self.quality); r::restore_direct_play_mode(self.direct_play);
-        r::restore_subtitle_size(self.size); r::restore_subtitle_position(self.position);
+        r::restore_subtitle_size(self.size); r::restore_subtitle_position(self.position); r::restore_subtitle_font(self.font);
+        r::restore_subtitle_edge(self.edge); r::restore_subtitle_background(self.background);
         plx_media::player::restore_subtitle_tone(self.tone);
         r::restore_hdr_overlay_brightness(self.hdr); r::restore_next_episode_mode(self.next_episode); r::restore_instant_dpad_seeking(self.instant_dpad_seeking); r::restore_remote_control(self.remote_control); r::restore_uri_engine(self.uri_engine); r::restore_receiver_audio(self.receiver_audio);
         r::restore_dolby_vision_mode(self.dolby_vision); r::restore_deck_press(self.deck_press); r::restore_skip_interval(self.skip);
@@ -385,7 +390,7 @@ fn assert_a_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row(
 /// its ladder, so a first-row seat is a red row:
 /// Video & playback (Quality, Direct play, Dolby Vision, Playback engine, HDR overlay, Next episode, Continue Watching,
 /// Skip interval, Instant D-pad seeking), Audio & subtitles (Audio language, Subtitle mode, Subtitle language,
-/// Forced subtitles, and the Look rows Subtitle size and position), the Settings root (Language). The Interface
+/// Forced subtitles; the Style group's one row, Style editor, opens a full-screen page, not a picker), the Settings root (Language). The Interface
 /// resolution picker is not in the table: its row exists only where the platform offers it.
 #[test]
 fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
@@ -403,6 +408,7 @@ fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
     r::restore_subtitle_size(*ses::SubtitleSize::LADDER.last().unwrap());
     r::restore_subtitle_position(*ses::SubtitlePosition::LADDER.last().unwrap());
     plx_media::player::restore_subtitle_tone(*ses::SubtitleTone::LADDER.last().unwrap());
+    r::restore_subtitle_font(*ses::SubtitleFont::LADDER.last().unwrap());
     r::restore_hdr_overlay_brightness(*ses::HdrOverlayBrightness::LADDER.last().unwrap());
     r::restore_next_episode_mode(*ses::NextEpisodeMode::LADDER.last().unwrap());
     r::restore_deck_press(*ses::DeckPress::LADDER.last().unwrap());
@@ -428,9 +434,6 @@ fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
     let lines = |kind: PickerKind| match kind {
         PickerKind::Quality => ladder_last(r::available_quality_ladder().len()),
         PickerKind::DirectPlay => 2,
-        PickerKind::SubtitleSize => ladder_last(ses::SubtitleSize::LADDER.len()),
-        PickerKind::SubtitlePosition => ladder_last(ses::SubtitlePosition::LADDER.len()),
-        PickerKind::SubtitleColor => ladder_last(ses::SubtitleTone::LADDER.len()),
         PickerKind::HdrOverlay => ladder_last(ses::HdrOverlayBrightness::LADDER.len()),
         PickerKind::NextEpisode => ladder_last(ses::NextEpisodeMode::LADDER.len()),
         PickerKind::DeckPress => ladder_last(ses::DeckPress::LADDER.len()),
@@ -477,8 +480,10 @@ fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
         let (_, snapshot) = PreferenceRequest::fixture_for_test(user, 81, prefs.clone());
         let request = PreferenceRequest::capture().expect("the host captures the stamped fixture seat");
         let items = super::super::preferences::nav_items_for_test(super::super::preferences::Kind::AudioSubtitles, Some(&prefs));
-        assert_eq!(items.len(), 8, "every Audio & Subtitles picker is in the table: {items:?}");
+        assert_eq!(items.len(), 6, "every Audio & Subtitles picker, and Subtitle style, is in the table: {items:?}");
         for &(row, dest) in &items {
+            // Subtitle style is a page, not a picker: it has no checked line
+            if dest == SettingsPage::SubtitleStyle { continue; }
             let SettingsPage::Picker(kind) = dest else { panic!("an Audio row pushes a picker: {dest:?}") };
             let line = match kind {
                 PickerKind::AudioLanguage => language_line("fr"),
@@ -486,9 +491,6 @@ fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
                 PickerKind::SubtitleMode => 2,
                 PickerKind::ForcedSubtitles => 3,
                 PickerKind::AutomaticForcedSubtitles => 1,
-                PickerKind::SubtitleSize => lines(PickerKind::SubtitleSize),
-                PickerKind::SubtitlePosition => lines(PickerKind::SubtitlePosition),
-                PickerKind::SubtitleColor => lines(PickerKind::SubtitleColor),
                 other => panic!("{other:?} is not an Audio & Subtitles picker"),
             };
             assert_a_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row(&format!("audio {kind:?}"), &|| {

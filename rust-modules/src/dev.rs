@@ -76,8 +76,8 @@ pub(crate) mod framedump;
 // `test` as well as the feature: `any_trigger_present` is the only caller and it is cfg'd out of a
 // release build, but the test below asserts this list's contents and runs with default features.
 #[cfg(any(feature = "devtriggers", test))]
-// Fork Nuvio: 58 = this branch's 57 + plxnative-kadp-capture (upstream's updater rows are absent).
-const DIAG: [&str; 58] = [
+// Fork Nuvio: 60 = the merged list (upstream updater/update-feed rows plus the fork's kadp trigger).
+const DIAG: [&str; 60] = [
     "plxnative-diag.log",
     "plxnative-hud-text-metrics",
     "plxnative-hud-text-metrics.json",
@@ -225,9 +225,16 @@ const DIAG: [&str; 58] = [
     "plxnative-a11y.json",
     "plxnative-a11y.json.tmp",
     "plxnative-owprelay",
+    // The updater launch probe and absent-app dev forcing knob (`updater=probe|probe:<id>|absent`):
+    // DIAG so arming it never suppresses the profile picker, and so release package audits verify
+    // it stays out of shipping builds.
+    "plxnative-updater",
+    // The update-check feed URL override (`plxnative-update-feed=<url>`), read once at boot by
+    // `app::adapters::update` to point dev/sim/TV runs at a local mock without touching `plyn.tv`.
+    "plxnative-update-feed",
     // KADP_AUDIO_FeedRenderer capture trigger (`src/kadp_feed.c`, PLX_DEVTRIGGERS only): DIAG so
     // arming it never suppresses the profile picker and `ci/check-package.py` verifies it stays
-    // out of shipping builds.
+    // out of shipping release builds.
     "plxnative-kadp-capture",
 ];
 
@@ -477,6 +484,7 @@ pub(crate) enum WatchPartyStep {
     Wait,
     Refuse(&'static str),
     Call { name: String, base: String, request: plx_owp::party::Request },
+    InRoom(plx_owp::party::Request),
 }
 
 #[cfg(any(test, feature = "devtriggers"))]
@@ -484,13 +492,17 @@ pub(crate) fn watch_party_step(command: &str, relay: Option<&str>, name: Option<
     use plx_owp::party::Request;
     let Some(name) = name.filter(|name| !name.is_empty()) else { return WatchPartyStep::Wait };
     let Some(base) = relay.filter(|base| !base.is_empty()) else {
-        return WatchPartyStep::Refuse("it needs /tmp/plxnative-owprelay: rooms stay off the public relays until the privacy text ships");
+        return WatchPartyStep::Refuse("it needs /tmp/plxnative-owprelay: a developer build never reaches the public relays");
     };
     let request = match command.split_once(' ') {
         Some(("join", code)) if !code.trim().is_empty() => Request::Join { code: code.trim().to_owned(), create: false },
         None if command == "create" => Request::Create,
         None if command == "leave" => Request::Leave,
-        Some(_) | None => return WatchPartyStep::Refuse("the command is create, join <code> or leave"),
+        None if command == "accept" => return WatchPartyStep::InRoom(Request::AcceptMismatch),
+        None if command == "decline" => return WatchPartyStep::InRoom(Request::DeclineMismatch),
+        Some(_) | None => {
+            return WatchPartyStep::Refuse("the command is create, join <code>, leave, accept or decline")
+        }
     };
     WatchPartyStep::Call { name: name.to_owned(), base: base.to_owned(), request }
 }
@@ -507,65 +519,32 @@ pub(crate) fn watch_party_trigger(party: &mut crate::app::watch_party::WatchPart
     }
     LOOKED.store(now, Ordering::Relaxed);
     let Some(command) = plx_base::devtrig::read("owp") else { return };
+    let verb = command.split_whitespace().next().unwrap_or_default().to_owned();
     let relay = plx_base::devtrig::read("owprelay");
     let name = plx_plex::plex::session::peek_settled().map(|session| session.user.title.clone());
     match watch_party_step(&command, relay.as_deref(), name.as_deref()) {
         WatchPartyStep::Wait => {}
         WatchPartyStep::Refuse(why) => {
             let _ = std::fs::remove_file(plx_base::devtrig::path("owp"));
-            plx_base::eventlog::log(&format!("watchparty: {command:?} refused: {why}"));
+            plx_base::eventlog::log(&format!("watchparty: {verb:?} refused: {why}"));
+        }
+        WatchPartyStep::InRoom(request) => {
+            let _ = std::fs::remove_file(plx_base::devtrig::path("owp"));
+            match party.call(now, request) {
+                Some(call) => plx_base::eventlog::log(&format!("watchparty: call {call}: {verb}")),
+                None => plx_base::eventlog::log(&format!("watchparty: {verb:?} refused: no room was started")),
+            }
         }
         WatchPartyStep::Call { name, base, request } => {
             let _ = std::fs::remove_file(plx_base::devtrig::path("owp"));
             match party.from_trigger(now, &name, &base, request) {
-                Ok(Some(call)) => plx_base::eventlog::log(&format!("watchparty: call {call}: {command}")),
-                Ok(None) => plx_base::eventlog::log(&format!("watchparty: {command:?} refused: no room was started")),
+                Ok(Some(call)) => plx_base::eventlog::log(&format!("watchparty: call {call}: {verb}")),
+                Ok(None) => plx_base::eventlog::log(&format!("watchparty: {verb:?} refused: no room was started")),
                 Err(error) => {
                     plx_base::eventlog::log(&format!("watchparty: cannot start: {} ({})", error.code, error.message));
                 }
             }
         }
-    }
-}
-
-#[cfg(feature = "devtriggers")]
-pub(crate) fn watch_party_log(party: &mut crate::app::watch_party::WatchParty) {
-    use plx_owp::party::{Outcome, PartyEvent};
-    let outcomes = party.take_outcomes();
-    let events = party.take_events();
-    for (call, outcome) in &outcomes {
-        let said = match outcome {
-            Outcome::Done => "done".to_owned(),
-            Outcome::Code(code) => format!("room {code}"),
-            Outcome::Answer(answer) => format!("answer {answer}"),
-            Outcome::Failed(error) => format!("failed: {} ({})", error.code, error.message),
-        };
-        plx_base::eventlog::log(&format!("watchparty: call {call} {said}"));
-    }
-    for event in &events {
-        let said = match event {
-            PartyEvent::Action { kind, by_me, .. } => format!("action {kind}{}", if *by_me { " (mine)" } else { "" }),
-            PartyEvent::ParticipantJoined { .. } => "a participant joined".to_owned(),
-            PartyEvent::ParticipantLeft { .. } => "a participant left".to_owned(),
-            PartyEvent::Error { error } => format!("error {}", error.code),
-            PartyEvent::ResolveFailed { .. } => "resolve failed".to_owned(),
-            PartyEvent::PlayBlocked { .. } => "play blocked".to_owned(),
-            PartyEvent::Ended { reason, error } => {
-                format!("ended: {}{}", reason.name(), error.as_ref().map(|error| format!(" ({})", error.code)).unwrap_or_default())
-            }
-        };
-        plx_base::eventlog::log(&format!("watchparty: {said}"));
-    }
-    if outcomes.is_empty() && events.is_empty() {
-        return;
-    }
-    if let Some(state) = party.state() {
-        plx_base::eventlog::log(&format!(
-            "watchparty: {} host={} control={}",
-            state.connection.name(),
-            state.is_host,
-            state.can_control
-        ));
     }
 }
 
@@ -1576,6 +1555,16 @@ mod tests {
     }
 
     #[test]
+    fn updater_trigger_is_diagnostic() {
+        assert!(super::DIAG.contains(&"plxnative-updater"));
+    }
+
+    #[test]
+    fn update_feed_trigger_is_diagnostic() {
+        assert!(super::DIAG.contains(&"plxnative-update-feed"));
+    }
+
+    #[test]
     fn the_owp_trigger_never_reaches_the_public_relays() {
         for relay in [None, Some("")] {
             assert!(matches!(super::watch_party_step("create", relay, Some("Ann")), super::WatchPartyStep::Refuse(_)));
@@ -1590,18 +1579,24 @@ mod tests {
     }
 
     #[test]
-    fn the_owp_trigger_reads_create_join_and_leave() {
+    fn the_owp_trigger_reads_every_command() {
         use plx_owp::party::Request;
         let base = Some("http://192.0.2.1:8080");
         let request = |command: &str| match super::watch_party_step(command, base, Some("Ann")) {
             super::WatchPartyStep::Call { request, .. } => Some(request),
-            super::WatchPartyStep::Wait | super::WatchPartyStep::Refuse(_) => None,
+            super::WatchPartyStep::Wait
+            | super::WatchPartyStep::Refuse(_)
+            | super::WatchPartyStep::InRoom(_) => None,
         };
         assert_eq!(request("create"), Some(Request::Create));
         assert_eq!(request("leave"), Some(Request::Leave));
         assert_eq!(request("join K7M-Q2X"), Some(Request::Join { code: "K7M-Q2X".to_owned(), create: false }));
         assert_eq!(request("join "), None);
         assert_eq!(request("end"), None);
+        let step = |command: &str| super::watch_party_step(command, base, Some("Ann"));
+        assert_eq!(step("accept"), super::WatchPartyStep::InRoom(Request::AcceptMismatch));
+        assert_eq!(step("decline"), super::WatchPartyStep::InRoom(Request::DeclineMismatch));
+        assert!(matches!(step("watch"), super::WatchPartyStep::Refuse(why) if why.contains("leave, accept or decline")), "the page watches now");
     }
 
     /// **One vocabulary for a rung, in both directions.** `plxnative-quality` and

@@ -167,6 +167,12 @@ pub(super) fn retained_inputs_fixture() -> &'static crate::registry::ScreenInput
     INPUTS.with(|current| current.get())
 }
 
+pub(super) fn publish_party_fixture(view: plx_appkit::watch_party::PartyView) {
+    let mut inputs = INPUTS.with(|current| current.get().clone());
+    inputs.watch_party = std::sync::Arc::new(view);
+    INPUTS.with(|current| current.set(Box::leak(Box::new(inputs))));
+}
+
 pub(super) fn publish_presentation_fixture(presentation: plx_appkit::player_hud::Presentation) {
     let mut inputs = INPUTS.with(|current| current.get().clone());
     inputs.player_presentation = presentation;
@@ -367,7 +373,7 @@ fn activate(page: &mut PlayerOverlayScreen, elem: u32) -> (Handled, Vec<PlayerRe
 }
 
 /// The panels a viewer reads WHILE the film runs. `More` is deliberately not here.
-const MODAL: [(OverlayKind, &str); 1] = [(OverlayKind::Tracks { tab: 0 }, "Menu (tracks)")];
+const MODAL: [(OverlayKind, &str); 2] = [(OverlayKind::Tracks { tab: 0 }, "Menu (tracks)"), (OverlayKind::WatchParty, "Watch Party")];
 
 /// **The reported bug.** A viewer holding the track menu open
 /// still expects PAUSE/PLAY to work — and the panel to stay up. The old ladder said this by NOT
@@ -1349,13 +1355,10 @@ fn the_player_panels_dim_through_the_container_in_the_neutral_dim_whatever_the_i
 }
 
 /// **A pointer click on a row activates THAT row** — the keys the panel registers as hit stops, the
-/// keys its `Focusable` places, and what `Activate(key)` spends all agree. The click target is a
-/// row other than the focused opener, so a click that still read the cursor would commit the wrong
-/// row; each stop is resolved at its own centre through the hit map the way the dispatcher does,
-/// then activated by the key the map returned.
-///
-/// Fork Nuvio: two tracks of one language now collapse to ONE root row; the sibling is a
-/// direct pick on the Other languages page, so the click is exercised there.
+/// keys its `Focusable` places, and what `Activate(key)` spends all agree. The cursor is left on
+/// Off (never moved by a `FocusMoved`), so a click that still read the cursor would commit the
+/// wrong row; each stop is resolved at its own centre through the hit map the way the dispatcher
+/// does, then activated by the key the map returned.
 #[test]
 fn a_pointer_click_activates_the_row_it_hit_by_key() {
     use plx_ui::hit::HitMap;
@@ -1489,11 +1492,17 @@ pub(crate) fn player_overlay_conforms() -> plx_ui::a11y::Namespaces {
         OverlayKind::More { page: None },
         OverlayKind::More { page: Some(MorePage::Quality) },
         OverlayKind::Timing,
+        OverlayKind::WatchParty,
     ] {
         let page = PlayerOverlayScreen::new(&ps, plx_data::stores::metadata::MetadataStore::default().view(), ENTRY, kind);
         let cx = cx();
         namespaces.push(conform::<TestHost, _>(&page, &cx));
     }
+    let mut inputs = crate::registry::ScreenInputs::default();
+    inputs.watch_party = std::sync::Arc::new(party(true, 2));
+    let meta = plx_data::stores::metadata::MetadataStore::default();
+    let room = PlayerOverlayScreen::new_captured(&ps, meta.view(), ENTRY, OverlayKind::WatchParty, false, None, Vec::new(), &inputs);
+    namespaces.push(conform::<TestHost, _>(&room, &cx()));
     namespaces
 }
 
@@ -1506,7 +1515,8 @@ fn every_kind_is_listed_once() {
     let listed = |k: OverlayKind| match k {
         OverlayKind::Tracks { .. }
         | OverlayKind::More { .. }
-        | OverlayKind::Timing => OverlayKind::ALL.iter().any(|a| a.slot() == k.slot()),
+        | OverlayKind::Timing
+        | OverlayKind::WatchParty => OverlayKind::ALL.iter().any(|a| a.slot() == k.slot()),
     };
     let mut slots: Vec<u8> = OverlayKind::ALL.iter().map(|k| k.slot()).collect();
     slots.sort_unstable();
@@ -1652,4 +1662,77 @@ fn the_more_menu_asks_for_streams_and_swaps_its_quality_row_when_they_land() {
         &e.fx,
         Fx::App(AppFx::Player(PlayerReq::More(MoreAction::NuvioStream(3))))
     )), "a stream pick is reported to the app, never performed by the screen");
+}
+
+fn shareable_session() -> plx_media::route::PlaybackSession {
+    let mut ps = middle_episode_session();
+    plx_media::route::seed_kind_for_test(&mut ps, "episode");
+    ps
+}
+
+fn party(offered: bool, people: usize) -> plx_appkit::watch_party::PartyView {
+    use plx_appkit::watch_party::{PartyView, Person, Phase};
+    let person = |i: usize| Person { peer: format!("p{i}"), name: format!("P{i}"), you: i == 0, host: i == 0, status: None };
+    PartyView {
+        phase: if people > 0 { Phase::Room } else { Phase::Outside },
+        host: people > 0,
+        people: (0..people).map(person).collect(),
+        offered,
+        ..PartyView::default()
+    }
+}
+
+#[test]
+fn watch_party_in_more_needs_a_shareable_playback_and_counts_the_room() {
+    let shareable = shareable_session();
+    assert_eq!(super::overlay::room_row(&party(false, 0), &shareable), None, "not offered");
+    assert_eq!(super::overlay::room_row(&party(true, 0), &shareable), Some(String::new()));
+    assert_eq!(super::overlay::room_row(&party(true, 3), &shareable), Some(plx_os::i18n::msg::watch_party_people(3)));
+    assert_eq!(super::overlay::room_row(&party(true, 3), &plx_media::route::PlaybackSession::IDLE), None, "nothing to share");
+}
+
+#[test]
+fn watch_party_in_more_closes_it_and_opens_the_room_panel() {
+    let _g = plx_base::testlock::serial();
+    plx_media::speed_audio::force_speed_decoder_for_test(true);
+    let ps = shareable_session();
+    publish_party_fixture(party(true, 0));
+    let meta = plx_data::stores::metadata::MetadataStore::default();
+    let mut page = PlayerOverlayScreen::new_captured(&ps, meta.view(), ENTRY, OverlayKind::More { page: None }, false, None, Vec::new(), retained_inputs_fixture());
+    let (_, reqs, dismissed) = more_open(&mut page, MoreRow::Act(MoreAction::OpenWatchParty));
+    assert!(dismissed);
+    assert!(reqs.contains(&PlayerReq::OpenOverlay(OverlayKind::WatchParty)), "{reqs:?}");
+    assert!(!reqs.iter().any(|req| matches!(req, PlayerReq::More(_))), "{reqs:?}");
+}
+
+#[test]
+fn the_room_panel_sends_its_rows_and_hands_confirmations_to_the_player() {
+    use plx_appkit::watch_party::{RoomAsk, WatchPartyReq};
+    use plx_ui::form::FormId as _;
+    use super::room_panel::RoomRow;
+    let _g = plx_base::testlock::serial();
+    let ps = shareable_session();
+    let meta = plx_data::stores::metadata::MetadataStore::default();
+    let open = |view: plx_appkit::watch_party::PartyView| {
+        publish_party_fixture(view);
+        PlayerOverlayScreen::new_captured(&ps, meta.view(), ENTRY, OverlayKind::WatchParty, false, None, Vec::new(), retained_inputs_fixture())
+    };
+    let press = |page: &mut PlayerOverlayScreen, row: RoomRow| {
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        page.step(&ScreenEvent::Activate(row.key().0), &cx(), &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present));
+        out.into_iter().filter_map(|effect| match effect.fx {
+            Fx::App(AppFx::WatchParty(request)) => Some(Ok(request)),
+            Fx::App(AppFx::Player(PlayerReq::AskRoom(ask))) => Some(Err(ask)),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    let mut first = open(plx_appkit::watch_party::PartyView { notice_due: true, ..party(true, 0) });
+    assert_eq!(press(&mut first, RoomRow::Create), [Err(RoomAsk::Notice)]);
+    let mut accepted = open(party(true, 0));
+    assert_eq!(press(&mut accepted, RoomRow::Create), [Ok(WatchPartyReq::Create)]);
+    let mut host = open(party(true, 2));
+    assert_eq!(press(&mut host, RoomRow::Person(1)), [Err(RoomAsk::MakeHost { peer: "p1".to_owned(), name: "P1".to_owned() })]);
+    assert_eq!(press(&mut host, RoomRow::Control), [Ok(WatchPartyReq::EveryoneControls(true))]);
+    assert_eq!(press(&mut host, RoomRow::End), [Ok(WatchPartyReq::End)]);
 }

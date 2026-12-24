@@ -6,7 +6,7 @@ pub(crate) mod link;
 mod machine;
 mod matcher;
 mod relays;
-mod view;
+pub mod view;
 
 pub use lane::PlayerAction;
 pub use machine::Party;
@@ -264,6 +264,13 @@ impl PartyState {
         let (timeline, duration_ms) = self.timeline?;
         let offset = self.relay_offset_ms?;
         Some(timeline.at(duration_ms, now_ms + offset).position_ms)
+    }
+
+    pub fn room_running(&self, now_ms: i64) -> bool {
+        match (self.timeline, self.relay_offset_ms) {
+            (Some((timeline, duration_ms)), Some(offset)) => timeline.at(duration_ms, now_ms + offset).running,
+            _ => false,
+        }
     }
 }
 

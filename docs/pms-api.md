@@ -492,9 +492,20 @@ Discover guid to a server's own ratingKey; `docs/watchlist.md`.)
   `guid` is listed; a guid the server does not hold is silently absent, there is no error row.
   Repeated `guid=a&guid=b` keeps only the last. The separator is a literal `,`; each guid is
   percent-encoded on its own first.
-- **Only the primary `plex://` guid matches.** `plex://movie/<24 hex>` and `plex://show/<24 hex>`.
-  `imdb://`, `tmdb://` and `tvdb://` (which the items carry in `Guid[]` with `includeGuids=1`) answer
-  size 0, so a title with no `plex://` guid cannot be looked up this way.
+- **Only the primary guid matches, by prefix.** `plex://movie/<24 hex>` and `plex://show/<24 hex>` match,
+  and so does a legacy agent's own guid (`com.plexapp.agents.thetvdb://<id>?lang=it`), even cut short:
+  measured 2026-12-04 on PMS 1.43.6, `…thetvdb://<id>` without `?lang=` and the same ID less its last digit
+  both answered the show. A lookup by a legacy prefix therefore ends it in `?` (`…thetvdb://<id>?` matched the
+  one show and the shorter ID nothing), and checks every row by ID. `imdb://`, `tmdb://` and `tvdb://` (which
+  the items carry in `Guid[]` with `includeGuids=1`) answer size 0.
+- **`Guid[]` on lookup rows.** With `includeGuids=1`, `/library/all?type=N&guid=…` rows carry `Guid[]` and
+  `Media[]`, except a legacy agent's, which carry no `Guid[]`, and `/hubs/search` rows carry `Guid[]` in the
+  movie, show and episode hubs (measured 2026-12-04, PMS 1.43.6). A legacy agent's show answers `Guid[]` on
+  `/library/metadata/{rk}?includeGuids=1`; its episodes do not, and their guid names the show
+  (`…thetvdb://<show>/<season>/<episode>?lang=it`).
+- **One episode of one show.** `/library/all?type=4&show.id=<show rk>&season.index=S&episode.index=E` answers
+  that episode alone, with `Guid[]` and `Media[]` under `includeGuids=1` (measured the same day). The Watch
+  Party resolver finds an episode on each copy of its show this way.
 - **An episode's `grandparentGuid` is the show's catalog id.** Measured 2026-10-21 on the local PMS: it
   is `plex://show/<24 hex>` even for an episode whose own `guid` is `local://N`, and it is the global
   agent id, the same on every server using the Plex agent. Continue Watching groups on it
@@ -1490,7 +1501,7 @@ plex.tv can key on, not decoration:
 | **`X-Plex-Device-Screen-Resolution`** | the screen geometry | a client that never reports it is invisible to any server-side sizing decision |
 | **`X-Plex-Language`** | the UI language tag | selects the language of server-returned strings and of metadata where a server has several |
 | **`X-Plex-Features: external-media,indirect-media`** | two capability opt-ins | a client OPTS IN to shapes the server will not otherwise offer it. **What each flag unlocks is not verified in this repo** — it is copied from the official webOS client's request, which is evidence that the string is right and not evidence of what it does. Treat it as: send exactly this, do not reason from it |
-| `X-Plex-Provides` | what this client offers (`player`, …) | how it appears as a cast target |
+| `X-Plex-Provides` | what this client offers (`client,player,pubsub-player` / `client`, …) | how it appears as a cast target |
 | `X-Plex-Token` | the per-server access token | |
 
 **Two things this table is not.** It is not a census of what this app sends, and the count of new
@@ -1720,9 +1731,10 @@ Measured against a local server with a Guest token:
 - **No `ETag`** on any related read.
 - **One persisted client identifier.** Every new `X-Plex-Client-Identifier` the server sees raises
   a new-device alert on the account, so the feed sends the same identifier the rest of the app does
-  and never mints one per connection. It sends the identity headers (`Client-Identifier`, `Product`,
-  `Version`, `Platform`, `Platform-Version`, `Device`, `Device-Name`) and no `X-Plex-Provides`: this
-  client is not a controllable player.
+  and never mints one per connection. It sends the `client.pms_headers` identity headers (`Client-Identifier`,
+  `Product`, `Version`, `Platform`, `Platform-Version`, `Device`, `Device-Name`, plus
+  `X-Plex-Language`) and omits `X-Plex-Provides`, which is sent on playback/account/Companion
+  surfaces (`identity::provides()`) rather than ordinary PMS headers.
 
 What the parser accepts, leniently: a `data` JSON whose `NotificationContainer.type` is `playing`
 (or absent) and whose `PlaySessionStateNotification` array lists the sessions, or whose type is

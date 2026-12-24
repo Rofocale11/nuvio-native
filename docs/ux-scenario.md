@@ -175,7 +175,8 @@ The strip is uncapped and scrolls once it outgrows the bar, so every discovered 
 focusable. At the left margin, outside the group, sits the **profile chip** (§5.7).
 
 **UP from the hero reaches the bar**, landing on the Home pill (UP from any page that wears the bar
-lands on that page's own pill); LEFT and RIGHT then walk the whole band — **chip → Home → Movies →
+lands on that page's own pill); LEFT and RIGHT then walk the whole band — **chip → (in a Watch Party
+room, the room button) → Home → Movies →
 TV Shows → … → Search**. DOWN leaves the bar: back to the hero action row from the chip, or into the
 shelves from a pill. The bar is worn by Home, the Library family (the grid, its Collections page and
 its Recommended page), the Watchlist and Search, and by nothing else — the detail, person, player and
@@ -323,7 +324,7 @@ as ordinary keys, so every button on it does something.
 Results arrive as you type and are grouped into one shelf per kind (*Movies*, *TV Shows*, …) with a
 result count beside each heading. UP/DOWN moves between the zones and between shelves, LEFT/RIGHT
 walks a shelf, OK opens the item's detail page. ▲ from the field reaches the top strip; ◀ off the
-first pill reaches the profile chip. **BACK returns to Home** — Search is a peer, not a page (§2.2).
+first pill reaches the profile chip, or the room button in a Watch Party room. **BACK returns to Home** — Search is a peer, not a page (§2.2).
 
 The line beside the field names the **scope** — which server or servers are being searched. Search
 covers the user's own servers and any shared with the account; Plex Discover / Watchlist catalog
@@ -680,7 +681,8 @@ full-screen sheet. All three are modal while open: they take every key, and BACK
   statistics, plus **Send diagnostics** when that row is enabled. LEFT/RIGHT are deliberately
   swallowed here: it is one column.
 
-The player's Subtitles menu has a **Style** page (size, position and color; `docs/player-submenus.md`):
+The player's Subtitles menu has a **Style** page (size, position, color, font, edge and background, and a Style editor row
+that opens Settings' Subtitle style page; `docs/player-submenus.md`):
 a color the active subtitle cannot take (a picture subtitle, or a styled script with no white text) is
 shown dimmed with its reason, never as a checked choice that does nothing. Those are the app's own
 settings: its client-rendered subtitles do not read the television's own subtitle settings — stated
@@ -767,6 +769,7 @@ Where the four deferring items are answered, and the neighbouring items this doc
 | #10 all UI buttons work | §3, §4, §5, §6.3 |
 | #11 / #12 BACK and EXIT *UI buttons* | N/A — the app draws neither; the **keys** are §2.2 and §2.3 |
 | #21 sign out | §5.7 (account menu) and §5.3 (the picker's own *Sign out* pill) |
+| **#24 / #25 payment, trial & store licensing** | **§11** (Official Store `STORE=1` `tv.plyn.webos` only; free `com.beb.plxnative` builds carry no paywall or billing code) |
 | #26–33 remote, pointer, OK, wheel, navigation | §1 |
 | #37 BACK key | §2.2, §5.9 |
 | #38 EXIT key | §2.3 |
@@ -824,3 +827,64 @@ The needed captures are all reachable on the bench with the boot triggers docume
 
 **No figure is edited.** Each is the app's own capture of a settled screen, scaled and encoded by
 `tools/screenshots.py` and nothing else.
+
+---
+
+## 11. Official Store Paywall & Licensing UX (`STORE=1`, `tv.plyn.webos`)
+
+Free Developer Mode and Homebrew Channel builds (`com.beb.plxnative`) omit all Store licensing code and
+remain unrestricted. Official LG Content Store builds (`STORE=1`, `tv.plyn.webos`) add a
+media-server-agnostic, television-bound trial and licensing flow:
+
+1. **First-play `LGUDID` consent notice.** The app never reads `LGUDID` at launch or while browsing.
+   When a user attempts to start playback for the first time without an active trial or license, a
+   consent notice explains that starting the 14-day free trial reads the TV hardware identifier and
+   computes a one-way cryptographic hash (`tv_tag = SHA-256("plyn-tv-v1:" || LGUDID)`) locally so
+   trials are bound per TV without touching Plex accounts or viewing history.
+   - **Accept:** fetches `LGUDID` off-frame via `com.webos.service.sm/deviceid/getIDs`, claims the
+     14-day trial from `POST /v1/trial/claim`, persists the signed `EntitlementLease`, dismisses the
+     notice, and resumes the parked playback request (`PendingExtensionPlay`).
+   - **Decline:** never calls `deviceid/getIDs`. The user can continue browsing Settings and
+     libraries freely, or unlock via **Buy / Restore** on the Paywall using only the TV's random
+     Ed25519 `device_pubkey`.
+2. **14-day free trial & status row.** While entitled, the Profile menu and Settings display the
+   current status row (`Free Trial · Xd left`, `Monthly`, `Annual`, `Lifetime`, `Supporter ★`, or
+   `Trial ended`). Ambient trailer previews on Detail pages play normally during an active trial or
+   license and are suppressed (`allow_preview: false`) when expired so dwell timers do not loop.
+3. **Trial expiry Paywall (`Paywall · PŁYŃ`).** Once the 14-day trial ends (or a subscription
+   expires past its 7-day grace window or is revoked), every playback launch door — card Play, hero
+   Play, item context menu, hardware Play key, Companion adoption/skip, launch links, Live TV channel
+   zap, Up Next / queue advance, recovery on expired sessions, and Detail ambient previews — checks
+   `admit_play` before issuing any PMS `/decision`, transcode, or tuner call and opens `Paywall`.
+   - Left column shows the `PŁYŃ` wordmark, `"Your 14-day trial has ended"`, benefits, **`Already
+     have a license?`** (switches the right-column guidance to license restore), **`Back to Settings`**
+     (closes Paywall and cancels `PendingExtensionPlay`), and an LG-QA-safe footnote (`"Plyn is
+     open-source — source code is available on GitHub."`).
+   - Right column shows a single static `QrCode` for `https://plyn.tv/go?c=XXXXXX`, the 6-character
+     pairing code (e.g. `A7K-92M`), and a live polling spinner waiting on `GET /v1/pair/poll`.
+4. **Phone checkout & unlock (`plyn.tv/go`).** Scanning the QR or visiting `plyn.tv/go` lets the user
+   pick from the dynamic `1..=4` server-driven plans (or restore an existing `PLYN-XXXX-XXXX` key /
+   6-digit Resend email OTP), complete payment via Stripe Checkout (or an alternate server-side
+   `BillingProvider`), and receive a `PLYN-XXXX-XXXX` receipt and Manage Devices portal.
+5. **`TV Unlocked` & `Origin` preservation.** As soon as pairing completes, the TV transitions to
+   `TV Unlocked` (`"You're all set"`) with focus on **`Start Watching`**.
+   - Pressing **OK** on **`Start Watching`** pops/replaces both `TV Unlocked` and `Paywall` on
+     `NavStack` **first**, then drains `PendingExtensionPlay`, so `Player`'s `Origin` points back
+     to `Detail` or `Home` (never `"You're all set"`).
+   - Pressing **BACK** on `TV Unlocked` closes the screen and cancels `PendingExtensionPlay` without
+     starting playback.
+6. **`Settings → Subscription` & `Deactivate this TV`.** Displays current status, masked license hint,
+   `Unlock / Upgrade`, `Refresh License`, and **`Deactivate this TV`**. Confirming deactivation
+   synchronously signs `POST /v1/device/deactivate` with `device_secret` before wiping local keys,
+   clears in-memory extension state and deletes DB8 `"plyn.ent"`, `keymanager3` `"plyn.store.v1"`,
+   `entitlement.json`, and `device-key.json` immediately (even if offline), and dispatches the HTTP
+   request off-frame to free the TV's slot in D1.
+7. **Offline grace & anti-rollback.** On launch, a non-blocking background `POST /v1/lease/refresh`
+   checks for updates: offline launches preserve any locally valid lease (`Lifetime` / `Supporter`
+   upgrade to permanent `lease_expires_at: None` after day 14; `Monthly` / `Annual` retain a 7-day
+   post-period grace window), while a signed `status: "revoked"` lease immediately returns playback
+   admission to `Paywall` on the next transition and monotonic `seq` + `clock_floor` reject older
+   cached leases.
+8. **`Settings → Privacy & data → Delete all local data`.** Runs the same synchronous pre-wipe
+   `/v1/device/deactivate` signature and immediate local Store wipe alongside signing out of Plex and
+   clearing local telemetry/app state.

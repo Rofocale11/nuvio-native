@@ -639,7 +639,7 @@ impl AltSourcesScreen {
     /// names the copy to open / commits a stream / re-arms the fetch. Pure over the menu's `Out`.
     fn perform<H: AppLike>(&mut self, out: Out<Action>, fx: &mut Effects<'_, H>) {
         match out {
-            Out::Stay | Out::Moved | Out::Edge => {}
+            Out::Stay | Out::Moved | Out::Edge | Out::Stepped(..) => {}
             Out::Dismiss => self.dismiss(fx),
             Out::Picked(Action::None) => self.dismiss(fx),
             Out::Picked(Action::Open { sid, rk }) => {

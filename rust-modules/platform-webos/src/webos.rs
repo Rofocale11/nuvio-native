@@ -42,9 +42,12 @@
 //! version; no public version key or anonymous permission for one is evidenced.
 use plx_os::tv::device::{Hardware, Info, NyxFile, Platform, WebosDetail};
 
+#[cfg(not(feature = "hosted-entry"))]
 pub mod jail_repair;
-// Fork Nuvio: this fork has no `hosted-entry` feature; upstream's cfg gate is omitted here.
+#[cfg(not(feature = "hosted-entry"))]
 pub mod sound_watch;
+#[cfg(not(feature = "hosted-entry"))]
+pub mod updater;
 pub mod caps;
 pub mod toast;
 #[cfg(not(test))]
@@ -459,7 +462,9 @@ pub fn go_home() {
     let forced = plx_base::devtrig::read("gohome");
     let forced = forced.as_deref().map(str::trim).unwrap_or("");
     let mode = match forced {
-        "sam" | "minimize" | "probe" => forced,
+        "sam" | "minimize" => forced,
+        #[cfg(feature = "devtriggers")]
+        "probe" => forced,
         _ => "auto",
     };
     // The FIRST line of every root press, and the one that makes the rest of them readable: which
@@ -468,11 +473,20 @@ pub fn go_home() {
     plx_base::eventlog::log(&format!("gohome: request mode={mode}"));
     if mode == "minimize" { minimize(); return; }
     if HOME_PENDING.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
+    #[cfg(feature = "devtriggers")]
     let probe = mode == "probe";
+    #[cfg(not(feature = "devtriggers"))]
+    let probe = false;
     let sam_only = mode == "sam";
     if !plx_base::task::spawn_small("platform home", move || {
+        #[cfg(feature = "devtriggers")]
         if probe { ls2_probe(); }
         else if !launch_home() {
+            if sam_only { plx_base::eventlog::log("gohome: no fallback — the trigger forced SAM only"); }
+            else { HOME_MINIMIZE.store(true, std::sync::atomic::Ordering::Release); }
+        }
+        #[cfg(not(feature = "devtriggers"))]
+        if !launch_home() {
             if sam_only { plx_base::eventlog::log("gohome: no fallback — the trigger forced SAM only"); }
             else { HOME_MINIMIZE.store(true, std::sync::atomic::Ordering::Release); }
         }
@@ -510,12 +524,12 @@ fn launch_home() -> bool {
 #[cfg(test)]
 fn minimize() {}
 
-#[cfg(test)]
+#[cfg(all(test, feature = "devtriggers"))]
 fn ls2_probe() {
     plx_base::eventlog::log("gohome: no LS2 bus off-device — nothing to probe");
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), feature = "devtriggers"))]
 fn ls2_probe() {
     ls2::probe();
 }
@@ -616,6 +630,55 @@ pub fn system_locale() -> plx_os::tv::LocaleReply {
 /// before `Load` is ever called, for as long as the hub takes: this Load is delayed by that, and is
 /// failed by the pump's `NATIVE_LOAD_BUDGET` if the wait outlasts it. A hub that answers the
 /// registration and then stays silent costs the call's 300 ms and keeps the 400 ms default.
+#[cfg(not(test))]
+pub(crate) fn device_id() -> Option<String> {
+    let client = match ls2::register() {
+        Ok(client) => client,
+        Err(e) => {
+            plx_base::eventlog::log(&format!("webos: deviceid/getIDs register failed ({e})"));
+            return None;
+        }
+    };
+    let raw = match client.call(
+        "luna://com.webos.service.sm/deviceid/getIDs",
+        r#"{"idType":["LGUDID"]}"#,
+        std::time::Duration::from_secs(2),
+    ) {
+        Ok(raw) => raw,
+        Err(ls2::Fail::Timeout) => {
+            plx_base::eventlog::log("webos: deviceid/getIDs timed out");
+            return None;
+        }
+        Err(ls2::Fail::Setup { stage, detail, .. }) => {
+            plx_base::eventlog::log(&format!(
+                "webos: deviceid/getIDs failed stage={stage} ({detail})"
+            ));
+            return None;
+        }
+    };
+    parse_device_id(&raw)
+}
+
+#[cfg(test)]
+pub(crate) fn device_id() -> Option<String> {
+    None
+}
+
+/// Parse the `LGUDID` value from a `com.webos.service.sm/deviceid/getIDs` reply.
+fn parse_device_id(raw: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if value.get("returnValue").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    let list = value.get("idList").and_then(serde_json::Value::as_array)?;
+    list.iter()
+        .find(|item| item.get("idType").and_then(serde_json::Value::as_str) == Some("LGUDID"))
+        .and_then(|item| item.get("idValue").and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
 #[cfg(not(test))]
 pub fn sound_output() -> plx_os::tv::sound::Reply {
     use plx_os::tv::sound::Reply;
@@ -758,7 +821,7 @@ pub mod ls2 {
     pub(super) mod uri;
 
     /// Generic worker-owned LS2 subscription (`LSCall`).
-    // Fork Nuvio: always built; this fork has no `hosted-entry` feature.
+    #[cfg(not(feature = "hosted-entry"))]
     pub(super) mod subscription;
 
     /// How long [`call_once`] waits for SAM's reply.
@@ -790,6 +853,7 @@ pub mod ls2 {
     extern "C" {
         fn LSErrorInit(error: *mut LSError) -> bool;
         fn LSErrorFree(error: *mut LSError);
+        #[cfg(feature = "devtriggers")]
         fn LSRegisterApplicationService(
             name: *const c_char,
             app_id: *const c_char,
@@ -805,6 +869,7 @@ pub mod ls2 {
         /// `LSCall`: the call that keeps its token and delivers EVERY message the callee sends on
         /// it. Used by the URI transport and the generic LS2 subscription worker; every other caller
         /// wants one reply.
+        #[cfg(any(feature = "uri-transport", not(feature = "hosted-entry")))]
         fn LSCall(
             handle: *mut c_void,
             uri: *const c_char,
@@ -818,19 +883,6 @@ pub mod ls2 {
             handle: *mut c_void,
             uri: *const c_char,
             payload: *const c_char,
-            callback: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool,
-            context: *mut c_void,
-            token: *mut libc::c_ulong,
-            error: *mut LSError,
-        ) -> bool;
-        /// `LSCallOneReply` with `applicationID` attached to the message — `luna-send -a <id>`'s
-        /// call. Signature from `luna-service2/lunaservice.h`; exported by the NDK's
-        /// `libluna-service2.so.3`.
-        fn LSCallFromApplicationOneReply(
-            handle: *mut c_void,
-            uri: *const c_char,
-            payload: *const c_char,
-            application_id: *const c_char,
             callback: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool,
             context: *mut c_void,
             token: *mut libc::c_ulong,
@@ -860,6 +912,7 @@ pub mod ls2 {
 
     /// The app id as a C string, for [`probe`]'s app-service shapes — `register` itself passes
     /// no name at all (module doc).
+    #[cfg(feature = "devtriggers")]
     fn app_id_cstring() -> Result<CString, RegisterFail> {
         CString::new(plx_base::paths::app_id()).map_err(|_| RegisterFail::Setup {
             stage: "app-id",
@@ -1037,32 +1090,6 @@ pub mod ls2 {
         /// `Err` never means "the method said no" — a refusal comes back as the platform's own JSON
         /// in the `Ok`, for the caller to grade.
         pub fn call(&self, uri: &str, payload: &str, budget: Duration) -> Result<String, Fail> {
-            self.call_with(uri, payload, None, budget)
-        }
-
-        /// [`call`](Self::call) with `app_id` attached to the message as its application id
-        /// (`LSCallFromApplicationOneReply`) — what a service that attributes by caller identity
-        /// (the notification service's `sourceId` check) reads when this handle has no service
-        /// name. Whether the hub honours that from a jailed app is the question
-        /// [`crate::webos::toast`]'s probe asks.
-        pub fn call_as_app(
-            &self,
-            uri: &str,
-            payload: &str,
-            app_id: &str,
-            budget: Duration,
-        ) -> Result<String, Fail> {
-            self.call_with(uri, payload, Some(app_id), budget)
-        }
-
-        /// The one reply-slot / timeout / cancel path both public calls share.
-        fn call_with(
-            &self,
-            uri: &str,
-            payload: &str,
-            app_id: Option<&str>,
-            budget: Duration,
-        ) -> Result<String, Fail> {
             let _block = plx_base::task::assert_may_block(const { &plx_base::task::BlockingLabel::new("LS2 round trip") });
             let setup = |stage| Fail::Setup {
                 stage,
@@ -1070,9 +1097,6 @@ pub mod ls2 {
             };
             let uri = CString::new(uri).map_err(|_| setup("uri"))?;
             let payload = CString::new(payload).map_err(|_| setup("payload"))?;
-            let app_id = app_id
-                .map(|id| CString::new(id).map_err(|_| setup("app-id")))
-                .transpose()?;
             let mut error: LSError = unsafe { std::mem::zeroed() };
             unsafe { LSErrorInit(&mut error) };
             // The reply slot lives on the HEAP, not this frame: a registration can outlive this
@@ -1082,27 +1106,15 @@ pub mod ls2 {
             let slot: *mut Option<String> = Box::into_raw(Box::new(None));
             let mut token = 0;
             let called = unsafe {
-                match &app_id {
-                    None => LSCallOneReply(
-                        self.handle,
-                        uri.as_ptr(),
-                        payload.as_ptr(),
-                        on_reply,
-                        slot as *mut c_void,
-                        &mut token,
-                        &mut error,
-                    ),
-                    Some(app_id) => LSCallFromApplicationOneReply(
-                        self.handle,
-                        uri.as_ptr(),
-                        payload.as_ptr(),
-                        app_id.as_ptr(),
-                        on_reply,
-                        slot as *mut c_void,
-                        &mut token,
-                        &mut error,
-                    ),
-                }
+                LSCallOneReply(
+                    self.handle,
+                    uri.as_ptr(),
+                    payload.as_ptr(),
+                    on_reply,
+                    slot as *mut c_void,
+                    &mut token,
+                    &mut error,
+                )
             };
             if !called {
                 let code = Some(error.error_code);
@@ -1157,6 +1169,7 @@ pub mod ls2 {
     /// its answer is the table in the module doc and decided [`register`]'s shape, and it runs
     /// jailed as the app, under the app's uid and exe path, the only place the hub's answer means
     /// anything. Kept so the next firmware can be asked the same question in one root press.
+    #[cfg(feature = "devtriggers")]
     pub(super) fn probe() {
         let app_id = match app_id_cstring() {
             Ok(n) => n,
@@ -1560,6 +1573,37 @@ mod tests {
             Verdict::NotApplicable
         );
         assert_eq!(jail_verdict("", || panic!("an unreadable machine name is never probed")), Verdict::NotApplicable);
+    }
+
+    #[test]
+    fn device_id_parses_lgudid_from_id_list() {
+        assert_eq!(
+            parse_device_id(r#"{"returnValue":true,"idList":[{"idType":"LGUDID","idValue":"1234-ABCD-5678"}]}"#),
+            Some("1234-ABCD-5678".to_string())
+        );
+        assert_eq!(
+            parse_device_id(r#"{"returnValue":true,"idList":[{"idType":"OTHER","idValue":"skip"},{"idType":"LGUDID","idValue":" lgudid-val "}]}"#),
+            Some("lgudid-val".to_string())
+        );
+    }
+
+    #[test]
+    fn device_id_rejects_empty_error_and_malformed_replies() {
+        for reply in [
+            r#"{"returnValue":true,"idList":[]}"#,
+            r#"{"returnValue":true,"idList":[{"idType":"LGUDID","idValue":""}]}"#,
+            r#"{"returnValue":true,"idList":[{"idType":"LGUDID","idValue":"   "}]}"#,
+            r#"{"returnValue":true,"idList":[{"idType":"OTHER","idValue":"xyz"}]}"#,
+            r#"{"returnValue":false,"errorCode":-1,"errorText":"denied","idList":[{"idType":"LGUDID","idValue":"ignore"}]}"#,
+            r#"{"idList":[{"idType":"LGUDID","idValue":"ignore"}]}"#,
+            r#"{"returnValue":true,"idList":{}}"#,
+            r#"{"returnValue":true,"idList":[{"idType":"LGUDID","idValue":123}]}"#,
+            "",
+            "{",
+            "not json",
+        ] {
+            assert_eq!(parse_device_id(reply), None, "reply={reply:?}");
+        }
     }
 
     #[test]

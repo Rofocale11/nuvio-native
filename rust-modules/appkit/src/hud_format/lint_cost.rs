@@ -543,9 +543,7 @@ mod tests {
     #[test]
     fn the_ceilings_are_the_maximum_over_every_state_of_classic_and_the_reference_in_every_language() {
         let rows = every_row();
-        assert_eq!(rows.len(),
-            1080,
-            "classic 40 states x 15 languages, the reference 32 x 15 (Fork Nuvio: cast axis)");
+        assert_eq!(rows.len(), 1080, "classic and reference states across 15 languages, with the fork cast axis");
         for (class, sources) in SOURCES {
             let of_class: Vec<&Row> = rows.iter().filter(|r| r.class == class).collect();
             assert!(!of_class.is_empty(), "{}: no state", class.name());

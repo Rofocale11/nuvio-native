@@ -1,13 +1,14 @@
 //! The look of a text subtitle, as numbers: the viewer's size and position picks mapped to the
 //! constants the synthesized ASS header (`text_ass::header`) and the screen's HUD lift are built
-//! from. Pure; nothing here touches libass, a font or the screen.
+//! from. Pure, but for [`read_system_face`], the boot-time read of the television face's cmap (and
+//! [`system_face_letters`], the host's read of what it found); nothing here touches libass or the screen.
 //!
 //! Media cannot use appkit and the synthesized header needs these values, so the mapping lives
 //! here and appkit reads it (plan `libass-text-subs` §2.5). [`today_baseline`] and its companions
 //! mirror the maths `player_hud::caption_geometry_for`/`caption_layout` use, kept with hard-coded
 //! constants so a tie test in appkit can pin that the two cannot drift apart.
 
-use plx_plex::plex::session::{SubtitlePosition, SubtitleSize, SubtitleTone};
+use plx_plex::plex::session::{SubtitleBackground, SubtitleEdge, SubtitleFont, SubtitlePosition, SubtitleSize, SubtitleTone};
 
 /// The logical canvas a text-origin subtitle frame is rendered into (`PlayResX/Y` of the header).
 /// `plx_base::surface::LOGICAL_*` is the one definition of the canvas; they are whole numbers.
@@ -86,15 +87,16 @@ pub const SUB_BASE_Y: f32 = SCR_H - BOTTOM_GAP;
 /// needs: the top of the control row (`controls_top_y`), the ceiling a lifted caption is held
 /// under (`ceil_y`, clear of the row's top by [`CAPTION_INK_CLEARANCE`]), the fixed distance a
 /// text caption moves up while the HUD is up (`lift`, `SUB_BASE_Y - ceil_y`, the same at every
-/// Position and size: plan §2.4) and, while a player section is open, how much further a caption
+/// Position and size: plan §2.4; a boxed caption also rises by its box's padding, [`TextStyle::box_lift`])
+/// and, while a player section is open, how much further a caption
 /// has risen to clear it (`rise`). It is a value the layout reports, never a global: the readers
 /// (`caption_geometry_for`, `hud_lift`, `today_baseline`, the libass lift) take it as an argument.
 ///
 /// **The rise** (`docs/hud-plugins.md`, "Captions"): a caption's bottom limit is the HUD-up limit P of
 /// the viewer's Position (`ceil_y - position_lift`) while no section is open, and
 /// `min(P, S - CAPTION_INK_CLEARANCE)` while one is, `S` being the resting top of everything the HUD
-/// has open. `rise[i]` is `P - limit` for Position `i` in [`SubtitlePosition::LADDER`] order (Low,
-/// Middle, High, Auto), so a Position that already clears the section has none, and the limit is `P - rise`
+/// has open. `rise[i]` is `P - limit` for Position `i` in [`SubtitlePosition::LADDER`] order (every
+/// rung of the px ladder, lowest first), so a Position that already clears the section has none, and the limit is `P - rise`
 /// exactly: a band with every `rise` zero leaves every reader's arithmetic as it was. The rise is
 /// motion (a spring the HUD steps, `player_hud::motion`), which is why it is a field of the value
 /// the readers take and not something they compute.
@@ -103,12 +105,9 @@ pub struct HudBand {
     pub ceil_y: f32,
     pub controls_top_y: f32,
     pub lift: f32,
-    pub rise: [f32; 4],
-    // Fork Nuvio: the y of the video picture's bottom edge on this frame (the letterbox-aware
-    // `video_viewport` bottom, `SCR_H` for a full-frame picture). Auto's lift is derived from
-    // it, so it rides the band like the rise does: one value every caption reader already takes,
-    // stamped per frame by the player screen (which alone has the session), defaulting to the
-    // full frame in `from_controls_top` so a band nobody stamps behaves exactly as before.
+    pub rise: [f32; SubtitlePosition::SLOTS],
+    // Fork Nuvio: the y of the video picture's bottom edge on this frame (letterbox-aware
+    // `video_viewport` bottom, `SCR_H` for a full-frame picture). Auto's lift derives from it.
     pub viewport_bottom: f32,
 }
 
@@ -116,38 +115,52 @@ impl HudBand {
     /// The one constructor: `ceil_y` and `lift` follow from the control row's top; nothing is open.
     pub const fn from_controls_top(controls_top_y: f32) -> Self {
         let ceil_y = controls_top_y - CAPTION_INK_CLEARANCE;
-        Self { ceil_y, controls_top_y, lift: SUB_BASE_Y - ceil_y, rise: [0.0; 4], viewport_bottom: SCR_H }
+        Self { ceil_y, controls_top_y, lift: SUB_BASE_Y - ceil_y, rise: [0.0; SubtitlePosition::SLOTS], viewport_bottom: SCR_H }
     }
 
     /// Classic's band: control row at 792, ceiling 780, lift 285 (`text_style::tests` pins them).
     pub const CLASSIC: Self = Self::from_controls_top(HUD_CONTROLS_TOP_Y);
 
     /// This band with the rise a section has lifted the captions by (one entry per Position).
-    pub const fn with_rise(self, rise: [f32; 4]) -> Self {
+    pub const fn with_rise(self, rise: [f32; SubtitlePosition::SLOTS]) -> Self {
         Self { rise, ..self }
     }
 
-    // Fork Nuvio: stamp this frame's picture bottom (see the field). Clamped to the frame in
-    // `auto_lift`; a caller with no viewport yet passes `SCR_H`, which is the Low placement.
+    /// Fork Nuvio: stamp this frame's picture bottom (see the field). Clamped to the frame in
+    /// `auto_lift`; a caller with no viewport yet passes `SCR_H`, which is the Low placement.
     pub const fn with_viewport_bottom(self, bottom: f32) -> Self {
         Self { viewport_bottom: bottom, ..self }
     }
 
-    /// P: where the HUD-up limit of `position` sits with no section open.
+    /// P: where the HUD-up limit of `position` sits with no section open. A pick below Low stands
+    /// at Low's limit (the band's ceiling) rather than under it, where the control row is.
     pub fn rest_limit(&self, position: SubtitlePosition) -> f32 {
-        self.ceil_y - position_lift_for(position, self.viewport_bottom)
+        self.ceil_y - position_lift_for(position, self.viewport_bottom).max(0.0)
+    }
+
+    /// How far a bottom-anchored text caption at `position` moves up while the HUD is up, before any
+    /// section rise: the band's [`lift`](Self::lift), plus whatever a pick below Low sits under the
+    /// Low baseline, so the lifted caption ends at [`rest_limit`](Self::rest_limit) and never runs
+    /// into the control row. At Low and above it is exactly `lift` (plan §2.4).
+    pub fn lift_for(&self, position: SubtitlePosition) -> f32 {
+        self.lift + (-position_lift_for(position, self.viewport_bottom)).max(0.0)
     }
 
     /// The rise of `position`'s limit, before the safe-area clamp ([`clear_rise`](Self::clear_rise)).
     pub fn rise_for(&self, position: SubtitlePosition) -> f32 {
-        self.rise.get(position.index() as usize).copied().unwrap_or(0.0)
+        self.rise.get(position.slot()).copied().unwrap_or(0.0)
     }
 
     /// The rise each Position takes to stand `CAPTION_INK_CLEARANCE` above a block whose top edge is
     /// `block_top`: `max(0, P - (block_top - CAPTION_INK_CLEARANCE))`. A Position already above that
     /// takes none (Position gives way first).
-    pub fn rise_to_clear(&self, block_top: f32) -> [f32; 4] {
-        SubtitlePosition::LADDER.map(|p| (self.rest_limit(p) - (block_top - CAPTION_INK_CLEARANCE)).max(0.0))
+    pub fn rise_to_clear(&self, block_top: f32) -> [f32; SubtitlePosition::SLOTS] {
+        let mut out = [0.0; SubtitlePosition::SLOTS];
+        for p in SubtitlePosition::LADDER {
+            out[p.slot()] = (self.rest_limit(p) - (block_top - CAPTION_INK_CLEARANCE)).max(0.0);
+        }
+        out[SubtitlePosition::AUTO.slot()] = (self.rest_limit(SubtitlePosition::AUTO) - (block_top - CAPTION_INK_CLEARANCE)).max(0.0);
+        out
     }
 
     /// **The safe-area clamp**: of the `rise` a caption of `height` px was given, the part that keeps
@@ -185,56 +198,33 @@ pub const INTER_BOLD_WIN_EM: f64 = INTER_BOLD_WIN_ASCENT_EM + INTER_BOLD_WIN_DES
 /// `text_style::tests::inter_win_ratio` pins it to the shipped TTF.
 pub const INTER_BOLD_HHEA_ASCENT_EM: f32 = 1984.0 / 2048.0;
 
-/// The face-size multiplier for the viewer's Settings > Playback size pick.
+/// The face-size multiplier for the viewer's size pick: its px over the Medium face's
+/// [`CAPTION_FACE`] (the named sizes are 28/36, 1.0, 1.25, 1.5 and 65/36; a size from the style
+/// page anything from 0.5 to 2.0).
 pub fn size_scale(size: SubtitleSize) -> f32 {
-    match size {
-        SubtitleSize::Small => 0.78,
-        SubtitleSize::Medium => 1.0,
-        SubtitleSize::Large => 1.25,
-        SubtitleSize::ExtraLarge => 1.5,
-        SubtitleSize::Huge => 1.8,
-    }
+    size.px() as f32 / CAPTION_FACE
 }
 
-/// How far ABOVE the Low baseline the viewer's Position pick lifts the caption. Low is the
-/// baseline every build before the preference drew, so it lifts nothing.
+/// How far ABOVE the Low baseline the viewer's Position pick lifts the caption: the pick's gap
+/// less [`BOTTOM_GAP`]. Low is the baseline every build before the preference drew, so it lifts
+/// nothing; a gap under Low's is a negative lift, which moves the caption DOWN towards the bottom
+/// edge.
 pub fn position_lift(position: SubtitlePosition) -> f32 {
-    match position {
-        SubtitlePosition::Low => 0.0,
-        // Fork Nuvio: 120/240, not 160/320 — with Low now hugging the bottom edge (see
-        // `BOTTOM_GAP`), the old steps put Middle at 820 and High at 660, both reading too
-        // high. The bottoms (1065/945/825 HUD-down; 780/660/540 with the HUD up) are each
-        // one caption-line pitch pair (120 px = 2.5 Medium pitches) apart and every one lower
-        // than the preset it replaces.
-        SubtitlePosition::Middle => 120.0,
-        SubtitlePosition::High => 240.0,
-        // Fork Nuvio: Auto has no fixed lift — `position_lift_for` derives it from the picture
-        // bottom. 0 here keeps every fixed-preset reader (the synthesized header's `MarginV`,
-        // the HUD-package bound) answering for Auto exactly as for Low when no viewport is in
-        // hand; the draw then shifts Auto's regions by `auto_lift` (screens' `lift_dys`).
-        SubtitlePosition::Auto => 0.0,
-    }
+    if position.is_auto() { 0.0 } else { position.gap_px() as f32 - BOTTOM_GAP }
 }
 
-/// Fork Nuvio: Auto's lift for a picture whose bottom edge sits at `viewport_bottom` (logical
-/// px, from `video_geometry::Aspect::fit` over the panel — the same rect the authored scripts
-/// and image subtitles are placed in). The caption block's bottom then stands `BOTTOM_GAP`
-/// above the picture's bottom edge: full-frame, that is Low's placement; a 2.39:1 film centred
-/// on the 16:9 panel (bottom at 940) lifts by the 140 px bottom bar. Clamped at 0, so a bottom
-/// at or below the frame's is Low, never a downward shift.
+/// Fork Nuvio: Auto's lift for a picture whose bottom edge sits at `viewport_bottom` (logical px,
+/// from `video_geometry::Aspect::fit` over the panel). The caption block's bottom then stands
+/// `BOTTOM_GAP` above the picture's bottom edge: full-frame, that is Low's placement; a 2.39:1
+/// film centred on the 16:9 panel lifts by the 140 px bottom bar. Clamped at 0.
 pub fn auto_lift(viewport_bottom: f32) -> f32 {
-    (SUB_BASE_Y - (viewport_bottom - BOTTOM_GAP)).max(0.0)
+    (SCR_H - viewport_bottom).max(0.0)
 }
 
-/// Fork Nuvio: the lift of `position` on a picture ending at `viewport_bottom` — the fixed
-/// presets ignore the second argument, Auto is `auto_lift`. The one spelling every
-/// viewport-aware reader (today's baseline, the HUD band's limits, the bespoke caption draw)
-/// takes, so the two paths cannot drift apart on what Auto means.
+/// Fork Nuvio: the lift of `position` on a picture ending at `viewport_bottom`; fixed presets ignore
+/// the second argument, Auto is `auto_lift`.
 pub fn position_lift_for(position: SubtitlePosition, viewport_bottom: f32) -> f32 {
-    match position {
-        SubtitlePosition::Auto => auto_lift(viewport_bottom),
-        fixed => position_lift(fixed),
-    }
+    if position.is_auto() { auto_lift(viewport_bottom) } else { position_lift(position) }
 }
 
 /// The pixel width a caption line wraps at for the viewer's size `scale`.
@@ -279,6 +269,301 @@ pub fn line_spacing(scale: f32) -> f64 {
     CAPTION_LINE_PITCH as f64 * scale as f64 - font_size(scale)
 }
 
+/// Where a subtitle typeface's files come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceFiles {
+    /// Inter: the renderer's own bundled faces (`ass::fonts::bundled`), nothing more to add.
+    Builtin,
+    /// Files the package ships beside the binary (plain names in the app directory).
+    Bundled(&'static [&'static str]),
+    /// One file of the television's own system fonts, used where it is and never shipped (an
+    /// absolute path). A set without it draws Inter: libass falls back to the family "Inter".
+    System(&'static str),
+}
+
+/// **One typeface the synthesized text-subtitle style can name** (the viewer's `SubtitleFont`).
+/// libass sizes a face by its OS/2 win metrics and every face draws a different cap height at one
+/// em, so the style's `Fontsize` is scaled per face to draw [`INTER_CAP_EM`]'s cap height at the
+/// viewer's size: a size pick reads the same whichever face is chosen, and the line pitch stays
+/// `CAPTION_LINE_PITCH * scale` ([`line_spacing_for`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontFace {
+    /// The family the style's `Fontname` names: libass matches it against the face's name records
+    /// (family, full and PostScript names).
+    pub family: &'static str,
+    /// Whether the style asks for bold (`Bold: -1`). Off for a family whose named face is already
+    /// the weight to draw (Inter Bold under its "PlxSubs" alias, LG Display's one regular face).
+    pub bold: bool,
+    pub files: FaceFiles,
+    /// `(usWinAscent + usWinDescent) / unitsPerEm` of the face libass draws.
+    pub win_em: f64,
+    /// `usWinDescent / unitsPerEm` of that face: libass sets a line's baseline this many ems above the
+    /// bottom of its line box (`ass_font_get_asc_desc`), so each face stands at its own height in the box
+    /// ([`baseline_rise`]).
+    pub win_descent_em: f64,
+    /// `sCapHeight / unitsPerEm` of that face.
+    pub cap_em: f64,
+    /// What a face the package ships maps (read from its file by
+    /// `each_shipped_face_draws_the_letters_its_table_says`); `None` for the television's own, whose
+    /// file differs by set and is read where it is ([`read_system_face`], [`Self::letters`]).
+    pub drawn: Option<Drawn>,
+}
+
+/// Inter Bold's cap height over its em (`1490 / 2048`): the cap height every face is sized to.
+pub const INTER_CAP_EM: f64 = 1490.0 / 2048.0;
+
+// The shipped alternative face (`pkg/subfont-arimo-bold.ttf`, SIL OFL 1.1), read from its OS/2 and
+// head tables; `text_style::tests::subtitle_face_metrics_match_the_shipped_files` reads the file.
+/// Arimo Bold (Arial's metrics): upm 2048, win 2136 + 797, cap height 1409.
+pub const ARIMO_WIN_EM: f64 = (2136.0 + 797.0) / 2048.0;
+pub const ARIMO_WIN_DESCENT_EM: f64 = 797.0 / 2048.0;
+pub const ARIMO_CAP_EM: f64 = 1409.0 / 2048.0;
+
+impl FontFace {
+    /// The face of a viewer's pick.
+    pub fn of(font: SubtitleFont) -> FontFace {
+        match font {
+            SubtitleFont::Inter => FontFace {
+                family: super::text_ass::STYLE_FONT,
+                bold: false,
+                files: FaceFiles::Builtin,
+                win_em: INTER_BOLD_WIN_EM,
+                win_descent_em: INTER_BOLD_WIN_DESCENT_EM,
+                cap_em: INTER_CAP_EM,
+                // the Noto faces were cut for exactly what Inter lacks
+                drawn: Some(Drawn::named(&[], false)),
+            },
+            // The television's own UI typeface (`/usr/share/fonts`, webOS 4.x): one 500-weight face
+            // whose family record reads "LG Display-Regular", drawn at its own weight. Measured on an
+            // OLED55C8 (webOS 4.4.3): upm 1000, win 950 + 220, cap height 711. What it draws is read
+            // from the set's own file at boot (on that set: Thai, Arabic, Hebrew and CJK past Latin,
+            // Greek and Cyrillic, 43,457 codepoints; a few rare letters, Azerbaijani ə among them,
+            // fall back one by one).
+            SubtitleFont::LgDisplay => FontFace {
+                family: "LG Display-Regular",
+                bold: false,
+                files: FaceFiles::System("/usr/share/fonts/LG_Display-Regular.ttf"),
+                win_em: 1170.0 / 1000.0,
+                win_descent_em: 220.0 / 1000.0,
+                cap_em: 711.0 / 1000.0,
+                drawn: None,
+            },
+            SubtitleFont::Arimo => FontFace {
+                family: "Arimo",
+                bold: true,
+                files: FaceFiles::Bundled(&["subfont-arimo-bold.ttf"]),
+                win_em: ARIMO_WIN_EM,
+                win_descent_em: ARIMO_WIN_DESCENT_EM,
+                cap_em: ARIMO_CAP_EM,
+                drawn: Some(Drawn::named(&["Hebrew"], false)),
+            },
+        }
+    }
+}
+
+/// [`font_size`] for the face of `font`: the em that draws Inter Bold's cap height at `scale`, as a
+/// libass `Fontsize` (the face's win height).
+pub fn font_size_for(scale: f32, font: SubtitleFont) -> f64 {
+    let face = FontFace::of(font);
+    CAPTION_FACE as f64 * scale as f64 * (INTER_CAP_EM / face.cap_em) * face.win_em
+}
+
+/// **How much higher libass sets `font`'s baseline than Inter Bold's** in the same line box, in canvas px
+/// (negative: lower). A bottom-aligned line box ends where the style's margin puts it whatever the face,
+/// and libass stands the baseline the face's win descent above that (`ass_font_get_asc_desc`), at the em
+/// that gives Inter Bold's cap height ([`font_size_for`]): Arimo's deeper descent stands it higher, LG
+/// Display's shallower one lower. The subtitle style page's sample lifts a face's letters by it, so they sit
+/// in the box where libass draws them (#657).
+pub fn baseline_rise(scale: f32, font: SubtitleFont) -> f32 {
+    let face = FontFace::of(font);
+    let em = CAPTION_FACE as f64 * scale as f64;
+    (em * (INTER_CAP_EM / face.cap_em) * face.win_descent_em - em * INTER_BOLD_WIN_DESCENT_EM) as f32
+}
+
+/// [`line_spacing`] for the face of `font`: the pitch stays `CAPTION_LINE_PITCH * scale`.
+pub fn line_spacing_for(scale: f32, font: SubtitleFont) -> f64 {
+    CAPTION_LINE_PITCH as f64 * scale as f64 - font_size_for(scale, font)
+}
+
+/// **The letters a subtitle's language is written in**, grouped as the bundled fallback faces split them
+/// (`pkg/fonts/subs/manifest.json`, cut by `tools/cut-noto-subs.py`): a letter the viewer's face does not
+/// map is drawn by those faces (`ass::fonts`), so a face pick changes nothing for a subtitle written in
+/// a script the face lacks. The player's Style menu and the subtitle style page say so
+/// ([`falls_back`]) rather than leave the pick looking broken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Letters {
+    /// Latin, Greek and Cyrillic: the manifest's `inter` bucket.
+    Inter,
+    /// The script one bundled Noto face is cut for: its index in [`SCRIPT_LANGUAGES`].
+    Script(usize),
+    /// Chinese, Japanese and Korean (the manifest's `cjk` bucket): Noto Sans CJK's.
+    Cjk,
+}
+
+/// The manifest's Noto faces in its order (`faces[].script`), each with the languages (ISO 639-1)
+/// written in its script and five of its common letters, what a face is probed with
+/// ([`Drawn::of_coverage`]). The manifest's own `sample` is the cut's rarest letters, which a face
+/// that draws the script's everyday text can lack (the set's LG Display maps basic Arabic, not
+/// U+0620). `letters_match_the_fallback_manifest` holds the names and languages equal to the manifest.
+pub const SCRIPT_LANGUAGES: [(&str, &[&str], &str); 22] = [
+    ("Thai", &["th"], "กขคงจ"),
+    ("Lao", &["lo"], "ກຂຄງຈ"),
+    ("Khmer", &["km"], "កខគឃង"),
+    ("Myanmar", &["my"], "ကခဂဃင"),
+    ("Devanagari", &["hi", "mr", "ne", "sa", "pi", "bh", "ks", "sd"], "कखगघङ"),
+    ("Bengali", &["bn", "as"], "কখগঘঙ"),
+    ("Gurmukhi", &["pa"], "ਕਖਗਘਙ"),
+    ("Gujarati", &["gu"], "કખગઘઙ"),
+    ("Tamil", &["ta"], "கஙசஞட"),
+    ("Telugu", &["te"], "కఖగఘఙ"),
+    ("Kannada", &["kn"], "ಕಖಗಘಙ"),
+    ("Malayalam", &["ml"], "കഖഗഘങ"),
+    ("Sinhala", &["si"], "කඛගඝඞ"),
+    ("Oriya", &["or"], "କଖଗଘଙ"),
+    ("Tibetan", &["bo", "dz"], "ཀཁགངཅ"),
+    ("Arabic", &["ar", "fa", "ur", "ps", "ug", "ha"], "ابتثج"),
+    ("Hebrew", &["he", "yi"], "אבגדה"),
+    ("Thaana", &["dv"], "ހށނރބ"),
+    ("Georgian", &["ka"], "აბგდე"),
+    ("Armenian", &["hy"], "աբգդե"),
+    ("Ethiopic", &["am", "ti"], "ሀለሐመሠ"),
+    ("CanadianAboriginal", &["iu", "cr", "oj"], "ᐁᐃᐅᐊᐸ"),
+];
+/// The manifest's `cjk` bucket, by primary subtag, and the line a face is probed with for it.
+const CJK_LANGUAGES: [&str; 3] = ["ja", "zh", "ko"];
+const CJK_SAMPLE: &str = "字幕はこう見えます자막";
+/// The manifest's `uncovered` languages: no bundled face draws their script (or, for Mongolian, the
+/// script a subtitle is in cannot be told from the tag), so nothing is said about them.
+const UNCOVERED_LANGUAGES: [&str; 3] = ["ii", "ae", "mn"];
+
+/// The letters a subtitle in the language `tag` is written in (a stream's ISO 639-2 `languageCode`,
+/// an account's `"pt-BR"`): `None` for an empty, unknown or uncovered language.
+pub fn letters_of(tag: &str) -> Option<Letters> {
+    let code = plx_data::metadata::two_letter_code(tag)?;
+    let code = code.as_str();
+    if CJK_LANGUAGES.contains(&code) {
+        return Some(Letters::Cjk);
+    }
+    if let Some(i) = SCRIPT_LANGUAGES.iter().position(|(_, languages, _)| languages.contains(&code)) {
+        return Some(Letters::Script(i));
+    }
+    // every other language of the account catalog is the `inter` bucket's
+    let catalogued = plx_plex::plex::languages::LANGUAGES.iter().any(|l| l.code.split('-').next() == Some(code));
+    (catalogued && !UNCOVERED_LANGUAGES.contains(&code)).then_some(Letters::Inter)
+}
+
+/// What a face maps past Latin, Greek and Cyrillic (which every face draws): one bit per
+/// [`SCRIPT_LANGUAGES`] entry, and whether it maps Chinese, Japanese and Korean.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Drawn {
+    pub scripts: u32,
+    pub cjk: bool,
+}
+
+impl Drawn {
+    /// A face that maps the scripts named (by their [`SCRIPT_LANGUAGES`] names).
+    fn named(scripts: &[&str], cjk: bool) -> Drawn {
+        let bits = SCRIPT_LANGUAGES.iter().enumerate().filter(|(_, (name, ..))| scripts.contains(name)).fold(0, |b, (i, _)| b | 1 << i);
+        Drawn { scripts: bits, cjk }
+    }
+
+    /// What a face with the cmap `cov` maps, each script probed with its common letters.
+    pub fn of_coverage(cov: &plx_base::fontcov::Coverage) -> Drawn {
+        let covers = |text: &str| text.chars().all(|c| cov.contains(c as u32));
+        let bits = SCRIPT_LANGUAGES.iter().enumerate().filter(|(_, (.., sample))| covers(sample)).fold(0, |b, (i, _)| b | 1 << i);
+        Drawn { scripts: bits, cjk: covers(CJK_SAMPLE) }
+    }
+
+    pub fn draws(self, letters: Letters) -> bool {
+        match letters {
+            Letters::Inter => true,
+            Letters::Script(i) => self.scripts & (1 << i) != 0,
+            Letters::Cjk => self.cjk,
+        }
+    }
+
+    /// The scripts' names, for the boot log.
+    fn names(self) -> Vec<&'static str> {
+        let mut out: Vec<&str> = SCRIPT_LANGUAGES.iter().enumerate().filter(|(i, _)| self.scripts & (1 << i) != 0).map(|(_, (n, ..))| *n).collect();
+        if self.cjk {
+            out.push("CJK");
+        }
+        out
+    }
+}
+
+/// What the television's own face draws (LG Display, the one [`FaceFiles::System`] face), read from
+/// the set's file once at boot ([`read_system_face`]): its file differs by model, firmware and
+/// region, so it is never assumed. Unset on a host, before the read and where the file is unreadable.
+static SYSTEM_FACE: std::sync::OnceLock<Drawn> = std::sync::OnceLock::new();
+
+/// **Read the television face's cmap**, once, at boot beside `devcaps::probe`: only the `cmap` table is
+/// read (`plx_base::fontcov::of_file`, the reader the app's own fonts use), and the file is closed before
+/// it is decoded. Logs what it found, e.g. on the OLED55C8 (webOS 4.4.3):
+/// `subtitle font: LG Display-Regular draws Thai Arabic Hebrew CJK (read in 4 ms)`.
+pub fn read_system_face() {
+    for font in SubtitleFont::LADDER {
+        let face = FontFace::of(font);
+        let FaceFiles::System(path) = face.files else { continue };
+        let t0 = std::time::Instant::now();
+        match plx_base::fontcov::of_file(std::path::Path::new(path)) {
+            Ok(cov) => {
+                let drawn = Drawn::of_coverage(&cov);
+                let _ = SYSTEM_FACE.set(drawn);
+                plx_base::eventlog::log(&format!(
+                    "subtitle font: {} draws {} (read in {} ms)",
+                    face.family,
+                    drawn.names().join(" "),
+                    t0.elapsed().as_millis()
+                ));
+            }
+            Err(e) => plx_base::eventlog::log(&format!("subtitle font: {} unreadable at {path} ({e}): nothing said of it", face.family)),
+        }
+    }
+}
+
+/// **What the television's face draws, as read at boot** ([`read_system_face`]): `None` on a host, before
+/// the read and where the file is unreadable. A process-global read, so the app's host takes it into the
+/// screens' captured inputs (`ScreenInputs::system_face`) and a machine is handed the value; the globals
+/// rule of `ci/check-deps.sh` names it.
+pub fn system_face_letters() -> Option<Drawn> {
+    SYSTEM_FACE.get().copied()
+}
+
+impl FontFace {
+    /// What this face maps: a shipped face's table ([`Self::drawn`]), and for the television's own the
+    /// `system` reading the caller was handed ([`system_face_letters`], `None` before the read or where it failed).
+    pub fn letters(&self, system: Option<Drawn>) -> Option<Drawn> {
+        match self.files {
+            FaceFiles::System(_) => system,
+            FaceFiles::Builtin | FaceFiles::Bundled(_) => self.drawn,
+        }
+    }
+}
+
+/// Whether a subtitle in the language `tag` is drawn in the bundled Noto faces rather than in the face
+/// of `font`, because that face lacks its letters: what the player's Style menu and the subtitle style
+/// page say beside the face. `system` is what the television's own face draws, as the caller was handed it
+/// ([`system_face_letters`]). `false` when the face draws them, when the language is unknown, and when
+/// what the face draws is not known (the television's face before its read).
+pub fn falls_back(font: SubtitleFont, tag: &str, system: Option<Drawn>) -> bool {
+    match (letters_of(tag), FontFace::of(font).letters(system)) {
+        (Some(letters), Some(drawn)) => !drawn.draws(letters),
+        _ => false,
+    }
+}
+
+/// **The face a pick draws in**: the pick itself, except the television's own face where the set's file was not
+/// read (`system` is `None`: a host, a set without the file, an unreadable one), which draws Inter. libass falls back
+/// to the family "Inter" for a style naming a face it was handed no file for, so the style names Inter's family,
+/// weight and em too, and the captions match a pick of Inter and the style page's sample.
+pub fn drawn_font(font: SubtitleFont, system: Option<Drawn>) -> SubtitleFont {
+    match FontFace::of(font).files {
+        FaceFiles::System(_) if system.is_none() => SubtitleFont::Inter,
+        _ => font,
+    }
+}
+
 /// The viewer picks the synthesized header is a function of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextStyle {
@@ -288,11 +573,26 @@ pub struct TextStyle {
     /// rung ([`SubtitleTone::text_rgb8`]), because the greys only dim and are applied as a tint at
     /// draw time, so a change among them must not restyle a track.
     pub tone: SubtitleTone,
+    /// The viewer's typeface pick as it draws ([`drawn_font`]): the family the header's styles name
+    /// ([`FontFace::of`]).
+    pub font: SubtitleFont,
+    /// The viewer's edge pick: with [`Self::background`], the header's outline, shadow and box
+    /// ([`CaptionEdges::of`]).
+    pub edge: SubtitleEdge,
+    /// The viewer's background pick: the box behind each cue ([`CaptionEdges::of`]).
+    pub background: SubtitleBackground,
 }
 
 impl Default for TextStyle {
     fn default() -> Self {
-        Self { size: SubtitleSize::Medium, position: SubtitlePosition::Low, tone: SubtitleTone::White }
+        Self {
+            size: SubtitleSize::Medium,
+            position: SubtitlePosition::LOW,
+            tone: SubtitleTone::White,
+            font: SubtitleFont::Inter,
+            edge: SubtitleEdge::Outline,
+            background: SubtitleBackground::Off,
+        }
     }
 }
 
@@ -301,6 +601,77 @@ impl Default for TextStyle {
 pub fn header_tone(tone: SubtitleTone) -> SubtitleTone {
     if tone.text_rgb8().is_some() { tone } else { SubtitleTone::White }
 }
+
+/// The width of the thin dark outline, in px of the 1920x1080 canvas: Edge's default, and what every
+/// build before the Edge preference drew. Like every width here it does not grow with the size pick.
+pub const OUTLINE_PX: f64 = 2.0;
+/// The width of the Thick outline.
+pub const THICK_OUTLINE_PX: f64 = 4.0;
+/// How far the drop shadow falls, down and to the right.
+pub const SHADOW_PX: f64 = 3.0;
+/// The opacity of the outline and the drop shadow: the outline's `&H26` alpha (`header`), the
+/// preview's `scrim_black(0.85)`.
+pub const EDGE_OPACITY: f32 = 0.85;
+/// The box's padding around the cue's line boxes, over the caption's em, to the whole px (libass rounds
+/// the `Shadow` that carries it, `add_background`): it grows with the size pick, so a Huge caption is not
+/// boxed tighter than a Small one.
+pub const BOX_PAD_EM: f64 = 0.25;
+/// The opacity of the Translucent box.
+pub const TRANSLUCENT_BOX_OPACITY: f32 = 0.6;
+
+/// The box behind a cue: how far it reaches past the cue's line boxes (its padding, the outline
+/// included) and how opaque its black is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaptionBox {
+    pub pad: f64,
+    pub opacity: f32,
+}
+
+/// **What the viewer's Edge and Background picks draw**, the one definition the synthesized header
+/// ([`super::text_ass::header`]) and the subtitle style page's preview are both built from.
+///
+/// libass draws a box only as `BorderStyle=4`: one rectangle per event, the event's line boxes (each a
+/// face's win height) grown by the outline and then by `Shadow`, in the style's back colour, and the
+/// shadow it would draw is not drawn (`ass_render.c`: `render_text` skips the shadow bitmaps and
+/// `add_background` pads by the shadow). So under a box the shadow is the box's padding: Drop shadow
+/// draws the box alone and Outline + shadow the outline in the box, as the maintainer agreed (#657).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaptionEdges {
+    /// The outline's width in canvas px; 0 for none.
+    pub outline: f64,
+    /// How far the drop shadow falls; 0 for none, and always 0 under a box.
+    pub shadow: f64,
+    /// The box behind each cue, or none.
+    pub boxed: Option<CaptionBox>,
+}
+
+impl CaptionEdges {
+    pub fn of(edge: SubtitleEdge, background: SubtitleBackground, scale: f32) -> CaptionEdges {
+        let (outline, shadow) = match edge {
+            SubtitleEdge::None => (0.0, 0.0),
+            SubtitleEdge::Outline => (OUTLINE_PX, 0.0),
+            SubtitleEdge::ThickOutline => (THICK_OUTLINE_PX, 0.0),
+            SubtitleEdge::DropShadow => (0.0, SHADOW_PX),
+            SubtitleEdge::OutlineShadow => (OUTLINE_PX, SHADOW_PX),
+        };
+        let opacity = match background {
+            SubtitleBackground::Off => return CaptionEdges { outline, shadow, boxed: None },
+            SubtitleBackground::Translucent => TRANSLUCENT_BOX_OPACITY,
+            SubtitleBackground::Solid => 1.0,
+        };
+        let pad = (BOX_PAD_EM * CAPTION_FACE as f64 * scale as f64).round().max(outline);
+        CaptionEdges { outline, shadow: 0.0, boxed: Some(CaptionBox { pad, opacity }) }
+    }
+
+    /// The style's `Shadow`: the drop shadow's fall, or under a box the box's padding past the outline.
+    pub fn style_shadow(&self) -> f64 {
+        match self.boxed {
+            Some(b) => b.pad - self.outline,
+            None => self.shadow,
+        }
+    }
+}
+
 
 /// The header's `PrimaryColour`/`SecondaryColour` value for `tone` (ASS `&HAABBGGRR`, opaque): white
 /// for every tone that is not a colour, so today's header is byte for byte what it was.
@@ -316,6 +687,9 @@ impl TextStyle {
             size: crate::route::subtitle_size(),
             position: crate::route::subtitle_position(),
             tone: header_tone(crate::player::subtitle_tone()),
+            font: drawn_font(crate::route::subtitle_font(), system_face_letters()),
+            edge: crate::route::subtitle_edge(),
+            background: crate::route::subtitle_background(),
         }
     }
 
@@ -326,9 +700,55 @@ impl TextStyle {
     /// A number that differs for every distinct set of picks, so a stored copy is stale exactly
     /// when the header it was built for no longer matches.
     pub fn generation(&self) -> u32 {
-        (self.size.index() as u32 * SubtitlePosition::LADDER.len() as u32 + self.position.index() as u32)
+        ((((self.size.px() as u32 * SubtitlePosition::SLOTS as u32 + self.position.slot() as u32)
             * SubtitleTone::LADDER.len() as u32
-            + self.tone.index() as u32
+            + self.tone.index() as u32)
+            * SubtitleFont::LADDER.len() as u32
+            + self.font.index() as u32)
+            * SubtitleEdge::LADDER.len() as u32
+            + self.edge.index() as u32)
+            * SubtitleBackground::LADDER.len() as u32
+            + self.background.index() as u32
+    }
+
+    /// The outline, shadow and box the header's styles draw (and the style page's preview).
+    pub fn edges(&self) -> CaptionEdges {
+        CaptionEdges::of(self.edge, self.background, self.scale())
+    }
+
+    /// The `MarginV` of the bottom-aligned styles: [`bottom_margin_v`], except that a box never leaves
+    /// the screen: at the lowest Positions its padding would reach past the bottom edge, so there the
+    /// margin is the padding and the boxed caption stands on its box.
+    pub fn bottom_margin_v(&self) -> u32 {
+        let margin = bottom_margin_v(self.position);
+        match self.edges().boxed {
+            Some(b) => margin.max(b.pad.ceil() as u32),
+            None => margin,
+        }
+    }
+
+    /// The rows libass's box covers behind a bottom-aligned cue of `lines` lines with the HUD down, top and
+    /// bottom in canvas px, or `None` without a box: the cue's line boxes (`(lines - 1)` pitches and one
+    /// face height, `Fontsize`, up from `PlayResY - MarginV`) and the padding above and below
+    /// (`ass_render_event`'s event rectangle, grown by `add_background`). Horizontally it reaches the
+    /// padding past the widest line's advance on each side. The subtitle style page's preview draws it.
+    pub fn box_rows(&self, lines: usize) -> Option<(f32, f32)> {
+        let pad = self.edges().boxed?.pad;
+        let bottom = SCR_H as f64 - f64::from(self.bottom_margin_v());
+        let pitch = CAPTION_LINE_PITCH as f64 * self.scale() as f64;
+        let height = lines.saturating_sub(1) as f64 * pitch + font_size_for(self.scale(), self.font);
+        Some(((bottom - height - pad) as f32, (bottom + pad) as f32))
+    }
+
+    /// How much further than [`HudBand::lift_for`] a bottom-aligned caption rises while the HUD is up:
+    /// a box reaches its padding below the last line box, so a boxed caption rises by that padding (less
+    /// what [`Self::bottom_margin_v`] already raised it), and its box ends where an unboxed caption's line
+    /// box would, clear of the control row. Nothing without a box.
+    pub fn box_lift(&self) -> f32 {
+        match self.edges().boxed {
+            Some(b) => (b.pad - f64::from(self.bottom_margin_v() - bottom_margin_v(self.position))) as f32,
+            None => 0.0,
+        }
     }
 }
 
@@ -348,10 +768,14 @@ pub struct TodayBaseline {
 
 /// Port of `player_hud::caption_geometry_for` (with `hud_up` and a zero-height block) for a given `scale`, `position` and HUD `band`.
 pub fn today_baseline(position: SubtitlePosition, scale: f32, hud_up: bool, band: HudBand) -> TodayBaseline {
-    let rise = if hud_up { band.rise_for(position) } else { 0.0 };
-    // Fork Nuvio: Auto's lift comes from the band's stamped picture bottom (see `HudBand`).
-    let baseline = (if hud_up { band.ceil_y } else { SUB_BASE_Y }) - position_lift_for(position, band.viewport_bottom) - rise;
-    let floor = if hud_up { band.ceil_y } else { CAPTION_FLOOR_Y };
+    let baseline = if hud_up {
+        band.rest_limit(position) - band.rise_for(position)
+    } else {
+        SUB_BASE_Y - position_lift_for(position, band.viewport_bottom)
+    };
+    // with the HUD down a pick near the bottom edge may reach under the screen margin, down to its
+    // own baseline
+    let floor = if hud_up { band.ceil_y } else { CAPTION_FLOOR_Y.max(baseline) };
     TodayBaseline { scale, baseline, floor }
 }
 
@@ -448,11 +872,14 @@ mod tests {
     #[test]
     fn scales_and_lifts_are_todays() {
         let scales: Vec<f32> = SubtitleSize::LADDER.iter().map(|s| size_scale(*s)).collect();
-        assert_eq!(scales, [0.78, 1.0, 1.25, 1.5, 1.8]);
-        let lifts: Vec<f32> = SubtitlePosition::LADDER.iter().map(|p| position_lift(*p)).collect();
-        // Fork Nuvio: the corrected presets (see `position_lift`); Auto's fixed lift is 0 and
-        // its real lift is viewport-derived (`auto_places_above_the_picture_bottom`).
-        assert_eq!(lifts, [0.0, 0.0, 120.0, 240.0], "LADDER order: Auto, Low, Middle, High");
+        // the named sizes in px over the 36 px face: the old 0.78 and 1.8 to the nearest px
+        assert_eq!(scales, [28.0 / 36.0, 1.0, 1.25, 1.5, 65.0 / 36.0]);
+        let named = [SubtitlePosition::LOW, SubtitlePosition::MIDDLE, SubtitlePosition::HIGH];
+        let lifts: Vec<f32> = named.iter().map(|p| position_lift(*p)).collect();
+        assert_eq!(lifts, [0.0, 120.0, 240.0]);
+        // The ladder runs from 10 px off the bottom edge (5 px under Low) to the 420 px ceiling.
+        assert_eq!(position_lift(SubtitlePosition::LADDER[0]), -5.0);
+        assert_eq!(position_lift(*SubtitlePosition::LADDER.last().unwrap()), 405.0);
         assert_eq!(SUB_BASE_Y, 1065.0);
         assert_eq!(CAPSULE_BOTTOM_Y, 921.0);
     }
@@ -464,10 +891,10 @@ mod tests {
         assert_eq!(HudBand::CLASSIC, HudBand::from_controls_top(HUD_CONTROLS_TOP_Y));
         assert_eq!(
             HudBand::CLASSIC,
-            HudBand { ceil_y: 780.0, controls_top_y: 792.0, lift: 285.0, rise: [0.0; 4], viewport_bottom: SCR_H }
+            HudBand { ceil_y: 780.0, controls_top_y: 792.0, lift: 285.0, rise: [0.0; SubtitlePosition::SLOTS], viewport_bottom: SCR_H }
         );
         let band = HudBand::from_controls_top(700.0);
-        assert_eq!(band, HudBand { ceil_y: 688.0, controls_top_y: 700.0, lift: 377.0, rise: [0.0; 4], viewport_bottom: SCR_H });
+        assert_eq!(band, HudBand { ceil_y: 688.0, controls_top_y: 700.0, lift: 377.0, rise: [0.0; SubtitlePosition::SLOTS], viewport_bottom: SCR_H });
         assert_eq!(band.ceil_y, band.controls_top_y - CAPTION_INK_CLEARANCE);
         assert_eq!(band.lift, SUB_BASE_Y - band.ceil_y);
     }
@@ -477,17 +904,20 @@ mod tests {
     #[test]
     fn the_rise_clears_the_block_and_gives_way_by_position() {
         let band = HudBand::CLASSIC;
-        let rise = |top: f32| band.rise_to_clear(top);
-        assert_eq!(rise(1080.0), [0.0; 4], "no block");
-        // Fork Nuvio: the corrected rests are 780/660/540 (Auto unstamped = Low's 780), so
-        // Middle now takes a small rise at Info where the old 620 took none. LADDER order:
-        // Auto, Low, Middle, High.
-        assert_eq!(rise(668.0), [124.0, 124.0, 4.0, 0.0], "built-in Info: Auto and Low are in the way");
-        assert_eq!(rise(684.0), [108.0, 108.0, 0.0, 0.0], "built-in Chapters");
-        assert_eq!(rise(600.0), [192.0, 192.0, 72.0, 0.0], "a taller block reaches Middle too");
-        assert_eq!(rise(480.0), [312.0, 312.0, 192.0, 72.0]);
-        assert_eq!(rise(300.0), [492.0, 492.0, 372.0, 252.0], "…and High");
-        assert_eq!(band.with_rise(rise(668.0)).rise_for(SubtitlePosition::Low), 124.0);
+        // The rise of the three named rungs, Low / Middle / High.
+        let rise = |top: f32| {
+            let r = band.rise_to_clear(top);
+            [SubtitlePosition::LOW, SubtitlePosition::MIDDLE, SubtitlePosition::HIGH].map(|p| r[p.index() as usize])
+        };
+        assert_eq!(band.rise_to_clear(1080.0), [0.0; SubtitlePosition::SLOTS], "no block");
+        assert_eq!(rise(668.0), [124.0, 4.0, 0.0], "built-in Info: Low and Middle are in the way");
+        assert_eq!(rise(684.0), [108.0, 0.0, 0.0], "built-in Chapters");
+        assert_eq!(rise(600.0), [192.0, 72.0, 0.0], "a taller block reaches Middle too");
+        assert_eq!(rise(480.0), [312.0, 192.0, 72.0]);
+        assert_eq!(rise(300.0), [492.0, 372.0, 252.0], "…and High");
+        assert_eq!(band.with_rise(band.rise_to_clear(668.0)).rise_for(SubtitlePosition::LOW), 124.0);
+        // A pick below Low stands at Low's limit, so it takes Low's rise.
+        assert_eq!(band.rise_to_clear(668.0)[0], 124.0);
         assert_eq!(HudBand::clear_rise(0.0, 780.0, 1000.0), 0.0, "no rise stays none, whatever the block");
         assert_eq!(HudBand::clear_rise(124.0, 780.0, 144.0), 124.0, "a block that fits keeps its rise");
         assert_eq!(HudBand::clear_rise(592.0, 780.0, 259.2), 780.0 - CAPTION_SAFE_TOP_Y - 259.2, "top stops on the safe area");
@@ -513,40 +943,11 @@ mod tests {
     #[test]
     fn bottom_anchor_follows_position() {
         // BOTTOM_GAP less INK_TRIM, plus the Position lift.
-        // Fork Nuvio: corrected presets; Auto's header margin is Low's (its lift is applied at
-        // draw time), so its anchor here is Low's — `bottom_anchor_y_for` is the drawn anchor.
-        assert_eq!(bottom_margin_v(SubtitlePosition::Low), 12);
-        assert_eq!(bottom_margin_v(SubtitlePosition::Middle), 132);
-        assert_eq!(bottom_margin_v(SubtitlePosition::High), 252);
-        assert_eq!(bottom_margin_v(SubtitlePosition::Auto), 12);
-        assert_eq!(bottom_anchor_y(SubtitlePosition::Low), SUB_BASE_Y + INK_TRIM);
-        assert_eq!(bottom_anchor_y(SubtitlePosition::High), 828.0);
-    }
-
-    /// Fork Nuvio: Auto puts the block's bottom `BOTTOM_GAP` above the picture's bottom edge —
-    /// the gap is preserved for a letterboxed picture, a full frame reads as Low, and the fixed
-    /// presets ignore the picture entirely. The block bottom is the baseline whatever the line
-    /// count, so a multiline block keeps the same gap.
-    #[test]
-    fn auto_places_above_the_picture_bottom() {
-        assert_eq!(auto_lift(SCR_H), 0.0, "full frame: no lift");
-        assert_eq!(auto_lift(940.0), 140.0, "2.39:1 centred on 16:9: the 140px bottom bar");
-        assert_eq!(position_lift_for(SubtitlePosition::Auto, 940.0), 140.0);
-        assert_eq!(position_lift_for(SubtitlePosition::Middle, 940.0), 120.0, "fixed presets ignore the picture");
-        assert_eq!(bottom_anchor_y_for(SubtitlePosition::Auto, 940.0), 928.0, "header anchor 1063 + INK_TRIM 3 - auto_lift 140");
-        assert_eq!(bottom_anchor_y_for(SubtitlePosition::High, 940.0), bottom_anchor_y(SubtitlePosition::High));
-
-        let letterboxed = HudBand::CLASSIC.with_viewport_bottom(940.0);
-        let down = today_baseline(SubtitlePosition::Auto, 1.0, false, letterboxed);
-        assert_eq!(down.baseline, 925.0, "940 - BOTTOM_GAP (15)");
-        assert_eq!(today_layout(3, 1.0, down.baseline).top + 3.0 * CAPTION_LINE_PITCH, down.baseline, "multiline keeps the gap");
-        let up = today_baseline(SubtitlePosition::Auto, 1.0, true, letterboxed);
-        assert_eq!(up.baseline, 640.0, "the HUD-up limit rises by the same bar");
-        assert_eq!(letterboxed.rest_limit(SubtitlePosition::Auto), 640.0);
-        assert_eq!(letterboxed.rise_to_clear(668.0), [0.0, 124.0, 4.0, 0.0], "Auto already clears Info on this picture");
-
-        let full = today_baseline(SubtitlePosition::Auto, 1.0, false, HudBand::CLASSIC);
-        assert_eq!(full.baseline, today_baseline(SubtitlePosition::Low, 1.0, false, HudBand::CLASSIC).baseline, "full-frame Auto is Low");
+        assert_eq!(bottom_margin_v(SubtitlePosition::LOW), 12);
+        assert_eq!(bottom_margin_v(SubtitlePosition::MIDDLE), 132);
+        assert_eq!(bottom_margin_v(SubtitlePosition::HIGH), 252);
+        assert_eq!(bottom_anchor_y(SubtitlePosition::LOW), SUB_BASE_Y + INK_TRIM);
+        assert_eq!(bottom_anchor_y(SubtitlePosition::HIGH), 828.0);
     }
 
     #[test]
@@ -554,12 +955,13 @@ mod tests {
         for position in SubtitlePosition::LADDER {
             let lift = position_lift(position);
             let down = today_baseline(position, 1.0, false, HudBand::CLASSIC);
-            // Fork Nuvio: Low now rests on the floor (1065), so baseline and floor meet there.
-            assert_eq!((down.baseline, down.floor), (1065.0 - lift, 1065.0));
+            assert_eq!((down.baseline, down.floor), (1065.0 - lift, 1065.0f32.max(1065.0 - lift)));
             let up = today_baseline(position, 1.0, true, HudBand::CLASSIC);
-            assert_eq!((up.baseline, up.floor), (780.0 - lift, 780.0));
-            // The HUD moves the baseline by the same 285 px at every position.
-            assert_eq!(down.baseline - up.baseline, HudBand::CLASSIC.lift);
+            assert_eq!((up.baseline, up.floor), (780.0 - lift.max(0.0), 780.0));
+            // From Low up the HUD moves the baseline by the same 200 px at every position; below
+            // Low it moves it further, to the same ceiling Low lifts to.
+            assert_eq!(down.baseline - up.baseline, HudBand::CLASSIC.lift_for(position));
+            assert!(up.baseline <= HudBand::CLASSIC.ceil_y);
         }
     }
 
@@ -588,22 +990,21 @@ mod tests {
                 );
             }
         }
-        let down = today_baseline(SubtitlePosition::Low, 1.0, false, band).baseline;
-        let up = today_baseline(SubtitlePosition::Low, 1.0, true, band).baseline;
+        let down = today_baseline(SubtitlePosition::LOW, 1.0, false, band).baseline;
+        let up = today_baseline(SubtitlePosition::LOW, 1.0, true, band).baseline;
         assert_eq!(down - up, band.lift);
     }
 
     #[test]
     fn today_ink_baseline_sits_under_the_block_top() {
-        // 36 px face: line top 1017, drawn at 1021, baseline ceil(34.875) = 35 rows down.
-        // Fork Nuvio: every HUD-down row follows the baseline down to the 15 px gap.
-        assert_eq!(today_ink_baseline(SubtitlePosition::Low, 1.0, false, HudBand::CLASSIC), 1056.0);
-        assert_eq!(today_ink_baseline(SubtitlePosition::Low, 1.0, true, HudBand::CLASSIC), 771.0);
-        assert_eq!(today_ink_baseline(SubtitlePosition::High, 1.0, false, HudBand::CLASSIC), 816.0);
+        // 36 px face: line top 932, drawn at 936, baseline ceil(34.875) = 35 rows down.
+        assert_eq!(today_ink_baseline(SubtitlePosition::LOW, 1.0, false, HudBand::CLASSIC), 1056.0);
+        assert_eq!(today_ink_baseline(SubtitlePosition::LOW, 1.0, true, HudBand::CLASSIC), 771.0);
+        assert_eq!(today_ink_baseline(SubtitlePosition::HIGH, 1.0, false, HudBand::CLASSIC), 816.0);
         // 28 / 45 / 54 px faces, pitch 37.44 / 60 / 72.
-        assert!((today_ink_baseline(SubtitlePosition::Low, 0.78, false, HudBand::CLASSIC) - 1059.56).abs() < 1e-3);
-        assert_eq!(today_ink_baseline(SubtitlePosition::Low, 1.25, false, HudBand::CLASSIC), 1053.0);
-        assert_eq!(today_ink_baseline(SubtitlePosition::Low, 1.5, false, HudBand::CLASSIC), 1050.0);
+        assert!((today_ink_baseline(SubtitlePosition::LOW, 0.78, false, HudBand::CLASSIC) - 1059.56).abs() < 1e-3);
+        assert_eq!(today_ink_baseline(SubtitlePosition::LOW, 1.25, false, HudBand::CLASSIC), 1053.0);
+        assert_eq!(today_ink_baseline(SubtitlePosition::LOW, 1.5, false, HudBand::CLASSIC), 1050.0);
     }
 
     #[test]
@@ -646,24 +1047,254 @@ mod tests {
         crate::player::restore_subtitle_tone(before);
     }
 
+    /// **LG Display where the set's file was not read is styled as Inter** (PR #1650 review). libass falls back to
+    /// the family "Inter" when a style names a face it was handed no file for, so a header naming LG Display's
+    /// family, its regular weight and its em drew Inter Regular about 16% smaller than the Inter Bold a pick of Inter
+    /// draws, and than the style page's sample, which draws Inter Bold then.
+    #[test]
+    fn lg_display_without_the_sets_file_is_styled_as_inter() {
+        let _g = plx_base::testlock::serial();
+        assert_eq!(system_face_letters(), None, "premise: a host has read no television face");
+        let before = crate::route::subtitle_font();
+        crate::route::restore_subtitle_font(SubtitleFont::LgDisplay);
+        let style = TextStyle::current();
+        crate::route::restore_subtitle_font(before);
+        assert_eq!(style.font, SubtitleFont::Inter, "the header, the line spacing and the faces handed libass are Inter's");
+        let read = Some(Drawn { scripts: 0, cjk: false });
+        assert_eq!(drawn_font(SubtitleFont::LgDisplay, read), SubtitleFont::LgDisplay, "read at boot: the set's own face");
+        assert_eq!(drawn_font(SubtitleFont::Arimo, None), SubtitleFont::Arimo, "a face the package ships is always there");
+    }
+
     #[test]
     fn generation_tells_every_pair_apart() {
         let mut seen = std::collections::BTreeSet::new();
+        let positions = SubtitlePosition::LADDER.into_iter().chain(std::iter::once(SubtitlePosition::AUTO));
         for size in SubtitleSize::LADDER {
-            for position in SubtitlePosition::LADDER {
+            for position in positions.clone() {
                 assert!(seen.insert(TextStyle { size, position, ..TextStyle::default() }.generation()), "{size:?} {position:?}");
             }
         }
-        // Fork Nuvio: Auto is a fourth rung of the generation (5 sizes x 4 positions).
-        assert_eq!(seen.len(), 20);
+        assert_eq!(seen.len(), SubtitleSize::LADDER.len() * SubtitlePosition::SLOTS);
         for tone in [SubtitleTone::White, SubtitleTone::Yellow] {
             for size in SubtitleSize::LADDER {
-                for position in SubtitlePosition::LADDER {
-                    seen.insert(TextStyle { size, position, tone }.generation());
+                for position in positions.clone() {
+                    seen.insert(TextStyle { size, position, tone, ..TextStyle::default() }.generation());
                 }
             }
         }
-        assert_eq!(seen.len(), 40, "the colour pick is part of the generation");
-        assert_eq!(TextStyle::default().generation(), TextStyle { size: SubtitleSize::Medium, position: SubtitlePosition::Low, ..TextStyle::default() }.generation());
+        assert_eq!(seen.len(), 2 * SubtitleSize::LADDER.len() * SubtitlePosition::SLOTS, "the colour pick is part of the generation");
+        assert_eq!(TextStyle::default().generation(), TextStyle { size: SubtitleSize::Medium, position: SubtitlePosition::LOW, ..TextStyle::default() }.generation());
+        let fonts: std::collections::HashSet<u32> = plx_plex::plex::session::SubtitleFont::LADDER
+            .into_iter()
+            .map(|font| TextStyle { font, ..TextStyle::default() }.generation())
+            .collect();
+        assert_eq!(fonts.len(), plx_plex::plex::session::SubtitleFont::LADDER.len(), "the font pick is part of the generation");
+        let looks: std::collections::HashSet<u32> = SubtitleEdge::LADDER
+            .into_iter()
+            .flat_map(|edge| SubtitleBackground::LADDER.into_iter().map(move |background| (edge, background)))
+            .map(|(edge, background)| TextStyle { edge, background, ..TextStyle::default() }.generation())
+            .collect();
+        assert_eq!(looks.len(), SubtitleEdge::LADDER.len() * SubtitleBackground::LADDER.len(), "the edge and background picks are part of the generation");
+    }
+
+    /// **The Edge and Background table** (#657): each edge's outline and shadow, and under a box the
+    /// shadow given up to the box's padding (libass's `BorderStyle=4`), which grows with the size pick
+    /// and is never less than the outline.
+    #[test]
+    fn edges_are_the_pick_table() {
+        use SubtitleBackground as B;
+        use SubtitleEdge as E;
+        let of = |edge, background| CaptionEdges::of(edge, background, 1.0);
+        let open = |outline, shadow| CaptionEdges { outline, shadow, boxed: None };
+        assert_eq!(of(E::None, B::Off), open(0.0, 0.0));
+        assert_eq!(of(E::Outline, B::Off), open(2.0, 0.0), "the default is every earlier build's outline");
+        assert_eq!(of(E::ThickOutline, B::Off), open(4.0, 0.0));
+        assert_eq!(of(E::DropShadow, B::Off), open(0.0, 3.0));
+        assert_eq!(of(E::OutlineShadow, B::Off), open(2.0, 3.0));
+        let translucent = CaptionBox { pad: 9.0, opacity: 0.6 };
+        for (edge, outline) in [(E::None, 0.0), (E::Outline, 2.0), (E::ThickOutline, 4.0), (E::DropShadow, 0.0), (E::OutlineShadow, 2.0)] {
+            let edges = of(edge, B::Translucent);
+            assert_eq!(edges, CaptionEdges { outline, shadow: 0.0, boxed: Some(translucent) }, "{edge:?}: the box takes the shadow");
+            assert_eq!(edges.style_shadow(), 9.0 - outline, "{edge:?}: libass pads the box by Outline + Shadow");
+            assert_eq!(of(edge, B::Solid).boxed, Some(CaptionBox { pad: 9.0, opacity: 1.0 }));
+        }
+        assert_eq!(of(E::DropShadow, B::Off).style_shadow(), 3.0);
+        let huge = CaptionEdges::of(E::Outline, B::Solid, size_scale(SubtitleSize::ExtraLarge));
+        assert_eq!(huge.boxed.map(|b| b.pad), Some(14.0), "the padding grows with the size pick, to the whole px (13.5)");
+    }
+
+    /// A box never reaches past the bottom edge (at the lowest Positions the margin is its padding), and
+    /// with the HUD up a boxed caption rises by the padding the margin left, so the box ends where an
+    /// unboxed caption's line box would: the lifted ground of both is the same.
+    #[test]
+    fn a_box_stays_on_screen_and_rises_clear_of_the_controls() {
+        let lowest = SubtitlePosition::LADDER[0];
+        for size in SubtitleSize::LADDER {
+            for position in [lowest, SubtitlePosition::LOW, SubtitlePosition::HIGH] {
+                let open = TextStyle { size, position, ..TextStyle::default() };
+                assert_eq!((open.bottom_margin_v(), open.box_lift()), (bottom_margin_v(position), 0.0), "no box changes nothing");
+                for background in [SubtitleBackground::Translucent, SubtitleBackground::Solid] {
+                    let boxed = TextStyle { background, ..open };
+                    let pad = boxed.edges().boxed.expect("a box").pad;
+                    let line_bottom = SCR_H as f64 - boxed.bottom_margin_v() as f64;
+                    assert!(line_bottom + pad <= SCR_H as f64, "{size:?} {position:?}: the box ends on screen");
+                    let lifted_box = line_bottom + pad - (HudBand::CLASSIC.lift_for(position) + boxed.box_lift()) as f64;
+                    let lifted_line = bottom_anchor_y(position) as f64 - HudBand::CLASSIC.lift_for(position) as f64;
+                    assert!((lifted_box - lifted_line).abs() < 1e-4, "{size:?} {position:?}: {lifted_box} vs {lifted_line}");
+                }
+            }
+        }
+        let huge = TextStyle { size: SubtitleSize::ExtraLarge, position: lowest, background: SubtitleBackground::Solid, ..TextStyle::default() };
+        assert_eq!((bottom_margin_v(lowest), huge.bottom_margin_v()), (7, 14), "14 px of padding needs a 14 px margin");
+        assert_eq!(huge.box_lift(), 14.0 - 7.0);
+    }
+
+    /// The box's rows are libass's: one face height per cue plus a pitch per further line, padded, from
+    /// the line box's bottom at `PlayResY - MarginV`.
+    #[test]
+    fn the_box_rows_are_the_line_boxes_and_the_padding() {
+        assert_eq!(TextStyle::default().box_rows(2), None);
+        let boxed = TextStyle { background: SubtitleBackground::Solid, ..TextStyle::default() };
+        let (top, bottom) = boxed.box_rows(1).expect("a box");
+        assert_eq!(bottom, 1080.0 - 12.0 + 9.0);
+        assert!((top - (1068.0 - font_size(1.0) as f32 - 9.0)).abs() < 1e-3, "{top}");
+        let (top2, bottom2) = boxed.box_rows(2).expect("a box");
+        assert_eq!(bottom2, bottom);
+        assert!((top - top2 - CAPTION_LINE_PITCH).abs() < 1e-3, "a second line adds one pitch");
+    }
+
+    /// Each face's baseline stands its own win descent above the line box's bottom, as libass sets it:
+    /// Inter's is the reference, Arimo's (797/2048 at a larger em) stands about 3 px higher at Medium,
+    /// LG Display's (220/1000) about 3.5 px lower, and the difference grows with the size (#657).
+    #[test]
+    fn each_face_stands_at_its_own_height_in_the_line_box() {
+        use plx_plex::plex::session::SubtitleFont;
+        assert_eq!(baseline_rise(1.0, SubtitleFont::Inter), 0.0);
+        let arimo = baseline_rise(1.0, SubtitleFont::Arimo);
+        let lg = baseline_rise(1.0, SubtitleFont::LgDisplay);
+        assert!((arimo - 3.2).abs() < 0.1, "Arimo stands higher: {arimo}");
+        assert!((lg + 3.5).abs() < 0.1, "LG Display stands lower: {lg}");
+        assert!((baseline_rise(1.8, SubtitleFont::Arimo) - 1.8 * arimo).abs() < 1e-3, "it scales with the size");
+    }
+
+    /// The metrics each shipped alternative face is sized by are the ones its file carries.
+    #[test]
+    fn subtitle_face_metrics_match_the_shipped_files() {
+        fn u16_at(b: &[u8], at: usize) -> u32 { u32::from(u16::from_be_bytes([b[at], b[at + 1]])) }
+        fn table(b: &[u8], tag: &[u8; 4]) -> usize {
+            let n = u16_at(b, 4) as usize;
+            (0..n).map(|i| 12 + 16 * i).find(|&r| &b[r..r + 4] == tag)
+                .map(|r| u32::from_be_bytes([b[r + 8], b[r + 9], b[r + 10], b[r + 11]]) as usize)
+                .expect("table")
+        }
+        let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkg");
+        for font in plx_plex::plex::session::SubtitleFont::LADDER {
+            let face = FontFace::of(font);
+            let FaceFiles::Bundled(files) = face.files else { continue };
+            let b = std::fs::read(pkg.join(files[0])).expect("a shipped subtitle face");
+            let upm = u16_at(&b, table(&b, b"head") + 18) as f64;
+            let os2 = table(&b, b"OS/2");
+            let win = (u16_at(&b, os2 + 74) + u16_at(&b, os2 + 76)) as f64 / upm;
+            let descent = u16_at(&b, os2 + 76) as f64 / upm;
+            assert!((descent - face.win_descent_em).abs() < 1e-9, "{font:?} win descent {descent} vs {}", face.win_descent_em);
+            let cap = u16_at(&b, os2 + 88) as f64 / upm;
+            assert!((win - face.win_em).abs() < 1e-9, "{font:?} win {win} vs {}", face.win_em);
+            assert!((cap - face.cap_em).abs() < 1e-9, "{font:?} cap {cap} vs {}", face.cap_em);
+        }
+    }
+
+    /// The language groups are the fallback manifest's: its Noto faces in order with their languages,
+    /// its `cjk` bucket and its `uncovered` languages, so a face cut for a new script cannot go unsaid.
+    #[test]
+    fn letters_match_the_fallback_manifest() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../pkg/fonts/subs/manifest.json")).expect("the manifest parses");
+        let strings = |v: &serde_json::Value| -> Vec<String> {
+            v.as_array().expect("a list").iter().map(|s| s.as_str().expect("a string").to_string()).collect()
+        };
+        let faces: Vec<(String, Vec<String>)> = manifest["faces"]
+            .as_array()
+            .expect("faces")
+            .iter()
+            .map(|f| (f["script"].as_str().expect("a script").to_string(), strings(&f["languages"])))
+            .collect();
+        let ours: Vec<(String, Vec<String>)> =
+            SCRIPT_LANGUAGES.iter().map(|(s, l, _)| (s.to_string(), l.iter().map(|l| l.to_string()).collect())).collect();
+        assert_eq!(ours, faces);
+        let mut cjk: Vec<String> = strings(&manifest["buckets"]["cjk"]).iter().map(|c| c.split('-').next().unwrap().to_string()).collect();
+        cjk.dedup();
+        assert_eq!(cjk, CJK_LANGUAGES);
+        let uncovered: Vec<String> = manifest["uncovered"].as_array().unwrap().iter().flat_map(|u| strings(&u["languages"])).collect();
+        assert_eq!(uncovered, UNCOVERED_LANGUAGES);
+        for code in strings(&manifest["buckets"]["inter"]) {
+            assert_eq!(letters_of(&code), Some(Letters::Inter), "{code}");
+        }
+        // a stream's ISO 639-2 tag, an account's regional one, an unknown one
+        let arabic = SCRIPT_LANGUAGES.iter().position(|(s, ..)| *s == "Arabic");
+        assert_eq!(letters_of("ara"), arabic.map(Letters::Script));
+        assert_eq!(letters_of("jpn"), Some(Letters::Cjk));
+        assert_eq!(letters_of("zh-TW"), Some(Letters::Cjk));
+        assert_eq!(letters_of("pt-BR"), Some(Letters::Inter));
+        assert_eq!((letters_of(""), letters_of("und"), letters_of("ii")), (None, None, None));
+    }
+
+    /// What each shipped face draws, read from its file's cmap: every language of the `inter` bucket
+    /// by its native name, then the probe the television's face is read with at boot
+    /// ([`Drawn::of_coverage`]) gives each shipped face's table. Each script's common letters are
+    /// also drawn by its own Noto face, so the probe never calls a script missing that a face cut for
+    /// it draws. The television's face is unread on a host, so nothing is said of it.
+    #[test]
+    fn each_shipped_face_draws_the_letters_its_table_says() {
+        use plx_plex::plex::session::SubtitleFont;
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../pkg/fonts/subs/manifest.json")).expect("the manifest parses");
+        let pkg = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pkg");
+        for font in SubtitleFont::LADDER {
+            let face = FontFace::of(font);
+            let read;
+            let coverage = match face.files {
+                FaceFiles::Builtin => plx_base::fontcov::shipped("appfont-bold.ttf").as_ref().expect("Inter Bold"),
+                FaceFiles::Bundled(files) => {
+                    read = plx_base::fontcov::of_file(&pkg.join(files[0])).expect("a shipped face");
+                    &read
+                }
+                FaceFiles::System(_) => {
+                    assert_eq!(face.letters(None), None, "unread: nothing known");
+                    let read = Drawn::named(&["Thai"], true);
+                    assert_eq!(face.letters(Some(read)), Some(read), "the reading it is handed");
+                    continue;
+                }
+            };
+            for code in manifest["buckets"]["inter"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()) {
+                let name = plx_plex::plex::languages::label(code);
+                assert!(name.chars().all(|c| c.is_whitespace() || coverage.contains(c as u32)), "{font:?} lacks a letter of {code}'s name {name:?}");
+            }
+            assert_eq!(face.letters(None), Some(Drawn::of_coverage(coverage)), "{font:?}");
+        }
+        for (i, f) in manifest["faces"].as_array().unwrap().iter().enumerate() {
+            let noto = plx_base::fontcov::of_file(&pkg.join("fonts/subs").join(f["file"].as_str().unwrap())).expect("a Noto face");
+            assert!(Drawn::of_coverage(&noto).draws(Letters::Script(i)), "{} lacks its own common letters", SCRIPT_LANGUAGES[i].0);
+        }
+        assert!(falls_back(SubtitleFont::Arimo, "ara", None) && !falls_back(SubtitleFont::Arimo, "heb", None));
+        assert!(falls_back(SubtitleFont::Inter, "jpn", None) && !falls_back(SubtitleFont::Inter, "fin", None));
+        assert!(!falls_back(SubtitleFont::LgDisplay, "ara", None), "the television's face, unread, is not claimed");
+        let thai = Some(Drawn::named(&["Thai"], false));
+        assert!(falls_back(SubtitleFont::LgDisplay, "ara", thai) && !falls_back(SubtitleFont::LgDisplay, "tha", thai), "read: what it draws");
+        assert!(!falls_back(SubtitleFont::Inter, "", None), "no language, nothing to say");
+    }
+
+    /// Every face draws Inter's cap height at a size, and the line pitch is the same for every face.
+    #[test]
+    fn every_face_keeps_the_cap_height_and_the_pitch() {
+        for font in plx_plex::plex::session::SubtitleFont::LADDER {
+            let face = FontFace::of(font);
+            for scale in [0.78f32, 1.0, 1.8] {
+                let fs = font_size_for(scale, font);
+                let cap_px = fs / face.win_em * face.cap_em;
+                assert!((cap_px - CAPTION_FACE as f64 * scale as f64 * INTER_CAP_EM).abs() < 1e-6, "{font:?} at {scale}");
+                assert!((fs + line_spacing_for(scale, font) - CAPTION_LINE_PITCH as f64 * scale as f64).abs() < 1e-9);
+            }
+        }
+        assert_eq!(font_size_for(1.0, plx_plex::plex::session::SubtitleFont::Inter), font_size(1.0), "Inter is unchanged");
     }
 }

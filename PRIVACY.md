@@ -1,6 +1,6 @@
 # Płyń Privacy Policy
 
-Applies to Płyń (formerly PlxNative) 0.6.0. Last updated 9 November 2026.
+Applies to Płyń (formerly PlxNative) 0.6.0 and later. Last updated 18 December 2026.
 
 ## Who is responsible for Płyń data
 
@@ -33,6 +33,58 @@ To browse and play media, update watch progress and use server features, Płyń 
 directly with the Plex Media Servers you select. Those requests are handled by the selected server
 and its operator. Płyń’s developer does not receive them.
 
+## Remote control (Plex Companion)
+
+When signed in and Settings → Playback → **Remote control** is set to **On** (the default,
+reversible per profile), Płyń lets other Plex apps discover this television and control playback:
+
+- **On your local network:** Płyń announces its app name, client identifier, and local HTTP port
+  via Plex GDM multicast (`239.0.0.250`, UDP ports `32412` and `32414`) and listens on a local
+  TCP HTTP port (`32500` preferred on stable and Store installs, falling back to an OS-assigned
+  ephemeral port) for playback and navigation commands from Plex apps on your LAN.
+- **Through Plex services and owned servers:** Płyń opens a TLS WebSocket to Plex Cloud PubSub
+  (`wss://pubsub.plex.tv`) carrying your Plex user identifier, client identifier, and account
+  token, and polls owned Plex Media Servers (`/player/proxy/poll`, `/player/proxy/response`,
+  `/player/proxy/timeline`) for cast commands and timeline updates.
+
+Switching **Remote control** to **Off** closes the local listeners, sends a GDM disconnect notice,
+and disconnects PubSub and proxy polling. Płyń’s developer receives none of this traffic.
+
+## Watch Party
+
+Watch Party lets people in different places watch the same title together, each playing their own
+copy. It runs on [Open Watch Party](https://openwatch.party), an open protocol, and on its public
+relays, which are operated under the [Open Watch Party privacy
+notice](https://openwatch.party/privacy). Płyń connects to them only after it has shown its notice
+on this television and you chose Continue.
+
+To create a room, Płyń connects to every public relay listed at
+<https://openwatch.party/relays.json> at once, so each briefly sees this television’s IP address;
+joining a room connects only to the relay that holds it. That relay receives the name the others
+see you by, which is your Plex profile’s name cut to 32 characters, the app’s name and version, and
+your state in the room: whether you host, whether you are connected, your player state, whether
+your copy matches the room’s and by how much its length differs, and your playback offset. When you
+host, it also receives a description of what you play: its kind, title and year, its catalogue
+identifiers, for an episode its series, season and number, its length, and the size and file name
+of your copy. Everyone in the room receives the same, but not your IP address, which the relay
+keeps in memory only. Anyone with the room code can join until the host locks the room.
+
+Płyń’s developer receives none of it, and the room code, names and titles are never written to the
+event log.
+
+## Update checks
+
+On direct installs of stable and release-candidate builds, Płyń checks whether a newer release is
+available by fetching static release metadata over HTTPS from `https://plyn.tv/releases/latest.json`
+at most once every 12 hours at launch (including before sign-in) and when returning from the
+background. The request carries only the app’s standard `User-Agent` header
+(`Plyn/<version> (LG webOS TV)`) and sends no Plex tokens, profile names, account data or device
+identifiers (`LGUDID`). That file is hosted on GitHub Pages (GitHub, Inc.), which sees this
+television’s IP address and `User-Agent` header while serving it. Płyń’s developer receives no
+tracking or personal data from update checks. You can turn update checks off at any time in
+Settings (`Check for updates`). Official LG Content Store builds keep update checks off and do
+not connect for them.
+
 ## Data stored on this television
 
 Płyń has a developer-only input/frame recorder used to reproduce and test bugs. It is not
@@ -61,6 +113,10 @@ answer only, for the Plex account that gave it: the permission itself is never s
 when a fresh check of the server no longer reaches the same address, at a sign-in or sign-out, at
 a profile switch unless the new profile reaches that server at the same address, or when the app
 returns from the background).
+It also keeps, for each profile, whether it has accepted the Watch Party notice, and keeps in
+`update-check.json` whether update checks are enabled, the timestamp of the last check, the
+latest released version and release page address seen, and which version notices have already
+been shown.
 It keeps no bookmark of its own for where you stopped watching: playback position is held by your
 Plex Media Server. The Settings screen can sign out and remove Płyń data from this television.
 
@@ -72,10 +128,14 @@ because those choices were made by the person who signed in and say nothing abou
 in next: the next sign-in is asked afresh. Switching between the profiles of one Plex account is
 not a sign-out and keeps all of it, including the server access token(s) and PIN check cached for
 a profile you are not currently using, so that profile can be switched to again with no internet.
+The answer to the Watch Party notice is kept with the profile’s own settings, so switching
+profiles keeps it and signing out removes it.
 A queued report is deleted once sent, or at the moment you switch
 its category off or sign out. The event log and the error-output log are emptied every time the app launches, the crash log is
 kept until the television restarts (the television clears its temporary storage then), and the storage
-snapshot is replaced when its bounded status changes. **webOS gives an application no way to run code as it
+snapshot is replaced when its bounded status changes. The update-check state in `update-check.json`
+belongs to this television (like the app language preference) and is kept across sign-out; Delete
+all local data removes it. **webOS gives an application no way to run code as it
 is removed**, so the sign-in and the reporting answers can survive an uninstall — use Delete all
 local data before uninstalling if you want nothing of Płyń left on the television.
 
@@ -343,7 +403,7 @@ Every product analytics event also carries this bounded compatibility and connec
 | `server_connection` | `local` / `remote` / `relay` / `unknown` — omitted entirely on an event with no one server, such as `app.launch`, `route.entered`, `route.left` or a `signin.*` event |
 | `ip_version` | `v4` / `v6` / `unknown` — omitted entirely on an event with no one server, same as `server_connection` |
 | `rtkmem` | `ok` / `missing` / `n/a` — the k5lp/k3lp `/dev/rtkmem` jail pre-flight |
-| `install` | `devmode` / `homebrew` / `unknown` — never the install path |
+| `install` | `devmode` / `homebrew` / `store` / `unknown` — never the install path |
 
 | event | fields |
 |---|---|
@@ -376,13 +436,42 @@ setup, and change either choice later in Settings → Privacy & data. Withdrawin
 reports of that category, removes queued records that are no longer permitted, and deletes that
 category's identifier from this television. Signing out does the same for both categories at once.
 One report that the sender had already picked up at the moment you withdraw or sign out may still
-be sent; no further report is picked up after it.
+be sent; no further report is picked up after it. On direct installs, automatic update checks can
+also be turned off at any time in Settings (`Check for updates`).
 
 To ask what a category holds for your installation, or to have it deleted, write to the contact
 below and quote the identifier Settings shows for that category — the Crash report ID for crash
 and error reports, the Analytics ID for product analytics. Each identifier is the only handle its
 reports carry, so a request without it cannot be matched to anything. A one-off sign-in problem
 report is sent only when you press Send report; quote the Report ID it showed to ask about it.
+
+## Official Store builds
+
+The free Developer Mode and Homebrew Channel builds (`com.beb.plxnative`) contain no trial, paywall,
+or billing code. Official LG Content Store builds (`tv.plyn.webos`) add a media-server-agnostic
+14-day trial and license check with the following data practices:
+
+- **Hashed television identifier (`LGUDID`).** Płyń never reads `LGUDID` at launch or while
+  browsing. Only after you explicitly accept the first-play trial notice does the television
+  compute a one-way `tv_tag = SHA-256("plyn-tv-v1:" || LGUDID)` locally; the raw `LGUDID` never
+  leaves the television. The licensing backend (`pay.plyn.tv`) computes and stores an HMAC-SHA256
+  (`tv_hash`) strictly for 14-day trial deduplication and authenticated same-TV slot deduplication
+  when restoring an existing license. Media-server user identifiers, Plex accounts, and viewing
+  history are never linked to `tv_tag`, `tv_hash`, or licenses. If you decline the trial notice,
+  `LGUDID` is never read and you may still browse freely or unlock via `pay.plyn.tv` / `plyn.tv/go`
+  using only the random device public key.
+- **Local device-key and lease storage.** Official Store builds generate a per-television Ed25519
+  keypair (`device_pubkey` / `device_secret`) and store it alongside the signed `EntitlementLease`
+  and trial/consent state in DB8 (`tv.plyn.webos.storage:1`, `_id: "plyn.ent"`, sealed via
+  `keymanager3` under `"plyn.store.v1"`), backed by device-scoped `0600` files (`entitlement.json`
+  and `device-key.json`). Signing out of a media server does not clear your TV license.
+- **Billing, restore, and deactivation.** Purchases on `plyn.tv/go` are processed via `pay.plyn.tv`
+  and Stripe Checkout (or an equivalent LG-approved gateway); license keys (`PLYN-XXXX-XXXX`),
+  receipts, and 6-digit restore OTP emails are delivered via Resend. Using **Deactivate this TV**
+  in Settings → Subscription, or **Delete all local data** in Settings → Privacy & data,
+  synchronously signs `POST /v1/device/deactivate` to release the TV slot on `pay.plyn.tv` and
+  immediately wipes `"plyn.ent"`, `"plyn.store.v1"`, `entitlement.json`, and `device-key.json`
+  from this television.
 
 ## Contact and non-affiliation
 

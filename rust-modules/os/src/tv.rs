@@ -11,6 +11,7 @@ pub mod secure;
 pub mod sink;
 pub mod sound;
 pub mod toast;
+pub mod updater;
 pub mod uri;
 
 pub use authority::StorageHooks;
@@ -67,22 +68,26 @@ pub struct IdentityHooks {
     pub device_files: device::Files,
     pub system_locale: fn() -> LocaleReply,
     pub sound_output: fn() -> sound::Reply,
+    /// The platform's hardware device identifier (e.g., LGUDID on webOS), if available and
+    /// requested explicitly by the caller. Never called automatically at boot.
+    pub device_id: fn() -> Option<String>,
 }
 
 /// The credential store, and whether this platform keeps one the app may use at all.
 pub struct SecureHooks {
-    pub seal: fn(&[u8]) -> Option<secure::Sealed>,
-    pub open: fn(&secure::Sealed) -> Option<Vec<u8>>,
+    pub seal: fn(&str, &[u8]) -> Option<secure::Sealed>,
+    pub open: fn(&str, &secure::Sealed) -> Option<Vec<u8>>,
     pub remove: fn(&secure::Backend, &str),
     /// What [`secure::mode`] answers: a value the platform states, not a hook it runs.
     pub mode: secure::StoreMode,
 }
 
-/// The platform's Home key and its system toast.
+/// The platform's Home key, its system toast, and its updater launcher.
 pub struct SystemHooks {
     pub go_home: fn(),
     pub poll_home: fn(),
     pub deliver_toast: fn(&str, toast::Identity) -> toast::Sent,
+    pub open_updater: fn(Option<&str>) -> updater::Attempt,
 }
 
 /// The Starfish, ACB and `com.webos.media` verbs: webOS's own playback seam, named for what it is.
@@ -121,6 +126,7 @@ impl IdentityHooks {
         device_files: device::Files::NONE,
         system_locale: || LocaleReply::NoPlatform,
         sound_output: || sound::Reply::NoPlatform,
+        device_id: || None,
     };
 }
 
@@ -128,16 +134,22 @@ impl SecureHooks {
     /// No key manager: nothing seals and nothing opens. This alone is NOT [`secure::StoreMode::MemoryOnly`]:
     /// the session layer then writes a plaintext file of its own, so the mode stays `Durable`.
     pub const NONE: Self = Self {
-        seal: |_| None,
-        open: |_| None,
+        seal: |_, _| None,
+        open: |_, _| None,
         remove: |_, _| {},
         mode: secure::StoreMode::Durable,
     };
 }
 
 impl SystemHooks {
-    /// No Home key and no system bus: the toast says so in the log and reports it was not sent.
-    pub const NONE: Self = Self { go_home: nothing, poll_home: nothing, deliver_toast: toast::deliver_without_port };
+    /// No Home key and no system bus: the toast says so in the log and reports it was not sent, and
+    /// launching an updater answers [`updater::Opened::Unsupported`].
+    pub const NONE: Self = Self {
+        go_home: nothing,
+        poll_home: nothing,
+        deliver_toast: toast::deliver_without_port,
+        open_updater: updater::open_without_port,
+    };
 }
 
 impl LegacyWebosMedia {
@@ -204,9 +216,18 @@ mod tests {
     #[test]
     fn the_host_test_services_answer_nothing_and_say_so() {
         let Services {
-            identity: IdentityHooks { probe_device, start_capability_probe, repair_native_video, packet_probe, device_files, system_locale, sound_output },
+            identity: IdentityHooks {
+                probe_device,
+                start_capability_probe,
+                repair_native_video,
+                packet_probe,
+                device_files,
+                system_locale,
+                sound_output,
+                device_id,
+            },
             secure: SecureHooks { seal, open, remove, mode },
-            system: SystemHooks { go_home, poll_home, deliver_toast },
+            system: SystemHooks { go_home, poll_home, deliver_toast, open_updater },
             storage: StorageHooks { authority },
             layout: Layout { payload_dir, state_root, fallback_dir },
             libraries: Libraries { curl, egl },
@@ -246,6 +267,7 @@ mod tests {
         assert_eq!(poll_sound_output(), sound::WatchStatus::Disconnected);
         stop_sound_output_watch(1);
         assert!(!kadp_feed_available());
+        assert!(device_id().is_none());
 
         let sealed = secure::Sealed {
             backend: secure::Backend::KEYMANAGER3,
@@ -253,8 +275,8 @@ mod tests {
             iv: "i".into(),
             data: "d".into(),
         };
-        assert!(seal(b"secret").is_none());
-        assert!(open(&sealed).is_none());
+        assert!(seal("plxnative.session.v1", b"secret").is_none());
+        assert!(open("plxnative.session.v1", &sealed).is_none());
         remove(&secure::Backend::PALM_KEYMANAGER, "k");
         assert_eq!(mode, secure::StoreMode::Durable, "no key manager is not a memory-only platform");
 
@@ -264,6 +286,15 @@ mod tests {
             deliver_toast("hello", toast::Identity::AsApp),
             toast::Sent { reply: None, outcome: toast::Outcome::NoBus }
         );
+        assert_eq!(
+            open_updater(None),
+            updater::Attempt { reply: None, outcome: updater::Opened::Unsupported }
+        );
+        assert_eq!(
+            open_updater(Some("com.example.absent")),
+            updater::Attempt { reply: None, outcome: updater::Opened::Unsupported }
+        );
+        assert_eq!(updater::open(), updater::Opened::Unsupported);
 
         assert_eq!(authority, authority::Authority::Files, "no storage helper: the app keeps its records in files");
 
@@ -290,6 +321,8 @@ mod tests {
         // override another test may hold while this one runs.
         assert_eq!(services().secure.mode, secure::StoreMode::Durable);
         assert!(secure::seal(b"secret").is_none());
+        assert!(secure::seal_for("plyn.store.v1", b"secret").is_none());
+        assert!(device::device_id().is_none());
         assert_eq!(native_video::repair(), Err(native_video::Failure::Unsupported));
         assert_eq!(uri::installed().open(uri::Shape::Anon), Err("no bus".into()));
     }

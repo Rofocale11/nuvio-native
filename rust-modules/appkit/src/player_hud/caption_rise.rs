@@ -7,7 +7,7 @@
 //! **The rule.** A caption's bottom limit is `min(P, S - 12)` while any section is open: P is the HUD-up
 //! limit of the viewer's Position and S the resting top of everything the HUD has open
 //! ([`HudGeometry::open_top`](super::geometry::HudGeometry::open_top)). It is kept as a RISE, `P - limit`
-//! per Position ([`HudBand::rise_to_clear`]), so the three Positions are three springs on one shared
+//! per Position ([`HudBand::rise_to_clear`]), so the Positions are one spring each on one shared
 //! stiffness: a single spring on S would leave a Middle or High caption waiting for the section to reach
 //! it and then creeping, where each Position's own limit moves from the first appear frame.
 //!
@@ -23,22 +23,24 @@
 use plx_machine::machine::{PresentHandle, Tick};
 use plx_machine::motion;
 use plx_media::player::text_style::HudBand;
+use plx_plex::plex::session::SubtitlePosition;
 use plx_ui::popover::K_APPEAR;
 
-/// The rise per Position (Low, Middle, High, Auto) and the spring that moves it.
+/// One rise per Position: every rung of the px ladder ([`SubtitlePosition::LADDER`]).
+const N: usize = SubtitlePosition::SLOTS;
+
+/// The rise per Position (each rung of the ladder, lowest first) and the spring that moves it.
 #[derive(Clone, Copy, Debug)]
 pub struct CaptionRise {
-    // Fork Nuvio: four entries — Auto is a fourth Position rung with its own spring, like the rest.
-    rise: [f32; 4],
-    vel: [f32; 4],
-    target: [f32; 4],
+    rise: [f32; N],
+    vel: [f32; N],
+    target: [f32; N],
     /// The lowest block top of every state visited while a section has been open, `None` with none open.
     held_top: Option<f32>,
     /// The `ceil_y` the rest value was built on (NaN until the first call).
     ceil: f32,
-    // Fork Nuvio: the picture bottom the rest value was built on — Auto's rest limit moves with
-    // it, so a picture change mid-section retargets Auto's spring like a band swap does.
-    bottom: f32,
+    /// The picture bottom the rest value was built on (Auto's rest moves with it).
+    viewport_bottom: f32,
 }
 
 impl Default for CaptionRise {
@@ -49,7 +51,7 @@ impl Default for CaptionRise {
 
 impl CaptionRise {
     pub const fn new() -> Self {
-        Self { rise: [0.0; 4], vel: [0.0; 4], target: [0.0; 4], held_top: None, ceil: f32::NAN, bottom: f32::NAN }
+        Self { rise: [0.0; N], vel: [0.0; N], target: [0.0; N], held_top: None, ceil: f32::NAN, viewport_bottom: f32::NAN }
     }
 
     /// **Aim the springs** at the sections that are open now. `open` is `HudState::sections` as bits (`0`
@@ -65,16 +67,14 @@ impl CaptionRise {
         } else if let Some(top) = top {
             self.held_top = Some(self.held_top.map_or(top, |held| held.min(top)));
         }
-        // Fork Nuvio: the rest key is the band's ceiling AND the picture bottom (Auto's rest
-        // limit follows the bottom, so a new picture retargets like a swapped package).
-        if self.ceil != band.ceil_y || self.bottom != band.viewport_bottom {
+        if self.ceil != band.ceil_y || self.viewport_bottom != band.viewport_bottom {
             self.ceil = band.ceil_y;
-            self.bottom = band.viewport_bottom;
+            self.viewport_bottom = band.viewport_bottom;
             if self.held_top.is_none() {
-                *self = Self { ceil: band.ceil_y, bottom: band.viewport_bottom, ..Self::new() };
+                *self = Self { ceil: band.ceil_y, viewport_bottom: band.viewport_bottom, ..Self::new() };
             }
         }
-        self.target = self.held_top.map_or([0.0; 4], |held| band.rise_to_clear(held));
+        self.target = self.held_top.map_or([0.0; N], |held| band.rise_to_clear(held));
     }
 
     /// **Step the springs**, once per frame from the same call that steps the sections' appear. `hold` is
@@ -84,7 +84,7 @@ impl CaptionRise {
         if hold {
             return;
         }
-        for i in 0..4 {
+        for i in 0..N {
             motion::spring(&mut self.rise[i], &mut self.vel[i], self.target[i], K_APPEAR, t, present);
             if !motion::moving(self.rise[i], self.target[i], self.vel[i], t.dt()) {
                 let changed = self.rise[i] != self.target[i] || self.vel[i] != 0.0;
@@ -99,18 +99,18 @@ impl CaptionRise {
     }
 
     /// The rise the captions are drawn at this frame, per Position.
-    pub fn presented(&self) -> [f32; 4] {
+    pub fn presented(&self) -> [f32; N] {
         self.rise
     }
 
     /// Where the springs are headed (a test reads it; nothing in a draw does).
     #[cfg(any(test, feature = "test-support"))]
-    pub fn target(&self) -> [f32; 4] {
+    pub fn target(&self) -> [f32; N] {
         self.target
     }
 
     /// Back at rest at once, no section held: the sections were cut (`HudMotion::cut_sections`).
     pub fn cut(&mut self) {
-        *self = Self { ceil: self.ceil, ..Self::new() };
+        *self = Self { ceil: self.ceil, viewport_bottom: self.viewport_bottom, ..Self::new() };
     }
 }

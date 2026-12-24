@@ -390,10 +390,16 @@ pub(crate) struct MenuPlayAwait {
     offset_ns: Option<i64>,
     /// Existing server-side PlayQueue id to adopt for Companion `playMedia`.
     play_queue_id: Option<i64>,
+    version: Option<plx_plex::plex::MediaId>,
+    /// `version` came from a launch link's `media`, from outside the app: [`menu_play_tick`] keeps
+    /// it only if the landed item lists it. A Watch Party room's version is the room's and passes
+    /// unchecked, as it always has.
+    version_from_link: bool,
     /// Stay on Home without opening Detail when a loaded item has nothing playable (Companion
     /// `playMedia`), whereas ordinary launcher `for_link` keeps the `open_detail` fallback.
     suppress_unplayable_detail: bool,
     from_companion: bool,
+    outlasts_player: bool,
     #[cfg(feature = "devtriggers")]
     api: bool,
 }
@@ -415,12 +421,14 @@ enum MenuPlayPhase {
 impl MenuPlayAwait {
     /// The wait armed by a press at frame `now`: it starts on the detail request `activate_card`
     /// has just issued, and carries the same 12s ceiling for its whole life.
-    fn new(sid: plx_plex::plex::ServerId, expect: String, season_index: Option<i64>, hud_ms: u32, now: u32) -> Self {
+    pub(crate) fn new(sid: plx_plex::plex::ServerId, expect: String, season_index: Option<i64>, hud_ms: u32, now: u32) -> Self {
         Self {
             sid, expect, season_index, hud_ms, deadline: now.wrapping_add(12_000), phase: MenuPlayPhase::Detail,
-            open: false, stay_on_miss: false, miss_label: "deeplink", offset_ns: None, play_queue_id: None,
+            open: false, stay_on_miss: false, miss_label: "deeplink", offset_ns: None, play_queue_id: None, version: None,
+            version_from_link: false,
             suppress_unplayable_detail: false,
             from_companion: false,
+            outlasts_player: false,
             #[cfg(feature = "devtriggers")]
             api: false,
         }
@@ -467,6 +475,19 @@ impl MenuPlayAwait {
         }
     }
 
+    pub(crate) fn with_version(mut self, version: Option<plx_plex::plex::MediaId>) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// The version a launch link's `media` names: held to the landed item's own versions by
+    /// [`menu_play_tick`], since the id came from outside the app.
+    pub(crate) fn with_link_version(mut self, version: Option<plx_plex::plex::MediaId>) -> Self {
+        self.version = version;
+        self.version_from_link = version.is_some();
+        self
+    }
+
     pub(crate) fn with_companion(mut self, from_companion: bool) -> Self {
         self.from_companion = from_companion;
         self
@@ -476,13 +497,32 @@ impl MenuPlayAwait {
         self.from_companion
     }
 
+    #[cfg(test)]
+    pub(crate) fn sid(&self) -> plx_plex::plex::ServerId {
+        self.sid
+    }
+
+    pub(crate) fn outlasting_player(mut self) -> Self {
+        self.outlasts_player = true;
+        self
+    }
+
+    #[cfg(feature = "devtriggers")]
+    pub(super) fn is_api(&self) -> bool { self.api }
+
+    fn waits_behind_player(&self, expired: bool) -> bool {
+        #[cfg(feature = "devtriggers")]
+        let api = self.api;
+        #[cfg(not(feature = "devtriggers"))]
+        let api = false;
+        !expired && (self.outlasts_player || api)
+    }
+
     #[cfg(feature = "devtriggers")]
     pub(super) fn for_api(sid: plx_plex::plex::ServerId, rk: String, now: u32) -> Self {
         Self { api: true, hud_ms: plx_screens::player::input::HUD_HEADLESS_MS, ..Self::for_link(sid, rk, false, now) }
     }
 
-    #[cfg(feature = "devtriggers")]
-    pub(super) fn is_api(&self) -> bool { self.api }
 }
 
 /// Clear `slot` and retire any live ephemeral Companion guest server slot it held.
@@ -549,6 +589,23 @@ pub(crate) unsafe fn activate_card(
                 };
                 // a show/season row's parent lives on the SAME server as the row itself
                 let sid = mm.sid;
+                if !super::run::admit_door_play(pages, false, now, || {
+                    Some(super::PendingExtensionPlay::ShowSeasonHero {
+                        sid,
+                        transient: None,
+                        expect: expect.clone(),
+                        season_index: (mm.kind == 2).then_some(mm.season_index as i64),
+                        hud_ms,
+                        offset_ns: None,
+                        play_queue_id: None,
+                        is_companion: false,
+                        stay_on_miss: false,
+                        version: None,
+                        version_from_link: false,
+                    })
+                }) {
+                    return;
+                }
                 retire_menu_play_await(menu_play_await);
                 bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::RequestDetail { sid, rk: expect.clone() });
                 *menu_play_await = Some(MenuPlayAwait::new(
@@ -638,6 +695,34 @@ pub(crate) unsafe fn menu_play_tick(
     menu_play_tick_with(ps, pa, pages, bridge, menu_play_await, &mut ignored, now);
 }
 
+/// A launch link's version (`media`), held to the item that landed as `expect`: an id it does not
+/// list, or any id on an item without a choice of versions, names nothing and is dropped (the item
+/// starts as its Play would), so a wrong id is never remembered as this profile's choice; the event
+/// log says which. A version from elsewhere (a Watch Party room's, `from_link` false) passes as it
+/// is.
+pub(crate) fn link_version_kept(
+    bridge: &super::bridge::Bridge,
+    expect: &str,
+    version: Option<plx_plex::plex::MediaId>,
+    from_link: bool,
+) -> Option<plx_plex::plex::MediaId> {
+    if !from_link {
+        return version;
+    }
+    version.filter(|&media| {
+        // (the item offers a choice, the id is one of its versions), read in one expression so
+        // the metadata view's borrow ends with it.
+        let (choice, listed) = bridge.metadata_view().current()
+            .and_then(|d| d.versions_known(expect))
+            .map_or((false, false), |versions| (true, versions.iter().any(|v| v.id == media)));
+        if !listed {
+            let why = if choice { "is not one of its versions" } else { "names no choice: it offers none" };
+            plx_base::eventlog::log(&format!("deeplink: version {} of rk={expect} {why}, ignored", media.0));
+        }
+        listed
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn menu_play_tick_with(
     ps: &mut plx_media::route::PlaybackSession,
@@ -664,6 +749,8 @@ pub(crate) unsafe fn menu_play_tick_with(
         miss_label,
         offset_ns,
         play_queue_id,
+        version,
+        version_from_link,
         suppress_unplayable_detail,
         ..
     } = wait;
@@ -673,8 +760,7 @@ pub(crate) unsafe fn menu_play_tick_with(
     if super::bridge::player(pages).is_some() {
         // An explicit replacement has asked the shared exit to pop the old player.
         // Its navigation commit may still be pending on this frame.
-        #[cfg(feature = "devtriggers")]
-        if wait.is_api() && !expired {
+        if wait.waits_behind_player(expired) {
             return;
         }
         if let Some(cleared) = menu_play_await.take() {
@@ -720,11 +806,29 @@ pub(crate) unsafe fn menu_play_tick_with(
             super::bridge::open_detail(pages, bridge, sid, expect, None, None);
             return;
         }
+        if !super::run::admit_door_play(pages, false, now, || {
+            Some(super::PendingExtensionPlay::ShowSeasonHero {
+                sid,
+                transient: None,
+                expect: expect.clone(),
+                season_index,
+                hud_ms,
+                offset_ns,
+                play_queue_id,
+                is_companion,
+                stay_on_miss,
+                version,
+                version_from_link,
+            })
+        }) {
+            *menu_play_await = None;
+            return;
+        }
         if !play_door_open(ps, pa, pages, bridge, menu_play_await, (sid, expect, stay_on_miss, miss_label), expired) {
             return;
         }
         *menu_play_await = None;
-        play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id);
+        play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id, version);
         *companion_resolve_gen = (is_companion && plx_media::route::play_pending())
             .then(plx_media::route::resolve_gen);
         return;
@@ -755,11 +859,16 @@ pub(crate) unsafe fn menu_play_tick_with(
         super::bridge::open_detail(pages, bridge, sid, expect, None, None);
         return;
     }
+    let version = link_version_kept(bridge, expect, version, version_from_link);
     if open {
         *menu_play_await = None;
         if plx_plex::plex::is_ephemeral_server(sid) {
             super::playback::retire_ephemeral_if_live(sid);
         } else {
+            // Chosen, not played: the page's Play and Resume start it, as after Select Version.
+            if let Some(media) = version.filter(|_| version_from_link) {
+                plx_media::route::choose_version(plx_media::route::item_sid(sid), expect, media);
+            }
             super::bridge::open_detail(pages, bridge, sid, expect, None, None);
         }
         return;
@@ -786,11 +895,35 @@ pub(crate) unsafe fn menu_play_tick_with(
             }
         }
     }
+    if !super::run::admit_door_play(pages, false, now, || {
+        Some(super::PendingExtensionPlay::ShowSeasonHero {
+            sid,
+            transient: None,
+            expect: expect.clone(),
+            season_index,
+            hud_ms,
+            offset_ns,
+            play_queue_id,
+            is_companion,
+            stay_on_miss,
+            version,
+            version_from_link,
+        })
+    }) {
+        *menu_play_await = None;
+        return;
+    }
     if !play_door_open(ps, pa, pages, bridge, menu_play_await, (sid, expect, stay_on_miss, miss_label), expired) {
+        // The wait goes on with the version already checked, so the frames it waits through do
+        // not check and log it again.
+        if let Some(armed) = menu_play_await.as_mut() {
+            armed.version = version;
+            armed.version_from_link = false;
+        }
         return;
     }
     *menu_play_await = None;
-    play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id);
+    play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id, version);
     *companion_resolve_gen = (is_companion && plx_media::route::play_pending())
         .then(plx_media::route::resolve_gen);
 }
@@ -839,12 +972,14 @@ unsafe fn play_loaded_hero(
     suppress_unplayable_detail: bool,
     offset_ns: Option<i64>,
     play_queue_id: Option<i64>,
+    version: Option<plx_plex::plex::MediaId>,
 ) {
     if let Some(resume_ns) = super::playback::request_loaded_hero_with(
         ps,
         bridge.metadata_mut(),
         play_queue_id,
         offset_ns,
+        version,
     ) {
         start_playback(ps, pa, resume_ns, Origin::Here, hud_ms, None, pages, bridge);
     } else if suppress_unplayable_detail || plx_plex::plex::is_ephemeral_server(sid) {
@@ -1165,6 +1300,14 @@ impl<R: super::playback::PlaybackResources> LiveItemPlayback<'_, R> {
         pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
         bridge: &mut super::bridge::Bridge,
     ) {
+        if !super::run::admit_door_play(pages, false, crate::app::clock::now(), || {
+            Some(super::PendingExtensionPlay::LoadedEpisode {
+                rk: rk.to_string(),
+                version,
+            })
+        }) {
+            return;
+        }
         // Play from Start restarts; a picked version resumes, as Play does.
         let resume_ns = match version {
             None => 0,
@@ -1419,6 +1562,16 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
                 version: None,
                 show_rk: String::new(),
             };
+            if !super::run::admit_door_play(pages, false, now, || {
+                Some(super::PendingExtensionPlay::Intent {
+                    play: intent.clone(),
+                    resume_ns: 0,
+                    ret: None,
+                    hud_ms: HUD_LINGER_MS,
+                })
+            }) {
+                return;
+            }
             // A press-and-hold context menu can reach here within the same beat as opening it,
             // which only STARTED the open preview's abandonment (`ContentReq::ItemMenu`'s own
             // `halt_preview`) — its Load thread may still hold the engine installed. Starting a
@@ -1451,6 +1604,10 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
 #[cfg(test)]
 #[path = "menu_play_season_tests.rs"]
 mod menu_play_season_tests;
+
+#[cfg(test)]
+#[path = "menu_play_wait_tests.rs"]
+mod menu_play_wait_tests;
 
 #[cfg(all(test, feature = "sim"))]
 #[path = "item_menu_player_return_tests.rs"]
@@ -2034,7 +2191,13 @@ pub(crate) fn delete_all_local_data(meta: &mut plx_data::stores::metadata::Metad
             .chain(plx_base::paths::telemetry_candidates())
             .chain(plx_base::paths::telemetry_spool_candidates())
             .chain(plx_base::paths::telemetry_crashmark_candidates())
-            .chain(plx_base::paths::telemetry_session_candidates()),
+            .chain(plx_base::paths::telemetry_session_candidates())
+            .chain(plx_base::paths::update_check_dirs().into_iter().flat_map(|d| {
+                [
+                    d.join(super::adapters::update::STATE_FILE_NAME),
+                    d.join(super::adapters::update::STATE_TEMP_FILE_NAME),
+                ]
+            })),
         plx_base::paths::runtime_dir(),
     ));
     meta.run(plx_data::stores::metadata::MetadataCmd::Clear);
@@ -2153,6 +2316,30 @@ mod delete_all_tests {
         assert!(!diagnostics.exists());
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn update_check_state_and_temp_files_join_the_local_erasure_sweep() {
+        let _serial = plx_base::testlock::serial();
+        let tv = Tv::new("update-check");
+        let dir = tv.0.join("update");
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join(crate::app::adapters::update::STATE_FILE_NAME);
+        let temp = dir.join(crate::app::adapters::update::STATE_TEMP_FILE_NAME);
+        std::fs::write(&state, b"{\"version\":1}").unwrap();
+        std::fs::write(&temp, b"{}").unwrap();
+
+        let leftovers = sweep_local_files([state.clone(), temp.clone()], &tv.runtime());
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert!(!state.exists() && !temp.exists());
+
+        // Under a read-only parent mount, surviving update files are still reported as leftovers.
+        std::fs::write(&state, b"{\"version\":1}").unwrap();
+        std::fs::write(&temp, b"{}").unwrap();
+        let _erofs = plx_os::storage::UnlinkFaultForTest::install(&tv.0, libc::EROFS);
+        let leftovers = sweep_local_files([state.clone(), temp.clone()], &tv.runtime());
+        assert_eq!(leftovers.len(), 2, "{leftovers:?}");
+        assert!(state.exists() && temp.exists());
     }
 }
 
@@ -2541,5 +2728,299 @@ mod edge_scroll_tests {
         e.moved(SCR_W - 10.0, 540.0, false);
         assert!(!e.moved(SCR_W - 12.0, 540.0, false), "a sideways glide never holds the pointer's hover");
         assert!((0..100).filter_map(|i| e.pan(true, i * 16)).next().is_none(), "nor runs over a bar button");
+    }
+}
+
+#[cfg(test)]
+mod extension_door_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct GateExt(Arc<Mutex<Option<crate::app::ExtensionGateOutcome>>>);
+    impl crate::app::ProductExtension for GateExt {
+        fn on_boot(&mut self, _: &plx_os::tv::Services) {}
+        fn tick(&mut self, _: u32, _: &mut Vec<plx_screens::registry::ExtensionAction>) {}
+        fn admit_play(&mut self, _: bool, _: u32) -> crate::app::ExtensionGateOutcome {
+            self.0.lock().unwrap().unwrap_or(crate::app::ExtensionGateOutcome::Allow)
+        }
+        fn allow_preview(&self) -> bool { true }
+        fn menu_row(&self) -> Option<plx_screens::registry::ExtensionMenuRow> { None }
+        fn mount_screen(&mut self, _: u32, _: plx_machine::machine::EntryId) -> Option<Box<dyn crate::app::ExtensionScreen>> { None }
+        fn before_wipe(&mut self) {}
+    }
+
+    struct SpyResources {
+        movies: usize,
+        episodes: usize,
+        described: usize,
+        prepared: usize,
+    }
+    impl Default for SpyResources {
+        fn default() -> Self { Self { movies: 0, episodes: 0, described: 0, prepared: 0 } }
+    }
+    impl crate::app::playback::PlaybackResources for SpyResources {
+        fn request_movie(&mut self, _: &mut plx_media::route::PlaybackSession,
+            _: &mut plx_data::stores::metadata::MetadataStore, _: &plx_data::pms::PmsMovie,
+            _: Option<plx_plex::plex::MediaId>) -> bool { self.movies += 1; true }
+        fn request_episode(&mut self, _: &mut plx_media::route::PlaybackSession,
+            _: &mut plx_data::stores::metadata::MetadataStore, _: &str,
+            _: Option<plx_plex::plex::MediaId>) -> bool { self.episodes += 1; true }
+        fn describe_movie(&mut self, _: &mut plx_data::stores::metadata::MetadataStore,
+            _: plx_plex::plex::ServerId, _: &str) { self.described += 1; }
+        fn prepare_start(&mut self, _: &mut plx_media::route::PlaybackSession,
+            _: &mut plx_media::player::adapter::PlayerAdapter, _: i64) -> bool { self.prepared += 1; true }
+    }
+
+    #[test]
+    fn activate_card_gates_movies_and_shows_before_request_detail_or_playback() {
+        let _serial = plx_base::testlock::serial();
+        let _session = plx_plex::plex::session::TempSession::new("activate-card-door");
+        plx_plex::plex::reset_servers_for_test();
+        let sid = plx_plex::plex::register_for_test("ac-srv", "127.0.0.1", 1, "t", "cid-ac");
+
+        let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut rig = harness.bridge();
+        let mut d = plx_ui::dispatch::Dispatcher::<super::bridge::AppHost>::new();
+        super::bridge::nav_root(&mut d, plx_screens::registry::AppArg::Home);
+        super::bridge::frame(&mut d, &mut rig, plx_machine::machine::Tick::default(), vec![]);
+        let mut ps = plx_media::route::PlaybackSession::default();
+        let mt = unsafe { plx_base::task::MainThread::assume() };
+        let mut pa = plx_media::player::adapter::PlayerAdapter::new(mt);
+        let mut await_slot = None;
+
+        // Movie card blocked: parks CapturedCard, pushes Extension(1), no PMS/metadata request.
+        let movie = plx_data::pms::PmsMovie {
+            sid,
+            rk: "mov-1".into(),
+            kind: 0,
+            part: "/library/parts/1/file.mkv".into(),
+            ..Default::default()
+        };
+        let outcome = Arc::new(Mutex::new(Some(crate::app::ExtensionGateOutcome::BlockOpenScreen(1))));
+        let mut ext = GateExt(Arc::clone(&outcome));
+        let mut pending_play = None;
+        {
+            let _gate = crate::app::run::ExtensionGateGuard::enter(&mut ext, &mut pending_play);
+            unsafe {
+                activate_card(&mut ps, &mut pa, &movie, true, 1000, None, &mut d, &mut rig, &mut await_slot, 5);
+            }
+        }
+        assert!(matches!(
+            pending_play,
+            Some(crate::app::PendingExtensionPlay::CapturedCard { ref item, .. }) if item.rk == "mov-1"
+        ));
+        assert!(d.has_pending_navigation());
+        super::bridge::frame(&mut d, &mut rig, plx_machine::machine::Tick { ms: 16, dt_us: 16_000 }, vec![]);
+        assert!(matches!(d.top_arg(), Some(plx_screens::registry::AppArg::Extension(1))));
+        assert!(!plx_data::metadata::detail_loading(rig.metadata_mut().adapter_ref()));
+        assert!(!plx_media::route::play_pending());
+
+        // Show card blocked: gates BEFORE RequestDetail and MenuPlayAwait!
+        let show = plx_data::pms::PmsMovie { sid, rk: "show-1".into(), kind: 1, ..Default::default() };
+        *outcome.lock().unwrap() = Some(crate::app::ExtensionGateOutcome::DeferForConsent);
+        pending_play = None;
+        {
+            let _gate = crate::app::run::ExtensionGateGuard::enter(&mut ext, &mut pending_play);
+            unsafe {
+                activate_card(&mut ps, &mut pa, &show, true, 1000, None, &mut d, &mut rig, &mut await_slot, 6);
+            }
+        }
+        assert!(await_slot.is_none(), "blocked show play must not arm MenuPlayAwait");
+        assert!(!plx_data::metadata::detail_loading(rig.metadata_mut().adapter_ref()),
+            "blocked show play must gate before RequestDetail");
+        assert!(matches!(
+            pending_play,
+            Some(crate::app::PendingExtensionPlay::ShowSeasonHero { ref expect, .. }) if expect == "show-1"
+        ));
+        plx_plex::plex::reset_servers_for_test();
+    }
+
+    #[test]
+    fn menu_play_tick_gates_play_awaits_and_allows_open_awaits() {
+        let _serial = plx_base::testlock::serial();
+        let _session = plx_plex::plex::session::TempSession::new("menu-play-tick-door");
+        plx_plex::plex::reset_servers_for_test();
+        let sid = plx_plex::plex::register_for_test("mpt-srv", "127.0.0.1", 1, "t", "cid-mpt");
+
+        let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut rig = harness.bridge();
+        let mut d = plx_ui::dispatch::Dispatcher::<super::bridge::AppHost>::new();
+        super::bridge::nav_root(&mut d, plx_screens::registry::AppArg::Home);
+        super::bridge::frame(&mut d, &mut rig, plx_machine::machine::Tick::default(), vec![]);
+        let mut ps = plx_media::route::PlaybackSession::default();
+        let mt = unsafe { plx_base::task::MainThread::assume() };
+        let mut pa = plx_media::player::adapter::PlayerAdapter::new(mt);
+
+        plx_data::metadata::set_current_for_test(
+            rig.metadata_mut().state_mut(),
+            Some(plx_data::metadata::Detail {
+                sid,
+                rk: "m-20".into(),
+                kind: "movie".into(),
+                part: "/library/parts/20/file.mkv".into(),
+                dur_ms: 600_000,
+                ..Default::default()
+            }),
+        );
+
+        // !open with BlockOpenScreen(1): clears menu_play_await, parks ShowSeasonHero with play_queue_id, pushes Extension(1).
+        let outcome = Arc::new(Mutex::new(Some(crate::app::ExtensionGateOutcome::BlockOpenScreen(1))));
+        let mut ext = GateExt(Arc::clone(&outcome));
+        let mut pending_play = None;
+        let mut await_slot = Some(
+            MenuPlayAwait::for_external_launch(sid, "m-20".into(), false, Some(5_000), Some(777), true, 0)
+                .with_companion(true),
+        );
+        {
+            let _gate = crate::app::run::ExtensionGateGuard::enter(&mut ext, &mut pending_play);
+            unsafe { menu_play_tick(&mut ps, &mut pa, &mut d, &mut rig, &mut await_slot, 16); }
+        }
+        assert!(await_slot.is_none());
+        assert!(matches!(
+            pending_play,
+            Some(crate::app::PendingExtensionPlay::ShowSeasonHero {
+                ref expect,
+                offset_ns: Some(5_000),
+                play_queue_id: Some(777),
+                is_companion: true,
+                ..
+            }) if expect == "m-20"
+        ));
+        assert!(d.has_pending_navigation());
+        super::bridge::frame(&mut d, &mut rig, plx_machine::machine::Tick { ms: 16, dt_us: 16_000 }, vec![]);
+        assert!(matches!(d.top_arg(), Some(plx_screens::registry::AppArg::Extension(1))));
+        assert!(!plx_media::route::play_pending());
+
+        // open == true under BlockOpenScreen(1): opens Detail without gating.
+        pending_play = None;
+        let mut open_slot = Some(MenuPlayAwait::for_link(sid, "m-20".into(), true, 0));
+        {
+            let _gate = crate::app::run::ExtensionGateGuard::enter(&mut ext, &mut pending_play);
+            unsafe { menu_play_tick(&mut ps, &mut pa, &mut d, &mut rig, &mut open_slot, 32); }
+        }
+        assert!(open_slot.is_none());
+        assert!(pending_play.is_none());
+        assert!(d.has_pending_navigation());
+        super::bridge::frame(&mut d, &mut rig, plx_machine::machine::Tick { ms: 32, dt_us: 16_000 }, vec![]);
+        assert!(matches!(
+            d.top_arg(),
+            Some(plx_screens::registry::AppArg::Content(plx_screens::registry::ContentArg::Detail { .. }))
+        ));
+        rig.metadata_mut().run(plx_data::stores::metadata::MetadataCmd::Clear);
+        plx_plex::plex::reset_servers_for_test();
+    }
+
+    #[test]
+    fn item_menu_actions_gate_play_play_from_start_loaded_episode_and_trailer() {
+        use plx_screens::item_menu::Action;
+        let _serial = plx_base::testlock::serial();
+        let _session = plx_plex::plex::session::TempSession::new("item-menu-door");
+        plx_plex::plex::reset_servers_for_test();
+        let sid = plx_plex::plex::register_for_test("im-srv", "127.0.0.1", 1, "t", "cid-im");
+
+        let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut rig = harness.bridge();
+        let mut d = plx_ui::dispatch::Dispatcher::<super::bridge::AppHost>::new();
+        super::bridge::nav_root(&mut d, plx_screens::registry::AppArg::Home);
+        super::bridge::frame(&mut d, &mut rig, plx_machine::machine::Tick::default(), vec![]);
+        let mut ps = plx_media::route::PlaybackSession::default();
+        let mt = unsafe { plx_base::task::MainThread::assume() };
+        let mut pa = plx_media::player::adapter::PlayerAdapter::new(mt);
+        let mut await_slot = None;
+
+        let movie = plx_data::pms::PmsMovie {
+            sid,
+            rk: "mov-9".into(),
+            kind: 0,
+            part: "/library/parts/9/file.mkv".into(),
+            ..Default::default()
+        };
+        let outcome = Arc::new(Mutex::new(Some(crate::app::ExtensionGateOutcome::BlockOpenScreen(1))));
+        let mut ext = GateExt(Arc::clone(&outcome));
+
+        // 1. ItemMenuAction::Play -> parks CapturedCard, zero PlaybackResources calls.
+        let mut spy = SpyResources::default();
+        let mut pending_play = None;
+        {
+            let _gate = crate::app::run::ExtensionGateGuard::enter(&mut ext, &mut pending_play);
+            unsafe {
+                apply_item_action(
+                    &mut ps, &mut pa,
+                    plx_screens::registry::ItemMenuReq {
+                        act: Action::Play("mov-9".into()),
+                        sid, item: Some(movie.clone()), season: None, loaded_episode: false, from_home: false,
+                    },
+                    &mut d, &mut rig, &mut spy, &mut await_slot, 1,
+                );
+            }
+        }
+        assert_eq!((spy.movies, spy.episodes, spy.described, spy.prepared), (0, 0, 0, 0));
+        assert!(matches!(pending_play, Some(crate::app::PendingExtensionPlay::CapturedCard { from_start: false, .. })));
+
+        // 2. ItemMenuAction::PlayFromStart (loaded_episode = true) -> parks LoadedEpisode, zero request_episode.
+        let mut pending_play = None;
+        {
+            let _gate = crate::app::run::ExtensionGateGuard::enter(&mut ext, &mut pending_play);
+            unsafe {
+                apply_item_action(
+                    &mut ps, &mut pa,
+                    plx_screens::registry::ItemMenuReq {
+                        act: Action::PlayFromStart("ep-4".into()),
+                        sid, item: None, season: None, loaded_episode: true, from_home: false,
+                    },
+                    &mut d, &mut rig, &mut spy, &mut await_slot, 2,
+                );
+            }
+        }
+        assert_eq!((spy.movies, spy.episodes, spy.described, spy.prepared), (0, 0, 0, 0));
+        assert!(matches!(
+            pending_play,
+            Some(crate::app::PendingExtensionPlay::LoadedEpisode { ref rk, version: None }) if rk == "ep-4"
+        ));
+
+        // 3. ItemMenuAction::PlayTrailer -> parks Intent, zero play_pending / hold_feature.
+        let mut pending_play = None;
+        *outcome.lock().unwrap() = Some(crate::app::ExtensionGateOutcome::DeferForConsent);
+        {
+            let _gate = crate::app::run::ExtensionGateGuard::enter(&mut ext, &mut pending_play);
+            unsafe {
+                apply_item_action(
+                    &mut ps, &mut pa,
+                    plx_screens::registry::ItemMenuReq {
+                        act: Action::PlayTrailer {
+                            rk: "tr-1".into(),
+                            part: "/library/parts/99/file.mkv".into(),
+                            vcodec: "h264".into(),
+                            acodec: "aac".into(),
+                            title: "Trailer".into(),
+                        },
+                        sid, item: None, season: None, loaded_episode: false, from_home: false,
+                    },
+                    &mut d, &mut rig, &mut spy, &mut await_slot, 3,
+                );
+            }
+        }
+        assert!(matches!(pending_play, Some(crate::app::PendingExtensionPlay::Intent { .. })));
+        assert!(!plx_media::route::play_pending());
+
+        // 4. Allow: ItemMenuAction::Play calls request_movie + prepare_start.
+        *outcome.lock().unwrap() = Some(crate::app::ExtensionGateOutcome::Allow);
+        let mut pending_play = None;
+        {
+            let _gate = crate::app::run::ExtensionGateGuard::enter(&mut ext, &mut pending_play);
+            unsafe {
+                apply_item_action(
+                    &mut ps, &mut pa,
+                    plx_screens::registry::ItemMenuReq {
+                        act: Action::Play("mov-9".into()),
+                        sid, item: Some(movie), season: None, loaded_episode: false, from_home: false,
+                    },
+                    &mut d, &mut rig, &mut spy, &mut await_slot, 4,
+                );
+            }
+        }
+        assert_eq!((spy.movies, spy.described, spy.prepared), (1, 1, 1));
+        assert!(pending_play.is_none());
+        plx_plex::plex::reset_servers_for_test();
     }
 }
