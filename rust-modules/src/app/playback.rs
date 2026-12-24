@@ -74,10 +74,19 @@ pub(crate) fn frames(ps: &plx_media::route::PlaybackSession) -> Option<i32> {
 pub(crate) fn seek_pending(ps: &plx_media::route::PlaybackSession) -> Option<i64> {
     plx_media::player::seek_pending(ps)
 }
+/// Fork Nuvio: reset the torrent diagnostics counters whenever a p2p playback seeks, so the
+/// panel's got/delivered figures restart from zero for the new position.
+pub(crate) fn reset_torrent_stats_for_seek(ps: &plx_media::route::PlaybackSession) {
+    if plx_media::route::is_p2p(ps) {
+        plx_stremio::torrentengine::reset_session_stats();
+    }
+}
 #[inline]
 pub(crate) fn request_seek(ps: &mut plx_media::route::PlaybackSession,
     pa: &mut plx_media::player::adapter::PlayerAdapter, x: i64) {
-    let _ = pa.request_seek(ps, x);
+    if pa.request_seek(ps, x) {
+        reset_torrent_stats_for_seek(ps);
+    }
 }
 /// Commit a scrub to `target` and clear the preview. This is a bare seek: if the film is PAUSED
 /// the media layer keeps it logically paused — the pump opens the bounded seek-preroll feed

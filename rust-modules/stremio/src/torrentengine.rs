@@ -147,6 +147,9 @@ pub struct EngineStats {
     /// Engine-wide `downloaded` minus the baseline captured when this playback began, filled
     /// by `stats()` in Rust.
     pub session_downloaded: u64,
+    /// Bytes delivered to readers since the current playback/seek began, excluding readers
+    /// that existed before the last reset.
+    pub session_delivered: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -988,8 +991,50 @@ static ACTIVE: std::sync::Mutex<Option<ActiveStream>> = std::sync::Mutex::new(No
 static SESSION_DOWNLOAD_BASE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// Tracks bytes served since the last reset. A seek closes the old range reader and opens a new
+/// one, so a plain cumulative baseline would either keep counting the old reader or subtract bytes
+/// a fresh reader never delivered. Keeping the last observed per-reader totals lets a reset mark
+/// the old readers as excluded while new readers start from zero.
+#[derive(Default)]
+struct DeliveryTracker {
+    last: std::collections::HashSet<u64>,
+    excluded: std::collections::HashSet<u64>,
+}
+
+impl DeliveryTracker {
+    fn reset(&mut self) {
+        self.excluded = self.last.clone();
+    }
+
+    fn observe(&mut self, streams: &[(u64, u64)]) -> u64 {
+        let mut delivered = 0u64;
+        let mut current = std::collections::HashSet::with_capacity(streams.len());
+        for &(id, served) in streams {
+            current.insert(id);
+            if !self.excluded.contains(&id) {
+                delivered = delivered.saturating_add(served);
+            }
+        }
+        self.last = current;
+        let last = &self.last;
+        self.excluded.retain(|id| last.contains(id));
+        delivered
+    }
+}
+
+fn delivery_tracker() -> &'static Mutex<DeliveryTracker> {
+    static TRACKER: OnceLock<Mutex<DeliveryTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| Mutex::new(DeliveryTracker::default()))
+}
+
 fn reset_session_download() {
     SESSION_DOWNLOAD_BASE.store(u64::MAX, std::sync::atomic::Ordering::Release);
+    delivery_tracker().lock().unwrap_or_else(|e| e.into_inner()).reset();
+}
+
+/// Reset the torrent diagnostics counters (got/delivered) for a new playback or a seek.
+pub fn reset_session_stats() {
+    reset_session_download();
 }
 
 /// The info hash of the torrent the engine is serving now, or `None` when nothing has been
@@ -1289,6 +1334,7 @@ pub fn stats() -> Option<EngineStats> {
     };
     let mut uploaded: u64 = 0;
     let mut connecting: u64 = 0;
+    let mut delivered_streams: Vec<(u64, u64)> = Vec::new();
     for handle in engine.list() {
         let st = handle.status();
         let meta = handle.meta();
@@ -1320,6 +1366,7 @@ pub fn stats() -> Option<EngineStats> {
         }
         for (n, stream) in st.streams.iter().filter(|s| !s.prebuffer).enumerate() {
             out.delivered = out.delivered.saturating_add(stream.served);
+            delivered_streams.push((stream.id.0, stream.served));
             if is_active {
                 out.active_demands = out.active_demands.saturating_add(1);
                 if piece_len > 0 {
@@ -1347,6 +1394,10 @@ pub fn stats() -> Option<EngineStats> {
     }
     let base = SESSION_DOWNLOAD_BASE.load(Ordering::Acquire);
     out.session_downloaded = out.downloaded.saturating_sub(base);
+    out.session_delivered = delivery_tracker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe(&delivered_streams);
     Some(out)
 }
 
@@ -1437,6 +1488,18 @@ pub fn resume_foreground() {
 #[cfg(test)]
 mod budget_tests {
     use super::{pick_file, remember, switch_from, ActiveStream, EngineFile, Switch, ACTIVE};
+
+    /// A seek resets the delivered counter: bytes served by readers that existed at the reset are
+    /// not counted, and a reader opened afterwards starts from zero even when the old reader lingers.
+    #[test]
+    fn a_stats_reset_zeroes_old_delivery_and_starts_a_new_stream_at_zero() {
+        let mut tracker = super::DeliveryTracker::default();
+        assert_eq!(tracker.observe(&[(1, 50)]), 50, "premise: the live reader is counted");
+        tracker.reset();
+        assert_eq!(tracker.observe(&[(1, 80)]), 0, "the old reader's bytes after the reset are ignored");
+        assert_eq!(tracker.observe(&[(1, 80), (2, 10)]), 10, "a new reader starts from zero");
+        assert_eq!(tracker.observe(&[(2, 25)]), 25, "the old reader closing does not zero the new reader");
+    }
 
     /// The facade owns one process-wide engine slot; tests that start it take this lock.
     static ENGINE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -507,10 +507,17 @@ pub(crate) unsafe fn handle(
         "resume" => handle_transport(app, fr, true),
         "stop" => handle_stop(app),
         "seek" => match arg.parse::<u64>().ok().and_then(seek_ns) {
-            Some(ns) => app
-                .adapters
-                .player
-                .request_seek(&mut app.player.session, ns),
+            Some(ns) => {
+                let accepted = app
+                    .adapters
+                    .player
+                    .request_seek(&mut app.player.session, ns);
+                if accepted {
+                    // Fork Nuvio: a p2p seek restarts the torrent diagnostics counters.
+                    super::playback::reset_torrent_stats_for_seek(&app.player.session);
+                }
+                accepted
+            }
             _ => false,
         },
         "audio" | "sub" => arg
@@ -590,6 +597,8 @@ pub(crate) unsafe fn execute_request(
                         .player
                         .request_seek(&mut app.player.session, ns)
                     {
+                        // Fork Nuvio: a p2p seek restarts the torrent diagnostics counters.
+                        super::playback::reset_torrent_stats_for_seek(&app.player.session);
                         if let Some(operation) =
                             SeekOperation::submitted(&app.player.session, &app.adapters.player)
                         {

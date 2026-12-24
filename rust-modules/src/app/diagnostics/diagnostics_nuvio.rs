@@ -145,7 +145,7 @@ fn swarm_rows(d: &Diag, s: &EngineStats, v: &mut Vec<Field>) {
         msg::browse_diagnostics_field_engine(),
         msg::browse_diagnostics_engine_io(
             &super::mb(s.session_downloaded as i64),
-            &super::mb(s.delivered as i64),
+            &super::mb(s.session_delivered as i64),
         ),
     ));
     // Pieces the engine had to fetch again after eviction: the one swarm number that says the
@@ -365,6 +365,7 @@ mod tests {
             primary_demand_start: 0,
             secondary_demand_start: 0,
             session_downloaded: 108 << 20,
+            session_delivered: 6 << 20,
         };
         let mut v = Vec::new();
         swarm_rows(&Diag::default(), &s, &mut v);
