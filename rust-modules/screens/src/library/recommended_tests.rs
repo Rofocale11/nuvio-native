@@ -162,6 +162,22 @@ fn a_library_with_no_hubs_reads_empty_not_loading() {
     assert_eq!(page.readout, Readout::Empty);
 }
 
+/// A refresh that lands behind the publication gate (`Staged`) while committed rows are on screen
+/// must keep showing those rows, never overlay a loading spinner on them.
+#[test]
+fn a_staged_refresh_over_published_rows_keeps_the_rows_without_a_spinner() {
+    let _guard = plx_base::testlock::serial();
+    let mut fixture = Fixture::shelves(&["movie.inprogress.1", "movie.recentlyadded.1"], 6);
+    let mut page = fixture.screen();
+    assert_eq!(page.readout, Readout::Rows, "premise: rows are published");
+    fixture.stores.as_ref().unwrap().browse.borrow_mut().stage_shelves_for_test(0);
+    fixture.republish();
+    assert_eq!(fixture.hubs.view().publication(), plx_data::stores::browse::Publication::Staged, "premise: refresh is staged");
+    page.sync(&fixture.cx(None));
+    assert_eq!(page.readout, Readout::Rows, "the spinner shows only when there is nothing to draw");
+    assert!(!page.shelves.is_empty(), "committed rows stay on screen");
+}
+
 #[test]
 fn the_first_tick_seats_focus_on_the_first_row_once() {
     let _guard = plx_base::testlock::serial();

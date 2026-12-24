@@ -485,7 +485,9 @@ impl RecommendedScreen {
             self.rebuild(cx, identity.as_ref(), epoch);
             self.shelf_publication = publication;
         }
-        self.readout = if self.section.is_none() || !settled(hubs) { Readout::Loading }
+        // Fork Nuvio: a staged refresh over already-committed rows leaves them on screen: the
+        // spinner is only for a page with nothing to draw yet.
+        self.readout = if self.section.is_none() || (!settled(hubs) && self.shelves.is_empty()) { Readout::Loading }
             else if self.shelves.is_empty() { Readout::Empty } else { Readout::Rows };
         // A page with no row yet has nothing on screen to dissolve: park the shelves dark and let
         // them fade in once the first publication lands (`Xfade::tick` in the page's tick).
