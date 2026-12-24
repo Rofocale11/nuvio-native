@@ -19910,6 +19910,45 @@ mod account_progress_tests {
         assert_eq!(computes(&slot), 5, "changed torrent_server re-ranks");
     }
 
+    /// A title played first from source A and then from source B must resume B, including the
+    /// same torrent file index, rather than falling back to A or the top-ranked source C. The
+    /// store's own test (`last_stream_survives_a_reopen_and_clears_with_the_resume_point`) covers
+    /// that the fingerprint survives an app restart; this covers the ranking used on resume.
+    #[test]
+    fn the_latest_played_source_file_wins_on_resume_if_still_offered() {
+        let hash_a = "a".repeat(40);
+        let hash_b = "b".repeat(40);
+        let hash_c = "c".repeat(40);
+        let mut a = cache_stream("a", "https://x/a.mkv");
+        a.info_hash = Some(hash_a.clone());
+        let mut b = cache_stream("b", "https://x/b.mkv");
+        b.info_hash = Some(hash_b.clone());
+        b.file_idx = Some(2);
+        let mut c = cache_stream("c", "https://x/c.mkv");
+        c.info_hash = Some(hash_c.clone());
+        let (shim, rk, ident, _slot) = ranked_cache_fixture(vec![a, b, c]);
+        shim.watch_sync.watch.progress(rk, 60_000, 3_600_000, None);
+
+        shim.watch_sync.watch.set_last_stream(
+            rk,
+            LastStream { addon: "Torrentio".into(), info_hash: Some(hash_a.clone()), file_idx: Some(0), ..Default::default() },
+        );
+        let first = shim.ranked(rk, &ident, None, Duration::ZERO, false);
+        assert_eq!(first.streams[0].1.stream.info_hash.as_deref(), Some(hash_a.as_str()));
+
+        shim.watch_sync.watch.set_last_stream(
+            rk,
+            LastStream { addon: "Torrentio".into(), info_hash: Some(hash_b.clone()), file_idx: Some(2), ..Default::default() },
+        );
+        let resumed = shim.ranked(rk, &ident, None, Duration::ZERO, false);
+        assert_eq!(
+            resumed.streams[0].1.stream.info_hash.as_deref(),
+            Some(hash_b.as_str()),
+            "the latest played source wins over the earlier one and the normal ranking"
+        );
+        assert_eq!(resumed.streams[0].1.stream.file_idx, Some(2), "and keeps its file index");
+    }
+
     /// **A Part request (the seek-reopen path) resolves the same first playable
     /// stream from the cache as a fresh ranking would, every time.** The Part id
     /// names the arrival index `ranked` minted; `part` must 302 to that stream's
