@@ -422,6 +422,8 @@ pub struct MenuCore {
     mount: Mount,
     class: Class,
     motion: PanelMotion,
+    // Fork Nuvio: per-menu width ceiling; source pickers override the shared MENU_MAX_W.
+    max_panel_w: f32,
 }
 
 /// `size` over `pill`, clear of `clear_y` when there is one.
@@ -479,7 +481,7 @@ impl MenuCore {
             }
             Host::Page => Mount::Page,
         };
-        Self { mount, class, motion }
+        Self { mount, class, motion, max_panel_w: MENU_MAX_W }
     }
 
     /// **What the menu stands on: the ONE derivation**, by an exhaustive `match` on the mount (a fifth host
@@ -536,6 +538,9 @@ impl MenuCore {
             table.fit_notes(w, measure);
             table.measured_height()
         };
+        // Fork Nuvio: a menu may raise its own width ceiling (the source picker does).
+        let cap = self.max_panel_w;
+        let panel_w = || table.menu_panel_width_to(measure, Rect::new(0.0, 0.0, 0.0, 0.0), cap);
         match &self.mount {
             Mount::Grows { pill, clear_y, morph, width, .. } => {
                 // Fork Nuvio: a `FromRect` panel is sized by its rows exactly as a sheet's is
@@ -544,8 +549,8 @@ impl MenuCore {
                 // below short content as rows arrive. `Names` keeps its pill floor (unused with
                 // `FromRect` today; the width that names a list may still span its control).
                 let w = match (morph, width) {
-                    (Morph::FromRect { .. }, GrowWidth::Catch) => table.menu_panel_width(measure),
-                    (_, GrowWidth::Catch) => table.menu_panel_width_from(measure, *pill),
+                    (Morph::FromRect { .. }, GrowWidth::Catch) => panel_w(),
+                    (_, GrowWidth::Catch) => table.menu_panel_width_to(measure, *pill, cap),
                     (_, GrowWidth::Names { ceiling }) => table.menu_panel_width_to(measure, *pill, *ceiling),
                 };
                 let h = height(w);
@@ -559,22 +564,22 @@ impl MenuCore {
                 (grow_over(*pill, *clear_y, *morph, (w, h.clamp(120.0, room))), None)
             }
             Mount::BesideGlass { anchor } => {
-                let w = table.menu_panel_width(measure);
+                let w = panel_w();
                 (beside(rect_of(*anchor), w, height(w)), None)
             }
             Mount::Sheet { anchor } => {
-                let w = table.menu_panel_width(measure);
+                let w = panel_w();
                 (popover::under_or_above_fit(rect_of(*anchor), w, height(w)), None)
             }
             Mount::Video { anchor, placement, tallest, .. } => {
-                let w = table.menu_panel_width(measure);
+                let w = panel_w();
                 let h = height(w).max(120.0);
                 // the side is decided on the tallest page the host shows, else on this page's own height
                 let placed = popover::anchor_panel(rect_of(*anchor), (w, h), tallest.unwrap_or(h), *placement);
                 (placed.rect, Some(placed.side))
             }
             Mount::Page => {
-                let w = table.menu_panel_width(measure);
+                let w = panel_w();
                 (popover::corner_panel(w, height(w).max(120.0)).rect, None)
             }
         }
@@ -740,6 +745,11 @@ impl<P: Copy, Id: PartialEq + Clone, A: Clone> Menu<P, Id, A> {
         let mut form = FormTable::with_class(band, class);
         form.table.min_panel_w = host.width_floor();
         Self { core: MenuCore::new(host, class), form, stack: PageStack::new() }
+    }
+
+    // Fork Nuvio: let the source picker widen past the shared menu cap without widening other menus.
+    pub fn set_max_panel_w(&mut self, max_w: f32) {
+        self.core.max_panel_w = max_w.max(MENU_MIN_W);
     }
 
     /// **The menu a page header's choice control opens** (the Watchlist's Sort & Filter, Live TV Browse's filter): an

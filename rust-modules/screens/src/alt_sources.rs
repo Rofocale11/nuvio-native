@@ -566,6 +566,12 @@ impl AltSourcesScreen {
         let rows = &self.rows;
         let arg = &self.arg;
         let menu = &mut self.menu;
+        // Fork Nuvio: the Streams picker has its own wider ceiling; source copies keep the shared cap.
+        menu.set_max_panel_w(if stream_mode {
+            plx_appkit::source_list::STREAM_MENU_MAX_W
+        } else {
+            plx_ui::table::MENU_MAX_W
+        });
         let mut build = move |page: Option<usize>| {
             build_page(stream_mode, stream_choices, stream_error, stream_pending, rows, arg, page)
         };

@@ -8,6 +8,9 @@ use plx_ui::form::{Form, FormId, FormSection, RowKey, RowKind};
 use plx_ui::table::{Row, Section};
 use std::convert::Infallible;
 
+// Fork Nuvio: the source picker's own width ceiling, above the shared menu cap, for its fact line.
+pub const STREAM_MENU_MAX_W: f32 = 800.0;
+
 /// The same source row grammar for an addon stream: title, technical facts and size.
 pub fn stream_row(choice: &plx_plex::plex::nuvio::StreamChoice) -> Row {
     stream_row_with(choice, true)

@@ -626,9 +626,7 @@ pub const MENU_MIN_W: f32 = 300.0;
 /// Widest any popover menu panel may be — the one shared cap ([`TableView::menu_panel_width`]).
 /// Content wider than this ellipsizes on screen and FAILS the per-menu localization tests, so a
 /// translation that needs more room is caught in `cargo test`, not on a customer's TV.
-// Fork Nuvio: source rows carry resolution/codec/HDR/audio/size/addon facts; let the panel hug
-// that longer detail line on demand without clipping it.
-pub const MENU_MAX_W: f32 = 800.0;
+pub const MENU_MAX_W: f32 = 650.0;
 const CHECK_W: f32 = 32.0; // leading check column
 const GAP: f32 = 16.0; // check→label gap
 /// The leading column every row's label stands past: the check column and its gap to the label.

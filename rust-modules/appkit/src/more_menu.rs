@@ -632,6 +632,10 @@ impl MoreMenuState {
         menu.step(Event::ReplaceRoot { slide: None }, &mut |p| { core.build(ps, p)
         });
         let mut st = MoreMenuState { core, menu };
+        // Fork Nuvio: match the initial page's width rule.
+        if matches!(st.menu.top(), Some(MorePage::Streams | MorePage::Addon(_))) {
+            st.menu.set_max_panel_w(crate::source_list::STREAM_MENU_MAX_W);
+        }
         // A page entry opens straight on that page, no slide. Quality (the failure screen's OK)
         // lands on the active rung: the viewer is fixing a bad decision, not browsing. A page that
         // is not offered (no ladder under Force Direct Play, no choice of speed) is the ordinary
@@ -658,7 +662,11 @@ impl MoreMenuState {
     /// no tabs to switch, leaves alone); the title band's key pops. The pages are built from the panel's own read-outs.
     pub fn step(&mut self, ps: &plx_media::route::PlaybackSession, ev: Event<'_, MoreRow>) -> Out<Action> {
         let core = &self.core;
-        self.menu.step(ev, &mut |p| core.build(ps, p))
+        let out = self.menu.step(ev, &mut |p| core.build(ps, p));
+        // Fork Nuvio: only the Streams pages may widen past the shared menu cap.
+        let wide = matches!(self.menu.top(), Some(MorePage::Streams | MorePage::Addon(_)));
+        self.menu.set_max_panel_w(if wide { crate::source_list::STREAM_MENU_MAX_W } else { plx_ui::table::MENU_MAX_W });
+        out
     }
 
     /// **The one menu component** this panel is: the form, the stack of pages, the card and its motion
