@@ -64,6 +64,7 @@ Fork behavior preserved through the clean merge:
 | upstream | local | subject | note |
 |---|---|---|---|
 | `282babf9a` | `this commit` | Home: the banner's Play and Info work after its shelf pages on (#1857) | clean 3-way apply; one hunk auto-merged into `app/content.rs` over the fork's surrounding content |
+| `a112e3d60` | `this commit` | Focus: a remembered card whose key changed still takes the focus back (#1852) | clean 3-way apply over the fork's screen and focus content |
 
 ## Known gate state
 
