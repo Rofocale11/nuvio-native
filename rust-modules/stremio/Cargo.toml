@@ -29,7 +29,7 @@ seedpipe-types = { path = "../../vendor/seedpipe/crates/types" }
 # table in nuvio.redb through this crate, never a second store file.
 plx_nuvio_store = { path = "../nuvio-store" }
 seedpipe-httpd = { path = "../../vendor/seedpipe/crates/httpd" }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "time", "sync"] }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1", default-features = false, features = ["alloc", "std"] }
 

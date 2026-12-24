@@ -371,7 +371,7 @@
       ".cargo/config": null,
       ".cargo/config.toml": "82f061c716740e16cfee63a74d87159e0e0dc253e1092b87c54190c603515b14"
     },
-    "lock_sha256": "fba8b06a14c2fa34fd761d0316031f8647ba8ce233dcc3295145639f41e6fc51",
+    "lock_sha256": "60c74e6d58dbe2ce2a545804accbcee15d9fdd2d99a65f583bdb24c4f712924e",
     "manifests": {
       "Cargo.toml": "a88472ac234ce9b39126525de4803bb477a4e57dc945f8d3e6cf1066656f9e25",
       "appkit/Cargo.toml": "5cc1214cba7746fe0f2d4cfa5047b599e0d5124abe7bdaebe210381021b88c4a",
@@ -401,7 +401,7 @@
       "session/Cargo.toml": "5b22f5c600e2eeef4d6d1a7568a4cf5ca0d4d402b3574fd705c4dab03b004381",
       "shell-sdl/Cargo.toml": "4aed9782cb2dd6cb8b99045e4f17d6104ef6f89560f102597a76adfea93c5f56",
       "storage/Cargo.toml": "4b8576b04a5877e95d084a49a16b30224c275ae29b4a192c40725ac819500150",
-      "stremio/Cargo.toml": "58277a6c07a928b8467a16879a3f0fd7a07264d16aa5377f48988458443195fc",
+      "stremio/Cargo.toml": "791dffaadf1012046927e5b3266c4117be1198ddd0173a7221082c00e4f68e3b",
       "telemetry/Cargo.toml": "6060d6073012bf11614f6fb80c04f7e9bbe6b2fad25551c45bda244b29d3bca6",
       "ui/Cargo.toml": "7375c6a73cb2558c7c0f62da7b0bd4beb2a5b78f5460ee35e93b1045c0e80eec"
     },

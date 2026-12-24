@@ -368,7 +368,7 @@ stated; election does not alter your rights under the other arms.
 | errno | 0.3.15 | MIT OR Apache-2.0 | 2014 Chris Wong |
 | fastrand | 2.5.0 | Apache-2.0 OR MIT | The `fastrand` authors |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | The image-rs Developers |
-| flate2 | 1.1.9 | MIT OR Apache-2.0 | 2014-2026 Alex Crichton |
+| flate2 | 1.1.11 | MIT OR Apache-2.0 | 2014-2026 Alex Crichton |
 | form_urlencoded | 1.2.3 | MIT OR Apache-2.0 | 2013-2016 The rust-url developers |
 | futures | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton |
 | futures-channel | 0.3.34 | MIT OR Apache-2.0 | 2016 Alex Crichton |
@@ -455,6 +455,7 @@ stated; election does not alter your rights under the other arms.
 | zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | 2023 The Fuchsia Authors |
 | zeroize | 1.9.0 | Apache-2.0 OR MIT | 2018-2026 The RustCrypto Project Developers |
 | zip | 9.2.2 | MIT | 2014 Mathijs van de Nes |
+| zlib-rs | 0.6.10 | Zlib | 2024 Trifecta Tech Foundation |
 | zune-core | 0.5.5 | MIT OR Apache-2.0 OR Zlib | The zune-image developers |
 | zune-jpeg | 0.5.17 | MIT OR Apache-2.0 OR Zlib | The zune-image developers |
 
@@ -491,7 +492,7 @@ stated; election does not alter your rights under the other arms.
 | slab | 0.4.12 | Copyright (c) 2019 Carl Lerche |
 | spin | 0.9.9 | Copyright (c) 2014 Mathijs van de Nes |
 | tap | 1.0.1 | Copyright (c) 2017 Elliot Linder |
-| tokio | 1.54.2 | Copyright (c) Tokio Contributors |
+| tokio | 1.55.0 | Copyright (c) Tokio Contributors |
 | tokio-stream | 0.1.19 | Copyright (c) Tokio Contributors |
 | tokio-util | 0.7.20 | Copyright (c) Tokio Contributors |
 | tower | 0.5.3 | Copyright (c) 2019 Tower Contributors |

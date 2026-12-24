@@ -805,6 +805,11 @@
      "copyright": "2014 Mathijs van de Nes"
     },
     {
+     "name": "zlib-rs",
+     "licence": "Zlib",
+     "copyright": "2024 Trifecta Tech Foundation"
+    },
+    {
      "name": "zune-core",
      "licence": "MIT OR Apache-2.0 OR Zlib",
      "copyright": "The zune-image developers"
