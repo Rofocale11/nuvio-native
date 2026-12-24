@@ -1494,13 +1494,7 @@ impl WatchState {
     // watch state is already durable per profile; the switch hold can paint the
     // incoming viewer's Continue Watching from it instead of waiting for the watch sink.
     pub fn in_progress_for(&self, profile: u32) -> Vec<(RatingKey, Watch, serde_json::Value)> {
-        let file = self.shared.store.as_deref()
-            .and_then(|s| {
-                s.get(plx_nuvio_store::Table::Watch, &watch_key(profile))
-                    .or_else(|| (profile == 1).then(|| s.get(plx_nuvio_store::Table::Watch, "state")).flatten())
-            })
-            .and_then(|b| serde_json::from_slice::<WatchFile>(&b).ok())
-            .unwrap_or_default();
+        let file = self.file_for_profile(profile);
         let mut v: Vec<_> = file
             .items
             .iter()
@@ -1509,6 +1503,18 @@ impl WatchState {
             .collect();
         v.sort_by_key(|(_, w, _)| -w.last_viewed_at);
         v
+    }
+
+    /// One profile's durable watch rows for `keys`, read without switching the active profile.
+    /// The profile-switch hold uses this to pick the incoming viewer's next episode before the
+    /// watch sink swaps `set_profile`.
+    pub fn watches_for(&self, profile: u32, keys: &[RatingKey]) -> std::collections::HashMap<RatingKey, Watch> {
+        let file = self.file_for_profile(profile);
+        keys.iter()
+            .filter_map(|key| {
+                file.items.get(&key.to_string()).cloned().map(|w| (*key, w))
+            })
+            .collect()
     }
 
     /// Recently finished rows (watched, no resume point left), newest first — the Continue
@@ -1520,14 +1526,21 @@ impl WatchState {
 
     /// [`recently_finished`](Self::recently_finished) for a profile being painted during a switch.
     pub fn recently_finished_for(&self, profile: u32) -> Vec<(RatingKey, Watch)> {
-        let file = self.shared.store.as_deref()
+        let file = self.file_for_profile(profile);
+        finished_items(&file.items)
+    }
+
+    /// One profile's durable watch row, read straight from the store. A missing or corrupt row
+    /// is an ordinary cache miss. Used by the switch-hold readers so they never touch the active
+    /// profile's in-memory state.
+    fn file_for_profile(&self, profile: u32) -> WatchFile {
+        self.shared.store.as_deref()
             .and_then(|s| {
                 s.get(plx_nuvio_store::Table::Watch, &watch_key(profile))
                     .or_else(|| (profile == 1).then(|| s.get(plx_nuvio_store::Table::Watch, "state")).flatten())
             })
             .and_then(|b| serde_json::from_slice::<WatchFile>(&b).ok())
-            .unwrap_or_default();
-        finished_items(&file.items)
+            .unwrap_or_default()
     }
 }
 

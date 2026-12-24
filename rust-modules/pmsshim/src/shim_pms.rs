@@ -11069,7 +11069,23 @@ impl Shim {
     /// already in memory, so this never waits on addons or TMDB; the client re-reads the chosen
     /// episode later for its `Media`/versions, so no stream slot is touched here either.
     fn on_deck_row(&self, show_rk: RatingKey, m: &Meta) -> Option<Value> {
-        let candidates: Vec<crate::shim_on_deck::Candidate<'_>> = episodes_of(m)
+        let candidates = self.on_deck_candidates(m);
+        let (season, ep, video) = crate::shim_on_deck::pick(&candidates, &self.watch_sync.watch)?;
+        Some(self.episode_row(show_rk, m, season, ep, video))
+    }
+
+    /// The on-deck choice for a profile whose watch state has not been seated yet (a switch hold):
+    /// read that profile's durable rows for this show's episodes without touching the active one.
+    fn on_deck_row_for_profile(&self, show_rk: RatingKey, m: &Meta, profile: u32) -> Option<Value> {
+        let candidates = self.on_deck_candidates(m);
+        let keys: Vec<RatingKey> = candidates.iter().map(|c| c.rating_key).collect();
+        let snapshot = self.watch_sync.watch.watches_for(profile, &keys);
+        let (season, ep, video) = crate::shim_on_deck::pick_from_snapshot(&candidates, &snapshot)?;
+        Some(self.episode_row(show_rk, m, season, ep, video))
+    }
+
+    fn on_deck_candidates<'a>(&self, m: &'a Meta) -> Vec<crate::shim_on_deck::Candidate<'a>> {
+        episodes_of(m)
             .into_iter()
             .map(|(season, episode, video)| crate::shim_on_deck::Candidate {
                 season,
@@ -11077,9 +11093,7 @@ impl Shim {
                 rating_key: self.episode_key(&m.id, &video.id),
                 video,
             })
-            .collect();
-        let (season, ep, video) = crate::shim_on_deck::pick(&candidates, &self.watch_sync.watch)?;
-        Some(self.episode_row(show_rk, m, season, ep, video))
+            .collect()
     }
 
     /// The series meta behind a season/episode ident, with the show's ratingKey.
@@ -11961,7 +11975,12 @@ impl Shim {
             }
             let Some(meta) = self.metas.get("series", &series) else { continue };
             let show_rk = self.keys.key_of(&Ident::Title { type_: "series".into(), id: series });
-            let Some(row) = self.on_deck_row(show_rk, &meta) else { continue };
+            let row = if hold.in_flight {
+                self.on_deck_row_for_profile(show_rk, &meta, hold.profile)
+            } else {
+                self.on_deck_row(show_rk, &meta)
+            };
+            let Some(row) = row else { continue };
             let Some(next_rk) = row["ratingKey"].as_str().and_then(|s| s.parse::<RatingKey>().ok()) else { continue };
             let next = Watch { last_viewed_at: w.last_viewed_at, ..Default::default() };
             in_progress.push((next_rk, next, row));
@@ -27858,6 +27877,138 @@ mod compatibility_surface_tests {
         assert_eq!(next["parentIndex"], 2);
         assert_eq!(next["index"], 4);
         assert!(rows.iter().all(|r| r["ratingKey"] != ep3.to_string()), "the finished episode is gone");
+    }
+
+    /// An in-progress episode still owns the show's Continue Watching card; the finished
+    /// predecessor must not add a second next-episode row for the same show.
+    #[test]
+    fn continue_watching_prefers_an_in_progress_episode_over_the_finished_predecessor() {
+        let _watch_rows = watch_rows_serial();
+        let shim = shim();
+        shim.metas.insert(
+            "series",
+            "show-progress",
+            Arc::new(Meta {
+                id: "show-progress".into(),
+                type_: "series".into(),
+                name: "Progress Show".into(),
+                videos: vec![
+                    Video { id: "show-progress:2:3".into(), title: Some("Third".into()), season: Some(2), episode: Some(3), ..Default::default() },
+                    Video { id: "show-progress:2:4".into(), title: Some("Fourth".into()), season: Some(2), episode: Some(4), ..Default::default() },
+                    Video { id: "show-progress:2:5".into(), title: Some("Fifth".into()), season: Some(2), episode: Some(5), ..Default::default() },
+                ],
+                ..Default::default()
+            }),
+        );
+        let ep3 = shim.episode_key("show-progress", "show-progress:2:3");
+        let ep4 = shim.episode_key("show-progress", "show-progress:2:4");
+        let ep5 = shim.episode_key("show-progress", "show-progress:2:5");
+        let _clean3 = Unwatch(Arc::clone(&shim), ep3);
+        let _clean4 = Unwatch(Arc::clone(&shim), ep4);
+        let _clean5 = Unwatch(Arc::clone(&shim), ep5);
+        shim.watch_sync.watch.progress(ep3, 950_000, 1_000_000, Some(json!({"ratingKey": ep3.to_string()})));
+        shim.watch_sync.watch.progress(ep4, 120_000, 1_000_000, Some(json!({
+            "ratingKey": ep4.to_string(), "index": 4, "parentIndex": 2,
+        })));
+        let rows = shim.continue_rows(None);
+        let matching: Vec<&Value> = rows
+            .iter()
+            .filter(|r| r["ratingKey"] == ep4.to_string() || r["ratingKey"] == ep5.to_string())
+            .collect();
+        assert_eq!(matching.len(), 1, "one card per show, never a finished-episode duplicate: {rows:?}");
+        assert_eq!(matching[0]["ratingKey"], ep4.to_string(), "the in-progress episode wins");
+        assert_eq!(matching[0]["index"], 4);
+        assert!(rows.iter().all(|r| r["ratingKey"] != ep3.to_string()), "the finished episode is gone");
+    }
+
+    /// Finishing the last episode leaves no next episode, so the show drops out of Continue
+    /// Watching instead of keeping a phantom card.
+    #[test]
+    fn continue_watching_drops_a_show_after_its_last_episode_finishes() {
+        let _watch_rows = watch_rows_serial();
+        let shim = shim();
+        shim.metas.insert(
+            "series",
+            "show-final",
+            Arc::new(Meta {
+                id: "show-final".into(),
+                type_: "series".into(),
+                name: "Final Show".into(),
+                videos: vec![
+                    Video { id: "show-final:1:1".into(), title: Some("Only".into()), season: Some(1), episode: Some(1), ..Default::default() },
+                ],
+                ..Default::default()
+            }),
+        );
+        let only = shim.episode_key("show-final", "show-final:1:1");
+        let _clean = Unwatch(Arc::clone(&shim), only);
+        shim.watch_sync.watch.progress(only, 950_000, 1_000_000, Some(json!({"ratingKey": only.to_string()})));
+        let rows = shim.continue_rows(None);
+        assert!(
+            rows.iter().all(|r| r["ratingKey"] != only.to_string()),
+            "the finished episode is gone: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|r| r["grandparentTitle"] != "Final Show" && r["title"] != "Only"),
+            "no next episode exists, so the show drops out: {rows:?}"
+        );
+    }
+
+    /// The incoming profile's finished history drives the promoted next-episode card while a
+    /// profile-switch hold is up, even though the watch state has not switched yet.
+    #[test]
+    fn continue_watching_hold_promotes_the_next_episode_from_the_incoming_profile() {
+        let _watch_rows = watch_rows_serial();
+        let store = temp_test_store();
+        let _ = store.remove(plx_nuvio_store::Table::Watch, "state:2");
+        let shim = Arc::new(Shim::new(Arc::new(CatalogBackend), Config {
+            store: Some(store.clone()),
+            ..Config::default()
+        }));
+        shim.metas.insert(
+            "series",
+            "show-hold",
+            Arc::new(Meta {
+                id: "show-hold".into(),
+                type_: "series".into(),
+                name: "Hold Show".into(),
+                videos: vec![
+                    Video { id: "show-hold:2:3".into(), title: Some("Third".into()), season: Some(2), episode: Some(3), ..Default::default() },
+                    Video { id: "show-hold:2:4".into(), title: Some("Fourth".into()), season: Some(2), episode: Some(4), ..Default::default() },
+                ],
+                ..Default::default()
+            }),
+        );
+        let ep3 = shim.episode_key("show-hold", "show-hold:2:3");
+        let ep4 = shim.episode_key("show-hold", "show-hold:2:4");
+        let k = ep3.to_string();
+        let file = json!({
+            "items": {
+                k.clone(): {
+                    "offset_ms": 0, "duration_ms": 600_000,
+                    "last_viewed_at": 1_700_000_100, "view_count": 1, "last_stream": null
+                }
+            },
+            "rows": { k: { "ratingKey": ep3.to_string(), "title": "Third", "type": "episode", "librarySectionID": 2 } },
+            "account_keys": {}
+        });
+        store.put(
+            plx_nuvio_store::Table::Watch,
+            "state:2",
+            &serde_json::to_vec(&file).unwrap(),
+        ).unwrap();
+
+        shim.invalidate_for_profile_switch("nuvio-profile-2");
+        assert!(shim.switching_profiles(), "premise: the incoming profile hold is up");
+        let rows = shim.continue_rows(None);
+        let next = rows
+            .iter()
+            .find(|r| r["ratingKey"] == ep4.to_string())
+            .unwrap_or_else(|| panic!("S2E4 should follow the incoming profile's finished S2E3: {rows:?}"));
+        assert_eq!(next["parentIndex"], 2);
+        assert_eq!(next["index"], 4);
+        assert!(rows.iter().all(|r| r["ratingKey"] != ep3.to_string()), "the finished episode is gone");
+        let _ = store.remove(plx_nuvio_store::Table::Watch, "state:2");
     }
 
     #[test]

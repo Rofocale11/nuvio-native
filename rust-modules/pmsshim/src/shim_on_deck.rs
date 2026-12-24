@@ -39,6 +39,27 @@ pub fn pick<'a>(candidates: &[Candidate<'a>], watch: &WatchState) -> Option<(u32
     }
     let all_keys: Vec<RatingKey> = candidates.iter().map(|c| c.rating_key).collect();
     let snapshot = watch.get_many(&all_keys);
+    pick_from_snapshot(candidates, &snapshot)
+}
+
+/// The same choice from an already-read snapshot of the candidates' watch rows. The
+/// profile-switch hold reads the incoming profile's durable rows without switching the active
+/// watch state first, and then delegates here so both paths pick the same episode.
+pub fn pick_from_snapshot<'a>(
+    candidates: &[Candidate<'a>],
+    snapshot: &std::collections::HashMap<RatingKey, Watch>,
+) -> Option<(u32, u32, &'a Video)> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut in_progress: Vec<&Candidate<'_>> = candidates
+        .iter()
+        .filter(|c| snapshot.get(&c.rating_key).is_some_and(|w| w.offset_ms > 0))
+        .collect();
+    in_progress.sort_by_key(|c| -snapshot.get(&c.rating_key).map_or(0, |w| w.last_viewed_at));
+    if let Some(c) = in_progress.first() {
+        return Some((c.season, c.episode, c.video));
+    }
     let watched = |rk: RatingKey| snapshot.get(&rk).is_some_and(|w: &Watch| w.view_count > 0);
     let last_watched = candidates.iter().rposition(|c| watched(c.rating_key))?;
     candidates
