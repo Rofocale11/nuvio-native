@@ -61,9 +61,9 @@ Fork behavior preserved through the clean merge:
 
 ## Cherry-picked upstream commits (post-merge)
 
-None recorded after this merge yet. The upstream range above arrived through merge commit
-`16ecebb4b`; subsequent individual picks, if any, must be added here in the same commit that adds
-them.
+| upstream | local | subject | note |
+|---|---|---|---|
+| `282babf9a` | `this commit` | Home: the banner's Play and Info work after its shelf pages on (#1857) | clean 3-way apply; one hunk auto-merged into `app/content.rs` over the fork's surrounding content |
 
 ## Known gate state
 
