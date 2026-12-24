@@ -40,15 +40,20 @@ pub struct Marquee {
     /// How long the run rests, left edge in the window, before it starts gliding — and again at
     /// the start of every loop.
     pub hold_ms: f32,
+    // Fork Nuvio: per-row glide speed so source-picker rows can scroll faster than ordinary rows.
+    pub speed: f32,
 }
 
 /// A focused tile's title: long enough to read the opening words of an ordinary title before it
 /// moves.
-pub const TITLE: Marquee = Marquee { hold_ms: 1000.0 };
+// Fork Nuvio: Marquee carries its own speed; TITLE keeps the upstream speed.
+pub const TITLE: Marquee = Marquee { hold_ms: 1000.0, speed: SPEED };
 /// A focused menu row's label. Longer than [`TITLE`]: a menu row is read while deciding, and its
 /// opening words (a release's title and year) are usually the part that tells two rows apart, so
 /// the run stays put for a couple of seconds before it scrolls to show the rest.
-pub const ROW: Marquee = Marquee { hold_ms: 2000.0 };
+pub const ROW: Marquee = Marquee { hold_ms: 2000.0, speed: SPEED };
+/// Fork Nuvio: a focused source-picker row starts gliding after 1 s and moves at 1.5x the ordinary row speed.
+pub const ROW_FAST: Marquee = Marquee { hold_ms: 1000.0, speed: SPEED * 1.5 };
 
 impl Marquee {
     /// The horizontal offset at `t_ms` since this run became (or stayed) focused, for a run
@@ -75,7 +80,8 @@ impl Marquee {
         if t < self.hold_ms {
             0.0
         } else {
-            ((t - self.hold_ms) / 1000.0 * SPEED).min(text_w + GAP)
+            // Fork Nuvio: use this marquee's speed.
+            ((t - self.hold_ms) / 1000.0 * self.speed).min(text_w + GAP)
         }
     }
 
@@ -94,13 +100,15 @@ impl Marquee {
             return false;
         }
         let t = t_ms.max(0.0) % self.period(cycle_w.max(text_w));
-        t >= self.hold_ms && (t - self.hold_ms) / 1000.0 * SPEED < text_w + GAP
+        // Fork Nuvio: use this marquee's speed.
+        t >= self.hold_ms && (t - self.hold_ms) / 1000.0 * self.speed < text_w + GAP
     }
 
     /// Move an overflowing line just far enough to reveal its end, then stop. Used by the
     /// paused player title; unlike a focused tile's marquee, this never loops or wraps.
     pub fn reveal_once(&self, t_ms: f32, text_w: f32, budget: f32) -> f32 {
-        ((t_ms - self.hold_ms).max(0.0) / 1000.0 * SPEED)
+        // Fork Nuvio: use this marquee's speed.
+        ((t_ms - self.hold_ms).max(0.0) / 1000.0 * self.speed)
             .min((text_w - budget).max(0.0))
     }
 
@@ -122,7 +130,8 @@ impl Marquee {
     /// One full cycle in ms — the rest beat plus the glide that carries the run and its [`GAP`]
     /// fully past. The ONE place the period is spelled.
     pub fn period(&self, text_w: f32) -> f32 {
-        self.hold_ms + (text_w + GAP) / SPEED * 1000.0
+        // Fork Nuvio: use this marquee's speed.
+        self.hold_ms + (text_w + GAP) / self.speed * 1000.0
     }
 
     /// Fold the `f64` clock onto one period BEFORE it becomes an `f32`. An `f32` of a six-day-old

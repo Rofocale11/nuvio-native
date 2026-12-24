@@ -7,6 +7,9 @@ use super::client::QueryBuilder;
 pub struct StreamChoice {
     pub index: usize,
     pub label: String,
+    /// The stream's file name when the addon or its text supplied one. Shown as the row's title;
+    /// `label` is the technical summary used as a fallback when no name is known.
+    pub filename: Option<String>,
     pub addon: Option<String>,
     pub name: Option<String>,
     pub description: Option<String>,

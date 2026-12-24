@@ -434,6 +434,7 @@ pub fn summary_json(idx: usize, c: &Classified) -> Value {
     json!({
         "index": idx,
         "label": c.info.label,
+        "filename": c.info.filename.clone().or_else(|| c.stream.behavior_hints.filename.clone()),
         "addon": c.stream.addon_name,
         "name": c.stream.name,
         "description": c.stream.description.clone().or_else(|| c.stream.title.clone()),

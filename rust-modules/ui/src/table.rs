@@ -221,6 +221,8 @@ pub struct Row {
     /// A **stepper** ([`Steps`], [`Row::stepper`]): LEFT and RIGHT step the read-out, and the focused row
     /// wears a chevron each side of it. `None` (every row that never asks) draws exactly as before.
     pub stepper: Option<Steps>,
+    // Fork Nuvio: per-row marquee timing; `None` uses the shared [`crate::marquee::ROW`].
+    pub marquee: Option<crate::marquee::Marquee>,
 }
 impl Row {
     pub fn new(label: impl Into<String>) -> Self {
@@ -248,7 +250,13 @@ impl Row {
             note_lines: std::cell::Cell::new(1),
             lead: None,
             stepper: None,
+            marquee: None,
         }
+    }
+    // Fork Nuvio: let a row opt into a faster focused-label glide.
+    pub fn marquee(mut self, marquee: crate::marquee::Marquee) -> Self {
+        self.marquee = Some(marquee);
+        self
     }
     /// Make this row a stepper ([`Row::stepper`]'s field): `back` / `fwd` say whether LEFT / RIGHT can still
     /// move its value (`false` at a range's end, where that chevron is drawn quieter).
@@ -618,7 +626,9 @@ pub const MENU_MIN_W: f32 = 300.0;
 /// Widest any popover menu panel may be — the one shared cap ([`TableView::menu_panel_width`]).
 /// Content wider than this ellipsizes on screen and FAILS the per-menu localization tests, so a
 /// translation that needs more room is caught in `cargo test`, not on a customer's TV.
-pub const MENU_MAX_W: f32 = 650.0;
+// Fork Nuvio: source rows carry resolution/codec/HDR/audio/size/addon facts; let the panel hug
+// that longer detail line on demand without clipping it.
+pub const MENU_MAX_W: f32 = 800.0;
 const CHECK_W: f32 = 32.0; // leading check column
 const GAP: f32 = 16.0; // check→label gap
 /// The leading column every row's label stands past: the check column and its gap to the label.
@@ -2423,7 +2433,8 @@ impl TableView {
             let (msz, mbold) = if two_line { (tsz, tbold) } else { (lsz, lbold) };
             let full_w = if focused { measure.width_str(&row.label, msz, mbold != 0) } else { 0.0 };
             if focused && full_w > text_w {
-                let m = crate::marquee::ROW;
+                // Fork Nuvio: respect a row's marquee override.
+                let m = row.marquee.unwrap_or(crate::marquee::ROW);
                 let t_ms = m.phase(ROW_MARQUEE.with(|c| c.read(&row.label)), full_w, text_w);
                 m.report(t_ms, full_w, text_w);
                 let off = m.x(t_ms, full_w, text_w);

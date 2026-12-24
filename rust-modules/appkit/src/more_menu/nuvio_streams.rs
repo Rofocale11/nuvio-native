@@ -323,6 +323,26 @@ mod tests {
         assert!(!table.table.row_mut(i).unwrap().detail.contains('\u{25b2}'));
     }
 
+    /// A stream row shows the addon's full file name as its title (the technical label is only
+    /// the fallback), keeps the seeder/codec/size facts on its detail line, and glides faster than
+    /// an ordinary menu row.
+    #[test]
+    fn a_stream_row_titles_the_file_name_and_keeps_its_facts() {
+        let mut stream = choice(1, "1080p AVC AAC", "Torrentio", Some(50));
+        stream.filename = Some("Some.Movie.2024.1080p.WEB-DL.mkv".into());
+        stream.height = Some(1080);
+        stream.hdr = "sdr".into();
+        stream.video_codec = Some("h264".into());
+        stream.audio_codec = Some("aac".into());
+        stream.size_bytes = Some(2_500_000_000);
+        let row = source_list::stream_row_with(&stream, true);
+        assert_eq!(row.label, "Some.Movie.2024.1080p.WEB-DL.mkv");
+        assert_eq!(row.detail, "\u{25b2} 50 · 1080P · H264 · SDR · AAC · 2.5GB · Torrentio");
+        assert_eq!(row.marquee, Some(plx_ui::marquee::ROW_FAST));
+        let without_name = source_list::stream_row_with(&choice(2, "720p", "Sootio", None), false);
+        assert_eq!(without_name.label, "720p");
+    }
+
     /// A partial answer is polled; a refusal ends the polling; a re-rank bumps the revision so the
     /// upstream form rebuilds instead of showing stale rows.
     #[test]

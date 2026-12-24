@@ -14,12 +14,10 @@ pub fn stream_row(choice: &plx_plex::plex::nuvio::StreamChoice) -> Row {
 }
 
 /// The seeder count as one fact line — `▲ 123` — or `None` when there is nothing to say.
-///
-/// Torrentio prints `👤 123`, but the shipped font subset carries no emoji, so the count takes
-/// the covered mark that means peers — the triangle a torrent client puts beside its seeds.
 /// Shared with the in-player Source page so the two pickers cannot drift on the one fact a P2P
 /// stream must state.
 pub fn seeders_fact(seeders: Option<u32>) -> Option<String> {
+    // Fork Nuvio: keep the solid base-font triangle; emoji silhouettes are outline-only here.
     seeders.filter(|n| *n > 0).map(|n| format!("\u{25b2} {n}"))
 }
 
@@ -32,16 +30,25 @@ pub fn stream_row_with(choice: &plx_plex::plex::nuvio::StreamChoice, addon: bool
     if let Some(fact) = seeders_fact(choice.seeders) {
         facts.push(fact);
     }
+    // Fork Nuvio: resolution leads the facts, and the technical facts stay all-caps.
+    if let Some(height) = choice.height { facts.push(format!("{height}P")); }
     if let Some(codec) = &choice.video_codec { facts.push(codec.to_uppercase()); }
-    if choice.hdr.contains("DolbyVision") { facts.push("Dolby Vision".into()); }
-    else if choice.hdr != "None" && !choice.hdr.is_empty() { facts.push(choice.hdr.clone()); }
+    if choice.hdr.contains("DolbyVision") { facts.push("DV".into()); }
+    else if choice.hdr != "None" && !choice.hdr.is_empty() { facts.push(choice.hdr.to_uppercase()); }
     if let Some(codec) = &choice.audio_codec { facts.push(codec.to_uppercase()); }
-    if let Some(size) = choice.size_bytes { facts.push(format!("{:.1} GB", size as f64 / 1_000_000_000.0)); }
-    if let Some(rate) = choice.bitrate_kbps { facts.push(format!("{:.1} Mbps", rate as f64 / 1000.0)); }
+    if let Some(size) = choice.size_bytes {
+        facts.push(format!("{:.1}GB", size as f64 / 1_000_000_000.0));
+    } else if let Some(rate) = choice.bitrate_kbps {
+        // Size is the more useful one-number summary; show bitrate only when size is unknown.
+        facts.push(format!("{:.1}MBPS", rate as f64 / 1000.0));
+    }
     if addon {
         if let Some(addon) = &choice.addon { facts.push(addon.clone()); }
     }
-    Row::new(&choice.label).server_label().detail(facts.join(" · ")).server_detail()
+    // Fork Nuvio: the full file name is the row's title, since that is what tells two releases
+    // of the same title apart; the technical label remains the fallback when no file name exists.
+    let title = choice.filename.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&choice.label);
+    Row::new(title).server_label().detail(facts.join(" · ")).server_detail().marquee(plx_ui::marquee::ROW_FAST)
 }
 
 /// A stream's addon, as the picker groups by it: the shim's `addon_name`, or the fallback word
