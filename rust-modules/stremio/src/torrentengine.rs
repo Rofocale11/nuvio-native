@@ -372,6 +372,26 @@ impl MetaStore for EngineStore {
             .map_err(store_err)
     }
 
+    fn get_values(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        Ok(keys
+            .iter()
+            .map(|key| {
+                self.store
+                    .get(plx_nuvio_store::Table::TorrentEngine, &format!("kv:{key}"))
+            })
+            .collect())
+    }
+
+    fn put_values(&self, values: &[(&str, &[u8])]) -> Result<(), StoreError> {
+        let rows: Vec<(String, Vec<u8>)> = values
+            .iter()
+            .map(|(key, value)| (format!("kv:{key}"), value.to_vec()))
+            .collect();
+        self.store
+            .put_many(plx_nuvio_store::Table::TorrentEngine, &rows, &[])
+            .map_err(store_err)
+    }
+
     fn get_value(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self.store.get(plx_nuvio_store::Table::TorrentEngine, &format!("kv:{key}")))
     }

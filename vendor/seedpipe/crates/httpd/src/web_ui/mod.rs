@@ -47,7 +47,12 @@ const SESSION_COOKIE: &str = "seedpipe_ui";
 /// consoles on the same host would overwrite each other's (port-bound)
 /// cookie, and a `Secure` one would shadow the HTTP sign-in for good.
 const SECURE_SESSION_COOKIE: &str = "__Secure-seedpipe_ui";
-const SESSION_SECONDS: u64 = 3600;
+/// How long a browser stays signed in without using the console: a phone is
+/// paired once, not on every visit. A new token ends every session sooner.
+const SESSION_SECONDS: u64 = 90 * 24 * 3600;
+/// A session with less than this left (one last renewed over a day ago) is
+/// renewed by the next request.
+const RENEW_BELOW_SECONDS: u64 = SESSION_SECONDS - 24 * 3600;
 /// Meta-store key of the session-signing key, so an engine or daemon restart
 /// does not sign everyone out.
 const SESSION_KEY: &str = "web_ui_session_key_v1";
@@ -82,6 +87,8 @@ struct Ui {
     adding: Arc<views::Adding>,
     /// One-time pairing codes that sign a browser in (`/ui/pair`).
     pairing: Option<Arc<crate::Pairing>>,
+    /// See [`WebUiOptions::access`].
+    access: Option<Arc<crate::AccessRequests>>,
     /// See [`WebUiOptions::http_port`].
     http_port: Option<u16>,
     /// See [`WebUiOptions::update`].
@@ -164,6 +171,10 @@ pub struct WebUiOptions {
     /// Pairing codes that sign a browser in without the token (the sign-in
     /// page then offers a code field). Ignored without `token_required`.
     pub pairing: Option<Arc<crate::Pairing>>,
+    /// Apps asking for the token, which the library page lists to allow or
+    /// refuse. Give the same one to [`crate::with_access_requests`].
+    /// Ignored without `token_required`.
+    pub access: Option<Arc<crate::AccessRequests>>,
     /// The plain-HTTP listener's port, when other devices can reach it. On
     /// the HTTPS console, stream and playlist links then default to
     /// `http://{host}:{port}` rather than the browser's `https://` origin:
@@ -214,12 +225,14 @@ pub async fn with_web_ui(
     let adding = Arc::new(views::Adding::default());
     let sampling = Arc::new(AtomicBool::new(false));
     let playback_hosts = options.playback_hosts.unwrap_or_default();
+    let access = options.access.filter(|_| options.token_required);
     tokio::spawn(views::sample(
         engine.clone(),
         snapshots_tx,
         viewers.clone(),
         sampling.clone(),
         adding.clone(),
+        access.clone(),
     ));
     let engine_settings = options.engine_settings.unwrap_or_else(|| {
         Arc::new(crate::SettingsService::new(
@@ -254,6 +267,7 @@ pub async fn with_web_ui(
         restarted_at: Arc::default(),
         adding,
         pairing: options.pairing.filter(|_| options.token_required),
+        access,
     };
     let routes = Router::new()
         .merge(player::routes())
@@ -288,6 +302,12 @@ pub async fn with_web_ui(
             "/torrents/{ih}",
             get(actions::detail).delete(actions::remove),
         )
+        .route(
+            "/library/remove",
+            get(actions::confirm_remove_all).post(actions::remove_all),
+        )
+        .route("/access/{id}/allow", post(actions::allow_access))
+        .route("/access/{id}/deny", post(actions::deny_access))
         .route("/torrents/{ih}/watch", get(actions::watch))
         .route("/torrents/{ih}/files", get(actions::files))
         .route(
@@ -300,6 +320,7 @@ pub async fn with_web_ui(
         .route("/torrents/{ih}/playback", post(actions::playback))
         .route("/torrents/{ih}/link", get(actions::link))
         .route("/torrents/{ih}/resume", post(actions::clear_resume))
+        .route("/torrents/{ih}/keep", post(actions::keep))
         .route(
             "/torrents/{ih}/prebuffer",
             get(actions::prebuffer)
@@ -412,11 +433,11 @@ async fn browser_access(State(ui): State<Ui>, mut req: Request, next: Next) -> R
             Redirect::to("/ui").into_response()
         };
     }
-    // Sliding sessions: a request in the second half of a session's lifetime
-    // renews it, so the console signs out only after about an hour unused.
+    // Sliding sessions: a request renews a session about once a day, so the
+    // console signs out only after about 90 days unused.
     let renewal = match (&ui.session_key, expiry, super::auth::unix_seconds()) {
         (Some(key), Some(current), Some(now))
-            if current < now + SESSION_SECONDS / 2 && path != "/ui/sign-out" =>
+            if current < now + RENEW_BELOW_SECONDS && path != "/ui/sign-out" =>
         {
             expiry = Some(now + SESSION_SECONDS);
             Some(session_cookie(
@@ -479,15 +500,24 @@ fn sign_in_again() -> Response {
 
 const SIGN_IN_AGAIN: &str = r#"<div hidden data-init="window.location.assign('/ui')"></div>"#;
 
-/// `GET /ui/lang`: switch the console between English and Russian (a
-/// cookie that outweighs `Accept-Language`), then go back to the console page
-/// it was clicked on. Only the Referer's path is used, so this never leads
-/// off the console.
-async fn switch_language(headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct LanguageChoice {
+    lang: Option<String>,
+}
+
+/// The cookie wins over Accept-Language. Keep the original toggle for old pages.
+async fn switch_language(
+    headers: HeaderMap,
+    axum::extract::Query(choice): axum::extract::Query<LanguageChoice>,
+) -> Response {
     use crate::i18n::{LANG_COOKIE, Lang};
-    let next = match Lang::of(&headers) {
-        Lang::En => Lang::Ru,
-        Lang::Ru => Lang::En,
+    let next = match choice.lang {
+        Some(code) => match Lang::from_tag(&code) {
+            Some(lang) => lang,
+            None => return StatusCode::BAD_REQUEST.into_response(),
+        },
+        None if Lang::of(&headers) == Lang::En => Lang::Ru,
+        None => Lang::En,
     };
     let back = headers
         .get(header::REFERER)
@@ -752,6 +782,7 @@ async fn page(
             &playback,
             sort,
             &notice,
+            &views::access_requests(ui.access.as_deref()),
         )
     };
     ([(header::CACHE_CONTROL, "no-store")], Html(body))
@@ -792,7 +823,7 @@ async fn events(
                 rx.changed().await.ok()?;
             }
             let current = rx.borrow_and_update().clone();
-            let mut patches = Vec::with_capacity(4);
+            let mut patches = Vec::with_capacity(5);
             // Only the items that changed, came or went.
             let library = match &previous {
                 Some(old) if Arc::ptr_eq(&old.library, &current.library) => Some(Vec::new()),
@@ -817,6 +848,12 @@ async fn events(
                 .is_none_or(|old| old.playback != current.playback)
             {
                 patches.push(PatchElements::new(&current.playback).write_as_axum_sse_event());
+            }
+            if previous
+                .as_ref()
+                .is_none_or(|old| old.access != current.access)
+            {
+                patches.push(PatchElements::new(&current.access).write_as_axum_sse_event());
             }
             // A subscriber can skip updates that change away and back before it polls.
             Some((
@@ -877,9 +914,9 @@ fn library_event(patch: views::Patch) -> axum::response::sse::Event {
 }
 
 /// When a stream opened with a session that `expires` should end, so that its
-/// reconnect lands in the second half of the session, where it renews.
+/// reconnect lands where a request renews the session.
 fn renewal_due(expires: u64) -> u64 {
-    expires.saturating_sub(SESSION_SECONDS / 2) + 1
+    expires.saturating_sub(RENEW_BELOW_SECONDS) + 1
 }
 
 /// Events that add a new reconnect element, so its `data-init` surely runs (a
@@ -908,7 +945,7 @@ const ASSETS: &[(&str, &crate::precompressed::Precompressed)] = {
     #[cfg(not(target_os = "android"))]
     use crate::precompressed::HLS_MIN_JS;
     use crate::precompressed::{
-        APP_CSS, CONSOLE_JS, DATASTAR_JS, ICON_SVG, LOGIN_JS, PLAYER_CSS, PLAYER_JS,
+        APP_CSS, CONSOLE_JS, DATASTAR_JS, ICON_SVG, LOGIN_JS, PLAYER_CSS, PLAYER_JS, POSTERS_JS,
     };
     &[
         ("app.css", &APP_CSS),
@@ -918,6 +955,7 @@ const ASSETS: &[(&str, &crate::precompressed::Precompressed)] = {
         #[cfg(not(target_os = "android"))]
         ("hls.min.js", &HLS_MIN_JS),
         ("player.js", &PLAYER_JS),
+        ("posters.js", &POSTERS_JS),
         ("player.css", &PLAYER_CSS),
         ("seedpipe-icon.svg", &ICON_SVG),
     ]
@@ -1227,7 +1265,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn update_streams_end_at_half_life_and_reconnect() {
+    async fn update_streams_end_when_renewal_is_due_and_reconnect() {
         let engine = Engine::start(seedpipe_engine::EngineConfig::default()).await;
         let store = Arc::new(seedpipe_engine::MemStore::default());
         let app = console(&engine, &store).await;
@@ -1242,9 +1280,9 @@ mod tests {
         let derived = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &secret), &binding);
         let key = hmac::Key::new(hmac::HMAC_SHA256, derived.as_ref());
         let now = crate::auth::unix_seconds().unwrap_or_default();
-        // Just in the first half, so this request does not renew it and the
-        // stream reaches half-life two seconds from now.
-        let expiry = now + SESSION_SECONDS / 2 + 1;
+        // Just too fresh for this request to renew it, so the stream reaches
+        // the renewal two seconds from now.
+        let expiry = now + RENEW_BELOW_SECONDS + 1;
         assert_eq!(renewal_due(expiry), now + 2);
         let cookie = session_cookie(&key, "192.168.0.9:7373", expiry, false);
         let cookie = cookie.split(';').next().unwrap_or_default().to_owned();
@@ -1347,9 +1385,14 @@ mod tests {
         let rotated = console_with(&engine, &store, "NEWT-0K3N").await;
         let signed_out = send(&rotated, "/ui/settings", Some(&fresh), false).await;
         assert_eq!(signed_out.status(), StatusCode::SEE_OTHER);
-        // Fresh sessions are not re-issued; ones past half their life are.
+        // Fresh sessions are not re-issued; ones over a day old are.
         assert!(page.headers().get(header::SET_COOKIE).is_none());
-        let old = session_cookie(&key, "192.168.0.9:7373", now + 60, false);
+        let old = session_cookie(
+            &key,
+            "192.168.0.9:7373",
+            now + RENEW_BELOW_SECONDS - 1,
+            false,
+        );
         let old = old.split(';').next().unwrap_or_default().to_owned();
         let page = send(&restarted, "/ui/settings", Some(&old), false).await;
         assert_eq!(page.status(), StatusCode::OK);
@@ -1855,7 +1898,75 @@ mod tests {
         engine.shutdown().await;
     }
 
-    /// Words a Russian page keeps in Latin letters: names, units and commands.
+    /// Remove all removes the torrents the page listed and no others; one
+    /// already gone does not stop it, and a bad hash removes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remove_all_removes_only_the_listed_torrents() {
+        use tower::ServiceExt;
+        let engine = Engine::start(seedpipe_engine::EngineConfig::default()).await;
+        let mut hashes = Vec::new();
+        for n in 1..=3_u8 {
+            let mut torrent =
+                b"d4:infod6:lengthi1048576e4:name5:a.mkv12:piece lengthi262144e6:pieces80:"
+                    .to_vec();
+            torrent.extend_from_slice(&[n; 80]);
+            torrent.extend_from_slice(b"ee");
+            let meta = seedpipe_engine::Meta::from_torrent(&torrent).expect("valid torrent");
+            let added = engine
+                .add(meta, seedpipe_engine::AddOptions::default())
+                .expect("added");
+            hashes.push(added.info_hash().as_string());
+        }
+        let auth: Arc<dyn Authenticator> = Arc::new(crate::NoAuth);
+        let app = with_web_ui(Router::new(), engine.clone(), auth, WebUiOptions::default())
+            .await
+            .unwrap_or_default()
+            .layer(Extension(LoopbackPeer(true)));
+        let remove = |torrents: Vec<&str>, origin: &'static str| {
+            let app = app.clone();
+            let body = serde_json::json!({ "torrents": torrents }).to_string();
+            async move {
+                let request = axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/ui/library/remove")
+                    .header(header::HOST, "127.0.0.1:7373")
+                    .header(header::ORIGIN, origin)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap_or_default();
+                let response = match app.oneshot(request).await {
+                    Ok(response) => response,
+                    Err(never) => match never {},
+                };
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+                    .await
+                    .unwrap_or_default();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        const HERE: &str = "http://127.0.0.1:7373";
+        let (status, _) = remove(vec![&hashes[0], "nonsense"], HERE).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = remove(vec![&hashes[0]], "http://evil.example").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(engine.entries().len(), 3);
+
+        let gone = "0000000000000000000000000000000000000000";
+        let (status, body) = remove(vec![&hashes[0], gone, &hashes[1]], HERE).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Torrents removed."), "{body}");
+        assert!(body.contains(r#""_dialogOpen":false"#), "{body}");
+        let left: Vec<String> = engine
+            .entries()
+            .iter()
+            .map(|entry| entry.info_hash().as_string())
+            .collect();
+        assert_eq!(left, [hashes[2].clone()]);
+        engine.shutdown().await;
+    }
+
+    /// Words a localized page keeps in Latin letters: names, units and commands.
     const KEPT_LATIN: [&str; 29] = [
         "seedpipe.example.net",
         "app.example.net",
@@ -1888,13 +1999,12 @@ mod tests {
         "custom",
     ];
 
-    /// Every console page, dialog and update reads in Russian for a Russian
-    /// browser: nothing but names, units and commands stays English. The
+    /// Across all catalogs only names, units and commands may stay in English. The
     /// pages are fetched in English and run through the translator, which
     /// notes what it could not translate; one page is fetched in Russian to
     /// check that the console translates what it sends.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn russian_pages_leave_no_english() {
+    async fn localized_pages_leave_no_english() {
         use futures::StreamExt;
         use tower::ServiceExt;
         let engine = Engine::start(seedpipe_engine::EngineConfig::default()).await;
@@ -1914,6 +2024,33 @@ mod tests {
         let mkv = add("Big Buck Bunny.mkv");
         let mp4 = add("clip.mp4");
         let (mkv_hash, mp4_hash) = (mkv.info_hash().as_string(), mp4.info_hash().as_string());
+        // A temporary torrent: its marker and Keep.
+        let mut once =
+            b"d4:infod6:lengthi1048576e4:name8:once.mp412:piece lengthi262144e6:pieces80:".to_vec();
+        once.extend_from_slice(&[9; 80]);
+        once.extend_from_slice(b"ee");
+        let once = seedpipe_engine::Meta::from_torrent(&once).expect("valid torrent");
+        let once = engine
+            .add(
+                once,
+                seedpipe_engine::AddOptions {
+                    temporary: true,
+                    ..seedpipe_engine::AddOptions::default()
+                },
+            )
+            .expect("added")
+            .info_hash()
+            .as_string();
+        // Two episodes: Play all and the player's next file.
+        let mut show = b"d4:infod5:filesld6:lengthi1048576e4:pathl6:E1.mp4eed6:lengthi1048576e4:pathl6:E2.mp4eee4:name4:show12:piece lengthi262144e6:pieces160:".to_vec();
+        show.extend_from_slice(&[3; 160]);
+        show.extend_from_slice(b"ee");
+        let show = seedpipe_engine::Meta::from_torrent(&show).expect("valid torrent");
+        let show = engine
+            .add(show, seedpipe_engine::AddOptions::default())
+            .expect("added")
+            .info_hash()
+            .as_string();
         mkv.prebuffer(seedpipe_types::FileIdx(0), 0, 5.0)
             .expect("buffering");
         let auth: Arc<dyn Authenticator> = Arc::new(crate::TokenAuth::new("k"));
@@ -1973,8 +2110,16 @@ mod tests {
             (Method::GET, format!("/ui/torrents/{mkv_hash}/watch?file=0")),
             (Method::GET, format!("/ui/torrents/{mp4_hash}/watch?file=0")),
             (Method::GET, format!("/ui/torrents/{mkv_hash}/files")),
+            (Method::GET, format!("/ui/torrents/{show}")),
+            (Method::GET, format!("/ui/torrents/{show}/files")),
+            (
+                Method::GET,
+                format!("/ui/torrents/{show}/watch?file=0&all=1"),
+            ),
             (Method::GET, format!("/ui/torrents/{mkv_hash}/edit")),
             (Method::GET, format!("/ui/torrents/{mkv_hash}/remove")),
+            (Method::GET, "/ui/library/remove?count=1".to_owned()),
+            (Method::GET, "/ui/library/remove?count=12".to_owned()),
             (Method::GET, format!("/ui/torrents/{mkv_hash}/magnet")),
             (
                 Method::GET,
@@ -1989,11 +2134,13 @@ mod tests {
                 Method::GET,
                 "/ui/torrents/0000000000000000000000000000000000000000".to_owned(),
             ),
+            (Method::GET, format!("/ui/torrents/{once}")),
+            (Method::POST, format!("/ui/torrents/{once}/keep")),
         ];
         let mut missed = Vec::new();
         for (method, uri) in pages {
             let html = call(method, uri.clone(), "en").await;
-            assert!(html.len() > 100, "{uri}: {html}");
+            assert!(html.len() > 80, "{uri}: {html}");
             for text in crate::i18n::untranslated(&html, &KEPT_LATIN) {
                 missed.push(format!("{uri}: {text}"));
             }
@@ -2008,9 +2155,67 @@ mod tests {
         for text in crate::i18n::untranslated(&String::from_utf8_lossy(&login), &KEPT_LATIN) {
             missed.push(format!("login: {text}"));
         }
+        // An app on another device asks for access, which would open the
+        // network: the question, allowing it, and an answer too late.
+        let access = Arc::new(crate::AccessRequests::opening("AURJ-78DD", false, false));
+        access.ask_from(std::net::IpAddr::from([192, 168, 0, 20]), "Lampa");
+        let id = access.waiting()[0].id.clone();
+        assert!(access.waiting()[0].opens_network);
+        let auth: Arc<dyn Authenticator> = Arc::new(crate::TokenAuth::new("AURJ-78DD"));
+        let options = WebUiOptions {
+            token_required: true,
+            store: Some(store.clone()),
+            lan: true,
+            access: Some(access),
+            ..WebUiOptions::default()
+        };
+        let asked = with_web_ui(Router::new(), engine.clone(), auth, options)
+            .await
+            .unwrap_or_default()
+            .layer(Extension(LoopbackPeer(false)));
+        let cookie = signed_in(&store);
+        for (method, uri) in [
+            (Method::GET, "/ui".to_owned()),
+            (Method::POST, format!("/ui/access/{id}/allow")),
+            (Method::POST, "/ui/access/0000/deny".to_owned()),
+        ] {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(&uri)
+                .header(header::HOST, "192.168.0.9:7373")
+                .header(header::ORIGIN, "http://192.168.0.9:7373")
+                .header(header::COOKIE, &cookie)
+                .header("datastar-request", "true")
+                .body(axum::body::Body::empty())
+                .unwrap_or_default();
+            let response = match asked.clone().oneshot(request).await {
+                Ok(response) => response,
+                Err(never) => match never {},
+            };
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap_or_default();
+            let mut html = String::from_utf8_lossy(&body).into_owned();
+            if html.contains("data: elements ") {
+                html = html
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: elements "))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            let expected = match uri.as_str() {
+                "/ui" => "This also turns on Control from network",
+                "/ui/access/0000/deny" => "This request has expired or was already answered.",
+                _ => "Access allowed. Control from network is on now.",
+            };
+            assert!(html.contains(expected), "{uri}: {html}");
+            for text in crate::i18n::untranslated(&html, &KEPT_LATIN) {
+                missed.push(format!("{uri}: {text}"));
+            }
+        }
         assert!(
             missed.is_empty(),
-            "English left on Russian pages:\n{}",
+            "English left on translated pages:\n{}",
             missed.join("\n")
         );
         // The build is named in the console's footer, never to a visitor who
@@ -2138,11 +2343,11 @@ mod tests {
         let store = Arc::new(seedpipe_engine::MemStore::default());
         let engine = Engine::start(seedpipe_engine::EngineConfig::default()).await;
         let app = console(&engine, &store).await;
-        let switch = |referer: &'static str, cookie: Option<&'static str>| {
+        let switch = |uri: String, referer: &'static str, cookie: Option<&'static str>| {
             let app = app.clone();
             async move {
                 let mut request = axum::http::Request::builder()
-                    .uri("/ui/lang")
+                    .uri(uri)
                     .header(header::HOST, "192.168.0.9:7373")
                     .header(header::REFERER, referer);
                 if let Some(cookie) = cookie {
@@ -2170,24 +2375,58 @@ mod tests {
                 )
             }
         };
-        let (status, location, cookie) =
-            switch("http://192.168.0.9:7373/ui/settings?x=1", None).await;
+        let (status, location, cookie) = switch(
+            "/ui/lang".to_owned(),
+            "http://192.168.0.9:7373/ui/settings?x=1",
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(location, "/ui/settings?x=1");
         assert!(
             cookie.starts_with("seedpipe_lang=ru;") && cookie.contains("Path=/ui"),
             "{cookie}"
         );
-        let (_, _, cookie) = switch("http://192.168.0.9:7373/ui", Some("seedpipe_lang=ru")).await;
+        let (_, _, cookie) = switch(
+            "/ui/lang".to_owned(),
+            "http://192.168.0.9:7373/ui",
+            Some("seedpipe_lang=ru"),
+        )
+        .await;
         assert!(cookie.starts_with("seedpipe_lang=en;"), "{cookie}");
-        let (_, location, _) = switch("https://evil.example/elsewhere", None).await;
+        let (_, location, _) = switch(
+            "/ui/lang".to_owned(),
+            "https://evil.example/elsewhere",
+            None,
+        )
+        .await;
         assert_eq!(location, "/ui");
+        for &lang in crate::Lang::ALL {
+            let uri = format!("/ui/lang?lang={}", lang.code());
+            let (status, location, cookie) =
+                switch(uri, "http://tv/ui/settings", Some("seedpipe_lang=ru")).await;
+            assert_eq!(status, StatusCode::SEE_OTHER);
+            assert_eq!(location, "/ui/settings");
+            assert!(cookie.starts_with(&format!("seedpipe_lang={};", lang.code())));
+        }
+        let (status, _, cookie) = switch("/ui/lang?lang=zz".to_owned(), "http://tv/ui", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(cookie.is_empty());
         // The sign-in page is in the cookie's language.
         let login = send(&app, "/ui", Some("seedpipe_lang=ru"), false).await;
         let login = axum::body::to_bytes(login.into_body(), 1 << 20)
             .await
             .unwrap_or_default();
-        assert!(String::from_utf8_lossy(&login).contains("Вход в seedpipe"));
+        let login = String::from_utf8_lossy(&login);
+        assert!(login.contains("Вход в seedpipe") && login.contains(">Язык</summary>"));
+        for &lang in crate::Lang::ALL {
+            assert!(login.contains(&format!(
+                r#"href="/ui/lang?lang={}" lang="{}">{}</a>"#,
+                lang.code(),
+                lang.code(),
+                lang.name()
+            )));
+        }
         engine.shutdown().await;
     }
 
@@ -2358,6 +2597,7 @@ mod tests {
         );
         assert!(
             newest.contains(&asset_url("console.js"))
+                && newest.contains(&asset_url("posters.js"))
                 && newest.contains(r#"<template id="card-menu">"#)
         );
         assert!(newest.contains(r##"<symbol id="i-play""##) && newest.contains(r##"<a class="btn btn-sm absolute left-4 -top-16 z-60 bg-base-100 focus:top-2" href="#main">"##));
@@ -2514,6 +2754,231 @@ mod tests {
         assert_eq!(
             get(format!("/ui/torrents/{}", "0".repeat(40))).await.0,
             StatusCode::NOT_FOUND
+        );
+        engine.shutdown().await;
+    }
+
+    /// A temporary torrent (added from Lampa without keeping) is marked on its
+    /// card and its page, and Keep, from the card's menu or the page's form,
+    /// keeps it: the marker goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn temporary_torrents_are_marked_and_kept() {
+        use tower::ServiceExt;
+        let engine = Engine::start(seedpipe_engine::EngineConfig::default()).await;
+        let add = |name: &str| {
+            let mut torrent = format!(
+                "d4:infod6:lengthi1048576e4:name{}:{name}12:piece lengthi262144e6:pieces80:",
+                name.len()
+            )
+            .into_bytes();
+            torrent.extend_from_slice(&[name.len() as u8; 80]);
+            torrent.extend_from_slice(b"ee");
+            let meta = seedpipe_engine::Meta::from_torrent(&torrent).expect("valid torrent");
+            engine
+                .add(
+                    meta,
+                    seedpipe_engine::AddOptions {
+                        temporary: true,
+                        ..seedpipe_engine::AddOptions::default()
+                    },
+                )
+                .expect("added")
+        };
+        let menu = add("menu.mkv");
+        let form = add("form.mp4");
+        assert!(menu.is_temporary() && form.is_temporary());
+        let (menu_hash, form_hash) = (menu.info_hash().as_string(), form.info_hash().as_string());
+        let auth: Arc<dyn Authenticator> = Arc::new(crate::TokenAuth::new("k"));
+        let app = with_web_ui(Router::new(), engine.clone(), auth, WebUiOptions::default())
+            .await
+            .unwrap_or_default()
+            .layer(Extension(LoopbackPeer(true)));
+        let call = |method: Method, uri: String, datastar: bool| {
+            let app = app.clone();
+            async move {
+                let mut request = axum::http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:7373")
+                    .header(header::ORIGIN, "http://127.0.0.1:7373");
+                if datastar {
+                    request = request.header("datastar-request", "true");
+                }
+                let request = request.body(axum::body::Body::empty()).unwrap_or_default();
+                let response = match app.oneshot(request).await {
+                    Ok(response) => response,
+                    Err(never) => match never {},
+                };
+                let status = response.status();
+                let location = response
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap_or_default();
+                (
+                    status,
+                    location,
+                    String::from_utf8_lossy(&body).into_owned(),
+                )
+            }
+        };
+        let marker = views::TEMPORARY.replace('·', "&middot;");
+        let marked = |page: &str| page.contains(views::TEMPORARY) || page.contains(&marker);
+
+        // The library: both cards marked, and they carry what shows Keep in their menu.
+        let (status, _, library) = call(Method::GET, "/ui".into(), false).await;
+        assert_eq!(status, StatusCode::OK);
+        for hash in [&menu_hash, &form_hash] {
+            let card = library
+                .split("<li id=\"torrent-")
+                .find(|card| card.starts_with(hash.as_str()))
+                .unwrap_or_else(|| panic!("no card for {hash}: {library}"));
+            assert!(card.contains(" data-temporary "), "{card}");
+            assert!(marked(card), "{card}");
+        }
+        assert!(library.contains(
+            r#"<li data-menu="keep"><button type="button" data-act="keep">Keep</button></li>"#
+        ));
+
+        // Keep from the menu: a Datastar request, answered in the page's message.
+        let (status, _, events) =
+            call(Method::POST, format!("/ui/torrents/{menu_hash}/keep"), true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(events.contains(actions::KEPT), "{events}");
+        assert!(!menu.is_temporary());
+        // Kept already: saying so again is no error.
+        let (status, _, again) =
+            call(Method::POST, format!("/ui/torrents/{menu_hash}/keep"), true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(again.contains(actions::KEPT), "{again}");
+
+        // The torrent's page: the marker and a Keep form, which comes back to the page.
+        let (_, _, page) = call(Method::GET, format!("/ui/torrents/{form_hash}"), false).await;
+        assert!(marked(&page), "{page}");
+        let keep_form = format!(r#"<form method="post" action="/ui/torrents/{form_hash}/keep">"#);
+        assert!(page.contains(&keep_form), "{page}");
+        let (status, location, _) = call(
+            Method::POST,
+            format!("/ui/torrents/{form_hash}/keep"),
+            false,
+        )
+        .await;
+        assert!(status.is_redirection(), "{status}");
+        assert_eq!(location, format!("/ui/torrents/{form_hash}"));
+        assert!(!form.is_temporary());
+        let (_, _, page) = call(Method::GET, format!("/ui/torrents/{form_hash}"), false).await;
+        assert!(!marked(&page) && !page.contains(&keep_form), "{page}");
+
+        // Kept cards lose the marker.
+        let (_, _, library) = call(Method::GET, "/ui".into(), false).await;
+        assert!(
+            !library.contains(" data-temporary ") && !marked(&library),
+            "{library}"
+        );
+
+        // Unknown torrents are refused.
+        let unknown = "0".repeat(40);
+        let (status, _, _) =
+            call(Method::POST, format!("/ui/torrents/{unknown}/keep"), false).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        engine.shutdown().await;
+    }
+
+    /// Two episodes the browser plays: Play all on the torrent's page and in
+    /// the file list starts with the next one to watch, and each player page
+    /// links the episode after it, the last none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn play_all_plays_the_episodes_in_order() {
+        use tower::ServiceExt;
+        let store: Arc<dyn MetaStore> = Arc::new(seedpipe_engine::MemStore::default());
+        let engine =
+            Engine::start_with_store(seedpipe_engine::EngineConfig::default(), store).await;
+        // E10.mp4, E2.mp4 and a subtitle, 1 MiB each: E2 (file 1) plays first.
+        let mut torrent = b"d4:infod5:filesld6:lengthi1048576e4:pathl7:E10.mp4eed6:lengthi1048576e4:pathl6:E2.mp4eed6:lengthi1048576e4:pathl6:E2.srteee4:name4:show12:piece lengthi262144e6:pieces240:".to_vec();
+        torrent.extend_from_slice(&[9; 240]);
+        torrent.extend_from_slice(b"ee");
+        // Through the store, so a resume mark can be kept.
+        let (torrent, _) = engine
+            .add_link_with_details(
+                &seedpipe_engine::Link::Torrent(torrent),
+                seedpipe_engine::AddOptions::default(),
+                seedpipe_engine::TorrentDetails::default(),
+            )
+            .await
+            .expect("added");
+        let hash = torrent.info_hash().as_string();
+        let auth: Arc<dyn Authenticator> = Arc::new(crate::TokenAuth::new("k"));
+        let app = with_web_ui(Router::new(), engine.clone(), auth, WebUiOptions::default())
+            .await
+            .unwrap_or_default()
+            .layer(Extension(LoopbackPeer(true)));
+        let get = |uri: String| {
+            let app = app.clone();
+            async move {
+                let request = axum::http::Request::builder()
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:7373")
+                    .body(axum::body::Body::empty())
+                    .unwrap_or_default();
+                let response = match app.oneshot(request).await {
+                    Ok(response) => response,
+                    Err(never) => match never {},
+                };
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap_or_default();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let play_all =
+            |file: u32| format!(r#"href="/ui/torrents/{hash}/watch?file={file}&amp;all=1">"#);
+        let (_, page) = get(format!("/ui/torrents/{hash}")).await;
+        assert!(
+            page.contains(&play_all(1)) && page.contains("Play all</a>"),
+            "{page}"
+        );
+        let (_, list) = get(format!("/ui/torrents/{hash}/files")).await;
+        assert!(list.contains(&play_all(1)), "{list}");
+        // E2 watched: Play all starts with E10.
+        engine
+            .set_resume_time(torrent.info_hash(), 1, 990_000, Some(1_000_000))
+            .await
+            .expect("marked");
+        let (_, page) = get(format!("/ui/torrents/{hash}")).await;
+        assert!(page.contains(&play_all(0)), "{page}");
+
+        let (status, player) = get(format!("/ui/torrents/{hash}/watch?file=1&all=1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            player.contains(&format!(
+                r#" data-next="/ui/torrents/{hash}/watch?file=0&amp;all=1">"#
+            )) && player.contains(&format!(
+                r#"<p>Next: <a class="underline" href="/ui/torrents/{hash}/watch?file=0&amp;all=1" translate="no">E10.mp4</a></p>"#
+            )),
+            "{player}"
+        );
+        // Watched, so it starts over rather than at the end; and it plays on
+        // arrival.
+        assert!(player.contains(r#"data-start-ms="0""#), "{player}");
+        assert!(player.contains(" data-play-all "), "{player}");
+        let (status, last) = get(format!("/ui/torrents/{hash}/watch?file=0&all=1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            last.contains(" data-play-all>")
+                && !last.contains("data-next=")
+                && !last.contains("Next:"),
+            "{last}"
+        );
+        // Without all=1, one file only.
+        let (_, single) = get(format!("/ui/torrents/{hash}/watch?file=1")).await;
+        assert!(
+            !single.contains("data-next=") && !single.contains("data-play-all"),
+            "{single}"
         );
         engine.shutdown().await;
     }

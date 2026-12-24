@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 
 use axum::{
-    Extension, Form,
+    Extension, Form, Json,
     extract::{
         Multipart, Path, Query, State, multipart::MultipartRejection, rejection::FormRejection,
     },
@@ -35,12 +35,14 @@ pub(super) async fn add(
                 details,
                 display_name: name,
                 uploaded,
+                temporary,
             }) => {
                 let magnet = match &link {
                     seedpipe_engine::Link::Magnet { info_hash, .. } => Some(*info_hash),
                     seedpipe_engine::Link::Torrent(_) => None,
                 };
-                match api::resolve(&ui.engine, link, details, api::ADD_WAIT).await {
+                let keeping = api::Keeping::asked(temporary);
+                match api::resolve(&ui.engine, link, details, api::ADD_WAIT, keeping).await {
                     Ok((_, true)) => Ok(Added::Created),
                     Ok((_, false)) => Ok(Added::Existing),
                     // Not a failure: the engine keeps fetching and registers it.
@@ -301,13 +303,19 @@ pub(super) struct WatchFile {
     file: u32,
     #[serde(default)]
     start_ms: Option<u64>,
+    /// `all=1` (Play all): go on to the next file the browser plays when
+    /// this one ends.
+    #[serde(default)]
+    all: u8,
 }
 
-/// `GET /ui/torrents/{ih}/watch?file=N[&start_ms=]`: play a file in the
-/// browser (WEB-1). The stream is same-origin and root-relative, so the
+/// `GET /ui/torrents/{ih}/watch?file=N[&start_ms=][&all=1]`: play a file in
+/// the browser (WEB-1). The stream is same-origin and root-relative, so the
 /// console's `media-src 'self'` admits it whatever playback address is
 /// set; its WebVTT subtitles come along as tracks. Without `start_ms` a
-/// file that stopped part-way resumes there.
+/// file that stopped part-way resumes there (a watched one starts over).
+/// With `all`, the page links the next file in episode order, and the
+/// player goes on to it when this one ends.
 pub(super) async fn watch(
     State(ui): State<Ui>,
     Extension(session): Extension<BrowserSession>,
@@ -380,6 +388,10 @@ pub(super) async fn watch(
             link: &format!("{}{}", settings.origin, link.path),
             tracks: &tracks,
             start_ms,
+            play_all: input.all != 0,
+            next: (input.all != 0)
+                .then(|| views::next_in_queue(&all, ui.has_hls(), input.file))
+                .flatten(),
         },
     );
     (
@@ -477,6 +489,88 @@ pub(super) async fn save_edit(
     }
 }
 
+/// What Keep says once done, in the console and (in its own words table) the TV app.
+pub(super) const KEPT: &str = "Kept in the library.";
+
+/// `POST /ui/torrents/{ih}/keep`: keep a temporary torrent (added from Lampa
+/// with "Keep torrents in Seedpipe" off). As `POST /api/v1/torrents` without
+/// `temporary`, which is what the TV app sends: its magnet link added again,
+/// which keeps it. From the library's menu (a Datastar request) it says so in
+/// the page's message; from the torrent's page (a form) it goes back there.
+pub(super) async fn keep(
+    State(ui): State<Ui>,
+    Path(ih): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let datastar = headers.contains_key("datastar-request");
+    let result = match api::get_entry(&ui.engine, &ih) {
+        Ok(entry) => match seedpipe_engine::Link::parse(&api::magnet_uri(&entry)) {
+            Ok(link) => api::resolve(
+                &ui.engine,
+                link,
+                TorrentDetails::default(),
+                api::ADD_WAIT,
+                api::Keeping::Keep,
+            )
+            .await
+            .map(|(torrent, _)| torrent.info_hash()),
+            Err(_) => Err(api::NOT_FOUND),
+        },
+        Err(problem) => Err(problem),
+    };
+    match (result, datastar) {
+        (Ok(_), true) => patches(views::message(KEPT, false), None),
+        (Ok(hash), false) => {
+            axum::response::Redirect::to(&format!("/ui/torrents/{}", hash.as_string()))
+                .into_response()
+        }
+        (Err(problem), true) => toast_error(problem.detail()),
+        (Err(problem), false) => (
+            problem.status(),
+            [(header::CACHE_CONTROL, "no-store")],
+            axum::response::Html(views::notice(
+                ui.session_key.is_some(),
+                "Could not keep the torrent",
+                problem.detail(),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+/// Give an app that asked for access the token, saying so when that also
+/// turned on control from the network, as the CLI and the TV app do.
+pub(super) async fn allow_access(State(ui): State<Ui>, Path(id): Path<String>) -> Response {
+    let opens_network = ui.access.as_deref().is_some_and(|access| {
+        access
+            .waiting()
+            .iter()
+            .any(|request| request.id == id && request.opens_network)
+    });
+    let done = if opens_network {
+        "Access allowed. Control from network is on now."
+    } else {
+        "Access allowed."
+    };
+    answered(&ui, |access| access.allow(&id), done)
+}
+
+/// Refuse an app that asked for access.
+pub(super) async fn deny_access(State(ui): State<Ui>, Path(id): Path<String>) -> Response {
+    answered(&ui, |access| access.deny(&id), "Access denied.")
+}
+
+/// Answer a request with `answer`, then show the ones left and what happened.
+fn answered(ui: &Ui, answer: impl FnOnce(&crate::AccessRequests) -> bool, done: &str) -> Response {
+    let access = ui.access.as_deref();
+    let message = if access.is_some_and(answer) {
+        views::message(done, false)
+    } else {
+        views::message("This request has expired or was already answered.", true)
+    };
+    patches(format!("{}{message}", views::access_requests(access)), None)
+}
+
 pub(super) async fn confirm_remove(State(ui): State<Ui>, Path(ih): Path<String>) -> Response {
     dialog(api::get_entry(&ui.engine, &ih).map(|entry| views::confirm_remove(&entry)))
 }
@@ -492,6 +586,53 @@ pub(super) async fn remove(State(ui): State<Ui>, Path(ih): Path<String>) -> Resp
             Some(r#"{"_dialogOpen":false}"#),
         ),
         Err(problem) => dialog(Err(problem)),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct RemoveCount {
+    count: u32,
+}
+
+pub(super) async fn confirm_remove_all(Query(input): Query<RemoveCount>) -> Response {
+    dialog(Ok(views::confirm_remove_all(input.count)))
+}
+
+/// The torrents to remove: those the page showed when it asked, by info hash.
+#[derive(Deserialize)]
+pub(super) struct RemoveAll {
+    torrents: Vec<String>,
+}
+
+/// Remove the listed torrents. One that is already gone is fine; any other
+/// failure stops there and is shown.
+pub(super) async fn remove_all(State(ui): State<Ui>, Json(input): Json<RemoveAll>) -> Response {
+    let Ok(hashes) = input
+        .torrents
+        .iter()
+        .map(|hash| hash.parse::<Id20>())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    // On its own task: closing the page does not leave the job half done.
+    let engine = ui.engine.clone();
+    let removal = tokio::spawn(async move {
+        for hash in hashes {
+            match api::remove_torrent(&engine, hash).await {
+                Err(problem) if problem != api::NOT_FOUND => return Err(problem),
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    match removal.await {
+        Ok(Ok(())) => patches(
+            views::message("Torrents removed.", false),
+            Some(r#"{"_dialogOpen":false}"#),
+        ),
+        Ok(Err(problem)) => dialog(Err(problem)),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 

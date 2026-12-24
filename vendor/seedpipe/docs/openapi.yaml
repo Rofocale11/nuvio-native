@@ -16,7 +16,10 @@ info:
     A browser page's cross-site request over loopback (Origin or
     Sec-Fetch-Site naming another site) is limited the same way, per page
     origin. CORS for every origin (serve --cors-origin '*') never covers
-    /api/v1/pairing.
+    /api/v1/pairing. On the TV, /api/v1/access/ask and /api/v1/access/claim
+    answer every origin and device whatever its settings, since allowing the
+    request is what turns those on; the TV's HTTPS address serves none of the
+    /api/v1/access paths.
     Signed playback URLs authorize only media reads; so do the signed /hls
     paths of a desktop HLS session, which carry their credential in the path.
     Without a token, management requests must name localhost or an IP address
@@ -51,7 +54,7 @@ tags:
   - name: HLS
     description: "Desktop HLS (serve --web-hls): convert a Matroska file for browsers on demand, then play it with hls.js through signed paths that need no header. GET /api/v1/status reports whether it is on (hls)."
   - name: Pairing
-    description: "Hand the management token to another device with a short one-time code."
+    description: "Hand the management token to another device with a short one-time code, or let an app ask for it and allow it."
   - name: Server
     description: "Daemon status, engine settings, restart and shutdown, and this API description."
   - name: Diagnostics
@@ -77,13 +80,15 @@ paths:
           description: >-
             Words to find in the display title, original title, torrent name or
             info hash. Case, accents and strokes of Latin letters (including
-            Vietnamese; `ß` is `ss`, `ł` is `l`) and separators are ignored
+            Vietnamese; `ß` is `ss`, `ł` is `l`), accents of Greek letters,
+            `ё` (as `е`), the final `ς` (as `σ`) and separators are ignored
             (dots, dashes, underscores and spaces all split words), and every
-            word must occur, so `test movie` finds `Test.Movie.2024`.
+            word must occur, so `test movie` finds `Test.Movie.2024`. Other
+            Cyrillic letters keep their marks (`й`, `ї`, `ў`).
         - name: sort
           in: query
           schema: {type: string, enum: [hash, name, added, size], default: hash}
-          description: 'Sort key, then info hash: name is the display title (title, else name) in natural order ignoring case; added is added_at; size is size_bytes.'
+          description: 'Sort key, then info hash: name is the display title (title, else name) in natural order, folded as for q; added is added_at; size is size_bytes.'
         - name: order
           in: query
           schema: {type: string, enum: [asc, desc], default: asc}
@@ -173,7 +178,8 @@ paths:
             invalid-torrent: not a magnet, info hash, http(s) link or valid
             torrent file (or both a link and a file); invalid-category: an unknown category;
             invalid-torrent-details: a title or URL that is too long, not
-            HTTP(S), or the wrong type; invalid-wait: wait_seconds is not a
+            HTTP(S), or the wrong type; invalid-temporary: temporary is not a
+            boolean; invalid-wait: wait_seconds is not a
             whole number from 0 to 120, or is given in both the query and the
             body.
           content:
@@ -673,7 +679,8 @@ paths:
       description: >-
         Players that report their position (VLC, MX Player and others) send it
         when they stop. The file list then offers resume_position_ms. Within the
-        last 2% or the last minute of duration_ms, the file counts as finished: its
+        last 2% or the last minute of duration_ms (the last tenth of a file under
+        10 minutes), the file counts as finished: its
         mark is cleared and it is marked watched. While a file streams, seedpipe also notes its byte
         offset; once the stream moves on, the reported time gives way to that
         offset scaled by the known duration.
@@ -765,8 +772,11 @@ paths:
       description: >-
         Registers the link unless it already is (waiting up to wait_seconds,
         65 s by default, 5 s past the metadata timeout, for a magnet's
-        metadata; the wait ends as soon as it arrives), picks the file (the
-        largest media file unless file is given), starts warming it from
+        metadata; the wait ends as soon as it arrives), picks the file (unless
+        file is given: the file stopped part-way most recently, else the one
+        after the last watched in episode order, else the first episode or
+        the film, as the CLI, web console and TV app start; without media,
+        the largest file), starts warming it from
         start_bytes (default: the file's resume offset when it has an
         in-progress mark, else 0) and returns signed URLs for the file and
         the torrent's playlist. Poll the prebuffer session at
@@ -939,9 +949,49 @@ paths:
       operationId: saveEngineSettings
       summary: Replace saved engine settings
       description: >-
-        Replaces every saved value: an omitted or null field returns to its default.
-        Values for locked fields are ignored and not saved. Rate limits and
+        Replaces every saved value: an omitted or null field returns to its default,
+        including one another client saved after this one read the settings. To change
+        some fields and keep the others, use PATCH.
+        Values for locked fields are ignored, even out of range, and not saved. Rate limits and
         update_check apply at once; restart the engine (or seedpipe) to apply the rest.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EngineSettings'}
+      responses:
+        '200':
+          description: The settings after saving.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EngineSettingsView'}
+        '400':
+          description: Not a JSON object of known fields, or a number that does not fit its field (invalid-settings).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '409':
+          description: Persistence is off (persistence-disabled).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '422':
+          description: A value is out of range (invalid-settings).
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+    patch:
+      tags: [Server]
+      operationId: changeEngineSettings
+      summary: Change some saved engine settings
+      description: >-
+        Changes only the fields the body names: a named null returns that field to its
+        default, and an omitted field keeps its saved value, even one another client
+        (the web console, the TV app) saved after this one read the settings. The web
+        console and the TV app save this way. Values for locked fields are ignored, even
+        out of range, and not saved. Rate limits and update_check apply at once; restart
+        the engine (or seedpipe) to apply the rest.
       requestBody:
         required: true
         content:
@@ -1122,6 +1172,155 @@ paths:
           $ref: '#/components/responses/Retry'
           description: 'too-many-attempts: this client (address, or IPv6 /64; a web page on this host, by its origin) tried within the last second.'
         default: {$ref: '#/components/responses/Problem'}
+  /api/v1/access/ask:
+    post:
+      tags: [Pairing]
+      operationId: askForAccess
+      summary: Ask to be given the management token
+      description: >-
+        Served only with a token; needs no credential. For an app such as
+        Lampa, so that nobody types the token: show the user the returned code,
+        and poll claim with the secret until somebody who manages the server
+        allows the request. Asking again from the same address and origin
+        replaces the last request; while a request from that address is
+        unanswered, the next waits 10 seconds. Cache-Control is no-store.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: {type: string, examples: [Lampa], description: What the app calls itself; up to 40 characters are shown.}
+      responses:
+        '201':
+          description: The request waits for an answer.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [secret, code, expires_in_secs]
+                properties:
+                  secret: {type: string, description: Collects the answer. Keep it to the app.}
+                  code: {type: string, pattern: '^[1-9][0-9]$', description: Show it to the user; the question shows the same number.}
+                  expires_in_secs: {$ref: '#/components/schemas/Count'}
+        '400':
+          description: 'invalid-access-request: not a small JSON object.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '403':
+          description: 'local-control-only: a non-loopback client over plain HTTP without LAN control (never on the TV).'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '429':
+          $ref: '#/components/responses/Retry'
+          description: 'access-denied: this client was refused within the last 30 seconds; access-request-waiting: its last request, under 10 seconds old, waits for an answer; too-many-access-requests: too many wait already.'
+        '503':
+          description: no-random-source.
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/access/claim:
+    post:
+      tags: [Pairing]
+      operationId: claimAccess
+      summary: Collect the answer to an access request
+      description: >-
+        Needs no credential but the secret. Poll it about every two seconds; an
+        allowed request can be read again until it expires, five minutes after
+        it was allowed. Cache-Control is no-store.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [secret]
+              properties:
+                secret: {type: string}
+      responses:
+        '200':
+          description: The answer so far, with the management token once allowed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, enum: [pending, allowed, denied]}
+                  token: {type: string, description: Present when allowed.}
+        '400':
+          description: 'invalid-access-request: not a JSON object with secret.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '403':
+          description: 'local-control-only: a non-loopback client over plain HTTP without LAN control (never on the TV).'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '404':
+          description: 'access-request-not-found: no such request, or it expired.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/access/requests:
+    get:
+      tags: [Pairing]
+      operationId: listAccessRequests
+      summary: List the apps waiting to be allowed
+      description: Served only with a token. Oldest first; answered and expired requests are left out. Cache-Control is no-store.
+      responses:
+        '200':
+          description: The waiting requests.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/AccessRequest'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/access/requests/{id}:
+    parameters:
+      - $ref: '#/components/parameters/AccessRequestId'
+    delete:
+      tags: [Pairing]
+      operationId: denyAccess
+      summary: Refuse an app
+      responses:
+        '204':
+          description: Refused; the app may ask again after 30 seconds.
+        '404':
+          description: 'access-request-not-found: it expired or was already answered.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
+  /api/v1/access/requests/{id}/allow:
+    parameters:
+      - $ref: '#/components/parameters/AccessRequestId'
+    post:
+      tags: [Pairing]
+      operationId: allowAccess
+      summary: Give an app the management token
+      description: >-
+        On the TV this also turns on Web apps and, for an app on another device,
+        Control from network, without a restart. Elsewhere those stay as the
+        daemon was started.
+      responses:
+        '204':
+          description: Allowed; the app collects the token with its next claim.
+        '404':
+          description: 'access-request-not-found: it expired or was already answered.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        default: {$ref: '#/components/responses/Problem'}
   /api/v1/torrents/{ih}/status:
     parameters:
       - $ref: '#/components/parameters/InfoHash'
@@ -1168,15 +1367,25 @@ paths:
         in: query
         required: true
         schema: {type: string}
-        description: Magnet URI or hexadecimal info hash of a registered torrent.
+        description: Magnet URI or hexadecimal info hash of a registered torrent, or with temporary=true of any. Percent-encode it.
+      - name: temporary
+        in: query
+        schema: {type: string, enum: ['true', 'false'], default: 'false'}
+        description: >-
+          Add a torrent that is not registered to play without keeping it, as
+          temporary in PlayRequest does, and wait for its metadata as a play
+          does. A registered torrent stays as it is. Adding is management: it
+          needs the management token in a header, not a signed playback link;
+          without a token it is answered only over loopback, and not to
+          another site's page unless its origin is listed with --cors-origin.
       - name: file
         in: query
         schema: {$ref: '#/components/schemas/Count'}
-        description: Zero-based file index. Defaults to the largest media file (by extension), or the largest non-padding file when none is media.
+        description: Zero-based file index. Defaults to the file POST /api/v1/play picks.
     get:
       tags: [Streaming]
       operationId: redirectToStream
-      summary: Resolve a registered magnet or hash to a stream URL
+      summary: Resolve a magnet or hash to a stream URL
       security: [{playback: []}, {bearer: []}, {seedpipeToken: []}, {}]
       responses:
         '302':
@@ -1556,6 +1765,12 @@ components:
     seedpipeToken: {type: apiKey, in: header, name: X-Seedpipe-Token}
     playback: {type: apiKey, in: query, name: playback, description: Expiring credential from a signed playback URL.}
   parameters:
+    AccessRequestId:
+      name: id
+      in: path
+      required: true
+      schema: {type: string}
+      description: A request's id from GET /api/v1/access/requests.
     InfoHash:
       name: ih
       in: path
@@ -1673,7 +1888,7 @@ components:
         application/problem+json:
           schema: {$ref: '#/components/schemas/Problem'}
     ResumeUnavailable:
-      description: Persistence is off (resume-unavailable).
+      description: Persistence is off, or the torrent is temporary (resume-unavailable).
       content:
         application/problem+json:
           schema: {$ref: '#/components/schemas/Problem'}
@@ -1740,6 +1955,7 @@ components:
           properties:
             link: {type: string, description: 'BitTorrent v1 magnet, hexadecimal info hash, or http(s) URL of a .torrent file, which the server fetches (16 MiB, 20 s, 5 redirects; a redirect to a magnet is followed; only public addresses, on every hop, unless the daemon runs with serve --fetch-private).'}
             wait_seconds: {type: [integer, 'null'], minimum: 0, maximum: 120, default: 20, description: 'How long to wait for a new magnet''s metadata before answering 503; as the query parameter, which it may not repeat. null means the default.'}
+            temporary: {type: boolean, default: false, description: 'Play without keeping: the torrent is never stored (it is gone after a restart, and keeps no resume positions) and is removed once nothing has streamed or prebuffered it for 5 minutes (a failed one too). An add without the flag keeps a temporary torrent from then on; the flag leaves a kept torrent kept.'}
     AddTorrentForm:
       description: A link or an uploaded .torrent file (exactly one), with optional display information.
       allOf:
@@ -1748,6 +1964,7 @@ components:
           properties:
             link: {type: string, description: 'BitTorrent v1 magnet, hexadecimal info hash, or http(s) URL of a .torrent file, which the server fetches (16 MiB, 20 s, 5 redirects; a redirect to a magnet is followed; only public addresses, on every hop, unless the daemon runs with serve --fetch-private).'}
             torrent: {type: string, format: binary}
+            temporary: {type: string, enum: ['true', 'false'], default: 'false', description: 'Play without keeping, as in AddTorrentJson.'}
     PrebufferRequest:
       type: object
       additionalProperties: false
@@ -1786,10 +2003,11 @@ components:
       required: [link]
       properties:
         link: {type: string, description: 'BitTorrent v1 magnet, hexadecimal info hash, or http(s) URL of a .torrent file, which the server fetches (16 MiB, 20 s, 5 redirects; a redirect to a magnet is followed; only public addresses, on every hop, unless the daemon runs with serve --fetch-private).'}
-        file: {type: integer, minimum: 0, maximum: 4294967295, description: Zero-based file index. Default the largest media file (by extension), else the largest file.}
+        file: {type: integer, minimum: 0, maximum: 4294967295, description: 'Zero-based file index. Default: the file stopped part-way most recently, else the one after the last watched, else the first episode or the film; without media, the largest file.'}
         start_bytes: {$ref: '#/components/schemas/Count', description: 'File-relative offset to warm from. Default: the resume offset of an in-progress mark, else 0.'}
         prebuffer_seconds: {$ref: '#/components/schemas/BufferSeconds', description: 'Seconds of media to warm (values above 600 are capped), or auto; 0 starts no session. Default auto.'}
         ttl_seconds: {type: integer, minimum: 1, maximum: 43200, default: 14400, description: Lifetime of the signed URLs.}
+        temporary: {type: boolean, default: false, description: 'Register a torrent this call adds as temporary (see AddTorrentJson). A torrent already registered is left as it is, kept or temporary, with or without the flag.'}
         wait_seconds: {type: [integer, 'null'], minimum: 0, maximum: 120, default: 65, description: 'How long to wait for a new magnet''s metadata before answering 503 (null means the default); the wait ends as soon as it arrives. The default is 5 s past the metadata timeout, so a play that waits it out gets 504 metadata-timeout.'}
     Play:
       type: object
@@ -1863,7 +2081,8 @@ components:
         connected_seeders: {$ref: '#/components/schemas/Count', description: Connected peers that advertise all pieces, sampled once per second.}
         asleep: {type: boolean}
         loaded: {type: boolean, description: 'Whether the engine has loaded the full torrent. Turns false again when an idle torrent is unloaded (serve --idle-unload).'}
-        persisted: {type: boolean, description: Whether the store confirmed the add. Omitted when state is disabled.}
+        persisted: {type: boolean, description: Whether the store confirmed the add. Omitted when state is disabled, and for a temporary torrent.}
+        temporary: {type: boolean, description: 'True for a torrent added to play without keeping (never stored, removed once idle); omitted otherwise.'}
         peers: {$ref: '#/components/schemas/Count', description: Connected peers.}
         known_peers: {$ref: '#/components/schemas/Count', description: 'Peer addresses trackers, the DHT, the LAN and other peers have named so far, connected or not.'}
         pieces_resident: {$ref: '#/components/schemas/Count'}
@@ -1947,6 +2166,18 @@ components:
         label: {type: string}
         format: {type: string, enum: [srt, vtt, ass, ssa]}
         url: {type: string, format: uri-reference, description: 'Root-relative, authorized like stream: /stream/{ih}/{file}.vtt for SRT and WebVTT, the plain stream path for ASS/SSA.'}
+    AccessRequest:
+      type: object
+      required: [id, name, code, origin, address, local, opens_network, expires_in_secs]
+      properties:
+        id: {type: string}
+        name: {type: string, description: What the app calls itself; not verified.}
+        code: {type: string, description: The number the app shows.}
+        origin: {type: [string, 'null'], description: The page's origin as its browser reports it; null when it has none.}
+        address: {type: [string, 'null'], description: The app's network address.}
+        local: {type: boolean, description: The app runs on the server's own device.}
+        opens_network: {type: boolean, description: Allowing it also turns on Control from network (the TV).}
+        expires_in_secs: {$ref: '#/components/schemas/Count'}
     PairingCode:
       type: object
       required: [code, expires_in_secs]
@@ -1985,7 +2216,7 @@ components:
         cache_mib: {type: [integer, 'null'], minimum: 16, maximum: 4096, description: 'Payload memory cache in MiB. 32-bit builds (for example armeabi-v7a TV boxes) allow at most 512, and the TV app clamps the cache to a quarter of the device''s RAM at start.'}
         cache_burst_mib: {type: [integer, 'null'], minimum: 0, maximum: 4096, description: 'The most the cache may grow to, in MiB, while a stream reads as fast as the swarm delivers; it goes back to cache_mib about 10 s after. 0, or not above cache_mib, turns it off; else at least 16. Within half the memory free beyond 1 GiB on desktop, and the memory the TV app grants.'}
         peers: {type: [integer, 'null'], minimum: 1, maximum: 500, description: Connected peers to aim for per torrent.}
-        bt_port: {type: [integer, 'null'], minimum: 0, maximum: 65535, description: BitTorrent port; 0 picks a free port at every start.}
+        bt_port: {type: [integer, 'null'], minimum: 0, maximum: 65535, description: 'BitTorrent port; 0 picks a free port; with daemon state the next start reuses it while it stays free.'}
         dht: {type: [boolean, 'null'], description: DHT peer discovery.}
         public_trackers: {type: [boolean, 'null'], description: 'Also ask a built-in list of public trackers for peers of every torrent not known to be private (a magnet does not say until its metadata has arrived). Not while dht is off. On by default.'}
         upnp: {type: [boolean, 'null'], description: UPnP mapping of the BitTorrent port.}
@@ -2023,13 +2254,34 @@ components:
         https_url: {type: [string, 'null'], description: The address to enter in a web app; null while HTTPS is not served.}
         certificate_expires: {type: [string, 'null'], description: The served certificate's last day (UTC, YYYY-MM-DD).}
         error: {type: [string, 'null'], description: Why saved settings could not be applied at start, or that the certificate has expired.}
+    EngineSettingsInUse:
+      type: object
+      required: [cache_mib, cache_burst_mib, peers, bt_port, dht, public_trackers, upnp, natpmp, stall_timeout_secs, download_limit_kib, upload_limit_kib, update_check]
+      description: >-
+        The fields of EngineSettings, every one present. Launch options take wider ranges
+        than saved settings, such as a cache under 16 MiB or a stall timeout over 600
+        seconds. The switches say what is turned on; behind a proxy or a bound interface
+        some are not used, see DaemonStatus.network.
+      properties:
+        cache_mib: {type: integer, minimum: 0, description: 'Payload memory cache in MiB, rounded down.'}
+        cache_burst_mib: {type: integer, minimum: 0, description: 'The most the cache may grow to, in MiB, rounded down; off when not above the cache.'}
+        peers: {type: integer, minimum: 1, maximum: 65535}
+        bt_port: {type: integer, minimum: 0, maximum: 65535}
+        dht: {type: boolean}
+        public_trackers: {type: boolean}
+        upnp: {type: boolean}
+        natpmp: {type: boolean}
+        stall_timeout_secs: {type: integer, minimum: 11}
+        download_limit_kib: {type: integer, minimum: 0}
+        upload_limit_kib: {type: integer, minimum: 0}
+        update_check: {type: boolean}
     EngineSettingsView:
       type: object
-      required: [saved, defaults, running, locked, persisted, restart_supported, restart_required]
+      required: [saved, defaults, running, locked, limits, persisted, restart_supported, restart_required]
       properties:
         saved: {$ref: '#/components/schemas/EngineSettings'}
-        defaults: {$ref: '#/components/schemas/EngineSettings', description: Profile defaults with launch options applied; every field present.}
-        running: {$ref: '#/components/schemas/EngineSettings', description: What the engine runs with now; bt_port is the bound port.}
+        defaults: {$ref: '#/components/schemas/EngineSettingsInUse', description: Profile defaults with launch options applied.}
+        running: {$ref: '#/components/schemas/EngineSettingsInUse', description: What the engine runs with now; bt_port is the bound port.}
         locked:
           type: array
           description: Fields fixed by launch options; saved values for them are ignored.
@@ -2038,6 +2290,13 @@ components:
         restart_supported: {type: boolean, description: Whether POST /api/v1/restart works on this host.}
         restart_required: {type: boolean, description: Whether the next start would run with different settings. A bt_port this start failed to bind does not count; see bt_port_error.}
         bt_port_error: {type: [string, 'null'], description: 'Why the configured BitTorrent port could not be bound (in use, or privileged). The engine then listens on a free port (running.bt_port), or, with none, runs outbound-only (running.bt_port 0): no inbound peers or port mapping, trackers announced with port 0. Null when it bound the port.'}
+        limits:
+          type: object
+          required: [cache_mib, peers]
+          description: The most cache_mib and peers this host allows (its memory and file-descriptor limits); a start clamps saved values to them.
+          properties:
+            cache_mib: {type: integer, minimum: 0}
+            peers: {type: integer, minimum: 1}
         persistence_error: {type: [string, 'null'], description: 'Why persistence is off although a state directory was configured (the default one failed to open). Null otherwise.'}
     MediaTracks:
       type: object
@@ -2136,7 +2395,7 @@ components:
           properties:
             bt_port: {$ref: '#/components/schemas/Count', description: 'The bound port, perhaps a fallback (see bt_port_error); 0 when none could be bound.'}
             bt_port_error: {type: [string, 'null'], description: Why the configured port could not be bound. See EngineSettingsView.bt_port_error.}
-            dht: {type: boolean}
+            dht: {type: boolean, description: 'Whether the DHT is used: not behind a SOCKS5 proxy. Like upnp, natpmp and lsd, which are not used with any egress set.'}
             public_trackers: {type: boolean, description: Whether torrents that are not private also ask the built-in public trackers.}
             upnp: {type: boolean}
             natpmp: {type: boolean}

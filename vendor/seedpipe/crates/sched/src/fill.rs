@@ -1,9 +1,10 @@
 //! Choosing blocks (§8).
 //!
 //! - **Critical push**: open blocks of every reader's critical range, in deadline
-//!   order, each to the eligible holder with the lowest eta = base_lat + (on_wire +
-//!   16 KiB) / rate. Unsampled peers get eta = 2 x median base_lat and at most 4
-//!   critical blocks; the push may exceed depth by 8 blocks.
+//!   order (pieces readers wait for first, `crit_order`), each to the eligible
+//!   holder with the lowest eta = base_lat + (on_wire + 16 KiB) / rate. Unsampled
+//!   peers get eta = 2 x median base_lat and at most 4 critical blocks; the push
+//!   may exceed depth by 8 blocks.
 //! - **Fill**: for one peer with free depth, classes Urgent, Readahead, Index in
 //!   strict order; inside a class, readers are merged by deadline (EDF), and each
 //!   reader's range is scanned from a frontier cursor with word-wise bit operations
@@ -14,7 +15,7 @@
 //! - **Seek sweep**: unwanted requests are retracted (unsent) or cancelled (on the
 //!   wire), except blocks of pieces more than half received near some reader.
 
-use seedpipe_types::{Admit, BLOCK_LEN, BlockKey, PeerSlot, SlabBudget, Tick, ticks};
+use seedpipe_types::{Admit, BLOCK_LEN, BlockKey, PeerSlot, PieceIdx, SlabBudget, Tick, ticks};
 use smallvec::SmallVec;
 
 use crate::api::Command;
@@ -665,7 +666,7 @@ impl Scheduler {
         while !cands.is_empty() {
             let mut best: Option<usize> = None;
             for (k, h) in heads.iter().enumerate() {
-                if best.is_none_or(|b| h.dl < heads[b].dl) {
+                if best.is_none_or(|b| self.crit_order(h) < self.crit_order(&heads[b])) {
                     best = Some(k);
                 }
             }
@@ -762,6 +763,17 @@ impl Scheduler {
         self.scratch_cands = cands;
     }
 
+    /// Order of the critical push, lowest first: the piece a reader waits for,
+    /// the longest wait first, then blocks by deadline. A waiting reader can use
+    /// nothing of its piece until all of it is in, so its last blocks are as late
+    /// as its first; by offset they would give way to every reader that opens.
+    fn crit_order(&self, h: &Head) -> (f64, Tick) {
+        match self.readers[h.reader as usize].waiting {
+            Some((p, since)) if p.usize() == self.lay.piece_of(h.g) => (f64::MIN, since),
+            _ => (h.dl, 0),
+        }
+    }
+
     /// Bytes of piece `p` still missing besides one block: what a rel-slow peer
     /// not yet working on `p` adds to its critical-push eta.
     fn whole_piece_rest(&self, p: usize) -> u64 {
@@ -778,12 +790,27 @@ impl Scheduler {
             && !(self.behind_may_free && self.critical_piece(p))
     }
 
+    /// The emergency slabs are no use to piece `p` this turn. While another piece
+    /// owns them, `p` may have what it left over once it has all its own slabs, but
+    /// only if that covers everything `p` still lacks (`reserve_slab`).
     pub(crate) fn critical_full_for(&self, p: usize) -> bool {
-        self.crit_full || self.critical_reservation.is_some_and(|owner| owner != p)
+        self.crit_full
+            || self.critical_reservation.is_some_and(|owner| {
+                owner != p
+                    && (self.missing_slabs(owner) > 0 || self.missing_slabs(p) >= self.crit_short)
+            })
+    }
+
+    /// Slabs of piece `p` not reserved yet.
+    fn missing_slabs(&self, p: usize) -> u32 {
+        let all = self.geom.slabs_in(PieceIdx(p as u32));
+        all.saturating_sub(self.pieces[p].slabs) as u32
     }
 
     /// Reserve one slab for piece `p`, evicting as needed. Keep emergency slabs
-    /// with one piece so competing partials cannot consume all completion space.
+    /// with one piece so competing partials cannot consume all completion space;
+    /// what it leaves over goes to a piece only whole, so then every slab `p` still
+    /// lacks is reserved (`take_slabs`).
     fn reserve_slab(
         &mut self,
         p: usize,
@@ -839,11 +866,27 @@ impl Scheduler {
                 }
             }
             if critical && !self.critical_full_for(p) {
-                if budget.try_reserve(1, Admit::Critical).is_ok() {
+                // What another piece left over is taken for the whole piece or not at
+                // all: two pieces with a part each might both never finish.
+                let leftover = self.critical_reservation.is_some_and(|owner| owner != p);
+                let n = if leftover { self.missing_slabs(p) } else { 1 };
+                if budget.try_reserve(n, Admit::Critical).is_ok() {
                     self.critical_reservation = Some(p);
+                    if leftover {
+                        self.take_slabs(p);
+                    }
+                    if self.missing_slabs(p) <= 1 {
+                        // `p` has all its slabs now: pieces refused earlier this turn
+                        // may fit in the rest, so go round again (`schedule`).
+                        self.drops += 1;
+                    }
                     return true;
                 }
-                self.crit_full = true;
+                if leftover {
+                    self.crit_short = n;
+                } else {
+                    self.crit_full = true;
+                }
             }
             self.mem_blocked = true;
             if !self.critical_piece(p) {
@@ -852,8 +895,8 @@ impl Scheduler {
             // Last resort: every resident piece is protected and the emergency slabs
             // are taken, typically by a critical piece that verified and is still
             // protected (kept behind its reader, pinned, in another reader's window).
-            // Nothing else clears that reservation while the budget stays full, so
-            // without this the reader never moves on.
+            // It keeps its slabs while the budget stays full, so without this the
+            // reader never moves on.
             match self.last_resort_victim(p) {
                 Some(v) => self.evict_last_resort(v, p, now, budget, out),
                 None => {
@@ -864,6 +907,16 @@ impl Scheduler {
                 }
             }
         }
+    }
+
+    /// Mark every slab of piece `p` reserved; the budget has granted them.
+    fn take_slabs(&mut self, p: usize) {
+        self.reserved += self.missing_slabs(p) as u64;
+        let all = self.geom.slabs_in(PieceIdx(p as u32));
+        for slab in self.lay.slabs_of(p, all) {
+            self.slab_res.set(slab, true);
+        }
+        self.pieces[p].slabs = all;
     }
 
     /// Whether `p` is wanted, and only by paused readers.
@@ -940,9 +993,11 @@ impl Scheduler {
             if self.normal_full {
                 self.dirty_all = true;
             }
-            self.slab_res.set(slab, true);
-            self.pieces[p].slabs += 1;
-            self.reserved += 1;
+            if !self.slab_res.get(slab) {
+                self.slab_res.set(slab, true);
+                self.pieces[p].slabs += 1;
+                self.reserved += 1;
+            }
         }
         if self.pieces[p].st == PState::Absent {
             self.pieces[p].st = PState::Partial;

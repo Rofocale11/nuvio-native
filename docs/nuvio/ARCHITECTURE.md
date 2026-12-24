@@ -6,7 +6,7 @@ addons — the same addons a user configured in Nuvio — with Płyń's GPU-rend
 Starfish/ACB video pipeline.
 
 Current state: the product branch is `nuvio-native`; the current stable release is v0.1.7 and the
-shipping engine is vendored seedpipe 1.2.1. The current upstream merge point and its gate
+shipping engine is vendored seedpipe 1.5.2. The current upstream merge point and its gate
 results are recorded in `MERGE-AUDIT.md`. The sections below are snapshots, not claims about a
 future commit. Dated delivery history lives in `HANDOFF.md` and `VALIDATION.md`; the upstream
 conflict surface is in `MERGE-AUDIT-HISTORY.md`.

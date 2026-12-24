@@ -171,12 +171,12 @@ pub(super) const API: &[(&str, &str)] = &[
         "отправьте JSON-объект только с cache_mib, cache_burst_mib, peers, bt_port, dht, public_trackers, upnp, natpmp, stall_timeout_secs, download_limit_kib, upload_limit_kib и update_check",
     ),
     (
-        "persistence is off, so settings cannot be saved",
-        "сохранение выключено, поэтому настройки нельзя сохранить",
+        "Persistence is off, so engine settings cannot be saved.",
+        "Сохранение выключено, поэтому настройки движка нельзя сохранить.",
     ),
     (
-        "the settings could not be saved",
-        "не удалось сохранить настройки",
+        "Could not save the settings. Try again.",
+        "Не удалось сохранить настройки. Повторите.",
     ),
     (
         "this host cannot restart the engine; restart seedpipe instead",
@@ -195,6 +195,34 @@ pub(super) const API: &[(&str, &str)] = &[
         "для управления используйте локальное подключение или HTTPS с аутентификацией",
     ),
     (
+        "access was denied; wait before asking again",
+        "в доступе отказано; подождите, прежде чем просить снова",
+    ),
+    (
+        "the last access request from this device still waits for an answer; wait a few seconds before asking again",
+        "последний запрос доступа с этого устройства ещё ждёт ответа; подождите несколько секунд, прежде чем просить снова",
+    ),
+    (
+        "too many apps are asking for access; answer them or wait a few minutes",
+        "слишком много приложений просят доступ; ответьте им или подождите несколько минут",
+    ),
+    (
+        "the server could not make an access request",
+        "сервер не смог создать запрос доступа",
+    ),
+    (
+        "this access request has expired or was already answered; ask again",
+        "этот запрос доступа истёк или на него уже ответили; запросите снова",
+    ),
+    (
+        "this request has expired or was already answered",
+        "этот запрос истёк или на него уже ответили",
+    ),
+    (
+        "send a small JSON object as the API reference describes",
+        "отправьте небольшой JSON-объект, как описано в справочнике API",
+    ),
+    (
         "the pairing code is wrong, used or expired; issue a new one",
         "код сопряжения неверен, уже использован или истёк; создайте новый",
     ),
@@ -209,6 +237,10 @@ pub(super) const API: &[(&str, &str)] = &[
     (
         "a valid Seedpipe credential is required",
         "нужны действительные учётные данные Seedpipe",
+    ),
+    (
+        "without a token, torrents are added only through localhost or a loopback address; set a token to use another",
+        "без токена торренты добавляются только через localhost или loopback-адрес; чтобы использовать другой, задайте токен",
     ),
     (
         "cross-site requests cannot change this server without a token",
@@ -397,8 +429,33 @@ pub(super) const UI: &[(&str, &str)] = &[
     ("Settings", "Настройки"),
     ("API reference", "Справочник API"),
     ("Sign out", "Выйти"),
-    ("Русский", "English"),
-    ("Switch to Russian", "Переключить на английский"),
+    ("Language", "Язык"),
+    // Access requests.
+    ("asks for access.", "просит доступ."),
+    (
+        "Allow it only if you asked for it and it shows the number",
+        "Разрешайте, только если вы сами это начали и приложение показывает число",
+    ),
+    (
+        "It can then manage torrents and settings.",
+        "Приложение сможет управлять торрентами и настройками.",
+    ),
+    (
+        "This also turns on Control from network: any device on this network that has the token can then manage seedpipe. The token travels unencrypted, so allow it only on a network you trust.",
+        "Заодно включится управление из сети: любое устройство в этой сети, у которого есть токен, сможет управлять seedpipe. Токен передаётся без шифрования, поэтому разрешайте только в сети, которой доверяете.",
+    ),
+    ("Don't allow", "Не разрешать"),
+    ("Allow", "Разрешить"),
+    ("Access allowed.", "Доступ разрешён."),
+    (
+        "Access allowed. Control from network is on now.",
+        "Доступ разрешён. Управление из сети теперь включено.",
+    ),
+    ("Access denied.", "В доступе отказано."),
+    (
+        "This request has expired or was already answered.",
+        "Этот запрос истёк или на него уже ответили.",
+    ),
     // Sign-in.
     ("Sign in to seedpipe", "Вход в seedpipe"),
     ("Management token", "Токен управления"),
@@ -443,8 +500,8 @@ pub(super) const UI: &[(&str, &str)] = &[
     ("is out.", "вышел."),
     ("What's new", "Что нового"),
     (
-        "Update it the way you installed it; the TV app updates itself from Settings &gt; About.",
-        "Обновите его тем же способом, каким устанавливали; приложение для TV обновляется само в разделе «Настройки &gt; О приложении».",
+        "Update it the way you installed it; on the TV, Settings &gt; About &gt; Check for updates installs it or names the file to install.",
+        "Обновите его тем же способом, каким устанавливали; на телевизоре «Настройки &gt; О приложении &gt; Проверить обновления» установит его или назовёт файл для установки.",
     ),
     ("Dismiss", "Скрыть"),
     ("Drop a", "Перетащите файл"),
@@ -553,6 +610,17 @@ pub(super) const UI: &[(&str, &str)] = &[
     ),
     ("Not started", "Не запущен"),
     (
+        "Temporary · removed when idle",
+        "Временный · удалится при простое",
+    ),
+    (
+        "Not saved in the library and saves no positions: removed 5 minutes after nothing plays from it. Keep saves it.",
+        "Не сохранён в библиотеке и не запоминает позиции: удалится через 5 минут после окончания просмотра. «Оставить» сохранит его.",
+    ),
+    ("Keep", "Оставить"),
+    ("Kept in the library.", "Оставлен в библиотеке."),
+    ("Could not keep the torrent", "Не удалось оставить торрент"),
+    (
         "Saved in the library. It starts when you press play.",
         "Сохранён в библиотеке. Запустится, когда вы начнёте просмотр.",
     ),
@@ -579,6 +647,7 @@ pub(super) const UI: &[(&str, &str)] = &[
     ("Start over", "Сначала"),
     ("Resume {n}, {}", "Продолжить с {0}: {1}"),
     ("Resume {n}", "Продолжить с {0}"),
+    ("Play all", "Смотреть все"),
     ("Play {}", "Смотреть {0}"),
     ("Play", "Смотреть"),
     ("Forget where it stopped", "Забыть позицию просмотра"),
@@ -661,6 +730,19 @@ pub(super) const UI: &[(&str, &str)] = &[
         "? Все открытые потоки этого торрента остановятся.",
     ),
     ("Remove torrent", "Удалить торрент"),
+    ("Remove all", "Удалить все"),
+    (
+        "Remove {n} torrents?",
+        "Удалить {0} {0:торрент|торрента|торрентов}?",
+    ),
+    (
+        "Remove {n} torrent?",
+        "Удалить {0} {0:торрент|торрента|торрентов}?",
+    ),
+    (
+        "Any open streams for these torrents will stop.",
+        "Все открытые потоки этих торрентов остановятся.",
+    ),
     ("no trackers", "нет трекеров"),
     ("{n} trackers", "{0} {0:трекер|трекера|трекеров}"),
     ("1 tracker", "1 трекер"),
@@ -713,6 +795,8 @@ pub(super) const UI: &[(&str, &str)] = &[
     ("Share…", "Поделиться…"),
     ("Audio track", "Звуковая дорожка"),
     ("Fullscreen", "Полноэкранный режим"),
+    ("Next file", "Следующий файл"),
+    ("Next:", "Далее:"),
     ("Media player", "Медиаплеер"),
     ("Movie position", "Позиция в фильме"),
     ("Mute", "Выключить звук"),
@@ -905,6 +989,7 @@ pub(super) const UI: &[(&str, &str)] = &[
     ),
     ("Torrent details saved.", "Сведения о торренте сохранены."),
     ("Torrent removed.", "Торрент удалён."),
+    ("Torrents removed.", "Торренты удалены."),
     ("This file is empty.", "Этот файл пуст."),
     (
         "This file is no longer in the torrent.",
@@ -1054,10 +1139,6 @@ pub(super) const UI: &[(&str, &str)] = &[
     (
         "Playback settings saved.",
         "Настройки воспроизведения сохранены.",
-    ),
-    (
-        "Could not save the settings. Try again.",
-        "Не удалось сохранить настройки. Повторите.",
     ),
     (
         "Could not read the settings form.",
@@ -1275,10 +1356,6 @@ pub(super) const UI: &[(&str, &str)] = &[
     ),
     ("Save for next start", "Сохранить до следующего запуска"),
     ("Save and restart", "Сохранить и перезапустить"),
-    (
-        "Persistence is off, so engine settings cannot be saved.",
-        "Сохранение выключено, поэтому настройки движка нельзя сохранить.",
-    ),
     (
         "Saved. Restarting the engine; this page reloads in a few seconds.",
         "Сохранено. Движок перезапускается; страница обновится через несколько секунд.",

@@ -7,37 +7,91 @@
   const HASH = /^[0-9a-f]{40}$/;
   const NUMBER = /^\d+$/;
 
-  // Search text and queries alike: no case, no accents, any run of separators
-  // (dots, dashes, underscores, brackets...) one space. A query matches when
-  // every word in it does (WEB-8).
-  // The letters NFD does not decompose fold as the server's api::fold maps
-  // them, so a query matches the cards the API would find (a Rust test in
-  // api.rs reads this table).
-  const LETTERS = {ß: "ss", æ: "ae", œ: "oe", þ: "th", ð: "d", ø: "o", đ: "d", ħ: "h", ı: "i", ĳ: "ij", ĸ: "k", ŀ: "l", ł: "l", ŉ: "n", ŋ: "n", ŧ: "t", ſ: "s"};
+  // Search text and queries alike, by the rule of the server's api::fold (the
+  // cases in testdata/search_fold.txt): no case, no accents on Latin and Greek
+  // letters, ё as е (й, ї and ў stay), any run of separators (dots, dashes,
+  // underscores, brackets...) one space. A query matches when every word in it
+  // does (WEB-8).
+  // The letters NFD does not decompose fold as api::fold maps them (a Rust
+  // test in api.rs reads this table).
+  const LETTERS = {ß: "ss", æ: "ae", œ: "oe", þ: "th", ð: "d", ø: "o", đ: "d", ħ: "h", ı: "i", ĳ: "ij", ĸ: "k", ŀ: "l", ł: "l", ŉ: "n", ŋ: "n", ŧ: "t", ſ: "s", ς: "σ"};
   const KEPT = new RegExp(`[${Object.keys(LETTERS).join("")}]`, "gu");
-  const fold = (text) =>
-    (text || "")
-      .normalize("NFD")
-      .replace(/\p{M}+/gu, "")
-      .toLowerCase()
-      .replace(KEPT, (letter) => LETTERS[letter])
-      .replace(/[^\p{L}\p{N}]+/gu, " ")
-      .trim();
-
-  // The page's few messages of its own, in the page's language (the server
-  // translates the rest of a Russian page, html lang="ru").
-  const RU = document.documentElement.lang === "ru";
-  const russianPlural = (n, one, few, many) =>
-    n % 10 === 1 && n % 100 !== 11 ? one : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? few : many;
-  const said = {
-    playlist: RU ? "Ссылка на плейлист скопирована." : "Playlist link copied.",
-    stream: RU ? "Ссылка на поток скопирована." : "Stream link copied.",
-    magnet: RU ? "Magnet-ссылка скопирована." : "Magnet link copied.",
+  // The Latin and Greek letters whose accents NFD splits off.
+  const ACCENTED = /[\u00c0-\u024f\u0386-\u03ce\u1e00-\u1eff]/;
+  const MARKS = /[\u0300-\u036f]/g;
+  const WORD = /[\p{Alphabetic}\p{N}]/u;
+  // A Cyrillic letter and the combining mark that make a letter of their own.
+  const JOINED = {"и\u0306": "й", "у\u0306": "ў", "і\u0308": "ї"};
+  const fold = (text) => {
+    let out = "";
+    let gap = false;
+    for (const c of text || "") {
+      if (c >= "\u0300" && c <= "\u036f") {
+        const joined = !gap && JOINED[out.slice(-1) + c];
+        if (joined) out = out.slice(0, -1) + joined;
+        continue;
+      }
+      if (!WORD.test(c)) {
+        gap = true;
+        continue;
+      }
+      if (gap && out) out += " ";
+      gap = false;
+      out += (ACCENTED.test(c) ? c.normalize("NFD").replace(MARKS, "") : c)
+        .toLowerCase()
+        .replace(KEPT, (letter) => LETTERS[letter])
+        .replace("ё", "е");
+    }
+    return out;
   };
+
+  // Keep the catalogs as JSON for the locale coverage test.
+  const catalogs = {
+    "en": {
+      "playlist": "Playlist link copied.",
+      "stream": "Stream link copied.",
+      "magnet": "Magnet link copied.",
+      "one": "{shown} of {total} torrent",
+      "other": "{shown} of {total} torrents"
+    },
+    "ru": {
+      "playlist": "Ссылка на плейлист скопирована.",
+      "stream": "Ссылка на поток скопирована.",
+      "magnet": "Магнет-ссылка скопирована.",
+      "one": "{shown} из {total} торрента",
+      "other": "{shown} из {total} торрентов"
+    },
+    "uk": {
+      "playlist": "Посилання на список відтворення скопійовано.",
+      "stream": "Посилання на потік скопійовано.",
+      "magnet": "Magnet-посилання скопійовано.",
+      "other": "Показано {shown} з {total}"
+    },
+    "be": {
+      "playlist": "Спасылка на спіс прайгравання скапіявана.",
+      "stream": "Спасылка на паток скапіявана.",
+      "magnet": "Magnet-спасылка скапіявана.",
+      "other": "Паказана {shown} з {total}"
+    },
+    "fr": {
+      "playlist": "Lien de la liste de lecture copié.",
+      "stream": "Lien du flux copié.",
+      "magnet": "Lien magnet copié.",
+      "one": "{shown} sur {total} torrent",
+      "other": "{shown} sur {total} torrents"
+    },
+    "zh-Hans": {
+      "playlist": "已复制播放列表链接。",
+      "stream": "已复制流媒体链接。",
+      "magnet": "已复制磁力链接。",
+      "other": "显示 {shown} 个，共 {total} 个种子"
+    }
+  };
+  const locale = document.documentElement.lang;
+  const said = catalogs[locale] || catalogs.en;
+  const plurals = new Intl.PluralRules(locale || "en");
   const shownOf = (shown, total) =>
-    RU
-      ? `${shown} из ${total} ${russianPlural(total, "торрента", "торрентов", "торрентов")}`
-      : `${shown} of ${total} torrent${total === 1 ? "" : "s"}`;
+    (said[plurals.select(total)] || said.other).replace("{shown}", shown).replace("{total}", total);
 
   // Copy `text` (a string or a promise of one). On a plain-HTTP LAN address
   // the page has no clipboard API, so a hidden field next to `el` (inside an
@@ -118,6 +172,9 @@
           return request("get", `${base}/edit`, true);
         case "remove":
           return request("get", `${base}/remove`, true);
+        case "keep":
+          // A temporary torrent's magnet link added again, which keeps it.
+          return request("post", `${base}/keep`, false);
         case "forget":
           return file === null ? null : request("post", `${base}/resume${query}`, false);
         case "dismiss":
@@ -145,6 +202,10 @@
       return null;
     },
 
+    // The info hashes of the torrents that match the search and category.
+    shown: () =>
+      [...document.querySelectorAll("#library li[data-search]:not([hidden])")].map((card) => card.id.slice(8)),
+
     // Show the cards that match the search and category, and say how many.
     filter(search, category) {
       const words = fold(search).split(" ").filter(Boolean);
@@ -166,6 +227,12 @@
             ? shownOf(shown, total)
             : summary.dataset.all;
       }
+      // One torrent has Remove in its menu.
+      const removeAll = document.getElementById("remove-all");
+      if (removeAll) {
+        removeAll.hidden = shown < 2;
+        document.getElementById("remove-all-count").textContent = shown;
+      }
     },
   };
 
@@ -185,6 +252,8 @@
       const description = list.querySelector("[data-menu='description']");
       if (card.dataset.description) description.firstElementChild.href = card.dataset.description;
       else description.remove();
+      // Keep only for a temporary torrent (added from Lampa without keeping).
+      if (!("temporary" in card.dataset)) list.querySelector("[data-menu='keep']").remove();
       list.querySelector("[data-menu='debug'] a").href = `/ui/torrents/${card.id.slice(8)}/debug`;
     },
     true,

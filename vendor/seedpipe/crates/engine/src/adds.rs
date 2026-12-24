@@ -29,6 +29,9 @@ const FAILED_FOR: Duration = Duration::from_secs(600);
 pub(crate) struct AddProgress {
     found: AtomicU32,
     pub(crate) metadata: MetadataProgress,
+    /// A caller that did not ask for a temporary torrent joined this add: the
+    /// add keeps what it registers, though that caller may stop waiting.
+    pub(crate) keep: std::sync::atomic::AtomicBool,
 }
 
 /// A magnet add running in its own task.
@@ -52,6 +55,13 @@ impl InFlight {
             progress,
             abort,
         }
+    }
+
+    /// Keep what this add registers ([`AddProgress::keep`]).
+    pub(crate) fn keep(&self) {
+        self.progress
+            .keep
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether this is the add that reports into `progress` (each add has its

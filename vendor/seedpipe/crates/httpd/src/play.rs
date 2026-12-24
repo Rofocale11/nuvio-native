@@ -35,6 +35,9 @@ struct PlayInput {
     prebuffer_seconds: Option<api::BufferInput>,
     ttl_seconds: Option<u64>,
     wait_seconds: Option<u64>,
+    /// Register a new torrent to play without keeping it.
+    #[serde(default)]
+    temporary: bool,
 }
 
 /// How long a play waits past the engine's metadata timeout unless told
@@ -44,7 +47,7 @@ const PLAY_WAIT_MARGIN: Duration = Duration::from_secs(5);
 
 /// A play's default metadata wait: the engine's whole lookup and a margin,
 /// at most `MAX_WAIT_SECS`.
-fn play_wait(metadata_timeout: Duration) -> Duration {
+pub(crate) fn play_wait(metadata_timeout: Duration) -> Duration {
     (metadata_timeout + PLAY_WAIT_MARGIN).min(Duration::from_secs(api::MAX_WAIT_SECS))
 }
 
@@ -76,7 +79,7 @@ struct Play {
 const BAD_PLAY: Problem = Problem::new(
     StatusCode::BAD_REQUEST,
     "invalid-play-request",
-    "send a JSON object with link and optional file, start_bytes, prebuffer_seconds (0 or more, or \"auto\"), ttl_seconds and wait_seconds (0 to 120)",
+    "send a JSON object with link and optional file, start_bytes, prebuffer_seconds (0 or more, or \"auto\"), ttl_seconds, wait_seconds (0 to 120) and temporary",
 );
 const PLAY_MEDIA_TYPE: Problem = Problem::new(
     StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -119,22 +122,39 @@ pub(crate) async fn play(
     let (entry, created) = match hash.and_then(|ih| engine.entry(&ih)) {
         Some(entry) => (entry, false),
         None => {
-            let (torrent, created) = api::resolve(&engine, link, TorrentDetails::default(), wait)
-                .await
-                .map_err(|problem| api::with_add_job(&engine, problem, hash))?;
+            let (torrent, created) = api::resolve(
+                &engine,
+                link,
+                TorrentDetails::default(),
+                wait,
+                // A play never changes whether a registered torrent is kept.
+                if input.temporary {
+                    api::Keeping::Temporary
+                } else {
+                    api::Keeping::AsIs
+                },
+            )
+            .await
+            .map_err(|problem| api::with_add_job(&engine, problem, hash))?;
             (Entry::Active(torrent), created)
         }
     };
+    // The links handed out count as use: an idle torrent is not unloaded or,
+    // when temporary, removed just before the player opens them.
+    if let Entry::Active(torrent) = &entry {
+        torrent.touch();
+    }
     let ih = entry.info_hash().as_string();
     let files = entry.files();
+    let record = engine.record(&entry.info_hash());
     let index = input
         .file
-        .or_else(|| crate::main_file(&files).map(|f| f.0))
+        .or_else(|| crate::start_file::start_file_of(&files, record.as_ref()))
         .filter(|&i| files.get(i as usize).is_some_and(|f| !f.padding))
         .ok_or_else(|| api::FILE_NOT_FOUND.into_response())?;
     let file = &files[index as usize];
-    let mark = engine
-        .record(&entry.info_hash())
+    let mark = record
+        .as_ref()
         .and_then(|record| record.resume_of(index))
         .filter(|mark| mark.in_progress(file.len));
     let start = input

@@ -818,6 +818,40 @@ fn critical_uses_emergency_headroom_only() {
     );
 }
 
+/// A critical piece that has all its slabs leaves the rest of the emergency space to
+/// a piece it is enough for, and to no other.
+#[test]
+fn emergency_slabs_left_over_go_to_a_piece_they_complete() {
+    // Pieces have 4 slabs, the last one (64) has 2.
+    let mut h = H::new(
+        256 * KIB as u32,
+        16 * MIB + 128 * KIB,
+        2 * MIB,
+        SchedConfig::default(),
+    );
+    let has: Vec<u32> = (0..64).collect();
+    h.join(0, Some(&has), true);
+    h.sample(0, 50e6, ticks::ms(20));
+    h.unchoke(0);
+    // Nobody has the last piece yet. Two readers leave two slabs of the cap free.
+    h.open(1, 16 * MIB, None);
+    h.open(7, 0, Some(4 * MIB));
+    h.b.cap = h.b.used + 2;
+    // Piece 40 takes them and two emergency slabs. Piece 41 is critical too, but the
+    // two slabs left are not enough for it.
+    let out = h.open(2, 10 * MIB, None);
+    let of = |cmds: &[Command], p: u32| requests(cmds).iter().filter(|r| r.1.piece.0 == p).count();
+    assert_eq!((of(&out, 40), of(&out, 41)), (16, 0));
+    assert_eq!(h.b.used, h.b.cap + 2);
+    // They are enough for the last piece.
+    let out = h.ev(Event::Have {
+        peer: PeerSlot(0),
+        piece: PieceIdx(64),
+    });
+    assert_eq!(of(&out, 64), 8);
+    assert_eq!(h.b.used, h.b.cap + h.b.extra);
+}
+
 #[test]
 fn evict_order_and_protection() {
     let cfg = SchedConfig {

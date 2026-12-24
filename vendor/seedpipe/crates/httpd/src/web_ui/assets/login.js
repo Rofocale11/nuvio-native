@@ -17,3 +17,18 @@
   signIn();
   addEventListener("hashchange", signIn);
 })();
+
+// This script is shared by the sign-in page and the console.
+(() => {
+  const menu = document.getElementById("language-menu");
+  if (!menu) return;
+  document.addEventListener("click", (event) => {
+    if (menu.open && !menu.contains(event.target)) menu.open = false;
+  });
+  menu.addEventListener("keydown", (event) => {
+    if (menu.open && event.key === "Escape") {
+      menu.open = false;
+      menu.querySelector("summary").focus();
+    }
+  });
+})();

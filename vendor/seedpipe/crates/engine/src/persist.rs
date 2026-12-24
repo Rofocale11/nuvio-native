@@ -29,9 +29,9 @@ const DHT_SAVE_EVERY: u32 = 150; // samples: 5 min
 
 /// Since when a loaded torrent has been idle, and its reader count then: a
 /// stream opened in between (even one that closed again) restarts the wait.
-struct Idle {
-    since: Instant,
-    opened: u64,
+pub(crate) struct Idle {
+    pub(crate) since: Instant,
+    pub(crate) opened: u64,
 }
 /// A stream counts for resume once it has been open this long and served this much:
 /// players probe the index and the tail with short reads that must not move it.
@@ -93,6 +93,11 @@ pub enum Entry {
 }
 
 impl Entry {
+    /// Whether the torrent is loaded and temporary ([`TorrentHandle::is_temporary`]).
+    pub fn is_temporary(&self) -> bool {
+        matches!(self, Self::Active(t) if t.is_temporary())
+    }
+
     pub fn info_hash(&self) -> Id20 {
         match self {
             Self::Active(t) => t.info_hash(),
@@ -207,14 +212,17 @@ impl Engine {
             self.list().iter().map(TorrentHandle::info_hash).collect();
         let mut records = lock(&self.inner.records);
         let mut n = 0;
-        for rec in restored.torrents {
+        for mut rec in restored.torrents {
             if active.contains(&rec.info_hash) {
                 continue;
             }
+            // Posters saved before the address was dropped on adding: the next
+            // flush writes the clean record.
+            let dirty = rec.details.remove_poster_email();
             records.entry(rec.info_hash).or_insert(RecState {
                 rec,
                 persisted: true,
-                dirty: false,
+                dirty,
                 cleared: Vec::new(),
             });
             n += 1;
@@ -487,6 +495,7 @@ impl Engine {
             AddOptions {
                 peers: Vec::new(),
                 sources,
+                temporary: false,
             },
             details,
         ) {
@@ -513,7 +522,7 @@ impl Engine {
 
     /// Save a newly added torrent (durable before this returns, unless it fails).
     pub(crate) async fn persist_new(&self, t: &TorrentHandle) {
-        if !self.inner.persistent {
+        if !self.inner.persistent || t.is_temporary() {
             return;
         }
         let ih = t.info_hash();
@@ -565,7 +574,8 @@ impl Engine {
     ) -> Result<Entry, EngineError> {
         let _lifecycle = self.inner.wake.lock().await;
         let active = self.get(&info_hash);
-        if !self.inner.persistent {
+        // A temporary torrent's details live as long as it does.
+        if !self.inner.persistent || active.as_ref().is_some_and(TorrentHandle::is_temporary) {
             let t = active.ok_or(EngineError::NotFound)?;
             edit(&mut lock(&t.inner.details));
             return Ok(Entry::Active(t));
@@ -622,8 +632,8 @@ impl Engine {
     }
 
     /// Save the time a player reported when it stopped `file`. Near the end
-    /// (the last 2%, or under a minute left) the file counts as finished: its
-    /// mark is cleared and it is marked watched instead. Durable when it returns.
+    /// ([`stopped_at_end`]) the file counts as finished: its mark is cleared and
+    /// it is marked watched instead. Durable when it returns.
     pub async fn set_resume_time(
         &self,
         info_hash: Id20,
@@ -631,11 +641,7 @@ impl Engine {
         position_ms: u64,
         duration_ms: Option<u64>,
     ) -> Result<(), EngineError> {
-        let finished = duration_ms.is_some_and(|d| {
-            d > 0
-                && (position_ms.saturating_mul(50) >= d.saturating_mul(49)
-                    || d.saturating_sub(position_ms) < 60_000)
-        });
+        let finished = duration_ms.is_some_and(|d| stopped_at_end(position_ms, d));
         let position_ms = duration_ms.map_or(position_ms, |d| position_ms.min(d));
         let now = unix_now();
         let open = self.open_streams(&info_hash, file);
@@ -733,6 +739,9 @@ impl Engine {
             return Err(EngineError::Store(StoreError(
                 "persistence is off, so resume positions are not kept".into(),
             )));
+        }
+        if self.get(&info_hash).is_some_and(|t| t.is_temporary()) {
+            return Err(EngineError::Temporary);
         }
         // Owned, and moved into the write: a caller that goes away mid-write
         // must not let a newer update start (and finish) before this write does.
@@ -1025,6 +1034,30 @@ impl Engine {
         handle.stop().await;
     }
 
+    /// Keep `t` from now on if it was temporary: store it as a new add would.
+    /// False when `t` was temporary and is no longer registered (the idle
+    /// sweep removed it first): nothing was kept.
+    pub(crate) async fn keep(&self, t: &TorrentHandle) -> bool {
+        if !t.is_temporary() {
+            return true;
+        }
+        let _lifecycle = self.inner.wake.lock().await;
+        let current = self.get(&t.info_hash());
+        if !current.is_some_and(|c| Arc::ptr_eq(&c.inner, &t.inner)) {
+            return !t.is_temporary();
+        }
+        if !t
+            .inner
+            .temporary
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return true;
+        }
+        tracing::info!(torrent = %t.meta().name, "temporary torrent kept");
+        self.persist_new(t).await;
+        true
+    }
+
     /// Run a store call on a blocking thread.
     async fn blocking<R: Send + 'static>(
         &self,
@@ -1035,6 +1068,15 @@ impl Engine {
             .await
             .map_err(|e| StoreError(format!("store task: {e}")))?
     }
+}
+
+/// Whether a player that stopped at `position_ms` of `duration_ms` was at the
+/// end: in the last 2%, or with under a minute left, but no more than the last
+/// tenth, so a short clip or a song is not over when it has barely begun.
+fn stopped_at_end(position_ms: u64, duration_ms: u64) -> bool {
+    duration_ms > 0
+        && (position_ms.saturating_mul(50) >= duration_ms.saturating_mul(49)
+            || duration_ms.saturating_sub(position_ms) < (duration_ms / 10).min(60_000))
 }
 
 /// A file played to the end: nothing left to resume, and it is watched.
@@ -1097,6 +1139,25 @@ mod tests {
 
     use super::*;
     use crate::{DHT_NODES_KEY, EngineConfig, MemStore};
+
+    #[test]
+    fn the_end_of_a_short_file_is_its_last_tenth() {
+        for (secs, still, over) in [
+            (45, 40, 41),
+            (90, 81, 82),
+            (180, 162, 163),
+            // From 10 minutes the last minute, from 50 the last 2%.
+            (600, 540, 541),
+            (2700, 2640, 2641),
+            (7200, 7055, 7056),
+        ] {
+            let ends = |at: u64| stopped_at_end(at * 1000, secs * 1000);
+            assert!(!ends(1) && !ends(still), "{still} s of {secs} s");
+            assert!(ends(over) && ends(secs), "{over} s of {secs} s");
+        }
+        assert!(!stopped_at_end(5, 0), "no duration");
+        assert!(stopped_at_end(u64::MAX, u64::MAX));
+    }
 
     /// CORE-25: the DHT starts from the node id and routing table the last run
     /// saved, and saves them again at shutdown. Without persistence nothing is read.

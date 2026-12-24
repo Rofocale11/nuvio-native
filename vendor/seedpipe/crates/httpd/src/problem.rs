@@ -28,7 +28,7 @@ impl Problem {
         self
     }
 
-    #[cfg(all(feature = "web-ui", not(target_os = "android")))]
+    #[cfg(feature = "web-ui")]
     pub const fn status(&self) -> StatusCode {
         self.status
     }

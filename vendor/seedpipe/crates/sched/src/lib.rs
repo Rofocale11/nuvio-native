@@ -123,10 +123,14 @@ pub struct Scheduler {
     /// turns, unlike `normal_full`): peers may be idle for want of a victim.
     pub(crate) mem_blocked: bool,
     pub(crate) crit_full: bool,
+    /// Fewest slabs a piece was refused this turn out of the emergency slabs another
+    /// piece left over (`reserve_slab`); `u32::MAX` if none was.
+    pub(crate) crit_short: u32,
     /// Piece using emergency slabs above the normal cap.
     pub(crate) critical_reservation: Option<usize>,
     pub(crate) eta_refresh_at: Tick,
-    /// Pieces dropped so far (lets a turn notice that depth was freed mid-fill).
+    /// Pieces dropped so far, and pieces that got their last slab from the emergency
+    /// space (lets a turn notice that depth or memory was freed mid-fill).
     pub(crate) drops: u64,
     /// Lowest eta snapshot of any peer, and the median base latency.
     pub(crate) best_eta: Option<Tick>,
@@ -241,6 +245,7 @@ impl Scheduler {
             behind_may_free: false,
             mem_blocked: false,
             crit_full: false,
+            crit_short: u32::MAX,
             critical_reservation: None,
             eta_refresh_at: 0,
             drops: 0,
@@ -352,6 +357,7 @@ impl Scheduler {
         self.lingering_may_free = false;
         self.behind_may_free = false;
         self.crit_full = false;
+        self.crit_short = u32::MAX;
         let refreshed = self.refresh_snapshots(now);
         match ev {
             Event::PeerJoined {

@@ -264,6 +264,12 @@ fn playback_target(req: &Parts) -> Option<(Id20, Option<FileIdx>)> {
     Some((hash.parse().ok()?, None))
 }
 
+pub(crate) const LOCAL_CONTROL_ONLY: crate::problem::Problem = crate::problem::Problem::new(
+    StatusCode::FORBIDDEN,
+    "local-control-only",
+    "use a loopback connection or authenticated HTTPS for management",
+);
+
 pub(crate) async fn require(
     State(auth): State<Arc<dyn Authenticator>>,
     req: Request,
@@ -277,12 +283,7 @@ pub(crate) async fn require(
                 Err(response) => response,
             };
         }
-        return crate::problem::Problem::new(
-            StatusCode::FORBIDDEN,
-            "local-control-only",
-            "use a loopback connection or authenticated HTTPS for management",
-        )
-        .into_response();
+        return LOCAL_CONTROL_ONLY.into_response();
     }
     if auth.open()
         && let Some(problem) = browser_attack(&parts)
@@ -341,7 +342,7 @@ fn check_credential(
 }
 
 /// The request came over loopback (as the listener saw the peer).
-fn loopback_peer(parts: &Parts) -> bool {
+pub(crate) fn loopback_peer(parts: &Parts) -> bool {
     parts
         .extensions
         .get::<LoopbackPeer>()
@@ -398,13 +399,62 @@ fn browser_attack(parts: &Parts) -> Option<crate::problem::Problem> {
     {
         return None;
     }
-    cross_site(headers).then(|| {
-        crate::problem::Problem::new(
-            StatusCode::FORBIDDEN,
-            "cross-site-request",
-            "cross-site requests cannot change this server without a token",
-        )
-    })
+    cross_site(headers).then_some(CROSS_SITE)
+}
+
+const CROSS_SITE: crate::problem::Problem = crate::problem::Problem::new(
+    StatusCode::FORBIDDEN,
+    "cross-site-request",
+    "cross-site requests cannot change this server without a token",
+);
+
+/// Why a playback request may not add a torrent (`GET /stream` with
+/// `temporary=true`), if it may not. [`require_playback`] admitted it, but an
+/// add is management: a signed link does not cover it, nor does a remote peer
+/// on a `local_control` router get one.
+///
+/// Without a token, a page open on this machine must not start downloads with
+/// an image or a link. A GET names no `Origin` there, and browsers send
+/// `Sec-Fetch-Site` only to addresses they trust (loopback, HTTPS), so only a
+/// loopback Host is answered, and a browser that sends no such header is
+/// refused. So is AppleCoreMedia, which loads a page's video for Safari and
+/// names no page; apps that play through it need a token.
+pub(crate) fn add_refusal(auth: &dyn Authenticator, parts: &Parts) -> Option<Response> {
+    if remote_on_local_control(parts) {
+        return Some(LOCAL_CONTROL_ONLY.into_response());
+    }
+    if parts.extensions.get::<PlaybackQuery>().is_some() {
+        return Some(unauthorized());
+    }
+    if !auth.open() {
+        return None;
+    }
+    let headers = &parts.headers;
+    if let Some(host) = headers.get(header::HOST)
+        && !host.to_str().is_ok_and(loopback_host_name)
+    {
+        return Some(
+            crate::problem::Problem::new(
+                StatusCode::FORBIDDEN,
+                "host-not-allowed",
+                "without a token, torrents are added only through localhost or a loopback address; set a token to use another",
+            )
+            .into_response(),
+        );
+    }
+    if parts
+        .extensions
+        .get::<crate::cors::AllowedOrigin>()
+        .is_some()
+    {
+        return None;
+    }
+    let browser = headers.get(header::USER_AGENT).is_some_and(|agent| {
+        let agent = agent.as_bytes();
+        agent.starts_with(b"Mozilla/") || agent.starts_with(b"AppleCoreMedia/")
+    });
+    (cross_site(headers) || browser && !headers.contains_key("sec-fetch-site"))
+        .then(|| CROSS_SITE.into_response())
 }
 
 /// Whether a browser sent this request from a page on another origin: its
@@ -430,6 +480,15 @@ pub(crate) fn cross_site(headers: &HeaderMap) -> bool {
 
 /// `localhost` or an IP literal (with an optional port).
 fn local_host_name(host: &str) -> bool {
+    localhost_or_ip(host, |_| true)
+}
+
+/// `localhost` or a loopback IP literal (with an optional port).
+fn loopback_host_name(host: &str) -> bool {
+    localhost_or_ip(host, |ip| ip.to_canonical().is_loopback())
+}
+
+fn localhost_or_ip(host: &str, ip_allowed: impl Fn(IpAddr) -> bool) -> bool {
     let Ok(authority) = host.parse::<axum::http::uri::Authority>() else {
         return false;
     };
@@ -438,8 +497,8 @@ fn local_host_name(host: &str) -> bool {
         || name
             .trim_start_matches('[')
             .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .is_ok()
+            .parse::<IpAddr>()
+            .is_ok_and(ip_allowed)
 }
 
 /// A non-loopback peer on a router that takes management credentials only over
@@ -842,6 +901,73 @@ mod tests {
         console.set_console_origin(None);
         assert!(!allowed("tv.example.net:7373"));
         assert!(allowed("media.example.org"));
+    }
+
+    /// `GET /stream?temporary=true` adds a torrent, so it follows the rules of
+    /// management, not of playback.
+    #[test]
+    fn adding_through_playback_is_management() {
+        let refused = |auth: &dyn Authenticator, parts: &Parts| {
+            add_refusal(auth, parts).map(|response| response.status().as_u16())
+        };
+        let token = TokenAuth::new("AURJ-78DD");
+        let host = ("host", "127.0.0.1:7373");
+        for headers in [
+            &[][..],
+            &[host],
+            &[("host", "localhost")],
+            &[("host", "[::1]:7373")],
+            &[host, ("user-agent", "VLC/3.0.21 LibVLC/3.0.21")],
+            // Typed into the address bar, or from seedpipe's own page.
+            &[
+                host,
+                ("user-agent", "Mozilla/5.0"),
+                ("sec-fetch-site", "none"),
+            ],
+            &[host, ("sec-fetch-site", "same-origin")],
+        ] {
+            assert_eq!(
+                refused(&NoAuth, &parts("/stream", headers)),
+                None,
+                "{headers:?}"
+            );
+        }
+        for headers in [
+            &[host, ("sec-fetch-site", "cross-site")][..],
+            &[host, ("sec-fetch-site", "same-site")],
+            &[host, ("origin", "https://evil.example")],
+            &[host, ("origin", "null")],
+            &[host, ("user-agent", "Mozilla/5.0")],
+            &[
+                host,
+                ("user-agent", "AppleCoreMedia/1.0.0.25A354 (Macintosh)"),
+            ],
+            // Browsers send no Sec-Fetch-Site to these.
+            &[("host", "0.0.0.0:7373")],
+            &[("host", "192.168.1.5:7373")],
+            &[("host", "evil.example")],
+        ] {
+            let parts = parts("/stream", headers);
+            assert_eq!(refused(&NoAuth, &parts), Some(403), "{headers:?}");
+            // With a token the caller proved it holds it: no page does.
+            assert_eq!(refused(&token, &parts), None, "{headers:?}");
+        }
+        let mut signed = parts("/stream", &[host]);
+        signed
+            .extensions
+            .insert(PlaybackQuery("playback=a".to_owned()));
+        assert_eq!(refused(&token, &signed), Some(401));
+        assert_eq!(refused(&NoAuth, &signed), Some(401));
+        let mut remote = parts("/stream", &[host]);
+        remote.extensions.insert(LocalControl);
+        remote.extensions.insert(LoopbackPeer(false));
+        assert_eq!(refused(&token, &remote), Some(403));
+        assert_eq!(refused(&NoAuth, &remote), Some(403));
+        remote.extensions.insert(LoopbackPeer(true));
+        assert_eq!(refused(&NoAuth, &remote), None);
+        let mut listed = parts("/stream", &[host, ("origin", "https://app.example")]);
+        listed.extensions.insert(crate::cors::AllowedOrigin);
+        assert_eq!(refused(&NoAuth, &listed), None);
     }
 
     /// With `local_control`, a LAN peer cannot test management tokens on the

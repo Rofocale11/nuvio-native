@@ -1,0 +1,473 @@
+# Where playback of a torrent starts when no file is named and none stopped
+# part-way. The server's rule (start_file.rs) and the TV app's (StartFile.java)
+# both run these cases, so all clients follow one rule. Each applies it to its
+# own file order; the answer is the same in both here.
+#
+# case NAME
+# SIZE_IN_MB PATH        a file; "*" before the path: watched to the end
+# next PATH | first PATH the file to play: the one after the last watched, or
+#                        with nothing to go on from, where the torrent starts
+
+case a film
+9000 The.Matrix.mkv
+first The.Matrix.mkv
+
+case a film with a sample that sorts before it
+50 Sample/sample.mkv
+9000 The.Matrix.mkv
+first The.Matrix.mkv
+
+case a watched film does not go on to its sample
+9000 *Avatar.mkv
+50 Sample/sample.mkv
+first Avatar.mkv
+
+case a watched sample does not count
+50 *Sample/sample.mkv
+9000 The.Matrix.mkv
+first The.Matrix.mkv
+
+case a film and a long making-of
+1800 Extras/Making of.mkv
+4000 Film.mkv
+first Film.mkv
+
+case a film in two parts
+700 Film.CD1.avi
+690 Film.CD2.avi
+first Film.CD1.avi
+
+case a film in two parts, the first watched
+700 *Film.CD1.avi
+690 Film.CD2.avi
+next Film.CD2.avi
+
+case a film and its soundtrack
+12 OST/01 - Theme.mp3
+14 OST/02 - Chase.mp3
+9000 The.Film.mkv
+first The.Film.mkv
+
+case a season
+1000 Show.S01E01.mkv
+900 Show.S01E02.mkv
+1100 Show.S01E10.mkv
+first Show.S01E01.mkv
+
+case a season, the first episode watched
+1000 *Show.S01E01.mkv
+900 Show.S01E02.mkv
+1100 Show.S01E10.mkv
+next Show.S01E02.mkv
+
+case the last watched in episode order counts, gaps and all
+1000 Show.S01E01.mkv
+900 *Show.S01E02.mkv
+1100 Show.S01E10.mkv
+next Show.S01E10.mkv
+
+case a season watched to the end starts again
+1000 *Show.S01E01.mkv
+900 *Show.S01E02.mkv
+first Show.S01E01.mkv
+
+case extras that sort before the season
+50 Extras/Trailer.mkv
+2000 Season 1/Show.S01E01.mkv
+1900 Season 1/Show.S01E02.mkv
+first Season 1/Show.S01E01.mkv
+
+case the last episode watched does not go on to the extras
+2000 *Season 1/Show.S01E01.mkv
+1900 *Season 1/Show.S01E02.mkv
+50 Trailers/Next season.mkv
+first Season 1/Show.S01E01.mkv
+
+case a numbered sample
+40 Sample/Show.S01E01.sample.mkv
+2000 Show.S01E01.mkv
+1900 Show.S01E02.mkv
+first Show.S01E01.mkv
+
+case the next season
+1000 *Season 1/Show.S01E02.mkv
+1000 Season 2/Show.S02E01.mkv
+next Season 2/Show.S02E01.mkv
+
+case specials do not come first
+1000 Season 0/Show.S00E01.mkv
+1000 Season 1/Show.S01E01.mkv
+1000 Season 1/Show.S01E02.mkv
+first Season 1/Show.S01E01.mkv
+
+case a watched special does not move the season on
+1000 Season 1/Show.S01E01.mkv
+1000 *Specials/Show.S00E01.mkv
+first Season 1/Show.S01E01.mkv
+
+case only specials
+1000 *Show.S00E01.mkv
+1000 Show.S00E02.mkv
+next Show.S00E02.mkv
+
+case a double-length pilot
+2100 *Show.S01E01.mkv
+1000 Show.S01E02.mkv
+1000 Show.S01E03.mkv
+next Show.S01E02.mkv
+
+case a double-length finale is not the start
+1000 Show.S01E01.mkv
+1000 Show.S01E02.mkv
+2100 Show.S01E03.mkv
+first Show.S01E01.mkv
+
+case episodes far smaller than the film beside them
+1000 *Season 1/Show.S01E01.mkv
+1000 Season 1/Show.S01E02.mkv
+9000 The Movie.mkv
+next Season 1/Show.S01E02.mkv
+
+case 1x02 numbering
+50 Bonus.mkv
+500 Show 1x01.avi
+500 Show 1x02.avi
+first Show 1x01.avi
+
+case episodes without season numbers, and a creditless opening
+100 NCOP.mkv
+1400 Show - 01.mkv
+1300 Show - 02.mkv
+first Show - 01.mkv
+
+case separate dubs beside the episodes
+90 Audio/Show - 01.mka
+90 Audio/Show - 02.mka
+1400 *Show - 01.mkv
+1300 Show - 02.mkv
+next Show - 02.mkv
+
+case an album starts with its first track, not the longest
+8 01 - Intro.flac
+30 02 - Song.flac
+90 03 - Suite.flac
+first 01 - Intro.flac
+
+case an album goes on past a short track
+30 *01 - Song.flac
+4 02 - Interlude.flac
+90 03 - Suite.flac
+next 02 - Interlude.flac
+
+case an album with a video clip
+100 *01 - Song.flac
+100 02 - Song.flac
+250 Clip.mp4
+next 02 - Song.flac
+
+case a season in lower quality than the next
+350 *Season 1/Show.S01E01.DVDRip.mkv
+350 Season 1/Show.S01E02.DVDRip.mkv
+1500 Season 2/Show.S02E01.1080p.mkv
+next Season 1/Show.S01E02.DVDRip.mkv
+
+case a season in lower quality than the next, from the start
+350 Season 1/Show.S01E01.DVDRip.mkv
+350 Season 1/Show.S01E02.DVDRip.mkv
+1500 Season 2/Show.S02E01.1080p.mkv
+first Season 1/Show.S01E01.DVDRip.mkv
+
+case a pilot four times as long
+4000 *Show.S01E01.mkv
+900 Show.S01E02.mkv
+900 Show.S01E03.mkv
+next Show.S01E02.mkv
+
+case one short episode
+1000 *Show.S01E01.mkv
+300 Show.S01E02.mkv
+1000 Show.S01E03.mkv
+next Show.S01E02.mkv
+
+case a feature-length special
+1000 *Season 1/Show.S01E01.mkv
+1000 Season 1/Show.S01E02.mkv
+3500 Specials/Show.S00E01.mkv
+next Season 1/Show.S01E02.mkv
+
+case a feature-length special, from the start
+1000 Season 1/Show.S01E01.mkv
+1000 Season 1/Show.S01E02.mkv
+3500 Specials/Show.S00E01.mkv
+first Season 1/Show.S01E01.mkv
+
+case a course with lectures of any length
+15 01 - Welcome.mp4
+40 02 - Setup.mp4
+400 03 - Project.mp4
+50 04 - Bonus exercises.mp4
+first 01 - Welcome.mp4
+
+case a course, the project watched
+15 *01 - Welcome.mp4
+40 *02 - Setup.mp4
+400 *03 - Project.mp4
+50 04 - Bonus exercises.mp4
+next 04 - Bonus exercises.mp4
+
+case episodes without season numbers beside a longer film
+350 *Show - 01.mkv
+350 Show - 02.mkv
+2500 Show Movie.mkv
+next Show - 02.mkv
+
+case episodes without season numbers beside a longer film, from the start
+350 Show - 01.mkv
+350 Show - 02.mkv
+2500 Show Movie.mkv
+first Show - 01.mkv
+
+case a double-length finale without season numbers
+1000 Show - 01.mkv
+1000 Show - 02.mkv
+2100 Show - 03.mkv
+first Show - 01.mkv
+
+case a trilogy goes on whatever the sizes
+4000 *1 First.mkv
+4500 2 Second.mkv
+12000 3 Third.mkv
+next 2 Second.mkv
+
+case numbered featurettes beside a film
+300 Featurettes/Featurette 1.mkv
+300 Featurettes/Featurette 2.mkv
+9000 The Film.mkv
+first The Film.mkv
+
+case a film whose name starts with a number
+50 12 Angry Men sample.mkv
+9000 12 Angry Men.mkv
+first 12 Angry Men.mkv
+
+case a show with such a word in its name
+500 *Trailer Park Boys S01E01.mkv
+500 Trailer Park Boys S01E02.mkv
+next Trailer Park Boys S01E02.mkv
+
+case a film with large separate dubs
+1500 Audio/Film.Dub.dts
+1500 Audio/Film.Original.dts
+8000 Film.mkv
+first Film.mkv
+
+case an album whose first file is a clip
+10 00 Intro.mp4
+100 01 Song.flac
+300 02 Suite.flac
+first 00 Intro.mp4
+
+case only samples
+50 sample.mkv
+60 sample2.mkv
+first sample.mkv
+
+case an empty sound file
+0 sound.mp3
+first sound.mp3
+
+case Russian names
+50 Трейлер.mkv
+9000 Фильм.mkv
+first Фильм.mkv
+
+case a Blu-ray disc
+5 BDMV/STREAM/00000.m2ts
+20 BDMV/STREAM/00001.m2ts
+31000 BDMV/STREAM/00800.m2ts
+900 BDMV/STREAM/00801.m2ts
+first BDMV/STREAM/00800.m2ts
+
+case numbered extras in a folder of any name
+300 Disc 2/01 - Interview.mkv
+250 Disc 2/02 - Premiere.mkv
+9000 The Film.mkv
+first The Film.mkv
+
+case extras in Russian
+300 Бонусы/01. Интервью.mkv
+250 Бонусы/02. Премьера.mkv
+9000 *Фильм.mkv
+first Фильм.mkv
+
+case lectures with titles
+60 Lecture 1 - Intro.mp4
+90 Lecture 2 - Setup.mp4
+400 Lecture 3 - Project.mp4
+80 Lecture 4 - Review.mp4
+first Lecture 1 - Intro.mp4
+
+case a lecture with such a word in its title
+100 *Lecture 1 - Probability.mp4
+100 Lecture 2 - Sample Spaces.mp4
+100 Lecture 3 - Counting.mp4
+next Lecture 2 - Sample Spaces.mp4
+
+case titled episodes without season numbers beside a longer film
+350 [G9] Show 100 - 01 - Dawn.mkv
+350 [G9] Show 100 - 02 - Bonus Stage.mkv
+2500 [G9] Show 100 Movie.mkv
+first [G9] Show 100 - 01 - Dawn.mkv
+
+case a titled episode with such a word
+350 *[G9] Show 100 - 01 - Dawn.mkv
+350 [G9] Show 100 - 02 - Bonus Stage.mkv
+2500 [G9] Show 100 Movie.mkv
+next [G9] Show 100 - 02 - Bonus Stage.mkv
+
+case Russian episodes with titles and a long finale
+700 Серия 1. Начало.mkv
+700 Серия 2. Дорога.mkv
+1500 Серия 3. Финал.mkv
+first Серия 1. Начало.mkv
+
+case a section with such a word in its name
+100 *Section 1/01 Intro.mp4
+100 Section 2 Bonus/01 More.mp4
+100 Section 3/01 End.mp4
+next Section 2 Bonus/01 More.mp4
+
+case numbered featurettes in the film's folder
+300 Featurette 1.mkv
+300 Featurette 2.mkv
+9000 The Film.mkv
+first The Film.mkv
+
+case the sample of a film whose name starts with a number, the film watched
+9000 *12.Angry.Men.1957.1080p.mkv
+50 12.Angry.Men.1957.1080p.sample.mkv
+first 12.Angry.Men.1957.1080p.mkv
+
+case an album with a DVD, listened to
+30 *CD/01 - Song.flac
+30 CD/02 - Song.flac
+1000 DVD/VTS_01_1.VOB
+next CD/02 - Song.flac
+
+case two resolutions of a film
+9000 The Film 1080p.mkv
+30000 The Film 2160p.mkv
+first The Film 2160p.mkv
+
+case a section with a single lecture
+40 1. Introduction/1. Welcome.mp4
+50 *1. Introduction/2. Overview.mp4
+60 2. Sampling/1. Sample vs population.mp4
+70 3. Inference/1. Confidence intervals.mp4
+70 3. Inference/2. Tests.mp4
+next 2. Sampling/1. Sample vs population.mp4
+
+case a last section with a single bonus lecture
+40 *1. Introduction/1. Welcome.mp4
+50 *2. Basics/1. Variables.mp4
+50 *2. Basics/2. Functions.mp4
+10 3. Bonus/1. Bonus Lecture.mp4
+next 3. Bonus/1. Bonus Lecture.mp4
+
+case a course that ends in a long project
+30 01 Introduction/01 Welcome.mp4
+90 01 Introduction/02 Setup.mp4
+60 02 Basics/01 Types.mp4
+900 03 Project/01 Building the whole app.mp4
+first 01 Introduction/01 Welcome.mp4
+
+case numbered seasons beside a longer film
+175 Season 1/01.avi
+175 Season 1/02.avi
+175 Season 2/01.avi
+175 Season 2/02.avi
+1400 The Movie.avi
+first Season 1/01.avi
+
+case numbered seasons beside a longer special in a folder of its own
+230 Series 1/01 - Pilot.avi
+230 Series 1/02 - Two.avi
+700 Special/Christmas.avi
+first Series 1/01 - Pilot.avi
+
+case a DVD with its menus
+1 VIDEO_TS/VIDEO_TS.VOB
+1 VIDEO_TS/VTS_01_0.VOB
+1073 VIDEO_TS/VTS_01_1.VOB
+380 VIDEO_TS/VTS_01_2.VOB
+first VIDEO_TS/VTS_01_1.VOB
+
+case an album with a longer clip
+100 01 - Song.flac
+100 02 - Song.flac
+250 Clip.mp4
+first 01 - Song.flac
+
+case a film with every kind of separate sound track
+900 Dubs/Film.a.mka
+900 Dubs/Film.b.AC3
+900 Dubs/Film.c.dts
+2000 Film.mkv
+first Film.mkv
+
+case every name of an extra after a watched film
+9000 *A Film.mkv
+50 B sample.mkv
+50 C samples.mkv
+50 D trailer.mkv
+50 E trailers.mkv
+50 F teaser.mkv
+50 G teasers.mkv
+50 H extra.mkv
+50 I extras.mkv
+50 J bonus.mkv
+50 K featurette.mkv
+50 L featurettes.mkv
+50 M special features.mkv
+50 N behind the scenes.mkv
+50 O making of.mkv
+50 P deleted scenes.mkv
+50 Q NCOP.mkv
+50 R NCED.mkv
+50 S трейлер.mkv
+50 T трейлеры.mkv
+50 U сэмпл.mkv
+50 V семпл.mkv
+50 W бонус.mkv
+50 X бонусы.mkv
+50 Y доп. материалы.mkv
+50 Z дополнительные материалы.mkv
+50 Z вырезанные сцены.mkv
+50 Extras/Interview.mkv
+50 The Film 1999 Extras/Interview.mkv
+first A Film.mkv
+
+case a name that only contains such a word
+100 *Alpha.mkv
+100 Resample.mkv
+next Resample.mkv
+
+case samples beside their episodes
+50 Show.S01E01-Sample.mkv
+5000 Show.S01E01.mkv
+50 Show.S01E02-Sample.mkv
+1000 Show.S01E02.mkv
+first Show.S01E01.mkv
+
+case samples beside their episodes, one watched
+50 Show.S01E01-Sample.mkv
+1000 *Show.S01E01.mkv
+50 Show.S01E02-Sample.mkv
+1000 Show.S01E02.mkv
+next Show.S01E02.mkv
+
+case a numbered episode with such a word in its title
+1000 *Show.S01E01.Pilot.mkv
+900 Show.S01E02.Bonus.Stage.mkv
+1000 Show.S01E03.End.mkv
+next Show.S01E02.Bonus.Stage.mkv

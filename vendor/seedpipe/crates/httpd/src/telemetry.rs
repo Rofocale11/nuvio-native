@@ -93,6 +93,7 @@ pub(crate) async fn daemon(
     let cache = engine.pool().stats();
     let sl = seedpipe_types::SLAB_LEN as u64;
     let config = engine.config();
+    let services = config.services();
     let burst = engine.burst_status();
     snapshot(json!({
         "sampled_at_unix_ms": now_ms(),
@@ -129,8 +130,8 @@ pub(crate) async fn daemon(
         },
         "network": {
             "bt_port": engine.peer_port(), "bt_port_error": engine.listen_error(),
-            "dht": config.dht, "public_trackers": config.dht && config.public_trackers,
-            "upnp": config.upnp, "natpmp": config.natpmp, "lsd": config.lsd,
+            "dht": services.dht, "public_trackers": config.dht && config.public_trackers,
+            "upnp": services.upnp, "natpmp": services.natpmp, "lsd": services.lsd,
             "egress": engine.egress(),
         },
         "persistence": {

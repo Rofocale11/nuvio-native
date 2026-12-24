@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use seedpipe_engine::{Engine, Entry};
 use seedpipe_wire::Id20;
 
-use crate::{natural_cmp, problem::Problem};
+use crate::{api::fold, natural_cmp, problem::Problem};
 
 /// Largest `limit`.
 pub(crate) const MAX_LIMIT: usize = 500;
@@ -25,8 +25,9 @@ const INVALID_PAGE: Problem = Problem::new(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sort {
     Hash,
-    /// The display title (the user's title, else the torrent's name), in
-    /// natural order ignoring case.
+    /// The display title (the user's title, else the torrent's name),
+    /// [`fold`]ed (no case, accents or separators), in natural order, as the
+    /// console and the TV app sort.
     Name,
     Added,
     Size,
@@ -79,13 +80,13 @@ impl Key {
     fn of(engine: &Engine, entry: &Entry, sort: Sort) -> Self {
         match sort {
             Sort::Hash => Self::None,
-            Sort::Name => Self::Text(
+            Sort::Name => Self::Text(fold(
                 entry
                     .details()
                     .title
-                    .unwrap_or_else(|| entry.name().to_owned())
-                    .to_lowercase(),
-            ),
+                    .as_deref()
+                    .unwrap_or_else(|| entry.name()),
+            )),
             Sort::Added => Self::Number(engine.added_at(entry)),
             Sort::Size => Self::Number(entry.total_len()),
         }
@@ -233,7 +234,7 @@ mod tests {
             .parse()
             .unwrap_or_else(|_| unreachable!());
         let name = Cursor {
-            key: Key::Text("série 2.mkv".into()),
+            key: Key::Text(fold("Série.2 [Ёлки]")),
             hash,
         };
         let encoded = name.encode(Sort::Name, Order::Desc);

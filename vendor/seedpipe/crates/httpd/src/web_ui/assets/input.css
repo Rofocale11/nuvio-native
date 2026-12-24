@@ -165,6 +165,10 @@
   @apply text-primary;
 }
 
+.sp-sub.text-warning {
+  @apply text-warning;
+}
+
 .sp-meta {
   @apply flex flex-wrap items-center gap-x-1.5 text-xs text-base-content/75;
 }

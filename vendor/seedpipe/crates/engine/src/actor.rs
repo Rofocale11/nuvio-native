@@ -1614,13 +1614,14 @@ impl Actor {
             }
         };
         self.next_epoch += 1;
+        let cancel = self.cancel.child_token();
         let entry = PeerEntry {
             epoch: self.next_epoch,
             addr,
-            outbox: Arc::new(Outbox::default()),
+            outbox: Arc::new(Outbox::new(cancel.clone())),
             unchoked: Arc::new(AtomicBool::new(false)),
             interested: false,
-            cancel: self.cancel.child_token(),
+            cancel,
             closing: false,
             fast: false,
             outbound,

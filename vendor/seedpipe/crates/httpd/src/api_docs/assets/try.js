@@ -122,7 +122,8 @@
     status.replaceChildren(el('span', undefined, 'loading loading-spinner loading-xs'));
     result.replaceChildren();
     const abort = new AbortController();
-    let timer = setTimeout(() => abort.abort(), 30000);
+    // Past the longest wait for a magnet's metadata (wait_seconds, 120 s).
+    let timer = setTimeout(() => abort.abort(), 130000);
     const started = performance.now();
     try {
       const response = await fetch(url, { ...init, signal: abort.signal });

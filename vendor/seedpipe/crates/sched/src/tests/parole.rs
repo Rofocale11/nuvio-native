@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 
-use seedpipe_types::{BlockKey, PeerSlot, PieceIdx, Tick, ticks};
+use seedpipe_types::{BlockKey, PeerSlot, PieceIdx, ReaderId, Tick, ticks};
 
-use super::{H, KIB, MIB};
+use super::{H, KIB, MIB, T0, requests_to};
 use crate::parole::Loss;
 use crate::{Command, Event, SchedConfig};
 
@@ -1581,4 +1581,49 @@ fn parole_owner_not_slow_replaceable() {
     };
     assert_eq!(slow(false), (vec![2], 1));
     assert_eq!(slow(true), (vec![], 0));
+}
+
+/// Reader 1 opens near the end of piece 10, so nearly all of that is due at
+/// once. Reader 2 opens later but waits first, for piece 2, whose last `fails`
+/// generations failed. The peer allowed to send piece 2 is asked for nothing
+/// else until all of it was asked for: reader 2 has waited longest, and it can
+/// use none of the piece before it is whole.
+#[test]
+fn the_longest_waiting_reader_gets_its_whole_piece_before_nearer_blocks() {
+    for fails in [0, 2] {
+        let mut h = H::new(4 * MIB as u32, 64 * MIB, 64 * MIB, no_dup());
+        for (s, rate) in [(0, 8e6), (1, 4e6)] {
+            h.join(s, None, true);
+            h.sample(s, rate, ticks::ms(20));
+            h.unchoke(s);
+        }
+        h.s.pieces[2].mixed_fails = fails;
+        let wait = |h: &mut H, id, piece| {
+            h.ev(Event::ReaderWaiting {
+                id: ReaderId(id),
+                piece: PieceIdx(piece),
+            })
+        };
+        let mut c = h.open(1, 44 * MIB - 1, None);
+        c.extend(h.open(2, 8 * MIB, None));
+        c.extend(wait(&mut h, 2, 2));
+        h.at(T0 + ticks::ms(1));
+        c.extend(wait(&mut h, 1, 10));
+        let mut q: VecDeque<BlockKey> = requests_to(&c, 0).into();
+        let open = |h: &H| {
+            let pc = &h.s.pieces[2];
+            pc.nblocks - pc.nrecv - pc.nreq
+        };
+        while open(&h) > 0 {
+            let k = q.pop_front().expect("peer 0 is kept busy");
+            let asked = requests_to(&h.deliver(0, k), 0);
+            let left = open(&h);
+            assert!(
+                left == 0 || asked.iter().all(|k| k.piece.0 == 2),
+                "asked peer 0 for {asked:?} with {left} blocks of piece 2 open"
+            );
+            q.extend(asked);
+        }
+        assert_eq!(h.s.parole_owner(2), (fails == 2).then_some(PeerSlot(0)));
+    }
 }

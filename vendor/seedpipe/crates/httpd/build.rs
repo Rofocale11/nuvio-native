@@ -31,10 +31,11 @@ const SHARED_ASSETS: [(&str, &str, &str); 3] = [
 ];
 /// The console's own scripts, under `src/web_ui/assets`.
 #[cfg(feature = "web-ui")]
-const WEB_ASSETS: [(&str, &str, &str); 4] = [
+const WEB_ASSETS: [(&str, &str, &str); 5] = [
     ("CONSOLE_JS", "console.js", "text/javascript; charset=utf-8"),
     ("LOGIN_JS", "login.js", "text/javascript; charset=utf-8"),
     ("PLAYER_JS", "player.js", "text/javascript; charset=utf-8"),
+    ("POSTERS_JS", "posters.js", "text/javascript; charset=utf-8"),
     ("PLAYER_CSS", "player.css", "text/css; charset=utf-8"),
 ];
 

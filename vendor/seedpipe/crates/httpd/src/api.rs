@@ -137,6 +137,9 @@ struct TorrentSummary {
     /// while a failed save waits for its retry.
     #[serde(skip_serializing_if = "Option::is_none")]
     persisted: Option<bool>,
+    /// Added to play without keeping: never stored, removed once idle.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    temporary: bool,
     peers: usize,
     /// Peer addresses discovery has named so far, connected or not.
     known_peers: usize,
@@ -205,6 +208,7 @@ fn summary(engine: &Engine, entry: &Entry) -> TorrentSummary {
         asleep: status.asleep,
         loaded: entry.is_loaded(),
         persisted: engine.persisted(&status.info_hash),
+        temporary: entry.is_temporary(),
         peers: status.peers,
         known_peers: status.known_peers,
         pieces_resident: status.pieces_resident,
@@ -256,7 +260,7 @@ pub(crate) fn search_names(entry: &Entry, details: &TorrentDetails) -> String {
 
 /// Whether every word of a [`fold`]ed `query` occurs in [`fold`]ed `text`, so
 /// "test movie" finds `Test.Movie.2024.1080p` (WEB-8).
-pub(crate) fn search_matches(text: &str, query: &str) -> bool {
+pub fn search_matches(text: &str, query: &str) -> bool {
     query.split(' ').all(|word| text.contains(word))
 }
 
@@ -288,7 +292,7 @@ fn latin_base(c: char) -> Option<char> {
         b"________________________________",
         b"oo_____________uu_______________",
         b"_____________aaiioouuuuuuuuuu_aa",
-        b"aa____ggkkoooo__j___gg__nnaa____",
+        b"aa____ggkkoooo__j___gg__nnaa__oo",
         b"aaaaeeeeiiiioooorrrruuuusstt__hh",
         b"______aaeeooooooooyy____________",
         b"________________________________",
@@ -299,7 +303,7 @@ fn latin_base(c: char) -> Option<char> {
         b"gghhhhhhhhhhiiiikkkkkkllllllllmm",
         b"mmmmnnnnnnnnoooooooopppprrrrrrrr",
         b"ssssssssssttttttttuuuuuuuuuuvvvv",
-        b"wwwwwwwwwwxxxxyyzzzzzzhtwy______",
+        b"wwwwwwwwwwxxxxyyzzzzzzhtwy_s____",
         b"aaaaaaaaaaaaaaaaaaaaaaaaeeeeeeee",
         b"eeeeeeeeiiiioooooooooooooooooooo",
         b"oooouuuuuuuuuuuuuuyyyyyyyy______",
@@ -313,17 +317,31 @@ fn latin_base(c: char) -> Option<char> {
         .map(|&base| char::from(base))
 }
 
-/// Text for searching: lower case, accents of Latin letters (and of `ё`)
-/// dropped (`é` is `e`, `ł` is `l`, `ß` is `ss`), and every run of other
-/// characters (dots, dashes, underscores, brackets, spaces) one space. The
-/// console folds the same way in the browser (`console.js`, with Unicode
-/// NFD and the few letters NFD keeps, which a test checks against this).
-pub(crate) fn fold(text: &str) -> String {
+/// Text for searching and sorting by name, the one rule of the API, the CLI,
+/// the web console (`fold` in console.js) and the TV app (`Search.java`);
+/// `testdata/search_fold.txt` holds the cases all three pass. Lower case;
+/// accents dropped from Latin letters (`é` is `e`, `ł` is `l`, `ß` is `ss`,
+/// `æ` is `ae`) and Greek ones (`ά` is `α`), `ς` as `σ`; in Cyrillic only `ё`
+/// becomes `е`, as `й`, `ї` and `ў` are letters of their own, also typed as a
+/// letter and a combining mark. Every run of other characters (dots, dashes,
+/// underscores, brackets, spaces) is one space.
+pub fn fold(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut gap = false;
     for c in text.chars() {
-        // Combining accents (of a decomposed `é`) belong to the letter before.
+        // A combining accent belongs to the letter before: dropped, except
+        // the marks that make `й`, `ў` and `ї`.
         if ('\u{300}'..='\u{36f}').contains(&c) {
+            let joined = match (out.chars().next_back(), c) {
+                (Some('и'), '\u{306}') => Some('й'),
+                (Some('у'), '\u{306}') => Some('ў'),
+                (Some('і'), '\u{308}') => Some('ї'),
+                _ => None,
+            };
+            if let Some(joined) = joined.filter(|_| !gap) {
+                out.pop();
+                out.push(joined);
+            }
             continue;
         }
         if !c.is_alphanumeric() {
@@ -335,12 +353,21 @@ pub(crate) fn fold(text: &str) -> String {
         }
         gap = false;
         match c {
-            'Æ' | 'æ' => out.push_str("ae"),
+            'Æ' | 'æ' | 'Ǣ' | 'ǣ' | 'Ǽ' | 'ǽ' => out.push_str("ae"),
             'Œ' | 'œ' => out.push_str("oe"),
             'ß' | 'ẞ' => out.push_str("ss"),
             'Þ' | 'þ' => out.push_str("th"),
             'Ĳ' | 'ĳ' => out.push_str("ij"),
+            'Ǯ' | 'ǯ' => out.push('ʒ'),
             'Ё' | 'ё' => out.push('е'),
+            'ς' => out.push('σ'),
+            'Ά' | 'ά' => out.push('α'),
+            'Έ' | 'έ' => out.push('ε'),
+            'Ή' | 'ή' => out.push('η'),
+            'Ί' | 'ί' | 'Ϊ' | 'ϊ' | 'ΐ' => out.push('ι'),
+            'Ό' | 'ό' => out.push('ο'),
+            'Ύ' | 'ύ' | 'Ϋ' | 'ϋ' | 'ΰ' => out.push('υ'),
+            'Ώ' | 'ώ' => out.push('ω'),
             _ => match latin_base(c) {
                 Some(base) => out.push(base),
                 None => out.extend(c.to_lowercase()),
@@ -993,6 +1020,12 @@ const INVALID_WAIT: Problem = Problem::new(
     "wait_seconds must be a whole number from 0 to 120, given once",
 );
 
+const INVALID_TEMPORARY: Problem = Problem::new(
+    StatusCode::BAD_REQUEST,
+    "invalid-temporary",
+    "temporary must be true or false",
+);
+
 #[derive(Deserialize)]
 struct AddQuery {
     wait_seconds: Option<u64>,
@@ -1028,6 +1061,28 @@ const BAD_TORRENT: Problem = Problem::new(
     "the torrent file is not valid BitTorrent v1 metainfo",
 );
 
+/// How an add treats the temporary flag ([`AddOptions::temporary`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keeping {
+    /// Kept, and keeps a temporary torrent already registered.
+    Keep,
+    /// A new torrent is temporary; a registered one stays as it is.
+    Temporary,
+    /// A new torrent is kept; a registered one stays as it is.
+    AsIs,
+}
+
+impl Keeping {
+    /// What an add with this `temporary` flag asks for.
+    pub(crate) fn asked(temporary: bool) -> Self {
+        if temporary {
+            Self::Temporary
+        } else {
+            Self::Keep
+        }
+    }
+}
+
 /// Add `link`, waiting at most `wait` for a new magnet's metadata ([`ADD_WAIT`]
 /// for anything else). A magnet keeps resolving in the engine after that (up
 /// to its metadata timeout), and a retry joins it, so slow metadata answers
@@ -1039,6 +1094,7 @@ pub(crate) async fn resolve(
     link: Link,
     details: TorrentDetails,
     wait: Duration,
+    keeping: Keeping,
 ) -> Result<(TorrentHandle, bool), Problem> {
     let details = normalize_details(details)?;
     let magnet = matches!(link, Link::Magnet { .. });
@@ -1047,12 +1103,18 @@ pub(crate) async fn resolve(
         Link::Magnet { info_hash, .. } if engine.entry(info_hash).is_none() => wait,
         _ => ADD_WAIT,
     };
-    match tokio::time::timeout(
-        wait,
-        engine.add_link_with_details(&link, AddOptions::default(), details),
-    )
-    .await
-    {
+    let opts = AddOptions {
+        temporary: keeping == Keeping::Temporary,
+        ..AddOptions::default()
+    };
+    let add = async {
+        if keeping == Keeping::Keep {
+            engine.add_link_with_details(&link, opts, details).await
+        } else {
+            engine.add_link_as_is(&link, opts, details).await
+        }
+    };
+    match tokio::time::timeout(wait, add).await {
         Ok(Ok(torrent)) => Ok(torrent),
         Ok(Err(error)) => Err(add_problem(&error, magnet)),
         Err(_) => Err(STILL_RESOLVING),
@@ -1125,6 +1187,7 @@ pub(crate) fn normalize_details(mut details: TorrentDetails) -> Result<TorrentDe
             *field = Some(url.into());
         }
     }
+    details.remove_poster_email();
     Ok(details)
 }
 
@@ -1138,6 +1201,8 @@ pub(crate) struct AddForm {
     pub(crate) display_name: Option<String>,
     /// The torrent came from an uploaded file, not the link field.
     pub(crate) uploaded: bool,
+    /// `temporary=true`: play without keeping.
+    pub(crate) temporary: bool,
 }
 
 /// An add form: the link or uploaded file, the details, and the magnet's
@@ -1149,6 +1214,7 @@ pub(crate) async fn multipart_add(
     let mut link = None;
     let mut display_name = None;
     let mut torrent = None;
+    let mut temporary = false;
     let mut details = TorrentDetails::default();
     let mut fields = std::collections::HashSet::new();
     while let Some(field) = form
@@ -1188,6 +1254,7 @@ pub(crate) async fn multipart_add(
             "original_title" => details.original_title = Some(text),
             "poster_url" => details.poster_url = Some(text),
             "description_url" => details.description_url = Some(text),
+            "temporary" => temporary = text.trim().parse().map_err(|_| INVALID_TEMPORARY)?,
             _ => return Err(BAD_LINK),
         }
     }
@@ -1197,12 +1264,14 @@ pub(crate) async fn multipart_add(
             details,
             display_name,
             uploaded: false,
+            temporary,
         }),
         (None, Some(link)) => Ok(AddForm {
             link,
             details,
             display_name: None,
             uploaded: true,
+            temporary,
         }),
         _ => Err(BAD_LINK),
     }
@@ -1235,12 +1304,14 @@ async fn add(State(engine): State<Engine>, req: Request) -> Result<Response, Pro
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next())
         .map(str::trim);
+    let mut temporary = false;
     let (link, details) = match content_type {
         Some(t) if t.eq_ignore_ascii_case("multipart/form-data") => {
             let form = Multipart::from_request(req, &engine)
                 .await
                 .map_err(|error| upload_error(error.status()))?;
             let form = multipart_add(&engine, form).await?;
+            temporary = form.temporary;
             (form.link, form.details)
         }
         Some(t) if t.eq_ignore_ascii_case("application/x-bittorrent") => {
@@ -1266,6 +1337,9 @@ async fn add(State(engine): State<Engine>, req: Request) -> Result<Response, Pro
                 wait = metadata_wait(Some(seconds.ok_or(INVALID_WAIT)?), ADD_WAIT)
                     .ok_or(INVALID_WAIT)?;
             }
+            if let Some(value) = input.get("temporary").filter(|v| !v.is_null()) {
+                temporary = value.as_bool().ok_or(INVALID_TEMPORARY)?;
+            }
             let link = add_link(&engine, link).await?;
             if let Some(category) = input.get("category") {
                 TorrentCategory::deserialize(category).map_err(|_| INVALID_CATEGORY)?;
@@ -1286,10 +1360,13 @@ async fn add(State(engine): State<Engine>, req: Request) -> Result<Response, Pro
         Link::Magnet { info_hash, .. } => Some(*info_hash),
         _ => None,
     };
-    let (torrent, created) = match resolve(&engine, link, details, wait).await {
-        Ok(added) => added,
-        Err(problem) => return Ok(with_add_job(&engine, problem, job)),
-    };
+    let (torrent, created) =
+        match resolve(&engine, link, details, wait, Keeping::asked(temporary)).await {
+            Ok(added) => added,
+            Err(problem) => return Ok(with_add_job(&engine, problem, job)),
+        };
+    // An idle temporary torrent added again gets its whole wait again.
+    torrent.touch();
     let entry = Entry::Active(torrent.clone());
     let body = Json(summary(&engine, &entry));
     Ok(if created {
@@ -1325,28 +1402,60 @@ pub(crate) fn with_add_job(engine: &Engine, problem: Problem, job: Option<Id20>)
 pub(crate) struct StreamLink {
     link: String,
     file: Option<u32>,
+    temporary: Option<String>,
 }
 
+/// `GET /stream?link=…`: a redirect to a registered torrent's stream. With
+/// `temporary=true` a torrent that is not registered is first added to play
+/// without keeping, for players that can only open a URL; a registered one
+/// stays as it is.
 // Both variants are a Response (the error is the reply), so boxing the error
 // would not shrink the Result.
 #[allow(clippy::result_large_err)]
 pub(crate) async fn link_stream(
     State(engine): State<Engine>,
+    Extension(auth): Extension<Arc<dyn Authenticator>>,
+    parts: axum::http::request::Parts,
     input: Result<Query<StreamLink>, QueryRejection>,
 ) -> Result<Response, Response> {
     let Query(input) = input.map_err(|_| BAD_LINK.into_response())?;
-    let Link::Magnet { info_hash, .. } =
-        remote_link(&input.link).map_err(IntoResponse::into_response)?
-    else {
+    let temporary = match input.temporary.as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(INVALID_TEMPORARY.into_response()),
+    };
+    let link = remote_link(&input.link).map_err(IntoResponse::into_response)?;
+    let Link::Magnet { info_hash, .. } = link else {
         return Err(BAD_LINK.into_response());
     };
-    let torrent = engine
-        .entry(&info_hash)
-        .ok_or_else(|| NOT_FOUND.into_response())?;
-    // Without a file: the main video (or track), not a sample or an .nfo.
+    let torrent = match engine.entry(&info_hash) {
+        Some(torrent) => torrent,
+        None if temporary => {
+            if let Some(refusal) = crate::auth::add_refusal(auth.as_ref(), &parts) {
+                return Err(refusal);
+            }
+            let wait = crate::play::play_wait(engine.config().metadata_timeout);
+            let details = TorrentDetails::default();
+            let (torrent, _) = resolve(&engine, link, details, wait, Keeping::Temporary)
+                .await
+                .map_err(|problem| with_add_job(&engine, problem, Some(info_hash)))?;
+            Entry::Active(torrent)
+        }
+        None => return Err(NOT_FOUND.into_response()),
+    };
+    // The redirect counts as use: an idle temporary torrent is not removed
+    // just before the player follows it.
+    if let Entry::Active(torrent) = &torrent {
+        torrent.touch();
+    }
+    // Without a file: where watching stopped, else the next episode, the
+    // first one or the film, as the console, the TV app and the CLI start.
     let file = input
         .file
-        .or_else(|| crate::main_file(&torrent.files()).map(|f| f.0))
+        .or_else(|| {
+            let record = engine.record(&torrent.info_hash());
+            crate::start_file::start_file_of(&torrent.files(), record.as_ref())
+        })
         .filter(|&i| torrent.file(i).is_some_and(|f| !f.padding))
         .map(FileIdx)
         .ok_or_else(|| FILE_NOT_FOUND.into_response())?;
@@ -1392,6 +1501,11 @@ async fn playback(
         input.file,
         input.ttl_seconds.unwrap_or(DEFAULT_PLAYBACK_TTL_SECS),
     )?;
+    // The link counts as use, as in `POST /play`. Not in `playback_link`: an
+    // open console page makes links too, and must not hold a torrent.
+    if let Ok(Entry::Active(torrent)) = get_entry(&engine, &ih) {
+        torrent.touch();
+    }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(link)).into_response())
 }
 
@@ -1808,7 +1922,7 @@ const BAD_RESUME: Problem = Problem::new(
 const RESUME_UNAVAILABLE: Problem = Problem::new(
     StatusCode::CONFLICT,
     "resume-unavailable",
-    "resume positions are kept only with persistence on",
+    "resume positions are kept only with persistence on, and never for a temporary torrent",
 );
 const RESUME_NOT_SAVED: Problem = Problem::new(
     StatusCode::SERVICE_UNAVAILABLE,
@@ -1896,6 +2010,7 @@ fn resume_result(engine: &Engine, result: Result<(), EngineError>) -> Result<Sta
         Ok(()) => Ok(StatusCode::NO_CONTENT),
         Err(EngineError::NotFound) => Err(NOT_FOUND),
         Err(EngineError::NoSuchFile) => Err(FILE_NOT_FOUND),
+        Err(EngineError::Temporary) => Err(RESUME_UNAVAILABLE),
         Err(_) if !engine.is_persistent() => Err(RESUME_UNAVAILABLE),
         // A real store failure (full disk, I/O): the client should retry, not
         // conclude persistence is off.
@@ -1928,8 +2043,9 @@ mod tests {
     #[test]
     fn console_search_letters_fold_as_the_server_does() {
         const CONSOLE: &str = include_str!("web_ui/assets/console.js");
-        // Latin letters with no NFD decomposition that fold to ASCII here.
-        const KEPT_BY_NFD: &str = "ßæœþðøđħıĳĸŀłŉŋŧſ";
+        // Latin letters with no NFD decomposition that fold to ASCII here, and
+        // the sigma that ends a word.
+        const KEPT_BY_NFD: &str = "ßæœþðøđħıĳĸŀłŉŋŧſς";
         let table = CONSOLE
             .split_once("const LETTERS = {")
             .and_then(|(_, rest)| rest.split_once('}'))
@@ -1959,27 +2075,35 @@ mod tests {
         assert!(CONSOLE.contains(".replace(KEPT, (letter) => LETTERS[letter])"));
     }
 
+    /// `\uXXXX` in a line of `testdata/search_fold.txt` as that character.
+    fn unescape(line: &str) -> String {
+        let mut parts = line.split("\\u");
+        let mut out = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            let (code, rest) = part.split_at(4);
+            let code = u32::from_str_radix(code, 16).unwrap_or_else(|e| panic!("{line}: {e}"));
+            out.extend(char::from_u32(code));
+            out.push_str(rest);
+        }
+        out
+    }
+
+    /// The cases the console's and the TV app's fold pass too.
     #[test]
-    fn search_folds_case_accents_and_separators() {
-        assert_eq!(
-            fold("Test.Movie_2024-1080p [RUS]"),
-            "test movie 2024 1080p rus"
-        );
-        assert_eq!(
-            fold("  Amélie (Le Fabuleux Destin d'Amélie Poulain) "),
-            "amelie le fabuleux destin d amelie poulain"
-        );
-        assert_eq!(fold("Straße Œuvre ŽIŽEK Łódź"), "strasse oeuvre zizek lodz");
-        assert_eq!(fold("Ёлки ÉCOLE"), "елки ecole");
-        // A decomposed é (e and a combining accent) folds like the composed one.
-        assert_eq!(fold("Cafe\u{301}"), "cafe");
-        // Ligatures fold to both letters; Romanian and Vietnamese letters to
-        // their base (U+0218.., U+1Exx), as the browser's NFD does.
-        assert_eq!(fold("ĲSSEL ĳssel"), "ijssel ijssel");
-        assert_eq!(
-            fold("Bucureşti București Phở Tiếng Việt ẞ"),
-            "bucuresti bucuresti pho tieng viet ss"
-        );
+    fn search_fold_cases_shared_with_the_console_and_the_tv_app() {
+        let mut cases = 0;
+        for line in include_str!("../testdata/search_fold.txt").lines() {
+            let Some((text, folded)) = line.split_once('\t') else {
+                continue;
+            };
+            assert_eq!(fold(&unescape(text)), unescape(folded), "{line}");
+            cases += 1;
+        }
+        assert!(cases >= 20, "{cases}");
+    }
+
+    #[test]
+    fn search_matches_every_word() {
         let text = fold("Test.Movie.2024.1080p");
         assert!(search_matches(&text, &fold("test movie")));
         assert!(search_matches(&text, &fold("MOVIE test")));

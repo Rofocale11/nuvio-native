@@ -28,6 +28,7 @@
     style: "unit", unit: "second", unitDisplay: "narrow", signDisplay: "always",
   });
   const status = select("player-status");
+  const next = page.dataset.next;
   const route = page.dataset.playerRoute;
   const hls = Boolean(page.dataset.hlsStart);
   const usesHls = hls && window.Hls?.isSupported();
@@ -38,35 +39,181 @@
   const languageNames = typeof Intl.DisplayNames === "function" ?
     new Intl.DisplayNames([document.documentElement.lang || "en"], { type: "language", fallback: "none" }) : null;
 
-  const russian = {
-    "Play": "Смотреть", "Pause": "Пауза", "Retry": "Повторить", "Replay": "Смотреть сначала",
-    "Mute": "Выключить звук", "Unmute": "Включить звук", "Subtitles": "Субтитры",
-    "Fullscreen": "Полноэкранный режим", "Exit fullscreen": "Выйти из полноэкранного режима",
-    "Loading…": "Загрузка…", "Preparing playback…": "Подготовка воспроизведения…",
-    "Browser playback stopped. Try again or open the original stream.":
-      "Воспроизведение остановлено. Повторите попытку или откройте исходный поток.",
-    "This browser cannot decode the video codec on this device.":
-      "Браузер не поддерживает видеокодек на этом устройстве.",
-    "This browser cannot play HLS. Open the original stream in an app.":
-      "Браузер не поддерживает HLS. Откройте исходный поток в приложении.",
-    "Too many active browser streams. Close one and retry.":
-      "Слишком много потоков. Закройте один и повторите попытку.",
-    "Could not start browser playback.": "Не удалось запустить воспроизведение.",
-    "The browser playback session expired.": "Срок действия сеанса истёк.",
-    "This file requires H.264 or HEVC video and a supported audio track.":
-      "Для этого файла требуется видео H.264 или HEVC и поддерживаемая звуковая дорожка.",
-    "This file could not seek to the requested position.":
-      "Не удалось перейти к выбранной позиции.",
-    "Conversion stopped. Try again or open the original stream.":
-      "Преобразование остановлено. Повторите попытку или откройте исходный поток.",
-    "forced": "принудительно", "Track": "Дорожка",
-    "Video": "Видео", "Audio": "Звук", "Selected": "Выбрано",
-    "Direct": "Напрямую", "HLS · video passthrough": "HLS · видео без перекодирования",
-    "Torrent statistics unavailable.": "Статистика торрента недоступна.",
-    "Reading media tracks…": "Чтение дорожек…",
-    "Track details unavailable.": "Сведения о дорожках недоступны.",
+  // Keep the catalogs as JSON for the locale coverage test.
+  const catalogs = {
+    "ru": {
+      "Play": "Смотреть",
+      "Pause": "Пауза",
+      "Retry": "Повторить",
+      "Replay": "Смотреть сначала",
+      "Mute": "Выключить звук",
+      "Unmute": "Включить звук",
+      "Subtitles": "Субтитры",
+      "Fullscreen": "Полноэкранный режим",
+      "Exit fullscreen": "Выйти из полноэкранного режима",
+      "Loading…": "Загрузка…",
+      "Preparing playback…": "Подготовка воспроизведения…",
+      "Browser playback stopped. Try again or open the original stream.": "Воспроизведение остановлено. Повторите попытку или откройте исходный поток.",
+      "This browser cannot decode the video codec on this device.": "Браузер не поддерживает видеокодек на этом устройстве.",
+      "This browser cannot play HLS. Open the original stream in an app.": "Браузер не поддерживает HLS. Откройте исходный поток в приложении.",
+      "Too many active browser streams. Close one and retry.": "Слишком много потоков. Закройте один и повторите попытку.",
+      "Could not start browser playback.": "Не удалось запустить воспроизведение.",
+      "The browser playback session expired.": "Срок действия сеанса истёк.",
+      "This file requires H.264 or HEVC video and a supported audio track.": "Для этого файла требуется видео H.264 или HEVC и поддерживаемая звуковая дорожка.",
+      "This file could not seek to the requested position.": "Не удалось перейти к выбранной позиции.",
+      "Conversion stopped. Try again or open the original stream.": "Преобразование остановлено. Повторите попытку или откройте исходный поток.",
+      "forced": "принудительно",
+      "Track": "Дорожка",
+      "Video": "Видео",
+      "Audio": "Звук",
+      "Selected": "Выбрано",
+      "Direct": "Напрямую",
+      "HLS · video passthrough": "HLS · видео без перекодирования",
+      "Torrent statistics unavailable.": "Статистика торрента недоступна.",
+      "Reading media tracks…": "Чтение дорожек…",
+      "Track details unavailable.": "Сведения о дорожках недоступны.",
+      "The next file starts in 5 seconds.": "Следующий файл начнётся через 5 секунд.",
+      "Cancel": "Отмена"
+    },
+    "uk": {
+      "Play": "Відтворити",
+      "Pause": "Пауза",
+      "Retry": "Повторити",
+      "Replay": "З початку",
+      "Mute": "Вимкнути звук",
+      "Unmute": "Увімкнути звук",
+      "Subtitles": "Субтитри",
+      "Fullscreen": "На весь екран",
+      "Exit fullscreen": "Вийти з повноекранного режиму",
+      "Loading…": "Завантаження…",
+      "Preparing playback…": "Підготовка до відтворення…",
+      "Browser playback stopped. Try again or open the original stream.": "Відтворення в браузері зупинилося. Повторіть спробу або відкрийте оригінальний потік.",
+      "This browser cannot decode the video codec on this device.": "Браузер не підтримує цей відеокодек на цьому пристрої.",
+      "This browser cannot play HLS. Open the original stream in an app.": "Браузер не підтримує HLS. Відкрийте оригінальний потік у застосунку.",
+      "Too many active browser streams. Close one and retry.": "Забагато активних потоків у браузері. Закрийте один і повторіть спробу.",
+      "Could not start browser playback.": "Не вдалося почати відтворення в браузері.",
+      "The browser playback session expired.": "Сеанс відтворення в браузері завершився.",
+      "This file requires H.264 or HEVC video and a supported audio track.": "Для цього файлу потрібні відео H.264 або HEVC і підтримувана звукова доріжка.",
+      "This file could not seek to the requested position.": "Не вдалося перейти до вибраної позиції.",
+      "Conversion stopped. Try again or open the original stream.": "Перетворення зупинилося. Повторіть спробу або відкрийте оригінальний потік.",
+      "forced": "примусово",
+      "Track": "Доріжка",
+      "Video": "Відео",
+      "Audio": "Звук",
+      "Selected": "Вибрано",
+      "Direct": "Напряму",
+      "HLS · video passthrough": "HLS · відео без перекодування",
+      "Torrent statistics unavailable.": "Статистика торента недоступна.",
+      "Reading media tracks…": "Читання медіадоріжок…",
+      "Track details unavailable.": "Відомості про доріжки недоступні.",
+      "The next file starts in 5 seconds.": "Наступний файл почне відтворюватися за 5 секунд.",
+      "Cancel": "Скасувати"
+    },
+    "be": {
+      "Play": "Прайграць",
+      "Pause": "Паўза",
+      "Retry": "Паўтарыць",
+      "Replay": "З пачатку",
+      "Mute": "Выключыць гук",
+      "Unmute": "Уключыць гук",
+      "Subtitles": "Субцітры",
+      "Fullscreen": "На ўвесь экран",
+      "Exit fullscreen": "Выйсці з поўнаэкраннага рэжыму",
+      "Loading…": "Загрузка…",
+      "Preparing playback…": "Падрыхтоўка да прайгравання…",
+      "Browser playback stopped. Try again or open the original stream.": "Прайграванне ў браўзеры спынілася. Паўтарыце спробу або адкрыйце зыходны паток.",
+      "This browser cannot decode the video codec on this device.": "Браўзер не падтрымлівае гэты відэакодэк на гэтай прыладзе.",
+      "This browser cannot play HLS. Open the original stream in an app.": "Браўзер не падтрымлівае HLS. Адкрыйце зыходны паток у праграме.",
+      "Too many active browser streams. Close one and retry.": "Зашмат актыўных патокаў у браўзеры. Закрыйце адзін і паўтарыце спробу.",
+      "Could not start browser playback.": "Не ўдалося пачаць прайграванне ў браўзеры.",
+      "The browser playback session expired.": "Сеанс прайгравання ў браўзеры скончыўся.",
+      "This file requires H.264 or HEVC video and a supported audio track.": "Для гэтага файла патрэбны відэа H.264 або HEVC і гукавая дарожка, якая падтрымліваецца.",
+      "This file could not seek to the requested position.": "Не ўдалося перайсці да абранай пазіцыі.",
+      "Conversion stopped. Try again or open the original stream.": "Пераўтварэнне спынілася. Паўтарыце спробу або адкрыйце зыходны паток.",
+      "forced": "прымусова",
+      "Track": "Дарожка",
+      "Video": "Відэа",
+      "Audio": "Гук",
+      "Selected": "Абрана",
+      "Direct": "Наўпрост",
+      "HLS · video passthrough": "HLS · відэа без перакадзіравання",
+      "Torrent statistics unavailable.": "Статыстыка торэнта недаступная.",
+      "Reading media tracks…": "Чытанне медыядарожак…",
+      "Track details unavailable.": "Звесткі пра дарожкі недаступныя.",
+      "The next file starts in 5 seconds.": "Прайграванне наступнага файла пачнецца праз 5 секунд.",
+      "Cancel": "Скасаваць"
+    },
+    "fr": {
+      "Play": "Lire",
+      "Pause": "Pause",
+      "Retry": "Réessayer",
+      "Replay": "Relire",
+      "Mute": "Couper le son",
+      "Unmute": "Rétablir le son",
+      "Subtitles": "Sous-titres",
+      "Fullscreen": "Plein écran",
+      "Exit fullscreen": "Quitter le plein écran",
+      "Loading…": "Chargement…",
+      "Preparing playback…": "Préparation de la lecture…",
+      "Browser playback stopped. Try again or open the original stream.": "Lecture interrompue. Réessayez ou ouvrez le flux d’origine.",
+      "This browser cannot decode the video codec on this device.": "Ce navigateur ne prend pas en charge ce codec vidéo sur cet appareil.",
+      "This browser cannot play HLS. Open the original stream in an app.": "Ce navigateur ne lit pas le HLS. Ouvrez le flux d’origine dans une application.",
+      "Too many active browser streams. Close one and retry.": "Trop de flux actifs. Fermez-en un et réessayez.",
+      "Could not start browser playback.": "Impossible de lancer la lecture dans le navigateur.",
+      "The browser playback session expired.": "La session de lecture a expiré.",
+      "This file requires H.264 or HEVC video and a supported audio track.": "Ce fichier nécessite une vidéo H.264 ou HEVC et une piste audio compatible.",
+      "This file could not seek to the requested position.": "Impossible d’atteindre la position demandée.",
+      "Conversion stopped. Try again or open the original stream.": "Conversion interrompue. Réessayez ou ouvrez le flux d’origine.",
+      "forced": "forcés",
+      "Track": "Piste",
+      "Video": "Vidéo",
+      "Audio": "Audio",
+      "Selected": "Sélectionnée",
+      "Direct": "Direct",
+      "HLS · video passthrough": "HLS · vidéo sans réencodage",
+      "Torrent statistics unavailable.": "Statistiques du torrent indisponibles.",
+      "Reading media tracks…": "Lecture des pistes…",
+      "Track details unavailable.": "Détails des pistes indisponibles.",
+      "The next file starts in 5 seconds.": "Le fichier suivant démarre dans 5 secondes.",
+      "Cancel": "Annuler"
+    },
+    "zh-Hans": {
+      "Play": "播放",
+      "Pause": "暂停",
+      "Retry": "重试",
+      "Replay": "重新播放",
+      "Mute": "静音",
+      "Unmute": "取消静音",
+      "Subtitles": "字幕",
+      "Fullscreen": "全屏",
+      "Exit fullscreen": "退出全屏",
+      "Loading…": "加载中…",
+      "Preparing playback…": "正在准备播放…",
+      "Browser playback stopped. Try again or open the original stream.": "浏览器播放已停止。请重试或打开原始流。",
+      "This browser cannot decode the video codec on this device.": "此设备上的浏览器无法解码该视频。",
+      "This browser cannot play HLS. Open the original stream in an app.": "浏览器不支持 HLS。请在应用中打开原始流。",
+      "Too many active browser streams. Close one and retry.": "浏览器中的活动流过多。请关闭一个后重试。",
+      "Could not start browser playback.": "无法在浏览器中开始播放。",
+      "The browser playback session expired.": "播放会话已过期。",
+      "This file requires H.264 or HEVC video and a supported audio track.": "此文件需要 H.264 或 HEVC 视频以及受支持的音轨。",
+      "This file could not seek to the requested position.": "无法跳转至指定位置。",
+      "Conversion stopped. Try again or open the original stream.": "转换已停止。请重试或打开原始流。",
+      "forced": "强制",
+      "Track": "轨道",
+      "Video": "视频",
+      "Audio": "音频",
+      "Selected": "已选择",
+      "Direct": "直接播放",
+      "HLS · video passthrough": "HLS · 视频直通",
+      "Torrent statistics unavailable.": "无法获取种子统计信息。",
+      "Reading media tracks…": "正在读取媒体轨道…",
+      "Track details unavailable.": "无法获取轨道详情。",
+      "The next file starts in 5 seconds.": "将在 5 秒后播放下一个文件。",
+      "Cancel": "取消"
+    }
   };
-  const t = (message) => document.documentElement.lang === "ru" ? russian[message] || message : message;
+  const messages = catalogs[document.documentElement.lang];
+  const t = (message) => messages?.[message] || message;
 
   let stream;
   let session;
@@ -78,7 +225,8 @@
   let actualStart = 0;
   let mediaOrigin = 0;
   let duration = 0;
-  let keepPlaying = hls;
+  // HLS keeps playing across sessions; Play all starts each file on arrival.
+  let keepPlaying = hls || "playAll" in page.dataset;
   let idleTimer;
   let pauseTimer;
   let statusPoll;
@@ -98,6 +246,8 @@
   let previousSubtitle = "";
   let embeddedTrack;
   let renderedCues = new Set();
+  let nextTimer;
+  let countdown;
 
   function iconButton(control, icon, label) {
     const button = select(control);
@@ -341,6 +491,7 @@
   }
 
   async function open(seconds, autoplay = keepPlaying) {
+    cancelNext();
     void report();
     const request = ++epoch;
     desired = Math.max(0, seconds);
@@ -411,13 +562,28 @@
   }
 
   function seekTo(seconds) {
+    cancelNext();
     const target = duration ? Math.max(0, Math.min(duration, seconds)) : Math.max(0, seconds);
     if (hls || !ready) void open(target, keepPlaying && !media.ended);
     else media.currentTime = target;
     return target;
   }
 
+  function playNext() {
+    if (next) location.assign(next);
+  }
+
+  function cancelNext() {
+    if (!nextTimer) return;
+    clearTimeout(nextTimer);
+    nextTimer = undefined;
+    // Only the countdown goes: not a status shown since.
+    if (countdown?.isConnected) status.textContent = "";
+    countdown = undefined;
+  }
+
   function togglePlay() {
+    cancelNext();
     if (!ready) {
       if (status.textContent === t("Preparing playback…") || status.textContent === t("Loading…")) {
         keepPlaying = true;
@@ -664,6 +830,8 @@
   controls.hidden = false;
   media.controls = false;
   select("play").addEventListener("click", togglePlay);
+  select("next-file").hidden = !next;
+  select("next-file").addEventListener("click", playNext);
   select("mute").addEventListener("click", () => {
     if (media.volume === 0) {
       media.volume = lastAudibleVolume;
@@ -755,6 +923,10 @@
       case "l": seekTo(position() + 10); break;
       case "f": fullscreen(); break;
       case "m": media.muted = !media.muted; break;
+      case "n":
+        if (!event.shiftKey || !next) return;
+        playNext();
+        break;
       case "c":
         subtitles.value = subtitles.value ? "" : previousSubtitle || subtitles.options[1]?.value || "";
         setSubtitle();
@@ -769,6 +941,7 @@
     if (media.error && !usesHls) showError("Browser playback stopped. Try again or open the original stream.");
   });
   media.addEventListener("playing", () => {
+    cancelNext();
     if (!ready) return;
     keepPlaying = true;
     played = true;
@@ -797,6 +970,18 @@
     showControls();
     void close(session);
     session = undefined;
+    // A page restored by Back must not resume at the end and hop on again.
+    keepPlaying = false;
+    if (!next) return;
+    // Play all: on to the next file unless the viewer cancels.
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "underline";
+    cancel.textContent = t("Cancel");
+    cancel.addEventListener("click", cancelNext);
+    countdown = cancel;
+    status.replaceChildren(`${t("The next file starts in 5 seconds.")} `, cancel);
+    nextTimer = setTimeout(playNext, 5000);
   });
   media.addEventListener("volumechange", () => {
     const silent = media.muted || media.volume === 0;
@@ -845,6 +1030,7 @@
     clearTimeout(gestureTimer);
     gesture.hidden = true;
     lastTap = undefined;
+    cancelNext();
     if (!event.persisted) {
       clearInterval(statsHeartbeat);
       clearInterval(heartbeat);

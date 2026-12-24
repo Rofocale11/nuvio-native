@@ -716,7 +716,7 @@ mod tests {
                 r#"<option value="60">60 s</option>"#,
             )
         );
-        let ru = crate::i18n::html(&options);
+        let ru = crate::i18n::russian_html(&options);
         assert!(ru.contains(">Авто<") && ru.contains(">Выкл.<") && ru.contains(">45 с<"));
         let old = super::prebuffer_options(&input(Some("25")));
         assert!(
@@ -739,7 +739,7 @@ mod tests {
             ),
             "{html}"
         );
-        let ru = crate::i18n::html(&html);
+        let ru = crate::i18n::russian_html(&html);
         assert!(
             ru.contains(">Поддержать проект<")
                 && ru.contains("Пожертвования идут на время разработки")
@@ -829,7 +829,7 @@ mod tests {
             true,
         );
         assert_eq!(
-            crate::i18n::html(&failed),
+            crate::i18n::russian_html(&failed),
             "<span>Последняя проверка не удалась: Ответ GitHub слишком большой</span>"
         );
         let ago = super::updates(
@@ -844,7 +844,7 @@ mod tests {
             true,
         );
         assert!(
-            crate::i18n::html(&ago).contains("Проверено 3 часа назад."),
+            crate::i18n::russian_html(&ago).contains("Проверено 3 часа назад."),
             "{ago}"
         );
         assert_eq!(

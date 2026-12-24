@@ -7,7 +7,7 @@ product branch is `nuvio-native` in https://github.com/Rofocale11/nuvio-native; 
 old fork is https://github.com/Rofocale11/nuvio-native-old (branch `nuvio-native`), pinned in
 `MERGE-AUDIT-HISTORY.md`. The current upstream merge point and its gate results are in
 `MERGE-AUDIT.md`. The first public fork release was v0.1.0 and the current release is v0.1.7;
-`RELEASE.md` records the runbook. The shipping engine is vendored seedpipe 1.2.1. Facts that
+`RELEASE.md` records the runbook. The shipping engine is vendored seedpipe 1.5.2. Facts that
 supersede the snapshot:
 
 - Stable builds are **v0.1.7**: `pkg/appinfo.json` and `rust-modules/Cargo.toml` carry it and the

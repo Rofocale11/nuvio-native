@@ -43,6 +43,8 @@ pub(super) struct Snapshot {
     /// page rechecks its filters.
     pub library_revision: u64,
     pub playback: String,
+    /// The [`access_requests`].
+    pub access: String,
 }
 
 impl Snapshot {
@@ -51,6 +53,7 @@ impl Snapshot {
             library: Arc::new(library(engine, &Adding::default())),
             library_revision: 0,
             playback: EMPTY_PLAYBACK.to_owned(),
+            access: access_requests(None),
         }
     }
 }
@@ -167,6 +170,7 @@ pub(super) async fn sample(
     viewers: Arc<Semaphore>,
     sampling: Arc<std::sync::atomic::AtomicBool>,
     adding: Arc<Adding>,
+    requests: Option<Arc<crate::AccessRequests>>,
 ) {
     use std::sync::atomic::Ordering;
     let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -189,13 +193,14 @@ pub(super) async fn sample(
             .then(|| cards.render(&engine, &adding));
         tick = tick.wrapping_add(1);
         let playback = playback(&engine).await;
+        let access = access_requests(requests.as_deref());
         // A viewer that came while this idled waits for this sample (events in
         // mod.rs), changed or not. Set before it is sent: a viewer that sees
         // `sampling` takes the snapshot as it is and gets this one next.
         let woke = !sampling.swap(true, Ordering::AcqRel);
         snapshots.send_if_modified(|previous| {
             let library = library.filter(|(library, _)| *library != *previous.library);
-            if library.is_none() && previous.playback == playback {
+            if library.is_none() && previous.playback == playback && previous.access == access {
                 return woke;
             }
             let revision = previous.library_revision
@@ -208,6 +213,7 @@ pub(super) async fn sample(
                 library,
                 library_revision: revision,
                 playback,
+                access,
             });
             true
         });
@@ -290,7 +296,7 @@ pub(super) fn login(error: Option<SignInError>, pairing: bool) -> String {
         .replace("{{css}}", &super::asset_url("app.css"))
         .replace("{{login}}", &super::asset_url("login.js"))
         .replace("{{pairing}}", pairing)
-        .replace("{{language}}", LANGUAGE)
+        .replace("{{language}}", language_menu())
         .replace("{{error}}", &error)
 }
 
@@ -316,10 +322,19 @@ impl Page {
     }
 }
 
-/// The link that switches the console's language: to Russian, labelled in
-/// Russian; a Russian page is translated to the way back (`/ui/lang`).
-pub(super) const LANGUAGE: &str =
-    r#"<a class="btn btn-sm btn-ghost" href="/ui/lang" title="Switch to Russian">Русский</a>"#;
+/// Native names stay readable even if the current language is unfamiliar.
+fn language_menu() -> &'static str {
+    static MENU: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MENU.get_or_init(|| {
+        let mut menu = String::from(r#"<details class="dropdown dropdown-end" id="language-menu"><summary class="btn btn-sm btn-ghost list-none">Language</summary><ul class="menu dropdown-content sp-menu" translate="no">"#);
+        for &lang in crate::Lang::ALL {
+            let code = lang.code();
+            let _ = write!(menu, r#"<li><a href="/ui/lang?lang={code}" lang="{code}">{}</a></li>"#, escape(lang.name()));
+        }
+        menu.push_str("</ul></details>");
+        menu
+    })
+}
 
 /// This build for the console's footer, HTML-escaped: "0.1.0 (3f2a9c1d0b7e 2027-01-15)".
 fn build_line() -> &'static str {
@@ -371,22 +386,25 @@ fn layout_with(page: Page, show_logout: bool, body: &str, script: &str) -> Strin
         .replace("{{script}}", &script)
         .replace("{{sprite}}", icons::sprite())
         .replace("{{navigation}}", &navigation)
-        .replace("{{language}}", LANGUAGE)
+        .replace("{{language}}", language_menu())
         .replace("{{logout}}", logout)
         .replace("{{version}}", build_line())
         .replace("{{body}}", body)
 }
 
 /// The library page, its list in `sort` order.
-/// The library page. `notice` is the [`update_notice`], or empty.
+/// The library page. `notice` is the [`update_notice`], or empty; `access`
+/// the [`access_requests`].
 pub(super) fn page(
     show_logout: bool,
     library: &str,
     playback: &str,
     sort: Sort,
     notice: &str,
+    access: &str,
 ) -> String {
     let body = include_str!("assets/index.html")
+        .replace("{{access}}", access)
         .replace("{{update}}", notice)
         .replace("{{click}}", CLICK)
         .replace("{{sorts}}", &sort_options(sort))
@@ -399,8 +417,9 @@ pub(super) fn page(
     // Only the library page runs console.js; its Datastar expressions call it,
     // so it comes first.
     let script = format!(
-        r#"<script src="{}" defer></script>"#,
-        super::asset_url("console.js")
+        r#"<script src="{}" defer></script>{}"#,
+        super::asset_url("console.js"),
+        posters_script()
     );
     layout_with(Page::Torrents, show_logout, &body, &script)
 }
@@ -420,11 +439,48 @@ pub(super) fn update_notice(release: Option<&crate::update::Release>) -> String 
     format!(
         r#"<div id="update-notice" role="status" class="alert alert-info alert-soft hidden" data-version="{version}" data-class:hidden="localStorage.getItem('{UPDATE_DISMISSED}') === el.dataset.version">
   <div><p><span>seedpipe <span class="font-mono" translate="no">{version}</span> is out.</span> <a class="link" href="{url}" target="_blank" rel="noopener noreferrer">What's new</a></p>
-  <p class="text-sm">Update it the way you installed it; the TV app updates itself from Settings &gt; About.</p></div>
+  <p class="text-sm">Update it the way you installed it; on the TV, Settings &gt; About &gt; Check for updates installs it or names the file to install.</p></div>
   <button class="btn btn-sm btn-ghost" type="button" data-on:click="const notice = el.closest('[data-version]'); localStorage.setItem('{UPDATE_DISMISSED}', notice.dataset.version); notice.remove()">Dismiss</button>
 </div>"#,
         url = escape(&release.url),
     )
+}
+
+/// The apps asking for access, each with the number it shows and the two
+/// answers; an empty element, for live updates to fill, when none asks. A
+/// request names itself, so everything in it is escaped, and nothing in it
+/// changes with time: the element is redrawn only when requests come or go.
+pub(super) fn access_requests(access: Option<&crate::AccessRequests>) -> String {
+    let mut out =
+        r#"<div id="access-requests" class="flex flex-col gap-3 empty:hidden">"#.to_owned();
+    for app in access.into_iter().flat_map(|access| access.waiting()) {
+        let from: Vec<&str> = [app.address.as_deref(), app.origin.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let network = if app.opens_network {
+            r#"<p class="text-sm">This also turns on Control from network: any device on this network that has the token can then manage seedpipe. The token travels unencrypted, so allow it only on a network you trust.</p>"#
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            r#"<div id="access-{id}" role="alert" class="alert alert-warning alert-soft">
+  <div class="min-w-0"><p class="font-semibold"><span translate="no">{name}</span> <span>asks for access.</span></p>
+  <p class="text-sm break-all" translate="no">{from}</p>
+  <p class="text-sm"><span>Allow it only if you asked for it and it shows the number</span> <strong class="font-mono text-lg" translate="no">{code}</strong></p>
+  <p class="text-sm">It can then manage torrents and settings.</p>{network}</div>
+  <div class="flex gap-2"><button class="btn btn-sm btn-ghost" type="button" data-on:click="@post('/ui/access/{id}/deny')">Don't allow</button>
+  <button class="btn btn-sm btn-primary" type="button" data-on:click="@post('/ui/access/{id}/allow')">Allow</button></div>
+</div>"#,
+            id = escape(&app.id),
+            name = escape(&app.name),
+            from = escape(&from.join(" · ")),
+            code = escape(&app.code),
+        );
+    }
+    out.push_str("</div>");
+    out
 }
 
 pub(super) fn message(text: &str, error: bool) -> String {
@@ -625,6 +681,7 @@ pub(super) fn files(
     let hash = entry.info_hash().as_string();
     let all = entry.files();
     let mut subtitles = crate::subtitles_of(&all);
+    let play_all = play_all(&hash, &all, record, hls);
     // Media files first, in episode order; the rest (.nfo, covers, subtitles)
     // after them under their own heading.
     let mut listed: Vec<(usize, seedpipe_engine::StoredFile, String, bool)> = all
@@ -641,7 +698,12 @@ pub(super) fn files(
     let mut heading = listed.first().is_some_and(|first| first.3);
     const LIST_OPEN: &str =
         r#"<ul class="flex flex-col divide-y divide-base-300 rounded-box border border-base-300">"#;
-    let mut html = format!(r#"<div data-ih="{hash}">{LIST_OPEN}"#);
+    let play_all = if play_all.is_empty() {
+        play_all
+    } else {
+        format!(r#"<p class="mb-3">{play_all}</p>"#)
+    };
+    let mut html = format!(r#"<div data-ih="{hash}">{play_all}{LIST_OPEN}"#);
     for (index, file, path, media) in listed {
         if heading && !media {
             heading = false;
@@ -752,6 +814,70 @@ pub(super) fn can_watch_in_browser(name: &str, hls: bool) -> bool {
     browser_playable(name) || (hls && hls_candidate(name))
 }
 
+/// What "Play all" plays, in the order the file lists show it: the media
+/// files the browser plays, in episode order, as `(index, path)`.
+pub(super) fn watch_queue(files: &[seedpipe_engine::StoredFile], hls: bool) -> Vec<(u32, String)> {
+    crate::media_files_of(files)
+        .into_iter()
+        .filter(|(_, path)| can_watch_in_browser(path, hls))
+        .map(|(index, path)| (index.0, path))
+        .collect()
+}
+
+/// The file "Play all" moves on to after `file`, if any: `(index, path)`.
+pub(super) fn next_in_queue(
+    files: &[seedpipe_engine::StoredFile],
+    hls: bool,
+    file: u32,
+) -> Option<(u32, String)> {
+    let mut queue = watch_queue(files, hls);
+    let at = queue.iter().position(|(index, _)| *index == file)?;
+    (at + 1 < queue.len()).then(|| queue.swap_remove(at + 1))
+}
+
+/// "Play all", where the browser plays two files or more, starting by the rule
+/// of the TV app's main button, among those files: the file stopped part-way
+/// most recently, else the one after the last file watched
+/// ([`crate::next_up`]), else the first episode or the main feature
+/// ([`crate::first_file`]).
+fn play_all(
+    hash: &str,
+    files: &[seedpipe_engine::StoredFile],
+    record: Option<&seedpipe_engine::TorrentRecord>,
+    hls: bool,
+) -> String {
+    let queue = watch_queue(files, hls);
+    if queue.len() < 2 {
+        return String::new();
+    }
+    let len = |index: u32| files.get(index as usize).map_or(0, |file| file.len);
+    let mark = |index: u32| record.and_then(|r| r.resume_of(index));
+    let stopped = queue
+        .iter()
+        .filter_map(|&(i, _)| mark(i).filter(|m| m.in_progress(len(i))).map(|m| (m.at, i)))
+        .max();
+    let start = stopped.map_or_else(
+        || {
+            let ordered: Vec<crate::Playable<'_>> = queue
+                .iter()
+                .map(|(i, path)| crate::Playable {
+                    path,
+                    len: len(*i),
+                    watched: record.is_some_and(|r| r.watched_at(*i).is_some())
+                        || mark(*i).is_some_and(|m| m.is_finished(len(*i))),
+                })
+                .collect();
+            let at = crate::next_up(&ordered).or_else(|| crate::first_file(&ordered));
+            queue[at.unwrap_or(0)].0
+        },
+        |(_, i)| i,
+    );
+    format!(
+        r#"<a class="btn btn-sm btn-primary" href="/ui/torrents/{hash}/watch?file={start}&amp;all=1">{}Play all</a>"#,
+        icons::glyph("play", 20)
+    )
+}
+
 pub(super) fn hls_candidate(name: &str) -> bool {
     crate::hls_candidate(name)
 }
@@ -846,6 +972,18 @@ pub(super) fn detail(show_logout: bool, page: &Detail) -> String {
         ),
     };
     let (state, dot, explanation) = card_state(&status, entry);
+    let (temporary, keep) = if entry.is_temporary() {
+        (
+            format!(
+                r#"<p class="text-sm font-semibold text-warning">{TEMPORARY}</p><p class="text-sm text-base-content/75">{TEMPORARY_NOTE}</p>"#
+            ),
+            format!(
+                r#"<form method="post" action="/ui/torrents/{hash}/keep"><button class="btn btn-sm btn-primary">Keep</button></form>"#
+            ),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     let peers = match entry {
         Entry::Active(_) => format!(
             "<dt>Peers</dt><dd>{} connected, {} seeding, {} known</dd>",
@@ -882,6 +1020,7 @@ pub(super) fn detail(show_logout: bool, page: &Detail) -> String {
         .unwrap_or_default();
 
     let all = entry.files();
+    let play_all = play_all(&hash, &all, page.record, page.hls);
     let mut subtitles = crate::subtitles_of(&all);
     let mut listed: Vec<(usize, &seedpipe_engine::StoredFile, String, bool)> = all
         .iter()
@@ -954,13 +1093,14 @@ pub(super) fn detail(show_logout: bool, page: &Detail) -> String {
       {original}
       <p class="flex items-center gap-2 font-semibold"><span class="status {dot}" aria-hidden="true"></span>{state}</p>
       <p class="text-sm text-base-content/75">{explanation}</p>
+      {temporary}
       <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm [&_dt]:text-base-content/70">
         <dt>Size</dt><dd>{size} in {count} file{plural}</dd>
         {peers}
         <dt>Added</dt><dd>{added}</dd>
         <dt>Info hash</dt><dd><code class="break-all">{hash}</code></dd>
       </dl>
-      <p class="flex flex-wrap gap-2">{playlist}{description}<a class="btn btn-sm" href="/ui/torrents/{hash}/debug">Debug report</a></p>
+      <div class="flex flex-wrap gap-2">{keep}{play_all}{playlist}{description}<a class="btn btn-sm" href="/ui/torrents/{hash}/debug">Debug report</a></div>
     </div>
   </section>
   <section class="flex flex-col gap-3" aria-labelledby="files-heading">
@@ -983,7 +1123,16 @@ pub(super) fn detail(show_logout: bool, page: &Detail) -> String {
         added = date(page.added),
         magnet = escape(&crate::api::magnet_uri(entry)),
     );
-    titled(layout(Page::Torrents, show_logout, &body), &name)
+    let page = layout_with(Page::Torrents, show_logout, &body, &posters_script());
+    titled(page, &name)
+}
+
+/// posters.js, for the pages that show posters: a mirror where TMDB is blocked.
+fn posters_script() -> String {
+    format!(
+        r#"<script src="{}" defer></script>"#,
+        super::asset_url("posters.js")
+    )
 }
 
 /// A library page under its own `<title>` (`escaped`) rather than "Library".
@@ -1008,6 +1157,10 @@ pub(super) struct Watch<'a> {
     pub tracks: &'a [(String, Option<&'static str>, String)],
     /// Where to start (a resume mark), in milliseconds.
     pub start_ms: Option<u64>,
+    /// Under "Play all": it starts playing on arrival.
+    pub play_all: bool,
+    /// Under "Play all", the file that plays after this one: `(index, path)`.
+    pub next: Option<(u32, String)>,
 }
 
 /// The in-browser player (WEB-1): an HTML5 `<video>` (or `<audio>`) of the
@@ -1071,9 +1224,24 @@ pub(super) fn watch(show_logout: bool, page: &Watch) -> String {
     } else {
         String::new()
     };
+    let (next_attr, next_link) = page
+        .next
+        .as_ref()
+        .map(|(file, path)| {
+            let url = format!("/ui/torrents/{hash}/watch?file={file}&amp;all=1");
+            (
+                format!(r#" data-next="{url}""#),
+                format!(
+                    r#"<p>Next: <a class="underline" href="{url}" translate="no">{}</a></p>"#,
+                    escape(path)
+                ),
+            )
+        })
+        .unwrap_or_default();
+    let play_all = if page.play_all { " data-play-all" } else { "" };
     let body = format!(
         r#"<main id="main" class="mx-auto flex max-w-6xl flex-col gap-4 px-4 py-5 sm:px-6 sm:py-8"
-  data-movie-player data-player-route="{player_route}" data-file="{}" data-start-ms="{start}" data-container="{container}"{source}>
+  data-movie-player data-player-route="{player_route}" data-file="{}" data-start-ms="{start}" data-container="{container}"{source}{play_all}{next_attr}>
   <p><a class="underline" href="/ui/torrents/{hash}" translate="no">{}</a></p>
   <h1 class="text-xl font-semibold wrap-anywhere" translate="no">{}</h1>
   <section class="movie-player" data-stage tabindex="0" aria-label="Media player">
@@ -1082,7 +1250,7 @@ pub(super) fn watch(show_logout: bool, page: &Watch) -> String {
     <p class="movie-loading" role="status" data-player-status></p>
   </section>
   {}
-  <p><a class="underline" href="{}">Open the original stream in an app</a></p>
+  {next_link}<p><a class="underline" href="{}">Open the original stream in an app</a></p>
   {hls_script}<script defer src="{}"></script>
 </main>"#,
         page.file,
@@ -1152,6 +1320,26 @@ pub(super) fn confirm_remove(entry: &Entry) -> String {
 </div>"#
     );
     dialog_content("Remove torrent", &content)
+}
+
+/// The question before removing the `count` torrents the page keeps in
+/// `$_removeHashes`.
+pub(super) fn confirm_remove_all(count: u32) -> String {
+    let title = if count == 1 {
+        "Remove 1 torrent?".to_owned()
+    } else {
+        format!("Remove {count} torrents?")
+    };
+    dialog_content(
+        &title,
+        r#"
+<p>Any open streams for these torrents will stop.</p>
+<div class="modal-action">
+  <button class="btn btn-ghost" type="button" data-init="el.closest('dialog').open &amp;&amp; el.focus()" data-on:click="$_dialogOpen = false">Cancel</button>
+  <button class="btn btn-error" type="button" data-indicator:_removing-all data-attr:disabled="$_removingAll"
+          data-on:click="@post('/ui/library/remove', {payload: {torrents: $_removeHashes}, retryMaxCount: 0})">Remove all</button>
+</div>"#,
+    )
 }
 
 /// The magnet link, selected for copying by hand.
@@ -1937,6 +2125,7 @@ fn card_key(entry: &Entry, details: &TorrentDetails, file: Option<&SingleFile>, 
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     new.hash(&mut hasher);
+    entry.is_temporary().hash(&mut hasher);
     entry.name().hash(&mut hasher);
     details.category.as_str().hash(&mut hasher);
     details.title.hash(&mut hasher);
@@ -1952,6 +2141,12 @@ fn card_key(entry: &Entry, details: &TorrentDetails, file: Option<&SingleFile>, 
     .hash(&mut hasher);
     hasher.finish()
 }
+
+/// The marker of a temporary torrent (added from Lampa with "Keep torrents in
+/// Seedpipe" off), in the same words as the TV app's.
+pub(super) const TEMPORARY: &str = "Temporary · removed when idle";
+/// What the marker means, and what Keep does about it.
+const TEMPORARY_NOTE: &str = "Not saved in the library and saves no positions: removed 5 minutes after nothing plays from it. Keep saves it.";
 
 /// What a card says the torrent is doing, in the viewer's terms, the dot's
 /// colour, and a tooltip that explains it.
@@ -2106,9 +2301,18 @@ fn card_parts(
     } else {
         ""
     };
+    // A temporary torrent says so, and its menu offers Keep (console.js).
+    let (temporary, marked) = if entry.is_temporary() {
+        (
+            " data-temporary",
+            format!(r#"<p class="sp-sub text-warning" title="{TEMPORARY_NOTE}">{TEMPORARY}</p>"#),
+        )
+    } else {
+        ("", String::new())
+    };
     [
         format!(
-            r#"<li id="torrent-{hash}" class="sp-card" data-category="{category}" data-search="{search}" data-magnet="{magnet}"{description} data-preserve-attr="hidden data-new"><button type="button" class="sp-cover" aria-label="{action_label}" data-act="files">{cover}<span class="sp-veil" aria-hidden="true"><span class="btn btn-circle btn-primary btn-sm pointer-events-none sm:btn-lg">{files}</span></span></button><div class="sp-body"><div class="sp-text"><p class="sp-title"><a href="/ui/torrents/{hash}" translate="no">{name}</a>{new}</p>{original}<p class="sp-meta">"#,
+            r#"<li id="torrent-{hash}" class="sp-card" data-category="{category}" data-search="{search}" data-magnet="{magnet}"{description}{temporary} data-preserve-attr="hidden data-new"><button type="button" class="sp-cover" aria-label="{action_label}" data-act="files">{cover}<span class="sp-veil" aria-hidden="true"><span class="btn btn-circle btn-primary btn-sm pointer-events-none sm:btn-lg">{files}</span></span></button><div class="sp-body"><div class="sp-text"><p class="sp-title"><a href="/ui/torrents/{hash}" translate="no">{name}</a>{new}</p>{original}{marked}<p class="sp-meta">"#,
             files = icons::glyph_in_hidden("file", 20),
         ),
         // The status has its own line, so no separator dot is needed after it.
@@ -2395,7 +2599,10 @@ mod tests {
             chose.contains("Buffering 25% · 2.0 MiB of 8.0 MiB · Auto: 12 s · about 6 s left"),
             "{chose}"
         );
-        assert!(crate::i18n::html(&chose).contains("Авто: 12 с"), "{chose}");
+        assert!(
+            crate::i18n::russian_html(&chose).contains("Авто: 12 с"),
+            "{chose}"
+        );
         let measuring = Prebuffer {
             auto: true,
             seconds: None,
@@ -2404,7 +2611,7 @@ mod tests {
         let measuring = prebuffer_progress(id, 2, Some(&measuring), false);
         assert!(measuring.contains(" · Auto: measuring · "), "{measuring}");
         assert!(
-            crate::i18n::html(&measuring).contains("Авто: измерение"),
+            crate::i18n::russian_html(&measuring).contains("Авто: измерение"),
             "{measuring}"
         );
         let fixed = prebuffer_progress(
@@ -2711,6 +2918,81 @@ mod tests {
         // The heading separates only media from the rest.
         assert!(!files_of(&["b.mkv", "a.mkv"]).contains("Other files"));
         assert!(!files_of(&["b.txt", "a.nfo"]).contains("Other files"));
+    }
+
+    /// Play all shows for two files the browser plays, and starts where the
+    /// TV app's main button does.
+    #[test]
+    fn play_all_starts_where_the_viewer_left_off() {
+        let id = Id20::new([0x06; 20]);
+        let hash = id.as_string();
+        let names = ["E10.mp4", "notes.txt", "E2.mp4", "E1.mp4", "extra.mkv"];
+        let Entry::Stored(mut record) = stored(id, &names, Vec::new()) else {
+            unreachable!()
+        };
+        let start = |record: &seedpipe_engine::TorrentRecord| {
+            let html = play_all(&hash, &record.files, Some(record), false);
+            let at = html
+                .find("watch?file=")
+                .unwrap_or_else(|| panic!("no Play all: {html}"));
+            assert!(html.contains("&amp;all=1\">"), "{html}");
+            html[at + 11..]
+                .split('&')
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        // Nothing watched: the first episode (E1, file 3). MKV only with HLS.
+        assert_eq!(start(&record), "3");
+        let html = files(
+            &Entry::Stored(record.clone()),
+            None,
+            &no_subtitles,
+            None,
+            false,
+        );
+        assert!(html.contains(">Play all</a></p>"), "{html}");
+        let mark = |file, position_ms, at| seedpipe_engine::Resume {
+            file,
+            offset: 0,
+            at,
+            position_ms: Some(position_ms),
+            duration_ms: Some(1_000_000),
+            container_duration_ms: None,
+        };
+        // E1 finished: E2 next.
+        record.resume = vec![mark(3, 990_000, 10)];
+        assert_eq!(start(&record), "2");
+        // E2 watched later (no mark left): E10 next.
+        record.watched = vec![seedpipe_engine::Watched { file: 2, at: 20 }];
+        assert_eq!(start(&record), "0");
+        // A file stopped part-way wins: the latest one.
+        record
+            .resume
+            .extend([mark(2, 300_000, 30), mark(0, 100_000, 25)]);
+        assert_eq!(start(&record), "2");
+        // The last episode watched: from the first again.
+        record.resume.clear();
+        record.watched = vec![seedpipe_engine::Watched { file: 0, at: 40 }];
+        assert_eq!(start(&record), "3");
+        // E1 and E2 watched, E1 again since: on with E10, in episode order.
+        record.watched = vec![seedpipe_engine::Watched { file: 2, at: 20 }];
+        record.resume = vec![mark(3, 990_000, 50)];
+        assert_eq!(start(&record), "0");
+        // The queue follows the lists; the last file has no next.
+        assert_eq!(
+            next_in_queue(&record.files, false, 2),
+            Some((0, "E10.mp4".to_owned()))
+        );
+        assert_eq!(next_in_queue(&record.files, false, 0), None);
+        assert_eq!(
+            next_in_queue(&record.files, true, 0),
+            Some((4, "extra.mkv".to_owned()))
+        );
+        // One file the browser plays: no Play all.
+        let one = stored(id, &["a.mp4", "b.mkv", "a.txt"], Vec::new());
+        assert!(play_all(&hash, &one.files(), None, false).is_empty());
+        assert!(!files(&one, None, &no_subtitles, None, false).contains("Play all"));
     }
 
     #[test]
@@ -3295,7 +3577,7 @@ mod tests {
         // select would load one); Apply is only for a page without scripts.
         // The browser must not restore a choice over a list it does not
         // describe (autocomplete).
-        let html = page(false, "", "", Sort::Size, "");
+        let html = page(false, "", "", Sort::Size, "", "");
         assert!(html.contains(&format!(r#"<select id="library-sort" name="sort" class="select w-auto" autocomplete="off" data-bind:sort data-on:change="const u = new URL(location.href); u.searchParams.set('sort', $sort); history.replaceState(history.state, '', u); {}"><option"#, super::super::EVENTS)), "{html}");
         // The `sort` signal starts in the page's order; the stream reads it.
         assert!(

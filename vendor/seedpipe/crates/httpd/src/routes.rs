@@ -45,12 +45,17 @@ const ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/status", &["get"]),
     ("/api/v1/events", &["get"]),
     ("/api/v1/openapi.yaml", &["get"]),
-    ("/api/v1/settings", &["get", "put"]),
+    ("/api/v1/settings", &["get", "put", "patch"]),
     ("/api/v1/network-access", &["get", "put"]),
     ("/api/v1/restart", &["post"]),
     ("/api/v1/shutdown", &["post"]),
     ("/api/v1/pairing", &["post"]),
     ("/api/v1/pairing/redeem", &["post"]),
+    ("/api/v1/access/ask", &["post"]),
+    ("/api/v1/access/claim", &["post"]),
+    ("/api/v1/access/requests", &["get"]),
+    ("/api/v1/access/requests/{id}", &["delete"]),
+    ("/api/v1/access/requests/{id}/allow", &["post"]),
     ("/metrics", &["get"]),
     ("/stream", &["get", "head"]),
     ("/stream/{ih}/{file}", &["get", "head"]),
@@ -282,6 +287,10 @@ fn bundled_specification_parses_and_lists_prebuffer() {
         "settings put missing"
     );
     assert!(
+        spec["paths"]["/api/v1/settings"]["patch"].is_object(),
+        "settings patch missing"
+    );
+    assert!(
         spec["paths"]["/api/v1/restart"]["post"].is_object(),
         "restart missing"
     );
@@ -361,6 +370,8 @@ async fn the_router_serves_exactly_the_table() {
     );
     let network = crate::NetworkAccess::new(Arc::new(seedpipe_engine::MemStore::default()));
     let app = crate::with_network_access_api(app, Arc::downgrade(&network), auth.clone());
+    let app =
+        crate::with_access_requests(app, auth.clone(), Arc::new(crate::AccessRequests::new("t")));
     let app = crate::with_pairing_api(app, auth, Arc::new(crate::Pairing::new("t")))
         // Unrouted paths get a status no handler sends.
         .fallback(|| async { StatusCode::IM_A_TEAPOT })

@@ -1,4 +1,4 @@
-<div data-signals="{_addOpen: false, _dialogOpen: false, _copyMessage: '', _category: '', _search: '', _libraryRevision: 0, _toast: '', _toastError: '', _dialogFailed: false, _addLink: '', _addInvalid: false, _liveLost: false, _dialogLoading: false, sort: '{{sort}}'}"
+<div data-signals="{_addOpen: false, _dialogOpen: false, _copyMessage: '', _category: '', _search: '', _libraryRevision: 0, _toast: '', _toastError: '', _dialogFailed: false, _removeHashes: [], _addLink: '', _addInvalid: false, _liveLost: false, _dialogLoading: false, sort: '{{sort}}'}"
      data-on:click="{{click}}"
      data-on:datastar-fetch="const kind = evt.detail.type; const live = evt.detail.el?.matches?.('#main, #library-sort, [data-events-reconnect]'); ['error', 'retries-failed'].includes(kind) &amp;&amp; live &amp;&amp; ($_liveLost = true); ['error', 'retrying', 'retries-failed'].includes(kind) &amp;&amp; !live &amp;&amp; ($_dialogFailed = true, $_toastError = kind === 'error' ? 'The server refused that request (' + (evt.detail.argsRaw?.status ?? 'error') + '). Reload the page and try again.' : 'Could not reach Seedpipe. Check the connection and try again.')"
      data-on:click__window="document.querySelectorAll('details.dropdown[open]').forEach((m) => (!m.contains(evt.target) || evt.target.closest('.dropdown-content button, .dropdown-content a')) &amp;&amp; (m.open = false))"
@@ -7,6 +7,7 @@
      data-on:dragover__window="evt.dataTransfer?.types?.includes('Files') &amp;&amp; evt.preventDefault()"
      data-on:drop__window="const input = document.querySelector('#add-torrent input[name=torrent]'); evt.dataTransfer?.files?.length &amp;&amp; input &amp;&amp; (evt.preventDefault(), input.files = evt.dataTransfer.files, $_addLink = '', $_addInvalid = false, $_addOpen = true)">
   <main id="main" class="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-5 sm:px-6 sm:py-8" data-init="{{events}}">
+    {{access}}
     {{update}}
     <section id="stream-activity" class="card border border-transparent bg-neutral text-neutral-content dark:border-[#3d424b] has-[[data-streams-idle]]:hidden" aria-labelledby="activity-heading">
       <div class="card-body gap-2 p-3 sm:p-4">
@@ -56,10 +57,16 @@
         </div>
       </div>
       {{library}}
+      <!-- Below the list, out of the way of a stray click. seedpipe.filter shows
+           it for two or more torrents, with how many. $_removeHashes keeps exactly
+           the torrents counted in the question, not ones added since. -->
+      <button id="remove-all" class="btn btn-outline self-start" type="button" aria-haspopup="dialog" hidden
+              data-on:click="$_removeHashes = seedpipe.shown(); $_dialogLoading = true; $_dialogFailed = false; $_dialogOpen = true; @get('/ui/library/remove?count=' + $_removeHashes.length, {retryMaxCount: 0})">Remove all · <span id="remove-all-count"></span></button>
     </section>
   </main>
 
   <template id="card-menu">
+    <li data-menu="keep"><button type="button" data-act="keep">Keep</button></li>
     <li><button type="button" data-act="files">Files</button></li>
     <li><button type="button" data-act="playlist">Playlist link (.m3u)</button></li>
     <li><button type="button" data-act="magnet">Copy magnet link</button></li>

@@ -9,6 +9,7 @@
 //! `GET /stream/{info_hash}/{file}.vtt` serves subtitle `file` (SRT or WebVTT)
 //! as WebVTT ([`subtitles`]), authorised like the file's stream.
 
+mod access;
 mod api;
 #[cfg(feature = "api-docs")]
 mod api_docs;
@@ -38,6 +39,7 @@ pub mod recent;
 mod routes;
 mod self_signed;
 mod settings_api;
+mod start_file;
 mod subtitles;
 mod telemetry;
 pub mod update;
@@ -58,6 +60,10 @@ use seedpipe_engine::{Engine, EngineError, Entry, StoredFile, TorrentHandle};
 use seedpipe_types::FileIdx;
 use seedpipe_wire::Id20;
 
+pub use access::{
+    ACCESS_REQUEST_TTL, AccessRequest, AccessRequests, with_access_requests, with_opening_surfaces,
+};
+pub use api::{fold, search_matches};
 pub use auth::{
     Authenticator, DEFAULT_PLAYBACK_TTL_SECS, MAX_PLAYBACK_TTL_SECS, NoAuth, PlaybackHosts,
     TokenAuth, random_secret,
@@ -72,15 +78,16 @@ pub use i18n::Lang;
 pub use metrics::{HostSample, HostSampler};
 pub use network_access::{NetworkAccess, with_network_access_api};
 pub use pairing::{IssuedCode, PAIRING_CODE_TTL, Pairing, random_short_token, with_pairing_api};
-pub use playlist::{
-    PublicOrigin, is_media, m3u, main_file, media_files, media_files_of, natural_cmp,
-};
+pub use playlist::{PublicOrigin, is_media, m3u, media_files, media_files_of, natural_cmp};
 pub use range::{RangeReq, if_range_allows, parse as parse_range};
 pub use self_signed::{
     SELF_SIGNED_CERT_FILE, SELF_SIGNED_KEY_FILE, SelfSigned, fingerprint_colons, fingerprint_hex,
     self_signed,
 };
-pub use settings_api::{Restart, SaveError, SettingsService, SettingsView, with_settings_api};
+pub use settings_api::{
+    Limits, Restart, SaveError, SettingsPatch, SettingsService, SettingsView, with_settings_api,
+};
+pub use start_file::{Playable, TorrentFile, first_file, next_up, start_file};
 pub use subtitles::{
     Subtitle, decode as decode_subtitle, preferred as preferred_subtitle, srt_to_vtt,
     subtitle_path, subtitles_of, vtt_path,
@@ -142,6 +149,7 @@ fn playback_routes(auth: std::sync::Arc<dyn Authenticator>) -> Router<Engine> {
             get(stream_named).head(stream_named),
         )
         .route("/playlist/{name}", get(playlist::playlist))
+        .layer(axum::Extension(auth.clone()))
         .route_layer(axum::middleware::from_fn_with_state(
             auth,
             auth::require_playback,

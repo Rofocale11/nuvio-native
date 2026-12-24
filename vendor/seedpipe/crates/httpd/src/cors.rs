@@ -160,7 +160,7 @@ pub fn with_cors(router: Router, origins: CorsOrigins) -> Router {
     ))
 }
 
-async fn cors(origins: &CorsOrigins, mut req: Request, next: Next) -> Response {
+pub(crate) async fn cors(origins: &CorsOrigins, mut req: Request, next: Next) -> Response {
     let origin = req
         .headers()
         .get(header::ORIGIN)

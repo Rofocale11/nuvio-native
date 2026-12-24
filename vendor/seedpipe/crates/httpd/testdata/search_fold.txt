@@ -1,0 +1,38 @@
+# Search folding: the one rule of the API and CLI (fold in crates/httpd/src/api.rs), the
+# web console (fold in web_ui/assets/console.js) and the TV app (Search.java). Each runs
+# these cases: cargo test -p seedpipe-httpd, make tv-test, and
+# node crates/httpd/tests/console_fold.js
+#
+# INPUT<TAB>FOLDED; \uXXXX is that character (a combining mark is hard to see).
+
+# Case and separators
+Test.Movie_2024-1080p [RUS]	test movie 2024 1080p rus
+the.matrix-1999_[1080p]	the matrix 1999 1080p
+  Amélie (Le Fabuleux Destin d'Amélie Poulain) 	amelie le fabuleux destin d amelie poulain
+ - 	
+
+# Latin accents and strokes, also written as a letter and a combining mark
+Straße Œuvre ŽIŽEK Łódź	strasse oeuvre zizek lodz
+Bucureşti București Phở Tiếng Việt	bucuresti bucuresti pho tieng viet
+Cafe\u0301 İstanbul	cafe istanbul
+
+# Ligatures and letters Unicode does not decompose
+ĲSSEL ĳssel Ǽ ẞ	ijssel ijssel ae ss
+ß æ œ þ ð ø đ ħ ı ĳ ĸ ŀ ł ŉ ŋ ŧ ſ	ss ae oe th d o d h i ij k l l n n t s
+
+# Cyrillic: only ё becomes е; й, ї and ў are letters of their own, also decomposed
+Ёлки Е\u0308лки	елки елки
+Йога Їжак Ўсход	йога їжак ўсход
+И\u0306ога І\u0308жак У\u0306сход	йога їжак ўсход
+Ми\u0301р	мир
+і \u0308	і
+
+# Greek: accents dropped, the final sigma is sigma
+ΟΔΥΣΣΕΑΣ οδυσσεας	οδυσσεασ οδυσσεασ
+Άλφα Ελλάδα Ϊ ΐ Ώρα	αλφα ελλαδα ι ι ωρα
+α\u0301	α
+
+# Other scripts as they are
+【東京】 2020	東京 2020
+東京物語 (1953)	東京物語 1953
+한국어 がっこう	한국어 がっこう

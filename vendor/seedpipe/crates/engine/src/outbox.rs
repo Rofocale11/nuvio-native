@@ -13,6 +13,7 @@ use std::{
 use bytes::Bytes;
 use seedpipe_types::{BlockKey, Gen};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 /// Control messages (highest priority).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +62,15 @@ pub(crate) struct Upload {
 /// faster than it reads is refused beyond this rather than queued without bound.
 pub(crate) const UPLOAD_QUEUE_MAX: usize = 32;
 pub(crate) const UPLOAD_QUEUE_BYTES: u64 = 512 << 10;
+
+/// Answers one peer may have waiting (every control message but a Have), and
+/// cancels. It causes them (a reject per request, whatever we serve; cancels by
+/// announcing a shorter queue), so one that asks without end and hardly reads
+/// would queue them without bound. Far more than a client asks for at once
+/// (libtorrent: 500). Haves do not count: they are ours, no more than the pieces
+/// we get, and a slow reader is not to blame for them.
+pub(crate) const ANSWER_QUEUE_MAX: usize = 2048;
+const _: () = assert!(size_of::<Ctl>() <= 16);
 
 /// Upload payload queued in every outbox of the engine. A queued block pins the
 /// verified slabs it slices (as orphans once the piece is evicted), so the total
@@ -120,9 +130,15 @@ pub(crate) enum Refused {
 #[derive(Default)]
 struct Lanes {
     control: VecDeque<Ctl>,
+    /// Messages in `control` that [`is_answer`].
+    answers: usize,
     cancels: VecDeque<Req>,
     requests: VecDeque<Req>,
     uploads: VecDeque<Upload>,
+}
+
+fn is_answer(msg: &Ctl) -> bool {
+    !matches!(msg, Ctl::Have(_))
 }
 
 /// What one drain returns, in send order.
@@ -152,6 +168,8 @@ const UPLOADS_MAX: usize = 4;
 pub(crate) struct Outbox {
     lanes: std::sync::Mutex<Lanes>,
     notify: Notify,
+    /// Ends the peer's session.
+    close: CancellationToken,
 }
 
 /// How a cancel was handled.
@@ -164,15 +182,43 @@ pub(crate) enum Dropped {
 }
 
 impl Outbox {
+    /// The outbox of the session that `close` ends.
+    pub fn new(close: CancellationToken) -> Self {
+        Self {
+            close,
+            ..Self::default()
+        }
+    }
+
     fn lanes(&self) -> std::sync::MutexGuard<'_, Lanes> {
         self.lanes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Queue a control message. A peer that let [`ANSWER_QUEUE_MAX`] answers pile
+    /// up is closed instead: none may be left out (BEP 6 wants every request
+    /// answered, a lost choke misleads it), nor may they grow further.
     pub fn control(&self, msg: Ctl) {
-        self.lanes().control.push_back(msg);
+        let mut lanes = self.lanes();
+        if is_answer(&msg) {
+            if lanes.answers >= ANSWER_QUEUE_MAX {
+                drop(lanes);
+                return self.overrun();
+            }
+            lanes.answers += 1;
+        }
+        lanes.control.push_back(msg);
+        drop(lanes);
         self.notify.notify_one();
+    }
+
+    /// End the session of a peer that hardly reads what it makes us send.
+    fn overrun(&self) {
+        if !self.close.is_cancelled() {
+            tracing::debug!("peer dropped: too many answers or cancels wait for it");
+            self.close.cancel();
+        }
     }
 
     pub fn request(&self, req: Req) {
@@ -212,12 +258,18 @@ impl Outbox {
         Ok(())
     }
 
-    /// Drop a request: free if unsent, otherwise send a Cancel.
+    /// Drop a request: free if unsent, otherwise send a Cancel. A peer that let
+    /// [`ANSWER_QUEUE_MAX`] cancels pile up is closed instead.
     pub fn cancel(&self, key: BlockKey, len: u32, generation: Gen) -> Dropped {
         let mut lanes = self.lanes();
         if let Some(i) = lanes.requests.iter().position(|r| r.key == key) {
             lanes.requests.remove(i);
             return Dropped::Unsent;
+        }
+        if lanes.cancels.len() >= ANSWER_QUEUE_MAX {
+            drop(lanes);
+            self.overrun();
+            return Dropped::OnWire;
         }
         lanes.cancels.push_back(Req {
             key,
@@ -275,7 +327,8 @@ impl Outbox {
             k
         };
         let c = take(lanes.control.len());
-        let control = lanes.control.drain(..c).collect();
+        let control: Vec<Ctl> = lanes.control.drain(..c).collect();
+        lanes.answers -= control.iter().filter(|m| is_answer(m)).count();
         let c = take(lanes.cancels.len());
         let cancels = lanes.cancels.drain(..c).collect();
         let c = take(lanes.requests.len());
@@ -334,6 +387,62 @@ mod tests {
         assert_eq!(b.control, vec![Ctl::Interested(true)]);
         assert_eq!(b.cancels.len(), 1);
         assert_eq!(b.requests, vec![req(1)]);
+    }
+
+    #[test]
+    fn a_peer_that_lets_answers_pile_up_is_closed() {
+        let close = CancellationToken::new();
+        let o = Outbox::new(close.clone());
+        let reject = Ctl::Reject {
+            index: 0,
+            begin: 0,
+            len: 16384,
+        };
+        for _ in 0..ANSWER_QUEUE_MAX {
+            o.control(reject.clone());
+        }
+        // What it reads makes room again.
+        assert_eq!(o.drain().control.len(), BATCH_MAX);
+        for _ in 0..BATCH_MAX {
+            o.control(reject.clone());
+        }
+        assert!(!close.is_cancelled());
+        for _ in 0..3 {
+            o.control(Ctl::Extensions(Default::default()));
+        }
+        assert!(close.is_cancelled());
+        assert_eq!(o.lanes().control.len(), ANSWER_QUEUE_MAX);
+    }
+
+    /// The haves of a fast download pile up for a slow reader through no fault of
+    /// its own, and leave it all its room for answers.
+    #[test]
+    fn haves_do_not_close_a_slow_peer() {
+        let close = CancellationToken::new();
+        let o = Outbox::new(close.clone());
+        for i in 0..3 * ANSWER_QUEUE_MAX as u32 {
+            o.control(Ctl::Have(i));
+        }
+        for _ in 0..ANSWER_QUEUE_MAX {
+            o.control(Ctl::KeepAlive);
+        }
+        assert!(!close.is_cancelled());
+        while !o.drain().is_empty() {}
+        assert_eq!(o.lanes().answers, 0);
+    }
+
+    #[test]
+    fn a_peer_that_lets_cancels_pile_up_is_closed() {
+        let close = CancellationToken::new();
+        let o = Outbox::new(close.clone());
+        let cancel = || o.cancel(BlockKey::new(0, 1), 16384, Gen(0));
+        for _ in 0..ANSWER_QUEUE_MAX {
+            assert_eq!(cancel(), Dropped::OnWire);
+        }
+        assert!(!close.is_cancelled());
+        cancel();
+        assert!(close.is_cancelled());
+        assert_eq!(o.lanes().cancels.len(), ANSWER_QUEUE_MAX);
     }
 
     #[test]

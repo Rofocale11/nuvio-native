@@ -77,21 +77,6 @@ fn sorted_media<'a>(files: impl Iterator<Item = (&'a [String], bool)>) -> Vec<(F
     files
 }
 
-/// The file a player most likely wants: the largest media file, else the
-/// largest file when none is media. Padding files never count.
-pub fn main_file(files: &[StoredFile]) -> Option<FileIdx> {
-    let largest = |media: bool| {
-        files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| !f.padding && (!media || f.path.last().is_some_and(|n| is_media(n))))
-            // The first of equal sizes, so the choice is stable.
-            .max_by(|(i, a), (j, b)| a.len.cmp(&b.len).then(j.cmp(i)))
-            .map(|(i, _)| FileIdx(i as u32))
-    };
-    largest(true).or_else(|| largest(false))
-}
-
 /// An M3U8 playlist of `t`'s media files, with URLs under `base`
 /// (`http://host:port`, or empty for root-relative `/stream/...` entries) and
 /// `query` (e.g. `token=...`) appended to each. A video with sidecar subtitles
@@ -367,30 +352,6 @@ mod tests {
             trust_proxy: true,
         };
         assert_eq!(origin(&h, None, Some(&fixed)), "https://tv.example:8443");
-    }
-
-    #[test]
-    fn main_file_prefers_the_largest_media_file() {
-        let file = |name: &str, len, padding| StoredFile {
-            path: vec!["pack".into(), name.into()],
-            len,
-            padding,
-        };
-        let files = [
-            file("sample.mkv", 10, false),
-            file("extras.iso", 900, false),
-            file(".pad", 2000, true),
-            file("Movie.mkv", 500, false),
-            file("Movie.cut.mkv", 500, false),
-        ];
-        assert_eq!(main_file(&files), Some(FileIdx(3)));
-        let files = [
-            file("a.txt", 5, false),
-            file(".pad", 50, true),
-            file("b.nfo", 9, false),
-        ];
-        assert_eq!(main_file(&files), Some(FileIdx(2)));
-        assert_eq!(main_file(&[file(".pad", 1, true)]), None);
     }
 
     #[test]

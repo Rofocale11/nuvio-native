@@ -96,6 +96,29 @@ pub struct Locked {
     pub update_check: bool,
 }
 
+impl Locked {
+    /// The fixed fields by their API name, in the order of [`EngineSettings`].
+    pub fn names(self) -> Vec<&'static str> {
+        [
+            (self.cache, "cache_mib"),
+            (self.cache_burst, "cache_burst_mib"),
+            (self.peers, "peers"),
+            (self.bt_port, "bt_port"),
+            (self.dht, "dht"),
+            (self.public_trackers, "public_trackers"),
+            (self.upnp, "upnp"),
+            (self.natpmp, "natpmp"),
+            (self.stall_timeout, "stall_timeout_secs"),
+            (self.download_limit, "download_limit_kib"),
+            (self.upload_limit, "upload_limit_kib"),
+            (self.update_check, "update_check"),
+        ]
+        .into_iter()
+        .filter_map(|(fixed, name)| fixed.then_some(name))
+        .collect()
+    }
+}
+
 impl EngineSettings {
     /// Every value within bounds.
     pub fn validate(&self) -> Result<(), String> {
@@ -257,87 +280,110 @@ impl EngineSettings {
         }
     }
 
-    /// Fields set here that `locked` fixes, by name.
-    pub fn locked_fields(&self, locked: Locked) -> Vec<&'static str> {
-        let mut out = Vec::new();
-        for (set, fixed, name) in [
-            (self.cache_mib.is_some(), locked.cache, "cache_mib"),
-            (
-                self.cache_burst_mib.is_some(),
-                locked.cache_burst,
-                "cache_burst_mib",
-            ),
-            (self.peers.is_some(), locked.peers, "peers"),
-            (self.bt_port.is_some(), locked.bt_port, "bt_port"),
-            (self.dht.is_some(), locked.dht, "dht"),
-            (
-                self.public_trackers.is_some(),
-                locked.public_trackers,
-                "public_trackers",
-            ),
-            (self.upnp.is_some(), locked.upnp, "upnp"),
-            (self.natpmp.is_some(), locked.natpmp, "natpmp"),
-            (
-                self.stall_timeout_secs.is_some(),
-                locked.stall_timeout,
-                "stall_timeout_secs",
-            ),
-            (
-                self.download_limit_kib.is_some(),
-                locked.download_limit,
-                "download_limit_kib",
-            ),
-            (
-                self.upload_limit_kib.is_some(),
-                locked.upload_limit,
-                "upload_limit_kib",
-            ),
-            (
-                self.update_check.is_some(),
-                locked.update_check,
-                "update_check",
-            ),
-        ] {
-            if set && fixed {
-                out.push(name);
-            }
+    /// These settings with the fields `named` picks (by API name) from `new`.
+    #[must_use]
+    pub fn with(mut self, new: &Self, named: impl Fn(&str) -> bool) -> Self {
+        macro_rules! take {
+            ($($field:ident),*) => {
+                $(if named(stringify!($field)) {
+                    self.$field = new.$field;
+                })*
+            };
         }
-        out
+        take!(
+            cache_mib,
+            cache_burst_mib,
+            peers,
+            bt_port,
+            dht,
+            public_trackers,
+            upnp,
+            natpmp,
+            stall_timeout_secs,
+            download_limit_kib,
+            upload_limit_kib,
+            update_check
+        );
+        self
+    }
+
+    /// Every field's API name, in order.
+    pub fn names() -> [&'static str; 12] {
+        Self::default().fields().map(|(name, _)| name)
+    }
+
+    /// Every field by its API name; a switch is 0 or 1.
+    fn fields(&self) -> [(&'static str, Option<u32>); 12] {
+        let switch = |on: Option<bool>| on.map(u32::from);
+        [
+            ("cache_mib", self.cache_mib),
+            ("cache_burst_mib", self.cache_burst_mib),
+            ("peers", self.peers.map(u32::from)),
+            ("bt_port", self.bt_port.map(u32::from)),
+            ("dht", switch(self.dht)),
+            ("public_trackers", switch(self.public_trackers)),
+            ("upnp", switch(self.upnp)),
+            ("natpmp", switch(self.natpmp)),
+            ("stall_timeout_secs", self.stall_timeout_secs),
+            ("download_limit_kib", self.download_limit_kib),
+            ("upload_limit_kib", self.upload_limit_kib),
+            ("update_check", switch(self.update_check)),
+        ]
+    }
+
+    /// The names of the fields in which an engine run with `self` differs from
+    /// one run with `other`; both name every field ([`of`](Self::of)). A cache
+    /// burst that is not above the cache is off, whatever its size.
+    pub fn differing(&self, other: &Self) -> Vec<&'static str> {
+        let effective = |s: &Self| {
+            Self {
+                cache_burst_mib: s.cache_burst_mib.filter(|&burst| Some(burst) > s.cache_mib),
+                ..*s
+            }
+            .fields()
+        };
+        effective(self)
+            .into_iter()
+            .zip(effective(other))
+            .filter(|(a, b)| a != b)
+            .map(|((name, _), _)| name)
+            .collect()
     }
 
     /// The saved settings; defaults when none are saved. Values that fail
     /// [`validate`](Self::validate) are an error, so a bad record never reaches
     /// the engine.
     pub fn load(store: &dyn MetaStore) -> Result<Self, StoreError> {
-        let Some(bytes) = store.get_value(ENGINE_SETTINGS_KEY)? else {
+        fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
+            serde_json::from_slice(bytes).map_err(|error| StoreError(error.to_string()))
+        }
+        fn apart<T: serde::de::DeserializeOwned>(
+            field: &mut Option<T>,
+            value: Option<Vec<u8>>,
+        ) -> Result<(), StoreError> {
+            if let (None, Some(bytes)) = (&field, value) {
+                *field = parse(&bytes)?;
+            }
+            Ok(())
+        }
+        let mut values = store
+            .get_values(&[
+                ENGINE_SETTINGS_KEY,
+                NATPMP_SETTING_KEY,
+                CACHE_BURST_SETTING_KEY,
+                UPDATE_CHECK_SETTING_KEY,
+                PUBLIC_TRACKERS_SETTING_KEY,
+            ])?
+            .into_iter();
+        let mut next = || values.next().flatten();
+        let Some(bytes) = next() else {
             return Ok(Self::default());
         };
-        let mut settings: Self =
-            serde_json::from_slice(&bytes).map_err(|error| StoreError(error.to_string()))?;
-        if settings.natpmp.is_none()
-            && let Some(natpmp) = store.get_value(NATPMP_SETTING_KEY)?
-        {
-            settings.natpmp =
-                serde_json::from_slice(&natpmp).map_err(|error| StoreError(error.to_string()))?;
-        }
-        if settings.cache_burst_mib.is_none()
-            && let Some(burst) = store.get_value(CACHE_BURST_SETTING_KEY)?
-        {
-            settings.cache_burst_mib =
-                serde_json::from_slice(&burst).map_err(|error| StoreError(error.to_string()))?;
-        }
-        if settings.update_check.is_none()
-            && let Some(check) = store.get_value(UPDATE_CHECK_SETTING_KEY)?
-        {
-            settings.update_check =
-                serde_json::from_slice(&check).map_err(|error| StoreError(error.to_string()))?;
-        }
-        if settings.public_trackers.is_none()
-            && let Some(public) = store.get_value(PUBLIC_TRACKERS_SETTING_KEY)?
-        {
-            settings.public_trackers =
-                serde_json::from_slice(&public).map_err(|error| StoreError(error.to_string()))?;
-        }
+        let mut settings: Self = parse(&bytes)?;
+        apart(&mut settings.natpmp, next())?;
+        apart(&mut settings.cache_burst_mib, next())?;
+        apart(&mut settings.update_check, next())?;
+        apart(&mut settings.public_trackers, next())?;
         // A cache saved by a build with a higher ceiling (64-bit, or before the
         // 32-bit cap) is clamped rather than dropping every saved field.
         for mib in [&mut settings.cache_mib, &mut settings.cache_burst_mib] {
@@ -386,39 +432,40 @@ impl EngineSettings {
         serde_json::from_slice::<Option<bool>>(&bytes).ok()?
     }
 
-    /// Durable when it returns. Unset rate limits are left out of the record,
-    /// and `natpmp`, `update_check`, `cache_burst_mib` and `public_trackers` go
-    /// under their own keys, so a build from before them (which refuses unknown fields) still
-    /// loads it after a rollback.
+    /// Saved whole or not at all, and durable when it returns. Unset rate
+    /// limits are left out of the record, and `natpmp`, `update_check`,
+    /// `cache_burst_mib` and `public_trackers` go under their own keys, so a
+    /// build from before them (which refuses unknown fields) still loads it
+    /// after a rollback.
     pub fn save(&self, store: &dyn MetaStore) -> Result<(), StoreError> {
+        fn json(value: &impl Serialize) -> Result<Vec<u8>, StoreError> {
+            serde_json::to_vec(value).map_err(|error| StoreError(error.to_string()))
+        }
         self.validate().map_err(StoreError)?;
-        let natpmp =
-            serde_json::to_vec(&self.natpmp).map_err(|error| StoreError(error.to_string()))?;
-        store.put_value(NATPMP_SETTING_KEY, &natpmp)?;
-        let check = serde_json::to_vec(&self.update_check)
-            .map_err(|error| StoreError(error.to_string()))?;
-        store.put_value(UPDATE_CHECK_SETTING_KEY, &check)?;
-        let burst = serde_json::to_vec(&self.cache_burst_mib)
-            .map_err(|error| StoreError(error.to_string()))?;
-        store.put_value(CACHE_BURST_SETTING_KEY, &burst)?;
-        let public = serde_json::to_vec(&self.public_trackers)
-            .map_err(|error| StoreError(error.to_string()))?;
-        store.put_value(PUBLIC_TRACKERS_SETTING_KEY, &public)?;
         let mut record =
             serde_json::to_value(self).map_err(|error| StoreError(error.to_string()))?;
         if let Some(fields) = record.as_object_mut() {
-            fields.remove("natpmp");
-            fields.remove("update_check");
-            fields.remove("cache_burst_mib");
-            fields.remove("public_trackers");
+            for key in [
+                "natpmp",
+                "update_check",
+                "cache_burst_mib",
+                "public_trackers",
+            ] {
+                fields.remove(key);
+            }
             for key in ["download_limit_kib", "upload_limit_kib"] {
                 if fields.get(key).is_some_and(serde_json::Value::is_null) {
                     fields.remove(key);
                 }
             }
         }
-        let bytes = serde_json::to_vec(&record).map_err(|error| StoreError(error.to_string()))?;
-        store.put_value(ENGINE_SETTINGS_KEY, &bytes)
+        store.put_values(&[
+            (NATPMP_SETTING_KEY, &json(&self.natpmp)?),
+            (UPDATE_CHECK_SETTING_KEY, &json(&self.update_check)?),
+            (CACHE_BURST_SETTING_KEY, &json(&self.cache_burst_mib)?),
+            (PUBLIC_TRACKERS_SETTING_KEY, &json(&self.public_trackers)?),
+            (ENGINE_SETTINGS_KEY, &json(&record)?),
+        ])
     }
 }
 
@@ -770,6 +817,131 @@ mod tests {
         assert_eq!(
             (loaded.download_limit_kib, loaded.upload_limit_kib),
             (None, None)
+        );
+    }
+
+    /// Counts the store's reads and writes of values, each of which is one
+    /// snapshot or one transaction.
+    #[derive(Default)]
+    struct Counted {
+        inner: MemStore,
+        reads: std::sync::atomic::AtomicUsize,
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MetaStore for Counted {
+        fn load_all(&self) -> Result<crate::Restored, StoreError> {
+            self.inner.load_all()
+        }
+        fn load_info(&self, ih: &crate::Id20) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.load_info(ih)
+        }
+        fn save_meta(&self, r: &crate::TorrentRecord, info: &[u8]) -> Result<(), StoreError> {
+            self.inner.save_meta(r, info)
+        }
+        fn save_record(&self, r: &crate::TorrentRecord) -> Result<(), StoreError> {
+            self.inner.save_record(r)
+        }
+        fn remove(&self, ih: &crate::Id20) -> Result<(), StoreError> {
+            self.inner.remove(ih)
+        }
+        fn get_values(&self, keys: &[&str]) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get_values(keys)
+        }
+        fn put_values(&self, values: &[(&str, &[u8])]) -> Result<(), StoreError> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.put_values(values)
+        }
+        fn flush(&self) -> Result<(), StoreError> {
+            self.inner.flush()
+        }
+    }
+
+    fn every_field() -> EngineSettings {
+        EngineSettings {
+            cache_mib: Some(96),
+            cache_burst_mib: Some(256),
+            peers: Some(60),
+            bt_port: Some(51413),
+            dht: Some(false),
+            public_trackers: Some(false),
+            upnp: Some(true),
+            natpmp: Some(false),
+            stall_timeout_secs: Some(45),
+            download_limit_kib: Some(2048),
+            upload_limit_kib: Some(64),
+            update_check: Some(false),
+        }
+    }
+
+    /// The settings lie under five keys, but a save is one transaction and a
+    /// load one snapshot: a crash or a failed write between keys cannot leave
+    /// new values beside old ones, nor can a load see half of a save.
+    #[test]
+    fn a_save_is_one_write_and_a_load_one_read() {
+        let store = Counted::default();
+        every_field().save(&store).unwrap();
+        assert_eq!(store.writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(EngineSettings::load(&store).unwrap(), every_field());
+        assert_eq!(store.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Every field has one API name, the same in the JSON, in `locked` and in
+    /// what differs, and merges on its own.
+    #[test]
+    fn field_names_match_the_json() {
+        let json = serde_json::to_value(every_field()).unwrap();
+        let mut names: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        names.sort_unstable();
+        let mut fields = every_field().fields().map(|(name, _)| name);
+        fields.sort_unstable();
+        assert_eq!(names, fields);
+        let all = Locked {
+            cache: true,
+            cache_burst: true,
+            peers: true,
+            bt_port: true,
+            dht: true,
+            public_trackers: true,
+            upnp: true,
+            natpmp: true,
+            stall_timeout: true,
+            download_limit: true,
+            upload_limit: true,
+            update_check: true,
+        };
+        let mut locked = all.names();
+        locked.sort_unstable();
+        assert_eq!(names, locked);
+        assert!(Locked::default().names().is_empty());
+        let mut none = every_field();
+        none.drop_locked(all);
+        assert_eq!(none, EngineSettings::default());
+        for name in fields {
+            let one = EngineSettings::default().with(&every_field(), |field| field == name);
+            let set: Vec<_> = one
+                .fields()
+                .into_iter()
+                .filter_map(|(field, value)| value.map(|_| field))
+                .collect();
+            assert_eq!(set, [name]);
+        }
+    }
+
+    #[test]
+    fn differing_treats_a_burst_within_the_cache_as_off() {
+        let at = |cache, burst| EngineSettings {
+            cache_mib: Some(cache),
+            cache_burst_mib: Some(burst),
+            ..every_field()
+        };
+        assert!(at(64, 0).differing(&at(64, 64)).is_empty());
+        assert_eq!(at(64, 128).differing(&at(64, 192)), ["cache_burst_mib"]);
+        assert_eq!(
+            at(32, 64).differing(&at(64, 64)),
+            ["cache_mib", "cache_burst_mib"]
         );
     }
 }
