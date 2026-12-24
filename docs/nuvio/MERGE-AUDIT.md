@@ -65,6 +65,7 @@ Fork behavior preserved through the clean merge:
 |---|---|---|---|
 | `282babf9a` | `this commit` | Home: the banner's Play and Info work after its shelf pages on (#1857) | clean 3-way apply; one hunk auto-merged into `app/content.rs` over the fork's surrounding content |
 | `a112e3d60` | `this commit` | Focus: a remembered card whose key changed still takes the focus back (#1852) | clean 3-way apply over the fork's screen and focus content |
+| `b4c13d892` | `this commit` | Card pages: step a held direction on the frame's clock, at an even pace (#1858) | modify/delete conflict on `app/lifecycle_rig_support.rs` (the fork removed that rig file); kept it deleted. All other files auto-merged |
 
 ## Known gate state
 
