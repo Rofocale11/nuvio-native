@@ -704,3 +704,87 @@ mod tests {
         assert_eq!(empty.description(), msg::settings_home_catalogues_empty());
     }
 }
+
+#[cfg(test)]
+mod state_machine_tests {
+    use super::*;
+
+    fn row(key: &str, shown: bool) -> HomeCatalogRow {
+        HomeCatalogRow { key: key.into(), title: key.into(), addon: "Example".into(), shown }
+    }
+
+    fn page(shown: Vec<HomeCatalogRow>, mode: Mode, sel: CatId) -> HomeCataloguesPage {
+        let mut keys = Keys::default();
+        keys.note(&shown);
+        let mut form: FormTable<CatId, (), SettingsPage> = FormTable::page(crate::registry::BAND);
+        form.open(catalog_form(&shown, &mode, true, &keys), Some(&sel));
+        HomeCataloguesPage {
+            entry: EntryId(0),
+            form,
+            state: PageState { mode, sel, shown, custom: true, keys },
+            follow: FollowCopy::new(""),
+        }
+    }
+
+    #[test]
+    fn moving_keys_carry_and_back_restores_without_writing() {
+        let rows = vec![row("a", true), row("b", true), row("c", true)];
+        let before = rows.clone();
+        let mut p = page(
+            rows,
+            Mode::Moving { lifted: "b".into(), before: before.clone() },
+            CatId::Cat("b".into()),
+        );
+        assert_eq!(p.on_key(Key::Up, Edge::Down), Handled::Yes);
+        assert_eq!(p.state.shown.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), vec!["b", "a", "c"]);
+        assert_eq!(p.on_key(Key::Left, Edge::Down), Handled::Yes, "left is swallowed, no move");
+        assert_eq!(p.state.shown.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), vec!["b", "a", "c"]);
+        assert_eq!(p.on_key(Key::Back, Edge::Up), Handled::Yes, "back up is swallowed");
+        assert!(matches!(p.state.mode, Mode::Moving { .. }));
+        assert_eq!(p.on_key(Key::Back, Edge::Down), Handled::Yes);
+        assert_eq!(p.state.shown.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), vec!["a", "b", "c"]);
+        assert!(matches!(p.state.mode, Mode::Idle), "back restores and returns to idle");
+    }
+
+    #[test]
+    fn confirm_reset_ok_goes_on_and_any_other_key_withdraws() {
+        let rows = vec![row("a", true), row("b", true)];
+        let mut p = page(rows, Mode::ConfirmReset, CatId::Reset);
+        assert_eq!(p.on_key(Key::Ok, Edge::Down), Handled::No, "OK reaches the Reset activation");
+        assert!(matches!(p.state.mode, Mode::ConfirmReset));
+        assert_eq!(p.on_key(Key::Right, Edge::Down), Handled::Yes);
+        assert!(matches!(p.state.mode, Mode::Idle), "right withdraws the question");
+    }
+
+    #[test]
+    fn a_done_sentence_clears_on_the_next_key() {
+        let rows = vec![row("a", true)];
+        for mode in [Mode::Dropped, Mode::ResetDone] {
+            let mut p = page(rows.clone(), mode, CatId::Cat("a".into()));
+            assert_eq!(p.on_key(Key::Left, Edge::Down), Handled::No);
+            assert!(matches!(p.state.mode, Mode::Idle));
+        }
+    }
+
+    #[test]
+    fn drop_held_writes_nothing_when_the_order_did_not_change() {
+        let rows = vec![row("a", true), row("b", false)];
+        let mut p = page(
+            rows.clone(),
+            Mode::Moving { lifted: "b".into(), before: rows.clone() },
+            CatId::Cat("b".into()),
+        );
+        p.drop_held();
+        assert!(matches!(p.state.mode, Mode::Idle));
+        assert_eq!(p.state.shown.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), vec!["a", "b"]);
+        assert!(!p.state.shown[1].shown);
+    }
+
+    #[test]
+    fn a_refused_reset_stays_idle_instead_of_claiming_done() {
+        let rows = vec![row("a", true), row("b", true)];
+        let mut p = page(rows, Mode::ConfirmReset, CatId::Reset);
+        p.reset();
+        assert!(matches!(p.state.mode, Mode::Idle), "only a taken write earns the done sentence");
+    }
+}

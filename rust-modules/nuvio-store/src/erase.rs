@@ -109,6 +109,44 @@ mod tests {
     }
 
     #[test]
+    fn the_erase_list_names_every_table_variant() {
+        // Exhaustive match: a new Table variant fails to compile here until it is named, and then
+        // the assertion below fails until it is added to ALL_TABLES.
+        fn listed(table: Table) -> Table {
+            match table {
+                Table::HelperObjects => table,
+                Table::HelperKeys => table,
+                Table::LocalSettings => table,
+                Table::Watch => table,
+                Table::WatchOutbox => table,
+                Table::Keys => table,
+                Table::AccountSession => table,
+                Table::InstallPrefs => table,
+                Table::ProfilePins => table,
+                Table::AddedAt => table,
+                Table::MetaCache => table,
+                Table::EnrichCache => table,
+                Table::ImdbTmdb => table,
+                Table::SubtitleCache => table,
+                Table::CatalogCache => table,
+                Table::TrailerCache => table,
+                Table::TorrentEngine => table,
+            }
+        }
+        let every = [
+            Table::HelperObjects, Table::HelperKeys, Table::LocalSettings, Table::Watch,
+            Table::WatchOutbox, Table::Keys, Table::AccountSession, Table::InstallPrefs,
+            Table::ProfilePins, Table::AddedAt, Table::MetaCache, Table::EnrichCache,
+            Table::ImdbTmdb, Table::SubtitleCache, Table::CatalogCache, Table::TrailerCache,
+            Table::TorrentEngine,
+        ];
+        assert_eq!(every.len(), ALL_TABLES.len());
+        for table in every {
+            assert!(ALL_TABLES.contains(&listed(table)), "{table:?} is missing from ALL_TABLES");
+        }
+    }
+
+    #[test]
     fn removing_a_directory_does_not_follow_a_symlink_out_of_the_data_root() {
         let dir = scratch("symlink");
         let outside = dir.join("outside");

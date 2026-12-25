@@ -318,3 +318,69 @@ mod tests {
         assert!(item_of(&entry).guid.starts_with("plex://show/"));
     }
 }
+
+#[cfg(test)]
+mod io_contract_tests {
+    use super::*;
+    use plx_data::stores::watchlist_job::SnapshotData;
+
+    fn io() -> MyListIo {
+        MyListIo::new(SnapshotData::default().into())
+    }
+
+    fn auth() -> WatchlistAuth {
+        WatchlistAuth {
+            client_id: "cid".into(),
+            credential: "cred".into(),
+            user: Default::default(),
+            generation: 1,
+        }
+    }
+
+    #[test]
+    fn without_a_shim_every_list_operation_is_unauthorized() {
+        if shim().is_some() {
+            return; // another test in this process booted a shim
+        }
+        let io = io();
+        let auth = auth();
+        assert!(matches!(io.page(&auth, 0, 10, None), Err(WatchlistError::Unauthorized)));
+        assert!(matches!(io.released(&auth), Err(WatchlistError::Unauthorized)));
+        let hex = plx_data::watchlist::encode_hex(&plx_plex::plex::hex_of_rating_key(42));
+        assert!(matches!(io.write(&auth, &hex, Intent::Add), Err(WatchlistError::Unauthorized)));
+        assert!(io.find(ServerId::default(), GuidKind::Movie, &["plex://movie/x".into()]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn error_codes_map_to_the_watchlist_error_vocabulary() {
+        assert!(matches!(error_of(plx_stremio::model::Error::Status(401)), WatchlistError::Unauthorized));
+        assert!(matches!(error_of(plx_stremio::model::Error::Status(404)), WatchlistError::NotFound));
+        assert!(matches!(error_of(plx_stremio::model::Error::Status(503)), WatchlistError::Other(503)));
+        assert!(matches!(error_of(plx_stremio::model::Error::Network), WatchlistError::Transport));
+        assert!(matches!(error_of(plx_stremio::model::Error::Parse("x".into())), WatchlistError::Transport));
+    }
+
+    #[test]
+    fn reachability_names_only_the_shim_server() {
+        if shim().is_some() {
+            return;
+        }
+        let io = io();
+        let foreign = ServerId::default();
+        assert!(!io.reachable(foreign));
+        assert!(io.roster().is_empty());
+        assert_eq!(io.copy_rank(foreign), 2);
+        assert_eq!(io.roster_gen(), 0);
+        assert_eq!(io.facts_gen(), 0);
+        assert_eq!(io.today(), None);
+    }
+
+    #[test]
+    fn canonical_hex_passes_through_without_a_shim() {
+        if shim().is_some() {
+            return;
+        }
+        let hex = plx_plex::plex::hex_of_rating_key(1234);
+        assert_eq!(canonical_hex(hex), hex);
+    }
+}

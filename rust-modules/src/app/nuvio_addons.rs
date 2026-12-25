@@ -426,3 +426,121 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod view_invariants_tests {
+    use super::*;
+    use plx_plex::plex::nuvio::AddonControl;
+
+    fn make_ctl(label: &str) -> (Ctl, Arc<plx_pmsshim::AddonBackend>, Arc<plx_pmsshim::shim_pms::Shim>) {
+        let mut set = plx_stremio::AddonSet::default();
+        set.addons.push(plx_stremio::addons::builtin_cinemeta());
+        let backend = Arc::new(plx_pmsshim::AddonBackend::new(set));
+        let dir = plx_base::testscratch::process_dir(label);
+        let shim = Arc::new(plx_pmsshim::shim_pms::Shim::new(
+            Arc::clone(&backend) as Arc<dyn plx_pmsshim::Backend>,
+            plx_pmsshim::Config {
+                store: Some(plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap()),
+                ..Default::default()
+            },
+        ));
+        let ctl = Ctl {
+            backend: Arc::clone(&backend),
+            catalogs: catalog_shared(Arc::clone(&backend), Arc::clone(&shim)),
+            shim: Arc::clone(&shim),
+            view: Arc::new(Mutex::new(view_of(&backend.snapshot()))),
+        };
+        (ctl, backend, shim)
+    }
+
+    fn wait<F: Fn() -> bool>(what: &str, check: F) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !check() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn reset_restores_addon_order_and_empty_writes_are_refused() {
+        let _g = plx_base::testlock::serial();
+        let (ctl, _backend, shim) = make_ctl("nuvio-addons-reset");
+        let keys: Vec<String> = ctl.home_catalogs().iter().map(|r| r.key.clone()).collect();
+        assert!(keys.len() >= 2);
+        assert!(ctl.set_home_catalogs(vec![keys[1].clone(), keys[0].clone()], vec![keys[0].clone()]));
+        wait("the reorder persists", || shim.home_catalog_prefs().hidden == vec![keys[0].clone()]);
+        assert!(ctl.set_home_catalogs(Vec::new(), Vec::new()));
+        let reset = ctl.home_catalog_snapshot();
+        assert!(!reset.1, "reset is not a custom record");
+        assert_eq!(reset.0[0].key, keys[0], "reset returns to addon order");
+        assert!(reset.0.iter().all(|r| r.shown), "reset shows every catalogue");
+        wait("the reset persists", || shim.home_catalog_prefs().is_default());
+
+        // An empty catalogue view refuses a non-reset write but accepts a reset.
+        let mut set = plx_stremio::AddonSet::default();
+        set.addons.push(plx_stremio::model::Addon {
+            transport_url: "https://no-catalogs.example".into(),
+            manifest: plx_stremio::model::Manifest { id: "x".into(), name: "X".into(), ..Default::default() },
+            disabled: false,
+            display_name: None,
+        });
+        let backend = Arc::new(plx_pmsshim::AddonBackend::new(set));
+        let dir = plx_base::testscratch::process_dir("nuvio-addons-empty");
+        let shim = Arc::new(plx_pmsshim::shim_pms::Shim::new(
+            Arc::clone(&backend) as Arc<dyn plx_pmsshim::Backend>,
+            plx_pmsshim::Config {
+                store: Some(plx_nuvio_store::Store::open_at(&dir.join("t.redb")).unwrap()),
+                ..Default::default()
+            },
+        ));
+        let empty_ctl = Ctl {
+            backend: Arc::clone(&backend),
+            catalogs: catalog_shared(Arc::clone(&backend), Arc::clone(&shim)),
+            shim,
+            view: Arc::new(Mutex::new(view_of(&backend.snapshot()))),
+        };
+        assert!(empty_ctl.home_catalogs().is_empty());
+        assert!(!empty_ctl.set_home_catalogs(vec!["a".into()], Vec::new()), "no rows to name");
+        assert!(empty_ctl.set_home_catalogs(Vec::new(), Vec::new()), "reset is still accepted");
+    }
+
+    #[test]
+    fn disabling_the_catalogue_addon_empties_the_view_and_refresh_updates_both_views() {
+        let _g = plx_base::testlock::serial();
+        let (ctl, backend, _shim) = make_ctl("nuvio-addons-disable");
+        let key = backend.snapshot().addons[0].transport_url.clone();
+        assert!(!ctl.home_catalogs().is_empty());
+        assert!(ctl.set_enabled(key, false));
+        wait("the toggle worker commits", || backend.snapshot().addons[0].disabled);
+        wait("the disabled addon's catalogues leave the view", || ctl.home_catalogs().is_empty());
+        assert!(ctl.set_enabled("https://not-installed.example".into(), true) == false);
+
+        // refresh() updates the live VIEW and CATALOG_SHARED from the given set.
+        let mut set = plx_stremio::AddonSet::default();
+        set.addons.push(plx_stremio::addons::builtin_cinemeta());
+        set.addons[0].disabled = true;
+        plx_plex::plex::nuvio::register_addon_control(Arc::new(Ctl {
+            backend: Arc::clone(&backend),
+            catalogs: Arc::clone(&ctl.catalogs),
+            shim: Arc::clone(&ctl.shim),
+            view: Arc::clone(&ctl.view),
+        }));
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&ctl.view));
+        *CATALOG_SHARED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&ctl.catalogs));
+        refresh(&set);
+        assert_eq!(plx_plex::plex::nuvio::installed_addons()[0].2, false, "refresh updates the addon view");
+        assert!(ctl.home_catalogs().is_empty(), "refresh updates the catalogues view over the given set");
+    }
+
+    #[test]
+    fn rapid_catalogue_writes_keep_only_the_newest() {
+        let _g = plx_base::testlock::serial();
+        let (ctl, _backend, shim) = make_ctl("nuvio-addons-race");
+        let keys: Vec<String> = ctl.home_catalogs().iter().map(|r| r.key.clone()).collect();
+        assert!(keys.len() >= 2);
+        assert!(ctl.set_home_catalogs(vec![keys[1].clone(), keys[0].clone()], Vec::new()));
+        assert!(ctl.set_home_catalogs(vec![keys[0].clone(), keys[1].clone()], vec![keys[1].clone()]));
+        wait("the newest write wins", || shim.home_catalog_prefs().hidden == vec![keys[1].clone()]);
+        assert_eq!(shim.home_catalog_prefs().order, vec![keys[0].clone(), keys[1].clone()]);
+    }
+}

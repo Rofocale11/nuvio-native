@@ -422,13 +422,7 @@ impl SubTracks {
             return None;
         }
         let raw: &'p [u8] = std::slice::from_raw_parts((*pkt).data, sz);
-        // mp4 tx3g: drop the 2-byte big-endian text-length prefix.
-        let payload: &[u8] = if kind == SubKind::MovText && sz >= 2 {
-            let tl = ((raw[0] as usize) << 8) | raw[1] as usize;
-            &raw[2..2 + tl.min(sz - 2)]
-        } else {
-            raw
-        };
+        let payload: &[u8] = text_payload(kind, raw);
         let track = pos as i32;
         Some(if kind == SubKind::Ass {
             SubCue::Ass { track, start, end, payload }
@@ -447,9 +441,29 @@ impl SubTracks {
     }
 }
 
+/// mp4 tx3g payloads carry a 2-byte big-endian text length; drop it, clamped to the packet.
+fn text_payload(kind: SubKind, raw: &[u8]) -> &[u8] {
+    if kind == SubKind::MovText && raw.len() >= 2 {
+        let tl = ((raw[0] as usize) << 8) | raw[1] as usize;
+        &raw[2..2 + tl.min(raw.len() - 2)]
+    } else {
+        raw
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mov_text_strips_the_length_prefix_and_clamps_it() {
+        assert_eq!(text_payload(SubKind::MovText, &[0, 5, b'h', b'e', b'l', b'l', b'o', b'x']), b"hello");
+        assert_eq!(text_payload(SubKind::MovText, &[0, 9, b'h', b'i']), b"hi", "overlong length clamps to the packet");
+        assert_eq!(text_payload(SubKind::MovText, &[0, 0, b'h', b'i']), b"", "zero length drops the text");
+        assert_eq!(text_payload(SubKind::MovText, &[0]), &[0], "a short packet is left untouched");
+        assert_eq!(text_payload(SubKind::Plain, &[0, 2, b'h', b'i']), &[0, 2, b'h', b'i']);
+        assert_eq!(text_payload(SubKind::Ass, &[0, 2, b'h', b'i']), &[0, 2, b'h', b'i']);
+    }
 
     #[test]
     fn shifted_moves_every_variant() {

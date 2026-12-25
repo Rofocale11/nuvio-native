@@ -760,3 +760,100 @@ mod tests {
         assert_eq!(i.label, "Direct");
     }
 }
+
+#[cfg(test)]
+mod matrix_tests {
+    use super::*;
+
+    #[test]
+    fn source_labels_cover_the_remaining_branches() {
+        for (text, want) in [
+            ("Movie.WEBRip.x264", Some("WEBRip")),
+            ("Movie.WEB-rip.x264", Some("WEBRip")),
+            ("Movie.Web-dl.x264", Some("WEB-DL")),
+            ("Movie.HDRip.x264", Some("HDRip")),
+            ("Movie.HD-Rip.x264", Some("HC HD-Rip")),
+            ("Movie.HCRIP.x264", Some("HC HD-Rip")),
+            ("Movie.DVDRip.x264", Some("DVDRip")),
+            ("Movie.HDTV.x264", Some("HDTV")),
+            ("Movie.2010.CAM.x264", Some("CAM")),
+            ("Movie.HDCAM.x264", Some("CAM")),
+            ("Movie.TELESYNC.x264", Some("TS")),
+            ("Movie.HDTS.xvid", Some("TS")),
+            ("Movie.TC.xvid", Some("TC")),
+            ("Movie.SCR.xvid", Some("SCR")),
+            ("Movie.2010.REMUX", Some("BluRay REMUX")),
+            ("Movie.2010.BluRay", Some("BluRay")),
+            ("Movie.2010.DVD", None),
+        ] {
+            assert_eq!(source_from_text(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn audio_codecs_atmos_and_hdr_branches() {
+        for (text, codec, atmos) in [
+            ("movie.dd 5.1", Some("ac3"), false),
+            ("movie.dolby digital", Some("ac3"), false),
+            ("movie.dts", Some("dts"), false),
+            ("movie.dts-hd ma", Some("dts"), false),
+            ("movie.dd+ 5.1", Some("eac3"), false),
+            ("movie.eac3", Some("eac3"), false),
+            ("movie.dolby digital plus", Some("eac3"), false),
+            ("movie.truehd 7.1", Some("truehd"), false),
+            ("movie.flac 2.0", Some("flac"), false),
+            ("movie.opus", Some("opus"), false),
+            ("movie.aac2.0", Some("aac"), false),
+            ("movie.mp3", Some("mp3"), false),
+            ("movie.atmos", Some("eac3"), true),
+            ("movie.1080p", None, false),
+        ] {
+            assert_eq!(audio_from_text(text), (codec, atmos), "{text}");
+        }
+        assert_eq!(hdr_from_text("movie hlg"), Hdr::Hlg);
+        assert_eq!(hdr_from_text("movie dv"), Hdr::DolbyVision { with_hdr10_fallback: false });
+        assert_eq!(hdr_from_text("movie dv hdr10"), Hdr::DolbyVision { with_hdr10_fallback: true });
+        assert_eq!(hdr_from_text("movie hdr10+"), Hdr::Hdr10Plus);
+        assert_eq!(hdr_from_text("movie hdr10"), Hdr::Hdr10);
+        assert_eq!(hdr_from_text("movie hdr"), Hdr::Hdr10);
+        assert_eq!(hdr_from_text("movie 1080p"), Hdr::Sdr);
+    }
+
+    #[test]
+    fn bitrate_kbps_and_megabit_forms() {
+        assert_eq!(bitrate_from_text("79.4 Mbps"), Some(79_400));
+        assert_eq!(bitrate_from_text("25 Mb/s"), Some(25_000));
+        assert_eq!(bitrate_from_text("4 Mbit/s"), Some(4_000));
+        assert_eq!(bitrate_from_text("8000 kbps"), Some(8_000));
+        assert_eq!(bitrate_from_text("700 kb/s"), Some(700));
+        assert_eq!(bitrate_from_text("1,5 Gbps"), None);
+        assert_eq!(bitrate_from_text("no number here"), None);
+    }
+
+    #[test]
+    fn cached_markers_do_not_treat_negatives_as_cached() {
+        assert!(cached_from_text("[RD+] Torrentio", "[RD+] Torrentio"));
+        assert!(cached_from_text("Torrentio", "cached instant"));
+        assert!(cached_from_text("Torrentio", "cached"));
+        assert!(!cached_from_text("Torrentio", "uncached"));
+        assert!(!cached_from_text("Torrentio", "not cached"));
+        assert!(!cached_from_text("Torrentio", "nothing here"));
+    }
+
+    #[test]
+    fn video_codec_branches() {
+        for (text, want) in [
+            ("movie av1", Some("av1")),
+            ("movie hevc", Some("hevc")),
+            ("movie x265", Some("hevc")),
+            ("movie h.265", Some("hevc")),
+            ("movie avc", Some("h264")),
+            ("movie x264", Some("h264")),
+            ("movie vp9", Some("vp9")),
+            ("movie xvid", Some("mpeg4")),
+            ("movie 1080p", None),
+        ] {
+            assert_eq!(video_codec_from_text(text), want, "{text}");
+        }
+    }
+}

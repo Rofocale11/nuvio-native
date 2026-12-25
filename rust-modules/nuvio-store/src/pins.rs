@@ -155,4 +155,23 @@ mod tests {
         store.put(Table::ProfilePins, "profile-3", b"v1:zz:00:20000").unwrap();
         assert!(get(&store, 3).is_none());
     }
+
+    #[test]
+    fn out_of_cap_iteration_counts_are_refused() {
+        let salt = "00".repeat(16);
+        let hash = "00".repeat(32);
+        let valid = format!("v1:{salt}:{hash}:{}", PinVerifier::ITERS);
+        assert!(PinVerifier::from_bytes(valid.as_bytes()).is_some(), "the control record parses");
+        for iters in [0, PinVerifier::MAX_ITERS + 1, u32::MAX] {
+            let bad = format!("v1:{salt}:{hash}:{iters}");
+            assert!(PinVerifier::from_bytes(bad.as_bytes()).is_none(), "iters={iters} must be refused");
+        }
+        for bad in [
+            format!("v1:{salt}:{hash}:{}:extra", PinVerifier::ITERS),
+            format!("v1:{}:{hash}:{}", "00".repeat(15), PinVerifier::ITERS),
+            format!("v1:{salt}:{}:{}", "00".repeat(31), PinVerifier::ITERS),
+        ] {
+            assert!(PinVerifier::from_bytes(bad.as_bytes()).is_none(), "{bad} must be refused");
+        }
+    }
 }

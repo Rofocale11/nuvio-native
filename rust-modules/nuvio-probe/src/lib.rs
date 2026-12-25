@@ -895,15 +895,12 @@ mod tests {
     }
 
     /// Live: `PLX_PROBE_URL=<media url> PLX_FFMPEG_DIR=<dir with libav*-plx dylibs> cargo test
-    /// -p plx_nuvio_probe --lib live_probe -- --nocapture`. Skipped without both.
+    /// -p plx_nuvio_probe --lib live_probe -- --ignored --nocapture`.
     #[test]
+    #[ignore = "requires PLX_PROBE_URL and PLX_FFMPEG_DIR"]
     fn live_probe() {
-        let (Ok(url), Ok(_dir)) = (
-            std::env::var("PLX_PROBE_URL"),
-            std::env::var("PLX_FFMPEG_DIR"),
-        ) else {
-            return;
-        };
+        let url = std::env::var("PLX_PROBE_URL").expect("PLX_PROBE_URL must name a media URL");
+        let _dir = std::env::var("PLX_FFMPEG_DIR").expect("PLX_FFMPEG_DIR must point at the ffmpeg libs");
         plx_net::net::global_init();
         plx_media_codecs::ffi::boot();
         let p = probe_url(&url, std::time::Duration::from_secs(30));

@@ -557,7 +557,7 @@ impl ProfilesPage {
                     self.state.error = None;
                     if control::save(&edits) {
                         self.state.target = index;
-                        self.state.name = TextBuffer::new(name.clone(), 6);
+                        self.state.name = TextBuffer::new(name.clone(), name.len());
                         // Acknowledge the press on the NEW profile's name row. Seat it locally so
                         // the row exists for the spinner; the worker's answer replaces it shortly.
                         self.state.profiles.push(control::ProfileView {

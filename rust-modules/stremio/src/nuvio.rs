@@ -976,8 +976,15 @@ mod tests {
 
     #[test]
     fn the_primary_profile_cannot_be_deleted() {
-        assert!(delete_profile(&Session { access_token: String::new(), refresh_token: String::new(),
-            user_id: String::new(), expires_at_unix: 0 }, 1).is_err());
+        let session = Session { access_token: String::new(), refresh_token: String::new(),
+            user_id: String::new(), expires_at_unix: 0 };
+        for bad in [0, 1, 7] {
+            let err = delete_profile(&session, bad).unwrap_err();
+            assert!(
+                matches!(err, Error::Parse(ref m) if m.contains("only profiles 2 to 6")),
+                "index {bad} must be refused by the profile guard, not by a missing config: {err:?}"
+            );
+        }
     }
 
     #[test]

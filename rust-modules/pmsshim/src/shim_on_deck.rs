@@ -79,6 +79,38 @@ mod tests {
         Video { id: id.into(), ..Default::default() }
     }
 
+    fn snapshot(entries: &[(u32, Watch)]) -> std::collections::HashMap<RatingKey, Watch> {
+        entries.iter().map(|(key, w)| (RatingKey(91_000_000 + *key as i64), w.clone())).collect()
+    }
+
+    fn watched() -> Watch {
+        Watch { view_count: 1, offset_ms: 0, duration_ms: 10_000, last_viewed_at: 100, last_stream: None }
+    }
+
+    fn picked(candidates: &[Candidate<'_>], entries: &[(u32, Watch)]) -> Option<(u32, u32)> {
+        pick_from_snapshot(candidates, &snapshot(entries)).map(|(s, e, _)| (s, e))
+    }
+
+    #[test]
+    fn next_unwatched_after_the_last_finished_episode() {
+        let (v1, v2, v3) = (video("tt-x:1:1"), video("tt-x:1:2"), video("tt-x:1:3"));
+        let cands = vec![
+            Candidate { season: 1, episode: 1, rating_key: RatingKey(91_000_001), video: &v1 },
+            Candidate { season: 1, episode: 2, rating_key: RatingKey(91_000_002), video: &v2 },
+            Candidate { season: 1, episode: 3, rating_key: RatingKey(91_000_003), video: &v3 },
+        ];
+        assert_eq!(picked(&cands, &[(1, watched())]), Some((1, 2)), "finished ep1 picks ep2");
+        assert_eq!(picked(&cands, &[(1, watched()), (2, watched())]), Some((1, 3)), "finished ep2 picks ep3");
+        assert_eq!(picked(&cands, &[(1, watched()), (2, watched()), (3, watched())]), None, "all watched has no next");
+        assert_eq!(picked(&cands, &[]), None, "an unstarted show has no on-deck answer");
+        let started = Watch { view_count: 0, offset_ms: 500, last_viewed_at: 50, ..Watch::default() };
+        assert_eq!(picked(&cands, &[(2, started.clone())]), Some((1, 2)), "a resume point wins");
+        let older = Watch { offset_ms: 500, last_viewed_at: 10, ..Watch::default() };
+        let newer = Watch { offset_ms: 500, last_viewed_at: 90, ..Watch::default() };
+        assert_eq!(picked(&cands, &[(2, older), (3, newer)]), Some((1, 3)), "the most recent in-progress row wins");
+        assert_eq!(picked(&cands, &[(1, watched()), (2, started)]), Some((1, 2)), "resume beats next-unwatched");
+    }
+
     #[test]
     fn pick_prefers_resume_then_next_unwatched() {
         // This test's own temp store: no sibling test's rows can answer here, and the keys

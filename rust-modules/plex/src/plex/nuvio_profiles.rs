@@ -497,15 +497,38 @@ mod tests {
 
     #[test]
     fn a_full_roster_payload_has_six_slots_and_no_pin_fields() {
-        let edit = ProfileEditView {
-            profile_index: 2, name: "Kids".into(), uses_primary_addons: true,
-            avatar_id: Some("avatar_lalo".into()), avatar_url: None, avatar_color_hex: None,
-        };
-        let text = serde_json::to_string(&serde_json::json!({"profiles": [edit]})).unwrap();
-        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(body["profiles"][0]["profile_index"], 2);
-        assert_eq!(body["profiles"][0]["avatar_id"], "avatar_lalo");
-        assert!(body["profiles"][0].get("pin_enabled").is_none());
-        assert!(body["profiles"][0].get("avatar_url").is_none());
+        let profiles: Vec<ProfileEditView> = (1..=6)
+            .map(|i| ProfileEditView {
+                profile_index: i,
+                name: format!("Profile {i}"),
+                uses_primary_addons: i % 2 == 0,
+                avatar_id: Some("avatar_lalo".into()),
+                avatar_url: Some("https://example.invalid/a.png".into()),
+                avatar_color_hex: None,
+            })
+            .collect();
+        let edits: Vec<_> = profiles
+            .iter()
+            .map(|p| ProfileEditView { avatar_url: None, ..p.clone() })
+            .collect();
+        let body = serde_json::to_value(&edits).expect("the edit view serializes");
+        let rows = body.as_array().unwrap();
+        assert_eq!(rows.len(), 6, "a full roster carries six slots");
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row["profile_index"], i as u32 + 1);
+            assert_eq!(row["name"], format!("Profile {}", i + 1));
+            assert!(row.get("pin_enabled").is_none(), "the server owns PIN fields");
+            assert!(row.get("avatar_url").is_none(), "the caller's avatar_url never leaves the device");
+            assert_eq!(row["avatar_id"], "avatar_lalo");
+        }
+    }
+
+    #[test]
+    fn slot_indices_outside_one_to_six_are_refused() {
+        assert_eq!(slot_of("nuvio-profile-1"), Some(1));
+        assert_eq!(slot_of("nuvio-profile-6"), Some(6));
+        for bad in ["nuvio-profile-0", "nuvio-profile-7", "nuvio-profile-x", "other"] {
+            assert_eq!(slot_of(bad), None, "{bad}");
+        }
     }
 }

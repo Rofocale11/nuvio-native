@@ -246,3 +246,89 @@ mod tests {
         assert!(!super::set_home_catalogs(vec!["a".into()], Vec::new()));
     }
 }
+
+#[cfg(test)]
+mod wire_format_tests {
+    use super::*;
+
+    #[test]
+    fn stream_list_deserializes_the_shims_wire_fields() {
+        let raw = serde_json::json!({
+            "ratingKey": 123,
+            "complete": true,
+            "faulted": true,
+            "failed": true,
+            "retryAfterMs": 2500,
+            "subtitlesComplete": true,
+            "subtitlesFaulted": false,
+            "markersComplete": true,
+            "markers": [
+                {"type": "intro", "startTimeOffset": 1000, "endTimeOffset": 2000, "final": true}
+            ],
+            "streams": [{
+                "index": 3,
+                "label": "1080p",
+                "filename": "Movie.1080p.mkv",
+                "addon": "Torrentio",
+                "name": "Torrentio\n1080p",
+                "description": "Movie.1080p.mkv",
+                "height": 1080,
+                "hdr": "Sdr",
+                "videoCodec": "h264",
+                "audioCodec": "aac",
+                "sizeBytes": 123456,
+                "bitrateKbps": 4500,
+                "seeders": 42
+            }],
+            "subtitles": [{
+                "id": 7,
+                "lang": "en",
+                "title": "English",
+                "selected": true,
+                "key": "/library/streams/7.srt",
+                "codec": "srt"
+            }]
+        });
+        let list: StreamList = serde_json::from_value(raw).expect("wire JSON parses");
+        assert!(list.complete);
+        assert!(list.faulted);
+        assert!(list.failed);
+        assert_eq!(list.retry_after_ms, 2500);
+        assert!(list.subtitles_complete);
+        assert!(list.markers_complete);
+        assert_eq!(list.markers.len(), 1);
+        assert_eq!(list.markers[0].kind, "intro");
+        assert_eq!((list.markers[0].start_time_offset, list.markers[0].end_time_offset), (1000, 2000));
+        assert!(list.markers[0].is_final);
+        let stream = &list.streams[0];
+        assert_eq!(stream.index, 3);
+        assert_eq!(stream.label, "1080p");
+        assert_eq!(stream.filename.as_deref(), Some("Movie.1080p.mkv"));
+        assert_eq!(stream.addon.as_deref(), Some("Torrentio"));
+        assert_eq!(stream.height, Some(1080));
+        assert_eq!(stream.video_codec.as_deref(), Some("h264"));
+        assert_eq!(stream.audio_codec.as_deref(), Some("aac"));
+        assert_eq!(stream.size_bytes, Some(123456));
+        assert_eq!(stream.bitrate_kbps, Some(4500));
+        assert_eq!(stream.seeders, Some(42));
+        let sub = &list.subtitles[0];
+        assert_eq!(sub.id, 7);
+        assert_eq!(sub.lang, "en");
+        assert_eq!(sub.title.as_deref(), Some("English"));
+        assert!(sub.selected);
+        assert_eq!(sub.key.as_deref(), Some("/library/streams/7.srt"));
+        assert_eq!(sub.codec.as_deref(), Some("srt"));
+    }
+
+    #[test]
+    fn absent_optional_fields_keep_their_defaults() {
+        let list: StreamList = serde_json::from_value(serde_json::json!({"complete": false})).unwrap();
+        assert!(!list.complete);
+        assert!(list.streams.is_empty());
+        assert!(!list.faulted);
+        assert!(!list.failed);
+        assert_eq!(list.retry_after_ms, 0);
+        assert!(!list.subtitles_complete);
+        assert!(!list.markers_complete);
+    }
+}

@@ -801,18 +801,103 @@ mod tests {
         assert_eq!(decision.track, 2);
     }
 
+    fn sample_decision() -> Decision {
+        Decision {
+            track: 0,
+            delta_ms: 2300,
+            rate_ppm: 0,
+            anchor_ms: 0,
+            matched: 8,
+            refs: 8,
+            candidates: 8,
+            coverage_ms: 55_000,
+        }
+    }
+
     #[test]
     fn state_transitions_clear_and_keep_the_shift_as_documented() {
         let _g = plx_base::testlock::serial();
         reset();
         crate::player::set_subtitle_offset(0);
+        crate::player::clear_subtitle_drift();
         select_sidecar(42);
         sidecar_loaded(42, ass_timespans(
             b"[Events]\nDialogue: 0,0:00:13.30,0:00:15.40,Default,,0,0,0,,a\n",
         ));
         assert_eq!(crate::player::subtitle_offset_ms(), 0);
+        let generation = state().generation;
+        publish(generation, Some(sample_decision()));
+        assert_eq!(crate::player::subtitle_offset_ms(), 2300);
+        assert!(!crate::player::subtitle_timing().is_original());
+        assert!(crate::player::take_pending_subtitle_timing().is_some());
+
+        // Picking the same sidecar again is a no-op: the applied shift survives.
+        select_sidecar(42);
+        assert_eq!(crate::player::subtitle_offset_ms(), 2300);
+
+        // Picking a different sidecar clears the auto shift.
+        select_sidecar(43);
+        assert_eq!(crate::player::subtitle_offset_ms(), 0);
+        assert!(crate::player::subtitle_timing().is_original());
+        assert!(crate::player::take_pending_subtitle_timing().is_none());
+
+        // Deselecting clears a shift that this module applied.
+        sidecar_loaded(43, ass_timespans(
+            b"[Events]\nDialogue: 0,0:00:13.30,0:00:15.40,Default,,0,0,0,,a\n",
+        ));
+        let generation = state().generation;
+        publish(generation, Some(sample_decision()));
+        assert_eq!(crate::player::subtitle_offset_ms(), 2300);
         deselect_sidecar();
         assert_eq!(crate::player::subtitle_offset_ms(), 0);
+        assert!(!state().applied);
+
+        // A new item's reset clears it too.
+        select_sidecar(44);
+        sidecar_loaded(44, ass_timespans(
+            b"[Events]\nDialogue: 0,0:00:13.30,0:00:15.40,Default,,0,0,0,,a\n",
+        ));
+        let generation = state().generation;
+        publish(generation, Some(sample_decision()));
+        assert_eq!(crate::player::subtitle_offset_ms(), 2300);
+        reset();
+        assert_eq!(crate::player::subtitle_offset_ms(), 0);
+        assert!(crate::player::subtitle_timing().is_original());
+    }
+
+    #[test]
+    fn a_manual_timing_offset_suppresses_auto_sync() {
+        let _g = plx_base::testlock::serial();
+        reset();
+        crate::player::set_subtitle_offset(0);
+        select_sidecar(50);
+        {
+            let mut st = state();
+            st.sidecar = Some(Arc::from(vec![(13_300, 15_400)]));
+            let set = st.refs.entry(0).or_default();
+            for i in 0..MIN_REF_SPANS {
+                set.insert((i as i64 * 5_000, i as i64 * 5_000 + 1_800));
+            }
+        }
+        assert!(snapshot().is_some(), "with no manual timing the job is queued");
+        crate::player::set_subtitle_offset(500);
+        assert!(snapshot().is_none(), "a remembered manual offset suppresses auto-sync");
+        crate::player::set_subtitle_offset(0);
+        assert!(snapshot().is_some());
+        deselect_sidecar();
+        crate::player::set_subtitle_offset(0);
+        reset();
+    }
+
+    #[test]
+    fn the_reference_window_drops_cues_far_outside_it() {
+        let _g = plx_base::testlock::serial();
+        reset();
+        crate::player::set_subtitle_offset(0);
+        note_embedded_cue(0, 10_000_000_000, 11_000_000_000);
+        note_embedded_cue(0, 10_000_000_000 + (REF_AGE_MS + 10_000) * 1_000_000, 11_000_000_000 + (REF_AGE_MS + 10_000) * 1_000_000);
+        let set = state().refs.get(&0).cloned().unwrap();
+        assert!(!set.contains(&(10_000, 11_000)), "a cue older than the window is dropped");
         reset();
     }
 

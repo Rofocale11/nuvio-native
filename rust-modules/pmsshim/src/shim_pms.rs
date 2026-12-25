@@ -14776,7 +14776,7 @@ impl Shim {
                 &container(json!({"Stream": [], "error": "subtitle search failed"})),
             );
         }
-        let want = req.q("language").unwrap_or("").trim().to_ascii_lowercase();
+        let want = shim_media::lang_key(req.q("language").unwrap_or(""));
         let mut hits = builtin.unwrap_or_default();
         let mut seen: HashSet<String> = hits.iter().map(|s| s.url.clone()).collect();
         for sub in own.rows {
@@ -27320,6 +27320,21 @@ mod subtitle_search_tests {
         );
     }
 
+    #[test]
+    fn the_search_folds_the_asked_language_like_the_subtitle_tags() {
+        let backend = Arc::new(SearchBackend::default());
+        let shim = Arc::new(Shim::new(backend.clone(), Config::default()));
+        let rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt0133093".into() });
+        for language in ["eng", "English", "en-US"] {
+            let response = shim.handle(&request("GET", &search_path(rk), &[("language", language)]));
+            assert_eq!(response.status, 200, "language={language}");
+            let body = body(&response);
+            let streams = body["MediaContainer"]["Stream"].as_array().unwrap();
+            assert_eq!(streams.len(), 1, "language={language} must find the English row");
+            assert_eq!(streams[0]["languageCode"], "eng");
+        }
+    }
+
     /// A series is searched by the EPISODE's video id (`tt…:S:E`), which is what OpenSubtitles v3
     /// indexes; asking for the show would return the show's own subtitles, not this episode's.
     #[test]
@@ -29013,5 +29028,186 @@ mod slice4_tests {
             .collect();
         assert_eq!(titles, vec!["Movie 0", "Show 0", "Movie 1", "Show 1", "Movie 2"]);
         assert_eq!(shim.handoff_state.cards.lock().unwrap().len(), 5, "only kept hits were built");
+    }
+}
+
+#[cfg(test)]
+mod nuvio_account_routes_tests {
+    use super::*;
+    use crate::shim_fake::FakeBackend;
+
+    fn request(method: &str, path: &str, query: &[(&str, &str)]) -> Request {
+        Request {
+            method: method.into(),
+            path: path.into(),
+            query: query.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn shim_with_session(profile_id: &str) -> Arc<Shim> {
+        let store = crate::shim_store::test_store();
+        let session = json!({
+            "access_token": "token",
+            "refresh_token": "refresh",
+            "user_id": "user",
+            "expires_at_unix": 4_102_444_800u64,
+            "profile_id": profile_id,
+        });
+        store.put(
+            plx_nuvio_store::Table::AccountSession,
+            "session",
+            &serde_json::to_vec(&session).unwrap(),
+        ).unwrap();
+        Arc::new(Shim::new(Arc::new(FakeBackend), Config { store: Some(store), ..Config::default() }))
+    }
+
+    fn signed_out_shim() -> Arc<Shim> {
+        Arc::new(Shim::new(Arc::new(FakeBackend), Config::default()))
+    }
+
+    #[test]
+    fn signed_out_profile_routes_refuse_and_library_answers_signed_out() {
+        let shim = signed_out_shim();
+        let rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt0133093".into() });
+        for (method, path) in [
+            ("GET", "/nuvio/profiles"),
+            ("POST", "/nuvio/profiles"),
+            ("POST", "/nuvio/profiles/2/delete"),
+        ] {
+            assert_eq!(shim.handle(&request(method, path, &[])).status, 503, "{method} {path}");
+        }
+        let library = shim.handle(&request("GET", "/nuvio/library", &[("ratingKey", &rk.0.to_string())]));
+        assert_eq!(library.status, 200);
+        let body: Value = serde_json::from_slice(&library.body).unwrap();
+        assert_eq!(body, json!({"signedIn": false, "saved": false}));
+        assert_eq!(shim.handle(&request("GET", "/nuvio/library", &[("ratingKey", "not-a-key")])).status, 400);
+    }
+
+    #[test]
+    fn signed_in_profile_routes_validate_before_any_request() {
+        let shim = shim_with_session("2");
+        assert_eq!(shim.handle(&request("POST", "/nuvio/profiles", &[])).status, 400, "empty body");
+        assert_eq!(shim.handle(&request("POST", "/nuvio/profiles/2/delete", &[])).status, 400, "seated profile");
+        assert_eq!(shim.handle(&request("POST", "/nuvio/profiles/x/delete", &[])).status, 400, "bad index");
+        assert_eq!(shim.handle(&request("POST", "/nuvio/profiles/9/delete", &[])).status, 400, "out of range");
+    }
+
+    #[test]
+    fn profile_pin_route_enforces_the_pin_contract() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(FakeBackend),
+            Config { store: Some(crate::shim_store::test_store()), ..Config::default() },
+        ));
+        let pin = |method: &str, query: &[(&str, &str)]| shim.handle(&request(method, "/nuvio/profile-pin", query));
+        assert_eq!(pin("POST", &[("index", "0"), ("pin", "1234")]).status, 400);
+        assert_eq!(pin("POST", &[("index", "2"), ("pin", "abcd")]).status, 400);
+        assert_eq!(pin("POST", &[("index", "2"), ("pin", "1234")]).status, 200, "first set needs no current PIN");
+        assert_eq!(pin("GET", &[("index", "2")]).status, 200);
+        let body: Value = serde_json::from_slice(&pin("GET", &[("index", "2")]).body).unwrap();
+        assert_eq!(body["locked"], true);
+        assert_eq!(pin("GET", &[("index", "2"), ("pin", "0000")]).status, 200);
+        let bad: Value = serde_json::from_slice(&pin("GET", &[("index", "2"), ("pin", "0000")]).body).unwrap();
+        assert_eq!(bad["ok"], false);
+        assert_eq!(pin("POST", &[("index", "2"), ("pin", "9999")]).status, 401, "replace needs current");
+        assert_eq!(pin("POST", &[("index", "2"), ("pin", "9999"), ("current", "0000")]).status, 401);
+        assert_eq!(pin("POST", &[("index", "2"), ("pin", "9999"), ("current", "1234")]).status, 200);
+        assert!(shim.account.pin_allows(2, Some("9999")));
+        assert_eq!(pin("POST", &[("index", "2"), ("clear", "1")]).status, 401, "clear needs current");
+        assert_eq!(pin("POST", &[("index", "2"), ("clear", "1"), ("current", "9999")]).status, 200);
+        assert!(!shim.account.pin_locked(2));
+        assert_eq!(shim.handle(&request("POST", "/nuvio/profile-pin/forgot", &[("index", "2")])).status, 200);
+        assert_eq!(shim.handle(&request("POST", "/nuvio/profile-pin/forgot", &[("index", "7")])).status, 400);
+    }
+
+    #[test]
+    fn profile_routes_reject_the_wrong_method() {
+        let shim = signed_out_shim();
+        assert_eq!(shim.handle(&request("DELETE", "/nuvio/profile-pin", &[])).status, 404);
+        assert_eq!(shim.handle(&request("GET", "/nuvio/profile-pin/forgot", &[])).status, 404);
+        assert_eq!(shim.handle(&request("PUT", "/nuvio/avatars", &[])).status, 404);
+        assert_eq!(shim.handle(&request("POST", "/nuvio/library", &[])).status, 400, "no ratingKey");
+    }
+
+    #[test]
+    fn a_removal_needs_no_cached_metadata_but_an_add_does() {
+        let saved_type = "movie";
+        let save_id = "tt0133093";
+        let removed = Shim::write_meta(None, saved_type, save_id, false).expect("a removal makes a stub Meta");
+        assert_eq!(removed.id, save_id);
+        assert_eq!(removed.type_, saved_type);
+        assert!(removed.name.is_empty());
+        assert!(Shim::write_meta(None, saved_type, save_id, true).is_none(), "an add still needs the cache");
+        let cached = Arc::new(Meta { id: save_id.into(), type_: saved_type.into(), name: "The Matrix".into(), ..Meta::default() });
+        assert_eq!(Shim::write_meta(Some(cached), saved_type, save_id, true).unwrap().name, "The Matrix");
+    }
+
+    #[test]
+    fn a_signed_in_library_write_refuses_a_bad_saved_flag() {
+        let shim = shim_with_session("1");
+        let rk = shim.keys.key_of(&Ident::Title { type_: "movie".into(), id: "tt0133093".into() });
+        let response = shim.handle(&request("POST", "/nuvio/library", &[("ratingKey", &rk.0.to_string()), ("saved", "2")]));
+        assert_eq!(response.status, 400);
+    }
+}
+
+#[cfg(test)]
+mod seeded_catalog_route_tests {
+    use super::*;
+
+    struct PanicCatalogBackend;
+
+    impl Backend for PanicCatalogBackend {
+        fn catalogs(&self) -> Vec<CatalogInfo> {
+            vec![CatalogInfo {
+                key: "a/movie/top".into(),
+                title: "Top Movies".into(),
+                type_: "movie".into(),
+                genres: vec![],
+            }]
+        }
+        fn catalog_page(&self, _: &str, _: u32, _: Option<&str>) -> Fetch<MetaPreview> {
+            panic!("a seeded catalog page must never touch the addon");
+        }
+        fn search(&self, _: &str) -> Vec<(CatalogInfo, Vec<MetaPreview>)> { Vec::new() }
+        fn meta(&self, _: &str, _: &str) -> Fetch<Meta> { Fetch::ok(Vec::new(), 0, 1) }
+        fn streams(&self, _: &str, _: &str, _: Duration, _: &mut dyn FnMut(&[Stream])) -> Vec<Stream> { Vec::new() }
+        fn subtitles(&self, _: &str, _: &str) -> Vec<plx_stremio::model::Subtitle> { Vec::new() }
+    }
+
+    #[test]
+    fn the_hubs_route_serves_a_seeded_catalog_without_calling_the_addon() {
+        let shim = Arc::new(Shim::new(
+            Arc::new(PanicCatalogBackend),
+            Config { store: Some(crate::shim_store::test_store()), ..Config::default() },
+        ));
+        let ns = shim.catalog_state.ns.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let key = crate::shim_catalog_cache::CatalogCache::key(&ns, "a/movie/top", None);
+        shim.catalog_state.durable.put(
+            &key,
+            vec![MetaPreview {
+                id: "tt-cached".into(),
+                type_: "movie".into(),
+                name: "Cached".into(),
+                ..Default::default()
+            }],
+            true,
+        );
+        shim.catalog_state.windows.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let response = shim.handle(&Request {
+            method: "GET".into(),
+            path: "/hubs/sections/1".into(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        });
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        let hubs = body["MediaContainer"]["Hub"].as_array().unwrap();
+        let movie = hubs.iter().find(|h| h["title"] == "Top Movies").expect("the seeded hub is returned");
+        let rows = movie["Metadata"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], "Cached");
     }
 }

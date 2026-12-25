@@ -68,19 +68,41 @@ pub fn all_data_paths() -> Vec<PathBuf> {
 pub fn is_owned(path: &Path) -> bool {
     let Some(text) = path.to_str() else { return false };
     let id = app_id();
-    let leaf = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if path == runtime_dir() || path == persistent_state_root() || path == super::app_dir() {
         return false;
     }
-    text.starts_with(&format!("/media/developer/{id}"))
-        || text.starts_with(&format!("/media/developer/temp/{id}"))
-        || text.starts_with(&format!("/media/internal/.{id}"))
-        || text.starts_with(&format!("/tmp/{id}"))
-        || leaf == "nuvio" || leaf == "nuvio-import" || leaf == "nuvio-import.json"
-        || leaf == "nuvio-synthetic.redb" || leaf == "imgcache" || leaf == "huds"
-        || leaf == "serverp2p" || leaf == "engine-p2p" || leaf == "shim"
-        || leaf == "addons.json" || leaf == "settings.json" || leaf == "state"
-        || leaf == "probe-cache.json"
+    let under = |root: &Path| path != root && path.starts_with(root);
+    if under(&persistent_state_root()) || under(super::app_dir()) {
+        return true;
+    }
+    if runtime_dir() == Path::new("/tmp") {
+        // The stable install shares `/tmp` with the rest of the system, so only its known entries
+        // are owned; a debug install has its own `/tmp/<app id>` root and may own anything under it.
+        let known = ["nuvio", "nuvio-import", "nuvio-import.json", "nuvio-synthetic.redb",
+            "imgcache", "huds", "serverp2p"];
+        if known.iter().any(|name| {
+            text == format!("/tmp/{name}") || text.starts_with(&format!("/tmp/{name}/"))
+        }) {
+            return true;
+        }
+    } else if under(runtime_dir()) {
+        return true;
+    }
+    let roots = [
+        format!("/media/developer/{id}.nuvio"),
+        format!("/media/developer/{id}-imgcache"),
+        format!("/media/developer/{id}-engine-p2p"),
+        format!("/media/developer/{id}-huds"),
+        format!("/media/developer/temp/{id}-nuvio"),
+        format!("/media/developer/temp/{id}-imgcache"),
+        format!("/media/developer/temp/{id}-engine-p2p"),
+        format!("/media/developer/temp/{id}-huds"),
+        format!("/media/internal/.{id}"),
+        format!("/media/internal/.{id}-imgcache"),
+        format!("/media/internal/.{id}-engine-p2p"),
+        format!("/media/internal/.{id}-huds"),
+    ];
+    roots.iter().any(|root| text == root || text.starts_with(&format!("{root}/")))
 }
 
 #[cfg(test)]
@@ -103,6 +125,20 @@ mod tests {
         assert!(data_dir_candidates().contains(&expected));
         assert!(is_owned(&expected));
         assert!(all_data_paths().contains(&expected.join("shim")));
+    }
+
+    #[test]
+    fn a_name_alone_never_makes_a_path_owned() {
+        for path in [
+            "/etc/shim",
+            "/media/developer/other.nuvio/shim",
+            "/tmp/other/shim",
+            "/var/lib/state/addons.json",
+        ] {
+            assert!(!is_owned(Path::new(path)), "{path} must not be erase-owned");
+        }
+        let sibling = format!("/media/developer/{}-other.nuvio/shim", app_id());
+        assert!(!is_owned(Path::new(&sibling)), "prefix collision: {sibling}");
     }
 
     #[test]

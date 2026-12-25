@@ -248,6 +248,37 @@ mod tests {
         assert!(!pending.is_pending(), "the owning worker frees its own pick");
     }
 
+    #[test]
+    fn the_one_pick_slot_is_global_and_generation_gated() {
+        let _g = plx_base::testlock::serial();
+        let _ = release_stale_pending(u64::MAX);
+        let first = claim_pending(1_000).expect("slot is free");
+        assert_eq!(claim_pending(1_001), None, "a second pick is refused while one is in flight");
+        release_pending(first.wrapping_add(1));
+        assert_eq!(claim_pending(1_002), None, "a late worker cannot free a newer pick's slot");
+        assert!(!release_stale_pending(1_000 + STALE_PICK_US - 1));
+        assert!(release_stale_pending(1_000 + STALE_PICK_US), "the stale backstop frees the slot");
+        let second = claim_pending(2_000).expect("the freed slot claims again");
+        release_pending(second);
+        assert!(claim_pending(2_001).is_some());
+        let _ = release_stale_pending(u64::MAX);
+    }
+
+    #[test]
+    fn results_wait_for_the_drain_and_keep_their_item_and_index() {
+        let _g = plx_base::testlock::serial();
+        RESULTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        push_result(PickResult { ok: true, rk: "rk-9".into(), index: 4 });
+        push_result(PickResult { ok: false, rk: "rk-9".into(), index: 5 });
+        {
+            let mut results = RESULTS.lock().unwrap_or_else(|e| e.into_inner());
+            let drained: Vec<_> = results.drain(..).collect();
+            assert_eq!(drained.len(), 2);
+            assert!(drained[0].ok && drained[0].rk == "rk-9" && drained[0].index == 4);
+            assert!(!drained[1].ok && drained[1].index == 5);
+        }
+    }
+
     /// The push half of the wedge: a worker panicking while holding the
     /// results lock poisons it, and the next push must recover the lock and
     /// land its result instead of dropping it (the old `if let Ok`).

@@ -67,10 +67,8 @@ fn torrentio_public_streams() {
 
 #[test]
 fn user_nuvio_import_read_only() {
-    let Ok(path) = std::env::var("NUVIO_IMPORT_FILE") else {
-        println!("NUVIO_IMPORT_FILE not set; skipping");
-        return;
-    };
+    let path = std::env::var("NUVIO_IMPORT_FILE")
+        .expect("NUVIO_IMPORT_FILE must point to a nuvio-localstorage export");
     let mut set = AddonSet::from_import_file(std::path::Path::new(&path)).expect("import");
     for a in &set.addons {
         println!(

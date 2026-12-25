@@ -379,3 +379,49 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn subtitle() -> Subtitle {
+        Subtitle {
+            id: Some("fallback-id".into()),
+            url: "https://subs.example/a.srt".into(),
+            lang: "eng".into(),
+            movie_release_name: None,
+            subtitle_file_name: None,
+            provider: None,
+        }
+    }
+
+    #[test]
+    fn release_title_prefers_the_movie_release_name() {
+        let mut s = subtitle();
+        s.movie_release_name = Some("  Some.Movie.2020.1080p  ".into());
+        s.subtitle_file_name = Some("file.name.srt".into());
+        assert_eq!(s.release_title(), "Some.Movie.2020.1080p");
+    }
+
+    #[test]
+    fn release_title_strips_known_subtitle_extensions_from_the_file_name() {
+        for ext in ["srt", "ass", "ssa", "vtt", "sub", "smi", "SRT"] {
+            let mut s = subtitle();
+            s.subtitle_file_name = Some(format!("  Some.File.Name.{ext}  "));
+            assert_eq!(s.release_title(), "Some.File.Name", "ext={ext}");
+        }
+        let mut s = subtitle();
+        s.subtitle_file_name = Some("Some.File.Name.mkv".into());
+        assert_eq!(s.release_title(), "Some.File.Name.mkv", "a non-subtitle extension is kept");
+    }
+
+    #[test]
+    fn release_title_falls_back_to_the_id_when_both_names_are_blank() {
+        let mut s = subtitle();
+        s.movie_release_name = Some("   ".into());
+        s.subtitle_file_name = Some(String::new());
+        assert_eq!(s.release_title(), "fallback-id");
+        s.id = None;
+        assert_eq!(s.release_title(), "");
+    }
+}

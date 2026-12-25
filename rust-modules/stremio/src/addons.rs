@@ -1367,14 +1367,66 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("plx-stremio-test-{}", std::process::id()));
         let path = dir.join("addons.json");
         let mut set = AddonSet::defaults();
-        set.put(torrentio());
+        let mut t = torrentio();
+        t.transport_url = "https://torrentio.strem.fun/cfg?token=abc".into();
+        t.display_name = Some("My Torrentio".into());
+        set.put(t);
         set.addons[2].disabled = true;
         set.save(&path).unwrap();
         let back = AddonSet::load(&path).unwrap();
         assert_eq!(back.addons.len(), 3);
         assert!(back.addons[2].disabled);
+        assert_eq!(back.addons[2].transport_url, "https://torrentio.strem.fun/cfg?token=abc");
+        assert_eq!(back.addons[2].display_name.as_deref(), Some("My Torrentio"));
+        assert_eq!(back.addons[2].manifest.id, "com.stremio.torrentio.addon");
+        assert_eq!(back.addons[2].manifest.name, "Torrentio");
+        assert_eq!(back.addons[2].manifest.version, "0.0.15");
+        assert_eq!(back.addons[2].manifest.types, vec!["movie", "series", "anime", "other"]);
         assert_eq!(back.addons[2].manifest.resources().len(), 1);
+        assert_eq!(back.addons[2].manifest.resources()[0].name, "stream");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_persistence_payload_of_another_version_is_refused() {
+        let dir = std::env::temp_dir().join(format!("plx-stremio-version-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("addons.json");
+        std::fs::write(&path, r#"{"version":2,"addons":[]}"#).unwrap();
+        assert!(AddonSet::load(&path).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stream_id_uses_the_imdb_twin_only_when_more_addons_serve_it() {
+        let tmdb = addon(
+            serde_json::json!({"id": "t", "name": "T", "resources": [{"name": "stream", "types": ["movie"], "idPrefixes": ["tmdb"]}], "types": ["movie"], "catalogs": []}),
+            "https://t.example",
+        );
+        let imdb = addon(
+            serde_json::json!({"id": "i", "name": "I", "resources": [{"name": "stream", "types": ["movie"], "idPrefixes": ["tt"]}], "types": ["movie"], "catalogs": []}),
+            "https://i.example",
+        );
+        let imdb_only = AddonSet { addons: vec![imdb.clone()] };
+        assert_eq!(imdb_only.stream_id("movie", "tmdb:603:1:2", Some("tt0133093")), "tt0133093:1:2");
+        let both = AddonSet { addons: vec![tmdb, imdb] };
+        assert_eq!(both.stream_id("movie", "tmdb:603:1:2", Some("tt0133093")), "tmdb:603:1:2", "a tie keeps the original id");
+        assert_eq!(both.stream_id("movie", "tmdb:603", None), "tmdb:603", "no IMDb id leaves it alone");
+        assert_eq!(both.stream_id("movie", "tmdb:603", Some("not-imdb")), "tmdb:603");
+        assert_eq!(both.stream_id("movie", "tt0133093", Some("tt0133093")), "tt0133093");
+    }
+
+    #[test]
+    fn streams_reported_marks_an_unreachable_addon_as_a_fault() {
+        let dead = addon(
+            serde_json::json!({"id": "dead", "name": "Dead", "resources": ["stream"], "types": ["movie"], "idPrefixes": ["tt"], "catalogs": []}),
+            "http://127.0.0.1:1",
+        );
+        let set = AddonSet { addons: vec![dead] };
+        let got = set.streams_reported("movie", "tt1", Duration::from_millis(500), &mut |_| {});
+        assert!(got.rows.is_empty());
+        assert!(got.faulted, "a provider that could not answer is a fault, not an empty answer");
+        assert_eq!((got.answered, got.asked), (0, 1));
     }
 
     #[test]

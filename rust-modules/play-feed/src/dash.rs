@@ -838,8 +838,23 @@ mod pacing_tests {
     }
 
     #[test]
-    fn the_catch_up_budget_is_bounded() {
-        assert_eq!(MAX_AUDIO_AUS_PER_TICK, 12);
+    fn the_catch_up_loop_stops_when_audio_reaches_video_or_hits_the_budget() {
+        let video_ns = 42_000_000;
+        let mut pushed = 0usize;
+        let mut audio_pts = 0i64;
+        while audio_needs_catch_up(audio_pts, video_ns) && pushed < MAX_AUDIO_AUS_PER_TICK {
+            audio_pts += 23_219_955;
+            pushed += 1;
+        }
+        assert!(pushed > 0 && pushed <= MAX_AUDIO_AUS_PER_TICK);
+        assert!(!audio_needs_catch_up(audio_pts, video_ns) || pushed == MAX_AUDIO_AUS_PER_TICK);
+
+        // A far-behind lane stops at the budget rather than reading without bound.
+        let mut far = 0usize;
+        while audio_needs_catch_up(0, i64::MAX) && far < MAX_AUDIO_AUS_PER_TICK {
+            far += 1;
+        }
+        assert_eq!(far, MAX_AUDIO_AUS_PER_TICK);
     }
 
     fn fact(codec_type: c_int, codec_id: c_int, width: c_int, height: c_int, sample_rate: c_int) -> DashStreamFacts {

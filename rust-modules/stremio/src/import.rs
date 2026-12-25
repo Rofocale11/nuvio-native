@@ -264,6 +264,20 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_scoped_envelope_falls_back_to_profile_one() {
+        let envelope = json!({
+            "__profileScoped": true,
+            "version": 1,
+            "profiles": {"1": ["https://v3-cinemeta.strem.io"]}
+        }).to_string();
+        let set = AddonSet::from_nuvio_local_storage(&envelope, None, None, None, "9").unwrap();
+        assert_eq!(set.addons.len(), 1);
+        assert_eq!(set.addons[0].manifest.id, "com.linvo.cinemeta");
+        let err = AddonSet::from_nuvio_local_storage("not json", None, None, None, "1").unwrap_err();
+        assert!(matches!(err, Error::Parse(_)));
+    }
+
+    #[test]
     fn reads_the_export_wrapper() {
         let dir = std::env::temp_dir().join(format!("plx-stremio-import-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

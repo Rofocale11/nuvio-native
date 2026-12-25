@@ -411,7 +411,7 @@ pub fn parse_manifest(xml: &str) -> Result<DashManifest, Error> {
 mod tests {
     use super::*;
 
-    const SHIM_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+    pub(super) const SHIM_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT145S" minBufferTime="PT1.5S">
 <Period>
 <AdaptationSet mimeType="video/mp4" width="1920" height="1080" frameRate="24" segmentAlignment="true">
@@ -514,5 +514,50 @@ mod tests {
             1,
         );
         assert!(parse_manifest(&cenc).is_err());
+    }
+}
+
+#[cfg(test)]
+mod strict_rejection_tests {
+    use super::*;
+    use crate::tests::SHIM_MANIFEST;
+
+    #[test]
+    fn malformed_durations_are_refused() {
+        for bad in ["", "P1D", "PT", "PT1X", "PT-1S", "PT1S1", "PT1.2.3S"] {
+            assert!(matches!(parse_duration(bad), Err(Error::BadDuration(_))), "{bad:?}");
+        }
+        assert_eq!(parse_duration("PT1H2M3.5S"), Ok(3_723_500));
+        assert_eq!(parse_duration("PT1.5M"), Ok(90_000));
+    }
+
+    #[test]
+    fn malformed_ranges_are_refused() {
+        for bad in ["", "10", "100-50", "a-b", "-1-5", "5--1", "1-2-3"] {
+            assert!(matches!(parse_range(bad), Err(Error::BadRange(_))), "{bad:?}");
+        }
+        assert_eq!(parse_range(" 10 - 20 "), Ok((10, 20)));
+        assert_eq!(parse_range("0-0"), Ok((0, 0)));
+    }
+
+    #[test]
+    fn xml_entities_decode_including_numeric_forms() {
+        assert_eq!(xml_unescape("a&amp;b&lt;c&gt;d&quot;e&apos;f"), "a&b<c>d\"e'f");
+        assert_eq!(xml_unescape("&#x41;&#65;"), "AA");
+        assert_eq!(xml_unescape("&unknown; &"), "&unknown; &");
+    }
+
+    #[test]
+    fn a_manifest_missing_the_initialization_range_or_bad_ranges_is_refused() {
+        let no_init = SHIM_MANIFEST.replacen("<Initialization range=\"0-999\"/>", "", 1);
+        assert!(matches!(parse_manifest(&no_init), Err(Error::MissingRange(_))));
+        let bad_range = SHIM_MANIFEST.replacen("indexRange=\"1000-2000\"", "indexRange=\"2000-1000\"", 1);
+        assert!(matches!(parse_manifest(&bad_range), Err(Error::BadRange(_))));
+        let bad_duration = SHIM_MANIFEST.replacen("PT145S", "P1D", 1);
+        assert!(matches!(parse_manifest(&bad_duration), Err(Error::BadDuration(_))));
+        let non_mpd = SHIM_MANIFEST.replacen("<MPD ", "<manifest ", 1);
+        assert!(matches!(parse_manifest(&non_mpd), Err(Error::NotMpd)));
+        let dynamic = SHIM_MANIFEST.replacen("type=\"static\"", "type=\"dynamic\"", 1);
+        assert!(matches!(parse_manifest(&dynamic), Err(Error::DynamicManifest)));
     }
 }

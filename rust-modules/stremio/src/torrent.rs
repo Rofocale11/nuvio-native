@@ -27,10 +27,40 @@ fn normalize_hash(s: &str) -> Option<String> {
     (h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit())).then_some(h)
 }
 
+/// Decode a 32-character RFC 4648 base32 info hash into the canonical 40-character lowercase hex.
+fn base32_hash(s: &str) -> Option<String> {
+    if s.len() != 32 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(20);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    for b in s.bytes() {
+        let value = match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a'),
+            b'2'..=b'7' => u32::from(b - b'2') + 26,
+            _ => return None,
+        };
+        acc = (acc << 5) | value;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits != 0 || acc & ((1 << bits) - 1) != 0 || out.len() != 20 {
+        return None;
+    }
+    Some(out.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn hash_from_magnet(m: &str) -> Option<String> {
     let lower = m.to_ascii_lowercase();
     let pos = lower.find("xt=urn:btih:")?;
-    normalize_hash(lower[pos + 12..].get(..40)?)
+    let tail = &lower[pos + 12..];
+    let token = tail.split(['&', '?', '#']).next().unwrap_or(tail);
+    normalize_hash(token).or_else(|| base32_hash(token))
 }
 
 fn is_magnet(s: &str) -> bool {
@@ -63,7 +93,11 @@ pub fn direct_url(stream: &Stream) -> Option<&str> {
 /// `dht:<hash>` first (Nuvio's `buildNuvioPeerSearchSources`). Empty when the stream names none.
 pub fn peer_sources(stream: &Stream, hash: &str) -> Vec<String> {
     let mut trackers: Vec<String> = Vec::new();
-    if let Some(m) = stream.url.as_deref().filter(|u| is_magnet(u)) {
+    for m in [stream.url.as_deref(), stream.external_url.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter(|u| is_magnet(u))
+    {
         for part in m.split(['?', '&']) {
             if let Some(tr) = part.strip_prefix("tr=") {
                 trackers.push(percent_decode(tr));
@@ -360,6 +394,33 @@ mod tests {
         assert_eq!(info_hash(&s).as_deref(), Some(H));
         assert!(direct_url(&s).is_none());
         assert_eq!(peer_sources(&s, H), vec![format!("dht:{H}"), "tracker:udp://a:1".to_string()]);
+    }
+
+    #[test]
+    fn magnet_variants_and_external_trackers_are_understood() {
+        let b32 = "AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH";
+        let s = Stream { url: Some(format!("magnet:?xt=urn:btih:{b32}&tr=udp%3A%2F%2Fb%3A2")), ..Default::default() };
+        assert_eq!(info_hash(&s).as_deref(), Some(H), "base32 btih decodes to the same hex hash");
+        assert_eq!(peer_sources(&s, H), vec![format!("dht:{H}"), "tracker:udp://b:2".to_string()]);
+
+        let ext = Stream {
+            external_url: Some(format!("magnet:?xt=urn:btih:{}&tr=https%3A%2F%2Ftracker.example%2Fannounce", H.to_uppercase())),
+            ..Default::default()
+        };
+        assert_eq!(info_hash(&ext).as_deref(), Some(H));
+        assert_eq!(peer_sources(&ext, H), vec![format!("dht:{H}"), "tracker:https://tracker.example/announce".to_string()]);
+
+        for bad in [
+            "magnet:?xt=urn:btih:nothex",
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef0123456",
+            "magnet:?xt=urn:btih:AERUKZ4JVPG66AJDIVTYTK6N54ASGRL0",
+            "magnet:?xt=urn:btih:",
+            "https://example.com/file.mkv",
+        ] {
+            assert_eq!(info_hash(&Stream { url: Some(bad.into()), ..Default::default() }), None, "{bad}");
+        }
+        let dup = Stream { url: Some("https://x".into()), ..Default::default() };
+        assert!(peer_sources(&dup, H).is_empty());
     }
 
     /// One `POST /{hash}/create` against a loopback server, recording the request line and body.

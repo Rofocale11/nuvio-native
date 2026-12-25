@@ -142,7 +142,7 @@ pub(crate) fn parse(text: &str, base: &str) -> Result<PlaylistNext, String> {
         }
         let next = resolve(line, base);
         if master {
-            if variant.as_ref().is_none_or(|(best, _)| bandwidth >= *best) {
+            if variant.as_ref().is_none_or(|(best, _)| bandwidth > *best) {
                 variant = Some((bandwidth, next));
             }
             bandwidth = 0;
@@ -210,6 +210,18 @@ mod tests {
             parse(text, BASE),
             Ok(PlaylistNext::Playlist(
                 "https://addon.example/api/high.m3u8?url=a%2Fb&rck=x".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn an_equal_bandwidth_tie_keeps_the_first_variant() {
+        let text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nfirst.m3u8\n\
+                    #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1280x720\nsecond.m3u8\n";
+        assert_eq!(
+            parse(text, BASE),
+            Ok(PlaylistNext::Playlist(
+                "https://addon.example/api/first.m3u8?url=a%2Fb&rck=x".into()
             ))
         );
     }

@@ -813,3 +813,56 @@ mod tests {
         assert!(value["torrentServer"].is_null());
     }
 }
+
+#[cfg(test)]
+mod import_parser_tests {
+    use super::*;
+
+    fn write_import(label: &str, body: &str) -> std::path::PathBuf {
+        let dir = plx_base::testscratch::process_dir(label);
+        let path = dir.join("import.json");
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_valid_local_storage_export_imports_addons_and_profile() {
+        let path = write_import("nuvio-import-valid", &serde_json::json!({
+            "local_storage": {
+                "installedAddonUrls": "[\"https://v3-cinemeta.strem.io\"]",
+            },
+            "profile_id": "2"
+        }).to_string());
+        let set = import(&path).expect("valid export imports");
+        assert_eq!(set.addons.len(), 1);
+        assert_eq!(set.addons[0].manifest.id, "com.linvo.cinemeta");
+    }
+
+    #[test]
+    fn the_active_profile_id_is_unquoted_when_profile_id_is_absent() {
+        let path = write_import("nuvio-import-active", &serde_json::json!({
+            "local_storage": {
+                "installedAddonUrls": "{\"__profileScoped\":true,\"version\":1,\"profiles\":{\"1\":[\"https://v3-cinemeta.strem.io\"]}}",
+                "activeProfileId": "\"2\""
+            }
+        }).to_string());
+        let set = import(&path).expect("profile fallback imports");
+        assert_eq!(set.addons.len(), 1);
+    }
+
+    #[test]
+    fn malformed_and_incomplete_exports_return_none() {
+        let malformed = write_import("nuvio-import-bad-json", "not json");
+        assert!(import(&malformed).is_none());
+        let missing = write_import("nuvio-import-missing", &serde_json::json!({"local_storage": {}}).to_string());
+        assert!(import(&missing).is_none());
+        let no_storage = write_import("nuvio-import-no-storage", &serde_json::json!({"profile_id": "1"}).to_string());
+        assert!(import(&no_storage).is_none());
+        let not_array = write_import("nuvio-import-not-array", &serde_json::json!({
+            "local_storage": {"installedAddonUrls": "\"oops\""},
+            "profile_id": "1"
+        }).to_string());
+        assert!(import(&not_array).is_none());
+        assert!(import(&plx_base::testscratch::process_dir("nuvio-import-nofile").join("missing.json")).is_none());
+    }
+}

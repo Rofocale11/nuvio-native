@@ -81,6 +81,20 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_credentials_are_refused() {
+        let repeated = source("/start.m3u8?X-Plex-Token=one&X-Plex-Token=two");
+        assert!(matches!(capture(&repeated), Err(Error::MultipleCredentials)));
+        let master = source("/start.m3u8?X-Plex-Token=one");
+        let auth = capture(&master).unwrap();
+        let changed = master.resolve("child.m3u8?X-Plex-Token=two").unwrap();
+        assert!(matches!(auth.request_path(&changed), Err(Error::CredentialChanged)));
+        let repeated_child = master.resolve("child.m3u8?X-Plex-Token=one&x-Plex-Token=one").unwrap();
+        assert!(matches!(auth.request_path(&repeated_child), Err(Error::MultipleCredentials)));
+        let same = master.resolve("child.m3u8?X-Plex-Token=one").unwrap();
+        assert!(auth.request_path(&same).is_ok());
+    }
+
+    #[test]
     fn the_highest_bandwidth_variant_wins() {
         let low = Variant {
             resource: source("/low.m3u8"),

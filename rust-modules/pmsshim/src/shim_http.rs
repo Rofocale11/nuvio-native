@@ -459,6 +459,115 @@ mod tests {
         shutdown.join().unwrap();
     }
 
+    fn read_response(stream: &mut TcpStream) -> (u16, HashMap<String, String>, String) {
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            assert!(stream.read(&mut b).unwrap() == 1, "server closed before the response head");
+            head.push(b[0]);
+        }
+        let text = String::from_utf8_lossy(&head).to_string();
+        let mut lines = text.lines();
+        let status: u16 = lines.next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).unwrap();
+        (status, headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[test]
+    fn request_parsing_keeps_query_headers_body_and_keep_alive() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler: Arc<Handler> = Arc::new(|req| {
+            Response::json(&serde_json::json!({
+                "method": req.method,
+                "path": req.path,
+                "query": req.query,
+                "header": req.headers.get("x-test"),
+                "body": String::from_utf8_lossy(&req.body),
+            }))
+        });
+        let server = serve_handle(listener, handler).unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(b"GET /library/x/items?skip=10&limit=5%20&x=a&x=b HTTP/1.1\r\nHost: localhost\r\nX-Test: yes\r\nConnection: keep-alive\r\n\r\n").unwrap();
+        let (status, headers, body) = read_response(&mut client);
+        assert_eq!(status, 200);
+        assert_eq!(headers.get("connection").map(String::as_str), Some("keep-alive"));
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["method"], "GET");
+        assert_eq!(v["path"], "/library/x/items");
+        assert_eq!(v["query"]["skip"], "10");
+        assert_eq!(v["query"]["limit"], "5 ");
+        assert_eq!(v["query"]["x"], "b", "the last repeated key wins");
+        assert_eq!(v["header"], "yes");
+        assert_eq!(v["body"], "");
+
+        client.write_all(b"POST /nuvio/select HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd").unwrap();
+        let (status, headers, body) = read_response(&mut client);
+        assert_eq!(status, 200);
+        assert_eq!(headers.get("connection").map(String::as_str), Some("close"));
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["method"], "POST");
+        assert_eq!(v["path"], "/nuvio/select");
+        assert_eq!(v["body"], "abcd");
+
+        // A malformed request line closes the connection instead of answering.
+        let mut bad = TcpStream::connect(addr).unwrap();
+        bad.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        bad.write_all(b"GARBAGE\r\n\r\n").unwrap();
+        let mut out = [0u8; 1];
+        assert_eq!(bad.read(&mut out).unwrap(), 0);
+        server.shutdown();
+    }
+
+    #[test]
+    fn a_head_request_writes_headers_without_a_body() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler: Arc<Handler> = Arc::new(|req| {
+            assert_eq!(req.method, "HEAD");
+            Response::json(&serde_json::json!({"hello": "world"}))
+        });
+        let server = serve_handle(listener, handler).unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(b"HEAD /x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.contains("Connection: close\r\n"), "{text}");
+        assert!(text.contains("Content-Length: 17\r\n"), "{text}");
+        assert!(text.ends_with("\r\n\r\n"), "HEAD must carry no body: {text:?}");
+        server.shutdown();
+    }
+
+    #[test]
+    fn q_or_header_prefers_the_query_then_the_lowercased_header() {
+        let mut headers = HashMap::new();
+        headers.insert("x-plex-client-identifier".to_string(), "from-header".to_string());
+        let mut req = crate::shim_http::Request {
+            method: "GET".into(),
+            path: "/x".into(),
+            query: HashMap::from([("X-Plex-Client-Identifier".to_string(), "from-query".to_string())]),
+            headers,
+            body: Vec::new(),
+        };
+        assert_eq!(req.q_or_header("x-plex-client-identifier"), Some("from-header"), "query keys are case-sensitive here");
+        assert_eq!(req.q_or_header("X-Plex-Client-Identifier"), Some("from-query"));
+        req.query.clear();
+        assert_eq!(req.q_or_header("X-Plex-Client-Identifier"), Some("from-header"));
+        assert_eq!(req.q_or_header("missing"), None);
+    }
+
     #[test]
     fn decode_roundtrip() {
         assert_eq!(pct_decode("a%2Fb%3Fc"), "a/b?c");

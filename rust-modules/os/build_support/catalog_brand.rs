@@ -282,6 +282,29 @@ mod tests {
     }
 
     #[test]
+    fn apply_reports_an_added_key_that_already_exists_in_a_locale() {
+        let mut catalogs = vec![catalog("en", &[("widgets.skip.recap", serde_json::json!({"value": "Skip Recap"}))])];
+        let errors = apply(&mut catalogs).expect_err("an added key must not overwrite a locale entry");
+        assert!(errors.iter().any(|e| e.contains("already in locales/en")), "{errors:?}");
+    }
+
+    #[test]
+    fn apply_reports_a_missing_language_value_for_an_added_key() {
+        let mut catalogs = vec![catalog("xx", &[])];
+        let errors = apply(&mut catalogs).expect_err("a locale absent from the add table cannot be filled");
+        assert!(errors.iter().any(|e| e.contains("no value for xx")), "{errors:?}");
+    }
+
+    #[test]
+    fn apply_reports_an_upstream_brand_name_left_behind() {
+        let mut catalogs = vec![catalog("en", &[
+            ("test.brand.lowercase", Value::String("płyń tv".into())),
+        ])];
+        let errors = apply(&mut catalogs).expect_err("the final brand scan must catch a missed name");
+        assert!(errors.iter().any(|e| e.contains("still names an upstream brand")), "{errors:?}");
+    }
+
+    #[test]
     fn apply_rebrands_upstream_text_and_keeps_translator_metadata() {
         let mut catalogs = vec![
             catalog("en", &[

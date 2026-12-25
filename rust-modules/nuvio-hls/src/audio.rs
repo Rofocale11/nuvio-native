@@ -36,8 +36,17 @@ mod tests {
         assert_eq!(frame_duration_ns(&ac3, "eac3", 48_000), Some(32_000_000));
         ac3[4] = 0x00;
         assert_eq!(frame_duration_ns(&ac3, "eac3", 48_000), Some(5_333_333));
-        ac3[0] = 0;
-        assert_eq!(frame_duration_ns(&ac3, "ac3", 48_000), None);
+        // fscod 3 means numblkscod 3 (6 blocks) regardless of bits 4..5.
+        ac3[4] = 0xC0;
+        assert_eq!(frame_duration_ns(&ac3, "eac3", 48_000), Some(32_000_000));
+        assert_eq!(frame_duration_ns(&ac3, "EAC3", 48_000), Some(32_000_000), "codec name is case-insensitive");
+        // 44.1 kHz rounding and an invalid rate.
+        assert_eq!(frame_duration_ns(&ac3, "eac3", 44_100), Some(34_829_931));
+        assert_eq!(frame_duration_ns(&ac3, "eac3", 0), None);
+        assert_eq!(frame_duration_ns(&ac3, "eac3", -48_000), None);
+        // Wrong syncword / short buffer.
+        ac3[1] = 0x76;
+        assert_eq!(frame_duration_ns(&ac3, "eac3", 48_000), None);
         assert_eq!(frame_duration_ns(&[0x0b, 0x77], "ac3", 48_000), None);
     }
 }
