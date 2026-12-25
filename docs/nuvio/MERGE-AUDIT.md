@@ -67,6 +67,8 @@ Fork behavior preserved through the clean merge:
 | `a112e3d60` | `this commit` | Focus: a remembered card whose key changed still takes the focus back (#1852) | clean 3-way apply over the fork's screen and focus content |
 | `b4c13d892` | `this commit` | Card pages: step a held direction on the frame's clock, at an even pace (#1858) | modify/delete conflict on `app/lifecycle_rig_support.rs` (the fork removed that rig file); kept it deleted. All other files auto-merged |
 | `979b12473` | `this commit` | ASS subtitles: an event of zero length is not shown (#1838) | clean 3-way apply, no conflicts |
+| `2ccce4b1c` | `this commit` | Match a forced external text subtitle in Forced only (#1853) | conflicts in `route/{decision,decision_memory,plan,decision_track_memory_tests}.rs` and locales; kept fork's `sub_choice_standing`, combined it with upstream's Forced-only/source-ready logic, kept fork's relocated locale keys and applied the upstream copy text there, and kept the fork's `sub_choice` test field. Includes `sidecar::restore_stream` from `484835ac4` (see next row) |
+| `484835ac4` | `this commit` | Tizen: carry external text sidecars and remote Auto on URI-only (#1824) | partial pick (dependency of #1853): took only the shared `player::sidecar::restore_stream` helper and its unit test; Tizen-specific changes not taken |
 
 ## Known gate state
 

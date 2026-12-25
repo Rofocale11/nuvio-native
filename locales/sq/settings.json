@@ -404,7 +404,7 @@
   "settings.playback.subtitle_position.auto": "Automatik",
   "settings.audio.group_profile": "Ky profil",
   "settings.audio.automatic_forced": "Titra të detyruar sipas gjuhës së audios",
-  "settings.audio.automatic_forced.copy": "Përdor titrat e detyruar të integruar në gjuhën e audios, ose asnjë nëse nuk ka përputhje. Nuk përdor kurrë titra të plotë. Vlen vetëm në këtë televizor dhe nuk ndryshon llogarinë Plex. Përparësi kanë zgjedhjet në luajtës dhe para luajtjes, ato të ruajtura për serialin dhe titrat e jashtëm të përzgjedhur.",
+  "settings.audio.automatic_forced.copy": "Përdor titrat e detyruar në gjuhën e audios, ose asnjë nëse nuk ka përputhje. Nuk përdor kurrë titra të plotë. Vlen vetëm në këtë televizor dhe nuk ndryshon llogarinë Plex. Përparësi kanë zgjedhjet në luajtës dhe para luajtjes, ato të ruajtura për serialin dhe titrat e jashtëm të përzgjedhur.",
   "settings.audio.local_override_detail": "Nuk përdoret në këtë TV",
   "settings.audio.local_override_focus": "Këto vlera vazhdojnë të sinkronizohen me Plex për aplikacionet e tjera. Në këtë televizor, titrat e detyruar sipas gjuhës së audios kanë përparësi ndaj cilësimeve automatike të Plex.",
   "settings.playback.receiver_audio": "Kalim audio te marrësi",

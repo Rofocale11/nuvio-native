@@ -407,7 +407,7 @@
   "settings.playback.subtitle_position.auto": "Automatski",
   "settings.audio.group_profile": "Ovaj profil",
   "settings.audio.automatic_forced": "Prisilni titlovi prema jeziku zvuka",
-  "settings.audio.automatic_forced.copy": "Koristi ugrađene prisilne titlove na jeziku zvuka ili nijedne ako nema podudaranja. Nikad ne koristi pune titlove. Vrijedi samo na ovom televizoru i ne mijenja Plex račun. Prednost imaju odabiri u reproduktoru i prije reprodukcije, zapamćeni odabiri za seriju i odabrani vanjski titlovi.",
+  "settings.audio.automatic_forced.copy": "Koristi prisilne titlove na jeziku zvuka ili nijedne ako nema podudaranja. Nikad ne koristi pune titlove. Vrijedi samo na ovom televizoru i ne mijenja Plex račun. Prednost imaju odabiri u reproduktoru i prije reprodukcije, zapamćeni odabiri za seriju i odabrani vanjski titlovi.",
   "settings.audio.local_override_detail": "Ne koristi se ovdje",
   "settings.audio.local_override_focus": "Te se vrijednosti i dalje sinkroniziraju s Plexom za druge aplikacije. Na ovom televizoru prisilni titlovi prema jeziku zvuka imaju prednost pred automatskim postavkama Plexa.",
   "settings.playback.receiver_audio": "Prolaz zvuka na prijamnik",
