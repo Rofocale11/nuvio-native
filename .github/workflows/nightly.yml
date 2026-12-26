@@ -54,8 +54,10 @@ name: Nightly
 # unchanged: it is the owner's call, not part of that change.)
 
 on:
-  schedule:
-    - cron: '0 3 * * *'
+  # Fork Nuvio: the daily schedule is disabled — the fork uses build-ipk.yml for releases and does
+  # not publish upstream's nightly; workflow_dispatch stays available if it is ever needed.
+  # schedule:
+  #   - cron: '0 3 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -383,11 +385,11 @@ jobs:
           trap 'git push --delete origin "refs/tags/$TAG" || true' ERR
           # The release repository has none of this repository's commits, so its own copy of the
           # tag sits on its `main`; the built commit is the tag above, which the notes link.
-          # Fork Rofocale11: NuvioNightly stages and publishes the manifest named for the
+          # Fork Nuvio: NuvioNightly stages and publishes the manifest named for the
           # com.nuvionative.app.nightly install (ci/nightly.py PACKAGE_ID and the Stage step above);
           # upstream's com.beb.plxnative.nightly manifest is a DIFFERENT app id and the TV would
           # refuse the package. Upstream's tag-push + separate-release-repo flow is kept intact.
-          # Fork Rofocale11: the fork's manifest id names the NuvioNightly install; upstream's
+          # Fork Nuvio: the fork's manifest id names the NuvioNightly install; upstream's
           # `com.beb.plxnative.nightly` is a different app id the TV would refuse. The Samsung
           # assets are retained so this workflow stays in step with upstream's nightly contract,
           # but this webOS-only fork never stages a TPK, so the array is empty here.
@@ -421,7 +423,7 @@ jobs:
           fi
           # The published manifest must name the published package's hash — the one thing the
           # television checks on install.
-          # Fork Rofocale11: verify the manifest that actually ships in this nightly — the
+          # Fork Nuvio: verify the manifest that actually ships in this nightly — the
           # com.nuvionative.app.nightly one (the staged asset above). Upstream's
           # com.beb.plxnative.nightly name belongs to the shipping PlxNative app id and is not an
           # asset of this release, so downloading it would fail or verify the wrong hash.

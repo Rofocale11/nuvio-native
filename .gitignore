@@ -68,7 +68,7 @@ rust-modules/target-sim-lab/
 # `make screenshots-sim` — the documentation-screenshot simulator (`sim` + devtriggers).
 rust-modules/target-sim-shots/
 rust-modules/target-sim-video/
-# Fork Rofocale11: `make sim-nuvio` / `make sim-nuvio-linux` — the agent-facing `nuviolive` host loop.
+# Fork Nuvio: `make sim-nuvio` / `make sim-nuvio-linux` — the agent-facing `nuviolive` host loop.
 rust-modules/target-sim-nuvio/
 # `simulators.yml` builds into `target-sim-ci` (`make sim-macos SIM_TDIR=...`) and `target-sim-ci-macapp`
 # (the macapp feature set's link), in the checkout; a lane reproducing that job gets the same trees.
@@ -249,7 +249,7 @@ tests/fixtures/softfloat/arm.tbl
 
 # Independent native DB8 storage helper (built by Makefile).
 /pkg/plxnative-storage
-# Fork Rofocale11: NuvioNative's Stremio/Nuvio-account import reads its addon configuration from
+# Fork Nuvio: NuvioNative's Stremio/Nuvio-account import reads its addon configuration from
 # this private local env file (addon URLs and account-local settings). It is machine-specific and
 # must never be committed or shipped; upstream has no Stremio addon backend, so it has no such file.
 rust-modules/stremio/nuvio.local.env
@@ -266,6 +266,6 @@ rust-modules/target*-store/
 # Empryo local workspace state, reviews and scratch artifacts.
 /.empryo/
 
-# Fork Rofocale11: HOST=1 FFmpeg staged by hand for the Linux simulator. Rebuildable, never shipped.
+# Fork Nuvio: HOST=1 FFmpeg staged by hand for the Linux simulator. Rebuildable, never shipped.
 /pkg/*-plx-host.so.*
 

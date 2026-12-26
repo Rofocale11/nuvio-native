@@ -1,6 +1,6 @@
 name: build-ipk
 
-# Fork Rofocale11: this fork's ONLY IPK build and release workflow. A `v*` tag builds the ARM
+# This fork's ONLY IPK build and release workflow. A `v*` tag builds the ARM
 # package, runs the release gates, and attaches the .ipk, its sha256 and the Homebrew Channel
 # manifest to a GitHub Release. A manual dispatch on a branch builds the same package as a test
 # artifact and never creates a release. The upstream `release.yml` publisher is left in the tree
@@ -121,7 +121,7 @@ jobs:
       # binary (vendor/seedpipe), so there is no libsbengine.so to cache, build or stage.
       - name: Build the IPK
         shell: bash
-        # Fork Rofocale11: WEBOS_SDK must come from the NDK action's output. The Makefile's
+        # WEBOS_SDK must come from the NDK action's output. The Makefile's
         # default ($HOME/webos-ndk/...) does not exist on the runner, so without this make
         # fails at src/access.o with "arm-webos-linux-gnueabi-gcc: No such file or directory".
         run: |
@@ -136,7 +136,7 @@ jobs:
           NUVIO_SUPABASE_FALLBACK_URL: ${{ vars.NUVIO_SUPABASE_FALLBACK_URL }}
           DEVICE_LOGIN_WEB_BASE_URL: ${{ vars.DEVICE_LOGIN_WEB_BASE_URL }}
           TV_LOGIN_WEB_BASE_URL: ${{ vars.TV_LOGIN_WEB_BASE_URL }}
-          # Fork Rofocale11: a repository Secret, not a Variable. Variables are printed in the
+          # a repository Secret, not a Variable. Variables are printed in the
           # step's env dump before an in-script ::add-mask:: can run, which put the old key in a
           # public log. Secrets are masked by the runner from the first line of the step.
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
@@ -185,7 +185,7 @@ jobs:
         timeout-minutes: 15
         run: |
           set -euo pipefail
-          # Fork Rofocale11: gen-manifest is fetched here too, so a tagged build can attach the
+          # gen-manifest is fetched here too, so a tagged build can attach the
           # Homebrew Channel manifest beside the IPK in this same workflow.
           debs=$(python3 ci/deps.py fetch webosbrew-toolbox --asset fw-symbols --asset ipk-verify --asset gen-manifest)
           sudo apt-get install -y $debs
@@ -193,7 +193,7 @@ jobs:
             --fw-releases '>=4.0' pkg/*.ipk | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Generate the Homebrew Channel manifest (tagged releases)
-        # Fork Rofocale11: this fork publishes its own Homebrew Channel repository. The manifest
+        # this fork publishes its own Homebrew Channel repository. The manifest
         # is a RELEASE ASSET so that the catalogue submission in phase 2 can point at a stable
         # `releases/latest/download/` URL; the feed workflow reads the same asset. `-r false`:
         # the app runs jailed without root. The icon URL is pinned to the tag's commit so the
@@ -241,7 +241,7 @@ jobs:
             echo '```'
             ./tools/fwcompat.py --db /usr/share/webosbrew/compat-checker/data \
               --min-release 4.4.2 pkg/plxnative
-            # Fork Rofocale11: Nuvio Native ships no storage helper — one redb in the app process,
+            # Nuvio Native ships no storage helper — one redb in the app process,
             # no LS2 service — so probing pkg/plxnative-storage fails every tagged build for a file
             # this fork deliberately does not produce. The main binary matrix above still runs.
             for lib in pkg/lib*-plx.so.*; do

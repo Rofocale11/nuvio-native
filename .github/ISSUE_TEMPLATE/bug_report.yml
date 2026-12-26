@@ -1,4 +1,4 @@
-# Fork Rofocale11: this form is viewer-facing. Upstream's copy named PlxNative and sent reports to
+# Fork Nuvio: this form is viewer-facing. Upstream's copy named PlxNative and sent reports to
 # the upstream repo; Nuvio Native must name itself and keep reports on this fork. The failure screen's
 # support line uses plx_os::brand::UI_PRODUCT ("Nuvio Native"), so that quoted text is corrected too.
 name: Bug report
