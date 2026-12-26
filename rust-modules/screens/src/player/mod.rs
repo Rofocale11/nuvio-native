@@ -2544,9 +2544,10 @@ impl PlayerScreen {
     // sidecars and crowd markers (detail warmed them in the background), so anything
     // still in flight at the click lands here instead of holding the open: each Tick
     // arms one addressed `/nuvio/streams` ask while the playing item is known,
-    // answers append sidecars/markers to the playing item (auto-selecting the
-    // shim's picked sidecar once, only while no subtitle choice stands), and the
-    // poll stops when the shim reports streams, subtitles and markers all settled.
+    // answers append sidecars/markers and replace the episode's cast on the playing
+    // item (auto-selecting the shim's picked sidecar once, only while no subtitle
+    // choice stands), and the poll stops when the shim reports streams, subtitles,
+    // markers and the episode-cast leg all settled.
     fn nuvio_poll_tick<H: PlayerLike + crate::registry::MetadataLike>(
         &mut self,
         cx: &Cx<'_, H>,
@@ -2638,6 +2639,20 @@ impl PlayerScreen {
             self.nuvio_poll_done = false;
             self.nuvio_poll_auto_sub_done = false;
             return;
+        }
+        // Fork Nuvio: the episode's own cast replaces the show cast the leaf opened with.
+        if !list.cast.is_empty() {
+            let cast = list.cast.clone();
+            fx.push(Fx::App(AppFx::Store(
+                plx_data::stores::StoreId::Metadata,
+                plx_data::stores::StoreCmd::Metadata(
+                    plx_data::stores::metadata::MetadataCmd::SetPlayingCast {
+                        sid,
+                        rk: rk.clone(),
+                        cast,
+                    },
+                ),
+            )));
         }
         if !list.markers.is_empty() {
             let markers = list.markers.clone();
@@ -2734,7 +2749,8 @@ impl PlayerScreen {
                 fx.push(Fx::App(AppFx::Player(PlayerReq::CommitTrack(commit))));
             }
         }
-        if list.complete && list.subtitles_complete && list.markers_complete {
+        // Fork Nuvio: the episode-cast leg is a settle condition too.
+        if list.complete && list.subtitles_complete && list.markers_complete && list.cast_complete {
             self.nuvio_poll_done = true;
         }
     }
@@ -6899,6 +6915,14 @@ mod repair_confirmation_tests {
             complete: true,
             subtitles_complete: true,
             markers_complete: false,
+            cast_complete: true,
+            cast: vec![plx_plex::plex::nuvio::StreamCast {
+                tag: "Guest Actor".into(),
+                role: "Someone".into(),
+                thumb: String::new(),
+                id: 1,
+                tag_key: String::new(),
+            }],
             markers: vec![plx_plex::plex::nuvio::StreamMarker {
                 kind: "intro".into(),
                 start_time_offset: 0,
@@ -6921,6 +6945,16 @@ mod repair_confirmation_tests {
             ScreenEvent::Async(RequestId(req), AppMsg::Nuvio(NuvioResult::Streams(Some(list)))),
         );
         assert!(!page.nuvio_poll_done, "markers still settling: the poll continues");
+        assert!(
+            fx.iter().any(|f| matches!(
+                f,
+                Fx::App(AppFx::Store(
+                    StoreId::Metadata,
+                    StoreCmd::Metadata(MetadataCmd::SetPlayingCast { rk, cast, .. })
+                )) if rk == "42" && cast.len() == 1
+            )),
+            "the episode cast replaces the show cast"
+        );
         assert!(
             fx.iter().any(|f| matches!(
                 f,
@@ -6977,6 +7011,7 @@ mod repair_confirmation_tests {
             complete: true,
             subtitles_complete: true,
             markers_complete: true,
+            cast_complete: true,
             ..Default::default()
         };
         let _ = step_all(
@@ -7035,6 +7070,7 @@ mod repair_confirmation_tests {
             complete: true,
             subtitles_complete: true,
             markers_complete: true,
+            cast_complete: true,
             subtitles: vec![plx_plex::plex::nuvio::StreamSubtitle {
                 id: 9001,
                 lang: "en".into(),

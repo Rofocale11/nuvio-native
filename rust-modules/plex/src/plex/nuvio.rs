@@ -50,6 +50,27 @@ pub struct StreamList {
     pub markers: Vec<StreamMarker>,
     #[serde(default, rename = "markersComplete")]
     pub markers_complete: bool,
+    /// The per-episode cast (series regulars + the episode's guest stars) the shim
+    /// resolves in the background once playback starts. Empty while warming or when the
+    /// lookup failed (the player keeps the show cast it started with).
+    #[serde(default)]
+    pub cast: Vec<StreamCast>,
+    /// True once the episode-cast leg settled (including a failure, which leaves
+    /// `cast` empty so the poll stops and the show cast stands).
+    #[serde(default, rename = "castComplete")]
+    pub cast_complete: bool,
+}
+
+/// One cast entry in a [`StreamList`] answer, in the shim's `Role[]` shape.
+#[derive(Clone, Default, Debug, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct StreamCast {
+    pub tag: String,
+    pub role: String,
+    pub thumb: String,
+    pub id: i64,
+    #[serde(rename = "tagKey")]
+    pub tag_key: String,
 }
 
 /// One crowd marker in a [`StreamList`] answer, in the shim's PMS shape. Its own

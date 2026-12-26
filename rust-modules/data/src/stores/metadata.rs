@@ -246,6 +246,11 @@ pub enum MetadataCmd {
     // poll — add-only per kind, so a file chapter's own times are never overwritten
     // by crowd times. Lands only on `(sid, rk)`.
     AppendPlayingMarkers { sid: ServerId, rk: String, markers: Vec<plx_plex::plex::nuvio::StreamMarker> },
+    // Fork Nuvio: the episode's own cast (show regulars + guest stars) resolved after
+    // playback started replaces the show cast carried on the leaf. An empty list is a
+    // no-op — the lookup failed or had nothing, so the show cast the player already
+    // showed stands. Lands only on `(sid, rk)`.
+    SetPlayingCast { sid: ServerId, rk: String, cast: Vec<plx_plex::plex::nuvio::StreamCast> },
     /// A track pick made BEFORE playback (the Audio & Subtitles panel, #1532) was taken by the
     /// server: held as the store's [`crate::metadata::PreplayPick`] for `(sid, rk)`'s file (every write
     /// of the picks goes through `metadata::pick_step`).

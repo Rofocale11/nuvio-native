@@ -3605,6 +3605,47 @@ fn append_playing_markers(
     changed
 }
 
+/// MAIN THREAD: replace the playing item's cast with the episode's own (show regulars +
+/// guest stars), resolved in the background after playback started. Lands only on the same
+/// `(sid, rk)`, and an empty list is a no-op so a failed lookup leaves the show cast in place.
+// Fork Nuvio: the late per-episode cast leg of the player's background poll.
+fn set_playing_cast(
+    state: &mut MetadataState,
+    sid: plx_plex::plex::ServerId,
+    rk: &str,
+    cast: &[plx_plex::plex::nuvio::StreamCast],
+) -> bool {
+    let Some(pt) = state.playing.as_mut() else { return false };
+    if !plx_plex::plex::same_item((pt.sid, &pt.rk), (sid, rk)) {
+        return false;
+    }
+    let next: Vec<Cast> = cast
+        .iter()
+        .filter(|c| !c.tag.trim().is_empty())
+        .map(|c| Cast {
+            tag: c.tag.clone(),
+            role: c.role.clone(),
+            thumb: c.thumb.clone(),
+            id: c.id,
+            tag_key: c.tag_key.clone(),
+        })
+        .collect();
+    if next.is_empty() {
+        return false;
+    }
+    let same = pt.cast.len() == next.len()
+        && pt.cast.iter().zip(&next).all(|(a, b)| {
+            a.tag == b.tag && a.role == b.role && a.thumb == b.thumb && a.id == b.id && a.tag_key == b.tag_key
+        });
+    if same {
+        return false;
+    }
+    let count = next.len();
+    pt.cast = next;
+    plx_base::eventlog::log(&format!("playing item: rk={rk} cast replaced with {count} credit(s)"));
+    true
+}
+
 fn append_playing_sub(state: &mut MetadataState, sid: plx_plex::plex::ServerId, rk: &str, stream: Stream) -> bool {
     let Some(pt) = state.playing.as_mut() else { return false };
     if !plx_plex::plex::same_item((pt.sid, &pt.rk), (sid, rk)) || pt.subs.iter().any(|s| s.id == stream.id) {
@@ -4815,6 +4856,8 @@ pub fn run_with_keys(state: &mut MetadataState, adapter: &std::sync::Arc<Metadat
         MetadataCmd::AppendPlayingMarkers { sid, rk, markers } => {
             append_playing_markers(state, sid, &rk, &markers)
         }
+        // Fork Nuvio: see the variant — late per-episode cast replaces the show cast.
+        MetadataCmd::SetPlayingCast { sid, rk, cast } => set_playing_cast(state, sid, &rk, &cast),
         MetadataCmd::PatchTracks { sid, rk, pick } => pick_step(state, PickEvent::Chose { sid, rk: &rk, pick }),
         MetadataCmd::SpendPick { sid, rk, part_id } => pick_step(state, PickEvent::Started { sid, rk: &rk, part_id }),
         MetadataCmd::MarkPlayed { sid, rk } => mark_played(state, sid, rk),

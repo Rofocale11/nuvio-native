@@ -198,6 +198,14 @@ pub struct TmdbCast {
     pub profile_path: Option<String>,
 }
 
+/// One episode's details (`/tv/{id}/season/{s}/episode/{e}`) — only the guest cast
+/// the caller reads. The show's regulars come from its own credits.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TmdbEpisodeDetails {
+    pub guest_stars: Vec<TmdbCast>,
+}
+
 /// One crew/cast row of a person's combined credits. The kind is per row (`media_type`), and the
 /// title fields follow it: `title`/`release_date` for a film, `name`/`first_air_date` for a show.
 /// the old fork carried these so a filmography row shows the WORK's poster and
@@ -595,6 +603,16 @@ impl TmdbClient {
     pub fn credits(&self, movie_id: u64) -> Result<Vec<TmdbCast>> {
         let response: TmdbCredits = self.get(&format!("/movie/{movie_id}/credits"))?;
         Ok(response.cast)
+    }
+
+    /// `/tv/{series_id}/season/{season}/episode/{episode}` — the episode's guest cast.
+    /// The base response already carries `guest_stars`, so no append is needed; the
+    /// caller merges them with the show's regulars.
+    pub fn episode_guest_stars(&self, series_id: u64, season: u32, episode: u32) -> Result<Vec<TmdbCast>> {
+        let details: TmdbEpisodeDetails = self.get(&format!(
+            "/tv/{series_id}/season/{season}/episode/{episode}"
+        ))?;
+        Ok(details.guest_stars)
     }
 
     /// cast-only filmography, as the old `/library/people/{id}/media` used it.

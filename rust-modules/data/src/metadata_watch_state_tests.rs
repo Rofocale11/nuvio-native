@@ -1029,6 +1029,48 @@ fn late_markers_append_to_the_playing_item_one_per_kind() {
     clear(test_state(), test_adapter());
 }
 
+/// **The late per-episode cast replaces the playing item's show cast.** Fork Nuvio: the
+/// player's background poll delivers it after playback starts; a wrong item is refused, an
+/// empty list is a no-op (a failed TMDB lookup leaves the show cast), and an identical
+/// re-delivery changes nothing.
+#[test]
+fn late_episode_cast_replaces_the_playing_cast_only_for_its_item() {
+    use crate::stores::metadata::MetadataCmd;
+    use plx_plex::plex::nuvio::StreamCast;
+    let _serial = plx_base::testlock::serial();
+    let keys = plx_plex::plex::ClientKeys::default();
+    let state = test_state();
+    assert!(install_landed_detail(state, test_adapter(), Some(pick_page("m1", 11)), &keys, false));
+    let playing = cached_playing(state, SRV_A, "m1").expect("the page's streams");
+    assert!(super::run(state, test_adapter(), MetadataCmd::InstallPlaying(Some(playing))));
+    let cast = |tag: &str, role: &str| StreamCast {
+        tag: tag.into(),
+        role: role.into(),
+        thumb: "https://image.tmdb.org/t/p/w185/x.jpg".into(),
+        id: 8_000_000_001,
+        tag_key: "person:1".into(),
+    };
+    macro_rules! set {
+        ($rk:expr, $cast:expr) => {
+            super::run(
+                state,
+                test_adapter(),
+                MetadataCmd::SetPlayingCast { sid: SRV_A, rk: $rk.into(), cast: $cast },
+            )
+        };
+    }
+    assert!(!set!("m2", vec![cast("Guest", "Someone")]), "another item's cast lands nowhere");
+    assert!(!set!("m1", Vec::new()), "an empty list keeps the show cast");
+    assert!(set!("m1", vec![cast("Regular", "Hero"), cast("Guest", "Someone")]));
+    let landed = {
+        let playing = state.playing.as_ref().expect("playing");
+        playing.cast.iter().map(|c| (c.tag.as_str(), c.role.as_str())).collect::<Vec<_>>()
+    };
+    assert_eq!(landed, [("Regular", "Hero"), ("Guest", "Someone")]);
+    assert!(!set!("m1", vec![cast("Regular", "Hero"), cast("Guest", "Someone")]), "identical: no change");
+    clear(test_state(), test_adapter());
+}
+
 /// **`PreplayPick::applied` is the one read of a file's tracks under a pick**: with no pick for the file it
 /// lends the page's own streams (nothing cloned, no session audio), with one it returns the pick laid over
 /// the flags and names its audio as the session audio. A pick for another file is no pick.

@@ -1665,6 +1665,15 @@ impl TorrentWarmState {
     }
 }
 
+/// One episode's background cast lookup. `Warming` keeps a repeat poll from spawning a
+/// second worker; `Ready(None)` settles an empty or failed lookup so the poll stops and
+/// the player keeps the show cast.
+#[derive(Clone)]
+enum EpisodeCastLeg {
+    Warming,
+    Ready(Option<Vec<Value>>),
+}
+
 pub struct Shim {
     backend: Arc<dyn Backend>,
     cfg: Config,
@@ -1689,6 +1698,11 @@ pub struct Shim {
     /// Last play-read TMDB attempt per title (`fill_play_roles`'s network leg):
     /// a failing TMDB is retried at most once a minute per title, never per play.
     role_fill_attempts: Mutex<HashMap<(String, String), Instant>>,
+    /// The per-episode cast leg for the player's late-data poll. Keyed by
+    /// `(series, season, episode)`; each entry is warmed once in the background and holds
+    /// the merged regulars + guest-star `Role[]` (or `None` on a failed/empty lookup, which
+    /// leaves the show cast the playing leaf already carries).
+    episode_cast: Arc<Mutex<HashMap<(String, u32, u32), EpisodeCastLeg>>>,
     /// This shim's own facts-fill handle (see `shim_facts::FactsFill`): card rows ask it for
     /// a missing runtime/rating off the request path, and `addons_changed` resets its seen
     /// set. Owned per shim — there is no process-global worker — and under `cfg(test)` a
@@ -2844,6 +2858,58 @@ fn set_roles(row: &mut Value, cast: &[TmdbCast]) {
     if !roles.is_empty() {
         row["Role"] = Value::Array(roles);
     }
+}
+
+/// The episode's own cast — the show's regulars plus TMDB's guest stars for
+/// that episode, deduped by person id/name and capped at the twenty the detail shelf keeps.
+/// `None` when the lookup failed or the episode names nobody new: the player then keeps
+/// the show cast already on the playing leaf. Runs on the detached warm thread.
+fn tmdb_episode_cast_roles(
+    series: &str,
+    known_tmdb: Option<u64>,
+    season: u32,
+    episode: u32,
+    regulars: Vec<Value>,
+) -> Option<Vec<Value>> {
+    let client = TmdbClient::from_env()?;
+    let tmdb_id = match known_tmdb {
+        Some(id) => id,
+        None => match series.strip_prefix("tmdb:").and_then(|s| s.parse::<u64>().ok()) {
+            Some(id) => id,
+            None => client.series_id(series).ok().flatten()?,
+        },
+    };
+    let guests = client.episode_guest_stars(tmdb_id, season, episode).ok()?;
+    let mut roles: Vec<Value> = regulars.into_iter().take(20).collect();
+    let regular_count = roles.len();
+    let mut seen_ids: HashSet<i64> = roles
+        .iter()
+        .filter_map(|r| r.get("id").and_then(Value::as_i64))
+        .collect();
+    let mut seen_names: HashSet<String> = roles
+        .iter()
+        .filter_map(|r| r.get("tag").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    for guest in &guests {
+        let Some(role) = tmdb_role(guest) else { continue };
+        let id = role.get("id").and_then(Value::as_i64).unwrap_or(0);
+        let name = role.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
+        if (id != 0 && seen_ids.contains(&id)) || seen_names.contains(&name) {
+            continue;
+        }
+        if id != 0 {
+            seen_ids.insert(id);
+        }
+        seen_names.insert(name);
+        roles.push(role);
+    }
+    roles.truncate(20);
+    // Guests only land past the regulars; when there is no room for any of them the list
+    // is the show cast unchanged, so settle as None rather than churning the playing item.
+    if regular_count >= 20 || roles.len() <= regular_count {
+        return None;
+    }
+    Some(roles)
 }
 
 /// A TMDB crew department as a filmography tab's `(type, title)`. The three departments a viewer
@@ -5335,6 +5401,7 @@ impl Shim {
             metas,
             enrich: EnrichCache::open_with_store(store.clone(), dir.as_deref()),
             role_fill_attempts: Mutex::new(HashMap::new()),
+            episode_cast: Arc::new(Mutex::new(HashMap::new())),
             facts,
             subtitle_cache: crate::shim_subtitle_cache::SubtitleCache::open(store.clone()),
             addons_fp: Mutex::new(Some(initial_fp)),
@@ -7784,6 +7851,90 @@ impl Shim {
             .is_err()
         {
             plx_base::eventlog::log("marker-warm: spawn refused; play read fetches cold");
+        }
+    }
+
+    /// The `(series, season, episode)` an episode ident names, when it carries both
+    /// numbers. `None` for a film, a series or a season row.
+    fn episode_cast_key(ident: &Ident) -> Option<(String, u32, u32)> {
+        let Ident::Episode { series, video } = ident else { return None };
+        let (season, episode) = episode_numbers(video);
+        let (season, episode) = (season?, episode?);
+        (season >= 0 && episode > 0).then(|| (series.clone(), season as u32, episode as u32))
+    }
+
+    /// The show's regular cast as `Role[]` JSON: the enriched TMDB roles when the detail
+    /// page (or an earlier play) warmed them, else the addon's names-only cast the episode
+    /// leaf already carries.
+    fn episode_regular_roles(&self, series: &str) -> Vec<Value> {
+        let Some(m) = self.metas.get("series", series) else { return Vec::new() };
+        let tmdb_id = m.moviedb_id.or_else(|| tmdb_content_number(series));
+        let rec = tmdb_id
+            .and_then(|id| self.canonical_record("series", id))
+            .or_else(|| {
+                let id = tmdb_id
+                    .map(|n| format!("tmdb:{n}"))
+                    .unwrap_or_else(|| series.to_string());
+                let id = self.canonical_key_for("series", &id);
+                self.enrich.get("series", &id)
+            });
+        if let Some(roles) = rec
+            .as_ref()
+            .and_then(|e| e.roles.as_ref())
+            .and_then(Value::as_array)
+        {
+            if !roles.is_empty() {
+                return roles.clone();
+            }
+        }
+        tags(&m.cast, true).as_array().cloned().unwrap_or_default()
+    }
+
+    /// Start the background TMDB episode-cast lookup once per episode. Detached so the
+    /// poll that triggers it never waits; the answer lands in `episode_cast` and the next
+    /// poll returns it. A failure or an episode with no guest stars settles as `None`, so
+    /// the player keeps the show cast.
+    fn warm_episode_cast_background(&self, ident: &Ident) {
+        let Some(key) = Self::episode_cast_key(ident) else { return };
+        {
+            let mut legs = self.episode_cast.lock().unwrap_or_else(|e| e.into_inner());
+            if legs.contains_key(&key) {
+                return;
+            }
+            legs.insert(key.clone(), EpisodeCastLeg::Warming);
+        }
+        let (series, season, episode) = key.clone();
+        let fail_key = key.clone();
+        let regulars = self.episode_regular_roles(&series);
+        let known_tmdb = self.metas.get("series", &series).and_then(|m| m.moviedb_id);
+        let map = Arc::clone(&self.episode_cast);
+        let guard = self.worker_guard();
+        let spawned = std::thread::Builder::new()
+            .name("pmsshim-episode-cast".into())
+            .spawn(move || {
+                let _guard = guard;
+                let roles = tmdb_episode_cast_roles(&series, known_tmdb, season, episode, regulars);
+                let mut legs = map.lock().unwrap_or_else(|e| e.into_inner());
+                legs.insert(key, EpisodeCastLeg::Ready(roles));
+            })
+            .is_ok();
+        if !spawned {
+            let mut legs = self.episode_cast.lock().unwrap_or_else(|e| e.into_inner());
+            legs.insert(fail_key, EpisodeCastLeg::Ready(None));
+            plx_base::eventlog::log("episode-cast: spawn refused; keeping the show cast");
+        }
+    }
+
+    /// The settled per-episode cast and whether the leg is done. A film or any non-episode
+    /// is complete immediately with no cast; an episode is complete once the warm settled
+    /// (including a failure, with no cast).
+    fn cached_episode_cast(&self, ident: &Ident) -> (Vec<Value>, bool) {
+        let Some(key) = Self::episode_cast_key(ident) else { return (Vec::new(), true) };
+        let legs = self.episode_cast.lock().unwrap_or_else(|e| e.into_inner());
+        match legs.get(&key) {
+            Some(EpisodeCastLeg::Ready(Some(roles))) => (roles.clone(), true),
+            Some(EpisodeCastLeg::Ready(None)) => (Vec::new(), true),
+            Some(EpisodeCastLeg::Warming) | None => (Vec::new(), false),
         }
     }
 
@@ -13727,10 +13878,16 @@ impl Shim {
                 // had, so a late append builds the same row. The crowd markers ride along the
                 // same way (cache-only; `markersComplete` when both legs have settled).
                 let (markers, markers_complete) = self.cached_markers(&ident, duration_ms);
+                // The per-episode cast leg, warmed in the background and read
+                // cache-only here so the poll never waits. A non-episode (or a failed/empty
+                // lookup) is complete with no cast, leaving the show cast the player opened with.
+                self.warm_episode_cast_background(&ident);
+                let (episode_cast, cast_complete) = self.cached_episode_cast(&ident);
                 Response::json(&json!({"ratingKey": rk.0, "complete": done,
                     "subtitlesComplete": subs_done, "subtitlesFaulted": subs_faulted,
                     "faulted": faulted, "failed": failed, "retryAfterMs": retry_after_ms,
                     "markers": markers, "markersComplete": markers_complete,
+                    "cast": episode_cast, "castComplete": cast_complete,
                     "streams": ranked.iter().map(|(i, c)| shim_media::summary_json(*i, c)).collect::<Vec<_>>(),
                     "subtitles": subs.iter().map(|s| json!({
                         "id": s.id, "lang": s.lang, "title": s.title, "selected": s.selected,
