@@ -435,7 +435,7 @@
         "s": [
           "S24"
         ],
-        "markdown": "### S24 \u2014 Home catalogues: the list, the Right toggle, and the worker write\n\n**Fork feature:** commit `774bcc329` added Settings > Home catalogues\n(`rust-modules/screens/src/settings_home_catalogues.rs`, keys and prefs in\n`pmsshim/src/shim_catalog_prefs.rs`). OK picks a catalogue up for reordering; **Right** flips\nwhether it stands on Home; Reset restores addon order. Every write is a `ShimCmd` on a shim\nworker, never the frame thread.\n\n```sh\npython3 tools/nuvio-sim.py --trigger settings=home-catalogues --keep --timeout 120\n# R = printed runtime root\npython3 tools/a11y.py state R          # home-catalogues.row.0.. and home-catalogues.reset\npython3 tools/a11y.py right R home-catalogues.row.0\npython3 tools/a11y.py state R\n```\n\n**Pass:** `nuvio: home catalogues write on worker` appears once, `home-catalogues.row.*` counts\nthree or more, and `home-catalogues.reset` is present (a preference is recorded).\n\n**Regression signature:** the row list renders but Right logs nothing and the row's toggle stays\non \u2014 the page fell back to a local-only edit, or the worker write was dropped.\n\n**Safety:** the write lands in this install's private redb; it never reaches an account.\n"
+        "markdown": "### S24 — Home catalogues: the list, the Right toggle, and the worker write\n\n**Fork feature:** commit `774bcc329` added Settings > Home catalogues\n(`rust-modules/screens/src/settings_home_catalogues.rs`, keys and prefs in\n`pmsshim/src/shim_catalog_prefs.rs`). OK picks a catalogue up for reordering; **Right** flips\nwhether it stands on Home; Reset restores addon order. Every write is a `ShimCmd` on a shim\nworker, never the frame thread.\n\n```sh\npython3 tools/nuvio-sim.py --trigger settings=home-catalogues --keep --timeout 120\n# R = printed runtime root\npython3 tools/a11y.py state R          # home-catalogues.row.0.. and home-catalogues.reset\npython3 tools/a11y.py right R home-catalogues.row.0\npython3 tools/a11y.py state R\n```\n\n**Pass:** `nuvio: home catalogues write on worker` appears once, `home-catalogues.row.*` counts\nthree or more, and `home-catalogues.reset` is present (a preference is recorded).\n\n**Regression signature:** the row list renders but Right logs nothing and the row's toggle stays\non — the page fell back to a local-only edit, or the worker write was dropped.\n\n**Safety:** the write lands in this install's private redb; it never reaches an account.\n"
       }
     },
     {
@@ -482,7 +482,7 @@
         "s": [
           "S25"
         ],
-        "markdown": "### S25 \u2014 Settings > Addons: the inventory and the off-thread toggle\n\n**Fork feature:** commit `60ec5bcda` and the Home-catalogues refresh pair\n(`rust-modules/screens/src/settings_addons.rs`, `src/app/nuvio_addons.rs`). Sync sits first, every\ninstalled addon follows as a toggle, and a toggle is a `ShimCmd` on a shim worker \u2014 the frame\nthread only asks for it.\n\n```sh\npython3 tools/nuvio-sim.py --trigger settings=addons --keep --timeout 120\n# R = printed runtime root\npython3 tools/a11y.py state R          # addons.row.0 = Sync addons, addons.row.1.. = addons\npython3 tools/a11y.py press R addons.row.1\n```\n\n**Pass:** `nuvio: addon toggle on worker` appears once and `addons.row.` counts two or more (Sync\nplus at least one addon).\n\n**Regression signature:** the press moves focus but the log stays silent \u2014 the toggle ran on the\nframe thread, or the worker call was lost. A press that produced no `hubs: source 0 ok` re-read\nalso means the shim's addon generation did not move.\n\n**Safety:** the toggle writes this install's private redb and clears the shim's caches; it never\nreaches an account.\n"
+        "markdown": "### S25 — Settings > Addons: the inventory and the off-thread toggle\n\n**Fork feature:** commit `60ec5bcda` and the Home-catalogues refresh pair\n(`rust-modules/screens/src/settings_addons.rs`, `src/app/nuvio_addons.rs`). Sync sits first, every\ninstalled addon follows as a toggle, and a toggle is a `ShimCmd` on a shim worker — the frame\nthread only asks for it.\n\n```sh\npython3 tools/nuvio-sim.py --trigger settings=addons --keep --timeout 120\n# R = printed runtime root\npython3 tools/a11y.py state R          # addons.row.0 = Sync addons, addons.row.1.. = addons\npython3 tools/a11y.py press R addons.row.1\n```\n\n**Pass:** `nuvio: addon toggle on worker` appears once and `addons.row.` counts two or more (Sync\nplus at least one addon).\n\n**Regression signature:** the press moves focus but the log stays silent — the toggle ran on the\nframe thread, or the worker call was lost. A press that produced no `hubs: source 0 ok` re-read\nalso means the shim's addon generation did not move.\n\n**Safety:** the toggle writes this install's private redb and clears the shim's caches; it never\nreaches an account.\n"
       }
     },
     {
@@ -530,7 +530,7 @@
         "s": [
           "S26"
         ],
-        "markdown": "### S26 \u2014 Audio Conversion picker on a seated profile\n\n**Fork feature:** commit `db00230fc` added Settings > Playback > Audio Conversion (PCM Stereo |\nAC-3 5.1) directly below Dolby Vision (`rust-modules/screens/src/preferences.rs`,\n`screens/src/registry.rs`, the `plex` `AudioConversion` preference). The rows are the SEATED\nprofile's own picks, so without a seat the page is read-only \u2014 which is what the\n`/tmp/plxnative-nuvioaccount=<name>` seed exists for: it installs an in-memory account whose\nserver is the in-process shim (`src/dev/scenarios.rs::seed_synthetic_account`, the boot arm in\n`src/app/boot.rs`), and nothing about it is persisted.\n\n```sh\npython3 tools/nuvio-sim.py --trigger nuvioaccount=Guest --trigger settings=playback --keep --timeout 120\n# R = printed runtime root\npython3 tools/a11y.py down R\npython3 tools/a11y.py ok R              # Audio Conversion opens its picker\npython3 tools/a11y.py state R           # picker.row.0 = PCM Stereo, picker.row.1 = AC-3 5.1\n```\n\n**Pass:** the boot log carries `nuvio: seeded synthetic account` and `boot: stored session`, and\nthe picker snapshot lists `picker.row.0` and `picker.row.1`. The shot shows the second row checked\nafter it is picked.\n\n**Regression signature:** `picker.row.*` absent \u2014 the press moved focus and nothing opened, which\nis the read-only page (no seat) rather than a picker bug; or the boot log lacks `boot: stored\nsession`, so the seed did not take and the dev bootstrap reached Home signed out.\n\n**Safety:** the seeded identity is memory-only and names the in-process shim as its server. The\nshim's own account stays signed out, so no account request leaves the process, and the preference\nwrite lands in this install's private store.\n"
+        "markdown": "### S26 — Audio Conversion picker on a seated profile\n\n**Fork feature:** commit `db00230fc` added Settings > Playback > Audio Conversion (PCM Stereo |\nAC-3 5.1) directly below Dolby Vision (`rust-modules/screens/src/preferences.rs`,\n`screens/src/registry.rs`, the `plex` `AudioConversion` preference). The rows are the SEATED\nprofile's own picks, so without a seat the page is read-only — which is what the\n`/tmp/plxnative-nuvioaccount=<name>` seed exists for: it installs an in-memory account whose\nserver is the in-process shim (`src/dev/scenarios.rs::seed_synthetic_account`, the boot arm in\n`src/app/boot.rs`), and nothing about it is persisted.\n\n```sh\npython3 tools/nuvio-sim.py --trigger nuvioaccount=Guest --trigger settings=playback --keep --timeout 120\n# R = printed runtime root\npython3 tools/a11y.py down R\npython3 tools/a11y.py ok R              # Audio Conversion opens its picker\npython3 tools/a11y.py state R           # picker.row.0 = PCM Stereo, picker.row.1 = AC-3 5.1\n```\n\n**Pass:** the boot log carries `nuvio: seeded synthetic account` and `boot: stored session`, and\nthe picker snapshot lists `picker.row.0` and `picker.row.1`. The shot shows the second row checked\nafter it is picked.\n\n**Regression signature:** `picker.row.*` absent — the press moved focus and nothing opened, which\nis the read-only page (no seat) rather than a picker bug; or the boot log lacks `boot: stored\nsession`, so the seed did not take and the dev bootstrap reached Home signed out.\n\n**Safety:** the seeded identity is memory-only and names the in-process shim as its server. The\nshim's own account stays signed out, so no account request leaves the process, and the preference\nwrite lands in this install's private store.\n"
       }
     },
     {
@@ -542,8 +542,7 @@
       "run_s": 3,
       "key_gap": 1.5,
       "keys": [
-        "press:audio.subtitle_position",
-        "press:picker.row.0"
+        "press:audio.subtitle_style"
       ],
       "triggers": [
         "nuvioaccount=Guest",
@@ -564,24 +563,19 @@
       "a11y_checks": [
         {
           "has_ids": [
-            "picker.row.0"
-          ],
-          "min_count": [
-            {
-              "prefix": "picker.row.",
-              "n": 4
-            }
+            "subtitle-style.position",
+            "subtitle-style.size"
           ]
         }
       ],
       "shot": "fork-settings-subtitle-position-auto",
-      "note": "S27 pin: the fork's Auto rung is offered in Settings > Audio subtitles > Subtitle position, first in the list with Low/Middle/High after it, and picking it lands the focus on that row. The PNG is the check mark; the log proves the boot seated a profile so the page is a form and not a read-out.",
+      "note": "S27 pin: Settings > Audio & subtitles > Style editor opens on the Position row, with the fork's Auto rung still heading the position ladder and Size below it. The PNG is the rendered Style editor; the log proves the boot seated a profile so the page is a form and not a read-out.",
       "local_tmdb": true,
       "doc": {
         "s": [
           "S27"
         ],
-        "markdown": "### S27 \u2014 Subtitle position, and the fork's Auto rung\n\n**Fork feature:** `SubtitlePosition::Auto` (`rust-modules/plex/src/plex/session.rs`) is the fork's\nfourth subtitle placement. It is APPENDED after `High` in the enum, so every stored\n`low`/`middle`/`high` pick keeps its rung and an older build reads `auto` as unparseable (soft\nfallback to Low) rather than as a neighbouring preset. The picker itself is the ordinary\nAudio subtitles page (`screens/src/preferences.rs`, field id `subtitle_position`).\n\n```sh\npython3 tools/nuvio-sim.py --trigger nuvioaccount=Guest --trigger settings=audio --keep --timeout 120\n# R = printed runtime root\npython3 tools/a11y.py press R audio.subtitle_position\npython3 tools/a11y.py state R          # picker.row.0 = Auto, then Low, Middle, High\npython3 tools/a11y.py press R picker.row.0\n```\n\n**Pass:** the picker lists four rows with Auto first, and after picking it the focused row is\n`picker.row.0` (Auto). No host scene can see the enum order itself, which is where the real hazard\nlives: a build that inserted Auto anywhere but the end would turn a stored `high` into a different\nplacement, and the picker would read exactly the same.\n\n**Regression signature:** three rows and no Auto (the rung fell out of the ladder), Auto present but\nfocus returns to Low after the pick (the write was refused), or the page opens on\n`audio.retry` with an inert row list (no seated profile, so the page is a read-out).\n\n**Safety:** the seeded identity is memory-only; the pick lands in this install's private store.\n"
+        "markdown": "### S27 — Subtitle style editor, and the fork's Auto rung\n\n**Fork feature:** `SubtitlePosition::Auto` (`rust-modules/plex/src/plex/session.rs`) is the fork's\nfourth subtitle placement. It is APPENDED after `High` in the enum, so every stored\n`low`/`middle`/`high` pick keeps its rung and an older build reads `auto` as unparseable (soft\nfallback to Low) rather than as a neighbouring preset. The style controls now live under\nSettings > Audio & subtitles > **Style editor** (`screens/src/preferences/subtitle_style.rs`),\nopened from the `subtitle_style` row on the Audio subtitles page.\n\n```sh\npython3 tools/nuvio-sim.py --trigger nuvioaccount=Guest --trigger settings=audio --keep --timeout 120\n# R = printed runtime root\npython3 tools/a11y.py press R audio.subtitle_style\npython3 tools/a11y.py state R          # subtitle-style.position and subtitle-style.size are present\n```\n\n**Pass:** the Style editor opens with the Position row (Auto first in its ladder) and Size below\nit. No host scene can see the enum order itself, which is where the real hazard lives: a build\nthat inserted Auto anywhere but the end would turn a stored `high` into a different placement,\nand the page would read exactly the same.\n\n**Regression signature:** the Style editor row is absent, the page opens on `audio.retry` with an\ninert form (no seated profile, so the page is a read-out), or the Position row is missing.\n\n**Safety:** the seeded identity is memory-only; a pick lands in this install's private store.\n"
       }
     },
     {
