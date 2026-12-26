@@ -22,8 +22,7 @@ name: Tizen library CI
 
 on:
   push:
-    # Fork Nuvio: the product branch is `nuvio-native`; upstream's `main` is kept pristine.
-    branches: ['nuvio-native', 'release/v*']
+    branches: [main, 'release/v*']
     paths: &tizen_paths
       - '.github/workflows/tizen.yml'
       - '.github/workflows/tizen-package.yml'

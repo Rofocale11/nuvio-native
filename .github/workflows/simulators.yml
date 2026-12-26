@@ -2,8 +2,7 @@ name: Simulator CI
 
 on:
   push:
-    # Fork Nuvio: the product branch is `nuvio-native`; upstream's `main` is kept pristine.
-    branches: ['nuvio-native', 'release/v*']
+    branches: [main, 'release/v*']
     paths: &simulator_paths
       - '.github/workflows/simulators.yml'
       - '.github/actions/apt-install/**'
