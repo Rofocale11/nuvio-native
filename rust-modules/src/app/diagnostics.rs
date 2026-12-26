@@ -1585,7 +1585,8 @@ fn mb_f(b: i64) -> f64 {
 
 /// Bytes as the read-out spells them. Local rather than in `ui::fmt` because it is the only user;
 /// promote it there the moment a second screen wants it.
-#[cfg(any(feature = "play-feed", test))]
+// Fork Nuvio: `diagnostics_nuvio` calls this under every playback backend, so it must stay
+// compiled when `play-feed` is off (the single-backend type-checks cover uri and none).
 fn mb(b: i64) -> String {
     match b {
         b => plx_ui::fmt::bytes(b, (2, 1, 0)),
