@@ -5860,12 +5860,26 @@ impl Shim {
     /// Continue Watching past the relaunch window and re-read My List in the background, so edits
     /// made on another device show up without waiting out either cache window. Both land
     /// asynchronously; a real change moves the content generation Home already watches.
+    ///
+    /// The caller is the frame thread (`host_foreground`), so the whole start runs on a worker:
+    /// `revalidate_saved_library` refreshes an expired account token over HTTP before spawning its
+    /// library worker, and doing that on the frame thread aborts a `threadcheck` debug build and
+    /// blocks release playback on the network.
     pub fn refresh_account_cloud(&self) {
         if self.cfg.synthetic || !self.account.signed_in() {
             return;
         }
-        self.pull_account_watch_inner(true);
-        self.account.revalidate_saved_library(Arc::clone(&self.content_gen));
+        let Some(me) = self.me.get().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let spawned = plx_base::task::spawn("nuvio-account-foreground", move || {
+            let _guard = me.worker_guard();
+            me.pull_account_watch_inner(true);
+            me.account.revalidate_saved_library(Arc::clone(&me.content_gen));
+        });
+        if spawned.is_none() {
+            plx_base::eventlog::log("nuvio account: foreground refresh spawn refused — skipped");
+        }
     }
 
     /// Pull the account's resume points and merge them into the local watch state, so Continue
@@ -29366,5 +29380,52 @@ mod seeded_catalog_route_tests {
         let rows = movie["Metadata"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["title"], "Cached");
+    }
+}
+
+#[cfg(test)]
+mod foreground_refresh_tests {
+    use super::*;
+
+    /// The foreground account-cloud refresh starts its work on a worker. A signed-in account with
+    /// an expired token would otherwise refresh it over HTTP on the frame thread: `threadcheck`
+    /// aborts a debug build there and release playback blocks on libcurl.
+    #[test]
+    fn foreground_account_refresh_starts_off_the_frame_thread() {
+        let _serial = watch_rows_serial();
+        let previous = plx_stremio::nuvio::config();
+        plx_stremio::nuvio::configure(plx_stremio::nuvio::Config {
+            backend_url: "http://127.0.0.1:1".into(),
+            publishable_key: "test-key".into(),
+            ..Default::default()
+        });
+        let store = temp_test_store();
+        let doc = serde_json::json!({
+            "access_token": "access",
+            "refresh_token": "refresh",
+            "user_id": "user",
+            "expires_at_unix": 0
+        });
+        store
+            .put(plx_nuvio_store::Table::AccountSession, "session", &serde_json::to_vec(&doc).unwrap())
+            .unwrap();
+        let now = crate::shim_store::now_secs().to_string();
+        for profile in 0..=6 {
+            store
+                .put(plx_nuvio_store::Table::InstallPrefs, &format!("account_watch_pulled_at:{profile}"), now.as_bytes())
+                .unwrap();
+        }
+        let shim = Arc::new(Shim::new(
+            Arc::new(crate::shim_fake::FakeBackend),
+            Config { store: Some(store), ..Config::default() },
+        ));
+        shim.bind_self();
+        assert!(shim.account.signed_in(), "the seeded session signs the account in");
+        {
+            let _frame = plx_base::task::FrameScope::enter();
+            shim.refresh_account_cloud();
+        }
+        shim.shutdown_workers();
+        plx_stremio::nuvio::configure(previous);
     }
 }
