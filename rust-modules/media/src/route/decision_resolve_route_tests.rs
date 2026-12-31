@@ -1590,7 +1590,7 @@ fn a_retry_keeps_the_subtitle_offset_a_new_item_does_not() {
             audio_conversion: plx_plex::plex::session::AudioConversion::PcmStereo, // Fork Nuvio: the retry carries the attempt's pick
         resume_ns: 0,
         candidate_purpose: CandidatePurpose::ReopenCurrent,
-        selection: Some(HeldSelection { part_id: 0, audio_sid: 17, sub_sid: 23 }),
+        selection: Some(HeldSelection { part_id: 0, audio_sid: 17, sub_sid: 23, sub_explicit_off: false }),
         sub_offset_ms: crate::player::subtitle_offset_ms(),
         // Fork Nuvio: retry context carries the full subtitle timing snapshot.
         sub_rate_ppm: crate::player::subtitle_drift_ppm(),
@@ -1660,7 +1660,7 @@ fn a_refused_retry_keeps_its_position_and_full_request_for_the_next_quality() {
             audio_conversion: plx_plex::plex::session::AudioConversion::PcmStereo, // Fork Nuvio: the retry carries the attempt's pick
             resume_ns: 3_600_000_000_000,
             candidate_purpose: CandidatePurpose::ReopenCurrent,
-            selection: Some(HeldSelection { part_id: 0, audio_sid: 17, sub_sid: 23 }),
+            selection: Some(HeldSelection { part_id: 0, audio_sid: 17, sub_sid: 23, sub_explicit_off: false }),
             sub_offset_ms: 0,
             // Fork Nuvio: retry context carries the full subtitle timing snapshot.
             sub_rate_ppm: 0,

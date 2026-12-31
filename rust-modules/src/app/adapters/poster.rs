@@ -91,7 +91,14 @@ const PT_CAP: usize = 96; // Fork Nuvio: restored from the old fork — fewer co
 // stop-start waves. 24 MiB still bounds the queued pixels to a handful of large pictures
 // (and memory is the only thing this gate protects: the upload pacing that guards fps is
 // the frame budget's, untouched), while letting fetches keep flowing behind the upload.
+// Upstream's low-RAM tier below is taken as-is; on the fork's own ~1.2 GiB TV class the
+// standard 24 MiB value was the measured fix, so if the low tier reintroduces hero waves
+// on the television, raise DECODE_BACKLOG_LOW_RAM_MAX after a device measurement.
 const DECODE_BACKLOG_MAX: usize = 24 * 1024 * 1024;
+/// Tighter decoded-pixel backlog on low-RAM sets (`MemTotal < 1.5 GiB`, e.g. 1 GiB webOS TV Lite
+/// with `swappiness=100` `eswap`). Still holds ~10 queued 250×375 posters so uploads never starve
+/// while halving transient RGBA heap bursts.
+const DECODE_BACKLOG_LOW_RAM_MAX: usize = 4 * 1024 * 1024;
 static BACKLOG_PEAK: AtomicU64 = AtomicU64::new(0);
 
 fn decoded_slot_bytes(slots: &[Pslot; PT_CAP]) -> usize {
@@ -99,8 +106,13 @@ fn decoded_slot_bytes(slots: &[Pslot; PT_CAP]) -> usize {
         .map(|s| s.pw.max(0) as usize * s.ph.max(0) as usize * 4).sum()
 }
 
+fn decode_admitted_under(slots: &[Pslot; PT_CAP], pending_bytes: usize, limit: usize) -> bool {
+    decoded_slot_bytes(slots).saturating_add(pending_bytes) < limit
+}
+
+#[cfg(test)]
 fn decode_admitted(slots: &[Pslot; PT_CAP], pending_bytes: usize) -> bool {
-    decoded_slot_bytes(slots).saturating_add(pending_bytes) < DECODE_BACKLOG_MAX
+    decode_admitted_under(slots, pending_bytes, DECODE_BACKLOG_MAX)
 }
 
 fn note_backlog(slots: &[Pslot; PT_CAP]) -> usize {
@@ -496,6 +508,8 @@ struct Store {
     clock: c_uint,
     frame: c_uint,
     quit: bool,
+    low_ram: bool,
+    decode_backlog_max: usize,
     workers: Vec<JoinHandle<()>>,
     // Fork Nuvio: speculative-fetch allowance for the pool `init` actually spawned
     // (see `prefetch_allowance`); 1 (the pre-pool floor) until then.
@@ -509,6 +523,8 @@ impl Store {
             clock: 0,
             frame: 0,
             quit: false,
+            low_ram: false,
+            decode_backlog_max: DECODE_BACKLOG_MAX,
             workers: Vec::new(),
             prefetch_max: 1,
         }
@@ -2315,14 +2331,22 @@ fn poster_worker() {
     // win the cores whenever they contend (`task::yield_to_frame_thread`'s doc carries the TV
     // reading this answers — `loop=6` on a cold Library load with nothing being uploaded).
     plx_base::task::yield_to_frame_thread();
+    // Upstream #1907: demand artwork workers also run niced below the frame thread.
+    plx_base::task::lower_priority(10);
     loop {
         let (idx, key_s, srv, gen, cache_gen, token_gen, grant_epoch, derive) = {
             let mut g = store();
             let idx = loop {
                 if g.quit { return; }
                 note_backlog(&g.slots);
-                if decode_admitted(&g.slots, tex::pending_bytes()) {
+                if decode_admitted_under(&g.slots, tex::pending_bytes(), g.decode_backlog_max) {
                     if let Some(i) = next_wanted(&g.slots) { break i; }
+                }
+                if plx_os::imgcache::idle_writes_due() {
+                    drop(g);
+                    plx_os::imgcache::flush_idle_writes();
+                    g = store();
+                    continue;
                 }
                 g = CV.wait_timeout(g, Duration::from_millis(50))
                     .map(|(guard, _)| guard).unwrap_or_else(|e| e.into_inner().0);
@@ -2468,12 +2492,43 @@ fn queue_refresh(
 /// admitted by the frame budget alone (untouched), speculation is bounded by
 /// [`PREFETCH_OUTSTANDING_MAX`], decoded-but-unuploaded pixels by [`DECODE_BACKLOG_MAX`],
 /// and the pool size also caps concurrent shim `/photo` upstream fetches.
+///
+/// Upstream's smaller 2/3 `workers_for` pool is intentionally not taken: the fork's shim-fetch
+/// workload is network-bound and the floor above is owner-measured (see the worker-count test).
 fn worker_count(cores: Option<usize>, mem_kib: Option<u64>) -> usize {
     let mut workers = cores.map_or(6, |c| (c + 2).clamp(4, 12));
     if mem_kib.is_some_and(|m| m < 1024 * 1024) {
         workers = workers.min(4);
     }
     workers
+}
+
+/// The RAM (`MemTotal`, in KiB) below which a set runs upstream's low-RAM artwork tier: 1.5 GiB.
+/// Targets 1 GiB webOS TV Lite chassis (e.g. `k6lp` `rtd288o`, `MemTotal ≈ 1091 MiB`,
+/// `swappiness=100` `eswap`) without narrowing 2 GiB+ sets. The fork keeps [`worker_count`]'s
+/// own measured pool; this threshold drives the decode-backlog tier and the motion/upload
+/// behaviour through [`is_low_ram`].
+const LOW_RAM_MEM_KIB: u64 = 1536 * 1024;
+
+/// Whether the host reports less than [`LOW_RAM_MEM_KIB`] of RAM. Unreadable `/proc/meminfo`
+/// (macOS/Windows/tests) stays on the standard tier so only confirmed low-RAM sets tighten caps.
+fn is_low_ram(mem_total_kib: Option<u64>) -> bool {
+    mem_total_kib.is_some_and(|m| m < LOW_RAM_MEM_KIB)
+}
+
+const fn decode_backlog_for(low_ram: bool) -> usize {
+    if low_ram { DECODE_BACKLOG_LOW_RAM_MAX } else { DECODE_BACKLOG_MAX }
+}
+
+/// Whether `init()` classified this set as low-RAM (`MemTotal < 1.5 GiB`). Read once at boot
+/// to pace scrolling poster work without repeating `/proc/meminfo` I/O.
+pub(crate) fn low_ram() -> bool {
+    store().low_ram
+}
+
+/// Defer background stale-image revalidation while layout motion is active.
+pub(crate) fn note_motion(now_ms: u64) {
+    refresh::note_motion(now_ms);
 }
 
 /// `MemTotal` in KiB from the text of `/proc/meminfo`.
@@ -2487,16 +2542,25 @@ fn mem_total_kib(meminfo: &str) -> Option<u64> {
 /// (`plx_plex::plex::install` or a `register` must have run before a fetch can resolve).
 pub(crate) fn init() {
     tex::install(&SOURCE);
+    let cores = std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get);
+    let mem = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| mem_total_kib(&t));
+    // Fork Nuvio keeps its measured worker pool; upstream's low-RAM tier still sets the
+    // backlog and motion flags on the store.
+    let workers = worker_count(cores, mem);
+    let low_ram = is_low_ram(mem);
+    let backlog_max = decode_backlog_for(low_ram);
     {
         let mut g = store();
         g.quit = false;
+        g.low_ram = low_ram;
+        g.decode_backlog_max = backlog_max;
         g.slots = [Pslot::ZERO; PT_CAP];
         g.workers.clear();
     }
-    let cores = std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get);
-    let mem = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| mem_total_kib(&t));
-    let workers = worker_count(cores, mem);
-    plx_base::eventlog::log(&format!("posters: workers={workers} cores={cores:?} mem_kib={mem:?}"));
+    plx_base::eventlog::log(&format!(
+        "posters: workers={workers} cores={cores:?} mem_kib={mem:?} low_ram={low_ram} backlog_mib={}",
+        backlog_max >> 20
+    ));
     // filter_map, not map: a refused worker is one fewer decoder, not a dead app. Artwork degrades
     // to whatever the survivors can fetch (and to nothing at all if every one is refused).
     let handles: Vec<JoinHandle<()>> = (0..workers)
@@ -4485,6 +4549,25 @@ mod tests {
         assert_eq!(mem_total_kib("MemFree: 1 kB\n"), None);
         assert_eq!(mem_total_kib("MemTotal: lots kB\n"), None);
         assert_eq!(mem_total_kib(""), None);
+    }
+
+    #[test]
+    fn low_ram_tier_triggers_below_1_5_gib_and_tightens_budgets() {
+        assert!(is_low_ram(Some(1_117_824)), "1.07 GiB k6lp webOS TV Lite");
+        assert!(is_low_ram(Some(LOW_RAM_MEM_KIB - 1)), "just below 1.5 GiB");
+        assert!(!is_low_ram(Some(LOW_RAM_MEM_KIB)), "1.5 GiB is the standard floor, inclusive");
+        assert!(!is_low_ram(Some(2_678_680)), "2.7 GiB C1");
+        assert!(!is_low_ram(None), "unreadable meminfo stays on standard tier");
+
+        assert_eq!(decode_backlog_for(true), DECODE_BACKLOG_LOW_RAM_MAX);
+        assert_eq!(decode_backlog_for(false), DECODE_BACKLOG_MAX);
+
+        let mut slots = [Pslot::ZERO; PT_CAP];
+        slots[0].state = P_DECODED;
+        slots[0].pw = 1024;
+        slots[0].ph = 1024; // 4 MiB decoded
+        assert!(decode_admitted_under(&slots, 0, DECODE_BACKLOG_MAX), "4 MiB fits 8 MiB standard ceiling");
+        assert!(!decode_admitted_under(&slots, 0, DECODE_BACKLOG_LOW_RAM_MAX), "4 MiB fills low-RAM ceiling");
     }
 
     /// The prefetch gate sees every stage of a fetch. If this ever loosens, the prefetch quietly

@@ -44,14 +44,24 @@ network paths, uses credential-free HTTPS without redirects, and reuses a valid 
 A catalog refresh failure keeps dated cached entries available and does not prevent an explicit download retry.
 
 RAM residency remains independent of library size: 96 source slots and a 44 MiB GPU texture
-budget. Demand workers stop claiming requests when combined decoded and pending-upload pixels
-reach 24 MiB; decodes already in flight are not reserved against that gate, so the true
-queued-plus-in-flight bound is the gate plus up to one transient decode per worker (a
-1920x1080 RGBA picture is ~8 MiB — ~72 MiB worst case at six workers, against a realistic
-cold detail's one large picture plus small posters). If the GPU evicts an image while its source slot survives, the next draw requests its
+budget. Demand workers run at lowered Linux priority (`nice +10`, stale-image refreshes at
+`+15`), and background stale-image revalidation pauses during active layout motion plus a 2 s
+settle grace. Demand workers stop claiming requests when combined decoded and pending-upload
+pixels reach the backlog gate: the fork's standard tier is 24 MiB (raised from upstream's 8 MiB
+because one 1920x1080 RGBA decode is ~8 MiB and the lower gate stalled cold detail art into
+stop-start waves; decodes already in flight are not reserved against that gate, so the true
+queued-plus-in-flight bound is the gate plus up to one transient decode per worker — ~72 MiB
+worst case at six workers, against a realistic cold detail's one large picture plus small
+posters), tightening to upstream's 4 MiB on low-RAM sets reporting `MemTotal < 1.5 GiB` (the tier
+for 1 GiB webOS TV Lite chassis). On Linux, disk cache reads issue `POSIX_FADV_DONTNEED`
+immediately, and writes kick off async writeback and re-issue `POSIX_FADV_DONTNEED` over a bounded
+ring of recently written descriptors (both as new writes age older descriptors out and via an
+idle retry after 2 s when writes stop) so compressed artwork files do not compete with the app
+and compositor for anonymous RAM on `swappiness=100` swap systems. If the GPU evicts an image while its source slot survives, the next draw requests its
 pixels again through the same disk-first path, subject to the source's residency backoff (a card is
-deferred only while its placement is still unknown, one sample; a moving card is no longer
-deferred unless the dev trigger `plxnative-cardspeed=<px/s>` arms the decline). Sign-out advances the cache epoch and sweeps all
+deferred while its placement is still unknown, one sample; a moving card is deferred on `< 1.5 GiB`
+sets unless overridden by `plxnative-cardspeed=<px/s>`, and on standard sets only when
+`plxnative-cardspeed=<px/s>` arms the decline). Sign-out advances the cache epoch and sweeps all
 candidate directories; requests capture that epoch when queued, so old work cannot read, remove,
 write or publish images after account erasure. Profile switching within one account retains
 reusable artwork. Filesystem deletion failures remain best effort, like the existing avatar cache.
